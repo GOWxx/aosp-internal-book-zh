@@ -1,29 +1,17 @@
-# Chapter 46: Accessibility
+# 第46章：无障碍（Accessibility）
+## 46.1 无障碍架构
 
-## 46.1 Accessibility Architecture
+Android的无障碍框架是平台最复杂的子系统之一。它提供了一种机制，使具有视觉、运动、听觉和认知障碍的用户能够与设备上的每一个应用进行交互，即使是那些开发者从未预料到此类用途的应用。该架构围绕三大支柱设计：**事件观测**、**内容内省**和**动作注入**。
 
-Android's accessibility framework is one of the platform's most sophisticated
-subsystems. It provides a mechanism by which users with disabilities --
-including visual, motor, hearing, and cognitive impairments -- can interact
-with every application on the device, even those whose developers never
-anticipated such use. The architecture is designed around three pillars:
-**event observation**, **content introspection**, and **action injection**.
+在最高层次上，无障碍框架连接了三类参与者：
 
-At the highest level, the accessibility framework connects three categories of
-participants:
+1. **应用**（View 和 ViewGroup）：生成 `AccessibilityEvent` 并以其内容作为 `AccessibilityNodeInfo` 对象的树形结构暴露出来。
+2. **AccessibilityManagerService**（AMS）：集中式的系统服务，负责路由事件、管理服务绑定并执行安全策略。
+3. **无障碍服务**：消费事件、检查视图树并代表用户执行操作。TalkBack、Switch Access 和 Voice Access 是部署最广泛的示例。
 
-1. **Applications** (Views and ViewGroups) that produce `AccessibilityEvent`s
-   and expose their content as trees of `AccessibilityNodeInfo` objects.
-2. **AccessibilityManagerService** (AMS), the centralized system service that
-   routes events, manages service bindings, and enforces security policies.
-3. **AccessibilityServices**, which consume events, inspect the view tree, and
-   perform actions on behalf of the user. TalkBack, Switch Access, and
-   Voice Access are the most widely deployed examples.
+### 46.1.1 高层数据流
 
-### 46.1.1 High-Level Data Flow
-
-The following diagram illustrates the core data flow from a View's state
-change through to an accessibility service's response:
+下图展示了从 View 状态变更到无障碍服务响应的核心数据流：
 
 ```mermaid
 sequenceDiagram
@@ -51,19 +39,17 @@ sequenceDiagram
     VRI->>View: performClick()
 ```
 
-### 46.1.2 The Three Core Classes
+### 46.1.2 三个核心类
 
-The accessibility framework revolves around three core classes that every
-AOSP developer must understand:
+无障碍框架围绕三个核心类展开，每个 AOSP 开发者都必须理解：
 
-**AccessibilityManagerService** is the central coordinator. Defined in:
+**AccessibilityManagerService** 是中央协调器。定义于：
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     AccessibilityManagerService.java
 ```
 
-It runs inside `system_server` and implements the `IAccessibilityManager`
-AIDL interface. The class declaration reveals its many roles:
+它在 `system_server` 中运行并实现 `IAccessibilityManager` AIDL 接口。该类声明揭示了其多重角色：
 
 ```java
 // AccessibilityManagerService.java, line 256
@@ -76,29 +62,23 @@ public class AccessibilityManagerService extends IAccessibilityManager.Stub
         SystemActionPerformer.DisplayUpdateCallBack, ProxyManager.SystemSupport {
 ```
 
-At roughly 7,600 lines in Android 17, it is one of the larger system services.
+在 Android 17 中，它约有 7600 行，是较大的系统服务之一。
 
-**AccessibilityService** is the abstract base class that all accessibility
-services extend. Defined in:
+**AccessibilityService** 是所有无障碍服务扩展的抽象基类。定义于：
 ```
 frameworks/base/core/java/android/accessibilityservice/AccessibilityService.java
 ```
 
-Services run in their own process and communicate with AMS over Binder. Each
-service declares its capabilities in an XML metadata file and receives events
-matching its configured event types and package filters.
+服务在自己的进程中运行，并通过 Binder 与 AMS 通信。每个服务在 XML 元数据文件中声明其能力，并接收与其配置的事件类型和包过滤器匹配的事件。
 
-**AccessibilityNodeInfo** represents a single node in the accessibility tree.
-Defined in:
+**AccessibilityNodeInfo** 表示无障碍树中的单个节点。定义于：
 ```
 frameworks/base/core/java/android/view/accessibility/AccessibilityNodeInfo.java
 ```
 
-At roughly 9,200 lines in Android 17, it is the richest data structure in the
-accessibility framework, carrying text content, bounds, actions, collection
-info, range info, and tree relationships.
+在 Android 17 中，它约有 9200 行，是无障碍框架中最丰富的数据结构，携带文本内容、边界、动作、集合信息、范围信息和树关系。
 
-### 46.1.3 Component Architecture Diagram
+### 46.1.3 组件架构图
 
 ```mermaid
 graph TB
@@ -142,26 +122,23 @@ graph TB
     InputFilter --> MagCtrl
 ```
 
-### 46.1.4 AccessibilityNodeInfo in Detail
+### 46.1.4 AccessibilityNodeInfo 详解
 
-Every `View` in the Android UI hierarchy is capable of producing an
-`AccessibilityNodeInfo` snapshot of itself. This snapshot is what
-accessibility services see when they query the window content. The node
-carries a wealth of information:
+Android UI 层次结构中的每个 `View` 都能够生成自身的 `AccessibilityNodeInfo` 快照。当无障碍服务查询窗口内容时，它们看到的就是这个快照。该节点携带丰富的信息：
 
-| Property Category | Examples |
-|-------------------|----------|
-| Identity | `viewIdResourceName`, `className`, `packageName` |
-| Text | `text`, `contentDescription`, `hintText`, `tooltipText` |
-| State | `isChecked`, `isEnabled`, `isFocused`, `isSelected`, `isPassword` |
-| Geometry | `boundsInScreen`, `boundsInParent`, `boundsInWindow` |
-| Tree structure | `parentNodeId`, `childNodeIds`, `labeledBy`, `labelFor` |
-| Actions | `AccessibilityAction` list (click, long-click, scroll, etc.) |
-| Collection info | `CollectionInfo`, `CollectionItemInfo` for lists/grids |
-| Range info | `RangeInfo` for seekbars, progress bars |
-| Extra data | `Bundle` of extras for custom key-value pairs |
+| 属性类别 | 示例 |
+|-----------|------|
+| 标识 | `viewIdResourceName`、`className`、`packageName` |
+| 文本 | `text`、`contentDescription`、`hintText`、`tooltipText` |
+| 状态 | `isChecked`、`isEnabled`、`isFocused`、`isSelected`、`isPassword` |
+| 几何 | `boundsInScreen`、`boundsInParent`、`boundsInWindow` |
+| 树结构 | `parentNodeId`、`childNodeIds`、`labeledBy`、`labelFor` |
+| 动作 | `AccessibilityAction` 列表（点击、长按、滚动等） |
+| 集合信息 | 列表/网格的 `CollectionInfo` 和 `CollectionItemInfo` |
+| 范围信息 | 滑动条/进度条的 `RangeInfo` |
+| 附加数据 | 用于自定义键值对的 `Bundle` 扩展 |
 
-The node ID scheme uses a 64-bit value composed of two 32-bit IDs:
+节点 ID 方案使用由两个 32 位 ID 组成的 64 位值：
 
 ```java
 // AccessibilityNodeInfo.java
@@ -172,16 +149,11 @@ public static final long ROOT_NODE_ID =
     makeNodeId(ROOT_ITEM_ID, AccessibilityNodeProvider.HOST_VIEW_ID);
 ```
 
-The `makeNodeId` function packs a view ID and a virtual descendant ID into
-a single `long`. This supports `AccessibilityNodeProvider`, which allows a
-single `View` to report itself as a tree of virtual nodes -- essential for
-custom views that draw multiple interactive elements.
+`makeNodeId` 函数将视图 ID 和虚拟后代 ID 打包成一个 `long` 值。这支持了 `AccessibilityNodeProvider`，它允许单个 `View` 将自身报告为一个虚拟节点树——对于绘制多个交互元素的自定义视图至关重要。
 
-### 46.1.5 AccessibilityNodeInfo Actions
+### 46.1.5 AccessibilityNodeInfo 动作
 
-The action system in `AccessibilityNodeInfo` allows accessibility services to
-interact with the UI. Standard actions are defined as bit-masked constants for
-legacy compatibility and as `AccessibilityAction` objects for newer APIs:
+`AccessibilityNodeInfo` 中的动作系统允许无障碍服务与 UI 交互。标准动作以位掩码常量（用于旧版兼容）和 `AccessibilityAction` 对象（用于较新 API）定义：
 
 ```java
 // AccessibilityNodeInfo.java -- legacy action constants
@@ -194,13 +166,11 @@ public static final int ACTION_SCROLL_BACKWARD = 1 << 13;
 public static final int ACTION_SET_TEXT    = 1 << 21;
 ```
 
-The `AccessibilityAction` class wraps an action ID and an optional label,
-allowing custom actions to be exposed to services alongside the standard ones.
+`AccessibilityAction` 类封装了动作 ID 和可选标签，允许自定义动作与标准动作一起暴露给服务。
 
-### 46.1.6 Prefetch Strategies
+### 46.1.6 预取策略
 
-Modern Android provides sophisticated prefetch strategies for accessibility
-node traversal. These are declared as flags on `AccessibilityNodeInfo`:
+现代 Android 为无障碍节点遍历提供了复杂的预取策略。这些策略在 `AccessibilityNodeInfo` 上声明为标志：
 
 ```java
 public static final int FLAG_PREFETCH_ANCESTORS = 1;
@@ -210,52 +180,34 @@ public static final int FLAG_PREFETCH_DESCENDANTS_DEPTH_FIRST = 1 << 3;
 public static final int FLAG_PREFETCH_DESCENDANTS_BREADTH_FIRST = 1 << 4;
 ```
 
-The hybrid strategy prefetches children of the root before recursing, which
-provides a good balance between latency and completeness. The depth-first and
-breadth-first strategies are mutually exclusive with each other and with the
-hybrid strategy; combining incompatible strategies triggers an
-`IllegalArgumentException`.
+混合策略在递归前预取根节点的子节点，这在延迟和完整性之间提供了良好的平衡。深度优先和广度优先策略彼此互斥，也与混合策略互斥；组合不兼容的策略会触发 `IllegalArgumentException`。
 
 ---
+## 46.2 辅助功能管理器服务（AccessibilityManagerService）
 
-## 46.2 AccessibilityManagerService
+`AccessibilityManagerService`（AMS）是 Android 辅助功能子系统的核心。它是一个在 `system_server` 进程中运行的系统服务，在系统启动时由 `SystemServer.startOtherServices()` 启动，并注册在名称 `Context.ACCESSIBILITY_SERVICE` 下。
 
-`AccessibilityManagerService` (AMS) is the beating heart of Android's
-accessibility subsystem. It is a system service that runs in the
-`system_server` process. It is started during system boot by
-`SystemServer.startOtherServices()` and registered under the name
-`Context.ACCESSIBILITY_SERVICE`.
-
-Source location:
+源代码位置：
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     AccessibilityManagerService.java
 ```
 
-### 46.2.1 Responsibilities
+### 46.2.1 主要职责
 
-AMS has seven primary responsibilities:
+AMS 有七项主要职责：
 
-1. **Event Dispatch** -- Receiving `AccessibilityEvent`s from applications and
-   routing them to bound accessibility services.
-2. **Service Lifecycle** -- Binding to, managing, and unbinding from
-   accessibility services.
-3. **Security Enforcement** -- Ensuring that events are only dispatched to
-   authorized services and that services can only access content they are
-   permitted to see.
-4. **Window Management** -- Maintaining the accessibility window tree, a
-   parallel structure to the window manager's window list.
-5. **Input Filtering** -- Installing an `AccessibilityInputFilter` in the
-   input pipeline when features like touch exploration or magnification are
-   enabled.
-6. **Magnification Coordination** -- Managing the `MagnificationController`
-   which handles both full-screen and windowed magnification.
-7. **User State Management** -- Maintaining per-user accessibility
-   preferences, enabled services, and shortcut configurations.
+1. **事件分发** —— 接收来自应用的 `AccessibilityEvent`，并将其路由到已绑定的辅助功能服务。
+2. **服务生命周期** —— 绑定、管理并解绑辅助功能服务。
+3. **安全执行** —— 确保事件仅分发给授权的服务，且服务只能访问其被允许看到的内容。
+4. **窗口管理** —— 维护辅助功能窗口树，该树与窗口管理器的窗口列表是并行的结构。
+5. **输入过滤** —— 当触摸探索或放大等功能启用时，在输入管道中安装一个 `AccessibilityInputFilter`。
+6. **放大协调** —— 管理 `MagnificationController`，它同时处理全屏和窗口内放大。
+7. **用户状态管理** —— 维护每个用户的辅助功能偏好、已启用的服务以及快捷方式配置。
 
-### 46.2.2 Key Internal Components
+### 46.2.2 关键内部组件
 
-AMS delegates to several collaborator classes:
+AMS 委托给多个协作类：
 
 ```mermaid
 graph LR
@@ -278,16 +230,14 @@ graph LR
     style AMS fill:#e1f5fe
 ```
 
-**AccessibilitySecurityPolicy** (about 800 lines) is the gatekeeper. It
-determines:
+**AccessibilitySecurityPolicy**（约 800 行）是门卫。它决定：
 
-- Whether an event can be dispatched to a given service
-- Whether a service can retrieve window content
-- Which package name should be reported for cross-profile events
-- Whether a non-accessibility-categorized service should trigger a warning
+- 事件是否可以分发给给定服务
+- 服务是否可以检索窗口内容
+- 跨配置文件事件应报告哪个包名
+- 非辅助功能分类的服务是否应触发警告
 
-The security policy maintains a bitmask of event types for which the source
-`AccessibilityNodeInfo` should be retained:
+安全策略维护一个事件类型的位掩码，这些事件的源 `AccessibilityNodeInfo` 应被保留：
 
 ```java
 // AccessibilitySecurityPolicy.java, line 70
@@ -310,46 +260,37 @@ private static final int KEEP_SOURCE_EVENT_TYPES =
     | AccessibilityEvent.TYPE_VIEW_TARGETED_BY_SCROLL;
 ```
 
-Events not in this bitmask have their source node stripped before delivery to
-services, preventing unauthorized content scraping.
+不在此位掩码中的事件，在传递给服务之前会剥离其源节点，从而防止未授权的内容抓取。
 
-**AccessibilityWindowManager** maintains the accessibility window tree. It
-tracks:
+**AccessibilityWindowManager** 维护辅助功能窗口树。它跟踪：
 
-- Global interaction connections (cross-user windows)
-- Per-user interaction connections
-- The active window and accessibility-focused window
-- The Picture-in-Picture window
+- 全局交互连接（跨用户窗口）
+- 每个用户的交互连接
+- 活动窗口和辅助功能聚焦窗口
+- 画中画窗口
 
-**AccessibilityUserState** holds per-user configuration:
+**AccessibilityUserState** 保存每个用户的配置：
 
-- The list of bound and binding services (`mBoundServices`)
-- Enabled service component names
-- Shortcut assignments per shortcut type
-- Magnification mode preferences
-- Soft keyboard show mode
+- 已绑定和正在绑定的服务列表（`mBoundServices`）
+- 已启用的服务组件名称
+- 每种快捷方式类型的分配
+- 放大模式偏好
+- 软键盘显示模式
 
-### 46.2.3 Event Dispatch Pipeline
+### 46.2.3 事件分发管道
 
-The event dispatch pipeline is the most performance-critical path in the
-accessibility framework. Let us trace an event from origin to delivery.
+事件分发管道是辅助功能框架中性能最关键的路径。让我们追踪一个事件从产生到传递的全过程。
 
-**Step 1: Event origination.** A `View` calls `sendAccessibilityEvent()` or
-`sendAccessibilityEventUnchecked()`. The event propagates up the view tree
-through `requestSendAccessibilityEvent()` on parent views, allowing parent
-views to augment or block the event.
+**步骤 1：事件产生。** 一个 `View` 调用 `sendAccessibilityEvent()` 或 `sendAccessibilityEventUnchecked()`。事件通过父视图上的 `requestSendAccessibilityEvent()` 向上传播，允许父视图增强或阻止事件。
 
-**Step 2: Cross-process delivery.** The event reaches `ViewRootImpl`, which
-calls through the client-side `AccessibilityManager` to the server-side AMS
-over Binder:
+**步骤 2：跨进程传递。** 事件到达 `ViewRootImpl`，它通过客户端 `AccessibilityManager` 调用到服务端 AMS（通过 Binder）：
 
 ```java
 // AccessibilityManagerService.java, line 1617
 public void sendAccessibilityEvent(AccessibilityEvent event, int userId) {
 ```
 
-**Step 3: Security checks.** AMS resolves the calling user, validates the
-reported package name, and checks dispatch permission:
+**步骤 3：安全校验。** AMS 解析调用用户，验证报告的包名，并检查分发权限：
 
 ```java
 // AccessibilityManagerService.java, lines 1647-1653
@@ -360,19 +301,14 @@ event.setPackageName(mSecurityPolicy.resolveValidReportedPackageLocked(
     resolvedUserId, getCallingPid()));
 ```
 
-**Step 4: Window state update.** For events that affect window tracking
-(like `TYPE_WINDOW_STATE_CHANGED`), AMS asks WindowManager to recompute
-windows for accessibility:
+**步骤 4：窗口状态更新。** 对于影响窗口跟踪的事件（如 `TYPE_WINDOW_STATE_CHANGED`），AMS 要求 WindowManager 为辅助功能重新计算窗口：
 
 ```java
 // AccessibilityManagerService.java, line 1698
 wm.computeWindowsForAccessibility(displayId);
 ```
 
-**Step 5: Dispatch to services.** The actual dispatch calls
-`notifyAccessibilityServicesDelayedLocked()` twice -- once for services that
-requested the event types synchronously (interactive), once for those that
-requested them asynchronously (observational):
+**步骤 5：分发给服务。** 实际分发调用 `notifyAccessibilityServicesDelayedLocked()` 两次 —— 一次用于同步请求该事件类型的服务（交互式），另一次用于异步请求的服务（观察式）：
 
 ```java
 // AccessibilityManagerService.java, line 1716
@@ -387,8 +323,7 @@ private void dispatchAccessibilityEventLocked(AccessibilityEvent event) {
 }
 ```
 
-**Step 6: Input filter notification.** If an input filter is installed (for
-touch exploration or magnification), the event is also forwarded to it:
+**步骤 6：输入过滤器通知。** 如果安装了输入过滤器（用于触摸探索或放大），事件也会转发给它：
 
 ```java
 // AccessibilityManagerService.java, line 1663
@@ -399,7 +334,7 @@ if (mHasInputFilter && mInputFilter != null) {
 }
 ```
 
-The following diagram captures this pipeline:
+下图描绘了这一管道：
 
 ```mermaid
 flowchart TD
@@ -431,10 +366,9 @@ flowchart TD
     style M fill:#c8e6c9
 ```
 
-### 46.2.4 AMS Initialization
+### 46.2.4 AMS 初始化
 
-The constructor of `AccessibilityManagerService` reveals the complete set of
-collaborators it creates:
+`AccessibilityManagerService` 的构造函数揭示了它创建的所有协作对象：
 
 ```java
 // AccessibilityManagerService.java, line 642
@@ -492,17 +426,9 @@ public AccessibilityManagerService(Context context) {
 }
 ```
 
-In Android 17 the constructor wires up two collaborators that older releases
-did not have at this point: `ProxyManager` (for accessibility on proxy-owned
-virtual displays, section 46.2.16) and a `UserManagerInternal`
-(`mUmi`) handle used both for the visible-background-user listener and, later,
-for checking the Advanced Protection Mode user restriction (section 46.12).
-Note that the `FullScreenMagnificationController` is no longer created here --
-it is owned and lazily constructed by `MagnificationController`.
+在 Android 17 中，构造函数连接了两个旧版本中此时未包含的协作对象：`ProxyManager`（用于代理拥有的虚拟显示器上的辅助功能，详见 46.2.16 节）和一个 `UserManagerInternal`（`mUmi`）句柄，该句柄既用于可见后台用户监听器，也用于后续检查高级保护模式用户限制（46.12 节）。请注意，`FullScreenMagnificationController` 不再在这里创建——它由 `MagnificationController` 拥有并延迟构造。
 
-During `init()`, AMS registers broadcast receivers, sets up content observers
-for accessibility-related settings changes, and registers the set of keyboard
-key gestures it can handle:
+在 `init()` 过程中，AMS 注册广播接收器、设置内容观察者以监听辅助功能相关设置变更，并注册它所能处理的键盘按键手势集合：
 
 ```java
 // AccessibilityManagerService.java, line 693
@@ -540,22 +466,11 @@ private void init() {
 }
 ```
 
-This initialization sequence demonstrates how AMS connects to the input
-system, settings database, and window manager at startup. Compared with
-Android 16, two of the key gestures -- toggling magnification and toggling
-Voice Access -- are now registered unconditionally rather than behind feature
-flags, reflecting that the keyboard-shortcut work for those features has
-shipped. The flags `enableTalkbackAndMagnifierKeyGestures` and
-`enableVoiceAccessKeyGestures` that gated them in earlier drafts have been
-removed. The remaining flags (`enableColorInversionKeyGestures`,
-`enableSelectToSpeakKeyGestures`, `enableTalkbackKeyGestures`, and
-`enableA11yTopRowShortcut`) continue to gate newer additions, including the
-top-row accessibility key described in section 46.10.
+这个初始化序列展示了 AMS 在启动时如何连接到输入系统、设置数据库和窗口管理器。与 Android 16 相比，其中两个关键手势——切换放大和切换语音访问——现在是无条件注册的，而不是受功能标志控制，这反映了这些功能的键盘快捷键已经发布。之前用于控制它们的标志 `enableTalkbackAndMagnifierKeyGestures` 和 `enableVoiceAccessKeyGestures` 已被移除。剩余的标志（`enableColorInversionKeyGestures`、`enableSelectToSpeakKeyGestures`、`enableTalkbackKeyGestures`、`enableA11yTopRowShortcut`）继续控制较新的添加项，包括 46.10 节中描述的顶行辅助功能键。
 
-### 46.2.5 The LocalService Interface
+### 46.2.5 LocalService 接口
 
-AMS exposes an internal interface for use by other system services within
-`system_server` through `AccessibilityManagerInternal`:
+AMS 通过 `AccessibilityManagerInternal` 暴露出一个内部接口，供 `system_server` 内的其他系统服务使用：
 
 ```java
 // AccessibilityManagerService.java, line 479
@@ -586,18 +501,11 @@ private static final class LocalServiceImpl
 }
 ```
 
-This interface allows `InputMethodManagerService` to coordinate with
-accessibility services for input method session management, and allows
-other system services to trigger system actions through the accessibility
-framework.
+该接口允许 `InputMethodManagerService` 与辅助功能服务协调输入法会话管理，并允许其他系统服务通过辅助功能框架触发系统动作。
 
-### 46.2.6 Window State Changed Event Postponement
+### 46.2.6 窗口状态变更事件的推迟
 
-A notable detail in the event dispatch pipeline is the postponement logic for
-`TYPE_WINDOW_STATE_CHANGED` events. When an app reports a window state change
-but the corresponding window is not yet registered in the accessibility window
-list (a race condition between the app process and WindowManagerService), AMS
-postpones the event for up to 500ms:
+事件分发管道中的一个值得注意的细节是 `TYPE_WINDOW_STATE_CHANGED` 事件的推迟逻辑。当某个应用报告窗口状态变更，但相应的窗口尚未在辅助功能窗口列表中注册时（应用进程与 WindowManagerService 之间的竞争条件），AMS 会将事件推迟最多 500 毫秒：
 
 ```java
 // AccessibilityManagerService.java, line 281
@@ -605,8 +513,7 @@ private static final int
     POSTPONE_WINDOW_STATE_CHANGED_EVENT_TIMEOUT_MILLIS = 500;
 ```
 
-When a `WINDOWS_CHANGE_ADDED` event arrives, AMS checks for pending postponed
-events that match the new window and dispatches them:
+当 `WINDOWS_CHANGE_ADDED` 事件到达时，AMS 检查是否有挂起的推迟事件与新窗口匹配，并将它们分发：
 
 ```java
 // AccessibilityManagerService.java, line 5249
@@ -619,28 +526,20 @@ public void sendAccessibilityEventForCurrentUserLocked(AccessibilityEvent event)
 }
 ```
 
-Note that in Android 17 this lookup keys off `event.getRealWindowId()` rather
-than the logical window ID, which matters for Picture-in-Picture windows whose
-visible window ID is remapped.
+注意，在 Android 17 中，此查找基于 `event.getRealWindowId()` 而非逻辑窗口 ID，这对于画中画窗口很重要，因为其可见窗口 ID 被重新映射。
 
-### 46.2.7 Service Binding
+### 46.2.7 服务绑定
 
-Accessibility services are bound using the standard Android `bindService()`
-mechanism, with a critical security constraint: only services declared with
-the `android.permission.BIND_ACCESSIBILITY_SERVICE` permission can be bound.
+辅助功能服务使用标准的 Android `bindService()` 机制进行绑定，并有一个关键的安全约束：只有声明了 `android.permission.BIND_ACCESSIBILITY_SERVICE` 权限的服务才能被绑定。
 
-The binding lifecycle is managed by `AccessibilityServiceConnection`:
+绑定生命周期由 `AccessibilityServiceConnection` 管理：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     AccessibilityServiceConnection.java
 ```
 
-This class extends `AbstractAccessibilityServiceConnection`, which provides
-the common behavior for both accessibility services and UiAutomation
-connections. The abstract base class implements
-`IAccessibilityServiceConnection.Stub`, meaning it is the server-side Binder
-endpoint that services call into.
+这个类扩展了 `AbstractAccessibilityServiceConnection`，后者提供了辅助功能服务和 UiAutomation 连接的公共行为。抽象基类实现了 `IAccessibilityServiceConnection.Stub`，意味着它是服务调用的服务端 Binder 端点。
 
 ```mermaid
 classDiagram
@@ -681,73 +580,41 @@ classDiagram
     AbstractAccessibilityServiceConnection <|-- ProxyAccessibilityServiceConnection
 ```
 
-The connection holds a weak reference to `AccessibilityUserState` to avoid
-reference cycles, since user state maintains lists of bound services:
+连接持有一个对 `AccessibilityUserState` 的弱引用，以避免循环引用，因为用户状态维护了绑定服务的列表：
 
 ```java
 // AccessibilityServiceConnection.java, line 98
 final WeakReference<AccessibilityUserState> mUserStateWeakReference;
 ```
 
-### 46.2.8 Security Model
+### 46.2.8 安全模型
 
-The accessibility framework has an extensive security model because
-accessibility services are granted extraordinary power -- they can read screen
-content, observe user input, and inject actions. The security controls are:
+辅助功能框架拥有广泛的安全模型，因为辅助功能服务被赋予了非凡的能力——它们可以读取屏幕内容、观察用户输入并注入操作。安全控制措施包括：
 
-1. **Permission requirement**: Services must declare
-   `android.permission.BIND_ACCESSIBILITY_SERVICE` in their manifest.
-
-2. **Explicit user consent**: Users must explicitly enable each service in
-   Settings. A confirmation dialog warns about the capabilities being granted.
-
-3. **Event filtering**: `AccessibilitySecurityPolicy.canDispatchAccessibilityEventLocked()`
-   checks whether the event should be dispatched to the current user's
-   services.
-
-4. **Package validation**: The reported package name is validated to prevent
-   a malicious app from spoofing events as coming from another package:
+1. **权限要求**：服务必须在其清单中声明 `android.permission.BIND_ACCESSIBILITY_SERVICE`。
+2. **明确的用户同意**：用户必须在设置中明确启用每个服务。一个确认对话框会警告所授予的能力。
+3. **事件过滤**：`AccessibilitySecurityPolicy.canDispatchAccessibilityEventLocked()` 检查事件是否应分发给当前用户的服务。
+4. **包名验证**：报告的应用包名会被验证，以防止恶意应用模拟来自其他包的事件：
    ```java
    mSecurityPolicy.resolveValidReportedPackageLocked(
        event.getPackageName(), UserHandle.getCallingAppId(),
        resolvedUserId, getCallingPid());
    ```
-
-5. **Source stripping**: For event types not in `KEEP_SOURCE_EVENT_TYPES`,
-   the source `AccessibilityNodeInfo` is removed before dispatch, preventing
-   services from querying content they should not access.
-
-6. **Non-accessibility-tool notification**: Services that are not categorized
-   as accessibility tools (via `accessibilityTool="true"` in their metadata)
-   trigger a persistent notification warning the user. This is controlled by
-   `PolicyWarningUIController`:
+5. **源节点剥离**：对于不在 `KEEP_SOURCE_EVENT_TYPES` 中的事件类型，在分发前会移除源 `AccessibilityNodeInfo`，阻止服务查询其不应访问的内容。
+6. **非辅助功能工具通知**：未被归类为辅助功能工具（通过其元数据中的 `accessibilityTool="true"`）的服务会触发一个持久化通知警告用户。这由 `PolicyWarningUIController` 控制：
    ```
    frameworks/base/services/accessibility/java/com/android/server/accessibility/
        PolicyWarningUIController.java
    ```
+7. **增强确认模式（ECM）**：`EnhancedConfirmationManager` 为辅助功能服务的激活提供额外的验证层，特别是针对侧载应用。AMS 在启用服务前会咨询它（`AccessibilityManagerService.java`，第 5634 行）。
+8. **按用户隔离**：每个用户拥有独立的辅助功能状态，通过 `AccessibilityUserState` 管理。配置文件父级与其托管配置文件共享辅助功能状态。
+9. **高级保护模式（AAPM）**：Android 17 新增，当设备所有者启用高级保护模式时，可以指示 AMS 完全禁非工具类辅助功能服务。此集成在 46.12 节中详细描述。
 
-7. **Enhanced Confirmation Mode (ECM)**: The `EnhancedConfirmationManager`
-   provides an additional layer of verification for accessibility service
-   activation, particularly for side-loaded apps. AMS consults it before
-   enabling a service (`AccessibilityManagerService.java`, line 5634).
+### 46.2.9 锁与线程模型
 
-8. **Per-user isolation**: Each user has independent accessibility state,
-   managed through `AccessibilityUserState`. Profile parents share
-   accessibility state with their managed profiles.
+AMS 使用单个锁（`mLock`）进行所有状态同步。在执行期间不能持有锁的操作（例如对服务进程的 Binder 调用）使用一种重新同步模式——它们在加锁状态下复制所需状态，释放锁，然后进行对外调用。
 
-9. **Advanced Protection Mode (AAPM)**: New in Android 17, when the device
-   owner enables Advanced Protection Mode, AMS can be told to disallow
-   non-tool accessibility services entirely. This integration is described in
-   detail in section 46.12.
-
-### 46.2.9 The Lock and Threading Model
-
-AMS uses a single lock (`mLock`) for all state synchronization. Operations
-that must not hold the lock during execution (such as Binder calls to service
-processes) use a resyncing pattern -- they copy needed state under the lock,
-release it, and then make the outbound call.
-
-AMS processes events on the main handler to ensure serialization:
+AMS 在主处理器上处理事件以确保串行化：
 
 ```java
 // AccessibilityManagerService.java, line 5258
@@ -760,13 +627,11 @@ private void sendAccessibilityEventLocked(AccessibilityEvent event, int userId) 
 }
 ```
 
-This ensures that event dispatch, window state updates, and service
-notifications happen in a deterministic order on the main thread.
+这确保了事件分发、窗口状态更新和服务通知在主线程上以确定顺序发生。
 
-### 46.2.10 AMS Shell Commands
+### 46.2.10 AMS Shell 命令
 
-AMS exposes a shell command interface through `AccessibilityShellCommand` for
-debugging and testing:
+AMS 通过 `AccessibilityShellCommand` 暴露一个 Shell 命令接口，用于调试和测试：
 
 ```bash
 # List enabled accessibility services
@@ -784,45 +649,36 @@ adb shell settings get secure touch_exploration_enabled
 adb shell dumpsys accessibility
 ```
 
-The `dumpsys accessibility` command is especially valuable for debugging. It
-prints the current user state, all bound services and their capabilities,
-the accessibility window list, magnification state, and input filter state.
+`dumpsys accessibility` 命令对于调试尤其有价值。它打印当前用户状态、所有绑定服务及其能力、辅助功能窗口列表、放大状态和输入过滤器状态。
 
-### 46.2.11 Flash Notifications
+### 46.2.11 闪光通知
 
-The `FlashNotificationsController` provides visual notification alerts for
-users who are deaf or hard of hearing:
+`FlashNotificationsController` 为聋哑或听力障碍用户提供视觉通知提醒：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     FlashNotificationsController.java
 ```
 
-When enabled, it flashes the camera LED or the screen when notifications,
-alarms, or other alerting events occur. The controller monitors audio
-playback configurations and maps alarm/notification sounds to flash
-patterns. The flash reasons are categorized:
+启用后，当有通知、闹钟或其他提醒事件发生时，它会闪烁摄像头 LED 或屏幕。该控制器监控音频播放配置，并将闹钟/通知声音映射为闪光模式。闪光原因分类如下：
 
 ```java
 AccessibilityManager.FLASH_REASON_ALARM
 AccessibilityManager.FLASH_REASON_PREVIEW
 ```
 
-This is configured through `Settings.System.CAMERA_FLASH_NOTIFICATION` and
-`Settings.System.SCREEN_FLASH_NOTIFICATION`.
+此功能通过 `Settings.System.CAMERA_FLASH_NOTIFICATION` 和 `Settings.System.SCREEN_FLASH_NOTIFICATION` 配置。
 
-### 46.2.12 FingerprintGestureDispatcher
+### 46.2.12 指纹手势调度器（FingerprintGestureDispatcher）
 
-For devices with rear-mounted fingerprint sensors, accessibility services can
-capture swipe gestures on the sensor:
+对于带有后置指纹传感器的设备，辅助功能服务可以捕获传感器上的滑动手势：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     FingerprintGestureDispatcher.java
 ```
 
-The dispatcher registers with the fingerprint HAL and routes gesture events
-to services that declared `flagRequestFingerprintGestures`:
+调度器向指纹 HAL 注册，并将手势事件路由到声明了 `flagRequestFingerprintGestures` 的服务：
 
 ```java
 // FingerprintGestureDispatcher.java, line 36
@@ -831,23 +687,18 @@ public class FingerprintGestureDispatcher
     implements Handler.Callback {
 ```
 
-This enables TalkBack to use fingerprint swipes for navigation (swipe up/down
-on the sensor to scroll through items) without requiring the user to touch
-the screen.
+这使得 TalkBack 可以使用指纹滑动进行导航（在传感器上向上/向下滑动以滚动浏览项目），而无需用户触摸屏幕。
 
-### 46.2.13 SystemActionPerformer
+### 46.2.13 系统动作执行器（SystemActionPerformer）
 
-The `SystemActionPerformer` enables accessibility services to trigger
-system-level actions like going back, going home, opening the notification
-shade, and taking screenshots:
+`SystemActionPerformer` 使辅助功能服务能够触发系统级操作，如返回、主页、打开通知栏和截图：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     SystemActionPerformer.java
 ```
 
-It supports both legacy global action IDs (used by older services) and the
-newer `RemoteAction`-based system action registration API (used by SystemUI):
+它同时支持旧的全局动作 ID（由较老的服务使用）和更新的基于 `RemoteAction` 的系统动作注册 API（由 SystemUI 使用）：
 
 ```java
 // SystemActionPerformer.java -- supported use cases:
@@ -856,31 +707,30 @@ newer `RemoteAction`-based system action registration API (used by SystemUI):
 // 3. Hybrid: Service uses new API to find actions, falls back to legacy IDs
 ```
 
-The available system actions include:
+可用的系统动作包括：
 
-| Action | Description |
+| 动作 | 描述 |
 |--------|-------------|
-| `GLOBAL_ACTION_BACK` | Simulates the Back button |
-| `GLOBAL_ACTION_HOME` | Simulates the Home button |
-| `GLOBAL_ACTION_RECENTS` | Opens the Recents screen |
-| `GLOBAL_ACTION_NOTIFICATIONS` | Opens the notification shade |
-| `GLOBAL_ACTION_QUICK_SETTINGS` | Opens Quick Settings |
-| `GLOBAL_ACTION_POWER_DIALOG` | Shows the power menu |
-| `GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN` | Toggles split screen |
-| `GLOBAL_ACTION_LOCK_SCREEN` | Locks the screen |
-| `GLOBAL_ACTION_TAKE_SCREENSHOT` | Captures a screenshot |
+| `GLOBAL_ACTION_BACK` | 模拟返回键 |
+| `GLOBAL_ACTION_HOME` | 模拟主页键 |
+| `GLOBAL_ACTION_RECENTS` | 打开最近应用屏幕 |
+| `GLOBAL_ACTION_NOTIFICATIONS` | 打开通知栏 |
+| `GLOBAL_ACTION_QUICK_SETTINGS` | 打开快速设置 |
+| `GLOBAL_ACTION_POWER_DIALOG` | 显示电源菜单 |
+| `GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN` | 切换分屏 |
+| `GLOBAL_ACTION_LOCK_SCREEN` | 锁定屏幕 |
+| `GLOBAL_ACTION_TAKE_SCREENSHOT` | 截取屏幕截图 |
 
-### 46.2.14 AccessibilityTraceManager
+### 46.2.14 辅助功能跟踪管理器（AccessibilityTraceManager）
 
-The `AccessibilityTraceManager` provides comprehensive tracing for debugging
-accessibility interactions:
+`AccessibilityTraceManager` 提供全面的跟踪功能，用于调试辅助功能交互：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     AccessibilityTraceManager.java
 ```
 
-Tracing categories are defined as flags:
+跟踪类别定义为标志：
 
 ```java
 // AccessibilityTrace.java
@@ -897,11 +747,9 @@ FLAGS_PACKAGE_BROADCAST_RECEIVER      // Package change events
 FLAGS_USER_BROADCAST_RECEIVER         // User change events
 ```
 
-When tracing is enabled, every Binder call, event dispatch, and state
-transition is logged with full parameter values. This is invaluable for
-diagnosing complex interaction bugs between services, AMS, and applications.
+当跟踪启用时，每次 Binder 调用、事件分发和状态转换都会记录完整的参数值。这对于诊断服务、AMS 和应用之间复杂的交互错误非常宝贵。
 
-Tracing state can be checked at each log point:
+可以在每个日志点检查跟踪状态：
 
 ```java
 if (mTraceManager.isA11yTracingEnabledForTypes(FLAGS_ACCESSIBILITY_MANAGER)) {
@@ -911,10 +759,9 @@ if (mTraceManager.isA11yTracingEnabledForTypes(FLAGS_ACCESSIBILITY_MANAGER)) {
 }
 ```
 
-### 46.2.15 Multi-User and Visible Background Users
+### 46.2.15 多用户与可见后台用户
 
-AMS maintains per-user accessibility state through the `mUserStates` sparse
-array. When the current user changes, AMS transitions accessibility state:
+AMS 通过 `mUserStates` 稀疏数组维护每个用户的辅助功能状态。当当前用户更改时，AMS 会切换辅助功能状态：
 
 ```java
 // AccessibilityManagerService.java
@@ -923,8 +770,7 @@ array. When the current user changes, AMS transitions accessibility state:
 final SparseArray<AccessibilityUserState> mUserStates = new SparseArray<>();
 ```
 
-Recent Android versions support visible background users (e.g., on
-automotive multi-display devices). AMS tracks these through:
+最近的 Android 版本支持可见后台用户（例如，在汽车多显示器设备上）。AMS 通过以下方式跟踪这些用户：
 
 ```java
 @GuardedBy("mLock")
@@ -932,36 +778,28 @@ automotive multi-display devices). AMS tracks these through:
 private final SparseBooleanArray mVisibleBgUserIds;
 ```
 
-When a background user becomes visible, their accessibility services need to
-be active. The `mVisibleBgUserIds` tracking ensures that events from visible
-background user windows are dispatched to the correct set of services.
+当后台用户变为可见时，他们的辅助功能服务需要激活。`mVisibleBgUserIds` 跟踪确保来自可见后台用户窗口的事件被分发给正确的服务集合。
 
-### 46.2.16 The ProxyManager
+### 46.2.16 代理管理器（ProxyManager）
 
-The `ProxyManager` supports accessibility on virtual displays that are owned
-by proxy connections (e.g., remote desktop or casting scenarios):
+`ProxyManager` 支持由代理连接（例如远程桌面或投屏场景）拥有的虚拟显示器上的辅助功能：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     ProxyManager.java
 ```
 
-Proxy displays have their own accessibility service connections
-(`ProxyAccessibilityServiceConnection`) that operate independently from the
-main display's services. Events from proxy displays are dispatched through
-the proxy manager rather than the normal event pipeline.
+代理显示器有自己的辅助功能服务连接（`ProxyAccessibilityServiceConnection`），它们独立于主显示器的服务运行。来自代理显示器的事件通过代理管理器而不是正常的事件管道进行分发。
 
-### 46.2.17 Input Method Integration
+### 46.2.17 输入法集成
 
-AMS integrates with the Input Method Manager to support accessibility input
-methods. An accessibility service can provide its own input method session
-through `IAccessibilityInputMethodSession`, enabling:
+AMS 与输入法管理器集成以支持辅助功能输入法。辅助功能服务可以通过 `IAccessibilityInputMethodSession` 提供自己的输入法会话，支持：
 
-- Braille keyboard input
-- Morse code input
-- Switch-based text entry
+- 盲文键盘输入
+- 摩斯电码输入
+- 基于开关的文本输入
 
-The integration is managed through the `LocalServiceImpl` interface:
+集成通过 `LocalServiceImpl` 接口管理：
 
 ```java
 // AccessibilityManagerService inner class
@@ -977,18 +815,13 @@ public void startInput(
 ```
 
 ---
+## 46.3 TalkBack 与屏幕阅读器
 
-## 46.3 TalkBack and Screen Readers
+TalkBack 是 Android 内置的屏幕阅读器，也是该平台上最重要的无障碍服务。尽管 TalkBack 本身以 Google 应用（不在 AOSP 核心中）的形式发布，但它所依赖的框架完全位于 AOSP 中。理解 TalkBack 的交互模型有助于阐明 `AccessibilityService` API 的能力和限制。
 
-TalkBack is Android's built-in screen reader, the most important
-accessibility service on the platform. While TalkBack itself ships as a
-Google app (not in AOSP's core), the framework it depends on is entirely
-in AOSP. Understanding TalkBack's interaction model illuminates the
-capabilities and constraints of the `AccessibilityService` API.
+### 46.3.1 屏幕阅读器在 Android 上的工作原理
 
-### 46.3.1 How a Screen Reader Works on Android
-
-A screen reader on Android operates through the following cycle:
+Android 上的屏幕阅读器通过以下循环运行：
 
 ```mermaid
 stateDiagram-v2
@@ -1009,37 +842,27 @@ stateDiagram-v2
     }
 ```
 
-1. **Event Reception**: TalkBack receives `AccessibilityEvent`s from AMS.
-   It configures its `AccessibilityServiceInfo` to request all event types
-   and to retrieve window content.
+1. **事件接收**：TalkBack 从 AMS 接收 `AccessibilityEvent`。它会配置其 `AccessibilityServiceInfo`，请求所有事件类型并检索窗口内容。
 
-2. **Tree Querying**: When an event indicates a meaningful state change (focus
-   moved, window changed, text updated), TalkBack queries the accessibility
-   tree starting from the event source or the root of the active window.
+2. **树查询**：当事件指示有意义的状态变化（焦点移动、窗口改变、文本更新）时，TalkBack 从事件源或活动窗口的根节点开始查询无障碍树。
 
-3. **Content Processing**: TalkBack analyzes the `AccessibilityNodeInfo`
-   tree to determine what to speak. It considers:
-   - `contentDescription` (always preferred for custom views)
-   - `text` (for `TextView`-derived widgets)
-   - `hintText` (for empty input fields)
-   - `roleDescription` (for custom semantics)
-   - Collection and range information
-   - State descriptions (`stateDescription`)
+3. **内容处理**：TalkBack 分析 `AccessibilityNodeInfo` 树以决定要朗读的内容。它考虑以下因素：
+   - `contentDescription`（自定义视图始终优先使用）
+   - `text`（适用于 `TextView` 派生的小部件）
+   - `hintText`（适用于空输入字段）
+   - `roleDescription`（用于自定义语义）
+   - 集合和范围信息
+   - 状态描述（`stateDescription`）
 
-4. **Speech Synthesis**: Content is synthesized through Android's
-   `TextToSpeech` API and spoken through the audio system.
+4. **语音合成**：内容通过 Android 的 `TextToSpeech` API 合成，并通过音频系统朗读。
 
-5. **Haptic and Audio Feedback**: Navigation events produce earcons (short
-   audio cues) and haptic feedback to provide non-visual context.
+5. **触觉和音频反馈**：导航事件产生耳标（短音频提示）和触觉反馈，以提供非视觉上下文。
 
-6. **Gesture Navigation**: In touch exploration mode, the user navigates by
-   swiping (left/right to move between elements, up/down to change navigation
-   granularity) and double-tapping to activate.
+6. **手势导航**：在触摸浏览模式下，用户通过滑动（左/右在元素之间移动，上/下更改导航粒度）和双击来激活元素。
 
-### 46.3.2 AccessibilityService Lifecycle
+### 46.3.2 AccessibilityService 生命周期
 
-An `AccessibilityService` extends `android.app.Service` and is bound by the
-system when the user enables it. The lifecycle callbacks are:
+`AccessibilityService` 扩展了 `android.app.Service`，当用户启用时由系统绑定。生命周期回调如下：
 
 ```java
 // AccessibilityService.java (simplified)
@@ -1064,10 +887,9 @@ public abstract class AccessibilityService extends Service {
 }
 ```
 
-### 46.3.3 Service Configuration via XML Metadata
+### 46.3.3 通过 XML 元数据进行服务配置
 
-Every accessibility service declares its configuration in an XML file
-referenced from the service's manifest entry:
+每个无障碍服务在其清单条目引用的 XML 文件中声明其配置：
 
 ```xml
 <service
@@ -1083,7 +905,7 @@ referenced from the service's manifest entry:
 </service>
 ```
 
-The XML configuration file specifies:
+XML 配置文件指定：
 
 ```xml
 <accessibility-service
@@ -1105,24 +927,23 @@ The XML configuration file specifies:
     android:isAccessibilityTool="true" />
 ```
 
-Key flags include:
+关键标志包括：
 
-| Flag | Purpose |
+| 标志 | 目的 |
 |------|---------|
-| `flagReportViewIds` | Include resource IDs in `AccessibilityNodeInfo` |
-| `flagRetrieveInteractiveWindows` | Query multiple windows |
-| `flagRequestTouchExplorationMode` | Enable touch exploration |
-| `flagRequestFilterKeyEvents` | Receive key events before dispatch |
-| `flagRequestMultiFingerGestures` | Receive multi-finger gestures |
-| `flagRequestAccessibilityButton` | Show an accessibility button |
-| `flagServiceHandlesDoubleTap` | Intercept double-tap during explore |
-| `flagSendMotionEvents` | Receive raw motion events |
-| `isAccessibilityTool` | Suppress non-a11y-tool warning |
+| `flagReportViewIds` | 在 `AccessibilityNodeInfo` 中包含资源 ID |
+| `flagRetrieveInteractiveWindows` | 查询多个窗口 |
+| `flagRequestTouchExplorationMode` | 启用触摸浏览模式 |
+| `flagRequestFilterKeyEvents` | 在分发前接收按键事件 |
+| `flagRequestMultiFingerGestures` | 接收多指手势 |
+| `flagRequestAccessibilityButton` | 显示无障碍按钮 |
+| `flagServiceHandlesDoubleTap` | 在浏览期间拦截双击 |
+| `flagSendMotionEvents` | 接收原始运动事件 |
+| `isAccessibilityTool` | 抑制非无障碍工具警告 |
 
-### 46.3.4 Window Content Traversal
+### 46.3.4 窗口内容遍历
 
-When a screen reader needs to build a complete understanding of the current
-screen, it traverses the accessibility tree starting from the root:
+当屏幕阅读器需要完整理解当前屏幕时，它从根节点开始遍历无障碍树：
 
 ```java
 AccessibilityNodeInfo root = getRootInActiveWindow();
@@ -1146,22 +967,17 @@ void traverseTree(AccessibilityNodeInfo node) {
 }
 ```
 
-Each `getChild()` call is a Binder IPC to the app process (unless the node
-is cached). To mitigate this cost, the prefetch system (described in
-section 46.1.6) fetches related nodes proactively.
+每次 `getChild()` 调用都是一次到应用进程的 Binder IPC（除非节点被缓存）。为了减轻这种开销，预取系统（在第 46.1.6 节中描述）会主动获取相关节点。
 
-### 46.3.5 The AccessibilityCache
+### 46.3.5 AccessibilityCache
 
-Services maintain an `AccessibilityCache` to reduce Binder round-trips:
+服务维护一个 `AccessibilityCache` 以减少 Binder 往返：
 
 ```
 frameworks/base/core/java/android/view/accessibility/AccessibilityCache.java
 ```
 
-The cache stores `AccessibilityNodeInfo` and `AccessibilityWindowInfo` objects
-and is invalidated when events indicate that cached data may be stale. Cache
-invalidation events include `TYPE_WINDOW_CONTENT_CHANGED`,
-`TYPE_WINDOW_STATE_CHANGED`, and `TYPE_WINDOWS_CHANGED`.
+缓存存储 `AccessibilityNodeInfo` 和 `AccessibilityWindowInfo` 对象，当事件指示缓存数据可能过时时，缓存会失效。缓存失效事件包括 `TYPE_WINDOW_CONTENT_CHANGED`、`TYPE_WINDOW_STATE_CHANGED` 和 `TYPE_WINDOWS_CHANGED`。
 
 ```mermaid
 flowchart LR
@@ -1178,40 +994,33 @@ flowchart LR
     I -->|No| K[No cache action]
 ```
 
-### 46.3.6 Braille Display Support
+### 46.3.6 盲文显示器支持
 
-Recent Android versions include `BrailleDisplayConnection`, which allows
-accessibility services to communicate with refreshable braille displays:
+新版 Android 包含 `BrailleDisplayConnection`，它允许无障碍服务与可刷新的盲文显示器通信：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     BrailleDisplayConnection.java
 ```
 
-This enables TalkBack to output content to Braille hardware and receive
-Braille keyboard input, supporting deafblind users.
+这使得 TalkBack 能够将内容输出到盲文硬件并接收盲文键盘输入，从而支持聋盲用户。
 
 ---
+## 46.4 开关控制（Switch Access）
 
-## 46.4 Switch Access
+开关控制是 Android 基于扫描的无障碍服务，能让严重运动障碍的用户通过一个或多个实体开关（按钮、键盘按键或蓝牙设备）与设备交互。
 
-Switch Access is Android's scanning-based accessibility service that enables
-users with severe motor impairments to interact with the device using one or
-more physical switches (buttons, keyboard keys, or Bluetooth devices).
+### 46.4.1 工作原理
 
-### 46.4.1 Operating Principle
+与依赖触摸浏览的 TalkBack 不同，开关控制以扫描模式逐个（或成组）高亮显示界面元素。用户激活开关以选择当前高亮的元素。
 
-Unlike TalkBack, which relies on touch exploration, Switch Access highlights
-UI elements one at a time (or in groups) in a scanning pattern. The user
-activates a switch to select the currently highlighted element.
+扫描模式包括：
 
-The scanning modes are:
-
-| Mode | Description |
-|------|-------------|
-| **Auto-scan** | Elements highlight automatically at a configurable interval |
-| **Step scanning** | One switch advances to the next element, another selects |
-| **Group selection** | Elements are divided into groups; user narrows down by selecting groups |
+| 模式 | 说明 |
+|------|------|
+| **自动扫描（Auto-scan）** | 元素按可配置的时间间隔自动高亮 |
+| **逐项扫描（Step scanning）** | 一个开关前进到下一个元素，另一个开关进行选择 |
+| **分组选择（Group selection）** | 元素分为多个组；用户通过选择组来逐步缩小范围 |
 
 ```mermaid
 stateDiagram-v2
@@ -1228,49 +1037,35 @@ stateDiagram-v2
     }
 ```
 
-### 46.4.2 Implementation Architecture
+### 46.4.2 实现架构
 
-Switch Access runs as an `AccessibilityService` and leverages the same APIs
-as TalkBack. Its unique behavior centers on:
+开关控制作为一个 `AccessibilityService` 运行，并使用与 TalkBack 相同的 API。其独特行为集中在以下方面：
 
-1. **Key Event Interception**: Switch Access requests `flagRequestFilterKeyEvents`
-   to capture switch presses (which appear as key events from external input
-   devices).
+1. **按键事件拦截（Key Event Interception）**：开关控制请求 `flagRequestFilterKeyEvents` 来捕获开关按下事件（这些事件来自外部输入设备，表现为按键事件）。
 
-2. **Overlay Drawing**: It uses `TYPE_ACCESSIBILITY_OVERLAY` windows to draw
-   highlight rectangles around scannable elements. This window type is
-   exclusive to accessibility services.
+2. **叠加层绘制（Overlay Drawing）**：使用 `TYPE_ACCESSIBILITY_OVERLAY` 窗口在可扫描元素周围绘制高亮矩形。该窗口类型仅适用于无障碍服务。
 
-3. **Node Scanning**: It traverses the accessibility tree to build a flat list
-   of actionable nodes, then iterates through them in the configured scan
-   order.
+3. **节点扫描（Node Scanning）**：遍历无障碍树，构建可操作节点的平面列表，然后按配置的扫描顺序遍历这些节点。
 
-4. **Action Menus**: When an element is selected, Switch Access shows a menu
-   of available actions (click, long click, scroll, etc.) derived from the
-   node's `AccessibilityAction` list.
+4. **操作菜单（Action Menus）**：当元素被选中时，开关控制显示一个菜单，列出从节点的 `AccessibilityAction` 列表中派生出的可用操作（点击、长按、滚动等）。
 
-### 46.4.3 KeyEvent Filtering
+### 46.4.3 按键事件过滤（KeyEvent Filtering）
 
-The key event filtering mechanism is central to Switch Access. When a service
-requests key event filtering, AMS routes key events through
-`KeyEventDispatcher`:
+按键事件过滤机制是开关控制的核心。当服务请求按键事件过滤时，AMS 通过 `KeyEventDispatcher` 路由按键事件：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     KeyEventDispatcher.java
 ```
 
-The dispatcher sends each key event to all services that requested filtering.
-Services have 500ms to respond:
+调度器将每个按键事件发送给所有请求过滤的服务。服务有 500 毫秒的时间响应：
 
 ```java
 // KeyEventDispatcher.java, line 52
 private static final long ON_KEY_EVENT_TIMEOUT_MILLIS = 500;
 ```
 
-If a service reports the event as handled, it is consumed and not passed to
-the rest of the input pipeline. If the service does not respond within the
-timeout, the event is passed through.
+如果服务报告事件已处理，则该事件被消费，不会传递给输入管线的其余部分。如果服务未在超时时间内响应，则事件会继续传递。
 
 ```mermaid
 sequenceDiagram
@@ -1288,44 +1083,38 @@ sequenceDiagram
     KED-->>IP: Event consumed
 ```
 
-### 46.4.4 Accessibility Overlays
+### 46.4.4 无障碍叠加层（Accessibility Overlays）
 
-Accessibility services can create overlay windows using
-`TYPE_ACCESSIBILITY_OVERLAY`. These windows:
+无障碍服务可以使用 `TYPE_ACCESSIBILITY_OVERLAY` 创建叠加窗口。这些窗口：
 
-- Are drawn above all other windows except the system alert window
-- Are created through the service's `WindowManager`
-- Are automatically removed when the service disconnects
-- Are invisible to other accessibility services (to prevent infinite loops)
+- 绘制在所有其他窗口之上（系统警报窗口除外）
+- 通过服务的 `WindowManager` 创建
+- 当服务断开连接时自动移除
+- 对其他无障碍服务不可见（以防止无限循环）
 
-Switch Access uses overlays to draw highlight borders, action menus, and the
-scanning cursor. This is a privileged capability -- only services with
-`BIND_ACCESSIBILITY_SERVICE` permission can create these overlays.
+开关控制使用叠加层绘制高亮边框、操作菜单和扫描光标。这是一项特权能力——只有拥有 `BIND_ACCESSIBILITY_SERVICE` 权限的服务才能创建这些叠加层。
 
-### 46.4.5 AutoclickController
+### 46.4.5 自动点击控制器（AutoclickController）
 
-The autoclick feature, while distinct from Switch Access, serves a similar
-population of users with motor impairments. It automatically clicks when the
-mouse cursor stops moving:
+自动点击功能虽然与开关控制不同，但服务于同样存在运动障碍的用户群体。当鼠标光标停止移动时，该功能会自动执行点击：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     autoclick/AutoclickController.java
 ```
 
-The controller supports multiple click types:
+控制器支持多种点击类型：
 
-| Type | Description |
-|------|-------------|
-| `AUTOCLICK_TYPE_LEFT_CLICK` | Standard left click (default) |
-| `AUTOCLICK_TYPE_RIGHT_CLICK` | Right click |
-| `AUTOCLICK_TYPE_DOUBLE_CLICK` | Double click |
-| `AUTOCLICK_TYPE_LONG_PRESS` | Long press |
-| `AUTOCLICK_TYPE_DRAG` | Drag (hold and move) |
-| `AUTOCLICK_TYPE_SCROLL` | Scroll |
+| 类型 | 说明 |
+|------|------|
+| `AUTOCLICK_TYPE_LEFT_CLICK` | 标准左键点击（默认） |
+| `AUTOCLICK_TYPE_RIGHT_CLICK` | 右键点击 |
+| `AUTOCLICK_TYPE_DOUBLE_CLICK` | 双击 |
+| `AUTOCLICK_TYPE_LONG_PRESS` | 长按 |
+| `AUTOCLICK_TYPE_DRAG` | 拖动（按住并移动） |
+| `AUTOCLICK_TYPE_SCROLL` | 滚动 |
 
-The autoclick delay is configurable and defaults to a value that balances
-responsiveness with accidental activation:
+自动点击延迟是可配置的，默认值在响应性与意外激活之间取得平衡：
 
 ```java
 // AutoclickController imports
@@ -1333,30 +1122,23 @@ AccessibilityManager.AUTOCLICK_DELAY_DEFAULT
 AccessibilityManager.AUTOCLICK_DELAY_WITH_INDICATOR_DEFAULT
 ```
 
-Movement detection includes jitter tolerance to handle involuntary cursor
-movement from poor motor control. This prevents both:
+移动检测包含抖动容限，以处理因运动控制不佳导致的无意识光标移动。这可以防止以下两种情况：
 
-- Unwanted clicks when there is no intentional mouse movement
-- Autoclick never triggering because minor tremors are detected as movement
+- 在没有有意鼠标移动时产生非预期点击
+- 因微小颤抖被检测为移动而导致自动点击从未触发
 
-The `AutoclickController` implements `EventStreamTransformation`, placing it
-in the same input pipeline as touch exploration and magnification. It
-observes mouse motion events and injects click event sequences when the
-cursor has been stationary for the configured delay period.
+`AutoclickController` 实现了 `EventStreamTransformation`，使其与触摸浏览和放大功能处于同一输入管线中。它观察鼠标移动事件，当光标在配置的延迟时间内保持静止时，注入点击事件序列。
 
-### 46.4.6 MouseKeysInterceptor
+### 46.4.6 鼠标键拦截器（MouseKeysInterceptor）
 
-The `MouseKeysInterceptor` enables keyboard-based cursor control, allowing
-users who cannot use a mouse to control the mouse pointer with keyboard
-keys:
+`MouseKeysInterceptor` 实现了基于键盘的光标控制，允许无法使用鼠标的用户通过键盘按键控制鼠标指针：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     MouseKeysInterceptor.java
 ```
 
-It is a `BaseEventStreamTransformation` that also listens for input-device
-changes:
+它是一个 `BaseEventStreamTransformation`，同时监听输入设备变化：
 
 ```java
 // MouseKeysInterceptor.java, line 73
@@ -1364,9 +1146,7 @@ public class MouseKeysInterceptor extends BaseEventStreamTransformation
         implements Handler.Callback, InputManager.InputDeviceListener {
 ```
 
-In Android 17 the interceptor does not synthesize pointer motion directly into
-the input pipeline. Instead it owns a `VirtualMouse` -- the same virtual-input
-abstraction used by virtual displays -- and drives the cursor through it:
+在 Android 17 中，拦截器不会直接将指针移动合成到输入管线中。相反，它拥有一个 `VirtualMouse`（与虚拟显示器使用的虚拟输入抽象相同），并通过它驱动光标：
 
 ```java
 // MouseKeysInterceptor.java
@@ -1378,14 +1158,9 @@ import android.hardware.input.VirtualMouseScrollEvent;
 private VirtualMouse mVirtualMouse = null;
 ```
 
-Routing through `VirtualMouse` (rather than the older bespoke
-`MouseEventHandler`, which was deleted in 17) means mouse-keys motion goes
-through the standard virtual-device path and gets a unique device name, so it
-coexists cleanly with real pointing devices.
+通过 `VirtualMouse` 路由（而不是较旧的特有 `MouseEventHandler`（已在 17 中被删除））意味着鼠标键的移动经过标准的虚拟设备路径，并获得唯一的设备名称，因此能与真实指针设备干净地共存。
 
-When enabled, designated keys move the cursor and simulate clicks. The
-interceptor supports both a primary key layout and the numeric keypad, but the
-numpad mapping only takes effect when Num Lock is on:
+启用后，指定的按键可以移动光标并模拟点击。拦截器支持主按键布局和数字键盘，但数字键盘映射仅在 Num Lock 开启时生效：
 
 ```java
 // MouseKeysInterceptor.java, lines 716-718
@@ -1396,10 +1171,7 @@ if (keyCode == mouseKeyEvent.getNumpadKeyCode(inputDevice) && !isNumLockOn) {
 }
 ```
 
-A per-device capability cache (`mDeviceNumpadCapabilityCache`) records whether
-each connected keyboard actually has the required numpad keys, so the feature
-degrades gracefully on keyboards without a numeric keypad. Mouse keys is
-registered as a shortcut target through:
+一个按设备的能力缓存（`mDeviceNumpadCapabilityCache`）记录每个连接的键盘是否实际拥有所需的数字键盘按键，因此该功能在没有数字键盘的键盘上能优雅降级。鼠标键通过以下方式注册为快捷键目标：
 
 ```java
 // AccessibilityShortcutController.java, line 98
@@ -1408,15 +1180,11 @@ public static final ComponentName MOUSE_KEYS_COMPONENT_NAME =
 ```
 
 ---
+## 46.5 放大功能（Magnification）
 
-## 46.5 Magnification
+Android 为低视力用户提供了两种互补的放大模式：**全屏放大（full-screen magnification）** 和**窗口放大（window magnification）**。其实现横跨无障碍服务基础设施和窗口管理器（window manager）。
 
-Android provides two complementary magnification modes for users with low
-vision: **full-screen magnification** and **window magnification**. The
-implementation spans the accessibility service infrastructure and the window
-manager.
-
-### 46.5.1 Magnification Architecture
+### 46.5.1 放大架构（Magnification Architecture）
 
 ```mermaid
 graph TB
@@ -1453,30 +1221,28 @@ graph TB
     style MC fill:#e1f5fe
 ```
 
-The magnification subsystem lives under:
+放大子系统位于：
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     magnification/
 ```
 
-Key source files:
+关键源文件：
 
-| File | Lines | Role |
+| 文件 | 行数 | 作用 |
 |------|-------|------|
-| `MagnificationController.java` | ~1500 | Orchestrates mode transitions and UI |
-| `FullScreenMagnificationController.java` | ~2600 | Full-screen zoom via MagnificationSpec |
-| `MagnificationConnectionManager.java` | ~1400 | Window magnification via SystemUI |
-| `FullScreenMagnificationGestureHandler.java` | ~2100 | Triple-tap and pinch gesture detection |
-| `WindowMagnificationGestureHandler.java` | ~600 | Window magnification gesture handling |
-| `MagnificationKeyHandler.java` | ~170 | Keyboard shortcut handling |
-| `MagnificationScaleProvider.java` | ~140 | Scale bounds and persistence |
-| `MagnificationGestureHandler.java` | ~250 | Base class for gesture handlers |
+| `MagnificationController.java` | ~1500 | 协调模式切换和用户界面 |
+| `FullScreenMagnificationController.java` | ~2600 | 通过 MagnificationSpec 实现全屏缩放 |
+| `MagnificationConnectionManager.java` | ~1400 | 通过 SystemUI 实现窗口放大 |
+| `FullScreenMagnificationGestureHandler.java` | ~2100 | 三击和捏合手势检测 |
+| `WindowMagnificationGestureHandler.java` | ~600 | 窗口放大手势处理 |
+| `MagnificationKeyHandler.java` | ~170 | 键盘快捷键处理 |
+| `MagnificationScaleProvider.java` | ~140 | 缩放范围持久化 |
+| `MagnificationGestureHandler.java` | ~250 | 手势处理基类 |
 
-### 46.5.2 Full-Screen Magnification
+### 46.5.2 全屏放大（Full-Screen Magnification）
 
-Full-screen magnification scales the entire display content around a center
-point. It operates by modifying the `MagnificationSpec` that
-WindowManagerService applies to the display:
+全屏放大围绕一个中心点缩放整个显示内容。它通过修改 WindowManagerService 应用于显示的 `MagnificationSpec` 来运作：
 
 ```java
 // FullScreenMagnificationController.java, line 90
@@ -1485,7 +1251,7 @@ public class FullScreenMagnificationController implements
         .UiChangesForAccessibilityCallbacks {
 ```
 
-The `MagnificationSpec` contains a scale factor and x/y offsets:
+`MagnificationSpec` 包含一个缩放因子和 x/y 偏移量：
 
 ```java
 // frameworks/base/core/java/android/view/MagnificationSpec.java
@@ -1496,27 +1262,23 @@ public class MagnificationSpec implements Parcelable {
 }
 ```
 
-When magnification is active, every window on the display is transformed by
-this spec, effectively zooming in on a region of the screen.
+当放大激活时，显示上的每个窗口都会根据该 spec 进行变换，从而有效地放大屏幕的某个区域。
 
-The controller maintains per-display state:
+控制器维护每个显示的状态：
 
 ```java
 // FullScreenMagnificationController.java, line 116
 private final SparseArray<DisplayMagnification> mDisplays = new SparseArray<>(0);
 ```
 
-### 46.5.3 Full-Screen Magnification Gestures
+### 46.5.3 全屏放大手势（Full-Screen Magnification Gestures）
 
-The `FullScreenMagnificationGestureHandler` implements a sophisticated state
-machine to detect magnification gestures. The primary interaction model:
+`FullScreenMagnificationGestureHandler` 实现了一个复杂的状态机来检测放大手势。主要的交互模型：
 
-1. **Triple tap** toggles magnification on/off at the tap location.
-2. **Triple tap and hold** temporarily magnifies and enters viewport dragging
-   mode -- the magnified region follows the finger. Releasing the finger
-   returns to the previous state.
-3. **Two-finger pinch** while magnified adjusts the zoom level.
-4. **Two-finger scroll** while magnified pans the viewport.
+1. **三击** 在点击位置切换放大开启/关闭。
+2. **三击并长按** 临时放大并进入视口拖动模式——放大的区域跟随手指移动。松开手指返回之前的状态。
+3. **双指捏合** 在放大状态下调整缩放级别。
+4. **双指滑动** 在放大状态下平移视口。
 
 ```mermaid
 stateDiagram-v2
@@ -1539,8 +1301,7 @@ stateDiagram-v2
     }
 ```
 
-The gesture handler is installed as part of the `EventStreamTransformation`
-pipeline in `AccessibilityInputFilter`:
+该手势处理器作为 `EventStreamTransformation` 管道的一部分安装在 `AccessibilityInputFilter` 中：
 
 ```java
 // AccessibilityInputFilter.java, line 96
@@ -1548,24 +1309,18 @@ static final int FLAG_FEATURE_MAGNIFICATION_SINGLE_FINGER_TRIPLE_TAP
     = 0x00000001;
 ```
 
-### 46.5.4 Window Magnification
+### 46.5.4 窗口放大（Window Magnification）
 
-Window magnification displays a movable, resizable magnifying glass window
-over the content. Unlike full-screen magnification, only a portion of the
-screen is magnified, allowing the user to see both magnified and unmagnified
-content simultaneously.
+窗口放大在内容上方显示一个可移动、可调整大小的放大镜窗口。与全屏放大不同，只有部分屏幕被放大，允许用户同时看到放大和未放大的内容。
 
-Window magnification is implemented through a cooperation between the
-accessibility service and SystemUI. The `MagnificationConnectionManager`
-manages the connection to the SystemUI-side component:
+窗口放大通过无障碍服务和 SystemUI 之间的协作实现。`MagnificationConnectionManager` 管理与 SystemUI 侧组件的连接：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     magnification/MagnificationConnectionManager.java
 ```
 
-The `WindowMagnificationGestureHandler` handles gestures specific to window
-magnification:
+`WindowMagnificationGestureHandler` 处理特定于窗口放大的手势：
 
 ```java
 // WindowMagnificationGestureHandler.java, line 68
@@ -1573,16 +1328,15 @@ public class WindowMagnificationGestureHandler
     extends MagnificationGestureHandler {
 ```
 
-Its gestures include:
+其手势包括：
 
-- Triple tap to toggle the magnification window
-- Pinch (with at least one finger inside the window) to adjust scale
-- Two-finger drag to move the magnification window
+- 三击切换放大窗口
+- 捏合（至少一根手指在窗口内）调整缩放比例
+- 双指拖动移动放大窗口
 
-### 46.5.5 MagnificationController: Mode Coordination
+### 46.5.5 MagnificationController：模式协调
 
-The top-level `MagnificationController` coordinates between full-screen and
-window magnification modes and manages the magnification switch UI:
+顶层 `MagnificationController` 协调全屏放大和窗口放大模式，并管理放大切换用户界面：
 
 ```java
 // MagnificationController.java, line 93 (Android 17)
@@ -1595,23 +1349,19 @@ public class MagnificationController implements
         .UiChangesForAccessibilityCallbacks {
 ```
 
-The magnification capabilities setting determines available modes:
+放大能力设置决定了可用模式：
 
-| Setting Value | Modes Available |
+| 设置值 | 可用模式 |
 |---------------|-----------------|
-| `ACCESSIBILITY_MAGNIFICATION_MODE_FULLSCREEN` | Full-screen only |
-| `ACCESSIBILITY_MAGNIFICATION_MODE_WINDOW` | Window only |
-| `ACCESSIBILITY_MAGNIFICATION_MODE_ALL` | Both (user can switch) |
+| `ACCESSIBILITY_MAGNIFICATION_MODE_FULLSCREEN` | 仅全屏 |
+| `ACCESSIBILITY_MAGNIFICATION_MODE_WINDOW` | 仅窗口 |
+| `ACCESSIBILITY_MAGNIFICATION_MODE_ALL` | 两者（用户可切换） |
 
-When both modes are available, a floating switch button appears, allowing the
-user to toggle between full-screen and window magnification.
+当两种模式均可用时，会出现一个浮动切换按钮，允许用户在全屏放大和窗口放大之间切换。
 
-### 46.5.6 Scale Constraints
+### 46.5.6 缩放约束（Scale Constraints）
 
-The `MagnificationScaleProvider` enforces scale bounds. In Android 17 the
-bounds are no longer hardcoded literals; they are pulled from
-`MagnificationConstants`, and the maximum is a system property so OEMs can
-raise the ceiling:
+`MagnificationScaleProvider` 强制执行缩放范围。在 Android 17 中，这些范围不再是硬编码的字面量；它们从 `MagnificationConstants` 中获取，并且最大值是一个系统属性，以便 OEM 可以提高上限：
 
 ```java
 // MagnificationScaleProvider.java
@@ -1625,70 +1375,46 @@ public static final float SCALE_MAX_VALUE = Float.parseFloat(
 public static final float PERSISTED_SCALE_MIN_VALUE = 1.3f;
 ```
 
-`PERSISTED_SCALE_MIN_VALUE` (1.3x) is the smallest scale that gets remembered
-across sessions, so that re-enabling magnification does not snap to a barely
-useful 1.0x. The provider also handles per-user scale persistence through
-`Settings.Secure`:
+`PERSISTED_SCALE_MIN_VALUE`（1.3x）是在会话之间被记住的最小缩放比例，这样重新启用放大时不会跳到几乎无用的 1.0x。该提供程序还通过 `Settings.Secure` 处理按用户的缩放持久化：
 
 ```java
 Settings.Secure.ACCESSIBILITY_DISPLAY_MAGNIFICATION_SCALE
 ```
 
-### 46.5.7 Keyboard Magnification Control
+### 46.5.7 键盘放大控制（Keyboard Magnification Control）
 
-The `MagnificationKeyHandler` enables magnification control through keyboard
-shortcuts, supporting users who use external keyboards:
+`MagnificationKeyHandler` 允许通过键盘快捷键控制放大，支持使用外接键盘的用户：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     magnification/MagnificationKeyHandler.java
 ```
 
-Key gestures include Ctrl+= to zoom in, Ctrl+- to zoom out, and arrow keys
-to pan while magnified. The handler implements repeat key behavior with a
-configurable initial delay and a repeat interval of 60ms:
+关键手势包括 Ctrl+= 放大、Ctrl+- 缩小，以及在放大状态下使用方向键平移。该处理器实现了可重复按键行为，具有可配置的初始延迟和 60ms 的重复间隔：
 
 ```java
 // MagnificationController.java, line 140
 public static final int KEYBOARD_REPEAT_INTERVAL_MS = 60;
 ```
 
-Android 17's desktop and connected-display work touches magnification only at
-the flag level so far. The `desktop_magnification_settings_polish` flag
-(`packages/apps/Settings/aconfig/accessibility/accessibility_flags.aconfig`,
-namespace `accessibility`, marked `PURPOSE_BUGFIX`) polishes the magnification
-settings UI for touch and keyboard input form factors rather than adding a new
-magnification mode, and `enable_autoclick_for_connected_displays`
-(`frameworks/base/services/accessibility/accessibility.aconfig`, also a bugfix
-flag) fixes autoclick on external displays. There is no separate desktop
-magnification engine; the same `FullScreenMagnificationController`, which already
-tracks per-display state in its `mDisplays` array, drives magnification on
-connected displays.
+到目前为止，Android 17 的桌面和连接显示工作仅在标志级别触及放大。`desktop_magnification_settings_polish` 标志（`packages/apps/Settings/aconfig/accessibility/accessibility_flags.aconfig`，命名空间 `accessibility`，标记为 `PURPOSE_BUGFIX`）优化了针对触摸和键盘输入形式的放大设置用户界面，而不是添加新的放大模式；`enable_autoclick_for_connected_displays`（`frameworks/base/services/accessibility/accessibility.aconfig`，也是一个 bugfix 标志）修复了外部显示器上的自动点击。没有独立的桌面放大引擎；同一个 `FullScreenMagnificationController`（它已经在 `mDisplays` 数组中跟踪每个显示的状态）驱动连接显示上的放大。
 
-### 46.5.8 Always-On Magnification
+### 46.5.8 常开放大（Always-On Magnification）
 
-The `AlwaysOnMagnificationFeatureFlag` controls a feature where magnification
-remains active at 1.0x scale, ready to zoom in without the activation gesture.
-This reduces interaction latency for frequent magnification users:
+`AlwaysOnMagnificationFeatureFlag` 控制一项功能，该功能让放大保持在 1.0x 缩放比例下激活，准备好放大而无需激活手势。这减少了频繁使用放大用户的交互延迟：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     magnification/AlwaysOnMagnificationFeatureFlag.java
 ```
 
-When enabled, the `FullScreenMagnificationController` keeps a 1.0x
-magnification spec applied, which can be immediately adjusted without the
-triple-tap activation gesture.
+当启用时，`FullScreenMagnificationController` 保持应用 1.0x 的放大 spec，无需三击激活手势即可立即调整。
 
-### 46.5.9 Magnification and Window Manager Integration
+### 46.5.9 放大与窗口管理器集成（Magnification and Window Manager Integration）
 
-The magnification system's interaction with WindowManager is critical to
-understanding how the visual effect is achieved.
+放大系统与 WindowManager 的交互对于理解视觉效果如何实现至关重要。
 
-**Full-screen magnification** works by having WindowManager apply a
-`MagnificationSpec` transformation to the entire display. This transformation
-is applied at the SurfaceFlinger composition level, meaning it affects all
-windows on the display uniformly. The flow is:
+**全屏放大** 通过让 WindowManager 将 `MagnificationSpec` 变换应用于整个显示来实现。该变换在 SurfaceFlinger 合成级别应用，因此它会统一影响显示上的所有窗口。流程如下：
 
 ```mermaid
 sequenceDiagram
@@ -1704,17 +1430,13 @@ sequenceDiagram
     Note over SF: All windows scaled<br/>and offset
 ```
 
-**Window magnification** takes a fundamentally different approach. Instead of
-transforming the entire display, it renders a secondary viewport that captures
-and magnifies a region of the screen. This is implemented through SystemUI's
-magnification window, which:
+**窗口放大** 采用根本不同的方法。它不是变换整个显示，而是渲染一个辅助视口，该视口捕获并放大了屏幕的某个区域。这是通过 SystemUI 的放大窗口实现的，该窗口：
 
-1. Captures screen content from the magnification region
-2. Renders it scaled in a movable overlay window
-3. Allows pinch-to-zoom and drag-to-pan within the window
+1. 从放大区域捕获屏幕内容
+2. 在可移动的叠加窗口中缩放渲染
+3. 允许在窗口内进行捏合缩放和拖动平移
 
-The coordination between AMS and SystemUI for window magnification happens
-through the `IMagnificationConnection` AIDL interface:
+AMS 和 SystemUI 之间用于窗口放大的协调通过 `IMagnificationConnection` AIDL 接口进行：
 
 ```
 frameworks/base/core/java/android/view/accessibility/
@@ -1723,10 +1445,9 @@ frameworks/base/core/java/android/view/accessibility/
     IRemoteMagnificationAnimationCallback.aidl
 ```
 
-### 46.5.10 Cursor Following and Input Focus Tracking
+### 46.5.10 光标跟随与输入焦点跟踪（Cursor Following and Input Focus Tracking）
 
-The magnification system can follow text cursor movement and keyboard focus
-changes. Two feature settings control this:
+放大系统可以跟随文本光标移动和键盘焦点变化。两个功能设置控制这一点：
 
 ```java
 // FullScreenMagnificationController.java, lines 120-122
@@ -1734,23 +1455,13 @@ private boolean mMagnificationFollowTypingEnabled = true;
 private boolean mMagnificationFollowKeyboardEnabled = false;
 ```
 
-When `mMagnificationFollowTypingEnabled` is true and the user is typing in a
-text field, the magnification viewport automatically pans to keep the cursor
-visible. The companion `mMagnificationFollowKeyboardEnabled` flag controls
-whether the viewport also follows keyboard focus changes; in Android 17 the
-default value persisted in settings for this mode was flipped on, so on a fresh
-device magnification now follows keyboard focus by default. The cursor
-following mode is configured through:
+当 `mMagnificationFollowTypingEnabled` 为 true 且用户在文本字段中打字时，放大视口会自动平移以保持光标可见。配套的 `mMagnificationFollowKeyboardEnabled` 标志控制视口是否也跟随键盘焦点变化；在 Android 17 中，此模式在设置中持久化的默认值已切换为开启，因此在全新设备上，放大现在默认跟随键盘焦点。光标跟随模式通过以下方式配置：
 
 ```java
 Settings.Secure.ACCESSIBILITY_MAGNIFICATION_CURSOR_FOLLOWING_MODE
 ```
 
-This is essential for low-vision users who use magnification while typing --
-without cursor following, the text insertion point would quickly leave the
-magnified viewport. Android 17 expands this from a simple on/off into a
-three-way mode that governs how the magnified viewport tracks a moving mouse
-pointer:
+这对于在打字时使用放大的低视力用户至关重要——如果不跟随光标，文本插入点将很快离开放大的视口。Android 17 将其从简单的开/关扩展为三路模式，用于控制放大的视口如何跟踪移动的鼠标指针：
 
 ```java
 // android.provider.Settings.Secure
@@ -1759,68 +1470,47 @@ ACCESSIBILITY_MAGNIFICATION_CURSOR_FOLLOWING_MODE_CENTER     = 1;
 ACCESSIBILITY_MAGNIFICATION_CURSOR_FOLLOWING_MODE_EDGE       = 2;
 ```
 
-`AccessibilityInputFilter` reads this mode
-(`getMagnificationCursorFollowingMode()`) and applies it through the
-`FullScreenMagnificationPointerMotionEventFilter`, which decides whether the
-viewport pans continuously with the pointer, recenters on it, or only nudges
-when the pointer reaches the viewport edge.
+`AccessibilityInputFilter` 读取此模式（`getMagnificationCursorFollowingMode()`）并通过 `FullScreenMagnificationPointerMotionEventFilter` 应用它，该过滤器决定视口是随着指针连续平移、重新居中于指针，还是仅在指针到达视口边缘时轻微移动。
 
-### 46.5.11 Magnification Thumbnail
+### 46.5.11 放大缩略图（Magnification Thumbnail）
 
-The `MagnificationThumbnail` provides a minimap-style overview showing which
-portion of the screen is currently magnified:
+`MagnificationThumbnail` 提供了一个小地图风格的概览，显示当前放大了屏幕的哪个部分：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     magnification/MagnificationThumbnail.java
 ```
 
-This gives users spatial awareness of their magnified viewport's position
-relative to the full screen, particularly useful at high zoom levels where
-the visible portion is a small fraction of the total screen area.
+这为用户提供了关于放大视口相对于全屏位置的空间感知，在可见部分仅占屏幕总面积一小部分的高缩放级别下特别有用。
 
-### 46.5.12 Pointer Motion Event Filtering
+### 46.5.12 指针运动事件过滤（Pointer Motion Event Filtering）
 
-The `FullScreenMagnificationPointerMotionEventFilter` adjusts pointer events
-to account for the magnification transformation:
+`FullScreenMagnificationPointerMotionEventFilter` 调整指针事件以考虑放大变换：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     magnification/FullScreenMagnificationPointerMotionEventFilter.java
 ```
 
-When the screen is magnified, raw touch coordinates must be transformed to
-screen coordinates. This filter ensures that pointer events are correctly
-mapped to the magnified coordinate space, so that tapping on a magnified
-button hits the correct target.
+当屏幕放大时，原始触摸坐标必须转换为屏幕坐标。此过滤器确保指针事件正确映射到放大的坐标空间，以便点击放大的按钮能够击中正确的目标。
 
-### 46.5.13 Vibration Feedback
+### 46.5.13 振动反馈（Vibration Feedback）
 
-The `FullScreenMagnificationVibrationHelper` provides haptic feedback during
-magnification interactions:
+`FullScreenMagnificationVibrationHelper` 在放大交互期间提供触觉反馈：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     magnification/FullScreenMagnificationVibrationHelper.java
 ```
 
-Vibration is triggered when magnification activates, deactivates, or reaches
-scale boundaries. This provides non-visual confirmation of magnification
-state changes for users who may not be able to perceive the visual zoom
-animation clearly.
+当放大激活、停用或达到缩放边界时触发振动。这为可能无法清晰感知视觉缩放动画的用户提供了非视觉的放大状态变化确认。
+## 46.6 无障碍事件（Accessibility Events）
 
----
+无障碍事件是应用与无障碍服务之间的主要通信机制。每一次有意义的界面变化都可以产生一个供服务观察的事件。
 
-## 46.6 Accessibility Events
+### 46.6.1 事件类型（Event Types）
 
-Accessibility events are the primary communication mechanism between
-applications and accessibility services. Every meaningful UI change can
-produce an event that services observe.
-
-### 46.6.1 Event Types
-
-`AccessibilityEvent` defines a comprehensive set of event types. Each type
-is a power-of-two constant, enabling efficient bitmask filtering:
+`AccessibilityEvent` 定义了一套完整的事件类型。每个类型都是一个 2 的幂次常量，支持高效的位掩码过滤：
 
 ```java
 // AccessibilityEvent.java
@@ -1854,12 +1544,11 @@ public static final int TYPE_SPEECH_STATE_CHANGE                   = 1 << 25;
 public static final int TYPE_VIEW_TARGETED_BY_SCROLL               = 1 << 26;
 ```
 
-### 46.6.2 Event Properties by Type
+### 46.6.2 按类型划分的事件属性（Event Properties by Type）
 
-Each event type carries a different set of properties. The following table
-summarizes the key properties for commonly handled events:
+每种事件类型携带不同的属性集。下表总结了常见事件的关键属性：
 
-| Event Type | Key Properties |
+| 事件类型 | 关键属性 |
 |------------|---------------|
 | `TYPE_VIEW_CLICKED` | source, className, packageName, eventTime |
 | `TYPE_VIEW_FOCUSED` | source, className, packageName, eventTime |
@@ -1871,12 +1560,11 @@ summarizes the key properties for commonly handled events:
 | `TYPE_VIEW_TEXT_SELECTION_CHANGED` | fromIndex, toIndex, itemCount |
 | `TYPE_VIEW_TEXT_TRAVERSED_AT_MOVEMENT_GRANULARITY` | movementGranularity, fromIndex, toIndex, action |
 
-### 46.6.3 Event Origination in the View System
+### 46.6.3 View 系统中的事件起源（Event Origination in the View System）
 
-Events originate in the View system through two paths:
+事件在 View 系统中通过两种路径产生：
 
-**Path 1: Automatic events** -- The framework fires events automatically for
-standard state changes. For example, when a `View` gains focus:
+**路径 1：自动事件（Automatic events）**——框架为标准的状态变化自动触发事件。例如，当 `View` 获得焦点时：
 
 ```java
 // View.java (simplified)
@@ -1888,8 +1576,7 @@ protected void onFocusChanged(boolean gainFocus, int direction,
 }
 ```
 
-**Path 2: Custom events** -- Custom views or app code can fire events
-manually:
+**路径 2：自定义事件（Custom events）**——自定义视图或应用代码可以手动触发事件：
 
 ```java
 view.sendAccessibilityEvent(AccessibilityEvent.TYPE_ANNOUNCEMENT);
@@ -1900,10 +1587,9 @@ event.setContentDescription("Loading complete");
 view.sendAccessibilityEventUnchecked(event);
 ```
 
-### 46.6.4 Event Propagation Through the View Hierarchy
+### 46.6.4 事件在视图层次结构中的传播（Event Propagation Through the View Hierarchy）
 
-When a View fires an accessibility event, it propagates upward through the
-view hierarchy before being sent to AMS:
+当 View 触发无障碍事件时，该事件会在发送到 AMS 之前沿视图层次结构向上传播：
 
 ```mermaid
 flowchart BT
@@ -1918,14 +1604,11 @@ flowchart BT
     style G fill:#e1f5fe
 ```
 
-Each parent in the chain has the opportunity to modify the event via
-`onRequestSendAccessibilityEvent()`. This is how, for example, a `RecyclerView`
-adds scroll position information to events from its children.
+链条中的每个父节点都有机会通过 `onRequestSendAccessibilityEvent()` 修改事件。例如，`RecyclerView` 就是通过这种方式将滚动位置信息添加到其子节点的事件中。
 
-### 46.6.5 Window State Changed Sub-Types
+### 46.6.5 窗口状态变化的子类型（Window State Changed Sub-Types）
 
-`TYPE_WINDOW_STATE_CHANGED` carries additional information through
-`contentChangeTypes`:
+`TYPE_WINDOW_STATE_CHANGED` 通过 `contentChangeTypes` 携带额外的信息：
 
 ```java
 // AccessibilityEvent.java
@@ -1936,41 +1619,32 @@ public static final int WINDOWS_CHANGE_TITLE    = 1 << 2;  // Title changed
 public static final int WINDOWS_CHANGE_FOCUSED  = 1 << 6;  // Focus changed
 ```
 
-These sub-types allow services to react differently to window additions versus
-title changes versus focus transitions.
+这些子类型允许服务对窗口添加、标题更改、焦点转移等不同情况做出不同响应。
 
-### 46.6.6 Event Throttling and Coalescing
+### 46.6.6 事件节流与合并（Event Throttling and Coalescing）
 
-AMS applies event throttling to prevent services from being overwhelmed by
-high-frequency events (e.g., `TYPE_VIEW_SCROLLED` during a fling). Each
-service has a `notificationTimeout` configured in its metadata:
+AMS 应用事件节流机制，防止服务被高频事件（如惯性滚动期间的 `TYPE_VIEW_SCROLLED`）淹没。每个服务在其元数据中配置了 `notificationTimeout`：
 
 ```xml
 android:notificationTimeout="100"
 ```
 
-Events of the same type from the same source within this timeout window are
-coalesced -- only the most recent one is delivered.
+在此超时窗口内，来自同一源的相同类型事件会被合并——仅交付最新的一个。
 
-### 46.6.7 Sensitive Event Data
+### 46.6.7 敏感事件数据（Sensitive Event Data）
 
-Views can be marked as having sensitive accessibility data through:
+视图可以通过以下方式标记为包含敏感无障碍数据：
 
 ```java
 view.setAccessibilityDataSensitive(
     View.ACCESSIBILITY_DATA_SENSITIVE_YES);
 ```
 
-When a view is marked sensitive, events fired from higher in the view
-hierarchy will not populate all properties when the event source is the
-sensitive view. This protects sensitive data (such as password field content)
-from being leaked to accessibility services that observe events from ancestor
-views.
+当视图被标记为敏感时，从视图层次结构中更高层级触发的事件将不会填充所有属性（如果事件源是该敏感视图）。这可以保护敏感数据（例如密码字段内容）不被从祖先视图观察事件的无障碍服务泄露。
 
-### 46.6.8 The AccessibilityRecord Base Class
+### 46.6.8 AccessibilityRecord 基类（The AccessibilityRecord Base Class）
 
-`AccessibilityEvent` extends `AccessibilityRecord`, which provides the base
-data fields shared by all event types:
+`AccessibilityEvent` 继承自 `AccessibilityRecord`，后者提供了所有事件类型共有的基本数据字段：
 
 ```java
 // AccessibilityRecord.java (simplified fields)
@@ -1998,15 +1672,11 @@ private int mSourceDisplayId;         // Source display ID
 private int mConnectionId;            // Connection for queries
 ```
 
-An event can also contain multiple records. For example, a window with
-multiple changed children might produce a single event with multiple
-`AccessibilityRecord` entries, each describing a different change.
+一个事件也可以包含多个记录。例如，一个包含多个子节点变化的窗口可能会产生一个包含多个 `AccessibilityRecord` 条目的事件，每个条目描述一个不同的变化。
 
-### 46.6.9 Event Recycling and Pooling
+### 46.6.9 事件回收与池化（Event Recycling and Pooling）
 
-`AccessibilityEvent` objects are pooled to reduce garbage collection
-pressure. Events obtained through `AccessibilityEvent.obtain()` come from
-a pool and must be recycled after use:
+`AccessibilityEvent` 对象被池化以减轻垃圾回收压力。通过 `AccessibilityEvent.obtain()` 获取的事件来自一个池，使用后必须被回收：
 
 ```java
 // In application code
@@ -2021,36 +1691,25 @@ if (OWN_PROCESS_ID != Binder.getCallingPid()) {
 }
 ```
 
-This pooling pattern is especially important for high-frequency events like
-`TYPE_VIEW_SCROLLED`, which can fire dozens of times per second during a
-fling gesture.
+这种池化模式对于高频事件（如惯性滚动手势期间每秒触发数十次的 `TYPE_VIEW_SCROLLED`）尤其重要。
 
-### 46.6.10 Event Dispatch Timing
+### 46.6.10 事件分发时序（Event Dispatch Timing）
 
-The timing guarantees of the accessibility event system are:
+无障碍事件系统的时序保证如下：
 
-1. **In-process**: Events from `View.sendAccessibilityEvent()` to
-   `AccessibilityManager.sendAccessibilityEvent()` are synchronous.
+1. **进程内**：从 `View.sendAccessibilityEvent()` 到 `AccessibilityManager.sendAccessibilityEvent()` 的事件是同步的。
 
-2. **Binder crossing**: The call from `AccessibilityManager` to AMS is
-   a one-way Binder transaction, meaning the caller does not block waiting
-   for AMS to process the event.
+2. **Binder 跨进程**：从 `AccessibilityManager` 到 AMS 的调用是一次「单向（one-way）」Binder 事务，意味着调用方无需阻塞等待 AMS 处理事件。
 
-3. **AMS processing**: AMS processes events on its main handler, which
-   provides ordering guarantees. Events from the same source are processed
-   in order.
+3. **AMS 处理**：AMS 在其主处理器上按顺序处理事件，保证了顺序性。来自同一源的事件按顺序被处理。
 
-4. **Service delivery**: Events are delivered to services through one-way
-   Binder calls. Each service receives events independently, and a slow
-   service cannot block event delivery to other services.
+4. **服务交付**：事件通过单向 Binder 调用交付给服务。每个服务独立接收事件，慢服务不会阻塞其他服务的事件交付。
 
-5. **End-to-end latency**: Typical end-to-end latency from View event to
-   service callback is 5-15ms on modern hardware. The `notificationTimeout`
-   configured by the service may add additional delay for coalesced events.
+5. **端到端延迟**：在现代硬件上，从 View 事件到服务回调的典型端到端延迟为 5-15ms。服务配置的 `notificationTimeout` 可能对合并事件增加额外延迟。
 
-### 46.6.11 Event Type String Representation
+### 46.6.11 事件类型的字符串表示（Event Type String Representation）
 
-For debugging, each event type has a string representation:
+为了调试，每种事件类型都有对应的字符串表示：
 
 ```java
 // AccessibilityEvent.java, line 1881
@@ -2066,34 +1725,24 @@ case TYPE_TOUCH_EXPLORATION_GESTURE_END:
                            return "TYPE_TOUCH_EXPLORATION_GESTURE_END";
 ```
 
-These are used extensively in `dumpsys` output and trace logs.
+这些字符串广泛用于 `dumpsys` 输出和跟踪日志中。
+## 46.7 内容描述与语义
 
----
-
-## 46.7 Content Descriptions and Semantics
-
-Content descriptions are the most fundamental accessibility mechanism in
-Android. They provide text labels for UI elements that do not have inherent
-text content, enabling screen readers to describe the element to the user.
+内容描述是 Android 中最基础的无障碍机制。它们为没有固有文本内容的 UI 元素提供文字标签，使屏幕阅读器能够向用户描述该元素。
 
 ### 46.7.1 contentDescription vs. text vs. labeledBy
 
-There are three primary mechanisms for providing semantic text to accessibility
-services:
+为无障碍服务提供语义文本主要有三种机制：
 
-**contentDescription**: Set on any `View` to provide a brief, human-readable
-description of its purpose. This is the primary accessibility label for
-non-text views:
+**contentDescription**：在任何 `View` 上设置，用于提供简短、易于理解的目的描述。这是非文本视图的主要无障碍标签：
 
 ```java
 imageButton.setContentDescription("Send message");
 ```
 
-**text**: Automatically exposed by `TextView` subclasses. Screen readers
-preferentially read the `text` property for text-containing views.
+**text**：由 `TextView` 子类自动暴露。屏幕阅读器优先读取包含文本的视图的 `text` 属性。
 
-**labeledBy / labelFor**: Establishes a labeling relationship between two
-views. Commonly used for form fields:
+**labeledBy / labelFor**：在两个视图之间建立标签关系。常用于表单字段：
 
 ```xml
 <TextView
@@ -2104,13 +1753,11 @@ views. Commonly used for form fields:
     android:id="@+id/username_input" />
 ```
 
-In the accessibility tree, the `EditText` node's `labeledBy` property points
-to the `TextView` node, so screen readers can announce "Username, edit text"
-when the field gains focus.
+在无障碍树中，`EditText` 节点的 `labeledBy` 属性指向 `TextView` 节点，因此当该字段获得焦点时，屏幕阅读器可以播报「用户名，编辑文本」。
 
-### 46.7.2 Semantic Properties in AccessibilityNodeInfo
+### 46.7.2 AccessibilityNodeInfo 中的语义属性
 
-`AccessibilityNodeInfo` exposes a rich set of semantic properties:
+`AccessibilityNodeInfo` 暴露了丰富的语义属性集：
 
 ```mermaid
 graph TB
@@ -2152,37 +1799,30 @@ graph TB
 
 ### 46.7.3 stateDescription
 
-`stateDescription` (introduced in Android 11) provides a textual description
-of the current state of a node, separate from its label. For example, a
-toggle switch might have:
+`stateDescription`（在 Android 11 中引入）提供节点当前状态的文字描述，与其标签分离。例如，一个切换开关可能具有：
 
 ```java
 node.setContentDescription("Wi-Fi");
 node.setStateDescription("On");
 ```
 
-Screen readers announce: "Wi-Fi, switch, On". This is preferred over changing
-`contentDescription` to "Wi-Fi enabled" because it separates identity from
-state.
+屏幕阅读器会播报：「Wi-Fi，开关，开」。这优于将 `contentDescription` 改为「Wi-Fi 已启用」，因为它将身份与状态分离开来。
 
 ### 46.7.4 roleDescription
 
-`roleDescription` overrides the default role announced by screen readers.
-A button might have `className = "android.widget.Button"`, which TalkBack
-announces as "button". Setting `roleDescription` to "link" changes this to:
+`roleDescription` 覆盖屏幕阅读器播报的默认角色。一个按钮可能有 `className = "android.widget.Button"`，TalkBack 会播报为「按钮」。将 `roleDescription` 设置为「link」会将其更改为：
 
 ```java
 node.setRoleDescription("link");
 ```
 
-Use this sparingly -- overuse confuses users who expect standard role names.
+请谨慎使用——过度使用会使用户感到困惑，因为他们期望标准的角色名称。
 
-### 46.7.5 Collection and Range Semantics
+### 46.7.5 集合与范围语义
 
-For lists, grids, and tabular data, `AccessibilityNodeInfo` provides
-collection semantics:
+对于列表、网格和表格数据，`AccessibilityNodeInfo` 提供了集合语义：
 
-**CollectionInfo** on the container node:
+容器节点上的 **CollectionInfo**：
 ```java
 AccessibilityNodeInfo.CollectionInfo.obtain(
     rowCount,    // number of rows
@@ -2191,7 +1831,7 @@ AccessibilityNodeInfo.CollectionInfo.obtain(
 );
 ```
 
-**CollectionItemInfo** on each item node:
+每个项目节点上的 **CollectionItemInfo**：
 ```java
 AccessibilityNodeInfo.CollectionItemInfo.obtain(
     rowIndex, rowSpan,
@@ -2200,22 +1840,14 @@ AccessibilityNodeInfo.CollectionItemInfo.obtain(
 );
 ```
 
-**RangeInfo** for continuous value controls:
-```java
-AccessibilityNodeInfo.RangeInfo.obtain(
-    RangeInfo.RANGE_TYPE_INT,
-    min,     // minimum value
-    max,     // maximum value
-    current  // current value
-);
-```
+连续值控件上的 **RangeInfo**：
+__CODE_5d587b05__
 
-These semantics enable screen readers to announce "Item 3 of 15" or
-"Volume, 50%, slider" -- providing spatial and quantitative context.
+这些语义使屏幕阅读器能够播报「第 3 项，共 15 项」或「音量，50%，滑块」——提供空间和数量上下文。
 
-### 46.7.6 Custom Actions
+### 46.7.6 自定义操作
 
-Views can expose custom actions through `AccessibilityNodeInfo`:
+视图可以通过 `AccessibilityNodeInfo` 暴露自定义操作：
 
 ```java
 @Override
@@ -2228,13 +1860,11 @@ public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
 }
 ```
 
-When a screen reader user activates this node's action menu, "Archive" appears
-as an option alongside the standard actions.
+当屏幕阅读器用户激活该节点的操作菜单时，「归档」会作为选项出现在标准操作旁边。
 
-### 46.7.7 AccessibilityNodeProvider for Virtual Views
+### 46.7.7 用于虚拟视图的 AccessibilityNodeProvider
 
-Custom views that draw multiple interactive elements (e.g., a calendar
-widget, a chart) should implement `AccessibilityNodeProvider`:
+绘制多个交互元素的自定义视图（例如日历控件、图表）应实现 `AccessibilityNodeProvider`：
 
 ```java
 public class CalendarView extends View {
@@ -2266,14 +1896,11 @@ public class CalendarView extends View {
 }
 ```
 
-Each virtual node gets a unique ID within the view, and the system uses the
-`makeNodeId(viewId, virtualDescendantId)` scheme to create globally unique
-64-bit node IDs.
+每个虚拟节点在视图中获得一个唯一 ID，系统使用 `makeNodeId(viewId, virtualDescendantId)` 方案创建全局唯一的 64 位节点 ID。
 
-### 46.7.8 Traversal Order
+### 46.7.8 遍历顺序
 
-By default, accessibility traversal follows the View tree order. Applications
-can customize this using:
+默认情况下，无障碍遍历遵循视图树顺序。应用程序可以使用以下方法自定义此顺序：
 
 ```java
 // Set explicit traversal order
@@ -2281,14 +1908,11 @@ viewA.setAccessibilityTraversalBefore(R.id.viewB);
 viewB.setAccessibilityTraversalAfter(R.id.viewA);
 ```
 
-Or by using `android:accessibilityTraversalBefore` and
-`android:accessibilityTraversalAfter` attributes in layout XML.
+或者通过布局 XML 中的 `android:accessibilityTraversalBefore` 和 `android:accessibilityTraversalAfter` 属性。
 
 ### 46.7.9 importantForAccessibility
 
-Not every View should be individually focusable by accessibility services. The
-`importantForAccessibility` property controls whether a View appears in the
-accessibility tree:
+并非每个视图都应被无障碍服务单独聚焦。`importantForAccessibility` 属性控制视图是否出现在无障碍树中：
 
 ```java
 // Values for importantForAccessibility
@@ -2298,64 +1922,48 @@ View.IMPORTANT_FOR_ACCESSIBILITY_NO               // Excluded
 View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS // Excluded with children
 ```
 
-The `AUTO` mode (default) uses heuristics: a View is considered important if
-it is focusable, clickable, long-clickable, or has a content description. The
-`NO_HIDE_DESCENDANTS` option is useful for container views that should be
-treated as a single accessible unit -- for example, a card view where the
-entire card is clickable and individual children should not be independently
-focusable.
+`AUTO` 模式（默认）使用启发式规则：如果视图是可聚焦、可点击、可长按或具有内容描述，则认为该视图是重要的。`NO_HIDE_DESCENDANTS` 选项适用于应被视为单个可访问单元的容器视图——例如，整个卡片可点击且不应允许单独聚焦其各个子视图的卡片视图。
 
-### 46.7.10 Live Regions
+### 46.7.10 实时区域
 
-Live regions announce content changes without requiring focus. They are
-essential for dynamic content like timers, notification badges, and loading
-indicators:
+实时区域无需焦点即可播报内容变化。它们对于动态内容至关重要，例如计时器、通知徽章和加载指示器：
 
 ```java
 // Set a view as a live region
 view.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
 ```
 
-| Live Region Mode | Behavior |
-|-----------------|----------|
-| `NONE` | Changes are not announced (default) |
-| `POLITE` | Changes are announced when the screen reader is idle |
-| `ASSERTIVE` | Changes interrupt current speech to announce immediately |
+| 实时区域模式 | 行为 |
+|-------------|------|
+| `NONE` | 不播报变化（默认） |
+| `POLITE` | 在屏幕阅读器空闲时播报变化 |
+| `ASSERTIVE` | 中断当前语音以立即播报变化 |
 
-When a live region's content changes, a `TYPE_WINDOW_CONTENT_CHANGED` event is
-fired. The screen reader checks the live region mode and either queues the
-announcement (polite) or interrupts current speech (assertive).
+当实时区域的内容发生变化时，会触发 `TYPE_WINDOW_CONTENT_CHANGED` 事件。屏幕阅读器检查实时区域模式，并要么将播报放入队列（礼貌模式），要么中断当前语音（强硬模式）。
 
-### 46.7.11 Heading Navigation
+### 46.7.11 标题导航
 
-Views can be marked as headings to enable heading-level navigation, similar
-to heading navigation in web screen readers:
+视图可以标记为标题，以启用标题级别导航，类似于网络屏幕阅读器中的标题导航：
 
 ```java
 node.setHeading(true);
 ```
 
-When heading navigation is active in TalkBack, users can swipe up/down to
-jump between headings, enabling rapid navigation through long, structured
-content.
+当 TalkBack 中启用标题导航时，用户可以向上/向下滑动在标题之间跳转，从而实现对长结构化内容的快速导航。
 
-### 46.7.12 Pane Titles
+### 46.7.12 窗格标题
 
-Pane titles provide labels for major UI regions, announced when focus enters
-a new pane:
+窗格标题为主要 UI 区域提供标签，当焦点进入新窗格时播报：
 
 ```java
 view.setAccessibilityPaneTitle("Search results");
 ```
 
-When the content of a pane changes, the screen reader announces the pane
-title to give context. This is particularly useful for fragments, tabs, and
-other container-level navigation patterns.
+当窗格内容发生变化时，屏幕阅读器播报窗格标题以提供上下文。这对于片段、标签页和其他容器级别的导航模式尤其有用。
 
-### 46.7.13 The ExtraRenderingInfo API
+### 46.7.13 ExtraRenderingInfo API
 
-For views that render text, `AccessibilityNodeInfo.ExtraRenderingInfo` provides
-additional rendering details:
+对于渲染文本的视图，`AccessibilityNodeInfo.ExtraRenderingInfo` 提供了额外的渲染细节：
 
 ```java
 ExtraRenderingInfo info = node.getExtraRenderingInfo();
@@ -2366,34 +1974,24 @@ if (info != null) {
 }
 ```
 
-This enables accessibility services to detect small text, poor contrast
-ratios, and other visual accessibility issues beyond just missing labels.
+这使得无障碍服务能够检测小文本、低对比度以及其他超出缺失标签范围的视觉无障碍问题。
 
-The `AccessibilityNodeInfo` carries these relationships through
-`traversalBefore` and `traversalAfter` properties, allowing screen readers to
-navigate in the application's intended order rather than the default tree
-traversal order.
+`AccessibilityNodeInfo` 通过 `traversalBefore` 和 `traversalAfter` 属性携带这些关系，使屏幕阅读器能够按应用程序的预期顺序导航，而不是默认的树遍历顺序。
 
 ---
+## 46.8 触摸探索（Touch Exploration）
 
-## 46.8 Touch Exploration
+触摸探索是盲人和低视力用户通过触摸导航屏幕的机制。启用触摸探索后，触摸屏幕不会激活控件，而是描述控件。用户会收到关于手指下方元素的语音反馈，并通过双击激活元素。
 
-Touch exploration is the mechanism by which blind and low-vision users
-navigate the screen by touch. When touch exploration is enabled, touching
-the screen does not activate controls -- instead, it describes them. The user
-receives spoken feedback about whatever element is under their finger, and
-activates elements through double-tapping.
+### 46.8.1 TouchExplorer 类
 
-### 46.8.1 The TouchExplorer Class
-
-Touch exploration is implemented by:
+触摸探索由以下类实现：
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     gestures/TouchExplorer.java
 ```
 
-The class JavaDoc describes the interaction model:
-
+该类的 JavaDoc 描述了交互模型：
 ```
 1. One finger moving slow around performs touch exploration.
 2. One finger moving fast around performs gestures.
@@ -2407,12 +2005,9 @@ The class JavaDoc describes the interaction model:
    similar fashion as the click above.
 ```
 
-### 46.8.2 Touch State Machine
+### 46.8.2 触摸状态机（Touch State Machine）
 
-`TouchExplorer` implements an `EventStreamTransformation` that intercepts
-all touch events and re-interprets them. It works closely with `TouchState`,
-which tracks the current state:
-
+`TouchExplorer` 实现了一个 `EventStreamTransformation`，它拦截所有触摸事件并重新解释它们。它与 `TouchState` 紧密协作，后者跟踪当前状态：
 ```java
 // TouchState.java
 public static final int STATE_CLEAR = 0;
@@ -2439,31 +2034,25 @@ stateDiagram-v2
     STATE_TOUCH_EXPLORING --> STATE_GESTURE_DETECTING: Fast movement detected
 ```
 
-### 46.8.3 How Touch Exploration Transforms Events
+### 46.8.3 触摸探索如何转换事件
 
-When touch exploration is active, `TouchExplorer` transforms the event stream
-as follows:
+当触摸探索处于活动状态时，`TouchExplorer` 会按如下方式转换事件流：
 
-| User Action | Raw Event | Transformed Event |
+| 用户操作 | 原始事件 | 转换后事件 |
 |------------|-----------|-------------------|
-| Finger down | `ACTION_DOWN` | `ACTION_HOVER_ENTER` |
-| Finger moves slowly | `ACTION_MOVE` | `ACTION_HOVER_MOVE` |
-| Finger up | `ACTION_UP` | `ACTION_HOVER_EXIT` |
-| Double tap | Two `ACTION_DOWN`/`ACTION_UP` pairs | `ACTION_CLICK` on focused node |
-| Double tap and hold | `ACTION_DOWN`/hold | `ACTION_LONG_CLICK` on focused node |
-| Two-finger drag | Two-pointer `ACTION_MOVE` | `ACTION_SCROLL` on scrollable parent |
-| Swipe gesture | Fast `ACTION_MOVE` | Gesture event to service |
+| 手指按下 | `ACTION_DOWN` | `ACTION_HOVER_ENTER` |
+| 手指缓慢移动 | `ACTION_MOVE` | `ACTION_HOVER_MOVE` |
+| 手指抬起 | `ACTION_UP` | `ACTION_HOVER_EXIT` |
+| 双击 | 两次 `ACTION_DOWN`/`ACTION_UP` 对 | `ACTION_CLICK` 发送到焦点节点 |
+| 双击并长按 | `ACTION_DOWN`/长按 | `ACTION_LONG_CLICK` 发送到焦点节点 |
+| 双指拖拽 | 双指针 `ACTION_MOVE` | `ACTION_SCROLL` 发送到可滚动的父节点 |
+| 滑动手势 | 快速 `ACTION_MOVE` | 发送到服务的手势事件 |
 
-This transformation is the key insight: touch events are converted to hover
-events so that the accessibility service can announce what is under the finger
-without activating it.
+这种转换是关键：触摸事件被转换为悬停事件，以便无障碍服务可以宣布手指下方的内容，而无需激活它。
 
-### 46.8.4 Hover Events and Accessibility Focus
+### 46.8.4 悬停事件与无障碍焦点（Accessibility Focus）
 
-When the system sends `ACTION_HOVER_ENTER` to a View, the View gains
-**accessibility focus** (distinct from input focus). The currently
-accessibility-focused view is highlighted with a green rectangle (by default)
-and its content is spoken by the screen reader.
+当系统向视图发送 `ACTION_HOVER_ENTER` 时，该视图会获得**无障碍焦点**（区别于输入焦点）。当前获得无障碍焦点的视图默认会高亮显示为绿色矩形，其内容由屏幕阅读器朗读。
 
 ```mermaid
 sequenceDiagram
@@ -2484,10 +2073,9 @@ sequenceDiagram
     TE->>WM: ACTION_HOVER_EXIT
 ```
 
-### 46.8.5 The EventStreamTransformation Pipeline
+### 46.8.5 EventStreamTransformation 管道
 
-`TouchExplorer` is part of a chain of `EventStreamTransformation` objects
-installed in `AccessibilityInputFilter`:
+`TouchExplorer` 是安装在 `AccessibilityInputFilter` 中的 `EventStreamTransformation` 对象链的一部分：
 
 ```mermaid
 flowchart LR
@@ -2510,22 +2098,9 @@ flowchart LR
     AC --> Output["Input Pipeline"]
 ```
 
-Each transformation in the chain can consume, modify, or pass through events.
-`AccessibilityInputFilter` builds the per-display motion chain with
-`addFirstEventHandler` (`enableFeaturesForDisplay`), which prepends each enabled
-feature, so the order of `addFirstEventHandler` calls -- autoclick, touch
-exploration, generic-motion, magnification, then motion-event injection --
-reverses into a head-to-tail order of motion-event injection, then
-magnification gesture detection, then touch exploration, then autoclick. The
-order matters: magnification gestures are detected before touch exploration, so
-a triple-tap for magnification is not misinterpreted as a touch exploration
-gesture. Key-event handlers are installed separately on the default display by
-`enableDisplayIndependentFeatures`: `MouseKeysInterceptor` (new in 17),
-`KeyboardInterceptor`, and `MagnificationKeyHandler` each handle key events and
-do not feed into the motion chain.
+链中的每个转换都可以消费、修改或传递事件。`AccessibilityInputFilter` 通过 `addFirstEventHandler`（`enableFeaturesForDisplay`）构建每个显示器的运动链，该方法会在每个已启用功能之前进行前置添加。因此 `addFirstEventHandler` 的调用顺序——自动点击、触摸探索、通用运动、放大、然后是运动事件注入——反过来形成了从运动事件注入、放大手势检测、触摸探索、到自动点击的头到尾顺序。顺序很重要：放大手势在触摸探索之前被检测到，因此用于放大的三击不会被误认为是触摸探索手势。按键事件处理程序由 `enableDisplayIndependentFeatures` 单独安装在默认显示器上：`MouseKeysInterceptor`（在 Android 17 中新增）、`KeyboardInterceptor` 和 `MagnificationKeyHandler` 各自处理按键事件，不进入运动链。
 
-The chain is configured based on feature flags:
-
+该链基于特性标志进行配置：
 ```java
 // AccessibilityInputFilter.java
 static final int FLAG_FEATURE_MAGNIFICATION_SINGLE_FINGER_TRIPLE_TAP
@@ -2541,30 +2116,24 @@ static final int FLAG_SERVICE_HANDLES_DOUBLE_TAP   = 0x00000080;
 static final int FLAG_FEATURE_MOUSE_KEYS           = 0x00002000;
 ```
 
-The `FLAG_FEATURE_MOUSE_KEYS` bit drives the `MouseKeysInterceptor`
-(section 46.4.6). When set, `AccessibilityInputFilter` installs that
-transformation in the same chain as touch exploration and autoclick.
+`FLAG_FEATURE_MOUSE_KEYS` 位驱动 `MouseKeysInterceptor`（第 46.4.6 节）。当设置该标志时，`AccessibilityInputFilter` 会将该转换安装在与触摸探索和自动点击相同的链中。
 
-### 46.8.6 Gesture Detection
+### 46.8.6 手势检测
 
-`TouchExplorer` delegates gesture detection to `GestureManifold`:
-
+`TouchExplorer` 将手势检测委托给 `GestureManifold`：
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     gestures/GestureManifold.java
 ```
 
-`GestureManifold` registers a rich set of gesture matchers covering:
+`GestureManifold` 注册了一组丰富的手势匹配器，涵盖：
 
-- **Single-finger swipes**: Up, down, left, right, and L-shaped combinations
-  (e.g., up-then-left, right-then-down)
-- **Multi-finger taps**: 2-finger single/double/triple tap, 3-finger
-  single/double/triple tap, 4-finger taps
-- **Multi-finger swipes**: 2/3/4-finger swipes in all directions
-- **Tap-and-hold**: Single-finger double-tap-and-hold, multi-finger variants
+- **单指滑动**：上、下、左、右以及 L 形组合（例如，先上后左，先右后下）
+- **多指点击**：2指单击/双击/三击、3指单击/双击/三击、4指点击
+- **多指滑动**：所有方向的 2/3/4指滑动
+- **点击并长按**：单指双击并长按、多指变体
 
-The gesture constants reveal the full vocabulary:
-
+手势常量揭示了完整的词汇表：
 ```java
 // GestureManifold imports from AccessibilityService
 GESTURE_SWIPE_UP, GESTURE_SWIPE_DOWN,
@@ -2584,43 +2153,31 @@ GESTURE_4_FINGER_SINGLE_TAP, GESTURE_4_FINGER_DOUBLE_TAP,
 GESTURE_4_FINGER_TRIPLE_TAP, ...
 ```
 
-Each gesture matcher extends `GestureMatcher` and implements a state machine
-for detecting its specific gesture pattern.
+每个手势匹配器都扩展了 `GestureMatcher`，并实现了一个用于检测其特定手势模式的状态机。
 
-### 46.8.7 Edge Swipes
+### 46.8.7 边缘滑动
 
-`TouchExplorer` defines an edge region at the top and bottom of the screen:
-
+`TouchExplorer` 在屏幕的顶部和底部定义了一个边缘区域：
 ```java
 // TouchExplorer.java, line 101
 private static final float EDGE_SWIPE_HEIGHT_CM = 0.25f;
 ```
 
-Three-finger swipes starting from the bottom edge are treated differently,
-enabling system navigation gestures even during touch exploration.
+从底部边缘开始的三指滑动会被区别对待，即使在触摸探索期间也能启用系统导航手势。
 
-### 46.8.8 Dragging
+### 46.8.8 拖拽
 
-When two close fingers move in the same direction during touch exploration,
-`TouchExplorer` enters `STATE_DRAGGING`. This allows two-finger scrolling
-of lists and other scrollable content. The direction similarity is determined
-by a cosine threshold:
-
+当触摸探索期间两个靠近的手指朝相同方向移动时，`TouchExplorer` 会进入 `STATE_DRAGGING` 状态。这允许对列表和其他可滚动内容进行双指滚动。方向相似性由余弦阈值确定：
 ```java
 // TouchExplorer.java, line 94
 private static final float MAX_DRAGGING_ANGLE_COS = 0.525321989f; // cos(pi/4)
 ```
 
-If two pointers move with an angle greater than 45 degrees between their
-vectors, they are not considered a drag and the state transitions to
-`STATE_DELEGATING` instead.
+如果两个指针的向量之间的夹角大于 45 度，则不会被视为拖拽，状态会转为 `STATE_DELEGATING`。
 
-### 46.8.9 The SendHoverEnterAndMoveDelayed Pattern
+### 46.8.9 SendHoverEnterAndMoveDelayed 模式
 
-`TouchExplorer` uses delayed handler messages to distinguish between touch
-exploration and gestures. When a finger touches down, it does not immediately
-send a hover event. Instead, it starts a delayed message:
-
+`TouchExplorer` 使用延迟处理消息来区分触摸探索和手势。当手指按下时，它不会立即发送悬停事件，而是启动一条延迟消息：
 ```java
 // TouchExplorer.java (fields, line 124 onward)
 private final SendHoverEnterAndMoveDelayed mSendHoverEnterAndMoveDelayed;
@@ -2630,21 +2187,17 @@ private final SendAccessibilityEventDelayed mSendTouchInteractionEndDelayed;
 private final ExitGestureDetectionModeDelayed mExitGestureDetectionModeDelayed;
 ```
 
-The delay period (`mDetermineUserIntentTimeout`) allows the system to
-distinguish between:
+延迟时间（`mDetermineUserIntentTimeout`）让系统能够区分：
 
-- A finger placed for exploration (slow, deliberate placement)
-- A finger placed for a gesture (fast, directional movement)
-- A finger placed for a double-tap (quick tap-tap pattern)
+- 用于探索的手指（缓慢、有意的放置）
+- 用于手势的手指（快速、定向移动）
+- 用于双击的手指（快速的点击-点击模式）
 
-If the finger moves quickly before the timeout, the system transitions to
-gesture detection mode. If it stays still or moves slowly, hover events are
-sent and touch exploration begins.
+如果在超时前手指快速移动，系统会切换到手势检测模式。如果手指保持不动或缓慢移动，则会发送悬停事件并开始触摸探索。
 
-### 46.8.10 Accessibility Events During Touch Exploration
+### 46.8.10 触摸探索期间的无障碍事件
 
-Touch exploration generates a specific sequence of accessibility events:
-
+触摸探索会生成一系列特定的无障碍事件：
 ```mermaid
 sequenceDiagram
     participant TE as TouchExplorer
@@ -2662,66 +2215,44 @@ sequenceDiagram
     TE->>AMS: TYPE_TOUCH_INTERACTION_END
 ```
 
-These events bracket the exploration session, allowing services to track
-when exploration starts and ends. For example, a screen reader might clear
-its speech queue when a new exploration session starts.
+这些事件标定了探索会话的范围，允许服务跟踪探索开始和结束的时间。例如，屏幕阅读器可能会在开始新的探索会话时清空其语音队列。
 
-### 46.8.11 Gesture Detection Timeout
+### 46.8.11 手势检测超时
 
-If no gesture is detected within 2 seconds, the gesture detection state exits
-automatically:
-
+如果在 2 秒内未检测到手势，手势检测状态会自动退出：
 ```java
 // TouchExplorer.java, line 97
 private static final int EXIT_GESTURE_DETECTION_TIMEOUT = 2000;
 ```
 
-This prevents the system from remaining in gesture detection mode indefinitely
-if the user's movement does not match any recognized gesture pattern.
+这可以防止系统在用户的移动不匹配任何识别的手势模式时无限期地停留在手势检测模式。
 
-### 46.8.12 The ReceivedPointerTracker
+### 46.8.12 ReceivedPointerTracker
 
-The `ReceivedPointerTracker` (an inner class of `TouchState`) tracks the state
-of all received pointers:
-
+`ReceivedPointerTracker`（`TouchState` 的内部类）跟踪所有已接收指针的状态：
 ```java
 // TouchState.java, line 44
 public static final int MAX_POINTER_COUNT = 32;
 public static final int ALL_POINTER_ID_BITS = 0xFFFFFFFF;
 ```
 
-It maintains a bitmask of active pointer IDs, the last received event for each
-pointer, and timing information used for gesture detection. The 32-pointer limit
-covers pointer IDs 0 through `MAX_POINTER_ID` (31, defined in the native input
-system at `frameworks/native/include/input/Input.h`), i.e. `MAX_POINTER_ID + 1`
-distinct IDs.
+它维护一个活动指针 ID 的位掩码、每个指针的最后接收事件以及用于手势检测的时间信息。32 指针限制覆盖了指针 ID 0 到 `MAX_POINTER_ID`（31，在原生输入系统 `frameworks/native/include/input/Input.h` 中定义），即 `MAX_POINTER_ID + 1` 个不同的 ID。
 
-### 46.8.13 Touch Exploration and Multi-Display
+### 46.8.13 触摸探索与多屏显示
 
-Touch exploration supports multi-display devices. Each display can have its
-own touch exploration state, and the `AccessibilityInputFilter` maintains
-per-display `TouchExplorer` instances. This means that on a device with
-multiple screens (such as an automotive device with a center console and
-rear-seat displays), touch exploration operates independently on each display.
+触摸探索支持多屏显示设备。每个显示器可以拥有自己的触摸探索状态，`AccessibilityInputFilter` 会维护每个显示器的 `TouchExplorer` 实例。这意味着在具有多个屏幕的设备上（例如，带有中控台和后座显示屏的汽车设备），触摸探索在每个显示器上独立运行。
+## 46.9 无障碍快捷方式（Accessibility Shortcuts）
 
----
-
-## 46.9 Accessibility Shortcuts
-
-Android provides multiple shortcut mechanisms for quickly activating
-accessibility features. These shortcuts are managed by the
-`AccessibilityShortcutController`:
+Android 提供了多种快捷方式机制，用于快速启动无障碍功能。这些快捷方式由 `AccessibilityShortcutController`（无障碍快捷方式控制器）管理：
 
 ```
 frameworks/base/core/java/com/android/internal/accessibility/
     AccessibilityShortcutController.java
 ```
 
-### 46.9.1 Shortcut Types
+### 46.9.1 快捷方式类型
 
-The shortcut types are defined as a bitmask `@IntDef` named `UserShortcutType`.
-In Android 17 the set grew to eight active types, and the numeric values are
-not contiguous (some bit positions were retired as the design evolved):
+快捷方式类型以位掩码 `@IntDef` 的形式定义，名为 `UserShortcutType`。在 Android 17 中，该集合扩展为八种活跃类型，数值不再连续（某些位位置因设计演进而被弃用）：
 
 ```java
 // ShortcutConstants.java -- UserShortcutType
@@ -2738,11 +2269,7 @@ int ALL = SOFTWARE | HARDWARE | TRIPLETAP | QUICK_SETTINGS | GESTURE
         | KEY_GESTURE | TOP_ROW_KEY | QUICK_ACCESS;
 ```
 
-Two of these, `TOP_ROW_KEY` and `QUICK_ACCESS`, are new in Android 17. The
-older `TWOFINGER_DOUBLETAP` bit that appeared in earlier drafts is gone; the
-two-finger gesture activation now folds into `GESTURE`. The top-row key
-corresponds to a dedicated accessibility key on the keyboard's function row
-(see section 46.10).
+其中两种类型 `TOP_ROW_KEY` 和 `QUICK_ACCESS` 是 Android 17 新增的。早期草案中出现的旧版 `TWOFINGER_DOUBLETAP` 位已移除；双指手势激活现已合并到 `GESTURE` 中。顶行键对应键盘功能行上的专用无障碍键（参见第 46.10 节）。
 
 ```mermaid
 graph TB
@@ -2765,25 +2292,19 @@ graph TB
     KG --> Target6["Select to Speak"]
 ```
 
-### 46.9.2 The Hardware Shortcut (Volume Keys)
+### 46.9.2 硬件快捷方式（音量键）
 
-The hardware shortcut is triggered by pressing and holding both volume up and
-volume down keys simultaneously for approximately 3 seconds. This is
-configured through:
+硬件快捷方式通过同时按住音量增大键和音量减小键约 3 秒来触发。其配置方式如下：
 
 ```
 Settings.Secure.ACCESSIBILITY_SHORTCUT_TARGET_SERVICE
 ```
 
-The shortcut is handled in the input pipeline by
-`AccessibilityShortcutController`, which registers a `ContentObserver` on the
-settings value to track the assigned target service.
+该快捷方式在输入管道中由 `AccessibilityShortcutController` 处理，该控制器在设置值上注册一个 `ContentObserver`，以跟踪指定的目标服务。
 
-### 46.9.3 The Software Shortcut (Accessibility Button)
+### 46.9.3 软件快捷方式（无障碍按钮）
 
-The accessibility button appears either as an icon in the navigation bar (in
-3-button navigation mode) or as a floating action button (in gesture
-navigation mode). Its mode is controlled by:
+无障碍按钮以两种形式出现：在导航栏中作为图标（三按钮导航模式），或作为浮动操作按钮（手势导航模式）。其模式由以下设置控制：
 
 ```java
 // Settings.Secure
@@ -2792,17 +2313,15 @@ ACCESSIBILITY_BUTTON_MODE_FLOATING_MENU   // Floating button
 ACCESSIBILITY_BUTTON_MODE_GESTURE         // Two-finger swipe up
 ```
 
-When tapped, the button activates the assigned accessibility feature. If
-multiple features are assigned, a chooser dialog appears:
+点击该按钮会激活指定的无障碍功能。如果指定了多个功能，则会显示一个选择器对话框：
 
 ```
 com.android.internal.accessibility.dialog.AccessibilityButtonChooserActivity
 ```
 
-### 46.9.4 Framework Feature Shortcuts
+### 46.9.4 框架功能快捷方式
 
-Several framework features can be assigned to shortcuts without requiring an
-accessibility service:
+一些框架功能可以分配给快捷方式，而无需无障碍服务：
 
 ```java
 // AccessibilityShortcutController.java
@@ -2824,14 +2343,11 @@ public static final ComponentName MOUSE_KEYS_COMPONENT_NAME =
     new ComponentName("com.android.server.accessibility", "MouseKeys");
 ```
 
-These are pseudo-component-names that AMS recognizes and handles internally
-rather than binding to an external service.
+这些是伪组件名称，AMS 会识别并内部处理它们，而不是绑定到外部服务。
 
-### 46.9.5 Quick Settings Tiles
+### 46.9.5 快捷设置磁贴
 
-Accessibility features can expose Quick Settings tiles, allowing one-tap
-activation from the notification shade. The tile component names follow a
-parallel naming convention:
+无障碍功能可以公开快捷设置磁贴，允许从通知面板一键激活。磁贴组件名称遵循并行命名约定：
 
 ```java
 public static final ComponentName COLOR_INVERSION_TILE_COMPONENT_NAME =
@@ -2842,12 +2358,9 @@ public static final ComponentName HEARING_AIDS_TILE_COMPONENT_NAME =
     new ComponentName("com.android.server.accessibility", "HearingDevicesTile");
 ```
 
-### 46.9.6 Keyboard Gesture Shortcuts
+### 46.9.6 键盘手势快捷方式
 
-Modern Android supports keyboard-based accessibility activation through
-key gesture events, registered with `InputManager` in AMS `init()`
-(section 46.2.4). By Android 17 several of these have shipped and are no
-longer flag-gated. The remaining flags gate newer additions:
+现代 Android 通过键盘手势事件支持基于键盘的无障碍激活，这些事件在 AMS 的 `init()` 方法中通过 `InputManager` 注册（第 46.2.4 节）。到 Android 17 为止，其中一些已经发布，不再受标志控制。剩余的标志用于控制较新的添加：
 
 ```java
 // AccessibilityManagerService.java imports
@@ -2857,20 +2370,11 @@ import static com.android.hardware.input.Flags.enableTalkbackKeyGestures;
 // gate the color-inversion key gesture and the top-row accessibility key.
 ```
 
-The `enableTalkbackAndMagnifierKeyGestures` and `enableVoiceAccessKeyGestures`
-flags used in earlier releases were removed once toggling magnification and
-Voice Access by keyboard became unconditional. These gestures let users with
-physical keyboards (including external keyboards connected to tablets) toggle
-TalkBack, magnification, Select to Speak, Voice Access, and color inversion
-without touching the screen.
+之前版本中使用的 `enableTalkbackAndMagnifierKeyGestures` 和 `enableVoiceAccessKeyGestures` 标志已移除，因为通过键盘切换放大和语音访问功能已成为无条件操作。这些手势允许使用物理键盘（包括连接到平板的外接键盘）的用户在不触摸屏幕的情况下切换 TalkBack、放大、选择朗读、语音访问和色彩反转功能。
 
-### 46.9.7 Shortcut Configuration and Persistence
+### 46.9.7 快捷方式的配置与持久化
 
-Each shortcut type maintains its target assignments in `Settings.Secure`.
-The `GENERAL_SHORTCUT_SETTINGS` list in `ShortcutConstants` enumerates them,
-and Android 17 added three keys (`ACCESSIBILITY_TOP_ROW_KEY_TARGETS`,
-`ACCESSIBILITY_QUICK_ACCESS_TARGETS`, and `ACCESSIBILITY_KEY_GESTURE_TARGETS`)
-to match the new shortcut types:
+每种快捷方式类型在 `Settings.Secure` 中维护其目标分配。`ShortcutConstants` 中的 `GENERAL_SHORTCUT_SETTINGS` 列表列举了这些设置，Android 17 新增了三个键（`ACCESSIBILITY_TOP_ROW_KEY_TARGETS`、`ACCESSIBILITY_QUICK_ACCESS_TARGETS` 和 `ACCESSIBILITY_KEY_GESTURE_TARGETS`），以匹配新的快捷方式类型：
 
 ```
 Settings.Secure.ACCESSIBILITY_BUTTON_TARGETS          // Software shortcut
@@ -2883,13 +2387,11 @@ Settings.Secure.ACCESSIBILITY_QUICK_ACCESS_TARGETS    // Quick access (new in 17
 Settings.Secure.ACCESSIBILITY_KEY_GESTURE_TARGETS     // Key gesture (new in 17)
 ```
 
-The `AccessibilityUserState` class tracks the complete mapping of shortcut
-types to target services per user, and `ShortcutUtils` provides helper
-methods for reading and writing these assignments.
+`AccessibilityUserState` 类跟踪每个用户的快捷方式类型到目标服务的完整映射，`ShortcutUtils` 提供了读取和写入这些分配的辅助方法。
 
-### 46.9.8 Shortcut Activation Flow
+### 46.9.8 快捷方式激活流程
 
-When a shortcut is activated, the following flow executes:
+当快捷方式被激活时，执行以下流程：
 
 ```mermaid
 flowchart TD
@@ -2917,24 +2419,20 @@ flowchart TD
     Q -->|No| S[Launch activity]
 ```
 
-### 46.9.9 The Accessibility Button Chooser
+### 46.9.9 无障碍按钮选择器
 
-When multiple services are assigned to the software shortcut, tapping the
-accessibility button shows a chooser:
+当多个服务分配给软件快捷方式时，点击无障碍按钮会显示一个选择器：
 
 ```
 com.android.internal.accessibility.dialog.AccessibilityButtonChooserActivity
 com.android.internal.accessibility.dialog.AccessibilityShortcutChooserActivity
 ```
 
-The chooser displays all assigned targets with their icons and labels. It also
-provides an "Edit shortcuts" option that links directly to the accessibility
-shortcut settings. The dialog is shown as a `TYPE_KEYGUARD_DIALOG` window
-type, ensuring it appears above other content but below system dialogs.
+选择器显示所有已分配的目标及其图标和标签。它还提供了一个“编辑快捷方式”选项，可直接链接到无障碍快捷方式设置。该对话框以 `TYPE_KEYGUARD_DIALOG` 窗口类型显示，确保显示在其他内容之上但位于系统对话框之下。
 
-### 46.9.10 Shortcut State Logging
+### 46.9.10 快捷方式状态记录
 
-Shortcut activations are tracked through logging metrics for usage analysis:
+快捷方式的激活通过日志指标进行跟踪，用于使用情况分析：
 
 ```java
 // AccessibilityManagerService.java
@@ -2944,88 +2442,62 @@ static final String METRIC_ID_QS_SHORTCUT_REMOVE =
     "accessibility.value_qs_shortcut_remove";
 ```
 
-The `AccessibilityStatsLogUtils.logAccessibilityShortcutActivated()` method
-records each shortcut activation with the shortcut type, target service, and
-timestamp. This data helps the Android team understand which shortcuts are
-most used and guide future UX improvements.
+`AccessibilityStatsLogUtils.logAccessibilityShortcutActivated()` 方法记录每次快捷方式激活，包括快捷方式类型、目标服务和时间戳。这些数据有助于 Android 团队了解哪些快捷方式使用最多，并指导未来的用户体验改进。
 
-### 46.9.11 Hearing Aids Integration
+### 46.9.11 助听设备集成
 
-The accessibility shortcut system includes special handling for hearing
-devices:
+无障碍快捷方式系统包含对助听设备的特殊处理：
 
 ```java
 public static final ComponentName ACCESSIBILITY_HEARING_AIDS_COMPONENT_NAME =
     new ComponentName("com.android.server.accessibility", "HearingAids");
 ```
 
-When the hearing aids shortcut is activated, it launches a dedicated hearing
-devices dialog:
+当助听设备快捷方式被激活时，会启动一个专用的助听设备对话框：
 
 ```java
 static final String ACTION_LAUNCH_HEARING_DEVICES_DIALOG =
     "com.android.systemui.action.LAUNCH_HEARING_DEVICES_DIALOG";
 ```
 
-This allows users with hearing aids to quickly access their device settings,
-volume adjustments, and routing preferences without navigating through the
-full settings hierarchy.
+这允许使用助听设备的用户快速访问其设备设置、音量调整和路径偏好，而无需浏览完整的设置层级。
 
-In Android 17 the hearing-device story gained a small but useful piece of
-glue: a `HearingDevicePhoneCallNotificationController` that AMS constructs when
-the `hearingDevicesInputRoutingControl` settings-lib flag is set, and starts
-listening for call state in `init()`:
+在 Android 17 中，助听设备相关功能增加了一个虽小但有用的粘合剂：当 `hearingDevicesInputRoutingControl` 设置库标志启用时，AMS 会构造一个 `HearingDevicePhoneCallNotificationController`，并在 `init()` 中开始监听通话状态：
 
 ```
 frameworks/base/services/accessibility/java/com/android/server/accessibility/
     HearingDevicePhoneCallNotificationController.java
 ```
 
-It surfaces a notification during phone calls so a hearing-aid user can route
-the call audio to (or away from) their hearing devices without digging through
-settings mid-call.
+它在通话期间显示一个通知，以便助听设备用户无需在通话过程中翻阅设置，即可将通话音频路由到助听设备（或从助听设备移除）。
+## 46.10 键盘按键手势与顶行无障碍键
 
-## 46.10 Keyboard Key Gestures and the Top-Row Accessibility Key
+Android 17 显著完善了从早期版本开始发展的键盘驱动无障碍功能。两个变化发生了：许多以前由功能标记控制的按键手势现在变为始终开启，并且引入了一种新的专用**顶行无障碍键**快捷键类型，用于在功能行上配备物理无障碍键的键盘。
 
-Android 17 substantially matures the keyboard-driven accessibility story that
-began in earlier releases. Two things changed: a number of key gestures that
-used to be feature-flagged became always-on, and a new dedicated
-**top-row accessibility key** shortcut type was introduced for keyboards that
-ship a physical accessibility key on the function row.
+### 46.10.1 AMS 注册的按键手势
 
-### 46.10.1 Key Gestures Registered by AMS
+如第 46.2.4 节所示，AMS 在 `init()` 中构建了一个 `KeyGestureEvent` 类型列表，并将其注册到 `InputManager` 中。在 Android 17 中，注册的集合为：
 
-As shown in section 46.2.4, AMS builds a list of `KeyGestureEvent` types in
-`init()` and registers them with `InputManager`. In Android 17 the registered
-set is:
-
-| Key gesture | Gated by |
+| 按键手势 | 控制条件 |
 |-------------|----------|
 | `KEY_GESTURE_TYPE_TOGGLE_DISPLAY_COLOR_INVERSION` | `enableColorInversionKeyGestures()` |
 | `KEY_GESTURE_TYPE_ACTIVATE_SELECT_TO_SPEAK` | `enableSelectToSpeakKeyGestures()` |
-| `KEY_GESTURE_TYPE_TOGGLE_MAGNIFICATION` | always registered |
+| `KEY_GESTURE_TYPE_TOGGLE_MAGNIFICATION` | 始终注册 |
 | `KEY_GESTURE_TYPE_TOGGLE_SCREEN_READER` | `enableTalkbackKeyGestures()` |
-| `KEY_GESTURE_TYPE_TOGGLE_VOICE_ACCESS` | always registered |
+| `KEY_GESTURE_TYPE_TOGGLE_VOICE_ACCESS` | 始终注册 |
 | `KEY_GESTURE_TYPE_TOGGLE_TOP_ROW_ACCESSIBILITY_KEY` | `enableA11yTopRowShortcut()` |
 
-The constants live in:
+常量位于：
 
 ```
 frameworks/base/core/java/android/hardware/input/KeyGestureEvent.java
 ```
 
-where `KEY_GESTURE_TYPE_TOGGLE_TOP_ROW_ACCESSIBILITY_KEY` is value 88. When the
-input subsystem detects one of these gestures, it calls back into AMS's
-`mKeyGestureEventHandler`, which dispatches to the matching feature.
+其中 `KEY_GESTURE_TYPE_TOGGLE_TOP_ROW_ACCESSIBILITY_KEY` 的值为 88。当输入子系统检测到这些手势之一时，它会回调 AMS 的 `mKeyGestureEventHandler`，该处理器将事件分派到匹配的功能。
 
-### 46.10.2 The Top-Row Accessibility Key
+### 46.10.2 顶行无障碍键
 
-Some keyboards expose a dedicated accessibility key in the function (top) row.
-Android 17 models this as its own shortcut type, `UserShortcutType.TOP_ROW_KEY`
-(value `1 << 7`, section 46.9.1), with its own persisted target list in
-`Settings.Secure.ACCESSIBILITY_TOP_ROW_KEY_TARGETS`. When the key is pressed,
-the input pipeline raises `KEY_GESTURE_TYPE_TOGGLE_TOP_ROW_ACCESSIBILITY_KEY`,
-and AMS routes it to the generic shortcut activation path:
+某些键盘在功能（顶）行上提供了一个专用的无障碍键。Android 17 将其建模为独立的快捷键类型 `UserShortcutType.TOP_ROW_KEY`（值 `1 << 7`，第 46.9.1 节），并在 `Settings.Secure.ACCESSIBILITY_TOP_ROW_KEY_TARGETS` 中拥有其持久的目标列表。当按下该键时，输入管道会触发 `KEY_GESTURE_TYPE_TOGGLE_TOP_ROW_ACCESSIBILITY_KEY`，AMS 将其路由到通用的快捷键激活路径：
 
 ```java
 // AccessibilityManagerService.java, line 822
@@ -3037,11 +2509,7 @@ if (gestureType
 }
 ```
 
-The whole feature is gated by `android.view.accessibility.Flags`
-`enableA11yTopRowShortcut()`. When that flag is off, AMS skips both the gesture
-registration and the per-user reads/writes of the top-row target list
-(`AccessibilityManagerService.java`, lines 711, 3786, and 4065), so a device
-that does not ship the key sees no behavioral change.
+整个功能由 `android.view.accessibility.Flags` 的 `enableA11yTopRowShortcut()` 控制。当该标志关闭时，AMS 会跳过手势注册以及针对每个用户的顶行目标列表读写（`AccessibilityManagerService.java`，第 711、3786 和 4065 行），因此未配备该键的设备不会看到任何行为变化。
 
 ```mermaid
 flowchart TD
@@ -3054,28 +2522,16 @@ flowchart TD
     E -->|"None"| H["No-op"]
 ```
 
-### 46.10.3 The Quick-Access Shortcut Type
+### 46.10.3 快速访问快捷键类型
 
-Alongside the top-row key, Android 17 adds `UserShortcutType.QUICK_ACCESS`
-(value `1 << 8`), persisted in
-`Settings.Secure.ACCESSIBILITY_QUICK_ACCESS_TARGETS`. AMS reads and writes its
-targets through the same `readAccessibilityShortcutTargetsLocked` /
-`updateAccessibilityShortcutTargetsLocked` machinery used by every other
-shortcut type (`AccessibilityManagerService.java`, lines 3790 and 3923),
-keeping the shortcut model uniform as new entry points are added.
+与顶行键一起，Android 17 添加了 `UserShortcutType.QUICK_ACCESS`（值 `1 << 8`），持久化存储在 `Settings.Secure.ACCESSIBILITY_QUICK_ACCESS_TARGETS` 中。AMS 通过与其他快捷键类型相同的 `readAccessibilityShortcutTargetsLocked` / `updateAccessibilityShortcutTargetsLocked` 机制读写其目标（`AccessibilityManagerService.java`，第 3790 和 3923 行），从而在添加新入口点时保持快捷键模型的一致性。
+## 46.11 鼠标键与虚拟指针控制
 
-## 46.11 Mouse Keys and Virtual Pointer Control
+第 46.4.6 节介绍了 `MouseKeysInterceptor`。Android 17 以两种重要方式对其进行了重写，这两种方式都值得特别说明，因为它们改变了该功能与平台其余部分的集成方式。
 
-Section 46.4.6 introduced `MouseKeysInterceptor`. Android 17 reworks it in two
-important ways, both worth calling out because they change how the feature
-integrates with the rest of the platform.
+### 46.11.1 通过 VirtualMouse 驱动光标
 
-### 46.11.1 Driving the Cursor Through VirtualMouse
-
-In earlier releases, mouse-keys motion was produced by a bespoke handler. In
-Android 17 that handler (`MouseEventHandler`) was deleted, and the interceptor
-instead owns an `android.hardware.input.VirtualMouse` -- the same virtual-input
-device abstraction used for virtual displays:
+在早期版本中，鼠标键的移动由自定义处理器（bespoke handler）产生。在 Android 17 中，该处理器（`MouseEventHandler`）已被删除，取而代之的是拦截器拥有一个 `android.hardware.input.VirtualMouse` —— 与虚拟显示（virtual displays）使用的虚拟输入设备抽象相同：
 
 ```java
 // MouseKeysInterceptor.java
@@ -3085,18 +2541,11 @@ import android.hardware.input.VirtualMouseRelativeEvent;
 import android.hardware.input.VirtualMouseScrollEvent;
 ```
 
-A fresh `VirtualMouse` is created whenever the mouse-keys feature is turned on
-in Settings and is given a unique device name. Sending relative-motion, button,
-and scroll events through it means the synthesized pointer flows through the
-standard input path and is indistinguishable, downstream, from a real mouse --
-which fixes a class of bugs where the bespoke path diverged from real-mouse
-behavior.
+每当在「设置（Settings）」中启用鼠标键功能时，就会创建一个新的 `VirtualMouse`，并为其赋予唯一的设备名称。通过它发送相对移动、按键和滚动事件，意味着合成的指针流经标准输入路径，在下游与真实的鼠标无异——这修复了一类因自定义路径偏离真实鼠标行为而引发的 bug。
 
-### 46.11.2 Numpad Keys Require Num Lock
+### 46.11.2 数字小键盘按键需要 Num Lock
 
-The interceptor accepts both a primary key layout and the numeric keypad. The
-numpad mapping is conditional on Num Lock being engaged, so that numpad keys
-keep their normal digit-entry behavior when Num Lock is off:
+拦截器接受主键布局（primary key layout）和数字小键盘。数字小键盘的映射取决于是否启用了 Num Lock，这样当 Num Lock 关闭时，数字小键盘按键保持正常的数字输入行为：
 
 ```java
 // MouseKeysInterceptor.java, lines 716-718
@@ -3107,33 +2556,18 @@ if (keyCode == mouseKeyEvent.getNumpadKeyCode(inputDevice) && !isNumLockOn) {
 }
 ```
 
-A per-device capability cache (`mDeviceNumpadCapabilityCache`) records whether
-each connected keyboard has the full set of numpad keys, so the numpad mapping
-is only offered on keyboards that actually have a numeric keypad.
+一个按设备区分的功能缓存（`mDeviceNumpadCapabilityCache`）记录了每个已连接键盘是否拥有完整的数字小键盘按键集，因此数字小键盘映射仅在那些实际拥有数字小键盘的键盘上提供。
+## 46.12 无障碍服务的高级保护模式
 
-## 46.12 Advanced Protection Mode for Accessibility Services
+Android 17 中最具安全性的无障碍变化，是无障碍框架与 **高级保护模式（Advanced Protection Mode, APM，在源代码中也写作 AAPM）** 的集成。高级保护模式是一种设备级的高安全态势；当用户开启它时，一组已注册的“特性（features）”会收紧各个子系统。其中一个特性 `FEATURE_ID_RESTRICT_NON_TOOL_A11Y_SERVICES` 会限制哪些无障碍服务可以运行。
 
-The most security-significant accessibility change in Android 17 is the
-integration of the accessibility framework with **Advanced Protection Mode**
-(APM, also written AAPM in the source). Advanced Protection Mode is a
-device-wide high-security posture; when the user turns it on, a set of
-registered "features" tighten various subsystems. One of those features,
-`FEATURE_ID_RESTRICT_NON_TOOL_A11Y_SERVICES`, restricts which accessibility
-services may run.
+### 46.12.1 为何要限制无障碍服务
 
-### 46.12.1 Why Restrict Accessibility Services
+无障碍服务是用户在 Android 上可授予的最强大的权限之一：它们可以读取屏幕内容、观察输入并注入操作。正是这种能力被恶意软件所滥用。高级保护模式通过只允许那些真正声明自己是无障碍工具（在其元数据中设置 `isAccessibilityTool="true"`）的服务运行，并关闭所有其他服务，来应对这一问题。
 
-Accessibility services are among the most powerful things a user can grant on
-Android: they can read screen content, observe input, and inject actions. That
-power is exactly what malware abuses. Advanced Protection Mode addresses this
-by allowing only services that genuinely declare themselves as accessibility
-tools (`isAccessibilityTool="true"` in their metadata) to run, shutting down
-everything else.
+### 46.12.2 特性注册
 
-### 46.12.2 The Feature Registration
-
-A small provider exposes the accessibility feature to the Advanced Protection
-service:
+一个小的提供者（provider）向高级保护服务暴露无障碍特性：
 
 ```
 frameworks/base/services/core/java/com/android/server/accessibility/
@@ -3150,15 +2584,11 @@ public class AccessibilityServiceAdvancedProtectionProvider
 }
 ```
 
-`FEATURE_ID_RESTRICT_NON_TOOL_A11Y_SERVICES` is defined as id `6` in
-`frameworks/base/core/java/android/security/advancedprotection/AdvancedProtectionManager.java`.
+`FEATURE_ID_RESTRICT_NON_TOOL_A11Y_SERVICES` 在 `frameworks/base/core/java/android/security/advancedprotection/AdvancedProtectionManager.java` 中定义为 id `6`。
 
-### 46.12.3 How AMS Wires Itself In
+### 46.12.3 AMS 如何接入自身
 
-AMS registers for APM state changes at boot, but only after
-`PHASE_BOOT_COMPLETED` (so that the Device Policy and Advanced Protection
-services are available) and only when the `extendAapmToA11yServices()` flag is
-set:
+AMS 在启动时注册以监听 APM 状态变化，但仅在 `PHASE_BOOT_COMPLETED` 之后（这样设备政策和高级保护服务才可用）且 `extendAapmToA11yServices()` 标志被设置时才进行：
 
 ```java
 // AccessibilityManagerService.java, line 1021
@@ -3177,12 +2607,9 @@ if (phase == SystemService.PHASE_BOOT_COMPLETED) {
 }
 ```
 
-### 46.12.4 Enforcement via a Global User Restriction
+### 46.12.4 通过全局用户限制强制执行
 
-When APM toggles, `handleAdvancedProtectionModeStateChanged()` translates the
-feature state into a global Device Policy user restriction,
-`UserManager.DISALLOW_NON_TOOL_ACCESSIBILITY_SERVICE` (string value
-`"no_non_tool_accessibility_service"`):
+当 APM 状态切换时，`handleAdvancedProtectionModeStateChanged()` 将特性状态转换为设备策略全局用户限制 `UserManager.DISALLOW_NON_TOOL_ACCESSIBILITY_SERVICE`（字符串值为 `"no_non_tool_accessibility_service"`）：
 
 ```java
 // AccessibilityManagerService.java, line 1415
@@ -3202,14 +2629,11 @@ void handleAdvancedProtectionModeStateChanged(
 }
 ```
 
-Routing through a Device Policy restriction (rather than a bespoke check) lets
-the rest of the framework treat APM-driven blocking the same way it already
-treats enterprise-managed accessibility allowlists.
+通过设备策略限制（而非自定义检查）来路由，使得框架的其余部分能够像对待企业管理的无障碍许可名单一样，处理 APM 驱动的阻止。
 
-### 46.12.5 Computing the Permitted Set
+### 46.12.5 计算允许运行的集合
 
-The actual decision about which services may run lives in
-`getPermittedAccessibilityServicePackages()`. Its precedence rules are precise:
+决定哪些服务可以运行的实际决策位于 `getPermittedAccessibilityServicePackages()` 中。其优先级规则十分精确：
 
 ```java
 // AccessibilityManagerService.java, line 7486
@@ -3242,17 +2666,11 @@ flowchart TD
     D -->|Yes| S["Strict APM: only packages with a tool service"]
 ```
 
-The key precedence: an explicit **enterprise admin allowlist wins over APM**.
-Only when there is no admin allowlist and APM is active does AMS switch to
-`getPermittedServicesStrictApm()`, which scans installed services and permits
-only packages that contain at least one service marked as an accessibility
-tool, filtering out everything that declares itself a non-tool service.
+关键优先级：**显式的企业管理员许可名单优先于 APM**。只有当没有管理员许可名单且 APM 处于活动状态时，AMS 才会切换到 `getPermittedServicesStrictApm()`，该方法扫描已安装的服务，只允许包含至少一个标记为无障碍工具的服务包，过滤掉所有声明为非工具的服务。
 
-### 46.12.6 Logging Before Enforcement
+### 46.12.6 强制执行前的日志记录
 
-`AdvancedProtectionService` logs how many services and shortcuts *would* be
-disabled before APM actually flips on, so the platform can understand the
-impact. AMS exposes the counts through:
+`AdvancedProtectionService` 会记录在 APM 实际开启之前 *将会* 被禁用的服务和快捷方式数量，以便平台了解影响范围。AMS 通过以下方式暴露计数：
 
 ```java
 // AccessibilityManagerService.java, line 1365
@@ -3260,29 +2678,14 @@ AccessibilityManagerInternal.AccessibilityFeatureRestrictedCounts
         getA11yFeatureRestrictedCounts(int userId) { ... }
 ```
 
-This returns the number of currently enabled services and assigned shortcuts
-whose packages are not in the final permitted set, computed with the same
-legacy-versus-strict logic as the enforcement path.
+该方法返回当前已启用但其包不在最终允许集合中的服务数量和已分配的快捷方式数量，使用的计算逻辑与强制执行路径中的旧版-严格逻辑相同。
+## 46.13 取色器（EyeDropper）应用
 
-## 46.13 The EyeDropper App
+取色器（EyeDropper）（`packages/apps/EyeDropper/`，包名 `com.android.eyedropper`）是一个小型系统应用，允许用户选取屏幕上的单个像素，并将该像素的颜色返回给调用方。它是一个通用颜色选择器：任何应用都可以通过公开的 `OPEN_EYE_DROPPER` 意图（intent）调用它，并获取所选像素的 ARGB 值。其屏幕上的瞄准镜（reticle）具有无障碍（accessibility）渊源：尺寸和绘制方式改编自「无障碍扫描」（Accessibility Scanner）的颜色选择器（`res/values/dimens.xml` 注明了瞄准镜“复制自无障碍扫描颜色选择器”，而 `ui/touchscreen/TouchscreenReticle.kt` 引用了无障碍审核工具的选择器 UI）。这正是本章将其归入此范畴的缘由，但该意图本身是为任意调用方设计的，并非局限于某种低视力（low-vision）或色觉（color-vision）功能。
 
-EyeDropper (`packages/apps/EyeDropper/`, package `com.android.eyedropper`) is a
-small system app that lets the user pick a single pixel on the display and
-returns that pixel's color to the caller. It is a general-purpose color picker:
-any app can invoke it through the public `OPEN_EYE_DROPPER` intent and get back the
-ARGB value of the chosen pixel. Its on-screen reticle has accessibility roots:
-the dimensions and drawing were adapted from the Accessibility Scanner color
-picker (`res/values/dimens.xml` notes the reticle is "copied from Accessibility
-Scanner Color Picker," and `ui/touchscreen/TouchscreenReticle.kt` cites the
-accessibility auditor's picker UI). That lineage is where it sits in this
-chapter, but the intent itself is framed for any caller, not tied to a specific
-low-vision or color-vision feature.
+### 46.13.1 功能与调用方式
 
-### 46.13.1 What It Does and How It Is Invoked
-
-The app exposes one activity, `MainActivity`, with an intent filter for
-`android.intent.action.OPEN_EYE_DROPPER`. The action and its result extra are
-declared in the framework so callers do not depend on the app package directly:
+该应用暴露了一个活动（Activity）`MainActivity`，其意图过滤器（intent filter）为 `android.intent.action.OPEN_EYE_DROPPER`。该动作及其结果附加信息（result extra）在框架（framework）中声明，因此调用方无需直接依赖应用包：
 
 ```java
 // frameworks/base/core/java/android/content/Intent.java:4754
@@ -3295,33 +2698,13 @@ public static final String ACTION_OPEN_EYE_DROPPER =
         "android.intent.action.OPEN_EYE_DROPPER";
 ```
 
-A caller starts the activity for a result; on selection the activity sets
-`RESULT_OK` with `Intent.EXTRA_COLOR` holding the ARGB integer, and on
-cancellation it sets `RESULT_CANCELED`
-(`MainActivity.sendColor`/`onAbort`). The action is gated by the
-`enable_eye_dropper_api` aconfig flag (`packages/apps/EyeDropper/flags/`), and
-the activity is themed transparent so it overlays whatever is on screen.
+调用方以启动活动并获取结果（startActivityForResult）的方式发起调用；选定颜色后，活动设置 `RESULT_OK`，并将 ARGB 整数值放入 `Intent.EXTRA_COLOR` 中；取消时则设置 `RESULT_CANCELED`（详见 `MainActivity.sendColor`/`onAbort`）。该动作受 `enable_eye_dropper_api` aconfig 标志（`packages/apps/EyeDropper/flags/`）控制，且活动主题为透明，因此可以覆盖在屏幕当前内容之上。
 
-### 46.13.2 How a Color Gets Picked
+### 46.13.2 颜色选取机制
 
-`MainActivity` does not draw the picker itself. On first window focus it
-captures a screenshot of every connected display and binds to
-`EyeDropperControllerService`, handing it the per-display screenshots through a
-local binder (`EyeDropperServiceConnection`). The capture goes through
-`IWindowManager.screenCapture` with both the secure-content and
-protected-content policies set to `REDACT`, so protected surfaces come back
-blacked out rather than readable (`util/ScreenCaptureHelper.kt`). The captured
-hardware bitmap is copied to a software `ARGB_8888` bitmap so individual pixels
-can be read with `getPixel()`.
+`MainActivity` 本身不绘制选择器。在首次窗口获得焦点时，它会截取每个已连接显示屏的屏幕截图，并绑定到 `EyeDropperControllerService`，通过本地 Binder（`EyeDropperServiceConnection`）将每个显示屏的截图传递给它。屏幕截图通过 `IWindowManager.screenCapture` 获取，其中安全内容（secure-content）和受保护内容（protected-content）策略均设为 `REDACT`，因此受保护的界面区域会以黑色遮盖而非可读形式返回（`util/ScreenCaptureHelper.kt`）。捕获到的硬件位图（hardware bitmap）会复制到软件 `ARGB_8888` 位图中，以便通过 `getPixel()` 读取单个像素。
 
-The service renders a transparent overlay per display and runs one of two input
-modes: a pointer/reticle mode for desktop windowing (cursor driven) and a
-touchscreen reticle mode (`ui/touchscreen/`). When the user commits a pixel, the
-overlay reports the coordinate, the service reads the color from that display's
-screenshot, removes every overlay, and the activity returns the color to the
-caller. Input-device or display changes, a configuration change, or the escape
-key route through the same abort path, so the request always ends in a result
-or a cancel.
+该服务为每个显示屏渲染一个透明覆盖层（overlay），并运行两种输入模式之一：针对桌面窗口系统的指针/瞄准镜模式（基于光标驱动）和触屏瞄准镜模式（`ui/touchscreen/`）。当用户确认选取一个像素时，覆盖层报告坐标，服务从对应显示屏的屏幕截图中读取颜色，移除所有覆盖层，然后活动将颜色返回给调用方。输入设备或显示变化、配置变更或按下 Escape 键都会触发相同的取消路径，因此请求始终以结果或取消状态结束。
 
 ```mermaid
 sequenceDiagram
@@ -3340,20 +2723,14 @@ sequenceDiagram
     MA-->>Caller: "RESULT_OK + EXTRA_COLOR (or RESULT_CANCELED)"
 ```
 
-The app holds three privileged permissions to do this work:
-`INTERNAL_SYSTEM_WINDOW` to add the overlay, `READ_FRAME_BUFFER` for the screen
-capture, and `INJECT_EVENTS` to read the cursor position
-(`AndroidManifest.xml`).
+该应用拥有三个特权权限（privileged permission）来完成这项工作：`INTERNAL_SYSTEM_WINDOW`（用于添加覆盖层）、`READ_FRAME_BUFFER`（用于屏幕截图）和 `INJECT_EVENTS`（用于读取光标位置）（`AndroidManifest.xml`）。
+## 46.14 动手实践
 
-## 46.14 Try It
+本节提供动手练习，用于探索无障碍框架。
 
-This section provides hands-on exercises for exploring the accessibility
-framework.
+### 46.14.1 练习：检查无障碍树
 
-### 46.14.1 Exercise: Inspect the Accessibility Tree
-
-Use `uiautomator` to dump the accessibility tree and compare it with the
-View hierarchy:
+使用 `uiautomator` 转储无障碍树，并与视图层级进行比较：
 
 ```bash
 # Dump the accessibility tree
@@ -3364,17 +2741,17 @@ adb pull /sdcard/a11y-tree.xml
 adb shell dumpsys accessibility
 ```
 
-Open `a11y-tree.xml` and identify:
+打开 `a11y-tree.xml`，并识别：
 
-1. Which views have `content-desc` attributes?
-2. Which views are marked `clickable="true"` but have no `content-desc`?
-3. Do any `ImageView` elements lack content descriptions?
+1. 哪些视图具有 `content-desc` 属性？
+2. 哪些视图标记为 `clickable="true"`，但没有 `content-desc`？
+3. 是否有任何 `ImageView` 元素缺少内容描述？
 
-### 46.14.2 Exercise: Write a Minimal AccessibilityService
+### 46.14.2 练习：编写一个最小化的无障碍服务
 
-Create a minimal accessibility service that logs all events to logcat:
+创建一个最小化的无障碍服务，将所有事件记录到 logcat：
 
-**Step 1: Create the service class.**
+**步骤 1：创建服务类。**
 
 ```java
 package com.example.a11ydemo;
@@ -3406,7 +2783,7 @@ public class LoggingAccessibilityService extends AccessibilityService {
 }
 ```
 
-**Step 2: Create the configuration XML (`res/xml/a11y_config.xml`).**
+**步骤 2：创建配置 XML（`res/xml/a11y_config.xml`）。**
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -3421,7 +2798,7 @@ public class LoggingAccessibilityService extends AccessibilityService {
     android:description="@string/a11y_service_description" />
 ```
 
-**Step 3: Declare in AndroidManifest.xml.**
+**步骤 3：在 AndroidManifest.xml 中声明。**
 
 ```xml
 <service
@@ -3438,66 +2815,55 @@ public class LoggingAccessibilityService extends AccessibilityService {
 </service>
 ```
 
-**Step 4: Enable the service** through Settings > Accessibility > Downloaded
-services, then observe logcat:
+**步骤 4：启用服务**，通过 设置 > 无障碍 > 已下载的服务，然后观察 logcat：
 
 ```bash
 adb logcat -s A11yDemo
 ```
 
-Navigate through any app and observe the event stream. Note the frequency
-of events and the information each carries.
+浏览任意应用并观察事件流。注意事件频率以及每个事件携带的信息。
 
-### 46.14.3 Exercise: Explore Touch Exploration State Transitions
+### 46.14.3 练习：探索触摸探索状态转换
 
-Enable TalkBack, then observe the touch exploration states by enabling debug
-logging:
+启用 TalkBack，然后通过启用调试日志来观察触摸探索状态：
 
 ```bash
 # Enable TouchExplorer debug logging
 adb shell setprop log.tag.TouchExplorer DEBUG
 ```
 
-Perform these interactions and observe the state transitions in logcat:
+执行以下交互操作，并在 logcat 中观察状态转换：
 
-1. **Single finger slow drag**: Touch and slowly move across the screen.
-   Observe hover events and accessibility focus changes.
+1. **单指慢速拖动**：触摸并缓慢在屏幕上移动。观察悬停事件和无障碍焦点变化。
 
-2. **Double tap**: Touch an element, then double-tap. Observe the click
-   action on the accessibility-focused node.
+2. **双击**：触摸一个元素，然后双击。观察无障碍焦点节点上的点击动作。
 
-3. **Two-finger drag**: Place two fingers and scroll. Observe the transition
-   to `STATE_DRAGGING`.
+3. **双指拖动**：放置两根手指并滚动。观察向 `STATE_DRAGGING` 的转换。
 
-4. **Swipe gestures**: Perform a right swipe to move to the next element,
-   then a left swipe to move to the previous element.
+4. **滑动手势**：向右滑动移动到下一个元素，然后向左滑动移动到上一个元素。
 
-5. **Two-finger triple-tap**: Observe the shortcut activation.
+5. **双指三击**：观察快捷方式激活。
 
-### 46.14.4 Exercise: Test Magnification Gestures
+### 46.14.4 练习：测试放大手势
 
-Enable magnification through Settings > Accessibility > Magnification.
+通过 设置 > 无障碍 > 放大 启用放大功能。
 
-1. **Triple-tap** anywhere on the screen. Observe the zoom animation and the
-   magnified state.
+1. **三击**屏幕任意位置。观察缩放动画和放大状态。
 
-2. **While magnified**, use two fingers to pan the viewport. Observe how the
-   magnification center moves.
+2. **在放大状态下**，使用两根手指平移视口。观察放大中心如何移动。
 
-3. **While magnified**, use a pinch gesture to adjust the zoom level.
+3. **在放大状态下**，使用捏合手势调整缩放级别。
 
-4. **Triple-tap and hold** to temporarily magnify. Move your finger while
-   holding. Release and observe the return to the original state.
+4. **三击并按住**以临时放大。按住时移动手指。松开并观察恢复到原始状态。
 
-5. **Dump magnification state**:
+5. **转储放大状态**：
    ```bash
    adb shell dumpsys accessibility | grep -A 20 "Magnification"
    ```
 
-### 46.14.5 Exercise: Audit Content Descriptions
+### 46.14.5 练习：审计内容描述
 
-Use the Accessibility Scanner app (available from Google Play) or write a
-script to audit missing content descriptions:
+使用无障碍扫描器应用（可从 Google Play 获取）或编写脚本审计缺失的内容描述：
 
 ```bash
 # Dump the accessibility tree and find elements without descriptions
@@ -3505,7 +2871,7 @@ adb shell uiautomator dump /sdcard/a11y.xml
 adb pull /sdcard/a11y.xml
 ```
 
-Then search for clickable or focusable elements without content descriptions:
+然后搜索没有内容描述的可点击或可聚焦元素：
 
 ```python
 import xml.etree.ElementTree as ET
@@ -3524,9 +2890,9 @@ for node in root.iter('node'):
         print(f"MISSING: {class_name} at {bounds}")
 ```
 
-### 46.14.6 Exercise: Monitor AccessibilityManagerService Event Dispatch
+### 46.14.6 练习：监控无障碍管理器服务事件分发
 
-Use the accessibility tracing facility to observe event dispatch in detail:
+使用无障碍跟踪工具详细观察事件分发：
 
 ```bash
 # Enable accessibility tracing
@@ -3537,19 +2903,18 @@ adb shell cmd accessibility
 adb shell dumpsys accessibility
 ```
 
-The dump output includes:
+转储输出包括：
 
-- Current user accessibility state
-- Enabled services and their configurations
-- Bound services and their capabilities
-- Window list with accessibility window IDs
-- Magnification state
-- Input filter configuration
+- 当前用户无障碍状态
+- 已启用的服务及其配置
+- 绑定的服务及其能力
+- 带有无障碍窗口 ID 的窗口列表
+- 放大状态
+- 输入过滤器配置
 
-### 46.14.7 Exercise: Implement a Switch Access-like Scanner
+### 46.14.7 练习：实现一个类似 Switch Access 的扫描器
 
-Build a simplified version of Switch Access that highlights elements one at
-a time:
+构建一个简化版的 Switch Access，每次高亮一个元素：
 
 ```java
 public class SimpleScannerService extends AccessibilityService {
@@ -3638,31 +3003,26 @@ public class SimpleScannerService extends AccessibilityService {
 }
 ```
 
-This exercise demonstrates the core principles of Switch Access:
-tree traversal, node filtering, accessibility focus management, and action
-execution.
+此练习演示了 Switch Access 的核心原理：树遍历、节点过滤、无障碍焦点管理和动作执行。
 
-### 46.14.8 Exercise: Trace an AccessibilityEvent End-to-End
+### 46.14.8 练习：端到端追踪无障碍事件
 
-Set a breakpoint or add logging at each stage of the event pipeline and
-click a button in any app. Trace the event through:
+在事件管道的每个阶段设置断点或添加日志记录，并在任意应用中点击一个按钮。追踪事件经过：
 
-1. `View.sendAccessibilityEvent()` in the app process
-2. `ViewRootImpl.requestSendAccessibilityEvent()` in the app process
-3. `AccessibilityManager.sendAccessibilityEvent()` crossing the Binder
-4. `AccessibilityManagerService.sendAccessibilityEvent()` in system_server
-5. `AccessibilitySecurityPolicy.canDispatchAccessibilityEventLocked()` check
-6. `dispatchAccessibilityEventLocked()` to bound services
-7. `AccessibilityServiceConnection.notifyAccessibilityEvent()` crossing Binder
-8. `AccessibilityService.onAccessibilityEvent()` in the service process
+1. 应用进程中的 `View.sendAccessibilityEvent()`
+2. 应用进程中的 `ViewRootImpl.requestSendAccessibilityEvent()`
+3. 穿越 Binder 的 `AccessibilityManager.sendAccessibilityEvent()`
+4. system_server 中的 `AccessibilityManagerService.sendAccessibilityEvent()`
+5. `AccessibilitySecurityPolicy.canDispatchAccessibilityEventLocked()` 检查
+6. `dispatchAccessibilityEventLocked()` 到绑定的服务
+7. 穿越 Binder 的 `AccessibilityServiceConnection.notifyAccessibilityEvent()`
+8. 服务进程中的 `AccessibilityService.onAccessibilityEvent()`
 
-Document the timing at each stage. On a typical device, the end-to-end
-latency from View event to service callback is 5-15ms.
+记录每个阶段的时序。在典型设备上，从视图事件到服务回调的端到端延迟为 5-15 毫秒。
 
-### 46.14.9 Exercise: Examine Magnification Internals
+### 46.14.9 练习：检查放大内部实现
 
-Explore the magnification implementation by examining the display
-magnification state through WindowManager:
+通过 WindowManager 检查显示放大状态，探索放大实现：
 
 ```bash
 # Check current magnification spec
@@ -3678,19 +3038,18 @@ adb shell settings put secure accessibility_display_magnification_scale 3.0
 adb shell settings get secure accessibility_magnification_mode
 ```
 
-After enabling magnification and triple-tapping to zoom:
+启用放大并三击缩放后：
 
 ```bash
 # Observe the magnification spec change
 adb shell dumpsys accessibility | grep -i magnif
 ```
 
-Note how the `MagnificationSpec` values change as you pan and zoom.
+注意当您平移和缩放时，`MagnificationSpec` 值如何变化。
 
-### 46.14.10 Exercise: Build an Accessibility Audit Tool
+### 46.14.10 练习：构建无障碍审计工具
 
-Combine the knowledge from this chapter to build a comprehensive accessibility
-auditing tool:
+结合本章知识构建一个全面的无障碍审计工具：
 
 ```java
 public class AuditService extends AccessibilityService {
@@ -3779,19 +3138,17 @@ public class AuditService extends AccessibilityService {
 }
 ```
 
-Run this tool against several apps and compare the results. Common issues
-include:
+针对多个应用运行此工具并比较结果。常见问题包括：
 
-- `ImageButton` elements without `contentDescription`
-- Custom views that do not implement `onInitializeAccessibilityNodeInfo()`
-- Touch targets smaller than the recommended 48dp minimum
-- Lists that do not provide `CollectionInfo` / `CollectionItemInfo`
-- Decorative images that should be marked as not important for accessibility
+- 没有 `contentDescription` 的 `ImageButton` 元素
+- 未实现 `onInitializeAccessibilityNodeInfo()` 的自定义视图
+- 小于推荐最小 48dp 的触摸目标
+- 未提供 `CollectionInfo` / `CollectionItemInfo` 的列表
+- 应标记为对无障碍不重要的装饰性图片
 
-### 46.14.11 Exercise: Explore the Accessibility Settings Database
+### 46.14.11 练习：探索无障碍设置数据库
 
-The accessibility framework stores its configuration in `Settings.Secure`.
-Explore these settings to understand how the system persists state:
+无障碍框架将其配置存储在 `Settings.Secure` 中。探索这些设置以了解系统如何持久化状态：
 
 ```bash
 # List all accessibility-related settings
@@ -3829,14 +3186,11 @@ adb shell settings get secure accessibility_captioning_enabled
 # Returns: 0 or 1
 ```
 
-Modify these settings directly to toggle accessibility features without
-using the Settings UI. This is particularly useful for automated testing.
+直接修改这些设置以切换无障碍功能，而无需使用设置界面。对于自动化测试特别有用。
 
-### 46.14.12 Exercise: UiAutomation for Testing
+### 46.14.12 练习：用于测试的 UiAutomation
 
-The `UiAutomation` framework provides programmatic accessibility service
-access for testing. It uses the same infrastructure as regular accessibility
-services but is managed by the `UiAutomationManager`:
+`UiAutomation` 框架提供了程序化的无障碍服务访问用于测试。它使用与常规无障碍服务相同的基础设施，但由 `UiAutomationManager` 管理：
 
 ```java
 // In an instrumentation test
@@ -3865,14 +3219,11 @@ AccessibilityEvent event = uiAutomation.executeAndWaitForEvent(
 );
 ```
 
-`UiAutomation` connects to AMS through a special
-`UiAutomationManager.sendAccessibilityEventLocked()` pathway that ensures
-test events are always dispatched regardless of normal filtering rules.
+`UiAutomation` 通过特殊的 `UiAutomationManager.sendAccessibilityEventLocked()` 路径连接到 AMS，该路径确保测试事件无论正常的过滤规则如何都会被分发。
 
-### 46.14.13 Exercise: Observe the EventStreamTransformation Pipeline
+### 46.14.13 练习：观察事件流转换管道
 
-Construct a mental model of the input transformation pipeline by observing
-its behavior with different features enabled:
+通过观察不同功能启用时的行为，构建输入转换管道的心理模型：
 
 ```bash
 # Scenario 1: Touch exploration only
@@ -3893,13 +3244,11 @@ adb shell settings put secure \
 #           -> TouchExplorer -> AutoclickController -> (output)
 ```
 
-The order of transformations matters. Magnification gesture detection runs
-before touch exploration, so a triple-tap for magnification is intercepted
-before TouchExplorer can interpret it as double-tap-plus-single-tap.
+转换的顺序很重要。放大手势检测在触摸探索之前运行，因此用于放大的三击在 TouchExplorer 将其解释为双击加单击之前就被拦截。
 
-### 46.14.14 Exercise: Performance Profiling
+### 46.14.14 练习：性能分析
 
-Measure the performance impact of accessibility services on your application:
+测量无障碍服务对应用程序性能的影响：
 
 ```bash
 # Enable method tracing while using accessibility
@@ -3909,104 +3258,73 @@ adb shell am profile stop <package>
 adb pull /sdcard/a11y-trace.trace
 ```
 
-Open the trace in Android Studio's profiler and look for:
+在 Android Studio 的分析器中打开跟踪，并查找：
 
-- Time spent in `onInitializeAccessibilityNodeInfo()` -- this is called for
-  every node the service queries
-- Time spent in `sendAccessibilityEvent()` -- overhead per event
-- Binder transaction time for node queries
-- View hierarchy traversal overhead
+- 在 `onInitializeAccessibilityNodeInfo()` 中花费的时间——对于服务查询的每个节点都会调用该方法
+- 在 `sendAccessibilityEvent()` 中花费的时间——每个事件的开销
+- 节点查询的 Binder 事务时间
+- 视图层级遍历开销
 
-Common performance pitfalls:
+常见的性能陷阱：
 
-- Creating expensive `AccessibilityNodeInfo` objects in frequently-called
-  code paths
-- Performing heavy computation in `onPopulateAccessibilityEvent()`
-- Not recycling `AccessibilityNodeInfo` objects, causing GC pressure
-- Large view hierarchies that produce deep accessibility trees
+- 在频繁调用的代码路径中创建昂贵的 `AccessibilityNodeInfo` 对象
+- 在 `onPopulateAccessibilityEvent()` 中执行繁重的计算
+- 未回收 `AccessibilityNodeInfo` 对象，导致 GC 压力
+- 产生深层次无障碍树的大型视图层级
 
 ---
+## 总结
 
-## Summary
+本章从系统服务的最底层到面向用户的功能，全面探讨了 Android 的辅助功能框架，这些功能使平台能够为残障人士所用。
 
-This chapter explored Android's accessibility framework from the lowest levels
-of the system service through to the user-facing features that make the
-platform usable for people with disabilities.
+关键的架构洞察如下：
 
-The key architectural insights are:
+1. **集中式协调**：「辅助功能管理器服务（AccessibilityManagerService）」是所有辅助功能协调的唯一中心节点。在 Android 17 中，它约有 7,600 行代码，负责任务事件分发、服务绑定、安全执行、窗口追踪、输入过滤和放大功能，并且现在还对辅助功能服务强制执行高级保护模式限制。
 
-1. **Centralized coordination**: `AccessibilityManagerService` is the single
-   point of coordination for all accessibility functionality. At roughly 7,600
-   lines in Android 17, it manages event dispatch, service binding, security
-   enforcement, window tracking, input filtering, and magnification, and it now
-   also enforces Advanced Protection Mode restrictions on accessibility
-   services.
+2. **事件驱动观察**：辅助功能事件系统允许服务被动观察 UI 变化，而无需修改应用行为。事件类型位掩码系统实现了高效过滤。
 
-2. **Event-driven observation**: The accessibility event system allows services
-   to passively observe UI changes without modifying app behavior. The event
-   type bitmask system enables efficient filtering.
+3. **内容自省**：「辅助功能节点信息（AccessibilityNodeInfo）」树提供了 UI 状态的完整、可序列化快照，可在进程边界间查询。预取系统和「辅助功能缓存（AccessibilityCache）」减轻了 Binder IPC 的性能开销。
 
-3. **Content introspection**: The `AccessibilityNodeInfo` tree provides a
-   complete, serializable snapshot of UI state that can be queried across
-   process boundaries. The prefetch system and `AccessibilityCache` mitigate
-   the performance cost of Binder IPC.
+4. **动作注入**：服务可以通过 `performAction()` API 代表用户执行操作，支持点击、滚动、文本输入和自定义动作。
 
-4. **Action injection**: Services can perform actions on behalf of the user
-   through the `performAction()` API, enabling click, scroll, text entry,
-   and custom actions.
+5. **输入转换**：「事件流转换（EventStreamTransformation）」管道实现了触摸探索、放大手势和开关访问，在不修改输入驱动层的情况下重新解释输入事件流。
 
-5. **Input transformation**: The `EventStreamTransformation` pipeline enables
-   touch exploration, magnification gestures, and switch access to reinterpret
-   the input event stream without modifying the input driver layer.
+6. **分层安全**：框架的安全模型通过在权限要求、明确同意、事件过滤、源信息剥离和非工具警告之间取得平衡，既满足强大能力的需求，又保护用户安全。
 
-6. **Layered security**: The framework's security model balances the need for
-   powerful capabilities with user protection through permission requirements,
-   explicit consent, event filtering, source stripping, and non-tool warnings.
+辅助功能框架展示了 AOSP 最优雅的设计模式之一：一个通过丰富的事件和节点协议，在生产方（应用）和消费方（辅助功能服务）之间进行中介的集中式服务，同时维护强大的安全边界。理解这一架构对于任何构建自定义辅助功能服务、审核应用辅助功能合规性，或开发与辅助功能子系统交互的 AOSP 平台功能的人来说都至关重要。
+## 关键源文件参考
 
-The accessibility framework demonstrates one of AOSP's most elegant design
-patterns: a centralized service that mediates between producers (applications)
-and consumers (accessibility services) through a rich event and node protocol,
-all while maintaining strong security boundaries. Understanding this
-architecture is essential for anyone building custom accessibility services,
-auditing applications for accessibility compliance, or working on AOSP
-platform features that interact with the accessibility subsystem.
-
-## Key Source Files Reference
-
-| File | Purpose |
+| 文件 | 用途 |
 |------|---------|
-| `frameworks/base/services/accessibility/.../AccessibilityManagerService.java` | Central system service (~7,600 lines) |
-| `frameworks/base/core/.../accessibility/AccessibilityEvent.java` | Event definitions (~2,000 lines) |
-| `frameworks/base/core/.../accessibility/AccessibilityNodeInfo.java` | Node info (~9,200 lines) |
-| `frameworks/base/core/.../accessibility/AccessibilityManager.java` | Client-side manager |
-| `frameworks/base/core/.../accessibilityservice/AccessibilityService.java` | Service base class |
-| `frameworks/base/services/accessibility/.../AccessibilitySecurityPolicy.java` | Security enforcement |
-| `frameworks/base/services/accessibility/.../AccessibilityServiceConnection.java` | Service binding |
-| `frameworks/base/services/accessibility/.../AbstractAccessibilityServiceConnection.java` | Service connection base |
-| `frameworks/base/services/accessibility/.../AccessibilityWindowManager.java` | Window tracking |
-| `frameworks/base/services/accessibility/.../AccessibilityUserState.java` | Per-user state |
-| `frameworks/base/services/accessibility/.../AccessibilityInputFilter.java` | Input pipeline integration |
-| `frameworks/base/services/accessibility/.../KeyEventDispatcher.java` | Key event routing |
-| `frameworks/base/services/accessibility/.../gestures/TouchExplorer.java` | Touch exploration |
-| `frameworks/base/services/accessibility/.../gestures/TouchState.java` | Touch state tracking |
-| `frameworks/base/services/accessibility/.../gestures/GestureManifold.java` | Gesture detection |
-| `frameworks/base/services/accessibility/.../magnification/MagnificationController.java` | Magnification orchestration |
-| `frameworks/base/services/accessibility/.../magnification/FullScreenMagnificationController.java` | Full-screen zoom |
-| `frameworks/base/services/accessibility/.../magnification/FullScreenMagnificationGestureHandler.java` | Magnification gestures |
-| `frameworks/base/services/accessibility/.../magnification/WindowMagnificationGestureHandler.java` | Window magnification |
-| `frameworks/base/services/accessibility/.../magnification/MagnificationKeyHandler.java` | Keyboard magnification |
-| `frameworks/base/services/accessibility/.../magnification/MagnificationScaleProvider.java` | Scale constraints |
-| `frameworks/base/services/accessibility/.../autoclick/AutoclickController.java` | Auto-click feature |
-| `frameworks/base/core/.../internal/accessibility/AccessibilityShortcutController.java` | Shortcut management |
-| `frameworks/base/services/accessibility/.../EventStreamTransformation.java` | Input pipeline interface |
-| `frameworks/base/services/accessibility/.../SystemActionPerformer.java` | System action execution |
-| `frameworks/base/services/accessibility/.../BrailleDisplayConnection.java` | Braille display support |
-| `frameworks/base/services/accessibility/.../MouseKeysInterceptor.java` | Keyboard-driven mouse pointer (VirtualMouse, Num Lock) |
-| `frameworks/base/services/accessibility/.../HearingDevicePhoneCallNotificationController.java` | Hearing-device call routing notification |
-| `frameworks/base/services/accessibility/.../magnification/FullScreenMagnificationPointerMotionEventFilter.java` | Cursor-following pointer transform |
-| `frameworks/base/services/core/.../accessibility/AccessibilityServiceAdvancedProtectionProvider.java` | Advanced Protection Mode feature provider |
-| `frameworks/base/core/.../security/advancedprotection/AdvancedProtectionManager.java` | APM feature IDs and entity |
-| `frameworks/base/core/.../internal/accessibility/common/ShortcutConstants.java` | Shortcut type bitmask (UserShortcutType) |
-
----
-
+| `frameworks/base/services/accessibility/.../AccessibilityManagerService.java` | 中央系统服务（约 7,600 行） |
+| `frameworks/base/core/.../accessibility/AccessibilityEvent.java` | 事件定义（约 2,000 行） |
+| `frameworks/base/core/.../accessibility/AccessibilityNodeInfo.java` | 节点信息（约 9,200 行） |
+| `frameworks/base/core/.../accessibility/AccessibilityManager.java` | 客户端管理器 |
+| `frameworks/base/core/.../accessibilityservice/AccessibilityService.java` | 服务基类 |
+| `frameworks/base/services/accessibility/.../AccessibilitySecurityPolicy.java` | 安全策略执行 |
+| `frameworks/base/services/accessibility/.../AccessibilityServiceConnection.java` | 服务绑定 |
+| `frameworks/base/services/accessibility/.../AbstractAccessibilityServiceConnection.java` | 服务连接基类 |
+| `frameworks/base/services/accessibility/.../AccessibilityWindowManager.java` | 窗口追踪 |
+| `frameworks/base/services/accessibility/.../AccessibilityUserState.java` | 每个用户的状态 |
+| `frameworks/base/services/accessibility/.../AccessibilityInputFilter.java` | 输入管道集成 |
+| `frameworks/base/services/accessibility/.../KeyEventDispatcher.java` | 按键事件路由 |
+| `frameworks/base/services/accessibility/.../gestures/TouchExplorer.java` | 触摸探索 |
+| `frameworks/base/services/accessibility/.../gestures/TouchState.java` | 触摸状态追踪 |
+| `frameworks/base/services/accessibility/.../gestures/GestureManifold.java` | 手势识别 |
+| `frameworks/base/services/accessibility/.../magnification/MagnificationController.java` | 放大协调 |
+| `frameworks/base/services/accessibility/.../magnification/FullScreenMagnificationController.java` | 全屏缩放 |
+| `frameworks/base/services/accessibility/.../magnification/FullScreenMagnificationGestureHandler.java` | 放大手势 |
+| `frameworks/base/services/accessibility/.../magnification/WindowMagnificationGestureHandler.java` | 窗口放大 |
+| `frameworks/base/services/accessibility/.../magnification/MagnificationKeyHandler.java` | 键盘放大 |
+| `frameworks/base/services/accessibility/.../magnification/MagnificationScaleProvider.java` | 缩放约束 |
+| `frameworks/base/services/accessibility/.../autoclick/AutoclickController.java` | 自动点击功能 |
+| `frameworks/base/core/.../internal/accessibility/AccessibilityShortcutController.java` | 快捷键管理 |
+| `frameworks/base/services/accessibility/.../EventStreamTransformation.java` | 输入管道接口 |
+| `frameworks/base/services/accessibility/.../SystemActionPerformer.java` | 系统动作执行 |
+| `frameworks/base/services/accessibility/.../BrailleDisplayConnection.java` | 盲文显示器支持 |
+| `frameworks/base/services/accessibility/.../MouseKeysInterceptor.java` | 键盘驱动的鼠标指针（VirtualMouse、Num Lock） |
+| `frameworks/base/services/accessibility/.../HearingDevicePhoneCallNotificationController.java` | 助听设备通话路由通知 |
+| `frameworks/base/services/accessibility/.../magnification/FullScreenMagnificationPointerMotionEventFilter.java` | 光标跟随指针变换 |
+| `frameworks/base/services/core/.../accessibility/AccessibilityServiceAdvancedProtectionProvider.java` | 高级保护模式功能提供程序 |
+| `frameworks/base/core/.../security/advancedprotection/AdvancedProtectionManager.java` | APM 功能标识和实体 |
+| `frameworks/base/core/.../internal/accessibility/common/ShortcutConstants.java` | 快捷键类型位掩码（UserShortcutType） |

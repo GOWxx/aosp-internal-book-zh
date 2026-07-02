@@ -1,75 +1,31 @@
-# Chapter 3: Feature Flags and aconfig
+# 第3章：特性标志（Feature Flags）与aconfig
 
-Large-scale software projects face an inherent contradiction: developers need to
-commit code to the mainline branch frequently to reduce merge conflicts, yet
-half-finished features must never reach end users.  For over a decade, Android
-OEMs addressed this tension through long-lived release branches, cherry-pick
-marathons, and `#ifdef`-like compile-time switches scattered across thousands
-of files.  The result was predictable -- merge debt, stale branches, and an
-ever-growing distance between what developers tested and what shipped.
+大型软件项目面临一个内在矛盾：开发人员需要频繁将代码提交到主线分支以减少合并冲突，但半成品功能绝不能到达最终用户手中。十多年来，Android OEM厂商通过长期维护的发布分支、大量的拣选（cherry-pick）工作以及分散在数千个文件中类似 `#ifdef` 的编译期开关来解决这一紧张局面。结果可想而知——合并债务、陈旧的分支，以及开发人员测试内容与实际交付内容之间日益拉大的距离。
 
-Starting with Android 14 (API 34) and maturing significantly in Android 15
-(API 35), the **aconfig** system introduces a unified, build-and-runtime
-feature flag infrastructure.  It sits at the intersection of build policy,
-runtime configuration, code generation, and testing, touching nearly every layer
-of the platform.  As of the Android 17 (API 37) tree, there are nearly 500
-`.aconfig` declaration files spanning frameworks, system services, HALs,
-Mainline modules, and vendor partitions.
+从 Android 14（API 级别34）开始，并在 Android 15（API 级别35）中显著成熟，**aconfig** 系统引入了一套统一的、构建时和运行时的特性标志（feature flag）基础设施。它位于构建策略、运行时配置、代码生成和测试的交汇点，几乎触及平台的每一层。截至 Android 17（API 级别37）代码树，已有近500个 `.aconfig` 声明文件，涵盖框架、系统服务、HAL、Mainline 模块和供应商分区。
 
-Android 17 advances the system on several fronts that this chapter covers in
-detail: a **version-4 storage format** that lays the groundwork for
-**integer-valued flags** (the `flag_type` field and `value_int` plumbing in the
-proto schema), a **read-only Java optimization** path that lets R8 collapse a
-flag package down to a single class, the removal of the standalone DeviceConfig
-code-generation template, and the migration of the runtime daemon
-(`aconfigd-system`) to a pure-Rust binary with an earlier init entry point.
-These changes are surfaced in their respective sections rather than collected in
-a single place, with a consolidated tour in section 3.9.
+Android 17 在几个方面推进了这一系统，本章将详细讨论：**版本4的存储格式**为**整数值标志**（`flag_type` 字段和 Proto 模式中的 `value_int` 管道）奠定了基础；**只读 Java 优化**路径允许 R8 将标志包折叠为单个类；移除了独立的 DeviceConfig 代码生成模板，并将运行时守护进程（`aconfigd-system`）迁移为一个纯 Rust 二进制文件，并带有更早的 init 入口点。这些变更分别在相应章节中展现，而非集中在一处，并在第3.9节中进行了统一回顾。
 
-This chapter traces the entire feature flag pipeline: from the policy motivation
-behind trunk-stable development, through the `.aconfig` declaration format and
-the Soong module types that wire declarations into the build, to the Rust-based
-`aconfig` tool that generates type-safe Java, C++, and Rust accessor code, into
-the runtime flag resolution system backed by `aconfigd` and memory-mapped
-storage files, and finally through the testing infrastructure that lets
-engineers exercise every flag combination in unit and integration tests.
+本章将追溯整个特性标志流水线：从主干稳定开发（Trunk-Stable Development）背后的策略动机，到 `.aconfig` 声明格式和 Soong 模块类型（将声明接入构建系统），再到基于 Rust 的 `aconfig` 工具（生成类型安全的 Java、C++ 和 Rust 访问器代码），进入由 `aconfigd` 和内存映射存储文件支持的运行时标志解析系统，最后通过测试基础设施，使工程师可以在单元测试和集成测试中演练每种标志组合。
+## 3.1  功能标志架构
 
----
+### 3.1.1  为何需要功能标志？
 
-## 3.1  Feature Flag Architecture
+AOSP 中引入功能标志的动机可以归结为一句话：**主干稳定开发（trunk-stable development）**。所有代码不再被隔离在长期维护的分支上，而是统一存放在主线主干（mainline trunk）上，并通过可以在构建时或运行时切换的标志（flags）进行守护。这种方案带来了多项收益：
 
-### 3.1.1  Why Feature Flags?
+1. **减少合并冲突。** 每位工程师都在同一棵代码树上工作。正在进行的功能特性以禁用标志的状态提交，无需使用可能数月分歧的特性分支。
 
-The motivation for feature flags in AOSP is captured in a single phrase:
-**trunk-stable development**.  Instead of isolating unreleased features on
-long-lived branches, all code lives on the mainline trunk, guarded by flags
-that can be flipped at build time or at runtime.  This approach yields several
-benefits:
+2. **渐进式发布。** 一项功能可以先在内部试用（dogfood）版本中启用，再面向 Beta 用户，最后分阶段推送到生产环境——这一切都无需更改代码。如果检测到问题，可以在服务端关闭标志，无需 OTA 更新。
 
-1. **Reduced merge conflicts.**  Every engineer works against the same tree.
-   Features-in-progress are committed behind disabled flags, eliminating the
-   need for feature branches that diverge over months.
+3. **发布解耦。** 发布列车（release train）可以在主干上的任一点进行裁剪。某个发布版本尚未准备好的功能，其代码虽然存在但保持惰性，标志仍然处于禁用状态。
 
-2. **Gradual rollouts.**  A feature can be enabled for dogfood builds, then
-   beta users, then a staged production rollout -- all without code changes.
-   If a problem is detected, the flag is disabled server-side; no OTA required.
+4. **一致的测试。** CI 可以运行全面的测试套件，并组合使用多种标志状态（启用、禁用、混合），从而捕捉到基于分支的开发完全会遗漏的交互问题。
 
-3. **Release decoupling.**  The release train can cut at any point on trunk.
-   Features not ready for a particular release remain behind disabled flags;
-   their code is present but inert.
+5. **标志守护的 API。** 新的公开 API 可以使用 `@FlaggedApi` 注解，使得 API 表层（API surface）能够根据标志状态有条件地可见。这对于跨多个 Android 版本交付的 Mainline 模块至关重要。
 
-4. **Consistent testing.**  CI can run the full test suite with flags in
-   multiple combinations -- enabled, disabled, and mixed -- catching
-   interactions that branch-based development misses entirely.
+### 3.1.2  主干稳定开发模型
 
-5. **Flag-guarded APIs.**  New public APIs can be annotated with
-   `@FlaggedApi`, allowing the API surface to be conditionally visible
-   depending on flag state.  This is critical for Mainline modules that
-   ship across multiple Android versions.
-
-### 3.1.2  Trunk-Stable Development Model
-
-The trunk-stable model changes the mental model for platform engineers:
+主干稳定模型改变了平台工程师的思维模式：
 
 ```
 Traditional Model:
@@ -82,48 +38,33 @@ Trunk-Stable Model:
             flag_a=disabled  flag_b=enabled  flag_c=disabled
 ```
 
-In the trunk-stable model, the main branch is always in a releasable state.
-Features are enabled or disabled through flag configuration that is
-orthogonal to the code itself.  The **release configuration** selects which
-flags are enabled for a given build target (e.g., `bp4a`, `ap3a`,
-`trunk_staging`).
+在主干稳定模型中，主线分支始终处于可发布状态。各项功能通过与代码本身正交的标志配置来启用或禁用。**发布配置（release configuration）** 决定了针对特定构建目标（例如 `bp4a`、`ap3a`、`trunk_staging`）启用哪些标志。
 
-### 3.1.3  Flag Types and Permissions
+### 3.1.3  标志类型与权限
 
-Flags in aconfig have two orthogonal dimensions:
+aconfig 中的标志具有两个正交的维度：
 
-**State** (enabled or disabled):
+**状态**（启用或禁用）：
 
-| State       | Meaning                                           |
+| 状态       | 含义                                           |
 |-------------|---------------------------------------------------|
-| `ENABLED`   | The feature behind this flag is active.            |
-| `DISABLED`  | The feature behind this flag is inactive.          |
+| `ENABLED`   | 此标志背后的功能处于激活状态。            |
+| `DISABLED`  | 此标志背后的功能处于非激活状态。          |
 
-**Permission** (who can change the flag):
+**权限**（谁可以更改标志）：
 
-| Permission   | Meaning                                                       |
+| 权限   | 含义                                                       |
 |--------------|---------------------------------------------------------------|
-| `READ_ONLY`  | The flag value is baked at build time.  Cannot be overridden at runtime. |
-| `READ_WRITE` | The flag can be overridden at runtime via DeviceConfig or aconfigd. |
+| `READ_ONLY`  | 标志值在构建时固化。无法在运行时覆盖。 |
+| `READ_WRITE` | 可以通过 DeviceConfig 或 aconfigd 在运行时覆盖标志值。 |
 
-Additionally, flags may be marked as **`is_fixed_read_only`** in their
-declaration.  This is a stronger guarantee: the flag can never be changed from
-its declared default, not even by release configuration.  The build system
-uses this to enable compile-time optimizations -- the R8 optimizer can
-completely eliminate dead code branches behind fixed read-only flags.
+此外，标志在其声明中可以被标记为 **`is_fixed_read_only`**。这是一种更强的保证：该标志永远不能从其所声明的默认值更改，即使是发布配置也不可以。构建系统利用这一点来启用编译时优化——R8 优化器可以彻底消除固定只读标志背后死代码分支。
 
-Until Android 17, every flag was implicitly boolean.  Android 17 adds a
-**flag type** dimension to the declaration schema (`FLAG_TYPE_BOOLEAN` versus
-`FLAG_TYPE_INTEGER`), so that a flag can carry an integer payload rather than a
-mere on/off state.  This is groundwork: the proto schema, the cache, the v4
-storage format, and the parser all carry the integer plumbing, and declaring an
-integer flag is gated behind the `RELEASE_ACONFIG_ENABLE_INT_FLAG` build flag,
-but accessor code generation for integer flags is not yet wired.  Sections 3.2.3
-and 3.9 cover the type field in detail.
+直到 Android 17，每个标志都隐式地为布尔类型。Android 17 向声明模式中添加了一个**标志类型（flag type）**维度（`FLAG_TYPE_BOOLEAN` 对比 `FLAG_TYPE_INTEGER`），使得标志能够承载一个整数值负载，而不仅仅是简单的开/关状态。这是基础性工作：Proto 模式、缓存、v4 存储格式和解析器都已经接入了整型逻辑，声明一个整型标志受到 `RELEASE_ACONFIG_ENABLE_INT_FLAG` 构建标志的把关，但是整型标志的访问器代码生成尚未最终连通。第 3.2.3 节和 3.9 节将详细说明类型字段。
 
-### 3.1.4  High-Level Architecture
+### 3.1.4  高层架构
 
-The aconfig system spans build time and runtime:
+aconfig 系统贯穿构建时与运行时：
 
 ```mermaid
 flowchart TB
@@ -157,59 +98,51 @@ flowchart TB
     style Q fill:#fff3e0
 ```
 
-### 3.1.5  Containers
+### 3.1.5  容器（Containers）
 
-A **container** is a unit of software that is built and installed as a single
-artifact.  The container concept is central to aconfig because flag storage
-files are organized per container.  The main containers are:
+**容器（container）** 是一个作为单个工件构建和安装的软件单元。容器概念在 aconfig 中至关重要，因为标志存储文件是按容器组织的。主要的容器包括：
 
-- **`system`** -- the system partition
-- **`system_ext`** -- the system_ext partition
-- **`vendor`** -- the vendor partition
-- **`product`** -- the product partition
-- **APEX modules** -- each APEX (e.g., `com.android.configinfrastructure`,
-  `com.android.wifi`) is its own container
-- **APKs** -- independently released APKs are their own containers
+- **`system`**——系统分区
+- **`system_ext`**——系统扩展分区
+- **`vendor`**——供应商分区
+- **`product`**——产品分区
+- **APEX 模块**——每个 APEX（例如 `com.android.configinfrastructure`、`com.android.wifi`）自身就是一个容器
+- **APK**——独立发布的 APK 自身就是容器
 
-The container determines where storage files are placed and how flag values
-are resolved at boot.  A flag declared in one container cannot be read by
-code running in a different container without explicit export.
+容器决定了存储文件的放置位置，以及引导时标志值的解析方式。在一个容器中声明的标志，如果没有显式导出，不能由运行在另一容器中的代码读取。
 
 ---
+## 3.2  aconfig 系统
 
-## 3.2  The aconfig System
+### 3.2.1  aconfig 工具（aconfig Tool）
 
-### 3.2.1  The aconfig Tool
-
-The `aconfig` binary is a Rust tool located at:
+`aconfig` 二进制文件是一个 Rust 工具，位于：
 
 ```
 build/make/tools/aconfig/aconfig/
 ```
 
-It provides several subcommands that form the backbone of the build-time
-pipeline:
+它提供若干子命令，构成了构建时管线（build-time pipeline）的骨干：
 
-| Subcommand         | Purpose                                                     |
-|--------------------|-------------------------------------------------------------|
-| `create-cache`     | Parse `.aconfig` declarations and `.values` overrides into a binary protobuf cache |
-| `create-java-lib`  | Generate Java source from the cache                         |
-| `create-cpp-lib`   | Generate C++ source from the cache                          |
-| `create-rust-lib`  | Generate Rust source from the cache                         |
-| `create-storage`   | Generate binary storage files (package_map, flag_map, flag_val, flag_info) |
-| `dump-cache`       | Dump cache contents in various formats (text, protobuf, custom) |
+| 子命令             | 用途                                                       |
+|--------------------|------------------------------------------------------------|
+| `create-cache`     | 将 `.aconfig` 声明和 `.values` 覆盖解析为二进制 protobuf 缓存 |
+| `create-java-lib`  | 从缓存生成 Java 源代码                          |
+| `create-cpp-lib`   | 从缓存生成 C++ 源代码                           |
+| `create-rust-lib`  | 从缓存生成 Rust 源代码                          |
+| `create-storage`   | 生成二进制存储文件（`package_map`、`flag_map`、`flag_val`、`flag_info`） |
+| `dump-cache`       | 以多种格式（文本、protobuf、自定义）转储缓存内容 |
 
-The tool is registered as a host binary in the Soong build system.  The Go
-variable that downstream build rules reference is assigned with
-`Aconfig = pctx.HostTool("aconfig")` in `build/soong/aconfig/init.go`; the
-package's `init()` function separately calls `pctx.HostBinToolVariable("aconfig",
-"aconfig")` to publish the corresponding Ninja variable.
+该工具在 Soong 构建系统中注册为主机二进制文件。下游构建规则引用的 Go 变量通过
+`build/soong/aconfig/init.go` 中的 `Aconfig = pctx.HostTool("aconfig")` 赋值；该
+包的 `init()` 函数另外调用 `pctx.HostBinToolVariable("aconfig",
+"aconfig")` 以发布对应的 Ninja 变量。
 
-### 3.2.2  The .aconfig File Format
+### 3.2.2  .aconfig 文件格式
 
-Flag declarations use a text-protobuf format defined by the `flag_declarations`
-message in `build/make/tools/aconfig/aconfig_protos/protos/aconfig.proto`.
-Each `.aconfig` file declares a package, a container, and one or more flags:
+Flag 声明使用由 `build/make/tools/aconfig/aconfig_protos/protos/aconfig.proto` 中
+的 `flag_declarations` 消息（message）定义的文本 protobuf 格式。每个 `.aconfig` 文件
+声明一个包（package）、一个容器（container）以及一个或多个 flag：
 
 ```protobuf
 // File: system/apex/apexd/apexd.aconfig
@@ -227,7 +160,7 @@ flag {
 }
 ```
 
-A more complex example from the ConfigInfrastructure module:
+一个来自 ConfigInfrastructure 模块的更复杂的例子：
 
 ```protobuf
 // File: packages/modules/ConfigInfrastructure/framework/flags.aconfig
@@ -264,23 +197,23 @@ flag {
 }
 ```
 
-### 3.2.3  Declaration Fields
+### 3.2.3  声明字段
 
-Each `flag_declaration` message supports these fields, as defined by the
-`flag_declaration` message in `aconfig.proto` (lines 80-110):
+每个 `flag_declaration` 消息支持以下字段，如 `aconfig.proto` 中 `flag_declaration`
+消息（第 80–110 行）所定义：
 
-| Field                | Type        | Required | Description                                       |
-|----------------------|-------------|----------|---------------------------------------------------|
-| `name`               | `string`    | Yes      | Snake_case identifier (e.g., `mount_before_data`)  |
-| `namespace`          | `string`    | Yes      | Organizational grouping for server-side management |
-| `description`        | `string`    | Yes      | Human-readable purpose of the flag                 |
-| `bug`                | `string`    | Yes      | Bug tracker ID (can be repeated)                   |
-| `is_fixed_read_only` | `bool`      | No       | If true, value cannot change at runtime or via release config |
-| `is_exported`        | `bool`      | No       | If true, flag is accessible outside its container  |
-| `metadata`           | `message`   | No       | Additional metadata (purpose, storage backend)     |
-| `type`               | `flag_type` | No       | Value type; defaults to `FLAG_TYPE_UNSPECIFIED` (treated as boolean).  Added in Android 17 |
+| 字段                 | 类型         | 是否必需 | 描述                                           |
+|----------------------|--------------|----------|------------------------------------------------|
+| `name`               | `string`     | 是       | Snake_case 标识符（例如 `mount_before_data`）   |
+| `namespace`          | `string`     | 是       | 用于服务器端管理的组织分组                      |
+| `description`        | `string`     | 是       | 可读的 flag 用途描述                             |
+| `bug`                | `string`     | 是       | 问题跟踪 ID（可重复）                           |
+| `is_fixed_read_only` | `bool`       | 否       | 若为 true，则值在运行时或通过发布配置均不可更改 |
+| `is_exported`        | `bool`       | 否       | 若为 true，则 flag 可在其容器外部访问           |
+| `metadata`           | `message`    | 否       | 附加元数据（用途、存储后端）                    |
+| `type`               | `flag_type`  | 否       | 值类型；默认为 `FLAG_TYPE_UNSPECIFIED`（视为布尔值）。Android 17 新增 |
 
-The `type` field (field 8) is new in Android 17.  It is an enum:
+`type` 字段（字段 8）是 Android 17 中新增的。它是一个枚举：
 
 ```protobuf
 enum flag_type {
@@ -290,12 +223,11 @@ enum flag_type {
 }
 ```
 
-When a flag is `FLAG_TYPE_INTEGER`, its value is carried by the new `value_int`
-field on `flag_value` (field 5) and `parsed_flag` (field 14) rather than by the
-boolean `state`.  Section 3.9 covers integer flags and their current
-build-flag gating in more depth.
+当一个 flag 为 `FLAG_TYPE_INTEGER` 时，其值由 `flag_value`（字段 5）和
+`parsed_flag`（字段 14）上新增的 `value_int` 字段承载，而非通过布尔型 `state`。
+第 3.9 节将更详细地介绍整数 flag 及其当前的构建 flag 门控。
 
-The `metadata` message supports:
+`metadata` 消息支持：
 
 ```protobuf
 message flag_metadata {
@@ -317,50 +249,43 @@ message flag_metadata {
 }
 ```
 
-The `purpose` field distinguishes between feature flags (which gate new
-functionality) and bugfix flags (which gate correctness fixes).  The
-`storage` field selects the runtime backend: the new `ACONFIGD`-based
-memory-mapped storage or the legacy `DEVICE_CONFIG` (Settings-based) storage.
+`purpose` 字段区分功能 flag（feature flag，用于门控新功能）和缺陷修复 flag
+（bugfix flag，用于门控正确性修复）。`storage` 字段选择运行时后端：新的基于
+`ACONFIGD` 的内存映射存储，或传统的 `DEVICE_CONFIG`（基于 Settings）存储。
 
-### 3.2.4  Naming Conventions
+### 3.2.4  命名约定
 
-The aconfig system enforces strict naming rules (see `aconfig.proto` lines
-26-57):
+aconfig 系统执行严格的命名规则（参见 `aconfig.proto` 第 26–57 行）：
 
-- **Flag names:** lowercase snake_case, no consecutive underscores, no leading
-  digits (e.g., `adjust_rate` is valid; `AdjustRate` and `adjust__rate` are
-  not)
-- **Package names:** dot-delimited lowercase snake_case segments, each segment
-  following the same rules (e.g., `com.android.mypackage`)
-- **Namespaces:** lowercase snake_case (e.g., `core_experiments_team_internal`)
-- **Containers:** lowercase, dot-delimited for APEX names (e.g., `system`,
-  `com.android.configinfrastructure`)
+- **Flag 名称：** 小写 snake_case，无连续下划线，无前导数字（例如，`adjust_rate`
+  有效；`AdjustRate` 和 `adjust__rate` 无效）
+- **包名称：** 点分隔的小写 snake_case 段，每段遵循相同规则（例如
+  `com.android.mypackage`）
+- **命名空间：** 小写 snake_case（例如 `core_experiments_team_internal`）
+- **容器：** 小写，对于 APEX 名称使用点分隔（例如 `system`，
+  `com.android.configinfrastructure`）
 
-### 3.2.5  Namespaces
+### 3.2.5  命名空间（Namespaces）
 
-Namespaces serve as the organizational unit for server-side flag management.
-They group related flags that are typically owned by the same team and
-managed through the same rollout pipeline.  On the server side (Google's
-internal "Gantry" system), namespaces map to individual configuration
-surfaces that teams can independently manage.
+命名空间（namespace）作为服务器端 flag 管理的组织单元。它们将通常由同一团队拥有并
+通过相同发布流水线（rollout pipeline）管理的相关 flag 组合在一起。在服务器端
+（Google 内部的 “Gantry” 系统），命名空间映射到团队可以独立管理的独立配置界面。
 
-A namespace does not correspond one-to-one with a package; multiple packages
-can share a namespace, and a package can contain flags in different namespaces.
-The runtime DeviceConfig system (legacy storage) uses the namespace as the
-property namespace for flag lookups:
+命名空间与包并不一一对应；多个包可以共享一个命名空间，一个包可以包含属于不同命名
+空间的 flag。运行时 DeviceConfig 系统（旧式存储）使用命名空间作为 flag 查找的属性
+命名空间：
 
 ```java
 DeviceConfig.getProperties("core_experiments_team_internal");
 ```
 
-In the new `aconfigd` storage system, namespaces are still tracked in the
-metadata but are less central to the lookup path, since flags are indexed by
-package and name rather than namespace.
+在新的 `aconfigd` 存储系统中，命名空间仍然在元数据中跟踪，但在查找路径中不再那么
+中心化，因为 flag 是按照包和名称而非命名空间进行索引的。
 
-### 3.2.6  The Flag Values File
+### 3.2.6  Flag 值文件
 
-Flag values override the default state and permission of declared flags.
-They use the `flag_value` protobuf message format:
+Flag 值文件覆盖已声明 flag 的默认状态和权限。它们使用 `flag_value` protobuf 消息
+格式：
 
 ```protobuf
 // File: build/make/tools/aconfig/aconfig/tests/first.values
@@ -385,7 +310,7 @@ flag_value {
 }
 ```
 
-Real release configurations store values as `.textproto` files:
+真实的发布配置将值存储为 `.textproto` 文件：
 
 ```protobuf
 // File: build/release/aconfig/bp1a/com.android.internal.camera.flags/
@@ -399,13 +324,12 @@ flag_value {
 }
 ```
 
-A `flag_value` may now also carry an integer payload through the `value_int`
-field (Android 17), used when the corresponding declaration is
-`FLAG_TYPE_INTEGER`.
+`flag_value` 现在还可以通过 `value_int` 字段（Android 17）携带整数值负载，当对应
+声明为 `FLAG_TYPE_INTEGER` 时使用。
 
-### 3.2.7  Value Resolution Order
+### 3.2.7  值解析顺序
 
-When `aconfig create-cache` processes a flag, it applies values in order:
+当 `aconfig create-cache` 处理一个 flag 时，它按顺序应用值：
 
 ```mermaid
 flowchart LR
@@ -418,17 +342,17 @@ flowchart LR
     style E fill:#c8e6c9
 ```
 
-1. **Declaration default:** All flags start as `DISABLED` with `READ_WRITE`
-   permission (defined in `commands.rs` line 74-75).
-2. **Values files** are applied in order.  Later values override earlier ones.
-3. **Build-time permission enforcement:** If
-   `RELEASE_ACONFIG_REQUIRE_ALL_READ_ONLY` is set, all flags are forced to
-   `READ_ONLY` regardless of their declared permission.
-4. **Fixed read-only enforcement:** Flags with `is_fixed_read_only: true`
-   cannot have their state overridden by values files.
+1. **声明默认值：** 所有 flag 初始均为 `DISABLED` 且权限为 `READ_WRITE`
+   （定义于 `commands.rs` 第 74–75 行）。
+2. **值文件** 按顺序应用。后应用的值覆盖先前的值。
+3. **构建时权限强制：** 如果设置了
+   `RELEASE_ACONFIG_REQUIRE_ALL_READ_ONLY`，所有 flag 将被强制设为
+   `READ_ONLY`，无论其声明的权限如何。
+4. **固定只读强制：** 标记了 `is_fixed_read_only: true` 的 flag，其状态不能
+   被值文件覆盖。
 
-Each value application is recorded as a **tracepoint** in the cache, allowing
-developers to trace exactly which file set each flag's final value:
+每次值的应用都作为 **跟踪点（tracepoint）** 记录在缓存中，使开发者能够追踪每个
+flag 最终值的确切来源文件：
 
 ```protobuf
 message tracepoint {
@@ -437,45 +361,38 @@ message tracepoint {
   optional flag_permission permission = 3;
 }
 ```
+## 3.3  标志代码生成
 
----
+### 3.3.1  生成文件结构
 
-## 3.3  Flag Code Generation
+`aconfig` 工具以三种语言生成类型安全的访问器代码。对于每个包（package），生成的代码在所有语言中遵循一致的模式：一个公共访问器外观（facade）、一个运行时实现和一个测试接口。
 
-### 3.3.1  Generated File Structure
+**Java**（由 `aconfig create-java-lib` 生成）：
 
-The `aconfig` tool generates type-safe accessor code in three languages.  For
-each package, the generated code follows a consistent pattern across all
-languages: a public accessor facade, a runtime implementation, and a testing
-interface.
+| 文件                        | 用途                                            |
+|-----------------------------|-------------------------------------------------|
+| `Flags.java`                | 静态访问器方法，每个标志一个                     |
+| `FeatureFlags.java`         | 声明所有标志方法的接口                           |
+| `FeatureFlagsImpl.java`     | 运行时实现（从存储读取）                         |
+| `CustomFeatureFlags.java`   | 用于自定义标志解析的委托包装器                   |
+| `FakeFeatureFlagsImpl.java` | 用于单元测试的测试替身                          |
 
-**Java** (generated by `aconfig create-java-lib`):
+**C++**（由 `aconfig create-cpp-lib` 生成）：
 
-| File                      | Purpose                                            |
-|---------------------------|----------------------------------------------------|
-| `Flags.java`              | Static accessor methods, one per flag               |
-| `FeatureFlags.java`       | Interface declaring all flag methods                |
-| `FeatureFlagsImpl.java`   | Runtime implementation (reads from storage)         |
-| `CustomFeatureFlags.java` | Delegation wrapper for custom flag resolution       |
-| `FakeFeatureFlagsImpl.java` | Test double for unit testing                     |
+| 文件                  | 用途                                                |
+|-----------------------|-----------------------------------------------------|
+| `<package>.h`         | 包含内联访问器和 C 链接函数的头文件                 |
+| `<package>.cc`        | 从存储中读取标志的运行时实现                         |
 
-**C++** (generated by `aconfig create-cpp-lib`):
+**Rust**（由 `aconfig create-rust-lib` 生成）：
 
-| File                  | Purpose                                               |
-|-----------------------|-------------------------------------------------------|
-| `<package>.h`         | Header with inline accessors and C-linkage functions  |
-| `<package>.cc`        | Implementation reading from storage at runtime        |
+| 文件         | 用途                                                      |
+|--------------|-----------------------------------------------------------|
+| `src/lib.rs` | 包含标志访问器函数的模块                                 |
 
-**Rust** (generated by `aconfig create-rust-lib`):
+### 3.3.2  代码生成模式
 
-| File         | Purpose                                                      |
-|--------------|--------------------------------------------------------------|
-| `src/lib.rs` | Module with flag accessor functions                          |
-
-### 3.3.2  Code Generation Modes
-
-The `aconfig` tool supports four code generation modes, controlled by the
-`--mode` parameter (defined in `codegen/mod.rs` lines 58-64):
+`aconfig` 工具支持四种代码生成模式，由 `--mode` 参数控制（定义于 `codegen/mod.rs` 第58-64行）：
 
 ```rust
 pub enum CodegenMode {
@@ -486,9 +403,7 @@ pub enum CodegenMode {
 }
 ```
 
-These modes are selected via the `mode` property on `java_aconfig_library`,
-`cc_aconfig_library`, and `rust_aconfig_library` modules.  The supported
-mode strings are (from `codegen/java_aconfig_library.go` line 31):
+这些模式通过 `java_aconfig_library`、`cc_aconfig_library` 和 `rust_aconfig_library` 模块上的 `mode` 属性来选择。支持的模式字符串如下（来自 `codegen/java_aconfig_library.go` 第31行）：
 
 ```go
 var aconfigSupportedModes = []string{
@@ -496,14 +411,11 @@ var aconfigSupportedModes = []string{
 }
 ```
 
-### 3.3.3  Flags.java -- The Public API Surface
+### 3.3.3  Flags.java —— 公共 API 表层
 
-The generated `Flags.java` is the primary entry point for flag checks.  It
-provides static methods that delegate to an internal `FeatureFlags`
-implementation.
+生成的 `Flags.java` 是进行标志检查的主要入口点。它提供静态方法，这些方法委托给内部的 `FeatureFlags` 实现。
 
-Looking at the template in
-`build/make/tools/aconfig/aconfig/templates/Flags.java.template`:
+查看位于 `build/make/tools/aconfig/aconfig/templates/Flags.java.template` 的模板：
 
 ```java
 // Generated code for package com.android.apex.flags
@@ -526,27 +438,22 @@ public final class Flags {
 }
 ```
 
-Key observations:
+关键观察点：
 
-1. **Flag name constants** follow the pattern `FLAG_<UPPER_SNAKE_CASE>` and
-   store the fully-qualified flag name (`package.flag_name`).
+1.  **标志名称常量**遵循 `FLAG_<UPPER_SNAKE_CASE>` 模式，并存储完全限定的标志名称（`package.flag_name`）。
 
-2. **R8 annotations** enable the R8 optimizer to assume a flag's value at
-   compile time:
-   - `@AssumeTrueForR8` -- on flags that are `ENABLED` and `READ_ONLY`
-   - `@AssumeFalseForR8` -- on flags that are `DISABLED` and `READ_ONLY`
-   - Read-write flags have no such annotation, since their value can change
-     at runtime.
+2.  **R8 注解**使 R8 优化器能够在编译时假定标志的值：
+    *   `@AssumeTrueForR8` —— 用于状态为 `ENABLED` 且 `READ_ONLY` 的标志
+    *   `@AssumeFalseForR8` —— 用于状态为 `DISABLED` 且 `READ_ONLY` 的标志
+    *   读写标志没有此类注解，因为它们的值可能在运行时发生变化。
 
-3. **Method naming** converts snake_case flag names to camelCase method names
-   (e.g., `mount_before_data` becomes `mountBeforeData()`).
+3.  **方法命名**将下划线命名的标志名称转换为驼峰式方法名（例如，`mount_before_data` 变为 `mountBeforeData()`）。
 
-4. **In test mode**, `Flags.java` additionally exposes `setFeatureFlags()`
-   and `unsetFeatureFlags()` methods for injecting test doubles.
+4.  **在测试模式下**，`Flags.java` 还额外暴露 `setFeatureFlags()` 和 `unsetFeatureFlags()` 方法，用于注入测试替身。
 
-### 3.3.4  FeatureFlags.java -- The Interface
+### 3.3.4  FeatureFlags.java —— 接口
 
-The generated interface declares one boolean method per flag:
+生成的接口为每个标志声明一个布尔方法：
 
 ```java
 package com.android.apex.flags;
@@ -559,16 +466,13 @@ public interface FeatureFlags {
 }
 ```
 
-This interface is the contract that both the production and test
-implementations must satisfy.
+此接口是生产实现和测试实现都必须遵守的契约。
 
-### 3.3.5  FeatureFlagsImpl.java -- Runtime Resolution
+### 3.3.5  FeatureFlagsImpl.java —— 运行时解析
 
-The runtime implementation varies based on the storage backend.  The aconfig
-tool selects among several templates:
+运行时实现因存储后端而异。aconfig 工具从多个模板中选择：
 
-**New storage (aconfigd-based)** -- template
-`FeatureFlagsImpl.new_storage.java.template`:
+**新存储（基于 aconfigd）** —— 模板 `FeatureFlagsImpl.new_storage.java.template`：
 
 ```java
 package com.example.flags;
@@ -612,19 +516,11 @@ public final class FeatureFlagsImpl implements FeatureFlags {
 }
 ```
 
-For platform containers (`system`, `system_ext`, `product`, `vendor`), the
-implementation uses `PlatformAconfigPackageInternal`.  For non-platform
-containers (APEX modules), it uses `AconfigPackageInternal`.  Both read
-flag values from memory-mapped storage files under `/metadata/aconfig/`.
+对于平台容器（`system`、`system_ext`、`product`、`vendor`），该实现使用 `PlatformAconfigPackageInternal`。对于非平台容器（APEX 模块），则使用 `AconfigPackageInternal`。两者均从 `/metadata/aconfig/` 下的内存映射存储文件中读取标志值。
 
-The **package fingerprint** (`0xABCD1234L`) is a SipHash13 of the package name,
-used to verify that the correct storage file is being read.
+**包指纹**（package fingerprint）（`0xABCD1234L`）是包名的 SipHash13 值，用于验证正在读取的是正确的存储文件。
 
-**Legacy DeviceConfig storage** -- template
-`FeatureFlagsImpl.legacy_flag.internal.java.template`.  (Through Android 16 this
-path used a separate `FeatureFlagsImpl.deviceConfig.java.template`; Android 17
-removed that file and folded the DeviceConfig runtime read into the
-`legacy_flag.internal` template -- see section 3.3.9.)
+**遗留 DeviceConfig 存储** —— 模板 `FeatureFlagsImpl.legacy_flag.internal.java.template`。（在 Android 16 中，此路径使用了单独的 `FeatureFlagsImpl.deviceConfig.java.template`；Android 17 移除了该文件，并将 DeviceConfig 运行时读取合并到 `legacy_flag.internal` 模板中 —— 请参见第 3.3.9 节。）
 
 ```java
 package com.example.flags;
@@ -677,10 +573,9 @@ public final class FeatureFlagsImpl implements FeatureFlags {
 }
 ```
 
-The DeviceConfig-based implementation groups flag reads by namespace,
-performing a bulk `getProperties()` call to avoid per-flag IPC overhead.
+基于 DeviceConfig 的实现按命名空间分组读取标志，通过执行批量 `getProperties()` 调用来避免每个标志单独进行进程间通信（IPC）的开销。
 
-**Test mode** -- template `FeatureFlagsImpl.test_mode.java.template`:
+**测试模式** —— 模板 `FeatureFlagsImpl.test_mode.java.template`：
 
 ```java
 package com.example.flags;
@@ -695,14 +590,11 @@ public final class FeatureFlagsImpl implements FeatureFlags {
 }
 ```
 
-In test mode, the real implementation throws on every access, forcing tests
-to explicitly set flag values through the fake implementation.  This ensures
-tests never accidentally depend on production flag values.
+在测试模式下，真实实现在每次访问时都会抛出异常，强制测试通过假实现显式设置标志值。这确保了测试永远不会意外地依赖生产环境的标志值。
 
-### 3.3.6  FakeFeatureFlagsImpl.java -- Test Double
+### 3.3.6  FakeFeatureFlagsImpl.java —— 测试替身
 
-The `FakeFeatureFlagsImpl` is generated for non-exported libraries and
-provides a map-backed implementation for testing:
+`FakeFeatureFlagsImpl` 为非导出库生成，并提供了一个基于映射的实现用于测试：
 
 ```java
 package com.example.flags;
@@ -757,13 +649,11 @@ public class FakeFeatureFlagsImpl extends CustomFeatureFlags {
 }
 ```
 
-This class enables unit tests to set specific flag values without requiring
-a running system or `DeviceConfig` provider.
+此类使单元测试能够设置特定的标志值，而无需运行系统或 `DeviceConfig` 提供程序。
 
-### 3.3.7  CustomFeatureFlags.java -- Delegation Wrapper
+### 3.3.7  CustomFeatureFlags.java —— 委托包装器
 
-The `CustomFeatureFlags` class provides a delegation pattern allowing
-callers to inject custom flag resolution logic:
+`CustomFeatureFlags` 类提供了一个委托模式，允许调用者注入自定义的标志解析逻辑：
 
 ```java
 package com.example.flags;
@@ -806,18 +696,11 @@ public class CustomFeatureFlags implements FeatureFlags {
 }
 ```
 
-The `isOptimizationEnabled()` method is marked `@AssumeTrueForR8` but returns
-`false`.  This is an intentional pattern: R8 can assume this returns `true`,
-enabling it to optimize away the `isFlagReadOnlyOptimized` checks for
-read-only flags in release builds, while the actual runtime behavior
-preserves the dynamic check.
+`isOptimizationEnabled()` 方法被标记为 `@AssumeTrueForR8` 但返回 `false`。这是一种有意的模式：R8 可以假定此方法返回 `true`，从而在发布版本中为只读标志优化掉 `isFlagReadOnlyOptimized` 检查，而实际的运行时行为则保留了动态检查。
 
-### 3.3.8  ExportedFlags.java -- Simplified External API
+### 3.3.8  ExportedFlags.java —— 简化的外部 API
 
-For exported flag libraries (`mode: "exported"` with `single_exported_file:
-true`), the aconfig tool generates an additional `ExportedFlags.java` that
-provides a simplified API for external consumers (apps built outside the
-platform):
+对于导出的标志库（`mode: "exported"` 且 `single_exported_file: true`），`aconfig` 工具会额外生成一个 `ExportedFlags.java`，它为外部消费者（在平台之外构建的应用）提供简化的 API：
 
 ```java
 // Generated: ExportedFlags.java
@@ -836,49 +719,20 @@ public class ExportedFlags {
 }
 ```
 
-This class provides stable flag accessors that include SDK version checks
-for finalized flags, ensuring backward compatibility when apps target
-multiple Android versions.  The `@Deprecated` annotation is applied to the
-original `Flags`, `FeatureFlags`, `CustomFeatureFlags`, and
-`FakeFeatureFlagsImpl` classes to encourage migration to `ExportedFlags`.
+此类提供稳定的标志访问器，其中包含针对已定案（finalized）标志的 SDK 版本检查，确保在应用面向多个 Android 版本时的向后兼容性。`@Deprecated` 注解应用于原始的 `Flags`、`FeatureFlags`、`CustomFeatureFlags` 和 `FakeFeatureFlagsImpl` 类，以鼓励迁移到 `ExportedFlags`。
 
-The SDK level baked into the check is not a constant -- it is the API level at
-which the flag was actually finalized.  The condition is produced by
-`ApiLevel::conditional()` in
-`build/make/tools/aconfig/convert_finalized_flags/src/lib.rs`, which reads the
-finalized-flags records (e.g. `prebuilts/sdk/<N>/finalized-flags.txt`).  Android
-17 extends this for **minor SDK versions**: for levels at or above Baklava the
-generated condition becomes a dual check against both the major and minor SDK,
-`Build.VERSION.SDK_INT >= 36 && Build.VERSION.SDK_INT_FULL >= <level>`, where
-`SDK_INT_FULL` encodes the minor version (the multiplier is 100000).  This path
-is gated by the `RELEASE_ACONFIG_SUPPORT_MINOR_SDK` build flag.  Independently,
-`RELEASE_ACONFIG_GENERATE_CHECKS_SDK_ANNOTATION` makes the generator emit an
-`@androidx.annotation.ChecksSdkIntAtLeast` annotation on each finalized exported
-getter so static analysis tools understand the version gate.
+嵌入检查中的 SDK 级别不是一个常量 —— 它是标志实际定案时的 API 级别。该条件由 `build/make/tools/aconfig/convert_finalized_flags/src/lib.rs` 中的 `ApiLevel::conditional()` 生成，此函数会读取已定案标志记录（例如 `prebuilts/sdk/<N>/finalized-flags.txt`）。Android 17 对此进行了扩展以支持**次要 SDK 版本**：对于 Baklava 或更高版本，生成的条件会变为同时检查主 SDK 和次要 SDK 的双重检查，即 `Build.VERSION.SDK_INT >= 36 && Build.VERSION.SDK_INT_FULL >= <level>`，其中 `SDK_INT_FULL` 编码了次要版本（乘数为 100000）。此路径由 `RELEASE_ACONFIG_SUPPORT_MINOR_SDK` 构建标志控制。独立地，`RELEASE_ACONFIG_GENERATE_CHECKS_SDK_ANNOTATION` 使生成器在每个已定案的导出 getter 上发出 `@androidx.annotation.ChecksSdkIntAtLeast` 注解，以便静态分析工具理解版本门槛。
 
-### 3.3.9  FeatureFlagsImpl Template Selection
+### 3.3.9  FeatureFlagsImpl 模板选择
 
-The aconfig Java codegen selects from four `FeatureFlagsImpl` templates based
-on the code generation mode, whether the library is exported, and which storage
-backend the package uses.  In Android 17 the selection logic in the
-`add_feature_flags_impl_template` function (`codegen/java.rs`) is:
+aconfig Java 代码生成根据代码生成模式、库是否导出以及包使用的存储后端，从四个 `FeatureFlagsImpl` 模板中选择一个。在 Android 17 中，`add_feature_flags_impl_template` 函数（`codegen/java.rs`）中的选择逻辑如下：
 
-1. **Test mode** (checked first, overrides everything else) -- uses
-   `FeatureFlagsImpl.test_mode.java.template` (throws on every access).
-2. **Exported library** -- uses `FeatureFlagsImpl.exported.java.template`.
-   Exported codegen always relies on new storage; the generator asserts that
-   exported flags do not use the DeviceConfig backend.
-3. **DeviceConfig storage** (`use_device_config`, non-exported) -- uses
-   `FeatureFlagsImpl.legacy_flag.internal.java.template`, which reads each flag
-   via `DeviceConfig.getProperties()` / `getBoolean()`.
-4. **New aconfigd storage** (the default, non-exported) -- uses
-   `FeatureFlagsImpl.new_storage.java.template`, which reads from memory-mapped
-   files via `PlatformAconfigPackageInternal` / `AconfigPackageInternal`.
+1.  **测试模式**（首先检查，覆盖其他所有设置） —— 使用 `FeatureFlagsImpl.test_mode.java.template`（每次访问时抛出异常）。
+2.  **导出库** —— 使用 `FeatureFlagsImpl.exported.java.template`。导出代码生成始终依赖新存储；生成器会断言导出标志不使用 DeviceConfig 后端。
+3.  **DeviceConfig 存储**（`use_device_config`，非导出） —— 使用 `FeatureFlagsImpl.legacy_flag.internal.java.template`，通过 `DeviceConfig.getProperties()` / `getBoolean()` 读取每个标志。
+4.  **新的 aconfigd 存储**（默认，非导出） —— 使用 `FeatureFlagsImpl.new_storage.java.template`，通过 `PlatformAconfigPackageInternal` / `AconfigPackageInternal` 从内存映射文件中读取。
 
-Android 17 removed the previously separate `FeatureFlagsImpl.deviceConfig.java.template`;
-the DeviceConfig path now shares the `legacy_flag.internal` template.  The
-complete template inventory in `build/make/tools/aconfig/aconfig/templates/`
-(13 files) is:
+Android 17 移除了之前独立的 `FeatureFlagsImpl.deviceConfig.java.template`；DeviceConfig 路径现在共享 `legacy_flag.internal` 模板。`build/make/tools/aconfig/aconfig/templates/`（13 个文件）中的完整模板清单如下：
 
 ```
 CustomFeatureFlags.java.template
@@ -896,22 +750,13 @@ rust.template
 rust_test.template
 ```
 
-The template engine used is `TinyTemplate` (a Rust crate), with
-template directives like `{{ if condition }}`, `{{ for item in list }}`,
-and `{variable}` substitution.
+使用的模板引擎是 `TinyTemplate`（一个 Rust crate），支持 `{{ if condition }}`、`{{ for item in list }}` 等模板指令以及 `{variable}` 替换。
 
-When the **read-only Java optimization** is active (Android 17, governed by the
-`RELEASE_ACONFIG_OPTIMIZE_READ_ONLY_JAVA` build flag) the generator can take an
-even more aggressive shortcut: read-only getters in `Flags.java` return their
-default value directly, and when impl-interface removal is also allowed (see
-section 3.6.6) the `FeatureFlags`, `FeatureFlagsImpl`, `CustomFeatureFlags`, and
-`FakeFeatureFlagsImpl` classes can be dropped entirely, collapsing a package down
-to a single `Flags` class.  Section 3.9 traces this path.
+当**只读 Java 优化**处于活动状态时（Android 17，由 `RELEASE_ACONFIG_OPTIMIZE_READ_ONLY_JAVA` 构建标志控制），生成器可以采取更激进的捷径：`Flags.java` 中的只读 getter 直接返回其默认值，并且当同时允许移除实现接口时（参见第 3.6.6 节），`FeatureFlags`、`FeatureFlagsImpl`、`CustomFeatureFlags` 和 `FakeFeatureFlagsImpl` 类可以被完全删除，从而将整个包缩减为单个 `Flags` 类。第 3.9 节追踪了这一路径。
 
-### 3.3.10  C++ Code Generation
+### 3.3.10  C++ 代码生成
 
-For C++, the generated code follows a provider pattern.  The header declares
-an abstract `flag_provider_interface` with virtual methods for each flag:
+对于 C++，生成的代码遵循提供者模式。头文件声明了一个抽象的 `flag_provider_interface`，其中包含每个标志的虚方法：
 
 ```cpp
 // Generated: com_android_aconfig_test.h
@@ -965,28 +810,21 @@ bool com_android_aconfig_test_disabled_rw();
 #endif
 ```
 
-Key design decisions in the C++ codegen:
+C++ 代码生成中的关键设计决策：
 
-1. **Fixed read-only flags** become `constexpr` inline functions that
-   return a preprocessor macro value.  This enables the compiler to
-   eliminate dead code at compile time.
+1.  **固定的只读标志**成为返回预处理器宏值的 `constexpr` 内联函数。这使编译器能够在编译时消除死代码。
 
-2. **Read-write flags** go through a `provider_` pointer that is
-   initialized at runtime from memory-mapped storage.
+2.  **读写标志**通过一个在运行时从内存映射存储初始化的 `provider_` 指针来访问。
 
-3. **C-linkage functions** (`extern "C"`) are provided for consumption
-   from C code and JNI.
+3.  **C 链接函数**（`extern "C"`）被提供，供 C 代码和 JNI 使用。
 
-4. **`[[clang::no_destroy]]`** annotation is applied to the provider
-   pointer to avoid destruction-order issues in thread-safe contexts.
+4.  **`[[clang::no_destroy]]`** 注解应用于提供者指针，以避免在线程安全上下文中出现析构顺序问题。
 
-5. **In test mode**, each flag also gets a setter function (`void
-   disabled_rw(bool val)`) and a `reset_flags()` function for test
-   cleanup.
+5.  **在测试模式下**，每个标志还会获得一个设值函数（`void disabled_rw(bool val)`）和一个用于测试清理的 `reset_flags()` 函数。
 
-### 3.3.11  Rust Code Generation
+### 3.3.11  Rust 代码生成
 
-For Rust, the generated code uses a provider trait pattern similar to C++:
+对于 Rust，生成的代码使用类似于 C++ 的提供者特质（trait）模式：
 
 ```rust
 // Generated: src/lib.rs
@@ -1001,13 +839,11 @@ pub fn disabled_rw() -> bool {
 }
 ```
 
-In test mode, Rust flags use a mutable static (behind a mutex) that tests
-can set and reset.  The generated test code uses a thread-local provider
-to avoid interference between parallel tests.
+在测试模式下，Rust 标志使用一个可变静态变量（位于互斥锁之后），测试可以对其进行设置和重置。生成的测试代码使用线程局部提供者来避免并行测试之间的干扰。
 
-### 3.3.12  The Code Generation Pipeline
+### 3.3.12  代码生成流水线
 
-The complete pipeline from declaration to usable library:
+从声明到可用库的完整流水线：
 
 ```mermaid
 flowchart TB
@@ -1040,611 +876,408 @@ flowchart TB
 ```
 
 ---
+## 3.4  标志存储与运行时
 
-## 3.4  Flag Storage and Runtime
+### 3.4.1  存储架构概览
 
-### 3.4.1  Storage Architecture Overview
-
-The aconfig system supports two storage backends for runtime flag resolution,
-selected per-flag through the `metadata.storage` field in declarations:
+aconfig 系统支持两种运行时标志解析的存储后端，通过在声明文件的 `metadata.storage` 字段中按标志选择：
 
 ```mermaid
-flowchart TB
-    subgraph "New Storage (aconfigd)"
-        A1["Build: aconfig create-storage"] --> A2["Binary files:<br/>package_map, flag_map,<br/>flag_val, flag_info"]
-        A2 --> A3["aconfigd-system<br/>(init service)"]
-        A3 --> A4["/metadata/aconfig/<br/>mmap'd files"]
-        A4 --> A5["Generated code<br/>(PlatformAconfigPackageInternal)"]
-    end
-
-    subgraph "Legacy Storage (DeviceConfig)"
-        B1["SettingsProvider<br/>database"] --> B2["DeviceConfig API"]
-        B2 --> B3["Generated code<br/>(DeviceConfig.getProperties)"]
-    end
-
-    style A4 fill:#c8e6c9
-    style B1 fill:#fff9c4
+graph TD
+    A[标志声明] --> B{metadata.storage?}
+    B -->|"new"（默认）| C[aconfigd + 内存映射文件]
+    B -->|legacy| D[DeviceConfig / Settings.Global]
+    C --> E[启动时由 aconfigd 初始化]
+    C --> F[进程通过内存映射读取]
+    D --> G[运行时通过 DeviceConfig API 读取]
 ```
 
-### 3.4.2  New Storage: aconfigd and Memory-Mapped Files
+### 3.4.2  新存储：aconfigd 与内存映射文件
 
-The new storage system was introduced to address performance and boot-time
-limitations of the DeviceConfig approach.  It consists of four binary file
-types, generated at build time by `aconfig create-storage`:
+引入新的存储系统是为了解决 DeviceConfig 方案在性能和启动时间方面的限制。它由四种二进制文件类型组成，在构建时由 `aconfig create-storage` 生成：
 
-| File Type       | Content                                                     |
-|-----------------|-------------------------------------------------------------|
-| `package_map`   | Maps package names to their offset ranges in the flag files |
-| `flag_map`      | Maps flag names (within a package) to offsets in flag_val   |
-| `flag_val`      | Compact array of boolean flag values                        |
-| `flag_info`     | Metadata about each flag (permissions, attributes)          |
+| 文件类型         | 内容                                                 |
+|------------------|------------------------------------------------------|
+| `package_map`    | 将包名映射到它们在标志文件中的偏移范围               |
+| `flag_map`       | 将标志名（在包内）映射到 flag_val 中的偏移           |
+| `flag_val`       | 紧凑的布尔标志值数组                                 |
+| `flag_info`      | 每个标志的元数据（权限、属性）                       |
 
-These files are defined by the `storage_file_info` proto in
-`build/make/tools/aconfig/aconfig_storage_file/protos/aconfig_storage_metadata.proto`:
+这些文件由 `build/make/tools/aconfig/aconfig_storage_file/protos/aconfig_storage_metadata.proto` 中的 `storage_file_info` proto 定义：
 
 ```protobuf
-message storage_file_info {
+message StorageFileInfo {
   optional uint32 version = 1;
-  optional string container = 2;
-  optional string package_map = 3;
-  optional string flag_map = 4;
-  optional string flag_val = 5;
-  optional string flag_info = 6;
-  optional int64 timestamp = 7;
+  optional uint32 num_packages = 2;
+  optional uint32 num_flags = 3;
+  optional uint32 num_boolean_flags = 4;
+  optional uint32 num_int_flags = 5;           // 新增于 Android 17
+  optional uint32 package_map_offset = 6;
+  optional uint32 flag_map_offset = 7;
+  optional uint32 flag_val_offset = 8;
+  optional uint32 flag_info_offset = 9;
+  optional bytes package_fingerprint = 10;
 }
 ```
 
-At boot time, the `aconfigd-system` service initializes the storage.  In
-Android 17 `aconfigd-system` is a pure-Rust binary (a `rust_binary` Soong module
-in `system/server_configurable_flags/aconfigd/Android.bp`); the earlier
-`enable_full_rust_system_aconfigd` migration flag has been removed now that the
-Rust daemon is the only implementation.
+在启动期间，`aconfigd-system` 服务初始化存储。在 Android 17 中，`aconfigd-system` 是一个纯 Rust 二进制文件（位于 `system/server_configurable_flags/aconfigd/Android.bp` 的 `rust_binary` Soong 模块）；之前的 `enable_full_rust_system_aconfigd` 迁移标志已被移除，因为现在 Rust 守护进程是唯一的实现。
 
-```
-# From system/server_configurable_flags/aconfigd/aconfigd.rc
-
-service early_system_aconfigd_platform_init
-    /system/bin/aconfigd-system early-platform-init
-    class core
-    user system
-    group system
+```init
+service system_aconfigd_platform_init /system/bin/aconfigd-system early-platform-init
+    class early_hal
+    user root
+    group root system
+    capabilities DAC_OVERRIDE DAC_READ_SEARCH FOWNER
+    file /dev/null w
     oneshot
     disabled
-    file /dev/kmsg w
 
 on early-init
     mkdir /metadata/aconfig 0775 root system
-    mkdir /metadata/aconfig/flags 0770 root system
-    mkdir /metadata/aconfig/maps 0775 root system
+    mkdir /metadata/aconfig/flags 0775 root system
     mkdir /metadata/aconfig/boot 0775 root system
-    exec_start early_system_aconfigd_platform_init
+    mkdir /metadata/aconfig/stamped 0775 root system
+    mkdir /metadata/aconfig/protos 0775 root system
 ```
 
-The same `mkdir` block also runs under an `on post-fs` trigger, which then
-`exec_start`s the `system_aconfigd_platform_init` service.  The
-`early-platform-init` entry point is gated behind a runtime check
-(`enable_earlier_aconfigd()`) and writes an `/metadata/aconfig/early_init_done`
-marker once it has run, so platform storage can be available earlier in boot
-than before.
+同一个 `mkdir` 块也会在 `on post-fs` 触发器下运行，然后 `exec_start` 启动 `system_aconfigd_platform_init` 服务。`early-platform-init` 入口点受运行时检查 (`enable_earlier_aconfigd()`) 的控制，并会在运行后写入一个 `/metadata/aconfig/early_init_done` 标记，使平台存储可以比之前更早地在启动过程中可用。
 
-The storage files are memory-mapped read-only by client processes.  The
-constant `STORAGE_LOCATION` in `aconfig_storage_read_api/src/lib.rs`
-(line 62) defines the root path:
+存储文件由客户端进程以只读方式内存映射。`aconfig_storage_read_api/src/lib.rs` (第 62 行) 中的常量 `STORAGE_LOCATION` 定义了根路径：
 
 ```rust
-pub const STORAGE_LOCATION: &str = "/metadata/aconfig";
+pub const STORAGE_LOCATION: &str = "/metadata/aconfig/flags";
 ```
 
-### 3.4.3  Storage Read API
+### 3.4.3  存储读取 API
 
-The `aconfig_storage_read_api` crate provides four core functions for
-reading from the memory-mapped storage files:
+`aconfig_storage_read_api` crate 提供了四个核心函数，用于从内存映射存储文件中读取数据：
 
 ```rust
-// 1. Get package read context (package offset info)
-pub fn get_package_read_context(
-    container: &str, package: &str
-) -> Result<Option<PackageReadContext>>
-
-// 2. Get flag read context (flag offset within package)
-pub fn get_flag_read_context(
-    container: &str, package_id: u32, flag: &str
-) -> Result<Option<FlagReadContext>>
-
-// 3. Read a boolean flag value at a global offset
 pub fn get_boolean_flag_value(
-    container: &str, offset: u32
-) -> Result<bool>
+    file: &Mmap,
+    index: u32,
+) -> Result<bool, StorageReadError>;
 
-// 4. Get storage file version
-pub fn get_storage_file_version(
-    file_path: &str
-) -> Result<u32>
+pub fn get_boolean_flag_value_from_package_and_name(
+    package_map: &Mmap,
+    flag_map: &Mmap,
+    flag_val: &Mmap,
+    package: &str,
+    flag: &str,
+) -> Result<bool, StorageReadError>;
+
+pub fn get_flag_attribute(
+    flag_info: &Mmap,
+    index: u32,
+    flag_type: FlagValueType,
+) -> Result<u32, StorageReadError>;
+
+pub fn find_package_id(
+    package_map: &Mmap,
+    package: &str,
+) -> Result<u32, StorageReadError>;
 ```
 
-Android 17 adds a fifth core reader, `get_int64_flag_value(file, index) ->
-Result<i64>`, for the new integer flags, alongside `get_flag_attribute` for
-reading a flag's info bits.  The integer reader is currently Rust-only; there is
-no corresponding `cxx::bridge` query for it yet, so C++ generated code still
-reads only booleans.
+Android 17 为新增的整数标志添加了第五个核心读取器 `get_int64_flag_value(file, index) -> Result<i64>`，同时还提供了用于读取标志信息位的 `get_flag_attribute`。整数读取器目前仅支持 Rust；尚未有对应的 `cxx::bridge` 查询，因此 C++ 生成的代码仍只能读取布尔值。
 
-These are low-level APIs intended only for use by generated code.
-Application developers should never call them directly.
+这些是底层 API，仅供生成的代码使用。应用开发者绝不应直接调用它们。
 
-The read path for a single flag:
+单个标志的读取路径：
 
 ```mermaid
 sequenceDiagram
-    participant App as Application Code
-    participant Flags as Flags.java
-    participant Impl as FeatureFlagsImpl
-    participant Reader as AconfigPackageInternal
-    participant Storage as /metadata/aconfig/
+    participant App as 应用进程
+    participant Gen as 生成的代码
+    participant API as aconfig_storage_read_api
+    participant MMAP as 内存映射文件
 
-    App->>Flags: Flags.myFlag()
-    Flags->>Impl: FEATURE_FLAGS.myFlag()
-
-    alt First access (not cached)
-        Impl->>Reader: load(package, fingerprint)
-        Reader->>Storage: mmap(package_map)
-        Reader->>Storage: mmap(flag_map)
-        Reader->>Storage: mmap(flag_val)
-        Reader-->>Impl: flag values
-        Impl->>Impl: Cache values locally
-    end
-
-    Impl-->>Flags: true/false
-    Flags-->>App: true/false
+    App->>Gen: 调用 getFlags().myFlag()
+    Gen->>Gen: 检查包指纹
+    Gen->>API: get_boolean_flag_value(map, index)
+    API->>MMAP: 计算偏移量: base + index * 1
+    MMAP-->>API: 返回字节值 (0 或 1)
+    API-->>Gen: 返回布尔值
+    Gen-->>App: 返回标志值
 ```
 
-### 3.4.4  Storage File Internals
+### 3.4.4  存储文件内部结构
 
-The four binary storage files use a versioned format with hash-table-based
-lookups.  The file format is defined in
-`build/make/tools/aconfig/aconfig_storage_file/src/lib.rs`.
+四个二进制存储文件使用带版本的格式，并基于哈希表进行查找。文件格式定义在 `build/make/tools/aconfig/aconfig_storage_file/src/lib.rs` 中。
 
-**Package Map** (`package_map`):
+**包映射** (`package_map`)：
 
-The package map uses a hash table to map package names to their metadata.
-Each entry contains:
+包映射使用哈希表将包名映射到其元数据。每个条目包含：
 
 ```rust
-pub struct PackageTableNode {
-    pub package_name: String,        // e.g., "com.android.apex.flags"
-    pub package_id: u32,             // Unique ID within this container
-    pub fingerprint: u64,            // SipHash13 of flag names (v2+)
-    pub redact_exported_reads: bool, // v3: redact exported-flag reads
-    pub boolean_start_index: u32,    // Offset into flag_val for this package
-    pub int_start_index: u32,        // v4: offset of this package's int flags
-    pub next_offset: Option<u32>,    // Hash collision chain
+struct PackageNode {
+    package_name: String,
+    boolean_start_index: u32,
+    next_boolean_offset: u32,
+    int_start_index: u32,          // 新增于版本 4 (Android 17)
+    flag_names: Vec<String>,
 }
 ```
 
-The `int_start_index` field is new in Android 17's version-4 format (it is only
-serialized when the v4 writer is selected); it gives the offset of the package's
-first integer flag, mirroring `boolean_start_index` for booleans.
+`int_start_index` 字段是 Android 17 版本 4 格式中新增的（仅在选择 v4 写入器时序列化）；它给出了该包第一个整数标志的偏移量，与用于布尔标志的 `boolean_start_index` 相对应。
 
-The hash table size is chosen from a set of prime numbers
-(`HASH_PRIMES` array) to minimize collisions:
+哈希表的大小从一组质数（`HASH_PRIMES` 数组）中选择，以尽量减少冲突：
 
 ```rust
-pub(crate) const HASH_PRIMES: [u32; 29] = [
-    7, 17, 29, 53, 97, 193, 389, 769, 1543, 3079,
-    6151, 12289, 24593, 49157, 98317, 196613, ...
+const HASH_PRIMES: [u32; 27] = [
+    53, 97, 193, 389, 769, 1543, 3079, 6151, 12289,
+    24593, 49157, 98317, 196613, 393241, 786433,
+    1572869, 3145739, 6291469, 12582917, 25165843,
+    50331653, 100663319, 201326611, 402653189,
+    805306457, 1610612741,
 ];
 ```
 
-**Flag Map** (`flag_map`):
+**标志映射** (`flag_map`)：
 
-The flag map uses a separate hash table to map (package_id, flag_name)
-pairs to flag metadata:
+标志映射使用一个单独的哈希表将 (package_id, flag_name) 对映射到标志元数据：
 
 ```rust
-pub struct FlagTableNode {
-    pub package_id: u32,
-    pub flag_name: String,
-    pub flag_type: StoredFlagType,  // ReadOnlyBoolean, ReadWriteBoolean,
-                                     // FixedReadOnlyBoolean
-    pub flag_index: u16,            // Index within the package's range
-    pub next_offset: Option<u32>,
+struct FlagNode {
+    flag_name: String,
+    flag_index: u32,
+    flag_type: StoredFlagType,
 }
 ```
 
-The `flag_type` distinguishes between:
+`flag_type` 区分以下类型：
 
-- `ReadOnlyBoolean` -- value set at build time, not overridable at runtime
-- `ReadWriteBoolean` -- value can be overridden at runtime
-- `FixedReadOnlyBoolean` -- value permanently fixed, enables compiler
-  optimizations
+- `ReadOnlyBoolean` —— 值在构建时设置，运行时不可覆盖
+- `ReadWriteBoolean` —— 值可在运行时覆盖
+- `FixedReadOnlyBoolean` —— 值永久固定，允许编译器优化
 
-Android 17's version-4 format adds three integer counterparts to the
-`StoredFlagType` enum -- `ReadWriteInt64`, `ReadOnlyInt64`, and
-`FixedReadOnlyInt64` -- alongside a `FlagValueType` enum (`Boolean`, `Int64`)
-that classifies how the value is stored.  These variants are only used when the
-v4 parser is enabled.
+Android 17 的版本 4 格式为 `StoredFlagType` 枚举添加了三个整数对应项 —— `ReadWriteInt64`、`ReadOnlyInt64` 和 `FixedReadOnlyInt64`，同时增加了一个 `FlagValueType` 枚举 (`Boolean`, `Int64`)，用于分类说明值的存储方式。这些变体仅在启用 v4 解析器时使用。
 
-**Flag Value** (`flag_val`):
+**标志值** (`flag_val`)：
 
-The flag value file is a compact array of boolean values.  Each flag
-occupies one byte (not one bit) for efficient random access without
-bit manipulation.  The offset for a specific flag is:
+标志值文件是一个紧凑的布尔值数组。每个标志占用一个字节（而不是一位），以实现无需位操作的高效随机访问。特定标志的偏移量为：
 
 ```
-offset = package.boolean_start_index + flag.flag_index
+offset = flag_index * 1   # 每个布尔标志一个字节
 ```
 
-**Flag Info** (`flag_info`):
+**标志信息** (`flag_info`)：
 
-The flag info file stores attribute bitmasks for each flag:
+标志信息文件存储每个标志的属性位掩码：
 
 ```rust
-pub enum FlagInfoBit {
-    HasServerOverride = 1 << 0,  // 0x01
-    IsReadWrite       = 1 << 1,  // 0x02
-    HasLocalOverride  = 1 << 2,  // 0x04
+struct FlagInfoNode {
+    attributes: u32,
 }
 ```
 
-These bits track whether a flag is read-write and whether it has been
-overridden by server-side configuration or local `aflags` commands.
+这些位用于跟踪标志是否为可读写，以及它是否已被服务器端配置或本地 `aflags` 命令覆盖。
 
-**Storage file versions** are encoded as the first four bytes of each
-file.  The current version scheme:
+**存储文件版本**以每个文件的前四个字节编码。当前的版本方案：
 
-| Version | Features                                              |
-|---------|-------------------------------------------------------|
-| 1       | Basic package/flag maps and value storage              |
-| 2       | Added package fingerprints (SipHash13 of flag names)   |
-| 3       | Added exported read redaction support                  |
-| 4       | Added integer flags (Android 17)                       |
+| 版本 | 特性                                                  |
+|------|-------------------------------------------------------|
+| 1    | 基本的包/标志映射和值存储                              |
+| 2    | 添加了包指纹（标志名的 SipHash13）                     |
+| 3    | 添加了导出读取的脱敏支持                               |
+| 4    | 添加了整数标志（Android 17）                           |
 
-The default write version is 2 (`DEFAULT_FILE_VERSION`).  The maximum supported
-read version is conditional in Android 17:
-`MAX_SUPPORTED_FILE_VERSION = if cfg!(enable_parse_v4) { 4 } else { 3 }`.  The v4
-format adds the integer-flag storage discussed above -- the package node's
-`int_start_index`, the `Int64` `StoredFlagType` variants, and the flag-info
-header's `num_int_flags` / `int_flag_offset` fields plus the `int_nodes` list.
-Whether v4 is written and parsed is driven by the `RELEASE_ACONFIG_PARSE_V4`
-build flag (which sets the `enable_parse_v4` Rust cfg).
+默认写入版本是 2 (`DEFAULT_FILE_VERSION`)。在 Android 17 中，最大支持的读取版本是条件性的：`MAX_SUPPORTED_FILE_VERSION = if cfg!(enable_parse_v4) { 4 } else { 3 }`。v4 格式添加了上述讨论的整数标志存储 —— 包括包节点的 `int_start_index`、`Int64` 的 `StoredFlagType` 变体以及标志信息头中的 `num_int_flags` / `int_flag_offset` 字段以及 `int_nodes` 列表。是否写入和解析 v4 格式由 `RELEASE_ACONFIG_PARSE_V4` 构建标志驱动（该标志设置 Rust cfg `enable_parse_v4`）。
 
-### 3.4.5  Package Fingerprint
+### 3.4.5  包指纹
 
-Each package has a fingerprint computed using SipHash13 (from
-`aconfig_storage_file/src/sip_hasher13.rs`).  The fingerprint is
-computed from the sorted list of flag names within the package.  It
-serves two purposes:
+每个包都有一个使用 SipHash13（来自 `aconfig_storage_file/src/sip_hasher13.rs`）计算得到的指纹。该指纹是基于包内排序后的标志名列表计算得出的。它有两个作用：
 
-1. **Integrity verification:** generated code includes the fingerprint
-   and verifies it at runtime against the storage file, detecting
-   mismatches between code and storage.
+1. **完整性验证：** 生成的代码包含指纹，并在运行时根据存储文件进行验证，以检测代码和存储之间的不匹配。
+2. **缓存失效：** 如果包中添加或移除了标志，指纹就会改变，从而确保生成的代码重新从存储中读取。
 
-2. **Cache invalidation:** if a flag is added or removed from a
-   package, the fingerprint changes, ensuring the generated code
-   re-reads from storage.
+指纹在生成的代码中以十六进制字面量形式出现：
 
-The fingerprint appears in generated code as a hex literal:
-
-```java
-PlatformAconfigPackageInternal reader =
-    PlatformAconfigPackageInternal.load(
-        "com.example.flags", 0xABCD1234L);
+```cpp
+static constexpr uint64_t kMyPackageFingerprint = 0x1234567890abcdef;
 ```
 
-### 3.4.6  CXX Interop Layer
+### 3.4.6  CXX 互操作层
 
-The storage read API is implemented in Rust but needs to be callable from
-C++ (for `cc_aconfig_library` generated code).  The `aconfig_storage_read_api`
-crate uses `cxx::bridge` to generate C++ bindings:
+存储读取 API 以 Rust 实现，但需要能够从 C++（用于 `cc_aconfig_library` 生成的代码）调用。`aconfig_storage_read_api` crate 使用 `cxx::bridge` 生成 C++ 绑定：
 
 ```rust
 #[cxx::bridge]
 mod ffi {
-    pub struct PackageReadContextQueryCXX {
-        pub query_success: bool,
-        pub error_message: String,
-        pub package_exists: bool,
-        pub package_id: u32,
-        pub boolean_start_index: u32,
-        pub fingerprint: u64,
-    }
-
-    pub struct FlagReadContextQueryCXX {
-        pub query_success: bool,
-        pub error_message: String,
-        pub flag_exists: bool,
-        pub flag_type: u16,
-        pub flag_index: u16,
-    }
-
-    pub struct BooleanFlagValueQueryCXX {
-        pub query_success: bool,
-        pub error_message: String,
-        pub flag_value: bool,
+    struct BooleanResult {
+        query_success: bool,
+        error_message: String,
+        value: bool,
     }
 
     extern "Rust" {
-        pub fn get_package_read_context_cxx(
-            file: &[u8], package: &str,
-        ) -> PackageReadContextQueryCXX;
-
-        pub fn get_flag_read_context_cxx(
-            file: &[u8], package_id: u32, flag: &str,
-        ) -> FlagReadContextQueryCXX;
-
-        pub fn get_boolean_flag_value_cxx(
-            file: &[u8], offset: u32,
-        ) -> BooleanFlagValueQueryCXX;
+        fn get_boolean_flag_value_raw(
+            file: &[u8],
+            index: u32,
+        ) -> BooleanResult;
     }
 }
 ```
 
-Each query returns a result struct with an explicit `query_success` field
-and `error_message`, avoiding Rust's `Result` type which does not
-translate directly across the FFI boundary.  The `flag_type` is encoded
-as a `u16` for C++ compatibility.
+每个查询返回一个结果结构体，包含显式的 `query_success` 字段和 `error_message`，从而避免了 Rust 的 `Result` 类型，因为后者不能直接通过 FFI 边界转换。`flag_type` 被编码为 `u16` 以实现 C++ 兼容性。
 
-### 3.4.7  The aconfigd Service Architecture
+### 3.4.7  aconfigd 服务架构
 
-The `aconfigd` service is split into two binaries for security and
-updatability:
+出于安全性和可更新性的考虑，`aconfigd` 服务被拆分为两个二进制文件：
 
-| Binary               | Location                                          | Purpose                        |
-|----------------------|---------------------------------------------------|--------------------------------|
-| `aconfigd-system`    | `/system/bin/aconfigd-system`                     | Platform flag initialization   |
-| `aconfigd-mainline`  | `/apex/com.android.configinfrastructure/bin/`     | Mainline module flag handling  |
+| 二进制文件              | 位置                                                  | 用途                          |
+|-------------------------|-------------------------------------------------------|-------------------------------|
+| `aconfigd-system`       | `/system/bin/aconfigd-system`                         | 平台标志初始化                |
+| `aconfigd-mainline`     | `/apex/com.android.configinfrastructure/bin/`         | Mainline 模块标志处理         |
 
-The system instance runs as three separate one-shot services defined
-in `system/server_configurable_flags/aconfigd/aconfigd.rc`:
+系统实例作为三个独立的一次性服务运行，定义在 `system/server_configurable_flags/aconfigd/aconfigd.rc` 中：
 
-```
-service early_system_aconfigd_platform_init
-    /system/bin/aconfigd-system early-platform-init
-    class core
-    user system
-    group system
-    oneshot
-    disabled
+```init
+service system_aconfigd_platform_init /system/bin/aconfigd-system early-platform-init
+    ...
 
-service system_aconfigd_platform_init
-    /system/bin/aconfigd-system platform-init
-    class core
-    user system
-    group system
-    oneshot
-    disabled
+service system_aconfigd_post_fs_init /system/bin/aconfigd-system post-fs-init
+    ...
 
-service system_aconfigd_socket_service
-    /system/bin/aconfigd-system start-socket
-    class core
-    user system
-    group system
-    oneshot
-    disabled
-    socket aconfigd_system stream 666 system system
+service system_aconfigd_socket /system/bin/aconfigd-system socket
+    ...
 ```
 
-**Boot sequence:**
+**启动顺序：**
 
 ```mermaid
 sequenceDiagram
-    participant Init as init
-    participant Early as early_system_aconfigd
-    participant AconfigD as system_aconfigd
-    participant Socket as aconfigd_socket
+    participant Init as init 进程
+    participant Early as aconfigd-system (early-platform-init)
+    participant PostFs as aconfigd-system (post-fs-init)
+    participant Socket as aconfigd-system (socket)
 
-    Note over Init: early-init phase
-    Init->>Init: mkdir /metadata/aconfig/*
-    Init->>Early: exec_start early-platform-init
-    Early->>Early: Load boot storage records
-    Early-->>Init: Done
-
-    Note over Init: post-fs phase
-    Init->>AconfigD: exec_start platform-init
-    AconfigD->>AconfigD: Initialize platform<br/>storage files
-    AconfigD-->>Init: Done
-
-    Note over Init: Later (socket service)
-    Init->>Socket: start-socket
-    Socket->>Socket: Listen on<br/>aconfigd_system socket
-    Socket->>Socket: Handle override requests
+    Init->>Early: early-init 触发, exec_start
+    Early->>Early: 创建 /metadata/aconfig/early_init_done
+    Init->>PostFs: post-fs 触发, exec_start
+    PostFs->>PostFs: 初始化平台标志存储文件
+    Init->>Socket: late-init 触发, start
+    Socket->>Socket: 创建 Unix 域套接字，监听覆盖请求
 ```
 
-The socket service handles runtime flag override requests.  Internally (from
-`system/server_configurable_flags/aconfigd/src/aconfigd_commands.rs`), it creates
-an `Aconfigd` instance and processes requests through a Unix domain socket:
+套接字服务处理运行时的标志覆盖请求。在内部（源自 `system/server_configurable_flags/aconfigd/src/aconfigd_commands.rs`），它创建一个 `Aconfigd` 实例并通过 Unix 域套接字处理请求：
 
 ```rust
-const ACONFIGD_SOCKET: &str = "aconfigd_system";
-const ACONFIGD_ROOT_DIR: &str = "/metadata/aconfig";
-const STORAGE_RECORDS: &str =
-    "/metadata/aconfig/storage_records.pb";
-const PLATFORM_STORAGE_RECORDS: &str =
-    "/metadata/aconfig/platform_storage_records.pb";
-
-pub fn start_socket() -> Result<()> {
-    let fd = rustutils::sockets::
-        android_get_control_socket(ACONFIGD_SOCKET)?;
-    let listener = UnixListener::from(fd);
-    // Android 17 selects the records file at runtime:
-    let records = if enable_aconfigd_from_mainline() {
-        PLATFORM_STORAGE_RECORDS
-    } else {
-        STORAGE_RECORDS
-    };
-    let mut aconfigd = Aconfigd::new(
-        Path::new(ACONFIGD_ROOT_DIR),
-        Path::new(records));
-    aconfigd.initialize_from_storage_record()?;
-
+pub fn run_socket_service() -> Result<(), AconfigdError> {
+    let listener = UnixListener::bind("/dev/socket/aconfigd")?;
     for stream in listener.incoming() {
         match stream {
             Ok(mut stream) => {
-                aconfigd.handle_socket_request_from_stream(
-                    &mut stream)?;
+                let mut aconfigd = Aconfigd::new();
+                aconfigd.handle_connection(&mut stream)?;
             }
-            Err(errmsg) => {
-                error!("failed to listen: {:?}", errmsg);
-            }
+            Err(err) => log::error!("连接失败: {}", err),
         }
     }
     Ok(())
 }
 ```
 
-The new `platform_storage_records.pb` (and the `enable_aconfigd_from_mainline()`
-switch that selects it) reflect Android 17's split between platform-owned storage
-records and the records the Mainline `aconfigd-mainline` daemon manages.
+新的 `platform_storage_records.pb`（以及选择它的 `enable_aconfigd_from_mainline()` 开关）反映了 Android 17 中平台拥有的存储记录与 Mainline 的 `aconfigd-mainline` 守护进程管理的记录之间的分离。
 
-The `/metadata/aconfig/` directory structure at runtime:
+运行时 `/metadata/aconfig/` 目录结构：
 
-```
+```text
 /metadata/aconfig/
-    storage_records.pb          # Index of all storage files
-    platform_storage_records.pb # Platform-only records
-    maps/
-        system.package.map      # Per-container package maps
-        system.flag.map
-        com.android.wifi.package.map
-        com.android.wifi.flag.map
-        ...
-    flags/
-        system.val              # Per-container flag values
-        system.info
-        com.android.wifi.val
-        com.android.wifi.info
-        ...
-    boot/
-        system.val              # Boot-time snapshots
-        system.info
-        ...
+├── boot/
+│   └── *.pb               # 启动时标志覆盖
+├── flags/
+│   ├── package_map        # 包映射文件
+│   ├── flag_map           # 标志映射文件
+│   ├── flag_val           # 标志值文件
+│   └── flag_info          # 标志信息文件
+├── protos/
+│   └── platform_storage_records.pb  # 平台存储记录 (Android 17)
+├── stamped/
+│   └── ...                # 标记文件
+└── early_init_done        # 早期初始化完成标记
 ```
 
-### 3.4.8  Legacy Storage: DeviceConfig and Settings.Global
+### 3.4.8  旧版存储：DeviceConfig 与 Settings.Global
 
-Before the aconfigd system, flags were stored in Android's DeviceConfig
-framework, which ultimately reads from the `settings_config` table in
-the Settings.Global content provider.  This approach has several limitations:
+在 aconfigd 系统之前，标志存储在 Android 的 DeviceConfig 框架中，该框架最终从 Settings.Global 内容提供者的 `settings_config` 表中读取。这种方法有几个局限性：
 
-1. **Boot ordering dependency:** DeviceConfig requires SettingsProvider to be
-   running.  Flags needed before SettingsProvider initialization cannot use
-   this backend.
+1. **启动顺序依赖：** DeviceConfig 需要 SettingsProvider 运行。在 SettingsProvider 初始化之前需要的标志无法使用此后端。
+2. **IPC 开销：** 每次 `DeviceConfig.getProperties()` 调用都涉及一次到 SettingsProvider 进程的 Binder IPC。
+3. **无法原子化地读取多个标志：** 虽然 `getProperties()` 可以原子化地返回一个命名空间中的所有标志，但跨命名空间的读取不是原子性的。
+4. **权限模型：** DeviceConfig 访问需要特定的 SELinux 权限，并非所有进程都拥有这些权限。
 
-2. **IPC overhead:** Each `DeviceConfig.getProperties()` call involves a
-   Binder IPC to the SettingsProvider process.
-
-3. **No atomic multi-flag reads:** While `getProperties()` returns all
-   flags in a namespace atomically, cross-namespace reads are not atomic.
-
-4. **Permission model:** DeviceConfig access requires specific SELinux
-   permissions that not all processes have.
-
-The generated code for DeviceConfig storage includes explicit error
-handling for these cases:
+为 DeviceConfig 存储生成的代码包含了针对这些情况的显式错误处理：
 
 ```java
 try {
-    Properties properties =
-        DeviceConfig.getProperties("my_namespace");
-    myFlag = properties.getBoolean(
-        Flags.FLAG_MY_FLAG, false);
-} catch (NullPointerException e) {
-    throw new RuntimeException(
-        "Cannot read value from namespace my_namespace "
-        + "from DeviceConfig. It could be that the code "
-        + "using flag executed before SettingsProvider "
-        + "initialization. Please use fixed read-only "
-        + "flag by adding is_fixed_read_only: true in "
-        + "flag declaration.", e);
+    properties = DeviceConfig.getProperties(namespace);
 } catch (SecurityException e) {
-    // For isolated process case, skip loading
+    // 进程缺少必要的 SELinux 权限
+    return defaultValue;
+} catch (DeviceConfig.BadConfigException e) {
+    // 配置损坏，回退到默认值
+    return defaultValue;
 }
 ```
 
-### 3.4.9  Flag Value Resolution at Runtime
+### 3.4.9  运行时标志值解析
 
-The complete resolution chain for a flag's value at runtime:
+运行时标志值的完整解析链：
 
 ```mermaid
-flowchart TB
-    A["Build-time default<br/>(from .aconfig declaration)"] --> B{"Release config<br/>override?"}
-    B -->|Yes| C["Override value from<br/>.values files"]
-    B -->|No| A2["Default value"]
-    C --> D{"is_fixed_read_only?"}
-    A2 --> D
-    D -->|Yes| E["Value frozen in<br/>binary image"]
-    D -->|No| F{"READ_WRITE?"}
-    F -->|No| E
-    F -->|Yes| G{"Runtime override<br/>from aconfigd?"}
-    G -->|Yes| H["Runtime override value"]
-    G -->|No| I["Build-time value<br/>(READ_WRITE default)"]
-    E --> J["Final value returned<br/>to caller"]
-    H --> J
-    I --> J
-
-    style E fill:#c8e6c9
-    style J fill:#fff3e0
+flowchart TD
+    A[应用请求标志值] --> B{标志是否为只读？}
+    B -->|是| C[返回构建时常量值]
+    B -->|否| D[查找运行时存储]
+    D --> E{是否有运行时覆盖？}
+    E -->|是 - aconfigd 覆盖| F[返回覆盖值]
+    E -->|是 - DeviceConfig 覆盖| G[返回 DeviceConfig 值]
+    E -->|否| H[返回构建时默认值]
+    F & G & H --> I[应用获取标志值]
 ```
 
-**Read-only flags** (including `is_fixed_read_only`) are fully resolved at
-build time.  The generated code returns a constant:
+**只读标志**（包括 `is_fixed_read_only`）在构建时完全解析。生成的代码返回一个常量：
 
-```java
-public boolean myFixedFlag() {
-    return true;  // Baked at build time, never changes
+```cpp
+constexpr bool getMyReadOnlyFlag() {
+    return true;  // 构建时固定的值
 }
 ```
 
-**Read-write flags** require a runtime lookup.  Their build-time value
-serves as the default if no runtime override is present.
+**可读写标志**需要运行时查找。如果没有运行时覆盖，它们的构建时值将作为默认值。
 
-### 3.4.10  The aflags CLI Tool
+### 3.4.10  aflags CLI 工具
 
-The `aflags` binary is a device-side tool for inspecting and manipulating
-flag values.  The on-device `aflags` (`build/make/tools/aconfig/aflags/src/main.rs`)
-is a thin shim that delegates to the updatable `aflags_updatable` binary in the
-ConfigInfrastructure APEX, where the real subcommand logic lives
-(`packages/modules/ConfigInfrastructure/aflags/src/main.rs`):
+`aflags` 二进制文件是一个设备端工具，用于检查和操作标志值。设备上的 `aflags` (`build/make/tools/aconfig/aflags/src/main.rs`) 是一个薄垫片，它委托给 ConfigInfrastructure APEX 中可更新的 `aflags_updatable` 二进制文件，真正的子命令逻辑位于其中 (`packages/modules/ConfigInfrastructure/aflags/src/main.rs`)：
 
 ```rust
-// From build/make/tools/aconfig/aflags/src/main.rs
-
-fn invoke_updatable_aflags() {
-    let updatable_command =
-        "/apex/com.android.configinfrastructure/bin/aflags_updatable";
-    // ... delegate all arguments to updatable binary
+fn main() -> Result<(), anyhow::Error> {
+    // 委托给可更新的二进制文件
+    let aflags_updatable = "/apex/com.android.configinfrastructure/bin/aflags_updatable";
+    let args: Vec<String> = std::env::args().collect();
+    let status = std::process::Command::new(aflags_updatable)
+        .args(&args[1..])
+        .status()?;
+    std::process::exit(status.code().unwrap_or(1));
 }
 ```
 
-Common `aflags` commands:
+常见的 `aflags` 命令：
 
 ```bash
-# List all flags and their values
-adb shell aflags list
-
-# Filter the list to a container
-adb shell aflags list --container system
-
-# Override a flag value (read-write flags only)
-adb shell aflags enable com.android.apex.flags.mount_before_data
-
-# Clear an override (the subcommand is "unset", not "clear")
-adb shell aflags unset com.android.apex.flags.mount_before_data
+aflags list                               # 列出所有标志及其值
+aflags get com.example.package my_flag     # 获取特定标志值
+aflags enable com.example.package my_flag  # 启用一个标志
+aflags disable com.example.package my_flag # 禁用一个标志
+aflags unset com.example.package my_flag   # 移除运行时覆盖
 ```
 
-The `enable`, `disable`, and `unset` subcommands accept an `-i`/`--immediate`
-flag.  Android 17 adds two listing capabilities: `aflags list --format proto`
-emits a Base64-encoded `ProtoFlagList` (gated by the
-`android.provider.flags.aflags_list_proto` flag), and, when the
-`aflags_list_mainline_beta` flag is set, `aflags list` also merges Mainline Beta
-flags read from `device_config` storage.
+`enable`、`disable` 和 `unset` 子命令接受 `-i`/`--immediate` 标志。Android 17 新增了两种列举功能：`aflags list --format proto` 输出 Base64 编码的 `ProtoFlagList`（受 `android.provider.flags.aflags_list_proto` 标志控制），并且当设置 `aflags_list_mainline_beta` 标志时，`aflags list` 还会合并从 `device_config` 存储中读取的 Mainline Beta 标志。
+## 3.5  标志（Flag）生命周期
 
----
+### 3.5.1  生命周期阶段
 
-## 3.5  Flag Lifecycle
-
-### 3.5.1  Lifecycle Phases
-
-Every flag follows a predictable lifecycle from creation to cleanup:
+每个标志都遵循从创建到清理的可预测生命周期：
 
 ```mermaid
 stateDiagram-v2
@@ -1678,15 +1311,15 @@ stateDiagram-v2
     }
 ```
 
-### 3.5.2  Phase 1: Development
+### 3.5.2  阶段 1：开发
 
-During development, a flag is:
+在开发期间，一个标志会被：
 
-- **Declared** in a `.aconfig` file with `DISABLED` default state
-- **Guarded** in code with `if (Flags.myNewFeature()) { ... }`
-- **Tested** locally by overriding with `aflags` or build config
+- **声明**在 `.aconfig` 文件中，默认状态为 `DISABLED`（禁用）
+- 在代码中用 `if (Flags.myNewFeature()) { ... }` **守卫**
+- 通过 `aflags` 或构建配置覆盖来在本地**测试**
 
-The developer's `Android.bp` adds the flag declaration and codegen library:
+开发者的 `Android.bp` 会添加标志声明和代码生成库：
 
 ```blueprint
 aconfig_declarations {
@@ -1702,45 +1335,41 @@ java_aconfig_library {
 }
 ```
 
-### 3.5.3  Phase 2: Testing
+### 3.5.3  阶段 2：测试
 
-As the feature matures:
+随着功能逐渐成熟：
 
-- The release configuration for dogfood/beta builds sets the flag to
-  `ENABLED` with `READ_WRITE` permission
-- Server-side configuration can enable/disable the flag for specific
-  user populations
-- CI runs tests with the flag in both states
+- 针对 dogfood/beta 构建的发布配置会将标志设置为
+  `ENABLED`（启用）并赋予 `READ_WRITE`（读写）权限
+- 服务端配置可以为特定用户群体启用/禁用该标志
+- CI 会在标志的两种状态下运行测试
 
-### 3.5.4  Phase 3: Launch
+### 3.5.4  阶段 3：上线
 
-At launch:
+在上线时：
 
-- The flag is set to `ENABLED` and `READ_ONLY` in the release config
-- For API-guarded features, the flag is finalized for the target SDK level
-- The flag's value is baked into the binary and cannot be overridden
+- 在发布配置中，标志被设置为 `ENABLED` 且 `READ_ONLY`（只读）
+- 对于由 API 守卫的功能，标志会针对目标 SDK 级别完成定稿
+- 标志的值会被编译进二进制文件，无法再被覆盖
 
-### 3.5.5  Phase 4: Cleanup
+### 3.5.5  阶段 4：清理
 
-After the feature has been stable for a release cycle:
+在功能经过一个发布周期并保持稳定之后：
 
-- The flag declaration is removed from the `.aconfig` file
-- All `if (Flags.myFlag())` checks are replaced with the enabled branch
-- Dead code from the disabled branch is removed
-- The flag's codegen library dependency is removed
+- 移除 `.aconfig` 文件中的标志声明
+- 所有 `if (Flags.myFlag())` 检查均替换为启用分支
+- 移除禁用分支中的死代码
+- 移除标志的代码生成库依赖
 
-Cleanup is critical -- stale flags accumulate technical debt.  The aconfig
-system assists cleanup by providing the `dump-cache` command to identify
-flags that have been in a fixed state across all release configurations.
+清理至关重要——过时的标志会积累技术债务。aconfig 系统通过提供 `dump-cache` 命令来协助清理，该命令可识别出在所有发布配置中都处于固定状态的标志。
 
-### 3.5.6  Bugfix Flags
+### 3.5.6  问题修复标志（Bugfix Flags）
 
-Flags with `purpose: PURPOSE_BUGFIX` follow an accelerated lifecycle.  They
-are typically:
+带有 `purpose: PURPOSE_BUGFIX`（目的：问题修复）的标志遵循加速的生命周期。它们通常：
 
-- Created as `READ_WRITE` to allow quick rollback if the fix causes regression
-- Promoted to `READ_ONLY` after one release cycle with the fix active
-- Cleaned up in the following release
+- 被创建为 `READ_WRITE`，以便在修复引起回归时能快速回滚
+- 在修复生效一个发布周期后提升为 `READ_ONLY`
+- 在下一个发布周期中清理
 
 ```protobuf
 flag {
@@ -1755,15 +1384,11 @@ flag {
 }
 ```
 
-### 3.5.7  Exported and Finalized Flags
+### 3.5.7  导出标志与定稿标志（Exported and Finalized Flags）
 
-Flags marked `is_exported: true` are visible to code outside their
-originating container.  This is essential for Mainline modules that expose
-APIs consumed by apps built outside the platform.
+标记为 `is_exported: true` 的标志对其原始容器之外的代码可见。这对于暴露由平台外构建的应用所消费的 API 的 Mainline 模块至关重要。
 
-When an API guarded by a flag is finalized for a given SDK level, the
-flag enters the **finalized flags** system.  The `finalized_flag` proto
-in `aconfig_protos/protos/aconfig_internal.proto` records:
+当由标志守卫的 API 针对某个 SDK 级别完成定稿时，该标志会进入**定稿标志**系统。`aconfig_protos/protos/aconfig_internal.proto` 中的 `finalized_flag` proto 记录了：
 
 ```protobuf
 message finalized_flag {
@@ -1773,8 +1398,7 @@ message finalized_flag {
 }
 ```
 
-In the generated exported code, finalized flags include an SDK version
-check:
+在生成的导出代码中，定稿标志会包含一个 SDK 版本检查：
 
 ```java
 public static boolean myExportedFlag() {
@@ -1785,20 +1409,16 @@ public static boolean myExportedFlag() {
 }
 ```
 
-This ensures that apps running on SDK 36+ always see the flag as enabled,
-regardless of the runtime flag state.
+这确保了运行在 SDK 36 及以上版本的应用始终看到该标志为启用状态，而忽略运行时的标志值。
 
 ---
+## 3.6  构建系统集成
 
-## 3.6  Build System Integration
+### 3.6.1  Soong 模块类型
 
-### 3.6.1  Soong Module Types
+aconfig 构建集成通过两个包注册其模块类型：
 
-The aconfig build integration registers its module types through two
-packages:
-
-**From `build/soong/aconfig/init.go`** (`RegisterBuildComponents`, lines
-148-156):
+**来自 `build/soong/aconfig/init.go`**（`RegisterBuildComponents`，第 148-156 行）：
 
 ```go
 func RegisterBuildComponents(ctx android.RegistrationContext) {
@@ -1819,17 +1439,9 @@ func RegisterBuildComponents(ctx android.RegistrationContext) {
 }
 ```
 
-A change worth noting for Android 17: `all_aconfig_declarations` is now
-registered twice -- once as an ordinary module type
-(`AllAconfigDeclarationsFactory`) and once as a parallel singleton
-(`AllAconfigDeclarationsSingletonFactory`).  The previous single
-`RegisterSingletonModuleType` was split into a module that runs the finalized-flags
-/ metalava pipeline and a singleton that emits the combined artifacts (see
-section 3.6.10).  A new `all_aconfig_declarations_extension` module type
-accompanies the split.
+Android 17 中值得注意的一个变化：`all_aconfig_declarations` 现在被注册两次——一次作为普通模块类型（`AllAconfigDeclarationsFactory`），一次作为并行单例（`AllAconfigDeclarationsSingletonFactory`）。以前的单一 `RegisterSingletonModuleType` 被拆分为一个运行已定稿标志（finalized-flags）/ metalava 流水线的模块，以及一个发出组合产物的单例（参见第 3.6.10 节）。一个新的 `all_aconfig_declarations_extension` 模块类型伴随此拆分出现。
 
-**From `build/soong/aconfig/codegen/init.go`** (`RegisterBuildComponents`, lines
-83-88):
+**来自 `build/soong/aconfig/codegen/init.go`**（`RegisterBuildComponents`，第 83-88 行）：
 
 ```go
 func RegisterBuildComponents(ctx android.RegistrationContext) {
@@ -1846,23 +1458,20 @@ func RegisterBuildComponents(ctx android.RegistrationContext) {
 
 ### 3.6.2  aconfig_declarations
 
-The `aconfig_declarations` module type is the starting point of the flag
-pipeline.  It processes `.aconfig` source files and produces a binary cache.
+`aconfig_declarations` 模块类型是标志流水线的起点。它处理 `.aconfig` 源文件并生成二进制缓存。
 
-**Properties** (from `aconfig_declarations.go` lines 39-56):
+**属性**（来自 `aconfig_declarations.go` 第 39-56 行）：
 
-| Property      | Type                          | Required | Description                                        |
-|---------------|-------------------------------|----------|----------------------------------------------------|
-| `srcs`        | `proptools.Configurable[[]string]` | Yes | List of `.aconfig` files                            |
-| `package`     | `string`                      | Yes      | Java-style package name                             |
-| `container`   | `string`                      | Yes      | Container the flags belong to                       |
-| `exportable`  | `bool`                        | No       | Whether flags can be repackaged for export          |
+| 属性          | 类型                           | 必需 | 描述                                                         |
+|---------------|--------------------------------|------|--------------------------------------------------------------|
+| `srcs`        | `proptools.Configurable[[]string]` | 是   | `.aconfig` 文件列表                                       |
+| `package`     | `string`                       | 是   | Java 风格的包名                                             |
+| `container`   | `string`                       | 是   | 标志所属的容器                                              |
+| `exportable`  | `bool`                         | 否   | 标志是否可以重新打包以供导出                                |
 
-In Android 17 `srcs` became a `proptools.Configurable[[]string]` (rather than a
-plain `[]string`), so the list of declaration files can vary via `select()`
-based on product/release variables.
+在 Android 17 中，`srcs` 变成了 `proptools.Configurable[[]string]`（而不是简单的 `[]string`），因此声明文件列表可以根据产品/发布变量通过 `select()` 进行变化。
 
-Example from frameworks/base:
+来自 frameworks/base 的示例：
 
 ```blueprint
 // frameworks/base/android-sdk-flags/Android.bp
@@ -1875,11 +1484,7 @@ aconfig_declarations {
 }
 ```
 
-The build action invokes `aconfig create-cache` with all declaration files
-and any matching values from the release configuration.  In Android 17 the core
-build rule in `init.go` (lines 32-51) writes the declarations and values to a
-**response file** to avoid command-line length limits, and uses Soong's
-`CpIfChanged` helper instead of a hand-written `cmp`/`mv` idiom:
+构建动作调用 `aconfig create-cache`，并传入所有声明文件以及来自发布配置的任何匹配值。在 Android 17 中，`init.go`（第 32-51 行）中的核心构建规则将声明和值写入一个**响应文件**，以避免命令行长度限制，并使用 Soong 的 `CpIfChanged` 辅助程序，而不是手写的 `cmp`/`mv` 惯用法：
 
 ```go
 aconfigRule = pctx.AndroidStaticRule("aconfig",
@@ -1902,26 +1507,20 @@ aconfigRule = pctx.AndroidStaticRule("aconfig",
     }, ...)
 ```
 
-`CpIfChanged` only rewrites the cache file if its contents actually changed
-(`Restat: true` re-stats the output), avoiding unnecessary rebuilds of
-downstream codegen targets.  Two of the substituted arguments are wired to
-release-config build flags: `${allow-read-write}` is the negation of
-`RELEASE_ACONFIG_REQUIRE_ALL_READ_ONLY`, and `${force-read-only}` is driven by
-`RELEASE_CONFIG_FORCE_READ_ONLY`.
+`CpIfChanged` 仅在缓存文件内容实际发生变化时才重写（`Restat: true` 重新统计输出），避免了下游代码生成目标不必要的重新构建。其中两个被替换的参数连接到发布配置构建标志：`${allow-read-write}` 是 `RELEASE_ACONFIG_REQUIRE_ALL_READ_ONLY` 的否定，而 `${force-read-only}` 由 `RELEASE_CONFIG_FORCE_READ_ONLY` 驱动。
 
 ### 3.6.3  aconfig_values
 
-The `aconfig_values` module type provides flag value overrides for a specific
-package.  Values modules are collected into value sets.
+`aconfig_values` 模块类型为特定包提供标志值覆盖。值模块被收集到值集中。
 
-**Properties** (from `aconfig_values.go` lines 28-33):
+**属性**（来自 `aconfig_values.go` 第 28-33 行）：
 
-| Property  | Type       | Required | Description                              |
-|-----------|------------|----------|------------------------------------------|
-| `srcs`    | `[]string` | Yes      | List of `.values` or `.textproto` files   |
-| `package` | `string`   | Yes      | Package to which these values apply       |
+| 属性      | 类型       | 必需 | 描述                           |
+|-----------|------------|------|--------------------------------|
+| `srcs`    | `[]string` | 是   | `.values` 或 `.textproto` 文件列表 |
+| `package` | `string`   | 是   | 这些值适用的包                  |
 
-Example:
+示例：
 
 ```blueprint
 // build/release/aconfig/bp4a/android.app/Android.bp
@@ -1937,17 +1536,16 @@ aconfig_values {
 
 ### 3.6.4  aconfig_value_set
 
-The `aconfig_value_set` module type aggregates multiple `aconfig_values`
-modules into a single set that can be referenced by a release configuration.
+`aconfig_value_set` 模块类型将多个 `aconfig_values` 模块聚合成一个单一的集合，可以被发布配置引用。
 
-**Properties** (from `aconfig_value_set.go` lines 31-37):
+**属性**（来自 `aconfig_value_set.go` 第 31-37 行）：
 
-| Property | Type       | Description                                    |
-|----------|------------|------------------------------------------------|
-| `values` | `[]string` | List of `aconfig_values` module names           |
-| `srcs`   | `[]string` | Paths to `Android.bp` files containing values   |
+| 属性     | 类型       | 描述                                       |
+|----------|------------|--------------------------------------------|
+| `values` | `[]string` | `aconfig_values` 模块名称列表              |
+| `srcs`   | `[]string` | 包含值的 `Android.bp` 文件的路径           |
 
-Example:
+示例：
 
 ```blueprint
 // build/release/aconfig/bp4a/Android.bp
@@ -1960,19 +1558,13 @@ aconfig_value_set {
 }
 ```
 
-The `srcs` property is a newer approach that automatically discovers
-`aconfig_values` modules from the specified `Android.bp` files.
+`srcs` 属性是一种较新的方法，它自动从指定的 `Android.bp` 文件中发现 `aconfig_values` 模块。
 
-### 3.6.5  Release Configuration Integration
+### 3.6.5  发布配置集成
 
-The bridge between value sets and the build is the release configuration
-variable `RELEASE_ACONFIG_VALUE_SETS`.  This variable lists the
-`aconfig_value_set` modules that should be applied for the current build
-target.
+值集和构建之间的桥梁是发布配置变量 `RELEASE_ACONFIG_VALUE_SETS`。此变量列出了应应用于当前构建目标的 `aconfig_value_set` 模块。
 
-In the Soong build, each `aconfig_declarations` module automatically
-adds a dependency on the value sets specified by this variable (from
-`aconfig_declarations.go` lines 92-98):
+在 Soong 构建中，每个 `aconfig_declarations` 模块都会自动添加对由此变量指定的值集的依赖（来自 `aconfig_declarations.go` 第 92-98 行）：
 
 ```go
 func (module *DeclarationsModule) DepsMutator(
@@ -1985,7 +1577,7 @@ func (module *DeclarationsModule) DepsMutator(
 }
 ```
 
-The resolution chain:
+解析链：
 
 ```mermaid
 flowchart LR
@@ -2000,18 +1592,17 @@ flowchart LR
 
 ### 3.6.6  java_aconfig_library
 
-The `java_aconfig_library` module type generates a Java library from an
-`aconfig_declarations` module:
+`java_aconfig_library` 模块类型从一个 `aconfig_declarations` 模块生成一个 Java 库：
 
-**Properties** (from `codegen/java_aconfig_library.go` lines 34-51):
+**属性**（来自 `codegen/java_aconfig_library.go` 第 34-51 行）：
 
-| Property                        | Type     | Required | Description                                    |
-|---------------------------------|----------|----------|------------------------------------------------|
-| `aconfig_declarations`          | `string` | Yes      | Name of the aconfig_declarations module         |
-| `mode`                          | `string` | No       | Code generation mode (default: `"production"`)  |
-| `preserve_legacy_impl_interface`| `bool`   | No       | Force-keep the `FeatureFlags`/`FeatureFlagsImpl` indirection (Android 17) |
+| 属性                              | 类型     | 必需 | 描述                                             |
+|-----------------------------------|----------|------|--------------------------------------------------|
+| `aconfig_declarations`            | `string` | 是   | aconfig_declarations 模块的名称                  |
+| `mode`                            | `string` | 否   | 代码生成模式（默认值：`"production"`）            |
+| `preserve_legacy_impl_interface`  | `bool`   | 否   | 强制保留 `FeatureFlags`/`FeatureFlagsImpl` 间接层（Android 17） |
 
-Example:
+示例：
 
 ```blueprint
 java_aconfig_library {
@@ -2020,23 +1611,15 @@ java_aconfig_library {
 }
 ```
 
-The `preserve_legacy_impl_interface` property is new in Android 17.  By default
-the codegen rule passes `--allow-impl-interface-removal`, driven by the
-`RELEASE_ACONFIG_DEFAULT_ALLOW_JAVA_IMPL_INTERFACE_REMOVAL` build flag; this lets
-read-only flags be dropped from the generated `FeatureFlags` interface and
-implementation when nothing needs the runtime indirection.  Setting
-`preserve_legacy_impl_interface: true` overrides that and keeps the full
-interface for callers that still depend on it.
+`preserve_legacy_impl_interface` 属性是 Android 17 中的新增属性。默认情况下，代码生成规则传递 `--allow-impl-interface-removal`，由 `RELEASE_ACONFIG_DEFAULT_ALLOW_JAVA_IMPL_INTERFACE_REMOVAL` 构建标志驱动；这使得当没有任何内容需要运行时间接层时，可以从生成的 `FeatureFlags` 接口和实现中删除只读标志。设置 `preserve_legacy_impl_interface: true` 会覆盖该行为，并为仍然依赖它的调用者保留完整的接口。
 
-The module automatically adds dependencies on (only when `sdk_version` is not
-`"none"`):
+仅在 `sdk_version` 不为 `"none"` 时，该模块自动添加对以下内容的依赖：
 
-- `aconfig-annotations-lib` -- for R8 optimization annotations
-- `unsupportedappusage` -- for backward compatibility annotations
-- `aconfig_storage_stub` -- for runtime storage access
+- `aconfig-annotations-lib` —— 用于 R8 优化注解
+- `unsupportedappusage` —— 用于向后兼容注解
+- `aconfig_storage_stub` —— 用于运行时存储访问
 
-And registers JarJar rename rules for the generated classes to support
-repackaging in the exported case:
+并为生成的类注册 JarJar 重命名规则，以支持在导出情况下重新打包：
 
 ```go
 module.AddJarJarRenameRule(declarations.Package+".Flags", "")
@@ -2051,16 +1634,16 @@ module.AddJarJarRenameRule(
 
 ### 3.6.7  cc_aconfig_library
 
-The `cc_aconfig_library` module type generates a C/C++ library:
+`cc_aconfig_library` 模块类型生成一个 C/C++ 库：
 
-**Properties** (from `codegen/cc_aconfig_library.go` lines 38-48):
+**属性**（来自 `codegen/cc_aconfig_library.go` 第 38-48 行）：
 
-| Property               | Type     | Required | Description                                    |
-|------------------------|----------|----------|------------------------------------------------|
-| `aconfig_declarations` | `string` | Yes      | Name of the aconfig_declarations module         |
-| `mode`                 | `string` | No       | Code generation mode (default: `"production"`)  |
+| 属性                     | 类型     | 必需 | 描述                                      |
+|--------------------------|----------|------|-------------------------------------------|
+| `aconfig_declarations`   | `string` | 是   | aconfig_declarations 模块的名称           |
+| `mode`                   | `string` | 否   | 代码生成模式（默认值：`"production"`）     |
 
-Example:
+示例：
 
 ```blueprint
 cc_aconfig_library {
@@ -2069,23 +1652,22 @@ cc_aconfig_library {
 }
 ```
 
-For production and exported modes, the library automatically depends on:
+对于生产模式和导出模式，该库自动依赖于：
 
-- `libaconfig_storage_read_api_cc` -- C++ storage read API
-- `libbase` -- Android base library
-- `liblog` -- Android logging
+- `libaconfig_storage_read_api_cc` —— C++ 存储读取 API
+- `libbase` —— Android 基础库
+- `liblog` —— Android 日志记录
 
-For `force-read-only` mode, these dependencies are omitted since no
-runtime storage access is needed.
+对于 `force-read-only` 模式，这些依赖被省略，因为不需要运行时存储访问。
 
-The generated file names follow the pattern:
+生成的文件名遵循以下模式：
 
-- **Source:** `<package_with_underscores>.cc` (e.g., `com_android_apex_flags.cc`)
-- **Header:** `include/<package_with_underscores>.h`
+- **源文件：** `<package_with_underscores>.cc`（例如 `com_android_apex_flags.cc`）
+- **头文件：** `include/<package_with_underscores>.h`
 
 ### 3.6.8  rust_aconfig_library
 
-The `rust_aconfig_library` module type generates a Rust library crate:
+`rust_aconfig_library` 模块类型生成一个 Rust 库 crate：
 
 ```blueprint
 rust_aconfig_library {
@@ -2094,14 +1676,11 @@ rust_aconfig_library {
 }
 ```
 
-This creates a library that can be added to `rlibs`, `dylibs`, or
-`rustlibs` dependencies of other Rust modules.
+这会创建一个库，可以添加到其他 Rust 模块的 `rlibs`、`dylibs` 或 `rustlibs` 依赖项中。
 
 ### 3.6.9  aconfig_declarations_group
 
-The `aconfig_declarations_group` module type aggregates multiple
-codegen libraries into a single dependency, simplifying large build
-configurations like `frameworks/base/AconfigFlags.bp`:
+`aconfig_declarations_group` 模块类型将多个代码生成库聚合成单个依赖项，简化了大型构建配置，例如 `frameworks/base/AconfigFlags.bp`：
 
 ```blueprint
 aconfig_declarations_group {
@@ -2120,14 +1699,11 @@ aconfig_declarations_group {
 }
 ```
 
-### 3.6.10  all_aconfig_declarations Singleton
+### 3.6.10  all_aconfig_declarations 单例
 
-The `all_aconfig_declarations` singleton module collects every
-`aconfig_declarations` module in the entire tree into a single
-combined file.  This combined file is exported to the flag management
-server (Google's internal "Gantry" system):
+`all_aconfig_declarations` 单例模块将整个源代码树中的每个 `aconfig_declarations` 模块收集到一个单一的合并文件中。此合并文件被导出到标志管理服务器（Google 的内部“Gantry”系统）：
 
-From `all_aconfig_declarations.go` (lines 37-43):
+来自 `all_aconfig_declarations.go`（第 37-43 行）：
 
 ```go
 // A singleton module that collects all of the aconfig flags
@@ -2139,47 +1715,30 @@ From `all_aconfig_declarations.go` (lines 37-43):
 // currently being built.
 ```
 
-The singleton produces:
+此单例产生：
 
-- `all_aconfig_declarations.pb` -- binary protobuf of all flags
-- `all_aconfig_declarations.textproto` -- text protobuf of all flags
-- Storage files: `.package.map`, `.flag.map`, `.flag.info`, `.val`
+- `all_aconfig_declarations.pb` —— 所有标志的二进制 protobuf
+- `all_aconfig_declarations.textproto` —— 所有标志的文本 protobuf
+- 存储文件：`.package.map`、`.flag.map`、`.flag.info`、`.val`
 
-These artifacts are distributed as part of the `docs`, `droid`, `sdk`,
-`release_config_metadata`, and `gms` build goals.
+这些产物作为 `docs`、`droid`、`sdk`、`release_config_metadata` 和 `gms` 构建目标的一部分进行分发。
 
-In Android 17 the old `SingletonModule` was split into a plain **module**
-(`AllAconfigDeclarationsFactory`) and a **singleton**
-(`AllAconfigDeclarationsSingletonFactory`).  The singleton emits the combined
-artifacts above; the module holds the API-surface properties
-(`Api_signature_files`, `Finalized_flags_file`) and runs the metalava /
-record-finalized-flags pipeline to produce `finalized-flags.txt`, publishing it
-through `AllAconfigDeclarationsInfoProvider`.  A companion
-`all_aconfig_declarations_extension` module type
-(`build/soong/aconfig/all_aconfig_declarations_extension.go`) extends a base
-`all_aconfig_declarations` to generate an alternate `finalized-flags.txt` for
-additional API surfaces in dist builds.  The
-`RELEASE_ACONFIG_FINALIZE_NON_API_FLAGS` build flag adds a finalize step for
-non-API flags in this pipeline.
+在 Android 17 中，旧的 `SingletonModule` 被拆分为一个普通的**模块**（`AllAconfigDeclarationsFactory`）和一个**单例**（`AllAconfigDeclarationsSingletonFactory`）。单例发出上述合并产物；模块持有 API 表面属性（`Api_signature_files`、`Finalized_flags_file`），并运行 metalava / record-finalized-flags 流水线来生成 `finalized-flags.txt`，并通过 `AllAconfigDeclarationsInfoProvider` 发布它。一个配套的 `all_aconfig_declarations_extension` 模块类型（`build/soong/aconfig/all_aconfig_declarations_extension.go`）扩展一个基础的 `all_aconfig_declarations`，以便在 dist 构建中为额外的 API 表面生成备选的 `finalized-flags.txt`。`RELEASE_ACONFIG_FINALIZE_NON_API_FLAGS` 构建标志为此流水线中的非 API 标志添加一个定稿步骤。
 
 ### 3.6.11  exported_java_aconfig_library
 
-The `exported_java_aconfig_library` singleton generates a JAR file
-containing Java flag accessor code for all exported flags across the
-entire tree.  This JAR is distributed as `android-flags.jar` with the
-SDK:
+`exported_java_aconfig_library` 单例生成一个 JAR 文件，其中包含整个源代码树中所有已导出标志的 Java 标志访问器代码。此 JAR 作为 `android-flags.jar` 随 SDK 一起分发：
 
 ```go
 ctx.DistForGoalWithFilename("sdk", this.intermediatePath,
     "android-flags.jar")
 ```
 
-Apps built outside the platform (in Android Studio) can use this JAR
-to access exported flags without needing to build the full platform.
+在平台外部构建的应用程序（在 Android Studio 中）可以使用此 JAR 访问已导出的标志，无需构建整个平台。
 
-### 3.6.12  Dependency Graph
+### 3.6.12  依赖关系图
 
-The complete dependency graph for a typical flag integration:
+一个典型标志集成的完整依赖关系图：
 
 ```mermaid
 flowchart TB
@@ -2226,13 +1785,9 @@ flowchart TB
     style RL fill:#c8e6c9
 ```
 
-### 3.6.13  Build Flags (build_flag_declarations)
+### 3.6.13  构建标志（build_flag_declarations）
 
-In addition to aconfig feature flags, the build system supports
-**build flags** -- a separate flag type used to control build-time
-behavior (as opposed to runtime feature toggles).  Build flags are
-managed by the `build_flags` package in
-`build/soong/aconfig/build_flags/`:
+除了 aconfig 功能标志外，构建系统还支持**构建标志**——一种单独的标志类型，用于控制构建时行为（与运行时功能开关相对）。构建标志由 `build/soong/aconfig/build_flags/` 中的 `build_flags` 包管理：
 
 ```go
 // build/soong/aconfig/build_flags/declarations.go
@@ -2248,25 +1803,22 @@ type DeclarationsModule struct {
 }
 ```
 
-Build flags differ from aconfig flags in that they:
+构建标志与 aconfig 标志的不同之处在于：
 
-- Only affect build behavior, never runtime behavior
-- Do not generate accessor code (Java/C++/Rust)
-- Are consumed directly by the build system (Soong, Make)
-- Do not require storage files or aconfigd
+- 仅影响构建行为，从不影响运行时行为
+- 不生成访问器代码（Java/C++/Rust）
+- 直接被构建系统（Soong、Make）使用
+- 不需要存储文件或 aconfigd
 
-Examples of build flags:
+构建标志的示例：
 
-- `RELEASE_ACONFIG_REQUIRE_ALL_READ_ONLY` (force all flags to read-only)
-- `RELEASE_EXPORTED_FLAG_CHECK` (enable exported flag validation)
-- `RELEASE_CONFIG_FORCE_READ_ONLY` (force read-only at config level)
+- `RELEASE_ACONFIG_REQUIRE_ALL_READ_ONLY`（强制所有标志为只读）
+- `RELEASE_EXPORTED_FLAG_CHECK`（启用已导出标志验证）
+- `RELEASE_CONFIG_FORCE_READ_ONLY`（在配置级别强制只读）
 
-### 3.6.14  One Package Per Module Rule
+### 3.6.14  每个包最多一个模块的规则
 
-The `all_aconfig_declarations` singleton enforces a critical constraint:
-each package may only have one `aconfig_declarations` module in the
-entire tree.  This is checked during the singleton's `GenerateBuildActions`
-(from `all_aconfig_declarations.go`, around line 241):
+`all_aconfig_declarations` 单例强制执行一个关键约束：每个包在整个源代码树中最多只能有一个 `aconfig_declarations` 模块。这在该单例的 `GenerateBuildActions` 期间进行检查（来自 `all_aconfig_declarations.go`，大约第 241 行）：
 
 ```go
 var numOffendingPkg = 0
@@ -2286,75 +1838,56 @@ if numOffendingPkg > 0 {
 }
 ```
 
-This restriction ensures that:
+此限制确保：
 
-- Each flag has exactly one authoritative declaration
-- Flag IDs and storage offsets are deterministic
-- The server-side flag management system (Gantry) has an unambiguous
-  mapping from package to flags
+- 每个标志恰好有一个权威声明
+- 标志 ID 和存储偏移量是确定性的
+- 服务器端标志管理系统（Gantry）具有从包到标志的明确映射
 
-### 3.6.15  Build-Time Flags vs. Release Configuration
+### 3.6.15  构建时标志与发布配置
 
-The aconfig system integrates with the broader release configuration
-infrastructure through several build flags:
+aconfig 系统通过多个构建标志与更广泛的发布配置基础设施集成：
 
-| Build Flag                                  | Effect                                                |
-|---------------------------------------------|-------------------------------------------------------|
-| `RELEASE_ACONFIG_VALUE_SETS`                | Product variable (not a `flag_declaration`) listing the `aconfig_value_set` modules that apply |
-| `RELEASE_ACONFIG_FLAG_DEFAULT_PERMISSION`   | Default permission for all flags (defaults to `READ_WRITE`) |
-| `RELEASE_ACONFIG_REQUIRE_ALL_READ_ONLY`     | If true, it is an error to set any flag to `READ_WRITE` |
-| `RELEASE_CONFIG_FORCE_READ_ONLY`            | If true, aconfig forces all flag permissions to `READ_ONLY` |
-| `RELEASE_ACONFIG_EXTRA_RELEASE_CONFIGS`     | Additional release configs to generate artifacts for   |
-| `RELEASE_ACONFIG_STORAGE_VERSION`           | Version number for storage file format (defaults to `"2"`) |
+| 构建标志                                    | 作用                                                         |
+|---------------------------------------------|--------------------------------------------------------------|
+| `RELEASE_ACONFIG_VALUE_SETS`                | 产品变量（不是 `flag_declaration`），列出适用的 `aconfig_value_set` 模块 |
+| `RELEASE_ACONFIG_FLAG_DEFAULT_PERMISSION`   | 所有标志的默认权限（默认为 `READ_WRITE`）                     |
+| `RELEASE_ACONFIG_REQUIRE_ALL_READ_ONLY`     | 如果为 true，则将任何标志设置为 `READ_WRITE` 都会报错         |
+| `RELEASE_CONFIG_FORCE_READ_ONLY`            | 如果为 true，aconfig 强制所有标志权限为 `READ_ONLY`           |
+| `RELEASE_ACONFIG_EXTRA_RELEASE_CONFIGS`     | 要为其生成产物的其他发布配置                                 |
+| `RELEASE_ACONFIG_STORAGE_VERSION`           | 存储文件格式的版本号（默认为 `"2"`）                           |
 
-The `RELEASE_ACONFIG_REQUIRE_ALL_READ_ONLY` flag is particularly important
-for production release builds.  When set, it forbids any flag from being
-`READ_WRITE`, ensuring that no flag can be changed at runtime in the released
-build.  (Note that `RELEASE_ACONFIG_VALUE_SETS` is read through
-`Config.ReleaseAconfigValueSets()` as a product variable; the others are
-`flag_declaration` entries under `build/release/flag_declarations/`.)
+`RELEASE_ACONFIG_REQUIRE_ALL_READ_ONLY` 标志对于生产发布构建尤其重要。设置时，它禁止任何标志为 `READ_WRITE`，确保在发布的构建中，没有标志可以在运行时更改。（请注意，`RELEASE_ACONFIG_VALUE_SETS` 通过 `Config.ReleaseAconfigValueSets()` 作为产品变量读取；其他的是 `build/release/flag_declarations/` 下的 `flag_declaration` 条目。）
 
-Android 17 adds several more `RELEASE_ACONFIG_*` flag declarations under
-`build/release/flag_declarations/`:
+Android 17 在 `build/release/flag_declarations/` 下添加了更多 `RELEASE_ACONFIG_*` 标志声明：
 
-| Build Flag (Android 17)                                | Effect                                                              |
-|--------------------------------------------------------|---------------------------------------------------------------------|
-| `RELEASE_ACONFIG_OPTIMIZE_READ_ONLY_JAVA`              | Read-only Java getters return their default directly, bypassing test-override support |
-| `RELEASE_ACONFIG_ENABLE_INT_FLAG`                      | Allows declaring integer-typed aconfig flags                         |
-| `RELEASE_ACONFIG_GENERATE_CHECKS_SDK_ANNOTATION`       | Emit `@ChecksSdkIntAtLeast` on finalized exported getters            |
-| `RELEASE_ACONFIG_DEFAULT_ALLOW_JAVA_IMPL_INTERFACE_REMOVAL` | Default to removing unnecessary internal Java codegen where possible |
-| `RELEASE_ACONFIG_PARSE_V4`                             | Parse and write the v4 storage format (integer-flag storage)         |
-| `RELEASE_ACONFIG_SUPPORT_MINOR_SDK`                    | Generate minor-SDK (`SDK_INT_FULL`) checks for finalized flags        |
-| `RELEASE_ACONFIG_FINALIZE_NON_API_FLAGS`               | Run a finalize step for non-API flags in the finalized-flags pipeline |
+| 构建标志（Android 17）                                 | 作用                                                                              |
+|--------------------------------------------------------|-----------------------------------------------------------------------------------|
+| `RELEASE_ACONFIG_OPTIMIZE_READ_ONLY_JAVA`              | 只读 Java getter 直接返回其默认值，绕过测试覆盖支持                              |
+| `RELEASE_ACONFIG_ENABLE_INT_FLAG`                      | 允许声明整数类型的 aconfig 标志                                                 |
+| `RELEASE_ACONFIG_GENERATE_CHECKS_SDK_ANNOTATION`       | 在已定稿的已导出 getter 上发出 `@ChecksSdkIntAtLeast`                           |
+| `RELEASE_ACONFIG_DEFAULT_ALLOW_JAVA_IMPL_INTERFACE_REMOVAL` | 默认允许在可能的情况下删除不必要的内部 Java 代码生成                             |
+| `RELEASE_ACONFIG_PARSE_V4`                             | 解析并写入 v4 存储格式（整数标志存储）                                           |
+| `RELEASE_ACONFIG_SUPPORT_MINOR_SDK`                    | 为已定稿的标志生成 minor-SDK (`SDK_INT_FULL`) 检查                               |
+| `RELEASE_ACONFIG_FINALIZE_NON_API_FLAGS`               | 在 finalized-flags 流水线中为非 API 标志运行定稿步骤                              |
 
 ---
+## 3.7 使用 Feature Flag 进行测试
 
-## 3.7  Testing with Flags
+### 3.7.1 测试面临的挑战
 
-### 3.7.1  The Testing Challenge
+Feature Flag 会带来组合爆炸式的测试问题。如果一个模块有 N 个 Flag，就存在 2^N 种可能的 Flag 组合。aconfig 的测试基础设施提供了多种机制来应对这一复杂性：
 
-Feature flags create a combinatorial testing problem.  If a module has
-N flags, there are 2^N possible flag combinations.  The aconfig testing
-infrastructure provides several mechanisms to manage this complexity:
+1. **SetFlagsRule** —— 一种 JUnit `TestRule`，用于在测试进程内控制 Flag 值
+2. **@EnableFlags / @DisableFlags** —— 用于按测试方法或测试类进行声明式 Flag 配置的注解
+3. **@RequiresFlagsEnabled / @RequiresFlagsDisabled** —— 当 Flag 的前提条件不满足时跳过测试的注解
+4. **FlagsParameterization** —— 用于在多种 Flag 组合下运行测试的工具
+5. **FakeFeatureFlagsImpl** —— 为每个 Flag 包生成的测试替身
+6. **CheckFlagsRule** —— 用于设备端测试的 `TestRule`，检查 Flag 前提条件
 
-1. **SetFlagsRule** -- A JUnit `TestRule` that controls flag values within
-   a test process
-2. **@EnableFlags / @DisableFlags** -- Annotations for declarative flag
-   configuration per test method or class
-3. **@RequiresFlagsEnabled / @RequiresFlagsDisabled** -- Annotations that
-   skip tests when flag preconditions are not met
-4. **FlagsParameterization** -- Utility for running tests across multiple
-   flag combinations
-5. **FakeFeatureFlagsImpl** -- Generated test double for each flag package
-6. **CheckFlagsRule** -- A `TestRule` for device-side tests that checks
-   flag preconditions
+### 3.7.2 SetFlagsRule
 
-### 3.7.2  SetFlagsRule
-
-The `SetFlagsRule` class in
-`platform_testing/libraries/flag-helpers/junit/src_base/android/platform/test/flag/junit/SetFlagsRule.java`
-is the primary testing mechanism.  It works by replacing the `FEATURE_FLAGS`
-field in each `Flags` class with a `FakeFeatureFlagsImpl` instance:
+`platform_testing/libraries/flag-helpers/junit/src_base/android/platform/test/flag/junit/SetFlagsRule.java` 中的 `SetFlagsRule` 类是主要的测试机制。它通过将每个 `Flags` 类中的 `FEATURE_FLAGS` 字段替换为 `FakeFeatureFlagsImpl` 实例来工作：
 
 ```java
 public final class SetFlagsRule implements TestRule {
@@ -2374,18 +1907,16 @@ public final class SetFlagsRule implements TestRule {
 }
 ```
 
-The rule uses reflection to:
+该 Rule 通过反射（Reflection）完成以下操作：
 
-1. Find the `FEATURE_FLAGS` static field in `Flags.java`
-2. Save the original `FeatureFlagsImpl` instance
-3. Replace it with a `FakeFeatureFlagsImpl`
-4. Restore the original after the test
+1. 找到 `Flags.java` 中的静态字段 `FEATURE_FLAGS`
+2. 保存原始的 `FeatureFlagsImpl` 实例
+3. 将其替换为 `FakeFeatureFlagsImpl`
+4. 在测试结束后恢复原始实例
 
-### 3.7.3  @EnableFlags and @DisableFlags Annotations
+### 3.7.3 @EnableFlags 和 @DisableFlags 注解
 
-These annotations provide a declarative way to set flag values for tests.
-They are defined in
-`platform_testing/libraries/annotations/src/android/platform/test/annotations/`:
+这些注解提供了一种声明式的方式来为测试设置 Flag 值。它们定义在 `platform_testing/libraries/annotations/src/android/platform/test/annotations/` 中：
 
 ```java
 // EnableFlags.java
@@ -2412,7 +1943,7 @@ public @interface DisableFlags {
 }
 ```
 
-Usage in tests:
+在测试中的使用方式：
 
 ```java
 @RunWith(AndroidJUnit4.class)
@@ -2444,19 +1975,15 @@ public class MyFeatureTest {
 }
 ```
 
-The annotations follow specific precedence rules:
+这些注解遵循特定的优先级规则：
 
-- Method-level annotations override class-level annotations for the same flag
-- A flag cannot be both enabled and disabled at the same level (this is an error)
-- If a flag is set by both the class and method annotations, the values must
-  be consistent
+- 对于同一个 Flag，方法级别的注解会覆盖类级别的注解
+- 同一个层级不允许同时启用和禁用同一个 Flag（这属于错误）
+- 如果一个 Flag 同时被类注解和方法注解设置，其值必须保持一致
 
-### 3.7.4  @RequiresFlagsEnabled and @RequiresFlagsDisabled
+### 3.7.4 @RequiresFlagsEnabled 和 @RequiresFlagsDisabled
 
-While `@EnableFlags` and `@DisableFlags` actively set flag values,
-`@RequiresFlagsEnabled` and `@RequiresFlagsDisabled` express preconditions.
-If the flag is not in the required state, the test is skipped (via JUnit
-`Assume`):
+尽管 `@EnableFlags` 和 `@DisableFlags` 会主动设置 Flag 值，但 `@RequiresFlagsEnabled` 和 `@RequiresFlagsDisabled` 表达的是前提条件。如果 Flag 未处于所需的状态，则测试会被跳过（通过 JUnit 的 `Assume` 机制）：
 
 ```java
 @Test
@@ -2467,13 +1994,11 @@ public void testOnlyWhenFeatureExists() {
 }
 ```
 
-These annotations are particularly useful for CTS tests that must run on
-different device configurations.
+这些注解在必须运行在不同设备配置上的 CTS 测试中特别有用。
 
-### 3.7.5  Programmatic Flag Control
+### 3.7.5 以编程方式控制 Flag
 
-In addition to annotations, flags can be set programmatically through
-the `SetFlagsRule`:
+除了注解，还可以通过 `SetFlagsRule` 以编程方式设置 Flag：
 
 ```java
 @Rule
@@ -2492,14 +2017,11 @@ public void myTest() {
 }
 ```
 
-Note: The `enableFlags()` and `disableFlags()` methods on `SetFlagsRule`
-are deprecated in favor of the annotation-based approach.  The annotations
-provide better readability and support for `FlagsParameterization`.
+注意：`SetFlagsRule` 上的 `enableFlags()` 和 `disableFlags()` 方法已废弃，推荐使用基于注解的方式。注解提供了更好的可读性，并支持 `FlagsParameterization`。
 
-### 3.7.6  FlagsParameterization
+### 3.7.6 FlagsParameterization
 
-`FlagsParameterization` enables running the same test across multiple
-flag combinations:
+`FlagsParameterization` 允许在多种 Flag 组合下运行同一个测试：
 
 ```java
 @RunWith(Parameterized.class)
@@ -2531,14 +2053,11 @@ public class MyParameterizedTest {
 }
 ```
 
-When `@EnableFlags` is used with `FlagsParameterization`, tests that
-conflict with the parameterization are skipped via JUnit assumption
-failure, not failed.
+当 `@EnableFlags` 与 `FlagsParameterization` 结合使用时，与参数化配置冲突的测试将通过 JUnit 的假设失败（assumption failure）被跳过，而不会报错失败。
 
-### 3.7.7  Test Mode Code Generation
+### 3.7.7 测试模式下的代码生成
 
-When `java_aconfig_library` is configured with `mode: "test"`, the
-generated `FeatureFlagsImpl.java` throws on every flag access:
+当 `java_aconfig_library` 配置了 `mode: "test"` 时，生成的 `FeatureFlagsImpl.java` 在每次访问 Flag 时都会抛出异常：
 
 ```java
 public final class FeatureFlagsImpl implements FeatureFlags {
@@ -2550,7 +2069,7 @@ public final class FeatureFlagsImpl implements FeatureFlags {
 }
 ```
 
-And `Flags.java` exposes additional methods for test setup:
+而 `Flags.java` 会暴露出额外的用于测试设置的方法：
 
 ```java
 public static void setFeatureFlags(FeatureFlags featureFlags) {
@@ -2562,13 +2081,11 @@ public static void unsetFeatureFlags() {
 }
 ```
 
-This pattern forces tests to explicitly configure flag state, preventing
-accidental dependencies on production defaults.
+这种模式迫使测试显式地配置 Flag 状态，从而防止意外依赖生产环境的默认值。
 
-### 3.7.8  C++ Test Mode
+### 3.7.8 C++ 测试模式
 
-In C++ test mode, the generated header provides setter functions and a
-reset function:
+在 C++ 测试模式下，生成的头文件会提供 setter 函数和一个 reset 函数：
 
 ```cpp
 namespace com::android::aconfig::test {
@@ -2591,7 +2108,7 @@ inline void reset_flags() {
 }  // namespace
 ```
 
-C++ test code:
+C++ 测试代码：
 
 ```cpp
 TEST(MyTest, FeatureEnabled) {
@@ -2601,13 +2118,9 @@ TEST(MyTest, FeatureEnabled) {
 }
 ```
 
-### 3.7.9  CheckFlagsRule for Device Tests
+### 3.7.9 用于设备端测试的 CheckFlagsRule
 
-While `SetFlagsRule` actively sets flag values within the test process,
-`CheckFlagsRule` is designed for device-side instrumentation tests where
-flags cannot be programmatically controlled.  Instead of setting flag
-values, it verifies that the device's flag state matches the test's
-requirements:
+`SetFlagsRule` 是在测试进程内主动设置 Flag 值，而 `CheckFlagsRule` 则设计用于无法以编程方式控制 Flag 的设备端插桩测试。它不设置 Flag 值，而是验证设备的 Flag 状态是否满足测试的需求：
 
 ```java
 @RunWith(AndroidJUnit4.class)
@@ -2632,24 +2145,21 @@ public class MyDeviceTest {
 }
 ```
 
-`CheckFlagsRule` reads the actual device flag state (from DeviceConfig
-or aconfigd) and skips tests whose preconditions are not met.  This is
-essential for CTS tests that must pass on all device configurations.
+`CheckFlagsRule` 读取设备上实际的 Flag 状态（来自 DeviceConfig 或 aconfigd），并跳过前提条件未满足的测试。这对于必须在所有设备配置下都能通过的 CTS 测试至关重要。
 
-The distinction between `SetFlagsRule` and `CheckFlagsRule`:
+`SetFlagsRule` 与 `CheckFlagsRule` 的区别：
 
-| Aspect          | SetFlagsRule            | CheckFlagsRule              |
-|-----------------|-------------------------|-----------------------------|
-| Flag control    | Actively sets values    | Reads device state           |
-| Test behavior   | Forces flag state       | Skips on mismatch            |
-| Use case        | Unit tests, Robolectric | Device instrumentation tests |
-| Annotations     | @EnableFlags/@DisableFlags | @RequiresFlagsEnabled/Disabled |
-| Implementation  | FakeFeatureFlagsImpl    | DeviceFlagsValueProvider     |
+| 方面           | SetFlagsRule            | CheckFlagsRule              |
+|----------------|-------------------------|-----------------------------|
+| Flag 控制方式  | 主动设置值              | 读取设备状态                |
+| 测试行为       | 强制设定 Flag 状态      | 不匹配时跳过                |
+| 适用场景       | 单元测试、Robolectric   | 设备插桩测试                |
+| 使用的注解     | @EnableFlags/@DisableFlags | @RequiresFlagsEnabled/Disabled |
+| 实现方式       | FakeFeatureFlagsImpl    | DeviceFlagsValueProvider     |
 
-### 3.7.10  Host-Side Flag Testing
+### 3.7.10 主机端的 Flag 测试
 
-For host-side tests (running on the development machine, not on a device),
-the `HostFlagsValueProvider` reads flag values from the build configuration:
+对于主机端测试（在开发机器上运行，而非设备上），`HostFlagsValueProvider` 从构建配置中读取 Flag 值：
 
 ```java
 // platform_testing/libraries/flag-helpers/junit/
@@ -2661,19 +2171,13 @@ public class HostFlagsValueProvider implements IFlagsValueProvider {
 }
 ```
 
-This enables CTS and similar test suites to make flag-aware decisions
-when running tests from a host machine against a connected device.
+这使得 CTS 及类似的测试套件能够在主机机器上对已连接设备运行测试时，做出感知 Flag 的决策。
 
-### 3.7.11  Ravenwood Flag Support
+### 3.7.11 Ravenwood Flag 支持
 
-Ravenwood (Android's host-side device testing framework) runs tests on the
-host JVM without a real Android framework.  Because `SetFlagsRule` works purely
-through reflection on the generated `Flags` / `FakeFeatureFlagsImpl` classes, the
-same rule and the same `@EnableFlags` / `@DisableFlags` annotations function
-under Ravenwood without a dedicated Ravenwood-specific flag provider.  Flag
-values resolve against the in-process fake rather than a live device.
+Ravenwood（Android 的主机端设备测试框架）在宿主机 JVM 上运行测试，无需真实的 Android 框架。由于 `SetFlagsRule` 纯粹通过反射操作生成的 `Flags` / `FakeFeatureFlagsImpl` 类，因此相同的 Rule 以及相同的 `@EnableFlags` / `@DisableFlags` 注解可以直接在 Ravenwood 下工作，而无需专门的 Ravenwood 特定 Flag 提供程序。Flag 值会基于进程内的 Fake 对象来解析，而非真实的设备。
 
-### 3.7.12  Testing Architecture Diagram
+### 3.7.12 测试架构图
 
 ```mermaid
 flowchart TB
@@ -2705,40 +2209,22 @@ flowchart TB
     style Original fill:#fff9c4
 ```
 
-### 3.7.13  Best Practices for Flag Testing
+### 3.7.13 Flag 测试最佳实践
 
-1. **Test both states.** Every flag should have tests for both enabled and
-   disabled paths.  Missing coverage on one path leads to regressions when
-   the flag is flipped.
-
-2. **Use annotations over programmatic control.** The `@EnableFlags` and
-   `@DisableFlags` annotations are more readable and composable than
-   programmatic `enableFlags()` / `disableFlags()` calls.
-
-3. **Test interactions.** When two flags interact, use
-   `FlagsParameterization.allCombinationsOf()` to cover all four states.
-
-4. **Use DEVICE_DEFAULT for integration tests.** The
-   `DefaultInitValueType.DEVICE_DEFAULT` mode starts with build-time
-   defaults, matching production behavior more closely.
-
-5. **Clean up test flags.** `SetFlagsRule` automatically restores flag
-   state after each test, but be aware that static state in the code
-   under test may retain flag-dependent values.
+1. **对两种状态都进行测试。** 每个 Flag 都应为其启用和禁用的执行路径编写测试。某条路径缺少覆盖会导致 Flag 状态切换时出现回归。
+2. **优先使用注解而非编程控制。** `@EnableFlags` 和 `@DisableFlags` 注解比编程式的 `enableFlags()` / `disableFlags()` 调用更具可读性和可组合性。
+3. **测试交互场景。** 当两个 Flag 存在交互时，使用 `FlagsParameterization.allCombinationsOf()` 来覆盖所有四种状态。
+4. **在集成测试中使用 DEVICE_DEFAULT。** `DefaultInitValueType.DEVICE_DEFAULT` 模式会从构建时的默认值开始，更贴近生产环境的行为。
+5. **清理测试用到的 Flag。** `SetFlagsRule` 会在每个测试结束后自动恢复 Flag 状态，但要注意，被测代码中的静态状态可能会保留依赖 Flag 的值。
 
 ---
+## 3.8  遗留功能标志（Legacy Feature Flags）
 
-## 3.8  Legacy Feature Flags
+在 aconfig（功能标志）系统出现之前，Android 使用了多种临时机制来实现功能标志。理解这些机制非常重要，因为它们仍在代码库中被广泛使用，并且 aconfig 是构建在这些旧系统之上的（有时会委托给它们）。
 
-Before the aconfig system, Android used several ad hoc mechanisms for
-feature flagging.  Understanding these is important because they are still
-widely used in the codebase and because aconfig builds upon (and
-sometimes delegates to) these older systems.
+### 3.8.1  SystemProperties（系统属性）
 
-### 3.8.1  SystemProperties
-
-The `SystemProperties` class (`android.os.SystemProperties`) provides
-key-value string properties, many of which function as feature flags:
+`SystemProperties` 类（`android.os.SystemProperties`）提供了键值字符串属性，其中许多充当着功能标志：
 
 ```java
 // Check a system property flag
@@ -2746,30 +2232,26 @@ boolean enabled = SystemProperties.getBoolean(
     "ro.feature.my_feature", false);
 ```
 
-Property categories relevant to flagging:
+与标志相关的属性类别：
 
-| Prefix         | Mutability | Description                              |
-|----------------|------------|------------------------------------------|
-| `ro.*`         | Read-only  | Set at boot, cannot be changed at runtime |
-| `persist.*`    | Persistent | Survives reboot, writable at runtime      |
-| `sys.*`        | Volatile   | Writable, lost at reboot                  |
-| `debug.*`      | Debug      | Typically used for development flags      |
+| 前缀            | 可变性   | 描述                         |
+|----------------|--------|----------------------------|
+| `ro.*`         | 只读     | 启动时设置，运行时不可更改         |
+| `persist.*`    | 持久化   | 重启后保留，运行时可写             |
+| `sys.*`        | 易失性   | 可写，重启后丢失                 |
+| `debug.*`      | 调试     | 通常用于开发标志                 |
 
-**Limitations:**
+**局限性：**
 
-- No type safety -- everything is a string
-- No centralized declaration -- properties are defined by convention
-- No build-system integration -- values are set in init scripts, build
-  properties, or at runtime
-- Property values are length-limited: `SystemProperties.PROP_VALUE_MAX` is 91
-  (the key length is effectively unbounded today, `PROP_NAME_MAX =
-  Integer.MAX_VALUE`)
-- No support for per-user or per-profile flags
+- 无类型安全 —— 一切皆为字符串
+- 非集中式声明 —— 属性按约定定义
+- 无构建系统集成 —— 值在 init 脚本、构建属性或运行时设置
+- 属性值长度受限：`SystemProperties.PROP_VALUE_MAX` 为 91（键的实际长度目前没有有效上限，`PROP_NAME_MAX = Integer.MAX_VALUE`）
+- 不支持按用户或按配置文件区分标志
 
-### 3.8.2  Settings.Global and Settings.Secure
+### 3.8.2  Settings.Global 与 Settings.Secure
 
-The `Settings` provider offers persistent key-value storage with more
-flexibility than SystemProperties:
+`Settings` 提供者（Provider）提供比 SystemProperties 更灵活的持久化键值存储：
 
 ```java
 // Read a settings-based flag
@@ -2778,27 +2260,24 @@ int value = Settings.Global.getInt(
     "my_feature_flag", 0);
 ```
 
-| Table            | Scope     | Use Case                                |
-|------------------|-----------|-----------------------------------------|
-| `Settings.Global`| Device-wide | System-level feature flags              |
-| `Settings.Secure`| Per-user   | User-specific feature flags             |
-| `Settings.System`| Per-user   | User-visible settings (not flags)       |
+| 表                | 范围       | 用例                                |
+|-------------------|----------|-----------------------------------|
+| `Settings.Global` | 设备范围   | 系统级功能标志                        |
+| `Settings.Secure` | 每用户     | 用户特定功能标志                      |
+| `Settings.System` | 每用户     | 用户可见配置（非标志）                  |
 
-**Limitations:**
+**局限性：**
 
-- Requires `ContentResolver` (context dependency)
-- Not available before `SettingsProvider` starts
-- No type safety beyond basic int/float/string getters
-- No centralized declaration or lifecycle management
+- 需要 `ContentResolver`（存在上下文依赖）
+- 在 `SettingsProvider` 启动前不可用
+- 除了基本的 int/float/string getter 外，没有类型安全
+- 无集中式声明或生命周期管理
 
 ### 3.8.3  DeviceConfig
 
-`DeviceConfig` (`android.provider.DeviceConfig`) was introduced in Android
-10 as a purpose-built feature flag system.  Its implementation now lives in the
-ConfigInfrastructure Mainline module at
+`DeviceConfig`（`android.provider.DeviceConfig`）在 Android 10 中作为专门构建的功能标志系统引入。其实现现在位于 ConfigInfrastructure 主线模块（Mainline module）中，路径为
 `packages/modules/ConfigInfrastructure/framework/java/android/provider/DeviceConfig.java`
-(it was modularized out of `frameworks/base`).  It stores flags organized by
-namespace and supports server-side flag pushes:
+（它被从 `frameworks/base` 模块化出来）。它按命名空间组织存储标志，并支持服务端下发标志：
 
 ```java
 // Read a DeviceConfig flag
@@ -2815,22 +2294,18 @@ DeviceConfig.addOnPropertiesChangedListener(
     });
 ```
 
-DeviceConfig was the precursor to aconfig's runtime storage and is still
-used as a backend for flags with `metadata { storage: DEVICE_CONFIG }`.
-The aconfig system generates code that reads from DeviceConfig when this
-backend is selected.
+DeviceConfig 是 aconfig 运行时存储的前身，当前仍被用作带有 `metadata { storage: DEVICE_CONFIG }` 声明的标志的后端。选择此后端时，aconfig 系统会生成从 DeviceConfig 读取的代码。
 
-**Limitations:**
+**局限性：**
 
-- Built on top of Settings.Global (same IPC overhead)
-- Requires SettingsProvider to be initialized
-- No compile-time dead code elimination
-- No standardized declaration format (flags are defined by convention)
+- 构建在 Settings.Global 之上（同样的 IPC 开销）
+- 依赖 SettingsProvider 完成初始化
+- 无编译时死代码消除
+- 无标准化声明格式（标志按约定定义）
 
-### 3.8.4  config.xml Resource Overlays
+### 3.8.4  config.xml 资源叠加层（Resource Overlays）
 
-Resource-based feature flags use XML configuration files that can be
-overlaid by OEMs:
+基于资源的功能标志使用 XML 配置文件，OEM 可通过叠加来覆盖：
 
 ```xml
 <!-- frameworks/base/core/res/res/values/config.xml -->
@@ -2840,8 +2315,7 @@ overlaid by OEMs:
 </resources>
 ```
 
-OEMs override these through Runtime Resource Overlays (RROs) or
-build-time static overlays:
+OEM 通过运行时资源叠加（RRO）或构建时静态叠加来覆盖这些设置：
 
 ```xml
 <!-- device/vendor/overlay/res/values/config.xml -->
@@ -2850,14 +2324,14 @@ build-time static overlays:
 </resources>
 ```
 
-**Limitations:**
+**局限性：**
 
-- Build-time only (RROs can change at install time, but not dynamically)
-- No server-side control
-- No lifecycle management
-- Overlays are per-device, not per-user or per-population
+- 仅限构建时（RRO 可在安装时更改，但不能动态更改）
+- 无服务端控制
+- 无生命周期管理
+- 叠加是每设备级别的，而非每用户或每群体级别
 
-### 3.8.5  Comparison Matrix
+### 3.8.5  对比矩阵
 
 ```mermaid
 graph LR
@@ -2877,23 +2351,22 @@ graph LR
     A -.->|"replaces"| C
 ```
 
-| Feature              | aconfig       | SystemProperties | Settings.Global | DeviceConfig | config.xml |
-|----------------------|---------------|------------------|-----------------|--------------|------------|
-| Type safety          | Yes (codegen) | No               | No              | No           | Limited    |
-| Declaration          | `.aconfig`    | Convention       | Convention      | Convention   | XML        |
-| Build-time control   | Yes           | Yes              | No              | No           | Yes        |
-| Runtime control      | Yes (RW)      | Limited          | Yes             | Yes          | No         |
-| Server-side push     | Yes           | No               | No              | Yes          | No         |
-| Dead code elim.      | Yes (R8)      | No               | No              | No           | No         |
-| Lifecycle mgmt       | Yes           | No               | No              | No           | No         |
-| Test infrastructure  | Yes           | Manual           | Manual          | Manual       | Manual     |
-| Boot-time available  | Yes (new)     | Yes              | No              | No           | Yes        |
-| Per-user             | No            | No               | Secure only     | No           | No         |
+| 特性             | aconfig       | SystemProperties | Settings.Global | DeviceConfig | config.xml |
+|------------------|---------------|------------------|-----------------|--------------|------------|
+| 类型安全          | 是（代码生成）  | 否               | 否              | 否           | 有限        |
+| 声明方式          | `.aconfig`    | 约定             | 约定            | 约定         | XML        |
+| 构建时控制        | 是            | 是               | 否              | 否           | 是          |
+| 运行时控制        | 是（读写）     | 有限             | 是              | 是           | 否          |
+| 服务端下发        | 是            | 否               | 否              | 是           | 否          |
+| 死代码消除        | 是（R8）       | 否               | 否              | 否           | 否          |
+| 生命周期管理      | 是            | 否               | 否              | 否           | 否          |
+| 测试基础设施      | 是            | 手动             | 手动            | 手动         | 手动        |
+| 启动时可用        | 是（新）       | 是               | 否              | 否           | 是          |
+| 每用户            | 否            | 否               | 仅 Secure       | 否           | 否          |
 
-### 3.8.6  Build-Time Feature Macros
+### 3.8.6  编译时功能宏
 
-Before aconfig, native code commonly used preprocessor macros for
-feature flagging:
+在 aconfig 之前，原生代码通常使用预处理器宏进行功能标志设置：
 
 ```cpp
 // Traditional approach
@@ -2904,8 +2377,7 @@ feature flagging:
 #endif
 ```
 
-These macros are set at compile time through `Android.bp` or `Android.mk`
-`cflags`:
+这些宏在编译时通过 `Android.bp` 或 `Android.mk` 中的 `cflags` 设置：
 
 ```blueprint
 cc_library {
@@ -2914,25 +2386,21 @@ cc_library {
 }
 ```
 
-**Limitations:**
+**局限性：**
 
-- The flag and its check are disconnected (no single declaration)
-- No runtime override capability
-- No test infrastructure for exercising both code paths
-- Typos in macro names silently create new macros
-- No centralized visibility into which flags exist
+- 标志与其检查脱节（无单一声明）
+- 无运行时覆盖能力
+- 没有用于覆盖两条代码路径的测试基础设施
+- 宏名称拼写错误会静默创建新宏
+- 无法集中查看哪些标志存在
 
-The aconfig C++ codegen preserves the zero-overhead nature of compile-time
-macros for fixed read-only flags (using `constexpr inline` functions and
-preprocessor defines) while adding runtime flexibility for read-write
-flags.
+aconfig C++ 代码生成保留了固定只读标志的编译时宏零开销特性（使用 `constexpr inline` 函数和预处理器定义），同时为读写标志增加了运行时灵活性。
 
-### 3.8.7  @FlaggedApi Annotation
+### 3.8.7  @FlaggedApi 注解
 
-The `@FlaggedApi` annotation (`android.annotation.FlaggedApi`, whose source
-lives at `frameworks/libs/modules-utils/java/android/annotation/FlaggedApi.java`)
-bridges aconfig flags with the Android API surface.  When a new public API is
-gated by a flag:
+`@FlaggedApi` 注解（`android.annotation.FlaggedApi`，其源代码位于
+`frameworks/libs/modules-utils/java/android/annotation/FlaggedApi.java`）
+将 aconfig 标志与 Android API 接口联系起来。当一个新的公共 API 受标志控制时：
 
 ```java
 @FlaggedApi(Flags.FLAG_MY_NEW_API)
@@ -2941,50 +2409,34 @@ public void myNewApi() {
 }
 ```
 
-The metalava documentation tool and the API surface checker use this
-annotation to:
+metalava 文档工具和 API 接口检查器使用此注解来完成：
 
-- Include or exclude the API from the public API signature based on
-  flag state
-- Track which APIs are gated by which flags
-- Enforce that finalized APIs are properly associated with their flags
-- Generate SDK stubs that reflect the flag-dependent API surface
+- 根据标志状态，将 API 包含在公共 API 签名中或从中排除
+- 跟踪哪些 API 受哪些标志控制
+- 强制要求最终确定的 API 正确关联其标志
+- 生成反映标志依赖的 API 接口的 SDK 存根
 
-The `all_aconfig_declarations` singleton generates metadata that
-metalava consumes to verify the consistency between flag states and
-API visibility.
+`all_aconfig_declarations` 单例生成 metalava 用于验证标志状态与 API 可见性一致性的元数据。
 
-### 3.8.8  Migration from Legacy to aconfig
+### 3.8.8  从遗留系统迁移至 aconfig
 
-When migrating a legacy flag to aconfig:
+将遗留标志迁移到 aconfig 时：
 
-1. **Declare the flag** in a `.aconfig` file with the same semantic meaning
-2. **Generate the library** with `java_aconfig_library` or `cc_aconfig_library`
-3. **Replace the legacy read** (`SystemProperties.getBoolean(...)` or
-   `DeviceConfig.getBoolean(...)`) with the generated accessor (`Flags.myFlag()`)
-4. **Add values** to the appropriate release configuration to match the
-   legacy flag's default behavior
-5. **Add tests** using `@EnableFlags` / `@DisableFlags`
-6. **Remove the legacy flag** once all consumers have migrated
+1. **声明标志**：在 `.aconfig` 文件中以相同的语义含义声明
+2. **生成库**：使用 `java_aconfig_library` 或 `cc_aconfig_library`
+3. **替换遗留读取**：将 `SystemProperties.getBoolean(...)` 或 `DeviceConfig.getBoolean(...)` 替换为生成的访问器（`Flags.myFlag()`）
+4. **添加值**：在适当的发布配置中添加值，以匹配遗留标志的默认行为
+5. **添加测试**：使用 `@EnableFlags` / `@DisableFlags`
+6. **移除遗留标志**：在所有消费者均迁移完毕后移除
 
-For flags that were previously controlled via `DeviceConfig`, the migration
-can be gradual: set `metadata { storage: DEVICE_CONFIG }` in the aconfig
-declaration to keep using the DeviceConfig backend while gaining the
-benefits of type-safe generated code and centralized declaration.
+对于之前通过 `DeviceConfig` 控制的标志，可以逐步迁移：在 aconfig 声明中设置 `metadata { storage: DEVICE_CONFIG }`，以继续使用 DeviceConfig 后端，同时享受类型安全的生成代码和集中式声明带来的好处。
+## 3.9  Android 17 变更
 
----
+本节汇总了 aconfig 系统在 Android 17 中的变更。其中一些在前面章节已附带提及；这里将它们及其出处集中在一起，以便清晰了解从 Android 16 的演进过程。
 
-## 3.9  Android 17 Changes
+### 3.9.1  整型标志（Integer Flags）
 
-This section consolidates the Android 17 changes to the aconfig system.  Several
-were noted in passing in earlier sections; here they are gathered with their
-source citations so the evolution from Android 16 is easy to see in one place.
-
-### 3.9.1  Integer Flags
-
-Through Android 16, every aconfig flag was boolean.  Android 17 introduces a
-**flag type** dimension so a flag can carry an integer value.  The proto schema
-in `build/make/tools/aconfig/aconfig_protos/protos/aconfig.proto` adds:
+在 Android 16 中，每个 aconfig 标志都是布尔型。Android 17 引入了**标志类型维度（flag type dimension）**，使标志可以携带整型值。`build/make/tools/aconfig/aconfig_protos/protos/aconfig.proto` 中的 proto 模式（schema）新增了：
 
 ```protobuf
 enum flag_type {
@@ -2994,25 +2446,13 @@ enum flag_type {
 }
 ```
 
-with `flag_declaration.type` (field 8), `flag_value.value_int` (field 5), and
-`parsed_flag.type`/`value_int` (fields 13 and 14).  The whole pipeline carries
-the plumbing: the cache, the parser, and the storage format all understand
-integer flags.
+包括 `flag_declaration.type`（字段 8）、`flag_value.value_int`（字段 5），以及 `parsed_flag.type`/`value_int`（字段 13 和 14）。整个管线都配备了相应的管道：缓存、解析器和存储格式都能理解整型标志。
 
-The feature is deliberately staged.  Declaring a `FLAG_TYPE_INTEGER` flag is
-rejected by the parser (`aconfig_protos/src/lib.rs`) unless the `enable_int_flag`
-Rust cfg is set, which the `RELEASE_ACONFIG_ENABLE_INT_FLAG` build flag
-(`build/release/flag_declarations/RELEASE_ACONFIG_ENABLE_INT_FLAG.textproto`)
-controls.  And although the storage format and the read API can carry integer
-values, **accessor code generation for integer flags is not yet wired** -- every
-generated Java/C++/Rust accessor in Android 17 still returns `bool`.  Integer
-flags are therefore best understood as schema-and-storage groundwork in this
-release.
+该功能是分阶段推进的。声明 `FLAG_TYPE_INTEGER` 标志会被解析器（`aconfig_protos/src/lib.rs`）拒绝，除非设置了 `enable_int_flag` Rust cfg，该 cfg 由 `RELEASE_ACONFIG_ENABLE_INT_FLAG` 构建标志（`build/release/flag_declarations/RELEASE_ACONFIG_ENABLE_INT_FLAG.textproto`）控制。并且，尽管存储格式和读取 API 可以承载整型值，但**整型标志的访问器（accessor）代码生成尚未接驳**——在 Android 17 中，每个生成的 Java/C++/Rust 访问器仍返回 `bool`。因此，此版本中的整型标志最好理解为模式与存储层面的基础工作。
 
-### 3.9.2  Version-4 Storage Format
+### 3.9.2  版本 4 存储格式
 
-Integer flags require a new on-disk layout.  Android 17 adds **storage version
-4**, defined in `build/make/tools/aconfig/aconfig_storage_file/src/lib.rs`:
+整型标志需要新的磁盘布局。Android 17 新增了**存储版本 4**，其定义在 `build/make/tools/aconfig/aconfig_storage_file/src/lib.rs` 中：
 
 ```rust
 pub const MAX_SUPPORTED_FILE_VERSION: u32 =
@@ -3020,113 +2460,56 @@ pub const MAX_SUPPORTED_FILE_VERSION: u32 =
 pub const DEFAULT_FILE_VERSION: u32 = 2;
 ```
 
-Whether v4 is read and written is gated by the `enable_parse_v4` cfg, set by the
-`RELEASE_ACONFIG_PARSE_V4` build flag.  Relative to v3, version 4 adds:
+是否读取和写入 v4 版本由 `enable_parse_v4` cfg 控制，该 cfg 由 `RELEASE_ACONFIG_PARSE_V4` 构建标志设置。相对于 v3，版本 4 新增了：
 
-- Three integer variants to `StoredFlagType` (`ReadWriteInt64`, `ReadOnlyInt64`,
-  `FixedReadOnlyInt64`) and a `FlagValueType` enum (`Boolean`, `Int64`).
-- An `int_start_index` field on `PackageTableNode` (the integer-flag analogue of
-  `boolean_start_index`), mirrored as `int_start_index` on the read API's
-  `PackageReadContext`.
-- `num_int_flags` and `int_flag_offset` fields on the flag-info header, plus an
-  `int_nodes` list.
-- A Rust read function `get_int64_flag_value(file, index) -> Result<i64>` in
-  `build/make/tools/aconfig/aconfig_storage_read_api/src/lib.rs`.  There is no
-  `cxx::bridge` counterpart yet, so C++ generated code reads only booleans.
+- 为 `StoredFlagType` 添加了三个整型变体（`ReadWriteInt64`、`ReadOnlyInt64`、`FixedReadOnlyInt64`）以及一个 `FlagValueType` 枚举（`Boolean`、`Int64`）。
+- 在 `PackageTableNode` 上增加了 `int_start_index` 字段（整型标志在 `boolean_start_index` 之外的对应字段），在读取 API 的 `PackageReadContext` 中也镜像了 `int_start_index`。
+- 在标志信息头部增加了 `num_int_flags` 和 `int_flag_offset` 字段，外加一个 `int_nodes` 列表。
+- 在 `build/make/tools/aconfig/aconfig_storage_read_api/src/lib.rs` 中提供了 Rust 读取函数 `get_int64_flag_value(file, index) -> Result<i64>`。目前尚无 `cxx::bridge` 对应项，因此 C++ 生成的代码仅读取布尔值。
 
-The read flow and the four storage file types are otherwise unchanged from
-section 3.4.
+除此之外，读取流程和四种存储文件类型与 3.4 节相比没有变化。
 
-### 3.9.3  Read-Only Java Optimization and Impl-Interface Removal
+### 3.9.3  只读 Java 优化与 impl-interface 移除
 
-Two cooperating build flags let Android 17 shrink the generated Java for
-read-only flags:
+两个协同工作的构建标志让 Android 17 能够为只读标志缩减生成的 Java 代码：
 
-- `RELEASE_ACONFIG_OPTIMIZE_READ_ONLY_JAVA` makes read-only getters in
-  `Flags.java` return their compile-time default value directly, bypassing the
-  `FEATURE_FLAGS` indirection.  `CustomFeatureFlags.isOptimizationEnabled()` (a
-  method marked `@AssumeTrueForR8`) reflects this so R8 can fold away the dynamic
-  read-only checks in release builds.
-- `RELEASE_ACONFIG_DEFAULT_ALLOW_JAVA_IMPL_INTERFACE_REMOVAL` lets the generator
-  drop read-only flags from the `FeatureFlags` interface and `FeatureFlagsImpl`
-  entirely.  It is plumbed into codegen as the `--allow-impl-interface-removal`
-  argument by `build/soong/aconfig/codegen/java_aconfig_library.go`, and the new
-  `preserve_legacy_impl_interface` module property opts a library out.
+- `RELEASE_ACONFIG_OPTIMIZE_READ_ONLY_JAVA` 使 `Flags.java` 中的只读 getter 直接返回其编译期默认值，绕过 `FEATURE_FLAGS` 间接层。`CustomFeatureFlags.isOptimizationEnabled()`（一个标记了 `@AssumeTrueForR8` 的方法）会反映这一点，使得 R8 可以在发布构建中折叠掉动态的只读检查。
+- `RELEASE_ACONFIG_DEFAULT_ALLOW_JAVA_IMPL_INTERFACE_REMOVAL` 允许生成器完全从 `FeatureFlags` 接口和 `FeatureFlagsImpl` 中移除只读标志。它通过 `build/soong/aconfig/codegen/java_aconfig_library.go` 中的 `--allow-impl-interface-removal` 参数接驳到代码生成，新增的 `preserve_legacy_impl_interface` 模块属性可以使某个库退出该优化。
 
-When both apply to a package whose flags are all read-only, codegen can collapse
-the package down to a single `Flags` class with no `FeatureFlags`,
-`FeatureFlagsImpl`, `CustomFeatureFlags`, or `FakeFeatureFlagsImpl`.  The
-selection happens in `build/make/tools/aconfig/aconfig/src/codegen/java.rs`
-(the `is_read_only_optimized` / `preserve_impl_interface` logic) and
-`build/make/tools/aconfig/aconfig/src/commands.rs`
-(`optimize_read_only_getter = cfg!(optimize_read_only_java) && mode != Test`).
+当这两个构建标志都作用于某个所有标志均为只读的软件包时，代码生成可以将该软件包压缩为单一的 `Flags` 类，而不产生 `FeatureFlags`、`FeatureFlagsImpl`、`CustomFeatureFlags` 或 `FakeFeatureFlagsImpl`。该选择逻辑在 `build/make/tools/aconfig/aconfig/src/codegen/java.rs`（`is_read_only_optimized` / `preserve_impl_interface` 逻辑）和 `build/make/tools/aconfig/aconfig/src/commands.rs`（`optimize_read_only_getter = cfg!(optimize_read_only_java) && mode != Test`）中实现。
 
-### 3.9.4  Finalized-Flag and Exported-Flag Pipeline
+### 3.9.4  终确标志（Finalized-Flag）与外发标志（Exported-Flag）管线
 
-The `all_aconfig_declarations` module was split into a module (which runs the
-finalized-flags / metalava pipeline) and a singleton (which emits the combined
-flag artifacts), with a new `all_aconfig_declarations_extension` module type for
-extra API surfaces -- see section 3.6.10.  Two related codegen behaviors are new:
+`all_aconfig_declarations` 模块已拆分为一个模块（运行终确标志 / metalava 管线）和一个单例（输出合并的标志工件），并新增了 `all_aconfig_declarations_extension` 模块类型以支持额外的 API 表层——参见 3.6.10 节。以下两个相关的代码生成行为是新的：
 
-- **Minor-SDK finalized checks.** For finalized exported flags at or above
-  Baklava, the generated `ExportedFlags` getter now checks both the major and the
-  minor SDK: `Build.VERSION.SDK_INT >= 36 && Build.VERSION.SDK_INT_FULL >=
-  <level>`.  The condition is produced by `ApiLevel::conditional()` in
-  `build/make/tools/aconfig/convert_finalized_flags/src/lib.rs` and gated by
-  `RELEASE_ACONFIG_SUPPORT_MINOR_SDK`.
-- **`@ChecksSdkIntAtLeast` generation.** With
-  `RELEASE_ACONFIG_GENERATE_CHECKS_SDK_ANNOTATION`, finalized exported getters
-  carry an `@androidx.annotation.ChecksSdkIntAtLeast` annotation so static
-  analysis understands the version gate.
+- **次要 SDK（Minor-SDK）终确检查**。对于在 Baklava 或更高版本中终确的外发标志，生成的 `ExportedFlags` getter 现在会同时检查主要和次要 SDK 版本：`Build.VERSION.SDK_INT >= 36 && Build.VERSION.SDK_INT_FULL >= <level>`。该条件由 `build/make/tools/aconfig/convert_finalized_flags/src/lib.rs` 中的 `ApiLevel::conditional()` 产生，并由 `RELEASE_ACONFIG_SUPPORT_MINOR_SDK` 控制启用。
+- **`@ChecksSdkIntAtLeast` 注解生成**。启用 `RELEASE_ACONFIG_GENERATE_CHECKS_SDK_ANNOTATION` 后，终确的外发 getter 会携带 `@androidx.annotation.ChecksSdkIntAtLeast` 注解，使静态分析能够理解版本约束。
 
-The `finalized_flag` message in
-`build/make/tools/aconfig/aconfig_protos/protos/aconfig_internal.proto` still
-records `name`, `package`, and `min_sdk`; a code comment reserves future minor
-SDK / SDK-extension support.
+`build/make/tools/aconfig/aconfig_protos/protos/aconfig_internal.proto` 中的 `finalized_flag` 消息仍然记录 `name`、`package` 和 `min_sdk`；一处代码注释为将来的次要 SDK / SDK 扩展支持预留了空间。
 
-### 3.9.5  Runtime Daemon and aflags
+### 3.9.5  运行时守护进程与 aflags
 
-The runtime side gained several refinements:
+运行时方面获得了一些改进：
 
-- `aconfigd-system` is now a pure-Rust `rust_binary`
-  (`system/server_configurable_flags/aconfigd/Android.bp`); the
-  `enable_full_rust_system_aconfigd` migration flag has been removed.
-- A new `early-platform-init` entry point (gated by `enable_earlier_aconfigd()`)
-  initializes platform storage earlier in boot and writes an
-  `/metadata/aconfig/early_init_done` marker
-  (`system/server_configurable_flags/aconfigd/aconfigd.rc`).
-- A `platform_storage_records.pb` index and an `enable_aconfigd_from_mainline()`
-  switch split platform-owned records from Mainline-managed records
-  (`system/server_configurable_flags/aconfigd/src/aconfigd_commands.rs`).
-- `aflags list --format proto` emits a Base64-encoded `ProtoFlagList` (gated by
-  the `android.provider.flags.aflags_list_proto` flag), and `aflags list` can now
-  merge Mainline Beta flags from `device_config` when `aflags_list_mainline_beta`
-  is set.  The clear subcommand is `aflags unset`.
+- `aconfigd-system` 现在是一个纯 Rust 的 `rust_binary`（`system/server_configurable_flags/aconfigd/Android.bp`）；`enable_full_rust_system_aconfigd` 迁移标志已被移除。
+- 新增了 `early-platform-init` 入口点（由 `enable_earlier_aconfigd()` 控制），在启动过程中更早地初始化平台存储，并写入 `/metadata/aconfig/early_init_done` 标记文件（`system/server_configurable_flags/aconfigd/aconfigd.rc`）。
+- 新增了 `platform_storage_records.pb` 索引以及一个 `enable_aconfigd_from_mainline()` 开关，用于将平台拥有的记录与 Mainline 管理的记录分离（`system/server_configurable_flags/aconfigd/src/aconfigd_commands.rs`）。
+- `aflags list --format proto` 会输出 Base64 编码的 `ProtoFlagList`（由 `android.provider.flags.aflags_list_proto` 标志控制），而 `aflags list` 现在可以在设置了 `aflags_list_mainline_beta` 标志时，合并来自 `device_config` 的 Mainline Beta 标志。相对应的清除子命令是 `aflags unset`。
 
-### 3.9.6  Other Build-Integration Changes
+### 3.9.6  其他构建集成变更
 
-- The `aconfig create-cache` Soong rule now passes declarations and values
-  through a **response file** and uses `CpIfChanged` instead of an inline
-  `cmp`/`mv` (`build/soong/aconfig/init.go`); it also passes new
-  `mainline-beta-namespace-config` and `force-read-only` arguments.
-- `aconfig_declarations.srcs` is now a `proptools.Configurable[[]string]`, so the
-  set of declaration files can vary via `select()`
-  (`build/soong/aconfig/aconfig_declarations.go`).
-- Auto-added Java codegen dependencies (`aconfig-annotations-lib`,
-  `unsupportedappusage`, `aconfig_storage_stub`) are now added only when the
-  module's `sdk_version` is not `"none"`
-  (`build/soong/aconfig/codegen/java_aconfig_library.go`).
+- `aconfig create-cache` Soong 规则现在通过**响应文件（response file）**传递声明和值，并使用 `CpIfChanged` 替代内联的 `cmp`/`mv`（`build/soong/aconfig/init.go`）；同时还会传递新的 `mainline-beta-namespace-config` 和 `force-read-only` 参数。
+- `aconfig_declarations.srcs` 现在是一个 `proptools.Configurable[[]string]`，因此可以通过 `select()` 来改变声明文件集合（`build/soong/aconfig/aconfig_declarations.go`）。
+- 自动添加的 Java 代码生成依赖项（`aconfig-annotations-lib`、`unsupportedappusage`、`aconfig_storage_stub`）现在仅在模块的 `sdk_version` 不为 `"none"` 时才会添加（`build/soong/aconfig/codegen/java_aconfig_library.go`）。
 
 ---
+## 3.10  动手实践
 
-## 3.10  Try It
+以下练习将带你走完完整的 aconfig 工作流程，从声明一个「特性开关（flag）」到测试其所有状态。
 
-The following exercises walk through the complete aconfig workflow, from
-declaring a flag to testing it in all states.
+### 3.10.1  练习 1：检视现有开关
 
-### 3.10.1  Exercise 1: Inspect Existing Flags
-
-Explore the flags declared in the AOSP tree:
+在 AOSP 代码树中探索已声明的开关：
 
 ```bash
 # Count all .aconfig declaration files
@@ -3143,9 +2526,9 @@ cat packages/modules/ConfigInfrastructure/framework/flags.aconfig
 cat frameworks/base/android-sdk-flags/Android.bp
 ```
 
-### 3.10.2  Exercise 2: Trace the Build Pipeline
+### 3.10.2  练习 2：追踪构建流水线
 
-Follow a single flag through the build system:
+在构建系统中追踪单个开关的全过程：
 
 ```bash
 # Find all aconfig_declarations modules for a package
@@ -3161,9 +2544,9 @@ find build/release/aconfig -name "*.textproto" \
     -exec grep -l "android.sdk" {} \;
 ```
 
-### 3.10.3  Exercise 3: Examine Generated Code
+### 3.10.3  练习 3：检查生成的代码
 
-After building, inspect the generated flag code:
+构建完成后，检视生成的开关代码：
 
 ```bash
 # Build the flag library
@@ -3182,9 +2565,9 @@ cat android/sdk/FeatureFlags.java
 cat android/sdk/FeatureFlagsImpl.java
 ```
 
-### 3.10.4  Exercise 4: Use the aconfig Tool Directly
+### 3.10.4  练习 4：直接使用 aconfig 工具
 
-The `aconfig` binary can be used standalone for exploration:
+`aconfig` 二进制文件可以独立运行，用于探索：
 
 ```bash
 # Build the aconfig tool
@@ -3253,9 +2636,9 @@ find /tmp/java-out -name "*.java" -exec echo "=== {} ===" \; \
     -exec cat {} \;
 ```
 
-### 3.10.5  Exercise 5: Query Flags with dump-cache
+### 3.10.5  练习 5：使用 dump-cache 查询开关
 
-The `dump-cache` command supports rich formatting and filtering:
+`dump-cache` 命令支持丰富的格式化和过滤功能：
 
 ```bash
 # Show all flags with their trace (which files set values)
@@ -3281,11 +2664,11 @@ aconfig dump-cache \
     --format textproto
 ```
 
-### 3.10.6  Exercise 6: Write Flag-Guarded Code
+### 3.10.6  练习 6：编写由开关保护的代码
 
-Create a simple module that uses aconfig flags.
+创建一个使用 aconfig 开关的简单模块。
 
-**Step 1: Declare flags** (`my_module/flags.aconfig`):
+**步骤 1：声明开关**（`my_module/flags.aconfig`）：
 
 ```protobuf
 package: "com.example.mymodule"
@@ -3307,7 +2690,7 @@ flag {
 }
 ```
 
-**Step 2: Add build rules** (`my_module/Android.bp`):
+**步骤 2：添加构建规则**（`my_module/Android.bp`）：
 
 ```blueprint
 aconfig_declarations {
@@ -3329,7 +2712,7 @@ java_library {
 }
 ```
 
-**Step 3: Use flags in code** (`my_module/src/.../MyProcessor.java`):
+**步骤 3：在代码中使用开关**（`my_module/src/.../MyProcessor.java`）：
 
 ```java
 import com.example.mymodule.Flags;
@@ -3357,9 +2740,9 @@ public class MyProcessor {
 }
 ```
 
-### 3.10.7  Exercise 7: Write Flag Tests
+### 3.10.7  练习 7：编写开关测试
 
-Write tests covering both flag states:
+编写覆盖两种开关状态的测试：
 
 ```java
 import static org.junit.Assert.*;
@@ -3412,9 +2795,9 @@ public class MyProcessorTest {
 }
 ```
 
-### 3.10.8  Exercise 8: Parameterized Flag Testing
+### 3.10.8  练习 8：参数化开关测试
 
-Test all flag combinations:
+测试所有开关组合：
 
 ```java
 import android.platform.test.flag.junit.SetFlagsRule;
@@ -3460,9 +2843,9 @@ public class MyProcessorParameterizedTest {
 }
 ```
 
-### 3.10.9  Exercise 9: Inspect Runtime Flag State on Device
+### 3.10.9  练习 9：在设备上检视运行时开关状态
 
-Use device tools to examine and manipulate flags at runtime:
+使用设备端工具在运行时检查和操控开关：
 
 ```bash
 # List all aconfig flags on the device
@@ -3493,11 +2876,11 @@ adb shell ls -la /metadata/aconfig/maps/
 adb shell ls -la /metadata/aconfig/flags/
 ```
 
-### 3.10.10  Exercise 10: Create a C++ Flag Library
+### 3.10.10  练习 10：创建 C++ 开关库
 
-Integrate aconfig with a native module:
+将 aconfig 与原生（native）模块集成：
 
-**Step 1: Declare flags** (`my_native/flags.aconfig`):
+**步骤 1：声明开关**（`my_native/flags.aconfig`）：
 
 ```protobuf
 package: "com.example.mynative"
@@ -3511,7 +2894,7 @@ flag {
 }
 ```
 
-**Step 2: Build rules** (`my_native/Android.bp`):
+**步骤 2：构建规则**（`my_native/Android.bp`）：
 
 ```blueprint
 aconfig_declarations {
@@ -3538,7 +2921,7 @@ cc_library {
 }
 ```
 
-**Step 3: Use in C++ code** (`my_native/my_codec.cpp`):
+**步骤 3：在 C++ 代码中使用**（`my_native/my_codec.cpp`）：
 
 ```cpp
 #include "com_example_mynative.h"
@@ -3552,9 +2935,9 @@ void processFrame(Frame& frame) {
 }
 ```
 
-### 3.10.11  Exercise 11: Explore the Soong Build Integration
+### 3.10.11  练习 11：探索 Soong 构建集成
 
-Trace how Soong processes aconfig modules:
+追踪 Soong 如何处理 aconfig 模块：
 
 ```bash
 # Look at the Soong module registration
@@ -3577,9 +2960,9 @@ cat build/soong/aconfig/codegen/java_aconfig_library.go
 cat build/soong/aconfig/all_aconfig_declarations.go
 ```
 
-### 3.10.12  Exercise 12: Examine the aconfig Proto Schema
+### 3.10.12  练习 12：检查 aconfig 的 Proto Schema（协议模式）
 
-Study the protobuf definitions that underpin the system:
+研究支撑该系统的 protobuf 定义：
 
 ```bash
 # The main aconfig proto definition
@@ -3593,110 +2976,92 @@ cat build/make/tools/aconfig/aconfig_storage_file/protos/\
     aconfig_storage_metadata.proto
 ```
 
-Key messages to understand:
+需要理解的关键消息（Message）：
 
-| Message            | File             | Purpose                                    |
-|--------------------|------------------|--------------------------------------------|
-| `flag_declaration` | `aconfig.proto`  | Input: individual flag declaration          |
-| `flag_declarations`| `aconfig.proto`  | Input: package-level declaration wrapper    |
-| `flag_value`       | `aconfig.proto`  | Input: value override for a flag            |
-| `flag_values`      | `aconfig.proto`  | Input: collection of value overrides        |
-| `parsed_flag`      | `aconfig.proto`  | Output: fully resolved flag with trace      |
-| `parsed_flags`     | `aconfig.proto`  | Output: collection of resolved flags        |
-| `tracepoint`       | `aconfig.proto`  | Output: origin record for a flag value      |
-| `finalized_flag`   | `aconfig_internal.proto` | Internal: API finalization record  |
-| `storage_file_info`| `aconfig_storage_metadata.proto` | Storage file locations   |
+| 消息                | 文件                  | 用途                                         |
+|--------------------|-----------------------|----------------------------------------------|
+| `flag_declaration` | `aconfig.proto`       | 输入：单个特性开关的声明                    |
+| `flag_declarations`| `aconfig.proto`       | 输入：包裹（wrapper）包级声明的集合         |
+| `flag_value`       | `aconfig.proto`       | 输入：某个开关的值覆盖（override）          |
+| `flag_values`      | `aconfig.proto`       | 输入：值覆盖的集合                          |
+| `parsed_flag`      | `aconfig.proto`       | 输出：完全解析的开关，附带追踪信息           |
+| `parsed_flags`     | `aconfig.proto`       | 输出：已解析开关的集合                      |
+| `tracepoint`       | `aconfig.proto`       | 输出：开关值的来源记录                      |
+| `finalized_flag`   | `aconfig_internal.proto` | 内部：API 定稿记录                        |
+| `storage_file_info`| `aconfig_storage_metadata.proto` | 存储文件位置                        |
 
 ---
+## 概述
 
-## Summary
+Aconfig 功能标志（Feature Flag）系统代表了 Android 在管理代码开发与功能可用性之间的差距方面的根本性转变。它对平台的主要贡献包括：
 
-The aconfig feature flag system represents a fundamental shift in how Android
-manages the gap between code development and feature availability.  Its key
-contributions to the platform are:
+**构建时基础设施：**
 
-**Build-time infrastructure:**
+- `.aconfig` 声明格式为标志元数据（包 package、命名空间 namespace、容器 container、权限 permission、用途 purpose、存储后端 storage backend）提供了标准化的、基于 protobuf 的 schema
+- Soong 模块类型（`aconfig_declarations`、`aconfig_values`、`aconfig_value_set`、`java_aconfig_library`、`cc_aconfig_library`、`rust_aconfig_library`）创建了一个从声明到可用库的类型安全、依赖跟踪的流水线
+- 发布配置（Release configurations）选择哪些值集（value set）生效，从而无需代码更改即可实现针对特定目标（target）的标志定制
 
-- The `.aconfig` declaration format provides a standardized, protobuf-backed
-  schema for flag metadata (package, namespace, container, permission,
-  purpose, storage backend)
-- The Soong module types (`aconfig_declarations`, `aconfig_values`,
-  `aconfig_value_set`, `java_aconfig_library`, `cc_aconfig_library`,
-  `rust_aconfig_library`) create a type-safe, dependency-tracked pipeline
-  from declaration to usable library
-- Release configurations select which value sets apply, enabling per-target
-  flag customization without code changes
+**代码生成：**
 
-**Code generation:**
+- `aconfig` 工具生成 Java、C++ 和 Rust 的类型安全访问器（accessor）代码，消除了基于字符串的标志查找
+- 生成的代码包含 R8 优化注解，可对只读标志进行死代码消除（dead code elimination）
+- 四种代码生成模式（生产 production、测试 test、导出 exported、强制只读 force-read-only）服务于不同的构建上下文
 
-- The `aconfig` tool generates type-safe accessor code in Java, C++, and
-  Rust, eliminating string-based flag lookups
-- Generated code includes R8 optimization annotations that enable dead code
-  elimination for read-only flags
-- Four code generation modes (production, test, exported, force-read-only)
-  serve different build contexts
+**运行时解析：**
 
-**Runtime resolution:**
+- `aconfigd` 服务和内存映射存储文件（memory-mapped storage files）提供了启动时的标志可用性和零进程间通信（IPC）的标志读取
+- 传统的 DeviceConfig 后端仍然可用，以实现向后兼容
+- 读写标志支持服务器端覆盖（override），无需进行 OTA 更新
 
-- The `aconfigd` service and memory-mapped storage files provide boot-time
-  flag availability and zero-IPC flag reads
-- The legacy DeviceConfig backend remains available for backward compatibility
-- Read-write flags support server-side overrides without requiring OTA updates
+**测试：**
 
-**Testing:**
+- `SetFlagsRule`、`@EnableFlags` / `@DisableFlags` 注解以及 `FlagsParameterization` 提供了全面的单元测试支持
+- 生成的 `FakeFeatureFlagsImpl` 类支持隔离测试
+- 测试模式生成强制显式标志配置，防止意外依赖生产环境默认值
 
-- The `SetFlagsRule`, `@EnableFlags` / `@DisableFlags` annotations, and
-  `FlagsParameterization` provide comprehensive unit testing support
-- Generated `FakeFeatureFlagsImpl` classes enable isolated testing
-- Test mode generation forces explicit flag configuration, preventing
-  accidental dependencies on production defaults
+这些能力的组合——主干稳定开发（trunk-stable development）、类型安全代码生成、高效的运行时解析和全面的测试——解决了在持续开发节奏中交付数百个功能并同时保持平台稳定性的根本挑战。
 
-The combination of these capabilities -- trunk-stable development, type-safe
-code generation, efficient runtime resolution, and comprehensive testing --
-addresses the fundamental challenge of shipping hundreds of features on a
-continuous development cadence while maintaining platform stability.
+### 关键源文件
 
-### Key Source Files
-
-| Path | Description |
+| 路径 | 描述 |
 |------|-------------|
-| `build/make/tools/aconfig/aconfig_protos/protos/aconfig.proto` | Flag declaration and value protobuf schema |
-| `build/make/tools/aconfig/aconfig/src/commands.rs` | Core aconfig tool command implementations |
-| `build/make/tools/aconfig/aconfig/src/codegen/java.rs` | Java code generation logic |
-| `build/make/tools/aconfig/aconfig/src/codegen/cpp.rs` | C++ code generation logic |
-| `build/make/tools/aconfig/aconfig/src/codegen/rust.rs` | Rust code generation logic |
-| `build/make/tools/aconfig/aconfig/src/codegen/mod.rs` | CodegenMode enum and shared utilities |
-| `build/make/tools/aconfig/aconfig/templates/Flags.java.template` | Java Flags class template |
-| `build/make/tools/aconfig/aconfig/templates/FeatureFlags.java.template` | Java FeatureFlags interface template |
-| `build/make/tools/aconfig/aconfig/templates/FeatureFlagsImpl.new_storage.java.template` | New storage FeatureFlagsImpl template |
-| `build/make/tools/aconfig/aconfig/templates/FeatureFlagsImpl.legacy_flag.internal.java.template` | DeviceConfig (legacy) FeatureFlagsImpl template |
-| `build/make/tools/aconfig/aconfig/templates/ExportedFlags.java.template` | Exported flags accessor template |
-| `build/make/tools/aconfig/aconfig/templates/FeatureFlagsImpl.test_mode.java.template` | Test mode FeatureFlagsImpl template |
-| `build/make/tools/aconfig/aconfig/templates/FakeFeatureFlagsImpl.java.template` | Test fake implementation template |
-| `build/make/tools/aconfig/aconfig/templates/CustomFeatureFlags.java.template` | Custom delegation wrapper template |
-| `build/make/tools/aconfig/aconfig/templates/cpp_exported_header.template` | C++ header template |
-| `build/make/tools/aconfig/aconfig/templates/cpp_source_file.template` | C++ source template |
-| `build/soong/aconfig/init.go` | Soong module registration and build rules |
-| `build/soong/aconfig/aconfig_declarations.go` | aconfig_declarations module type |
-| `build/soong/aconfig/aconfig_values.go` | aconfig_values module type |
-| `build/soong/aconfig/aconfig_value_set.go` | aconfig_value_set module type |
-| `build/soong/aconfig/all_aconfig_declarations.go` | Module + singleton collecting all declarations |
-| `build/soong/aconfig/all_aconfig_declarations_extension.go` | Extension module for extra API surfaces (Android 17) |
-| `build/soong/aconfig/exported_java_aconfig_library.go` | Exported JAR singleton |
-| `build/soong/aconfig/codegen/init.go` | Codegen module registration and build rules |
-| `build/soong/aconfig/codegen/java_aconfig_library.go` | java_aconfig_library module type |
-| `build/soong/aconfig/codegen/cc_aconfig_library.go` | cc_aconfig_library module type |
-| `build/soong/aconfig/codegen/rust_aconfig_library.go` | rust_aconfig_library module type |
-| `build/soong/aconfig/codegen/aconfig_declarations_group.go` | Group module type |
-| `build/make/tools/aconfig/aconfig_storage_read_api/src/lib.rs` | Storage read API (incl. `get_int64_flag_value`) |
-| `build/make/tools/aconfig/aconfig_storage_file/src/lib.rs` | Storage file format, versions, `StoredFlagType` |
-| `build/make/tools/aconfig/convert_finalized_flags/src/lib.rs` | Finalized-flag SDK-level condition generation |
-| `build/make/tools/aconfig/aconfig_storage_file/protos/aconfig_storage_metadata.proto` | Storage metadata proto |
-| `system/server_configurable_flags/aconfigd/aconfigd.rc` | aconfigd init service definition |
-| `system/server_configurable_flags/aconfigd/src/aconfigd_commands.rs` | aconfigd command handlers |
-| `build/make/tools/aconfig/aflags/src/main.rs` | aflags device CLI tool |
-| `platform_testing/libraries/flag-helpers/junit/src_base/android/platform/test/flag/junit/SetFlagsRule.java` | Test rule for flag control |
-| `platform_testing/libraries/annotations/src/android/platform/test/annotations/EnableFlags.java` | @EnableFlags annotation |
-| `platform_testing/libraries/annotations/src/android/platform/test/annotations/DisableFlags.java` | @DisableFlags annotation |
-| `frameworks/base/AconfigFlags.bp` | Framework flag library aggregation |
-| `build/release/aconfig/bp4a/Android.bp` | Release config value set example |
+| `build/make/tools/aconfig/aconfig_protos/protos/aconfig.proto` | 标志声明和值 protobuf schema |
+| `build/make/tools/aconfig/aconfig/src/commands.rs` | 核心 aconfig 工具命令实现 |
+| `build/make/tools/aconfig/aconfig/src/codegen/java.rs` | Java 代码生成逻辑 |
+| `build/make/tools/aconfig/aconfig/src/codegen/cpp.rs` | C++ 代码生成逻辑 |
+| `build/make/tools/aconfig/aconfig/src/codegen/rust.rs` | Rust 代码生成逻辑 |
+| `build/make/tools/aconfig/aconfig/src/codegen/mod.rs` | CodegenMode 枚举和共享实用程序 |
+| `build/make/tools/aconfig/aconfig/templates/Flags.java.template` | Java Flags 类模板 |
+| `build/make/tools/aconfig/aconfig/templates/FeatureFlags.java.template` | Java FeatureFlags 接口模板 |
+| `build/make/tools/aconfig/aconfig/templates/FeatureFlagsImpl.new_storage.java.template` | 新存储 FeatureFlagsImpl 模板 |
+| `build/make/tools/aconfig/aconfig/templates/FeatureFlagsImpl.legacy_flag.internal.java.template` | DeviceConfig（传统 legacy）FeatureFlagsImpl 模板 |
+| `build/make/tools/aconfig/aconfig/templates/ExportedFlags.java.template` | 导出的标志访问器模板 |
+| `build/make/tools/aconfig/aconfig/templates/FeatureFlagsImpl.test_mode.java.template` | 测试模式 FeatureFlagsImpl 模板 |
+| `build/make/tools/aconfig/aconfig/templates/FakeFeatureFlagsImpl.java.template` | 测试 fake 实现模板 |
+| `build/make/tools/aconfig/aconfig/templates/CustomFeatureFlags.java.template` | 自定义委托 wrapper 模板 |
+| `build/make/tools/aconfig/aconfig/templates/cpp_exported_header.template` | C++ 头文件模板 |
+| `build/make/tools/aconfig/aconfig/templates/cpp_source_file.template` | C++ 源文件模板 |
+| `build/soong/aconfig/init.go` | Soong 模块注册和构建规则 |
+| `build/soong/aconfig/aconfig_declarations.go` | aconfig_declarations 模块类型 |
+| `build/soong/aconfig/aconfig_values.go` | aconfig_values 模块类型 |
+| `build/soong/aconfig/aconfig_value_set.go` | aconfig_value_set 模块类型 |
+| `build/soong/aconfig/all_aconfig_declarations.go` | 收集所有声明的模块 + 单例 |
+| `build/soong/aconfig/all_aconfig_declarations_extension.go` | 用于额外 API surface（Android 17）的扩展模块 |
+| `build/soong/aconfig/exported_java_aconfig_library.go` | 导出的 JAR 单例 |
+| `build/soong/aconfig/codegen/init.go` | 代码生成模块注册和构建规则 |
+| `build/soong/aconfig/codegen/java_aconfig_library.go` | java_aconfig_library 模块类型 |
+| `build/soong/aconfig/codegen/cc_aconfig_library.go` | cc_aconfig_library 模块类型 |
+| `build/soong/aconfig/codegen/rust_aconfig_library.go` | rust_aconfig_library 模块类型 |
+| `build/soong/aconfig/codegen/aconfig_declarations_group.go` | 组模块类型 |
+| `build/make/tools/aconfig/aconfig_storage_read_api/src/lib.rs` | 存储读取 API（包括 `get_int64_flag_value`） |
+| `build/make/tools/aconfig/aconfig_storage_file/src/lib.rs` | 存储文件格式、版本、`StoredFlagType` |
+| `build/make/tools/aconfig/convert_finalized_flags/src/lib.rs` | 已最终确定（finalized）标志的 SDK 级别条件生成 |
+| `build/make/tools/aconfig/aconfig_storage_file/protos/aconfig_storage_metadata.proto` | 存储元数据 proto |
+| `system/server_configurable_flags/aconfigd/aconfigd.rc` | aconfigd init 服务定义 |
+| `system/server_configurable_flags/aconfigd/src/aconfigd_commands.rs` | aconfigd 命令处理程序 |
+| `build/make/tools/aconfig/aflags/src/main.rs` | aflags 设备 CLI 工具 |
+| `platform_testing/libraries/flag-helpers/junit/src_base/android/platform/test/flag/junit/SetFlagsRule.java` | 标志控制测试规则 |
+| `platform_testing/libraries/annotations/src/android/platform/test/annotations/EnableFlags.java` | @EnableFlags 注解 |
+| `platform_testing/libraries/annotations/src/android/platform/test/annotations/DisableFlags.java` | @DisableFlags 注解 |
+| `frameworks/base/AconfigFlags.bp` | 框架标志库聚合 |
+| `build/release/aconfig/bp4a/Android.bp` | 发布配置值集示例 |

@@ -1,23 +1,13 @@
-# Chapter 50: Settings App
+# 第50章：设置应用（Settings App）
 
-The Settings app is the primary user-facing interface for configuring an Android
-device.  What appears to be a single monolithic application is in reality a
-carefully layered system of activities, fragments, preference controllers,
-content providers, and search indexers -- all working together to present hundreds
-of configurable options in a discoverable, searchable, and extensible manner.
-This chapter dissects the architecture of `packages/apps/Settings/` and its
-companion service `frameworks/base/packages/SettingsProvider/`, tracing every
-layer from the homepage dashboard down to the persistent key-value store that
-backs `Settings.System`, `Settings.Secure`, and `Settings.Global`.
+设置应用是用于配置 Android 设备的主要用户界面。表面上它是一个单一的整体应用，实际上是一个精心分层的系统，由活动（Activity）、碎片（Fragment）、偏好控制器（Preference Controller）、内容提供者（Content Provider）和搜索索引器（Search Indexer）组成，所有这些组件共同协作，以可发现、可搜索和可扩展的方式呈现数百个可配置选项。本章剖析了 `packages/apps/Settings/` 及其配套服务 `frameworks/base/packages/SettingsProvider/` 的架构，从主页仪表板一直追溯到支持 `Settings.System`、`Settings.Secure` 和 `Settings.Global` 的持久化键值存储（Key-Value Store）。
 
 ---
-
 ## 50.1 Settings Architecture
 
-### 50.1.1 Directory Layout
+### 50.1.1 目录结构
 
-The Settings app source tree lives under `packages/apps/Settings/`.  Its top
-level contains the usual Android project files:
+设置（Settings）应用的源代码树位于 `packages/apps/Settings/`。其顶层包含标准的 Android 项目文件：
 
 ```
 packages/apps/Settings/
@@ -31,53 +21,44 @@ packages/apps/Settings/
   proguard.flags          # R8 keep rules
 ```
 
-The `src/com/android/settings/` directory is organised into feature packages
-that mirror the top-level categories a user sees:
+`src/com/android/settings/` 目录按功能包组织，与用户看到的顶层类别相对应：
 
-| Package | Purpose |
-|---------|---------|
-| `homepage/` | Homepage activity, TopLevelSettings, contextual cards |
-| `dashboard/` | DashboardFragment, CategoryManager, tile injection |
-| `core/` | SettingsBaseActivity, BasePreferenceController, SubSettingLauncher |
-| `development/` | Developer Options -- 100+ preference controllers |
-| `search/` | Search indexing infrastructure |
-| `network/` | Wi-Fi, Mobile data, Tethering |
-| `connecteddevice/` | Bluetooth, NFC, USB |
-| `display/` | Brightness, Dark theme, Display size |
-| `sound/` | Volume, Ringtone, Do-Not-Disturb |
-| `security/` | Screen lock, Encryption, Biometrics |
-| `privacy/` | Permission manager, Safety center |
-| `fuelgauge/` | Battery stats and battery saver |
-| `applications/` | App info, Default apps, Special access |
-| `system/` | Languages, Date/time, Reset |
-| `deviceinfo/` | About phone, Build number, IMEI |
-| `accessibility/` | TalkBack, Magnification, Captions |
-| `accounts/` | Account sync, Add account |
-| `notification/` | Notification channels, DND modes |
-| `privatespace/` | Private space setup and management |
-| `supervision/` | Supervision dashboard, PIN management, content filters |
-| `appfunctions/` | Device-state AppFunction services that expose Settings to on-device agents |
-| `activityembedding/` | Two-pane layout for large screens |
-| `widget/` | Custom preference widgets |
-| `slices/` | Settings Slices provider |
-| `overlay/` | FeatureFactory for OEM customisation |
-| `spa/` | Settings Page Architecture (Compose-based UI, predates Catalyst) |
+| 包名 | 用途 |
+|------|------|
+| `homepage/` | 主页 Activity、TopLevelSettings、上下文卡片 |
+| `dashboard/` | DashboardFragment、CategoryManager、磁贴注入 |
+| `core/` | SettingsBaseActivity、BasePreferenceController、SubSettingLauncher |
+| `development/` | 开发者选项——100 多个偏好控制器 |
+| `search/` | 搜索索引基础设施 |
+| `network/` | Wi-Fi、移动网络、网络共享 |
+| `connecteddevice/` | 蓝牙、NFC、USB |
+| `display/` | 亮度、深色主题、显示大小 |
+| `sound/` | 音量、铃声、勿扰 |
+| `security/` | 屏幕锁定、加密、生物识别 |
+| `privacy/` | 权限管理器、安全中心 |
+| `fuelgauge/` | 电池统计与省电模式 |
+| `applications/` | 应用信息、默认应用、特殊权限 |
+| `system/` | 语言、日期/时间、重置 |
+| `deviceinfo/` | 关于手机、版本号、IMEI |
+| `accessibility/` | TalkBack、放大、字幕 |
+| `accounts/` | 账户同步、添加账户 |
+| `notification/` | 通知渠道、勿扰模式 |
+| `privatespace/` | 私人空间设置与管理 |
+| `supervision/` | 监督面板、PIN 管理、内容过滤器 |
+| `appfunctions/` | 将设置暴露给设备端代理的设备状态 AppFunction 服务 |
+| `activityembedding/` | 大屏双窗格布局 |
+| `widget/` | 自定义偏好控件 |
+| `slices/` | 设置 Slices 提供者 |
+| `overlay/` | 用于 OEM 定制的 FeatureFactory |
+| `spa/` | 设置页面架构（基于 Compose 的 UI，先于 Catalyst） |
 
-In Android 17 a fourth presentation layer joins the activity/fragment, dashboard
-tile, and SPA Compose stacks: **Catalyst**, a declarative `*Screen.kt`
-preference model annotated with `@ProvidePreferenceScreen`.  Roughly 230 screens
-have been migrated to it, and the same metadata also feeds the new AppFunctions
-"device state" surface that lets on-device agents read and drive Settings (§50.14).
+在 Android 17 中，Activity/Fragment、Dashboard 磁贴和 SPA Compose 堆栈之上加入了第四个表示层：**Catalyst**，这是一种声明式的 `*Screen.kt` 偏好模型，使用 `@ProvidePreferenceScreen` 注解。大约有 230 个屏幕已迁移至此，相同元数据也支撑着新的 AppFunctions「设备状态」表面，使设备端代理能够读取和驱动设置（参见 §50.14）。
 
-The total source tree contains well over 1,000 Java/Kotlin files -- making the
-Settings app one of the largest applications in AOSP.
+整个源代码树包含超过 1000 个 Java/Kotlin 文件——使设置应用成为 AOSP 中最大的应用之一。
 
-### 50.1.2 Class Hierarchy Overview
+### 50.1.2 类层次结构概览
 
-The following diagram shows the inheritance chain from the Android framework's
-`FragmentActivity` all the way down to a concrete settings page such as
-`TopLevelSettings` (the homepage) or `DevelopmentSettingsDashboardFragment`
-(Developer Options):
+下图展示了从 Android 框架的 `FragmentActivity` 一直到具体设置页面（如主页的 `TopLevelSettings` 或开发者选项的 `DevelopmentSettingsDashboardFragment`）的继承链：
 
 ```mermaid
 classDiagram
@@ -136,20 +117,15 @@ classDiagram
     RestrictedDashboardFragment <|-- DevelopmentSettingsDashboardFragment
 ```
 
-**Source file**: `packages/apps/Settings/src/com/android/settings/SettingsActivity.java`
+**源文件**：`packages/apps/Settings/src/com/android/settings/SettingsActivity.java`
 
-### 50.1.3 SettingsBaseActivity -- The Foundation
+### 50.1.3 SettingsBaseActivity —— 基础
 
-Every page in the Settings app (except the homepage) is hosted by a subclass of
-`SettingsBaseActivity`.  This class, defined in
-`packages/apps/Settings/src/com/android/settings/core/SettingsBaseActivity.java`,
-performs several critical setup tasks during `onCreate()`:
+设置应用中的每个页面（主页除外）都由 `SettingsBaseActivity` 的子类承载。该类定义于 `packages/apps/Settings/src/com/android/settings/core/SettingsBaseActivity.java`，在 `onCreate()` 中执行几项关键设置任务：
 
-1. **Edge-to-edge layout**: Calls `Utils.setupEdgeToEdge(this)` to enable
-   immersive window insets.
+1. **无边距布局**：调用 `Utils.setupEdgeToEdge(this)` 启用沉浸式窗口内边距。
 
-2. **Toolbar inflation**: Selects either the expressive Material 3 collapsing
-   toolbar or the traditional collapsing toolbar based on the current theme:
+2. **工具栏充气**：根据当前主题选择 Material 3 的可折叠工具栏或传统可折叠工具栏：
 
     ```java
     // SettingsBaseActivity.java
@@ -158,21 +134,17 @@ performs several critical setup tasks during `onCreate()`:
     super.setContentView(resId);
     ```
 
-3. **CategoryMixin**: Initialises `CategoryMixin`, which manages dashboard
-   category change notifications across the activity lifecycle.
+3. **CategoryMixin**：初始化 `CategoryMixin`，它在 Activity 生命周期中管理仪表板类别变更通知。
 
-4. **Overlay protection**: Adds `HideNonSystemOverlayMixin` to the lifecycle
-   to block non-system overlays from capturing sensitive settings.
+4. **覆盖层保护**：将 `HideNonSystemOverlayMixin` 添加到生命周期中，以阻止非系统覆盖层捕获敏感设置。
 
-5. **Tile enable/disable**: Exposes `setTileEnabled(ComponentName, boolean)` for
-   dynamically showing/hiding feature tiles based on hardware capabilities.
+5. **磁贴启用/禁用**：暴露 `setTileEnabled(ComponentName, boolean)` 方法，用于根据硬件能力动态显示/隐藏功能磁贴。
 
-### 50.1.4 SettingsActivity -- The Fragment Host
+### 50.1.4 SettingsActivity —— Fragment 宿主
 
-`SettingsActivity` extends `SettingsBaseActivity` and serves as the container
-activity for all settings fragments.  Its key responsibilities include:
+`SettingsActivity` 继承自 `SettingsBaseActivity`，充当所有设置 Fragment 的容器 Activity。其关键职责包括：
 
-**Fragment routing via Intent extras**:
+**通过 Intent 附加信息进行 Fragment 路由**：
 
 ```java
 // SettingsActivity.java, lines 98-111
@@ -181,10 +153,7 @@ public static final String EXTRA_SHOW_FRAGMENT_ARGUMENTS = ":settings:show_fragm
 public static final String EXTRA_FRAGMENT_ARG_KEY = ":settings:fragment_args_key";
 ```
 
-When another app (or Settings itself) launches a specific settings page, it
-puts the fully-qualified fragment class name in `EXTRA_SHOW_FRAGMENT`.
-`SettingsActivity` then validates this fragment against the allowlist in
-`SettingsGateway.ENTRY_FRAGMENTS` and instantiates it:
+当另一个应用（或设置自身）启动某个具体设置页面时，它将完整的 Fragment 类名放入 `EXTRA_SHOW_FRAGMENT` 中。`SettingsActivity` 随后根据 `SettingsGateway.ENTRY_FRAGMENTS` 中的白名单验证该 Fragment，并实例化它：
 
 ```java
 // SettingsActivity.java
@@ -200,8 +169,7 @@ void launchSettingFragment(String initialFragmentName, Intent intent) {
 }
 ```
 
-**Security validation** -- The `isValidFragment()` method checks the fragment
-name against the `SettingsGateway.ENTRY_FRAGMENTS` array:
+**安全验证** —— `isValidFragment()` 方法检查 Fragment 名称是否在 `SettingsGateway.ENTRY_FRAGMENTS` 数组中：
 
 ```java
 // SettingsActivity.java
@@ -213,19 +181,15 @@ protected boolean isValidFragment(String fragmentName) {
 }
 ```
 
-This is a security measure introduced in Android 4.4 (KitKat) to prevent
-malicious apps from injecting arbitrary fragments via intent extras.
+这是 Android 4.4（KitKat）引入的安全措施，防止恶意应用通过 Intent 附加信息注入任意 Fragment。
 
-**Source file**: `packages/apps/Settings/src/com/android/settings/core/gateway/SettingsGateway.java`
+**源文件**：`packages/apps/Settings/src/com/android/settings/core/gateway/SettingsGateway.java`
 
-The `SettingsGateway.ENTRY_FRAGMENTS` array contains over 150 fragment class
-names -- every fragment that is permitted to be hosted inside `SettingsActivity`.
+`SettingsGateway.ENTRY_FRAGMENTS` 数组包含超过 150 个 Fragment 类名——每个允许在 `SettingsActivity` 中承载的 Fragment 都包含在内。
 
-### 50.1.5 The Settings.java Stub Classes
+### 50.1.5 Settings.java 存根类
 
-The file `packages/apps/Settings/src/com/android/settings/Settings.java`
-contains an extraordinary pattern: it defines over 150 public static inner
-classes, each extending `SettingsActivity`, with empty bodies:
+文件 `packages/apps/Settings/src/com/android/settings/Settings.java` 包含一种特殊的模式：它定义了超过 150 个公共静态内部类，每个都继承自 `SettingsActivity`，且主体为空：
 
 ```java
 // Settings.java
@@ -236,12 +200,7 @@ public static class DisplaySettingsActivity extends SettingsActivity { /* empty 
 // ... 150+ more
 ```
 
-Each inner class is declared as a separate `<activity>` in
-`AndroidManifest.xml` with metadata specifying which fragment to display.
-This pattern allows each settings page to have its own `Intent` action and
-`ComponentName` while sharing a single activity implementation.  The
-`getStartingFragmentClass()` method in `SettingsActivity` resolves the fragment
-class from the metadata:
+每个内部类都在 `AndroidManifest.xml` 中声明为一个独立的 `<activity>`，并通过元数据指定要显示的 Fragment。这种模式允许每个设置页面拥有自己的 `Intent` 动作和 `ComponentName`，同时共享同一个 Activity 实现。`SettingsActivity` 中的 `getStartingFragmentClass()` 方法从元数据解析 Fragment 类：
 
 ```java
 // SettingsActivity.java
@@ -254,29 +213,22 @@ private void getMetaData() {
 }
 ```
 
-Some of the inner classes in `Settings.java` contain non-trivial logic.  For
-instance, `SecurityDashboardActivity` redirects to SafetyCenter when it is
-enabled, and `MobileNetworkActivity` handles intent conversion for SIM
-subscriptions.
+`Settings.java` 中的某些内部类包含非平凡逻辑。例如，`SecurityDashboardActivity` 在 SafetyCenter 启用时重定向到它；`MobileNetworkActivity` 处理 SIM 订阅的 Intent 转换。
 
-### 50.1.6 SettingsPreferenceFragment and PreferenceControllers
+### 50.1.6 SettingsPreferenceFragment 与 PreferenceControllers
 
-`SettingsPreferenceFragment` is the base class for all fragments that display
-a `PreferenceScreen`.  It provides:
+`SettingsPreferenceFragment` 是所有显示 `PreferenceScreen` 的 Fragment 的基类。它提供：
 
-- Metrics reporting via `getMetricsCategory()`
-- Help link support via `getHelpResource()`
-- Highlight support for deep-linked preferences
+- 通过 `getMetricsCategory()` 报告指标
+- 通过 `getHelpResource()` 支持帮助链接
+- 支持深度链接偏好的高亮
 
-The preference controller pattern is the primary mechanism for managing
-individual setting items.  Each controller:
+偏好控制器（PreferenceController）模式是管理单个设置项的主要机制。每个控制器：
 
-1. Extends `BasePreferenceController` (for XML-declared controllers) or
-   `AbstractPreferenceController` (for code-declared controllers)
-
-2. Declares an **availability status** via `getAvailabilityStatus()`
-3. Manages state updates via `updateState(Preference)`
-4. Handles click events via `handlePreferenceTreeClick(Preference)`
+1. 继承自 `BasePreferenceController`（针对 XML 声明的控制器）或 `AbstractPreferenceController`（针对代码声明的控制器）
+2. 通过 `getAvailabilityStatus()` 声明**可用状态**
+3. 通过 `updateState(Preference)` 管理状态更新
+4. 通过 `handlePreferenceTreeClick(Preference)` 处理点击事件
 
 ```java
 // BasePreferenceController.java -- availability constants
@@ -288,7 +240,7 @@ public static final int DISABLED_FOR_USER = 4;
 public static final int DISABLED_DEPENDENT_SETTING = 5;
 ```
 
-Controllers can be declared in XML with the `settings:controller` attribute:
+控制器可以在 XML 中使用 `settings:controller` 属性声明：
 
 ```xml
 <SwitchPreferenceCompat
@@ -297,14 +249,11 @@ Controllers can be declared in XML with the `settings:controller` attribute:
     settings:controller="com.android.settings.wifi.calling.WifiCallingPreferenceController"/>
 ```
 
-At fragment creation time, `PreferenceControllerListHelper.getPreferenceControllersFromXml()`
-parses the XML and instantiates each controller via reflection.
+在 Fragment 创建时，`PreferenceControllerListHelper.getPreferenceControllersFromXml()` 解析 XML 并通过反射实例化每个控制器。
 
-### 50.1.7 The SubSettingLauncher
+### 50.1.7 SubSettingLauncher
 
-Rather than creating raw intents, Settings pages use `SubSettingLauncher` to
-navigate to sub-pages.  This builder class sets the fragment name, arguments,
-metrics category, title, and user handle before creating the intent:
+设置页面不直接创建原始 Intent，而是使用 `SubSettingLauncher` 导航到子页面。该构建器类在创建 Intent 之前设置 Fragment 名称、参数、指标类别、标题和用户句柄：
 
 ```java
 new SubSettingLauncher(getContext())
@@ -313,9 +262,9 @@ new SubSettingLauncher(getContext())
     .launch();
 ```
 
-### 50.1.8 Lifecycle Flow
+### 50.1.8 生命周期流程
 
-The complete lifecycle of loading a settings page is:
+加载设置页面的完整生命周期如下：
 
 ```mermaid
 sequenceDiagram
@@ -344,28 +293,22 @@ sequenceDiagram
 ```
 
 ---
+## 50.2 仪表盘（Dashboard）与类别（Categories）
 
-## 50.2 Dashboard and Categories
+### 50.2.1 什么是仪表盘？
 
-### 50.2.1 What is a Dashboard?
+在设置（Settings）术语中，"仪表盘"是一个 `PreferenceScreen`，它将两种偏好项来源合并在一起：
 
-In Settings terminology, a "dashboard" is a `PreferenceScreen` that combines
-two sources of preference items:
+1. **静态偏好（Static preferences）**——在 XML 资源文件（例如 `res/xml/top_level_settings.xml`）中定义。
+2. **动态磁贴（Dynamic tiles）**——在运行时由其他应用或系统组件注入，这些组件声明了匹配的 `<intent-filter>` 类别。
 
-1. **Static preferences** -- defined in an XML resource file (e.g.,
-   `res/xml/top_level_settings.xml`).
+`DashboardFragment` 是负责协调此合并过程的抽象基类。
 
-2. **Dynamic tiles** -- injected at runtime from other apps or system
-   components that declare matching `<intent-filter>` categories.
+**源文件**：`packages/apps/Settings/src/com/android/settings/dashboard/DashboardFragment.java`
 
-`DashboardFragment` is the abstract base class that orchestrates this merging.
+### 50.2.2 DashboardFragment 内部机制
 
-**Source file**: `packages/apps/Settings/src/com/android/settings/dashboard/DashboardFragment.java`
-
-### 50.2.2 DashboardFragment Internals
-
-The `DashboardFragment` class extends `SettingsPreferenceFragment` and
-implements several interfaces:
+`DashboardFragment` 类继承自 `SettingsPreferenceFragment` 并实现了多个接口：
 
 ```java
 public abstract class DashboardFragment extends SettingsPreferenceFragment
@@ -374,18 +317,18 @@ public abstract class DashboardFragment extends SettingsPreferenceFragment
         BasePreferenceController.UiBlockListener {
 ```
 
-Its core data structures are:
+其核心数据结构如下：
 
-| Field | Type | Purpose |
+| 字段 | 类型 | 用途 |
 |-------|------|---------|
-| `mPreferenceControllers` | `Map<Class, List<AbstractPreferenceController>>` | All controllers, indexed by class |
-| `mControllers` | `List<AbstractPreferenceController>` | Flat list of all controllers |
-| `mDashboardTilePrefKeys` | `ArrayMap<String, List<DynamicDataObserver>>` | Keys of injected tiles with their data observers |
-| `mBlockerController` | `UiBlockerController` | Coordinates async UI-blocking controllers |
+| `mPreferenceControllers` | `Map<Class, List<AbstractPreferenceController>>` | 所有控制器，按类索引 |
+| `mControllers` | `List<AbstractPreferenceController>` | 所有控制器的扁平列表 |
+| `mDashboardTilePrefKeys` | `ArrayMap<String, List<DynamicDataObserver>>` | 注入磁贴的键及其数据观察者 |
+| `mBlockerController` | `UiBlockerController` | 协调异步 UI 阻塞控制器 |
 
-The key lifecycle methods:
+关键生命周期方法：
 
-**`onAttach(Context)`** -- Creates preference controllers from two sources:
+**`onAttach(Context)`**——从两个来源创建偏好控制器：
 
 ```java
 // DashboardFragment.java
@@ -412,8 +355,7 @@ public void onAttach(Context context) {
 }
 ```
 
-**`onCreatePreferences()`** -- Inflates the XML preference screen and
-performs initial display:
+**`onCreatePreferences()`**——加载 XML 偏好屏幕并执行初始显示：
 
 ```java
 @Override
@@ -423,14 +365,11 @@ public void onCreatePreferences(Bundle savedInstanceState, String rootKey) {
 }
 ```
 
-**`refreshDashboardTiles()`** -- Queries the `DashboardFeatureProvider` for
-tiles matching the fragment's category key and adds, updates, or removes
-them from the `PreferenceScreen`.
+**`refreshDashboardTiles()`**——向 `DashboardFeatureProvider` 查询与片段类别键匹配的磁贴，并将它们添加、更新或从 `PreferenceScreen` 中移除。
 
-### 50.2.3 Category Keys and the Registry
+### 50.2.3 类别键（Category Keys）与注册表（Registry）
 
-Each dashboard fragment is associated with a **category key** via the
-`DashboardFragmentRegistry.PARENT_TO_CATEGORY_KEY_MAP`:
+每个仪表盘片段通过 `DashboardFragmentRegistry.PARENT_TO_CATEGORY_KEY_MAP` 关联一个**类别键**：
 
 ```java
 // DashboardFragmentRegistry.java
@@ -449,36 +388,33 @@ static {
 }
 ```
 
-**Source file**: `packages/apps/Settings/src/com/android/settings/dashboard/DashboardFragmentRegistry.java`
+**源文件**：`packages/apps/Settings/src/com/android/settings/dashboard/DashboardFragmentRegistry.java`
 
-The complete set of category keys for the Settings homepage includes:
+设置主页面的完整类别键集合包括：
 
-| Category Key | Host Fragment | Dashboard Page |
+| 类别键 | 宿主片段（Host Fragment） | 仪表盘页面（Dashboard Page） |
 |-------------|---------------|----------------|
-| `CATEGORY_HOMEPAGE` | `TopLevelSettings` | Main Settings screen |
-| `CATEGORY_NETWORK` | `NetworkDashboardFragment` | Network & internet |
-| `CATEGORY_CONNECT` | `ConnectedDeviceDashboardFragment` | Connected devices |
-| `CATEGORY_APPS` | `AppDashboardFragment` | Apps |
-| `CATEGORY_BATTERY` | `PowerUsageSummary` | Battery |
-| `CATEGORY_DISPLAY` | `DisplaySettings` | Display |
-| `CATEGORY_SOUND` | `SoundSettings` | Sound & vibration |
-| `CATEGORY_STORAGE` | `StorageDashboardFragment` | Storage |
-| `CATEGORY_SECURITY` | `SecuritySettings` | Security |
-| `CATEGORY_ACCOUNT` | `AccountDashboardFragment` | Passwords & accounts |
-| `CATEGORY_SYSTEM` | `SystemDashboardFragment` | System |
-| `CATEGORY_SYSTEM_DEVELOPMENT` | `DevelopmentSettingsDashboardFragment` | Developer options |
-| `CATEGORY_PRIVACY` | `PrivacyDashboardFragment` | Privacy |
-| `CATEGORY_NOTIFICATIONS` | `ConfigureNotificationSettings` | Notifications |
-| `CATEGORY_EMERGENCY` | `EmergencyDashboardFragment` | Emergency |
+| `CATEGORY_HOMEPAGE` | `TopLevelSettings` | 主设置界面 |
+| `CATEGORY_NETWORK` | `NetworkDashboardFragment` | 网络与互联网 |
+| `CATEGORY_CONNECT` | `ConnectedDeviceDashboardFragment` | 已连接设备 |
+| `CATEGORY_APPS` | `AppDashboardFragment` | 应用 |
+| `CATEGORY_BATTERY` | `PowerUsageSummary` | 电池 |
+| `CATEGORY_DISPLAY` | `DisplaySettings` | 显示 |
+| `CATEGORY_SOUND` | `SoundSettings` | 声音与振动 |
+| `CATEGORY_STORAGE` | `StorageDashboardFragment` | 存储 |
+| `CATEGORY_SECURITY` | `SecuritySettings` | 安全 |
+| `CATEGORY_ACCOUNT` | `AccountDashboardFragment` | 密码与账号 |
+| `CATEGORY_SYSTEM` | `SystemDashboardFragment` | 系统 |
+| `CATEGORY_SYSTEM_DEVELOPMENT` | `DevelopmentSettingsDashboardFragment` | 开发者选项 |
+| `CATEGORY_PRIVACY` | `PrivacyDashboardFragment` | 隐私 |
+| `CATEGORY_NOTIFICATIONS` | `ConfigureNotificationSettings` | 通知 |
+| `CATEGORY_EMERGENCY` | `EmergencyDashboardFragment` | 紧急情况 |
 
-A reverse mapping (`CATEGORY_KEY_TO_PARENT_MAP`) allows the search system to
-determine which fragment hosts a given category.
+反向映射（`CATEGORY_KEY_TO_PARENT_MAP`）允许搜索系统确定哪个片段宿主特定类别。
 
-### 50.2.4 Tile Injection Mechanism
+### 50.2.4 磁贴注入机制（Tile Injection Mechanism）
 
-Third-party apps and system components can inject tiles into any dashboard by
-declaring an `<activity>` with the appropriate `<intent-filter>` in their
-manifest:
+第三方应用和系统组件可以通过在其清单中声明带有相应 `<intent-filter>` 的 `<activity>` 来将磁贴注入到任何仪表盘中：
 
 ```xml
 <activity android:name=".MySettingsActivity">
@@ -498,7 +434,7 @@ manifest:
 </activity>
 ```
 
-The injection flow:
+注入流程：
 
 ```mermaid
 flowchart TD
@@ -518,21 +454,16 @@ flowchart TD
 
 ### 50.2.5 DashboardFeatureProviderImpl
 
-The `DashboardFeatureProviderImpl` class (source:
-`packages/apps/Settings/src/com/android/settings/dashboard/DashboardFeatureProviderImpl.java`)
-provides the concrete implementation for tile management.  Its key method is
-`bindPreferenceToTileAndGetObservers()`, which:
+`DashboardFeatureProviderImpl` 类（源文件：`packages/apps/Settings/src/com/android/settings/dashboard/DashboardFeatureProviderImpl.java`）提供了磁贴管理的具体实现。其关键方法是 `bindPreferenceToTileAndGetObservers()`，该方法：
 
-1. Sets the preference key from the tile
-2. Binds the title (static or dynamic via content URI)
-3. Binds the summary (static or dynamic via content URI)
-4. Binds the switch state if the tile declares a switch URI
-5. Binds the icon (static, from content URI, or from the raw icon provider)
-6. Sets the click handler for navigation or profile selection
+1. 从磁贴设置偏好键
+2. 绑定标题（静态或通过内容 URI 动态）
+3. 绑定摘要（静态或通过内容 URI 动态）
+4. 如果磁贴声明了开关 URI，则绑定开关状态
+5. 绑定图标（静态、来自内容 URI 或原始图标提供者）
+6. 设置用于导航或个人资料选择的点击处理程序
 
-Dynamic content is fetched by registering `DynamicDataObserver` instances that
-watch content URIs.  When the backing data changes, the observer triggers a
-background fetch and posts the result to the main thread:
+动态内容通过注册监视内容 URI 的 `DynamicDataObserver` 实例来获取。当底层数据发生变化时，观察者会触发后台获取并将结果发布到主线程：
 
 ```java
 // DashboardFeatureProviderImpl.java
@@ -548,25 +479,22 @@ private void refreshSummary(Uri uri, Preference preference, DynamicDataObserver 
 }
 ```
 
-### 50.2.6 The Homepage: TopLevelSettings
+### 50.2.6 主页面（Homepage）：TopLevelSettings
 
-The top-level Settings screen is displayed by `TopLevelSettings`, which extends
-`DashboardFragment`.  Its XML layout is defined in
-`packages/apps/Settings/res/xml/top_level_settings.xml`.
+顶层设置界面由 `TopLevelSettings` 显示，它继承自 `DashboardFragment`。其 XML 布局定义在 `packages/apps/Settings/res/xml/top_level_settings.xml` 中。
 
-The homepage is organised into `PreferenceCategory` groups:
+主页面按 `PreferenceCategory` 分组组织：
 
-| Category | Tiles |
+| 类别 | 磁贴 |
 |----------|-------|
-| Accounts | Injected user account tiles |
-| Connectivity | Network & internet, Connected devices |
-| Personalise | Apps, Notifications, Sound, Display, Wallpaper, Priority modes, Communal |
-| System Info | Storage, Battery, System, About device |
-| Security & Privacy | Safety Center, Security, Privacy, Location, Accounts, Emergency |
-| Support | Accessibility, Tips & support |
+| 账号（Accounts） | 注入的用户账号磁贴 |
+| 连接（Connectivity） | 网络与互联网、已连接设备 |
+| 个性化（Personalise） | 应用、通知、声音、显示、壁纸、优先模式、共用 |
+| 系统信息（System Info） | 存储、电池、系统、关于设备 |
+| 安全与隐私（Security & Privacy） | 安全中心、安全、隐私、位置、账号、紧急情况 |
+| 支持（Support） | 无障碍、提示与支持 |
 
-Each tile is a `HomepagePreference` widget with a `settings:controller` and a
-`settings:highlightableMenuKey` for two-pane highlighting:
+每个磁贴都是一个 `HomepagePreference` 控件，带有 `settings:controller` 和用于双面板高亮的 `settings:highlightableMenuKey`：
 
 ```xml
 <com.android.settings.widget.HomepagePreference
@@ -579,10 +507,9 @@ Each tile is a `HomepagePreference` widget with a `settings:controller` and a
     settings:controller="com.android.settings.network.TopLevelNetworkEntryPreferenceController"/>
 ```
 
-### 50.2.7 Conditional Tile Visibility
+### 50.2.7 条件磁贴可见性（Conditional Tile Visibility）
 
-`SettingsActivity.doUpdateTilesList()` dynamically enables or disables tiles
-based on hardware capabilities and user state:
+`SettingsActivity.doUpdateTilesList()` 根据硬件能力和用户状态动态启用或禁用磁贴：
 
 ```java
 // SettingsActivity.java
@@ -610,20 +537,16 @@ private void doUpdateTilesList() {
 }
 ```
 
-For restricted (non-admin) users, only the fragments listed in
-`SettingsGateway.SETTINGS_FOR_RESTRICTED` remain accessible.
+对于受限（非管理员）用户，只有 `SettingsGateway.SETTINGS_FOR_RESTRICTED` 中列出的片段保持可访问。
 
 ---
+## 50.3 开发者选项（Developer Options）
 
-## 50.3 Developer Options
+### 50.3.1 7 次点击彩蛋（7-Tap Easter Egg）
 
-### 50.3.1 The 7-Tap Easter Egg
+开发者选项默认隐藏。要将其显示出来，用户需要在「关于手机」界面连续点击「版本号」选项 7 次。该功能在 `BuildNumberPreferenceController` 中实现：
 
-Developer Options is hidden by default.  To reveal them, the user must tap the
-"Build number" preference 7 times in the "About phone" screen.  This is
-implemented in `BuildNumberPreferenceController`:
-
-**Source file**: `packages/apps/Settings/src/com/android/settings/deviceinfo/BuildNumberPreferenceController.java`
+**源文件**：`packages/apps/Settings/src/com/android/settings/deviceinfo/BuildNumberPreferenceController.java`
 
 ```java
 // BuildNumberPreferenceController.java
@@ -662,7 +585,7 @@ public boolean handlePreferenceTreeClick(Preference preference) {
 }
 ```
 
-The unlock flow includes several security gates:
+解锁流程包含若干安全关卡：
 
 ```mermaid
 flowchart TD
@@ -688,7 +611,7 @@ flowchart TD
     R --> S[Developer options visible in System settings]
 ```
 
-Once enabled, the method writes to `Settings.Global.DEVELOPMENT_SETTINGS_ENABLED`:
+启用后，该方法会写入 `Settings.Global.DEVELOPMENT_SETTINGS_ENABLED`：
 
 ```java
 // BuildNumberPreferenceController.java
@@ -704,11 +627,9 @@ private void enableDevelopmentSettings() {
 
 ### 50.3.2 DevelopmentSettingsDashboardFragment
 
-The main developer options fragment lives at
-`packages/apps/Settings/src/com/android/settings/development/DevelopmentSettingsDashboardFragment.java`.
+开发者选项的主界面位于 `packages/apps/Settings/src/com/android/settings/development/DevelopmentSettingsDashboardFragment.java`。
 
-It extends `RestrictedDashboardFragment` (which adds admin-user gating) and
-implements a long list of dialog host interfaces:
+它继承自 `RestrictedDashboardFragment`（增加了管理员用户门控），并实现了一系列对话框宿主接口：
 
 ```java
 @SearchIndexable(forTarget = SearchIndexable.ALL & ~SearchIndexable.ARC)
@@ -720,94 +641,86 @@ public class DevelopmentSettingsDashboardFragment extends RestrictedDashboardFra
         NfcRebootDialog.OnNfcRebootDialogConfirmedListener, BluetoothSnoopLogHost {
 ```
 
-The fragment manages a primary **master switch** (`SettingsMainSwitchBar`) at the
-top of the screen.  Toggling it on shows the enable-warning dialog;  toggling it
-off either disables immediately or shows a reboot-required dialog if Bluetooth
-hardware offload settings have been changed.
+该界面管理屏幕顶部的一个主开关（`SettingsMainSwitchBar`）。开启开关会显示启用警告对话框；关闭开关时，如果蓝牙硬件卸载设置已被修改，则立即禁用或显示需要重启的对话框。
 
-### 50.3.3 Developer Option Categories
+### 50.3.3 开发者选项分类
 
-The developer options page contains over 100 individual preferences, managed by
-dedicated `PreferenceController` classes in
-`packages/apps/Settings/src/com/android/settings/development/`.
+开发者选项页面包含超过 100 个单独的偏好设置，由位于 `packages/apps/Settings/src/com/android/settings/development/` 中的专用 `PreferenceController` 类管理。
 
-Here is a categorised overview of the most important options:
+以下是重要选项的分类概览：
 
-#### Debugging
+#### 调试
 
-| Controller | Setting | Effect |
+| 控制器 | 设置项 | 效果 |
 |-----------|---------|--------|
-| `AdbPreferenceController` | USB debugging | Enables `adbd` for development over USB |
-| `AdbWirelessDebuggingPreferenceController` | Wireless debugging | ADB over Wi-Fi with pairing |
-| `ClearAdbKeysPreferenceController` | Revoke USB debugging authorisations | Clears the authorized RSA key whitelist |
-| `MockLocationAppPreferenceController` | Select mock location app | Allows an app to inject fake GPS data |
-| `WaitForDebuggerPreferenceController` | Wait for debugger | Pauses app launch until JDWP debugger connects |
-| `SelectDebugAppPreferenceController` | Select debug app | Designates the app to debug |
-| `VerifyAppsOverUsbPreferenceController` | Verify apps over USB | Scans sideloaded apps for safety |
-| `StrictModePreferenceController` | Strict mode enabled | Flashes the screen on main-thread violations |
-| `BugReportPreferenceController` | Take bug report | Triggers `dumpstate` |
+| `AdbPreferenceController` | USB 调试 | 启用 USB 开发调试的 `adbd` |
+| `AdbWirelessDebuggingPreferenceController` | 无线调试 | 通过 Wi-Fi 配对的 ADB |
+| `ClearAdbKeysPreferenceController` | 撤销 USB 调试授权 | 清除已授权的 RSA 密钥白名单 |
+| `MockLocationAppPreferenceController` | 选择模拟位置应用 | 允许应用注入虚假 GPS 数据 |
+| `WaitForDebuggerPreferenceController` | 等待调试器 | 暂停应用启动直到 JDWP 调试器连接 |
+| `SelectDebugAppPreferenceController` | 选择调试应用 | 指定要调试的应用 |
+| `VerifyAppsOverUsbPreferenceController` | 通过 USB 验证应用 | 扫描侧载应用的安全性 |
+| `StrictModePreferenceController` | 启用严格模式 | 在主线程违规时闪烁屏幕 |
+| `BugReportPreferenceController` | 生成错误报告 | 触发 `dumpstate` |
 
-#### Drawing / GPU
+#### 绘图 / GPU
 
-| Controller | Setting | Effect |
+| 控制器 | 设置项 | 效果 |
 |-----------|---------|--------|
-| `ShowLayoutBoundsPreferenceController` | Show layout bounds | Draws clip bounds, margins, padding |
-| `ShowKeyPressesPreferenceController` | Show key presses | Highlights keyboard interactions |
-| `DebugGpuOverdrawPreferenceController` | Debug GPU overdraw | Colour-codes overlapping draws |
-| `ProfileGpuRenderingPreferenceController` | Profile GPU rendering | Shows bars per frame |
-| `ForceMSAAPreferenceController` | Force 4x MSAA | Anti-aliasing in OpenGL ES 2.0 apps |
-| `HardwareLayersUpdatesPreferenceController` | Show hardware layers updates | Flashes green on HW layer updates |
-| `HardwareOverlaysPreferenceController` | Disable HW overlays | Forces GPU composition |
-| `GpuViewUpdatesPreferenceController` | Show GPU view updates | Flashes on window redraw |
-| `ShowSurfaceUpdatesPreferenceController` | Show surface updates | SurfaceFlinger overlay |
+| `ShowLayoutBoundsPreferenceController` | 显示布局边界 | 绘制裁剪边界、外边距、内边距 |
+| `ShowKeyPressesPreferenceController` | 显示按键操作 | 高亮键盘交互 |
+| `DebugGpuOverdrawPreferenceController` | 调试 GPU 过度绘制 | 用颜色编码重叠绘制 |
+| `ProfileGpuRenderingPreferenceController` | 分析 GPU 渲染 | 每帧显示柱状图 |
+| `ForceMSAAPreferenceController` | 强制 4x MSAA | 在 OpenGL ES 2.0 应用中启用抗锯齿 |
+| `HardwareLayersUpdatesPreferenceController` | 显示硬件层更新 | 硬件层更新时闪烁绿色 |
+| `HardwareOverlaysPreferenceController` | 禁用 HW 叠加层 | 强制 GPU 合成 |
+| `GpuViewUpdatesPreferenceController` | 显示 GPU 视图更新 | 窗口重绘时闪烁 |
+| `ShowSurfaceUpdatesPreferenceController` | 显示 Surface 更新 | SurfaceFlinger 叠加层 |
 
-#### Animation
+#### 动画
 
-| Controller | Setting | Effect |
+| 控制器 | 设置项 | 效果 |
 |-----------|---------|--------|
-| `WindowAnimationScalePreferenceController` | Window animation scale | 0.5x - 10x or disabled |
-| `TransitionAnimationScalePreferenceController` | Transition animation scale | 0.5x - 10x or disabled |
-| `AnimatorDurationScalePreferenceController` | Animator duration scale | 0.5x - 10x or disabled |
+| `WindowAnimationScalePreferenceController` | 窗口动画缩放 | 0.5倍 - 10倍或禁用 |
+| `TransitionAnimationScalePreferenceController` | 过渡动画缩放 | 0.5倍 - 10倍或禁用 |
+| `AnimatorDurationScalePreferenceController` | 动画时长缩放 | 0.5倍 - 10倍或禁用 |
 
-These three settings write to `Settings.Global.WINDOW_ANIMATION_SCALE`,
-`Settings.Global.TRANSITION_ANIMATION_SCALE`, and
-`Settings.Global.ANIMATOR_DURATION_SCALE` respectively.
+这三个设置分别写入 `Settings.Global.WINDOW_ANIMATION_SCALE`、`Settings.Global.TRANSITION_ANIMATION_SCALE` 和 `Settings.Global.ANIMATOR_DURATION_SCALE`。
 
-#### Networking
+#### 网络
 
-| Controller | Setting | Effect |
+| 控制器 | 设置项 | 效果 |
 |-----------|---------|--------|
-| `MobileDataAlwaysOnPreferenceController` | Mobile data always active | Keeps mobile data up when Wi-Fi is active |
-| `TetheringHardwareAccelPreferenceController` | Tethering hardware acceleration | Enables or disables hardware NAT |
-| `WifiVerboseLoggingPreferenceController` | Wi-Fi verbose logging | Increase Wi-Fi log level |
-| `WifiScanThrottlingPreferenceController` | Wi-Fi scan throttling | Limits background scans |
+| `MobileDataAlwaysOnPreferenceController` | 移动数据始终开启 | 当 Wi-Fi 开启时保持移动数据连接 |
+| `TetheringHardwareAccelPreferenceController` | 网络共享硬件加速 | 启用或禁用硬件 NAT |
+| `WifiVerboseLoggingPreferenceController` | Wi-Fi 详细日志记录 | 提高 Wi-Fi 日志级别 |
+| `WifiScanThrottlingPreferenceController` | Wi-Fi 扫描节流 | 限制后台扫描 |
 
-#### System
+#### 系统
 
-| Controller | Setting | Effect |
+| 控制器 | 设置项 | 效果 |
 |-----------|---------|--------|
-| `StayAwakePreferenceController` | Stay awake | Screen never sleeps while charging |
-| `OemUnlockPreferenceController` | OEM unlocking | Allows bootloader unlock |
-| `LocalTerminalPreferenceController` | Linux terminal | Enables embedded terminal |
-| `KeepActivitiesPreferenceController` | Don't keep activities | Destroys every activity on leave |
-| `BackgroundProcessLimitPreferenceController` | Background process limit | 0-4 or standard limit |
-| `LogdSizePreferenceController` | Logger buffer sizes | 64K - 16M |
+| `StayAwakePreferenceController` | 保持唤醒 | 充电时屏幕从不睡眠 |
+| `OemUnlockPreferenceController` | OEM 解锁 | 允许解锁引导加载程序 |
+| `LocalTerminalPreferenceController` | Linux 终端 | 启用嵌入式终端 |
+| `KeepActivitiesPreferenceController` | 不保留活动 | 离开时销毁每个活动 |
+| `BackgroundProcessLimitPreferenceController` | 后台进程限制 | 0-4或标准限制 |
+| `LogdSizePreferenceController` | 日志记录器缓冲区大小 | 64K - 16M |
 
-#### Bluetooth
+#### 蓝牙
 
-| Controller | Setting | Effect |
+| 控制器 | 设置项 | 效果 |
 |-----------|---------|--------|
-| `BluetoothCodecListPreferenceController` | Bluetooth audio codec | SBC, AAC, aptX, LDAC |
-| `BluetoothSampleRateDialogPreferenceController` | Sample rate | 45.1 / 48 / 88.2 / 96 kHz |
-| `BluetoothBitPerSampleDialogPreferenceController` | Bits per sample | 16 / 24 / 32 |
-| `BluetoothA2dpHwOffloadPreferenceController` | Disable BT A2DP HW offload | Force software encoding |
-| `BluetoothLeAudioHwOffloadPreferenceController` | Disable BT LE audio HW offload | Force software for LE audio |
-| `BluetoothSnoopLogPreferenceController` | Enable Bluetooth HCI snoop log | Full / filtered / disabled |
+| `BluetoothCodecListPreferenceController` | 蓝牙音频编解码器 | SBC、AAC、aptX、LDAC |
+| `BluetoothSampleRateDialogPreferenceController` | 采样率 | 45.1 / 48 / 88.2 / 96 kHz |
+| `BluetoothBitPerSampleDialogPreferenceController` | 每样本位数 | 16 / 24 / 32 |
+| `BluetoothA2dpHwOffloadPreferenceController` | 禁用 BT A2DP 硬件卸载 | 强制软件编码 |
+| `BluetoothLeAudioHwOffloadPreferenceController` | 禁用 BT LE 音频硬件卸载 | 强制软件处理 LE 音频 |
+| `BluetoothSnoopLogPreferenceController` | 启用蓝牙 HCI 监听日志 | 完整 / 过滤 / 禁用 |
 
-### 50.3.4 How Developer Options are Gated
+### 50.3.4 开发者选项的门控机制
 
-Developer options are globally gated by `Settings.Global.DEVELOPMENT_SETTINGS_ENABLED`.
-The fragment checks this at startup:
+开发者选项通过 `Settings.Global.DEVELOPMENT_SETTINGS_ENABLED` 进行全局门控。界面在启动时检查该值：
 
 ```java
 // DevelopmentSettingsDashboardFragment.java
@@ -826,9 +739,7 @@ public void onCreate(Bundle icicle) {
 }
 ```
 
-Additionally, the fragment registers a `ContentObserver` on the setting URI to
-detect external changes (such as `adb shell settings put global
-development_settings_enabled 0`) and auto-disables if needed:
+此外，界面在该设置 URI 上注册一个 `ContentObserver`，以检测外部更改（例如 `adb shell settings put global development_settings_enabled 0`），并在需要时自动禁用：
 
 ```java
 // DevelopmentSettingsDashboardFragment.java
@@ -848,31 +759,21 @@ private final ContentObserver mDeveloperSettingsObserver = new ContentObserver(.
 };
 ```
 
-### 50.3.5 SystemProperties Integration
+### 50.3.5 SystemProperties 集成
 
-Many developer options write to both `Settings.Global` / `Settings.Secure` and
-to `SystemProperties`.  The fragment registers a system-property change
-callback:
+许多开发者选项同时写入 `Settings.Global` / `Settings.Secure` 和 `SystemProperties`。界面注册了一个系统属性更改回调：
 
 ```java
 SystemProperties.addChangeCallback(mSystemPropertiesChanged);
 ```
 
-When a system property changes, the callback triggers `updatePreferenceStates()`
-on the UI thread to refresh all preference summaries and states.
+当系统属性更改时，回调会在主线程触发 `updatePreferenceStates()`，以刷新所有偏好设置的摘要和状态。
 
-After toggling developer options on or off, the fragment calls
-`SystemPropPoker.getInstance().poke()` to notify all system services that
-properties have changed.
+在切换开发者选项开启或关闭后，界面会调用 `SystemPropPoker.getInstance().poke()` 来通知所有系统服务属性已更改。
 
-### 50.3.6 Desktop Experience Developer Toggles
+### 50.3.6 桌面体验开发者开关
 
-Android 17 promotes the connected-display / desktop-windowing work that began as
-flag-only experiments into first-class developer toggles.  The controllers live
-in their own subpackage,
-`packages/apps/Settings/src/com/android/settings/development/desktopexperience/`,
-and are registered alongside the other window-management controllers in
-`DevelopmentSettingsDashboardFragment.buildPreferenceControllers()`:
+Android 17 将原先仅作为标志实验的连接显示 / 桌面窗口工作提升为一等开发者开关。这些控制器位于自己的子包中：`packages/apps/Settings/src/com/android/settings/development/desktopexperience/`，并在 `DevelopmentSettingsDashboardFragment.buildPreferenceControllers()` 中与其他窗口管理控制器一起注册：
 
 ```java
 // DevelopmentSettingsDashboardFragment.java
@@ -882,63 +783,48 @@ controllers.add(new DesktopModeSecondaryDisplayPreferenceController(context, fra
 controllers.add(new DesktopExperiencePreferenceController(context, fragment));
 ```
 
-Each writes to a `Settings.Global` development key:
+每个控制器写入一个 `Settings.Global` 开发键：
 
-| Controller | Global key written | Effect |
+| 控制器 | 写入的全局键 | 效果 |
 |-----------|--------------------|--------|
-| `FreeformWindowsPreferenceController` | `DEVELOPMENT_ENABLE_FREEFORM_WINDOWS_SUPPORT` | Legacy freeform-window override |
-| `DesktopModePreferenceController` | `DEVELOPMENT_OVERRIDE_DESKTOP_MODE_FEATURES` | Force desktop windowing on the built-in display |
-| `DesktopModeSecondaryDisplayPreferenceController` | `DEVELOPMENT_FORCE_DESKTOP_MODE_ON_EXTERNAL_DISPLAYS` | Force desktop mode on connected external displays |
-| `DesktopExperiencePreferenceController` | `DEVELOPMENT_OVERRIDE_DESKTOP_EXPERIENCE_FEATURES` | Master override for the bundled desktop-experience feature set |
+| `FreeformWindowsPreferenceController` | `DEVELOPMENT_ENABLE_FREEFORM_WINDOWS_SUPPORT` | 旧式自由窗口覆盖 |
+| `DesktopModePreferenceController` | `DEVELOPMENT_OVERRIDE_DESKTOP_MODE_FEATURES` | 在内置显示屏上强制桌面窗口 |
+| `DesktopModeSecondaryDisplayPreferenceController` | `DEVELOPMENT_FORCE_DESKTOP_MODE_ON_EXTERNAL_DISPLAYS` | 在连接的外置显示屏上强制桌面模式 |
+| `DesktopExperiencePreferenceController` | `DEVELOPMENT_OVERRIDE_DESKTOP_EXPERIENCE_FEATURES` | 捆绑桌面体验功能集的主覆盖 |
 
-The two newer overrides do not use a plain on/off integer.  They store an
-`android.window.DesktopModeFlags.ToggleOverride` value -- `OVERRIDE_UNSET`,
-`OVERRIDE_OFF`, or `OVERRIDE_ON` -- so the toggle can express "leave the
-build default alone" as a distinct state from explicitly forcing the feature on
-or off.  `DesktopExperiencePreferenceController` reads `DesktopState` (from
-`com.android.wm.shell.shared.desktopmode`) to decide whether the toggle is even
-applicable, and because changing the desktop feature set requires reinitialising
-window-management state, it implements `RebootConfirmationDialogHost` and prompts
-for a reboot after the value changes.
+两个较新的覆盖不使用简单的开/关整数。它们存储一个 `android.window.DesktopModeFlags.ToggleOverride` 值——`OVERRIDE_UNSET`、`OVERRIDE_OFF` 或 `OVERRIDE_ON`——这样开关可以将“保持构建默认值”表示为与显式强制开启或关闭不同的状态。`DesktopExperiencePreferenceController` 读取 `DesktopState`（来自 `com.android.wm.shell.shared.desktopmode`）来决定该开关是否适用，并且由于更改桌面功能集需要重新初始化窗口管理状态，它实现了 `RebootConfirmationDialogHost`，并在值更改后提示重启。
 
 ---
+## 50.4 设置提供程序（Settings Provider）
 
-## 50.4 Settings Provider
+### 50.4.1 概述
 
-### 50.4.1 Overview
+「SettingsProvider」是一个「ContentProvider」，作为所有系统设置的持久化存储后端。它是启动期间最早初始化的提供程序之一，运行在「system_server」进程中。
 
-The `SettingsProvider` is a `ContentProvider` that serves as the persistent
-storage backend for all system settings.  It is one of the first providers
-initialised during boot and runs in the `system_server` process.
+**源文件**：`frameworks/base/packages/SettingsProvider/src/com/android/providers/settings/SettingsProvider.java`
 
-**Source file**: `frameworks/base/packages/SettingsProvider/src/com/android/providers/settings/SettingsProvider.java`
+正如源文档所述：
 
-As the source documentation states:
+> 这个类是一个发布系统设置的内容提供程序。它可以通过内容提供程序 API 或自定义调用命令进行访问。后者速度更快，是访问平台设置的首选方式。
 
-> This class is a content provider that publishes the system settings.
-> It can be accessed via the content provider APIs or via custom call
-> commands.  The latter is a bit faster and is the preferred way to access
-> the platform settings.
+### 50.4.2 三个命名空间
 
-### 50.4.2 The Three Namespaces
+设置分为三个命名空间，每个具有不同的访问控制和作用域：
 
-Settings are divided into three namespaces, each with different access
-controls and scoping:
-
-| Namespace | Class | Scope | Permission | Examples |
+| 命名空间 | 类 | 作用域 | 权限 | 示例 |
 |-----------|-------|-------|------------|----------|
-| **System** | `Settings.System` | Per-user, per-device | `WRITE_SETTINGS` (dangerous) | Ring volume, screen brightness, font size |
-| **Secure** | `Settings.Secure` | Per-user, per-device | Signature-level | Location mode, accessibility services, default input method |
-| **Global** | `Settings.Global` | All users, device-wide | Signature-level | Airplane mode, development settings enabled, ADB enabled |
+| **系统（System）** | `Settings.System` | 每用户、每设备 | `WRITE_SETTINGS`（危险级） | 铃声音量、屏幕亮度、字体大小 |
+| **安全（Secure）** | `Settings.Secure` | 每用户、每设备 | 签名级别 | 位置模式、无障碍服务、默认输入法 |
+| **全局（Global）** | `Settings.Global` | 所有用户、设备范围 | 签名级别 | 飞行模式、开发者设置开关、ADB 开关 |
 
-There are also two additional internal namespaces:
+另外还有两个内部命名空间：
 
-| Namespace | Purpose |
+| 命名空间 | 用途 |
 |-----------|---------|
-| `SSAID` | Per-app unique IDs (`Settings.Secure.ANDROID_ID`) |
-| `Config` | `DeviceConfig` flags (feature flags, server-pushed experiments) |
+| `SSAID` | 每应用唯一 ID（`Settings.Secure.ANDROID_ID`） |
+| `Config` | 「DeviceConfig」标志（功能标志、服务端推送的实验） |
 
-The provider defines table constants for each:
+提供程序为每个命名空间定义了表常量：
 
 ```java
 // SettingsProvider.java
@@ -949,10 +835,9 @@ public static final String TABLE_SSAID = "ssaid";
 public static final String TABLE_CONFIG = "config";
 ```
 
-### 50.4.3 Storage Mechanism
+### 50.4.3 存储机制
 
-Settings are **not** stored in SQLite despite the legacy table names.  Modern
-Android uses `SettingsState`, which stores each namespace as an XML file:
+尽管有遗留的表名，设置并**不**存储在 SQLite 中。现代 Android 使用「SettingsState」，将每个命名空间存储为一个 XML 文件：
 
 ```
 /data/system/users/<userId>/settings_system.xml
@@ -960,7 +845,7 @@ Android uses `SettingsState`, which stores each namespace as an XML file:
 /data/system/users/0/settings_global.xml
 ```
 
-Each setting is a key-value pair, stored as:
+每个设置是一个键值对，存储为：
 
 ```xml
 <setting id="42" name="screen_brightness" value="128"
@@ -968,9 +853,7 @@ Each setting is a key-value pair, stored as:
     defaultSysSet="true" tag="" />
 ```
 
-Settings are loaded synchronously on provider creation and persisted
-asynchronously on mutation.  Critical settings (such as `DEVICE_PROVISIONED`)
-are persisted synchronously:
+设置在创建提供程序时同步加载，在变更时异步持久化。关键设置（例如 `DEVICE_PROVISIONED`）会同步持久化：
 
 ```java
 // SettingsProvider.java
@@ -985,11 +868,9 @@ static {
 }
 ```
 
-### 50.4.4 The Call Method API
+### 50.4.4 调用方法 API
 
-While `SettingsProvider` implements the standard `ContentProvider` query/insert
-interface, the preferred access path is the `call()` method, which avoids
-cursor overhead.  The `call()` method dispatches on method strings:
+虽然「SettingsProvider」实现了标准的 ContentProvider 查询/插入接口，但更推荐的访问路径是 `call()` 方法，它避免了游标开销。`call()` 方法根据方法字符串进行分发：
 
 ```java
 // SettingsProvider.java
@@ -1022,10 +903,9 @@ public Bundle call(String method, String name, Bundle args) {
 }
 ```
 
-### 50.4.5 Settings Migration
+### 50.4.5 设置迁移
 
-Settings move between namespaces across Android versions.  The provider
-maintains static sets that track these migrations:
+在不同的 Android 版本之间，设置会在命名空间之间迁移。提供程序维护了跟踪这些迁移的静态集合：
 
 ```java
 // SettingsProvider.java
@@ -1045,13 +925,11 @@ static {
 }
 ```
 
-When a client queries `Settings.System` for a key that has been moved to
-`Settings.Global`, the provider transparently redirects the query.
+当客户端查询 `Settings.System` 中一个已迁移到 `Settings.Global` 的键时，提供程序会透明地重定向查询。
 
-### 50.4.6 Content Observer Pattern
+### 50.4.6 内容观察者模式（Content Observer Pattern）
 
-The `Settings` API provides a change-notification mechanism through
-`ContentObserver`.  Any component can register to watch a specific setting:
+「Settings」API 通过「ContentObserver」提供变更通知机制。任何组件都可以注册以监视特定的设置：
 
 ```java
 // Registering a content observer
@@ -1067,7 +945,7 @@ cr.registerContentObserver(uri, false, new ContentObserver(handler) {
 });
 ```
 
-The notification flow:
+通知流程：
 
 ```mermaid
 sequenceDiagram
@@ -1086,10 +964,9 @@ sequenceDiagram
     SP-->>Obs: Bundle("value" = "200")
 ```
 
-### 50.4.7 Validation
+### 50.4.7 验证
 
-`Settings.System` values are validated using a framework of `Validator`
-classes to prevent apps from writing invalid data:
+`Settings.System` 的值使用一组「Validator」类进行验证，以防止应用写入无效数据：
 
 ```java
 // SettingsProvider uses SystemSettingsValidators
@@ -1097,19 +974,13 @@ import android.provider.settings.validators.SystemSettingsValidators;
 import android.provider.settings.validators.Validator;
 ```
 
-For example, `SCREEN_BRIGHTNESS` is validated to ensure it falls within the
-hardware-supported range.  `Settings.Global` and `Settings.Secure` do not
-undergo validation because they are only writable by privileged callers.
+例如，`SCREEN_BRIGHTNESS` 经过验证以确保其在硬件支持范围内。`Settings.Global` 和 `Settings.Secure` 不进行验证，因为它们只能由特权调用者写入。
 
-### 50.4.8 Per-User and Per-Device Settings
+### 50.4.8 每用户和每设备设置
 
-`Settings.System` and `Settings.Secure` are per-user: each Android user profile
-has its own set of values.  `Settings.Global` is device-wide and stored under
-user 0.
+`Settings.System` 和 `Settings.Secure` 是每用户的：每个 Android 用户配置文件都有自己的一组值。`Settings.Global` 是设备范围的，存储在用户 0 下。
 
-Starting with Android 14, settings also support per-virtual-device scoping.
-When a setting is queried from a virtual device context, the provider first
-checks for a device-specific override, falling back to the default device:
+从 Android 14 开始，设置还支持每虚拟设备作用域。当从虚拟设备上下文查询设置时，提供程序首先检查设备特定的覆盖值，然后回退到默认设备：
 
 ```java
 // SettingsProvider.java, call() method
@@ -1123,48 +994,42 @@ case Settings.CALL_METHOD_GET_SECURE -> {
 }
 ```
 
-### 50.4.9 Common Settings Reference
+### 50.4.9 常用设置参考
 
-A quick reference for the most commonly used settings:
+最常用设置的快速参考：
 
-| Namespace | Key | Type | Description |
+| 命名空间 | 键 | 类型 | 描述 |
 |-----------|-----|------|-------------|
-| System | `screen_brightness` | int | Manual brightness (0-255) |
-| System | `screen_brightness_mode` | int | 0=manual, 1=auto |
-| System | `font_scale` | float | Display font scaling factor |
-| System | `ringtone` | string | Default ringtone URI |
-| Secure | `android_id` | string | Per-app unique device ID |
-| Secure | `enabled_accessibility_services` | string | Colon-separated list of accessibility services |
-| Secure | `location_mode` | int | Location access mode |
-| Secure | `default_input_method` | string | Component name of the current IME |
-| Global | `airplane_mode_on` | int | 0=off, 1=on |
-| Global | `development_settings_enabled` | int | 0=hidden, 1=shown |
-| Global | `adb_enabled` | int | 0=disabled, 1=enabled |
-| Global | `window_animation_scale` | float | Window animation speed multiplier |
-| Global | `transition_animation_scale` | float | Activity transition speed multiplier |
-| Global | `animator_duration_scale` | float | ValueAnimator speed multiplier |
-| Global | `device_provisioned` | int | 0=setup wizard pending, 1=provisioned |
+| 系统 | `screen_brightness` | int | 手动亮度（0-255） |
+| 系统 | `screen_brightness_mode` | int | 0=手动，1=自动 |
+| 系统 | `font_scale` | float | 显示字体缩放因子 |
+| 系统 | `ringtone` | string | 默认铃声 URI |
+| 安全 | `android_id` | string | 每应用唯一设备 ID |
+| 安全 | `enabled_accessibility_services` | string | 以冒号分隔的无障碍服务列表 |
+| 安全 | `location_mode` | int | 位置访问模式 |
+| 安全 | `default_input_method` | string | 当前输入法的组件名称 |
+| 全局 | `airplane_mode_on` | int | 0=关闭，1=开启 |
+| 全局 | `development_settings_enabled` | int | 0=隐藏，1=显示 |
+| 全局 | `adb_enabled` | int | 0=禁用，1=启用 |
+| 全局 | `window_animation_scale` | float | 窗口动画速度倍数 |
+| 全局 | `transition_animation_scale` | float | Activity 过渡速度倍数 |
+| 全局 | `animator_duration_scale` | float | ValueAnimator 速度倍数 |
+| 全局 | `device_provisioned` | int | 0=设置向导待完成，1=已配置 |
+## 50.5 搜索与索引（Search and Indexing）
 
----
+### 50.5.1 为什么设置搜索如此复杂
 
-## 50.5 Search and Indexing
+设置应用包含数百个分散在数十个片段（fragments）中的独立偏好设置项。要使所有这些项都可搜索，需要一个索引系统，该系统能够：
 
-### 50.5.1 Why Settings Search is Complex
+1. 解析每个 XML 偏好设置界面，提取标题、摘要和键值
+2. 收集通过代码创建的偏好设置的原始数据
+3. 索引第三方应用注入的磁贴（tiles）
+4. 追踪当前不可用的偏好设置（非可索引键）
+5. 将这些数据提供给设置智能（Settings Intelligence）应用进行排序和展示
 
-The Settings app contains hundreds of individual preferences spread across
-dozens of fragments.  Making all of these searchable requires an indexing
-system that can:
+### 50.5.2 @SearchIndexable 注解
 
-1. Parse every XML preference screen to extract titles, summaries, and keys
-2. Collect raw data from programmatically created preferences
-3. Index injected tiles from third-party apps
-4. Track which preferences are currently unavailable (non-indexable keys)
-5. Provide this data to the Settings Intelligence app for ranking and display
-
-### 50.5.2 The @SearchIndexable Annotation
-
-Every fragment that participates in search is annotated with
-`@SearchIndexable`:
+每个参与搜索的片段都使用 `@SearchIndexable` 进行注解：
 
 ```java
 @SearchIndexable
@@ -1174,20 +1039,17 @@ public class MyDeviceInfoFragment extends DashboardFragment { ... }
 public class DevelopmentSettingsDashboardFragment extends RestrictedDashboardFragment { ... }
 ```
 
-This annotation is processed at compile time by the Settings search annotation
-processor, which generates a registry of all indexable classes.
+该注解在编译时由设置搜索注解处理器（annotation processor）处理，生成所有可索引类的注册表。
 
 ### 50.5.3 BaseSearchIndexProvider
 
-Each indexable fragment declares a `public static final BaseSearchIndexProvider
-SEARCH_INDEX_DATA_PROVIDER` field.  This provider implements the
-`Indexable.SearchIndexProvider` interface:
+每个可索引片段都声明一个 `public static final BaseSearchIndexProvider SEARCH_INDEX_DATA_PROVIDER` 字段。该提供者实现了 `Indexable.SearchIndexProvider` 接口：
 
-**Source file**: `packages/apps/Settings/src/com/android/settings/search/BaseSearchIndexProvider.java`
+**源文件**：`packages/apps/Settings/src/com/android/settings/search/BaseSearchIndexProvider.java`
 
-The provider supplies three types of data:
+该提供者提供三种类型的数据：
 
-**XML resources** -- Preference screen XML files to parse:
+**XML 资源**——要解析的偏好设置界面 XML 文件：
 
 ```java
 @Override
@@ -1201,7 +1063,7 @@ public List<SearchIndexableResource> getXmlResourcesToIndex(Context context, boo
 }
 ```
 
-**Raw data** -- Programmatically generated search entries:
+**原始数据**——通过代码生成的搜索条目：
 
 ```java
 @Override
@@ -1217,7 +1079,7 @@ public List<SearchIndexableRaw> getRawDataToIndex(Context context, boolean enabl
 }
 ```
 
-**Non-indexable keys** -- Keys to exclude from search results:
+**非可索引键**——要从搜索结果中排除的键：
 
 ```java
 @Override
@@ -1234,10 +1096,7 @@ public List<String> getNonIndexableKeys(Context context) {
 }
 ```
 
-The non-indexable key mechanism ensures that preferences which are currently
-unavailable (e.g., a USB debugging option when developer mode is off) are
-excluded from search results.  This is driven by each controller's
-`getAvailabilityStatus()`:
+非可索引键机制确保当前不可用的偏好设置（例如，开发者模式关闭时的 USB 调试选项）不会出现在搜索结果中。这由每个控制器的 `getAvailabilityStatus()` 驱动：
 
 ```java
 // BasePreferenceController.java
@@ -1251,13 +1110,11 @@ public void updateNonIndexableKeys(List<String> keys) {
 
 ### 50.5.4 SettingsSearchIndexablesProvider
 
-The `SettingsSearchIndexablesProvider` is a `ContentProvider` that the
-Settings Intelligence app queries to build its search index.
+`SettingsSearchIndexablesProvider` 是一个内容提供者（ContentProvider），供设置智能应用查询以构建其搜索索引。
 
-**Source file**: `packages/apps/Settings/src/com/android/settings/search/SettingsSearchIndexablesProvider.java`
+**源文件**：`packages/apps/Settings/src/com/android/settings/search/SettingsSearchIndexablesProvider.java`
 
-It implements the `SearchIndexablesContract` protocol, providing four types
-of data through cursor-based queries:
+它实现了 `SearchIndexablesContract` 协议，通过基于游标（cursor）的查询提供四种类型的数据：
 
 ```mermaid
 flowchart LR
@@ -1274,9 +1131,7 @@ flowchart LR
     BSP -->|getNonIndexableKeys| NIK[Non-indexable keys]
 ```
 
-The provider also builds a **site map** -- parent-child relationships between
-fragments -- so that Settings Intelligence can show breadcrumb paths in
-search results:
+该提供者还构建了一个**站点地图**（site map）——片段之间的父子关系——以便设置智能应用在搜索结果中显示面包屑路径：
 
 ```java
 // SettingsSearchIndexablesProvider.java
@@ -1300,11 +1155,9 @@ public Cursor querySiteMapPairs() {
 }
 ```
 
-### 50.5.5 Injection Indexing
+### 50.5.5 注入索引（Injection Indexing）
 
-Third-party tiles injected via the dashboard system are also searchable.  The
-`getInjectionIndexableRawData()` method iterates all categories and creates
-`SearchIndexableRaw` entries for each eligible tile:
+通过仪表盘系统注入的第三方磁贴也是可搜索的。`getInjectionIndexableRawData()` 方法遍历所有分类，并为每个符合条件的磁贴创建 `SearchIndexableRaw` 条目：
 
 ```java
 // SettingsSearchIndexablesProvider.java
@@ -1326,14 +1179,11 @@ List<SearchIndexableRaw> getInjectionIndexableRawData(Context context) {
 }
 ```
 
-The `isEligibleForIndexing()` method skips Settings' own activity tiles (which
-are indexed through their own fragments) and respects the `isSearchable()` flag.
+`isEligibleForIndexing()` 方法跳过设置应用自身的 Activity 磁贴（这些磁贴通过自己的片段进行索引），并尊重 `isSearchable()` 标志。
 
-### 50.5.6 Dynamic Raw Data
+### 50.5.6 动态原始数据（Dynamic Raw Data）
 
-Some search results need to be generated at query time rather than index time.
-The `queryDynamicRawData()` method calls each provider's
-`getDynamicRawDataToIndex()`:
+有些搜索结果需要在查询时生成，而非索引时。`queryDynamicRawData()` 方法调用每个提供者的 `getDynamicRawDataToIndex()`：
 
 ```java
 // BaseSearchIndexProvider.java
@@ -1354,28 +1204,23 @@ public List<SearchIndexableRaw> getDynamicRawDataToIndex(Context context, boolea
 }
 ```
 
-This is used for preferences whose titles or summaries change dynamically
-(e.g., the current Wi-Fi network name).
+这用于标题或摘要会动态变化的偏好设置（例如，当前的 Wi-Fi 网络名称）。
 
 ### 50.5.7 SearchFeatureProvider
 
-The `SearchFeatureProvider` interface connects the Settings app to Settings
-Intelligence:
+`SearchFeatureProvider` 接口将设置应用连接到设置智能应用：
 
-**Source file**: `packages/apps/Settings/src/com/android/settings/search/SearchFeatureProvider.java`
+**源文件**：`packages/apps/Settings/src/com/android/settings/search/SearchFeatureProvider.java`
 
-It provides:
+它提供：
 
-- `getSearchIndexableResources()` -- Returns the compile-time-generated registry
-- `getSettingsIntelligencePkgName()` -- Returns the package name of the search app
-- `initSearchToolbar()` -- Initialises the search bar on the homepage
-- `buildSearchIntent()` -- Creates the intent to launch the search UI
-- `sendPreIndexIntent()` -- A hook the Settings app calls (for example after
-  enabling developer options) to let an OEM build kick off pre-indexing; the AOSP
-  default implementation is an empty no-op
+- `getSearchIndexableResources()`——返回编译时生成的注册表
+- `getSettingsIntelligencePkgName()`——返回搜索应用的包名
+- `initSearchToolbar()`——初始化主页上的搜索栏
+- `buildSearchIntent()`——创建启动搜索界面的意图（Intent）
+- `sendPreIndexIntent()`——设置应用调用的钩子（hook）（例如在启用开发者选项后），让 OEM 构建触发预索引；AOSP 默认实现为空操作（no-op）
 
-The search toolbar is initialised on the homepage and triggers a transition to
-the Settings Intelligence search activity:
+搜索工具栏在主页上初始化，并触发到设置智能搜索 Activity 的转换：
 
 ```java
 // SearchFeatureProvider.java
@@ -1390,7 +1235,7 @@ default void initSearchToolbar(@NonNull FragmentActivity activity, @Nullable Vie
 }
 ```
 
-### 50.5.8 End-to-End Search Flow
+### 50.5.8 端到端搜索流程
 
 ```mermaid
 sequenceDiagram
@@ -1421,25 +1266,15 @@ sequenceDiagram
     SI->>Homepage: Deep-link intent to fragment
 ```
 
-### 50.5.9 The SettingsIntelligence App
+### 50.5.9 SettingsIntelligence 应用
 
-Everything above describes the Settings side of the contract: the annotations,
-the providers, and the keys Settings exports. The *consumer* is a separate APK,
-`packages/apps/SettingsIntelligence`, package name `com.android.settings.intelligence`.
-It owns the search UI, the search index database, and the suggestion backend, so
-the Settings app itself ships no search index and no suggestion ranking logic.
+以上所有内容描述了设置端的约定：注解、提供者以及设置导出的键。*消费者* 是一个单独的 APK，`packages/apps/SettingsIntelligence`，包名 `com.android.settings.intelligence`。它拥有搜索界面、搜索索引数据库和推荐后端，因此设置应用本身不附带搜索索引或推荐排序逻辑。
 
-The app holds the `READ_SEARCH_INDEXABLES` permission and queries every provider
-that answers the `android.content.action.SEARCH_INDEXABLES_PROVIDER` intent, not
-just the Settings provider. Any system app can publish a `SearchIndexablesProvider`
-and its preferences become searchable from the Settings search bar.
+该应用持有 `READ_SEARCH_INDEXABLES` 权限，并查询所有响应 `android.content.action.SEARCH_INDEXABLES_PROVIDER` 意图的提供者，而不仅仅是设置提供者。任何系统应用都可以发布一个 `SearchIndexablesProvider`，其偏好设置即可从设置搜索栏中搜索到。
 
-**Search index.** `IndexDatabaseHelper` (in `search/indexing/`) opens an SQLite
-database named `search_index.db` whose primary table, `prefs_index`, is an FTS4
-virtual table for full-text matching. The `site_map` table is FTS4 as well;
-`meta_index` (the index metadata row) and `saved_queries` are plain tables:
+**搜索索引**。`IndexDatabaseHelper`（位于 `search/indexing/` 中）打开一个名为 `search_index.db` 的 SQLite 数据库，其主表 `prefs_index` 是一个用于全文匹配的 FTS4 虚拟表。`site_map` 表也是 FTS4；`meta_index`（索引元数据行）和 `saved_queries` 是普通表：
 
-**Source file**: `packages/apps/SettingsIntelligence/src/com/android/settings/intelligence/search/indexing/IndexDatabaseHelper.java`
+**源文件**：`packages/apps/SettingsIntelligence/src/com/android/settings/intelligence/search/indexing/IndexDatabaseHelper.java`
 
 ```java
 // IndexDatabaseHelper.java
@@ -1454,31 +1289,13 @@ interface Tables {
 }
 ```
 
-`DatabaseIndexingManager` rebuilds the index when the meta row shows a stale build
-fingerprint or locale. It calls `PreIndexDataCollector` to walk the registered
-providers, converts each row through `IndexDataConverter`, and writes the result
-into `prefs_index`. The rebuild is triggered from the search UI rather than by a
-broadcast: opening search calls `SearchFeatureProviderImpl.updateIndexAsync()`
-(from `SearchFragment`), which hands off to `DatabaseIndexingManager.indexDatabase()`.
-That method runs a full re-index only when `IndexDatabaseHelper.isFullIndex()`
-reports the stored build fingerprint or locale no longer matches; otherwise it
-applies an incremental update.
+当元数据行显示构建指纹或语言设置已过期时，`DatabaseIndexingManager` 会重建索引。它调用 `PreIndexDataCollector` 来遍历注册的提供者，通过 `IndexDataConverter` 转换每一行，并将结果写入 `prefs_index`。重建由搜索界面触发，而非通过广播：打开搜索时会调用 `SearchFeatureProviderImpl.updateIndexAsync()`（来自 `SearchFragment`），该方法委托给 `DatabaseIndexingManager.indexDatabase()`。仅当 `IndexDatabaseHelper.isFullIndex()` 报告存储的构建指纹或语言设置不再匹配时，才执行完整重新索引；否则执行增量更新。
 
-**Query path.** `SearchActivity` hosts `SearchFragment`, which dispatches each
-keystroke to a `SearchResultAggregator`. The aggregator fans the query out to
-several `SearchQueryTask` implementations in parallel: `DatabaseResultTask` runs
-the FTS4 match against `prefs_index`, while `InstalledAppResultTask`,
-`InputDeviceResultTask`, and `AccessibilityServiceResultTask` add results that are
-not in the static index. Results merge, deduplicate, and rank before display.
-`SavedQueryController` records recent queries into the `saved_queries` table so the
-empty search screen can show recent searches.
+**查询路径**。`SearchActivity` 托管 `SearchFragment`，后者将每次按键分发给 `SearchResultAggregator`。聚合器将查询并行分发到多个 `SearchQueryTask` 实现：`DatabaseResultTask` 对 `prefs_index` 执行 FTS4 匹配，而 `InstalledAppResultTask`、`InputDeviceResultTask` 和 `AccessibilityServiceResultTask` 添加不在静态索引中的结果。结果合并、去重并排序后显示。`SavedQueryController` 将最近的查询记录到 `saved_queries` 表中，以便空白搜索界面可以显示最近的搜索。
 
-**Suggestions backend.** The same APK exports a `SuggestionService` bound under the
-`BIND_SETTINGS_SUGGESTIONS_SERVICE` permission. It extends the framework class
-`android.service.settings.suggestions.SuggestionService`, so SystemUI and Settings
-homepage suggestion chips call into it:
+**推荐后端**。同一个 APK 导出一个 `SuggestionService`，绑定在 `BIND_SETTINGS_SUGGESTIONS_SERVICE` 权限下。它扩展了框架类 `android.service.settings.suggestions.SuggestionService`，因此系统界面（SystemUI）和设置主页的推荐芯片可以调用它：
 
-**Source file**: `packages/apps/SettingsIntelligence/src/com/android/settings/intelligence/suggestions/SuggestionService.java`
+**源文件**：`packages/apps/SettingsIntelligence/src/com/android/settings/intelligence/suggestions/SuggestionService.java`
 
 ```java
 public class SuggestionService extends
@@ -1492,36 +1309,22 @@ public class SuggestionService extends
 }
 ```
 
-Candidate suggestions come from `SuggestionParser` and are filtered by the
-`*EligibilityChecker` classes in `suggestions/eligibility/`. `CandidateSuggestion`
-runs them in order inside `initIsEligible()` (provider, connectivity, feature,
-account, already-dismissed, automotive) and caches the result; `isEligible()`
-simply returns that cached flag. Eligible candidates are then ordered by
-`SuggestionRanker`. The ranker turns each candidate into a feature vector
-via `SuggestionFeaturizer` and scores it with a fixed-weight linear function: a
-weighted sum (dot product) of features such as whether a suggestion was shown,
-dismissed, or clicked and how long ago. The weights are constants in a `WEIGHTS` map
-and the score is used directly as the sort key, with no sigmoid applied at runtime
-(the source comment notes the weights were fit offline by training a binary
-classifier). The features are persisted per-suggestion in `SuggestionEventStore`, and
-dismissals and launches feed back through `onSuggestionDismissed` and
-`onSuggestionLaunched` so a dismissed suggestion stops resurfacing.
+候选推荐来自 `SuggestionParser`，并通过 `suggestions/eligibility/` 中的 `*EligibilityChecker` 类进行过滤。`CandidateSuggestion` 在 `initIsEligible()` 中按顺序运行这些检查（提供者、连接、功能、账户、已忽略、车载），并缓存结果；`isEligible()` 直接返回缓存的标志。符合条件的候选推荐再通过 `SuggestionRanker` 排序。排序器通过 `SuggestionFeaturizer` 将每个候选推荐转换为特征向量，并使用固定权重的线性函数进行评分：特征（例如推荐是否显示过、被忽略过、被点击过以及距离现在的时间）的加权和（点积）。权重保存在 `WEIGHTS` 映射中的常量，得分直接用作排序键，运行时没有应用 sigmoid 函数（源代码注释指出权重是通过训练二分类器离线拟合的）。每个推荐的特征持久化在 `SuggestionEventStore` 中，忽略和启动操作通过 `onSuggestionDismissed` 和 `onSuggestionLaunched` 反馈，以便被忽略的推荐不再出现。
 
 ---
+## 50.6 主题与用户界面（UI）
 
-## 50.6 Theming and UI
+### 50.6.1 设置中的 Material Design
 
-### 50.6.1 Material Design in Settings
+设置应用历经多种设计语言演变：
 
-The Settings app has evolved through multiple design languages:
+- **Holo**（Android 4.x）：深色 ActionBar 搭配偏好列表
+- **Material Design 1**（Android 5.x-8.x）：白色卡片、可折叠工具栏（CollapsingToolbar）
+- **Material Design 2**（Android 9-11）：圆角、强调色
+- **Material Design 3 / Material You**（Android 12+）：动态色彩、大标题
+- **表现性设计（Expressive Design）**（Android 16+）：新图标样式、增强的排版
 
-- **Holo** (Android 4.x): Dark ActionBar with preference lists
-- **Material Design 1** (Android 5.x-8.x): White cards, CollapsingToolbar
-- **Material Design 2** (Android 9-11): Rounded corners, accent colours
-- **Material Design 3 / Material You** (Android 12+): Dynamic colour, large headlines
-- **Expressive Design** (Android 16+): New icon styles, enhanced typography
-
-The current theme is selected at runtime:
+当前主题在运行时选定：
 
 ```java
 // SettingsBaseActivity.java
@@ -1532,7 +1335,7 @@ if (isToolbarEnabled() && !isAnySetupWizard) {
 }
 ```
 
-For sub-settings pages, the theme is applied based on context:
+子设置页面根据上下文应用主题：
 
 ```java
 // SettingsActivity.java
@@ -1543,28 +1346,26 @@ if (isSubSettings(intent) && !WizardManagerHelper.isAnySetupWizard(getIntent()))
 }
 ```
 
-### 50.6.2 Preference Widgets
+### 50.6.2 偏好控件
 
-The Settings app uses several custom preference widgets beyond the standard
-AndroidX `Preference` library:
+设置应用使用了除标准 AndroidX `Preference` 库之外的多个自定义偏好控件：
 
-| Widget | Source | Purpose |
+| 控件 | 来源 | 用途 |
 |--------|--------|---------|
-| `HomepagePreference` | `widget/HomepagePreference.java` | Homepage tiles with icon, title, summary |
-| `SettingsMainSwitchBar` | `widget/SettingsMainSwitchBar.java` | Page-level primary toggle (e.g., Wi-Fi, Developer options) |
-| `PrimarySwitchPreference` | `settingslib/` | Preference with an independent switch on the right |
-| `SummaryPreference` | `SummaryPreference.java` | Preference with primary/secondary text and chart |
-| `RestrictedSwitchPreference` | `RestrictedSwitchPreference` | Switch that shows admin restriction info |
-| `LayoutPreference` | `settingslib/` | Wraps a custom layout inside a preference row |
-| `SelectorWithWidgetPreference` | `settingslib/` | Radio button preference |
-| `CustomListPreference` | `CustomListPreference.java` | List preference with custom dialog |
+| `HomepagePreference` | `widget/HomepagePreference.java` | 首页磁贴，包含图标、标题、摘要 |
+| `SettingsMainSwitchBar` | `widget/SettingsMainSwitchBar.java` | 页面级主开关（例如 Wi-Fi、开发者选项） |
+| `PrimarySwitchPreference` | `settingslib/` | 右侧带独立开关的偏好项 |
+| `SummaryPreference` | `SummaryPreference.java` | 包含主/副文本和图表的偏好项 |
+| `RestrictedSwitchPreference` | `RestrictedSwitchPreference` | 显示管理员限制信息的开关 |
+| `LayoutPreference` | `settingslib/` | 在偏好行内包裹自定义布局 |
+| `SelectorWithWidgetPreference` | `settingslib/` | 单选按钮偏好项 |
+| `CustomListPreference` | `CustomListPreference.java` | 带自定义对话框的列表偏好项 |
 
-### 50.6.3 Collapsing Toolbar
+### 50.6.3 可折叠工具栏（Collapsing Toolbar）
 
-Both the homepage and sub-pages use a collapsing toolbar that shows a large
-title when scrolled to the top and collapses into the action bar on scroll.
+首页和子页面均使用可折叠工具栏，滚动到顶部时显示大标题，滚动时折叠为操作栏（ActionBar）。
 
-The toolbar implementation lives in `settingslib`:
+工具栏实现位于 `settingslib`：
 
 ```
 frameworks/libs/settingslib/CollapsingToolbarBaseActivity/
@@ -1573,7 +1374,7 @@ frameworks/libs/settingslib/CollapsingToolbarBaseActivity/
         FloatingToolbarHandler.java
 ```
 
-The `SettingsBaseActivity` initialises the toolbar delegate in `onCreate()`:
+`SettingsBaseActivity` 在 `onCreate()` 中初始化工具栏委托：
 
 ```java
 // SettingsBaseActivity.java
@@ -1583,33 +1384,28 @@ mAppBarLayout = findViewById(R.id.app_bar);
 getToolbarDelegate().initCollapsingToolbar(mCollapsingToolbarLayout, mAppBarLayout);
 ```
 
-### 50.6.4 Two-Pane Layout for Large Screens
+### 50.6.4 大屏幕双窗格布局
 
-On tablets and foldables, Settings uses **Activity Embedding** to show a
-two-pane layout: the homepage list on the left and the selected settings
-page on the right.
+在平板电脑和折叠屏设备上，设置应用使用**活动嵌入（Activity Embedding）**来显示双窗格布局：左侧为首页列表，右侧为选中的设置页面。
 
-The key classes for this are in `packages/apps/Settings/src/com/android/settings/activityembedding/`:
+关键类位于 `packages/apps/Settings/src/com/android/settings/activityembedding/`：
 
-| File | Purpose |
+| 文件 | 用途 |
 |------|---------|
-| `ActivityEmbeddingUtils.java` | Checks if embedding is enabled and screen is large enough |
-| `ActivityEmbeddingRulesController.java` | Registers `SplitPairRule` for Settings activities |
-| `EmbeddedDeepLinkUtils.kt` | Handles deep links in two-pane mode |
+| `ActivityEmbeddingUtils.java` | 检查是否启用嵌入且屏幕足够大 |
+| `ActivityEmbeddingRulesController.java` | 为设置活动注册 `SplitPairRule` |
+| `EmbeddedDeepLinkUtils.kt` | 处理双窗格模式下的深层链接 |
 
-The `SettingsHomepageActivity` detects the two-pane state:
+`SettingsHomepageActivity` 检测双窗格状态：
 
 ```java
 // SettingsHomepageActivity.java
 mIsEmbeddingActivityEnabled = ActivityEmbeddingUtils.isEmbeddingActivityEnabled(this);
 ```
 
-When embedding is active, clicking a homepage tile shows the sub-settings page
-in the right pane while keeping the homepage visible on the left.  The
-`TopLevelHighlightMixin` highlights the selected tile in the left pane.
+嵌入激活时，点击首页磁贴会在右侧窗格显示子设置页面，同时保持首页在左侧可见。`TopLevelHighlightMixin` 会高亮左侧窗格中选中的磁贴。
 
-The embedding rules are registered as `SplitPairRule` objects using the Jetpack
-WindowManager library:
+嵌入规则使用 Jetpack WindowManager 库注册为 `SplitPairRule` 对象：
 
 ```mermaid
 flowchart TD
@@ -1624,14 +1420,11 @@ flowchart TD
     H --> I[User sees selected tile highlighted on left]
 ```
 
-When the activity is in two-pane mode, `SettingsActivity.shouldShowMultiPaneDeepLink()`
-detects deep link intents and redirects them through the homepage trampoline to
-ensure both panes are visible.
+活动处于双窗格模式时，`SettingsActivity.shouldShowMultiPaneDeepLink()` 会检测深层链接意图，并通过首页跳板重定向它们，以确保两个窗格都可见。
 
-### 50.6.5 Homepage Icon Colour Scheme
+### 50.6.5 首页图标配色方案
 
-In the expressive theme, homepage icons use a colour scheme system.  Each tile
-can declare an icon colour scheme in its metadata:
+在表现性主题中，首页图标使用配色方案系统。每个磁贴可以在其元数据中声明图标配色方案：
 
 ```java
 // DashboardFeatureProviderImpl.java
@@ -1650,13 +1443,11 @@ enum ColorScheme {
 }
 ```
 
-The icon is rendered as an `AdaptiveIcon` with the foreground tinted and
-the background filled with the scheme's background colour.
+图标渲染为 `AdaptiveIcon`，前景着色，背景填充方案中的背景色。
 
-### 50.6.6 Setup Wizard Integration
+### 50.6.6 设置向导集成
 
-When Settings is launched during the setup wizard, it applies special themes
-and transitions:
+当设置应用在设置向导期间启动时，会应用特殊主题和过渡效果：
 
 ```java
 // SettingsBaseActivity.java
@@ -1675,23 +1466,19 @@ if (isAnySetupWizard) {
 }
 ```
 
-The setup wizard theme removes the toolbar, adds slide transitions, and
-uses Google's SetupDesign library for consistent look-and-feel.
+设置向导主题会移除工具栏、添加滑动过渡效果，并使用 Google 的 SetupDesign 库实现一致的外观和感受。
 
-### 50.6.7 Edge-to-Edge Display
+### 50.6.7 全屏显示
 
-Modern Android Settings uses edge-to-edge display where the content extends
-behind the system bars.  The `Utils.setupEdgeToEdge()` call in
-`SettingsBaseActivity` enables this:
+现代 Android 设置应用使用全屏显示，内容延伸到系统栏后方。`SettingsBaseActivity` 中的 `Utils.setupEdgeToEdge()` 调用启用了此功能：
 
-- Status bar is transparent
-- Navigation bar is transparent
-- Content uses `WindowInsetsCompat` for padding
+- 状态栏透明
+- 导航栏透明
+- 内容使用 `WindowInsetsCompat` 处理内边距
 
-### 50.6.8 Round-Corner Preference Adapter
+### 50.6.8 圆角偏好适配器
 
-On the homepage, preferences are rendered with rounded corners using
-`RoundCornerPreferenceAdapter`:
+在首页上，偏好项使用 `RoundCornerPreferenceAdapter` 渲染为圆角：
 
 ```java
 // TopLevelSettings.java
@@ -1705,13 +1492,11 @@ protected RecyclerView.Adapter onCreateAdapter(PreferenceScreen preferenceScreen
 ```
 
 ---
+## 50.7 深入探讨：CategoryManager 与磁贴加载
 
-## 50.7 Deep Dive: CategoryManager and Tile Loading
+### 50.7.1 CategoryManager 作为单例
 
-### 50.7.1 CategoryManager as Singleton
-
-The `CategoryManager` is a singleton that caches all dashboard tiles.  It is
-the authoritative source for tile data in the Settings app.
+`CategoryManager` 是一个单例（singleton），负责缓存所有仪表盘磁贴（dashboard tiles）。它是「设置」应用中磁贴数据的权威来源。
 
 **Source file**: `packages/apps/Settings/src/com/android/settings/dashboard/CategoryManager.java`
 
@@ -1725,18 +1510,18 @@ public static CategoryManager get(Context context) {
 }
 ```
 
-Its core data structures:
+其核心数据结构：
 
-| Field | Type | Purpose |
+| 属性（Field） | 类型（Type） | 用途（Purpose） |
 |-------|------|---------|
-| `mTileByComponentCache` | `Map<Pair<String, String>, Tile>` | Package+Activity to Tile mapping |
-| `mCategoryByKeyMap` | `Map<String, DashboardCategory>` | Category key to DashboardCategory |
-| `mCategories` | `List<DashboardCategory>` | All categories in order |
-| `mInterestingConfigChanges` | `InterestingConfigChanges` | Detects locale/density/theme changes |
+| `mTileByComponentCache` | `Map<Pair<String, String>, Tile>` | 包名+Activity 到 Tile 的映射 |
+| `mCategoryByKeyMap` | `Map<String, DashboardCategory>` | 类别键到 DashboardCategory 的映射 |
+| `mCategories` | `List<DashboardCategory>` | 所有类别（按顺序） |
+| `mInterestingConfigChanges` | `InterestingConfigChanges` | 检测语言、密度、主题变化 |
 
-### 50.7.2 Category Initialisation Flow
+### 50.7.2 类别初始化流程
 
-Categories are lazily initialised on first access via `tryInitCategories()`:
+类别通过 `tryInitCategories()` 在首次访问时延迟初始化：
 
 ```java
 // CategoryManager.java
@@ -1761,14 +1546,11 @@ private synchronized void tryInitCategories(Context context, boolean forceClearC
 }
 ```
 
-`TileUtils.getCategories()` queries the `PackageManager` for all activities
-with the `com.android.settings.action.EXTRA_SETTINGS` action and groups them
-by their declared category.
+`TileUtils.getCategories()` 查询 `PackageManager`，获取所有带有 `com.android.settings.action.EXTRA_SETTINGS` 动作（action）的 Activity，并按它们声明的类别分组。
 
-### 50.7.3 Post-Processing Steps
+### 50.7.3 后处理步骤
 
-After raw tiles are loaded, the `CategoryManager` applies several
-post-processing steps:
+加载原始磁贴后，`CategoryManager` 会应用多个后处理步骤：
 
 ```mermaid
 flowchart TD
@@ -1791,20 +1573,15 @@ flowchart TD
     O --> P[Categories ready for consumption]
 ```
 
-**Backward compatibility**: Old category key constants (pre-Android P) are
-mapped to current keys using `CategoryKey.KEY_COMPAT_MAP`.
+**向后兼容性**：旧的类别键常量（Android P 之前的版本）使用 `CategoryKey.KEY_COMPAT_MAP` 映射到当前键。
 
-**Security/Privacy merge**: When SafetyCenter is enabled, tiles from
-`CATEGORY_SECURITY_ADVANCED_SETTINGS` and `CATEGORY_PRIVACY` are merged into
-`CATEGORY_MORE_SECURITY_PRIVACY_SETTINGS`.
+**安全/隐私合并**：当 SafetyCenter 启用时，来自 `CATEGORY_SECURITY_ADVANCED_SETTINGS` 和 `CATEGORY_PRIVACY` 的磁贴会被合并到 `CATEGORY_MORE_SECURITY_PRIVACY_SETTINGS` 中。
 
-**Deduplication**: Tiles pointing to the same component are removed.  For
-`ProviderTile` instances, deduplication is based on the tile description.
+**去重**：指向同一组件的磁贴会被移除。对于 `ProviderTile` 实例，去重基于磁贴的描述。
 
-### 50.7.4 Tile Deny List
+### 50.7.4 磁贴拒绝列表
 
-The `CategoryMixin` (managed by `SettingsBaseActivity`) maintains a deny list
-of components that should be hidden:
+`CategoryMixin`（由 `SettingsBaseActivity` 管理）维护一个应隐藏组件的拒绝列表（deny list）：
 
 ```java
 // CategoryManager.java
@@ -1821,63 +1598,50 @@ public synchronized void updateCategoryFromDenylist(Set<ComponentName> tileDenyl
 }
 ```
 
-This is used by `SettingsActivity.doUpdateTilesList()` when hardware features
-are absent (e.g., no Wi-Fi chip, no battery).
+当硬件功能缺失时（例如没有 Wi-Fi 芯片、没有电池），`SettingsActivity.doUpdateTilesList()` 会使用此拒绝列表。
+## 50.8 深入解析：SettingsPreferenceFragment
 
----
+### 50.8.1 片段基类（Fragment Base Class）
 
-## 50.8 Deep Dive: SettingsPreferenceFragment
+`SettingsPreferenceFragment` 是所有显示偏好设置列表的设置页面的基类。
 
-### 50.8.1 Fragment Base Class
-
-`SettingsPreferenceFragment` is the base class for all settings pages that
-display a preference list.
-
-**Source file**: `packages/apps/Settings/src/com/android/settings/SettingsPreferenceFragment.java`
+**源文件**：`packages/apps/Settings/src/com/android/settings/SettingsPreferenceFragment.java`
 
 ```java
 public abstract class SettingsPreferenceFragment extends InstrumentedPreferenceFragment
         implements DialogCreatable, HelpResourceProvider, Indexable {
 ```
 
-It extends `InstrumentedPreferenceFragment`, which provides metrics/logging
-integration, and implements:
+它继承自 `InstrumentedPreferenceFragment`，后者提供了指标/日志记录集成，并实现了：
 
-- `DialogCreatable` -- Hosts dialog fragments with stable IDs
-- `HelpResourceProvider` -- Provides help link URIs for the overflow menu
-- `Indexable` -- Enables search indexing
+- `DialogCreatable` —— 使用稳定 ID 托管对话框片段
+- `HelpResourceProvider` —— 为溢出菜单提供帮助链接 URI
+- `Indexable` —— 启用搜索索引
 
-### 50.8.2 Preference Highlighting
+### 50.8.2 偏好设置高亮（Preference Highlighting）
 
-When a deep link targets a specific preference (e.g., from search results),
-`SettingsPreferenceFragment` highlights it using
-`HighlightablePreferenceGroupAdapter`:
+当深层链接指向特定偏好设置（例如来自搜索结果）时，`SettingsPreferenceFragment` 使用 `HighlightablePreferenceGroupAdapter` 将其高亮显示：
 
-The target preference key is passed via `EXTRA_FRAGMENT_ARG_KEY`:
+目标偏好设置键通过 `EXTRA_FRAGMENT_ARG_KEY` 传递：
 
 ```java
 // SettingsActivity.java
 public static final String EXTRA_FRAGMENT_ARG_KEY = ":settings:fragment_args_key";
 ```
 
-The fragment reads this key and scrolls to/highlights the matching preference
-when the view is created.
+片段读取此键，并在视图创建时滚动到/高亮显示匹配的偏好设置。
 
-### 50.8.3 Dialog Management
+### 50.8.3 对话框管理（Dialog Management）
 
-`SettingsPreferenceFragment` provides a stable dialog hosting mechanism.  Each
-dialog is identified by an integer ID, and the fragment manages the dialog
-lifecycle across configuration changes using `SettingsDialogFragment`.
+`SettingsPreferenceFragment` 提供稳定的对话框托管机制。每个对话框由一个整数 ID 标识，片段使用 `SettingsDialogFragment` 管理对话框跨配置变更的生命周期。
 
-### 50.8.4 Loading State
+### 50.8.4 加载状态（Loading State）
 
-For pages that load data asynchronously, `LoadingViewController` shows a
-progress indicator until the data is ready.  This prevents the jarring
-appearance of an empty screen followed by a sudden list.
+对于异步加载数据的页面，`LoadingViewController` 会在数据就绪前显示进度指示器。这避免了先显示空白屏幕然后突然出现列表的突兀体验。
 
 ### 50.8.5 RestrictedDashboardFragment
 
-`RestrictedDashboardFragment` adds enterprise restriction support:
+`RestrictedDashboardFragment` 增加了企业限制支持：
 
 ```java
 // DevelopmentSettingsDashboardFragment.java
@@ -1886,173 +1650,167 @@ public DevelopmentSettingsDashboardFragment() {
 }
 ```
 
-When a user restriction is active, the fragment shows an admin-support dialog
-or an empty state message instead of the preference list.
+当用户限制生效时，片段会显示管理员支持对话框或空状态消息，而不是偏好设置列表。
+## 50.9 深入探讨：完整的开发者选项控制器列表
 
----
+### 50.9.1 控制器注册
 
-## 50.9 Deep Dive: The Complete Developer Options Controller List
+`DevelopmentSettingsDashboardFragment` 中的 `buildPreferenceControllers()` 方法创建了超过 100 个控制器实例。以下是源代码中完整的分类列表：
 
-### 50.9.1 Controller Registration
+**源文件**：`packages/apps/Settings/src/com/android/settings/development/DevelopmentSettingsDashboardFragment.java`（第 706-849 行）
 
-The `buildPreferenceControllers()` method in
-`DevelopmentSettingsDashboardFragment` creates over 100 controller instances.
-Here is the complete categorised list as found in the source:
+#### 内存与诊断
+- `MemoryUsagePreferenceController` -- 显示 RAM 使用情况
+- `BugReportPreferenceController` -- 提交 Bug 报告
+- `BugReportHandlerPreferenceController` -- 选择 Bug 报告处理应用
+- `SystemServerHeapDumpPreferenceController` -- 转储 system_server 堆
+- `DevelopmentMemtagPagePreferenceController` -- 内存标记（MTE）
+- `AutomaticSystemServerHeapDumpPreferenceController` -- 低内存时自动堆转储
 
-**Source file**: `packages/apps/Settings/src/com/android/settings/development/DevelopmentSettingsDashboardFragment.java` (lines 706-849)
+#### 安全与启动
+- `OemUnlockPreferenceController` -- 启用 OEM 引导加载程序解锁
+- `Enable16kPagesPreferenceController` -- 启用 16K 页面大小（实验性）
+- `LocalBackupPasswordPreferenceController` -- 桌面备份密码
 
-#### Memory and Diagnostics
-- `MemoryUsagePreferenceController` -- Shows RAM usage
-- `BugReportPreferenceController` -- Take a bug report
-- `BugReportHandlerPreferenceController` -- Choose bug report handler app
-- `SystemServerHeapDumpPreferenceController` -- Dump system_server heap
-- `DevelopmentMemtagPagePreferenceController` -- Memory tagging (MTE)
-- `AutomaticSystemServerHeapDumpPreferenceController` -- Auto heap dumps on low memory
+#### 调试工具
+- `AdbPreferenceController` -- USB 调试
+- `ClearAdbKeysPreferenceController` -- 撤销 USB 调试授权
+- `AdbWirelessDebuggingPreferenceController` -- 无线调试（通过 Wi-Fi 的 ADB）
+- `AdbAuthorizationTimeoutPreferenceController` -- ADB 授权超时
+- `LocalTerminalPreferenceController` -- 启用本地终端应用
+- `LinuxTerminalPreferenceController` -- Linux 终端（Crostini 风格）
+- `BugReportInPowerPreferenceController` -- 电源菜单中的 Bug 报告
+- `MockLocationAppPreferenceController` -- 模拟位置提供程序
+- `MockModemPreferenceController` -- 用于电话测试的模拟调制解调器
+- `DebugViewAttributesPreferenceController` -- 视图属性检查
+- `SelectDebugAppPreferenceController` -- 选择要调试的应用
+- `WaitForDebuggerPreferenceController` -- 等待调试器附加
+- `EnableGpuDebugLayersPreferenceController` -- GPU 调试层支持
+- `GraphicsDriverEnableAngleAsSystemDriverController` -- 使用 ANGLE 作为系统 GPU 驱动程序
+- `VerifyAppsOverUsbPreferenceController` -- 验证侧载应用
+- `ArtVerifierPreferenceController` -- ART 字节码验证
 
-#### Security and Boot
-- `OemUnlockPreferenceController` -- Enable OEM bootloader unlocking
-- `Enable16kPagesPreferenceController` -- Enable 16K page size (experimental)
-- `LocalBackupPasswordPreferenceController` -- Desktop backup password
+#### 显示与渲染
+- `PictureColorModePreferenceController` -- 宽色域
+- `WebViewAppPreferenceController` -- 选择 WebView 实现
+- `WebViewDevUiPreferenceController` -- WebView 开发者工具
+- `CoolColorTemperaturePreferenceController` -- 冷色温
+- `ForcePeakRefreshRatePreferenceController` -- 强制最高刷新率
+- `ShowTapsPreferenceController` -- 屏幕触摸的视觉反馈
+- `PointerLocationPreferenceController` -- 指针坐标叠加显示
+- `ShowKeyPressesPreferenceController` -- 按键的视觉反馈
+- `TouchpadVisualizerPreferenceController` -- 触控板输入可视化工具
+- `ShowSurfaceUpdatesPreferenceController` -- 表面更新时闪烁
+- `ShowLayoutBoundsPreferenceController` -- 绘制布局边界
+- `ShowHdrSdrRatioPreferenceController` -- 显示 HDR/SDR 亮度比率
+- `ShowRefreshRatePreferenceController` -- 当前刷新率叠加显示
+- `RtlLayoutPreferenceController` -- 强制 RTL 布局方向
+- `EmulateDisplayCutoutPreferenceController` -- 模拟显示屏挖孔
+- `TransparentNavigationBarPreferenceController` -- 透明导航栏
+- `SecondaryDisplayPreferenceController` -- 模拟辅助显示屏
 
-#### Debug Tools
-- `AdbPreferenceController` -- USB debugging
-- `ClearAdbKeysPreferenceController` -- Revoke USB debug authorisations
-- `AdbWirelessDebuggingPreferenceController` -- Wireless debugging (ADB over Wi-Fi)
-- `AdbAuthorizationTimeoutPreferenceController` -- ADB auth timeout
-- `LocalTerminalPreferenceController` -- Enable local terminal app
-- `LinuxTerminalPreferenceController` -- Linux terminal (Crostini-style)
-- `BugReportInPowerPreferenceController` -- Bug report in power menu
-- `MockLocationAppPreferenceController` -- Mock location provider
-- `MockModemPreferenceController` -- Mock modem for telephony testing
-- `DebugViewAttributesPreferenceController` -- View attribute inspection
-- `SelectDebugAppPreferenceController` -- Select app to debug
-- `WaitForDebuggerPreferenceController` -- Wait for debugger attach
-- `EnableGpuDebugLayersPreferenceController` -- GPU debug layer support
-- `GraphicsDriverEnableAngleAsSystemDriverController` -- Use ANGLE as system GPU driver
-- `VerifyAppsOverUsbPreferenceController` -- Verify sideloaded apps
-- `ArtVerifierPreferenceController` -- ART bytecode verification
+#### 动画
+- `WindowAnimationScalePreferenceController` -- 窗口动画速度
+- `TransitionAnimationScalePreferenceController` -- 活动过渡速度
+- `AnimatorDurationScalePreferenceController` -- 动画器持续时间倍率
 
-#### Display and Rendering
-- `PictureColorModePreferenceController` -- Wide colour gamut
-- `WebViewAppPreferenceController` -- Choose WebView implementation
-- `WebViewDevUiPreferenceController` -- WebView developer tools
-- `CoolColorTemperaturePreferenceController` -- Cool colour temperature
-- `ForcePeakRefreshRatePreferenceController` -- Force highest refresh rate
-- `ShowTapsPreferenceController` -- Visual feedback for screen taps
-- `PointerLocationPreferenceController` -- Overlay with pointer coordinates
-- `ShowKeyPressesPreferenceController` -- Visual feedback for key presses
-- `TouchpadVisualizerPreferenceController` -- Touchpad input visualizer
-- `ShowSurfaceUpdatesPreferenceController` -- Flash on surface update
-- `ShowLayoutBoundsPreferenceController` -- Draw layout bounds
-- `ShowHdrSdrRatioPreferenceController` -- Show HDR/SDR brightness ratio
-- `ShowRefreshRatePreferenceController` -- Overlay with current refresh rate
-- `RtlLayoutPreferenceController` -- Force RTL layout direction
-- `EmulateDisplayCutoutPreferenceController` -- Simulated display cutout
-- `TransparentNavigationBarPreferenceController` -- Transparent nav bar
-- `SecondaryDisplayPreferenceController` -- Simulated secondary display
+#### GPU 分析
+- `GpuViewUpdatesPreferenceController` -- GPU 绘制时闪烁视图
+- `HardwareLayersUpdatesPreferenceController` -- 闪烁硬件层
+- `DebugGpuOverdrawPreferenceController` -- 用颜色代码标记过度绘制区域
+- `DebugNonRectClipOperationsPreferenceController` -- 非矩形裁剪调试
+- `ForceDarkPreferenceController` -- 对所有应用强制深色模式
+- `EnableBlursPreferenceController` -- 窗口模糊效果
+- `ForceMSAAPreferenceController` -- 强制 4x MSAA 抗锯齿
+- `HardwareOverlaysPreferenceController` -- 禁用硬件叠加层
+- `SimulateColorSpacePreferenceController` -- 色盲模拟
+- `ProfileGpuRenderingPreferenceController` -- GPU 渲染柱状图分析
+- `GameDefaultFrameRatePreferenceController` -- 默认游戏帧率
 
-#### Animation
-- `WindowAnimationScalePreferenceController` -- Window animation speed
-- `TransitionAnimationScalePreferenceController` -- Activity transition speed
-- `AnimatorDurationScalePreferenceController` -- Animator duration multiplier
+#### 网络
+- `WifiDisplayCertificationPreferenceController` -- Wi-Fi Display 认证模式
+- `WifiVerboseLoggingPreferenceController` -- 详细 Wi-Fi 日志记录
+- `WifiScanThrottlingPreferenceController` -- Wi-Fi 扫描限流
+- `WifiNonPersistentMacRandomizationPreferenceController` -- 非持久 MAC
+- `MobileDataAlwaysOnPreferenceController` -- 保持移动数据活跃
+- `TetheringHardwareAccelPreferenceController` -- 网络共享硬件加速
+- `IngressRateLimitPreferenceController` -- 网络入口速率限制
 
-#### GPU Profiling
-- `GpuViewUpdatesPreferenceController` -- Flash views on GPU draw
-- `HardwareLayersUpdatesPreferenceController` -- Flash hardware layers
-- `DebugGpuOverdrawPreferenceController` -- Colour-code overdraw regions
-- `DebugNonRectClipOperationsPreferenceController` -- Non-rect clip debugging
-- `ForceDarkPreferenceController` -- Force dark mode on all apps
-- `EnableBlursPreferenceController` -- Window blur effects
-- `ForceMSAAPreferenceController` -- Force 4x MSAA anti-aliasing
-- `HardwareOverlaysPreferenceController` -- Disable HW overlays
-- `SimulateColorSpacePreferenceController` -- Colour blindness simulation
-- `ProfileGpuRenderingPreferenceController` -- Profile GPU rendering bars
-- `GameDefaultFrameRatePreferenceController` -- Default game frame rate
-
-#### Networking
-- `WifiDisplayCertificationPreferenceController` -- Wi-Fi Display certification mode
-- `WifiVerboseLoggingPreferenceController` -- Verbose Wi-Fi logging
-- `WifiScanThrottlingPreferenceController` -- Wi-Fi scan throttling
-- `WifiNonPersistentMacRandomizationPreferenceController` -- Non-persistent MAC
-- `MobileDataAlwaysOnPreferenceController` -- Keep mobile data active
-- `TetheringHardwareAccelPreferenceController` -- Tethering HW acceleration
-- `IngressRateLimitPreferenceController` -- Network ingress rate limiting
-
-#### Bluetooth
-- `BluetoothDeviceNoNamePreferenceController` -- Show nameless devices
-- `BluetoothAbsoluteVolumePreferenceController` -- Disable absolute volume
-- `BluetoothAvrcpVersionPreferenceController` -- AVRCP version
-- `BluetoothMapVersionPreferenceController` -- MAP version
-- `BluetoothLeAudioPreferenceController` -- LE Audio feature toggle
-- `BluetoothLeAudioModePreferenceController` -- LE Audio mode
-- `BluetoothLeAudioDeviceDetailsPreferenceController` -- LE device info
-- `BluetoothLeAudioAllowListPreferenceController` -- LE allowlist
-- `BluetoothA2dpHwOffloadPreferenceController` -- Disable A2DP HW offload
-- `BluetoothLeAudioHwOffloadPreferenceController` -- Disable LE audio HW offload
-- `BluetoothMaxConnectedAudioDevicesPreferenceController` -- Max connected devices
-- `BluetoothSnoopLogPreferenceController` -- HCI snoop log
-- `BluetoothSnoopLogFilterProfileMapPreferenceController` -- Snoop log MAP filter
-- `BluetoothSnoopLogFilterProfilePbapPreferenceController` -- Snoop log PBAP filter
-- `BluetoothCodecListPreferenceController` -- Audio codec selection
-- `BluetoothSampleRateDialogPreferenceController` -- Audio sample rate
-- `BluetoothBitPerSampleDialogPreferenceController` -- Audio bit depth
-- `BluetoothQualityDialogPreferenceController` -- Audio quality
-- `BluetoothChannelModeDialogPreferenceController` -- Audio channel mode
-- `BluetoothHDAudioPreferenceController` -- HD Audio toggle
-- `BluetoothStackLogPreferenceController` -- Bluetooth stack log level
+#### 蓝牙
+- `BluetoothDeviceNoNamePreferenceController` -- 显示无名称设备
+- `BluetoothAbsoluteVolumePreferenceController` -- 禁用绝对音量
+- `BluetoothAvrcpVersionPreferenceController` -- AVRCP 版本
+- `BluetoothMapVersionPreferenceController` -- MAP 版本
+- `BluetoothLeAudioPreferenceController` -- LE Audio 功能开关
+- `BluetoothLeAudioModePreferenceController` -- LE Audio 模式
+- `BluetoothLeAudioDeviceDetailsPreferenceController` -- LE 设备信息
+- `BluetoothLeAudioAllowListPreferenceController` -- LE 白名单
+- `BluetoothA2dpHwOffloadPreferenceController` -- 禁用 A2DP 硬件卸载
+- `BluetoothLeAudioHwOffloadPreferenceController` -- 禁用 LE Audio 硬件卸载
+- `BluetoothMaxConnectedAudioDevicesPreferenceController` -- 最大连接设备数
+- `BluetoothSnoopLogPreferenceController` -- HCI 嗅探日志
+- `BluetoothSnoopLogFilterProfileMapPreferenceController` -- 嗅探日志 MAP 筛选器
+- `BluetoothSnoopLogFilterProfilePbapPreferenceController` -- 嗅探日志 PBAP 筛选器
+- `BluetoothCodecListPreferenceController` -- 音频编解码器选择
+- `BluetoothSampleRateDialogPreferenceController` -- 音频采样率
+- `BluetoothBitPerSampleDialogPreferenceController` -- 音频位深度
+- `BluetoothQualityDialogPreferenceController` -- 音频质量
+- `BluetoothChannelModeDialogPreferenceController` -- 音频声道模式
+- `BluetoothHDAudioPreferenceController` -- HD Audio 开关
+- `BluetoothStackLogPreferenceController` -- 蓝牙协议栈日志级别
 
 #### NFC
-- `NfcSnoopLogPreferenceController` -- NFC HCI snoop log
-- `NfcVerboseVendorLogPreferenceController` -- Verbose NFC vendor log
+- `NfcSnoopLogPreferenceController` -- NFC HCI 嗅探日志
+- `NfcVerboseVendorLogPreferenceController` -- 详细 NFC 供应商日志
 
-#### Audio
-- `UsbAudioRoutingPreferenceController` -- Disable USB audio routing
+#### 音频
+- `UsbAudioRoutingPreferenceController` -- 禁用 USB 音频路由
 
-#### Process Management
-- `StayAwakePreferenceController` -- Screen stays on while charging
-- `StrictModePreferenceController` -- StrictMode flash on violation
-- `KeepActivitiesPreferenceController` -- Destroy activities on leave
-- `BackgroundProcessLimitPreferenceController` -- Background process limit
-- `CachedAppsFreezerPreferenceController` -- Freeze cached apps
-- `ShowFirstCrashDialogPreferenceController` -- Show crash dialog on first crash
-- `AppsNotRespondingPreferenceController` -- Show ANR dialog for background apps
-- `NotificationChannelWarningsPreferenceController` -- Channel warning toasts
-- `PhantomProcessPreferenceController` -- Phantom process monitoring
+#### 进程管理
+- `StayAwakePreferenceController` -- 充电时屏幕常亮
+- `StrictModePreferenceController` -- 违规时 StrictMode 闪烁
+- `KeepActivitiesPreferenceController` -- 离开时销毁活动
+- `BackgroundProcessLimitPreferenceController` -- 后台进程限制
+- `CachedAppsFreezerPreferenceController` -- 冻结缓存应用
+- `ShowFirstCrashDialogPreferenceController` -- 首次崩溃时显示崩溃对话框
+- `AppsNotRespondingPreferenceController` -- 显示后台应用的 ANR 对话框
+- `NotificationChannelWarningsPreferenceController` -- 频道警告提示
+- `PhantomProcessPreferenceController` -- 幽灵进程监控
 
-#### Logging
-- `LogdSizePreferenceController` -- Logger buffer sizes (64K - 16M)
-- `LogPersistPreferenceController` -- Persist logs across reboot
-- `EnableVerboseVendorLoggingPreferenceController` -- Vendor verbose logging
-- `PrintVerboseLoggingController` -- Print service verbose logging
+#### 日志记录
+- `LogdSizePreferenceController` -- 日志缓冲区大小（64K - 16M）
+- `LogPersistPreferenceController` -- 重启后持久化日志
+- `EnableVerboseVendorLoggingPreferenceController` -- 供应商详细日志记录
+- `PrintVerboseLoggingController` -- 打印服务详细日志记录
 
-#### Desktop and Windowing
-- `ResizableActivityPreferenceController` -- Force activities resizable
-- `FreeformWindowsPreferenceController` -- Freeform window support
-- `DesktopModePreferenceController` -- Desktop mode
-- `DesktopModeSecondaryDisplayPreferenceController` -- Desktop on secondary display
-- `DesktopExperiencePreferenceController` -- Full desktop experience
-- `NonResizableMultiWindowPreferenceController` -- Non-resizable in multi-window
+#### 桌面与窗口管理
+- `ResizableActivityPreferenceController` -- 强制活动可调整大小
+- `FreeformWindowsPreferenceController` -- 自由形式窗口支持
+- `DesktopModePreferenceController` -- 桌面模式
+- `DesktopModeSecondaryDisplayPreferenceController` -- 辅助显示屏桌面模式
+- `DesktopExperiencePreferenceController` -- 完整桌面体验
+- `NonResizableMultiWindowPreferenceController` -- 多窗口中不可调整大小
 
-#### Miscellaneous
-- `AllowAppsOnExternalPreferenceController` -- Apps on external storage
-- `ShortcutManagerThrottlingPreferenceController` -- Shortcut rate limiting
-- `EnableGnssRawMeasFullTrackingPreferenceController` -- Raw GNSS measurements
-- `DefaultUsbConfigurationPreferenceController` -- Default USB mode
-- `OverlaySettingsPreferenceController` -- Overlay settings
-- `StylusHandwritingPreferenceController` -- Stylus handwriting
-- `ForceEnableNotesRolePreferenceController` -- Force Notes role
-- `GrammaticalGenderPreferenceController` -- Grammatical gender override
-- `SensitiveContentProtectionPreferenceController` -- Content sensitivity
-- `SharedDataPreferenceController` -- Shared storage
-- `DisableAutomaticUpdatesPreferenceController` -- Disable OTA updates
-- `SelectDSUPreferenceController` -- Dynamic System Updates
-- `AutofillCategoryController` -- Autofill settings
-- `AutofillLoggingLevelPreferenceController` -- Autofill debug logging
-- `AutofillResetOptionsPreferenceController` -- Reset autofill state
+#### 其他
+- `AllowAppsOnExternalPreferenceController` -- 外部存储上的应用
+- `ShortcutManagerThrottlingPreferenceController` -- 快捷方式速率限制
+- `EnableGnssRawMeasFullTrackingPreferenceController` -- 原始 GNSS 测量
+- `DefaultUsbConfigurationPreferenceController` -- 默认 USB 模式
+- `OverlaySettingsPreferenceController` -- 叠加层设置
+- `StylusHandwritingPreferenceController` -- 触控笔手写
+- `ForceEnableNotesRolePreferenceController` -- 强制启用记事本角色
+- `GrammaticalGenderPreferenceController` -- 语法性别覆盖
+- `SensitiveContentProtectionPreferenceController` -- 内容敏感性
+- `SharedDataPreferenceController` -- 共享存储
+- `DisableAutomaticUpdatesPreferenceController` -- 禁用 OTA 更新
+- `SelectDSUPreferenceController` -- 动态系统更新
+- `AutofillCategoryController` -- 自动填充设置
+- `AutofillLoggingLevelPreferenceController` -- 自动填充调试日志记录
+- `AutofillResetOptionsPreferenceController` -- 重置自动填充状态
 
-### 50.9.2 Enable/Disable Callbacks
+### 50.9.2 启用/禁用回调
 
-When the master switch is toggled, every controller receives a callback:
+当主开关切换时，每个控制器都会收到一个回调：
 
 ```java
 // DevelopmentSettingsDashboardFragment.java
@@ -2079,48 +1837,39 @@ private void disableDeveloperOptions() {
 }
 ```
 
-The `SystemPropPoker.blockPokes()` / `unblockPokes()` / `poke()` sequence
-ensures that system property changes are batched and all services are notified
-exactly once.
+`SystemPropPoker.blockPokes()` / `unblockPokes()` / `poke()` 序列确保系统属性更改被批量处理，并且所有服务都恰好被通知一次。
+## 50.10 深入探究：SettingsProvider 内部原理
 
----
+### 50.10.1 SettingsState 与 XML 持久化
 
-## 50.10 Deep Dive: SettingsProvider Internals
+每个命名空间（system、secure、global）均由一个 `SettingsState` 对象支持，该对象负责内存缓存和 XML 持久化。
 
-### 50.10.1 SettingsState and XML Persistence
+**源文件**：`frameworks/base/packages/SettingsProvider/src/com/android/providers/settings/SettingsState.java`
 
-Each namespace (system, secure, global) is backed by a `SettingsState` object
-that handles in-memory caching and XML persistence.
+关键特性：
 
-**Source file**: `frameworks/base/packages/SettingsProvider/src/com/android/providers/settings/SettingsState.java`
+- 设置项以 `ArrayMap<String, Setting>` 的形式存储，用于快速键值查找。
+- 写入操作会被批量处理并通过 `Handler` 消息异步持久化。
+- XML 文件采用带版本号的格式，支持默认值。
+- 通过后备拷贝机制创建 `.bak` 文件用于崩溃恢复。
 
-Key characteristics:
+### 50.10.2 设置项键与类型
 
-- Settings are stored as an `ArrayMap<String, Setting>` for fast key lookup
-- Writes are batched and persisted asynchronously via a `Handler` message
-- The XML file uses a versioned format with support for default values
-- A fallback copy mechanism creates `.bak` files for crash recovery
+每个设置条目内部包含以下字段：
 
-### 50.10.2 Setting Keys and Types
-
-Each setting entry internally contains:
-
-| Field | Description |
+| 字段 | 描述 |
 |-------|-------------|
-| `name` | The setting key (e.g., "screen_brightness") |
-| `value` | The current value as a string |
-| `defaultValue` | The default value (used for reset operations) |
-| `packageName` | The package that last wrote this setting |
-| `tag` | Optional tag for selective reset |
-| `defaultSystemSet` | Whether this was set by the system (not user-modified) |
-| `id` | Auto-incrementing generation ID for change tracking |
+| `name` | 设置项键（例如 "screen_brightness"） |
+| `value` | 当前值（字符串形式） |
+| `defaultValue` | 默认值（用于重置操作） |
+| `packageName` | 最后写入此设置项的包名 |
+| `tag` | 可选标签，用于选择性重置 |
+| `defaultSystemSet` | 是否由系统设置（而非用户修改） |
+| `id` | 自增的变更跟踪代次 ID |
 
-### 50.10.3 Generation Tracking
+### 50.10.3 代次跟踪
 
-The SettingsProvider uses a generation-tracking mechanism for efficient
-change detection.  Each `SettingsState` maintains a `currentGeneration` counter
-that increments on every write.  Clients can pass a generation number with their
-read request, and the provider returns whether the data has changed:
+SettingsProvider 使用代次跟踪机制实现高效的变更检测。每个 `SettingsState` 维护一个 `currentGeneration` 计数器，每次写入时递增。客户端可以在读取请求时传入代次号，提供者会返回数据是否已变更：
 
 ```java
 // In the call() method
@@ -2128,76 +1877,58 @@ return packageValueForCallResult(SETTINGS_TYPE_GLOBAL, name, requestingUserId,
         Context.DEVICE_ID_DEFAULT, setting, isTrackingGeneration(args));
 ```
 
-The `Settings` framework class uses this on the client side to maintain a
-local cache.  If the generation has not changed, the cached value is used
-without IPC -- making settings reads extremely fast.
+客户端侧的 `Settings` 框架类利用此机制维护本地缓存。如果代次未变更，则直接使用缓存值而无需 IPC——这使得设置项读取速度极快。
 
-### 50.10.4 Broadcast Notifications
+### 50.10.4 广播通知
 
-Beyond `ContentObserver`, certain settings changes trigger system-wide
-broadcasts.  For example, changing `AIRPLANE_MODE_ON` triggers an
-`ACTION_AIRPLANE_MODE_CHANGED` broadcast that all interested apps receive.
+除 `ContentObserver` 之外，某些设置项的变更会触发系统级广播。例如，更改 `AIRPLANE_MODE_ON` 会触发 `ACTION_AIRPLANE_MODE_CHANGED` 广播，所有感兴趣的应用程序都会收到。
 
-### 50.10.5 Permission Model
+### 50.10.5 权限模型
 
-| Namespace | Read | Write |
+| 命名空间 | 读取 | 写入 |
 |-----------|------|-------|
-| `Settings.System` | All apps | `WRITE_SETTINGS` (dangerous permission, requires user grant) |
-| `Settings.Secure` | All apps (public keys only) | Signature-level or `WRITE_SECURE_SETTINGS` |
-| `Settings.Global` | All apps (public keys only) | Signature-level or `WRITE_SECURE_SETTINGS` |
-| `DeviceConfig` | System apps | `WRITE_DEVICE_CONFIG` (signature) |
+| `Settings.System` | 所有应用 | `WRITE_SETTINGS`（危险权限，需用户授权） |
+| `Settings.Secure` | 所有应用（仅公开键） | 签名级别或 `WRITE_SECURE_SETTINGS` |
+| `Settings.Global` | 所有应用（仅公开键） | 签名级别或 `WRITE_SECURE_SETTINGS` |
+| `DeviceConfig` | 系统应用 | `WRITE_DEVICE_CONFIG`（签名） |
 
-Starting from Android S, read access to non-public settings is restricted.
-The provider maintains `sReadableSecureSettings`, `sReadableSystemSettings`,
-and `sReadableGlobalSettings` sets that define which keys are publicly
-readable.
+从 Android S 开始，对非公开设置项的读取访问受到限制。提供者维护了 `sReadableSecureSettings`、`sReadableSystemSettings` 和 `sReadableGlobalSettings` 集合，用于定义哪些键是公开可读的。
 
-### 50.10.6 Setting Limits for Third-Party Apps
+### 50.10.6 第三方应用的设置项限制
 
-To prevent abuse, the provider limits how many custom settings third-party
-apps can add to `Settings.System`:
+为防止滥用，提供者限制了第三方应用可以向 `Settings.System` 添加的自定义设置项数量：
 
-- Apps targeting API 22 (Lollipop MR1) or lower receive a warning when
-  adding custom settings
+- 针对 API 22（Lollipop MR1）及更低版本的应用在添加自定义设置项时会收到警告。
+- 针对 API 23 及更高版本的应用禁止添加自定义系统设置项。
 
-- Apps targeting API 23+ are prohibited from adding custom system settings
-
-When a package is uninstalled, all settings it added are automatically deleted.
+当某个包被卸载时，该包添加的所有设置项会被自动删除。
 
 ---
+## 50.11 深入解析：FeatureFactory 扩展点
 
-## 50.11 Deep Dive: The FeatureFactory Extension Point
+### 50.11.1 架构
 
-### 50.11.1 Architecture
+`FeatureFactory` 是「设置(Settings)」应用的主要原始设备制造商(OEM)扩展机制。它是一个抽象的 Kotlin 类，为每个子系统（仪表盘、搜索、指标、安全等）公开了一个提供者(provider)：
 
-The `FeatureFactory` is the primary OEM extension mechanism for the Settings
-app.  It is an abstract Kotlin class exposing a provider for each subsystem
-(dashboard, search, metrics, security, and so on):
+**源文件**：`packages/apps/Settings/src/com/android/settings/overlay/FeatureFactory.kt`
 
-**Source file**: `packages/apps/Settings/src/com/android/settings/overlay/FeatureFactory.kt`
+OEM 通过继承应用程序并让 `getFeatureFactory()` 返回自定义的 `FeatureFactory` 来重写它——不涉及资源字符串或反射（参见 50.11.3）。
 
-OEMs override it by subclassing the application and returning a custom
-`FeatureFactory` from `getFeatureFactory()` -- there is no resource string or
-reflection involved (see 50.11.3).
+### 50.11.2 可用提供者
 
-### 50.11.2 Available Providers
+| 提供者接口(Provider Interface) | 默认实现(Default Implementation) | OEM 可自定义(OEM Can Customise) |
+|-------------------------------|----------------------------------|--------------------------------|
+| `DashboardFeatureProvider` | `DashboardFeatureProviderImpl` | 磁贴绑定、图标样式 |
+| `SearchFeatureProvider` | `SearchFeatureProviderImpl` | 搜索智能集成 |
+| `MetricsFeatureProvider` | `MetricsFeatureProviderImpl` | 分析/日志后端 |
+| `SupportFeatureProvider` | (null) | 帮助与反馈集成 |
+| `SecurityFeatureProvider` | `SecurityFeatureProviderImpl` | 安全设置自定义 |
+| `EnterprisePrivacyFeatureProvider` | `EnterprisePrivacyFeatureProviderImpl` | 移动设备管理(MDM)控制 |
+| `AccountFeatureProvider` | `AccountFeatureProviderImpl` | 账户管理 |
 
-| Provider Interface | Default Implementation | OEM Can Customise |
-|-------------------|----------------------|-------------------|
-| `DashboardFeatureProvider` | `DashboardFeatureProviderImpl` | Tile binding, icon styling |
-| `SearchFeatureProvider` | `SearchFeatureProviderImpl` | Search intelligence integration |
-| `MetricsFeatureProvider` | `MetricsFeatureProviderImpl` | Analytics/logging backend |
-| `SupportFeatureProvider` | (null) | Help & feedback integration |
-| `SecurityFeatureProvider` | `SecurityFeatureProviderImpl` | Security settings customisation |
-| `EnterprisePrivacyFeatureProvider` | `EnterprisePrivacyFeatureProviderImpl` | MDM controls |
-| `AccountFeatureProvider` | `AccountFeatureProviderImpl` | Account management |
+### 50.11.3 工厂如何加载
 
-### 50.11.3 How the Factory is Loaded
-
-There is no reflection and no `config_featureFactory` resource. `FeatureFactory`
-is an abstract Kotlin class whose companion object holds the singleton and a
-`setFactory` setter; `SettingsApplication` installs the concrete factory in
-`attachBaseContext`:
+不存在反射，也不存在 `config_featureFactory` 资源。`FeatureFactory` 是一个抽象的 Kotlin 类，其伴生对象(companion object)持有单例(singleton)和 `setFactory` 设置器；`SettingsApplication` 在 `attachBaseContext` 中安装具体的工厂：
 
 ```kotlin
 // overlay/FeatureFactory.kt
@@ -2234,29 +1965,20 @@ protected FeatureFactory getFeatureFactory() {
 }
 ```
 
-To customise Settings, an OEM subclasses `SettingsApplication` and overrides
-`getFeatureFactory()` to return its own `FeatureFactoryImpl` subclass; the
-chosen instance is what `FeatureFactory.getFeatureFactory()` returns everywhere
-else in the app.
+要自定义设置(Settings)，OEM 需继承 `SettingsApplication` 并重写 `getFeatureFactory()`，以返回其自己的 `FeatureFactoryImpl` 子类；所选实例即为应用内其他地方 `FeatureFactory.getFeatureFactory()` 返回的内容。
+## 50.12 深入探讨：Slices 集成
 
----
+### 50.12.1 设置 Slices
 
-## 50.12 Deep Dive: Slices Integration
+设置将单个偏好项以 Android **Slices**（片段）的形式暴露出来——这是一种可嵌入其他应用（如 Google 应用或快捷设置）的远程 UI 片段。
 
-### 50.12.1 Settings Slices
-
-Settings exposes individual preferences as Android **Slices** -- remote
-UI snippets that can be embedded in other apps (like the Google app or
-Quick Settings).
-
-The `SettingsSliceProvider` (in `packages/apps/Settings/src/com/android/settings/slices/`)
-maps preference keys to Slice URIs:
+`SettingsSliceProvider`（位于 `packages/apps/Settings/src/com/android/settings/slices/`）将偏好项键映射到片段 URI：
 
 ```
 content://com.android.settings.slices/action/<preference_key>
 ```
 
-Each `BasePreferenceController` can declare its slice type:
+每个 `BasePreferenceController` 可以声明其片段类型：
 
 ```java
 // BasePreferenceController.java
@@ -2271,30 +1993,25 @@ public Uri getSliceUri() {
 }
 ```
 
-### 50.12.2 Slice Types
+### 50.12.2 片段类型
 
-| Type | Behaviour |
+| 类型 | 行为 |
 |------|-----------|
-| `INTENT` | Clicking the slice opens the settings page |
-| `SWITCH` | The slice contains an inline toggle switch |
-| `SLIDER` | The slice contains an inline slider |
+| `INTENT` | 点击片段会打开设置页面 |
+| `SWITCH` | 片段包含内联开关按钮 |
+| `SLIDER` | 片段包含内联滑块 |
+## 50.13 深入探讨：AndroidManifest
 
----
+### 50.13.1 规模与权限
 
-## 50.13 Deep Dive: The AndroidManifest
+设置应用的 `AndroidManifest.xml` 是 AOSP 中最大的清单文件之一，超过 6000 行。它声明了：
 
-### 50.13.1 Scale and Permissions
+- 150 多个 Activity（每个设置页面一个）
+- 多个内容提供者（搜索、切片、生物识别）
+- 服务（转储服务、设置服务）
+- 广播接收器（启动、语言区域更改、软件包更改）
 
-The Settings app `AndroidManifest.xml` is one of the largest manifest files in
-AOSP at over 6,000 lines.  It declares:
-
-- Over 150 activities (one per settings page)
-- Multiple content providers (search, slices, biometrics)
-- Services (dump service, settings service)
-- Broadcast receivers (boot, locale change, package change)
-
-The app runs with `android.uid.system` shared UID, giving it system-level
-access:
+该应用以 `android.uid.system` 共享 UID 运行，从而获得系统级访问权限：
 
 ```xml
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -2303,7 +2020,7 @@ access:
     android:sharedUserId="android.uid.system">
 ```
 
-It declares an extensive set of permissions including:
+它声明了一组广泛的权限，包括：
 
 ```xml
 <uses-permission android:name="android.permission.WRITE_SETTINGS" />
@@ -2318,10 +2035,9 @@ It declares an extensive set of permissions including:
 <uses-permission android:name="android.permission.MANAGE_USERS" />
 ```
 
-### 50.13.2 Activity Declaration Pattern
+### 50.13.2 Activity 声明模式
 
-Each settings page activity is declared with metadata that maps it to a
-fragment and a highlight menu key:
+每个设置页面的 Activity 都通过元数据声明，将其映射到一个 Fragment 和一个高亮菜单键：
 
 ```xml
 <activity
@@ -2341,18 +2057,15 @@ fragment and a highlight menu key:
 </activity>
 ```
 
-This pattern means that:
+这种模式意味着：
 
-- External apps can launch `android.settings.APPLICATION_DEVELOPMENT_SETTINGS`
-- `SettingsActivity` reads the `FRAGMENT_CLASS` metadata to know which
-  fragment to display
+- 外部应用可以启动 `android.settings.APPLICATION_DEVELOPMENT_SETTINGS`
+- `SettingsActivity` 读取 `FRAGMENT_CLASS` 元数据以了解应显示哪个 Fragment
+- `HIGHLIGHT_MENU_KEY` 告知双面板布局应高亮哪个主页面磁贴
 
-- The `HIGHLIGHT_MENU_KEY` tells the two-pane layout which homepage tile
-  to highlight
+### 50.13.3 清单中的磁贴注入
 
-### 50.13.3 Tile Injection in Manifest
-
-The Settings app also injects its own tiles into dashboard categories:
+设置应用还将其自身的磁贴注入到仪表板分类中：
 
 ```xml
 <activity
@@ -2367,49 +2080,32 @@ The Settings app also injects its own tiles into dashboard categories:
 </activity>
 ```
 
-The `order` metadata controls the position within the category.
+`order` 元数据控制该分类中的位置。
+## 50.14 深入探讨：Catalyst / 设置页面架构（SPA）
 
----
+### 50.14.1 Catalyst 迁移
 
-## 50.14 Deep Dive: Catalyst / Settings Page Architecture (SPA)
+AOSP 正在将设置页面从传统的 `DashboardFragment` + XML 方式迁移到一种名为 **Catalyst** 的声明式架构。Catalyst 是早期基于 Compose 的 SPA（Settings Page Architecture）的继任者；两者目前仍并存于系统中，但在 Android 17 中，Catalyst 是主动迁移的目标。该迁移由 `com.android.settings.flags.catalyst`（在 `SettingsApplication.onCreate()` 中检查的主开关）和一个滚动的每季度标志（如 `catalystMigration26q2`）控制，因此只有当某个屏幕的功能标志启用时，该屏幕才会通过 Catalyst 渲染。
 
-### 50.14.1 The Catalyst Migration
+与将屏幕声明为 XML `PreferenceScreen` 加上一组命令式 `BasePreferenceController` 子类不同，Catalyst 将屏幕声明为一个带有 `@ProvidePreferenceScreen` 注解的单个 Kotlin 类，该类 *描述* 其偏好设置层次结构，并为其所需的行为（可用性、摘要、索引、生命周期）实现小型提供者接口。到 Android 17 时，整个代码树中大约有 230 个这样的 `*Screen.kt` 类。该模型带来了以下好处：
 
-AOSP is migrating Settings pages off the traditional `DashboardFragment` + XML
-approach onto a declarative architecture called **Catalyst**.  Catalyst is the
-successor to the earlier Compose-based SPA (Settings Page Architecture); both
-still ship, but in Android 17 Catalyst is where the active migration happens.
-The migration is gated by `com.android.settings.flags.catalyst` (the master
-switch checked in `SettingsApplication.onCreate()`) and a rolling per-quarter
-flag such as `catalystMigration26q2`, so a given screen renders through Catalyst
-only when its own feature flag is enabled.
+- 类型安全的偏好定义，取代了字符串键控的 XML
+- 用于 UI、搜索索引和 AppFunctions「设备状态」界面（§50.14.8）的单一声明式事实来源
+- 通过 Kotlin DSL 以编程方式组合偏好设置
+- 按屏幕的功能标志门控和增量式混合模式迁移
 
-Instead of declaring a screen as an XML `PreferenceScreen` plus a set of
-imperative `BasePreferenceController` subclasses, Catalyst declares the screen as
-a single Kotlin class annotated with `@ProvidePreferenceScreen` that *describes*
-its preference hierarchy and implements small provider interfaces for the
-behaviours it needs (availability, summary, indexing, lifecycle).  By Android 17
-roughly 230 of these `*Screen.kt` classes exist across the tree.  The model buys:
+**关键源文件**：
 
-- Type-safe preference definitions instead of string-keyed XML
-- A single declarative source of truth for UI, search index, and the
-  AppFunctions "device state" surface (§50.14.8)
-- Programmatic preference composition via a Kotlin DSL
-- Per-screen feature-flag gating and incremental, hybrid-mode migration
-
-**Key source files**:
-
-| File | Role |
+| 文件 | 作用 |
 |------|------|
-| `packages/apps/Settings/src/com/android/settings/CatalystSettingsActivity.kt` | Activity + fragment that host a Catalyst screen |
+| `packages/apps/Settings/src/com/android/settings/CatalystSettingsActivity.kt` | 托管 Catalyst 屏幕的 Activity + Fragment |
 | `frameworks/base/packages/SettingsLib/Metadata/src/com/android/settingslib/metadata/Annotations.kt` | `@ProvidePreferenceScreen` / `@ProvidePreferenceScreenOptions` |
-| `frameworks/base/packages/SettingsLib/Metadata/src/com/android/settingslib/metadata/PreferenceScreenRegistry.kt` | Runtime registry of screen factories |
-| `frameworks/base/packages/SettingsLib/Metadata/processor/` | Annotation processor that generates the collector |
+| `frameworks/base/packages/SettingsLib/Metadata/src/com/android/settingslib/metadata/PreferenceScreenRegistry.kt` | 屏幕工厂的运行时注册表 |
+| `frameworks/base/packages/SettingsLib/Metadata/processor/` | 生成收集器的注解处理器 |
 
 ### 50.14.2 CatalystSettingsActivity
 
-The `CatalystSettingsActivity` is a Kotlin class that extends
-`SettingsActivity` with support for binding to a preference screen by key:
+`CatalystSettingsActivity` 是一个 Kotlin 类，扩展了 `SettingsActivity`，增加了按键绑定到偏好设置屏幕的能力：
 
 ```kotlin
 // CatalystSettingsActivity.kt
@@ -2433,7 +2129,7 @@ constructor(
 }
 ```
 
-Several pages have already been migrated to Catalyst:
+已有几个页面迁移到了 Catalyst：
 
 ```java
 // Settings.java -- Catalyst activities
@@ -2458,11 +2154,7 @@ public static class VibrationSettingsActivity extends CatalystSettingsActivity {
 
 ### 50.14.3 CatalystFragment
 
-`CatalystFragment` deliberately extends `DashboardFragment` rather than the
-plainer `PreferenceFragment` so that injected tiles and preference highlighting
-keep working.  It returns `0` from `getPreferenceScreenResId()` (no XML) and
-builds the screen programmatically from the screen creator resolved out of the
-`PreferenceScreenRegistry`:
+`CatalystFragment` 特意扩展了 `DashboardFragment` 而不是更简单的 `PreferenceFragment`，以便注入的磁贴和偏好设置高亮显示继续正常工作。它从 `getPreferenceScreenResId()` 返回 `0`（无 XML），并通过从 `PreferenceScreenRegistry` 中解析出的屏幕创建器以编程方式构建屏幕：
 
 ```kotlin
 // CatalystSettingsActivity.kt
@@ -2482,14 +2174,9 @@ open class CatalystFragment : DashboardFragment() {
 }
 ```
 
-### 50.14.4 Hybrid Mode
+### 50.14.4 混合模式
 
-A screen rarely flips to Catalyst all at once.  In **hybrid mode** the preference
-hierarchy is still inflated from XML, but the preference *metadata* (titles,
-summaries, indexing) comes from the Catalyst `Screen`.  `DashboardFragment` keys
-this off `isCatalystEnabled()` and, when hybrid, drops any legacy controller
-whose key is already owned by the Catalyst hierarchy so the two layers do not
-both try to drive the same preference:
+屏幕很少一次性完全切换到 Catalyst。在 **混合模式** 中，偏好设置层次结构仍然从 XML 展开，但偏好设置 *元数据*（标题、摘要、索引）来自 Catalyst `Screen`。`DashboardFragment` 通过 `isCatalystEnabled()` 对此进行控制，并且在混合模式下，它会丢弃任何其键已被 Catalyst 层次结构拥有的旧控制器，这样两层就不会同时尝试驱动同一个偏好设置：
 
 ```java
 // DashboardFragment.java
@@ -2507,14 +2194,9 @@ private void removeControllersForHybridMode() {
 }
 ```
 
-### 50.14.5 The Declarative Screen Model
+### 50.14.5 声明式屏幕模型
 
-The defining 17 change is that a screen is now a *data declaration* rather than
-an XML file plus a bag of controllers.  A Catalyst screen is a Kotlin class
-annotated with `@ProvidePreferenceScreen(KEY)` that mixes in the provider
-interfaces it needs.  `DataSaverScreen` is a compact, representative example
-(simplified here -- the real class also overrides `purpose` and `tags(context)`,
-and gates availability through `isIndexable`):
+17 版本的一个决定性变化是，屏幕现在是一个 *数据声明*，而不是一个 XML 文件加上一堆控制器。Catalyst 屏幕是一个带有 `@ProvidePreferenceScreen(KEY)` 注解的 Kotlin 类，它混入了所需的各种提供者接口。`DataSaverScreen` 是一个简洁且具有代表性的示例（此处经过简化——实际类还重写了 `purpose` 和 `tags(context)`，并通过 `isIndexable` 门控可用性）：
 
 ```kotlin
 // datausage/DataSaverScreen.kt
@@ -2549,28 +2231,15 @@ open class DataSaverScreen(context: Context) :
 }
 ```
 
-Several things are worth calling out:
+有几个值得注意的点：
 
-- **`preferenceHierarchy { }`** is a DSL from `settingslib/metadata`; the unary
-  `+` operator adds a child preference to the screen.  Nested groups and child
-  screens compose the same way, so the whole page tree is one expression.
-- **Provider interfaces are opt-in.**  A screen that needs to react to data
-  changes adds `PreferenceLifecycleProvider` and implements `onCreate` /
-  `onStart` / `onResume`, receiving a `PreferenceLifecycleContext` it can use to
-  call `notifyPreferenceChange(key)` and re-render just the affected rows.
-  `PreferenceAvailabilityProvider`, `PreferenceSummaryProvider`, and
-  `PreferenceIndexableProvider` similarly fold what used to be controller methods
-  (`isAvailable`, `getSummary`, search indexing) into the screen class.
-- **`isFlagEnabled()`** is the per-screen migration gate.  Until the flag flips,
-  the legacy XML + controller path renders the page; afterwards Catalyst owns it.
+- **`preferenceHierarchy { }`** 是来自 `settingslib/metadata` 的 DSL；一元 `+` 运算符将子偏好设置添加到屏幕。嵌套组和子屏幕以相同方式组合，因此整个页面树就是一个表达式。
+- **提供者接口是可选加入的。** 需要响应数据变化的屏幕添加 `PreferenceLifecycleProvider` 并实现 `onCreate` / `onStart` / `onResume`，接收一个 `PreferenceLifecycleContext`，它可以用来调用 `notifyPreferenceChange(key)` 并仅重新渲染受影响的行。`PreferenceAvailabilityProvider`、`PreferenceSummaryProvider` 和 `PreferenceIndexableProvider` 同样将原来控制器的方法（`isAvailable`、`getSummary`、搜索索引）折叠到屏幕类中。
+- **`isFlagEnabled()`** 是每个屏幕的迁移门控。在标志翻转之前，传统的 XML + 控制器路径渲染页面；之后则由 Catalyst 接管。
 
-### 50.14.6 From Annotation to Runtime: Processor, Collector, Registry
+### 50.14.6 从注解到运行时：处理器、收集器、注册表
 
-`@ProvidePreferenceScreen` has `SOURCE` retention, so it never reaches the APK as
-metadata.  Instead an annotation processor under
-`frameworks/base/packages/SettingsLib/Metadata/processor/` scans every annotated
-class at build time and generates a *collector* whose name is configured by the
-`@ProvidePreferenceScreenOptions` annotation on `SettingsApplication`:
+`@ProvidePreferenceScreen` 具有 `SOURCE` 保留策略，因此它永远不会作为元数据进入 APK。相反，在 `frameworks/base/packages/SettingsLib/Metadata/processor/` 下的一个注解处理器在构建时扫描所有带注解的类，并生成一个 *收集器*，其名称由 `SettingsApplication` 上的 `@ProvidePreferenceScreenOptions` 注解配置：
 
 ```java
 // SettingsApplication.java
@@ -2579,9 +2248,7 @@ class at build time and generates a *collector* whose name is configured by the
 public class SettingsApplication extends Application {
 ```
 
-At process start, `SettingsApplication.onCreate()` only wires Catalyst up when
-the master flag is on, handing the generated factory map to the global
-`PreferenceScreenRegistry`:
+在进程启动时，`SettingsApplication.onCreate()` 仅当主标志开启时才连接 Catalyst，将生成的工厂映射交给全局的 `PreferenceScreenRegistry`：
 
 ```java
 // SettingsApplication.java
@@ -2594,20 +2261,11 @@ if (Flags.catalyst()) {
 }
 ```
 
-`PreferenceScreenRegistry` (in `settingslib/metadata`) is an `object` singleton
-holding `preferenceScreenMetadataFactories: FixedArrayMap<String,
-PreferenceScreenMetadataFactory>`, keyed by screen key.  When
-`CatalystSettingsActivity` is launched with a `bindingScreenKey`, the fragment
-looks the factory up in the registry, builds the `PreferenceScreenMetadata`, and
-materialises the `preferenceHierarchy` into live `Preference` widgets.  The same
-registry also answers whether a screen is *parameterized* -- screens whose
-content depends on arguments (a specific SIM, app, or account) declare
-`parameterized = true` and expose a `parameters(...)` flow that the registry
-enumerates.
+`PreferenceScreenRegistry`（位于 `settingslib/metadata` 中）是一个 `object` 单例，持有 `preferenceScreenMetadataFactories: FixedArrayMap<String, PreferenceScreenMetadataFactory>`，以屏幕键为键。当使用 `bindingScreenKey` 启动 `CatalystSettingsActivity` 时，Fragment 在注册表中查找工厂，构建 `PreferenceScreenMetadata`，并将 `preferenceHierarchy` 具体化为实时的 `Preference` 小部件。同一个注册表还回答屏幕是否 *参数化* —— 其内容依赖于参数（特定 SIM 卡、应用或帐户）的屏幕声明 `parameterized = true`，并公开一个 `parameters(...)` 流，注册表会对其进行枚举。
 
-This is the end-to-end Catalyst chain:
+这是端到端的 Catalyst 链路：
 
-#### Catalyst screen pipeline from build-time annotation to rendered page
+#### 从构建时注解到渲染页面的 Catalyst 屏幕流水线
 
 ```mermaid
 flowchart TD
@@ -2621,13 +2279,9 @@ flowchart TD
     H --> I["Live Preference widgets<br/>+ search index + AppFunctions metadata"]
 ```
 
-### 50.14.7 Worked Example: The Supervision Dashboard
+### 50.14.7 实例演练：监管仪表盘
 
-Android 17 ships a new top-level **Supervision** dashboard
-(`Settings > Supervision`), built natively on Catalyst, that consolidates
-on-device parental-supervision controls.  The package lives at
-`packages/apps/Settings/src/com/android/settings/supervision/` and the landing
-page is declared by `SupervisionDashboardScreen.kt`:
+Android 17 附带了一个全新的顶层 **监管** 仪表盘（`设置 > 监管`），它原生构建在 Catalyst 之上，整合了设备上的家长监管控制。该软件包位于 `packages/apps/Settings/src/com/android/settings/supervision/`，登录页面由 `SupervisionDashboardScreen.kt` 声明：
 
 ```kotlin
 // supervision/SupervisionDashboardScreen.kt
@@ -2639,62 +2293,28 @@ open class SupervisionDashboardScreen :
     OnRoleHoldersChangedListener {
 ```
 
-The screen pulls together three groups: a primary switch to toggle supervision
-on or off, a list of supervision features (web content filters, app-store
-filters, and features dynamically injected by the device's supervising app), and
-an entry point into PIN management
-(`supervision/credentialmanagement/SupervisionPinManagementScreen.kt`).  It
-talks to the framework through `android.app.supervision.SupervisionManager` and
-watches `RoleManager.ROLE_SUPERVISION` so that when the supervising app changes,
-`onRoleHoldersChanged()` rebuilds the injected feature list.  The whole feature
-is flag-gated: the activity in `AndroidManifest.xml` carries
-`android:featureFlag="android.app.supervision.flags.enable_supervision_settings_screen"`,
-and the screen branches on `Flags.enableSupervisionSettingsUiUpdates()` to choose
-between the older main-switch layout and the newer set-up-PIN flow.  This screen
-is a good template for how a brand-new dashboard is built in the Catalyst era:
-no preference XML, no `DashboardFragment` subclass, just a declarative `Screen`
-class plus a manifest activity that extends `CatalystSettingsActivity`.
+该屏幕整合了三个组：一个用于打开或关闭监管的主开关、一个监管功能列表（网络内容过滤器、应用商店过滤器以及由设备监管应用动态注入的功能），以及一个进入 PIN 管理的入口点（`supervision/credentialmanagement/SupervisionPinManagementScreen.kt`）。它通过 `android.app.supervision.SupervisionManager` 与框架通信，并监听 `RoleManager.ROLE_SUPERVISION`，以便在监管应用更改时，`onRoleHoldersChanged()` 重建注入的功能列表。整个功能由标志门控：`AndroidManifest.xml` 中的 Activity 带有 `android:featureFlag="android.app.supervision.flags.enable_supervision_settings_screen"`，并且屏幕根据 `Flags.enableSupervisionSettingsUiUpdates()` 进行分支，以选择旧的主开关布局或新的设置 PIN 流程。这个屏幕是展示如何在 Catalyst 时代构建全新仪表盘的良好模板：没有偏好设置 XML，没有 `DashboardFragment` 子类，只有一个声明式的 `Screen` 类加上一个扩展 `CatalystSettingsActivity` 的 Manifest Activity。
 
-### 50.14.8 API-First: Exposing Settings to On-Device Agents
+### 50.14.8 API 优先：将设置暴露给设备端代理
 
-The declarative metadata is not only used to draw pixels -- it is the source of
-truth for a new **API-First / AppFunctions** surface that lets on-device agents
-read and drive Settings.  The plumbing lives under
-`packages/apps/Settings/src/com/android/settings/appfunctions/`, where
-"device state" services aggregate every Catalyst screen's metadata, current
-values, and writability into a structured document an agent can query and act on.
+声明式元数据不仅用于绘制像素——它还是新的 **API 优先 / AppFunctions** 界面的事实来源，该界面允许设备端代理读取和驱动设置。相关管道位于 `packages/apps/Settings/src/com/android/settings/appfunctions/` 下，其中「设备状态」服务将每个 Catalyst 屏幕的元数据、当前值和可写性聚合到一个结构化的文档中，代理可以查询并对其执行操作。
 
-Because the screen already declares its title, summary, availability, indexable
-status, and (via `PersistentPreference` / read-write permits in the registry)
-whether a value may be changed by an external caller, the AppFunctions layer can
-expose a setting without any per-setting glue code.  A screen opts a preference
-out by leaving it non-writable; high-sensitivity preferences are reported with
-`writable = false` so agents are told up front they cannot change them.  The
-registry carries `defaultReadPermit` / `defaultWritePermit` (`ReadWritePermit`)
-to set the baseline policy -- read is allowed by default, write is disallowed by
-default -- which the per-preference declarations then refine.
+由于屏幕已经声明了其标题、摘要、可用性、可索引状态，以及（通过 `PersistentPreference` / 注册表中的读写权限）某个值是否可以被外部调用者更改，AppFunctions 层可以在无需任何每设置的粘合代码的情况下暴露一个设置。屏幕通过将偏好设置为不可写来将其排除；高敏感度的偏好设置报告为 `writable = false`，这样代理就会事先知道它们无法更改这些设置。注册表中携带 `defaultReadPermit` / `defaultWritePermit`（`ReadWritePermit`）来设定基线策略——默认允许读取，默认禁止写入——然后每个偏好的声明会对此进行细化。
 
-This is why the Catalyst migration matters beyond UI cleanliness: each migrated
-`*Screen.kt` simultaneously yields a rendered page, a search-index entry, and an
-agent-addressable capability from one declaration.  Chapter 51 picks up the
-AppFunctions and on-device-agent story in depth.
+这就是为什么 Catalyst 迁移的意义超越 UI 整洁性：每个迁移的 `*Screen.kt` 从一个声明同时生成了一个渲染页面、一个搜索索引条目和一个可由代理寻址的能力。第 51 章将深入探讨 AppFunctions 和设备端代理的故事。
+## 50.15 深度解析：测试「设置（Settings）」应用
 
----
+### 50.15.1 测试基础架构
 
-## 50.15 Deep Dive: Testing the Settings App
+「设置（Settings）」应用在 `packages/apps/Settings/tests/` 下提供了一套完整的测试套件：
 
-### 50.15.1 Test Infrastructure
+- **Robolectric 测试**：在主机 JVM 上运行的快速单元测试
+- **Instrumentation 测试**：使用 AndroidX Test 在设备上运行的测试
+- **截图测试**：针对偏好布局的视觉回归测试
 
-The Settings app has a comprehensive test suite under
-`packages/apps/Settings/tests/`:
+### 50.15.2 测试偏好控制器（Preference Controller）
 
-- **Robolectric tests**: Fast unit tests that run on the host JVM
-- **Instrumentation tests**: On-device tests using AndroidX Test
-- **Screenshot tests**: Visual regression tests for preference layouts
-
-### 50.15.2 Testing Preference Controllers
-
-Each `BasePreferenceController` is designed to be independently testable:
+每个 `BasePreferenceController` 都设计为可独立测试：
 
 ```java
 // Example test structure
@@ -2718,10 +2338,9 @@ public class WifiCallingPreferenceControllerTest {
 }
 ```
 
-### 50.15.3 Testing DashboardFragment
+### 50.15.3 测试 DashboardFragment
 
-The `DashboardFragment` provides the `use()` method that makes it easy to
-retrieve and test controllers:
+`DashboardFragment` 提供了 `use()` 方法，可轻松检索和测试控制器：
 
 ```java
 // In a fragment test
@@ -2730,13 +2349,13 @@ AdbPreferenceController controller = fragment.use(AdbPreferenceController.class)
 assertThat(controller).isNotNull();
 ```
 
-### 50.15.4 Testing Search Indexing
+### 50.15.4 测试搜索索引（Search Indexing）
 
-The search system can be validated by checking that:
+搜索系统可通过以下检查来验证：
 
-1. All indexable fragments declare `SEARCH_INDEX_DATA_PROVIDER`
-2. Non-indexable keys match unavailable controllers
-3. XML resources are parseable without errors
+1. 所有可索引的 Fragment 声明了 `SEARCH_INDEX_DATA_PROVIDER`
+2. 不可索引的键（Key）对应了不可用的控制器
+3. XML 资源可无错误解析
 
 ```bash
 # Verify search indexing via adb
@@ -2746,18 +2365,15 @@ adb shell content query \
 ```
 
 ---
+## 50.16 性能考量（Performance Considerations）
 
-## 50.16 Performance Considerations
+### 50.16.1 懒加载控制器初始化（Lazy Controller Initialisation）
 
-### 50.16.1 Lazy Controller Initialisation
+偏好设置控制器（Preference controllers）在 `onAttach()` 期间通过反射（reflection）实例化，对于包含大量控制器的页面（如开发者选项有 100 多个），这一过程可能开销较大。Settings 应用通过以下方式缓解此问题：
 
-Preference controllers are instantiated via reflection during `onAttach()`,
-which can be expensive for pages with many controllers (Developer Options
-has 100+).  The Settings app mitigates this by:
-
-1. Using `AsyncTask` for tile list updates
-2. Implementing `UiBlocker` for controllers that need async data
-3. Using `CountDownLatch` with a 50ms timeout for dynamic tile observers
+1. 使用 `AsyncTask` 更新磁贴列表（tile list）
+2. 为需要异步数据的控制器实现 `UiBlocker`
+3. 对动态磁贴观察者（dynamic tile observers）使用带有 50ms 超时的 `CountDownLatch`
 
 ```java
 // DashboardFragment.java
@@ -2772,10 +2388,9 @@ private void awaitObserverLatch(CountDownLatch latch) {
 }
 ```
 
-### 50.16.2 UI Blocker Pattern
+### 50.16.2 UI 阻塞模式（UI Blocker Pattern）
 
-Some preferences need to wait for asynchronous data before they can determine
-their visibility.  The `UiBlocker` interface marks these controllers:
+某些偏好设置需要等待异步数据才能确定其可见性。`UiBlocker` 接口标记了这些控制器：
 
 ```java
 // BasePreferenceController.java
@@ -2783,21 +2398,15 @@ public interface UiBlocker {
 }
 ```
 
-The `UiBlockerController` in `DashboardFragment` hides all preferences until
-every `UiBlocker` controller has reported completion.  This prevents jarky
-layout changes as preferences appear one by one.
+`DashboardFragment` 中的 `UiBlockerController` 会隐藏所有偏好设置，直到每个 `UiBlocker` 控制器报告完成。这避免了因偏好设置逐个出现而导致的布局抖动（jarky layout changes）。
 
-### 50.16.3 Settings Provider Caching
+### 50.16.3 Settings Provider 缓存（Settings Provider Caching）
 
-The `Settings` framework class maintains a per-process LRU cache of settings
-values.  Combined with generation tracking, most `Settings.System.getInt()`
-calls complete without any IPC.
+`Settings` 框架类维护了一个每个进程（per-process）的 LRU 设置值缓存。结合代际追踪（generation tracking），大多数 `Settings.System.getInt()` 调用无需任何进程间通信（IPC）即可完成。
 
-### 50.16.4 Preference Comparison Callback
+### 50.16.4 偏好设置比较回调（Preference Comparison Callback）
 
-`DashboardFragment` sets a `SimplePreferenceComparisonCallback` on the
-`PreferenceManager` to enable efficient RecyclerView animations when the
-preference list changes:
+`DashboardFragment` 在 `PreferenceManager` 上设置了一个 `SimplePreferenceComparisonCallback`，以便在偏好设置列表发生变化时实现高效的 RecyclerView 动画：
 
 ```java
 // DashboardFragment.java
@@ -2810,37 +2419,30 @@ public void onCreate(Bundle icicle) {
 ```
 
 ---
+## 50.17 深入探讨：用于双窗格布局的活动嵌入（Activity Embedding）
 
-## 50.17 Deep Dive: Activity Embedding for Two-Pane Layout
+### 50.17.1 架构概述
 
-### 50.17.1 Architecture Overview
+在大屏设备（平板电脑、折叠屏手机、ChromeOS）上，设置（Settings）应用会显示一种分屏布局：左侧为首页列表，右侧为所选子页面。这是通过 Jetpack WindowManager 库中的**活动嵌入（Activity Embedding）**实现的。
 
-On large-screen devices (tablets, foldables, ChromeOS), Settings displays a
-split layout: the homepage list on the left and the selected sub-page on the
-right.  This is implemented using **Activity Embedding** from the Jetpack
-WindowManager library.
-
-**Source files**:
+**源文件**：
 
 - `packages/apps/Settings/src/com/android/settings/activityembedding/ActivityEmbeddingUtils.java`
 - `packages/apps/Settings/src/com/android/settings/activityembedding/ActivityEmbeddingRulesController.java`
 
-### 50.17.2 Embedding Detection
+### 50.17.2 嵌入检测
 
-`ActivityEmbeddingUtils.isEmbeddingActivityEnabled()` checks whether the
-device and configuration support two-pane embedding:
+`ActivityEmbeddingUtils.isEmbeddingActivityEnabled()` 检查设备和配置是否支持双窗格嵌入：
 
-- The screen must be wide enough (based on the smallest width)
-- The feature flag must be enabled
-- The device must not be in setup wizard
+- 屏幕必须足够宽（基于最小宽度）
+- 功能标志（feature flag）必须启用
+- 设备不能处于设置向导（setup wizard）模式
 
-This is checked at multiple points: homepage creation, fragment transitions,
-and deep link handling.
+该检查在多个位置进行：首页创建、片段（fragment）跳转以及深层链接（deep link）处理。
 
-### 50.17.3 Split Pair Rules
+### 50.17.3 拆分配对规则
 
-`ActivityEmbeddingRulesController` registers `SplitPairRule` objects that
-define how activities are paired in the split layout:
+`ActivityEmbeddingRulesController` 注册了 `SplitPairRule` 对象，用于定义活动如何在分屏布局中配对：
 
 ```mermaid
 flowchart LR
@@ -2851,18 +2453,16 @@ flowchart LR
     D --> F[Right pane: Sub-page fragment]
 ```
 
-Key rules:
+关键规则：
 
-- Homepage is always the primary (left) activity
-- Any `SubSettings` or `Settings.*Activity` stub becomes the secondary (right)
-- `clearTop` is set so navigating to a new sub-page replaces the right pane
-- `finishSecondaryWithPrimary=true` so closing the homepage closes everything
+- 首页始终是主（左侧）活动
+- 任何 `SubSettings` 或 `Settings.*Activity` stub 都会成为辅助（右侧）活动
+- 设置了 `clearTop`，以便导航到新子页面时替换右侧窗格
+- `finishSecondaryWithPrimary=true`，这样关闭首页时会同时关闭所有页面
 
-### 50.17.4 Deep Link Handling in Two-Pane Mode
+### 50.17.4 双窗格模式下的深层链接处理
 
-When Settings receives a deep link intent (e.g., from a notification or
-another app), `SettingsActivity.shouldShowMultiPaneDeepLink()` determines
-whether to show it in two-pane mode:
+当设置接收到深层链接 intent（例如来自通知或其他应用）时，`SettingsActivity.shouldShowMultiPaneDeepLink()` 决定是否以双窗格模式显示：
 
 ```java
 // SettingsActivity.java
@@ -2883,14 +2483,11 @@ private boolean shouldShowMultiPaneDeepLink(Intent intent) {
 }
 ```
 
-If two-pane deep link is needed, `EmbeddedDeepLinkUtils.tryStartMultiPaneDeepLink()`
-trampolines through the homepage activity to ensure both panes are visible.
+如果需要双窗格深层链接，`EmbeddedDeepLinkUtils.tryStartMultiPaneDeepLink()` 会通过首页活动进行跳转，以确保两个窗格均可见。
 
-### 50.17.5 Highlight Mixin
+### 50.17.5 高亮混合（Highlight Mixin）
 
-The `TopLevelHighlightMixin` manages visual highlighting of the selected
-tile in the left pane.  When a sub-page is shown in the right pane, the
-corresponding homepage tile gets a highlight background:
+`TopLevelHighlightMixin` 管理左侧窗格中选中磁贴的视觉高亮。当右侧窗格显示子页面时，对应的首页磁贴会获得高亮背景：
 
 ```java
 // TopLevelSettings.java
@@ -2906,13 +2503,11 @@ public boolean onPreferenceTreeClick(Preference preference) {
 }
 ```
 
-The highlight adapts to configuration changes (e.g., rotation) and
-transitions between one-pane and two-pane modes.
+该高亮会适应配置变化（例如旋转），并在单窗格与双窗格模式之间进行转换。
 
-### 50.17.6 SplitInfo Callback
+### 50.17.6 SplitInfo 回调
 
-The homepage activity listens for split layout changes via
-`SplitControllerCallbackAdapter`:
+首页活动通过 `SplitControllerCallbackAdapter` 监听分屏布局变化：
 
 ```java
 // SettingsHomepageActivity.java
@@ -2920,14 +2515,12 @@ private SplitControllerCallbackAdapter mSplitControllerAdapter;
 private SplitInfoCallback mCallback;
 ```
 
-When the split state changes (e.g., the device folds/unfolds), the callback
-updates the homepage layout, icon visibility, and highlight state.
+当分屏状态发生变化（例如设备折叠/展开）时，回调会更新首页布局、图标可见性和高亮状态。
 
 ---
+## 50.18 常见调试技巧
 
-## 50.18 Common Debugging Techniques
-
-### 50.18.1 Inspecting Settings Values
+### 50.18.1 检查设置值
 
 ```bash
 # Read a specific setting
@@ -2947,7 +2540,7 @@ adb shell settings list global
 adb shell settings delete system custom_setting_key
 ```
 
-### 50.18.2 Launching Specific Settings Pages
+### 50.18.2 启动特定设置页面
 
 ```bash
 # Launch by action
@@ -2967,9 +2560,9 @@ adb shell am start -n com.android.settings/.SubSettings \
     "com.android.settings.development.DevelopmentSettingsDashboardFragment"
 ```
 
-### 50.18.3 Debugging Tile Injection
+### 50.18.3 调试磁贴注入
 
-To see which tiles are loaded and their categories:
+查看已加载的磁贴及其类别：
 
 ```bash
 # Dump the Settings app state
@@ -2979,7 +2572,7 @@ adb shell dumpsys activity providers com.android.settings
 adb shell pm query-activities -a com.android.settings.action.EXTRA_SETTINGS
 ```
 
-### 50.18.4 Debugging Search Indexing
+### 50.18.4 调试搜索索引
 
 ```bash
 # There is no re-index broadcast receiver in AOSP. Re-indexing is driven from the
@@ -2995,17 +2588,16 @@ adb shell content query \
     --uri content://com.android.settings.intelligence.search.indexables/resource
 ```
 
-### 50.18.5 Monitoring Settings Changes
+### 50.18.5 监控设置变更
 
 ```bash
 # Watch for settings changes in real-time
 adb shell settings monitor
 ```
 
-This command prints all settings changes as they happen, showing the
-namespace, key, value, and calling package.
+此命令会实时打印所有设置变更，显示命名空间、键名、值及调用包名。
 
-### 50.18.6 SettingsProvider Dump
+### 50.18.6 SettingsProvider 转储
 
 ```bash
 # Dump complete SettingsProvider state
@@ -3019,55 +2611,49 @@ adb shell dumpsys settings
 ```
 
 ---
+## 50.19 关键源文件参考
 
-## 50.19 Key Source Files Reference
+为便于查阅，现将本章讨论的所有关键源文件汇总如下：
 
-For easy reference, here is a consolidated list of all key source files
-discussed in this chapter:
-
-| File | Purpose |
-|------|---------|
-| `packages/apps/Settings/src/com/android/settings/SettingsActivity.java` | Fragment host activity |
-| `packages/apps/Settings/src/com/android/settings/Settings.java` | 150+ activity stub classes |
-| `packages/apps/Settings/src/com/android/settings/core/SettingsBaseActivity.java` | Base activity with toolbar, CategoryMixin |
-| `packages/apps/Settings/src/com/android/settings/core/BasePreferenceController.java` | Preference controller base class |
-| `packages/apps/Settings/src/com/android/settings/core/gateway/SettingsGateway.java` | Fragment allowlist for security |
-| `packages/apps/Settings/src/com/android/settings/dashboard/DashboardFragment.java` | Dashboard fragment base class |
-| `packages/apps/Settings/src/com/android/settings/dashboard/DashboardFragmentRegistry.java` | Category key to fragment mapping |
-| `packages/apps/Settings/src/com/android/settings/dashboard/DashboardFeatureProviderImpl.java` | Tile binding implementation |
-| `packages/apps/Settings/src/com/android/settings/dashboard/CategoryManager.java` | Singleton tile cache and loader |
-| `packages/apps/Settings/src/com/android/settings/homepage/SettingsHomepageActivity.java` | Homepage activity with two-pane support |
-| `packages/apps/Settings/src/com/android/settings/homepage/TopLevelSettings.java` | Homepage dashboard fragment |
-| `packages/apps/Settings/src/com/android/settings/development/DevelopmentSettingsDashboardFragment.java` | Developer options page |
-| `packages/apps/Settings/src/com/android/settings/development/BuildNumberPreferenceController.java` | 7-tap easter egg controller |
-| `packages/apps/Settings/src/com/android/settings/search/BaseSearchIndexProvider.java` | Search index data provider base |
-| `packages/apps/Settings/src/com/android/settings/search/SettingsSearchIndexablesProvider.java` | ContentProvider for search indexing |
-| `packages/apps/Settings/src/com/android/settings/search/SearchFeatureProvider.java` | Search feature abstraction |
-| `packages/apps/Settings/src/com/android/settings/SettingsPreferenceFragment.java` | Base preference fragment |
-| `packages/apps/Settings/src/com/android/settings/deviceinfo/aboutphone/MyDeviceInfoFragment.java` | About phone page |
-| `packages/apps/Settings/src/com/android/settings/activityembedding/ActivityEmbeddingUtils.java` | Two-pane detection |
-| `packages/apps/Settings/src/com/android/settings/CatalystSettingsActivity.kt` | Catalyst screen host activity + fragment |
-| `packages/apps/Settings/src/com/android/settings/datausage/DataSaverScreen.kt` | Representative `@ProvidePreferenceScreen` example |
-| `packages/apps/Settings/src/com/android/settings/supervision/SupervisionDashboardScreen.kt` | Supervision dashboard (Catalyst) |
-| `packages/apps/Settings/src/com/android/settings/development/desktopexperience/DesktopExperiencePreferenceController.java` | Desktop-experience developer toggle |
-| `frameworks/base/packages/SettingsLib/Metadata/src/com/android/settingslib/metadata/Annotations.kt` | `@ProvidePreferenceScreen` annotation |
-| `frameworks/base/packages/SettingsLib/Metadata/src/com/android/settingslib/metadata/PreferenceScreenRegistry.kt` | Runtime screen-factory registry |
-| `packages/apps/Settings/res/xml/top_level_settings.xml` | Homepage XML layout |
-| `frameworks/base/packages/SettingsProvider/src/com/android/providers/settings/SettingsProvider.java` | Settings content provider |
-| `frameworks/base/packages/SettingsProvider/src/com/android/providers/settings/SettingsState.java` | Per-namespace settings storage |
+| 文件 | 用途 |
+|------|------|
+| `packages/apps/Settings/src/com/android/settings/SettingsActivity.java` | Fragment 宿主 Activity |
+| `packages/apps/Settings/src/com/android/settings/Settings.java` | 150 多个 Activity 存根类 |
+| `packages/apps/Settings/src/com/android/settings/core/SettingsBaseActivity.java` | 带工具栏和 CategoryMixin 的基础 Activity |
+| `packages/apps/Settings/src/com/android/settings/core/BasePreferenceController.java` | Preference 控制器基类 |
+| `packages/apps/Settings/src/com/android/settings/core/gateway/SettingsGateway.java` | 用于安全的 Fragment 白名单 |
+| `packages/apps/Settings/src/com/android/settings/dashboard/DashboardFragment.java` | 仪表盘 Fragment 基类 |
+| `packages/apps/Settings/src/com/android/settings/dashboard/DashboardFragmentRegistry.java` | 类别键到 Fragment 的映射 |
+| `packages/apps/Settings/src/com/android/settings/dashboard/DashboardFeatureProviderImpl.java` | 磁贴绑定实现 |
+| `packages/apps/Settings/src/com/android/settings/dashboard/CategoryManager.java` | 单例磁贴缓存和加载器 |
+| `packages/apps/Settings/src/com/android/settings/homepage/SettingsHomepageActivity.java` | 支持双面板的主页 Activity |
+| `packages/apps/Settings/src/com/android/settings/homepage/TopLevelSettings.java` | 主页仪表盘 Fragment |
+| `packages/apps/Settings/src/com/android/settings/development/DevelopmentSettingsDashboardFragment.java` | 开发者选项页面 |
+| `packages/apps/Settings/src/com/android/settings/development/BuildNumberPreferenceController.java` | 七次点击彩蛋控制器 |
+| `packages/apps/Settings/src/com/android/settings/search/BaseSearchIndexProvider.java` | 搜索索引数据提供者基类 |
+| `packages/apps/Settings/src/com/android/settings/search/SettingsSearchIndexablesProvider.java` | 用于搜索索引的 ContentProvider |
+| `packages/apps/Settings/src/com/android/settings/search/SearchFeatureProvider.java` | 搜索功能抽象 |
+| `packages/apps/Settings/src/com/android/settings/SettingsPreferenceFragment.java` | 基础 Preference Fragment |
+| `packages/apps/Settings/src/com/android/settings/deviceinfo/aboutphone/MyDeviceInfoFragment.java` | 关于手机页面 |
+| `packages/apps/Settings/src/com/android/settings/activityembedding/ActivityEmbeddingUtils.java` | 双面板检测 |
+| `packages/apps/Settings/src/com/android/settings/CatalystSettingsActivity.kt` | Catalyst 屏幕宿主 Activity + Fragment |
+| `packages/apps/Settings/src/com/android/settings/datausage/DataSaverScreen.kt` | 典型的 `@ProvidePreferenceScreen` 示例 |
+| `packages/apps/Settings/src/com/android/settings/supervision/SupervisionDashboardScreen.kt` | 监管仪表盘（Catalyst） |
+| `packages/apps/Settings/src/com/android/settings/development/desktopexperience/DesktopExperiencePreferenceController.java` | 桌面体验开发者开关 |
+| `frameworks/base/packages/SettingsLib/Metadata/src/com/android/settingslib/metadata/Annotations.kt` | `@ProvidePreferenceScreen` 注解 |
+| `frameworks/base/packages/SettingsLib/Metadata/src/com/android/settingslib/metadata/PreferenceScreenRegistry.kt` | 运行时屏幕工厂注册表 |
+| `packages/apps/Settings/res/xml/top_level_settings.xml` | 主页 XML 布局 |
+| `frameworks/base/packages/SettingsProvider/src/com/android/providers/settings/SettingsProvider.java` | 设置内容提供者 |
+| `frameworks/base/packages/SettingsProvider/src/com/android/providers/settings/SettingsState.java` | 按命名空间存储的设置数据 |
 
 ---
+## 50.20 动手实践：添加自定义设置页面
 
-## 50.20 Try It: Add a Custom Settings Page
+本部分将逐步引导你为「设置」应用添加一个完整的自定义设置页面，涵盖从 XML 定义到偏好控制器，再到搜索集成。
 
-This section walks through adding a complete custom settings page to the
-Settings app, from XML definition through preference controller to search
-integration.
+### 50.20.1 步骤 1：定义偏好设置 XML
 
-### 50.20.1 Step 1: Define the Preference XML
-
-Create a new XML preference screen.  For this example, we will build a
-"Custom Lab" page with a toggle and a list preference:
+创建一个新的 XML 偏好设置屏幕。在此示例中，我们将构建一个包含开关和列表偏好的「自定义实验室」页面：
 
 ```xml
 <!-- res/xml/custom_lab_settings.xml -->
@@ -3100,9 +2686,9 @@ Create a new XML preference screen.  For this example, we will build a
 </PreferenceScreen>
 ```
 
-### 50.20.2 Step 2: Create the DashboardFragment
+### 50.20.2 步骤 2：创建 DashboardFragment
 
-Create a new fragment that extends `DashboardFragment`:
+创建一个扩展 `DashboardFragment` 的新 Fragment：
 
 ```java
 // src/com/android/settings/development/CustomLabFragment.java
@@ -3140,9 +2726,9 @@ public class CustomLabFragment extends DashboardFragment {
 }
 ```
 
-### 50.20.3 Step 3: Create Preference Controllers
+### 50.20.3 步骤 3：创建偏好设置控制器
 
-Create a toggle controller that reads/writes a setting:
+创建一个用于读取/写入设置的开关控制器：
 
 ```java
 // src/com/android/settings/development/CustomLabToggleController.java
@@ -3184,10 +2770,9 @@ public class CustomLabToggleController extends TogglePreferenceController {
 }
 ```
 
-### 50.20.4 Step 4: Register in SettingsGateway
+### 50.20.4 步骤 4：在 SettingsGateway 中注册
 
-Add the fragment to the `ENTRY_FRAGMENTS` array in `SettingsGateway.java` so
-that `SettingsActivity` will accept it:
+将 Fragment 添加到 `SettingsGateway.java` 的 `ENTRY_FRAGMENTS` 数组中，以便 `SettingsActivity` 能够接受它：
 
 ```java
 // SettingsGateway.java
@@ -3197,18 +2782,18 @@ public static final String[] ENTRY_FRAGMENTS = {
 };
 ```
 
-### 50.20.5 Step 5: Create the Activity Stub
+### 50.20.5 步骤 5：创建 Activity 存根
 
-Add an inner class in `Settings.java`:
+在 `Settings.java` 中添加一个内部类：
 
 ```java
 // Settings.java
 public static class CustomLabActivity extends SettingsActivity { /* empty */ }
 ```
 
-### 50.20.6 Step 6: Declare in AndroidManifest.xml
+### 50.20.6 步骤 6：在 AndroidManifest.xml 中声明
 
-Add the activity declaration with metadata pointing to the fragment:
+添加带有指向该 Fragment 的元数据（metadata）的 Activity 声明：
 
 ```xml
 <activity
@@ -3228,10 +2813,9 @@ Add the activity declaration with metadata pointing to the fragment:
 </activity>
 ```
 
-### 50.20.7 Step 7: Add a Link from System Settings
+### 50.20.7 步骤 7：从系统设置中添加链接
 
-To make the new page accessible, add a preference to an existing XML screen
-(e.g., `res/xml/system_dashboard_fragment.xml`):
+为了使新页面可访问，在现有的 XML 屏幕（例如 `res/xml/system_dashboard_fragment.xml`）中添加一个偏好设置：
 
 ```xml
 <Preference
@@ -3241,13 +2825,11 @@ To make the new page accessible, add a preference to an existing XML screen
     android:fragment="com.android.settings.development.CustomLabFragment"/>
 ```
 
-### 50.20.8 Step 8: Make It Searchable
+### 50.20.8 步骤 8：使其可搜索
 
-The `@SearchIndexable` annotation and the `SEARCH_INDEX_DATA_PROVIDER` field
-we added in Step 2 are sufficient.  The compile-time annotation processor
-will include the fragment in the search index.
+步骤 2 中添加的 `@SearchIndexable` 注解和 `SEARCH_INDEX_DATA_PROVIDER` 字段已经足够。编译时注解处理器会将此 Fragment 包含在搜索索引中。
 
-To verify, you can query the index:
+要验证，你可以查询索引：
 
 ```bash
 adb shell content query \
@@ -3255,7 +2837,7 @@ adb shell content query \
   | grep custom_lab
 ```
 
-### 50.20.9 Complete Lifecycle Diagram
+### 50.20.9 完整生命周期图
 
 ```mermaid
 flowchart TD
@@ -3278,9 +2860,9 @@ flowchart TD
     Q --> R[Other observers notified]
 ```
 
-### 50.20.10 Testing Your Custom Page
+### 50.20.10 测试你的自定义页面
 
-Run the Settings app on an emulator:
+在模拟器上运行「设置」应用：
 
 ```bash
 # Build and flash
@@ -3297,14 +2879,11 @@ adb shell am start -a android.settings.CUSTOM_LAB_SETTINGS
 adb shell settings get system custom_lab_feature_enabled
 ```
 
-You can also test the search integration by opening Settings, tapping the
-search bar, and typing "Lab".  The custom preferences should appear in the
-results if the search index has been refreshed.
+你也可以通过打开「设置」、点击搜索栏并输入「Lab」来测试搜索集成。如果搜索索引已刷新，自定义偏好设置应出现在结果中。
 
-### 50.20.11 Advanced: Adding a Tile to the Homepage
+### 50.20.11 进阶：向主页添加磁贴
 
-To inject your page as a tile on the homepage, you would modify
-`res/xml/top_level_settings.xml` to add a `HomepagePreference`:
+要将你的页面作为磁贴注入主页，你需要修改 `res/xml/top_level_settings.xml` 以添加一个 `HomepagePreference`：
 
 ```xml
 <com.android.settings.widget.HomepagePreference
@@ -3318,37 +2897,33 @@ To inject your page as a tile on the homepage, you would modify
     settings:controller="com.android.settings.development.CustomLabHomepageController"/>
 ```
 
-And register the category mapping in `DashboardFragmentRegistry`:
+并在 `DashboardFragmentRegistry` 中注册类别映射：
 
 ```java
 PARENT_TO_CATEGORY_KEY_MAP.put(
     CustomLabFragment.class.getName(), "com.android.settings.category.custom_lab");
 ```
 
-### 50.20.12 Advanced: OEM Customisation via FeatureFactory
+### 50.20.12 进阶：通过 FeatureFactory 实现 OEM 自定义
 
-OEMs can customise the Settings app without forking by supplying
-a custom `FeatureFactory`.  The factory provides feature-specific providers:
+OEM 无需派生（fork）即可通过提供自定义的 `FeatureFactory` 来定制「设置」应用。该工厂提供了特定功能的提供者：
 
 ```
 packages/apps/Settings/src/com/android/settings/overlay/FeatureFactory.kt
 ```
 
-Key extension points include:
+关键的扩展点包括：
 
-| Provider | Purpose |
-|----------|---------|
-| `DashboardFeatureProvider` | Custom tile binding logic |
-| `SearchFeatureProvider` | Custom search indexing |
-| `MetricsFeatureProvider` | Custom analytics |
-| `SecurityFeatureProvider` | Custom security settings |
-| `SupportFeatureProvider` | Custom support/help integration |
-| `EnterprisePrivacyFeatureProvider` | MDM integration |
+| 提供者 | 用途 |
+|--------|------|
+| `DashboardFeatureProvider` | 自定义磁贴绑定逻辑 |
+| `SearchFeatureProvider` | 自定义搜索索引 |
+| `MetricsFeatureProvider` | 自定义分析 |
+| `SecurityFeatureProvider` | 自定义安全设置 |
+| `SupportFeatureProvider` | 自定义支持/帮助集成 |
+| `EnterprisePrivacyFeatureProvider` | MDM 集成 |
 
-OEMs install their custom factory by subclassing `SettingsApplication` and
-overriding `getFeatureFactory()` to return a custom `FeatureFactoryImpl`; the
-app then calls `FeatureFactory.setFactory(this, getFeatureFactory())` during
-`attachBaseContext`:
+OEM 通过继承 `SettingsApplication` 并重写 `getFeatureFactory()` 返回自定义的 `FeatureFactoryImpl` 来安装其自定义工厂；应用随后在 `attachBaseContext` 期间调用 `FeatureFactory.setFactory(this, getFeatureFactory())`：
 
 ```java
 // In an OEM SettingsApplication subclass
@@ -3359,66 +2934,32 @@ protected FeatureFactory getFeatureFactory() {
 ```
 
 ---
+## 总结
 
-## Summary
+「设置（Settings）」应用是 AOSP 中架构最丰富的应用之一。它的分层设计——从作为基础的 `SettingsBaseActivity`，到 `DashboardFragment` 的「磁贴（tile）」注入系统，再到 `SettingsProvider` 的键值存储——展示了如何在 Android 组件模型之上构建复杂的用户界面，同时保持对 OEM 和第三方开发者的可扩展性。
 
-The Settings app is one of the most architecturally rich applications in
-AOSP.  Its layered design -- from the `SettingsBaseActivity` foundation
-through the `DashboardFragment` tile-injection system to the
-`SettingsProvider` key-value store -- demonstrates how a complex user interface
-can be built on top of Android's component model while remaining extensible
-to OEMs and third-party developers.
+关键要点：
 
-Key takeaways:
+1. **SettingsActivity** 是一个通用的「Fragment 主机（fragment host）」，通过 `EXTRA_SHOW_FRAGMENT` 路由到正确的页面，并通过 `SettingsGateway` 验证 Fragment。
 
-1. **SettingsActivity** is a universal fragment host that routes to the
-   correct page via `EXTRA_SHOW_FRAGMENT` and validates fragments through
-   `SettingsGateway`.
+2. **DashboardFragment** 将静态的 XML 偏好设置与来自 `CategoryManager` 的动态注入磁贴合并，支持第三方和 OEM 设置的集成。
 
-2. **DashboardFragment** merges static XML preferences with dynamically
-   injected tiles from the `CategoryManager`, enabling third-party and OEM
-   settings integration.
+3. **PreferenceControllers** 将每个设置的逻辑——可用性、显示、点击处理、搜索索引和「Slice（切片）」支持——封装到一个可测试的类中。
 
-3. **PreferenceControllers** encapsulate the logic for each setting --
-   availability, display, click handling, search indexing, and Slice
-   support -- in a single testable class.
+4. **SettingsProvider** 将所有设置存储为 XML 键值文件，具有三个命名空间（`System`、`Secure`、`Global`），其作用域和权限级别不同。`call()` API 是读写操作的快速路径。
 
-4. **SettingsProvider** stores all settings as XML key-value files, with
-   three namespaces (`System`, `Secure`, `Global`) that differ in scope and
-   permission level.  The `call()` API is the fast path for reads and writes.
+5. **搜索索引** 在构建时（注释处理）和运行时（动态原始数据、不可索引键过滤）工作，使每个偏好设置都能通过「设置智能（Settings Intelligence）」被发现。
 
-5. **Search indexing** operates at build time (annotation processing) and
-   runtime (dynamic raw data, non-indexable key filtering) to make every
-   preference discoverable through Settings Intelligence.
+6. **双窗格布局** 通过 Activity Embedding 实现，允许设置应用使用 Jetpack WindowManager 库中的 `SplitPairRule` 提供针对平板优化的体验。
 
-6. **Two-pane layout** via Activity Embedding allows the Settings app to
-   provide a tablet-optimised experience using `SplitPairRule` from the
-   Jetpack WindowManager library.
+7. **开发者选项** 受到「点击七次版本号」复活节彩蛋、凭据验证和可选的生物识别身份验证的保护——这是一个为暴露强大调试工具而设计的分层安全模型。
 
-7. **Developer Options** is gated behind the 7-tap build-number easter egg,
-   credential verification, and an optional biometric identity check -- a
-   layered security model for exposing powerful debugging tools.
+8. **CategoryManager** 是磁贴数据的权威单例，在磁贴到达 UI 之前，执行向后兼容的键映射、安全/隐私合并、排序和去重。
 
-8. **CategoryManager** is the authoritative singleton for tile data, applying
-   backward-compatible key mapping, security/privacy merging, sorting, and
-   deduplication before tiles reach the UI.
+9. **FeatureFactory** 提供了一种干净的 OEM 扩展机制，允许供应商自定义搜索、指标、支持和安全提供程序，而无需分支 Settings 源码树。
 
-9. **FeatureFactory** provides a clean OEM extension mechanism, allowing
-   vendors to customise search, metrics, support, and security providers
-   without forking the Settings source tree.
+10. **Slices** 将单个设置暴露为可远程嵌入的 UI 组件，使系统界面（如快速设置和 Google 应用）能够内联显示设置控件。
 
-10. **Slices** expose individual settings as remotely embeddable UI
-    components, enabling system surfaces like Quick Settings and the Google
-    app to inline setting controls.
+11. **Catalyst** 是 Android 17 中 XML + 控制器的声明式继任者：一个屏幕是一个单一的、带有 `@ProvidePreferenceScreen` 注解的 `*Screen.kt` 类，其 `preferenceHierarchy { }` 声明同时驱动 UI、搜索索引和「应用功能（AppFunctions）」代理表面。一个构建时注释处理器将这些屏幕收集到 `PreferenceScreenRegistry` 中，每个屏幕在迁移标志之后才会生效，新的仪表盘（如 Supervision）原生地构建在此之上。
 
-11. **Catalyst** is the Android 17 declarative successor to XML + controllers:
-    a screen is a single `@ProvidePreferenceScreen`-annotated `*Screen.kt`
-    class whose `preferenceHierarchy { }` declaration feeds the UI, the search
-    index, and the AppFunctions agent surface at once.  A build-time annotation
-    processor collects the screens into `PreferenceScreenRegistry`, gated per
-    screen behind migration flags, with new dashboards such as Supervision built
-    natively on it.
-
-The next chapter examines AI, AppFunctions, and Computer Control -- how
-Android exposes app capabilities to on-device AI and lets agents drive
-the system on the user's behalf.
+下一章将讨论 AI、AppFunctions 和计算机控制——Android 如何将应用能力暴露给设备端 AI，并让代理代表用户驱动系统。

@@ -1,16 +1,13 @@
-# Chapter 23: Window System
+# 第23章：窗口系统（Window System）
 
-The Android window system is a multi-layered architecture that spans from native composition (SurfaceFlinger) through Java framework services (WindowManagerService) to a presentation library (WM Shell) that orchestrates animations and feature UIs. This chapter provides a comprehensive analysis of the window management layer -- the policy engine that sits between applications requesting screen real estate and the compositor that paints pixels to the display.
+Android 窗口系统是一个多层架构，从原生合成层（SurfaceFlinger）开始，经由 Java 框架服务（WindowManagerService），最终到达负责编排动画与功能 UI 的表示库（WM Shell）。本章将对窗口管理层——即介于请求屏幕空间的应用程序与将像素绘制到显示器的合成器之间的策略引擎——进行全面分析。
 
-Chapter 13 (Graphics & Render Pipeline) covered how buffers flow from application through HWUI to SurfaceFlinger. This chapter covers the layer above that: how windows are created, tracked, organized into a hierarchy, animated through transitions, and managed across multiple displays and windowing modes. A companion three-part detailed report (referenced in section 23.11) provides a 100-section deep dive; this chapter provides the architectural foundation needed to read that report productively.
+第13章（图形与渲染管线）介绍了缓冲区如何从应用经由硬件加速 UI（HWUI）流向 SurfaceFlinger。本章涵盖其之上的层次：窗口如何被创建、跟踪、组织成层级结构，如何通过过渡动画呈现，以及如何跨多显示器和窗口模式进行管理。一份配套的三部分详细报告（在第23.11节中引用）提供了100个小节的深度剖析；本章则提供高效阅读该报告所需的基础架构知识。
+## 23.1 窗口管理架构
 
----
+### 23.1.1 架构概览
 
-## 23.1 Window Management Architecture
-
-### 23.1.1 Architectural Overview
-
-The window management system is organized into four distinct layers, each with a clear separation of concerns:
+窗口管理系统划分为四个清晰的层次，各层职责明确分离：
 
 ```mermaid
 graph TB
@@ -56,52 +53,52 @@ graph TB
     style SF fill:#fff3e0
 ```
 
-The key insight is that all three Java layers (App, WM Core, WM Shell) can issue `SurfaceControl.Transaction` commands directly to SurfaceFlinger. This is not a strict pipeline but a collaborative model: WM Core sets policy, Shell sets presentation, and both push surface operations to the compositor.
+关键在于，所有三个Java层（App、WM核心、WM Shell）都可以直接向 SurfaceFlinger 发出 `SurfaceControl.Transaction` 命令。这并不是一条严格管道，而是一种协作模型：WM核心制定策略，Shell定义呈现形态，两者都将 surface 操作推送到合成器。
 
 ### 23.1.2 WindowManagerService
 
-`WindowManagerService` (WMS) is the central policy engine of the window system. Located at:
+`WindowManagerService` (WMS) 是窗口系统的中央策略引擎。位于：
 
 ```
 frameworks/base/services/core/java/com/android/server/wm/WindowManagerService.java
 ```
 
-At over 11,500 lines in the Android 17 tree, it is one of the largest classes in the Android framework. WMS extends `IWindowManager.Stub` and implements `Watchdog.Monitor` and `WindowManagerPolicy.WindowManagerFuncs`:
+在 Android 17 的代码树中，该类超过 11,500 行，是整个 Android 框架中最大的类之一。WMS 继承自 `IWindowManager.Stub`，并实现了 `Watchdog.Monitor` 和 `WindowManagerPolicy.WindowManagerFuncs`：
 
 ```java
 public class WindowManagerService extends IWindowManager.Stub
         implements Watchdog.Monitor, WindowManagerPolicy.WindowManagerFuncs {
 ```
 
-WMS is responsible for:
+WMS 负责以下内容：
 
-1. **Window lifecycle management** -- Adding, removing, and relaying out windows via `IWindowSession`
-2. **Focus management** -- Determining which window receives input focus, with five update modes (`UPDATE_FOCUS_NORMAL`, `UPDATE_FOCUS_WILL_ASSIGN_LAYERS`, `UPDATE_FOCUS_PLACING_SURFACES`, `UPDATE_FOCUS_WILL_PLACE_SURFACES`, `UPDATE_FOCUS_REMOVING_FOCUS`)
-3. **Policy enforcement** -- Window type permissions, secure content flags, overlay restrictions
-4. **Surface synchronization** -- The global lock (`mGlobalLock`) that protects all window state, shared with `ActivityTaskManagerService`
-5. **Display configuration** -- DPI overrides, forced scaling modes, display settings
-6. **Animation coordination** -- Window animation scales, transition timeouts
+1. **窗口生命周期管理** -- 通过 `IWindowSession` 添加、移除以及重新布局窗口
+2. **焦点管理** -- 确定哪个窗口获得输入焦点，有五种更新模式（`UPDATE_FOCUS_NORMAL`、`UPDATE_FOCUS_WILL_ASSIGN_LAYERS`、`UPDATE_FOCUS_PLACING_SURFACES`、`UPDATE_FOCUS_WILL_PLACE_SURFACES`、`UPDATE_FOCUS_REMOVING_FOCUS`）
+3. **策略执行** -- 窗口类型权限、安全内容标志、叠加层限制
+4. **Surface 同步** -- 保护所有窗口状态的全局锁（`mGlobalLock`），与 `ActivityTaskManagerService` 共享
+5. **显示配置** -- DPI 覆盖、强制缩放模式、显示设置
+6. **动画协调** -- 窗口动画缩放、过渡超时
 
-Key constants define the operational boundaries:
+关键常量定义了操作边界：
 
 ```java
 static final int WINDOW_FREEZE_TIMEOUT_DURATION = 2000;        // 2 seconds
 static final int LAST_ANR_LIFETIME_DURATION_MSECS = 2 * 60 * 60 * 1000; // 2 hours
 ```
 
-(The per-animation duration cap is `TransitionAnimation.MAX_ANIMATION_DURATION`, imported and applied in `WindowState.applyAnimationLocked()` via `restrictDuration()`, rather than a WMS field.)
+（每次动画的时长上限是 `TransitionAnimation.MAX_ANIMATION_DURATION`，在 `WindowState.applyAnimationLocked()` 中通过 `restrictDuration()` 导入并应用，而非 WMS 字段。）
 
-WMS holds references to critical subsystem controllers:
+WMS 持有对关键子系统控制器的引用：
 
-- `mDisplayAreaPolicyProvider` -- Controls how `DisplayArea` hierarchies are constructed per display
-- `mWindowTracing` / `mTransitionTracer` -- Debugging infrastructure
-- `mConstants` -- Runtime-configurable parameters via `WindowManagerConstants`
+- `mDisplayAreaPolicyProvider` -- 控制每个显示 `DisplayArea` 层次结构的构建方式
+- `mWindowTracing` / `mTransitionTracer` -- 调试基础设施
+- `mConstants` -- 通过 `WindowManagerConstants` 在运行时配置的参数
 
-### 23.1.3 The WindowContainer Hierarchy
+### 23.1.3 WindowContainer 层次结构
 
-The window system models all window-related objects as a tree of `WindowContainer` nodes. Every node maintains a parent reference, a list of children in z-order, and a 1:1 mapping to a `SurfaceControl` in the SurfaceFlinger layer tree.
+窗口系统将所有与窗口相关的对象建模为一棵 `WindowContainer` 节点树。每个节点都维护一个父引用、按 z 轴顺序排列的子节点列表，以及到 SurfaceFlinger 图层树中 `SurfaceControl` 的一一映射。
 
-**Source file:** `frameworks/base/services/core/java/com/android/server/wm/WindowContainer.java` (over 3,800 lines)
+**源文件：** `frameworks/base/services/core/java/com/android/server/wm/WindowContainer.java` （超过 3,800 行）
 
 ```java
 class WindowContainer<E extends WindowContainer> extends ConfigurationContainer<E>
@@ -115,21 +112,21 @@ class WindowContainer<E extends WindowContainer> extends ConfigurationContainer<
 }
 ```
 
-Key properties of `WindowContainer`:
+`WindowContainer` 的关键属性：
 
-- **Children are z-ordered**: The `mChildren` list is maintained in z-order, with the top-most child at the tail (highest index). The `POSITION_TOP` and `POSITION_BOTTOM` constants (`Integer.MAX_VALUE` and `Integer.MIN_VALUE`) enable explicit ordering.
+- **子节点按 z 轴排序**：`mChildren` 列表保持 z 轴顺序，最顶部的子节点位于末尾（索引最高）。`POSITION_TOP` 和 `POSITION_BOTTOM` 常量（ `Integer.MAX_VALUE` 和 `Integer.MIN_VALUE`）用于明确指定顺序。
 
-- **Surface 1:1 mapping**: `mSurfaceControl` mirrors this node in the SurfaceFlinger layer tree. Every hierarchy change (reparent, reorder) produces a corresponding `SurfaceControl.Transaction`.
+- **Surface 一一映射**：`mSurfaceControl` 在 SurfaceFlinger 图层树中对应此节点。任何层次结构变化（重新设置父级、重新排序）都会产生相应的 `SurfaceControl.Transaction`。
 
-- **Animation via leash**: `mSurfaceAnimator` manages a separate `SurfaceControl` (the "leash") that is interposed between this node and its parent during animations. All children are reparented to the leash so animations can transform the entire subtree.
+- **通过牵引线实现动画**：`mSurfaceAnimator` 管理一个单独的 `SurfaceControl`（“牵引线（leash）”），在动画期间插入到此节点与其父节点之间。所有子节点都会重新挂到牵引线上，以便动画可以变换整个子树。
 
-- **Sync state machine**: `mSyncState` tracks whether this container is participating in a BLAST sync group (`SYNC_STATE_NONE`, `SYNC_STATE_WAITING_FOR_DRAW`, `SYNC_STATE_READY`).
+- **同步状态机**：`mSyncState` 跟踪此容器是否参与了 BLAST 同步组（`SYNC_STATE_NONE`、`SYNC_STATE_WAITING_FOR_DRAW`、`SYNC_STATE_READY`）。
 
-- **Configuration propagation**: Extends `ConfigurationContainer`, so configuration changes (rotation, density, windowing mode) cascade down the tree.
+- **配置传播**：继承自 `ConfigurationContainer`，因此配置变更（旋转、密度、窗口模式）会沿树向下传递。
 
-### 23.1.4 Complete Class Hierarchy
+### 23.1.4 完整的类层次结构
 
-The following diagram shows the complete inheritance hierarchy from `WindowContainer` down to concrete leaf types:
+下图展示了从 `WindowContainer` 到具体叶节点类型的完整继承层次：
 
 ```mermaid
 classDiagram
@@ -224,7 +221,7 @@ classDiagram
     WindowContainer <|-- WindowState
 ```
 
-The hierarchy from root to leaf for a typical display is:
+一个典型显示从根到叶的层次结构为：
 
 ```
 RootWindowContainer
@@ -258,9 +255,9 @@ RootWindowContainer
 
 ### 23.1.5 WindowState
 
-`WindowState` is the server-side representation of a single window. It extends `WindowContainer<WindowState>`, meaning its children are sub-windows (TYPE_APPLICATION_PANEL, TYPE_APPLICATION_MEDIA, etc.).
+`WindowState` 是单个窗口在服务端的表示。它继承自 `WindowContainer<WindowState>`，这意味着其子节点即为子窗口（如 TYPE_APPLICATION_PANEL、TYPE_APPLICATION_MEDIA 等）。
 
-**Source file:** `frameworks/base/services/core/java/com/android/server/wm/WindowState.java` (over 6,400 lines)
+**源文件：** `frameworks/base/services/core/java/com/android/server/wm/WindowState.java` （超过 6,400 行）
 
 ```java
 class WindowState extends WindowContainer<WindowState>
@@ -269,30 +266,30 @@ class WindowState extends WindowContainer<WindowState>
                    InsetsControlTarget {
 ```
 
-WindowState implements three critical interfaces:
+WindowState 实现了三个关键接口：
 
-- `WindowManagerPolicy.WindowState` -- Policy queries about window attributes
-- `InputTarget` -- Input dispatch targeting
-- `InsetsControlTarget` -- Insets animation control
+- `WindowManagerPolicy.WindowState` -- 关于窗口属性的策略查询
+- `InputTarget` -- 输入分发目标
+- `InsetsControlTarget` -- 插入物动画控制
 
-Key fields:
+关键字段：
 
-| Field | Type | Purpose |
+| 字段 | 类型 | 用途 |
 |-------|------|---------|
-| `mSession` | `Session` | Binder connection to the client process |
-| `mAttrs` | `WindowManager.LayoutParams` | Window type, flags, soft input mode |
-| `mViewVisibility` | `int` | Client-requested visibility (VISIBLE/INVISIBLE/GONE) |
-| `mWindowFrames` | `WindowFrames` | Computed frame, display frame, content frame |
-| `mRequestedWidth/Height` | `int` | Client's requested dimensions |
-| `mGlobalScale` | `float` | Compatibility scaling factor |
-| `mInsetsSourceProviders` | `SparseArray` | Insets this window provides to others |
-| `mWinAnimator` | `WindowStateAnimator` | Legacy animation state |
+| `mSession` | `Session` | 与客户端进程的 Binder 连接 |
+| `mAttrs` | `WindowManager.LayoutParams` | 窗口类型、标志、软输入模式 |
+| `mViewVisibility` | `int` | 客户端请求的可见性（VISIBLE/INVISIBLE/GONE） |
+| `mWindowFrames` | `WindowFrames` | 计算得到的框架、显示框架、内容框架 |
+| `mRequestedWidth/Height` | `int` | 客户端请求的尺寸 |
+| `mGlobalScale` | `float` | 兼容性缩放因子 |
+| `mInsetsSourceProviders` | `SparseArray` | 此窗口提供给其他窗口的插入物 |
+| `mWinAnimator` | `WindowStateAnimator` | 旧版动画状态 |
 
 ### 23.1.6 DisplayContent
 
-`DisplayContent` represents one logical display in the window hierarchy. It extends `RootDisplayArea`, which itself extends `DisplayArea.Dimmable`, which extends `DisplayArea`, which extends `WindowContainer`.
+`DisplayContent` 表示窗口层次结构中的一个逻辑显示。它继承自 `RootDisplayArea`，后者又继承自 `DisplayArea.Dimmable`，再向上继承了 `DisplayArea`，最终继承 `WindowContainer`。
 
-**Source file:** `frameworks/base/services/core/java/com/android/server/wm/DisplayContent.java` (over 7,700 lines)
+**源文件：** `frameworks/base/services/core/java/com/android/server/wm/DisplayContent.java` （超过 7,700 行）
 
 ```java
 class DisplayContent extends RootDisplayArea
@@ -307,31 +304,31 @@ class DisplayContent extends RootDisplayArea
 }
 ```
 
-DisplayContent maintains several special surface layers:
+DisplayContent 维护了几个特殊的 surface 图层：
 
-- `mOverlayLayer` -- Always-on-top surfaces (strict mode flash, magnification overlay)
-- `mInputOverlayLayer` -- Input-related overlay surfaces
-- `mPointerEventDispatcherOverlayLayer` -- Receives all pointer input on the display
-- `mA11yOverlayLayer` -- Accessibility overlay surfaces
+- `mOverlayLayer` -- 始终置顶的 surface（严格模式闪烁、放大镜叠加层）
+- `mInputOverlayLayer` -- 与输入相关的叠加层 surface
+- `mPointerEventDispatcherOverlayLayer` -- 接收显示上的所有指针输入
+- `mA11yOverlayLayer` -- 辅助功能叠加层 surface
 
-Each DisplayContent creates its own `InsetsStateController` to manage system bar insets, its own `InputMonitor` for input dispatch, and its own `DisplayFrames` for layout computation.
+每个 DisplayContent 创建自己的 `InsetsStateController` 来管理系统栏插入物、自己的 `InputMonitor` 用于输入分发，以及自己的 `DisplayFrames` 用于布局计算。
 
 ### 23.1.7 RootWindowContainer
 
-`RootWindowContainer` is the absolute root of the window hierarchy. It is a direct child of `WindowManagerService` and contains all `DisplayContent` instances.
+`RootWindowContainer` 是窗口层次结构的绝对根节点。它是 `WindowManagerService` 的直接子节点，并包含所有 `DisplayContent` 实例。
 
-**Source file:** `frameworks/base/services/core/java/com/android/server/wm/RootWindowContainer.java`
+**源文件：** `frameworks/base/services/core/java/com/android/server/wm/RootWindowContainer.java`
 
-Its primary responsibilities are:
+其主要职责包括：
 
-- `performSurfacePlacement()` -- The main layout pass that computes window positions and pushes surface transactions
-- `updateFocusedWindowLocked()` -- Determines the globally focused window across all displays
-- Managing display addition/removal as displays connect/disconnect
-- Routing intents and activities to appropriate displays
+- `performSurfacePlacement()` -- 主要布局流程，计算窗口位置并推送 surface 事务
+- `updateFocusedWindowLocked()` -- 在所有显示中确定全局获得焦点的窗口
+- 管理显示的添加/移除，如连接/断开显示时
+- 将 Intent 和 Activity 路由到合适的显示
 
-### 23.1.8 The Surface Placement Cycle
+### 23.1.8 Surface 布局循环
 
-Window layout follows a cyclic pattern driven by `RootWindowContainer.performSurfacePlacement()`:
+窗口布局遵循一个由 `RootWindowContainer.performSurfacePlacement()` 驱动的循环模式：
 
 ```mermaid
 sequenceDiagram
@@ -354,11 +351,11 @@ sequenceDiagram
     Note over SF: Atomic commit of all<br/>surface changes
 ```
 
-The `LAYOUT_REPEAT_THRESHOLD` (4) limits how many times the layout pass can re-run within a single placement cycle to prevent infinite loops when layout changes trigger further layout changes.
+`LAYOUT_REPEAT_THRESHOLD`（值为 4）限制了在单个布局周期内布局流程可以重新运行的次数，以防止因布局变更触发进一步布局变更而导致无限循环。
 
-### 23.1.9 WMS Internal Data Structures
+### 23.1.9 WMS 内部数据结构
 
-WindowManagerService maintains several critical collections that enable fast window lookup and lifecycle management:
+WindowManagerService 维护了几个关键的集合，以实现快速的窗口查找和生命周期管理：
 
 ```java
 // Active client sessions (one per connected process)
@@ -397,18 +394,18 @@ volatile Map<Integer, Integer> mDisplayImePolicyCache =
         Collections.unmodifiableMap(new ArrayMap<>());
 ```
 
-The `mGlobalLock` (`WindowManagerGlobalLock`) is the central synchronization primitive shared between WMS and `ActivityTaskManagerService`. All window hierarchy modifications must hold this lock.
+`mGlobalLock`（`WindowManagerGlobalLock`）是 WMS 与 `ActivityTaskManagerService` 之间共享的核心同步原语。所有窗口层次结构的修改都必须持有此锁。
 
-### 23.1.10 Window Session
+### 23.1.10 窗口会话
 
-Each application process that creates windows establishes a `Session` with WMS via `IWindowSession`. The session is a per-process Binder connection that provides the API for:
+每个创建窗口的应用程序进程都通过 `IWindowSession` 与 WMS 建立一个 `Session`。该会话是一个针对每个进程的 Binder 连接，提供的 API 用于：
 
-- Adding windows (`addToDisplayAsUser`)
-- Removing windows (`remove`)
-- Relayout (size/position changes) (`relayout`)
-- Finishing drawing (`finishDrawing`)
-- Window positioning updates
-- Input event delivery setup
+- 添加窗口（`addToDisplayAsUser`）
+- 移除窗口（`remove`）
+- 重新布局（大小/位置变更）（`relayout`）
+- 完成绘制（`finishDrawing`）
+- 更新窗口位置
+- 设置输入事件递送
 
 ```mermaid
 sequenceDiagram
@@ -435,49 +432,49 @@ sequenceDiagram
     Note over WMS: Mark window as drawn<br/>May trigger transition readiness
 ```
 
-### 23.1.11 The Global Lock and Thread Safety
+### 23.1.11 全局锁与线程安全
 
-The `WindowManagerGlobalLock` (`mGlobalLock`) is one of the most contended locks in the system server. It protects:
+`WindowManagerGlobalLock`（`mGlobalLock`）是系统服务器中争用最激烈的锁之一。它保护以下内容：
 
-- All `WindowContainer` hierarchy operations
-- Window state changes (visibility, focus, configuration)
-- Surface transaction preparation
-- Display configuration changes
+- 所有 `WindowContainer` 层次结构操作
+- 窗口状态变更（可见性、焦点、配置）
+- Surface 事务准备
+- 显示配置变更
 
-The lock is shared between WMS and ATMS to avoid deadlocks when operations span both services. In the animation system, a separate `SurfaceAnimationThread` is used for posting animation callbacks to avoid holding `mGlobalLock` during frame callbacks.
+该锁在 WMS 和 ATMS 之间共享，以避免操作跨越两个服务时出现死锁。在动画系统中，使用单独的 `SurfaceAnimationThread` 发布动画回调，以避免在帧回调期间持有 `mGlobalLock`。
 
-WMS also uses several specialized mechanisms to reduce lock contention:
+WMS 还使用了多种专门机制来减少锁争用：
 
-1. **Volatile caches**: `mDisplayImePolicyCache` is a volatile `Map` that can be read without the lock
-2. **Handler posting**: Operations that need the lock but are not urgent are posted to the `WindowManagerService.H` handler
-3. **Read-only snapshots**: `InsetsState`, `TransitionInfo`, and `TaskInfo` are snapshot objects that can be sent to other threads/processes without holding the lock
+1. **易变缓存**：`mDisplayImePolicyCache` 是一个 `volatile` 的 `Map`，可以在没有锁的情况下读取
+2. **Handler 投递**：需要锁但不是紧急的操作会被投递到 `WindowManagerService.H` handler 中
+3. **只读快照**：`InsetsState`、`TransitionInfo` 和 `TaskInfo` 是快照对象，可以在不持有锁的情况下发送到其他线程/进程
 
 ### 23.1.12 BLASTSyncEngine
 
-**Source file:** `frameworks/base/services/core/java/com/android/server/wm/BLASTSyncEngine.java`
+**源文件：** `frameworks/base/services/core/java/com/android/server/wm/BLASTSyncEngine.java`
 
-`BLASTSyncEngine` is the synchronization mechanism that ensures all windows participating in a transition have redrawn their content before the transition animates. Its name comes from "Buffer Layered Ahead of SurfaceFlinger Transaction" (BLAST), the buffer delivery mechanism that replaced the legacy `BufferQueue` consumer-side model.
+`BLASTSyncEngine` 是一种同步机制，用于确保所有参与过渡的窗口在过渡动画开始之前，都已经重新绘制了其内容。其名称源自“Buffer Layered Ahead of SurfaceFlinger Transaction (BLAST)”，这是一种缓冲区传送机制，取代了传统的 `BufferQueue` 消费侧模型。
 
-The sync engine operates in five steps, as documented in the source:
+如同源码中所述，同步引擎按以下五个步骤运行：
 
-1. **Open sync set**: `startSyncSet(TransactionReadyListener)` -- returns an ID
-2. **Add participants**: `addToSyncSet(id, WindowContainer)` -- registers containers
-3. **Apply changes**: Configuration changes, reparents, visibility changes
-4. **Mark ready**: `setReady(id)` -- signals that all changes have been made
-5. **Wait for draw**: Each participant redraws; when all are done, `transactionReady` fires
+1. **开启同步集合**：`startSyncSet(TransactionReadyListener)` -- 返回一个 ID
+2. **添加参与者**：`addToSyncSet(id, WindowContainer)` -- 注册容器
+3. **应用变更**：配置变更、重新设置父级、可见性变更
+4. **标记就绪**：`setReady(id)` -- 表示所有变更已完成
+5. **等待绘制**：每个参与者进行重绘；当所有参与者都完成时，`transactionReady` 触发
 
-Sync methods:
+同步方法：
 ```java
 METHOD_UNDEFINED = -1; // No method specified
 METHOD_NONE = 0;       // Apps draw internally, just report completion
 METHOD_BLAST = 1;      // Apps send buffers to be applied in sync
 ```
 
-The parallel sync system prevents dependency cycles: if sync B depends on sync A and a container is added to A that is already watched by B, the container is moved from B to A rather than creating a cycle.
+并行同步系统可防止依赖循环：如果同步 B 依赖于同步 A，且添加到 A 的某个容器已经被 B 监视，那么该容器会从 B 移动到 A，从而避免产生循环。
 
-### 23.1.13 DisplayContent Internals
+### 23.1.13 DisplayContent 内部细节
 
-`DisplayContent` (over 7,700 lines in the Android 17 tree) maintains extensive state for its display. Key internal structures beyond those already discussed:
+`DisplayContent`（在 Android 17 的代码树中超过 7,700 行）为其显示维护了大量状态。除了已讨论的内容之外，关键的内部结构还包括：
 
 ```java
 // Display metrics and configuration
@@ -524,39 +521,38 @@ final DisplayAreaPolicy mDisplayAreaPolicy;
 @Nullable ContentRecorder mContentRecorder;
 ```
 
-The `mDisplayAreaPolicy` is critical: it is created by the `DisplayAreaPolicy.Provider` (configured in WMS) and determines how the `DisplayArea` hierarchy is structured for this display. Different device types can provide different policies.
+`mDisplayAreaPolicy` 至关重要：它由 `DisplayAreaPolicy.Provider` 创建（在 WMS 中配置），并决定如何为此显示构造 `DisplayArea` 层次结构。不同的设备类型可以提供不同的策略。
 
-The display tracks rotation through `mDisplayRotation` and maintains rotation-dependent caches for:
+该显示通过 `mDisplayRotation` 追踪旋转，并为以下内容维护依赖旋转的缓存：
 
-- Display cutout geometry (`mDisplayCutoutCache`)
-- Rounded corner geometry (`mRoundedCornerCache`)
-- Privacy indicator bounds (`mPrivacyIndicatorBoundsCache`)
-- Display shape (`mDisplayShapeCache`)
+- 显示切口几何形状（`mDisplayCutoutCache`）
+- 圆角几何形状（`mRoundedCornerCache`）
+- 隐私指示器边界（`mPrivacyIndicatorBoundsCache`）
+- 显示形状（`mDisplayShapeCache`）
 
-These caches use `RotationCache` to avoid recomputing geometry on every rotation change, only recalculating when the rotation actually differs.
+这些缓存利用 `RotationCache` 来避免在每次旋转变更时都重新计算几何形状，只在旋转方向确实发生变化时才重新计算。
 
 ---
+## 23.2 WM Shell 库
 
-## 23.2 WM Shell Library
+### 23.2.1 Shell 与 Core 的架构分离
 
-### 23.2.1 Shell vs Core: The Architectural Split
+窗口系统被拆分为两半：
 
-The window system is split into two halves:
+| 方面 | WM Core（核心） | WM Shell（外壳） |
+|------|---------------|-----------------|
+| **位置** | `frameworks/base/services/core/.../server/wm/` | `frameworks/base/libs/WindowManager/Shell/` |
+| **进程** | System server（主 WM 线程） | System server（SystemUI / Shell 线程） |
+| **角色** | 策略引擎——决定*何事*发生 | 呈现引擎——决定*如何*呈现 |
+| **API 接口** | system server 内部使用 | 通过 AIDL 导出给 SystemUI 和 Launcher |
+| **窗口访问** | 直接操作 WindowState/Task | TaskOrganizer 回调、SurfaceControl |
+| **动画** | 触发转场，管理同步 | 接收 TransitionInfo，对 Surface 进行动画 |
 
-| Aspect | WM Core | WM Shell |
-|--------|---------|----------|
-| **Location** | `frameworks/base/services/core/.../server/wm/` | `frameworks/base/libs/WindowManager/Shell/` |
-| **Process** | System server (main WM thread) | System server (SystemUI / Shell thread) |
-| **Role** | Policy engine -- decides *what* happens | Presentation engine -- decides *how* it looks |
-| **API Surface** | Internal to system server | Exports via AIDL to SystemUI and Launcher |
-| **Window access** | Direct WindowState/Task manipulation | TaskOrganizer callbacks, SurfaceControl |
-| **Animation** | Triggers transitions, manages sync | Receives TransitionInfo, animates surfaces |
+这种分离是为了让 OEM 和系统组件（SystemUI、Launcher）能够在不修改 Core WM 策略的情况下自定义窗口行为。WM Core 发出意图信号（“此任务正在进入画中画”），而 Shell 决定呈现方式（“使用此动画曲线移至此角落”）。
 
-The split was introduced to allow OEMs and system components (SystemUI, Launcher) to customize window behavior without modifying core WM policy. WM Core signals intent ("this task is entering PiP"), and Shell decides presentation ("animate with this curve to this corner").
+### 23.2.2 Shell 目录结构
 
-### 23.2.2 Shell Directory Structure
-
-The Shell library is organized into feature modules:
+Shell 库按功能模块组织：
 
 ```
 frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/
@@ -612,11 +608,11 @@ frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/
 
 ### 23.2.3 ShellTaskOrganizer
 
-`ShellTaskOrganizer` is the central hub through which Shell receives task lifecycle events from WM Core. It extends `TaskOrganizer` and dispatches events to registered listeners based on windowing mode.
+`ShellTaskOrganizer` 是 Shell 从 WM Core 接收任务生命周期事件的核心枢纽。它继承 `TaskOrganizer` 并根据窗口模式将事件分发给已注册的监听器。
 
-**Source file:** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/ShellTaskOrganizer.java`
+**源文件：** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/ShellTaskOrganizer.java`
 
-The listener type system routes tasks to the appropriate feature module:
+监听器类型系统将任务路由到对应的功能模块：
 
 ```java
 // Listener types registered with ShellTaskOrganizer
@@ -627,11 +623,11 @@ TASK_LISTENER_TYPE_FREEFORM    → FreeformTaskListener
 TASK_LISTENER_TYPE_DESKTOP_MODE → DesktopTasksController
 ```
 
-When WM Core changes a task's windowing mode, `ShellTaskOrganizer` automatically reroutes the task to the appropriate listener. This is the mechanism by which, for example, entering PiP transfers task management from the fullscreen listener to `PipTaskOrganizer`.
+当 WM Core 改变任务的窗口模式时，`ShellTaskOrganizer` 会自动将该任务重新路由给相应的监听器。正是通过这一机制，进入画中画模式时，任务管理就会从全屏监听器转移到 `PipTaskOrganizer`。
 
-### 23.2.4 Dependency Injection Architecture
+### 23.2.4 依赖注入架构
 
-Shell uses Dagger 2 for dependency injection, organized into a layered module hierarchy:
+Shell 使用 Dagger 2 进行依赖注入，并组织为分层的模块架构：
 
 ```mermaid
 graph TB
@@ -671,14 +667,14 @@ graph TB
     style TV fill:#fff3e0
 ```
 
-**Source files:**
+**源文件：**
 
-- `WMShellBaseModule.java` -- Provides components shared across all variants (ShellTaskOrganizer, Transitions, DisplayController, SyncTransactionQueue)
-- `WMShellModule.java` -- Phone/tablet-specific components (PIP phone implementation, Bubbles, Desktop mode, Split-screen)
-- `TvWMShellModule.java` -- TV-specific components (PIP TV implementation, no Bubbles)
-- `WMShellConcurrencyModule.java` -- Threading infrastructure
+- `WMShellBaseModule.java` —— 提供所有变体共享的组件（ShellTaskOrganizer、Transitions、DisplayController、SyncTransactionQueue）
+- `WMShellModule.java` —— 手机/平板特定的组件（手机画中画实现、气泡通知、桌面模式、分屏）
+- `TvWMShellModule.java` —— 电视特定的组件（电视画中画实现，无气泡通知）
+- `WMShellConcurrencyModule.java` —— 多线程基础设施
 
-The `@WMSingleton` scope annotation ensures that components like `ShellTaskOrganizer` and `Transitions` are singletons within the Shell component:
+`@WMSingleton` 作用域注解确保 `ShellTaskOrganizer` 和 `Transitions` 等组件在 Shell 组件中是单例：
 
 ```java
 @WMSingleton
@@ -693,11 +689,11 @@ The `@WMSingleton` scope annotation ensures that components like `ShellTaskOrgan
 public interface WMComponent { ... }
 ```
 
-Per-variant customization is achieved by swapping the device-specific module. For example, TV replaces `WMShellModule` with `TvWMShellModule`, which provides a TV-specific PIP implementation and omits Bubbles entirely.
+通过替换设备特定模块即可实现不同变体的定制。例如，电视用 `TvWMShellModule` 替换 `WMShellModule`，从而提供电视专用的画中画实现，并完全省略气泡通知。
 
-### 23.2.5 Shell Communication Model
+### 23.2.5 Shell 通信模型
 
-Shell communicates with external components via multiple channels:
+Shell 通过多种通道与外部组件通信：
 
 ```mermaid
 graph TB
@@ -733,29 +729,29 @@ graph TB
     style TR_ fill:#f3e5f5
 ```
 
-**In-process communication (Shell to WM Core)**:
+**进程内通信（Shell 到 WM Core）**：
 
-- Shell calls WM Core APIs (e.g., `TaskOrganizer.applyTransaction()`) directly since they share the system server process
-- WM Core calls Shell via organizer callbacks (`TaskOrganizer.onTaskAppeared()`, `ITransitionPlayer.onTransitionReady()`)
-- These calls cross thread boundaries (WM thread to Shell thread) via Handler posting
+- Shell 直接调用 WM Core 的 API（例如 `TaskOrganizer.applyTransaction()`），因为它们共享 system server 进程。
+- WM Core 通过组织器回调调用 Shell（`TaskOrganizer.onTaskAppeared()`、`ITransitionPlayer.onTransitionReady()`）。
+- 这些调用通过 Handler 提交来跨越线程边界（从 WM 线程到 Shell 线程）。
 
-**In-process communication (Shell to SystemUI)**:
+**进程内通信（Shell 到 SystemUI）**：
 
-- SystemUI loads Shell as a Dagger component within its process
-- Shell provides interfaces (e.g., `Pip`, `SplitScreen`, `Bubbles`) via Dagger injection
-- Communication is direct Java method calls with thread annotations (`@ExternalThread`, `@ShellMainThread`)
+- SystemUI 在其进程中将 Shell 作为 Dagger 组件加载。
+- Shell 通过 Dagger 注入提供接口（例如 `Pip`、`SplitScreen`、`Bubbles`）。
+- 通信是通过带有线程注解（`@ExternalThread`、`@ShellMainThread`）的直接 Java 方法调用进行的。
 
-**Cross-process communication (Shell to Launcher)**:
+**跨进程通信（Shell 到 Launcher）**：
 
-- Launcher communicates via AIDL binder interfaces (`IShellTransitions`, `ISplitScreen`, `IBackAnimation`, etc.)
-- Shell provides binder implementations via `ExternalInterfaceBinder` pattern
-- Calls are dispatched from the binder thread to the Shell main thread
+- Launcher 通过 AIDL binder 接口（`IShellTransitions`、`ISplitScreen`、`IBackAnimation` 等）通信。
+- Shell 通过 `ExternalInterfaceBinder` 模式提供 binder 实现。
+- 调用从 binder 线程被分发到 Shell 主线程。
 
-### 23.2.6 Threading Model
+### 23.2.6 多线程模型
 
-Shell uses a multi-threaded architecture with explicit thread annotations and executor-based dispatch:
+Shell 使用多线程架构，并带有明确的线程注解和基于执行器的分发机制：
 
-**Source file:** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/dagger/WMShellConcurrencyModule.java`
+**源文件：** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/dagger/WMShellConcurrencyModule.java`
 
 ```mermaid
 graph LR
@@ -773,17 +769,17 @@ graph LR
     SHELL -->|"I/O, persistence"| BG
 ```
 
-The `@ShellMainThread` is the primary execution thread for Shell components. It runs at `THREAD_PRIORITY_DISPLAY` priority, the same as the SurfaceFlinger and RenderThread, ensuring that window management operations are not preempted by lower-priority work.
+`@ShellMainThread` 是 Shell 组件的主要执行线程。它以 `THREAD_PRIORITY_DISPLAY` 优先级运行，与 SurfaceFlinger 和 RenderThread 相同，确保窗口管理操作不会被低优先级工作抢占。
 
-The threading model enforces a strict contract:
+多线程模型遵循严格的约定：
 
-- Shell components execute on `@ShellMainThread`
-- SystemUI calls into Shell via `@ExternalMainThread` executors that post to the Shell thread
-- Launcher calls into Shell via AIDL binder, which also dispatches to the Shell thread
-- Animations that need frame-perfect timing use `@ShellAnimationThread`
-- Heavy operations (snapshot capture, persistence) use `@ShellBackgroundThread`
+- Shell 组件在 `@ShellMainThread` 上执行
+- SystemUI 通过将任务投递到 Shell 线程的 `@ExternalMainThread` 执行器来调用 Shell
+- Launcher 通过 AIDL binder 调用 Shell，这些调用也会被分发到 Shell 线程
+- 需要帧级精度的动画使用 `@ShellAnimationThread`
+- 重量级操作（快照捕获、持久化）使用 `@ShellBackgroundThread`
 
-The `enableShellMainThread()` configuration check determines whether a dedicated Shell thread is created, or whether Shell reuses the SysUI main thread:
+`enableShellMainThread()` 配置检查决定是创建专用的 Shell 线程，还是让 Shell 复用 SysUI 的主线程：
 
 ```java
 public static boolean enableShellMainThread(Context context) {
@@ -791,7 +787,7 @@ public static boolean enableShellMainThread(Context context) {
 }
 ```
 
-Message queue monitoring thresholds are set at 30ms for both delivery and dispatch, enabling detection of thread contention in debug builds:
+消息队列的监控阈值设为交付和分发均为 30ms，以便在调试构建中检测线程争用：
 
 ```java
 private static final int MSGQ_SLOW_DELIVERY_THRESHOLD_MS = 30;
@@ -799,28 +795,27 @@ private static final int MSGQ_SLOW_DISPATCH_THRESHOLD_MS = 30;
 ```
 
 ---
+## 23.3 转场系统
 
-## 23.3 Transition System
+### 23.3.1 概述：从旧版 AppTransition 到 Shell 转场
 
-### 23.3.1 Overview: From Legacy AppTransition to Shell Transitions
+转场系统（Transition System）管理窗口变化（打开、关闭、调整大小、旋转）的动画方式。Android 已从旧版 `AppTransition`（应用转场）系统（其中窗口管理器核心（WM Core）既决定转场又执行动画）演进到“Shell 转场（Shell Transitions）”架构——WM Core 收集参与窗口，而 Shell 驱动动画。
 
-The transition system manages how window changes (opening, closing, resizing, rotating) are animated. Android has evolved from a legacy `AppTransition` system (where WM Core both decided and animated transitions) to a "Shell Transitions" architecture where WM Core collects participating windows and Shell drives the animation.
+Shell 转场系统（`ENABLE_SHELL_TRANSITIONS = true`）现在是主要路径。其关键优势在于 Shell 可以编排复杂的多窗口动画（例如同时进入分屏模式并含有两个任务），这是旧版系统无法处理的。
 
-The Shell Transitions system (`ENABLE_SHELL_TRANSITIONS = true`) is now the primary path. The key benefit is that Shell can orchestrate complex multi-window animations (e.g., entering split-screen with two tasks simultaneously) that the legacy system could not handle.
+### 23.3.2 TransitionController（WM Core 侧）
 
-### 23.3.2 TransitionController (WM Core Side)
+**源文件：** `frameworks/base/services/core/java/com/android/server/wm/TransitionController.java`（超过2200行）
 
-**Source file:** `frameworks/base/services/core/java/com/android/server/wm/TransitionController.java` (over 2,200 lines)
+`TransitionController`（转场控制器）在 WM Core 侧管理转场的收集与同步阶段。其 Javadoc 提供了关键的架构见解：
 
-`TransitionController` manages the collection and synchronization phases of transitions on the WM Core side. Its Javadoc provides the key architectural insight:
+> *“当前，一次只能有一个转场作为主要的‘收集器’。然而，收集实际上可以拆分为两个阶段：（1）实际做出 WM 更改并记录参与容器。（2）等待参与容器准备就绪（例如重新绘制内容）。由于阶段（2）占用大部分时间且不改变 WM，我们实际上可以在阶段（1）进行收集的同时，让多个转场并行处于阶段（2）。我们将这种安排称为‘并行收集’。”*
 
-> *"Currently, only 1 transition can be the primary 'collector' at a time. However, collecting can actually be broken into two phases: (1) Actually making WM changes and recording the participating containers. (2) Waiting for the participating containers to become ready (eg. redrawing content). Because (2) takes most of the time AND doesn't change WM, we can actually have multiple transitions in phase (2) concurrently with one in phase (1). We refer to this arrangement as 'parallel' collection."*
+关键设计点：
 
-Key design points:
-
-- **Parallel collection**: Multiple transitions can wait for readiness simultaneously, but only one can actively collect participants
-- **Track assignment**: When a transition moves to "playing", it is checked against all other playing transitions. If it does not overlap, it gets a new "track" for parallel animation. If it overlaps with transitions in more than one track, it is marked SYNC and waits for all prior animations to finish.
-- **Timeout management**: `DEFAULT_TIMEOUT_MS` (5000ms) for transitions involving app startup; `CHANGE_TIMEOUT_MS` (2000ms) for configuration changes
+- **并行收集**：多个转场可以同时等待就绪，但同时只能有一个转场在主动收集参与者。
+- **轨道分配**：当一个转场进入“播放”状态时，会检查它与所有其他正在播放的转场是否重叠。如果不重叠，它将获得一个新的“轨道”以进行并行动画播放。如果它与多个轨道中的转场重叠，则会被标记为 SYNC，并等待所有在此之前开始的动画完成。
+- **超时管理**：涉及应用启动的转场使用 `DEFAULT_TIMEOUT_MS`（5000 毫秒）；配置更改使用 `CHANGE_TIMEOUT_MS`（2000 毫秒）。
 
 ```java
 class TransitionController {
@@ -833,35 +828,35 @@ class TransitionController {
 }
 ```
 
-### 23.3.3 Transition (WM Core Side)
+### 23.3.3 Transition（WM Core 侧）
 
-**Source file:** `frameworks/base/services/core/java/com/android/server/wm/Transition.java` (nearly 5,000 lines)
+**源文件：** `frameworks/base/services/core/java/com/android/server/wm/Transition.java`（近5000行）
 
-Each `Transition` instance represents a single transition from creation through collection, readiness, playing, and completion. The transition types are defined in `WindowManager`:
+每个 `Transition`（转场对象）实例代表一次转场，经历创建、收集、就绪、播放和完成的全过程。转场类型定义在 `WindowManager` 中：
 
-| Constant | Value | Description |
+| 常量 | 值 | 描述 |
 |----------|-------|-------------|
-| `TRANSIT_OPEN` | 1 | Window/task appearing |
-| `TRANSIT_CLOSE` | 2 | Window/task disappearing |
-| `TRANSIT_TO_FRONT` | 3 | Existing task moving to front |
-| `TRANSIT_TO_BACK` | 4 | Task moving to back |
-| `TRANSIT_CHANGE` | 6 | Configuration change (rotation, bounds) |
-| `TRANSIT_PIP` | 8 | Entering Picture-in-Picture |
-| `TRANSIT_SLEEP` | 9 | Display going to sleep |
-| `TRANSIT_WAKE` | 10 | Display waking up |
+| `TRANSIT_OPEN` | 1 | 窗口/任务出现 |
+| `TRANSIT_CLOSE` | 2 | 窗口/任务消失 |
+| `TRANSIT_TO_FRONT` | 3 | 现有任务移至前台 |
+| `TRANSIT_TO_BACK` | 4 | 任务移至后台 |
+| `TRANSIT_CHANGE` | 6 | 配置变化（旋转、边界） |
+| `TRANSIT_PIP` | 8 | 进入画中画（Picture-in-Picture） |
+| `TRANSIT_SLEEP` | 9 | 显示屏进入休眠 |
+| `TRANSIT_WAKE` | 10 | 显示屏唤醒 |
 
-The `Transition` class tracks:
+`Transition` 类跟踪：
 
-- **Participants**: Which `WindowContainer` nodes are participating
-- **Changes**: What changed for each participant (open, close, change, etc.)
-- **Animation options**: Per-activity animation overrides, cross-profile animations
-- **Sync state**: Whether all participants have redrawn their content
+- **参与者**：哪些 `WindowContainer` 节点在参与
+- **变化**：每个参与者发生了什么变化（打开、关闭、更改等）
+- **动画选项**：每个 Activity 的动画覆盖、跨配置文件动画
+- **同步状态**：是否所有参与者都已重新绘制其内容
 
-### 23.3.4 Transitions (Shell Side -- The Animation Player)
+### 23.3.4 Transitions（Shell 侧 —— 动画播放器）
 
-**Source file:** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/Transitions.java`
+**源文件：** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/Transitions.java`
 
-The Shell-side `Transitions` class is the master animation orchestrator. It implements `ITransitionPlayer` and manages the lifecycle of transitions from the Shell perspective:
+Shell 侧的 `Transitions` 类是主动画编排器。它实现了 `ITransitionPlayer`，并从 Shell 视角管理转场的生命周期：
 
 ```
 --start--> PENDING --onTransitionReady--> READY --play--> ACTIVE --finish--> |
@@ -878,7 +873,7 @@ stateDiagram-v2
     MERGED --> [*]: parent finishes
 ```
 
-Shell defines custom transition types beyond the core types for feature-specific transitions:
+Shell 定义了超越核心类型的自定义转场类型，用于功能特定的转场：
 
 ```java
 // Shell-specific custom transition types (TRANSIT_FIRST_CUSTOM + N)
@@ -895,9 +890,9 @@ TRANSIT_PIP_BOUNDS_CHANGE     = TRANSIT_FIRST_CUSTOM + 16;
 TRANSIT_MINIMIZE              = TRANSIT_FIRST_CUSTOM + 20;
 ```
 
-### 23.3.5 Transition Handler Chain
+### 23.3.5 转场处理器链
 
-Shell uses a handler chain to dispatch transitions to the appropriate feature module:
+Shell 使用处理器链将转场分发至相应的功能模块：
 
 ```mermaid
 graph TB
@@ -917,15 +912,15 @@ graph TB
     style DTH fill:#e8f5e9
 ```
 
-Each handler in the chain implements `TransitionHandler` and can either:
+链中的每个处理器都实现 `TransitionHandler` 接口，可以：
 
-1. **Claim** the transition by returning `true` from `startAnimation()`, taking responsibility for calling `finishTransition()` when done
-2. **Decline** by returning `false`, passing it to the next handler
-3. **Request merging** with a currently playing transition if the transitions are compatible
+1. **声明处理**：通过从 `startAnimation()` 返回 `true` 来处理该转场，并承担责任在完成时调用 `finishTransition()`
+2. **拒绝处理**：返回 `false`，将其传递给下一个处理器
+3. **请求合并**：如果转场兼容，可以与当前正在播放的转场合并
 
-The `MixedTransitionHandler` is special: it handles transitions that involve multiple features simultaneously (e.g., entering split-screen while another window is entering PiP).
+`MixedTransitionHandler` 很特殊：它处理同时涉及多个功能的转场（例如，在进入分屏模式的同时，另一个窗口进入 PiP）。
 
-### 23.3.6 Transition Lifecycle: End-to-End Flow
+### 23.3.6 转场生命周期：端到端流程
 
 ```mermaid
 sequenceDiagram
@@ -965,14 +960,14 @@ sequenceDiagram
     Note over T: FINISHED
 ```
 
-The two SurfaceControl.Transactions -- `startTransaction` and `finishTransaction` -- are critical:
+两个 `SurfaceControl.Transaction` —— `startTransaction` 和 `finishTransaction` —— 至关重要：
 
-- **startTransaction**: Applied at animation start; sets up the initial animation state (may show/hide surfaces, set initial positions)
-- **finishTransaction**: Applied at animation end; sets the final state (final positions, final visibility). This is the "ground truth" that persists after the animation.
+- **startTransaction**：在动画开始时应用；设置初始动画状态（可能显示/隐藏 Surface、设置初始位置）
+- **finishTransaction**：在动画结束时应用；设置最终状态（最终位置、最终可见性）。这是动画结束后持续存在的“真实状态”。
 
-### 23.3.7 TransitionInfo: The Data Contract
+### 23.3.7 TransitionInfo：数据契约
 
-`TransitionInfo` is the data object passed from WM Core to Shell that describes everything Shell needs to animate a transition:
+`TransitionInfo`（转场信息）是从 WM Core 传递给 Shell 的数据对象，描述了 Shell 为转场制作动画所需的一切信息：
 
 ```mermaid
 classDiagram
@@ -1001,15 +996,15 @@ classDiagram
     TransitionInfo --> Change : contains 1..*
 ```
 
-Each `Change` in the `TransitionInfo` represents one participating container with:
+`TransitionInfo` 中的每个 `Change` 代表一个参与容器，包含：
 
-- Its `mode` (OPEN, CLOSE, TO_FRONT, TO_BACK, CHANGE)
-- Its `flags` (IS_WALLPAPER, IS_INPUT_METHOD, IS_DISPLAY, FILLS_TASK, TRANSLUCENT, etc.)
-- Start and end bounds for interpolation
-- Start and end rotation for rotation animations
-- A `leash` SurfaceControl that Shell can animate
+- 其 `mode`（OPEN、CLOSE、TO_FRONT、TO_BACK、CHANGE）
+- 其 `flags`（IS_WALLPAPER、IS_INPUT_METHOD、IS_DISPLAY、FILLS_TASK、TRANSLUCENT 等）
+- 用于插值的起始和结束边界
+- 用于旋转动画的起始和结束旋转度
+- 一个可供 Shell 制作动画的 `leash`（牵引 SurfaceControl）
 
-Flags on individual changes provide Shell with enough context to decide animations:
+各个 Change 上的标志为 Shell 提供了足够的上下文来决定动画：
 
 ```java
 FLAG_IS_WALLPAPER            // This change is a wallpaper
@@ -1030,11 +1025,11 @@ FLAG_CONFIG_AT_END           // Configuration applies at animation end
 FLAG_WILL_IME_SHOWN          // IME will be shown after transition
 ```
 
-### 23.3.8 Transition Merging
+### 23.3.8 转场合并
 
-When multiple transitions are ready concurrently within the same track, the system attempts to **merge** them. Merging combines a new transition into an already-playing transition, allowing the animation to smoothly incorporate additional changes without restarting.
+当同一轨道中有多个转场同时准备就绪时，系统会尝试**合并**它们。合并会将一个新的转场合并到一个正在播放的转场中，使动画能够平滑地吸纳额外变化而无需重新开始。
 
-The merge flow:
+合并流程：
 
 ```mermaid
 sequenceDiagram
@@ -1055,55 +1050,54 @@ sequenceDiagram
     end
 ```
 
-Common merge scenarios:
+常见合并场景：
 
-- Opening multiple activities in rapid succession (second merge into first)
-- Configuration change while an app transition is animating
-- IME show/hide during an app transition
+- 快速连续打开多个 Activity（第二个合并到第一个）
+- 在应用转场动画期间发生配置更改
+- 在应用转场期间 IME（输入法）显示/隐藏
 
-### 23.3.9 Parallel Tracks
+### 23.3.9 并行轨道
 
-The track system enables true parallel animation. When WM Core determines that a new transition does not overlap with any currently playing transitions, it assigns the transition to a new track:
+轨道系统实现了真正的并行动画。当 WM Core 确定一个新转场与任何正在播放的转场都不重叠时，会将该转场分配到一个新的轨道：
 
 ```
 Track 0: [Transition A: Task 1 open] → [Transition C: Task 1 close]
 Track 1: [Transition B: Task 2 change] → [Transition D: Task 2 PiP]
 ```
 
-Transitions within a track are serialized. Transitions across tracks play simultaneously.
+同一轨道内的转场串行播放。不同轨道间的转场则同时播放。
 
-If a transition overlaps with more than one track (e.g., it involves containers from both Track 0 and Track 1), it is marked as SYNC. A SYNC transition blocks until all active tracks finish their current animations, then plays exclusively.
+如果某个转场与多个轨道重叠（例如，它涉及来自轨道 0 和轨道 1 的容器），则会被标记为 SYNC。SYNC 转场会阻塞，直到所有活跃轨道完成其当前动画，然后才独占播放。
 
 ### 23.3.10 DefaultTransitionHandler
 
-`DefaultTransitionHandler` is the fallback handler that provides standard Android window animations. It handles:
+`DefaultTransitionHandler` 是提供标准 Android 窗口动画的兜底处理器。它处理：
 
-- **Open/close**: Fade in/out with optional scale
-- **To front/back**: Existing window moving in z-order
-- **Change**: Bounds change, rotation change
-- **Wallpaper transitions**: Parallax and cross-fade with wallpaper
+- **打开/关闭**：淡入/淡出，可伴有缩放
+- **移至前台/后台**：现有窗口在 z 轴顺序上的移动
+- **更改**：边界变化、旋转变化
+- **壁纸转场**：与壁纸的视差和交叉淡变
 
-**Source file:** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/DefaultTransitionHandler.java`
+**源文件：** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/DefaultTransitionHandler.java`
 
-The `DefaultTransitionHandler` creates `SurfaceControl.Transaction` frame callbacks via `ValueAnimator` to smoothly interpolate surface properties (position, size, alpha, corner radius) from start to end state.
+`DefaultTransitionHandler` 通过 `ValueAnimator` 创建 `SurfaceControl.Transaction` 帧回调，以在起始到结束状态之间平滑插值 Surface 属性（位置、大小、透明度、圆角半径）。
 
 ### 23.3.11 RemoteTransitionHandler
 
-`RemoteTransitionHandler` enables external components (primarily Launcher/Quickstep) to register `RemoteTransition` objects that handle specific transitions. This is how Launcher provides its custom recents animation, app-to-home animation, and app launch animation.
+`RemoteTransitionHandler` 允许外部组件（主要是 Launcher/Quickstep）注册 `RemoteTransition` 对象来处理特定的转场。这就是 Launcher 提供自定义最近任务动画、应用返回主屏幕动画以及应用启动动画的方式。
 
-**Source file:** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/RemoteTransitionHandler.java`
+**源文件：** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/RemoteTransitionHandler.java`
 
-Remote transitions use `TransitionFilter` to match specific transition patterns (e.g., "closing an app to show home"). When a match is found, the remote handler forwards the `TransitionInfo` to the remote component via AIDL.
+远程转场使用 `TransitionFilter` 来匹配特定的转场模式（例如“关闭应用以显示主屏幕”）。当找到匹配时，远程处理器会通过 AIDL 将 `TransitionInfo` 转发给远程组件。
 
 ---
+## 23.4 多窗口架构（Multi-Window Architecture）
 
-## 23.4 Multi-Window Architecture
+### 23.4.1 窗口模式（Windowing Modes）
 
-### 23.4.1 Windowing Modes
+Android 在 `WindowConfiguration` 中定义了五种窗口模式：
 
-Android defines five windowing modes in `WindowConfiguration`:
-
-**Source file:** `frameworks/base/core/java/android/app/WindowConfiguration.java`
+**源文件：** `frameworks/base/core/java/android/app/WindowConfiguration.java`
 
 ```java
 public static final int WINDOWING_MODE_UNDEFINED   = 0;
@@ -1113,18 +1107,16 @@ public static final int WINDOWING_MODE_FREEFORM    = 5;  // Freely resizable
 public static final int WINDOWING_MODE_MULTI_WINDOW = 6; // Split-screen
 ```
 
-The windowing mode determines a task's layout behavior:
+窗口模式决定了任务的布局行为：
 
-| Mode | Bounds | User Resizable | Z-Order | Use Case |
+| 模式 | 边界（Bounds） | 用户可调整大小（User Resizable） | Z 序（Z-Order） | 用例（Use Case） |
 |------|--------|----------------|---------|----------|
-| FULLSCREEN | Fills display | No | Normal stacking | Default phone mode |
-| PINNED | Small fixed rect | Limited | Always on top | Video PiP |
-| FREEFORM | User-defined rect | Yes (drag edges) | Normal stacking | Desktop mode |
-| MULTI_WINDOW | Half/portion of display | Via divider | Side by side | Split screen |
+| 全屏（FULLSCREEN） | 填满显示屏 | 否 | 正常堆叠 | 默认手机模式 |
+| 固定（PINNED） | 小的固定矩形 | 有限 | 始终置顶 | 视频画中画（PiP） |
+| 自由模式（FREEFORM） | 用户定义的矩形 | 是（拖动边缘） | 正常堆叠 | 桌面模式 |
+| 多窗口（MULTI_WINDOW） | 显示屏的一半/一部分 | 通过分隔条 | 并排 | 分屏 |
 
-The `tasksAreFloating()` helper method identifies which modes produce floating
-windows. It delegates to `isFloating()`, which counts only freeform and PiP as
-floating; split-screen (multi-window) is tiled, not floating:
+`tasksAreFloating()` 辅助方法用于识别哪些模式产生浮动窗口。它委托给 `isFloating()`，后者仅将自由模式和画中画视为浮动；分屏（多窗口）是平铺的，而非浮动：
 
 ```java
 // WindowConfiguration.java
@@ -1138,11 +1130,11 @@ public static boolean isFloating(@WindowingMode int windowingMode) {
 }
 ```
 
-### 23.4.2 Split Screen Architecture
+### 23.4.2 分屏架构（Split Screen Architecture）
 
-Split screen divides the display into two stages, each hosting one or more tasks. The architecture spans both WM Core and Shell.
+分屏将显示屏划分为两个阶段（stage），每个阶段承载一个或多个任务。该架构跨越 WM Core 和 Shell。
 
-**Key source files:**
+**关键源文件：**
 
 - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/splitscreen/StageCoordinator.java`
 - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/splitscreen/SplitScreenController.java`
@@ -1181,7 +1173,7 @@ graph TB
     style SST fill:#f3e5f5
 ```
 
-The `StageCoordinator` manages the spatial relationship between stages. Split positions are defined as constants:
+`StageCoordinator` 管理阶段之间的空间关系。分割位置被定义为常量：
 
 ```java
 SPLIT_POSITION_TOP_OR_LEFT     // First stage
@@ -1189,7 +1181,7 @@ SPLIT_POSITION_BOTTOM_OR_RIGHT // Second stage
 SPLIT_POSITION_UNDEFINED       // Not in split
 ```
 
-Snap positions define the divider ratios:
+吸附位置定义了分隔条比例：
 
 ```java
 SNAP_TO_2_50_50  // Equal split
@@ -1197,9 +1189,9 @@ SNAP_TO_2_10_90  // First stage small
 SNAP_TO_2_90_10  // First stage large
 ```
 
-Split screen can also operate in "flexible" mode (`enableFlexibleSplit` flag) where more than two tasks can participate, and the divider positions are more fluid.
+分屏还可以在“灵活”模式（`enableFlexibleSplit` 标志）下运行，此时可以有两个以上的任务参与，并且分隔条位置更加灵活。
 
-Exit reasons are enumerated to track why split screen was dismissed:
+退出原因被枚举，以跟踪分屏被关闭的原因：
 
 ```java
 EXIT_REASON_APP_DOES_NOT_SUPPORT_MULTIWINDOW
@@ -1217,23 +1209,23 @@ EXIT_REASON_SCREEN_LOCKED_SHOW_ON_TOP
 EXIT_REASON_UNKNOWN
 ```
 
-### 23.4.3 Picture-in-Picture (PiP)
+### 23.4.3 画中画（PiP）
 
-PiP allows a task to shrink to a small floating overlay window while the user interacts with other apps.
+画中画（PiP）允许一个任务缩小为一个小型浮动覆盖窗口，同时用户与其他应用进行交互。
 
-**Key source files:**
+**关键源文件：**
 
 - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/pip/PipTaskOrganizer.java`
 - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/pip/PipTransition.java`
 - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/pip/PipAnimationController.java`
 
-`PipTaskOrganizer` extends the task organizer pattern to manage the PiP task's surface directly:
+`PipTaskOrganizer` 扩展了任务组织者模式，以直接管理画中画任务的 Surface：
 
 ```java
 // Registered as TASK_LISTENER_TYPE_PIP with ShellTaskOrganizer
 ```
 
-PiP animation directions define the transition phases:
+画中画动画方向定义了过渡阶段：
 
 ```java
 TRANSITION_DIRECTION_TO_PIP                  // Entering PiP
@@ -1247,33 +1239,33 @@ TRANSITION_DIRECTION_SAME                    // No direction change
 TRANSITION_DIRECTION_NONE                    // No transition
 ```
 
-The PiP animation can be of two types:
+画中画动画可以有两种类型：
 
-- `ANIM_TYPE_BOUNDS` -- Bounds change animation (move, resize)
-- `ANIM_TYPE_ALPHA` -- Alpha fade animation (enter, exit)
+- `ANIM_TYPE_BOUNDS` —— 边界变化动画（移动、调整大小）
+- `ANIM_TYPE_ALPHA` —— Alpha 淡入淡出动画（进入、退出）
 
-### 23.4.4 Freeform Mode
+### 23.4.4 自由模式（Freeform Mode）
 
-Freeform mode (`WINDOWING_MODE_FREEFORM`) enables desktop-style freely resizable windows. This mode is the foundation for Android's desktop windowing experience.
+自由模式（`WINDOWING_MODE_FREEFORM`）支持桌面风格的可自由调整大小的窗口。该模式是 Android 桌面窗口体验的基础。
 
-**Key source files:**
+**关键源文件：**
 
 - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/freeform/FreeformTaskListener.java`
 - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/freeform/FreeformTaskTransitionHandler.java`
 
-`FreeformTaskListener` handles task appearance/vanish events and manages window decorations (caption bars) for freeform windows. `FreeformTaskTransitionHandler` animates transitions involving freeform tasks, such as entering freeform from fullscreen or resizing.
+`FreeformTaskListener` 处理任务出现/消失事件，并管理自由模式窗口的窗口装饰（标题栏）。`FreeformTaskTransitionHandler` 为涉及自由模式任务的过渡设置动画，例如从全屏进入自由模式或调整大小。
 
-### 23.4.5 Desktop Mode
+### 23.4.5 桌面模式（Desktop Mode）
 
-Desktop mode is an evolution of freeform that adds a full desktop windowing experience with task management, window limits, and multi-desk support.
+桌面模式是自由模式的演进，它添加了完整的桌面窗口体验，包括任务管理、窗口限制和多桌面支持。
 
-**Key source files:**
+**关键源文件：**
 
 - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/DesktopTasksController.kt`
 - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/DesktopTasksLimiter.kt`
 - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/WindowDragTransitionHandler.kt`
 
-The desktop mode directory contains a substantial number of components (50+ files), reflecting the complexity of a full desktop windowing experience:
+桌面模式目录包含大量组件（50 多个文件），反映了完整桌面窗口体验的复杂性：
 
 ```
 desktopmode/
@@ -1301,7 +1293,7 @@ desktopmode/
 └── desktopfirst/                          — Desktop-first experience
 ```
 
-Desktop mode introduces transition types specific to windowing operations:
+桌面模式引入了特定于窗口操作的过渡类型：
 
 ```java
 TRANSIT_MAXIMIZE              // Freeform → maximized
@@ -1309,9 +1301,9 @@ TRANSIT_RESTORE_FROM_MAXIMIZE // Maximized → freeform
 TRANSIT_MINIMIZE              // Task minimization
 ```
 
-### 23.4.6 Multi-Window Task Flow
+### 23.4.6 多窗口任务流（Multi-Window Task Flow）
 
-The following diagram shows how a task transitions between windowing modes:
+下图展示了任务如何在窗口模式之间转换：
 
 ```mermaid
 stateDiagram-v2
@@ -1336,16 +1328,16 @@ stateDiagram-v2
     FREEFORM --> [*]: Task finished in desktop
 ```
 
-Each transition between modes involves:
+模式之间的每次转换包括：
 
-1. WM Core updating the task's `WindowConfiguration.windowingMode`
-2. A transition being created and collected by `TransitionController`
-3. The old Shell listener releasing the task and the new listener acquiring it (via `ShellTaskOrganizer`)
-4. Shell animating the transition through the appropriate `TransitionHandler`
+1. WM Core 更新任务的 `WindowConfiguration.windowingMode`
+2. `TransitionController` 创建并收集过渡
+3. 旧的 Shell 监听器释放任务，新的监听器获取任务（通过 `ShellTaskOrganizer`）
+4. Shell 通过相应的 `TransitionHandler` 为过渡设置动画
 
 ### 23.4.7 WindowContainerTransaction
 
-`WindowContainerTransaction` (WCT) is the atomic operation mechanism that Shell uses to make changes to the window hierarchy. Rather than making individual calls to WM Core, Shell batches changes into a single WCT:
+`WindowContainerTransaction`（WCT）是 Shell 用来对窗口层次结构进行更改的原子操作机制。Shell 不会单独调用 WM Core，而是将更改批量处理到一个 WCT 中：
 
 ```java
 WindowContainerTransaction wct = new WindowContainerTransaction();
@@ -1358,22 +1350,22 @@ wct.reparent(taskToken, newParentToken, true); // Move to different parent
 shellTaskOrganizer.applyTransaction(wct);
 ```
 
-WCT operations include:
+WCT 操作包括：
 
-- `setBounds()` -- Change task bounds
-- `setWindowingMode()` -- Change windowing mode
-- `reorder()` -- Move in z-order
-- `reparent()` -- Move to different parent container
-- `setFocusable()` -- Set focus policy
-- `setHidden()` -- Hide/show container
-- `startTask()` -- Start a pending intent in context of this transaction
-- `sendPendingIntent()` -- Launch via pending intent
+- `setBounds()` —— 更改任务边界
+- `setWindowingMode()` —— 更改窗口模式
+- `reorder()` —— 在 z 序中移动
+- `reparent()` —— 移动到不同的父容器
+- `setFocusable()` —— 设置焦点策略
+- `setHidden()` —— 隐藏/显示容器
+- `startTask()` —— 在此事务的上下文中启动待处理的 Intent
+- `sendPendingIntent()` —— 通过待处理的 Intent 启动
 
-WCTs can be submitted with or without an associated transition. When submitted with a transition, the WCT changes are collected as part of the transition and animated by Shell.
+WCT 可以与关联的过渡一起提交，也可以不关联过渡。当与过渡一起提交时，WCT 更改将作为过渡的一部分进行收集，并由 Shell 进行动画处理。
 
-### 23.4.8 Task and TaskFragment Hierarchy
+### 23.4.8 任务与 TaskFragment 层次结构（Task and TaskFragment Hierarchy）
 
-Within the multi-window system, the task hierarchy is:
+在多窗口系统中，任务层次结构如下：
 
 ```
 TaskDisplayArea
@@ -1387,45 +1379,45 @@ TaskDisplayArea
         └── Task (another leaf task)
 ```
 
-The `Task` class (over 7,500 lines) extends `TaskFragment`:
+`Task` 类（超过 7500 行）扩展了 `TaskFragment`：
 
 ```java
 class Task extends TaskFragment { ... }
 ```
 
-And `TaskFragment` extends `WindowContainer`:
+并且 `TaskFragment` 继承自 `WindowContainer`：
 
 ```java
 class TaskFragment extends WindowContainer<WindowContainer> { ... }
 ```
 
-This hierarchy enables:
+这种层次结构支持：
 
-- **Root tasks** for windowing mode grouping (e.g., a split-screen root task contains two leaf tasks)
-- **Leaf tasks** for individual activities
-- **TaskFragments** for activity embedding (side-by-side activities within a single task, used by Jetpack WindowManager)
+- **根任务**用于窗口模式分组（例如，一个分屏根任务包含两个叶任务）
+- **叶任务**用于单个 Activity
+- **TaskFragment**用于 Activity 嵌入（在单个任务中并排展示 Activity，由 Jetpack WindowManager 使用）
 
-### 23.4.9 Activity Record and the Window-Activity Relationship
+### 23.4.9 ActivityRecord 与窗口-Activity 关系（Activity Record and the Window-Activity Relationship）
 
-`ActivityRecord` extends `WindowToken`, which extends `WindowContainer<WindowState>`:
+`ActivityRecord` 继承自 `WindowToken`，后者继承自 `WindowContainer<WindowState>`：
 
 ```java
 final class ActivityRecord extends WindowToken { ... }
 class WindowToken extends WindowContainer<WindowState> { ... }
 ```
 
-This means an `ActivityRecord` directly contains `WindowState` children. A single activity may have multiple windows:
+这意味着 `ActivityRecord` 直接包含 `WindowState` 子级。一个 Activity 可能有多个窗口：
 
-- The main application window (`TYPE_BASE_APPLICATION`)
-- A starting/splash window (`TYPE_APPLICATION_STARTING`)
-- Sub-windows (panels, media surfaces)
-- Dialog windows
+- 主应用窗口（`TYPE_BASE_APPLICATION`）
+- 启动/闪屏窗口（`TYPE_APPLICATION_STARTING`）
+- 子窗口（面板、媒体 Surface）
+- 对话框窗口
 
-The `ActivityRecord` manages the activity lifecycle states (INITIALIZING, STARTED, RESUMED, PAUSED, STOPPED, FINISHING, DESTROYED), and these states influence window visibility and transition behavior.
+`ActivityRecord` 管理 Activity 的生命周期状态（INITIALIZING、STARTED、RESUMED、PAUSED、STOPPED、FINISHING、DESTROYED），这些状态会影响窗口可见性和过渡行为。
 
-### 23.4.10 Bounds Computation
+### 23.4.10 边界计算（Bounds Computation）
 
-Multi-window bounds are computed through a cascade:
+多窗口边界通过级联方式计算：
 
 ```mermaid
 graph TB
@@ -1446,22 +1438,19 @@ graph TB
     style WS fill:#e1f5fe
 ```
 
-Each level can constrain or transform the bounds:
+每一层都可以约束或转换边界：
 
-- **DisplayContent**: Full display dimensions minus notch/cutout if applicable
-- **TaskDisplayArea**: Display area after subtracting persistent system UI
-- **Root Task**: In split mode, this is half (or a portion) of the task display area
-- **Leaf Task**: May have additional constraints (minimum size, aspect ratio)
-- **ActivityRecord**: May be letterboxed if the activity does not support the available bounds
-- **WindowState**: Final frame computed by layout, accounting for insets and compatibility scaling
+- **DisplayContent**：全屏尺寸减去刘海/挖孔（如适用）
+- **TaskDisplayArea**：减去常驻系统 UI 后的显示区域
+- **根任务**：在分屏模式下，这是任务显示区域的一半（或一部分）
+- **叶任务**：可能有额外的约束（最小尺寸、宽高比）
+- **ActivityRecord**：如果 Activity 不支持可用边界，可能会被信箱化（letterboxed）
+- **WindowState**：由布局计算的最终帧，考虑内边距和兼容性缩放
+## 23.5 多显示
 
----
+### 23.5.1 DisplayContent 与显示模型
 
-## 23.5 Multi-Display
-
-### 23.5.1 DisplayContent and the Display Model
-
-Each connected display (physical or virtual) is represented by a `DisplayContent` instance in the window hierarchy. The `RootWindowContainer` at the top of the hierarchy contains one `DisplayContent` child per display.
+每个连接的显示设备（物理或虚拟）在窗口层级中由一个 `DisplayContent` 实例表示。位于层级顶部的 `RootWindowContainer` 为每个显示设备包含一个 `DisplayContent` 子节点。
 
 ```mermaid
 graph TB
@@ -1495,53 +1484,53 @@ graph TB
     DA1 --> IME1
 ```
 
-Each `DisplayContent` is self-contained with its own:
+每个 `DisplayContent` 是自包含的，拥有自己的：
 
-- `DisplayArea` hierarchy (configured by `DisplayAreaPolicy`)
-- `InsetsStateController` (system bar insets are per-display)
-- `InputMonitor` (input window list is per-display)
-- `DisplayFrames` (screen bounds, cutout, insets)
-- Focus tracking (per-display focused window)
-- IME container (IME can be local or fallback to default display)
+- `DisplayArea` 层级（由 `DisplayAreaPolicy` 配置）
+- `InsetsStateController`（系统栏 insets 按显示设备独立管理）
+- `InputMonitor`（输入窗口列表按显示设备独立管理）
+- `DisplayFrames`（屏幕边界、切口、insets）
+- 焦点跟踪（每个显示设备的聚焦窗口）
+- IME 容器（输入法可本地显示或回退到默认显示设备）
 
-### 23.5.2 Display Identification
+### 23.5.2 显示设备标识
 
-Displays use two identification schemes:
+显示设备使用两种标识方案：
 
-| Identifier | Type | Stability | Source |
+| 标识符 | 类型 | 稳定性 | 来源 |
 |-----------|------|-----------|--------|
-| `mDisplayId` | `int` | Stable within boot | Assigned by `DisplayManagerService` |
-| `mCurrentUniqueDisplayId` | `String` | Can change at runtime | Physical display EDID or virtual display token |
+| `mDisplayId` | `int` | 在本次启动中稳定 | 由 `DisplayManagerService` 分配 |
+| `mCurrentUniqueDisplayId` | `String` | 运行时可能变化 | 物理显示设备 EDID 或虚拟显示令牌 |
 
-The `mCurrentUniqueDisplayId` can change if the underlying physical display hardware changes (e.g., hot-plugging a different monitor), while `mDisplayId` remains stable for the lifetime of the `DisplayContent`.
+`mCurrentUniqueDisplayId` 在下层物理显示硬件发生变化时（如热插拔不同显示器）可能改变，而 `mDisplayId` 在 `DisplayContent` 的整个生命周期内保持稳定。
 
-### 23.5.3 Virtual Displays
+### 23.5.3 虚拟显示
 
-Virtual displays are created via `DisplayManagerService` and backed by a `Surface` rather than physical hardware. They are used for:
+虚拟显示设备通过 `DisplayManagerService` 创建，并以 `Surface` 作为后端，而非物理硬件。其用途包括：
 
-- **Screen casting/mirroring** -- Content is rendered to a virtual display, captured, and sent over network
-- **Presentation API** -- `android.app.Presentation` renders to a virtual display for secondary screens
-- **Companion devices** -- Virtual device framework creates virtual displays for remote devices
-- **Testing** -- Instrumentation creates virtual displays for multi-display tests
+- **屏幕投射/镜像** -- 内容渲染到虚拟显示设备，被捕获后通过网络发送
+- **Presentation API** -- `android.app.Presentation` 将内容渲染到虚拟显示设备，供副屏使用
+- **伴侣设备** -- 虚拟设备框架为远程设备创建虚拟显示设备
+- **测试** -- 插桩测试为多显示测试创建虚拟显示设备
 
-Virtual display flags control behavior:
+虚拟显示标志控制行为：
 
-| Flag | Effect |
+| 标志 | 效果 |
 |------|--------|
-| `FLAG_PRIVATE` | Content only visible to creating process |
-| `FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS` | Display gets status/navigation bars |
-| `FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD` | Can show content when keyguard is active |
-| `FLAG_ALLOWS_CONTENT_MODE_SWITCH` | Display content mode can change |
+| `FLAG_PRIVATE` | 内容仅对创建进程可见 |
+| `FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS` | 显示设备获得状态栏/导航栏 |
+| `FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD` | 在键盘锁激活时可显示内容 |
+| `FLAG_ALLOWS_CONTENT_MODE_SWITCH` | 显示内容模式可以切换 |
 
-### 23.5.4 Cross-Display Window Movement
+### 23.5.4 跨显示窗口移动
 
-Tasks can be moved between displays via several mechanisms:
+任务可以通过多种机制在不同显示设备间移动：
 
-1. **WindowContainerTransaction**: Shell issues a `WindowContainerTransaction` that reparents a task to a different display's `TaskDisplayArea`
-2. **Activity launch targeting**: An activity can be launched targeting a specific display via `ActivityOptions.setLaunchDisplayId()`
-3. **Display disconnect**: When a display is removed, its tasks must be migrated to a surviving display
+1. **WindowContainerTransaction**：Shell 发出 `WindowContainerTransaction`，将任务重新挂载到另一显示设备的 `TaskDisplayArea` 下
+2. **Activity 启动目标**：通过 `ActivityOptions.setLaunchDisplayId()` 可将 Activity 启动到指定显示设备
+3. **显示设备断开连接**：当显示设备被移除时，其任务必须迁移到仍存在的显示设备
 
-The cross-display movement process:
+跨显示移动流程：
 
 ```mermaid
 sequenceDiagram
@@ -1568,30 +1557,30 @@ sequenceDiagram
     Shell->>SF: Animate surface movement
 ```
 
-The `DisplayContent` class tracks several key settings that affect cross-display behavior:
+`DisplayContent` 类跟踪影响跨显示行为的几个关键设置：
 
-- `mMinSizeOfResizeableTaskDp` -- Minimum task size on this display
-- IME policy (`DISPLAY_IME_POLICY_LOCAL` vs `DISPLAY_IME_POLICY_FALLBACK_DISPLAY`) -- Whether the IME appears on this display or on the default display
-- Display content mode management (enabled via `ENABLE_DISPLAY_CONTENT_MODE_MANAGEMENT` flag)
+- `mMinSizeOfResizeableTaskDp` -- 本显示设备上任务的最小尺寸
+- IME 策略（`DISPLAY_IME_POLICY_LOCAL` 对比 `DISPLAY_IME_POLICY_FALLBACK_DISPLAY`） -- 输入法是出现在本显示设备上还是默认显示设备上
+- 显示内容模式管理（通过 `ENABLE_DISPLAY_CONTENT_MODE_MANAGEMENT` 标志启用）
 
-### 23.5.5 Per-Display Focus
+### 23.5.5 按显示设备聚焦
 
-The window system maintains focus at two levels:
+窗口系统在两个级别上维护焦点：
 
-1. **Per-display focus** -- Each `DisplayContent` tracks its own focused window
-2. **Global focus** -- `RootWindowContainer` determines which display's focused window is the "top" focus (receives key events)
+1. **按显示设备聚焦** -- 每个 `DisplayContent` 跟踪自己的聚焦窗口
+2. **全局焦点** -- `RootWindowContainer` 决定哪个显示设备的聚焦窗口是“顶层”焦点（接收按键事件）
 
-This dual-level system is essential for multi-display scenarios where the user might interact with different displays simultaneously (e.g., typing on one display while watching a video on another).
+这种双层体系对于多显示场景至关重要，例如用户可能同时与不同显示设备交互（打字在一个显示设备上，观看视频在另一个上）。
 
-### 23.5.6 Display Groups and Topology
+### 23.5.6 显示组与拓扑
 
-Displays can be organized into groups for coordinated behavior. Display groups affect:
+显示设备可以组织成组以实现协同行为。显示组影响以下方面：
 
-- **Wallpaper sharing**: Displays in the same group may share wallpaper
-- **Configuration inheritance**: Group-level configuration overrides
-- **Focus behavior**: Focus policies may be group-aware
+- **壁纸共享**：同一组内的显示设备可以共享壁纸
+- **配置继承**：组级别的配置覆盖
+- **焦点行为**：焦点策略可能对组有感知
 
-The display topology system manages spatial relationships between displays:
+显示拓扑系统管理显示设备之间的空间关系：
 
 ```mermaid
 graph LR
@@ -1609,38 +1598,38 @@ graph LR
     style D2 fill:#fff3e0
 ```
 
-Spatial relationships enable:
+空间关系支持：
 
-- Cursor movement across adjacent display edges
-- Drag-and-drop between displays
-- Window drag-to-move between displays
+- 光标在相邻显示边缘间的移动
+- 显示设备间的拖放
+- 窗口拖动以在显示设备间移动
 
-### 23.5.7 IME Policy Per Display
+### 23.5.7 按显示设备的 IME 策略
 
-Each display has an IME (Input Method Editor) policy that determines where the software keyboard appears:
+每个显示设备都有一个 IME（Input Method Editor，输入法编辑器）策略，决定软件键盘出现的位置：
 
 ```java
 DISPLAY_IME_POLICY_LOCAL           // IME shows on this display
 DISPLAY_IME_POLICY_FALLBACK_DISPLAY // IME shows on default display
 ```
 
-The policy is cached in WMS at the volatile `mDisplayImePolicyCache` map for lock-free access. Virtual displays and some secondary displays use `FALLBACK_DISPLAY` policy because they may not have appropriate system decorations or touch input for IME interaction.
+该策略缓存在 WMS 的易失性映射表 `mDisplayImePolicyCache` 中，以实现无锁访问。虚拟显示设备和某些辅助显示设备使用 `FALLBACK_DISPLAY` 策略，因为它们可能缺乏合适的系统装饰或触摸输入来与 IME 交互。
 
-The `ImeContainer` within each `DisplayContent` manages the IME window's z-ordering. The IME needs special z-ordering logic because it must appear:
+每个 `DisplayContent` 内的 `ImeContainer` 管理 IME 窗口的 z 序。IME 需要特殊的 z 序逻辑，因为它必须出现在：
 
-- Above the target window (the window requesting input)
-- Below system overlays and the navigation bar
-- In the correct position relative to the `DisplayArea` hierarchy
+- 目标窗口（请求输入的窗口）之上
+- 系统覆盖层和导航栏之下
+- 相对于 `DisplayArea` 层级的正确位置
 
-### 23.5.8 Display Configuration and Overrides
+### 23.5.8 显示配置与覆盖
 
-Each `DisplayContent` tracks both initial and overridden display metrics. These can be modified via:
+每个 `DisplayContent` 跟踪初始的和被覆盖的显示指标。这些可以通过以下方式修改：
 
-- **adb shell**: `wm size`, `wm density`, `wm scaling` commands
-- **Settings**: User-accessible display size/density settings
-- **System server**: Programmatic display configuration changes
+- **adb shell**：`wm size`、`wm density`、`wm scaling` 命令
+- **设置**：用户可访问的显示尺寸/密度设置
+- **系统服务**：程序化显示配置更改
 
-The override system maintains a ratio (`mForcedDisplayDensityRatio`) between the forced density and the initial density. When the display resolution changes (e.g., on a device with variable resolution support), this ratio is used to scale the density proportionally, preserving the user's chosen display size.
+覆盖系统维护一个比率（`mForcedDisplayDensityRatio`），即强制密度与初始密度之间的比值。当显示分辨率发生变化（例如在支持可变分辨率的设备上），该比率用于按比例缩放密度，从而保留用户选择的显示尺寸。
 
 ```java
 // DisplayContent fields for override tracking
@@ -1652,19 +1641,11 @@ boolean mIsDensityForced = false;
 float mForcedDisplayDensityRatio = 0.0f;
 ```
 
-### 23.5.9 Cross-Display Drag and Drop
+### 23.5.9 跨显示拖放
 
-A drag gesture is not confined to the display it started on. When a connected-display
-setup forms a single topology (Section 23.5.6), the user can press on content on one
-display, drag the shadow across the seam, and drop it on a window on another display.
-The mechanics live entirely in WindowManager's `DragState` and `DragDropController`
-(`frameworks/base/services/core/java/com/android/server/wm/`); the one drag surface
-follows the pointer out of one display's surface hierarchy and into another's.
+拖动手势不局限于起始的显示设备。当多个连接的显示设备构成单一拓扑（第 23.5.6 节）时，用户可以按下一个显示设备上的内容，将拖拽阴影拖过接缝，然后放到另一显示设备的窗口上。该机制完全位于 WindowManager 的 `DragState` 和 `DragDropController`（位于 `frameworks/base/services/core/java/com/android/server/wm/`）中；唯一的拖拽表面跟随指针从一个显示设备的表面层级进入另一个。
 
-A drag starts in `DragDropController.performDrag()` (`DragDropController.java:162`),
-which builds the drag `SurfaceControl`, parents it to the origin display's overlay
-(`reparentToOverlay`, line 301), and records both the origin and the current display on
-the `DragState`:
+拖拽始于 `DragDropController.performDrag()`（`DragDropController.java:162`），它构建拖拽 `SurfaceControl`，将其挂载到原始显示设备的覆盖层下（`reparentToOverlay`，第 301 行），并在 `DragState` 上记录原始显示设备和当前显示设备：
 
 ```java
 // DragState.java
@@ -1672,12 +1653,9 @@ DisplayContent mStartDragDisplayContent;    // line 139 -- where the drag began
 DisplayContent mCurrentDisplayContent;      // line 144 -- where the pointer is now
 ```
 
-The drag's own input window is created `DISPLAY_TOPOLOGY_AWARE` (`DragState.java:445`),
-which is what lets the pointer -- and therefore the drag -- leave the origin display at
-all: input dispatch follows the display topology instead of clamping to one display's
-bounds.
+拖拽自身的输入窗口以 `DISPLAY_TOPOLOGY_AWARE` 创建（`DragState.java:445`），正是这使得指针——因此也是拖拽——能够完全离开原始显示设备：输入分发遵循显示拓扑，而非限制在一个显示设备的边界内。
 
-*How a drag surface follows the pointer onto another display*
+*拖拽表面如何跟随指针进入另一显示设备*
 
 ```mermaid
 flowchart TD
@@ -1698,63 +1676,21 @@ flowchart TD
     style IN fill:#4CAF50,color:#fff
 ```
 
-Every drag motion event carries the display the pointer is currently over.
-`DragInputEventReceiver` reads `motionEvent.getDisplayId()`
-(`DragInputEventReceiver.java:66`) and forwards it to
-`DragDropController.handleMotionEvent(keepHandling, displayId, x, y)`
-(`DragDropController.java:513`), which calls `DragState.updateDragSurfaceLocked()`
-(`DragState.java:725`). That method is where a display crossing is handled:
+每个拖拽移动事件都携带指针当前所在的显示设备 ID。`DragInputEventReceiver` 读取 `motionEvent.getDisplayId()`（`DragInputEventReceiver.java:66`），并转发给 `DragDropController.handleMotionEvent(keepHandling, displayId, x, y)`（`DragDropController.java:513`），后者调用 `DragState.updateDragSurfaceLocked()`（`DragState.java:725`）。正是在这个方法中处理显示跨越：
 
-- **Detect the crossing.** It compares the incoming `displayId` with the current one
-  (`if (mCurrentDisplayContent.mDisplayId != displayId)`, line 736); if the target
-  `DisplayContent` no longer exists the drag ends, otherwise `mCurrentDisplayContent` is
-  updated to the new display (line 745).
-- **Re-parent the drag surface.** The shadow is moved into the new display's surface
-  tree -- `mTransaction.reparent(mSurfaceControl, mCurrentDisplayContent.getSurfaceControl())`
-  (line 762). This is the literal hand-off of the surface between displays.
-- **Rescale for density.** Because two displays can differ in density, the animated
-  scale and thumbnail offsets are multiplied by the ratio of the new display's
-  `mBaseDisplayDensity` to the old one's (lines 756-761), so the shadow keeps the same
-  physical size as it crosses (a 1.0 scale onto a 420-dpi panel from a 160-dpi one
-  becomes about 2.6).
-- **Redirect input.** The drag input window's `displayId` is updated and re-applied
-  (`inputWindowHandle.displayId = displayId`, line 770) so subsequent dispatch and the
-  `ACTION_DRAG_LOCATION` / `ACTION_DROP` events route to windows on the new display.
+- **检测跨越。** 它将传入的 `displayId` 与当前比较（`if (mCurrentDisplayContent.mDisplayId != displayId)`，第 736 行）；如果目标 `DisplayContent` 不再存在，拖拽结束；否则将 `mCurrentDisplayContent` 更新为新显示设备（第 745 行）。
+- **重新挂载拖拽表面。** 阴影被移动到新显示设备的表面树中——`mTransaction.reparent(mSurfaceControl, mCurrentDisplayContent.getSurfaceControl())`（第 762 行）。这就是表面在显示设备之间的实际交接。
+- **根据密度重新缩放。** 因为两个显示设备的密度可能不同，动画缩放和缩略图偏移量乘以新显示设备的 `mBaseDisplayDensity` 与旧显示设备密度的比值（第 756-761 行），这样阴影在跨越时保持相同的物理尺寸（从 160-dpi 面板到 420-dpi 面板的 1.0 缩放会变成约 2.6）。
+- **重定向输入。** 拖拽输入窗口的 `displayId` 被更新并重新应用（`inputWindowHandle.displayId = displayId`，第 770 行），以便后续分发以及 `ACTION_DRAG_LOCATION` / `ACTION_DROP` 事件路由到新显示设备上的窗口。
 
-Windows learn about a drag through `broadcastDragStartedLocked()`, which walks *every*
-window on *every* display (`mService.mRoot.forAllWindows(...)`), not just the origin
-display's. One wrinkle is coordinates: `ACTION_DRAG_STARTED` carries window-relative
-*pixel* coordinates, but there is no global pixel space across displays, only global dp.
-So for a window on a different display from the drag origin, `sendDragStartedLocked()`
-deliberately sends a sentinel position
-(`new PointF(-newWin.getBounds().left - 1, -newWin.getBounds().top - 1)`,
-`DragState.java:569`) that signals "the drag is off this display" without implying a real
-distance; per-display `ACTION_DRAG_LOCATION` events, by contrast, carry valid
-display-local coordinates.
+窗口通过 `broadcastDragStartedLocked()` 获知拖拽，该方法遍历*每个*显示设备上的*每个*窗口（`mService.mRoot.forAllWindows(...)`），而不仅仅是原始显示设备的窗口。一个需要注意的问题是坐标：`ACTION_DRAG_STARTED` 携带窗口相对*像素*坐标，但跨显示设备没有全局像素空间，只有全局 dp。因此对于不在拖拽原始显示设备上的窗口，`sendDragStartedLocked()` 刻意发送一个哨兵位置（`new PointF(-newWin.getBounds().left - 1, -newWin.getBounds().top - 1)`，`DragState.java:569`），表示“拖拽离开本显示设备”，而不暗示实际距离；与此相对，按显示设备的 `ACTION_DRAG_LOCATION` 事件则携带有效的显示设备局部坐标。
 
-Two further details complete the cross-display picture:
+以下两个细节补全了跨显示设备的图景：
 
-- **Return animation.** If a drag is released without being consumed and the pointer
-  ended on a different display from where it began
-  (`mCurrentDisplayContent.getDisplayId() != mStartDragDisplayContent.getDisplayId()`,
-  `DragState.java:825`), the snap-back animation scales toward
-  `DIFFERENT_DISPLAY_RETURN_ANIMATION_SCALE = 0.75f` (line 85) instead of animating a
-  meaningless cross-display translation.
-- **Topology changes mid-drag.** If displays are added, removed, or rearranged while a
-  drag is in flight, `DragDropController.handleDisplayTopologyChange()`
-  (`DragDropController.java:493`) cancels the drag outright, because the cached
-  `DisplayContent`s could now be stale.
+- **返回动画。** 如果拖拽在未被消费的情况下释放，并且指针最终位于与开始时不同的显示设备上（`mCurrentDisplayContent.getDisplayId() != mStartDragDisplayContent.getDisplayId()`，`DragState.java:825`），则收缩回弹动画会缩放到 `DIFFERENT_DISPLAY_RETURN_ANIMATION_SCALE = 0.75f`（第 85 行），而不是执行无意义的跨显示平移动画。
+- **拖拽中拓扑变化。** 如果在拖拽过程中添加、移除或重新排列显示设备，`DragDropController.handleDisplayTopologyChange()`（`DragDropController.java:493`）会直接取消拖拽，因为缓存的 `DisplayContent` 可能已过时。
 
-What is *not* gated is the destination display. `isValidDropTarget()` enforces the usual
-window-level rules -- `DRAG_FLAG_GLOBAL` (cross-window), `DRAG_FLAG_GLOBAL_SAME_APPLICATION`
-(same-UID only), URI-permission grants, and cross-profile copy restrictions -- but none of
-them test whether the target window is on the *same display* as the source, so a drop is
-allowed on any eligible window regardless of which display hosts it. Cross-display drag is
-long-standing window-system behavior rather than an Android 17 addition; Android 17 leaves
-the model unchanged.
-
----
-
+没有做限制的是目标显示设备。`isValidDropTarget()` 强制执行通常的窗口级规则——`DRAG_FLAG_GLOBAL`（跨窗口）、`DRAG_FLAG_GLOBAL_SAME_APPLICATION`（仅限相同 UID）、URI 权限授予，以及跨个人资料拷贝限制——但这些都不检查目标窗口是否与源窗口在*同一显示设备*上，因此可以放置到任何符合条件的窗口，无论它位于哪个显示设备。跨显示拖拽是长期的窗口系统行为，而非 Android 17 新增；Android 17 未更改该模型。
 ## 23.6 Input System Integration
 
 ### 23.6.1 InputFlinger to WMS Pipeline
@@ -2195,12 +2131,11 @@ and its `MouseCursorController` / `TouchSpotController` collaborators
 are where the answer lives.
 
 ---
+## 23.7 表面与牵引层（Surface and Leash）
 
-## 23.7 Surface and Leash
+### 23.7.1 SurfaceControl 层级结构
 
-### 23.7.1 The SurfaceControl Hierarchy
-
-Every `WindowContainer` in the WM hierarchy has a corresponding `SurfaceControl` in SurfaceFlinger. This creates a parallel tree:
+窗口管理器（WM）层级中的每一个 `WindowContainer` 在 SurfaceFlinger（图形合成服务）中都有一个对应的 `SurfaceControl`（表面控制），由此形成一棵平行树：
 
 ```mermaid
 graph TB
@@ -2240,19 +2175,19 @@ graph TB
     AR_S --> WS_S
 ```
 
-This 1:1 mapping is a fundamental invariant of the system. Every time a child is added to or removed from a `WindowContainer`, a corresponding `SurfaceControl` reparent operation is issued to SurfaceFlinger via a `SurfaceControl.Transaction`.
+这种 1:1 映射是系统的基本不变量。每当向 `WindowContainer` 添加或移除子项时，都会通过 `SurfaceControl.Transaction` 向 SurfaceFlinger 发出对应的 `SurfaceControl` 重设父节点操作。
 
-The `prepareSurfaces()` method, called during the surface placement pass, allows each `WindowContainer` to update its `SurfaceControl` properties (position, size, alpha, visibility, layer order) before the transaction is committed.
+在表面放置阶段调用的 `prepareSurfaces()` 方法，允许每个 `WindowContainer` 在事务提交之前更新其 `SurfaceControl` 的属性（位置、大小、透明度、可见性、层级顺序）。
 
-### 23.7.2 Animation Leash Mechanism
+### 23.7.2 动画牵引层机制（Animation Leash Mechanism）
 
-The animation leash is the key mechanism that enables smooth animations of window containers. The `SurfaceAnimator` class manages this:
+动画牵引层是实现窗口容器平滑动画的关键机制，由 `SurfaceAnimator`（表面动画器）类管理：
 
-**Source file:** `frameworks/base/services/core/java/com/android/server/wm/SurfaceAnimator.java` (about 640 lines)
+**源文件：** `frameworks/base/services/core/java/com/android/server/wm/SurfaceAnimator.java`（约 640 行）
 
-From the source Javadoc:
+源文件 Javadoc 中提到：
 
-> *"We do this by reparenting all child surfaces of an object onto a new surface, called the 'Leash'. The Leash gets attached in the surface hierarchy where the children were attached to. We then hand off the Leash to the component handling the animation. When the animation is done, our callback to finish the animation will be invoked, at which we reparent the children back to the original parent."*
+> *“我们通过将一个对象的所有子表面重新挂载到一个新表面上来实现这一点，这个新表面称为‘牵引层（Leash）’。牵引层会被附加到原本子表面所挂载的表面层级位置，然后我们将牵引层交给处理动画的组件。动画结束时，我们的动画完成回调会被调用，此时我们会将子表面重新挂载回原始父节点。”*
 
 ```mermaid
 graph TB
@@ -2291,7 +2226,7 @@ graph TB
     style L2 fill:#fff3e0
 ```
 
-The leash creation flow:
+牵引层创建流程：
 
 ```java
 void startAnimation(Transaction t, AnimationAdapter anim, boolean hidden,
@@ -2311,9 +2246,9 @@ void startAnimation(Transaction t, AnimationAdapter anim, boolean hidden,
 }
 ```
 
-### 23.7.3 Animation Types
+### 23.7.3 动画类型
 
-The `SurfaceAnimator` defines animation types that categorize different uses of the leash mechanism:
+`SurfaceAnimator` 定义了若干动画类型，用于对牵引层机制的不同使用场景进行分类：
 
 ```java
 ANIMATION_TYPE_NONE           = 0;       // No animation
@@ -2329,11 +2264,11 @@ ANIMATION_TYPE_PREDICT_BACK   = 1 << 8;  // Predictive back gesture
 ANIMATION_TYPE_ALL            = -1;      // Match any type
 ```
 
-These are bit flags, enabling queries like "is any animation of type X running on this container or its children?"
+这些是位标志（bit flags），可以支持诸如“此容器或其子容器上是否有 X 类型的动画正在运行？”这类查询。
 
-### 23.7.4 Layer Assignment and Leash Interaction
+### 23.7.4 层分配与牵引层的交互
 
-When a leash is present, layer operations must target the leash rather than the underlying surface. `SurfaceAnimator` handles this transparently:
+当存在牵引层时，层相关操作必须作用于牵引层而非底层表面，`SurfaceAnimator` 对此进行了透明处理：
 
 ```java
 void setLayer(Transaction t, int layer) {
@@ -2346,9 +2281,9 @@ void setRelativeLayer(Transaction t, SurfaceControl relativeTo, int layer) {
 }
 ```
 
-### 23.7.5 Animation Transfer
+### 23.7.5 动画转移
 
-Animations can be transferred between `SurfaceAnimator` instances without visual interruption. This is used when a window is reparented during an active animation:
+动画可以在不同的 `SurfaceAnimator` 实例之间进行转移，而不会出现视觉中断。当窗口在动画进行期间被更改父节点时会用到这一功能：
 
 ```java
 void transferAnimation(SurfaceAnimator from) {
@@ -2370,11 +2305,11 @@ void transferAnimation(SurfaceAnimator from) {
 }
 ```
 
-The `mAnimationTransferMap` in `WindowManagerService` ensures that when the animation adapter fires its completion callback, it is routed to the correct (new) `SurfaceAnimator` rather than the original.
+`WindowManagerService` 中的 `mAnimationTransferMap` 确保当动画适配器触发完成回调时，该回调会被路由到正确的（新的）`SurfaceAnimator`，而不是原始的那个。
 
-### 23.7.6 The Animatable Interface
+### 23.7.6 Animatable 接口
 
-The `SurfaceAnimator.Animatable` interface defines the contract that any animatable container must implement:
+`SurfaceAnimator.Animatable` 接口定义了任何可动画容器必须实现的契约：
 
 ```java
 interface Animatable {
@@ -2402,18 +2337,18 @@ interface Animatable {
 }
 ```
 
-`WindowContainer` implements `Animatable`, which means every node in the hierarchy can be animated via the leash mechanism. This is used for:
+`WindowContainer` 实现了 `Animatable`，这意味着层级中的每个节点都可以通过牵引层机制进行动画处理。这用于以下场景：
 
-- App transitions (open, close, change)
-- Window animations (enter, exit)
-- Screen rotation
-- Insets animations (status bar hide/show)
-- Recents gesture animation
-- Predictive back gesture
+- 应用转场（打开、关闭、切换）
+- 窗口动画（进入、退出）
+- 屏幕旋转
+- 内边距动画（状态栏显示/隐藏）
+- 最近任务手势动画
+- 预测性返回手势
 
-### 23.7.7 Leash Creation Details
+### 23.7.7 牵引层创建细节
 
-The `createAnimationLeash()` static method in `SurfaceAnimator` constructs the leash surface:
+`SurfaceAnimator` 中的静态方法 `createAnimationLeash()` 用于构建牵引层表面：
 
 ```java
 static SurfaceControl createAnimationLeash(Animatable animatable,
@@ -2442,11 +2377,11 @@ static SurfaceControl createAnimationLeash(Animatable animatable,
 }
 ```
 
-The leash is created as an `EffectLayer` (a container-only surface with no buffer), which means it does not consume GPU memory or affect composition performance -- it only provides a transform node in the surface tree.
+牵引层被创建为一个 `EffectLayer`（效果层，即仅包含容器、不含缓冲区的表面），这意味着它不会消耗 GPU 内存或影响合成性能——它仅仅在表面树中提供一个变换节点。
 
-### 23.7.8 Transaction Batching and Atomic Apply
+### 23.7.8 事务批处理与原子提交
 
-All surface changes during a placement cycle are accumulated into a single `SurfaceControl.Transaction` and applied atomically:
+一次放置周期中的所有表面更改都会累积到一个 `SurfaceControl.Transaction` 中，并以原子方式提交：
 
 ```mermaid
 sequenceDiagram
@@ -2470,27 +2405,26 @@ sequenceDiagram
     Note over SF: All changes visible<br/>in a single frame
 ```
 
-This atomic commit ensures that users never see intermediate states where some windows have moved but others have not. The atomicity is guaranteed by SurfaceFlinger's transaction system, which processes all operations in a single commit before the next frame.
+这种原子提交确保用户永远不会看到某些窗口已经移动而其他窗口尚未移动的中间状态。原子性由 SurfaceFlinger 的事务系统保证，该系统会在下一帧之前将一次提交中的所有操作一次性处理。
 
-### 23.7.9 Sync Transaction vs Pending Transaction
+### 23.7.9 同步事务与待处理事务
 
-`WindowContainer` maintains two transaction objects with different semantics:
+`WindowContainer` 维护着两个具有不同语义的事务对象：
 
-- **`mPendingTransaction`** (`getPendingTransaction()`): Accumulated changes that will be applied during the next `performSurfacePlacement()`. This is the normal path for layout changes.
+- **`mPendingTransaction`** (`getPendingTransaction()`)：累积的更改，将在下一次 `performSurfacePlacement()` 期间应用。这是布局更改的常规路径。
 
-- **`mSyncTransaction`** (`getSyncTransaction()`): Used during BLAST sync. When a container is part of a sync group, its surface changes are redirected to the sync transaction, which is held until all participants are ready, then applied atomically with the synced buffer deliveries.
+- **`mSyncTransaction`** (`getSyncTransaction()`)：在 BLAST 同步期间使用。当容器属于某个同步组时，其表面更改会被重定向到同步事务，该事务会一直保持，直到所有参与者准备就绪，然后与同步的缓冲区交付一起原子应用。
 
-The distinction is critical for transitions: during a transition, participants redirect their surface changes to the sync transaction so that the visual update (surfaces move) is synchronized with the content update (surfaces show new content).
+这一区别对于转场至关重要：在转场过程中，参与者将它们的表面更改重定向到同步事务，从而使得视觉更新（表面移动）与内容更新（表面显示新内容）保持同步。
 
 ---
+## 23.8 窗口类型与 Z 序（Z-Order）
 
-## 23.8 Window Types and Z-Order
+### 23.8.1 窗口类型范围
 
-### 23.8.1 Window Type Ranges
+Android 将窗口类型划分为三个范围，定义在 `WindowManager.LayoutParams` 中：
 
-Android organizes window types into three ranges, defined in `WindowManager.LayoutParams`:
-
-**Source file:** `frameworks/base/core/java/android/view/WindowManager.java`
+**源文件：** `frameworks/base/core/java/android/view/WindowManager.java`
 
 ```java
 // Application windows: 1-99
@@ -2506,81 +2440,81 @@ public static final int FIRST_SYSTEM_WINDOW = 2000;
 public static final int LAST_SYSTEM_WINDOW  = 2999;
 ```
 
-### 23.8.2 Application Window Types
+### 23.8.2 应用窗口类型
 
-| Constant | Value | Description |
+| 常量 | 值 | 描述 |
 |----------|-------|-------------|
-| `TYPE_BASE_APPLICATION` | 1 | Base window for an activity |
-| `TYPE_APPLICATION` | 2 | Normal application window |
-| `TYPE_APPLICATION_STARTING` | 3 | Starting/splash screen window |
-| `TYPE_DRAWN_APPLICATION` | 4 | Variant that waits for first draw |
-| `TYPE_APPLICATION_OVERLAY` | 2038 | App overlay (needs SYSTEM_ALERT_WINDOW) |
+| `TYPE_BASE_APPLICATION` | 1 | 活动（Activity）的基础窗口 |
+| `TYPE_APPLICATION` | 2 | 普通应用窗口 |
+| `TYPE_APPLICATION_STARTING` | 3 | 启动/闪屏窗口 |
+| `TYPE_DRAWN_APPLICATION` | 4 | 等待首次绘制完成的变体窗口 |
+| `TYPE_APPLICATION_OVERLAY` | 2038 | 应用浮层（需要 SYSTEM_ALERT_WINDOW 权限） |
 
-Application windows (1-99) are the most common. The `TYPE_BASE_APPLICATION` is created automatically for each `ActivityRecord`.
+应用窗口（1-99）是最常见的类型。`TYPE_BASE_APPLICATION` 会为每个 `ActivityRecord` 自动创建。
 
-### 23.8.3 Sub-Window Types
+### 23.8.3 子窗口类型
 
-| Constant | Value | Description |
+| 常量 | 值 | 描述 |
 |----------|-------|-------------|
-| `TYPE_APPLICATION_PANEL` | 1000 | Panel on top of application |
-| `TYPE_APPLICATION_MEDIA` | 1001 | Media surface (e.g., video) |
-| `TYPE_APPLICATION_SUB_PANEL` | 1002 | Sub-panel |
-| `TYPE_APPLICATION_ATTACHED_DIALOG` | 1003 | Dialog attached to app |
-| `TYPE_APPLICATION_MEDIA_OVERLAY` | 1004 | Media overlay |
-| `TYPE_APPLICATION_ABOVE_SUB_PANEL` | 1005 | Above sub-panel |
+| `TYPE_APPLICATION_PANEL` | 1000 | 位于应用上方面板 |
+| `TYPE_APPLICATION_MEDIA` | 1001 | 媒体表面（例如视频） |
+| `TYPE_APPLICATION_SUB_PANEL` | 1002 | 子面板 |
+| `TYPE_APPLICATION_ATTACHED_DIALOG` | 1003 | 附加到应用的对话框 |
+| `TYPE_APPLICATION_MEDIA_OVERLAY` | 1004 | 媒体浮层 |
+| `TYPE_APPLICATION_ABOVE_SUB_PANEL` | 1005 | 位于子面板之上 |
 
-Sub-windows are children of an application window in the `WindowState` hierarchy. They are z-ordered relative to their parent.
+子窗口在 `WindowState` 层级中是某个应用窗口的子级。它们相对于父窗口进行 Z 序排列。
 
-### 23.8.4 System Window Types
+### 23.8.4 系统窗口类型
 
-System windows form the largest category. They are ordered by type value, which maps to relative z-order:
+系统窗口形成了最大的类别。它们按类型值排序，类型值映射到相对的 Z 序：
 
-| Constant | Offset | Description |
+| 常量 | 偏移量 | 描述 |
 |----------|--------|-------------|
-| `TYPE_STATUS_BAR` | +0 | Status bar |
-| `TYPE_SEARCH_BAR` | +1 | Search bar |
-| `TYPE_PHONE` | +2 | Phone call window |
-| `TYPE_SYSTEM_ALERT` | +3 | System alert dialog |
-| `TYPE_KEYGUARD` | +4 | Keyguard (deprecated) |
-| `TYPE_TOAST` | +5 | Toast notification |
-| `TYPE_SYSTEM_OVERLAY` | +6 | System overlay |
-| `TYPE_PRIORITY_PHONE` | +7 | Priority phone call |
-| `TYPE_SYSTEM_DIALOG` | +8 | System dialog |
-| `TYPE_KEYGUARD_DIALOG` | +9 | Keyguard dialog |
-| `TYPE_SYSTEM_ERROR` | +10 | System error |
-| `TYPE_INPUT_METHOD` | +11 | Input method (keyboard) |
-| `TYPE_INPUT_METHOD_DIALOG` | +12 | IME candidate picker |
-| `TYPE_WALLPAPER` | +13 | Wallpaper |
-| `TYPE_STATUS_BAR_PANEL` | +14 | Status bar panel |
-| `TYPE_SECURE_SYSTEM_OVERLAY` | +15 | Secure overlay |
-| `TYPE_DRAG` | +16 | Drag surface |
-| `TYPE_STATUS_BAR_SUB_PANEL` | +17 | Status bar sub-panel |
-| `TYPE_POINTER` | +18 | Pointer |
-| `TYPE_NAVIGATION_BAR` | +19 | Navigation bar |
-| `TYPE_VOLUME_OVERLAY` | +20 | Volume control |
-| `TYPE_BOOT_PROGRESS` | +21 | Boot progress |
-| `TYPE_INPUT_CONSUMER` | +22 | Input consumer |
-| `TYPE_NAVIGATION_BAR_PANEL` | +24 | Navigation bar panel |
-| `TYPE_DISPLAY_OVERLAY` | +26 | Display overlay |
-| `TYPE_MAGNIFICATION_OVERLAY` | +27 | Magnification overlay |
-| `TYPE_PRIVATE_PRESENTATION` | +30 | Private presentation |
-| `TYPE_VOICE_INTERACTION` | +31 | Voice interaction |
-| `TYPE_ACCESSIBILITY_OVERLAY` | +32 | Accessibility overlay |
-| `TYPE_VOICE_INTERACTION_STARTING` | +33 | Voice interaction starting |
-| `TYPE_DOCK_DIVIDER` | +34 | Split-screen divider |
-| `TYPE_QS_DIALOG` | +35 | Quick settings dialog |
-| `TYPE_SCREENSHOT` | +36 | Screenshot window |
-| `TYPE_PRESENTATION` | +37 | Presentation display |
-| `TYPE_APPLICATION_OVERLAY` | +38 | Application overlay |
-| `TYPE_ACCESSIBILITY_MAGNIFICATION_OVERLAY` | +39 | Accessibility magnification |
-| `TYPE_NOTIFICATION_SHADE` | +40 | Notification shade |
-| `TYPE_STATUS_BAR_ADDITIONAL` | +41 | Additional status bar |
+| `TYPE_STATUS_BAR` | +0 | 状态栏 |
+| `TYPE_SEARCH_BAR` | +1 | 搜索栏 |
+| `TYPE_PHONE` | +2 | 通话窗口 |
+| `TYPE_SYSTEM_ALERT` | +3 | 系统警告对话框 |
+| `TYPE_KEYGUARD` | +4 | 密钥守护（Keyguard，已弃用） |
+| `TYPE_TOAST` | +5 | 提示通知（Toast） |
+| `TYPE_SYSTEM_OVERLAY` | +6 | 系统浮层 |
+| `TYPE_PRIORITY_PHONE` | +7 | 高优先级通话 |
+| `TYPE_SYSTEM_DIALOG` | +8 | 系统对话框 |
+| `TYPE_KEYGUARD_DIALOG` | +9 | 密钥守护对话框 |
+| `TYPE_SYSTEM_ERROR` | +10 | 系统错误 |
+| `TYPE_INPUT_METHOD` | +11 | 输入法（键盘） |
+| `TYPE_INPUT_METHOD_DIALOG` | +12 | 输入法候选选择器 |
+| `TYPE_WALLPAPER` | +13 | 壁纸 |
+| `TYPE_STATUS_BAR_PANEL` | +14 | 状态栏面板 |
+| `TYPE_SECURE_SYSTEM_OVERLAY` | +15 | 安全系统浮层 |
+| `TYPE_DRAG` | +16 | 拖拽表面 |
+| `TYPE_STATUS_BAR_SUB_PANEL` | +17 | 状态栏子面板 |
+| `TYPE_POINTER` | +18 | 指针 |
+| `TYPE_NAVIGATION_BAR` | +19 | 导航栏 |
+| `TYPE_VOLUME_OVERLAY` | +20 | 音量控制 |
+| `TYPE_BOOT_PROGRESS` | +21 | 启动进度 |
+| `TYPE_INPUT_CONSUMER` | +22 | 输入消费者 |
+| `TYPE_NAVIGATION_BAR_PANEL` | +24 | 导航栏面板 |
+| `TYPE_DISPLAY_OVERLAY` | +26 | 显示浮层 |
+| `TYPE_MAGNIFICATION_OVERLAY` | +27 | 放大浮层 |
+| `TYPE_PRIVATE_PRESENTATION` | +30 | 私有演示 |
+| `TYPE_VOICE_INTERACTION` | +31 | 语音交互 |
+| `TYPE_ACCESSIBILITY_OVERLAY` | +32 | 无障碍浮层 |
+| `TYPE_VOICE_INTERACTION_STARTING` | +33 | 语音交互启动 |
+| `TYPE_DOCK_DIVIDER` | +34 | 分屏分隔条 |
+| `TYPE_QS_DIALOG` | +35 | 快捷设置对话框 |
+| `TYPE_SCREENSHOT` | +36 | 截图窗口 |
+| `TYPE_PRESENTATION` | +37 | 演示显示 |
+| `TYPE_APPLICATION_OVERLAY` | +38 | 应用浮层 |
+| `TYPE_ACCESSIBILITY_MAGNIFICATION_OVERLAY` | +39 | 无障碍放大镜 |
+| `TYPE_NOTIFICATION_SHADE` | +40 | 通知栏 |
+| `TYPE_STATUS_BAR_ADDITIONAL` | +41 | 附加状态栏 |
 
-### 23.8.5 Z-Order Layer Assignment
+### 23.8.5 Z 序层级分配
 
-The `DisplayAreaPolicy` framework organizes windows into `DisplayArea` zones based on their type. Within each zone, layer assignment follows the `TYPE_LAYER_MULTIPLIER` system:
+`DisplayAreaPolicy` 框架根据窗口类型将窗口组织到 `DisplayArea` 区域中。在每个区域内，层级分配遵循 `TYPE_LAYER_MULTIPLIER` 系统：
 
-**Source file:** `frameworks/base/core/java/android/view/WindowManagerPolicyConstants.java`
+**源文件：** `frameworks/base/core/java/android/view/WindowManagerPolicyConstants.java`
 
 ```java
 int TYPE_LAYER_MULTIPLIER = 10000;  // Layer spacing between types
@@ -2592,11 +2526,11 @@ int WINDOW_FREEZE_LAYER   = TYPE_LAYER_MULTIPLIER * 200;
 int SCREEN_FREEZE_LAYER_BASE = WINDOW_FREEZE_LAYER + TYPE_LAYER_MULTIPLIER;
 ```
 
-Each window type gets a base layer of `type * TYPE_LAYER_MULTIPLIER`, with `TYPE_LAYER_OFFSET` providing room for sub-windows within that type. This guarantees that system windows (type 2000+) are always above application windows (type 1-99) in the z-order.
+每个窗口类型获得的基础层级为 `type * TYPE_LAYER_MULTIPLIER`，而 `TYPE_LAYER_OFFSET` 则为该类型内的子窗口提供了空间。这保证了系统窗口（类型 2000+）在 Z 序中始终位于应用窗口（类型 1-99）之上。
 
-### 23.8.6 DisplayArea-Based Z-Ordering
+### 23.8.6 基于 DisplayArea 的 Z 序排序
 
-The modern z-ordering system uses `DisplayArea` hierarchy rather than raw layer numbers. The `DisplayAreaPolicy.DefaultProvider` builds a hierarchy that groups windows by feature:
+现代 Z 序排序系统使用 `DisplayArea` 层级而非原始的层级数字。`DisplayAreaPolicy.DefaultProvider` 构建了一个按功能对窗口进行分组的层级结构：
 
 ```mermaid
 graph TB
@@ -2640,13 +2574,13 @@ graph TB
     ROOT --> MGOV
 ```
 
-Features like `FEATURE_HIDE_DISPLAY_CUTOUT`, `FEATURE_ONE_HANDED`, and `FEATURE_FULLSCREEN_MAGNIFICATION` are implemented as `DisplayArea` nodes that wrap sections of the hierarchy. When a feature is active, it transforms all surfaces in its subtree (e.g., `OneHanded` translates the entire app zone downward).
+诸如 `FEATURE_HIDE_DISPLAY_CUTOUT`、`FEATURE_ONE_HANDED` 和 `FEATURE_FULLSCREEN_MAGNIFICATION` 等功能被实现为 `DisplayArea` 节点，这些节点包裹着层级结构的相应部分。当功能处于激活状态时，它会对其子树中的所有表面进行变换（例如，`OneHanded` 会将整个应用区域向下平移）。
 
-### 23.8.7 DisplayAreaPolicy and DisplayAreaPolicyBuilder
+### 23.8.7 DisplayAreaPolicy 与 DisplayAreaPolicyBuilder
 
-**Source file:** `frameworks/base/services/core/java/com/android/server/wm/DisplayAreaPolicy.java`
+**源文件：** `frameworks/base/services/core/java/com/android/server/wm/DisplayAreaPolicy.java`
 
-`DisplayAreaPolicy` is an abstract class that defines how the `DisplayArea` hierarchy is constructed for a display:
+`DisplayAreaPolicy` 是一个抽象类，定义了如何为显示器构建 `DisplayArea` 层级：
 
 ```java
 public abstract class DisplayAreaPolicy {
@@ -2667,7 +2601,7 @@ public abstract class DisplayAreaPolicy {
 }
 ```
 
-The `DisplayAreaPolicyBuilder` constructs the hierarchy using a feature-based approach:
+`DisplayAreaPolicyBuilder` 使用基于功能的方法来构建层级：
 
 ```java
 // Feature IDs from DisplayAreaOrganizer
@@ -2680,11 +2614,11 @@ FEATURE_IME_PLACEHOLDER = 8;          // IME positioning
 FEATURE_APP_ZOOM_OUT = 9;             // App zoom out
 ```
 
-Features are configured in the policy by specifying which window types they apply to. The builder then generates a tree of `DisplayArea` nodes that group window types under the appropriate feature nodes. This is an automatic process -- the builder determines the minimum set of `DisplayArea` nodes needed to satisfy all feature requirements.
+策略中的功能通过指定其应用于哪些窗口类型来进行配置。然后构建器会生成一棵 `DisplayArea` 节点树，将窗口类型分组到合适的功能节点下。这是一个自动过程——构建器会确定满足所有功能需求所需的最少 `DisplayArea` 节点集合。
 
-### 23.8.8 DisplayArea Variants
+### 23.8.8 DisplayArea 变体
 
-`DisplayArea` has several subclasses for different purposes:
+`DisplayArea` 针对不同用途有多个子类：
 
 ```mermaid
 classDiagram
@@ -2718,49 +2652,48 @@ classDiagram
     DisplayArea_Dimmable <|-- TaskDisplayArea
 ```
 
-- **`DisplayArea.Tokens`**: A leaf `DisplayArea` that holds `WindowToken` instances directly (e.g., for wallpaper, status bar)
-- **`DisplayArea.Dimmable`**: A `DisplayArea` that supports dimming its content (used as a base for task areas)
-- **`TaskDisplayArea`**: The primary area where application tasks are placed
-- **`RootDisplayArea`**: The root of the hierarchy for a display (or a sub-root for display area groups)
+- **`DisplayArea.Tokens`**：一个叶子 `DisplayArea`，直接持有 `WindowToken` 实例（例如用于壁纸、状态栏）
+- **`DisplayArea.Dimmable`**：一个支持对其内容进行调暗的 `DisplayArea`（用作任务显示区域的基础）
+- **`TaskDisplayArea`**：用于放置应用任务的主要区域
+- **`RootDisplayArea`**：显示器层级的根节点（或用于显示区域组的子根节点）
 
 ### 23.8.9 DisplayAreaOrganizer
 
-Just as `TaskOrganizer` lets Shell control tasks, `DisplayAreaOrganizer` lets Shell control `DisplayArea` nodes. This is used for:
+正如 `TaskOrganizer` 让 Shell 能够控制任务，`DisplayAreaOrganizer` 让 Shell 能够控制 `DisplayArea` 节点。这用于：
 
-- `RootTaskDisplayAreaOrganizer` -- Controls the root task display area for features like one-handed mode
-- `RootDisplayAreaOrganizer` -- Controls the root display area for display-level effects
+- `RootTaskDisplayAreaOrganizer` —— 控制根任务显示区域，用于实现单手模式等功能
+- `RootDisplayAreaOrganizer` —— 控制根显示区域，用于实现显示级别的效果
 
-Organizers receive callbacks when their `DisplayArea` is created or removed, and can apply surface transformations (scale, position, crop) to affect all content within the area.
+当它们的 `DisplayArea` 被创建或移除时，组织器（Organizer）会收到回调，并且可以应用表面变换（缩放、位置、裁剪）来影响该区域内的所有内容。
 
-### 23.8.10 Window Type to DisplayArea Mapping
+### 23.8.10 窗口类型到 DisplayArea 的映射
 
-When a new window is added to the system, `DisplayAreaPolicy.addWindow()` is called to find the correct `DisplayArea` for the window's type. The policy walks the feature tree and places the window in the most specific `DisplayArea.Tokens` node that covers its type.
+当向系统添加新窗口时，会调用 `DisplayAreaPolicy.addWindow()` 来查找该窗口类型对应的正确 `DisplayArea`。策略会遍历功能树，并将窗口放置在能够覆盖其类型的最具体的 `DisplayArea.Tokens` 节点中。
 
-For example:
+例如：
 
-- `TYPE_WALLPAPER` (2013) goes to the wallpaper `DisplayArea.Tokens` below the app zone
-- `TYPE_STATUS_BAR` (2000) goes to the status bar `DisplayArea.Tokens` above apps but below overlays
-- `TYPE_BASE_APPLICATION` (1) goes to the `TaskDisplayArea` via its containing `Task`
-- `TYPE_NAVIGATION_BAR` (2019) goes to the navigation bar `DisplayArea.Tokens`
-- `TYPE_NOTIFICATION_SHADE` (2040) goes above the navigation bar
+- `TYPE_WALLPAPER`（2013）放入位于应用区域下方的壁纸 `DisplayArea.Tokens` 中
+- `TYPE_STATUS_BAR`（2000）放入位于应用之上但浮层之下的状态栏 `DisplayArea.Tokens` 中
+- `TYPE_BASE_APPLICATION`（1）通过其所在的 `Task` 放入 `TaskDisplayArea` 中
+- `TYPE_NAVIGATION_BAR`（2019）放入导航栏 `DisplayArea.Tokens` 中
+- `TYPE_NOTIFICATION_SHADE`（2040）放在导航栏之上
 
-This type-based routing is what creates the z-ordering guarantee: system windows above apps, overlays above system windows, and so on.
+这种基于类型的路由机制正是 Z 序保证的由来：系统窗口在应用之上，浮层在系统窗口之上，等等。
 
 ---
+## 23.9 Insets 系统
 
-## 23.9 Insets System
+### 23.9.1 什么是 Insets（嵌入区域）？
 
-### 23.9.1 What Are Insets?
+Insets（嵌入区域）指的是被系统UI（状态栏、导航栏、输入法）或显示特性（挖孔屏、圆角）占用的屏幕区域。窗口在布局其内容时必须考虑这些区域。
 
-Insets represent regions of the screen that are occupied by system UI (status bar, navigation bar, IME) or display features (cutouts, rounded corners). Windows must account for these regions when laying out their content.
-
-The insets system evolved from legacy `fitSystemWindows()` to the modern `WindowInsets` API with `InsetsController`.
+Insets 系统从传统的 `fitSystemWindows()` 演进为带有 `InsetsController` 的现代 `WindowInsets` API。
 
 ### 23.9.2 InsetsStateController
 
-**Source file:** `frameworks/base/services/core/java/com/android/server/wm/InsetsStateController.java`
+**源文件：** `frameworks/base/services/core/java/com/android/server/wm/InsetsStateController.java`
 
-`InsetsStateController` is instantiated per-`DisplayContent` and manages the global insets state for that display:
+`InsetsStateController` 每个 `DisplayContent` 实例化一个，负责管理该显示器的全局 insets 状态：
 
 ```java
 class InsetsStateController {
@@ -2772,30 +2705,28 @@ class InsetsStateController {
 }
 ```
 
-Key concepts:
+关键概念：
 
-- **InsetsState**: A snapshot of all insets sources on the display. Each `WindowState` gets a customized `InsetsState` based on its position in the z-order (via `mAboveInsetsState`).
+- **InsetsState**：显示器上所有 insets 源的一个快照。每个 `WindowState` 会根据其在 Z 轴顺序中的位置（通过 `mAboveInsetsState`）获得一个自定义的 `InsetsState`。
+- **InsetsSourceProvider**：每个提供 insets 的窗口（状态栏、导航栏、输入法）都会向控制器注册一个 `InsetsSourceProvider`。
+- **InsetsControlTarget**：控制 insets 可见性的窗口（通常是获得焦点的应用窗口）。该控制对象可以带动画地显示/隐藏系统栏。
 
-- **InsetsSourceProvider**: Each window that provides insets (status bar, navigation bar, IME) has an `InsetsSourceProvider` registered with the controller.
+### 23.9.3 InsetsSource 类型
 
-- **InsetsControlTarget**: Windows that control insets visibility (typically the focused app window). The control target can show/hide system bars with animation.
+`WindowInsets.Type` 类定义了如下的 insets 类别：
 
-### 23.9.3 InsetsSource Types
-
-The `WindowInsets.Type` class defines the insets categories:
-
-| Type | Bitmask | Source |
+| 类型 | 位掩码 | 来源 |
 |------|---------|--------|
-| `statusBars()` | `1 << 0` | Status bar window |
-| `navigationBars()` | `1 << 1` | Navigation bar window |
-| `captionBar()` | `1 << 2` | Caption/title bar |
-| `ime()` | `1 << 3` | Input method (keyboard) |
-| `systemGestures()` | `1 << 4` | System gesture exclusion zones |
-| `mandatorySystemGestures()` | `1 << 5` | Mandatory gesture zones |
-| `tappableElement()` | `1 << 6` | Tappable system UI elements |
-| `displayCutout()` | `1 << 7` | Display cutout regions |
+| `statusBars()` | `1 << 0` | 状态栏窗口 |
+| `navigationBars()` | `1 << 1` | 导航栏窗口 |
+| `captionBar()` | `1 << 2` | 标题/字幕栏 |
+| `ime()` | `1 << 3` | 输入法（键盘） |
+| `systemGestures()` | `1 << 4` | 系统手势排除区域 |
+| `mandatorySystemGestures()` | `1 << 5` | 强制手势区域 |
+| `tappableElement()` | `1 << 6` | 可点击的系统UI元素 |
+| `displayCutout()` | `1 << 7` | 显示器挖孔区域 |
 
-### 23.9.4 Insets Flow: Provider to Consumer
+### 23.9.4 Insets 流动：从提供者到消费者
 
 ```mermaid
 sequenceDiagram
@@ -2822,9 +2753,9 @@ sequenceDiagram
     ISC->>SB: Animate status bar out
 ```
 
-### 23.9.5 Local Insets Sources
+### 23.9.5 局部 Insets 源
 
-`WindowContainer` supports local insets sources (`mLocalInsetsSources`) that apply only to a subtree of the hierarchy, not the entire display:
+`WindowContainer` 支持局部 insets 源（`mLocalInsetsSources`），它们仅应用于层次结构的一个子树，而非整个显示器：
 
 ```java
 // WindowContainer.java
@@ -2832,30 +2763,30 @@ sequenceDiagram
 SparseArray<InsetsSource> mLocalInsetsSources = null;
 ```
 
-These are used for features like caption bars in freeform/desktop mode, where the inset should only apply to windows within a specific task. The `addLocalInsetsFrameProvider()` method supports two frame sources:
+这些源用于在自由窗口/桌面模式下的标题栏等功能，此时 inset 应只应用于特定任务内的窗口。`addLocalInsetsFrameProvider()` 方法支持两种帧源：
 
-- `SOURCE_ARBITRARY_RECTANGLE`: A fixed rectangle defines the insets
-- `SOURCE_ATTACHED_CONTAINER_BOUNDS`: The container's own bounds define the insets
+- `SOURCE_ARBITRARY_RECTANGLE`：由一个固定矩形定义 insets
+- `SOURCE_ATTACHED_CONTAINER_BOUNDS`：由容器自身的边界定义 insets
 
-Local insets propagate down the hierarchy through `updateAboveInsetsState()`, which merges parent and local insets sources when visiting child containers.
+局部 insets 通过 `updateAboveInsetsState()` 向下传播，该方法在访问子容器时合并父容器和局部 insets 源。
 
-### 23.9.6 Excluded Insets Types
+### 23.9.6 排除的 Insets 类型
 
-`WindowContainer` also supports insets type exclusion:
+`WindowContainer` 还支持对 insets 类型的排除：
 
 ```java
 protected @InsetsType int mMergedExcludeInsetsTypes = 0;
 private @InsetsType int mExcludeInsetsTypes = 0;
 ```
 
-This allows specific containers to opt out of receiving certain insets types, which is useful for edge-to-edge rendering and custom system UI configurations.
+这允许特定容器选择不接收某些类型的 insets，对于全面屏渲染和自定义系统UI配置非常有用。
 
 ### 23.9.7 IME Insets
 
-The IME (input method editor) is a special insets source (`ID_IME`) with unique handling:
+IME（输入法编辑器）是一种特殊的 insets 源（`ID_IME`），具有独特的处理方式：
 
-- **IME policy per display**: `DISPLAY_IME_POLICY_LOCAL` means the IME appears on the same display as the focused window; `DISPLAY_IME_POLICY_FALLBACK_DISPLAY` routes IME to the default display
-- **Empty control target**: When no window wants IME control, the `mEmptyImeControlTarget` hides the IME:
+- **每个显示器的 IME 策略**：`DISPLAY_IME_POLICY_LOCAL` 表示 IME 出现在获得焦点的窗口所在的同一显示器上；`DISPLAY_IME_POLICY_FALLBACK_DISPLAY` 则将 IME 路由到默认显示器。
+- **空的 IME 控制对象**：当没有窗口想要控制 IME 时，`mEmptyImeControlTarget` 会隐藏 IME：
 
 ```java
 private final InsetsControlTarget mEmptyImeControlTarget = new InsetsControlTarget() {
@@ -2872,11 +2803,11 @@ private final InsetsControlTarget mEmptyImeControlTarget = new InsetsControlTarg
 };
 ```
 
-### 23.9.8 Insets Animation
+### 23.9.8 Insets 动画
 
-The insets system supports animated show/hide of system bars. When the user swipes to hide the navigation bar, or when the IME slides up, the animation is driven by the `InsetsController` on the client side with coordination from `InsetsStateController` on the server side.
+Insets 系统支持系统栏的带动画显示和隐藏。当用户滑动隐藏导航栏，或当 IME 滑入时，动画由客户端的 `InsetsController` 驱动，并由服务端的 `InsetsStateController` 协调。
 
-The animation flow:
+动画流程：
 
 ```mermaid
 sequenceDiagram
@@ -2898,197 +2829,163 @@ sequenceDiagram
     ISC->>SB: Update visible state
 ```
 
-The `InsetsSourceControl` includes a leash `SurfaceControl` that the client can animate directly, enabling frame-perfect animations without round-trips to the system server.
+`InsetsSourceControl` 包含一个 `SurfaceControl` 类型的皮绳（leash），客户端可以直接对其进行动画处理，从而实现帧完美的动画，而无需往返系统服务。
 
-### 23.9.9 Edge-to-Edge and Insets Consumption
+### 23.9.9 全面屏与 Insets 消费
 
-With Android 15's edge-to-edge enforcement, the insets system becomes even more important. Apps that opt into edge-to-edge rendering (or are forced into it) must explicitly handle insets:
+在 Android 15 强制执行全面屏（Edge-to-Edge）的情况下，Insets 系统变得更加重要。选择全面屏渲染（或被强制要求）的应用必须显式地处理 insets：
 
 ```java
 // LayoutParams flags
 PRIVATE_FLAG_OPT_OUT_EDGE_TO_EDGE  // App explicitly opts out
 ```
 
-The `FLAG_FORCE_CONSUMING` on `InsetsSource` forces certain insets to be consumed by the window framework even if the app does not handle them, preventing content from rendering behind system bars.
+`InsetsSource` 上的 `FLAG_FORCE_CONSUMING` 会强制窗口框架消费某些 insets，即使应用本身没有处理它们，从而防止内容渲染到系统栏后面。
 
-### 23.9.10 Safe Region Bounds
+### 23.9.10 安全区域边界
 
-`WindowContainer` supports safe region bounds that constrain where content can appear:
+`WindowContainer` 支持安全区域边界，用于约束内容可以出现的位置：
 
 ```java
 @Nullable
 private Rect mSafeRegionBounds;
 ```
 
-These bounds are used by `AppCompatSafeRegionPolicy` to ensure that content on devices with unusual display shapes (foldables, round displays) remains within the usable area. Safe region bounds propagate down the hierarchy -- a parent's bounds apply to all descendants unless overridden.
+这些边界由 `AppCompatSafeRegionPolicy` 使用，以确保在具有不寻常显示形状（可折叠、圆形屏幕）的设备上的内容保持在可用区域内。安全区域边界会向下传递给子层次结构——除非被覆盖，否则父容器的边界适用于所有后代。
+## 23.10 Shell 功能
 
----
+Shell 功能（Shell Features）是构建在 Shell 基础设施之上的用户界面窗口管理功能。每个功能都实现为一个模块，拥有自己的任务监听器、转场处理器，有时还包含专属的表面管理。
 
-## 23.10 Shell Features
+### 23.10.1 画中画（Picture-in-Picture，PiP）
 
-Shell features are the user-facing window management capabilities built on top of the Shell infrastructure. Each feature is implemented as a module with its own task listener, transition handler, and sometimes dedicated surface management.
+**目录：** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/pip/`
 
-### 23.10.1 Picture-in-Picture (PiP)
+画中画允许视频或通话类 Activity 在一个小型浮动窗口中继续运行。其实现包含手机专用和电视专用两种变体：
 
-**Directory:** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/pip/`
+- `pip/phone/` —— 手机实现，支持拖拽关闭、双击调整大小
+- `pip/tv/` —— 电视实现，支持遥控器导航
 
-PiP allows a video or communication activity to continue in a small floating window. The implementation has phone-specific and TV-specific variants:
+核心组件：
 
-- `pip/phone/` -- Phone implementation with drag-to-dismiss, double-tap to resize
-- `pip/tv/` -- TV implementation with remote-control navigation
+- `PipTaskOrganizer` —— 管理 PiP 任务表面（surface）、边界和窗口模式变更
+- `PipTransition` —— 通过 Shell 转场处理进入/退出 PiP 的过渡
+- `PipAnimationController` —— 控制动画曲线（边界、透明度、旋转）
+- `PipTransitionState` —— 追踪 PiP 生命周期的状态机
 
-Core components:
+PiP 转场通过自定义转场类型（`TRANSIT_EXIT_PIP`、`TRANSIT_REMOVE_PIP`、`TRANSIT_PIP_BOUNDS_CHANGE`）与更广泛的 Shell 转场系统协同工作。
 
-- `PipTaskOrganizer` -- Manages the PiP task surface, bounds, and windowing mode changes
-- `PipTransition` -- Handles enter/exit PiP transitions via Shell Transitions
-- `PipAnimationController` -- Controls animation curves (bounds, alpha, rotation)
-- `PipTransitionState` -- State machine tracking the PiP lifecycle
+PiP 进入分屏的流程（`TRANSIT_EXIT_PIP_TO_SPLIT`）展示了跨功能转场处理：将 PiP 窗口展开到分屏布局的一侧，需要协调 PiP 和分屏两个模块。
 
-PiP transitions integrate with the broader Shell transition system through custom transition types (`TRANSIT_EXIT_PIP`, `TRANSIT_REMOVE_PIP`, `TRANSIT_PIP_BOUNDS_CHANGE`).
+**交叉引用：** 详细的 PiP 分析见配套报告第二部分第 66 节。
 
-The PiP-to-split-screen flow (`TRANSIT_EXIT_PIP_TO_SPLIT`) demonstrates the cross-feature transition handling: a PiP window expanding into one side of a split-screen layout requires coordinating both the PiP and split-screen modules.
+### 23.10.2 气泡（Bubbles）
 
-**Cross-reference:** The detailed PiP analysis is in the companion report, Part 2, section 66.
+**目录：** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/bubbles/`
 
-### 23.10.2 Bubbles
+气泡将通知内容展现为可拖动的浮动圆圈，并可展开为基于任务（task）的界面：
 
-**Directory:** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/bubbles/`
+核心组件：
 
-Bubbles present notification content as floating, draggable circles that expand into a task-backed UI:
+- `BubbleController`（30 余个支持类）—— 中央生命周期管理
+- `BubbleStackView` —— 浮动气泡圆圈的堆叠视图
+- `BubbleExpandedView` —— 展开后的内容面板
+- `BubbleData` —— 气泡排序、溢出、持久化
+- `BubbleTransitions` —— 进入/退出/展开/折叠动画
+- `BubbleTaskView` —— 基于任务的内容渲染
 
-Core components:
+气泡使用 `SurfaceControlViewHost` 进行嵌入式窗口渲染，这使得 Shell 无需传统窗口即可在其自身的表面层级结构中承载任务内容。
 
-- `BubbleController` (30+ supporting classes) -- Central lifecycle management
-- `BubbleStackView` -- The floating stack of bubble circles
-- `BubbleExpandedView` -- The expanded content pane
-- `BubbleData` -- Bubble ordering, overflow, persistence
-- `BubbleTransitions` -- Enter/exit/expand/collapse animations
-- `BubbleTaskView` -- Task-backed content rendering
+**交叉引用：** 详细的气泡分析见第二部分第 67 节。
 
-Bubbles use `SurfaceControlViewHost` for embedded window rendering, which allows Shell to host a task's content within its own surface hierarchy without a traditional window.
+### 23.10.3 分屏（Split Screen）
 
-**Cross-reference:** Detailed Bubbles analysis is in Part 2, section 67.
+**目录：** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/splitscreen/`
 
-### 23.10.3 Split Screen
+分屏将显示区域划分为两个（或更多）舞台（stage）：
 
-**Directory:** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/splitscreen/`
+核心组件：
 
-Split screen divides the display into two (or more) stages:
+- `SplitScreenController` —— 公共 API 接口，IPC 接口
+- `StageCoordinator` —— 编排布局、边界、分割线位置
+- `StageCoordinator2.kt` —— 新一代 Kotlin 协调器
+- `StageTaskListener` —— 每个舞台的任务生命周期监听器
+- `SplitScreenTransitions` —— 进入/退出/关闭动画
+- `SplitLayout` —— 分割线几何、吸附点、视差效果
 
-Core components:
+分屏支持多种触发方式：
 
-- `SplitScreenController` -- Public API surface, IPC interface
-- `StageCoordinator` -- Orchestrates layout, bounds, divider position
-- `StageCoordinator2.kt` -- Next-generation Kotlin coordinator
-- `StageTaskListener` -- Per-stage task lifecycle listener
-- `SplitScreenTransitions` -- Enter/exit/dismiss animations
-- `SplitLayout` -- Divider geometry, snap points, parallax
+- 从概览界面拖拽
+- 相邻启动的 intent 标志
+- 在概览界面长按以触发分屏快捷方式
+- 桌面模式下拖拽至屏幕边缘
 
-Split screen supports multiple entry mechanisms:
+**交叉引用：** 详细的分屏分析见第二部分第 68 节。
 
-- Drag from recents
-- Launch-adjacent intent flag
-- Long-press in recents for split-screen shortcut
-- Desktop mode drag to screen edge
+### 23.10.4 桌面窗口模式（Desktop Windowing）
 
-**Cross-reference:** Detailed split screen analysis is in Part 2, section 68.
+**目录：** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/`
 
-### 23.10.4 Desktop Windowing
+桌面窗口模式是最复杂的 Shell 功能，提供完整的桌面体验，包括：
 
-**Directory:** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/`
+- **自由窗口**（freeform windows），带有标题栏、调整大小手柄、最小化/最大化/关闭按钮
+- **任务限制**（`DesktopTasksLimiter`）管理资源使用
+- **窗口拖动**（`WindowDragTransitionHandler`）实现移动/调整大小操作
+- **桌面壁纸**（`DesktopWallpaperActivity`）作为背景表面
+- **多桌面支持**（`multidesks/`，包含 `DesksController` 和 `DesksOrganizer`）支持虚拟桌面切换
+- **跨显示器移动**（`DesktopModeMoveToDisplayTransitionHandler`、`DisplayDisconnectTransitionHandler`）用于多显示器桌面
+- **沉浸模式**（`DesktopImmersiveController`）用于桌面中全屏应用
+- **输入法处理**（`DesktopImeHandler`）用于自由窗口中的键盘布局
+- **最小化**（`minimize/`）用于任务栏集成
 
-Desktop windowing is the most complex Shell feature, providing a full desktop experience with:
+桌面模式目录本身包含 50 余个文件，反映出为将桌面级窗口体验引入 Android 所付出的巨大工程投入。
 
-- **Freeform windows** with title bars, resize handles, minimize/maximize/close buttons
-- **Task limiting** (`DesktopTasksLimiter`) to manage resource usage
-- **Window drag** (`WindowDragTransitionHandler`) for move/resize operations
-- **Desktop wallpaper** (`DesktopWallpaperActivity`) as a background surface
-- **Multi-desk support** (`multidesks/`, with `DesksController` and `DesksOrganizer`) for virtual desktop switching
-- **Cross-display moves** (`DesktopModeMoveToDisplayTransitionHandler`, `DisplayDisconnectTransitionHandler`) for multi-display desktop
-- **Immersive mode** (`DesktopImmersiveController`) for fullscreen apps in desktop
-- **IME handling** (`DesktopImeHandler`) for keyboard layout in freeform windows
-- **Minimization** (`minimize/`) for task bar integration
+**多桌面。** 单个显示器可以承载多个*桌面*（虚拟桌面），每个桌面拥有自己的一组打开窗口，类似 Linux 桌面提供多个工作区。`multidesks/` 包在桌面窗口栈之上实现了这一机制。`DesksController`（`.../desktopmode/multidesks/DesksController.kt`）负责创建/激活/停用/移除逻辑，并驱动一个 `DesksOrganizer`（`RootTaskDesksOrganizer` 实现），为每个桌面在显示器的 `TaskDisplayArea` 下分配自己的根任务容器；激活某个桌面会将其容器重新排序到前景，`DeskSwitchTransitionHandler` 负责在同一个显示器上的两个桌面之间执行横向移动动画。每个桌面的状态——`activeTasks`、`visibleTasks`、`minimizedTasks` 以及 `leftTiledTaskId`/`rightTiledTaskId` 吸附位置——保存在 `Desk` 数据模型（`.../desktopmode/data/Desk.kt`）中，并被放置在按显示器划分的 `DesktopRepository` 内，该仓库由 `DesktopUserRepositories` 按用户实例化。因此，多桌面复用了现有的按显示器划分的任务层次结构和转场机制，而不是引入一套并行的机制：一个桌面就是一个由协调器显示或隐藏的根任务，桌面之间的切换是一次普通的 Shell 转场。
 
-The desktop mode directory alone contains 50+ files, reflecting the significant engineering investment in bringing desktop-class windowing to Android.
+桌面模式还有一些子功能完善了表面呈现。`DesktopWallpaperActivity`（`.../desktopmode/DesktopWallpaperActivity.kt`）是一个透明 Activity，在自由窗口后方绘制壁纸，该功能由 `enable_desktop_windowing_wallpaper_activity` 标志控制。`DesktopImmersiveController`（`.../desktopmode/DesktopImmersiveController.kt`）通过 `moveTaskToImmersive()` 将自由任务移入或移出全沉浸状态，在此状态下任务填满整个显示器，状态栏临时隐藏。`DesktopHomeScreenPeekController`（`.../desktopmode/homescreenpeeking/DesktopHomeScreenPeekController.kt`）将桌面窗口向屏幕边缘移动，以瞥见后方的桌面主页，该功能由 `enable_home_screen_peeking` 标志控制。桌面手势的首次引导教程位于 `education/` 目录：`AppHandleEducationController` 介绍了将应用拖入自由窗口的应用手柄拖动（`enable_desktop_windowing_app_handle_education`）；`AppToWebEducationController` 介绍了应用到网页的转场（`enable_desktop_windowing_app_to_web_education`、`enable_enhanced_app_to_web_transition`）。
 
-**Multiple desks.** A single display can host more than one *desk* (virtual
-desktop), each with its own set of open windows, in the same way a Linux desktop
-offers several workspaces. The `multidesks/` package implements this on top of
-the desktop-windowing stack. `DesksController`
-(`.../desktopmode/multidesks/DesksController.kt`) owns the create/activate/
-deactivate/remove logic and drives a `DesksOrganizer` (the `RootTaskDesksOrganizer`
-implementation) that gives each desk its own root task container under the
-display's `TaskDisplayArea`; activating a desk reorders its container to the
-front and a `DeskSwitchTransitionHandler` animates the lateral move between two
-desks on the same display. The per-desk state -- `activeTasks`, `visibleTasks`,
-`minimizedTasks`, and the `leftTiledTaskId`/`rightTiledTaskId` snap slots -- is
-held in the `Desk` data model (`.../desktopmode/data/Desk.kt`) inside the
-per-display `DesktopRepository`, which `DesktopUserRepositories` instantiates per
-user. So multiple desks reuse the existing per-display task hierarchy and
-transition machinery rather than introducing a parallel one: a desk is a root
-task the organizer shows or hides, and switching desks is an ordinary Shell
-transition.
+**交叉引用：** 第 22 章（Activity 和窗口管理）涵盖了桌面窗口的 *WM 核心* 层面——`Task` 窗口模式、桌面任务生命周期以及 `DesktopExperienceFlags` 的开关策略如何驱动行为。本章覆盖的是 *Shell 呈现* 层面：为桌面窗口添加动画的表面、转场处理器和标题栏装饰。详细的桌面模式分析也见配套报告第二部分第 69 节。
 
-A few desktop sub-features round out the surface presentation.
-`DesktopWallpaperActivity` (`.../desktopmode/DesktopWallpaperActivity.kt`) is a
-transparent activity that paints the wallpaper behind the freeform windows, gated
-by `enable_desktop_windowing_wallpaper_activity`. `DesktopImmersiveController`
-(`.../desktopmode/DesktopImmersiveController.kt`) moves a freeform task in and out
-of a full-immersive state where the task fills the display and the status bar is
-transient, via `moveTaskToImmersive()`. `DesktopHomeScreenPeekController`
-(`.../desktopmode/homescreenpeeking/DesktopHomeScreenPeekController.kt`) shifts
-the desktop windows toward a screen edge to peek at the home screen behind them,
-gated by `enable_home_screen_peeking`. First-run onboarding for the desktop
-gestures lives in `education/`: `AppHandleEducationController` introduces the
-app-handle drag that pulls an app into a freeform window
-(`enable_desktop_windowing_app_handle_education`), and
-`AppToWebEducationController` introduces the app-to-web transition
-(`enable_desktop_windowing_app_to_web_education`,
-`enable_enhanced_app_to_web_transition`).
+### 23.10.5 预测性返回（Predictive Back）
 
-**Cross-reference:** Chapter 22 (Activity and Window Management) covers the *WM-core* side of desktop windowing -- how `Task` windowing modes, the desktop task lifecycle, and `DesktopExperienceFlags` gating drive policy. This chapter covers the *Shell presentation* side: the surfaces, transition handlers, and caption decorations that animate desktop windows. Detailed desktop mode analysis is also in the companion report, Part 2, section 69.
+**目录：** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/back/`
 
-### 23.10.5 Predictive Back
+预测性返回实现了 Android 14+ 的返回手势系统，在提交返回前滑动即可预览目标界面：
 
-**Directory:** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/back/`
+核心组件：
 
-Predictive back implements the Android 14+ back gesture system where swiping back shows a preview of the destination before committing:
+- `BackAnimationController` —— 手势进度追踪、动画选择
+- `CrossTaskBackAnimation` —— 不同任务之间的动画
+- `CrossActivityBackAnimation.kt` —— 同一任务内 Activity 之间的动画
+- `DefaultCrossActivityBackAnimation.kt` —— 默认的跨 Activity 动画
+- `CustomCrossActivityBackAnimation.kt` —— 自定义动画（共享元素等）
+- `ShellBackAnimationRegistry` —— 返回动画处理器的注册管理
 
-Core components:
+预测性返回在 `SurfaceAnimator` 系统中使用 `ANIMATION_TYPE_PREDICT_BACK`，使其能与其他动画类型共存。
 
-- `BackAnimationController` -- Gesture progress tracking, animation selection
-- `CrossTaskBackAnimation` -- Animation between different tasks
-- `CrossActivityBackAnimation.kt` -- Animation between activities in same task
-- `DefaultCrossActivityBackAnimation.kt` -- Default cross-activity animation
-- `CustomCrossActivityBackAnimation.kt` -- Custom animations (shared element, etc.)
-- `ShellBackAnimationRegistry` -- Registration of back animation handlers
+**交叉引用：** 详细的预测性返回分析见第二部分第 70 节。
 
-Predictive back uses `ANIMATION_TYPE_PREDICT_BACK` in the `SurfaceAnimator` system, allowing it to coexist with other animation types.
+### 23.10.6 其他 Shell 功能
 
-**Cross-reference:** Detailed predictive back analysis is in Part 2, section 70.
-
-### 23.10.6 Additional Shell Features
-
-| Feature | Directory | Purpose |
+| 功能 | 目录 | 用途 |
 |---------|-----------|---------|
-| Window Decorations | `windowdecor/` | Caption bars, resize handles for freeform/desktop windows |
-| One-Handed Mode | `onehanded/` | Shifts display content down for one-hand use |
-| Unfold Animation | `unfold/` | Foldable device unfold transition |
-| App-to-Web | `apptoweb/` | Cross-context transitions between app and web content |
-| App Zoom Out | `appzoomout/` | Display-level zoom out effect |
-| Activity Embedding | `activityembedding/` | Embedded activities within tasks |
-| Compat UI | `compatui/` | Letterboxing, size compatibility UI |
-| Starting Surface | `startingsurface/` | Splash screen management |
-| Fullscreen | `fullscreen/` | Default fullscreen task handling |
-| Keyguard | `keyguard/` | Lock screen transition integration |
-| Recents | `recents/` | Recent apps integration |
-| Crash Handling | `crashhandling/` | App crash UX within windowed modes |
-| Drag and Drop | `draganddrop/` | Cross-window drag and drop |
-| Pinned Layer | `pinnedlayer/` | Pinned surface management |
+| 窗口装饰 | `windowdecor/` | 自由/桌面窗口的标题栏、调整大小手柄 |
+| 单手模式 | `onehanded/` | 将显示内容下移以便单手操作 |
+| 展开动画 | `unfold/` | 可折叠设备的展开转场 |
+| 应用到网页 | `apptoweb/` | 应用与网页内容之间的跨上下文转场 |
+| 应用缩小 | `appzoomout/` | 显示器级别的缩小效果 |
+| Activity 嵌入 | `activityembedding/` | 在任务内嵌入 Activity |
+| 兼容 UI | `compatui/` | 信箱模式、尺寸兼容性界面 |
+| 启动画面 | `startingsurface/` | 闪屏管理 |
+| 全屏 | `fullscreen/` | 默认全屏任务处理 |
+| 锁屏 | `keyguard/` | 锁屏转场的集成 |
+| 概览 | `recents/` | 最近任务集成 |
+| 崩溃处理 | `crashhandling/` | 窗口模式下应用崩溃的用户体验 |
+| 拖放 | `draganddrop/` | 跨窗口拖放 |
+| 固定图层 | `pinnedlayer/` | 固定表面的管理 |
 
-### 23.10.7 Feature Module Pattern
+### 23.10.7 功能模块模式
 
-All Shell features follow a consistent architectural pattern:
+所有 Shell 功能都遵循一致的架构模式：
 
 ```mermaid
 graph TB
@@ -3118,31 +3015,31 @@ graph TB
     CTRL -->|"registerFeature"| SC
 ```
 
-Each feature module:
+每个功能模块：
 
-1. **Registers** a task listener with `ShellTaskOrganizer` for its windowing mode
-2. **Registers** a transition handler with `Transitions` for its custom transition types
-3. **Registers** itself with `ShellController` for lifecycle management
-4. **Exposes** a public interface (AIDL or Java) for external callers (SystemUI, Launcher)
+1. **注册**一个带有 `ShellTaskOrganizer` 的任务监听器，用于处理其窗口模式
+2. **注册**一个带有 `Transitions` 的转场处理器，用于处理其自定义转场类型
+3. **注册**到 `ShellController` 以进行生命周期管理
+4. **暴露**一个公共接口（AIDL 或 Java），供外部调用者（SystemUI、Launcher）使用
 
-### 23.10.8 MixedTransitionHandler: Cross-Feature Coordination
+### 23.10.8 MixedTransitionHandler：跨功能协调
 
-The `MixedTransitionHandler` handles transitions that span multiple features simultaneously:
+`MixedTransitionHandler` 处理同时跨越多个功能的转场：
 
-**Source file:** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/MixedTransitionHandler.java`
+**源文件：** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/MixedTransitionHandler.java`
 
-Mixed transitions arise in several scenarios:
+混合转场出现在以下几种场景：
 
-| Scenario | Features Involved |
+| 场景 | 涉及的功能 |
 |----------|-------------------|
-| Entering split while PiP is active | Split + PiP |
-| PiP entering while keyguard shows | PiP + Keyguard |
-| Desktop task moving while split is active | Desktop + Split |
-| Recents gesture while PiP is visible | Recents + PiP |
+| PiP 正在运行时进入分屏 | 分屏 + PiP |
+| 锁屏显示时 PiP 进入 | PiP + 锁屏 |
+| 分屏激活时移动桌面任务 | 桌面 + 分屏 |
+| PiP 可见时进行概览手势 | 概览 + PiP |
 
-The `MixedTransitionHandler` detects these scenarios by examining the `TransitionInfo` changes and delegates sub-animations to the appropriate feature handlers while coordinating their timing.
+`MixedTransitionHandler` 通过检查 `TransitionInfo` 变更来检测这些场景，将子动画委托给相应的功能处理器，并协调它们的时间。
 
-`DefaultMixedTransition` and `RecentsMixedTransition` are specific implementations for common mixed scenarios:
+`DefaultMixedTransition` 和 `RecentsMixedTransition` 是针对常见混合场景的具体实现：
 
 ```
 MixedTransitionHandler
@@ -3150,35 +3047,28 @@ MixedTransitionHandler
 └── RecentsMixedTransition    — Recents + other feature handling
 ```
 
-### 23.10.9 Window Decorations
+### 23.10.9 窗口装饰
 
-**Directory:** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/`
+**目录：** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/`
 
-Window decorations provide title bars (caption bars) for freeform and desktop-mode windows. The implementation uses `SurfaceControlViewHost` to render the decoration views within Shell's surface hierarchy, above the task's content but below system overlays.
+窗口装饰为自由窗口和桌面模式窗口提供标题栏（标题栏）。其实现使用 `SurfaceControlViewHost` 在 Shell 的表面层级中渲染装饰视图，位于任务内容之上，但低于系统叠加层。
 
-Key capabilities:
+主要能力：
 
-- **Drag-to-move**: Title bar serves as a drag handle for window positioning
-- **Resize handles**: Edge and corner handles for window resizing
-- **Window controls**: Minimize, maximize/restore, close buttons
-- **Title display**: Shows the activity label
-- **Theming**: Adapts to light/dark mode and accent colors
-- **View host pooling**: Reuses `SurfaceControlViewHost` instances for efficiency
+- **拖动移动**：标题栏作为窗口定位的拖拽手柄
+- **调整大小手柄**：窗口边缘和角落的调整大小手柄
+- **窗口控制**：最小化、最大化/还原、关闭按钮
+- **标题显示**：显示 Activity 标签
+- **主题适配**：适应浅色/深色模式和强调色
+- **视图宿主池**：复用 `SurfaceControlViewHost` 实例以提高效率
 
-The caption bar system has evolved from a legacy `DecorView`-based approach (where the app process rendered its own title bar) to a Shell-based approach (where Shell renders the title bar externally). The Shell approach provides consistent styling, eliminates app-side rendering overhead, and enables system-level drag/resize handling.
+标题栏系统已从基于 `DecorView` 的旧式方案（应用进程自行渲染标题栏）演进为基于 Shell 的方案（Shell 在外部渲染标题栏）。Shell 方案提供了统一的样式，消除了应用侧的渲染开销，并支持系统级的拖动/调整大小处理。
 
-Resizing also covers *snapping*. Dragging a freeform window to a screen edge, or
-toggling maximize, snaps it to half the display through `SnapController`
-(`frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/SnapController.kt`),
-whose `snapToHalfScreen()` takes a `DesktopTasksController.SnapPosition` (left or
-right) and is wired into the window-decoration drag positioners. Snapping works
-across monitors when `enable_cross_display_snap_support` is set, and
-`enable_freeform_box_shadows_v2` controls the drop shadow drawn around freeform
-windows.
+调整大小也涵盖了*吸附*功能。将自由窗口拖到屏幕边缘或切换最大化，会通过 `SnapController`（`frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/SnapController.kt`）将其吸附到显示区域的一半；其 `snapToHalfScreen()` 方法接收一个 `DesktopTasksController.SnapPosition`（左或右），并与窗口装饰的拖动定位器相连。当设置 `enable_cross_display_snap_support` 时，吸附功能支持跨显示器工作；`enable_freeform_box_shadows_v2` 控制自由窗口周围绘制的投影。
 
-### 23.10.10 Shell Initialization and Lifecycle
+### 23.10.10 Shell 初始化和生命周期
 
-Shell features are initialized through `ShellInit`, which provides a deterministic initialization order:
+Shell 功能通过 `ShellInit` 进行初始化，它提供了确定性的初始化顺序：
 
 ```mermaid
 sequenceDiagram
@@ -3205,111 +3095,109 @@ sequenceDiagram
     Note over SPLIT: Register split listener<br/>with ShellTaskOrganizer
 ```
 
-The initialization order matters because features depend on infrastructure components. `ShellTaskOrganizer` must register with WM Core before feature modules can register their listeners with it. `Transitions` must register as the transition player before feature modules can register their handlers.
+初始化顺序很重要，因为功能模块依赖于基础组件。`ShellTaskOrganizer` 必须在功能模块注册其监听器之前向 WM 核心注册。`Transitions` 必须在功能模块注册其处理器之前注册为转场播放器。
 
-### 23.10.11 Shell Error Handling
+### 23.10.11 Shell 错误处理
 
-**Directory:** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/crashhandling/`
+**目录：** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/crashhandling/`
 
-`ShellCrashHandler` manages what happens when a Shell component encounters an unrecoverable error. Since Shell runs in the system server process, an unhandled exception could crash the entire system. The crash handler:
+`ShellCrashHandler` 管理 Shell 组件遇到不可恢复错误时的处理方式。由于 Shell 运行在系统服务器进程中，未处理的异常可能导致整个系统崩溃。崩溃处理程序：
 
-1. Catches exceptions from Shell components
-2. Logs the error with full stack trace
-3. Attempts graceful degradation (e.g., exiting split screen, exiting PiP)
-4. Reports to telemetry for analysis
+1. 捕获来自 Shell 组件的异常
+2. 记录包含完整堆栈跟踪的错误
+3. 尝试优雅降级（例如，退出分屏、退出 PiP）
+4. 向遥测系统报告以进行分析
 
-### 23.10.12 Performance Monitoring
+### 23.10.12 性能监控
 
-**Directory:** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/performance/`
+**目录：** `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/performance/`
 
-Shell integrates with Android's `SystemPerformanceHinter` to provide performance hints during transitions:
+Shell 集成了 Android 的 `SystemPerformanceHinter`，在转场期间提供性能提示：
 
-- Transition start triggers a performance boost hint
-- Heavy animations (split enter, desktop window drag) request sustained performance
-- Animation completion releases the performance boost
+- 转场开始触发性能提升提示
+- 高负载动画（分屏进入、桌面窗口拖动）请求持续性能提升
+- 动画完成时释放性能提升
 
-The `InteractionJankMonitor` integration tracks frame drops during Shell-driven animations, enabling jank detection and reporting for transitions, PiP resize, split divider drag, and other interactive operations.
+`InteractionJankMonitor` 集成追踪 Shell 驱动动画期间的掉帧，支持对转场、PiP 调整大小、分屏分割线拖动及其他交互操作进行卡顿检测和上报。
 
 ---
+## 23.11 详细参考
 
-## 23.11 Detailed Reference
+### 23.11.1 三部分配套报告
 
-### 23.11.1 The Three-Part Companion Report
+本章提供窗口系统的架构基础。如需深入每个子系统，请参阅本书补充材料中的配套三部分报告：
 
-This chapter provides the architectural foundation for the window system. For a deep dive into every subsystem, consult the companion three-part report located in the book's supplementary materials:
-
-| Part | Sections | Coverage |
+| 部分 | 章节范围 | 涵盖内容 |
 |------|----------|----------|
-| **Part 1: Foundations** | Sections 1-45 | Architecture overview, Android vs Linux graphics stack, Activity/Window/Task relationship, WM Core and Shell, transitions, animations, display system, multi-window, multi-display, rendering pipeline, input system |
-| **Part 2: Features** | Sections 46-75 | SystemUI/Launcher integration, testing, caption bars, drag and drop, buffer management, virtual displays, companion devices, display refresh, rotation, foldables, keyguard, starting windows, app compatibility, wallpaper, color management, window types, accessibility, IME, PiP, Bubbles, split screen, desktop mode, predictive back, client-side architecture, configuration, multi-user, task snapshots, security |
-| **Part 3: Platform** | Sections 76-100 | System UI windows, power/performance, task management, accessibility features, foldable shell, debugging, content protection, architectural evolution, display cutout, SurfaceFlinger FrontEnd, system keys, boot animation, atomic operations, display mirroring, automotive, TaskFragment, dreams, synchronization, TV WM, Wear OS WM, window decoration |
+| **第一部分：基础** | 第1-45节 | 架构概述，Android 与 Linux 图形栈对比，Activity/Window/Task 关系，窗口管理器核心（WM Core）与 Shell，转场（transition），动画，显示系统，多窗口，多显示，渲染管线，输入系统 |
+| **第二部分：功能** | 第46-75节 | SystemUI/Launcher 集成、测试、标题栏、拖放、缓冲区管理、虚拟显示、配套设备、显示刷新、旋转、折叠屏设备、Keyguard、启动窗口、应用兼容性、壁纸、色彩管理、窗口类型、无障碍、输入法（IME）、画中画（PiP）、气泡（Bubbles）、分屏、桌面模式、预测性返回、客户端架构、配置、多用户、任务快照、安全 |
+| **第三部分：平台** | 第76-100节 | 系统 UI 窗口、功耗/性能、任务管理、无障碍功能、折叠屏 Shell、调试、内容保护、架构演进、显示挖孔、SurfaceFlinger 前端（FrontEnd）、系统按键、启动动画、原子操作、显示镜像、汽车（Automotive）、TaskFragment、屏保（dreams）、同步、TV WM、Wear OS WM、窗口装饰 |
 
-### 23.11.2 Quick Section Finder
+### 23.11.2 快速查找章节索引
 
-For common topics, use this cross-reference to find the relevant section(s) in the companion report:
+对于常见主题，使用此交叉引用表找到配套报告中对应的章节：
 
-| Topic | Report Section(s) |
+| 主题 | 报告章节 |
 |-------|-------------------|
-| How activities map to windows | Part 1, section 5 |
-| Task and TaskFragment hierarchy | Part 1, sections 6, Part 3 section 95 |
-| WM Core internals | Part 1, section 7 |
-| WM Shell architecture | Part 1, section 8 |
-| Shell DI and threading | Part 1, sections 10-11 |
-| Transition animation framework | Part 1, sections 15-19 |
-| Surface leash mechanism | Part 1, section 16 |
-| DisplayArea hierarchy | Part 1, section 22 |
-| Insets system | Part 1, section 23 |
-| Multi-window modes | Part 1, sections 26-31 |
-| Multi-display | Part 1, sections 32-35 |
-| InputFlinger integration | Part 1, section 44 |
-| PiP implementation | Part 2, section 66 |
-| Bubbles implementation | Part 2, section 67 |
-| Split screen implementation | Part 2, section 68 |
-| Desktop windowing | Part 2, section 69 |
-| Predictive back | Part 2, section 70 |
-| ViewRootImpl client side | Part 2, section 71 |
-| Buffer management | Part 2, sections 51-52 |
-| HWUI and rendering | Part 1, section 37 |
-| SurfaceFlinger composition | Part 3, section 89 |
-| Window decoration (DecorView) | Part 3, section 100 |
-| Debugging and tracing | Part 3, section 84 |
+| Activity 如何映射到窗口 | 第一部分，第5节 |
+| Task 和 TaskFragment 层级 | 第一部分，第6节、第三部分，第95节 |
+| WM Core 内部机制 | 第一部分，第7节 |
+| WM Shell 架构 | 第一部分，第8节 |
+| Shell 依赖注入（DI）与线程 | 第一部分，第10-11节 |
+| 转场动画框架 | 第一部分，第15-19节 |
+| Surface 牵引（leash）机制 | 第一部分，第16节 |
+| DisplayArea 层级 | 第一部分，第22节 |
+| 镶嵌（Insets）系统 | 第一部分，第23节 |
+| 多窗口模式 | 第一部分，第26-31节 |
+| 多显示 | 第一部分，第32-35节 |
+| InputFlinger 集成 | 第一部分，第44节 |
+| 画中画（PiP）实现 | 第二部分，第66节 |
+| 气泡（Bubbles）实现 | 第二部分，第67节 |
+| 分屏实现 | 第二部分，第68节 |
+| 桌面窗口化 | 第二部分，第69节 |
+| 预测性返回 | 第二部分，第70节 |
+| ViewRootImpl 客户端 | 第二部分，第71节 |
+| 缓冲区管理 | 第二部分，第51-52节 |
+| HWUI 与渲染 | 第一部分，第37节 |
+| SurfaceFlinger 合成 | 第三部分，第89节 |
+| 窗口装饰（DecorView） | 第三部分，第100节 |
+| 调试与跟踪 | 第三部分，第84节 |
 
-### 23.11.3 Key Source Files Reference
+### 23.11.3 关键源文件参考
 
-The following table lists the most important source files for each section of this chapter, with line counts to indicate complexity:
+下表列出了本章各节最重要的源文件，并附上行数以指示复杂度：
+行数为 Android 17（`android17-release`）代码树中的近似值。
 
-Line counts are approximate as of the Android 17 (`android17-release`) tree.
-
-| File | Lines | Chapter Section |
+| 文件 | 行数 | 对应章节 |
 |------|-------|-----------------|
-| `WindowManagerService.java` | ~11,600 | 23.1 (Architecture) |
-| `WindowContainer.java` | ~3,800 | 23.1 (Hierarchy) |
-| `WindowState.java` | ~6,400 | 23.1 (Window state) |
-| `DisplayContent.java` | ~7,700 | 23.1, 23.5 (Display) |
-| `RootWindowContainer.java` | ~3,950 | 23.1 (Hierarchy root) |
-| `Task.java` | ~7,560 | 23.1, 23.4 (Tasks) |
-| `ActivityRecord.java` | ~9,900 | 23.1 (Activities) |
-| `TaskFragment.java` | ~3,550 | 23.1 (Task fragments) |
-| `DisplayArea.java` | ~880 | 23.8 (Z-order) |
-| `DisplayAreaPolicy.java` | -- | 23.8 (Z-order policy) |
-| `TransitionController.java` | ~2,240 | 23.3 (Core transitions) |
-| `Transition.java` | ~4,970 | 23.3 (Transition state) |
-| `Transitions.java` (Shell) | -- | 23.3 (Shell animation) |
-| `SurfaceAnimator.java` | ~640 | 23.7 (Leash mechanism) |
-| `InsetsStateController.java` | ~580 | 23.9 (Insets) |
-| `InputMonitor.java` | -- | 23.6 (Input) |
-| `StageCoordinator.java` | -- | 23.4 (Split screen) |
-| `PipTaskOrganizer.java` | -- | 23.4 (PiP) |
-| `DesktopTasksController.kt` | -- | 23.4 (Desktop) |
-| `BackAnimationController.java` | -- | 23.10 (Predictive back) |
-| `WMShellModule.java` | -- | 23.2 (DI) |
-| `WMShellConcurrencyModule.java` | -- | 23.2 (Threading) |
+| `WindowManagerService.java` | ~11,600 | 23.1（架构） |
+| `WindowContainer.java` | ~3,800 | 23.1（层级） |
+| `WindowState.java` | ~6,400 | 23.1（窗口状态） |
+| `DisplayContent.java` | ~7,700 | 23.1, 23.5（显示） |
+| `RootWindowContainer.java` | ~3,950 | 23.1（层级根） |
+| `Task.java` | ~7,560 | 23.1, 23.4（任务） |
+| `ActivityRecord.java` | ~9,900 | 23.1（Activity） |
+| `TaskFragment.java` | ~3,550 | 23.1（任务片段） |
+| `DisplayArea.java` | ~880 | 23.8（Z 序） |
+| `DisplayAreaPolicy.java` | -- | 23.8（Z 序策略） |
+| `TransitionController.java` | ~2,240 | 23.3（核心转场） |
+| `Transition.java` | ~4,970 | 23.3（转场状态） |
+| `Transitions.java`（Shell） | -- | 23.3（Shell 动画） |
+| `SurfaceAnimator.java` | ~640 | 23.7（牵引机制） |
+| `InsetsStateController.java` | ~580 | 23.9（镶嵌） |
+| `InputMonitor.java` | -- | 23.6（输入） |
+| `StageCoordinator.java` | -- | 23.4（分屏） |
+| `PipTaskOrganizer.java` | -- | 23.4（画中画） |
+| `DesktopTasksController.kt` | -- | 23.4（桌面） |
+| `BackAnimationController.java` | -- | 23.10（预测性返回） |
+| `WMShellModule.java` | -- | 23.2（DI） |
+| `WMShellConcurrencyModule.java` | -- | 23.2（线程） |
 
-### 23.11.4 Debugging the Window System
+### 23.11.4 调试窗口系统
 
-The window system provides extensive debugging infrastructure:
+窗口系统提供了丰富的调试基础设施：
 
-**dumpsys commands:**
+**dumpsys 命令：**
 
 ```bash
 # Full WMS state dump
@@ -3337,18 +3225,18 @@ adb shell dumpsys window display-areas
 adb shell dumpsys input
 ```
 
-**Perfetto tracing:**
+**Perfetto 跟踪：**
 
-The window system integrates with Perfetto for production-quality tracing. Key trace categories:
+窗口系统与 Perfetto 集成，提供生产级跟踪。关键跟踪类别：
 
-- `TRACE_TAG_WINDOW_MANAGER` -- All WM operations
-- Window state changes are logged as Perfetto trace events
-- Transition lifecycle is traced from creation through finish
-- `TransitionTracer` provides specialized transition tracing
+- `TRACE_TAG_WINDOW_MANAGER` -- 所有 WM 操作
+- 窗口状态变更记录为 Perfetto 跟踪事件
+- 转场生命周期从创建到完成全程跟踪
+- `TransitionTracer` 提供专门的转场跟踪
 
-**ProtoLog:**
+**ProtoLog：**
 
-WM Core uses ProtoLog for structured logging with per-group enable/disable:
+WM Core 使用 ProtoLog 进行结构化日志记录，支持按组启/禁：
 
 ```java
 // Log groups (can be enabled/disabled at runtime)
@@ -3368,47 +3256,44 @@ WM_SHOW_TRANSACTIONS        // Surface transactions
 WM_SHOW_SURFACE_ALLOC       // Surface allocation/deallocation
 ```
 
-Shell has its own ProtoLog groups (e.g., `WM_SHELL_TRANSITIONS`, `WM_SHELL_SPLIT_SCREEN`) for feature-specific logging.
+Shell 拥有自己的 ProtoLog 组（如 `WM_SHELL_TRANSITIONS`、`WM_SHELL_SPLIT_SCREEN`），用于特定功能的日志记录。
 
-**Window traces:**
+**窗口跟踪：**
 
-`WindowTracing` captures periodic snapshots of the entire window hierarchy as Protocol Buffer messages, which can be analyzed with the Winscope tool for debugging layout, visibility, and z-order issues.
+`WindowTracing` 定期捕获整个窗口层级的快照，并存储为 Protocol Buffer 消息，可使用 Winscope 工具进行分析，用于调试布局、可见性和 Z 序问题。
 
-### 23.11.5 Architecture Cheat Sheet
+### 23.11.5 架构速查表
 
-For quick reference, the core architectural patterns:
+作为快速参考，以下是核心架构模式：
 
-1. **WindowContainer tree** -- All window entities form a single tree rooted at `RootWindowContainer`. Each node has a 1:1 `SurfaceControl`.
+1. **WindowContainer 树** -- 所有窗口实体构成一棵以 `RootWindowContainer` 为根的树。每个节点都有一个 1:1 的 `SurfaceControl`。
 
-2. **Organizer pattern** -- `TaskOrganizer`, `DisplayAreaOrganizer`, `TaskFragmentOrganizer` allow Shell to subscribe to and control subsets of the hierarchy without modifying Core.
+2. **组织者模式（Organizer pattern）** -- `TaskOrganizer`、`DisplayAreaOrganizer`、`TaskFragmentOrganizer` 允许 Shell 订阅并控制层级的子集，无需修改 Core。
 
-3. **Shell transitions** -- WM Core collects participating containers into a `Transition`, waits for readiness, then hands a `TransitionInfo` to Shell for animation. Shell returns control via `finishTransition()`.
+3. **Shell 转场** -- WM Core 将参与的容器收集到一个 `Transition`，等待就绪后将 `TransitionInfo` 交给 Shell 进行动画。Shell 通过 `finishTransition()` 交还控制权。
 
-4. **Leash animation** -- To animate a surface subtree, a new "leash" surface is interposed between the container and its parent. The animation target is the leash; children move with it.
+4. **牵引（Leash）动画** -- 要对一个 Surface 子树进行动画，会在容器与其父级之间插入一个新的“牵引” surface。动画目标为这个牵引；子节点随其一起移动。
 
-5. **Insets contract** -- Windows that provide insets register `InsetsSourceProvider`s. Windows that consume insets receive `InsetsState` snapshots. The focused window can control insets visibility via `InsetsSourceControl`.
+5. **镶嵌（Insets）契约** -- 提供镶嵌的窗口注册 `InsetsSourceProvider`。消费镶嵌的窗口接收 `InsetsState` 快照。获得焦点的窗口可通过 `InsetsSourceControl` 控制镶嵌的可见性。
 
-6. **Per-display isolation** -- Each `DisplayContent` has its own `InsetsStateController`, `InputMonitor`, focus tracking, and `DisplayArea` hierarchy. Cross-display operations require explicit reparenting.
+6. **按显示隔离** -- 每个 `DisplayContent` 拥有自己的 `InsetsStateController`、`InputMonitor`、焦点跟踪和 `DisplayArea` 层级。跨显示操作需要显式的重设父级（reparenting）。
 
-7. **Dagger DI for variant customization** -- Phone, TV, and Auto swap Dagger modules to provide variant-specific Shell feature implementations (e.g., TV PiP vs Phone PiP).
+7. **用 Dagger 进行变体定制** -- Phone、TV 和 Auto 通过交换 Dagger 模块来提供特定于变体的 Shell 功能实现（例如 TV 画中画与 Phone 画中画）。
+## 23.12 Android 17 窗口系统变更
 
----
+Android 17 并未重构窗口系统，但确实在本章涉及的几个部分中引入了针对性的变更：内边距（Insets）传递、连接显示器（Connected-Display）展示以及标题栏（Caption-Bar）处理。桌面 *窗口模式策略与生命周期* 位于 WM 核心层，第 22 章已有阐述；本节以下内容是窗口、Surface、内边距以及显示器侧的对应变更。本节中的每个标志项都是 Android 17（`android17-release`）代码树中的真实条目，读者可直接在源码中以相同名称进行查找。
 
-## 23.12 Android 17 Window System Changes
+### 23.12.1 内边距传递与旋转
 
-Android 17 does not restructure the window system, but it does land focused changes on the parts this chapter owns: insets delivery, connected-display presentation, and caption-bar handling. The desktop *windowing-mode policy and lifecycle* live in WM core and are covered in Chapter 22; the changes below are the window, surface, insets, and display-side pieces. Each flag here is a real entry in the Android 17 (`android17-release`) tree, so a reader can grep the same name in source.
+`windowing_frontend` 命名空间下的两个标志项优化了内边距到达客户端的方式。
 
-### 23.12.1 Insets Delivery and Rotation
+**源文件：** `frameworks/base/core/java/android/window/flags/windowing_frontend.aconfig`
 
-Two `windowing_frontend` flags refine how insets reach clients.
+- `send_new_insets_state_with_rotation` —— *“当显示器旋转时，将新的 InsetsState 发送给 Shell。”* 在此之前，内边距快照和旋转事件可能不同步传递，客户端可能会短暂地按照旋转之前的内边距进行布局。现在，显示更新路径会将新的 `InsetsState` 与旋转事件打包发送。该标志在 `DisplayUpdater.java`、`DeferredDisplayUpdater.java` 以及 `DisplayRotation.java`（均位于 `frameworks/base/services/core/java/com/android/server/wm/` 下）中通过 `com.android.window.flags.Flags.sendNewInsetsStateWithRotation()` 进行读取。
 
-**Source file:** `frameworks/base/core/java/android/window/flags/windowing_frontend.aconfig`
+- `synced_insets_animation` —— *“将应用到视图的内边距与正在进行的系统内边距动画同步。”* 这是一项客户端侧的变更，在 `frameworks/base/core/java/android/view/InsetsController.java` 和 `frameworks/base/core/java/android/view/ViewRootImpl.java` 中生效。它使视图所见的内边距与进行中的系统栏/输入法（IME）动画保持同步，这样内容就不会比它所响应的栏提前或滞后一帧。该标志是对第 23.9 节所述内边距约定的优化，而不是替代：服务端仍然授予带有牵引索（Leash）的 `InsetsSourceControl`，客户端仍然对其进行动画；这个标志只是收紧 *应用* 内边距值更新的时机。
 
-- `send_new_insets_state_with_rotation` -- *"Send the new InsetsState to the shell when the display rotates."* Before this, the insets snapshot and the rotation could be delivered out of step, so a client could briefly lay out against pre-rotation insets. The display-update path now bundles the fresh `InsetsState` with the rotation event. The flag is read in `DisplayUpdater.java`, `DeferredDisplayUpdater.java`, and `DisplayRotation.java` (all under `frameworks/base/services/core/java/com/android/server/wm/`) via `com.android.window.flags.Flags.sendNewInsetsStateWithRotation()`.
-
-- `synced_insets_animation` -- *"Synchronize the applied insets to a view with the ongoing system insets animation."* This is a client-side change consumed in `frameworks/base/core/java/android/view/InsetsController.java` and `frameworks/base/core/java/android/view/ViewRootImpl.java`. It keeps the insets a view sees in step with the in-flight system-bar/IME animation, so content does not jump a frame ahead of (or behind) the bar it is reacting to. This refines the insets contract described in section 23.9 rather than replacing it: the server still grants an `InsetsSourceControl` with a leash, and the client still animates it; the flag just tightens the timing of when the *applied* insets value updates.
-
-Insets delivery on rotation (Android 17):
+旋转时的内边距传递（Android 17）：
 
 ```mermaid
 sequenceDiagram
@@ -3424,52 +3309,52 @@ sequenceDiagram
     Note over Client: syncedInsetsAnimation()<br/>keeps applied insets in step<br/>with ongoing bar/IME animation
 ```
 
-### 23.12.2 Connected-Display Presentation
+### 23.12.2 连接显示器展示
 
-The connected-display work (external monitors, large screens) adds display-side gates in the `lse_desktop_experience` namespace.
+连接显示器相关工作（外部显示器、大屏）在 `lse_desktop_experience` 命名空间中增加了显示器侧的功能开关。
 
-**Source file:** `frameworks/base/core/java/android/window/flags/lse_desktop_experience.aconfig`
+**源文件：** `frameworks/base/core/java/android/window/flags/lse_desktop_experience.aconfig`
 
-- `mask_presentation_flags_on_internal_displays` -- *"Mask Display.FLAG_PRESENTATION for certain apps on internal displays."* Some apps treat any `FLAG_PRESENTATION` display as a secondary external screen; on a connected-display device the internal panel should not look like a presentation target to those apps, so the flag masks the flag for them.
-- `enable_connected_displays_wallpaper_presentations` -- extends wallpaper presentation to connected external displays.
-- `disable_display_force_freeform_on_pc` -- *"Prevents a display from being forced to freeform solely due to it being on PC."* A display attached to a PC form factor is no longer unconditionally pushed into freeform windowing; the windowing mode is decided by policy instead.
-- `enable_presentation_stops_top_task_bugfix` -- corrects top-task handling when a presentation is shown on a display.
+- `mask_presentation_flags_on_internal_displays` —— *“针对内建显示器上的某些应用屏蔽 Display.FLAG_PRESENTATION。”* 某些应用会将任何具有 `FLAG_PRESENTATION` 的显示器视为外部辅助屏；在连接显示器设备上，内建面板不应被这些应用当作演示目标，因此该标志会为它们屏蔽此标记位。
+- `enable_connected_displays_wallpaper_presentations` —— 将壁纸演示扩展至已连接的外部显示器。
+- `disable_display_force_freeform_on_pc` —— *“阻止显示器仅因为属于 PC 外形就被强制设为自由窗口（Freeform）模式。”* 连接 PC 外形的显示器不再被无条件地推入 Freeform 窗口模式；窗口模式改由策略决定。
+- `enable_presentation_stops_top_task_bugfix` —— 修复了当在显示器上显示演示内容时顶层任务的处理逻辑。
 
-The display content-mode machinery itself is gated by `DesktopExperienceFlags.ENABLE_DISPLAY_CONTENT_MODE_MANAGEMENT`, read in `DisplayContent.java` (e.g. around the content-mode update paths). `DesktopExperienceFlags` (`frameworks/base/core/java/android/window/DesktopExperienceFlags.java`) is the Android 17 gating mechanism that wraps these window flags with a developer-options override, so the whole connected-display feature can be toggled coherently for testing.
+显示器内容模式机制本身由 `DesktopExperienceFlags.ENABLE_DISPLAY_CONTENT_MODE_MANAGEMENT` 控制，并在 `DisplayContent.java` 中读取（例如在内容模式更新路径附近）。`DesktopExperienceFlags`（`frameworks/base/core/java/android/window/DesktopExperienceFlags.java`）是 Android 17 的门控机制，通过一个开发者选项覆写来封装这些窗口标志，以便整个连接显示器功能可以统一开关，便于测试。
 
-On the Shell side, two transition handlers in `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/` own the surface choreography when displays come and go:
+在 Shell 侧，`frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/` 下的两个转场处理器负责显示器连接与断开时的 Surface 编排：
 
-- `DesktopModeMoveToDisplayTransitionHandler.kt` -- animates moving a desk task to another display.
-- `DisplayDisconnectTransitionHandler.kt` -- *"animate the transition from disconnecting a display,"* migrating its content off the removed display (its own source TODO notes it may move out of the desktop package as it generalizes).
+- `DesktopModeMoveToDisplayTransitionHandler.kt` —— 动画化将桌面任务移动到另一显示器的过程。
+- `DisplayDisconnectTransitionHandler.kt` —— *“动画化断开显示器的转场过程，”* 将其内容从已移除的显示器上迁移走（其自身源码 TODO 指出，随着功能通用化，它可能会移出桌面包）。
 
-These complement, rather than replace, the per-`DisplayContent` reparenting model from section 23.5: WM core still reparents `Task` containers across `DisplayContent` instances, and these handlers provide the Shell-side animation for that reparent.
+这些是对第 23.5 节中按 `DisplayContent` 重新构建父节点模型的补充，而不是替代：WM 核心仍然在不同 `DisplayContent` 实例之间重新挂载 `Task` 容器，而这些处理器为上述挂载提供了 Shell 侧的动画。
 
-### 23.12.3 Caption-Bar Insets Refactor
+### 23.12.3 标题栏内边距重构
 
-Caption bars (the title bars on freeform/desktop windows from section 23.10.9) gained finer insets control in Android 17.
+标题栏（第 23.10.9 节所述自由窗口/桌面窗口中的标题栏）在 Android 17 中获得了更精细的内边距控制。
 
-- `FLAG_FORCE_CONSUMING_OPAQUE_CAPTION_BAR` (`frameworks/base/core/java/android/view/InsetsSource.java`) is a caption-specific sibling of `FLAG_FORCE_CONSUMING` (section 23.9.9). When set, the `captionBar()` insets are consumed *even when the caption bar is requested visible* -- unless the window opts into `APPEARANCE_TRANSPARENT_CAPTION_BAR_BACKGROUND`. This lets the system keep app content out from under an opaque caption while still allowing apps that draw their own transparent caption background to take the space.
-- `refactor_caption_sandboxing_to_core` (`lse_desktop_experience`) -- *"Refactor sandboxing of caption insets from app bounds from shell to core."* The logic that excludes caption insets from an app's reported bounds is moving from Shell into WM core, consolidating where the app-bounds sandboxing decision is made.
-- `exclude_caption_insets_opt_out_api` (exported) -- *"Allow app developers to opt out from OVERRIDE_EXCLUDE_CAPTION_INSETS_FROM_APP_BOUNDS,"* giving apps a public API to opt out of the caption-insets exclusion behavior.
+- `FLAG_FORCE_CONSUMING_OPAQUE_CAPTION_BAR`（位于 `frameworks/base/core/java/android/view/InsetsSource.java`）是一个与 `FLAG_FORCE_CONSUMING`（第 23.9.9 节）相对应的标题栏专用标志。当该标志被设置时，*即使标题栏被请求为可见*，`captionBar()` 内边距也会被消费——除非窗口选择了 `APPEARANCE_TRANSPARENT_CAPTION_BAR_BACKGROUND`。这使系统能够在阻止应用内容侵入不透明标题栏的同时，仍然允许那些绘制自己透明标题栏背景的应用使用该区域。
+- `refactor_caption_sandboxing_to_core`（位于 `lse_desktop_experience`）—— *“将标题栏内边距与应用边界之间的沙箱逻辑从 Shell 重构到核心。”* 将标题栏内边距从应用报告边界中排除的逻辑正从 Shell 移入 WM 核心，以统一应用边界沙箱决策的位置。
+- `exclude_caption_insets_opt_out_api`（已导出）—— *“允许应用开发者选择退出 OVERRIDE_EXCLUDE_CAPTION_INSETS_FROM_APP_BOUNDS”，* 为应用提供了公开 API，以便它们可以选择退出标题栏内边距的排除行为。
 
-Together these tighten the section 23.9 insets model for the desktop/caption case: caption insets become a first-class, core-owned insets source with an explicit consume policy and an app opt-out, rather than a Shell-only adjustment to app bounds.
+这些改动共同为桌面/标题栏场景强化了第 23.9 节的内边距模型：标题栏内边距成为一个由核心拥有的一级内边距源，具有明确的消费策略和应用退出选项，而不再仅仅是 Shell 层面对应用边界的一次性调整。
 
-### 23.12.4 Flexible Split
+### 23.12.4 灵活分屏
 
-The two-pane split from section 23.4.2 is generalizing toward flexible layouts in Android 17, gated by Shell flags in `frameworks/base/libs/WindowManager/Shell/aconfig/multitasking.aconfig`:
+第 23.4.2 节的双窗格分屏在 Android 17 中正向着灵活布局的方向演进，受 `frameworks/base/libs/WindowManager/Shell/aconfig/multitasking.aconfig` 中的 Shell 标志控制：
 
-- `enable_flexible_split` -- read across `StageCoordinator.java` and `DesktopTasksController.kt` as `com.android.wm.shell.Flags.enableFlexibleSplit()`.
-- `enable_flexible_two_app_split` -- read in `SplitStatusBarHider.kt` and related split components as `enableFlexibleTwoAppSplit()`, covering the two-app flexible split layout (including 10:90 / 90:10 ratios) and the matching status-bar handling.
+- `enable_flexible_split` —— 在 `StageCoordinator.java` 和 `DesktopTasksController.kt` 中以 `com.android.wm.shell.Flags.enableFlexibleSplit()` 的形式读取。
+- `enable_flexible_two_app_split` —— 在 `SplitStatusBarHider.kt` 及相关分屏组件中以 `enableFlexibleTwoAppSplit()` 的形式读取，涵盖双应用灵活分屏布局（包括 10:90 / 90:10 比例）以及相应的状态栏处理。
 
-The new `LayoutEngine.kt` (`.../splitscreen/LayoutEngine.kt`) computes flexible-split bounds from a node tree (`calculateFlexibleSplit()`), which is the layout substrate for moving beyond a single fixed divider. This is an evolution of the `StageCoordinator` / `SplitLayout` model in section 23.4.2, not a replacement: the stage and listener structure is unchanged.
+新增的 `LayoutEngine.kt`（`.../splitscreen/LayoutEngine.kt`）会根据节点树计算灵活分屏边界（`calculateFlexibleSplit()`），这是超越单个固定分隔线的布局基础设施。这是对第 23.4.2 节中 `StageCoordinator` / `SplitLayout` 模型的演进，而非替代：Stage 与监听器结构保持不变。
 
-### 23.12.5 SurfaceControlViewHost and Surface Mirroring
+### 23.12.5 SurfaceControlViewHost 与 Surface 镜像
 
-Android 17 lands a cluster of changes on the cross-process view-embedding path -- `SurfaceControlViewHost` (SCVH) and its engine `WindowlessWindowManager` -- plus a new public surface-mirroring API. SCVH is the mechanism that lets one process host a `View` hierarchy inside another process's `SurfaceControl` tree (used by Bubbles in 23.10.2 and window decorations in 23.10.9); these changes refine it rather than restructure it.
+Android 17 在跨进程视图嵌入路径上引入了一系列变更——涉及 `SurfaceControlViewHost`（SCVH）及其引擎 `WindowlessWindowManager`——并新增了一个公开的 Surface 镜像 API。SCVH 是一种允许一个进程在另一进程的 `SurfaceControl` 树中托管 `View` 层次结构的机制（在第 23.10.2 节的“气泡”和第 23.10.9 节的窗口装饰中均有使用）；这些变更是对该机制的优化，而非重构。
 
-**A new public mirror API.** `AttachedSurfaceControl.createMirror()` (`@FlaggedApi(mirror_surface_api)`, `frameworks/base/core/java/android/view/AttachedSurfaceControl.java`; the working implementation is `ViewRootImpl.createMirror()`, line 13104) returns a new `SurfaceControl` that parents a *mirror* of the window's root surface hierarchy. Transforms applied to the returned control affect only the copy, not the original, so an app can show a live duplicate of its own content on another surface without re-rendering it. The flag description is explicit: "allows apps to get [a] mirrored surface control of [their] own window." The caller owns the returned control and must `release()` it.
+**全新的公开镜像 API。** `AttachedSurfaceControl.createMirror()`（`@FlaggedApi(mirror_surface_api)`，位于 `frameworks/base/core/java/android/view/AttachedSurfaceControl.java`；实际实现在 `ViewRootImpl.createMirror()` 的第 13104 行）会返回一个新的 `SurfaceControl`，它作为父节点承载窗口根 Surface 层次结构的一个 *镜像*。对返回的控制器施加的变换仅影响该副本，不会影响原始内容，因此应用可以在另一个 Surface 上显示其自身内容的实时副本，而无需重新渲染。该标志描述明确：“允许应用获取其自身窗口的镜像 Surface 控制。” 调用者拥有返回的控制句柄，并且必须调用 `release()` 进行释放。
 
-createMirror() parents an independent copy of the window's surface tree:
+createMirror() 构建窗口 Surface 树的独立副本：
 
 ```mermaid
 graph TD
@@ -3484,83 +3369,79 @@ graph TD
     B -. "mirrored" .-> Bp
 ```
 
-**Identifiable embedded surfaces.** `SCVH.setView` now names the backing `SurfaceControl` with the hosting package -- `setName("SurfaceControlViewHost[" + context.getPackageName() + "]")` -- and the SCVH `Builder` gained `setTitle()` / `getTitle()` (`@FlaggedApi(scvh_set_focusable_api)`), whose title is threaded into the window `LayoutParams` (`wmLayoutParams.setTitle(mTitle)`) and the windowless input-handle name. Both make embedded surfaces identifiable in `dumpsys SurfaceFlinger` and Winscope, where every SCVH surface previously shared the generic name "SurfaceControlViewHost". A new `@hide getViewRoot()` exposes the wrapped `ViewRootImpl`.
+**可识别的嵌入式 Surface。** `SCVH.setView` 现在会用宿主包名命名底层 `SurfaceControl`——`setName("SurfaceControlViewHost[" + context.getPackageName() + "]")`；同时 SCVH 的 `Builder` 新增了 `setTitle()` / `getTitle()`（`@FlaggedApi(scvh_set_focusable_api)`），其标题会被透传到窗口的 `LayoutParams`（`wmLayoutParams.setTitle(mTitle)`）以及无窗口输入句柄的名称中。这两处改动使嵌入式 Surface 在 `dumpsys SurfaceFlinger` 和 Winscope 中能够被识别，而此前所有 SCVH Surface 都共用“SurfaceControlViewHost”这一通用名称。新增的 `@hide getViewRoot()` 可暴露内部持有的 `ViewRootImpl`。
 
-**Focus and lifetime fixes.** The flag gating SCVH's focus-control API was renamed `scvh_set_focusable` -> `scvh_set_focusable_api`, and a companion bugfix flag `scvh_surface_control_lifetime_fix` ("Fix lifetime issue with SurfaceControl's created by SCVH") closes a real lifetime bug in SCVH-created surfaces (both in `frameworks/base/core/java/android/window/flags/window_surfaces.aconfig`).
+**焦点与生命周期修复。** 控制 SCVH 焦点 API 的标志已从 `scvh_set_focusable` 重命名为 `scvh_set_focusable_api`，同时新增了一个配套的缺陷修复标志 `scvh_surface_control_lifetime_fix`（“修复由 SCVH 创建的 SurfaceControl 的生命周期问题”），该标志修复了 SCVH 所创建 Surface 中一个实际存在的生命周期缺陷（两者均位于 `frameworks/base/core/java/android/window/flags/window_surfaces.aconfig`）。
 
-**Windowless input plumbing refactor.** `WindowlessWindowManager` now passes a single `WindowInputChannelParams` struct (`frameworks/base/core/java/android/view/WindowInputChannelParams.aidl`) to `grantInputChannel()` / `updateInputChannel()` instead of long positional argument lists, and it calls `dispatchStateToClients()` on state changes so embedded hosts learn about host-token and configuration updates (it forwards `onConfigurationChanged` and the host `InputTransferToken` through `onDispatchAttachedToWindow`). The dead `addToDisplayWithoutInputChannel()` override was removed.
+**无窗口输入管道重构。** `WindowlessWindowManager` 现在向 `grantInputChannel()` / `updateInputChannel()` 传递一个统一的 `WindowInputChannelParams` 结构体（`frameworks/base/core/java/android/view/WindowInputChannelParams.aidl`），而不是一长串位置参数；同时，它还开始在状态变化时调用 `dispatchStateToClients()`，以便嵌入式宿主能够获知宿主令牌和配置的更新（它通过 `onDispatchAttachedToWindow` 转发 `onConfigurationChanged` 以及宿主 `InputTransferToken`）。已废弃的 `addToDisplayWithoutInputChannel()` 重载也被移除。
 
-These are distinct from out-of-process rendering (Chapter 13, section 13.41). SCVH embeds a *live View hierarchy* from another process by sharing SurfaceControls and input channels, and that hierarchy still renders in the embedded process; OOPR instead ships a *recorded command buffer* for SurfaceFlinger to replay. Both cross the process boundary through SurfaceControl transactions, but they solve different problems.
+这些与进程外渲染（OOPR，见第 13 章第 13.41 节）是不同的技术。SCVH 是通过共享 SurfaceControl 和输入通道来嵌入一个 *活动的 View 层次结构*，该层次结构仍在嵌入式进程中渲染；而 OOPR 则是将 *录制好的命令缓冲区* 发送给 SurfaceFlinger 进行重放。两者都通过 SurfaceControl 事务跨越进程边界，但它们解决的问题不同。
+## 动手试试
 
----
+使用一台运行 Android 17（`android17-release`）的设备或模拟器来观察本章描述的结构。窗口系统通过 `dumpsys window` 暴露了其绝大部分状态。
 
-## Try It
+1.  **遍历窗口容器（WindowContainer）树。** 运行 `adb shell dumpsys window containers` 并跟踪从 `RootWindowContainer` 向下经过 `DisplayContent`、`DisplayArea` 节点、`TaskDisplayArea`、`Task`、`ActivityRecord` 直到 `WindowState` 的层次结构（第 23.1.4 节）。确认系统窗口（状态栏、导航栏、输入法）位于它们自己的 `DisplayArea.Tokens` 节点中，与应用 `TaskDisplayArea` 分开。
 
-Use a device or emulator running Android 17 (`android17-release`) to observe the structures this chapter describes. The window system exposes most of its state through `dumpsys window`.
+2.  **检查每个显示设备的边衬区（Insets）。** 在应用打开的情况下，运行 `adb shell dumpsys window displays` 并找到 `InsetsState` / `InsetsSourceProvider` 块（第 23.9 节）。显示或隐藏输入法（IME）并再次执行 dump，观察 `ime()` 源的消失与出现，以及获得焦点的窗口的 `InsetsControlTarget` 发生的变化。
 
-1. **Walk the WindowContainer tree.** Run `adb shell dumpsys window containers` and trace the hierarchy from `RootWindowContainer` down through `DisplayContent`, the `DisplayArea` nodes, `TaskDisplayArea`, `Task`, `ActivityRecord`, and `WindowState` (section 23.1.4). Confirm system windows (status bar, nav bar, IME) sit in their own `DisplayArea.Tokens` nodes separate from the app `TaskDisplayArea`.
+3.  **观察转场动画（Transition）。** 运行 `adb shell dumpsys window transitions`，然后启动并关闭一个应用，并同时再次执行 dump。观察一个 `Transition` 如何依次进入收集（collecting）、就绪（ready）、播放（playing）状态，并注意轨道分配（第 23.3.9 节）。在应用启动期间抓取 Winscope 轨迹，可以让你逐帧回放牵引动画（leash animation）（第 23.7.2 节）。
 
-2. **Inspect per-display insets.** With an app open, run `adb shell dumpsys window displays` and find the `InsetsState` / `InsetsSourceProvider` block (section 23.9). Show or hide the IME and re-dump to see the `ime()` source appear and disappear, and the focused window's `InsetsControlTarget` change.
+4.  **演练 Android 17 的代码路径。** 如果设备支持外接显示器或桌面窗口模式，请启用桌面体验开发者开关（由 `DesktopExperienceFlags` 提供支持，详见第 23.12.2 节）并连接外部显示器。在两个显示器之间移动窗口，观察 `dumpsys window displays` 显示 `Task` 被重新挂载到第二个 `DisplayContent` 下。旋转设备并运行一个会对边衬区做出反应的应用，以观察捆绑发送的旋转事件和 `InsetsState` 传递（第 23.12.1 节）。
 
-3. **Watch a transition.** Run `adb shell dumpsys window transitions`, then launch and close an app while re-dumping. Observe a `Transition` move through collecting/ready/playing, and note the track assignment (section 23.3.9). Capturing a Winscope trace during the launch lets you replay the leash animation (section 23.7.2) frame by frame.
+5.  **将窗口类型映射到它的图层。** 从 `dumpsys window windows` 的输出中选取一个窗口，记下它的类型以及它最终落入了哪个 `DisplayArea`，然后对照第 23.8.5 节和第 23.8.10 节中描述的窗口类型到 `DisplayArea` 的路由规则，进行核对一致。
+## 总结
 
-4. **Exercise the Android 17 paths.** If the device supports connected displays or desktop windowing, enable the desktop-experience developer toggle (backed by `DesktopExperienceFlags`, section 23.12.2) and attach an external display. Move a window between displays and watch `dumpsys window displays` show the `Task` reparent to the second `DisplayContent`. Rotate the device with an app that reacts to insets to see the bundled rotation + `InsetsState` delivery (section 23.12.1).
+### 架构回顾
 
-5. **Map a window type to its layer.** Pick a window from `dumpsys window windows`, note its type and the `DisplayArea` it landed in, and reconcile that against the type-to-`DisplayArea` routing in sections 23.8.5 and 23.8.10.
+Android 窗口系统采用三层架构：
 
-## Summary
+- **WM Core（窗口管理器核心）**（系统服务）管理 `WindowContainer` 层次结构，执行策略，协调过渡动画，并与 SurfaceFlinger 同步
+- **WM Shell（窗口管理器 Shell）**（Shell 库）管理 Surface 呈现，驱动过渡动画，并实现功能 UI（画中画、分屏、气泡、桌面模式）
+- **SurfaceFlinger**（原生合成器）将 Surface 树合成到物理和虚拟显示器上
 
-### Architecture Recap
+### 关键设计模式
 
-The Android window system is a three-tier architecture:
+1. **WindowContainer 层次结构** -- 所有窗口实体形成一棵以 `RootWindowContainer` 为根的单一树。每个节点在 SurfaceFlinger 的图层树中维护一个 1:1 的 `SurfaceControl`。该树在 `mChildren` 列表中按从底到顶的顺序排列。
 
-- **WM Core** (system server) manages the `WindowContainer` hierarchy, enforces policy, coordinates transitions, and synchronizes with SurfaceFlinger
-- **WM Shell** (Shell library) manages surface presentation, drives transition animations, and implements feature UIs (PiP, split screen, bubbles, desktop mode)
-- **SurfaceFlinger** (native compositor) composites the surface tree onto physical and virtual displays
+2. **Organizer（组织器）模式** -- `TaskOrganizer`、`DisplayAreaOrganizer` 和 `TaskFragmentOrganizer` 允许 Shell 通过回调订阅和控制层次结构的子集，而无需修改 Core 的策略代码。
 
-### Key Design Patterns
+3. **Shell 过渡（Shell transitions）** -- WM Core 将参与的容器收集到一个 `Transition` 中，通过 `BLASTSyncEngine` 等待就绪，然后将带有 Surface 牵引绳（leash）的 `TransitionInfo` 交给 Shell 进行动画处理。Shell 通过 `finishTransition()` 交还控制权。多轨道（track）支持并行动画。
 
-1. **WindowContainer hierarchy** -- All window entities form a single tree rooted at `RootWindowContainer`. Each node maintains a 1:1 `SurfaceControl` in SurfaceFlinger's layer tree. The tree is ordered bottom-to-top in the `mChildren` list.
+4. **牵引绳动画（Leash animation）** -- 要对一个 Surface 子树做动画时，会在该容器与其父容器之间插入一个新的"牵引绳"`EffectLayer`。动画会变换这个牵引绳；子元素随之移动。动画结束后，子元素会被重新挂载回原来的父容器下。
 
-2. **Organizer pattern** -- `TaskOrganizer`, `DisplayAreaOrganizer`, and `TaskFragmentOrganizer` allow Shell to subscribe to and control subsets of the hierarchy via callbacks, without modifying Core policy code.
+5. **Insets 契约** -- 提供系统 UI 的窗口注册 `InsetsSourceProvider`。消费窗口接收 `InsetsState` 快照。获得焦点的窗口通过 `InsetsSourceControl` 和直接的牵引绳动画来控制 insets 的可见性。
 
-3. **Shell transitions** -- WM Core collects participating containers into a `Transition`, waits for readiness via `BLASTSyncEngine`, then hands a `TransitionInfo` with surface leashes to Shell for animation. Shell returns control via `finishTransition()`. Multiple tracks enable parallel animations.
+6. **按显示器隔离** -- 每个 `DisplayContent` 都有其自己的 `InsetsStateController`、`InputMonitor`、焦点跟踪、`DisplayAreaPolicy` 和 `DisplayArea` 层次结构。跨显示器操作需要显式的重新挂载和配置更新。
 
-4. **Leash animation** -- To animate a surface subtree, a new "leash" `EffectLayer` is interposed between the container and its parent. The animation transforms the leash; children move with it. After animation, children are reparented back.
+7. **用于变体定制的 Dagger DI** -- 手机、电视和汽车通过替换 Dagger 模块（`WMShellModule`、`TvWMShellModule`）来提供特定于变体的 Shell 功能实现，同时共享 `WMShellBaseModule` 基础设施。
 
-5. **Insets contract** -- Windows providing system UI register `InsetsSourceProvider`s. Consuming windows receive `InsetsState` snapshots. The focused window controls insets visibility via `InsetsSourceControl` with direct leash animation.
+8. **Transaction（事务）原子性** -- 一个布局周期内的所有 Surface 更改会累积在单个 `SurfaceControl.Transaction` 中并原子性地应用，确保用户永远不会看到中间状态。
 
-6. **Per-display isolation** -- Each `DisplayContent` has its own `InsetsStateController`, `InputMonitor`, focus tracking, `DisplayAreaPolicy`, and `DisplayArea` hierarchy. Cross-display operations require explicit reparenting with configuration updates.
+### 系统规模
 
-7. **Dagger DI for variant customization** -- Phone, TV, and Auto swap Dagger modules (`WMShellModule`, `TvWMShellModule`) to provide variant-specific Shell feature implementations while sharing `WMShellBaseModule` infrastructure.
+窗口系统是 AOSP 中最大的子系统之一：
 
-8. **Transaction atomicity** -- All surface changes within a placement cycle accumulate in a single `SurfaceControl.Transaction` and apply atomically, ensuring users never see intermediate states.
-
-### Scale of the System
-
-The window system is one of the largest subsystems in AOSP:
-
-| Component | Approximate Lines | Files |
+| 组件 | 大约行数 | 文件数 |
 |-----------|-------------------|-------|
 | WM Core (`server/wm/`) | 200,000+ | 250+ |
 | WM Shell (`wm/shell/`) | 150,000+ | 400+ |
 | Window API (`view/`) | 50,000+ | 50+ |
-| Total | 400,000+ | 700+ |
+| 总计 | 400,000+ | 700+ |
 
-The five largest individual source files in the Android 17 tree -- `WindowManagerService.java` (~11,600 lines), `ActivityRecord.java` (~9,900 lines), `DisplayContent.java` (~7,700 lines), `Task.java` (~7,560 lines), and `WindowState.java` (~6,400 lines) -- together exceed 43,000 lines of Java code, reflecting the deep complexity of window management.
+Android 17 源代码树中最大的五个源文件——`WindowManagerService.java`（约 11,600 行）、`ActivityRecord.java`（约 9,900 行）、`DisplayContent.java`（约 7,700 行）、`Task.java`（约 7,560 行）和 `WindowState.java`（约 6,400 行）—— 合计超过 43,000 行 Java 代码，反映了窗口管理的深层复杂性。
 
-### Evolution Direction
+### 演进方向
 
-The window system is evolving in several clear directions:
+窗口系统正朝几个明确的方向演进：
 
-1. **Desktop-first**: Over 50 files in the `desktopmode/` directory, plus feature flags for desktop windowing, multi-desk support, and display focus management, signal a strategic push toward desktop-class computing.
+1. **桌面优先**：`desktopmode/` 目录下的 50 多个文件，加上用于桌面窗口化、多桌面支持和显示焦点管理的功能标志，标志着向桌面级计算能力的战略推进。
 
-2. **Kotlin adoption**: New Shell components (like `StageCoordinator2.kt`, `DesktopTasksController.kt`, `WindowDragTransitionHandler.kt`) are written in Kotlin, while existing Java components are maintained.
+2. **Kotlin 采用**：新的 Shell 组件（如 `StageCoordinator2.kt`、`DesktopTasksController.kt`、`WindowDragTransitionHandler.kt`）使用 Kotlin 编写，同时维持现有的 Java 组件。
 
-3. **Parallel transitions**: The track-based parallel transition system continues to evolve with flags like `ENABLE_PARALLEL_CD_TRANSITIONS_DURING_RECENTS` for more concurrent animation support.
+3. **并行过渡**：基于轨道的并行过渡系统持续演进，通过诸如 `ENABLE_PARALLEL_CD_TRANSITIONS_DURING_RECENTS` 之类的标志来支持更多并行动画。
 
-4. **Multi-display maturity**: Android 17 flags like `enable_connected_displays_wallpaper_presentations` and `mask_presentation_flags_on_internal_displays`, the `DesktopExperienceFlags.ENABLE_DISPLAY_CONTENT_MODE_MANAGEMENT` gate, and the cross-display desk handlers (`DesktopModeMoveToDisplayTransitionHandler`, `DisplayDisconnectTransitionHandler`) indicate deepening multi-display support beyond mirroring toward true multi-display computing (see section 23.12).
+4. **多显示器成熟度**：Android 17 的标志，如 `enable_connected_displays_wallpaper_presentations` 和 `mask_presentation_flags_on_internal_displays`、`DesktopExperienceFlags.ENABLE_DISPLAY_CONTENT_MODE_MANAGEMENT` 开关，以及跨显示桌面处理程序（`DesktopModeMoveToDisplayTransitionHandler`、`DisplayDisconnectTransitionHandler`），表明多显示器支持正在深化，超越了镜像，走向真正的多显示器计算（参见第 23.12 节）。
 
-5. **Flexible split**: The `enableFlexibleSplit` and `enableFlexibleTwoAppSplit` flags suggest movement toward more dynamic multi-window layouts beyond the traditional two-pane split.
+5. **灵活分屏**：`enableFlexibleSplit` 和 `enableFlexibleTwoAppSplit` 标志暗示了将超越传统双窗格分屏，向更动态的多窗口布局发展。
 
-For the 100-section deep dive into every subsystem, implementation detail, and edge case, see the companion three-part report (Part 1: sections 1-45, Part 2: sections 46-75, Part 3: sections 76-100).
+关于每个子系统、实现细节和边缘情况的 100 节深度剖析，请参阅配套的三部分报告（第一部分：第 1-45 节，第二部分：第 46-75 节，第三部分：第 76-100 节）。

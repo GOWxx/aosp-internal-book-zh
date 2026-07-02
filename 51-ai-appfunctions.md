@@ -1,28 +1,13 @@
-# Chapter 51: AI, AppFunctions, and Computer Control
+# 第51章：人工智能、应用功能与计算机控制
 
-Android has evolved from a platform that merely _runs_ apps into one that
-_understands_ them. A constellation of on-device intelligence services now
-connects user intent to app behavior: the **AppFunctions** framework lets
-assistants invoke arbitrary app functionality through a typed RPC contract;
-**Computer Control** gives AI agents a virtual display they can tap, swipe,
-and screenshot; **OnDeviceIntelligence** runs large ML models -- LLMs and other
-generative or large inference workloads -- in an isolated sandbox; and
-**NNAPI** exposes hardware accelerators to any native workload. Together with AppSearch, Content Capture, AdServices, and Federated
-Learning, these subsystems form Android's AI nervous system.
+Android 已从仅仅「运行」应用的平台进化为能够「理解」应用的平台。一系列设备端智能服务现在将用户意图与应用行为连接起来：**AppFunctions** 框架允许助手通过类型化远程过程调用（RPC）合约调用任意应用功能；**Computer Control** 赋予 AI 智能体一个虚拟显示屏，使其能够点击、滑动和截图；**OnDeviceIntelligence** 在隔离的沙箱中运行大型机器学习模型——包括大语言模型（LLM）以及其他生成式或大规模推理工作负载；**NNAPI** 则为任何原生工作负载开放硬件加速器。与 AppSearch、Content Capture、AdServices 和 Federated Learning 一起，这些子系统共同构成了 Android 的人工智能神经系统。
 
-This chapter traces every layer -- from the public SDK class down through AIDL
-interfaces, into the system\_server service implementation, and out to the
-sandboxed or HAL process on the far side. Every code path is backed by real
-source files in the current AOSP tree.
+本章追踪每一层——从公开的 SDK 类向下通过 AIDL 接口，进入 system_server 服务实现，再到远端沙箱或硬件抽象层（HAL）进程。每条代码路径都有当前 AOSP 源代码树中的真实源文件作为支撑。
 
 ---
+## 51.1 AOSP AI 全景
 
-## 51.1 AOSP AI Landscape
-
-Before examining any single framework in detail, it helps to see the entire
-AI / ML surface of AOSP at a glance. The following diagram maps the major
-subsystems, the process boundaries they cross, and the data flows that connect
-them.
+在详细审视任何单一框架之前，先对整个 AOSP 的 AI/ML 表面进行概览性了解会有所帮助。以下图表展示了主要子系统、它们跨越的进程边界以及连接它们的数据流。
 
 ```mermaid
 graph TB
@@ -99,82 +84,46 @@ graph TB
     ADS --> TM
 ```
 
-### 51.1.1 Taxonomy of AOSP Intelligence Subsystems
+### 51.1.1 AOSP 智能子系统分类
 
-| Subsystem | API Level | Module? | Purpose |
+| 子系统 | API 级别 | 模块？ | 用途 |
 |-----------|-----------|---------|---------|
-| **AppFunctions** | 16 (introduced), matured in Android 17 | No (framework) | Typed cross-app function invocation, runtime registration, observation |
-| **Computer Control** | 16 (Android 16) | No (framework + extensions lib) | AI-driven UI automation via virtual display |
-| **OnDeviceIntelligence** | 15+ | NeuralNetworks module | Sandboxed LLM / ML inference |
-| **NNAPI** | 8.1+ | NeuralNetworks module | Hardware-accelerated neural network inference |
-| **AppSearch** | 12+ | AppSearch module | On-device full-text search and indexing |
-| **Content Capture** | 10+ | No (framework) | Real-time UI structure capture for intelligence |
-| **TextClassifier** | 8.0+ | No (framework) | Entity recognition, language detection |
-| **AppPrediction** | 10+ | No (framework) | Usage-based app ranking |
-| **OnDevicePersonalization** | 14+ | ODP module | Federated compute, isolated training |
-| **AdServices** | 13+ | AdServices module | Privacy-preserving ad targeting (Topics, FLEDGE) |
+| **AppFunctions** | 16（引入），在 Android 17 中成熟 | 否（框架） | 类型化的跨应用函数调用、运行时注册、观察 |
+| **Computer Control** | 16（Android 16） | 否（框架 + 扩展库） | 通过虚拟显示屏实现 AI 驱动的 UI 自动化 |
+| **OnDeviceIntelligence** | 15+ | NeuralNetworks 模块 | 沙盒化 LLM/ML 推理 |
+| **NNAPI** | 8.1+ | NeuralNetworks 模块 | 硬件加速的神经网络推理 |
+| **AppSearch** | 12+ | AppSearch 模块 | 设备端全文搜索与索引 |
+| **Content Capture** | 10+ | 否（框架） | 实时 UI 结构捕获，用于智能处理 |
+| **TextClassifier** | 8.0+ | 否（框架） | 实体识别、语言检测 |
+| **AppPrediction** | 10+ | 否（框架） | 基于用法的应用排名 |
+| **OnDevicePersonalization** | 14+ | ODP 模块 | 联邦计算、隔离训练 |
+| **AdServices** | 13+ | AdServices 模块 | 保护隐私的广告定向（Topics、FLEDGE） |
 
-### 51.1.2 Cross-Cutting Design Themes
+### 51.1.2 跨领域设计主题
 
-Several architectural themes recur across every AI subsystem:
+每个 AI 子系统都重复出现以下几个架构主题：
 
-1. **Process isolation.** Intelligence services run in isolated or sandboxed
-   processes. `OnDeviceSandboxedInferenceService` declares
-   `android:isolatedProcess="true"`. `IsolatedTrainingService` loads TFLite in
-   a separate process. Even `ComputerControlSession` operates through a virtual
-   display that is separated from the default display.
+1. **进程隔离。** 智能服务运行在隔离或沙盒化进程中。`OnDeviceSandboxedInferenceService` 声明了 `android:isolatedProcess="true"`。`IsolatedTrainingService` 在独立进程中加载 TFLite。就连 `ComputerControlSession` 也是通过与默认显示屏分离的虚拟显示屏来运作的。
 
-2. **Typed contracts over open-ended Bundles.** AppFunctions uses
-   `GenericDocument` (from AppSearch) as its parameter wire format. ODI uses
-   `PersistableBundle` for feature/request metadata. Both encourage
-   SDK-level typed wrappers.
+2. **基于类型化契约而非开放式 Bundle。** AppFunctions 使用 `GenericDocument`（来自 AppSearch）作为其参数传输格式。ODI 使用 `PersistableBundle` 作为特征/请求元数据。两者都鼓励 SDK 级别的类型化包装。
 
-3. **AppSearch as the universal metadata store.** App function metadata, app
-   prediction data, and content capture intelligence all converge on AppSearch
-   for indexing and discovery.
+3. **AppSearch 作为通用元数据存储。** 应用函数元数据、应用预测数据以及内容捕获智能都汇聚到 AppSearch 中进行索引和发现。
 
-4. **Permission-gated access with allowlisting.** AppFunctions gates execution
-   behind `EXECUTE_APP_FUNCTIONS` (or `EXECUTE_APP_FUNCTIONS_SYSTEM`) plus a
-   signed agent allowlist served by the platform `AllowlistManager`
-   (`frameworks/base/core/java/android/os/allowlist/AllowlistManager.java`).
-   Computer Control requires `ACCESS_COMPUTER_CONTROL`. ODI requires
-   `USE_ON_DEVICE_INTELLIGENCE`. AdServices requires
-   `ACCESS_ADSERVICES_TOPICS`.
+4. **基于权限的访问与许可名单。** AppFunctions 将执行权限门槛设为 `EXECUTE_APP_FUNCTIONS`（或 `EXECUTE_APP_FUNCTIONS_SYSTEM`），并且需要通过平台 `AllowlistManager`（`frameworks/base/core/java/android/os/allowlist/AllowlistManager.java`）提供的已签名代理许可名单。Computer Control 需要 `ACCESS_COMPUTER_CONTROL` 权限。ODI 需要 `USE_ON_DEVICE_INTELLIGENCE` 权限。AdServices 需要 `ACCESS_ADSERVICES_TOPICS` 权限。
 
-5. **Cancellation propagation.** Nearly every asynchronous API passes an
-   `ICancellationSignal` transport across the Binder boundary, allowing the
-   caller to abort long-running inference or function execution.
+5. **取消传播。** 几乎所有异步 API 都会通过 Binder 边界传递 `ICancellationSignal` 传输对象，允许调用方中止长时间运行的推理或函数执行。
+## 51.2 AppFunctions 框架
 
----
+AppFunctions 框架在 Android 16 中作为 Beta 功能引入，在 Android 17 中正式全面可用。它提供了一种标准化机制，让 AI 助手（agent）可以发现并调用任意应用（target）暴露的功能。助手可以说“将 XYZ 保存到我的笔记”，框架会将请求路由到适当的 `AppFunctionService` 实现，而助手无需对笔记应用有任何编译时依赖。
 
-## 51.2 AppFunctions Framework
+Android 17 大幅扩展了该框架，使其远远超越了最初仅基于静态清单的模型。主要新增功能（本章后续将详细说明）包括：
 
-The AppFunctions framework, introduced as a beta feature in Android 16, reaches
-broad availability in Android 17. It provides a standardized mechanism for AI
-assistants (agents) to discover and invoke functionality exposed by arbitrary
-apps (targets). An assistant can say "save XYZ into my notes" and the framework
-routes the request to the appropriate `AppFunctionService` implementation
-without the assistant needing any compile-time dependency on the note-taking
-app.
+- **运行时（动态）函数注册**：应用可以在 `Activity` 或 `Service` 中于运行时注册 `AppFunction` 回调，而无需声明独立的 `AppFunctionService` 组件（`registerAppFunction`，由 `FLAG_ENABLE_DYNAMIC_APP_FUNCTIONS` 控制）。
+- **一流的发现、状态和观察 API** 已移至 `AppFunctionManager`：`searchAppFunctions`、`getAppFunctionStates`、`getAppFunctionActivityStates` 和 `observeAppFunctions`。
+- **访问管理框架**：每个（agent, target）的访问状态和标志、面向用户的管理界面，以及由平台 `AllowlistManager` 提供的已签名 agent 白名单（而非 `DeviceConfig` 字符串）。
+- **新权限**：`DISCOVER_APP_FUNCTIONS`（仅发现，不执行）和 `EXECUTE_APP_FUNCTIONS_SYSTEM`（特权系统 agent，可绕过白名单），以及原有的 `EXECUTE_APP_FUNCTIONS`。
 
-Android 17 grows the framework well beyond the original static, manifest-only
-model. The headline additions, each detailed later in this chapter, are:
-
-- **Runtime (dynamic) function registration**: an app can register an
-  `AppFunction` callback at runtime from an `Activity` or `Service` instead of
-  declaring a separate `AppFunctionService` component (`registerAppFunction`,
-  guarded by `FLAG_ENABLE_DYNAMIC_APP_FUNCTIONS`).
-- **First-class discovery, state, and observation APIs** moved onto
-  `AppFunctionManager`: `searchAppFunctions`, `getAppFunctionStates`,
-  `getAppFunctionActivityStates`, and `observeAppFunctions`.
-- **An access-management framework**: per (agent, target) access state and
-  flags, a user-facing management UI, and a signed agent allowlist served by the
-  platform `AllowlistManager` rather than a `DeviceConfig` string.
-- **New permissions**: `DISCOVER_APP_FUNCTIONS` (discovery without execution)
-  and `EXECUTE_APP_FUNCTIONS_SYSTEM` (privileged system agents that bypass the
-  allowlist), alongside the original `EXECUTE_APP_FUNCTIONS`.
-
-**Source tree overview (Android 17):**
+**源代码树概览（Android 17）：**
 
 ```
 frameworks/base/core/java/android/app/appfunctions/
@@ -215,7 +164,7 @@ frameworks/base/services/permission/java/com/android/server/permission/access/ap
     AppFunctionAccessService.kt                       -- Persists (agent, target) access state
 ```
 
-### 51.2.1 Architecture Overview
+### 51.2.1 架构概览
 
 ```mermaid
 sequenceDiagram
@@ -235,10 +184,9 @@ sequenceDiagram
     AFM->>Agent: OutcomeReceiver.onResult(response)
 ```
 
-### 51.2.2 The Client: AppFunctionManager
+### 51.2.2 客户端：AppFunctionManager
 
-`AppFunctionManager` is registered as a system service under
-`Context.APP_FUNCTION_SERVICE`:
+`AppFunctionManager` 作为系统服务注册，服务于 `Context.APP_FUNCTION_SERVICE`：
 
 ```
 // frameworks/base/core/java/android/app/appfunctions/AppFunctionManager.java
@@ -248,9 +196,7 @@ sequenceDiagram
 public final class AppFunctionManager {
 ```
 
-The primary API is `executeAppFunction()`, which takes four parameters. In
-Android 17 the permission requirement is `anyOf` the two execution permissions
-(an app may also execute its own functions with no permission):
+主要 API 是 `executeAppFunction()`，它接受四个参数。在 Android 17 中，权限要求是 `anyOf` 两个执行权限（应用也可以无需权限执行自身函数）：
 
 ```java
 // frameworks/base/core/java/android/app/appfunctions/AppFunctionManager.java
@@ -270,8 +216,7 @@ public void executeAppFunction(
         @NonNull OutcomeReceiver<ExecuteAppFunctionResponse, AppFunctionException> callback) {
 ```
 
-Internally, the manager wraps the public request into an
-`ExecuteAppFunctionAidlRequest` that adds caller identity and timing:
+在内部，管理器将公共请求包装成一个 `ExecuteAppFunctionAidlRequest`，该请求添加了调用者身份和时间信息：
 
 ```java
 ExecuteAppFunctionAidlRequest aidlRequest =
@@ -283,8 +228,7 @@ ExecuteAppFunctionAidlRequest aidlRequest =
                 /* requestWallTime= */ System.currentTimeMillis());
 ```
 
-The Binder call returns an `ICancellationSignal` transport that is
-wired back to the caller's `CancellationSignal`:
+Binder 调用返回一个 `ICancellationSignal` 传输对象，该对象与调用者的 `CancellationSignal` 相连：
 
 ```java
 ICancellationSignal cancellationTransport =
@@ -305,17 +249,17 @@ if (cancellationTransport != null) {
 }
 ```
 
-### 51.2.3 Enabled State Management
+### 51.2.3 启用状态管理
 
-Each app function has a tri-state lifecycle:
+每个应用函数都有一个三态生命周期：
 
-| Constant | Value | Meaning |
-|----------|-------|---------|
-| `APP_FUNCTION_STATE_DEFAULT` | 0 | Reset to the default (typically enabled) |
-| `APP_FUNCTION_STATE_ENABLED` | 1 | Explicitly enabled |
-| `APP_FUNCTION_STATE_DISABLED` | 2 | Explicitly disabled |
+| 常量 | 值 | 含义 |
+|----------|-------|--------|
+| `APP_FUNCTION_STATE_DEFAULT` | 0 | 重置为默认状态（通常为启用） |
+| `APP_FUNCTION_STATE_ENABLED` | 1 | 显式启用 |
+| `APP_FUNCTION_STATE_DISABLED` | 2 | 显式禁用 |
 
-Apps control their own functions via `setAppFunctionEnabled()`:
+应用通过 `setAppFunctionEnabled()` 控制自身函数：
 
 ```java
 // frameworks/base/core/java/android/app/appfunctions/AppFunctionManager.java
@@ -328,26 +272,15 @@ public void setAppFunctionEnabled(
         @NonNull OutcomeReceiver<Void, Exception> callback) {
 ```
 
-The enabled state is persisted in AppSearch as an
-`AppFunctionRuntimeMetadata` document, which is separate from the
-`AppFunctionStaticMetadata` that describes the function's schema.
+启用状态以 `AppFunctionRuntimeMetadata` 文档形式持久化存储在 AppSearch 中，该文档与描述函数结构的 `AppFunctionStaticMetadata` 是分开的。
 
-`setAppFunctionEnabled` applies **only** to functions backed by a static
-`AppFunctionService` component. Runtime functions registered via
-`registerAppFunction` (51.2.x) are enabled exactly while their registration is
-live, so their enabled state is governed by `registerAppFunction` /
-`AppFunctionRegistration.unregister` rather than this method; calling it for a
-runtime-registered function throws `IllegalArgumentException`.
+`setAppFunctionEnabled` **仅**适用于由静态 `AppFunctionService` 组件支持的函数。通过 `registerAppFunction`（51.2.x）注册的运行时函数在其注册有效期间一直处于启用状态，因此其启用状态由 `registerAppFunction` / `AppFunctionRegistration.unregister` 管理，而非此方法；对运行时注册的函数调用此方法将抛出 `IllegalArgumentException`。
 
-Android 17 also exposes the full runtime state, not just the enabled bit. The
-`AppFunctionState` parcelable
-(`frameworks/base/core/java/android/app/appfunctions/AppFunctionState.java`)
-carries the function's `AppFunctionName`, `isEnabled`, and visibility, and is
-read in bulk through `AppFunctionManager.getAppFunctionStates(...)` (see 51.2.x).
+Android 17 还公开了完整的运行时状态，而不仅仅是启用位。`AppFunctionState` 可包裹类（`frameworks/base/core/java/android/app/appfunctions/AppFunctionState.java`）携带函数的 `AppFunctionName`、`isEnabled` 和可见性，并通过 `AppFunctionManager.getAppFunctionStates(...)`（参见 51.2.x）批量读取。
 
-### 51.2.4 Access Control Model
+### 51.2.4 访问控制模型
 
-The AppFunctions access model operates on three levels:
+AppFunctions 访问模型在三个层级上运作：
 
 ```mermaid
 graph TD
@@ -363,27 +296,18 @@ graph TD
     I -->|No| J[ACCESS_REQUEST_STATE_DENIED]
 ```
 
-Access flags are a bitmask stored per (agent, target) pair. The constants are
-defined in `AppFunctionManager` (`ACCESS_FLAG_*`):
+访问标志是一个位掩码，按（agent, target）对存储。常量定义在 `AppFunctionManager`（`ACCESS_FLAG_*`）中：
 
-| Flag | Value | Meaning |
-|------|-------|---------|
-| `ACCESS_FLAG_PREGRANTED` | `1` | System pre-granted the access |
-| `ACCESS_FLAG_UPGRADE_GRANTED` | `1 << 1` | Granted as part of a system upgrade |
-| `ACCESS_FLAG_USER_GRANTED` | `1 << 2` | User explicitly granted via UI |
-| `ACCESS_FLAG_USER_DENIED` | `1 << 3` | User explicitly denied via UI (overrides `PREGRANTED`) |
-| `ACCESS_FLAG_OTHER_GRANTED` | `1 << 4` | Granted via ADB or another mechanism |
-| `ACCESS_FLAG_OTHER_DENIED` | `1 << 5` | Denied via ADB or self-revoke |
+| 标志 | 值 | 含义 |
+|------|-------|--------|
+| `ACCESS_FLAG_PREGRANTED` | `1` | 系统预先授予访问权限 |
+| `ACCESS_FLAG_UPGRADE_GRANTED` | `1 << 1` | 作为系统升级的一部分授予 |
+| `ACCESS_FLAG_USER_GRANTED` | `1 << 2` | 用户通过 UI 显式授予 |
+| `ACCESS_FLAG_USER_DENIED` | `1 << 3` | 用户通过 UI 显式拒绝（覆盖 `PREGRANTED`） |
+| `ACCESS_FLAG_OTHER_GRANTED` | `1 << 4` | 通过 ADB 或其他机制授予 |
+| `ACCESS_FLAG_OTHER_DENIED` | `1 << 5` | 通过 ADB 或自行撤销拒绝 |
 
-In Android 17 the agent allowlist is no longer a `DeviceConfig` string. It is
-served by the platform `AllowlistManager`
-(`frameworks/base/core/java/android/os/allowlist/AllowlistManager.java`), which
-maps a signed agent package to the set of target packages it may access (a
-`SignedPackage` keyed by package name plus certificate digest, with a wildcard
-target for "all targets"). The AppFunctions service reads it through
-`SystemAppFunctionAllowlistReader`
-(`frameworks/base/services/appfunctions/.../allowlist/SystemAppFunctionAllowlistReader.java`),
-which caches per-agent results in an `LruCache`:
+在 Android 17 中，agent 白名单不再是 `DeviceConfig` 字符串。它由平台 `AllowlistManager`（`frameworks/base/core/java/android/os/allowlist/AllowlistManager.java`）提供服务，该管理器将已签名的 agent 包映射到它可以访问的目标包集合（一个以包名加证书摘要为键的 `SignedPackage`，并带有针对“所有目标”的通配符目标）。AppFunctions 服务通过 `SystemAppFunctionAllowlistReader`（`frameworks/base/services/appfunctions/.../allowlist/SystemAppFunctionAllowlistReader.java`）读取它，该读取器在 `LruCache` 中缓存每个 agent 的结果：
 
 ```java
 // frameworks/base/services/appfunctions/.../allowlist/SystemAppFunctionAllowlistReader.java
@@ -398,19 +322,13 @@ public class SystemAppFunctionAllowlistReader implements AppFunctionAllowlistRea
 }
 ```
 
-`CallerValidatorImpl` checks both the runtime permission and this allowlist
-before any execution proceeds. An agent holding `EXECUTE_APP_FUNCTIONS_SYSTEM`
-is treated as a privileged system agent and skips the allowlist entirely;
-agents holding only `EXECUTE_APP_FUNCTIONS` must be allowlisted for the target.
+`CallerValidatorImpl` 在任何执行之前检查运行时权限和此白名单。持有 `EXECUTE_APP_FUNCTIONS_SYSTEM` 的 agent 被视为特权系统 agent，完全跳过白名单；仅持有 `EXECUTE_APP_FUNCTIONS` 的 agent 必须针对目标进行白名单授权。
 
-### 51.2.5 The AIDL Interfaces
+### 51.2.5 AIDL 接口
 
-The framework defines two AIDL interfaces -- one facing the client, one facing
-the target app.
+该框架定义了两个 AIDL 接口——一个面向客户端，一个面向目标应用。
 
-**IAppFunctionManager** (client-to-system\_server). The interface grew
-substantially in Android 17 to carry the discovery, observation, runtime
-registration, and access-management surface:
+**IAppFunctionManager**（客户端到系统服务）。该接口在 Android 17 中大幅增长，以承载发现、观察、运行时注册和访问管理功能：
 
 ```
 // frameworks/base/core/java/android/app/appfunctions/IAppFunctionManager.aidl
@@ -468,13 +386,9 @@ interface IAppFunctionManager {
 }
 ```
 
-Note the distinct enabled-state callbacks: `IIsAppFunctionEnabledCallback` for
-the query path and `ISetAppFunctionEnabledCallback` for the mutation path. The
-runtime-registration path passes an `IAppFunctionExecutor` (the in-process
-callback the system invokes for dynamically registered functions) rather than
-binding a separate component.
+注意不同的启用状态回调：用于查询路径的 `IIsAppFunctionEnabledCallback` 和用于变更路径的 `ISetAppFunctionEnabledCallback`。运行时注册路径传递一个 `IAppFunctionExecutor`（系统为动态注册函数调用的进程内回调），而不是绑定一个独立的组件。
 
-**IAppFunctionService** (system\_server-to-target app, `oneway`):
+**IAppFunctionService**（系统服务到目标应用，`oneway`）：
 
 ```
 // frameworks/base/core/java/android/app/appfunctions/IAppFunctionService.aidl
@@ -489,13 +403,11 @@ oneway interface IAppFunctionService {
 }
 ```
 
-The `oneway` modifier is critical: the system\_server does not block waiting
-for the target app to finish. Results flow back through the
-`IExecuteAppFunctionCallback`.
+`oneway` 修饰符至关重要：系统服务不会阻塞等待目标应用完成。结果通过 `IExecuteAppFunctionCallback` 流回。
 
-### 51.2.6 The Target: AppFunctionService
+### 51.2.6 目标端：AppFunctionService
 
-Target apps extend `AppFunctionService` and implement a single abstract method:
+目标应用继承 `AppFunctionService` 并实现一个抽象方法：
 
 ```java
 // frameworks/base/core/java/android/app/appfunctions/AppFunctionService.java
@@ -509,8 +421,7 @@ public abstract void onExecuteFunction(
         @NonNull OutcomeReceiver<ExecuteAppFunctionResponse, AppFunctionException> callback);
 ```
 
-The service enforces that only system\_server (which holds
-`BIND_APP_FUNCTION_SERVICE`) can call it:
+该服务强制只有系统服务（持有 `BIND_APP_FUNCTION_SERVICE`）才能调用它：
 
 ```java
 // frameworks/base/core/java/android/app/appfunctions/AppFunctionService.java
@@ -521,7 +432,7 @@ if (context.checkCallingPermission(BIND_APP_FUNCTION_SERVICE)
 }
 ```
 
-The manifest declaration requires the binding permission:
+清单声明需要绑定权限：
 
 ```xml
 <service android:name=".YourService"
@@ -532,14 +443,11 @@ The manifest declaration requires the binding permission:
 </service>
 ```
 
-### 51.2.7 Request and Response Wire Format
+### 51.2.7 请求与响应的有线格式
 
-Both `ExecuteAppFunctionRequest` and `ExecuteAppFunctionResponse` use
-AppSearch's `GenericDocument` as their parameter wire format. This is not
-arbitrary -- it ensures that function parameters can be described by a schema
-that AppSearch already knows how to index and query.
+`ExecuteAppFunctionRequest` 和 `ExecuteAppFunctionResponse` 都使用 AppSearch 的 `GenericDocument` 作为其参数有线格式。这样做并非随意——它确保函数参数可以由 AppSearch 已知的架构进行索引和查询。
 
-**Request:**
+**请求：**
 
 ```java
 // frameworks/base/core/java/android/app/appfunctions/ExecuteAppFunctionRequest.java
@@ -552,7 +460,7 @@ public final class ExecuteAppFunctionRequest implements Parcelable {
     @Nullable private final AppInteractionAttribution mAttribution;
 ```
 
-**Response:**
+**响应：**
 
 ```java
 // frameworks/base/core/java/android/app/appfunctions/ExecuteAppFunctionResponse.java
@@ -564,16 +472,11 @@ public final class ExecuteAppFunctionResponse implements Parcelable {
     @NonNull private final List<AppFunctionUriGrant> mUriGrants;
 ```
 
-The return value lives at the key `PROPERTY_RETURN_VALUE` inside the result
-`GenericDocument`. The `AppFunction SDK` (a separate Jetpack library) provides
-typed wrappers that pack/unpack these documents.
+返回值位于结果 `GenericDocument` 中的键 `PROPERTY_RETURN_VALUE` 下。`AppFunction SDK`（一个独立的 Jetpack 库）提供了类型化的包装器，用于打包/解包这些文档。
 
-### 51.2.8 Attribution and Interaction Logging
+### 51.2.8 归因与交互日志记录
 
-Every execution can carry an `AppInteractionAttribution` describing the
-interaction that triggered it. In Android 17 this attribution type was promoted
-out of the appfunctions package into `android.app` so it can be shared with the
-broader App Interaction API, and it is gated by `FLAG_ENABLE_APP_INTERACTION_API`:
+每次执行都可以携带一个 `AppInteractionAttribution`，描述触发该执行的交互。在 Android 17 中，此归因类型已从 appfunctions 包提升到 `android.app`，以便与更广泛的 App Interaction API 共享，并且受 `FLAG_ENABLE_APP_INTERACTION_API` 控制：
 
 ```java
 // frameworks/base/core/java/android/app/AppInteractionAttribution.java
@@ -583,18 +486,9 @@ public static final int INTERACTION_TYPE_USER_QUERY = 1;
 public static final int INTERACTION_TYPE_USER_SCHEDULED = 2;
 ```
 
-An attribution carries the interaction type, an optional custom-type string
-(when the type is `INTERACTION_TYPE_OTHER`), and an optional interaction `Uri`
-that links back to the originating context. The privacy UI uses it to explain to
-the user *why* a function ran.
+归因包含交互类型、一个可选的自定义类型字符串（当类型为 `INTERACTION_TYPE_OTHER` 时）以及一个可选的交互 `Uri`，该 URI 链接回原始上下文。隐私 UI 使用它向用户解释*为什么*一个函数运行了。
 
-Rather than persisting a per-call history database, Android 17 records each
-execution to the platform metrics pipeline (statsd). The system server's
-`AppFunctionsLoggerWrapper`
-(`frameworks/base/services/appfunctions/.../AppFunctionsLoggerWrapper.java`)
-runs on a shared background executor and emits a structured event for every
-success or error, normalizing the public attribution constants and tagging the
-function's type:
+Android 17 并非持久化每次调用的历史数据库，而是将每次执行记录到平台指标管道（statsd）。系统服务的 `AppFunctionsLoggerWrapper`（`frameworks/base/services/appfunctions/.../AppFunctionsLoggerWrapper.java`）在共享后台执行器上运行，并为每次成功或错误发出结构化事件，标准化公共归因常量并标记函数类型：
 
 ```java
 // frameworks/base/services/appfunctions/.../AppFunctionsLoggerWrapper.java
@@ -612,14 +506,11 @@ void logAppFunctionSuccess(
         @AppFunctionMetadata.AppFunctionType int appFunctionType) { ... }
 ```
 
-The logged event captures the calling UID, target, the interaction type derived
-from the request's `AppInteractionAttribution`, the function type (static vs.
-dynamic, global vs. activity-scoped), the response code, and the execution
-latency measured from after the service bind completed.
+记录的事件捕获调用 UID、目标、从请求的 `AppInteractionAttribution` 派生的交互类型、函数类型（静态与动态、全局与活动作用域）、响应代码以及从服务绑定完成后测量的执行延迟。
 
-### 51.2.9 Error Handling
+### 51.2.9 错误处理
 
-`AppFunctionException` defines a categorized error code scheme:
+`AppFunctionException` 定义了一个分类错误代码方案：
 
 ```java
 // frameworks/base/core/java/android/app/appfunctions/AppFunctionException.java
@@ -639,7 +530,7 @@ public static final int ERROR_ENTERPRISE_POLICY_DISALLOWED = 2002;
 public static final int ERROR_APP_UNKNOWN_ERROR = 3000;
 ```
 
-The `getErrorCategory()` method maps ranges to categories:
+`getErrorCategory()` 方法将范围映射到类别：
 
 ```java
 public int getErrorCategory() {
@@ -650,14 +541,9 @@ public int getErrorCategory() {
 }
 ```
 
-### 51.2.10 System Server Implementation
+### 51.2.10 系统服务实现
 
-A thin `SystemService`,
-`frameworks/base/services/appfunctions/java/com/android/server/appfunctions/AppFunctionManagerService.java`,
-constructs and publishes the binder under `Context.APP_FUNCTION_SERVICE` and
-forwards the user lifecycle. The real logic lives in
-`AppFunctionManagerServiceImpl`, which extends `IAppFunctionManager.Stub` and
-coordinates the collaborators wired up by the `SystemService`:
+一个精简的 `SystemService`，`frameworks/base/services/appfunctions/java/com/android/server/appfunctions/AppFunctionManagerService.java`，构造并发布 Binder，位于 `Context.APP_FUNCTION_SERVICE` 下，并转发用户生命周期。真正的逻辑位于 `AppFunctionManagerServiceImpl` 中，它继承 `IAppFunctionManager.Stub` 并协调由 `SystemService` 连接的协作者：
 
 ```java
 // frameworks/base/services/appfunctions/.../AppFunctionManagerServiceImpl.java
@@ -678,27 +564,24 @@ public class AppFunctionManagerServiceImpl extends IAppFunctionManager.Stub {
     ...
 ```
 
-Key supporting classes:
+关键支持类：
 
-| Class | Responsibility |
+| 类 | 职责 |
 |-------|---------------|
-| `RemoteServiceCallerImpl` | Binds to target `AppFunctionService`, manages connection lifecycle |
-| `CallerValidatorImpl` | Enforces `EXECUTE_APP_FUNCTIONS` / `EXECUTE_APP_FUNCTIONS_SYSTEM`, checks the allowlist |
-| `MetadataSyncAdapter` | Syncs static function metadata to AppSearch on package changes |
-| `AppFunctionPackageMonitor` | Watches for package install/update/remove |
-| `MultiUserDynamicAppFunctionRegistry` | Holds runtime (`registerAppFunction`) registrations per user |
-| `AppFunctionMetadataReader` | Reads static (AppSearch) and dynamic metadata for discovery/state |
-| `AppFunctionMetadataObserver` | Drives `observeAppFunctions` from AppSearch change observers |
-| `SystemAppFunctionAllowlistReader` | Resolves the signed agent allowlist via `AllowlistManager` |
-| `AppFunctionsLoggerWrapper` | Emits statsd interaction events for each execution |
-| `AppFunctionAccessService` (permission subsystem) | Persists per (agent, target) access state and flags |
+| `RemoteServiceCallerImpl` | 绑定到目标 `AppFunctionService`，管理连接生命周期 |
+| `CallerValidatorImpl` | 强制执行 `EXECUTE_APP_FUNCTIONS` / `EXECUTE_APP_FUNCTIONS_SYSTEM`，检查白名单 |
+| `MetadataSyncAdapter` | 在包变更时将静态函数元数据同步到 AppSearch |
+| `AppFunctionPackageMonitor` | 监控包的安装/更新/删除 |
+| `MultiUserDynamicAppFunctionRegistry` | 按用户持有运行时（`registerAppFunction`）注册 |
+| `AppFunctionMetadataReader` | 读取静态（AppSearch）和动态元数据，用于发现/状态 |
+| `AppFunctionMetadataObserver` | 通过 AppSearch 变更观察者驱动 `observeAppFunctions` |
+| `SystemAppFunctionAllowlistReader` | 通过 `AllowlistManager` 解析已签名 agent 白名单 |
+| `AppFunctionsLoggerWrapper` | 为每次执行发出 statsd 交互事件 |
+| `AppFunctionAccessService`（权限子系统） | 持久化每个（agent, target）访问状态和标志 |
 
-### 51.2.11 Function Discovery via AppSearch
+### 51.2.11 通过 AppSearch 进行函数发现
 
-When a package is installed, updated, or the device boots, the
-`MetadataSyncAdapter` extracts app function metadata from the target app's
-`AppFunctionService` and indexes it as `AppFunctionStaticMetadata` documents
-in AppSearch. Agents discover functions by querying AppSearch:
+当安装、更新包或设备启动时，`MetadataSyncAdapter` 从目标应用的 `AppFunctionService` 中提取应用函数元数据，并将其作为 `AppFunctionStaticMetadata` 文档索引到 AppSearch 中。Agent 通过查询 AppSearch 来发现函数：
 
 ```mermaid
 sequenceDiagram
@@ -716,7 +599,7 @@ sequenceDiagram
 
 ### 51.2.12 SafeOneTimeExecuteAppFunctionCallback
 
-A critical defensive wrapper ensures exactly-once delivery:
+一个关键的防御性包装器确保一次性交付：
 
 ```java
 // frameworks/base/core/java/android/app/appfunctions/SafeOneTimeExecuteAppFunctionCallback.java
@@ -764,20 +647,13 @@ public class SafeOneTimeExecuteAppFunctionCallback {
     }
 ```
 
-This design pattern is essential because:
+这种设计模式至关重要，因为：
 
-1. **Target apps might call back multiple times** -- The `AppFunctionService`
-   is third-party code that might erroneously invoke the callback twice.
-   The `AtomicBoolean.compareAndSet()` ensures only the first call succeeds.
+1. **目标应用可能多次回调**——`AppFunctionService` 是第三方代码，可能错误地两次调用回调。`AtomicBoolean.compareAndSet()` 确保只有第一次调用成功。
 
-2. **RemoteException swallowing** -- If the calling process has died by the
-   time the result arrives, the `RemoteException` is logged and swallowed
-   rather than crashing the system server.
+2. **RemoteException 吞没**——如果结果到达时调用进程已死亡，`RemoteException` 将被记录并吞没，而不是导致系统服务崩溃。
 
-3. **Completion hooks** -- The `BeforeCompletionCallback` and
-   `CompletionCallback` allow the system server to perform actions (like
-   logging, URI grants, and access history recording) around the callback
-   delivery:
+3. **完成钩子**——`BeforeCompletionCallback` 和 `CompletionCallback` 允许系统服务在回调交付前后执行操作（如记录日志、URI 授权和访问历史记录）：
 
 ```java
     public interface CompletionCallback {
@@ -792,20 +668,15 @@ This design pattern is essential because:
     }
 ```
 
-4. **Latency tracking** -- The `mExecutionStartTimeAfterBindMillis` field
-   records when execution began after service binding completed, allowing
-   the system to distinguish binding overhead from execution time.
+4. **延迟跟踪**——`mExecutionStartTimeAfterBindMillis` 字段记录服务绑定完成后执行开始的时间，使系统能够区分绑定开销和执行时间。
 
-5. **Disable mechanism** -- The `disable()` method can prevent any further
-   callback delivery, used when the request is cancelled or timed out.
+5. **禁用机制**——`disable()` 方法可以阻止任何进一步的回调交付，在请求被取消或超时时使用。
 
-### 51.2.13 The executeAppFunction Implementation Deep Dive
+### 51.2.13 executeAppFunction 实现深度剖析
 
-The system server's `executeAppFunction` method is the most critical path in
-the entire framework. Let us trace it line by line from the AIDL entry point
-through to the target service binding.
+系统服务的 `executeAppFunction` 方法是整个框架中最关键的路径。让我们逐行跟踪它，从 AIDL 入口点到目标服务绑定。
 
-**Step 1: Entry and initial validation.**
+**第 1 步：入口和初始验证。**
 
 ```java
 // frameworks/base/services/appfunctions/.../AppFunctionManagerServiceImpl.java
@@ -836,11 +707,9 @@ public ICancellationSignal executeAppFunction(
     }
 ```
 
-The `SafeOneTimeExecuteAppFunctionCallback` wrapper ensures that exactly one
-response (success or error) is delivered, even if the target app sends multiple
-replies or crashes before responding.
+`SafeOneTimeExecuteAppFunctionCallback` 包装器确保只交付一个响应（成功或错误），即使目标应用发送多个回复或在响应前崩溃。
 
-**Step 2: Asynchronous execution on the thread pool.**
+**第 2 步：在线程池上异步执行。**
 
 ```java
     ICancellationSignal localCancelTransport = CancellationSignal.createTransport();
@@ -863,10 +732,9 @@ replies or crashes before responding.
 }
 ```
 
-The work is dispatched to `THREAD_POOL_EXECUTOR` (defined in
-`AppFunctionExecutors`) to avoid blocking the Binder thread pool.
+工作被分派到 `THREAD_POOL_EXECUTOR`（定义在 `AppFunctionExecutors` 中），以避免阻塞 Binder 线程池。
 
-**Step 3: Permission and state validation.**
+**第 3 步：权限和状态验证。**
 
 ```java
 @WorkerThread
@@ -888,10 +756,9 @@ private void executeAppFunctionInternal(...) {
     }
 ```
 
-**Step 4: Future-chained permission and enabled-state checks.**
+**第 4 步：基于 Future 链的权限和启用状态检查。**
 
-The implementation uses `AndroidFuture.thenCompose()` for non-blocking
-permission verification followed by AppSearch-backed enabled-state lookup:
+实现使用 `AndroidFuture.thenCompose()` 进行非阻塞权限验证，随后进行基于 AppSearch 的启用状态查找：
 
 ```java
     mCallerValidator
@@ -917,7 +784,7 @@ permission verification followed by AppSearch-backed enabled-state lookup:
             })
 ```
 
-**Step 5: Service resolution and binding.**
+**第 5 步：服务解析和绑定。**
 
 ```java
             .thenAccept(canExecuteResult -> {
@@ -940,14 +807,11 @@ permission verification followed by AppSearch-backed enabled-state lookup:
             })
 ```
 
-This reveals an important detail: when the caller has
-`EXECUTE_APP_FUNCTIONS`, the system uses `BIND_FOREGROUND_SERVICE` to elevate
-the target service's process priority. Self-calls (same package) do not get
-this elevation.
+这揭示了一个重要细节：当调用者具有 `EXECUTE_APP_FUNCTIONS` 时，系统使用 `BIND_FOREGROUND_SERVICE` 来提升目标服务的进程优先级。自身调用（相同包）不会获得此提升。
 
-### 51.2.14 The RemoteServiceCaller Pattern
+### 51.2.14 RemoteServiceCaller 模式
 
-`RemoteServiceCallerImpl` implements the one-shot service binding pattern:
+`RemoteServiceCallerImpl` 实现了一次性的服务绑定模式：
 
 ```java
 // frameworks/base/services/appfunctions/.../RemoteServiceCallerImpl.java
@@ -966,12 +830,12 @@ public class RemoteServiceCallerImpl<T> implements RemoteServiceCaller<T> {
     }
 ```
 
-The `OneOffServiceConnection` is a `ServiceConnection` that:
+`OneOffServiceConnection` 是一个 `ServiceConnection`，它：
 
-1. Calls `Context.bindServiceAsUser()` to connect to the target
-2. Sets a cancellation listener that triggers unbinding after a timeout
-3. Links to the caller's binder death to cancel if the caller dies
-4. Unbinds automatically after the callback completes
+1. 调用 `Context.bindServiceAsUser()` 连接到目标
+2. 设置一个取消监听器，在超时后触发解除绑定
+3. 链接到调用者的 Binder 死亡回收，以便在调用者死亡时取消
+4. 在回调完成后自动解除绑定
 
 ```java
 private class OneOffServiceConnection
@@ -997,19 +861,16 @@ private class OneOffServiceConnection
     }
 ```
 
-This pattern ensures that the service connection is always cleaned up,
-even if the caller crashes, the target crashes, or the user cancels.
+这种模式确保服务连接始终被清理，即使调用者崩溃、目标崩溃或用户取消。
 
-### 51.2.15 Multi-User Support
+### 51.2.15 多用户支持
 
-The service implementation is multi-user aware. Each user has:
+服务实现支持多用户。每个用户拥有：
 
-- Their own AppSearch database for static function metadata
-- Their own `PackageMonitor` for tracking package changes
-- Their own slice of the `MultiUserDynamicAppFunctionRegistry` for runtime
-  registrations
-- Separate access state and flags per (agent, target) pair, persisted by the
-  permission subsystem
+- 自己的用于静态函数元数据的 AppSearch 数据库
+- 自己的用于跟踪包变更的 `PackageMonitor`
+- 自己的 `MultiUserDynamicAppFunctionRegistry` 切片，用于运行时注册
+- 按（agent, target）对分开的访问状态和标志，由权限子系统持久化
 
 ```java
 // AppFunctionManagerServiceImpl.java
@@ -1043,19 +904,11 @@ public void onUserStopped(@NonNull TargetUser user) {
 }
 ```
 
-When the dynamic-functions flag is on, the per-user AppSearch observer is owned
-by `AppFunctionMetadataObserver` (which fans changes out both to internal
-metadata caches and to client `observeAppFunctions` callbacks). The runtime
-registry is keyed by user so that registrations made by one user's processes are
-torn down when that user stops.
+当动态函数标志打开时，每个用户的 AppSearch 观察者由 `AppFunctionMetadataObserver` 拥有（它将变更分发到内部元数据缓存和客户端 `observeAppFunctions` 回调）。运行时注册按用户键控，以便一个用户进程的注册在该用户停止时被拆除。
 
-### 51.2.16 Agent Allowlist Architecture
+### 51.2.16 Agent 白名单架构
 
-In Android 17 the agent allowlist is no longer a merge of `DeviceConfig` and
-`Settings.Secure` strings. It is served by the platform `AllowlistManager`
-(allowlist id `ALLOWLIST_ID_APP_FUNCTION`), which returns, for a *signed* agent
-package, the set of target packages it may access. The AppFunctions service
-consumes it through `SystemAppFunctionAllowlistReader`:
+在 Android 17 中，agent 白名单不再是 `DeviceConfig` 和 `Settings.Secure` 字符串的合并。它由平台 `AllowlistManager`（白名单 id `ALLOWLIST_ID_APP_FUNCTION`）提供服务，对于*已签名的* agent 包，它返回该 agent 可以访问的目标包集合。AppFunctions 服务通过 `SystemAppFunctionAllowlistReader` 消费它：
 
 ```mermaid
 graph TD
@@ -1066,9 +919,7 @@ graph TD
     E -->|Not listed| G[ACCESS_REQUEST_STATE_UNREQUESTABLE]
 ```
 
-The reader hashes the agent's latest signing certificate into a `SignedPackage`
-and asks `AllowlistManager` for that agent's valid targets, caching the result
-in an `LruCache` so repeated executions by the same agent skip the IPC:
+读取器将 agent 的最新签名证书哈希为 `SignedPackage`，并询问 `AllowlistManager` 该 agent 的有效目标，将结果缓存在 `LruCache` 中，以便同一 agent 重复执行时跳过 IPC：
 
 ```java
 // frameworks/base/services/appfunctions/.../allowlist/SystemAppFunctionAllowlistReader.java
@@ -1089,21 +940,15 @@ public CompletableFuture<Boolean> isAllowlisted(
 }
 ```
 
-Three behaviors are worth noting:
+三种行为值得注意：
 
-- **Self-access** (`agent == target`) is implicitly allowed, so an app can
-  always invoke its own functions.
-- **Wildcard targets**: an agent allowlisted with the wildcard package may
-  access any target.
-- **Change listening**: on first use the reader registers an
-  `OnAllowlistChangedListener` (request id `ALLOWLIST_ID_APP_FUNCTION`) so cache
-  entries are invalidated when the platform allowlist updates, rather than being
-  reloaded from a config string at boot.
+- **自身访问**（`agent == target`）被隐式允许，因此应用始终可以调用自身的函数。
+- **通配符目标**：被白名单授权带有通配符包的 agent 可以访问任何目标。
+- **变更监听**：首次使用时，读取器注册一个 `OnAllowlistChangedListener`（请求 id `ALLOWLIST_ID_APP_FUNCTION`），以便当平台白名单更新时缓存条目失效，而不是在启动时从配置字符串重新加载。
 
-### 51.2.17 URI Grants for AppFunction Responses
+### 51.2.17 AppFunction 响应的 URI 授权
 
-When a target app returns content URIs in its response, the framework can
-grant temporary URI permissions to the calling agent:
+当目标应用在其响应中返回内容 URI 时，框架可以向调用 agent 授予临时 URI 权限：
 
 ```java
 // AppFunctionManagerServiceImpl.java
@@ -1116,15 +961,11 @@ private final IBinder mPermissionOwner;
 mPermissionOwner = mUriGrantsManagerInternal.newUriPermissionOwner("appfunctions");
 ```
 
-The `AppFunctionUriGrant` objects in the response specify which URIs should be
-granted to the agent. The grant is issued through
-`mUriGrantsManager.grantUriPermissionFromOwner(mPermissionOwner, ...)`, tying it
-to the AppFunctions permission owner so the system can revoke it later; the
-grants live until the owner releases them or the device reboots.
+响应中的 `AppFunctionUriGrant` 对象指定哪些 URI 应被授予 agent。授权通过 `mUriGrantsManager.grantUriPermissionFromOwner(mPermissionOwner, ...)` 发出，将其绑定到 AppFunctions 权限所有者，以便系统以后可以撤销；这些授权一直有效，直到所有者释放它们或设备重启。
 
-### 51.2.18 Shell Command Support
+### 51.2.18 Shell 命令支持
 
-The service implements `onShellCommand()` for developer debugging:
+服务实现 `onShellCommand()` 以支持开发者调试：
 
 ```java
 // AppFunctionManagerServiceImpl.java
@@ -1139,15 +980,11 @@ public void onShellCommand(
 }
 ```
 
-Available via `adb shell cmd app_function`.
+可通过 `adb shell cmd app_function` 使用。
 
-### 51.2.19 Service Startup and Lifecycle
+### 51.2.19 服务启动与生命周期
 
-The framework is a `SystemService`. `AppFunctionManagerService.onStart()`
-publishes the binder under `Context.APP_FUNCTION_SERVICE` (only when
-`AppFunctionManagerConfiguration.isSupported(context)` is true) and optionally
-publishes the `AppInteractionService` local service when the App Interaction
-API flag is on:
+该框架是一个 `SystemService`。`AppFunctionManagerService.onStart()` 在 `Context.APP_FUNCTION_SERVICE` 下发布 Binder（仅当 `AppFunctionManagerConfiguration.isSupported(context)` 为 true 时），并在 App Interaction API 标志打开时可选地发布 `AppInteractionService` 本地服务：
 
 ```java
 // frameworks/base/services/appfunctions/.../AppFunctionManagerService.java
@@ -1163,27 +1000,12 @@ public void onStart() {
 }
 ```
 
-Per-user state is set up and torn down through `onUserStarting`,
-`onUserUnlocked`, `onUserStopping`, and `onUserStopped` (51.2.15). The agent
-allowlist is no longer primed at a boot phase; it is fetched lazily from
-`AllowlistManager` on first use and kept fresh by a change listener (51.2.16).
+每个用户的状态通过 `onUserStarting`、`onUserUnlocked`、`onUserStopping` 和 `onUserStopped`（51.2.15）进行设置和拆除。agent 白名单不再在启动阶段预加载；它在首次使用时从 `AllowlistManager` 惰性获取，并通过变更监听器保持新鲜（51.2.16）。
+## 51.3 计算机控制（Computer Control）
 
----
+计算机控制（Computer Control）在 Android 16 中首次推出（通过标志控制），并在 Android 17 中进行了大幅扩展和重构。它是一个框架，允许 AI 代理通过虚拟显示屏以编程方式与应用程序交互。代理无需应用程序实现特定 API，即可在无头虚拟显示屏上启动任意应用、通过截图观察屏幕、注入点击/滑动事件以及读取无障碍树——这与「计算机使用（computer use）」AI 代理使用的范式相同。由于它构建在 `VirtualDeviceManager` 之上，计算机控制的虚拟显示屏、输入和生命周期机制将在第 52 章（CompanionDeviceManager 与虚拟设备）中深入探讨；本节重点介绍面向代理的会话 API 及其如何补充 AppFunctions。
 
-## 51.3 Computer Control
-
-Computer Control, which debuted (flag-gated) in Android 16 and was substantially
-expanded and reworked in Android 17, is the framework that lets AI agents
-programmatically interact with applications through a virtual display. Instead
-of requiring apps to implement specific APIs, an agent can launch any app on a
-headless virtual display, observe the screen via screenshots, inject tap/swipe
-events, and read accessibility trees -- the same paradigm used by "computer
-use" AI agents. Because it is built on top of `VirtualDeviceManager`, Computer
-Control's virtual-display, input, and lifecycle machinery is covered in depth in
-Chapter 52 (CompanionDeviceManager and Virtual Devices); this section focuses on
-the agent-facing session API and how it complements AppFunctions.
-
-**Source tree (Android 17):**
+**源代码树（Android 17）：**
 
 ```
 frameworks/base/core/java/android/companion/virtual/computercontrol/
@@ -1209,7 +1031,7 @@ frameworks/base/libs/computercontrol/              -- Extension library (sidecar
         view/MirrorView.java                     -- Mirror display view
 ```
 
-### 51.3.1 Architecture
+### 51.3.1 架构
 
 ```mermaid
 graph TB
@@ -1244,11 +1066,9 @@ graph TB
     AP -- "accessibility tree" --> ACTIVITY
 ```
 
-### 51.3.2 Session Lifecycle
+### 51.3.2 会话生命周期
 
-The entry point is `ComputerControlExtensions.getInstance()`, which checks for
-`FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS` and `VirtualDeviceManager`
-availability:
+入口点是 `ComputerControlExtensions.getInstance()`，它会检查 `FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS` 和 `VirtualDeviceManager` 是否可用：
 
 ```java
 // frameworks/base/libs/computercontrol/.../ComputerControlExtensions.java
@@ -1262,8 +1082,7 @@ private static boolean isAvailable(Context context) {
 }
 ```
 
-Session creation flows through `requestSession()` which requires
-`ACCESS_COMPUTER_CONTROL`:
+会话创建通过 `requestSession()` 进行，该函数要求 `ACCESS_COMPUTER_CONTROL` 权限：
 
 ```java
 // frameworks/base/libs/computercontrol/.../ComputerControlExtensions.java
@@ -1288,7 +1107,7 @@ public void requestSession(@NonNull ComputerControlSession.Params params,
 }
 ```
 
-The callback lifecycle mirrors VirtualDeviceManager session creation:
+回调生命周期与 VirtualDeviceManager 会话创建相镜像：
 
 ```mermaid
 stateDiagram-v2
@@ -1302,7 +1121,7 @@ stateDiagram-v2
     Closed --> [*]: onSessionClosed
 ```
 
-Error codes for session creation:
+会话创建的错误码：
 
 ```java
 // frameworks/base/core/java/android/companion/virtual/computercontrol/ComputerControlSession.java
@@ -1312,9 +1131,9 @@ public static final int ERROR_DEVICE_LOCKED = 2;
 public static final int ERROR_PERMISSION_DENIED = 3;
 ```
 
-### 51.3.3 The Core Session API
+### 51.3.3 核心会话 API
 
-Once created, `ComputerControlSession` exposes a high-level input API:
+一旦创建完成，`ComputerControlSession` 会暴露一个高级输入 API：
 
 ```java
 // frameworks/base/core/java/android/companion/virtual/computercontrol/ComputerControlSession.java
@@ -1347,14 +1166,9 @@ public void setStabilityListener(
 public void clearStabilityListener();
 ```
 
-Note that in Android 17 the platform session no longer exposes public
-low-level `sendKeyEvent` / `sendTouchEvent` methods: agents drive the UI through
-the gesture API (`tap`, `swipe`, `longPress`, `performAction`) and `insertText`,
-and the session translates these to the underlying `VirtualTouchscreen` /
-`VirtualDpad`.
+请注意，在 Android 17 中，平台会话不再暴露公共的低级 `sendKeyEvent` / `sendTouchEvent` 方法：代理通过手势 API（`tap`、`swipe`、`longPress`、`performAction`）和 `insertText` 驱动 UI，而会话会将这些操作转换为底层的 `VirtualTouchscreen` / `VirtualDpad`。
 
-Screenshots are captured through an `ImageReader` that is attached to the
-virtual display surface:
+截图通过附加到虚拟显示屏表面的 `ImageReader` 捕获：
 
 ```java
 // frameworks/base/core/java/android/companion/virtual/computercontrol/ComputerControlSession.java
@@ -1370,9 +1184,9 @@ public Image getScreenshot() {
 }
 ```
 
-### 51.3.4 Session Parameters
+### 51.3.4 会话参数
 
-`ComputerControlSessionParams` configures the virtual display:
+`ComputerControlSessionParams` 配置虚拟显示屏：
 
 ```java
 // frameworks/base/core/java/android/companion/virtual/computercontrol/ComputerControlSessionParams.java
@@ -1387,15 +1201,11 @@ public final class ComputerControlSessionParams implements Parcelable {
     private final boolean mIsDisplayAlwaysUnlocked;
 ```
 
-The `targetPackageNames` field restricts which apps can be launched in the
-session. Each package must have a valid launcher intent and cannot be the
-device permission controller.
+`targetPackageNames` 字段限制哪些应用可以在会话中启动。每个包必须具有有效的启动器 Intent，并且不能是设备权限控制器。
 
-### 51.3.5 Interactive Mirror
+### 51.3.5 交互式镜像
 
-The `InteractiveMirror` (created via `ComputerControlSession.createInteractiveMirror`)
-mirrors the session's virtual display onto a caller-supplied `Surface` and
-allows a human user to observe and interact simultaneously:
+`InteractiveMirror`（通过 `ComputerControlSession.createInteractiveMirror` 创建）将会话的虚拟显示屏镜像到调用者提供的 `Surface` 上，并允许人类用户同时观察和交互：
 
 ```java
 // frameworks/base/core/java/android/companion/virtual/computercontrol/InteractiveMirror.java
@@ -1408,14 +1218,11 @@ public final class InteractiveMirror implements AutoCloseable {
 }
 ```
 
-This enables a "co-pilot" pattern where an AI agent drives the automation
-while a human watches and, when `setInteractive(true)`, can intervene.
+这实现了「副驾驶」模式：AI 代理驱动自动化，人类旁观，并且在 `setInteractive(true)` 时可以干预。
 
-### 51.3.6 UI Stability Detection
+### 51.3.6 UI 稳定性检测
 
-Knowing when an app's UI has "settled" is critical for AI agents that need
-to screenshot and analyze before acting. The `StabilityListener` interface
-provides this signal:
+了解应用的 UI 何时「稳定」对于需要在行动前截图和分析的 AI 代理至关重要。`StabilityListener` 接口提供了这一信号：
 
 ```java
 // frameworks/base/core/java/android/companion/virtual/computercontrol/ComputerControlSession.java
@@ -1426,16 +1233,11 @@ public interface StabilityListener {
 }
 ```
 
-The platform `ComputerControlAccessibilityProxy` (51.3.27) watches accessibility
-events and a first-frame signal to decide when the display content has settled,
-then invokes the registered `StabilityListener`.
+平台端的 `ComputerControlAccessibilityProxy`（51.3.27）会监听无障碍事件和首帧信号，以判断显示内容何时稳定，然后调用已注册的 `StabilityListener`。
 
-### 51.3.7 Accessibility Integration
+### 51.3.7 无障碍集成
 
-The platform `ComputerControlSession` owns a
-`ComputerControlAccessibilityProxy`, which extends `AccessibilityDisplayProxy`
-and is registered for the session's virtual display, letting the agent query
-the accessibility tree:
+平台端的 `ComputerControlSession` 拥有一个 `ComputerControlAccessibilityProxy`，它扩展了 `AccessibilityDisplayProxy` 并注册到会话的虚拟显示屏上，允许代理查询无障碍树：
 
 ```java
 // frameworks/base/core/java/android/companion/virtual/computercontrol/ComputerControlAccessibilityProxy.java
@@ -1445,14 +1247,11 @@ final class ComputerControlAccessibilityProxy extends AccessibilityDisplayProxy 
 }
 ```
 
-This gives the agent structured information about the UI (view hierarchy,
-content descriptions, bounding boxes) without relying solely on pixel-level
-screenshot analysis, and it doubles as the source of the stability signal
-(51.3.27).
+这为代理提供了关于 UI 的结构化信息（视图层次结构、内容描述、边界框），而不仅仅依赖像素级截图分析，同时也充当稳定性信号源（51.3.27）。
 
-### 51.3.8 Automated Package Listener
+### 51.3.8 自动化包监听器
 
-Launcher apps can register to be notified when apps are being automated:
+启动器应用可以注册以接收应用正在被自动化的通知：
 
 ```java
 // frameworks/base/libs/computercontrol/.../ComputerControlExtensions.java
@@ -1466,13 +1265,11 @@ public void registerAutomatedPackageListener(
 }
 ```
 
-This allows the launcher to display an indicator that an app is currently
-under AI control.
+这允许启动器显示一个指示器，表明某个应用当前正受 AI 控制。
 
-### 51.3.9 Integration with VirtualDeviceManager
+### 51.3.9 与 VirtualDeviceManager 的集成
 
-Computer Control builds on top of the VirtualDeviceManager framework
-(Chapter 52). The relationship is:
+计算机控制构建在 VirtualDeviceManager 框架（第 52 章）之上。两者关系如下：
 
 ```mermaid
 graph LR
@@ -1484,17 +1281,11 @@ graph LR
     CCS --> VInput
 ```
 
-The key difference from general VirtualDevice usage is that Computer Control
-sessions create a **trusted** virtual display with input injection
-capabilities. The system server enforces that only the session owner can
-inject input events.
+与通用虚拟设备使用的关键区别在于，计算机控制会话会创建一个**受信任**的虚拟显示屏，并具备注入输入事件的能力。系统服务器会强制只有会话拥有者才能注入输入事件。
 
-### 51.3.10 Extension-Layer Action API
+### 51.3.10 扩展层动作 API
 
-In Android 17 the extension library exposes a high-level, gesture-oriented API
-rather than low-level event wrappers. The earlier `TouchEvent` / `KeyEvent`
-wrapper classes and a `sendTouchEvent` path are gone; an agent works in screen
-coordinates and lets the extension translate to platform input:
+在 Android 17 中，扩展库暴露的是一个高级、面向手势的 API，而不是低级事件包装器。之前的 `TouchEvent` / `KeyEvent` 包装类以及 `sendTouchEvent` 路径已不复存在；代理在屏幕坐标系中工作，由扩展库负责转换为平台输入：
 
 ```java
 // frameworks/base/libs/computercontrol/.../ComputerControlSession.java
@@ -1505,15 +1296,11 @@ public void longPress(int x, int y);
 public void performAction(@Action int actionCode);  // e.g. BACK, HOME, RECENTS
 ```
 
-Each call forwards to the platform `ComputerControlSession`, which routes the
-gesture to the session's `VirtualTouchscreen` or `VirtualDpad` and resets the
-stability state so the agent's `StabilityListener` can detect when the UI has
-re-settled (51.3.27).
+每次调用都会转发到平台 `ComputerControlSession`，该会话将手势路由到会话的 `VirtualTouchscreen` 或 `VirtualDpad`，并重置稳定性状态，以便代理的 `StabilityListener` 能够检测到 UI 何时重新稳定（51.3.27）。
 
-### 51.3.11 Text Insertion API
+### 51.3.11 文本插入 API
 
-For text fields, the extension session provides a high-level `insertText()`
-that avoids the complexity of individual key events:
+对于文本字段，扩展会话提供了高级 `insertText()` 方法，避免了单个按键事件的复杂性：
 
 ```java
 // frameworks/base/libs/computercontrol/.../ComputerControlSession.java
@@ -1521,15 +1308,11 @@ that avoids the complexity of individual key events:
 public void insertText(@NonNull String text, boolean replaceExisting, boolean commit);
 ```
 
-On the server side this prefers the `InputConnection` path (51.3.29) to
-manipulate the focused text field directly. The `commit` parameter triggers an
-IME action (like pressing "Done" or "Send"); `replaceExisting` clears the
-field's current contents before inserting.
+在服务端，该方法优先使用 `InputConnection` 路径（51.3.29）直接操作聚焦的文本字段。`commit` 参数会触发 IME 操作（如按下「完成」或「发送」）；`replaceExisting` 会在插入前清除字段的当前内容。
 
-### 51.3.12 Screenshots and the Perceive-Act Loop
+### 51.3.12 截图与感知-行动循环
 
-Beyond input, the extension session exposes `getScreenshot()`, returning an
-`Image` captured from the trusted virtual display:
+除了输入之外，扩展会话还暴露了 `getScreenshot()`，返回从受信任虚拟显示屏捕获的 `Image`：
 
 ```java
 // frameworks/base/libs/computercontrol/.../ComputerControlSession.java
@@ -1537,17 +1320,11 @@ Beyond input, the extension session exposes `getScreenshot()`, returning an
 public Image getScreenshot();
 ```
 
-Together with the accessibility tree (51.3.7) and the stability signal
-(51.3.27), this completes the perceive-act loop: an agent screenshots, reasons
-about the pixels (and/or the accessibility nodes), acts via `tap`/`swipe`/
-`insertText`, waits for `onSessionStable()`, then screenshots again.
+与无障碍树（51.3.7）和稳定性信号（51.3.27）结合，共同完成了感知-行动循环：代理截图，分析像素（和/或无障节点），通过 `tap`/`swipe`/`insertText` 执行动作，等待 `onSessionStable()`，然后再次截图。
 
-### 51.3.13 Interactive Mirror and Co-Pilot Pattern
+### 51.3.13 交互式镜像与副驾驶模式
 
-In Android 17 the extension-layer `ComputerControlSession` returns the platform
-`InteractiveMirror` directly rather than wrapping it in a separate type, and the
-extension library ships a `MirrorView` (a `FrameLayout`) that hosts the mirror
-inside an agent's own UI:
+在 Android 17 中，扩展层的 `ComputerControlSession` 直接返回平台 `InteractiveMirror`，而不是将其包装为单独类型；扩展库附带了一个 `MirrorView`（一个 `FrameLayout`），用于在代理自己的 UI 中托管镜像：
 
 ```java
 // frameworks/base/libs/computercontrol/.../ComputerControlSession.java
@@ -1558,17 +1335,15 @@ public InteractiveMirror createInteractiveMirror(
 }
 ```
 
-The `MirrorView` (`frameworks/base/libs/computercontrol/.../view/MirrorView.java`)
-may only be attached to secure, trusted displays.
+`MirrorView`（`frameworks/base/libs/computercontrol/.../view/MirrorView.java`）只能附加到安全、受信任的显示屏上。
 
-This enables several important use cases:
+这支持了几个重要用例：
+1. **调试**：开发者可以实时观察 AI 自动化过程。
+2. **人在回路**：用户可以观察 AI 的操作并进行干预。
+3. **流式传输**：镜像可用于广播自动化会话。
+4. **多代理**：一个代理控制，另一个通过镜像观察。
 
-1. **Debugging**: Developers can watch AI automation in real-time
-2. **Human-in-the-loop**: A user can observe the AI's actions and intervene
-3. **Streaming**: The mirror can be used to broadcast automation sessions
-4. **Multi-agent**: One agent controls, another observes via the mirror
-
-### 51.3.14 Session Close and Resource Cleanup
+### 51.3.14 会话关闭与资源清理
 
 ```java
 // frameworks/base/libs/computercontrol/.../ComputerControlSession.java
@@ -1586,14 +1361,11 @@ public void close() {
 }
 ```
 
-Close is idempotent (protected by `AtomicBoolean mIsValid`) and properly
-unregisters the accessibility proxy before closing the platform session.
+关闭是幂等的（受 `AtomicBoolean mIsValid` 保护），并且在关闭平台会话之前会正确注销无障碍代理。
 
-### 51.3.15 Stability Detection Architecture
+### 51.3.15 稳定性检测架构
 
-In Android 17 stability detection lives in the platform
-`ComputerControlAccessibilityProxy`, driven by a `StabilitySignalTracker`. The
-flow is:
+在 Android 17 中，稳定性检测位于平台 `ComputerControlAccessibilityProxy` 中，由 `StabilitySignalTracker` 驱动。流程如下：
 
 ```mermaid
 graph TB
@@ -1611,27 +1383,22 @@ graph TB
     J -->|No| L["onSessionUnstable(reason)"]
 ```
 
-The agent registers a `StabilityListener` with a chosen timeout `Duration`; the
-tracker fires `onSessionStable()` once accessibility events and first-frame
-signals stay quiet for that long, and reports `onSessionUnstable(reason)` while
-the screen is still churning (51.3.27).
+代理使用选择的超时 `Duration` 注册一个 `StabilityListener`；一旦无障碍事件和首帧信号在超时时间内保持静默，跟踪器就会触发 `onSessionStable()`，并在屏幕仍在变化时报告 `onSessionUnstable(reason)`（51.3.27）。
 
-### 51.3.16 Extension Library File Inventory (Android 17)
+### 51.3.16 扩展库文件清单（Android 17）
 
-The extension library was slimmed down in Android 17; the low-level input
-wrappers and the separate idle/stability trackers were removed in favor of the
-platform stability proxy and a gesture-level API:
+扩展库在 Android 17 中进行了瘦身；移除了低级输入包装器和单独的闲置/稳定性跟踪器，转而使用平台稳定性代理和手势级 API：
 
-| File | Purpose |
+| 文件 | 用途 |
 |------|---------|
-| `ComputerControlExtensions.java` | Entry point, session factory, automated-package listener registration |
-| `ComputerControlSession.java` | Extension session wrapper (gesture API, screenshots, accessibility, stability) |
-| `AutomatedPackageListener.java` | Package automation notifications |
-| `view/MirrorView.java` | Mirror display view widget (secure/trusted displays only) |
+| `ComputerControlExtensions.java` | 入口点、会话工厂、自动化包监听器注册 |
+| `ComputerControlSession.java` | 扩展会话包装器（手势 API、截图、无障碍、稳定性） |
+| `AutomatedPackageListener.java` | 包自动化通知 |
+| `view/MirrorView.java` | 镜像显示视图小部件（仅限安全/受信任显示屏） |
 
-### 51.3.17 Permission Model
+### 51.3.17 权限模型
 
-Computer Control uses a layered permission model:
+计算机控制使用分层权限模型：
 
 ```mermaid
 graph TD
@@ -1642,22 +1409,17 @@ graph TD
     E --> F["Trusted Display<br/>(input injection allowed)"]
 ```
 
-1. The app must hold `ACCESS_COMPUTER_CONTROL`
-2. The system presents a user approval dialog via `IntentSender`
-3. Only packages listed in `targetPackageNames` can be launched
-4. The virtual display is trusted, enabling input injection
-5. The permission controller package is always excluded from automation
+1. 应用必须持有 `ACCESS_COMPUTER_CONTROL` 权限。
+2. 系统通过 `IntentSender` 展示用户批准对话框。
+3. 只有 `targetPackageNames` 中列出的包才能被启动。
+4. 虚拟显示屏是受信任的，从而允许输入注入。
+5. 权限控制器包始终被排除在自动化之外。
 
-### 51.3.18 System-Server Implementation Overview
+### 51.3.18 系统服务端实现概览
 
-The extension library described in subsections 51.3.1–51.3.16 is the
-**agent-side** API: the client an agent app links and calls. The
-**system-server side** of Computer Control lives in a sibling package inside
-the VirtualDeviceManager (VDM) service tree and contains the actual session
-state, the policy gates, the binder objects the extension stubs talk to, and
-the integration with the input, display, and accessibility stacks.
+第 51.3.1–51.3.16 小节描述的扩展库是**代理端** API：代理应用链接并调用的客户端。计算机控制的**系统服务端**位于 VirtualDeviceManager（VDM）服务树内的一个同级包中，包含实际的会话状态、策略门控、扩展存根通信的 Binder 对象以及与输入、显示和无障碍栈的集成。
 
-**Source tree:**
+**源代码树：**
 
 ```
 frameworks/base/services/companion/java/com/android/server/companion/virtual/computercontrol/
@@ -1671,11 +1433,7 @@ frameworks/base/services/companion/java/com/android/server/companion/virtual/com
     ComputerControlStatsController.java           -- Metrics
 ```
 
-In Android 17 UI-stability detection moved out of a dedicated server-side
-calculator and into the agent-side `ComputerControlAccessibilityProxy`, which
-tracks accessibility events and fires the session's `StabilityListener`
-(51.3.6). The diagram below shows how the extension-side session relates to its
-system-server counterparts.
+在 Android 17 中，UI 稳定性检测已从专用的服务端计算器移出，进入了代理端的 `ComputerControlAccessibilityProxy`，该代理跟踪无障碍事件并触发会话的 `StabilityListener`（51.3.6）。下图展示了扩展端会话与系统服务端对应组件的关系。
 
 ```mermaid
 graph LR
@@ -1700,130 +1458,61 @@ graph LR
     IMPL -- "registers" --> APR
 ```
 
-The package sits inside `services/companion/`, not inside `services/core/`,
-because Computer Control is part of the VDM subsystem. Chapter 52 walks the
-general VDM machinery — VirtualDevice creation, virtual display surfaces,
-virtual input dispatch — that Computer Control composes on top of.
+该包位于 `services/companion/` 下，而非 `services/core/`，因为计算机控制是 VDM 子系统的一部分。第 52 章介绍了通用 VDM 机制——虚拟设备创建、虚拟显示表面、虚拟输入分发——计算机控制正是在此基础上构建的。
 
-### 51.3.19 ComputerControlSessionProcessor: Session Creation and Limits
+### 51.3.19 ComputerControlSessionProcessor：会话创建与限制
 
-`ComputerControlSessionProcessor` owns the entry-point logic for creating
-sessions. The policy flow runs in this order — note that AppOps short-
-circuits the rest when it returns `MODE_ALLOWED`:
+`ComputerControlSessionProcessor` 拥有创建会话的入口点逻辑。策略流程按以下顺序执行——注意当 `AppOps` 返回 `MODE_ALLOWED` 时，会短路后续检查：
 
-1. **AppOps consent check.** The processor calls
-   `noteOpNoThrow(OP_COMPUTER_CONTROL, request.attributionSource(), ...)`
-   (`frameworks/base/services/companion/java/com/android/server/companion/virtual/computercontrol/ComputerControlSessionProcessor.java`).
-   If the result is `MODE_ALLOWED` — meaning the user previously chose
-   "Always Allow" for this agent package — the processor proceeds directly
-   to session creation, bypassing the precondition checks and the consent
-   dialog. Any other mode means consent is required, and the flow
-   continues.
-2. **Device-locked gate.** The processor checks the keyguard first. If the
-   device is locked, it rejects with `ERROR_DEVICE_LOCKED` and the flow ends.
-3. **Concurrent-session cap.** The constant `MAXIMUM_CONCURRENT_SESSIONS`
-   (`ComputerControlSessionProcessor.java`, currently `1` in Android 17) bounds
-   how many Computer Control sessions can be live system-wide at once.
-   Exceeding it returns `ERROR_SESSION_LIMIT_REACHED`.
-4. **Consent dialog.** If preconditions pass and consent is required, the
-   processor launches `RequestComputerControlAccessActivity` via an
-   `IntentSender` returned to the agent.
+1. **AppOps 同意检查**。处理器调用 `noteOpNoThrow(OP_COMPUTER_CONTROL, request.attributionSource(), ...)`（`frameworks/base/services/companion/java/com/android/server/companion/virtual/computercontrol/ComputerControlSessionProcessor.java`）。如果结果为 `MODE_ALLOWED`——意味着用户此前为这个代理包选择了「始终允许」——处理器直接进入会话创建，跳过前提条件检查和同意对话框。任何其他模式意味着需要同意，流程继续。
+2. **设备锁定门控**。处理器首先检查锁屏。如果设备已锁定，则拒绝并返回 `ERROR_DEVICE_LOCKED`，流程结束。
+3. **并发会话上限**。常量 `MAXIMUM_CONCURRENT_SESSIONS`（`ComputerControlSessionProcessor.java`，Android 17 中当前为 `1`）限制了系统中同时可存在的计算机控制会话数量。超出则返回 `ERROR_SESSION_LIMIT_REACHED`。
+4. **同意对话框**。如果前提条件通过且需要同意，处理器通过返回给代理的 `IntentSender` 启动 `RequestComputerControlAccessActivity`。
 
-The class header documents the role explicitly: *"This class enforces session
-creation policies, such as limiting the number of concurrent..."*
-(`ComputerControlSessionProcessor.java`).
+类头文档明确说明了其角色：*"该类强制执行会话创建策略，例如限制并发数量..."*（`ComputerControlSessionProcessor.java`）。
 
-Once the policy flow completes successfully, the processor allocates the
-underlying `VirtualDevice`,
-the trusted `VirtualDisplay`, and the session's virtual input devices, then
-constructs a `ComputerControlSessionImpl` and hands its binder back to the
-caller through the original `ComputerControlSession.Callback`.
+一旦策略流程成功完成，处理器会分配底层的 `VirtualDevice`、受信任的 `VirtualDisplay` 以及会话的虚拟输入设备，然后构造一个 `ComputerControlSessionImpl`，通过原始的 `ComputerControlSession.Callback` 将其 Binder 交回给调用者。
 
-The session limit is global, not per-agent. In Android 17 it is `1`, so the
-framework admits a single Computer Control session at a time. The limit is a
-defensive bound, not a tuning knob — hitting it indicates either an agent-side
-leak (failure to close sessions) or a second agent racing for control that the
-system declines to admit without a deliberate policy change.
+会话限制是全局的，而非每个代理单独的。在 Android 17 中为 `1`，因此框架一次只允许一个计算机控制会话。该限制是一个防御性边界，而非可调旋钮——达到该限制要么表明代理端存在泄漏（未能关闭会话），要么表明第二个代理正在争夺控制权，系统在没有明确策略变更的情况下拒绝接受。
 
-### 51.3.20 ComputerControlSessionImpl: The Session Binder
+### 51.3.20 ComputerControlSessionImpl：会话 Binder
 
-`ComputerControlSessionImpl` is the actual binder object that backs
-`IComputerControlSession.aidl`
-(`frameworks/base/services/companion/java/com/android/server/companion/virtual/computercontrol/ComputerControlSessionImpl.java`).
-It is the largest single file in the Computer Control system-server package,
-but its size is dominated by input routing, parameter validation, and
-lifecycle teardown — not by business logic.
+`ComputerControlSessionImpl` 是支持 `IComputerControlSession.aidl` 的实际 Binder 对象（`frameworks/base/services/companion/java/com/android/server/companion/virtual/computercontrol/ComputerControlSessionImpl.java`）。它是计算机控制系统服务端包中最大的单个文件，但其大小主要来源于输入路由、参数验证和生命周期清理，而非业务逻辑。
 
-Its responsibilities, ordered by lifecycle:
+按生命周期顺序列出其职责：
 
-- **Construction.** Receives the trusted `VirtualDevice`, the `VirtualDisplay`,
-  the session's virtual input devices, the calling agent's `AttributionSource`,
-  and the requested `targetPackageNames` allowlist from the processor.
-- **Input dispatch.** Implements `tap`, `swipe`, `longPress`, `insertText`, and
-  `performAction` by routing to the appropriate virtual input device or to
-  the IME-integration path (51.3.29).
-- **Screenshot.** Implements `getScreenshot()` via the trusted display's
-  surface-capture path; the trusted flag is what makes capture permissible
-  without holding `READ_FRAME_BUFFER`.
-- **Application launch.** Implements `launchApplication(packageName)` after
-  checking the package against the session's allowlist; an automated launch
-  surfaces `AutomatedAppLaunchWarningActivity` (51.3.24).
-- **Stability.** Every input dispatch and app launch resets the session's
-  stability state; the stability signal itself is computed agent-side by
-  `ComputerControlAccessibilityProxy` (51.3.27).
-- **Mirror display.** Optionally owns an `InteractiveMirrorImpl` when
-  the session requested a live view (51.3.5).
-- **Lifecycle teardown.** Calls `Binder.linkToDeath()` on the agent's callback
-  so an agent process crash auto-closes the session, releases the
-  VirtualDevice, and clears the session's row in the
-  `AutomatedPackagesRepository`.
+- **构造**。接收来自处理器的受信任 `VirtualDevice`、`VirtualDisplay`、会话的虚拟输入设备、调用代理的 `AttributionSource` 以及请求的 `targetPackageNames` 允许列表。
+- **输入分发**。实现 `tap`、`swipe`、`longPress`、`insertText` 和 `performAction`，将其路由到适当的虚拟输入设备或 IME 集成路径（51.3.29）。
+- **截图**。通过受信任显示屏的表面捕获路径实现 `getScreenshot()`；信任标志使得捕获无需持有 `READ_FRAME_BUFFER` 即可进行。
+- **应用启动**。实现 `launchApplication(packageName)`，在检查包是否在会话允许列表之后；自动化启动会显示 `AutomatedAppLaunchWarningActivity`（51.3.24）。
+- **稳定性**。每次输入分发和应用启动都会重置会话的稳定性状态；稳定性信号本身由代理端的 `ComputerControlAccessibilityProxy`（51.3.27）计算。
+- **镜像显示**。当会话请求了实时视图时，可选拥有一个 `InteractiveMirrorImpl`（51.3.5）。
+- **生命周期清理**。在代理的回调上调用 `Binder.linkToDeath()`，以便代理进程崩溃时自动关闭会话、释放 VirtualDevice 并清除会话在 `AutomatedPackagesRepository` 中的记录。
 
-The binder-on-binder structure — agent holds an `IComputerControlSession`
-stub, system server holds an `IComputerControlSessionCallback` stub — is the
-standard AOSP pattern; the death-link runs both ways so neither side can
-hold the other's resources after a process exit.
+Binder 上嵌套 Binder 的结构——代理持有 `IComputerControlSession` 存根，系统服务器持有 `IComputerControlSessionCallback` 存根——是标准的 AOSP 模式；死亡链接双向运行，因此任一方都不能在进程退出后持有对方的资源。
 
-### 51.3.21 Virtual Input Devices: Product IDs and Trusted Display
+### 51.3.21 虚拟输入设备：产品 ID 与受信任显示
 
-In Android 17 a Computer Control session owns two virtual input devices, each
-constructed with a fixed product ID in a Computer-Control-reserved product-ID
-range so the input system can distinguish them from physical inputs and from
-other virtual-display sessions:
+在 Android 17 中，一个计算机控制会话拥有两个虚拟输入设备，每个设备都使用计算机控制保留的产品 ID 范围内的固定产品 ID 构造，以便输入系统能够将它们与物理输入和其他虚拟显示会话区分开：
 
-| Device | Product ID | Constant | Purpose |
+| 设备 | 产品 ID | 常量 | 用途 |
 |--------|-----------|----------|---------|
-| Virtual D-pad | `0xCC01` | `PRODUCT_ID_DPAD` | Key events (directional and character keys) |
-| Virtual touchscreen | `0xCC03` | `PRODUCT_ID_TOUCHSCREEN` | Tap, swipe, long-press gestures |
+| 虚拟 D-pad | `0xCC01` | `PRODUCT_ID_DPAD` | 按键事件（方向键和字符键） |
+| 虚拟触摸屏 | `0xCC03` | `PRODUCT_ID_TOUCHSCREEN` | 点击、滑动、长按手势 |
 
-The constants are declared in `ComputerControlSessionImpl` (with a fixed
-`VENDOR_ID` of `0x0000`). Note there is no separate virtual keyboard device:
-key events flow through the `VirtualDpad` (`sendKeyEvent`), and rich text entry
-routes through the IME integration path (51.3.29). The `0xCC` prefix carves out
-a Computer-Control-reserved block inside the broader VDM virtual-input
-product-ID space; see Chapter 52 for the generic `VirtualInputDevice` scheme
-that hosts Computer Control's inputs.
+常量在 `ComputerControlSessionImpl` 中声明（固定 `VENDOR_ID` 为 `0x0000`）。请注意没有单独的虚拟键盘设备：按键事件通过 `VirtualDpad`（`sendKeyEvent`）流动，富文本输入则通过 IME 集成路径（51.3.29）路由。`0xCC` 前缀在更广泛的 VDM 虚拟输入产品 ID 空间中划出了一个计算机控制保留块；有关承载计算机控制输入的通用 `VirtualInputDevice` 方案，请参阅第 52 章。
 
-The session's display is a **trusted** `VirtualDisplay`. The trust flag has
-three observable consequences that distinguish it from a stock virtual
-display:
+会话的显示屏是一个**受信任**的 `VirtualDisplay`。信任标志有三个可观察到的结果，使其有别于普通虚拟显示屏：
 
-1. **Animations disabled.** System and app animations are suppressed on this
-   display so the agent's per-action stability detection does not have to wait
-   for animation completion before reading the next state.
-2. **IME hidden.** Soft keyboards do not auto-show on the display; text input
-   either uses `VirtualDpad` key events or routes through the IME
-   integration path in 51.3.29.
-3. **Focus-stealing disabled.** Child windows on the display cannot steal
-   focus from the agent's target activity, so a pop-up cannot redirect the
-   agent's subsequent inputs to an unrelated surface.
+1. **禁用动画**。在此显示屏上，系统和应用动画被抑制，因此代理的每次动作稳定性检测无需等待动画完成即可读取下一个状态。
+2. **隐藏 IME**。软键盘不会在显示屏上自动显示；文本输入要么使用 `VirtualDpad` 按键事件，要么通过 51.3.29 中的 IME 集成路径。
+3. **禁用焦点窃取**。显示屏上的子窗口无法从代理的目标活动上窃取焦点，因此弹出窗口无法将代理后续的输入重定向到无关表面。
 
-Together these turn the display into a deterministic surface the agent can
-drive without the user's UX-pleasantness layer adding noise.
+这些共同将显示屏转变为确定性表面，代理可以在没有用户 UX 舒适层添加噪声的情况下驱动它。
 
-### 51.3.22 Session Creation Flow End-to-End
+### 51.3.22 会话创建流程端到端
 
-This is what happens from the agent's `requestSession()` call to a
-ready-to-drive session.
+以下是代理调用 `requestSession()` 到获得一个可驱动会话的完整过程。
 
 ```mermaid
 sequenceDiagram
@@ -1851,181 +1540,77 @@ sequenceDiagram
     Ext-->>Agent: callback.onSessionCreated(session)
 ```
 
-The consent step is conditional: an agent that has been granted **Always
-Allow** in a prior session skips the dialog because the AppOps record carries
-that decision forward. The AppOps record is per-package and per-user, so
-revoking via Settings sends the next request back through the dialog path
-without the agent noticing on the request itself — the agent simply observes
-the dialog appear or not.
+同意步骤是有条件的：已在前一个会话中获得**始终允许**授权的代理会跳过对话框，因为 AppOps 记录会携带该决定。AppOps 记录是按包和用户划分的，因此通过设置撤销授权会使下一个请求重新走对话框路径，而代理在请求本身上不会察觉——代理只会观察到对话框是否出现。
 
-Once `onSessionCreated` fires, the agent owns a binder it can call repeatedly
-without round-tripping through the processor. Each input call goes
-agent → `ComputerControlSessionImpl` directly; the processor is only
-consulted at session creation.
+一旦触发了 `onSessionCreated`，代理就拥有了一个可以重复调用的 Binder，无需再经过处理器。每次输入调用直接由代理 → `ComputerControlSessionImpl`；处理器仅在会话创建时被咨询。
 
-### 51.3.23 Error Codes and Session Constraints
+### 51.3.23 错误码与会话约束
 
-Session creation returns one of three error codes when it fails. The
-constants live in the public extension API at
-`frameworks/base/core/java/android/companion/virtual/computercontrol/ComputerControlSession.java`:
+会话创建失败时返回三个错误码之一。这些常量位于公共扩展 API 的 `frameworks/base/core/java/android/companion/virtual/computercontrol/ComputerControlSession.java` 中：
 
-| Code | Value | Condition |
+| 错误码 | 值 | 条件 |
 |------|-------|-----------|
-| `ERROR_SESSION_LIMIT_REACHED` | 1 | Too many active Computer Control sessions system-wide |
-| `ERROR_DEVICE_LOCKED` | 2 | Keyguard is up at session-creation time |
-| `ERROR_PERMISSION_DENIED` | 3 | Per-session consent denied by the user |
+| `ERROR_SESSION_LIMIT_REACHED` | 1 | 系统中活跃的计算机控制会话过多 |
+| `ERROR_DEVICE_LOCKED` | 2 | 创建会话时锁屏已开启 |
+| `ERROR_PERMISSION_DENIED` | 3 | 用户拒绝了每次会话的同意请求 |
 
-These are defined alongside `ERROR_UNKNOWN` (0) in `ComputerControlSession.java`.
+这些与 `ComputerControlSession.java` 中的 `ERROR_UNKNOWN`（0）一同定义。
 
-The three errors map cleanly to the three policy checks in
-`ComputerControlSessionProcessor` (51.3.19): one error per policy. An agent
-implementing robust retry logic distinguishes them by behavior:
+这三个错误码清晰地映射到 `ComputerControlSessionProcessor`（51.3.19）中的三项策略检查：每项策略对应一个错误。实现健壮重试逻辑的代理应按行为区分它们：
 
-- `ERROR_SESSION_LIMIT_REACHED` is transient — wait and retry.
-- `ERROR_DEVICE_LOCKED` is user-blocked — prompt the user to unlock; retry
-  on screen-on.
-- `ERROR_PERMISSION_DENIED` is durable for the request — escalate to the user
-  through the agent's own UX before requesting again, and consider that
-  re-requesting too aggressively will surface to the user as harassment.
+- `ERROR_SESSION_LIMIT_REACHED` 是暂时的——稍后重试。
+- `ERROR_DEVICE_LOCKED` 是用户阻止的——提示用户解锁；在屏幕亮起时重试。
+- `ERROR_PERMISSION_DENIED` 对于该请求是持久的——在再次请求之前，通过代理自身的 UX 向用户升级处理，并考虑过于激进的重新请求会使用户感到骚扰。
 
-The device-locked gate is checked at creation, not maintained for the session
-lifetime. An agent with a session open before the screen locks keeps the
-session; the agent simply cannot perform actions on the locked screen until
-unlock. Tearing the session down on lock would race with foreground-app
-behavior and break agents that legitimately span a brief screen-off.
+设备锁定检查仅在创建时进行，不会在整个会话生命周期中维持。在屏幕锁定前拥有会话的代理会保持会话；代理只是无法在锁定屏幕上执行操作，直到解锁。在锁定时终止会话会与前台应用行为竞争，并破坏那些合法跨越短暂屏幕关闭的代理。
 
-### 51.3.24 The Consent Activity Flow
+### 51.3.24 同意活动流程
 
-The per-session consent dialog is `RequestComputerControlAccessActivity`
-(`frameworks/base/packages/VirtualDeviceManager/src/com/android/virtualdevicemanager/RequestComputerControlAccessActivity.java`).
-It is a platform-signed activity inside the VDM platform package that the
-agent cannot launch directly; it is launched only via the `IntentSender`
-returned by the processor when consent is missing.
+每次会话的同意对话框是 `RequestComputerControlAccessActivity`（`frameworks/base/packages/VirtualDeviceManager/src/com/android/virtualdevicemanager/RequestComputerControlAccessActivity.java`）。它是 VDM 平台包内的一个平台签名活动，代理无法直接启动；它只能通过处理器在缺少同意时返回的 `IntentSender` 启动。
 
-The dialog presents three choices:
+对话框提供三个选项：
 
-- **Allow** — grant consent for the duration of this session only. AppOps
-  records the grant scoped to the session.
-- **Don't Allow** — deny. Processor returns `ERROR_PERMISSION_DENIED` to the
-  caller.
-- **Always Allow** — record a persistent AppOps grant for the agent package.
-  Future `requestSession()` calls from the same package skip the dialog
-  entirely.
+- **允许**——仅在此会话期间授予同意。AppOps 将授予范围限定于会话。
+- **不允许**——拒绝。处理器向调用者返回 `ERROR_PERMISSION_DENIED`。
+- **始终允许**——为代理包记录持久的 AppOps 授权。同一包的未来 `requestSession()` 调用将完全跳过对话框。
 
-The activity carries `android:filterTouchesWhenObscured="true"` — the same
-anti-tapjacking flag used by `RequestPermissionActivity` — so that an overlay
-window cannot pass touches through to the consent buttons. This matters
-because a Computer Control consent grant is particularly attractive to a
-tapjacking adversary: a successful grant gives the adversary's agent the
-ability to drive the user's other apps from inside a sanctioned session.
+该活动带有 `android:filterTouchesWhenObscured="true"`——与 `RequestPermissionActivity` 使用的防点击劫持标志相同——以便覆盖窗口无法将触摸事件传递给同意按钮。这一点很重要，因为计算机控制同意授权对点击劫持攻击者特别有吸引力：成功的授权允许攻击者的代理在合法会话内驱动用户的其他应用。
 
-When an agent automates an app launch mid-session — for example, a `launchApplication()`
-call that drives the user into a different app — the system
-surfaces `AutomatedAppLaunchWarningActivity`
-(`frameworks/base/packages/VirtualDeviceManager/src/com/android/virtualdevicemanager/AutomatedAppLaunchWarningActivity.java`)
-to make the automated launch visible to the user rather than letting it happen
-silently. A silent launch would leave the user wondering why an app appeared
-on its own; the warning tells the user which package the agent is opening and
-on whose behalf before the launch proceeds.
+当代理在会话中自动化应用启动时——例如，一个 `launchApplication()` 调用将用户带入不同的应用——系统会显示 `AutomatedAppLaunchWarningActivity`（`frameworks/base/packages/VirtualDeviceManager/src/com/android/virtualdevicemanager/AutomatedAppLaunchWarningActivity.java`），使自动化启动对用户可见，而不是静默进行。静默启动会让用户困惑为何应用自行出现；警告会在启动进行前告知用户代理正在打开哪个包以及代表谁。
 
-### 51.3.25 AppOps and Per-Session Tracking
+### 51.3.25 AppOps 与每会话跟踪
 
-Computer Control uses the AppOps system to track per-package consent state.
-The relevant op is `OP_COMPUTER_CONTROL` in
-`frameworks/base/core/java/android/app/AppOpsManager.java`, defined alongside
-its op string `OPSTR_COMPUTER_CONTROL` and tied to the
-`ACCESS_COMPUTER_CONTROL` permission:
+计算机控制使用 AppOps 系统来跟踪每个包的同意状态。相关操作是 `OP_COMPUTER_CONTROL`，定义在 `frameworks/base/core/java/android/app/AppOpsManager.java` 中，与其操作字符串 `OPSTR_COMPUTER_CONTROL` 一起，并与 `ACCESS_COMPUTER_CONTROL` 权限绑定：
 
 ```java
 public static final int OP_COMPUTER_CONTROL = AppOpEnums.APP_OP_COMPUTER_CONTROL;
 ```
 
-AppOps records grants with a mode (`MODE_ALLOWED`, `MODE_IGNORED`,
-`MODE_ERRORED`, `MODE_DEFAULT`) scoped by package + attribution. Each
-session creation calls
-`noteOpNoThrow(OP_COMPUTER_CONTROL, request.attributionSource(), ...)`
-in `ComputerControlSessionProcessor`. The result determines the
-next step: `MODE_ALLOWED` short-circuits straight to session creation
-(skipping both preconditions and the consent dialog); any other mode means
-the processor advances to the keyguard and concurrent-cap precondition
-checks, and on success launches the consent activity. The no-throw variant
-returns the mode as an int instead of throwing `SecurityException`, which
-is the right shape for a router that branches on the result rather than
-bailing out.
+AppOps 以模式（`MODE_ALLOWED`、`MODE_IGNORED`、`MODE_ERRORED`、`MODE_DEFAULT`）记录授权，作用域为包+归因。每次会话创建都会在 `ComputerControlSessionProcessor` 中调用 `noteOpNoThrow(OP_COMPUTER_CONTROL, request.attributionSource(), ...)`。结果决定下一步：`MODE_ALLOWED` 会短路直接到会话创建（跳过前提条件和同意对话框）；任何其他模式意味着处理器会继续进行锁屏和并发上限前提检查，并在成功时启动同意活动。`no-throw` 变体将模式作为 int 返回，而不是抛出 `SecurityException`，这适合需要根据结果分支的路由器，而非直接退出。
 
-This is the same machinery used for sensitive ops like `OP_CAMERA`,
-`OP_RECORD_AUDIO`, and `OP_FINE_LOCATION`. Treating Computer Control as an
-AppOp rather than a one-shot permission has two implications worth pulling
-out:
+这与用于敏感操作（如 `OP_CAMERA`、`OP_RECORD_AUDIO`、`OP_FINE_LOCATION`）的机制相同。将计算机控制视为 AppOp 而非一次性权限有两个值得注意的隐含意义：
 
-- **Revocability.** A user can revoke Computer Control for a specific agent
-  in Settings without uninstalling the agent. Subsequent `requestSession()`
-  calls from that agent route back through the dialog.
-- **Auditability.** AppOps records every `noteOp` invocation, so a privacy
-  dashboard can show which agents have requested Computer Control and when,
-  even after the sessions have ended.
+- **可撤销性**。用户可以在设置中撤销特定代理的计算机控制，而无需卸载该代理。该代理后续的 `requestSession()` 调用会重新走对话框路径。
+- **可审计性**。AppOps 记录每次 `noteOp` 调用，因此隐私仪表板可以显示哪些代理请求过计算机控制以及何时请求，即使会话结束后也能显示。
 
-The matching permission `android.permission.ACCESS_COMPUTER_CONTROL`
-(`frameworks/base/core/res/AndroidManifest.xml`) has protection level
-`internal|privileged` and is itself gated by the
-`android.companion.virtualdevice.flags.computer_control_access` feature flag,
-meaning only privileged (preinstalled) agents can *request* a Computer Control
-session in the first place. The AppOps layer adds the per-grant user-facing
-control on top of that platform-level gate; the two together implement defense
-in depth: a non-privileged third-party app cannot even ask, and a privileged
-agent cannot grant itself.
+匹配的权限 `android.permission.ACCESS_COMPUTER_CONTROL`（`frameworks/base/core/res/AndroidManifest.xml`）的保护级别为 `internal|privileged`，并且本身由 `android.companion.virtualdevice.flags.computer_control_access` 特性标志控制，这意味着只有特权（预装）代理才能首先*请求*计算机控制会话。AppOps 层在此基础上增加了按授权的面向用户控制；两者共同实现了纵深防御：非特权的第三方应用甚至无法请求，而特权代理也无法自行授权。
 
-### 51.3.26 Anti-Tampering Mechanisms
+### 51.3.26 防篡改机制
 
-The threat model around Computer Control assumes a malicious app could
-attempt to (a) trick a user into granting Computer Control consent, (b)
-hijack an already-granted session, or (c) ride a granted session into apps
-the user did not intend to expose. The framework defends each with a
-distinct mechanism:
+围绕计算机控制的威胁模型假设恶意应用可能尝试 (a) 诱骗用户授予计算机控制同意，(b) 劫持已授权的会话，或 (c) 利用已授权会话进入用户不打算暴露的应用。框架通过不同的机制防御每种情况：
 
-1. **FilterTouches on consent activities.** Both
-   `RequestComputerControlAccessActivity` and
-   `AutomatedAppLaunchWarningActivity` are declared with a FilterTouches theme
-   (`Theme.RequestComputerControlAccessActivity.FilterTouches` /
-   `Theme.AutomatedAppLaunchWarningActivity.FilterTouches` in the VDM
-   `res/values/themes.xml`, each setting `android:filterTouchesWhenObscured`),
-   so an overlay window cannot
-   pass touches through to the consent buttons. This blocks the classic
-   tapjacking attack against permission dialogs — the same pattern that
-   surfaced through `SYSTEM_ALERT_WINDOW` abuse in earlier Android releases.
-2. **Per-session package allowlist.** `ComputerControlAllowlistController`
-   rejects an agent's `launchApplication(packageName)` unless `packageName`
-   was declared in `targetPackageNames` at session creation. A Computer
-   Control session that opened a messaging app cannot subsequently launch a
-   banking app inside the same session.
-3. **Visible automated-launch notice.** When the agent automates an app launch,
-   the system surfaces `AutomatedAppLaunchWarningActivity` (51.3.24) rather than
-   opening the app silently, making the agent's launch visible at
-   the moment it would otherwise be invisible to the user.
-4. **Binder death monitoring.** `ComputerControlSessionImpl` calls
-   `Binder.linkToDeath()` on the agent's callback binder. If the agent
-   process is killed — by oom-killer, by the user swiping it from Recents,
-   by a crash — the system auto-closes the session and releases the
-   `VirtualDevice`. This prevents a long-lived orphan session from
-   continuing to drive the device after its operator has gone away.
+1. **同意活动上的触摸过滤**。`RequestComputerControlAccessActivity` 和 `AutomatedAppLaunchWarningActivity` 都声明了触摸过滤主题（`Theme.RequestComputerControlAccessActivity.FilterTouches` / `Theme.AutomatedAppLaunchWarningActivity.FilterTouches`，位于 VDM `res/values/themes.xml`，每个都设置了 `android:filterTouchesWhenObscured`），因此覆盖窗口无法将触摸传递给同意按钮。这阻止了针对权限对话框的经典点击劫持攻击——与早期 Android 版本中通过 `SYSTEM_ALERT_WINDOW` 滥用而出现的模式相同。
+2. **每会话包允许列表**。`ComputerControlAllowlistController` 会拒绝代理的 `launchApplication(packageName)`，除非 `packageName` 在会话创建时已在 `targetPackageNames` 中声明。一个打开了消息应用的计算机控制会话随后无法在同一会话中启动银行应用。
+3. **可见的自动化启动通知**。当代理自动化应用启动时，系统会显示 `AutomatedAppLaunchWarningActivity`（51.3.24），而不是静默打开应用，使代理的启动在原本对用户不可见时变得可见。
+4. **Binder 死亡监控**。`ComputerControlSessionImpl` 在代理的回调 Binder 上调用 `Binder.linkToDeath()`。如果代理进程被杀死——被 oom-killer 杀死、被用户从最近任务中滑掉、或崩溃——系统会自动关闭会话并释放 `VirtualDevice`。这防止了长久的孤立会话在其操作者消失后继续驱动设备。
 
-The mechanisms compose. An attacker who somehow bypassed tapjacking
-protection on the consent activity (mechanism 1) and obtained a session
-would still be blocked by the activity allowlist (mechanism 2) from
-expanding the session's reach; an attacker who got past both (mechanism 3)
-would still surface a launch warning to the user; an attacker whose
-implant process died would release the session immediately (mechanism 4).
+这些机制共同作用。一个以某种方式绕过了同意活动上的点击劫持保护（机制 1）并获得会话的攻击者，仍然会被活动允许列表（机制 2）阻止扩大会话范围；一个同时绕过了这两者（机制 3）的攻击者仍然会向用户显示启动警告；一个其植入进程死亡的攻击者会立即释放会话（机制 4）。
 
-### 51.3.27 Stability Detection via the Accessibility Proxy
+### 51.3.27 通过无障碍代理进行稳定性检测
 
-In Android 17 stability detection is computed agent-side, not by a dedicated
-server-side calculator. `ComputerControlAccessibilityProxy`
-(`frameworks/base/core/java/android/companion/virtual/computercontrol/ComputerControlAccessibilityProxy.java`)
-owns a `StabilitySignalTracker` that decides when the UI has *settled* after an
-injected event and invokes the session's `StabilityListener`.
+在 Android 17 中，稳定性检测在代理端计算，而非由专用的服务端计算器负责。`ComputerControlAccessibilityProxy`（`frameworks/base/core/java/android/companion/virtual/computercontrol/ComputerControlAccessibilityProxy.java`）拥有一个 `StabilitySignalTracker`，用于判断注入事件后 UI 何时*稳定*，并调用会话的 `StabilityListener`。
 
-The decision is timeout-based. The agent registers a listener with a caller
-chosen `Duration`:
+判断是基于超时的。代理使用调用者选择的 `Duration` 注册一个监听器：
 
 ```java
 // frameworks/base/core/java/android/companion/virtual/computercontrol/ComputerControlSession.java
@@ -2041,188 +1626,73 @@ public void setStabilityListener(
 public void clearStabilityListener();
 ```
 
-The tracker watches two streams of evidence: accessibility events flowing from
-the controlled apps (`onAccessibilityEvent`) and a first-frame signal
-(`onFirstFrameReceived`). Each input dispatch, app launch, or caller
-interaction calls `resetStabilityState(reason)` with an `@UnstableReason`,
-restarting the quiet period; when no further events arrive for the configured
-`duration`, the tracker fires `onSessionStable()`. While the UI is churning it
-reports `onSessionUnstable(reason)` so the agent knows *why* the screen is not
-yet settled (for example, a caller interaction or an in-flight launch).
+跟踪器监视两个证据流：来自受控应用的无障碍事件（`onAccessibilityEvent`）以及首帧信号（`onFirstFrameReceived`）。每次输入分发、应用启动或调用者交互都会以 `@UnstableReason` 调用 `resetStabilityState(reason)`，重新开始静默期；当在配置的 `duration` 内没有更多事件到达时，跟踪器触发 `onSessionStable()`。当 UI 仍在变化时，它会报告 `onSessionUnstable(reason)`，以便代理知道屏幕尚未稳定的*原因*（例如，调用者交互或正在进行的启动）。
 
-Because the timeout is caller-supplied rather than a fixed per-event-class
-constant, an agent can tune it: short for snappy single-tap flows, longer for
-cold-start app launches. The framework merely emits the signal; the agent
-chooses whether to wait for `onSessionStable()` (for instance, before capturing
-a post-action screenshot) or to proceed immediately.
+由于超时是由调用者提供的，而不是固定的按事件类常量，代理可以对其进行调整：短超时用于响应迅速的单击流程，更长超时用于冷启动应用启动。框架仅发出信号；代理选择是等待 `onSessionStable()`（例如，在捕获动作后截图之前）还是立即继续。
 
-### 51.3.28 AutomatedPackagesRepository and Launcher Indicators
+### 51.3.28 AutomatedPackagesRepository 与启动器指示器
 
-`AutomatedPackagesRepository`
-(`frameworks/base/services/companion/java/com/android/server/companion/virtual/computercontrol/AutomatedPackagesRepository.java`)
-maintains the system-wide set of packages currently being driven by a
-Computer Control session. It serves two consumers:
+`AutomatedPackagesRepository`（`frameworks/base/services/companion/java/com/android/server/companion/virtual/computercontrol/AutomatedPackagesRepository.java`）维护系统中当前正在被计算机控制会话驱动的包集合。它为两个消费者服务：
 
-1. **Launchers** register an `IAutomatedPackageListener` to learn which
-   app icons should display an "agent is driving this app" indicator.
-   The indicator is a UI affordance, not a security boundary; it tells the
-   user *which* app the agent is currently controlling at a glance.
-2. **System UI** uses the same data to render the global "agent active"
-   status icon and to route notifications about automated activity.
+1. **启动器**注册一个 `IAutomatedPackageListener`，以了解哪些应用图标应显示「代理正在驱动此应用」的指示器。该指示器是一个 UI 辅助手段，而非安全边界；它让用户一目了然地知道代理当前正在控制*哪个*应用。
+2. **系统 UI** 使用相同的数据来渲染全局「代理活跃」状态图标，并路由关于自动化活动的通知。
 
-The repository fires `onAutomatedPackagesChanged(Set<String>)` whenever the
-set transitions. Each `ComputerControlSessionImpl` registers its
-allowlisted packages on session start and unregisters them on session close.
-The repository reference-counts each package, so it only exits the "automated"
-state when the last referring session closes — robust to a future increase in
-`MAXIMUM_CONCURRENT_SESSIONS` above its current value of `1`.
+每当集合发生变化时，存储库会触发 `onAutomatedPackagesChanged(Set<String>)`。每个 `ComputerControlSessionImpl` 在会话启动时注册其允许列表中的包，在会话关闭时注销。存储库对每个包进行引用计数，因此只有当最后一个引用会话关闭时，包才会退出「自动化」状态——这对于未来 `MAXIMUM_CONCURRENT_SESSIONS` 可能增加到当前值 `1` 以上是稳健的。
 
-This is the user-transparency contract the framework commits to. An
-automated app is always visually distinguishable from a user-driven one,
-even when the agent and user are interleaving control through the
-interactive mirror (51.3.13). The user is never left guessing whether
-something happening on screen was their tap or the agent's.
+这是框架承诺的用户透明度契约。自动化应用始终在视觉上可区别于用户驱动的应用，即使代理和用户通过交互式镜像（51.3.13）交错控制时也是如此。用户永远不会猜测屏幕上发生的事情是他们的点击还是代理的。
 
-### 51.3.29 IME Integration: IRemoteComputerControlInputConnection
+### 51.3.29 IME 集成：IRemoteComputerControlInputConnection
 
-When the typing path is enabled, `insertText()` must route text into the
-focused input field through the standard IME pipeline so that input
-validation, autocorrect, password masking, and accessibility events all
-fire the same way they would for a soft-keyboard tap. The mechanism is
-`IRemoteComputerControlInputConnection.aidl`
-(`frameworks/base/core/java/com/android/internal/inputmethod/IRemoteComputerControlInputConnection.aidl`).
+当输入路径启用时，`insertText()` 必须通过标准 IME 管道将文本路由到焦点输入字段，以便输入验证、自动更正、密码屏蔽和无障碍事件都像软键盘输入一样触发。该机制是 `IRemoteComputerControlInputConnection.aidl`（`frameworks/base/core/java/com/android/internal/inputmethod/IRemoteComputerControlInputConnection.aidl`）。
 
-The flow:
+流程如下：
+- 代理调用 `ComputerControlSession.insertText(text, replaceExisting, commit)`。
+- 调用到达系统服务端的 `ComputerControlSessionImpl`。
+- 实现在 `InputMethodManagerService.UserData.mComputerControlInputConnectionMap`（`frameworks/base/services/core/java/com/android/server/inputmethod/InputMethodManagerService.java`）中查找会话显示屏的 `IRemoteComputerControlInputConnection`，键为客户自行报告的显示 ID。
+- 远程连接包装了焦点窗口的 `InputConnection`，并通过 `commitText()`、`setComposingText()` 和 `deleteSurroundingText()` 转发文本——这些方法与软键盘使用的相同。
+- 目标应用通过其正常的 `InputConnection` 回调看到文本到达，在形式上与软键盘调用无法区分。
 
-- The agent calls `ComputerControlSession.insertText(text, replaceExisting, commit)`.
-- The call arrives at `ComputerControlSessionImpl` on the system-server side.
-- The impl looks up the `IRemoteComputerControlInputConnection` for the
-  session's display in
-  `InputMethodManagerService.UserData.mComputerControlInputConnectionMap`
-  (`frameworks/base/services/core/java/com/android/server/inputmethod/InputMethodManagerService.java`),
-  keyed by the client's self-reported display ID.
-- The remote connection wraps the focused window's `InputConnection` and
-  forwards the text through `commitText()`, `setComposingText()`, and
-  `deleteSurroundingText()` — the same methods a soft keyboard would use.
-- The target app sees text arrive through its normal `InputConnection`
-  callback, indistinguishable in shape from a soft-keyboard caller.
+按键为显示 ID 很重要，因为每个计算机控制会话拥有自己的受信任显示屏。在 Android 17 中 `MAXIMUM_CONCURRENT_SESSIONS` 为 `1`，因此一次只有一个会话活跃；显示 ID 仍然可以消除哪个会话的文本路由到哪里的歧义，并保持设计为更大的上限做好准备。
 
-Keying the map by display ID matters because each Computer Control session
-owns its own trusted display. In Android 17 `MAXIMUM_CONCURRENT_SESSIONS` is
-`1`, so a single session is live at a time; the display ID still disambiguates
-which session's text routes where and keeps the design ready for a larger cap.
+当 `InputConnection` 路径不可用时，`insertText()` 会回退到通过 `VirtualDpad` 设备注入按键事件。回退是功能性的，但会丢失 IME 的文本整形行为——自动更正不运行，密码字段在输入时不会屏蔽，并且过滤 `onTextChanged` 中输入的目标应用会看到逐个字符的事件，而不是批量的提交。
 
-When the `InputConnection` path is unavailable, `insertText()` falls back to
-injecting key events via the `VirtualDpad` device. The fallback is
-functional but loses the IME's text-shaping behavior — autocorrect does not
-run, password fields are not masked at input time, and a target app that
-filters input in `onTextChanged` sees character-at-a-time events rather than a
-batched commit.
+### 51.3.30 特性标志集
 
-### 51.3.30 Feature Flag Set
+计算机控制在 `virtual_devices` 命名空间（`frameworks/base/core/java/android/companion/virtual/flags/flags.aconfig`）中受一组 aconfig 标志控制。它们清晰地将独立功能的推出分开。在 Android 17 中，标志如下：
 
-Computer Control ships gated behind a set of aconfig flags in the
-`virtual_devices` namespace
-(`frameworks/base/core/java/android/companion/virtual/flags/flags.aconfig`).
-They cleanly separate the rollout of independent features. In Android 17 the
-flags are:
-
-| Flag | Gates |
+| 标志 | 控制内容 |
 |------|-------|
-| `computer_control_access` | Core feature: the `ACCESS_COMPUTER_CONTROL` permission and the session API |
-| `computer_control_per_app_consent` | The per-app consent model for sessions (51.3.24) |
-| `computer_control_role_assistant_requirement` | Requires the `ASSISTANT` role to create a session |
-| `computer_control_managed_profiles` | Computer Control support inside managed (work) profiles |
-| `computer_control_cross_device` | Cross-device Computer Control sessions |
-| `computer_control_support_v5` | The Computer Control "v5" API surface |
+| `computer_control_access` | 核心功能：`ACCESS_COMPUTER_CONTROL` 权限和会话 API |
+| `computer_control_per_app_consent` | 会话的每应用同意模型（51.3.24） |
+| `computer_control_role_assistant_requirement` | 需要 `ASSISTANT` 角色才能创建会话 |
+| `computer_control_managed_profiles` | 托管（工作）配置文件中的计算机控制支持 |
+| `computer_control_cross_device` | 跨设备计算机控制会话 |
+| `computer_control_support_v5` | 计算机控制「v5」API 表面 |
 
-A device can ship Computer Control's core surface (`computer_control_access`
-on) without committing to every policy layer — useful for staged rollout, where
-the per-app consent model and the assistant-role requirement land
-incrementally. Conversely, a device can ship with all flags on for a full
-posture from day one.
+设备可以随核心表面（`computer_control_access` 开启）一起发布计算机控制，而无需承诺每个策略层——这对于分阶段推出很有用，其中每个应用同意模型和助手角色要求逐步落地。相反，设备也可以从一开始就开启所有标志，以实现完整姿态。
 
-The flag set is also useful as a roadmap reading: a reader who finds Computer
-Control at an unfamiliar stage of evolution can inspect which flags are on
-(`adb shell device_config get virtual_devices <flag_name>`) to determine which
-features the running device actually supports, independent of what the API
-surface advertises.
+标志集也可作为路线图阅读：在计算机控制处于不熟悉的演进阶段时，读者可以检查哪些标志已开启（`adb shell device_config get virtual_devices <flag_name>`），以确定运行中的设备实际支持哪些功能，而不管 API 表面宣传了什么。
 
-### 51.3.31 Companion-Device-Subsystem Anchoring
+### 51.3.31 配套设备子系统锚定
 
-Computer Control is implemented as a subsystem **of** VirtualDeviceManager,
-not alongside it. Three architectural consequences follow:
+计算机控制是作为 VirtualDeviceManager 的一个**子系统**实现的，而非与它并列。这带来了三个架构性后果：
 
-1. **Code location.** The server-side classes live under
-   `frameworks/base/services/companion/` (the VDM service tree), not under
-   `frameworks/base/services/core/`. The package path embeds
-   `virtual/computercontrol/` to make the subordination explicit at the
-   filesystem level.
-2. **Lifecycle owner.** `VirtualDeviceManagerService` owns the
-   `ComputerControlSessionProcessor` instance and the
-   `AutomatedPackagesRepository`. When VDM tears down — for example, when
-   the last virtual device is released and VDM enters its idle path —
-   Computer Control state tears down with it. Computer Control cannot
-   outlive its parent.
-3. **Reuse of VDM primitives.** Computer Control does not invent its own
-   display, input, or surface-capture stack. It composes the existing VDM
-   primitives (`VirtualDevice`, `VirtualDisplay`, `VirtualDpad`,
-   `VirtualTouchscreen`) under a Computer-Control-specific session policy. The
-   Computer Control additions are narrow: the trust-flag combination on the
-   display, the fixed product IDs on the inputs (51.3.21), the session-scoped
-   consent and AppOps tracking (51.3.24–51.3.25), and the
-   accessibility-proxy stability detector (51.3.27).
+1. **代码位置**。服务端类位于 `frameworks/base/services/companion/`（VDM 服务树），而非 `frameworks/base/services/core/`。包路径嵌入了 `virtual/computercontrol/`，以在文件系统级别明确从属关系。
+2. **生命周期所有者**。`VirtualDeviceManagerService` 拥有 `ComputerControlSessionProcessor` 实例和 `AutomatedPackagesRepository`。当 VDM 拆除时——例如，当最后一个虚拟设备被释放且 VDM 进入空闲路径时——计算机控制状态也随之拆除。计算机控制不能比其父级存活更久。
+3. **复用 VDM 原语**。计算机控制没有发明自己的显示、输入或表面捕获栈。它组合了现有的 VDM 原语（`VirtualDevice`、`VirtualDisplay`、`VirtualDpad`、`VirtualTouchscreen`），并应用了计算机控制特定的会话策略。计算机控制的添加内容很窄：显示屏上的信任标志组合、输入上的固定产品 ID（51.3.21）、会话范围的同意和 AppOps 跟踪（51.3.24–51.3.25）以及无障碍代理稳定性检测器（51.3.27）。
 
-Chapter 52 walks the general VDM machinery: how a `VirtualDevice` is
-constructed and registered, how virtual displays surface into
-WindowManager, how virtual input events dispatch through `InputDispatcher`,
-and how the broader companion-device ecosystem (BLE associations, remote
-device authentication) sits alongside VDM. A reader interested in *how*
-the trusted `VirtualDisplay` is wired into WindowManager and *what*
-WindowManager does differently on it should follow that cross-reference.
-A reader interested in *why* Computer Control composes those primitives the
-way it does, and what user-transparency contracts the composition enforces,
-stays in this chapter.
+第 52 章介绍了通用 VDM 机制：如何构造和注册 `VirtualDevice`、虚拟显示如何表面化到 WindowManager、虚拟输入事件如何通过 `InputDispatcher` 分发，以及更广泛的配套设备生态系统（BLE 关联、远程设备认证）如何与 VDM 并列。对受信任 `VirtualDisplay` 如何接入 WindowManager 以及 WindowManager 在其上做了哪些不同处理感兴趣的读者应遵循该交叉引用。对计算机控制为何如此组合这些原语以及该组合强制执行哪些用户透明度契约感兴趣的读者应停留在本章。
 
-### 51.3.32 Known Consumers
+### 51.3.32 已知消费者
 
-The first widely-shipped consumer of Computer Control is the **Gemini in
-Android** assistant. The internal codename for the agent loop is **Bonobo**
-(the log prefix `#bnb#` appears in app traces); the agent runs in the AGSA
-process (`com.google.android.googlequicksearchbox`) and consumes the
-AOSP-public Computer Control API documented in this chapter. AOSP itself
-does not ship a Computer Control agent —
-`frameworks/base/libs/computercontrol/` and the system-server package
-described above are framework code, not application code. The agent is
-GMS-side and is not part of this checkout, but its existence as the first
-production Computer Control consumer is what shaped the API's current
-surface.
+计算机控制的第一个广泛发布消费者是 **Gemini in Android** 助手。代理循环的内部代号是 **Bonobo**（日志前缀 `#bnb#` 出现在应用跟踪中）；该代理在 AGSA 进程（`com.google.android.googlequicksearchbox`）中运行，并消耗本章记录的 AOSP 公共计算机控制 API。AOSP 本身不附带计算机控制代理——`frameworks/base/libs/computercontrol/` 和上面描述的系统服务包是框架代码，而非应用代码。该代理是 GMS 端的，不在本检出范围内，但它作为第一个生产环境计算机控制消费者的存在，塑造了 API 的当前表面。
 
-Two patterns observable in the Gemini consumer are worth surfacing for any
-new Computer Control agent:
+Gemini 消费者中可观察到的两种模式值得任何新的计算机控制代理注意：
 
-- **Dual-path fallback with AppFunctions.** The agent declares two
-  `<uses-library>` entries in its manifest:
-  `com.android.extensions.appfunctions` and
-  `com.android.extensions.computercontrol`. It prefers AppFunctions
-  (the structured-API path of section 51.2) for apps that publish
-  `AppFunctionService`-backed functions, and falls back to Computer Control
-  for apps that don't. The same agent can drive both because the two
-  frameworks compose at the SDK extension level: an agent links both,
-  queries `AppFunctionManager` first, and uses Computer Control for the
-  apps where the function discovery returns empty.
-- **Live mirror as the user-trust surface.** The agent renders the
-  `InteractiveMirror` (51.3.5) inside its chat UI so the user
-  watches the actions in real time and can hand control back at any
-  moment via the touch-forwarding path. This matches the framework's
-  intent: Computer Control does not make the live view *optional*, it
-  makes the absence of one the unusual case. An agent that runs Computer
-  Control without a visible mirror is one the user is right to be
-  suspicious of.
+- **与 AppFunctions 的双路径回退**。代理在其清单中声明两个 `<uses-library>` 条目：`com.android.extensions.appfunctions` 和 `com.android.extensions.computercontrol`。它偏好使用 AppFunctions（第 51.2 节的结构化 API 路径）来处理发布 `AppFunctionService` 支持的功能的应用，并回退到计算机控制来处理不发布的应用。同一个代理可以驱动两者，因为两个框架在 SDK 扩展层面组合：代理链接两者，首先查询 `AppFunctionManager`，并对功能发现返回空的应用使用计算机控制。
+- **实时镜像作为用户信任表面**。代理在其聊天 UI 中渲染 `InteractiveMirror`（51.3.5），以便用户实时观看操作，并可以通过触摸转发路径随时交还控制。这与框架的意图一致：计算机控制并未使实时查看*可选*，而是使缺少实时查看成为不寻常的情况。一个在无可见镜像的情况下运行计算机控制的代理，用户理应怀疑它。
 
-How the Bonobo agent loop composes with the Computer Control API
-documented in this chapter. The agent itself is GMS-side; the framework
-on the right is AOSP.
+Bonobo 代理循环如何与本章记录的计算机控制 API 组合。代理本身是 GMS 端的；右侧的框架是 AOSP。
 
 ```mermaid
 sequenceDiagram
@@ -2246,65 +1716,25 @@ sequenceDiagram
     end
 ```
 
-The loop terminates when the server responds with `HAND_OVER` or when the
-user takes manual control via the mirror. The action vocabulary
-(`TAP`, `SCROLL`, `GO_BACK`, `INSERT_TEXT`, `WAIT`, `HAND_OVER`) maps
-one-to-one onto the `ComputerControlSession` methods documented in 51.3.3
-and the navigation `performAction` codes — the agent does not synthesize
-inputs the framework does not expose, and every action the framework
-accepts can be issued by the agent. The bidirectional `ProcessQuery`
-stream is the gRPC channel the agent uses to upload screenshots and
-receive actions; that stream is GMS-side and not part of this checkout,
-but its shape matters because it explains the **server-driven** nature of
-the loop: the agent is a thin executor that asks the server what to do
-next after every observation.
+循环在服务器响应 `HAND_OVER` 或用户通过镜像手动控制时终止。动作词汇表（`TAP`、`SCROLL`、`GO_BACK`、`INSERT_TEXT`、`WAIT`、`HAND_OVER`）一对一映射到 51.3.3 中记录的 `ComputerControlSession` 方法和导航 `performAction` 代码——代理不会合成框架未暴露的输入，并且框架接受的每个动作都可以由代理发出。双向 `ProcessQuery` 流是代理用于上传截图和接收动作的 gRPC 通道；该流是 GMS 端的，不在本检出范围内，但其形状很重要，因为它解释了循环的**服务器驱动**性质：代理是一个瘦执行者，在每次观察后询问服务器下一步该做什么。
 
-Beyond Gemini, Computer Control is shipping first on the highest-end Pixel
-and Galaxy devices and broadening as the feature flags above ramp. New
-consumers adopting Computer Control should expect the API surface to
-remain stable along the lines described in this chapter while the policy
-layer (which flags are on by default) continues to tighten.
+除了 Gemini 之外，计算机控制首先在最高端的 Pixel 和 Galaxy 设备上推出，并随着上述特性标志的推进而扩大范围。采用计算机控制的新消费者应期望 API 表面保持稳定（如本章所述），而策略层（哪些标志默认开启）则会继续收紧。
 
-### 51.3.33 Android 17 Security and Capability Changes
+### 51.3.33 Android 17 的安全性与能力变更
 
-Computer Control shipped (flag-gated) in Android 16, but Android 17 reworked several parts of
-it -- this is the "substantially expanded and reworked" of the section opener:
+计算机控制（通过标志控制）在 Android 16 中推出，但 Android 17 对其几个部分进行了重做——这是章节开头的「大幅扩展和重构」：
 
-- **Permission hardening.** The gating permission `ACCESS_COMPUTER_CONTROL` moved from 16's
-  `internal|knownSigner` (cert-pinned through `config_accessComputerControlKnownSigners`) to 17's
-  `internal|privileged` (`core/res/AndroidManifest.xml:9531`), backed by a
-  `privapp-permissions-platform.xml` entry -- i.e. from signer-pinning to the privileged-app
-  allowlist model. A new signature permission `MANAGE_COMPUTER_CONTROL_CONSENT`
-  (`AndroidManifest.xml:9537`) guards the consent-management surface.
-- **Per-app consent.** The consent model moved from 16's session/global `computer_control_consent`
-  flag to 17's per-target-app `computer_control_per_app_consent` (in the flag set of 51.3.30): the
-  user now grants or denies an agent's access *per target app* rather than once for a whole
-  session; the grant is recorded against the existing `OPSTR_COMPUTER_CONTROL` AppOp
-  (`"android:computer_control"`, which itself predates 17 -- the per-app gating is the 17 change).
-- **Audio capture and injection.** New server components `ComputerControlAudioCapture` and
-  `ComputerControlAudioInjector` (backed by a `VirtualAudioDevice` created in
-  `ComputerControlSessionImpl`) let a session capture and inject audio on its virtual device --
-  a capability absent in 16, extending the agent's observe/act loop past screen and input.
-- **The "observe" half made explicit.** `ComputerControlSession.getAccessibilityWindows()`
-  (`core/java/android/companion/virtual/computercontrol/ComputerControlSession.java:798`) is the
-  accessibility-window read the agent uses to *see* structured UI -- the counterpart to the
-  screenshot path -- delegating to the internal `ComputerControlAccessibilityProxy` (a
-  package-private `AccessibilityDisplayProxy` subclass, 51.3.27).
+- **权限加固**。门控权限 `ACCESS_COMPUTER_CONTROL` 从 16 的 `internal|knownSigner`（通过 `config_accessComputerControlKnownSigners` 进行证书固定）移到了 17 的 `internal|privileged`（`core/res/AndroidManifest.xml:9531`），由 `privapp-permissions-platform.xml` 条目支持——即从签名者固定变为特权应用允许列表模型。一个新的签名权限 `MANAGE_COMPUTER_CONTROL_CONSENT`（`AndroidManifest.xml:9537`）守卫同意管理层。
+- **每应用同意**。同意模型从 16 的会话/全局 `computer_control_consent` 标志移到了 17 的每目标应用 `computer_control_per_app_consent`（在 51.3.30 的标志集中）：用户现在*按目标应用*授予或拒绝代理的访问，而不是为整个会话一次授权；授权记录在现有的 `OPSTR_COMPUTER_CONTROL` AppOp 上（`"android:computer_control"`，该操作本身早于 17——每应用门控是 17 的变更）。
+- **音频捕获与注入**。新的服务器组件 `ComputerControlAudioCapture` 和 `ComputerControlAudioInjector`（由 `ComputerControlSessionImpl` 中创建的 `VirtualAudioDevice` 支持）让会话捕获和注入其虚拟设备上的音频——这是 16 中缺失的能力，将代理的观察/行动循环扩展到了屏幕和输入之外。
+- **明确「观察」部分**。`ComputerControlSession.getAccessibilityWindows()`（`core/java/android/companion/virtual/computercontrol/ComputerControlSession.java:798`）是代理用于*查看*结构化 UI 的无障碍窗口读取——与截图路径对应——委托给内部的 `ComputerControlAccessibilityProxy`（一个包私有的 `AccessibilityDisplayProxy` 子类，51.3.27）。
 
-The virtual-keyboard removal (text now routes through the IME path of 51.3.29) and the full
-six-flag set are covered in 51.3.29-51.3.30; the items above are the security-model and
-capability deltas layered on top in 17.
+虚拟键盘的移除（文本现在通过 51.3.29 的 IME 路径路由）以及完整的六个标志集已在 51.3.29–51.3.30 中介绍；上面列出的是 17 中添加的安全模型和能力增量。
+## 51.4 设备端智能（OnDeviceIntelligence）
 
----
+设备端智能（OnDeviceIntelligence，ODI）框架提供了一个系统级 API，用于在沙盒化进程中运行大型 ML 模型（包括 LLM）。其设计原则是：模型权重和推理逻辑永远不应被调用应用直接访问。
 
-## 51.4 OnDeviceIntelligence
-
-The OnDeviceIntelligence (ODI) framework provides a system-level API for
-running large ML models (including LLMs) in a sandboxed process. It is
-designed around the principle that model weights and inference logic should
-never be directly accessible to the calling app.
-
-**Source tree:**
+**源代码树：**
 
 ```
 frameworks/base/packages/NeuralNetworks/
@@ -2331,7 +1761,7 @@ frameworks/base/packages/NeuralNetworks/
         ...
 ```
 
-### 51.4.1 Architecture
+### 51.4.1 架构
 
 ```mermaid
 graph TB
@@ -2366,9 +1796,9 @@ graph TB
     ODSIS --> MODEL
 ```
 
-### 51.4.2 The Client: OnDeviceIntelligenceManager
+### 51.4.2 客户端：OnDeviceIntelligenceManager
 
-The manager is a `@SystemApi` service requiring `USE_ON_DEVICE_INTELLIGENCE`:
+管理器是一个`@SystemApi`服务，需要`USE_ON_DEVICE_INTELLIGENCE`权限：
 
 ```java
 // frameworks/base/packages/NeuralNetworks/framework/platform/java/
@@ -2379,23 +1809,23 @@ The manager is a `@SystemApi` service requiring `USE_ON_DEVICE_INTELLIGENCE`:
 public final class OnDeviceIntelligenceManager {
 ```
 
-Key operations:
+关键操作：
 
-| Method | Purpose |
+| 方法 | 用途 |
 |--------|---------|
-| `getVersion()` | Query remote implementation version |
-| `getRemoteServicePackageName()` | Get the OEM package providing inference |
-| `listFeatures()` | List available ML features/models |
-| `getFeature()` | Get details of a specific feature |
-| `requestFeatureDownload()` | Trigger model download |
-| `processRequest()` | Non-streaming inference request |
-| `processRequestStreaming()` | Streaming (token-by-token) inference |
-| `getTokenInfo()` | Token counting/analysis |
-| `registerLifecycleListener()` | Model load/unload notifications |
+| `getVersion()` | 查询远程实现版本 |
+| `getRemoteServicePackageName()` | 获取提供推理的 OEM 包名 |
+| `listFeatures()` | 列出可用的 ML 特性/模型 |
+| `getFeature()` | 获取特定特性的详情 |
+| `requestFeatureDownload()` | 触发模型下载 |
+| `processRequest()` | 非流式推理请求 |
+| `processRequestStreaming()` | 流式（逐 token）推理 |
+| `getTokenInfo()` | Token 计数/分析 |
+| `registerLifecycleListener()` | 模型加载/卸载通知 |
 
-### 51.4.3 The Sandboxed Inference Service
+### 51.4.3 沙盒化推理服务
 
-The actual inference runs in an isolated process:
+实际推理在独立进程中运行：
 
 ```java
 // frameworks/base/packages/NeuralNetworks/framework/platform/java/
@@ -2407,7 +1837,7 @@ public abstract class OnDeviceSandboxedInferenceService extends Service {
             "android.service.ondeviceintelligence.OnDeviceSandboxedInferenceService";
 ```
 
-The manifest declares:
+清单文件声明：
 ```xml
 <service android:name=".SampleSandboxedInferenceService"
          android:permission="android.permission.BIND_ONDEVICE_SANDBOXED_INFERENCE_SERVICE"
@@ -2415,20 +1845,18 @@ The manifest declares:
 </service>
 ```
 
-The `isolatedProcess="true"` flag means the service:
+`isolatedProcess="true"`标志意味着该服务：
 
-- Has no network access
-- Has no access to the app's data directory
-- Cannot access content providers
-- Can only receive file descriptors passed explicitly by the system
+- 无网络访问
+- 无法访问应用的数据目录
+- 无法访问内容提供者
+- 只能接收系统显式传递的文件描述符
 
-Model weights reach the isolated process through `ParcelFileDescriptor`
-objects passed by the `OnDeviceIntelligenceService` (the non-isolated
-companion).
+模型权重通过`OnDeviceIntelligenceService`（非隔离的伴生服务）传递的`ParcelFileDescriptor`对象到达独立进程。
 
-### 51.4.4 Dual-Service Architecture
+### 51.4.4 双服务架构
 
-ODI employs a two-service architecture:
+ODI 采用双服务架构：
 
 ```mermaid
 graph LR
@@ -2442,18 +1870,13 @@ graph LR
     ODIS -- "RemoteStorageService<br/>(read-only file access)" --> ODSIS
 ```
 
-1. **OnDeviceIntelligenceService** -- runs in the OEM's normal process with
-   full storage access. Handles model management, downloads, and serves model
-   files to the isolated process.
+1. **OnDeviceIntelligenceService** -- 在 OEM 的正常进程中运行，具有完整的存储访问权限。负责模型管理、下载，并向独立进程提供模型文件。
 
-2. **OnDeviceSandboxedInferenceService** -- runs in an isolated process.
-   Performs actual inference. Receives model weights only through file
-   descriptors. This design ensures that even a compromised inference engine
-   cannot exfiltrate model weights or user data.
+2. **OnDeviceSandboxedInferenceService** -- 在独立进程中运行。执行实际推理。仅通过文件描述符接收模型权重。这种设计确保即使推理引擎被攻破，也无法泄露模型权重或用户数据。
 
-### 51.4.5 Model Lifecycle Events
+### 51.4.5 模型生命周期事件
 
-The framework supports model load/unload broadcast notifications:
+框架支持模型加载/卸载广播通知：
 
 ```java
 // OnDeviceSandboxedInferenceService.java
@@ -2464,11 +1887,9 @@ public static final String MODEL_UNLOADED_BROADCAST_INTENT =
     "android.service.ondeviceintelligence.MODEL_UNLOADED";
 ```
 
-### 51.4.6 The System Service
+### 51.4.6 系统服务
 
-`OnDeviceIntelligenceManagerService` extends `SystemService` and runs under
-the SYSTEM user (not per-user), since ML models may have high memory
-footprint:
+`OnDeviceIntelligenceManagerService`继承自`SystemService`，并在 SYSTEM 用户下运行（而非每个用户），因为 ML 模型可能占用较高内存：
 
 ```java
 // frameworks/base/packages/NeuralNetworks/service/platform/java/
@@ -2480,16 +1901,16 @@ public class OnDeviceIntelligenceManagerService extends SystemService {
     ...
 ```
 
-The service maintains connection state to both remote services and handles:
+该服务维护与两个远程服务的连接状态，并处理：
 
-- Permission enforcement (only apps with `USE_ON_DEVICE_INTELLIGENCE`)
-- Configuration via `DeviceConfig` namespace `ondeviceintelligence`
-- `InferenceInfoStore` for tracking inference statistics
-- Temporary service overrides for testing
+- 权限强制执行（仅拥有`USE_ON_DEVICE_INTELLIGENCE`的应用）
+- 通过`DeviceConfig`命名空间`ondeviceintelligence`进行配置
+- 用于追踪推理统计信息的`InferenceInfoStore`
+- 用于测试的临时服务覆盖
 
 ### 51.4.7 InferenceInfo
 
-The framework introduces `InferenceInfo` for providing performance metadata:
+框架引入了`InferenceInfo`用于提供性能元数据：
 
 ```java
 // OnDeviceIntelligenceManager.java
@@ -2497,12 +1918,11 @@ The framework introduces `InferenceInfo` for providing performance metadata:
 public static final String KEY_REQUEST_INFERENCE_INFO = "request_inference_info";
 ```
 
-When requested, the callback receives `InferenceInfo` containing timing and
-throughput metrics from the inference run.
+当请求时，回调会收到包含推理运行时时序和吞吐量指标的`InferenceInfo`。
 
-### 51.4.8 Feature Discovery and Download
+### 51.4.8 特性发现与下载
 
-The feature lifecycle follows a discover-download-use pattern:
+特性生命周期遵循“发现-下载-使用”模式：
 
 ```mermaid
 sequenceDiagram
@@ -2535,7 +1955,7 @@ sequenceDiagram
     Sandbox-->>App: onResult(response)
 ```
 
-The `DownloadCallback` interface provides fine-grained progress:
+`DownloadCallback`接口提供细粒度进度：
 
 ```java
 // OnDeviceIntelligenceManager.java
@@ -2546,17 +1966,17 @@ public void requestFeatureDownload(@NonNull Feature feature,
         @NonNull DownloadCallback callback) {
 ```
 
-Download failure reasons include:
+下载失败原因包括：
 
-- `DOWNLOAD_FAILURE_STATUS_DOWNLOADING` -- Already downloading
-- `DOWNLOAD_FAILURE_STATUS_NOT_ENOUGH_DISK_SPACE`
-- `DOWNLOAD_FAILURE_STATUS_NETWORK_FAILURE`
+- `DOWNLOAD_FAILURE_STATUS_DOWNLOADING` -- 正在下载中
+- `DOWNLOAD_FAILURE_STATUS_NOT_ENOUGH_DISK_SPACE` -- 磁盘空间不足
+- `DOWNLOAD_FAILURE_STATUS_NETWORK_FAILURE` -- 网络故障
 
-### 51.4.9 Processing Modes
+### 51.4.9 处理模式
 
-ODI supports two processing modes:
+ODI 支持两种处理模式：
 
-**Non-streaming (request/response):**
+**非流式（请求/响应）：**
 
 ```java
 @RequiresPermission(Manifest.permission.USE_ON_DEVICE_INTELLIGENCE)
@@ -2567,7 +1987,7 @@ public void processRequest(@NonNull Feature feature,
         @NonNull ProcessingCallback callback);
 ```
 
-**Streaming (token-by-token):**
+**流式（逐 token）：**
 
 ```java
 @RequiresPermission(Manifest.permission.USE_ON_DEVICE_INTELLIGENCE)
@@ -2578,13 +1998,11 @@ public void processRequestStreaming(@NonNull Feature feature,
         @NonNull StreamingProcessingCallback callback);
 ```
 
-The streaming mode is essential for LLM inference, where generating a full
-response may take seconds but individual tokens arrive much faster.
+流式模式对于 LLM 推理至关重要，因为生成完整响应可能需要数秒，但单个 token 的到达速度要快得多。
 
-### 51.4.10 Token Information
+### 51.4.10 Token 信息
 
-The `requestTokenInfo()` API computes token-level metadata without performing
-full inference:
+`requestTokenInfo()` API 在不执行完整推理的情况下计算 token 级元数据：
 
 ```java
 @RequiresPermission(Manifest.permission.USE_ON_DEVICE_INTELLIGENCE)
@@ -2595,15 +2013,15 @@ public void requestTokenInfo(@NonNull Feature feature,
         @NonNull OutcomeReceiver<TokenInfo, OnDeviceIntelligenceException> outcomeReceiver);
 ```
 
-This is useful for:
+该功能用于：
 
-- Counting tokens before inference (to check context limits)
-- Estimating inference cost/time
-- Token-level analysis without full generation
+- 推理前统计 token 数量（以检查上下文限制）
+- 估算推理成本/时间
+- 在不进行完整生成的情况下进行 token 级分析
 
-### 51.4.11 Lifecycle Listeners
+### 51.4.11 生命周期监听器
 
-Apps can register to be notified when models are loaded or unloaded:
+应用可以注册以在模型加载或卸载时收到通知：
 
 ```java
 // OnDeviceIntelligenceManager.java
@@ -2612,15 +2030,15 @@ private final Map<OnDeviceSandboxedInferenceService.LifecycleListener,
         ILifecycleListener.Stub> mLifecycleListeners = new ConcurrentHashMap<>();
 ```
 
-This allows apps to:
+这使得应用可以：
 
-- Show loading indicators when a model is being loaded
-- Adapt UI based on model availability
-- Pre-warm by triggering model loading before the user needs it
+- 在模型加载时显示加载指示器
+- 根据模型可用性调整 UI
+- 在用户需要之前触发模型加载以预预热
 
-### 51.4.12 Processing State Updates
+### 51.4.12 处理状态更新
 
-The sandboxed service can update its processing state:
+沙盒化服务可以更新其处理状态：
 
 ```java
 // OnDeviceSandboxedInferenceService.java
@@ -2628,16 +2046,15 @@ The sandboxed service can update its processing state:
 public static final String PROCESSING_STATE_BUNDLE_KEY = "processing_state";
 ```
 
-State updates allow the system to track:
+状态更新使系统能够跟踪：
 
-- Whether the service is actively processing
-- How much memory the model is using
-- Whether the service is in a degraded state
+- 服务是否正在积极处理
+- 模型使用了多少内存
+- 服务是否处于降级状态
 
-### 51.4.13 Configuration and DeviceConfig
+### 51.4.13 配置与 DeviceConfig
 
-The system service is controlled through the `ondeviceintelligence`
-DeviceConfig namespace:
+系统服务通过`ondeviceintelligence` DeviceConfig 命名空间控制：
 
 ```java
 // OnDeviceIntelligenceManagerService.java
@@ -2647,12 +2064,11 @@ private static final String KEY_SERVICE_ENABLED = "service_enabled";
 private static final boolean DEFAULT_SERVICE_ENABLED = true;
 ```
 
-OEMs configure the implementation package through system resources. The
-service can be temporarily overridden for testing via shell commands.
+OEM 通过系统资源配置实现包。可以通过 shell 命令临时覆盖服务以进行测试。
 
-### 51.4.14 Streaming Inference Protocol Detail
+### 51.4.14 流式推理协议细节
 
-The streaming API delivers partial inference results incrementally, which suits LLM token-by-token output well but is not LLM-specific:
+流式 API 增量地传递部分推理结果，非常适合 LLM 逐 token 输出，但并不局限于 LLM：
 
 ```mermaid
 sequenceDiagram
@@ -2676,7 +2092,7 @@ sequenceDiagram
     Manager->>App: StreamingProcessingCallback.onResult(bundle)
 ```
 
-The `IStreamingResponseCallback` defines the wire protocol:
+`IStreamingResponseCallback`定义了通信协议：
 
 ```java
 // OnDeviceIntelligenceManager.java (processRequestStreaming)
@@ -2710,11 +2126,9 @@ IStreamingResponseCallback callback = new IStreamingResponseCallback.Stub() {
     }
 ```
 
-### 51.4.15 Data Augmentation Protocol
+### 51.4.15 数据增强协议
 
-A unique feature of ODI is the data augmentation callback, which allows the
-sandboxed inference service to request additional data from the calling app
-mid-inference:
+ODI 的一个独特功能是数据增强回调，它允许沙盒化推理服务在推理过程中向调用应用请求额外数据：
 
 ```java
 // OnDeviceIntelligenceManager.java
@@ -2746,13 +2160,11 @@ sequenceDiagram
     Sandbox->>App: onResult(finalResponse)
 ```
 
-This pattern enables retrieval-augmented generation (RAG) where the model
-can request relevant documents mid-generation.
+这种模式支持检索增强生成（RAG），即模型可以在生成过程中请求相关文档。
 
 ### 51.4.16 ProcessingSignal
 
-Beyond `CancellationSignal`, ODI provides a `ProcessingSignal` for
-sending custom control signals to the inference service during processing:
+除了`CancellationSignal`，ODI 还提供了`ProcessingSignal`，用于在处理过程中向推理服务发送自定义控制信号：
 
 ```java
 // OnDeviceIntelligenceManager.java
@@ -2766,15 +2178,15 @@ public void processRequest(@NonNull Feature feature,
         @NonNull ProcessingCallback processingCallback) {
 ```
 
-This allows apps to:
+这使得应用可以：
 
-- Adjust generation parameters mid-stream (e.g., change temperature)
-- Signal context updates
-- Provide real-time feedback to the model
+- 在流中调整生成参数（例如改变 temperature）
+- 发送上下文更新信号
+- 向模型提供实时反馈
 
-### 51.4.17 Power Attribution
+### 51.4.17 功耗归属
 
-ODI tracks inference power usage for attribution:
+ODI 跟踪推理功耗以进行归属：
 
 ```java
 // OnDeviceIntelligenceManager.java
@@ -2787,12 +2199,11 @@ public @NonNull List<InferenceInfo> getLatestInferenceInfo(
 }
 ```
 
-This allows the system to correctly attribute battery usage to the app that
-triggered the inference rather than blaming the inference service itself.
+这使得系统能够正确地将电池使用归因于触发推理的应用，而不是归罪于推理服务本身。
 
-### 51.4.18 Security Boundaries
+### 51.4.18 安全边界
 
-The ODI framework enforces several security boundaries:
+ODI 框架强制执行多个安全边界：
 
 ```mermaid
 graph TB
@@ -2820,57 +2231,32 @@ graph TB
     style D fill:#ffe0e0
 ```
 
-**Key restrictions on the isolated process:**
+**对独立进程的关键限制：**
 
-- No network access (android:isolatedProcess=true)
-- No access to app data directory
-- No access to content providers
-- Can only receive explicitly passed file descriptors
-- Memory limits enforced by the system
-- Process can be killed by the system at any time
+- 无网络访问（android:isolatedProcess=true）
+- 无法访问应用数据目录
+- 无法访问内容提供者
+- 只能接收显式传递的文件描述符
+- 系统强制执行内存限制
+- 系统可随时终止该进程
 
-This design means that even if an attacker compromises the inference engine
-(e.g., through a model weight poisoning attack), they cannot exfiltrate
-data from the device.
+这种设计意味着即使攻击者攻破了推理引擎（例如通过模型权重投毒攻击），也无法从设备中泄露数据。
 
-### 51.4.19 Typed Content and the Embedding / Image-Description Models (Android 17)
+### 51.4.19 类型化内容与嵌入/图像描述模型（Android 17）
 
-The ODI surface described above is the generic, `Bundle`-based `processRequest` path. Android 17
-adds a *typed* layer on top, gated by the `on_device_intelligence_26q2` flag
-(`packages/modules/NeuralNetworks/flags/ondevice_intelligence.aconfig:26`), under
-`frameworks/base/packages/NeuralNetworks/framework/platform/java/android/app/ondeviceintelligence/`:
+以上描述的 ODI 表面是通用的、基于`Bundle`的`processRequest`路径。Android 17 在此基础上添加了一个*类型化*层，由`on_device_intelligence_26q2`标志控制（`packages/modules/NeuralNetworks/flags/ondevice_intelligence.aconfig:26`），位于`frameworks/base/packages/NeuralNetworks/framework/platform/java/android/app/ondeviceintelligence/`：
 
-- **Structured multimodal content.** `Content.java` and its `Part` carry typed pieces -- text,
-  image, and audio -- with large blobs streamed by `ParcelFileDescriptor` rather than copied
-  through a `Bundle`. A common `OnDeviceModel` base (with `MODEL_STATUS_*` states) and a
-  `ModelDownloadCallback` give models a uniform availability/download lifecycle.
-- **Two concrete typed model families.** `embedding/EmbeddingModel.java` produces vector
-  embeddings (an `EmbeddingRequest` of `Content` to an `EmbeddingResponse` of
-  `EmbeddingVector`s, with `getDimension()` / `getSupportedModalities()`), and
-  `imagedescription/ImageDescriptionModel.java` turns an image into a text description. The
-  `OnDeviceIntelligenceManager` gains matching `list…Models()` / `generate…()` entry points for
-  both, all `@FlaggedApi(FLAG_ON_DEVICE_INTELLIGENCE_26Q2)`.
+- **结构化多模态内容。** `Content.java`及其`Part`携带类型化的片段——文本、图像和音频——其中大块数据通过`ParcelFileDescriptor`流式传输，而非通过`Bundle`复制。公共的`OnDeviceModel`基类（具有`MODEL_STATUS_*`状态）和`ModelDownloadCallback`为模型提供了统一的可用性/下载生命周期。
+- **两个具体的类型化模型系列。** `embedding/EmbeddingModel.java`生成向量嵌入（将`EmbeddingRequest`（包含`Content`）转换为`EmbeddingResponse`（包含`EmbeddingVector`），并提供`getDimension()` / `getSupportedModalities()`），而`imagedescription/ImageDescriptionModel.java`将图像转换为文本描述。`OnDeviceIntelligenceManager`为两者增加了匹配的`list…Models()` / `generate…()`入口点，均标记为`@FlaggedApi(FLAG_ON_DEVICE_INTELLIGENCE_26Q2)`。
 
-These extend ODI from "run an opaque generative model over a Bundle" to "call a typed embedding
-or image-description model over structured multimodal content," which is the shape agentic
-features need for retrieval (embeddings) and visual grounding (image description) -- still inside
-the same sandboxed-inference isolation of 51.4.18.
+这些扩展将 ODI 从“在 Bundle 上运行不透明生成模型”提升为“在结构化多模态内容上调用类型化嵌入或图像描述模型”，这正是智能体功能在检索（嵌入）和视觉基础（图像描述）方面所需的形态——仍然位于 51.4.18 所述的同一沙盒化推理隔离环境中。
+## 51.5 NeuralNetworks（NNAPI）
 
----
+神经网路 API（NNAPI）是 AOSP 中用于加速机器学习推理的硬件抽象层。自 Android 8.1 起已成为 AOSP 的一部分，现作为 Mainline 模块交付。
 
-## 51.5 NeuralNetworks (NNAPI)
+Android 17 还在 `frameworks/base/core/java/android/npumanager/` 下引入了一个新的、更高层次的 NPU 访问接口。该子系统（NpuManager）在另一章节（第 53 章）中介绍；本节专注于 NNAPI——这一长期存在的 C 级加速器路径，当前原生机器学习工作负载仍以它为目标。
 
-The Neural Networks API (NNAPI) is AOSP's hardware abstraction for
-accelerated ML inference. It has been part of AOSP since Android 8.1 and is
-now delivered as a Mainline module.
-
-Android 17 also introduces a new, higher-level NPU access surface seeded under
-`frameworks/base/core/java/android/npumanager/`. That subsystem (NpuManager) is
-covered in its own chapter (Chapter 53); this section stays focused on NNAPI,
-the long-standing C-level accelerator path that today's native ML workloads
-still target.
-
-**Source tree:**
+**源码树：**
 
 ```
 packages/modules/NeuralNetworks/          (104 MB)
@@ -2891,7 +2277,7 @@ packages/modules/NeuralNetworks/          (104 MB)
     shim_and_sl/                          -- Support library / shim
 ```
 
-### 51.5.1 Architecture
+### 51.5.1 架构
 
 ```mermaid
 graph TB
@@ -2936,11 +2322,9 @@ graph TB
     IDEV --> NPU
 ```
 
-### 51.5.2 The C API
+### 51.5.2 C API
 
-The public API is a C interface defined in `NeuralNetworks.h`. The
-implementation in `NeuralNetworks.cpp` validates parameters and delegates to
-C++ builder classes:
+公共 API 是在 `NeuralNetworks.h` 中定义的 C 接口。`NeuralNetworks.cpp` 中的实现会验证参数并委托给 C++ 构建器类：
 
 ```cpp
 // packages/modules/NeuralNetworks/runtime/NeuralNetworks.cpp
@@ -2950,7 +2334,7 @@ C++ builder classes:
 // that implements the functionality.
 ```
 
-Key data types verified at compile time:
+编译时验证的关键数据类型：
 
 ```cpp
 static_assert(ANEURALNETWORKS_FLOAT32 == 0, "...");
@@ -2961,9 +2345,9 @@ static_assert(ANEURALNETWORKS_TENSOR_INT32 == 4, "...");
 static_assert(ANEURALNETWORKS_TENSOR_QUANT8_ASYMM == 5, "...");
 ```
 
-### 51.5.3 The Runtime Pipeline
+### 51.5.3 运行时管线
 
-The NNAPI execution pipeline has four stages:
+NNAPI 执行管线包含四个阶段：
 
 ```mermaid
 graph LR
@@ -2977,22 +2361,17 @@ graph LR
     D2["ANeuralNetworksExecution_getOutput*()"] --> D
 ```
 
-1. **Model Definition** -- Build a computation graph with operands and
-   operations. Each operation maps to a standardized neural network operator
-   (convolution, pooling, activation, etc.).
+1. **模型定义** —— 构建包含操作数和操作的计算图。每个操作都映射到标准化的神经网络算子（卷积、池化、激活等）。
 
-2. **Compilation** -- The `CompilationBuilder` selects devices, partitions the
-   model across multiple accelerators if beneficial, and generates
-   device-specific code.
+2. **编译** —— `CompilationBuilder` 选择设备，若有需要则跨多个加速器对模型进行分区，并生成设备特定的代码。
 
-3. **Execution** -- The `ExecutionBuilder` dispatches work to devices. Can be
-   synchronous, asynchronous, or fenced.
+3. **执行** —— `ExecutionBuilder` 将工作分派给设备。可同步、异步或带围栏执行。
 
-4. **Result Retrieval** -- Output tensors are read from shared memory buffers.
+4. **结果提取** —— 从共享内存缓冲区读取输出张量。
 
-### 51.5.4 The HAL: IDevice
+### 51.5.4 HAL：IDevice
 
-The `IDevice` interface represents a hardware accelerator driver:
+`IDevice` 接口表示硬件加速器驱动程序：
 
 ```cpp
 // packages/modules/NeuralNetworks/common/types/include/nnapi/IDevice.h
@@ -3010,20 +2389,18 @@ class IDevice {
     ...
 ```
 
-Device types include:
+设备类型包括：
 
-| Type | Description |
-|------|-------------|
-| `DeviceType::CPU` | Reference CPU implementation |
-| `DeviceType::GPU` | Graphics processing unit |
-| `DeviceType::ACCELERATOR` | Dedicated ML accelerator (NPU/TPU) |
-| `DeviceType::OTHER` | Other hardware |
+| 类型 | 说明 |
+|------|------|
+| `DeviceType::CPU` | 参考 CPU 实现 |
+| `DeviceType::GPU` | 图形处理单元 |
+| `DeviceType::ACCELERATOR` | 专用机器学习加速器（NPU/TPU） |
+| `DeviceType::OTHER` | 其他硬件 |
 
-### 51.5.5 Multi-Device Partitioning
+### 51.5.5 多设备分区
 
-The `ExecutionPlan` handles model partitioning across multiple devices.
-If a model contains operations that different accelerators handle best,
-NNAPI can split the model:
+`ExecutionPlan` 处理跨多个设备的模型分区。如果模型包含不同加速器最适合处理的操作，NNAPI 可以拆分模型：
 
 ```mermaid
 graph TB
@@ -3044,11 +2421,9 @@ graph TB
     P1 -- "shared memory" --> P2
 ```
 
-### 51.5.6 Burst Execution
+### 51.5.6 突发执行
 
-The `BurstBuilder` creates a reusable execution context for repeated
-inferences with different input data but the same model. This amortizes
-compilation and setup costs:
+`BurstBuilder` 创建一个可重用的执行上下文，用于使用相同模型但不同输入数据进行重复推理。这分摊了编译和设置的代价：
 
 ```cpp
 // packages/modules/NeuralNetworks/runtime/Manager.h
@@ -3066,30 +2441,25 @@ class RuntimeExecution {
 };
 ```
 
-### 51.5.7 Vendor Extensions
+### 51.5.7 厂商扩展
 
-The `extensions/` directory allows vendors to define custom operations and
-data types beyond the standard NNAPI specification. Extensions use a
-namespaced identifier to avoid conflicts:
+`extensions/` 目录允许厂商定义超出标准 NNAPI 规范的自定义操作和数据类型。扩展使用带命名空间的标识符以避免冲突：
 
 ```
 vendor.google.custom_op = 0x0001
 ```
 
-### 51.5.8 Support Library and Shim
+### 51.5.8 支持库与 Shim
 
-The `shim_and_sl/` directory provides:
+`shim_and_sl/` 目录提供：
 
-- **Support Library (SL):** A standalone library that apps can bundle for
-  consistent NNAPI behavior across Android versions.
+- **支持库（SL）：** 一个独立库，应用可将其捆绑以在 Android 版本之间获得一致的 NNAPI 行为。
 
-- **Shim:** Bridges between AIDL and HIDL HAL versions for backward
-  compatibility.
+- **Shim：** 在 AIDL 和 HIDL HAL 版本之间桥接，以实现向后兼容。
 
-### 51.5.9 The RuntimePreparedModel Abstraction
+### 51.5.9 RuntimePreparedModel 抽象
 
-The `RuntimePreparedModel` provides a unified interface for both hardware
-accelerated and CPU-based execution:
+`RuntimePreparedModel` 为硬件加速和基于 CPU 的执行提供了一个统一接口：
 
 ```cpp
 // packages/modules/NeuralNetworks/runtime/Manager.h
@@ -3121,15 +2491,15 @@ class RuntimePreparedModel {
             const std::vector<TokenValuePair>& metaData) const = 0;
 ```
 
-The `executeFenced` variant supports:
+`executeFenced` 变体支持：
 
-- **Wait-for fences**: Synchronize with other GPU/DSP work
-- **Timeout after fence**: Set a deadline relative to fence signaling
-- **Timing measurement**: Optionally collect execution timing
+- **等待围栏**：与其他 GPU/DSP 工作同步
+- **围栏后超时**：相对于围栏信号设置截止时间
+- **耗时测量**：可选地收集执行时间
 
-### 51.5.10 NNAPI Data Types
+### 51.5.10 NNAPI 数据类型
 
-The C API defines a rich set of tensor and scalar types:
+C API 定义了一组丰富的张量和标量类型：
 
 ```cpp
 // packages/modules/NeuralNetworks/runtime/NeuralNetworks.cpp
@@ -3150,12 +2520,11 @@ static_assert(ANEURALNETWORKS_TENSOR_QUANT16_ASYMM == 12);
 static_assert(ANEURALNETWORKS_TENSOR_QUANT8_SYMM == 13);
 ```
 
-The `static_assert` checks guarantee ABI stability -- if any constant changes,
-compilation fails.
+`static_assert` 检查保证了 ABI 稳定性——如果任何常量发生变化，编译将失败。
 
-### 51.5.11 Device Discovery
+### 51.5.11 设备发现
 
-The `Manager` class discovers available accelerators at runtime:
+`Manager` 类在运行时发现可用的加速器：
 
 ```mermaid
 graph TB
@@ -3167,17 +2536,16 @@ graph TB
     REG --> CPU_DEV["CPU Reference<br/>(built-in)"]
 ```
 
-The Manager:
+Manager 会：
 
-1. Queries the `IDevice` service manager for registered accelerators
-2. Reads their capabilities (supported operations, performance info)
-3. Maintains a device list for model compilation and execution
-4. Falls back to the CPU reference implementation if no accelerators match
+1. 查询 `IDevice` 服务管理器以获取已注册的加速器
+2. 读取其能力（支持的操作、性能信息）
+3. 维护一个设备列表，用于模型编译和执行
+4. 如果没有加速器匹配，则回退到 CPU 参考实现
 
-### 51.5.12 Memory Management
+### 51.5.12 内存管理
 
-NNAPI uses shared memory for zero-copy data transfer between the app and
-accelerators:
+NNAPI 使用共享内存在应用和加速器之间实现零拷贝数据传输：
 
 ```mermaid
 graph LR
@@ -3185,32 +2553,30 @@ graph LR
     SHARED --> ACCEL["Accelerator<br/>DMA"]
 ```
 
-The `RuntimeMemory` class manages memory pools:
+`RuntimeMemory` 类管理内存池：
 
-- **AHardwareBuffer**: For GPU-accessible memory
-- **Ashmem**: For CPU-to-accelerator sharing
-- **Ion/DMA-buf**: For direct hardware DMA access
+- **AHardwareBuffer**：用于 GPU 可访问的内存
+- **Ashmem**：用于 CPU 到加速器的共享
+- **Ion/DMA-buf**：用于直接硬件 DMA 访问
 
-### 51.5.13 NNAPI Feature Levels
+### 51.5.13 NNAPI 功能级别
 
-NNAPI has evolved through several feature levels, each adding new operations
-and capabilities:
+NNAPI 经历了多个功能级别的演进，每个级别都增加了新的操作和能力：
 
-| Feature Level | Android Version | Key Additions |
-|---------------|-----------------|---------------|
-| 1 | 8.1 (API 27) | Basic ops: Conv2D, MaxPool, ReLU |
-| 2 | 9 (API 28) | BatchNorm, LSTM, more quantized ops |
-| 3 | 10 (API 29) | Control flow (IF, WHILE), fenced execution |
-| 4 | 11 (API 30) | Quality of service, model priority |
-| 5 | 12 (API 31) | Signed 8-bit quantization |
-| 6 | 13 (API 33) | AIDL HAL interface |
-| 7 | 14 (API 34) | Vendor extensions |
-| 8 | 15 (API 35) | Flatbuffer model format |
+| 功能级别 | Android 版本 | 主要新增内容 |
+|---------|-------------|------------|
+| 1 | 8.1（API 27） | 基础操作：Conv2D、MaxPool、ReLU |
+| 2 | 9（API 28） | BatchNorm、LSTM、更多量化操作 |
+| 3 | 10（API 29） | 控制流（IF、WHILE）、围栏执行 |
+| 4 | 11（API 30） | 服务质量、模型优先级 |
+| 5 | 12（API 31） | 有符号 8 位量化 |
+| 6 | 13（API 33） | AIDL HAL 接口 |
+| 7 | 14（API 34） | 厂商扩展 |
+| 8 | 15（API 35） | FlatBuffer 模型格式 |
 
-### 51.5.14 Telemetry
+### 51.5.14 遥测
 
-The runtime includes a `Telemetry` module that collects anonymized performance
-metrics:
+运行时包含一个 `Telemetry` 模块，用于收集匿名化性能指标：
 
 ```cpp
 // packages/modules/NeuralNetworks/runtime/NeuralNetworks.cpp
@@ -3218,17 +2584,17 @@ metrics:
 #include "Telemetry.h"
 ```
 
-Metrics include:
+指标包括：
 
-- Compilation time per device
-- Execution latency
-- Error rates
-- Device selection outcomes
-- Memory allocation patterns
+- 每个设备的编译时间
+- 执行延迟
+- 错误率
+- 设备选择结果
+- 内存分配模式
 
-### 51.5.15 The NNAPI C API Lifecycle
+### 51.5.15 NNAPI C API 生命周期
 
-A complete NNAPI workflow involves these API calls in order:
+一个完整的 NNAPI 工作流程包括按顺序执行以下 API 调用：
 
 ```mermaid
 graph TD
@@ -3250,7 +2616,7 @@ graph TD
     P --> Q["ANeuralNetworksModel_free()"]
 ```
 
-### 51.5.16 Compilation Preferences
+### 51.5.16 编译偏好
 
 ```c
 // ANeuralNetworksCompilation_setPreference() options:
@@ -3259,122 +2625,112 @@ ANEURALNETWORKS_PREFER_FAST_SINGLE_ANSWER  // Minimum latency
 ANEURALNETWORKS_PREFER_SUSTAINED_SPEED    // Sustained throughput
 ```
 
-These preferences guide device selection:
+这些偏好会指导设备选择：
 
-- `LOW_POWER` may prefer a DSP over a GPU
-- `FAST_SINGLE_ANSWER` may prefer GPU with highest peak performance
-- `SUSTAINED_SPEED` may prefer a device with thermal headroom
+- `LOW_POWER` 可能优先使用 DSP 而非 GPU
+- `FAST_SINGLE_ANSWER` 可能优先使用峰值性能最高的 GPU
+- `SUSTAINED_SPEED` 可能优先使用热余量充足的设备
 
-### 51.5.17 Error Handling
+### 51.5.17 错误处理
 
-NNAPI uses integer error codes for all operations:
+NNAPI 对所有操作使用整数错误码：
 
-| Code | Name | Meaning |
-|------|------|---------|
-| 0 | `ANEURALNETWORKS_NO_ERROR` | Success |
-| 1 | `ANEURALNETWORKS_OUT_OF_MEMORY` | Memory allocation failed |
-| 2 | `ANEURALNETWORKS_INCOMPLETE` | Operation not yet completed |
-| 3 | `ANEURALNETWORKS_UNEXPECTED_NULL` | Null pointer where non-null expected |
-| 4 | `ANEURALNETWORKS_BAD_DATA` | Invalid model or data |
-| 5 | `ANEURALNETWORKS_OP_FAILED` | Hardware execution failure |
-| 6 | `ANEURALNETWORKS_BAD_STATE` | Invalid state for this operation |
-| 7 | `ANEURALNETWORKS_UNMAPPABLE` | Cannot map to this device |
-| 8 | `ANEURALNETWORKS_OUTPUT_INSUFFICIENT_SIZE` | Output buffer too small |
-| 9 | `ANEURALNETWORKS_UNAVAILABLE_DEVICE` | Device unavailable |
-| 10 | `ANEURALNETWORKS_MISSED_DEADLINE_TRANSIENT` | Temporary deadline miss |
-| 11 | `ANEURALNETWORKS_MISSED_DEADLINE_PERSISTENT` | Persistent deadline miss |
-| 12 | `ANEURALNETWORKS_RESOURCE_EXHAUSTED_TRANSIENT` | Temporary resource exhaustion |
-| 13 | `ANEURALNETWORKS_RESOURCE_EXHAUSTED_PERSISTENT` | Persistent resource exhaustion |
-| 14 | `ANEURALNETWORKS_DEAD_OBJECT` | Driver process died |
+| 错误码 | 名称 | 含义 |
+|------|------|------|
+| 0 | `ANEURALNETWORKS_NO_ERROR` | 成功 |
+| 1 | `ANEURALNETWORKS_OUT_OF_MEMORY` | 内存分配失败 |
+| 2 | `ANEURALNETWORKS_INCOMPLETE` | 操作尚未完成 |
+| 3 | `ANEURALNETWORKS_UNEXPECTED_NULL` | 期望非空却遇到空指针 |
+| 4 | `ANEURALNETWORKS_BAD_DATA` | 无效的模型或数据 |
+| 5 | `ANEURALNETWORKS_OP_FAILED` | 硬件执行失败 |
+| 6 | `ANEURALNETWORKS_BAD_STATE` | 该操作的状态无效 |
+| 7 | `ANEURALNETWORKS_UNMAPPABLE` | 无法映射到该设备 |
+| 8 | `ANEURALNETWORKS_OUTPUT_INSUFFICIENT_SIZE` | 输出缓冲区过小 |
+| 9 | `ANEURALNETWORKS_UNAVAILABLE_DEVICE` | 设备不可用 |
+| 10 | `ANEURALNETWORKS_MISSED_DEADLINE_TRANSIENT` | 临时性截止时间错过 |
+| 11 | `ANEURALNETWORKS_MISSED_DEADLINE_PERSISTENT` | 持续性截止时间错过 |
+| 12 | `ANEURALNETWORKS_RESOURCE_EXHAUSTED_TRANSIENT` | 临时性资源耗尽 |
+| 13 | `ANEURALNETWORKS_RESOURCE_EXHAUSTED_PERSISTENT` | 持续性资源耗尽 |
+| 14 | `ANEURALNETWORKS_DEAD_OBJECT` | 驱动程序进程死亡 |
 
-### 51.5.18 Supported Operations
+### 51.5.18 支持的操作
 
-NNAPI supports over 100 neural network operations including:
+NNAPI 支持超过 100 种神经网络操作，包括：
 
-**Activation functions:**
+**激活函数：**
 
-- RELU, RELU1, RELU6
-- LOGISTIC (sigmoid)
+- RELU、RELU1、RELU6
+- LOGISTIC（sigmoid）
 - TANH
-- ELU, HARD_SWISH
+- ELU、HARD_SWISH
 
-**Convolution:**
+**卷积：**
 
-- CONV_2D, DEPTHWISE_CONV_2D
+- CONV_2D、DEPTHWISE_CONV_2D
 - TRANSPOSE_CONV_2D
 - GROUPED_CONV_2D
 
-**Pooling:**
+**池化：**
 
-- AVERAGE_POOL_2D, MAX_POOL_2D
+- AVERAGE_POOL_2D、MAX_POOL_2D
 - L2_POOL_2D
 
-**Normalization:**
+**归一化：**
 
 - BATCH_NORMALIZATION
 - L2_NORMALIZATION
 - LOCAL_RESPONSE_NORMALIZATION
 - INSTANCE_NORMALIZATION
 
-**Recurrent:**
+**循环：**
 
-- LSTM, UNIDIRECTIONAL_SEQUENCE_LSTM
+- LSTM、UNIDIRECTIONAL_SEQUENCE_LSTM
 - BIDIRECTIONAL_SEQUENCE_LSTM
 - UNIDIRECTIONAL_SEQUENCE_RNN
 - BIDIRECTIONAL_SEQUENCE_RNN
 
-**Element-wise:**
+**逐元素：**
 
-- ADD, SUB, MUL, DIV
-- FLOOR, CEIL, ABS, NEG
-- POW, SQRT, RSQRT, EXP, LOG
-- SIN, MINIMUM, MAXIMUM
-- LESS, LESS_EQUAL, EQUAL, NOT_EQUAL
+- ADD、SUB、MUL、DIV
+- FLOOR、CEIL、ABS、NEG
+- POW、SQRT、RSQRT、EXP、LOG
+- SIN、MINIMUM、MAXIMUM
+- LESS、LESS_EQUAL、EQUAL、NOT_EQUAL
 
-**Shape manipulation:**
+**形状操作：**
 
-- RESHAPE, SQUEEZE, EXPAND_DIMS
-- CONCATENATION, SPLIT
-- TRANSPOSE, GATHER, SELECT
-- SLICE, STRIDED_SLICE, PAD
-- TILE, REVERSE, BATCH_TO_SPACE_ND
+- RESHAPE、SQUEEZE、EXPAND_DIMS
+- CONCATENATION、SPLIT
+- TRANSPOSE、GATHER、SELECT
+- SLICE、STRIDED_SLICE、PAD
+- TILE、REVERSE、BATCH_TO_SPACE_ND
 
-**Control flow:**
+**控制流：**
 
-- IF, WHILE (added in Feature Level 3)
+- IF、WHILE（在功能级别 3 中新增）
 
-### 51.5.19 Module Delivery and Updates
+### 51.5.19 模块交付与更新
 
-NNAPI is delivered as part of the NeuralNetworks Mainline module
-(`com.android.neuralnetworks`), which allows:
+NNAPI 作为 NeuralNetworks Mainline 模块（`com.android.neuralnetworks`）的一部分交付，这允许：
 
-- Security patches without full OS update
-- New operation support for existing devices
-- Bug fixes independent of OEM update cycles
-- Consistent behavior across devices
+- 无需完整系统更新即可进行安全补丁
+- 为现有设备提供新的操作支持
+- 独立于 OEM 更新周期的错误修复
+- 跨设备的一致行为
 
-The module is built from:
+该模块构建自：
 ```
 packages/modules/NeuralNetworks/apex/
 ```
 
 ---
+## 51.6 设备端个性化（OnDevicePersonalization）与联合学习（Federated Learning）
 
-## 51.6 OnDevicePersonalization and Federated Learning
+设备端个性化（OnDevicePersonalization，ODP）Mainline 模块提供了隐私保护机器学习的基础设施，能够将原始数据保留在设备上，同时生成有用的聚合模型。
 
-The OnDevicePersonalization (ODP) Mainline module provides infrastructure for
-privacy-preserving machine learning that keeps raw data on-device while
-producing useful aggregate models.
+> **Android 17 状态：弃用。** ODP 公开 API 接口现在已通过新的 `odp_depreciation_enabled` 标志（`packages/modules/OnDevicePersonalization/flags/ondevicepersonalization_flags.aconfig:78`）标记为 `@Deprecated`。以下模块和架构仍然随系统发布，但新代码不应再针对 ODP 接口；平台目前投入的代理/设备端推理方向是设备端智能（OnDeviceIntelligence）与内容安全（ContentSafety）系列（51.4、51.15）。以下内容记录的是当前机制的现状，并已考虑到该弃用状态。
 
-> **Android 17 status: deprecation.** The ODP public API surface is now marked
-> `@Deprecated` behind the new `odp_depreciation_enabled` flag
-> (`packages/modules/OnDevicePersonalization/flags/ondevicepersonalization_flags.aconfig:78`).
-> The module and the architecture below still ship, but new code should not target the ODP
-> APIs; the agentic/on-device-inference direction the platform is investing in is the
-> OnDeviceIntelligence + ContentSafety family (51.4, 51.15). The section below documents the
-> mechanism as it stands, with that deprecation in mind.
-
-**Source tree:**
+**源码树：**
 
 ```
 packages/modules/OnDevicePersonalization/     (642 files)
@@ -3392,7 +2748,7 @@ packages/modules/OnDevicePersonalization/     (642 files)
     samples/                                  -- Sample implementations
 ```
 
-### 51.6.1 Architecture
+### 51.6.1 架构
 
 ```mermaid
 graph TB
@@ -3426,10 +2782,9 @@ graph TB
     FC_SERVER -- "global model<br/>updates" --> FC_SCHED
 ```
 
-### 51.6.2 Federated Learning Concepts
+### 51.6.2 联合学习概念
 
-Federated learning trains a shared model across many devices without
-centralizing the training data:
+联合学习在多个设备上训练共享模型，而无需集中训练数据：
 
 ```mermaid
 sequenceDiagram
@@ -3454,9 +2809,9 @@ sequenceDiagram
     Server->>Device1: Send global model v2
 ```
 
-### 51.6.3 IsolatedTrainingService
+### 51.6.3 隔离训练服务（IsolatedTrainingService）
 
-The actual TFLite training runs in an isolated process:
+实际的 TFLite 训练在隔离进程中运行：
 
 ```java
 // packages/modules/OnDevicePersonalization/federatedcompute/
@@ -3477,14 +2832,11 @@ public class IsolatedTrainingService extends Service {
 }
 ```
 
-The `IsolatedTrainingServiceImpl` loads the TFLite runtime and executes
-training rounds. Training data is provided through an `ExampleStore`
-abstraction that iterates over the device's local examples without exposing
-raw data to the network-connected scheduling process.
+`IsolatedTrainingServiceImpl` 加载 TFLite 运行时并执行训练轮次。训练数据通过 `ExampleStore` 抽象提供，该抽象遍历设备本地的示例，而不会将原始数据暴露给网络连接的调度进程。
 
-### 51.6.4 Example Store
+### 51.6.4 示例存储（Example Store）
 
-The example store provides training data to the isolated process:
+示例存储向隔离进程提供训练数据：
 
 ```
 federatedcompute/src/.../examplestore/
@@ -3494,36 +2846,33 @@ federatedcompute/src/.../examplestore/
     ExampleStoreServiceProvider.java  -- Service binding
 ```
 
-### 51.6.5 Scheduling and Conditions
+### 51.6.5 调度与条件
 
-Federated compute jobs are scheduled through Android's `JobScheduler`
-with conditions that protect user experience:
+联合计算任务通过 Android 的 `JobScheduler` 调度，并附加保护用户体验的条件：
 
 ```
 federatedcompute/src/.../scheduling/
     FederatedComputeJobManager.java
 ```
 
-Training runs only when the device is:
+仅当设备满足以下条件时才运行训练：
 
-- Charging (or above a battery threshold)
-- Connected to unmetered network (Wi-Fi)
-- Idle
+- 正在充电（或电量高于阈值）
+- 连接非计费网络（Wi-Fi）
+- 处于空闲状态
 
-These conditions are tracked by `BatteryInfo` and `NetworkStats` in the
-`common/` package.
+这些条件由 `common/` 包中的 `BatteryInfo` 和 `NetworkStats` 跟踪。
 
-### 51.6.6 Privacy Protections
+### 51.6.6 隐私保护
 
-The federated compute protocol applies multiple privacy layers:
+联合计算协议应用了多个隐私层：
 
-1. **Isolated process**: Training data never leaves the isolated process
-2. **Secure aggregation**: Individual updates are encrypted before sending
-3. **Differential privacy**: Noise is added to gradient updates
-4. **Minimum cohort size**: Updates are only accepted from groups above
-   a threshold, preventing single-device fingerprinting
+1. **隔离进程**：训练数据永远不会离开隔离进程
+2. **安全聚合**：单个更新在发送前会被加密
+3. **差分隐私**：在梯度更新中添加噪声
+4. **最小群体规模**：仅接受来自超过阈值的群体的更新，防止单设备指纹识别
 
-### 51.6.7 Federated Compute Module Structure
+### 51.6.7 联合计算模块结构
 
 ```
 packages/modules/OnDevicePersonalization/federatedcompute/
@@ -3549,9 +2898,9 @@ packages/modules/OnDevicePersonalization/federatedcompute/
             TrainingResult.java                   -- Training outcome
 ```
 
-### 51.6.8 Training Protocol
+### 51.6.8 训练协议
 
-The federated training protocol follows these steps on each device:
+联合训练协议在每个设备上遵循以下步骤：
 
 ```mermaid
 graph TB
@@ -3569,9 +2918,9 @@ graph TB
     K --> L["New global model<br/>available"]
 ```
 
-### 51.6.9 Example Store Architecture
+### 51.6.9 示例存储架构
 
-The example store provides a clean abstraction for training data:
+示例存储为训练数据提供了清晰的抽象：
 
 ```mermaid
 graph TB
@@ -3595,37 +2944,31 @@ graph TB
     FEI --> TF
 ```
 
-The `ExampleConsumptionRecorder` tracks which training examples have been
-used, preventing over-representation of frequently available data.
+`ExampleConsumptionRecorder` 跟踪哪些训练示例已被使用，防止频繁可用的数据被过度表示。
 
-### 51.6.10 Plugin Architecture
+### 51.6.10 插件架构
 
-OEMs can extend ODP through the plugin library:
+OEM 厂商可以通过插件库扩展 ODP：
 
 ```
 packages/modules/OnDevicePersonalization/pluginlib/
 ```
 
-Plugins allow OEMs to:
+插件允许 OEM 厂商：
 
-- Provide custom example stores
-- Implement device-specific training optimizations
-- Add custom metrics collection
-- Define custom scheduling policies
+- 提供自定义的示例存储
+- 实现设备特定的训练优化
+- 添加自定义指标收集
+- 定义自定义调度策略
 
 ---
+## 51.7 内容捕获与智能（Content Capture and Intelligence）
 
-## 51.7 Content Capture and Intelligence
-
-Three framework services work together to capture UI state, classify text
-entities, and predict app usage. These services form the "passive
-intelligence" layer that powers features like Smart Linkify, Smart Copy,
-and app usage predictions.
+三个框架服务协同工作，以捕获用户界面状态、对文本实体进行分类并预测应用使用情况。这些服务构成了"被动智能（passive intelligence）"层，为 Smart Linkify、Smart Copy 和应用使用预测等功能提供支持。
 
 ### 51.7.1 ContentCaptureManager
 
-The Content Capture subsystem silently captures the structure and content of
-activities as the user interacts with them:
+内容捕获子系统在用户与应用交互时，静默捕获活动的结构与内容：
 
 ```java
 // frameworks/base/core/java/android/view/contentcapture/ContentCaptureManager.java
@@ -3634,27 +2977,24 @@ activities as the user interacts with them:
 public final class ContentCaptureManager {
 ```
 
-**Source:**
+**源码：**
 `frameworks/base/core/java/android/view/contentcapture/ContentCaptureManager.java`
-(1221 lines)
+（1221 行）
 
-From the Javadoc:
+来自 Javadoc：
 
-> Content capture provides real-time, continuous capture of application
-> activity, display and events to an intelligence service that is provided by
-> the Android system. The intelligence service then uses that info to mediate
-> and speed user journey through different apps.
+> 内容捕获（Content capture）提供对应用活动、显示和事件的实时连续捕获，并将其提供给由 Android 系统提供的智能服务（intelligence service）。该智能服务随后利用这些信息来协调并加速用户在不同应用间的旅程。
 
-**Design principles:**
+**设计原则：**
 
-| Concern | Mechanism |
+| 关注点 | 机制 |
 |---------|-----------|
-| **Privacy** | Intelligence service is a trusted system component; cannot be changed by user; data used only for on-device ML; enforced by process isolation and CDD |
-| **Performance** | Only enabled for allowlisted apps/activities; events are buffered and sent in batches |
+| **隐私** | 智能服务是受信任的系统组件；用户无法更改；数据仅用于设备端机器学习；通过进程隔离和CDD（Compatibility Definition Document，兼容性定义文档）强制执行 |
+| **性能** | 仅对列入白名单的应用/活动启用；事件被缓冲并批量发送 |
 
 ### 51.7.2 ContentCaptureService
 
-The service side receives captured content:
+服务端接收捕获的内容：
 
 ```
 frameworks/base/core/java/android/service/contentcapture/
@@ -3684,22 +3024,22 @@ sequenceDiagram
 
 ### 51.7.3 TextClassifierService
 
-The `TextClassifierService` provides entity classification for text:
+`TextClassifierService` 提供文本的实体分类：
 
 ```
 frameworks/base/core/java/android/service/textclassifier/
     TextClassifierService.java          (513 lines)
 ```
 
-Capabilities:
+能力：
 
-| API | Function |
+| API | 功能 |
 |-----|----------|
-| `onSuggestSelection()` | Expand a text selection to cover a complete entity |
-| `onClassifyText()` | Classify selected text (phone, email, address, etc.) |
-| `onGenerateLinks()` | Generate clickable links for entities in text |
-| `onDetectLanguage()` | Detect the language of a text span |
-| `onSuggestConversationActions()` | Suggest actions for conversation messages |
+| `onSuggestSelection()` | 扩展文本选择以覆盖完整实体 |
+| `onClassifyText()` | 对选中的文本进行分类（电话、邮箱、地址等） |
+| `onGenerateLinks()` | 为文本中的实体生成可点击链接 |
+| `onDetectLanguage()` | 检测一段文本的语言 |
+| `onSuggestConversationActions()` | 为对话消息建议操作 |
 
 ```mermaid
 graph LR
@@ -3715,7 +3055,7 @@ graph LR
 
 ### 51.7.4 AppPredictionManager
 
-The App Prediction service predicts which apps the user will use next:
+应用预测服务预测用户接下来会使用哪些应用：
 
 ```java
 // frameworks/base/core/java/android/app/prediction/AppPredictionManager.java
@@ -3729,11 +3069,9 @@ public final class AppPredictionManager {
 }
 ```
 
-The `AppPredictor` provides ranked lists of apps based on context (time of
-day, location, recent usage patterns). Launchers use this to order the app
-drawer and populate suggestions.
+`AppPredictor` 基于上下文（时间、位置、近期使用模式）提供排名列表。启动器（Launcher）利用这些信息来排序应用抽屉并填充建议。
 
-### 51.7.5 TextClassifierService Manifest and Interface
+### 51.7.5 TextClassifierService 清单与接口
 
 ```java
 // frameworks/base/core/java/android/service/textclassifier/TextClassifierService.java
@@ -3744,7 +3082,7 @@ public abstract class TextClassifierService extends Service {
             "android.service.textclassifier.TextClassifierService";
 ```
 
-Manifest registration:
+清单注册：
 
 ```xml
 <service android:name=".YourTextClassifierService"
@@ -3755,11 +3093,9 @@ Manifest registration:
 </service>
 ```
 
-The system's default implementation is configured via
-`config_defaultTextClassifierPackage`. If unset, a local
-`TextClassifierImpl` runs in the calling app's process.
+系统的默认实现通过 `config_defaultTextClassifierPackage` 配置。如果未设置，则会在调用应用的进程中运行本地的 `TextClassifierImpl`。
 
-### 51.7.6 Text Classification Flow
+### 51.7.6 文本分类流程
 
 ```mermaid
 sequenceDiagram
@@ -3777,16 +3113,16 @@ sequenceDiagram
     TCManager-->>App: TextClassification (entities, actions, confidence)
 ```
 
-The `TextClassification` result includes:
+`TextClassification` 结果包含：
 
-- Entity type (phone, email, address, URL, datetime, flight number)
-- Confidence score
-- Suggested `RemoteAction` objects for each entity
-- Language detection results
+- 实体类型（电话、邮箱、地址、URL、日期时间、航班号）
+- 置信度分数
+- 为每个实体建议的 `RemoteAction` 对象
+- 语言检测结果
 
-### 51.7.7 Content Capture Event Batching
+### 51.7.7 内容捕获事件批处理
 
-The Content Capture system optimizes for performance through event batching:
+内容捕获系统通过事件批处理优化性能：
 
 ```mermaid
 graph LR
@@ -3798,23 +3134,22 @@ graph LR
     F --> G["ContentCaptureService"]
 ```
 
-Events are buffered per `ContentCaptureSession` and flushed:
+事件在每个 `ContentCaptureSession` 中缓冲，并在以下情况下刷新：
 
-- When the buffer reaches capacity
-- When a timeout expires
-- When the session ends
-- When the activity pauses or stops
+- 缓冲区达到容量
+- 超时时间到期
+- 会话结束
+- 活动暂停或停止
 
-`FlushMetrics` provides statistics about the batching:
+`FlushMetrics` 提供有关批处理的统计信息：
 
 ```
 frameworks/base/core/java/android/service/contentcapture/FlushMetrics.java
 ```
 
-### 51.7.8 Content Capture and Data Sharing
+### 51.7.8 内容捕获与数据共享
 
-The `DataShareCallback` and `DataShareReadAdapter` support sharing captured
-content with external analytics while preserving privacy:
+`DataShareCallback` 和 `DataShareReadAdapter` 支持在保护隐私的同时，与外部分析工具共享捕获的内容：
 
 ```
 frameworks/base/core/java/android/service/contentcapture/
@@ -3824,13 +3159,11 @@ frameworks/base/core/java/android/service/contentcapture/
     IDataShareReadAdapter.aidl
 ```
 
-Data sharing uses file descriptors and pipe-based transfer to avoid copying
-sensitive content through shared memory.
+数据共享使用文件描述符和基于管道的传输，以避免通过共享内存复制敏感内容。
 
-### 51.7.9 Content Protection
+### 51.7.9 内容保护
 
-A separate `IContentProtectionService` interface supports content protection
-use cases (detecting and redacting sensitive content):
+一个独立的 `IContentProtectionService` 接口支持内容保护用例（检测并脱敏敏感内容）：
 
 ```
 frameworks/base/core/java/android/service/contentcapture/
@@ -3838,9 +3171,9 @@ frameworks/base/core/java/android/service/contentcapture/
     IContentProtectionAllowlistCallback.aidl
 ```
 
-### 51.7.10 The Intelligence Pipeline
+### 51.7.10 智能管道
 
-These three services form a coherent pipeline:
+这三个服务形成了一个连贯的管道：
 
 ```mermaid
 graph TB
@@ -3875,9 +3208,9 @@ graph TB
     RANKING --> SHARE
 ```
 
-### 51.7.11 AppPrediction Context
+### 51.7.11 AppPredictionContext
 
-The `AppPredictionContext` configures what kind of predictions are requested:
+`AppPredictionContext` 配置需要哪种类型的预测：
 
 ```java
 // frameworks/base/core/java/android/app/prediction/AppPredictionManager.java
@@ -3892,16 +3225,16 @@ public final class AppPredictionManager {
 }
 ```
 
-The prediction context specifies:
+预测上下文指定：
 
-- **UI surface**: Where predictions will be displayed (launcher, share sheet)
-- **Prediction count**: How many predictions to return
-- **Package name**: The app requesting predictions
-- **Extras**: Additional context-specific parameters
+- **UI 表面**：预测结果显示的位置（启动器、分享面板）
+- **预测数量**：返回的预测数量
+- **包名**：请求预测的应用
+- **附加参数**：额外的上下文特定参数
 
-### 51.7.12 Privacy Architecture for Intelligence Services
+### 51.7.12 智能服务的隐私架构
 
-All three services share a common privacy model:
+所有三个服务共享一个通用的隐私模型：
 
 ```mermaid
 graph TB
@@ -3920,22 +3253,19 @@ graph TB
     E --> F
 ```
 
-The CDD (Compatibility Definition Document) requires that:
+CDD（Compatibility Definition Document，兼容性定义文档）要求：
 
-- The intelligence service cannot transmit captured data off-device
-- The service must respect user's privacy settings
-- The service must be declared by the device manufacturer
-- Third-party apps cannot replace the intelligence service
+- 智能服务不能将捕获的数据传输到设备之外
+- 服务必须尊重用户的隐私设置
+- 服务必须由设备制造商声明
+- 第三方应用不能替换智能服务
 
 ---
-
 ## 51.8 AppSearch
 
-AppSearch is AOSP's on-device full-text search engine, delivered as a Mainline
-module. It underpins the AppFunctions discovery mechanism and provides
-structured data indexing for any app.
+AppSearch 是 AOSP 的设备端全文检索引擎，以 Mainline 模块形式交付。它支撑 AppFunctions 发现机制，并为任何应用提供结构化数据索引。
 
-**Source tree:**
+**源码目录：**
 
 ```
 packages/modules/AppSearch/
@@ -3952,7 +3282,7 @@ packages/modules/AppSearch/
             AppSearchImpl.java               -- Local storage engine
 ```
 
-### 51.8.1 Architecture
+### 51.8.1 架构
 
 ```mermaid
 graph TB
@@ -3978,9 +3308,9 @@ graph TB
     IMPL --> SCHEMA
 ```
 
-### 51.8.2 Core Concepts
+### 51.8.2 核心概念
 
-From the `AppSearchManager` Javadoc:
+摘自 `AppSearchManager` Javadoc：
 
 ```java
 // packages/modules/AppSearch/framework/java/android/app/appsearch/AppSearchManager.java
@@ -3994,17 +3324,17 @@ From the `AppSearchManager` Javadoc:
 //   on System UI surfaces
 ```
 
-**Key abstractions:**
+**关键抽象概念：**
 
-| Concept | Description |
+| 概念 | 描述 |
 |---------|-------------|
-| **Database** | Isolated per-app search namespace, created via `SearchContext` |
-| **Schema** | Defines document types and their properties (like SQL DDL) |
-| **GenericDocument** | A document instance with namespace, ID, properties, and score |
-| **SearchSpec** | Query parameters: text query, filters, ranking strategy |
-| **Visibility** | Per-schema access control for cross-app search |
+| **数据库（Database）** | 按应用隔离的搜索命名空间，通过 `SearchContext` 创建 |
+| **模式（Schema）** | 定义文档类型及其属性（类似 SQL DDL） |
+| **通用文档（GenericDocument）** | 包含命名空间、ID、属性和评分的文档实例 |
+| **搜索规范（SearchSpec）** | 查询参数：文本查询、过滤器、排序策略 |
+| **可见性（Visibility）** | 用于跨应用搜索的按模式访问控制 |
 
-### 51.8.3 Schema Definition
+### 51.8.3 模式定义
 
 ```java
 AppSearchSchema emailSchemaType = new AppSearchSchema.Builder("Email")
@@ -4016,7 +3346,7 @@ AppSearchSchema emailSchemaType = new AppSearchSchema.Builder("Email")
 ).build();
 ```
 
-### 51.8.4 Document Indexing
+### 51.8.4 文档索引
 
 ```java
 GenericDocument email = new GenericDocument.Builder<>(NAMESPACE, ID, "Email")
@@ -4030,7 +3360,7 @@ PutDocumentsRequest request = new PutDocumentsRequest.Builder()
 session.put(request, executor, callback);
 ```
 
-### 51.8.5 Search
+### 51.8.5 搜索
 
 ```java
 SearchSpec spec = new SearchSpec.Builder()
@@ -4041,20 +3371,19 @@ SearchSpec spec = new SearchSpec.Builder()
 SearchResults results = session.search("important meeting", spec);
 ```
 
-### 51.8.6 The IcingSearchEngine
+### 51.8.6 IcingSearchEngine
 
-Under the hood, AppSearch is backed by the IcingSearchEngine, a C++ library
-that provides:
+底层上，AppSearch 由 IcingSearchEngine 提供支持，这是一个 C++ 库，提供：
 
-- Full-text indexing with BM25F scoring
-- Prefix matching
-- Namespace-based isolation
-- Integer and document-level indexing
-- Query syntax with boolean operators
+- 带有 BM25F 评分的全文索引
+- 前缀匹配
+- 基于命名空间的隔离
+- 整数级和文档级索引
+- 支持布尔运算符的查询语法
 
-### 51.8.7 Visibility and Access Control
+### 51.8.7 可见性与访问控制
 
-AppSearch enforces visibility at the schema level:
+AppSearch 在模式层面强制可见性：
 
 ```java
 SetSchemaRequest.Builder builder = new SetSchemaRequest.Builder();
@@ -4066,16 +3395,15 @@ builder.setSchemaTypeVisibilityForPackage(
 builder.setSchemaTypeDisplayedBySystem("Email", /* displayed= */ true);
 ```
 
-Three visibility levels:
+三种可见性级别：
 
-- **Package visibility**: Specific packages can read documents of a type
-- **System visibility**: System-designated querier can access for system UI
-- **Self-only**: Default, only the indexing app can query
+- **包可见性（Package visibility）**：特定包可以读取某类型的文档
+- **系统可见性（System visibility）**：系统指定的查询者可以访问以用于系统 UI
+- **仅自身（Self-only）**：默认情况，只有索引应用可以查询
 
-### 51.8.8 Global Search
+### 51.8.8 全局搜索
 
-Apps with the `READ_GLOBAL_APP_SEARCH_DATA` permission (typically system apps)
-can search across all packages' visible data:
+持有 `READ_GLOBAL_APP_SEARCH_DATA` 权限的应用（通常是系统应用）可以搜索所有包可见的数据：
 
 ```mermaid
 graph TB
@@ -4106,15 +3434,14 @@ graph TB
     VIS --> INDEX
 ```
 
-### 51.8.9 AppSearch and AppFunctions Integration
+### 51.8.9 AppSearch 与 AppFunctions 集成
 
-When AppFunctions indexes function metadata, it creates documents of type
-`AppFunctionStaticMetadata` in AppSearch. Agents discover functions by:
+当 AppFunctions 索引函数元数据时，会在 AppSearch 中创建类型为 `AppFunctionStaticMetadata` 的文档。代理通过以下步骤发现函数：
 
-1. Opening a global search session
-2. Querying for `AppFunctionStaticMetadata` documents
-3. Extracting `functionIdentifier` and schema information
-4. Using these to construct `ExecuteAppFunctionRequest`
+1. 打开全局搜索会话
+2. 查询 `AppFunctionStaticMetadata` 文档
+3. 提取 `functionIdentifier` 和模式信息
+4. 使用这些信息构造 `ExecuteAppFunctionRequest`
 
 ```mermaid
 sequenceDiagram
@@ -4128,21 +3455,21 @@ sequenceDiagram
     AFM-->>Agent: ExecuteAppFunctionResponse
 ```
 
-### 51.8.10 AppSearch Query Syntax
+### 51.8.10 AppSearch 查询语法
 
-AppSearch supports a rich query language:
+AppSearch 支持丰富的查询语言：
 
-| Feature | Example | Description |
+| 特性 | 示例 | 描述 |
 |---------|---------|-------------|
-| Full-text | `"important meeting"` | Match documents containing these terms |
-| Boolean AND | `term1 AND term2` | Both terms must match |
-| Boolean OR | `term1 OR term2` | Either term matches |
-| Negation | `NOT term` | Exclude documents with term |
-| Prefix | `meet*` | Prefix matching |
-| Property restrict | `subject:meeting` | Match in specific property |
-| Semantic search | `semanticSearch(...)` | Vector similarity search |
+| 全文 | `"important meeting"` | 匹配包含这些术语的文档 |
+| 布尔 AND | `term1 AND term2` | 两个术语必须匹配 |
+| 布尔 OR | `term1 OR term2` | 任一术语匹配 |
+| 否定 | `NOT term` | 排除包含该术语的文档 |
+| 前缀 | `meet*` | 前缀匹配 |
+| 属性限定 | `subject:meeting` | 在特定属性中匹配 |
+| 语义搜索 | `semanticSearch(...)` | 向量相似度搜索 |
 
-The AST (Abstract Syntax Tree) for queries is represented by node classes:
+查询的抽象语法树（AST）由节点类表示：
 
 ```
 packages/modules/AppSearch/framework/java/external/android/app/appsearch/ast/
@@ -4155,10 +3482,9 @@ packages/modules/AppSearch/framework/java/external/android/app/appsearch/ast/
     operators/PropertyRestrictNode.java
 ```
 
-### 51.8.11 GenericDocument Deep Dive
+### 51.8.11 GenericDocument 深入解析
 
-The `GenericDocument` is the foundational data type shared between AppSearch
-and AppFunctions:
+`GenericDocument` 是 AppSearch 与 AppFunctions 之间共享的基础数据类型：
 
 ```java
 // packages/modules/AppSearch/framework/java/external/android/app/appsearch/GenericDocument.java
@@ -4176,33 +3502,33 @@ GenericDocument doc = new GenericDocument.Builder<>(namespace, id, schemaType)
     .build();
 ```
 
-Properties support multiple cardinalities:
+属性支持多种基数：
 
-- `CARDINALITY_REQUIRED` -- Exactly one value
-- `CARDINALITY_OPTIONAL` -- Zero or one value
-- `CARDINALITY_REPEATED` -- Zero or more values
+- `CARDINALITY_REQUIRED` —— 恰好一个值
+- `CARDINALITY_OPTIONAL` —— 零或一个值
+- `CARDINALITY_REPEATED` —— 零或多个值
 
-### 51.8.12 AppSearchImpl and IcingSearchEngine
+### 51.8.12 AppSearchImpl 与 IcingSearchEngine
 
-The `AppSearchImpl` class wraps the native IcingSearchEngine:
+`AppSearchImpl` 类包装了原生 IcingSearchEngine：
 
 ```
 packages/modules/AppSearch/service/java/com/android/server/appsearch/
     external/localstorage/AppSearchImpl.java
 ```
 
-IcingSearchEngine provides:
+IcingSearchEngine 提供：
 
-- BM25F scoring for relevance ranking
-- Inverted index for fast full-text search
-- Forward index for property retrieval
-- Namespace-based isolation
-- TTL-based automatic document expiry
-- Schema migration support
+- 用于相关性排名的 BM25F 评分
+- 用于快速全文搜索的倒排索引
+- 用于属性检索的正向索引
+- 基于命名空间的隔离
+- 基于 TTL 的自动文档过期
+- 模式迁移支持
 
-### 51.8.13 Observer API
+### 51.8.13 观察者 API
 
-Apps can register observers to be notified of changes:
+应用可以注册观察者以接收变更通知：
 
 ```java
 // AppSearchManager observer
@@ -4218,14 +3544,11 @@ appSearchManager.registerObserverCallback(
         });
 ```
 
-This is how the AppFunctions system monitors for metadata changes -- the
-service registers an observer in AppSearch and reacts to
-`AppFunctionStaticMetadata` document changes.
+这就是 AppFunctions 系统监控元数据变化的方式——服务在 AppSearch 中注册一个观察者，并对 `AppFunctionStaticMetadata` 文档的变更作出响应。
 
-### 51.8.14 IcingSearchEngine Internals
+### 51.8.14 IcingSearchEngine 内部机制
 
-`AppSearchImpl` wraps the native IcingSearchEngine through a JNI boundary.
-The engine provides a complete search stack implemented in C++:
+`AppSearchImpl` 通过 JNI 边界包装原生 IcingSearchEngine。该引擎提供了一个完整的搜索栈，用 C++ 实现：
 
 ```java
 // packages/modules/AppSearch/service/java/com/android/server/appsearch/
@@ -4245,11 +3568,9 @@ public final class AppSearchImpl implements Closeable {
 }
 ```
 
-**Prefix-Based Isolation:**
+**基于前缀的隔离：**
 
-`AppSearchImpl` achieves per-package, per-database isolation within a single
-IcingSearchEngine instance by prefixing all schema types, namespaces, and
-document IDs:
+`AppSearchImpl` 通过在单个 IcingSearchEngine 实例内为所有模式类型、命名空间和文档 ID 添加前缀，实现了按包、按数据库的隔离：
 
 ```mermaid
 graph TB
@@ -4285,15 +3606,13 @@ graph TB
     B_DOC -->|"addPrefix()"| J_DOC
 ```
 
-When retrieving results, `removePrefix()` and `removePrefixesFromDocument()`
-strip the prefix so callers never see the internal naming.
+在检索结果时，`removePrefix()` 和 `removePrefixesFromDocument()` 会去除前缀，因此调用者永远不会看到内部命名。
 
-**Converter Layer:**
+**转换器层：**
 
-A set of converter classes translate between the Java AppSearch API types and
-Icing protobuf types:
+一组转换器类在 Java AppSearch API 类型和 Icing protobuf 类型之间进行转换：
 
-| Converter | Direction |
+| 转换器 | 方向 |
 |---|---|
 | `GenericDocumentToProtoConverter` | `GenericDocument` <-> `DocumentProto` |
 | `SchemaToProtoConverter` | `AppSearchSchema` <-> `SchemaTypeConfigProto` |
@@ -4302,27 +3621,24 @@ Icing protobuf types:
 | `SetSchemaResponseToProtoConverter` | `SetSchemaResultProto` -> `SetSchemaResponse` |
 | `BlobHandleToProtoConverter` | `AppSearchBlobHandle` <-> `BlobProto` |
 
-**Scoring and Ranking:**
+**评分与排序：**
 
-IcingSearchEngine supports multiple ranking strategies:
+IcingSearchEngine 支持多种排序策略：
 
-| Strategy | Description |
+| 策略 | 描述 |
 |---|---|
-| `RANKING_STRATEGY_RELEVANCE_SCORE` | BM25F text relevance |
-| `RANKING_STRATEGY_CREATION_TIMESTAMP` | Newest first |
-| `RANKING_STRATEGY_DOCUMENT_SCORE` | App-provided score |
-| `RANKING_STRATEGY_USAGE_COUNT` | Number of usage reports |
-| `RANKING_STRATEGY_USAGE_LAST_USED_TIMESTAMP` | Most recently used |
-| `RANKING_STRATEGY_JOIN_AGGREGATE_SCORE` | Score from joined docs |
+| `RANKING_STRATEGY_RELEVANCE_SCORE` | BM25F 文本相关性 |
+| `RANKING_STRATEGY_CREATION_TIMESTAMP` | 最新优先 |
+| `RANKING_STRATEGY_DOCUMENT_SCORE` | 应用提供的评分 |
+| `RANKING_STRATEGY_USAGE_COUNT` | 使用报告次数 |
+| `RANKING_STRATEGY_USAGE_LAST_USED_TIMESTAMP` | 最近使用 |
+| `RANKING_STRATEGY_JOIN_AGGREGATE_SCORE` | 来自连接文档的评分 |
 
-BM25F (Best Matching 25 with Field weighting) is the default relevance
-algorithm.  It considers term frequency, inverse document frequency, and
-document length normalisation across indexed properties with configurable
-field weights.
+BM25F（带字段权重的最佳匹配 25）是默认的相关性算法。它考虑词频、逆文档频率和文档长度归一化，并在索引属性上应用可配置的字段权重。
 
-**Optimization:**
+**优化：**
 
-`AppSearchImpl` periodically optimises the Icing index:
+`AppSearchImpl` 会定期优化 Icing 索引：
 
 ```java
 @VisibleForTesting static final int CHECK_OPTIMIZE_INTERVAL = 100;
@@ -4330,13 +3646,11 @@ field weights.
 // If significant space can be reclaimed, run optimize()
 ```
 
-Optimisation compacts the index, removing tombstoned documents and
-rebuilding internal data structures.
+优化会压缩索引，删除已标记为删除的文档并重建内部数据结构。
 
-### 51.8.15 Schema Management Deep Dive
+### 51.8.15 模式管理深入解析
 
-Schema management is a critical concern because schema changes can break
-existing documents.  `AppSearchImpl.setSchema()` handles migrations:
+模式管理是一个关键问题，因为模式变更可能破坏现有文档。`AppSearchImpl.setSchema()` 处理迁移：
 
 ```mermaid
 sequenceDiagram
@@ -4360,20 +3674,18 @@ sequenceDiagram
     end
 ```
 
-Incompatible schema changes include:
+不兼容的模式变更包括：
 
-- Removing a property
-- Changing cardinality from OPTIONAL to REQUIRED
-- Changing property data type
-- Changing indexing type on an existing property
+- 删除属性
+- 将基数从 OPTIONAL 更改为 REQUIRED
+- 更改属性数据类型
+- 更改现有属性的索引类型
 
-For each incompatible type, the app can provide a `Migrator` that transforms
-documents from the old schema to the new one.
+对于每种不兼容类型，应用可以提供 `Migrator`，将文档从旧模式转换为新模式。
 
-### 51.8.16 Visibility Store Architecture
+### 51.8.16 可见性存储架构
 
-The `VisibilityStore` manages per-schema access control within
-`AppSearchImpl`:
+`VisibilityStore` 管理 `AppSearchImpl` 内的按模式访问控制：
 
 ```
 packages/modules/AppSearch/service/java/com/android/server/appsearch/
@@ -4387,18 +3699,11 @@ packages/modules/AppSearch/service/java/com/android/server/appsearch/
     VisibilityStoreMigrationHelperFromV1.java  -- V1 -> V2 migration
 ```
 
-Visibility is stored as AppSearch documents themselves, using a special
-internal database.  When a global search query is executed, `VisibilityUtil`
-filters results by checking:
+可见性本身以 AppSearch 文档的形式存储，使用特殊的内部数据库。当执行全局搜索查询时，`VisibilityUtil` 通过检查以下内容来过滤结果：
 
-1. **Package visibility** -- Is the querying package in the schema's allowed
-   package list, verified by signature digest?
-
-2. **System visibility** -- Does the querier hold the role/permission
-   designated for system UI access?
-
-3. **Self-access** -- Is the querier the same package that indexed the
-   schema?
+1. **包可见性** —— 查询包是否在模式允许的包列表中，并通过签名摘要验证？
+2. **系统可见性** —— 查询者是否持有系统 UI 访问所需角色/权限？
+3. **自身访问** —— 查询者是否与索引该模式的包相同？
 
 ```mermaid
 graph TB
@@ -4416,10 +3721,9 @@ graph TB
     C3 -->|"No"| DENY
 ```
 
-### 51.8.17 Blob Storage
+### 51.8.17 二进制大对象存储
 
-AppSearch supports storing binary large objects (BLOBs) alongside documents
-through `AppSearchBlobHandle`:
+AppSearch 支持通过 `AppSearchBlobHandle` 存储二进制大对象（BLOB）：
 
 ```java
 // AppSearchImpl wraps IcingSearchEngine's blob support:
@@ -4428,14 +3732,11 @@ through `AppSearchBlobHandle`:
 // - NamespaceBlobStorageInfoProto for storage statistics
 ```
 
-BLOBs are stored in a dedicated directory (`mBlobFilesDir`) separate from
-the index, with `ParcelFileDescriptor` used for efficient transfer across
-process boundaries.
+BLOB 存储在与索引分离的专用目录（`mBlobFilesDir`）中，使用 `ParcelFileDescriptor` 实现跨进程边界的有效传输。
 
-### 51.8.18 Thread Safety and Locking Model
+### 51.8.18 线程安全与锁模型
 
-`AppSearchImpl` uses a `ReentrantReadWriteLock` to achieve high query
-throughput while maintaining data consistency:
+`AppSearchImpl` 使用 `ReentrantReadWriteLock` 在维持数据一致性的同时实现高查询吞吐量：
 
 ```mermaid
 graph TB
@@ -4466,15 +3767,11 @@ graph TB
     W5 --> RWL
 ```
 
-All read operations (queries, document retrieval, schema inspection) run
-concurrently under the READ lock.  All mutating operations (schema changes,
-document puts/deletes, optimisation) require the exclusive WRITE lock.  The
-`@WorkerThread` annotation enforces that no AppSearch operations run on the
-main thread.
+所有读操作（查询、文档检索、模式检查）在读锁下并发执行。所有写操作（模式变更、文档增删、优化）需要独占写锁。`@WorkerThread` 注解强制 AppSearch 操作不在主线程上运行。
 
-### 51.8.19 Document Lifecycle and TTL
+### 51.8.19 文档生命周期与 TTL
 
-Documents in AppSearch have a configurable time-to-live:
+AppSearch 中的文档具有可配置的生存时间：
 
 ```java
 GenericDocument doc = new GenericDocument.Builder<>(namespace, id, schemaType)
@@ -4483,17 +3780,17 @@ GenericDocument doc = new GenericDocument.Builder<>(namespace, id, schemaType)
     .build();
 ```
 
-IcingSearchEngine enforces TTL by:
+IcingSearchEngine 通过以下方式强制 TTL：
 
-1. Recording `creationTimestampMillis` + `ttlMillis` as the expiry time
-2. During `optimize()`, deleting documents past their expiry
-3. Excluding expired documents from search results even before optimisation
+1. 记录 `creationTimestampMillis` + `ttlMillis` 作为过期时间
+2. 在 `optimize()` 期间删除已过期的文档
+3. 即使在优化之前，也会从搜索结果中排除已过期的文档
 
-A TTL of 0 means the document never expires (default).
+TTL 为 0 表示文档永不过期（默认值）。
 
-### 51.8.20 Join Queries
+### 51.8.20 连接查询
 
-AppSearch supports join queries that combine results from two schema types:
+AppSearch 支持连接查询，可以结合两种模式类型的结果：
 
 ```java
 JoinSpec joinSpec = new JoinSpec.Builder("referencedPropertyName")
@@ -4507,8 +3804,7 @@ SearchSpec spec = new SearchSpec.Builder()
     .build();
 ```
 
-Join queries enable patterns like "find emails with the most attachments"
-or "find contacts with recent messages":
+连接查询可实现诸如“查找附件最多的邮件”或“查找有最近消息的联系人”等模式：
 
 ```mermaid
 graph LR
@@ -4533,50 +3829,40 @@ graph LR
     end
 ```
 
-### 51.8.21 AppSearchManagerService -- The System Server Layer
+### 51.8.21 AppSearchManagerService —— 系统服务层
 
-`AppSearchManagerService` is the system\_server component that mediates all
-AppSearch access:
+`AppSearchManagerService` 是 system_server 组件，负责调解所有 AppSearch 访问：
 
 ```java
 // packages/modules/AppSearch/service/java/com/android/server/appsearch/
 //   AppSearchManagerService.java
 ```
 
-It handles:
+它处理：
 
-- **Per-user instances**: Maintains separate `AppSearchImpl` instances per
-  user profile
+- **每个用户实例（Per-user instances）**：为每个用户配置文件维护单独的 `AppSearchImpl` 实例
+- **权限强制（Permission enforcement）**：在委派给 `AppSearchImpl` 之前验证调用者身份和权限
+- **速率限制（Rate limiting）**：对每个包实施 API 调用配额
+- **统计收集（Statistics collection）**：收集 `InitializeStats`、`PutDocumentStats`、`QueryStats`、`SetSchemaStats`、`RemoveStats`、`OptimizeStats` 以进行性能监控
 
-- **Permission enforcement**: Validates caller identity and permissions
-  before delegating to `AppSearchImpl`
+统计管道跟踪：
 
-- **Rate limiting**: Enforces API call quotas per-package
-- **Statistics collection**: Gathers `InitializeStats`, `PutDocumentStats`,
-  `QueryStats`, `SetSchemaStats`, `RemoveStats`, `OptimizeStats` for
-  performance monitoring
-
-The statistics pipeline tracks:
-
-| Stat Class | Measures |
+| 统计类 | 测量内容 |
 |---|---|
-| `InitializeStats` | Engine initialisation time, document count |
-| `PutDocumentStats` | Indexing latency, document size |
-| `QueryStats` | Query latency, result count, ranking time |
-| `SetSchemaStats` | Schema migration time, incompatible changes |
-| `RemoveStats` | Deletion latency |
-| `OptimizeStats` | Optimisation duration, space reclaimed |
-| `PersistToDiskStats` | Flush latency |
+| `InitializeStats` | 引擎初始化时间、文档数量 |
+| `PutDocumentStats` | 索引延迟、文档大小 |
+| `QueryStats` | 查询延迟、结果数量、排序时间 |
+| `SetSchemaStats` | 模式迁移时间、不兼容变更 |
+| `RemoveStats` | 删除延迟 |
+| `OptimizeStats` | 优化持续时间、回收空间 |
+| `PersistToDiskStats` | 刷新延迟 |
 
 ---
-
 ## 51.9 AdServices
 
-The AdServices Mainline module provides privacy-preserving advertising APIs
-as part of the Privacy Sandbox initiative. While primarily advertising-focused,
-the underlying technology demonstrates key on-device ML patterns.
+AdServices 主核心模块作为隐私沙盒计划的一部分，提供了隐私保护广告 API。虽然主要面向广告，但其底层技术展示了关键设备端机器学习模式。
 
-**Source tree:**
+**源代码目录：**
 
 ```
 packages/modules/AdServices/
@@ -4590,7 +3876,7 @@ packages/modules/AdServices/
     sdksandbox/                                 -- SDK Runtime sandbox
 ```
 
-### 51.9.1 Architecture
+### 51.9.1 架构
 
 ```mermaid
 graph TB
@@ -4624,8 +3910,7 @@ graph TB
 
 ### 51.9.2 Topics API
 
-The Topics API classifies apps into interest categories using an on-device
-ML classifier:
+Topics API 使用设备端机器学习分类器将应用归入兴趣类别：
 
 ```java
 // packages/modules/AdServices/adservices/framework/java/
@@ -4640,17 +3925,16 @@ public final class TopicsManager {
             @NonNull OutcomeReceiver<GetTopicsResponse, Exception> callback) {
 ```
 
-The classifier runs entirely on-device:
+分类器完全在设备端运行：
 
-1. The system downloads a taxonomy of ~470 topics
-2. An ML model maps app package names to topic categories
-3. Each epoch (~1 week), the system records which topics the user's apps map to
-4. When an SDK calls `getTopics()`, it receives a privacy-safe selection of
-   topics with noise added
+1. 系统下载一个包含约 470 个主题的分类体系
+2. 一个机器学习模型将应用包名映射到主题类别
+3. 每个周期（约 1 周），系统记录用户的应用映射到哪些主题
+4. 当 SDK 调用 `getTopics()` 时，它会收到一个添加了噪声的隐私安全主题选择
 
-### 51.9.3 Protected Audiences (FLEDGE)
+### 51.9.3 受保护受众（FLEDGE）
 
-Protected Audiences runs ad auctions on-device:
+受保护受众在设备端运行广告竞价：
 
 ```mermaid
 sequenceDiagram
@@ -4668,9 +3952,9 @@ sequenceDiagram
     Service-->>Seller: AdSelectionOutcome
 ```
 
-### 51.9.4 SDK Sandbox
+### 51.9.4 SDK 沙箱
 
-AdServices introduced the SDK Runtime sandbox:
+AdServices 引入了 SDK 运行时沙箱：
 
 ```
 packages/modules/AdServices/sdksandbox/
@@ -4679,12 +3963,11 @@ packages/modules/AdServices/sdksandbox/
     service/      -- Sandbox service
 ```
 
-Third-party SDKs run in a separate process with restricted permissions,
-preventing unauthorized data collection.
+第三方 SDK 在权限受限的独立进程中运行，防止未经授权的数据收集。
 
-### 51.9.5 Topics Classification Pipeline
+### 51.9.5 主题分类流水线
 
-The on-device topics classifier follows this pipeline:
+设备端主题分类器遵循以下流水线：
 
 ```mermaid
 graph TB
@@ -4699,21 +3982,19 @@ graph TB
     H --> J["Return random topic<br/>(5% noise)"]
 ```
 
-The classifier uses a pre-trained ML model that maps app package names to
-a fixed taxonomy of approximately 470 topics. The model is downloaded and
-updated through the AdServices module.
+分类器使用一个预训练机器学习模型，将应用包名映射到一个包含约 470 个主题的固定分类体系。该模型通过 AdServices 模块下载并更新。
 
-Privacy mechanisms:
+隐私保护机制：
 
-- **Epoch-based**: Topics are computed weekly, not per-access
-- **Top-K selection**: Only the top topics per epoch are stored
-- **Random noise**: 5% of returned topics are random
-- **Per-caller isolation**: Different SDKs see different topic selections
-- **User controls**: Users can view and remove topics in Settings
+- **基于周期**：主题每周计算一次，而非每次访问都计算
+- **Top-K 选择**：每个周期只存储排名靠前的主题
+- **随机噪声**：5% 的返回主题是随机的
+- **调用方隔离**：不同 SDK 看到不同的主题选择
+- **用户控制**：用户可以在设置中查看和移除主题
 
-### 51.9.6 Protected Audiences (FLEDGE) Deep Dive
+### 51.9.6 受保护受众（FLEDGE）深度解析
 
-The Protected Audiences API runs a full ad auction on-device:
+受保护受众 API 在设备端运行完整的广告竞价：
 
 ```mermaid
 graph TB
@@ -4742,21 +4023,18 @@ graph TB
     REPORT --> WINNER[Winning Ad]
 ```
 
-Key components:
+关键组件：
 
-- **Custom Audience**: User interest group, stored on-device
-- **Bidding Logic**: JavaScript functions that run in a sandboxed environment
-- **Scoring Logic**: Seller-provided JavaScript that ranks bids
-- **Reporting**: Privacy-preserving impression reporting
+- **自定义受众**：用户兴趣组，存储在设备端
+- **竞价逻辑**：在沙箱环境中运行的 JavaScript 函数
+- **评分逻辑**：卖家提供的 JavaScript，用于对竞价进行排名
+- **报告**：隐私保护型曝光报告
 
-All JavaScript execution happens in a sandboxed environment with no network
-access during the auction. This prevents information leakage between the
-bidding and scoring phases.
+所有 JavaScript 执行均发生在沙箱环境中，竞价期间无法访问网络。这防止了竞价阶段和评分阶段之间的信息泄露。
 
-### 51.9.7 Attribution Reporting
+### 51.9.7 归因报告
 
-AdServices includes attribution reporting that links ad impressions to
-conversions while preserving privacy:
+AdServices 包含归因报告功能，可在保护隐私的同时将广告曝光与转化关联起来：
 
 ```mermaid
 sequenceDiagram
@@ -4775,7 +4053,7 @@ sequenceDiagram
     AdServices-->>Publisher: Aggregated report (after delay)
 ```
 
-### 51.9.8 AdServices Module Structure
+### 51.9.8 AdServices 模块结构
 
 ```
 packages/modules/AdServices/
@@ -4795,9 +4073,9 @@ packages/modules/AdServices/
 
 ---
 
-### 51.9.9 Comparison of AI Privacy Mechanisms
+### 51.9.9 AI 隐私保护机制对比
 
-A comparison of privacy approaches across AOSP AI subsystems:
+AOSP AI 子系统中的隐私方法对比：
 
 ```mermaid
 graph TB
@@ -4820,21 +4098,19 @@ graph TB
     end
 ```
 
-| Subsystem | Isolation | Encryption | Noise | User Consent |
+| 子系统 | 隔离 | 加密 | 噪声 | 用户同意 |
 |-----------|-----------|------------|-------|-------------|
-| OnDeviceIntelligence | Process | N/A | N/A | Permission |
-| Federated Compute | Process | Secure aggregation | Differential privacy | N/A |
-| Topics API | N/A | N/A | 5% random | Settings |
-| FLEDGE | JavaScript sandbox | N/A | N/A | Opt-out |
-| AppFunctions | N/A | N/A | N/A | Permission + allowlist |
-| Computer Control | Virtual display | N/A | N/A | Per-session user approval |
-| Content Capture | Process | N/A | N/A | Global toggle |
+| OnDeviceIntelligence | 进程 | 不适用 | 不适用 | 权限 |
+| Federated Compute | 进程 | 安全聚合 | 差分隐私 | 不适用 |
+| Topics API | 不适用 | 不适用 | 5% 随机 | 设置 |
+| FLEDGE | JavaScript 沙箱 | 不适用 | 不适用 | 退出机制 |
+| AppFunctions | 不适用 | 不适用 | 不适用 | 权限 + 允许列表 |
+| Computer Control | 虚拟显示屏 | 不适用 | 不适用 | 每会话用户批准 |
+| Content Capture | 进程 | 不适用 | 不适用 | 全局开关 |
 
-### 51.9.10 Topics API Classification Pipeline Deep Dive
+### 51.9.10 Topics API 分类流水线深度解析
 
-The Topics classification pipeline is orchestrated by `EpochManager`, which
-runs epoch computation as a scheduled job.  The complete data flow from app
-usage to topic delivery involves several key classes:
+Topics 分类流水线由 `EpochManager` 编排，它将周期计算作为计划任务运行。从应用使用到主题投递的完整数据流涉及多个关键类：
 
 ```
 packages/modules/AdServices/adservices/service-core/java/com/android/adservices/service/topics/
@@ -4854,9 +4130,9 @@ packages/modules/AdServices/adservices/service-core/java/com/android/adservices/
     Preprocessor.java        -- Text preprocessing
 ```
 
-**EpochManager -- The Computation Engine:**
+**EpochManager —— 计算引擎：**
 
-`EpochManager` maintains a database of per-epoch computations:
+`EpochManager` 维护一个包含每个周期计算的数据库：
 
 ```java
 // packages/modules/AdServices/adservices/service-core/java/com/android/adservices/service/topics/
@@ -4872,7 +4148,7 @@ public class EpochManager {
 }
 ```
 
-**Epoch Computation Flow:**
+**周期计算流程：**
 
 ```mermaid
 sequenceDiagram
@@ -4903,10 +4179,9 @@ sequenceDiagram
     Note over EM: Remove data older than<br/>lookBackEpochs (default: 3)
 ```
 
-**Dual Classifier Strategy:**
+**双分类器策略：**
 
-The `ClassifierManager` supports two classifiers and selects based on
-configuration:
+`ClassifierManager` 支持两个分类器，并根据配置选择：
 
 ```mermaid
 graph TB
@@ -4923,7 +4198,7 @@ graph TB
     TABLE --> ASSET["Downloaded from server"]
 ```
 
-The on-device classifier uses TensorFlow Lite's `BertNLClassifier`:
+设备端分类器使用 TensorFlow Lite 的 `BertNLClassifier`：
 
 ```java
 // packages/modules/AdServices/adservices/service-core/java/com/android/adservices/service/topics/
@@ -4937,14 +4212,11 @@ public class OnDeviceClassifier implements Classifier {
 }
 ```
 
-The model and labels are managed by `ModelManager`, which downloads assets
-from the server and tracks version information.  The `ClassifierInputManager`
-and `Preprocessor` prepare app metadata (package name, app title,
-description) as input text for the BERT model.
+模型和标签由 `ModelManager` 管理，它从服务器下载资源并跟踪版本信息。`ClassifierInputManager` 和 `Preprocessor` 将应用元数据（包名、应用标题、描述）准备为 BERT 模型的输入文本。
 
-**Topic Delivery with Privacy:**
+**带隐私保护的主题投递：**
 
-When `TopicsManager.getTopics()` is called:
+当 `TopicsManager.getTopics()` 被调用时：
 
 ```mermaid
 sequenceDiagram
@@ -4972,22 +4244,20 @@ sequenceDiagram
     TW-->>SDK: GetTopicsResult(topics, encryptedTopics)
 ```
 
-**TopicsWorker Thread Safety:**
+**TopicsWorker 线程安全性：**
 
-`TopicsWorker` uses a `ReentrantReadWriteLock` to allow concurrent reads
-while serialising writes:
+`TopicsWorker` 使用 `ReentrantReadWriteLock` 在串行化写入的同时允许并发读取：
 
-| Operation | Lock |
+| 操作 | 锁 |
 |---|---|
-| `getTopics()` | READ |
-| `processEpoch()` | WRITE |
-| `handleAppUninstallation()` | WRITE |
-| `loadCache()` | WRITE |
+| `getTopics()` | 读取锁 |
+| `processEpoch()` | 写入锁 |
+| `handleAppUninstallation()` | 写入锁 |
+| `loadCache()` | 写入锁 |
 
-### 51.9.11 Protected Audiences Auction Architecture
+### 51.9.11 受保护受众竞价架构
 
-The Protected Audiences (FLEDGE) auction is implemented through a multi-phase
-pipeline that executes JavaScript in a sandboxed environment:
+受保护受众（FLEDGE）竞价通过一个多阶段流水线实现，该流水线在沙箱环境中执行 JavaScript：
 
 ```mermaid
 graph TB
@@ -5036,7 +4306,7 @@ graph TB
     SCORE_AD --> REPORT_RES
 ```
 
-Key service classes:
+关键服务类：
 
 ```
 packages/modules/AdServices/adservices/service-core/java/com/android/adservices/service/
@@ -5050,25 +4320,25 @@ packages/modules/AdServices/adservices/service-core/java/com/android/adservices/
     FetchCustomAudienceImpl.java         -- Server-initiated audiences
 ```
 
-**Custom Audience Validation:**
+**自定义受众验证：**
 
-Before a custom audience is stored, it passes through a chain of validators:
+在存储自定义受众之前，它会通过一系列验证器：
 
-| Validator | Check |
+| 验证器 | 检查项 |
 |---|---|
-| `CustomAudienceNameValidator` | Name length and format |
-| `CustomAudienceActivationTimeValidator` | Activation not in far future |
-| `CustomAudienceExpirationTimeValidator` | Expiration within allowed range |
-| `CustomAudienceBiddingLogicUriValidator` | HTTPS URI, correct authority |
-| `CustomAudienceDailyUpdateUriValidator` | HTTPS URI for daily refresh |
-| `CustomAudienceAdsValidator` | Ad render URIs and metadata |
-| `CustomAudienceFieldSizeValidator` | Total size within limits |
-| `CustomAudienceUserBiddingSignalsValidator` | Signal data format |
-| `CustomAudienceQuantityChecker` | Per-app audience count limit |
+| `CustomAudienceNameValidator` | 名称长度和格式 |
+| `CustomAudienceActivationTimeValidator` | 激活时间不指向遥远的未来 |
+| `CustomAudienceExpirationTimeValidator` | 过期时间在允许范围内 |
+| `CustomAudienceBiddingLogicUriValidator` | HTTPS URI，正确的证书颁发机构 |
+| `CustomAudienceDailyUpdateUriValidator` | 用于每日刷新的 HTTPS URI |
+| `CustomAudienceAdsValidator` | 广告渲染 URI 和元数据 |
+| `CustomAudienceFieldSizeValidator` | 总大小在限制范围内 |
+| `CustomAudienceUserBiddingSignalsValidator` | 信号数据格式 |
+| `CustomAudienceQuantityChecker` | 每个应用的自定义受众数量限制 |
 
-**Background Fetch Pipeline:**
+**后台抓取流水线：**
 
-`BackgroundFetchRunner` periodically updates custom audience data:
+`BackgroundFetchRunner` 定期更新自定义受众数据：
 
 ```mermaid
 sequenceDiagram
@@ -5090,10 +4360,9 @@ sequenceDiagram
     Note over BFR: Remove expired audiences
 ```
 
-### 51.9.12 SDK Sandbox Architecture
+### 51.9.12 SDK 沙箱架构
 
-The SDK Runtime sandbox isolates third-party advertising SDKs in a separate
-process:
+SDK 运行时沙箱将第三方广告 SDK 隔离在独立进程中：
 
 ```
 packages/modules/AdServices/sdksandbox/
@@ -5108,7 +4377,7 @@ packages/modules/AdServices/sdksandbox/
   service/                              -- System service
 ```
 
-**SDK Loading Flow:**
+**SDK 加载流程：**
 
 ```mermaid
 sequenceDiagram
@@ -5132,28 +4401,28 @@ sequenceDiagram
     SBP-->>App: SurfacePackage for embedding
 ```
 
-**SDK Sandbox Restrictions:**
+**SDK 沙箱限制：**
 
-The `SandboxedSdkContext` imposes strict limits:
+`SandboxedSdkContext` 施加了严格限制：
 
-| Capability | Allowed |
+| 能力 | 是否允许 |
 |---|---|
-| Network access | Limited (through AdServices APIs only) |
-| Storage access | Isolated per-SDK directory |
-| Content providers | Blocked |
-| Broadcast receivers | Blocked |
-| StartActivity | Blocked (no direct UI) |
-| Shared preferences | Read-only sync from host app |
-| UI rendering | Via SurfacePackage only |
+| 网络访问 | 受限（仅通过 AdServices API） |
+| 存储访问 | 每个 SDK 独立目录 |
+| 内容提供器 | 禁止 |
+| 广播接收器 | 禁止 |
+| 启动 Activity | 禁止（无直接 UI） |
+| 共享首选项 | 从宿主应用只读同步 |
+| UI 渲染 | 仅通过 SurfacePackage |
 
-This ensures that advertising SDKs cannot:
+这确保了广告 SDK 无法：
 
-- Exfiltrate user data through side channels
-- Access the host app's storage or databases
-- Launch activities or services independently
-- Fingerprint users through system APIs
+- 通过侧信道泄露用户数据
+- 访问宿主应用的存储或数据库
+- 独立启动 Activity 或服务
+- 通过系统 API 对用户进行指纹识别
 
-### 51.9.13 AdServices Module Structure Deep Dive
+### 51.9.13 AdServices 模块结构深度解析
 
 ```mermaid
 graph TB
@@ -5209,29 +4478,28 @@ graph TB
     SBP_S --> SSP
 ```
 
-**Feature Flags:**
+**功能标志：**
 
-AdServices uses extensive feature flagging to control rollout:
+AdServices 使用大量功能标志来控制发布：
 
 ```
 packages/modules/AdServices/adservices/flags/  -- Feature flag definitions
 ```
 
-Key flags control:
+关键标志控制：
 
-- Classifier type (on-device vs precomputed vs both)
-- Encryption mode for topic transport
-- Background fetch intervals for custom audiences
-- SDK sandbox enforcement mode
-- Attribution reporting windowing parameters
+- 分类器类型（设备端 vs 预计算 vs 两者）
+- 主题传输的加密模式
+- 自定义受众的后台抓取间隔
+- SDK 沙箱执行模式
+- 归因报告窗口参数
 
 ---
+## 51.10 跨子系统架构模式
 
-## 51.10 Cross-Subsystem Architecture Patterns
+### 51.10.1 管理器-辅助接口-服务（Manager-AIDL-Service）模式
 
-### 51.10.1 The Manager-AIDL-Service Pattern
-
-Every AI subsystem in AOSP follows the same three-layer pattern:
+AOSP 中的每个 AI 子系统均遵循相同的三层模式：
 
 ```mermaid
 graph LR
@@ -5249,14 +4517,14 @@ graph LR
     STUB -- "bindService" --> SVC
 ```
 
-| Component | AppFunctions | Computer Control | ODI | NNAPI | Content Capture |
+| 组件 | AppFunctions | Computer Control | ODI | NNAPI | Content Capture |
 |-----------|-------------|-----------------|-----|-------|-----------------|
-| Manager | `AppFunctionManager` | `ComputerControlExtensions` | `OnDeviceIntelligenceManager` | C API (no Java manager) | `ContentCaptureManager` |
-| AIDL | `IAppFunctionManager` | `IComputerControlSession` | `IOnDeviceIntelligenceManager` | N/A (native) | `IContentCaptureManager` |
-| system_server | `AppFunctionManagerServiceImpl` | In VDM service | `OnDeviceIntelligenceManagerService` | `NeuralNetworksService` | `ContentCaptureManagerService` |
-| Remote Service | `AppFunctionService` | Activity on VDisplay | `OnDeviceSandboxedInferenceService` | `IDevice` (HAL) | `ContentCaptureService` |
+| 管理器（Manager） | `AppFunctionManager` | `ComputerControlExtensions` | `OnDeviceIntelligenceManager` | C API（无 Java 管理器） | `ContentCaptureManager` |
+| 辅助接口（AIDL） | `IAppFunctionManager` | `IComputerControlSession` | `IOnDeviceIntelligenceManager` | 不适用（原生） | `IContentCaptureManager` |
+| system_server | `AppFunctionManagerServiceImpl` | 在 VDM 服务中 | `OnDeviceIntelligenceManagerService` | `NeuralNetworksService` | `ContentCaptureManagerService` |
+| 远程服务（Remote Service） | `AppFunctionService` | VDisplay 上的 Activity | `OnDeviceSandboxedInferenceService` | `IDevice`（硬件抽象层） | `ContentCaptureService` |
 
-### 51.10.2 Permission Model Comparison
+### 51.10.2 权限模型对比
 
 ```mermaid
 graph TB
@@ -5279,21 +4547,21 @@ graph TB
     end
 ```
 
-### 51.10.3 Data Wire Formats
+### 51.10.3 数据线格式
 
-| Subsystem | Wire Format | Serialization |
+| 子系统 | 线格式 | 序列化 |
 |-----------|------------|---------------|
 | AppFunctions | `GenericDocument` (AppSearch) | Parcelable |
-| Computer Control | `Image` / `VirtualTouchEvent` | Raw pixels / Parcelable |
+| Computer Control | `Image` / `VirtualTouchEvent` | 原始像素 / Parcelable |
 | ODI | `Bundle` / `PersistableBundle` | Parcelable |
-| NNAPI | Shared memory buffers | Native (ashmem/ion) |
-| Content Capture | `ContentCaptureEvent` | Parcelable (batched) |
+| NNAPI | 共享内存缓冲区 | 原生 (ashmem/ion) |
+| Content Capture | `ContentCaptureEvent` | Parcelable（批量） |
 | AppSearch | `GenericDocument` | Parcelable / Icing protobuf |
 | Topics | `Topic` | Parcelable |
 
-### 51.10.4 Thread and Executor Patterns
+### 51.10.4 线程与执行器模式
 
-Most AI subsystems dispatch work off the Binder thread pool:
+大多数 AI 子系统将工作派发到 Binder 线程池之外：
 
 ```mermaid
 graph TD
@@ -5304,13 +4572,13 @@ graph TD
     B --> F["Main Executor<br/>AppFunctionService callback"]
 ```
 
-AppFunctions uses its own `THREAD_POOL_EXECUTOR`:
+AppFunctions 使用自己的 `THREAD_POOL_EXECUTOR`：
 ```java
 // frameworks/base/services/appfunctions/.../AppFunctionExecutors.java
 static final Executor THREAD_POOL_EXECUTOR = ...;
 ```
 
-ODI uses multiple cached thread pools for different purposes:
+ODI 针对不同目的使用多个缓存线程池：
 ```java
 // OnDeviceIntelligenceManagerService.java
 private final Executor resourceClosingExecutor = Executors.newCachedThreadPool();
@@ -5320,9 +4588,9 @@ private final Executor mLifecycleExecutor = Executors.newSingleThreadExecutor(
         r -> new Thread(r, "odi-lifecycle-broadcast"));
 ```
 
-### 51.10.5 Cancellation Pattern
+### 51.10.5 取消模式
 
-All asynchronous AI APIs support cancellation through the same mechanism:
+所有异步 AI API 均通过同一种机制支持取消：
 
 ```mermaid
 sequenceDiagram
@@ -5340,14 +4608,10 @@ sequenceDiagram
     RemoteService->>RemoteService: Stop processing
 ```
 
-The `ICancellationSignal` transport crosses the Binder boundary so that
-cancellation in the app process propagates to the remote service.
+`ICancellationSignal` 传输跨越 Binder 边界，从而使应用进程中的取消操作能够传播到远程服务。
+## 51.11 演进与未来方向
 
----
-
-## 51.11 Evolution and Future Direction
-
-### 51.11.1 Historical Timeline
+### 51.11.1 历史时间线
 
 ```mermaid
 gantt
@@ -5369,17 +4633,11 @@ gantt
     Computer Control (16)          :2025, 2026
 ```
 
-The trend is clear: Android is evolving from passive intelligence (capturing
-and classifying) toward active agent capabilities (executing functions,
-controlling apps). Android 17 deepens the agent layer in particular: AppFunctions
-gains runtime registration, observation, and an access-management framework, and
-a dedicated NPU access surface (NpuManager, Chapter 53) begins to take shape
-beside NNAPI.
+趋势很明显：Android 正在从「被动智能（passive intelligence）」（捕获和分类）向「主动代理能力（active agent capabilities）」（执行功能、控制应用）演进。Android 17 特别深化了代理层：AppFunctions 获得了运行时注册、观察和访问管理框架，同时在 NNAPI 之外，一个专用的 NPU 访问接口（NpuManager，第 53 章）开始成形。
 
-### 51.11.2 The Agent Architecture Stack
+### 51.11.2 代理架构栈
 
-Looking at all the pieces together, a modern AI agent on Android uses
-multiple layers:
+综合来看，现代 Android 上的 AI 代理使用了多层结构：
 
 ```mermaid
 graph TB
@@ -5414,45 +4672,33 @@ graph TB
     AP --> LLM
 ```
 
-**AppFunctions** is the "clean path" -- when apps expose structured functions,
-the agent can invoke them directly with typed parameters and receive typed
-responses.
+**AppFunctions** 是「干净路径」——当应用暴露结构化函数时，代理可以直接使用类型化参数（typed parameters）调用它们，并接收类型化响应（typed responses）。
 
-**Computer Control** is the "universal fallback" -- when an app does not
-expose AppFunctions, the agent can fall back to UI automation, launching the
-app on a virtual display and controlling it through tap, swipe, and text
-injection guided by screenshot analysis.
+**Computer Control** 是「通用回退方案」——当应用未暴露 AppFunctions 时，代理可以回退到 UI 自动化（UI automation），在虚拟显示屏上启动应用，并通过截图分析（screenshot analysis）引导的点击、滑动和文本注入来控制应用。
 
-### 51.11.3 AppFunctions vs Computer Control: When to Use Each
+### 51.11.3 AppFunctions 与 Computer Control：何时使用
 
-| Criterion | AppFunctions | Computer Control |
+| 评判标准 | AppFunctions | Computer Control |
 |-----------|-------------|-----------------|
-| **App cooperation required** | Yes (must implement service) | No |
-| **Reliability** | High (typed contract) | Medium (UI can change) |
-| **Speed** | Fast (direct RPC) | Slow (screenshot + analysis loop) |
-| **Coverage** | Only participating apps | Any app with launcher activity |
-| **Privacy** | Parameters visible to target app | Screenshots visible to agent |
-| **User visibility** | Invisible to user | Can show mirror display |
-| **Complexity** | Low (implement one method) | High (vision model needed) |
-| **Error handling** | Typed error codes | Heuristic (check if UI changed) |
+| **需要应用配合** | 是（必须实现服务） | 否 |
+| **可靠性** | 高（类型化契约） | 中（UI 可能变化） |
+| **速度** | 快（直接 RPC） | 慢（截图 + 分析循环） |
+| **覆盖范围** | 仅参与的应用 | 任何有启动器活动的应用 |
+| **隐私** | 参数对目标应用可见 | 截图对代理可见 |
+| **用户可见性** | 对用户不可见 | 可显示镜像界面 |
+| **复杂度** | 低（实现一个方法） | 高（需要视觉模型） |
+| **错误处理** | 类型化错误码 | 启发式（检查 UI 是否变化） |
 
 ---
+## 51.12 Android 17 在应用函数（AppFunctions）中的变化
 
-## 51.12 What Android 17 Changes in AppFunctions
+前述章节已基本将 Android 17 的变化融入主线叙述。本节集中展示框架在 17 代的成熟形态，以便明确其与最初 Android 16 Beta 的差异。以下每一条陈述均基于以下框架源码：
+`frameworks/base/core/java/android/app/appfunctions/` 和
+`frameworks/base/services/appfunctions/`。
 
-The earlier sections already fold most of the Android 17 changes into the
-running narrative. This section gathers the framework's 17-era maturation in one
-place so the delta from the original Android 16 beta is explicit. Every claim
-below is grounded in the framework source under
-`frameworks/base/core/java/android/app/appfunctions/` and
-`frameworks/base/services/appfunctions/`.
+### 51.12.1 运行时（动态）函数注册
 
-### 51.12.1 Runtime (Dynamic) Function Registration
-
-In Android 16 a target app could only expose functions statically: declare an
-`AppFunctionService` component and ship a metadata XML. Android 17 adds runtime
-registration behind `FLAG_ENABLE_DYNAMIC_APP_FUNCTIONS`. An app implements the
-`AppFunction` interface and registers it from an `Activity` or `Service`:
+在 Android 16 中，目标应用只能静态暴露函数：声明一个「AppFunctionService 组件」并附带元数据 XML。Android 17 在 `FLAG_ENABLE_DYNAMIC_APP_FUNCTIONS` 之后增加了运行时注册。应用实现 `AppFunction` 接口，并从 `Activity` 或 `Service` 中注册：
 
 ```java
 // frameworks/base/core/java/android/app/appfunctions/AppFunction.java
@@ -5474,36 +4720,20 @@ AppFunctionRegistration registration =
 registration.unregister();
 ```
 
-The registration's lifetime is bounded by the registering `Context`. The
-function is executable only while the registering process is unfrozen and the
-`Context` is alive; the system holds a strong reference to the `AppFunction` and
-logs a leak warning if the app forgets to `unregister()`. The
-`functionIdentifier` must still match an entry in the app's application-level
-`android.app.appfunctions` XML property, and the metadata's *scope* governs
-whether a function is global (`SCOPE_GLOBAL`) or tied to a specific activity
-(`SCOPE_ACTIVITY`). Activity-scoped functions can only be registered from an
-`Activity` context. Server-side, runtime registrations live in
-`MultiUserDynamicAppFunctionRegistry`, keyed per user; the system server invokes
-them through the `IAppFunctionExecutor` the app passed at registration rather
-than by binding a separate component.
+注册的生命周期受限于注册时使用的 `Context`。仅当注册进程未被冻结且 `Context` 存活时，该函数才可执行；系统会持有 `AppFunction` 的强引用，若应用忘记调用 `unregister()`，则会记录泄漏警告。`functionIdentifier` 仍必须与应用级 `android.app.appfunctions` XML 属性中的条目匹配，并且元数据的 *作用域* 决定了函数是全局的（`SCOPE_GLOBAL`）还是绑定到特定 Activity（`SCOPE_ACTIVITY`）。Activity 作用域的函数只能从 `Activity` 上下文中注册。在服务端，运行时注册存储在 `MultiUserDynamicAppFunctionRegistry` 中，按用户键值存储；系统服务通过应用在注册时传递的 `IAppFunctionExecutor` 调用它们，而不是绑定单独的组件。
 
-### 51.12.2 Discovery, State, and Observation on AppFunctionManager
+### 51.12.2 AppFunctionManager 上的发现、状态和观测
 
-Android 17 moves discovery and state queries directly onto
-`AppFunctionManager`, replacing ad-hoc AppSearch queries with typed APIs (all
-guarded by `FLAG_ENABLE_DYNAMIC_APP_FUNCTIONS` and the discovery/execution
-permissions):
+Android 17 将发现和状态查询直接迁移到 `AppFunctionManager` 上，用类型化 API 取代临时性的 AppSearch 查询（所有方法均由 `FLAG_ENABLE_DYNAMIC_APP_FUNCTIONS` 以及发现/执行权限保护）：
 
-| Method | Returns | Purpose |
+| 方法 | 返回类型 | 目的 |
 |--------|---------|---------|
-| `searchAppFunctions(spec, ...)` | `List<AppFunctionMetadata>` | Find functions matching an `AppFunctionSearchSpec` |
-| `getAppFunctionStates(names, ...)` | `List<AppFunctionState>` | Runtime state (enabled, visibility) by `AppFunctionName` |
-| `getAppFunctionActivityStates(ids, ...)` | `List<AppFunctionActivityState>` | Functions registered for given `AppFunctionActivityId`s |
-| `observeAppFunctions(executor, observer)` | `AppFunctionObservation` | Watch for metadata/state changes |
+| `searchAppFunctions(spec, ...)` | `List<AppFunctionMetadata>` | 查找匹配 `AppFunctionSearchSpec` 的函数 |
+| `getAppFunctionStates(names, ...)` | `List<AppFunctionState>` | 通过 `AppFunctionName` 获取运行时状态（启用、可见性） |
+| `getAppFunctionActivityStates(ids, ...)` | `List<AppFunctionActivityState>` | 为给定 `AppFunctionActivityId` 注册的函数 |
+| `observeAppFunctions(executor, observer)` | `AppFunctionObservation` | 监听元数据/状态变化 |
 
-An `AppFunctionName` is the (package, identifier) pair that uniquely names a
-function. `observeAppFunctions` returns an `AppFunctionObservation` the caller
-cancels when done; the `AppFunctionObserver` receives two callbacks:
+`AppFunctionName` 是唯一标识一个函数的（包名，标识符）对。`observeAppFunctions` 返回一个 `AppFunctionObservation`，调用者完成后可取消；`AppFunctionObserver` 接收两个回调：
 
 ```java
 // frameworks/base/core/java/android/app/appfunctions/AppFunctionObserver.java
@@ -5514,123 +4744,53 @@ public interface AppFunctionObserver {
 }
 ```
 
-The intended flow is: register an observer, then call `searchAppFunctions` /
-`getAppFunctionStates` to get the initial snapshot; thereafter, re-query only the
-packages or function names the observer reports as changed. Server-side this is
-driven by `AppFunctionMetadataObserver`, which fans AppSearch change
-notifications out to both internal caches and client callbacks.
+预期的流程是：先注册一个观察者，然后调用 `searchAppFunctions` / `getAppFunctionStates` 获取初始快照；之后仅对观察者报告变更的包或函数名重新查询。在服务端，这由 `AppFunctionMetadataObserver` 驱动，它将 AppSearch 变更通知分发给内部缓存和客户端回调。
 
-### 51.12.3 The Access-Management Framework
+### 51.12.3 访问管理框架
 
-Android 17 turns ad-hoc allowlisting into a first-class access-management
-surface with three new permissions:
+Android 17 将临时的允许列表机制转变为初级的访问管理界面，并新增三个权限：
 
-| Permission | Granted to | Effect |
+| 权限 | 授予对象 | 效果 |
 |-----------|-----------|--------|
-| `EXECUTE_APP_FUNCTIONS` | Allowlisted agents | Execute functions in allowlisted targets |
-| `EXECUTE_APP_FUNCTIONS_SYSTEM` | Privileged system agents | Execute in any target; bypasses the allowlist |
-| `DISCOVER_APP_FUNCTIONS` | Agents | Discover/observe functions without executing them |
+| `EXECUTE_APP_FUNCTIONS` | 白名单代理 | 在白名单目标中执行函数 |
+| `EXECUTE_APP_FUNCTIONS_SYSTEM` | 特权系统代理 | 在任何目标中执行；绕过白名单 |
+| `DISCOVER_APP_FUNCTIONS` | 代理 | 发现/观察函数，但不执行 |
 
-On top of permissions, the framework tracks a per (agent, target) **access
-state** (`ACCESS_REQUEST_STATE_GRANTED` / `DENIED` / `UNREQUESTABLE`) and a set
-of **access flags** (51.2.4). These are persisted not by AppFunctions itself but
-by the permission subsystem's `AppFunctionAccessService`
-(`frameworks/base/services/permission/java/com/android/server/permission/access/appfunction/AppFunctionAccessService.kt`),
-which the AppFunctions service obtains as a `LocalService`. Apps and system UI
-interact with it through `AppFunctionManager`:
+在权限之上，框架追踪每对（代理，目标）的**访问状态**（`ACCESS_REQUEST_STATE_GRANTED` / `DENIED` / `UNREQUESTABLE`）以及一组**访问标志**（51.2.4）。这些并非由 AppFunctions 自身持久化，而是由权限子系统的 `AppFunctionAccessService`（位于 `frameworks/base/services/permission/java/com/android/server/permission/access/appfunction/AppFunctionAccessService.kt`）持久化，AppFunctions 服务通过 `LocalService` 获取该服务。应用和系统 UI 通过 `AppFunctionManager` 与之交互：
 
 - `getAccessRequestState(target)` / `getAccessFlags(...)` / `updateAccessFlags(...)`
-- `revokeSelfAccess(target)` for an agent to drop its own access
-- `getValidAgents()` / `getValidTargets()` for the management UI
-- `createRequestAccessIntent(target)` to drive the request flow
+- `revokeSelfAccess(target)` 用于代理放弃自身的访问权限
+- `getValidAgents()` / `getValidTargets()` 用于管理 UI
+- `createRequestAccessIntent(target)` 用于驱动请求流程
 
-The management UI is reachable through new activity actions on
-`AppFunctionManager`
-(`ACTION_MANAGE_APP_FUNCTION_ACCESS`, `ACTION_MANAGE_AGENT_APP_FUNCTION_ACCESS`,
-`ACTION_MANAGE_TARGET_APP_FUNCTION_ACCESS`, and the `@SystemApi`
-`ACTION_REQUEST_APP_FUNCTION_ACCESS`), all gated by
-`FLAG_APP_FUNCTION_ACCESS_UI_ENABLED`. The signed agent allowlist itself is
-served by the platform `AllowlistManager` and read through
-`SystemAppFunctionAllowlistReader` (51.2.16), replacing the Android 16-era
-`DeviceConfig` + `Settings.Secure` model.
+管理 UI 可通过 `AppFunctionManager` 上的新 Activity 操作进入（`ACTION_MANAGE_APP_FUNCTION_ACCESS`、`ACTION_MANAGE_AGENT_APP_FUNCTION_ACCESS`、`ACTION_MANAGE_TARGET_APP_FUNCTION_ACCESS`，以及 `@SystemApi` 的 `ACTION_REQUEST_APP_FUNCTION_ACCESS`），所有这些操作都由 `FLAG_APP_FUNCTION_ACCESS_UI_ENABLED` 控制。已签名的代理白名单本身由平台 `AllowlistManager` 提供，并通过 `SystemAppFunctionAllowlistReader`（51.2.16）读取，取代了 Android 16 时代的 `DeviceConfig` + `Settings.Secure` 模型。
 
-### 51.12.4 The App Interaction API
+### 51.12.4 应用交互 API
 
-Android 17 also factors interaction provenance out of AppFunctions into a shared
-App Interaction API (`FLAG_ENABLE_APP_INTERACTION_API`). The attribution type
-moved from the appfunctions package to `android.app.AppInteractionAttribution`
-(51.2.8), and `AppFunctionManagerService` optionally publishes an
-`AppInteractionService` local service when the flag is on. This positions
-attribution to be reused by interaction surfaces beyond AppFunctions while
-keeping the same interaction-type vocabulary (`USER_QUERY`, `USER_SCHEDULED`,
-`OTHER`).
+Android 17 还将交互来源从 AppFunctions 中抽离，放入一个共享的「应用交互 API」（`FLAG_ENABLE_APP_INTERACTION_API`）。归属类型从 appfunctions 包移至 `android.app.AppInteractionAttribution`（51.2.8），并且当标志开启时，`AppFunctionManagerService` 可选择性地发布一个 `AppInteractionService` 本地服务。这样一来，归属机制可以在 AppFunctions 之外的交互场景中重用，同时保持相同的交互类型词汇（`USER_QUERY`、`USER_SCHEDULED`、`OTHER`）。
 
-### 51.12.5 Multi-Service Functions and Request/Response Logging
+### 51.12.5 多服务函数与请求/响应日志
 
-Two further 17 changes loosen and instrument the execution path described in 51.2:
+另外两个 17 代变化放宽并装备了 51.2 中描述的执行路径：
 
-- **Multiple services per package.** The single-`AppFunctionService`-per-package model of 51.2
-  is relaxed: a package may now expose functions from several `AppFunctionService` components,
-  indexed and executed together. `AppFunctionManagerServiceImpl` routes these through
-  `executeMultiServiceAppFunctionInternal(...)` (line 652, dispatched from the execute path at
-  line 532), gated by `enable_multi_service` and its `enable_multi_service_bugfix` sibling
-  (`core/java/android/app/appfunctions/flags/flags.aconfig:45`/`62`).
-- **Persistent request/response logging.** Gated by `enable_request_response_logging`
-  (flags.aconfig:38), two new components -- `AppFunctionRequestResponseLogger` and
-  `AppFunctionPersistentLogger` -- record execute requests and responses per user (to
-  `app_functions_request_response.log`), held in
-  `AppFunctionManagerServiceImpl.mRequestResponseLoggerPerUser`. This gives agent executions an
-  audit/debug trail the 16 implementation did not keep.
+- **每个包可以有多个服务。** 51.2 中每个包单个 `AppFunctionService` 的模型被放宽：一个包现在可以从多个 `AppFunctionService` 组件暴露函数，这些组件被一起索引和执行。`AppFunctionManagerServiceImpl` 通过 `executeMultiServiceAppFunctionInternal(...)`（第 652 行，从第 532 行的执行路径分发）来路由这些函数，由 `enable_multi_service` 及其兄弟标志 `enable_multi_service_bugfix`（位于 `core/java/android/app/appfunctions/flags/flags.aconfig:45`/`62`）控制。
+- **持久化请求/响应日志。** 由 `enable_request_response_logging`（flags.aconfig:38）控制，两个新组件——`AppFunctionRequestResponseLogger` 和 `AppFunctionPersistentLogger`——按用户记录执行请求和响应（写入 `app_functions_request_response.log`），保存在 `AppFunctionManagerServiceImpl.mRequestResponseLoggerPerUser` 中。这为代理执行提供了审计/调试追踪，而 16 实现中没有这一功能。
 
-### 51.12.6 The Allowlist Service and App-Interaction History
+### 51.12.6 白名单服务和应用交互历史
 
-The access-management framework of 51.12.3 gained two supporting pieces, both new in 17:
+51.12.3 的访问管理框架新增了两个支持组件，两者均为 17 新增：
 
-- **A standalone `AllowlistService`.** Rather than storing the agent allowlist in `DeviceConfig`
-  / `Settings.Secure` as 16 did, 17 adds a dedicated system service
-  (`frameworks/base/services/allowlist/.../AllowlistService.java`) published as
-  `Context.ALLOWLIST_SERVICE` and started by `SystemServer` only when `enableAppFunctionPermissionV2()`
-  is set (`SystemServer.java:1692`). AppFunctions consumes it through an LRU-cached
-  `SystemAppFunctionAllowlistReader`, and shell tooling can add/remove/clear allowlist entries.
-- **Interaction history as a queryable provider.** The App Interaction API (51.12.4) backs its
-  history in a per-user SQLite database surfaced through a read-only ContentProvider
-  (`AppInteractionHistoryProvider`, authority `com.android.appinteraction.history`) guarded by the
-  `READ_APP_INTERACTION` permission, with a 7-day default retention. This generalizes and replaces
-  16's appfunctions-local `AppFunctionAccessHistory*` classes. The user-facing side of this is a
-  new agent-activity timeline in the Permission Mainline module's PermissionController
-  (`AgentActivityItem` under
-  `.../appinteraction/`, and `AgentUsageDetailsFragment` under `.../appfunctions/ui/handheld/`),
-  which surfaces which agents accessed data over 24-hour and
-  7-day windows.
+- **独立的 `AllowlistService`。** 与 16 将代理白名单存储在 `DeviceConfig` / `Settings.Secure` 中不同，17 新增了一个专用系统服务（`frameworks/base/services/allowlist/.../AllowlistService.java`），以 `Context.ALLOWLIST_SERVICE` 发布，并且仅当设置了 `enableAppFunctionPermissionV2()` 时由 `SystemServer` 启动（`SystemServer.java:1692`）。AppFunctions 通过一个 LRU 缓存的 `SystemAppFunctionAllowlistReader` 使用它，并且 Shell 工具可以添加/删除/清除白名单条目。
+- **作为可查询提供者的交互历史。** 应用交互 API（51.12.4）将其历史数据存储在每个用户的 SQLite 数据库中，并通过一个只读的 ContentProvider（`AppInteractionHistoryProvider`，权威 `com.android.appinteraction.history`）暴露，由 `READ_APP_INTERACTION` 权限保护，默认保留期为 7 天。这概括并取代了 16 中 appfunctions 本地的 `AppFunctionAccessHistory*` 类。其用户界面是权限主线性模块的 PermissionController 中新增的代理活动时间线（位于 `.../appinteraction/` 下的 `AgentActivityItem`，以及 `.../appfunctions/ui/handheld/` 下的 `AgentUsageDetailsFragment`），它显示了哪些代理在 24 小时和 7 天窗口内访问了数据。
 
-Discovery itself also grew a typed metadata hierarchy in 17 -- `AbstractAppFunctionMetadata` with
-`AppFunctionMetadata` / `AppFunctionPackageMetadata` / `AppFunctionSchemaMetadata`, plus the
-qualified-name type `AppFunctionName` -- joined from static (manifest-declared) and runtime
-(dynamically registered, 51.12.1) sources by `reader/AppFunctionMetadataReader`. In all, the 17
-AppFunctions flag set adds `enable_dynamic_app_functions`, `enable_app_interaction_api`,
-`enable_app_function_permission_v2`, `enable_request_response_logging`, and
-`enable_multi_service` (+ `_bugfix`) on top of 16's lone `enable_app_function_manager`.
+发现本身在 17 中也增加了一个类型化的元数据层次结构——`AbstractAppFunctionMetadata` 及其子类 `AppFunctionMetadata` / `AppFunctionPackageMetadata` / `AppFunctionSchemaMetadata`，以及限定名称类型 `AppFunctionName`——由 `reader/AppFunctionMetadataReader` 从静态（清单声明）和运行时（动态注册，51.12.1）来源合并而来。总之，17 的 AppFunctions 标志集在 16 的单个 `enable_app_function_manager` 基础上，新增了 `enable_dynamic_app_functions`、`enable_app_interaction_api`、`enable_app_function_permission_v2`、`enable_request_response_logging` 和 `enable_multi_service`（+ `_bugfix`）。
+## 51.13 AiSeal：密封的端侧 AI 计算
 
----
+前面涉及的智能子系统都运行在主机操作系统上：系统服务（system server）作为中介，但模型权重、推理代码以及它们所触及的个人数据，都存在于普通的 Android 进程中，一个拥有足够权限的主机组件是可以观察到的。Android 17 引入了 **AiSeal**，这是一个系统服务，通过在*受保护*的虚拟机（protected virtual machine）中托管端侧 AI 载荷来弥补这一差距，该虚拟机的内存主机内核无法读取。AiSeal 是平台管道，让应用能够访问到设备其余部分被密封在外的 AI Agent、推理引擎或个人 AppSearch 数据库。
 
-## 51.13 AiSeal: Sealed On-Device AI Compute
+受保护虚拟机本身的机制——Android 虚拟化框架（AVF，Android Virtualization Framework）、microdroid、`VirtualizationService`、实例镜像以及受保护虚拟机固件验证——是第 56 章（虚拟化）的主题；本节仅涵盖位于其之上的 AiSeal 主机服务以及应用用于与 VM 通信的连接流程。
 
-The intelligence subsystems covered so far run on the host OS: the system server
-mediates them, but the model weights, the inference code, and the personal data
-they touch all live in ordinary Android processes that a sufficiently privileged
-host component could observe. Android 17 introduces **AiSeal**, a system service
-that closes that gap by hosting on-device AI payloads inside a *protected*
-virtual machine whose memory the host kernel cannot read. AiSeal is the platform
-plumbing that lets an app reach an AI agent, an inference engine, or a personal
-AppSearch database that the rest of the device is sealed out of.
-
-The protected-VM machinery itself -- the Android Virtualization Framework (AVF),
-microdroid, `VirtualizationService`, instance images, and protected-VM firmware
-verification -- is the subject of Chapter 56 (Virtualization); this section
-covers only the AiSeal host service that sits on top of it and the connect flow
-an app uses to talk into the VM.
-
-**Source tree (Android 17):**
+**源码目录（Android 17）：**
 
 ```
 frameworks/base/core/java/android/aiseal/
@@ -5652,45 +4812,19 @@ frameworks/native/services/aisealhostservice/
     aisealhostservice.rc         -- init service definition
 ```
 
-### 51.13.1 What AiSeal Is
+### 51.13.1 AiSeal 是什么
 
-AiSeal hosts a single protected virtual machine that runs several AI-related
-payloads behind a sealed boundary. `AiSealManager`'s own documentation describes
-the VM's tenants as an AppSearch database for personal data that should *not* be
-accessible from the host OS, an on-device AI inference service for processing
-that data with large models, and AI agents that resolve user requests using it
-(`frameworks/base/core/java/android/aiseal/AiSealManager.java`). In other words,
-AiSeal is confidential on-device compute: it is where Android 17 can run an
-assistant's reasoning over a user's private data with a hardware-enforced
-guarantee that the host platform cannot inspect the computation.
+AiSeal 托管一个单一的受保护虚拟机，该虚拟机在密封边界后运行多个与 AI 相关的载荷。`AiSealManager` 自身的文档将 VM 中的租户描述为：用于存储*不应*从主机操作系统访问的个人数据的 AppSearch 数据库、用于使用大模型处理这些数据的端侧 AI 推理服务，以及使用它来响应用户请求的 AI Agent（`frameworks/base/core/java/android/aiseal/AiSealManager.java`）。换句话说，AiSeal 是机密的端侧计算：它是 Android 17 可以在用户私密数据上运行助手的推理，并带有硬件强制的保证，即主机平台无法检查该计算。
 
-Two terms recur. A **tenant** is a package whose code and configuration are
-loaded into the VM as a payload. An **exported service** is a vsock endpoint a
-tenant publishes inside the VM (via `AVmPayload_runVsockRpcServer`) and names in
-the AiSeal configuration file; the matching *host* application -- the package
-that owns the tenant -- reaches that service from outside the VM through
-`AiSealManager.connectService(name)`.
+有两个术语反复出现。**租户（tenant）** 是一个包，其代码和配置作为载荷加载到 VM 中。**导出服务（exported service）** 是租户在 VM 内部（通过 `AVmPayload_runVsockRpcServer`）发布并在 AiSeal 配置文件中命名的 vsock 端点；匹配的*主机*应用——即拥有该租户的包——通过 `AiSealManager.connectService(name)` 从 VM 外部访问该服务。
 
-AiSeal is gated three ways. It is a `@SystemApi` guarded by the flag
-`android.aiseal.aiseal_host_apis` (`aiseal.aconfig`); it requires the system
-feature `PackageManager.FEATURE_AISEAL` (`"android.software.aiseal"`); and the
-device property `service.aiseal.enable` must be set. `AiSealManager.isEnabled()`
-checks the feature and the property together before any connection is attempted.
-Because the VM does not model Android's profile separation, `AiSealManager` is
-documented as accessible only by the primary user; secondary-user requests must
-be routed through the primary user.
+AiSeal 有三层防护。它是一个受 `android.aiseal.aiseal_host_apis` 标志（`aiseal.aconfig`）保护的 `@SystemApi`；它需要系统特性 `PackageManager.FEATURE_AISEAL`（`"android.software.aiseal"`）；并且设备属性 `service.aiseal.enable` 必须被设置。`AiSealManager.isEnabled()` 在尝试任何连接之前会同时检查该特性和属性。由于 VM 不对应 Android 的用户配置文件分离（profile separation），`AiSealManager` 被文档记录为仅主用户（primary user）可访问；次要用户的请求必须通过主用户路由。
 
-### 51.13.2 The Connect Flow
+### 51.13.2 连接流程
 
-A host application connects to a sealed service through one method,
-`AiSealManager.connectService(String name)`, which is annotated `@WorkerThread`
-(it may block) and requires `android.permission.MANAGE_AISEAL_VIRTUAL_MACHINE`.
-The request crosses three boundaries: from the app into the system-published
-`aiseal_host` binder, then over a vsock connection into the native host service
-running *inside* the VM, and finally to the tenant's own vsock service.
+主机应用通过一个方法 `AiSealManager.connectService(String name)` 连接到密封服务，该方法被注解为 `@WorkerThread`（可能阻塞），并且需要 `android.permission.MANAGE_AISEAL_VIRTUAL_MACHINE` 权限。该请求跨越三个边界：从应用到系统发布的 `aiseal_host` Binder，然后通过 vsock 连接进入*在 VM 内部*运行的原生主机服务，最后到达租户自身的 vsock 服务。
 
-The following diagram shows the connect path and the two services the in-VM
-native host service registers.
+下图显示了连接路径以及在 VM 内部的原生主机服务注册的两个服务。
 
 ```mermaid
 graph TB
@@ -5723,163 +4857,59 @@ graph TB
     INT -. "add_service" .-> SM
 ```
 
-Inside `connectService`, `AiSealManager` resolves the `aiseal_host` binder
-(`Context.AISEAL_HOST_SERVICE == "aiseal_host"`, via
-`ServiceManager.waitForService`) and calls its single AIDL method,
-`IAiSealHostService.connectService(name)`, which returns a
-`ParcelFileDescriptor` wrapping the vsock connection. The manager wraps the call
-in `VirtualMachine.binderFromPreconnectedClient(...)` so the returned descriptor
-is adopted as an RPC-binder client to the in-VM service. On the VM side, the
-native host service (`frameworks/native/services/aisealhostservice/src/main.rs`)
-implements `connectService` by: enforcing `MANAGE_AISEAL_VIRTUAL_MACHINE`;
-looking the requested name up in the service-to-owner map built from the AiSeal
-config; checking that the calling package *owns* that tenant (system\_server and
-root may call any service); and finally opening a vsock connection to the
-tenant's declared port with a derived SELinux context. The ownership check is
-the key isolation property: a host app can connect only to services exported by
-the tenant it owns, never to another tenant's.
+在 `connectService` 内部，`AiSealManager` 解析 `aiseal_host` Binder（`Context.AISEAL_HOST_SERVICE == "aiseal_host"`，通过 `ServiceManager.waitForService`），并调用其单个 AIDL 方法 `IAiSealHostService.connectService(name)`，该方法返回一个包装了 vsock 连接的 `ParcelFileDescriptor`。管理器将该调用包装在 `VirtualMachine.binderFromPreconnectedClient(...)` 中，以便返回的描述符被采用为指向 VM 内服务的 RPC-Binder 客户端。在 VM 侧，原生主机服务（`frameworks/native/services/aisealhostservice/src/main.rs`）通过以下方式实现 `connectService`：强制执行 `MANAGE_AISEAL_VIRTUAL_MACHINE`；在从 AiSeal 配置构建的服务到所有者映射中查找请求的名称；检查调用包*拥有*该租户（system_server 和 root 可以调用任何服务）；最后使用派生的 SELinux 上下文打开到租户声明的端口的 vsock 连接。所有权检查是关键隔离属性：主机应用只能连接到其拥有的租户导出的服务，绝不能连接到其他租户的服务。
 
-The native service is launched by init only when sealing is on -- the
-`aisealhostservice.rc` file declares the service `disabled` and enables it on
-`property:sys.boot_completed=1 && property:service.aiseal.enable=1`, stopping it
-again if `service.aiseal.enable` goes to `0`. At startup `main.rs` reads
-`service.aiseal.enable`, waits for boot completion, connects to
-`VirtualizationService`, loads the tenant payload, starts the VM, and only then
-registers the `aiseal_host` and `aiseal_internal` binders with `add_service`.
+原生主机服务仅当密封开启时才由 init 启动——`aisealhostservice.rc` 文件将服务声明为 `disabled`，并在 `property:sys.boot_completed=1 && property:service.aiseal.enable=1` 时启用它，如果 `service.aiseal.enable` 变为 `0` 则再次停止。在启动时，`main.rs` 读取 `service.aiseal.enable`，等待启动完成，连接到 `VirtualizationService`，加载租户载荷，启动 VM，然后才使用 `add_service` 注册 `aiseal_host` 和 `aiseal_internal` Binder。
 
-### 51.13.3 Per-User CE-Key (kekFile) Handling
+### 51.13.3 每用户 CE-Key（kekFile）处理
 
-AiSeal stores per-user personal data in an encrypted database inside the VM, and
-that storage must be locked and unlocked in lockstep with Android's
-credential-encrypted (CE) storage on the host. The bridge is
-`AiSealSystemService`
-(`frameworks/base/services/aiseal/java/com/android/server/aiseal/AiSealSystemService.java`),
-a `SystemService` registered in `SystemServer.java` (guarded by both the system
-feature `PackageManager.FEATURE_AISEAL` and the flag
-`android.aiseal.Flags.aisealHostApis()`). It connects to the `aiseal_internal`
-binder and forwards three user-lifecycle events over
-`IAiSealInternalService`:
+AiSeal 将每用户个人数据存储在 VM 内部的加密数据库中，并且该存储必须与主机上 Android 的凭据加密（CE，credential-encrypted）存储保持锁定和解锁同步。桥梁是 `AiSealSystemService`（`frameworks/base/services/aiseal/java/com/android/server/aiseal/AiSealSystemService.java`），一个在 `SystemServer.java` 中注册的 `SystemService`（受系统特性 `PackageManager.FEATURE_AISEAL` 和标志 `android.aiseal.Flags.aisealHostApis()` 双重保护）。它连接到 `aiseal_internal` Binder，并通过 `IAiSealInternalService` 转发三个用户生命周期事件：
 
-| Host callback | Forwarded call | In-VM effect |
-|---------------|----------------|--------------|
-| `onUserUnlocking(user)` | `onUserUnlocking(userId, kekFile)` | Guest agent unlocks that user's CE storage in the VM |
-| `onUserStopped(user)` | `onUserStopped(userId)` | Guest agent locks that user's CE storage |
-| `onUserRemoved (broadcast)` | `onUserRemoved(userId)` | Guest agent destroys that user's CE storage |
+| 主机回调 | 转发调用 | VM 内部效果 |
+|--------|--------|-----------|
+| `onUserUnlocking(user)` | `onUserUnlocking(userId, kekFile)` | 访客代理（guest agent）在 VM 中解锁该用户的 CE 存储 |
+| `onUserStopped(user)` | `onUserStopped(userId)` | 访客代理锁定该用户的 CE 存储 |
+| `onUserRemoved (广播)` | `onUserRemoved(userId)` | 访客代理销毁该用户的 CE 存储 |
 
-The unlocking path is where the key-encryption key (KEK) crosses the boundary.
-On `onUserUnlocking`, `AiSealSystemService` computes a per-user file path under
-the host's CE system directory -- `Environment.buildPath(getDataSystemCeDirectory(userId), "AiSeal", "kek")` -- creates the directory, runs `SELinux.restorecon`
-on it, and passes the *path* (not the key bytes) to the VM via
-`IAiSealInternalService.onUserUnlocking(userId, kekFilePath)`. Inside the VM the
-internal service wraps that path in an `ICEStoreKEK` binder and hands it to the
-guest agent's `userUnlocked(userId, kek)`. The guest agent calls back through
-`ICEStoreKEK.getKEK()` to read the key from the (host-side, CE-protected) file,
-or `onKEKCreated(key)` to write a freshly generated key back. Because the KEK
-file lives under the user's CE directory, it is only readable while that user is
-unlocked on the host -- so the VM's per-user encrypted storage is cryptographically
-tied to the same lock state as the rest of the user's data. If the connection to
-`aiseal_internal` is not yet established when a user unlocks, the service records
-the user in an `mUnlockedUsers` set and replays the unlock once the VM service
-connects.
+解锁路径是密钥加密密钥（KEK，key-encryption key）跨越边界的地方。在 `onUserUnlocking` 时，`AiSealSystemService` 在主机 CE 系统目录下计算每用户文件路径——`Environment.buildPath(getDataSystemCeDirectory(userId), "AiSeal", "kek")`——创建目录，在其上运行 `SELinux.restorecon`，并通过 `IAiSealInternalService.onUserUnlocking(userId, kekFilePath)` 将*路径*（而不是密钥字节）传递给 VM。在 VM 内部，内部服务将该路径包装在 `ICEStoreKEK` Binder 中，并将其交给访客代理的 `userUnlocked(userId, kek)`。访客代理通过 `ICEStoreKEK.getKEK()` 回调以从（主机侧、CE 保护的）文件中读取密钥，或通过 `onKEKCreated(key)` 写回新生成的密钥。由于 KEK 文件位于用户的 CE 目录下，因此仅当该用户在主机上解锁时才可读取——因此 VM 中每用户加密存储的加密状态与用户其余数据的锁定状态紧密相连。如果在用户解锁时与 `aiseal_internal` 的连接尚未建立，服务会将用户记录在 `mUnlockedUsers` 集合中，并在 VM 服务连接后重放该解锁操作。
 
-### 51.13.4 Protected VM vs Nonprotected Fallback
+### 51.13.4 受保护 VM 与非保护回退
 
-Whether the AiSeal VM is a *protected* VM is governed by the device property
-`service.aiseal.protected_vm`, read in `config.rs`
-(`AISEAL_PROTECTED_VM_FLAG`). The default is `true`: a protected VM whose guest
-memory is inaccessible to the host kernel and hypervisor, which is the entire
-point of "sealing." Setting the property to `false` requests a *nonprotected*
-VM -- the same payload and the same connect flow, but without the
-memory-confidentiality guarantee. The flag is plumbed straight through to AVF as
-the `protectedVm` field of `VirtualMachineAppConfig` when `main.rs` starts the
-VM. The nonprotected mode exists chiefly for development and for devices whose
-hardware lacks protected-VM support; production sealing relies on the protected
-default. The deeper question of how a protected VM actually keeps its memory
-private from the host -- pKVM, stage-2 page protection, and protected-VM firmware
-attestation -- is covered in Chapter 56.
+AiSeal VM 是否为*受保护* VM 由设备属性 `service.aiseal.protected_vm` 控制，该属性在 `config.rs`（`AISEAL_PROTECTED_VM_FLAG`）中读取。默认值为 `true`：一个受保护的 VM，其客户内存对主机内核和虚拟机监视器（hypervisor）不可访问，这正是“密封”的全部意义所在。将该属性设置为 `false` 会请求一个*非保护* VM——相同的载荷和相同的连接流程，但没有内存保密性保证。当 `main.rs` 启动 VM 时，该标志直接通过 `VirtualMachineAppConfig` 的 `protectedVm` 字段传递到 AVF。非保护模式主要存在于开发和硬件缺乏受保护 VM 支持的设备上；生产环境密封依赖于受保护的默认值。有关受保护 VM 如何实际保持其内存对主机私有——pKVM、第二阶段页保护以及受保护 VM 固件认证——的更深层问题，将在第 56 章中介绍。
+## 51.14 PersonalContext：PCC 中的设备端个人上下文
 
-## 51.14 PersonalContext: On-Device Personal Context in the PCC
+如果说 AiSeal 将 AI 计算封装在虚拟机中，那么 **PersonalContext** 则封装了另一种资产——用户个人上下文的、结构化的设备端存储——并将其置于 Android 的「私有计算核心（Private Compute Core，PCC）」沙箱之内。PersonalContext（`packages/apps/PersonalContext/`，包名 `com.android.personalcontext`）是一个在 Android 17 中引入的特权平台签名应用，它构建了一个设备端个人上下文表面：它观察用户已经看到的信号（对话、通知、联系人），将其提炼为可搜索的「记忆」，并将上下文返回给助手和智能功能——同时将原始数据保留在 PCC 边界内。
 
-Where AiSeal seals AI compute inside a VM, **PersonalContext** seals a different
-asset -- a structured, on-device store of the user's personal context -- inside
-Android's *Private Compute Core* (PCC) sandbox. PersonalContext
-(`packages/apps/PersonalContext/`, package `com.android.personalcontext`) is a
-privileged, platform-signed app introduced in Android 17 that builds an
-on-device personal-context surface: it observes signals the user already sees
-(conversations, notifications, contacts), distills them into searchable
-"memories," and serves context back to assistant and intelligence features --
-all while keeping the raw data inside the PCC boundary.
+### 51.14.1 PersonalContext 是什么
 
-### 51.14.1 What PersonalContext Is
+PersonalContext 是个人上下文框架的参考实现，其 SystemApi 接口位于 `frameworks/base/core/java/android/service/personalcontext/` 下。它注册了三个 `ContextUnderstanderService` 子类（位于 `packages/apps/PersonalContext/src/com/android/personalcontext/understander/`）：
 
-PersonalContext is the reference implementation of the personal-context
-framework whose SystemApi surface lives under
-`frameworks/base/core/java/android/service/personalcontext/`. It registers three
-`ContextUnderstanderService` subclasses
-(`packages/apps/PersonalContext/src/com/android/personalcontext/understander/`):
+| 服务 | 消费的提示类型 |
+|------|----------------|
+| `ChatUnderstanderService` | 对话提示（从消息界面捕获的聊天内容） |
+| `NotificationUnderstanderService` | 已发布通知提示 |
+| `ContextMenuUnderstanderService` | 上下文菜单/选中内容提示 |
 
-| Service | Hint it consumes |
-|---------|------------------|
-| `ChatUnderstanderService` | Conversation hints (chat content captured from messaging UIs) |
-| `NotificationUnderstanderService` | Posted-notification hints |
-| `ContextMenuUnderstanderService` | Context-menu / selection hints |
+每个服务都继承自平台基类 `android.service.personalcontext.understander.ContextUnderstanderService`，声明了动作 `android.service.personalcontext.UnderstanderService`，并通过 `BIND_CONTEXT_COMPONENT_SERVICE` 进行保护，因此只有平台可以绑定它。理解器通过重写 `onInitializeFilter()` 来声明它需要哪些提示类型（例如，`ChatUnderstanderService` 需要 `ContentCaptureConversationHint`），并通过 `onUnderstand(hints)` 将这些提示转换为 `ContextInsight` 对象——可显示的回忆或可操作的建议。
 
-Each extends the platform base
-`android.service.personalcontext.understander.ContextUnderstanderService`,
-declares the action `android.service.personalcontext.UnderstanderService`, and is
-protected by `BIND_CONTEXT_COMPONENT_SERVICE` so only the platform may bind it.
-An understander overrides `onInitializeFilter()` to declare which hint types it
-needs (for example, `ChatUnderstanderService` requires
-`ContentCaptureConversationHint`) and `onUnderstand(hints)` to turn those hints
-into `ContextInsight` objects -- displayable recalls or actionable suggestions.
+整个功能由产品容器标志 `enable_osi`（"on-device system intelligence"，设备端系统智能）和主标志（位于 `packages/apps/PersonalContext/aconfig/personal_context.aconfig`）控制，同时受平台功能标志 `enable_personal_context_service` 保护，该标志用于保护框架权限。
 
-The whole feature is gated by the product-container flag `enable_osi`
-("on-device system intelligence"), the master flag in
-`packages/apps/PersonalContext/aconfig/personal_context.aconfig`, alongside the
-platform feature flag `enable_personal_context_service` that guards the
-framework permissions.
+### 51.14.2 在 PCC / 设备端智能模型中的位置
 
-### 51.14.2 Where It Sits in the PCC / On-Device-Intelligence Model
+PersonalContext 是一个私有计算核心应用。它的每一个组件——理解器服务、WorkManager 管道、初始化接收器——都在其清单中携带了 `android:privateComputeCore="@bool/enable_personal_context_pcc"`，平台默认产品叠加层将该布尔值设置为 `true`。`privateComputeCore` 清单属性（位于 `frameworks/base/core/res/res/values/attrs_manifest.xml`）将组件标记为在 PCC 沙箱内运行，在该沙箱中，组件被禁止一般网络出口；数据仅通过狭窄且经过审计的 PCC 出口 API 离开。
 
-PersonalContext is a Private Compute Core app. Every one of its components --
-the understander services, the WorkManager plumbing, the initialization
-receiver -- carries `android:privateComputeCore="@bool/enable_personal_context_pcc"`
-in its manifest, and the platform default product overlay sets that boolean to
-`true`. The `privateComputeCore` manifest attribute
-(`frameworks/base/core/res/res/values/attrs_manifest.xml`) marks a component as
-running inside the PCC sandbox, where it is denied general network egress; data
-leaves only through the narrow, audited PCC egress APIs.
+PersonalContext 持有的权限均为签名级（`signature|privileged`，其中 `PERSONAL_CONTEXT_READ_SETTINGS` 额外包含 `recents`），并且携带 `allowedInPrivateComputeCore` 权限标志（位于 `frameworks/base/core/res/AndroidManifest.xml`）：
 
-The permissions PersonalContext holds are all signature-level
-(`signature|privileged`, with `PERSONAL_CONTEXT_READ_SETTINGS` additionally
-`recents`) and carry the `allowedInPrivateComputeCore` permission flag
-(`frameworks/base/core/res/AndroidManifest.xml`):
+| 权限 | 作用 |
+|------|------|
+| `PERSONAL_CONTEXT_RECEIVE_HINTS` | 接收传递给理解器/精炼器服务的提示 |
+| `PERSONAL_CONTEXT_PUBLISH_INSIGHTS` | 发布理解器生成的洞察 |
+| `PERSONAL_CONTEXT_READ_SETTINGS` | 读取个人上下文设置 |
+| `USE_ON_DEVICE_INTELLIGENCE` | 驱动设备端推理路径（参见 51.4） |
 
-| Permission | Role |
-|-----------|------|
-| `PERSONAL_CONTEXT_RECEIVE_HINTS` | Receive hints delivered to understander/refiner services |
-| `PERSONAL_CONTEXT_PUBLISH_INSIGHTS` | Publish the insights an understander produces |
-| `PERSONAL_CONTEXT_READ_SETTINGS` | Read personal-context settings |
-| `USE_ON_DEVICE_INTELLIGENCE` | Drive the on-device inference path (see 51.4) |
+最后一个权限是连接本章其余部分的纽带：PersonalContext 是 OnDeviceIntelligence（51.4）的「消费者」。它使用沙箱化推理路径来运行语言模型，用于总结对话或对回忆进行排序，并将结果（而非原始源数据）建立索引以供检索。提示输入本身来源于 51.7 中描述的同一被动智能层：例如，`ContentCaptureConversationHint` 是通过对消息界面进行内容捕获（Content Capture）构建的。因此，PersonalContext 将本章已涵盖的三个子系统——作为源的内容捕获、作为推理引擎的 OnDeviceIntelligence 以及作为存储的 AppSearch——拼接成一个个人上下文管道。
 
-That last permission is the link back to the rest of this chapter:
-PersonalContext is a *consumer* of OnDeviceIntelligence (51.4). It uses the
-sandboxed inference path to run the language models that summarize a
-conversation or rank a recall, and it indexes the results -- not the raw source
-data -- for retrieval. The hint inputs themselves originate from the same
-passive-intelligence layer described in 51.7: a `ContentCaptureConversationHint`,
-for instance, is built from Content Capture of a messaging surface. PersonalContext
-thus stitches together three subsystems this chapter already covered -- Content
-Capture as the source, OnDeviceIntelligence as the reasoning engine, and
-AppSearch as the store -- into one personal-context pipeline.
-
-The store is AppSearch-backed. PersonalContext converts understood data into
-AppSearch `GenericDocument`s and indexes them through its `MemoryIndexManager`
-(`packages/apps/PersonalContext/src/com/android/personalcontext/storage/appsearch/MemoryIndexManager.kt`),
-then retrieves them at query time through a `MemorySearchAgent`
-(`.../search/MemorySearchAgentImpl.kt`) that combines keyword and embedding-based
-semantic search. The following diagram shows data flowing into and out of the
-context store.
+存储由 AppSearch 支持。PersonalContext 将理解到的数据转换为 AppSearch 的 `GenericDocument`，并通过其 `MemoryIndexManager`（位于 `packages/apps/PersonalContext/src/com/android/personalcontext/storage/appsearch/MemoryIndexManager.kt`）建立索引，然后在查询时通过 `MemorySearchAgent`（位于 `.../search/MemorySearchAgentImpl.kt`）检索，该代理结合了基于关键词和词嵌入的语义搜索。下图展示了数据流入和流出上下文存储的过程。
 
 ```mermaid
 graph LR
@@ -5908,78 +4938,34 @@ graph LR
     US -->|"publish insights"| CONS
 ```
 
-### 51.14.3 Privacy Posture
+### 51.14.3 隐私立场
 
-PersonalContext's privacy model is the PCC model, applied to a deliberately
-sensitive data set. Three properties hold it together. First, **sandbox
-confinement**: because its components are `privateComputeCore`, the app cannot
-reach the network with the raw context it has gathered; the only sanctioned way
-out is the PCC egress path, and the only thing it publishes are
-derived `ContextInsight`s, not source content. Second, **on-device reasoning**:
-all summarization and ranking run through OnDeviceIntelligence's sandboxed
-inference (51.4), so the personal data is processed locally rather than shipped
-to a server. Third, **access gating**: every hint, insight, and settings
-permission is `signature|privileged` and additionally flagged
-`allowedInPrivateComputeCore`, so only platform-signed components participate,
-and the whole surface can be disabled by clearing `enable_osi`. The data store
-is the user's own AppSearch database, subject to the same per-user visibility
-and access controls described in 51.8. The net effect mirrors AiSeal's goal from
-the other direction: AiSeal seals *compute* in a VM, while PersonalContext seals
-*data and its processing* in the PCC sandbox, and the two represent Android 17's
-two complementary answers to running intelligence over private data without
-leaking it.
+PersonalContext 的隐私模型是 PCC 模型，应用于一个有意选择的高度敏感数据集。三个属性保证了这一点。首先，**沙箱隔离**：由于其组件是 `privateComputeCore`，应用无法通过网络访问收集到的原始上下文；唯一允许的出口是 PCC 出口路径，并且它发布的仅是派生的 `ContextInsight`，而非源内容。其次，**设备端推理**：所有总结和排序都通过 OnDeviceIntelligence 的沙箱化推理（51.4）进行，因此个人数据在本地处理，而非发送到服务器。第三，**访问控制**：每个提示、洞察和设置权限都是 `signature|privileged`，并额外标记了 `allowedInPrivateComputeCore`，因此只有平台签名的组件才能参与，并且可以通过清除 `enable_osi` 来禁用整个表面。数据存储是用户自己的 AppSearch 数据库，受 51.8 中描述的相同用户级可见性和访问控制约束。最终效果从另一个方向呼应了 AiSeal 的目标：AiSeal 将「计算」封装在虚拟机中，而 PersonalContext 将「数据及其处理」封装在 PCC 沙箱中，两者代表了 Android 17 对在私有数据上运行智能功能而不泄露数据的两个互补答案。
+## 51.15 内容安全（ContentSafety）：设备端内容安全推理
 
-## 51.15 ContentSafety: On-Device Content-Safety Inference
+Android 17 新增了「内容安全（ContentSafety）」，一项新的平台服务，允许特权调用者向 OEM 提供的设备端模型询问一段内容是否敏感或不安全，而内容始终不会离开设备。它是「设备端智能（OnDeviceIntelligence）」（51.4）的安全层对偶：采用相同的「代理（broker）+ 沙箱推理（sandboxed inference）」结构，但专为内容分类而非通用生成推理而构建。整个功能由 `enable_contentsafety` 标志（`frameworks/base/core/java/android/app/contentsafety/flags/contentsafety.aconfig`，命名空间 `ondevicesafety`）控制，仅当 OEM 交付了实现时才会启动。
 
-Android 17 adds **ContentSafety**, a new platform service that lets a privileged caller ask
-an OEM-provided, on-device model whether a piece of content is sensitive or unsafe, without
-the content ever leaving the device. It is the safety-layer sibling of OnDeviceIntelligence
-(51.4): same "broker + sandboxed inference" shape, but purpose-built for content classification
-rather than general generative inference. The whole feature is gated by the `enable_contentsafety`
-flag (`frameworks/base/core/java/android/app/contentsafety/flags/contentsafety.aconfig`,
-namespace `ondevicesafety`) and only starts when an OEM ships an implementation.
-
-### 51.15.1 The Client API
+### 51.15.1 客户端 API（Client API）
 
 `ContentSafetyManager`
-(`frameworks/base/core/java/android/app/contentsafety/ContentSafetyManager.java`) is the
-`@SystemService(Context.CONTENT_SAFETY_SERVICE)` entry point, annotated
-`@FlaggedApi(FLAG_ENABLE_CONTENTSAFETY)`. A caller holding the `CHECK_CONTENT_SAFETY`
-permission submits a `requestCheckContent(...)` (the `@RequiresPermission` annotation is on every
-public method, e.g. lines 83/100/116/258), and gets back one of two success codes --
-`CONTENT_SAFETY_SUCCESS_NONE` (nothing sensitive) or `CONTENT_SAFETY_SUCCESS_SENSITIVE` (lines
-149/153) -- or an error. A companion `requestIsFeatureEnabled(...)` lets a caller probe whether a
-given safety feature/model is available before using it.
+（`frameworks/base/core/java/android/app/contentsafety/ContentSafetyManager.java`）是
+`@SystemService(Context.CONTENT_SAFETY_SERVICE)` 入口点，标注了
+`@FlaggedApi(FLAG_ENABLE_CONTENTSAFETY)`。持有 `CHECK_CONTENT_SAFETY`
+权限的调用者提交 `requestCheckContent(...)`（每个公开方法上都带有 `@RequiresPermission` 注解，例如第 83/100/116/258 行），然后获得两个成功码之一——
+`CONTENT_SAFETY_SUCCESS_NONE`（无敏感内容）或 `CONTENT_SAFETY_SUCCESS_SENSITIVE`（第 149/153 行）——或者一个错误。配套的 `requestIsFeatureEnabled(...)` 允许调用者在使用前探查给定的安全功能/模型是否可用。
 
-### 51.15.2 The Broker and the Sandbox
+### 51.15.2 代理（Broker）与沙箱（Sandbox）
 
-The work is split across two OEM-implemented services, exactly mirroring the dual-service
-isolation of 51.4.4:
+工作由两个 OEM 实现的服务分割，完全镜像了 51.4.4 中的双服务隔离：
 
-- **`ContentSafetyService`** (`frameworks/base/core/java/android/service/contentsafety/ContentSafetyService.java`)
-  is the *privileged* broker, bound by the system with `BIND_CONTENT_SAFETY_SERVICE`. It does no
-  inference itself; it manages the lifecycle of the sandboxed and settings services
-  (`onNotifySandboxedServiceConnected/Disconnected`, `onNotifySettingsServiceConnected/Disconnected`,
-  lines 230-244) and supplies feature/model data on demand (`onGetFeatureRequest`, line 218).
-- **`ContentSafetySandboxedService`** (`.../service/contentsafety/ContentSafetySandboxedService.java`)
-  is the *isolated* inference process, bound with `BIND_SANDBOXED_CONTENT_SAFETY_SERVICE`. Its two
-  abstract hooks are where the model actually runs: `onLoadFeatureRequest(...)` (line 241) loads a
-  model/feature, and `onCheckContentRequest(...)` (line 224) classifies the content. Running it in
-  an isolated sandbox keeps the (untrusted-input-handling) model away from the privileged broker's
-  process, the same containment principle as the ODI sandboxed inference service.
+- **内容安全服务（ContentSafetyService）**（`frameworks/base/core/java/android/service/contentsafety/ContentSafetyService.java`）
+  是*特权*代理，由系统以 `BIND_CONTENT_SAFETY_SERVICE` 绑定。它本身不进行推理；它管理沙箱服务和设置服务的生命周期（`onNotifySandboxedServiceConnected/Disconnected`，`onNotifySettingsServiceConnected/Disconnected`，第 230-244 行），并按需提供功能/模型数据（`onGetFeatureRequest`，第 218 行）。
+- **内容安全沙箱服务（ContentSafetySandboxedService）**（`.../service/contentsafety/ContentSafetySandboxedService.java`）
+  是*隔离的*推理进程，以 `BIND_SANDBOXED_CONTENT_SAFETY_SERVICE` 绑定。它的两个抽象钩子就是模型实际运行的地方：`onLoadFeatureRequest(...)`（第 241 行）加载模型/功能，`onCheckContentRequest(...)`（第 224 行）对内容进行分类。将其运行在隔离的沙箱中，使（处理不可信输入的）模型远离特权代理的进程，这与 ODI 沙箱推理服务采用的隔离原则相同。
 
-A third `ContentSafetySettingsService` carries configuration. On the framework side,
-`ContentSafetyManagerService`
-(`frameworks/base/services/core/java/com/android/server/contentsafety/ContentSafetyManagerService.java`)
-is the `SystemService` that publishes the manager and *orchestrates* each check: in
-`checkContentInternal` it fetches feature/model data from the broker (`requestGetFeature`) and then
-calls the sandboxed service (`requestCheckContent`) itself, so the privileged broker never invokes
-the sandbox directly. `SystemServer` starts it only when an OEM has
-defined the implementation and the flag is on (`startContentSafetyManagerService`,
-`SystemServer.java:2126`/`3672`, which logs "ContentSafetyManagerService not defined by OEM or
-disabled by flag" otherwise). The caller permission `CHECK_CONTENT_SAFETY` and the two bind
-permissions `BIND_CONTENT_SAFETY_SERVICE` / `BIND_SANDBOXED_CONTENT_SAFETY_SERVICE` are declared
-in `core/res/AndroidManifest.xml` (lines 9784, 9795, 9805).
+第三个「内容安全设置服务（ContentSafetySettingsService）」承载配置。在框架侧，`ContentSafetyManagerService`
+（`frameworks/base/services/core/java/com/android/server/contentsafety/ContentSafetyManagerService.java`）
+是发布管理器并*编排*每次检查的 `SystemService`：在 `checkContentInternal` 中，它从代理获取功能/模型数据（`requestGetFeature`），然后自行调用沙箱服务（`requestCheckContent`），因此特权代理从不直接调用沙箱。`SystemServer` 仅当 OEM 定义了实现且标志开启时才启动它（`startContentSafetyManagerService`，`SystemServer.java:2126`/`3672`，否则会记录 "ContentSafetyManagerService not defined by OEM or disabled by flag"）。调用者权限 `CHECK_CONTENT_SAFETY` 以及两个绑定权限 `BIND_CONTENT_SAFETY_SERVICE` / `BIND_SANDBOXED_CONTENT_SAFETY_SERVICE` 在 `core/res/AndroidManifest.xml`（第 9784、9795、9805 行）中声明。
 
 ```mermaid
 graph TD
@@ -5993,15 +4979,12 @@ graph TD
     style RES fill:#4CAF50,color:#fff
 ```
 
-In the agentic landscape this is the on-device guardrail an assistant or AppFunctions agent can
-consult before surfacing or acting on generated/processed content, with the classification model
-sandboxed and the content never leaving the device.
+在智能体（agentic）领域，这是助手或 AppFunctions 智能体在展示或对生成/处理的内容采取行动之前可查询的设备端护栏，其分类模型被沙箱化，且内容始终不会离开设备。
+## 51.16 动手实践
 
-## 51.16 Try It
+### 练习 51-1：在 AppSearch 中检查应用函数元数据
 
-### Exercise 51-1: Inspect AppFunction Metadata in AppSearch
-
-Use the AppSearch shell command to dump indexed app function metadata:
+使用 AppSearch Shell 命令转储已索引的应用函数元数据：
 
 ```bash
 # List all AppSearch databases for a package
@@ -6014,9 +4997,9 @@ adb shell cmd appsearch query \
     --schema "AppFunctionStaticMetadata"
 ```
 
-### Exercise 51-2: AppFunctionManagerService Shell Commands
+### 练习 51-2：AppFunctionManagerService Shell 命令
 
-The `AppFunctionManagerServiceImpl` supports shell commands for testing:
+`AppFunctionManagerServiceImpl` 支持用于测试的 Shell 命令：
 
 ```bash
 # Check AppFunctions service status
@@ -6034,9 +5017,9 @@ adb shell cmd app_function get-access-state \
     --target com.example.target
 ```
 
-### Exercise 51-3: Implement a Minimal AppFunctionService
+### 练习 51-3：实现一个最小化的 AppFunctionService
 
-Create a service that exposes a "createNote" function:
+创建一个暴露 "createNote" 函数的服务：
 
 ```java
 public class NoteAppFunctionService extends AppFunctionService {
@@ -6075,7 +5058,7 @@ public class NoteAppFunctionService extends AppFunctionService {
 }
 ```
 
-Register in `AndroidManifest.xml`:
+在 `AndroidManifest.xml` 中注册：
 
 ```xml
 <service android:name=".NoteAppFunctionService"
@@ -6087,7 +5070,7 @@ Register in `AndroidManifest.xml`:
 </service>
 ```
 
-### Exercise 51-4: Call an AppFunction
+### 练习 51-4：调用一个应用函数（AppFunction）
 
 ```java
 AppFunctionManager afm = context.getSystemService(AppFunctionManager.class);
@@ -6122,9 +5105,9 @@ afm.executeAppFunction(request, executor, cancellation,
         });
 ```
 
-### Exercise 51-5: Computer Control Session
+### 练习 51-5：计算机控制会话（Computer Control Session）
 
-Request a computer control session and take a screenshot:
+请求一个计算机控制会话并截图：
 
 ```java
 ComputerControlExtensions extensions =
@@ -6180,7 +5163,7 @@ extensions.requestSession(params, executor,
         });
 ```
 
-### Exercise 51-6: Inspect NNAPI Devices
+### 练习 51-6：检查 NNAPI 设备
 
 ```bash
 # List available NNAPI accelerators
@@ -6191,7 +5174,7 @@ adb shell /data/local/tmp/NeuralNetworksTest_static \
     --gtest_filter=*TrivialModel*
 ```
 
-### Exercise 51-7: OnDeviceIntelligence Shell Commands
+### 练习 51-7：OnDeviceIntelligence Shell 命令
 
 ```bash
 # Check OnDeviceIntelligence service status
@@ -6206,7 +5189,7 @@ adb shell cmd on_device_intelligence set-temporary-service \
     --duration 60000
 ```
 
-### Exercise 51-8: Explore Content Capture
+### 练习 51-8：探索内容捕获（Content Capture）
 
 ```bash
 # Check Content Capture status
@@ -6219,7 +5202,7 @@ adb shell settings put secure content_capture_enabled 1
 adb shell dumpsys content_capture --verbose --package com.example.app
 ```
 
-### Exercise 51-9: Topics API Debugging
+### 练习 51-9：Topics API 调试
 
 ```bash
 # Check AdServices status
@@ -6232,7 +5215,7 @@ adb shell device_config put adservices topics_epoch_job_period_ms 60000
 adb shell cmd adservices topics list
 ```
 
-### Exercise 51-10: Build and Test AppFunctions
+### 练习 51-10：构建和测试应用函数（AppFunctions）
 
 ```bash
 # Build the AppFunctions framework module
@@ -6246,7 +5229,7 @@ atest AppFunctionManagerServiceImplTest
 atest CtsAppFunctionTestCases
 ```
 
-### Exercise 51-11: Implement a ComputerControlSession Callback
+### 练习 51-11：实现 ComputerControlSession 回调
 
 ```java
 public class AutomationCallback implements ComputerControlSession.Callback {
@@ -6323,7 +5306,7 @@ public class AutomationCallback implements ComputerControlSession.Callback {
 }
 ```
 
-### Exercise 51-12: Query OnDeviceIntelligence Features
+### 练习 51-12：查询 OnDeviceIntelligence 功能
 
 ```java
 OnDeviceIntelligenceManager odim =
@@ -6367,7 +5350,7 @@ odim.listFeatures(executor, new OutcomeReceiver<>() {
 });
 ```
 
-### Exercise 51-13: Use AppSearch for Function Discovery
+### 练习 51-13：使用 AppSearch 进行函数发现
 
 ```java
 AppSearchManager appSearchManager =
@@ -6401,7 +5384,7 @@ appSearchManager.createSearchSession(searchContext, executor, result -> {
 });
 ```
 
-### Exercise 51-14: AppFunction Access Management
+### 练习 51-14：应用函数访问管理（AppFunction Access Management）
 
 ```java
 AppFunctionManager afm = context.getSystemService(AppFunctionManager.class);
@@ -6440,7 +5423,7 @@ afm.isAppFunctionEnabled("createNote", targetPackage, executor,
         });
 ```
 
-### Exercise 51-15: NNAPI Model Building (C API)
+### 练习 51-15：NNAPI 模型构建（C API）
 
 ```c
 #include <NeuralNetworks.h>
@@ -6528,10 +5511,9 @@ ANeuralNetworksCompilation_free(compilation);
 ANeuralNetworksModel_free(model);
 ```
 
-### Exercise 51-16: AppFunction Access Management via ADB
+### 练习 51-16：通过 ADB 进行应用函数访问管理
 
-In Android 17 the AppFunctions shell command exposes the access-management
-surface directly (subcommands defined in `AppFunctionManagerServiceShellCommand`):
+在 Android 17 中，`AppFunctions` Shell 命令直接暴露了访问管理界面（子命令定义在 `AppFunctionManagerServiceShellCommand` 中）：
 
 ```bash
 # Add agents to the additional (test) allowlist, on top of the device allowlist
@@ -6561,11 +5543,9 @@ adb shell cmd app_function purge-allowlist-cache
 adb shell cmd app_function clear-additional-allowlisted-agents
 ```
 
-There is no longer a `Settings.Secure` allowlist string or an access-history
-content provider; agent eligibility comes from the platform `AllowlistManager`
-(51.2.16) and interactions are recorded to statsd (51.2.8).
+不再有 `Settings.Secure` 允许列表字符串或访问历史内容提供程序；代理资格由平台 `AllowlistManager`（51.2.16）决定，交互记录到 statsd（51.2.8）。
 
-### Exercise 51-17: Implement AppFunction with Attribution
+### 练习 51-17：实现带属性（Attribution）的应用函数
 
 ```java
 // Caller side: include attribution in request
@@ -6624,7 +5604,7 @@ public void onExecuteFunction(
 }
 ```
 
-### Exercise 51-18: AppFunction with URI Grants
+### 练习 51-18：带 URI 授权的应用函数
 
 ```java
 // Target side: return a URI grant in the response
@@ -6656,7 +5636,7 @@ public void onExecuteFunction(
 }
 ```
 
-### Exercise 51-19: Computer Control with Mirror Display
+### 练习 51-19：带镜像显示（Mirror Display）的计算机控制
 
 ```java
 // Create a session with a mirror for human observation
@@ -6679,14 +5659,11 @@ mirror.close();
 session.close();
 ```
 
-The Android 17 `InteractiveMirror` exposes `setInteractive`, `resize`,
-`updateInsets`, and `close`; there is no `sendTouchEvent` on the mirror. User
-touches flow through the mirror surface when it is interactive; agent actions
-still go through `tap`/`swipe`/`insertText` on the session.
+Android 17 的 `InteractiveMirror` 暴露了 `setInteractive`、`resize`、`updateInsets` 和 `close`；镜像上没有 `sendTouchEvent`。当镜像处于交互状态时，用户的触摸通过镜像表面传递；代理操作仍然通过会话上的 `tap`/`swipe`/`insertText` 执行。
 
-### Exercise 51-20: Debugging Common AppFunction Issues
+### 练习 51-20：调试常见的应用函数问题
 
-**Problem: Function not found**
+**问题：未找到函数**
 ```bash
 # Check if the target has an AppFunctionService
 adb shell dumpsys package com.example.noteapp | grep -A5 "AppFunctionService"
@@ -6698,7 +5675,7 @@ adb shell cmd appsearch query \
     --namespace "com.example.noteapp"
 ```
 
-**Problem: Permission denied**
+**问题：权限被拒绝**
 ```bash
 # Check if agent has EXECUTE_APP_FUNCTIONS
 adb shell dumpsys package com.example.agent | grep EXECUTE_APP_FUNCTIONS
@@ -6712,7 +5689,7 @@ adb shell cmd app_function get-access-state \
     --target com.example.noteapp
 ```
 
-**Problem: Function is disabled**
+**问题：函数已禁用**
 ```bash
 # Check function enabled state in AppSearch
 adb shell cmd appsearch query \
@@ -6727,7 +5704,7 @@ adb shell cmd app_function set-enabled \
     --state enabled
 ```
 
-**Problem: Service binding timeout**
+**问题：服务绑定超时**
 ```bash
 # Check if the service is running
 adb shell dumpsys activity services | grep AppFunctionService
@@ -6740,9 +5717,9 @@ adb shell setprop log.tag.AppFunctionsServiceCall VERBOSE
 adb logcat -s AppFunctionsServiceCall
 ```
 
-### Exercise 51-21: Trace an AppFunction Execution End-to-End
+### 练习 51-21：端到端追踪应用函数执行
 
-Use systrace/perfetto to observe the complete flow:
+使用 systrace/perfetto 观察完整流程：
 
 ```bash
 # Start a perfetto trace capturing binder transactions
@@ -6772,75 +5749,35 @@ EOF
 # Then pull and analyze the trace
 adb pull /data/misc/perfetto-traces/appfunctions.perfetto-trace .
 ```
+## 总结
 
----
+本章从高层 SDK API 出发，贯穿系统服务、硬件加速器和隔离进程，追踪了 Android 的 AI 基础设施。
 
-## Summary
+**AppFunctions（应用函数）** 为 AI 智能体调用应用功能引入了标准化机制，并在 Android 17 中通过运行时函数注册、发现/状态/观测 API 以及访问管理框架得到了大幅成熟。该框架使用 `GenericDocument`（来自 AppSearch）作为其线格式，通过分层权限/白名单模型（现在由平台 `AllowlistManager` 提供服务）强制执行访问，并将每一次智能体到应用的交互记录到 statsd。其架构遵循经典的 Android 模式：客户端管理器、AIDL 接口、system_server 实现和远程服务绑定。
 
-This chapter traced Android's AI infrastructure from high-level SDK APIs
-through system services to hardware accelerators and isolated processes.
+**Computer Control（计算机控制）** 使 AI 智能体能够通过虚拟显示器与任意应用交互——启动 Activity、注入触摸/按键事件、捕获屏幕截图以及读取无障碍树。它建立在 VirtualDeviceManager 基础设施之上，并增加了稳定性检测，使智能体知道何时可以执行操作。
 
-**AppFunctions** introduced a standardized mechanism for AI agents to invoke
-app functionality, and matured substantially in Android 17 with runtime
-function registration, discovery/state/observation APIs, and an
-access-management framework. The framework uses `GenericDocument` (from
-AppSearch) as its wire format, enforces access through a layered
-permission/allowlist model (now served by the platform `AllowlistManager`), and
-logs each agent-to-app interaction to statsd. The architecture follows the
-classic Android pattern: client manager, AIDL interface, system\_server
-implementation, and remote service binding.
+**OnDeviceIntelligence（设备端智能）** 提供了双服务架构：OEM 智能服务管理模型权重，而沙箱化的隔离进程执行实际推理。这种隔离保证即使推理代码被攻破，也无法访问网络或文件系统。
 
-**Computer Control** enables AI agents to interact with arbitrary apps through
-a virtual display -- launching activities, injecting touch/key events, capturing
-screenshots, and reading accessibility trees. It builds on VirtualDeviceManager
-infrastructure and adds stability detection so agents know when to act.
+**NNAPI** 仍然是硬件加速推理的基础，它提供了一个 C API，通过 `IDevice` HAL 接口将模型分割到 GPU、DSP 和 NPU 加速器上。
 
-**OnDeviceIntelligence** provides a dual-service architecture where an OEM
-intelligence service manages model weights while a sandboxed isolated process
-performs actual inference. The isolation guarantees that even compromised
-inference code cannot access the network or filesystem.
+**OnDevicePersonalization（设备端个性化）** 在隔离进程中实现使用 TFLite 的联邦学习，将训练数据保留在设备上，同时通过差分隐私和安全聚合生成保护隐私的聚合模型。
 
-**NNAPI** remains the foundation for hardware-accelerated inference, providing
-a C API that partitions models across GPU, DSP, and NPU accelerators through
-the `IDevice` HAL interface.
+**Content Capture（内容捕获）、TextClassifier（文本分类器）和 AppPrediction（应用预测）** 构成了被动智能层——捕获 UI 状态、分类文本实体以及预测应用使用情况，为系统中的智能功能提供支持。
 
-**OnDevicePersonalization** implements federated learning with TFLite in an
-isolated process, keeping training data on-device while producing
-privacy-preserving aggregate models through differential privacy and secure
-aggregation.
+**AppSearch** 提供设备端索引引擎，支撑函数发现、内容搜索和元数据管理。
 
-**Content Capture, TextClassifier, and AppPrediction** form the passive
-intelligence layer -- capturing UI state, classifying text entities, and
-predicting app usage to power smart features across the system.
+**AdServices（广告服务）** 展示了隐私沙盒模式：设备端 ML 分类器、沙箱化 SDK 运行时和竞价逻辑，将用户数据保留在本地，同时仍然实现广告功能。
 
-**AppSearch** provides the on-device indexing engine that underpins function
-discovery, content search, and metadata management.
+**AiSeal**（Android 17 新增）在受保护虚拟机中托管设备端 AI 负载——推理服务、AI 智能体和个人 AppSearch 数据库——主机无法检查该虚拟机，通过 vsock 暴露主机端的 `AiSealManager.connectService()`，并将虚拟机的每用户加密存储绑定到主机 CE 密钥锁定状态（受保护虚拟机机制详见第 56 章）。
 
-**AdServices** demonstrates the Privacy Sandbox pattern: on-device ML
-classifiers, sandboxed SDK runtimes, and auction logic that keeps user data
-local while still enabling advertising functionality.
+**PersonalContext（个人上下文）**（Android 17 新增）是一个私有计算核心应用，通过 `ContextUnderstanderService` 将捕获的对话、通知和选择转化为可搜索的设备端“记忆”，利用 OnDeviceIntelligence 进行推理，并将结果存储在 AppSearch 中，同时 PCC 沙箱确保原始数据不会离开设备。
 
-**AiSeal** (new in Android 17) hosts on-device AI payloads -- an inference
-service, AI agents, and a personal AppSearch database -- inside a protected
-virtual machine the host cannot inspect, exposing a host-side
-`AiSealManager.connectService()` over vsock and tying the VM's per-user
-encrypted storage to host CE-key lock state (the protected-VM machinery lives in
-Chapter 56).
+所有这些子系统的共同主线是 Android 对**具有进程隔离的设备端智能**的承诺。每个接触用户数据的子系统都在精心限制的进程内运行，具有显式的权限门控，并由 system_server 调解所有跨边界通信。
 
-**PersonalContext** (new in Android 17) is a Private Compute Core app that turns
-captured conversations, notifications, and selections into searchable on-device
-"memories" via `ContextUnderstanderService`s, reasoning with OnDeviceIntelligence
-and storing results in AppSearch while the PCC sandbox keeps the raw data from
-leaving the device.
+### 关键源文件
 
-The common thread across all these subsystems is Android's commitment to
-**on-device intelligence with process isolation**. Every subsystem that touches
-user data does so within carefully bounded processes, with explicit permission
-gates, and with the system server mediating all cross-boundary communication.
-
-### Key Source Files
-
-| File | Path |
+| 文件 | 路径 |
 |------|------|
 | AppFunctionManager | `frameworks/base/core/java/android/app/appfunctions/AppFunctionManager.java` |
 | AppFunctionService | `frameworks/base/core/java/android/app/appfunctions/AppFunctionService.java` |
@@ -6904,23 +5841,23 @@ gates, and with the system server mediating all cross-boundary communication.
 | MemorySearchAgentImpl | `packages/apps/PersonalContext/src/com/android/personalcontext/search/MemorySearchAgentImpl.kt` |
 | personal_context.aconfig | `packages/apps/PersonalContext/aconfig/personal_context.aconfig` |
 
-### Glossary of Key Terms
+### 关键术语表
 
-| Term | Definition |
-|------|-----------|
-| **Agent** | An AI-powered app that orchestrates other apps (e.g., an assistant) |
-| **Target** | An app that exposes functionality via AppFunctionService |
-| **Function Identifier** | A unique string identifying an app function within a package |
-| **GenericDocument** | AppSearch's universal document type, used as wire format for AppFunctions |
-| **Feature** | An ML model capability in OnDeviceIntelligence (e.g., text generation) |
-| **Epoch** | A time period in the Topics API (~1 week) during which topic data is collected |
-| **Custom Audience** | A user interest group in FLEDGE/Protected Audiences |
-| **Trusted Display** | A virtual display that allows input injection (Computer Control) |
-| **Isolated Process** | An Android process with no network, storage, or content provider access |
-| **Feature Level** | NNAPI version identifier indicating supported operations |
-| **Burst Execution** | NNAPI mechanism for repeated inference with the same compiled model |
-| **Stability Signal** | Computer Control notification that the UI has settled |
-| **Access Flags** | Bitmask tracking how AppFunction access was granted/denied |
-| **Allowlist** | Set of signed packages permitted to be AppFunction agents, served by the platform `AllowlistManager` |
-| **Secure Aggregation** | Cryptographic protocol that aggregates updates without revealing individuals |
-| **Differential Privacy** | Mathematical guarantee that individual contributions are obscured by noise |
+| 术语 | 定义 |
+|------|------|
+| **智能体（Agent）** | 驱动其他应用的 AI 应用（例如，助手） |
+| **目标（Target）** | 通过 AppFunctionService 暴露功能的应用 |
+| **函数标识符（Function Identifier）** | 唯一标识包内应用函数的字符串 |
+| **GenericDocument** | AppSearch 的通用文档类型，用作 AppFunctions 的线格式 |
+| **特征（Feature）** | OnDeviceIntelligence 中的 ML 模型能力（例如，文本生成） |
+| **时段（Epoch）** | Topics API 中收集主题数据的时间段（约 1 周） |
+| **自定义受众（Custom Audience）** | FLEDGE/受保护受众中的用户兴趣组 |
+| **可信显示器（Trusted Display）** | 允许输入注入的虚拟显示器（Computer Control） |
+| **隔离进程（Isolated Process）** | 没有网络、存储或内容提供器访问权限的 Android 进程 |
+| **功能级别（Feature Level）** | NNAPI 版本标识符，指示支持的操作 |
+| **突发执行（Burst Execution）** | 重复使用同一编译模型进行推理的 NNAPI 机制 |
+| **稳定性信号（Stability Signal）** | Computer Control 通知 UI 已稳定的信号 |
+| **访问标志（Access Flags）** | 跟踪 AppFunction 访问如何被授予/拒绝的位掩码 |
+| **白名单（Allowlist）** | 允许作为 AppFunction 智能体的已签名包集合，由平台 `AllowlistManager` 提供服务 |
+| **安全聚合（Secure Aggregation）** | 聚合更新而不泄露个体的加密协议 |
+| **差分隐私（Differential Privacy）** | 通过噪声掩盖个体贡献的数学保证 |

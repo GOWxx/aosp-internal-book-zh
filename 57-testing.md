@@ -1,26 +1,15 @@
-# Chapter 57: Testing Frameworks and Infrastructure
+# 第 57 章：测试框架与基础设施
 
-Testing in the Android Open Source Project is not an afterthought bolted onto the
-platform; it is a first-class citizen woven into every layer of the build system,
-the continuous integration pipeline, and the compliance certification process.
-Android ships on billions of devices made by hundreds of OEMs, which makes
-correctness verification at scale a survival requirement rather than a luxury.
+在 Android 开源项目中，测试并非事后附加在平台上的附属品，而是贯穿于构建系统、持续集成流水线以及合规认证流程每个层级的一等公民。Android 运行在由数百家原始设备制造商（OEM）生产的数十亿台设备上，这使得大规模正确性验证成为生存必需品而非奢侈品。
 
-This chapter provides a comprehensive tour of every major testing subsystem in
-AOSP: from the philosophy that guides where tests live and how they run, through
-the build system module types that compile them, to the harness that executes
-them on hosts and devices.  Every section references real source files in the
-tree so you can follow along in your own checkout.
+本章全面介绍 AOSP 中的每个主要测试子系统：从指导测试存放位置与运行方式的理念，到编译它们的构建系统模块类型，再到在主机和设备上执行它们的测试框架。每一节都会引用源码树中的实际源文件，以便你在自己的检出环境中跟进学习。
 
 ---
+## 57.1  测试哲学
 
-## 57.1  Testing Philosophy
+### 57.1.1  Android 测试金字塔
 
-### 57.1.1  The Android Test Pyramid
-
-Android's testing strategy borrows the classic test pyramid concept and extends
-it to account for the unique challenge of a platform that spans kernel, native
-libraries, a managed-runtime framework, and user-space applications.
+Android 的测试策略借鉴了经典的测试金字塔概念，并针对平台跨越内核、原生库、托管运行时框架和用户空间应用程序的独特挑战进行了扩展。
 
 ```
                            /\
@@ -33,51 +22,40 @@ libraries, a managed-runtime framework, and user-space applications.
                     /--------------\
 ```
 
-The pyramid's width at each level represents test volume, and its height
-represents execution cost.  Android tooling actively pushes tests downward:
+金字塔每一层的宽度代表测试数量，高度代表执行成本。Android 工具链积极推动测试向下迁移：
 
-| Level | Typical runner | Target | Speed | Example |
-|-------|---------------|--------|-------|---------|
-| Unit (host) | JUnit / GoogleTest on host JVM/binary | No device | Milliseconds | Ravenwood, Robolectric, cc_test_host |
-| Unit (device) | AndroidJUnitRunner | Device/emulator | Seconds | android_test with small scope |
-| Integration | TradeFederation suites | Device/emulator | Minutes | CTS module, VTS HAL test |
-| End-to-end | UIAutomator / TAPL / Flicker | Device/emulator | Minutes | Launcher transition test |
+| 层级 | 常用运行器 | 目标环境 | 速度 | 示例 |
+|------|-----------|---------|------|------|
+| 单元测试（主机侧） | 主机 JVM 上的 JUnit / GoogleTest | 无设备 | 毫秒级 | Ravenwood、Robolectric、cc_test_host |
+| 单元测试（设备侧） | AndroidJUnitRunner | 设备/模拟器 | 秒级 | 小范围的 android_test |
+| 集成测试 | TradeFederation 套件 | 设备/模拟器 | 分钟级 | CTS 模块、VTS HAL 测试 |
+| 端到端测试 | UIAutomator / TAPL / Flicker | 设备/模拟器 | 分钟级 | 启动器转场测试 |
 
-### 57.1.2  The Major Test Suites
+### 57.1.2  主要测试套件
 
-Android defines several compliance and validation suites.  Each suite is a
-TradeFederation *plan* that selects a set of test modules, and each module
-declares its suite membership via the `test_suites` property in its build rule.
+Android 定义了几个合规性和验证套件。每个套件是一个 TradeFederation *计划*，选择一组测试模块，每个模块通过其构建规则中的 `test_suites` 属性声明其所属套件。
 
-| Suite | Full Name | Purpose | Runner |
-|-------|-----------|---------|--------|
-| **CTS** | Compatibility Test Suite | Verify API contracts for app compatibility | `cts-tradefed` |
-| **VTS** | Vendor Test Suite | Verify HAL/kernel contracts across Treble boundary | `vts-tradefed` |
-| **GTS** | Google Test Suite | Verify Google Mobile Services requirements | `gts-tradefed` |
-| **STS** | Security Test Suite | Verify patches for monthly security bulletins | `sts-tradefed` |
-| **MTS** | Mainline Test Suite | Verify updatable Mainline modules | `mts-tradefed` |
-| **CTS-root** | CTS with root | CTS modules requiring root privileges | `cts-root-tradefed` |
-| **Catbox** | Automotive compliance | CTS subset for automotive builds | `catbox-tradefed` |
+| 套件 | 全称 | 目的 | 运行器 |
+|------|------|------|--------|
+| **CTS** | 兼容性测试套件（Compatibility Test Suite） | 验证 API 契约以确保应用兼容性 | `cts-tradefed` |
+| **VTS** | 供应商测试套件（Vendor Test Suite） | 验证 Treble 边界上的 HAL/内核契约 | `vts-tradefed` |
+| **GTS** | Google 测试套件（Google Test Suite） | 验证 Google 移动服务要求 | `gts-tradefed` |
+| **STS** | 安全测试套件（Security Test Suite） | 验证每月安全公告的补丁 | `sts-tradefed` |
+| **MTS** | 主线测试套件（Mainline Test Suite） | 验证可更新的 Mainline 模块 | `mts-tradefed` |
+| **CTS-root** | 具有 root 权限的 CTS | 需要 root 权限的 CTS 模块 | `cts-root-tradefed` |
+| **Catbox** | 汽车合规性 | 针对汽车构建的 CTS 子集 | `catbox-tradefed` |
 
-### 57.1.3  Host Tests vs Device Tests
+### 57.1.3  主机测试 vs 设备测试
 
-A fundamental axis in Android testing is *where* the test executes:
+Android 测试的一个基本维度是测试执行的*位置*：
 
-- **Host tests** run on the build machine's JVM or as native binaries.  They
-  never touch a device.  Examples: `java_test_host`, `cc_test_host`,
-  `android_robolectric_test`, `android_ravenwood_test`.
+- **主机测试**在构建机器的 JVM 上运行，或以原生二进制的形式运行。它们从不接触设备。示例：`java_test_host`、`cc_test_host`、`android_robolectric_test`、`android_ravenwood_test`。
 
-- **Device tests** run on a physical device or emulator.  They are pushed via
-  `adb`, and TradeFederation manages their lifecycle.  Examples: `android_test`,
-  `cc_test` targeting device.
+- **设备测试**在物理设备或模拟器上运行。它们通过 `adb` 推送，并由 TradeFederation 管理其生命周期。示例：`android_test`、目标为设备的 `cc_test`。
 
-- **Host-driven device tests** run control logic on the host but exercise code
-  on the device.  CTS host-side tests (`cts/hostsidetests/`) are the canonical
-  example.
+- **主机驱动的设备测试**在主机上运行控制逻辑，但在设备上执行代码。CTS 主机侧测试（`cts/hostsidetests/`）是典型示例。
 
-The build system encodes this distinction in module types and in the
-`test_suites` property.  The `atest` tool uses it to decide whether to require a
-connected device.
+构建系统通过模块类型和 `test_suites` 属性来编码这一区别。`atest` 工具利用它来决定是否需要连接设备。
 
 ```mermaid
 flowchart LR
@@ -95,23 +73,19 @@ flowchart LR
     TF -- "host test runner" --> JVM
 ```
 
-### 57.1.4  The Role of Presubmit and Postsubmit
+### 57.1.4  预提交和后提交的角色
 
-Android's CI pipeline distinguishes two phases:
+Android 的 CI 管道区分两个阶段：
 
-- **Presubmit**: Tests run *before* a change merges.  These must be fast and
-  reliable.  `TEST_MAPPING` files declare which tests run in presubmit.
+- **预提交**：变更*合并前*运行的测试。这些测试必须快速且可靠。`TEST_MAPPING` 文件声明哪些测试在预提交中运行。
 
-- **Postsubmit**: Tests run *after* a change merges, typically on the full build.
-  Slower, flakier, or more resource-intensive tests live here.
+- **后提交**：变更*合并后*运行的测试，通常针对完整构建。速度较慢、不稳定或资源密集型的测试放在这里。
 
-The `TEST_MAPPING` system (Section 57.4) is the primary mechanism for declaring
-presubmit and postsubmit coverage for a given directory.
+`TEST_MAPPING` 系统（第 57.4 节）是声明给定目录的预提交和后提交覆盖范围的主要机制。
 
-### 57.1.5  Test Execution Environments
+### 57.1.5  测试执行环境
 
-Understanding where tests *can* execute is crucial for choosing the right
-module type.
+理解测试*可以*在哪里执行对于选择合适的模块类型至关重要。
 
 ```mermaid
 flowchart TB
@@ -141,24 +115,15 @@ flowchart TB
     style HostDriven fill:#bbdefb
 ```
 
-**Host-only** tests are the fastest and most reliable.  They have no external
-dependencies beyond the build machine and can run in CI without device
-allocation.  Ravenwood and Robolectric enable Java/Kotlin framework tests to
-run host-only.
+**仅限主机**的测试最快且最可靠。它们除了构建机器外没有外部依赖，并且可以在无需设备分配的 CI 中运行。Ravenwood 和 Robolectric 使得 Java/Kotlin 框架测试能够仅限主机运行。
 
-**Device-required** tests exercise real system behavior on actual hardware or
-an emulator.  They are essential for hardware-specific features (camera,
-sensors, telephony) and for verifying system integration.
+**需要设备**的测试在真实硬件或模拟器上测试真实系统行为。它们对于硬件特定功能（摄像头、传感器、电话）以及验证系统集成至关重要。
 
-**Host-driven** tests combine host-side logic with device interaction.  A Java
-test running on the host uses `adb` commands or TradeFed device APIs to
-manipulate the device and verify behavior.  This pattern is common in CTS
-host-side tests where the test needs to install/uninstall apps, change device
-state, or verify cross-process behavior.
+**主机驱动**的测试将主机侧逻辑与设备交互相结合。在主机上运行的 Java 测试使用 `adb` 命令或 TradeFed 设备 API 来操作设备并验证行为。这种模式在 CTS 主机侧测试中很常见，其中测试需要安装/卸载应用、更改设备状态或验证跨进程行为。
 
-### 57.1.6  Test Size Annotations
+### 57.1.6  测试大小注解
 
-Android uses size annotations to categorize test execution time:
+Android 使用大小注解来分类测试执行时间：
 
 ```java
 import androidx.test.filters.SmallTest;
@@ -170,48 +135,42 @@ import androidx.test.filters.LargeTest;
 @LargeTest     // No time limit, may use network/database
 ```
 
-These annotations serve multiple purposes:
+这些注解有多个目的：
 
-1. TradeFed can filter by test size for fast presubmit runs
-2. CI pipelines can allocate appropriate timeouts
-3. Developers can quickly identify test expectations
+1. TradeFed 可以按测试大小过滤，以实现快速预提交运行
+2. CI 管道可以分配适当的超时时间
+3. 开发者可以快速识别测试预期
 
-Additional annotations used in AOSP:
+AOSP 中使用的其他注解：
 
-| Annotation | Purpose |
-|-----------|---------|
-| `@Presubmit` | Must pass in presubmit |
-| `@FlakyTest` | Known flaky, excluded from presubmit |
-| `@RequiresDevice` | Needs physical device (not emulator) |
-| `@SecurityTest` | Security-related test |
-| `@AppModeFull` | Run in full (non-instant) app mode |
-| `@AppModeInstant` | Run in instant app mode |
-| `@CddTest` | Maps to a CDD requirement |
+| 注解 | 目的 |
+|------|------|
+| `@Presubmit` | 必须在预提交中通过 |
+| `@FlakyTest` | 已知不稳定，从预提交中排除 |
+| `@RequiresDevice` | 需要物理设备（非模拟器） |
+| `@SecurityTest` | 安全相关测试 |
+| `@AppModeFull` | 以完整（非即时）应用模式运行 |
+| `@AppModeInstant` | 以即时应用模式运行 |
+| `@CddTest` | 映射到 CDD 要求 |
 
-### 57.1.7  Test Isolation Principles
+### 57.1.7  测试隔离原则
 
-Android tests strive for isolation to prevent interference:
+Android 测试力求隔离，以防止干扰：
 
-1. **Process isolation**: Each instrumentation test runs in its own process
-2. **User isolation**: Tests can create and destroy test users
-3. **State cleanup**: Target preparers restore device state after tests
-4. **Classloader isolation**: Ravenwood uses `IsolatedHostTest` with separate
-   classloaders per module
-
-5. **Shard isolation**: Each TradeFed shard gets cloned configuration objects
+1. **进程隔离**：每个插桩测试在自身进程中运行
+2. **用户隔离**：测试可以创建和销毁测试用户
+3. **状态清理**：目标准备器在测试后恢复设备状态
+4. **类加载器隔离**：Ravenwood 使用 `IsolatedHostTest`，每个模块有独立的类加载器
+5. **分片隔离**：每个 TradeFed 分片获得克隆的配置对象
 
 ---
+## 57.2 Trade Federation（TradeFed）
 
-## 57.2  Trade Federation (TradeFed)
+### 57.2.1 概述
 
-### 57.2.1  Overview
+Trade Federation——通常简称为 TradeFed 或 TF——是 Android 的主要测试执行框架。它管理整个生命周期：设备分配、构建产物准备、测试执行、结果收集和重试逻辑。
 
-Trade Federation -- universally called TradeFed or just TF -- is Android's
-primary test execution harness.  It manages the entire lifecycle: device
-allocation, build artifact preparation, test execution, result collection, and
-retry logic.
-
-Source location:
+源代码位置：
 ```
 tools/tradefederation/
   core/         -- Main harness
@@ -219,7 +178,7 @@ tools/tradefederation/
   prebuilts/    -- Pre-built JARs for bootstrapping
 ```
 
-The core Java source tree lives under:
+核心 Java 源码树位于：
 ```
 tools/tradefederation/core/src/com/android/tradefed/
   command/        -- CommandScheduler, CommandRunner
@@ -235,10 +194,9 @@ tools/tradefederation/core/src/com/android/tradefed/
   suite/          -- Suite-level execution
 ```
 
-### 57.2.2  Architecture
+### 57.2.2 架构
 
-TradeFed's architecture is built around a pipeline of well-defined phases,
-each represented by pluggable Java objects configured in XML.
+TradeFed 的架构围绕一系列定义明确的阶段构建，每个阶段由可插拔的 Java 对象表示，并在 XML 中配置。
 
 ```mermaid
 flowchart TB
@@ -260,32 +218,26 @@ flowchart TB
     RR --> |"report"| Results["Results / Logs"]
 ```
 
-The key classes and interfaces:
+关键类与接口：
 
-**CommandScheduler** (`tools/tradefederation/core/src/com/android/tradefed/command/CommandScheduler.java`):
-The central scheduler that accepts command-line invocations, matches them to
-available devices, and dispatches `TestInvocation` instances.  It handles device
-allocation from the `DeviceManager` and supports both interactive console mode
-and headless batch mode.
+**CommandScheduler**（`tools/tradefederation/core/src/com/android/tradefed/command/CommandScheduler.java`）：
+中央调度器，接收命令行调用，将其与可用设备匹配，并分发 `TestInvocation` 实例。它通过 `DeviceManager` 处理设备分配，并支持交互式控制台模式和无头批处理模式。
 
-**TestInvocation** (`tools/tradefederation/core/src/com/android/tradefed/invoker/TestInvocation.java`):
-Represents a single test run.  It orchestrates the full pipeline:
+**TestInvocation**（`tools/tradefederation/core/src/com/android/tradefed/invoker/TestInvocation.java`）：
+代表单个测试运行。它编排完整的流水线：
 
-1. Fetch build artifacts (`IBuildProvider`)
-2. Prepare target devices (`ITargetPreparer`)
-3. Run tests (`IRemoteTest`)
-4. Collect results (`ITestInvocationListener`)
-5. Clean up (`ITargetCleaner`)
+1. 获取构建产物（`IBuildProvider`）
+2. 准备目标设备（`ITargetPreparer`）
+3. 运行测试（`IRemoteTest`）
+4. 收集结果（`ITestInvocationListener`）
+5. 清理（`ITargetCleaner`）
 
-**InvocationExecution** (`tools/tradefederation/core/src/com/android/tradefed/invoker/InvocationExecution.java`):
-The concrete execution logic that drives the phases above.  For sandboxed
-invocations, `SandboxedInvocationExecution` and `ParentSandboxInvocationExecution`
-provide isolation.
+**InvocationExecution**（`tools/tradefederation/core/src/com/android/tradefed/invoker/InvocationExecution.java`）：
+驱动上述各阶段的具体执行逻辑。对于沙盒调用，`SandboxedInvocationExecution` 和 `ParentSandboxInvocationExecution` 提供隔离。
 
-### 57.2.3  Configuration System
+### 57.2.3 配置系统
 
-TradeFed uses XML configuration files to describe test plans.  A configuration
-specifies:
+TradeFed 使用 XML 配置文件描述测试计划。配置指定：
 
 ```xml
 <configuration description="Example test config">
@@ -305,11 +257,7 @@ specifies:
 </configuration>
 ```
 
-The configuration is parsed by `ConfigurationFactory`
-(`tools/tradefederation/core/src/com/android/tradefed/config/ConfigurationFactory.java`)
-and `ConfigurationXmlParser`.  Each `<option>` tag is injected into the target
-object via `OptionSetter`, which uses Java reflection and the `@Option`
-annotation:
+配置文件由 `ConfigurationFactory`（`tools/tradefederation/core/src/com/android/tradefed/config/ConfigurationFactory.java`）和 `ConfigurationXmlParser` 解析。每个 `<option>` 标签通过 `OptionSetter` 注入到目标对象中，后者使用 Java 反射和 `@Option` 注解：
 
 ```java
 public class AndroidJUnitTest implements IRemoteTest, IDeviceTest {
@@ -322,14 +270,12 @@ public class AndroidJUnitTest implements IRemoteTest, IDeviceTest {
 }
 ```
 
-### 57.2.4  Sharding
+### 57.2.4 分片
 
-Sharding splits a test suite across multiple devices or invocations for parallel
-execution.  TradeFed provides several sharding strategies:
+分片将测试套件拆分到多个设备或调用中，以进行并行执行。TradeFed 提供多种分片策略：
 
-**ShardHelper** (`tools/tradefederation/core/src/com/android/tradefed/invoker/shard/ShardHelper.java`):
-The primary helper that creates shard invocations.  It clones configuration
-objects to each shard to avoid shared state.  From the source:
+**ShardHelper**（`tools/tradefederation/core/src/com/android/tradefed/invoker/shard/ShardHelper.java`）：
+创建分片调用的主要辅助类。它克隆配置对象到每个分片，以避免共享状态。源代码片段：
 
 ```java
 /** Helper class that handles creating the shards and scheduling them
@@ -341,12 +287,9 @@ public class ShardHelper implements IShardHelper {
 }
 ```
 
-**StrictShardHelper**: Ensures each shard gets a deterministic, non-overlapping
-partition of test cases.
+**StrictShardHelper**：确保每个分片获得确定且不重叠的测试用例分区。
 
-**DynamicShardHelper**: Uses a gRPC-based dynamic sharding service
-(`ConfigurableGrpcDynamicShardingClient`) that distributes tests to workers on
-demand, improving load balancing when test durations vary widely.
+**DynamicShardHelper**：使用基于 gRPC 的动态分片服务（`ConfigurableGrpcDynamicShardingClient`），按需将测试分配给工作节点，在测试持续时间差异较大时改善负载均衡。
 
 ```mermaid
 sequenceDiagram
@@ -368,17 +311,16 @@ sequenceDiagram
     S2->>S2: execute B
 ```
 
-Key sharding-related classes:
+关键分片相关类：
 
-- `TestsPoolPoller`: Polls from a shared `ITestsPool`
-- `LocalPool`: In-process pool implementation
-- `RemoteDynamicPool`: gRPC-backed distributed pool
-- `ParentShardReplicate`: Replicates the parent invocation to each shard
+- `TestsPoolPoller`：从共享的 `ITestsPool` 轮询
+- `LocalPool`：进程内池实现
+- `RemoteDynamicPool`：gRPC 支持的分发池
+- `ParentShardReplicate`：将父调用复制到每个分片
 
-### 57.2.5  Retry Logic
+### 57.2.5 重试逻辑
 
-TradeFed has built-in retry support for handling flaky tests and transient
-failures.  The retry subsystem is in:
+TradeFed 内置重试支持，用于处理不稳定测试和临时故障。重试子系统位于：
 
 ```
 tools/tradefederation/core/src/com/android/tradefed/retry/
@@ -388,40 +330,30 @@ tools/tradefederation/core/src/com/android/tradefed/retry/
   RetryStatistics.java      -- Tracks retry counts and outcomes
 ```
 
-`BaseRetryDecision` implements the retry strategy:
+`BaseRetryDecision` 实现了重试策略：
 
-- **Retry on failure**: Re-run only failed test cases
-- **Retry count**: Configurable maximum number of retries
-- **Result aggregation**: `ResultAggregator` merges results from multiple
-  attempts, using the best outcome for each test case
+- **失败时重试**：仅重新运行失败的测试用例
+- **重试次数**：可配置的最大重试次数
+- **结果聚合**：`ResultAggregator` 合并多次尝试的结果，对每个测试用例采用最佳结果
 
-The retry decision is wired into `TestInvocation` via `IRetryDecision`, which
-examines the outcome of each test run module and decides whether to retry.
+重试决策通过 `IRetryDecision` 连接到 `TestInvocation`，后者检查每个测试运行模块的结果并决定是否重试。
 
-### 57.2.6  Test Types (Runners)
+### 57.2.6 测试类型（运行器）
 
-TradeFed splits its sources into two roots. The core runner contract
-`IRemoteTest` is an interface under the `invocation_interfaces` root
-(`tools/tradefederation/core/invocation_interfaces/com/android/tradefed/testtype/`),
-and `IDeviceTest` lives under the main `src/` root
-(`tools/tradefederation/core/src/com/android/tradefed/testtype/`, where
-TradeFed-internal runners such as `FakeTest` and `TfTestLauncher` also live).
-Most concrete test-runner implementations live in the separate `test_framework`
-source root at
-`tools/tradefederation/core/test_framework/com/android/tradefed/testtype/`:
+TradeFed 将源码分成两个根目录。核心运行器契约 `IRemoteTest` 是 `invocation_interfaces` 根目录下的接口（`tools/tradefederation/core/invocation_interfaces/com/android/tradefed/testtype/`），而 `IDeviceTest` 位于主 `src/` 根目录（`tools/tradefederation/core/src/com/android/tradefed/testtype/`，其中也存放 TradeFed 内部运行器如 `FakeTest` 和 `TfTestLauncher`）。大多数具体的测试运行器实现位于独立的 `test_framework` 源码根目录：`tools/tradefederation/core/test_framework/com/android/tradefed/testtype/`：
 
-| Runner Class | Purpose |
-|-------------|---------|
-| `AndroidJUnitTest` | Instrumentation tests (JUnit4/5 on device) |
-| `GTest` | Native GoogleTest binaries on device |
-| `HostTest` | JUnit tests on host JVM |
-| `IsolatedHostTest` | Host tests in isolated classloader (Ravenwood) |
-| `PythonBinaryHostTest` | Python tests on host (`testtype/python/`) |
-| `RustBinaryHostTest` | Rust test binaries on host (`testtype/rust/`) |
-| `FakeTest` | Generates fake results for testing TF itself |
-| `TfTestLauncher` | Launches another TF process |
+| 运行器类 | 用途 |
+|------------|---------|
+| `AndroidJUnitTest` | 设备上的自动化测试（JUnit4/5） |
+| `GTest` | 设备上的原生 GoogleTest 二进制文件 |
+| `HostTest` | 主机 JVM 上的 JUnit 测试 |
+| `IsolatedHostTest` | 隔离类加载器中的主机测试（Ravenwood） |
+| `PythonBinaryHostTest` | 主机上的 Python 测试（`testtype/python/`） |
+| `RustBinaryHostTest` | 主机上的 Rust 测试二进制文件（`testtype/rust/`） |
+| `FakeTest` | 生成虚假结果以测试 TF 自身 |
+| `TfTestLauncher` | 启动另一个 TF 进程 |
 
-The `IRemoteTest` interface is the contract all runners implement:
+`IRemoteTest` 接口是所有运行器实现的契约：
 
 ```java
 public interface IRemoteTest {
@@ -430,22 +362,20 @@ public interface IRemoteTest {
 }
 ```
 
-### 57.2.7  Target Preparers
+### 57.2.7 目标准备器
 
-Target preparers set up the device before tests run.  Key preparers in
-`tools/tradefederation/core/src/com/android/tradefed/targetprep/`:
+目标准备器在测试运行前设置设备。`tools/tradefederation/core/src/com/android/tradefed/targetprep/` 中的关键准备器：
 
-| Preparer | Purpose |
-|----------|---------|
-| `DeviceSetup` | Configure device settings (screen, locale, etc.) |
-| `DeviceFlashPreparer` | Flash device with a build image |
-| `RootTargetPreparer` | Ensure device has root access |
-| `TestAppInstallSetup` | Install test APKs |
-| `StopServicesSetup` | Stop framework services during test |
-| `PushFilePreparer` | Push files to device |
+| 准备器 | 用途 |
+|---------|---------|
+| `DeviceSetup` | 配置设备设置（屏幕、语言等） |
+| `DeviceFlashPreparer` | 用构建镜像刷写设备 |
+| `RootTargetPreparer` | 确保设备拥有 root 权限 |
+| `TestAppInstallSetup` | 安装测试 APK |
+| `StopServicesSetup` | 测试期间停止框架服务 |
+| `PushFilePreparer` | 推送文件到设备 |
 
-The `ITargetPreparer` interface and its counterpart `ITargetCleaner` provide
-setup/teardown semantics:
+`ITargetPreparer` 接口及其对应接口 `ITargetCleaner` 提供了设置/拆卸语义：
 
 ```java
 public interface ITargetPreparer {
@@ -458,10 +388,9 @@ public interface ITargetCleaner extends ITargetPreparer {
 }
 ```
 
-### 57.2.8  Suite Mode
+### 57.2.8 套件模式
 
-TradeFed's suite mode (`ITestSuite`, `BaseTestSuite`) is the foundation for
-CTS, VTS, MTS, and other compliance suites.  Key classes:
+TradeFed 的套件模式（`ITestSuite`、`BaseTestSuite`）是 CTS、VTS、MTS 及其他合规套件的基础。关键类：
 
 ```
 tools/tradefederation/core/src/com/android/tradefed/testtype/suite/
@@ -475,13 +404,11 @@ tools/tradefederation/core/src/com/android/tradefed/testtype/suite/
   GranularRetriableTestWrapper.java -- Per-test-case retry
 ```
 
-`ModuleDefinition` encapsulates everything needed to run a single module:
-preparers, tests, and cleanup.  `SuiteModuleLoader` discovers `*.config` files
-in the test case directories and instantiates `ModuleDefinition` objects.
+`ModuleDefinition` 封装运行单个模块所需的一切：准备器、测试和清理。`SuiteModuleLoader` 在测试用例目录中发现 `*.config` 文件并实例化 `ModuleDefinition` 对象。
 
-### 57.2.9  Invocation Lifecycle in Detail
+### 57.2.9 调用生命周期详解
 
-A complete TradeFed invocation follows this detailed lifecycle:
+一个完整的 TradeFed 调用遵循以下详细生命周期：
 
 ```mermaid
 sequenceDiagram
@@ -517,28 +444,26 @@ sequenceDiagram
     TI->>CS: releaseDevice()
 ```
 
-Key details of each phase:
+每个阶段的关键细节：
 
-**Build Provision** (`IBuildProvider`):
+**构建准备**（`IBuildProvider`）：
 
-- `DeviceBuildProvider`: Fetches build artifacts from a build server
-- `LocalDeviceBuildProvider`: Uses locally built artifacts
-- `CommandLineBuildInfoBuilder`: Constructs build info from command-line args
+- `DeviceBuildProvider`：从构建服务器获取构建产物
+- `LocalDeviceBuildProvider`：使用本地构建的产物
+- `CommandLineBuildInfoBuilder`：从命令行参数构建构建信息
 
-**Target Preparation** (`ITargetPreparer`):
-Preparers execute in order, and their teardowns execute in reverse order
-(stack discipline).  Common preparation sequences:
+**目标准备**（`ITargetPreparer`）：
+准备器按顺序执行，其清理操作按相反顺序执行（栈式纪律）。常见准备序列：
 
-1. Flash the device (`DeviceFlashPreparer`)
-2. Wait for boot completion
-3. Configure device settings (`DeviceSetup`)
-4. Install test APKs (`TestAppInstallSetup`)
-5. Push data files (`PushFilePreparer`)
-6. Root the device if needed (`RootTargetPreparer`)
+1. 刷写设备（`DeviceFlashPreparer`）
+2. 等待启动完成
+3. 配置设备设置（`DeviceSetup`）
+4. 安装测试 APK（`TestAppInstallSetup`）
+5. 推送数据文件（`PushFilePreparer`）
+6. 如果需要，获取设备 root 权限（`RootTargetPreparer`）
 
-**Test Execution** (`IRemoteTest`):
-Multiple tests can be configured in a single invocation.  Each test
-reports results via the `ITestInvocationListener` callback interface:
+**测试执行**（`IRemoteTest`）：
+单个调用中可配置多个测试。每个测试通过 `ITestInvocationListener` 回调接口报告结果：
 
 ```java
 public interface ITestInvocationListener {
@@ -552,10 +477,9 @@ public interface ITestInvocationListener {
 }
 ```
 
-### 57.2.10  Multi-Device Testing
+### 57.2.10 多设备测试
 
-TradeFed supports multi-device test configurations where a single test
-module requires multiple devices.  The configuration uses `<device>` tags:
+TradeFed 支持多设备测试配置，其中单个测试模块需要多个设备。配置使用 `<device>` 标签：
 
 ```xml
 <configuration description="Multi-device test">
@@ -573,56 +497,51 @@ module requires multiple devices.  The configuration uses `<device>` tags:
 </configuration>
 ```
 
-The test accesses devices via `TestInformation`:
+测试通过 `TestInformation` 访问设备：
 
 ```java
 ITestDevice device1 = testInfo.getContext().getDevice("device1");
 ITestDevice device2 = testInfo.getContext().getDevice("device2");
 ```
 
-### 57.2.11  Sandbox Mode
+### 57.2.11 沙盒模式
 
-TradeFed can run invocations in a sandbox for isolation.  The sandbox uses
-a separate classloader or process to prevent test code from affecting the
-harness.  This is critical for running untrusted test code in CI:
+TradeFed 可以在沙盒中运行调用以实现隔离。沙盒使用单独的类加载器或进程，防止测试代码影响框架。这对于在 CI 中运行不受信任的测试代码至关重要：
 
-- `SandboxedInvocationExecution`: Runs inside the sandbox
-- `ParentSandboxInvocationExecution`: Coordinates from outside
+- `SandboxedInvocationExecution`：在沙盒内部运行
+- `ParentSandboxInvocationExecution`：从外部协调
 
-### 57.2.12  Result Reporting
+### 57.2.12 结果报告
 
-TradeFed supports multiple result reporters simultaneously:
+TradeFed 同时支持多个结果报告器：
 
-| Reporter | Output |
-|----------|--------|
-| `ConsoleResultReporter` | Terminal output |
-| `TextResultReporter` | Plain text file |
-| `XmlResultReporter` | JUnit XML format |
-| `InvocationProtoResultReporter` | Protocol buffer format |
-| `FileInputStreamSource` | Log file attachments |
-| `LogSaverResultForwarder` | Saves logs to storage |
+| 报告器 | 输出 |
+|---------|--------|
+| `ConsoleResultReporter` | 终端输出 |
+| `TextResultReporter` | 纯文本文件 |
+| `XmlResultReporter` | JUnit XML 格式 |
+| `InvocationProtoResultReporter` | Protocol Buffer 格式 |
+| `FileInputStreamSource` | 日志文件附件 |
+| `LogSaverResultForwarder` | 保存日志到存储 |
 
-Results include:
+结果包括：
 
-- Pass/fail status for each test case
-- Stack traces for failures
-- Test metrics (timing, custom metrics)
-- Device logs (logcat, bugreport)
-- Screenshots on failure
+- 每个测试用例的通过/失败状态
+- 失败的堆栈跟踪
+- 测试指标（耗时、自定义指标）
+- 设备日志（logcat、bugreport）
+- 失败时的截图
 
 ---
-
 ## 57.3  atest
 
-### 57.3.1  Overview
+### 57.3.1  概述
 
-`atest` is the developer-facing CLI tool that automates the build-install-test
-cycle.  It translates human-friendly test references into TradeFederation
-invocations.
+`atest` 是面向开发者的 CLI 工具，用于自动化「构建-安装-测试」循环。它将易于理解的测试引用转换为 TradeFederation 调用。
 
-Source: `tools/asuite/atest/atest_main.py` (~1795 lines)
+源文件：`tools/asuite/atest/atest_main.py`（约 1795 行）
 
-From the module docstring:
+来自模块文档字符串：
 
 ```python
 """Command line utility for running Android tests through TradeFederation.
@@ -634,9 +553,9 @@ atest is designed to support any test types that can be ran by TradeFederation.
 """
 ```
 
-### 57.3.2  Architecture
+### 57.3.2  架构
 
-atest's execution flow follows three steps, controlled by the `Steps` dataclass:
+atest 的执行流程遵循三个步骤，由 `Steps` 数据类控制：
 
 ```python
 @dataclasses.dataclass
@@ -647,12 +566,11 @@ class Steps:
   test: bool
 ```
 
-The main entry point creates an `AtestMain` object and calls `_run_all_steps()`,
-which orchestrates:
+主入口点创建 `AtestMain` 对象并调用 `_run_all_steps()`，该方法编排以下步骤：
 
-1. **Test discovery** -- Find test modules matching the user's references
-2. **Build** -- Invoke the build system to compile the test and its dependencies
-3. **Test** -- Execute via TradeFederation
+1. **测试发现（Test Discovery）**——查找与用户引用匹配的测试模块
+2. **构建（Build）**——调用构建系统以编译测试及其依赖项
+3. **测试（Test）**——通过 TradeFederation 执行
 
 ```mermaid
 flowchart TB
@@ -664,9 +582,9 @@ flowchart TB
     Execute --> Report["Result Reporter"]
 ```
 
-### 57.3.3  Test Discovery
+### 57.3.3  测试发现
 
-atest supports multiple test reference formats:
+atest 支持多种测试引用格式：
 
 ```bash
 # By module name
@@ -688,20 +606,19 @@ atest --test-mapping
 atest android.os.BundleTest
 ```
 
-Test discovery is handled by finders in `tools/asuite/atest/test_finders/`:
+测试发现由 `tools/asuite/atest/test_finders/` 中的查找器处理：
 
-- `module_finder.py` -- Searches the module-info.json database
-- `cache_finder.py` -- Uses cached results from previous runs
-- `tf_integration_finder.py` -- Finds TradeFed integration configs
-- `suite_plan_finder.py` -- Finds suite plans (CTS, VTS, etc.)
-- `smart_test_finder/` -- AI/ML-based smart test selection
+- `module_finder.py`——搜索 `module-info.json` 数据库
+- `cache_finder.py`——使用之前运行的缓存结果
+- `tf_integration_finder.py`——查找 TradeFed 集成配置
+- `suite_plan_finder.py`——查找套件计划（CTS、VTS 等）
+- `smart_test_finder/`——基于 AI/ML 的智能测试选择
 
-The `cli_translator.py` module coordinates the finders and translates user
-input into `TestInfo` objects that the runner can execute.
+`cli_translator.py` 模块协调各查找器，并将用户输入转换为运行器可执行的 `TestInfo` 对象。
 
-### 57.3.4  Test Execution and Filtering
+### 57.3.4  测试执行与过滤
 
-atest passes many options through to TradeFederation via extra args:
+atest 通过额外参数将许多选项传递给 TradeFederation：
 
 ```python
 arg_maps = {
@@ -723,18 +640,17 @@ arg_maps = {
 }
 ```
 
-Key filtering options:
+关键过滤选项：
 
-- `--test-filter` / `-tf`: Filter by class or method name
-- `--annotation-filter`: Include/exclude by Java annotation
-- `--include-filter` / `--exclude-filter`: TradeFed-level module filtering
-- `--host`: Force host-side execution
-- `--device-only`: Force device-side execution
+- `--test-filter` / `-tf`：按类名或方法名过滤
+- `--annotation-filter`：按 Java 注解包含/排除
+- `--include-filter` / `--exclude-filter`：TradeFed 级别的模块过滤
+- `--host`：强制在主机端执行
+- `--device-only`：强制在设备端执行
 
-### 57.3.5  Execution Mode Validation
+### 57.3.5  执行模式验证
 
-atest validates that host-only and device-only tests are not mixed in
-conflicting ways.  From `_validate_exec_mode()`:
+atest 会验证仅主机测试和仅设备测试不会以冲突方式混合使用。来自 `_validate_exec_mode()`：
 
 ```python
 def _validate_exec_mode(args, test_infos: list[TestInfo], host_tests=None):
@@ -747,7 +663,7 @@ def _validate_exec_mode(args, test_infos: list[TestInfo], host_tests=None):
     args.host = host_only_test_detected
 ```
 
-### 57.3.6  Common atest Commands
+### 57.3.6  常用 atest 命令
 
 ```bash
 # Run a single module
@@ -778,10 +694,9 @@ atest --iterations 10 MyFlakyTest
 atest --experimental-coverage MyTest
 ```
 
-### 57.3.7  Test Runner Registry
+### 57.3.7  测试运行器注册表
 
-atest maintains a registry of test runners in `test_runner_handler.py`.  Each
-runner handles a different test execution backend:
+atest 在 `test_runner_handler.py` 中维护一个测试运行器注册表。每个运行器处理不同的测试执行后端：
 
 ```python
 _TEST_RUNNERS = {
@@ -803,20 +718,17 @@ _TEST_RUNNERS = {
 }
 ```
 
-The runners:
+运行器包括：
 
-- **AtestTradefedTestRunner**: Default runner, invokes TradeFed for most tests
-- **MoblyTestRunner**: For Python-based multi-device tests using the Mobly
-  framework
-
-- **RobolectricTestRunner**: Specialized runner for Robolectric tests
-- **SuitePlanTestRunner**: Runs full suite plans (cts, vts, etc.)
-- **VtsTradefedTestRunner**: VTS-specific TradeFed runner
+- **AtestTradefedTestRunner**：默认运行器，为大多数测试调用 TradeFed
+- **MoblyTestRunner**：用于基于 Python 的多设备测试，使用 Mobly 框架
+- **RobolectricTestRunner**：专用于 Robolectric 测试的运行器
+- **SuitePlanTestRunner**：运行完整套件计划（cts、vts 等）
+- **VtsTradefedTestRunner**：VTS 专用的 TradeFed 运行器
 
 ### 57.3.8  CLITranslator
 
-The `CLITranslator` class (`tools/asuite/atest/cli_translator.py`) is the
-brain of atest's test discovery.  From the source:
+`CLITranslator` 类（`tools/asuite/atest/cli_translator.py`）是 atest 测试发现的核心。来自源码：
 
 ```python
 class CLITranslator:
@@ -837,13 +749,11 @@ class CLITranslator:
   """
 ```
 
-The translation uses `module-info.json` -- a database of all modules in the
-build, generated by Soong.  This database maps module names to their build
-paths, installed paths, and test configuration files.
+翻译过程使用 `module-info.json`——由 Soong 生成的构建中所有模块的数据库。该数据库将模块名称映射到其构建路径、安装路径和测试配置文件。
 
-### 57.3.9  The _AtestMain Class
+### 57.3.9  _AtestMain 类
 
-The main entry point is the `_AtestMain` class in `atest_main.py`:
+主入口点是 `atest_main.py` 中的 `_AtestMain` 类：
 
 ```python
 class _AtestMain:
@@ -863,21 +773,20 @@ class _AtestMain:
     self._build_duration: float = 0
 ```
 
-The `run()` method orchestrates the complete flow:
+`run()` 方法编排完整流程：
 
-1. Parse arguments (supports config file overrides)
-2. Validate environment (ANDROID_BUILD_TOP, etc.)
-3. Start acloud/AVD if requested
-4. Discover test modules (CLITranslator)
-5. Validate execution mode (host vs device)
-6. Build required modules
-7. Execute tests via TradeFed
-8. Report results
+1. 解析参数（支持配置文件覆盖）
+2. 验证环境（`ANDROID_BUILD_TOP` 等）
+3. 如果需要，启动 acloud/AVD
+4. 发现测试模块（CLITranslator）
+5. 验证执行模式（主机 vs 设备）
+6. 构建所需模块
+7. 通过 TradeFed 执行测试
+8. 报告结果
 
-### 57.3.10  TEST_MAPPING Integration in atest
+### 57.3.10  atest 中的 TEST_MAPPING 集成
 
-When invoked without arguments in a directory containing TEST_MAPPING, atest
-automatically discovers and runs the presubmit tests:
+当在包含 `TEST_MAPPING` 的目录中无参数调用时，atest 会自动发现并运行 presubmit 测试：
 
 ```python
 def is_from_test_mapping(test_infos):
@@ -885,7 +794,7 @@ def is_from_test_mapping(test_infos):
   return list(test_infos)[0].from_test_mapping
 ```
 
-TEST_MAPPING tests are split into device and host groups:
+`TEST_MAPPING` 测试被分为设备组和主机组：
 
 ```python
 def _split_test_mapping_tests(test_infos):
@@ -896,25 +805,24 @@ def _split_test_mapping_tests(test_infos):
   return device_test_infos, host_test_infos
 ```
 
-### 57.3.11  Smart Test Selection
+### 57.3.11  智能测试选择
 
-atest supports smart test selection (`--sts` flag), which uses ML/heuristics
-to determine which tests are most relevant for a given code change:
+atest 支持智能测试选择（`--sts` 标志），它使用机器学习/启发式方法来确定哪些测试对给定的代码变更加相关：
 
 ```python
 _SMART_TEST_SELECTION_FLAG = '--sts'
 ```
 
-Smart test selection:
+智能测试选择流程：
 
-1. Analyzes the `git diff` of the current change
-2. Maps changed files to historically relevant test modules
-3. Runs only the most impactful tests
-4. Reduces presubmit test time significantly
+1. 分析当前变更的 `git diff`
+2. 将变更的文件映射到历史上相关的测试模块
+3. 仅运行影响最大的测试
+4. 显著减少 presubmit 测试时间
 
-### 57.3.12  Device Availability Checking
+### 57.3.12  设备可用性检查
 
-atest validates device availability before running device tests:
+atest 在运行设备测试之前会验证设备可用性：
 
 ```python
 def _validate_adb_devices(args, test_infos):
@@ -933,9 +841,9 @@ def _validate_adb_devices(args, test_infos):
       # ... exit with DEVICE_NOT_FOUND
 ```
 
-### 57.3.13  Multi-Device Support
+### 57.3.13  多设备支持
 
-atest can detect when a test requires multiple devices:
+atest 能够检测测试是否需要多台设备：
 
 ```python
 def get_device_count_config(test_infos, mod_info):
@@ -984,88 +892,48 @@ flowchart TB
     Runners --> Results
 ```
 
-### 57.3.14  Execution Plans and ACME Modes
+### 57.3.14  执行计划与 ACME 模式
 
-The default path above produces an internal `_TestExecutionPlan`
-(`tools/asuite/atest/atest_main.py`), an abstraction over "how this invocation's
-tests will execute." `_TestExecutionPlan.create()` picks one of two concrete
-plans: `_TestMappingExecutionPlan` for TEST_MAPPING runs and
-`_TestModuleExecutionPlan` for explicit module/class references. Each plan
-exposes `required_build_targets()`, `requires_device_update()`, and `execute()`,
-so the main loop can decide what to build, whether a device flash is needed, and
-how to run -- all without the runner code caring how the tests were selected.
+上述默认路径会产生一个内部的 `_TestExecutionPlan`（`tools/asuite/atest/atest_main.py`），它是“本次调用的测试将如何执行”的抽象。`_TestExecutionPlan.create()` 会选择两个具体计划之一：`_TestMappingExecutionPlan` 用于 `TEST_MAPPING` 运行，`_TestModuleExecutionPlan` 用于显式的模块/类引用。每个计划都暴露 `required_build_targets()`、`requires_device_update()` 和 `execute()` 方法，因此主循环可以决定构建什么、是否需要刷新设备以及如何运行——所有这些都无需运行器代码关心测试是如何选择的。
 
-Android 17 layers a declarative selection model on top of this called **ACME**.
-Instead of naming modules, a developer (or a CI trigger) names *test triggers*
-and *execution plans* defined in protobuf (`test_configs_proto`, imported as
-`test_configs_pb2`), and atest resolves those into the modules to run. The
-entry points are registered in `tools/asuite/atest/arg_parser.py` and handled by
-modules under `tools/asuite/atest/acme/`:
+Android 17 在此基础上叠加了一个声明式选择模型，称为 **ACME**。开发人员（或 CI 触发器）不再命名模块，而是命名在 protobuf（`test_configs_proto`，导入为 `test_configs_pb2`）中定义的 *测试触发器* 和 *执行计划*，然后 atest 将这些解析为要运行的模块。入口点在 `tools/asuite/atest/arg_parser.py` 中注册，并由 `tools/asuite/atest/acme/` 下的模块处理：
 
-| Flag | Handler | Meaning |
-|------|---------|---------|
-| `--run-affected-triggers` | `acme/run_affected_triggers_mode.py` | Run every test trigger affected by the locally modified files |
-| `--test-execution-plans` | `acme/run_direct_mode.py` | Run named `TestExecutionPlan`s directly |
-| `--test-triggers` | `acme/run_direct_mode.py` | Run the execution plans referenced by named triggers |
-| `--test-workflows` | `acme/run_direct_mode.py` | Run named workflows |
+| 标志 | 处理器 | 含义 |
+|------|--------|------|
+| `--run-affected-triggers` | `acme/run_affected_triggers_mode.py` | 运行受本地修改文件影响的每个测试触发器 |
+| `--test-execution-plans` | `acme/run_direct_mode.py` | 直接运行命名的 `TestExecutionPlan` |
+| `--test-triggers` | `acme/run_direct_mode.py` | 运行由命名触发器引用的执行计划 |
+| `--test-workflows` | `acme/run_direct_mode.py` | 运行命名的工作流 |
 
-`acme_utils.py` walks `test_configs.triggers` and
-`get_execution_plans_for_test_triggers()` maps trigger names to the workflows
-and execution plans they reference. The affected-triggers mode reuses the
-`TEST_MAPPING`/`test_mapping` machinery to compute which triggers a diff
-touches, giving developers a way to reproduce locally exactly what presubmit
-will run for their change without hand-listing modules.
+`acme_utils.py` 遍历 `test_configs.triggers`，`get_execution_plans_for_test_triggers()` 将触发器名称映射到它们引用的工作流和执行计划。受影响的触发器模式重用 `TEST_MAPPING`/`test_mapping` 机制来计算 diff 影响了哪些触发器，使开发人员能够在不手动列出模块的情况下，在本地精确重现 presubmit 将为其变更运行的内容。
 
-On the harness side, 17 adds a matching TradeFed suite runner.
-`ExecutionPlanSuiteRunner`
-(`tools/tradefederation/core/src/com/android/tradefed/testtype/suite/ExecutionPlanSuiteRunner.java`)
-and its atest-facing subclass `AtestExecutionPlanSuiteRunner`
-(`tools/tradefederation/core/test_framework/com/android/tradefed/testtype/suite/AtestExecutionPlanSuiteRunner.java`,
-configured by `res/config/atest-execution-plan.xml`) run a precomputed execution
-plan as a suite rather than re-deriving modules inside TradeFed. Its use is
-gated behind a rollout flag (next section) while the feature stabilizes.
+在测试框架侧，Android 17 添加了一个匹配的 TradeFed 套件运行器。`ExecutionPlanSuiteRunner`（`tools/tradefederation/core/src/com/android/tradefed/testtype/suite/ExecutionPlanSuiteRunner.java`）及其面向 atest 的子类 `AtestExecutionPlanSuiteRunner`（`tools/tradefederation/core/test_framework/com/android/tradefed/testtype/suite/AtestExecutionPlanSuiteRunner.java`，由 `res/config/atest-execution-plan.xml` 配置）运行预计算的执行计划作为一个套件，而不是在 TradeFed 内部重新推导模块。它的使用被一个滚动发布标志（下一节）控制，等待功能稳定。
 
-### 57.3.15  Rollout-Controlled Features
+### 57.3.15  滚动发布控制的功能
 
-Because atest ships to thousands of developers continuously, risky behavior
-changes are introduced behind a percentage rollout rather than a hard switch.
-`tools/asuite/atest/rollout_control.py` defines `RolloutControlledFeature`
-objects, each with a `rollout_percentage`, an `env_control_flag` to force the
-feature on or off locally, and an optional randomization keyed by run ID so a
-single developer sees consistent behavior within a run. Android 17 ships these
-controlled features, among others:
+由于 atest 持续交付给数千名开发人员，有风险的行为更改是通过百分比滚动发布而不是硬开关引入的。`tools/asuite/atest/rollout_control.py` 定义了 `RolloutControlledFeature` 对象，每个对象包含一个 `rollout_percentage`、一个 `env_control_flag`（用于在本地强制启用或禁用该功能），以及一个可选的按运行 ID 随机化的键，以便单个开发人员在一次运行中看到一致的行为。Android 17 包含了以下受控功能（以及其他功能）：
 
-| Feature | Env flag | Notes |
-|---------|----------|-------|
-| Rolling TradeFed subprocess output | `ROLLING_TF_SUBPROCESS_OUTPUT` | Stream TF subprocess output live (100%) |
-| TradeFed preparer incremental setup | `TF_PREPARER_INCREMENTAL_SETUP` | Reuse prior device state across runs (100%) |
-| Atest indexing parallelization | `ATEST_INDEXING_PARALLEL` | Parse module-info/index files in parallel |
-| `AtestExecutionPlanSuiteRunner` | `USE_ATEST_EXECUTION_PLAN_SUITE_RUNNER` | Run via the new TF execution-plan runner |
-| Auto rebuild module info | `AUTO_REBUILD_MODULE_INFO` | Rebuild stale `module-info.json` automatically |
-| Early device check | `EARLY_DEVICE_CHECK` | Fail fast when a device test has no device |
+| 功能 | 环境标志 | 备注 |
+|------|---------|------|
+| 滚动 TradeFed 子进程输出 | `ROLLING_TF_SUBPROCESS_OUTPUT` | 实时流式传输 TF 子进程输出（100%） |
+| TradeFed 准备器增量设置 | `TF_PREPARER_INCREMENTAL_SETUP` | 跨运行重用先前的设备状态（100%） |
+| atest 索引并行化 | `ATEST_INDEXING_PARALLEL` | 并行解析 module-info/index 文件 |
+| `AtestExecutionPlanSuiteRunner` | `USE_ATEST_EXECUTION_PLAN_SUITE_RUNNER` | 通过新的 TF 执行计划运行器运行 |
+| 自动重建模块信息 | `AUTO_REBUILD_MODULE_INFO` | 自动重建过期的 `module-info.json` |
+| 早期设备检查 | `EARLY_DEVICE_CHECK` | 当设备测试没有设备时快速失败 |
 
-To force a feature regardless of the rollout percentage, set its env flag (for
-example `ATEST_INDEXING_PARALLEL=true atest ...`). This is the mechanism behind
-the visible 17 speedups -- parallel indexing and incremental preparer setup --
-without committing every developer to them at once.
-
----
-
+要强制某个功能（无论滚动百分比如何），请设置其环境标志（例如 `ATEST_INDEXING_PARALLEL=true atest ...`）。这是可见的 Android 17 加速（并行索引和增量准备器设置）背后的机制，而无需立即让每个开发人员都启用它们。
 ## 57.4  TEST_MAPPING
 
-### 57.4.1  Purpose and Format
+### 57.4.1  目的与格式
 
-`TEST_MAPPING` files are JSON files placed alongside source code that declare
-which tests should run when files in that directory (or its children) change.
-They are the glue between code changes and presubmit/postsubmit test selection.
+`TEST_MAPPING` 文件是放置在源代码旁边的 JSON 文件，用于声明当该目录（或其子目录）中的文件发生更改时应运行哪些测试。它们是代码更改与预提交/提交后测试选择之间的桥梁。
 
-### 57.4.2  JSON Structure
+### 57.4.2  JSON 结构
 
-A `TEST_MAPPING` file contains a JSON object whose keys are *test groups*
-(typically `presubmit`, `postsubmit`, or custom names) and whose values are
-arrays of test objects.
+`TEST_MAPPING` 文件包含一个 JSON 对象，其键是「测试组（test groups）」（通常为 `presubmit`、`postsubmit` 或自定义名称），其值是测试对象数组。
 
-**Simple example** from `system/libbase/TEST_MAPPING`:
+**简单示例**来自 `system/libbase/TEST_MAPPING`：
 
 ```json
 {
@@ -1082,7 +950,7 @@ arrays of test objects.
 }
 ```
 
-**Complex example** from `frameworks/base/TEST_MAPPING`:
+**复杂示例**来自 `frameworks/base/TEST_MAPPING`：
 
 ```json
 {
@@ -1137,34 +1005,31 @@ arrays of test objects.
 }
 ```
 
-### 57.4.3  Test Object Fields
+### 57.4.3  测试对象字段
 
-| Field | Type | Description |
+| 字段 | 类型 | 描述 |
 |-------|------|-------------|
-| `name` | string | Module name (must match a test module in the build) |
-| `host` | boolean | If true, run as host test |
-| `file_patterns` | string[] | Regex patterns; test only runs when matching files change |
-| `options` | object[] | TradeFed options (include-filter, exclude-filter, etc.) |
+| `name` | 字符串 | 模块名称（必须与构建中的测试模块匹配） |
+| `host` | 布尔值 | 若为 true，则作为主机测试运行 |
+| `file_patterns` | 字符串数组 | 正则表达式模式；仅当匹配的文件发生更改时运行测试 |
+| `options` | 对象数组 | TradeFed 选项（include-filter、exclude-filter 等） |
 
-### 57.4.4  Test Groups
+### 57.4.4  测试组
 
-| Group | When it runs | Typical content |
+| 组 | 运行时机 | 典型内容 |
 |-------|-------------|----------------|
-| `presubmit` | Before merge, on every CL | Fast, reliable tests |
-| `presubmit-large` | Before merge, more resources | Larger integration tests |
-| `postsubmit` | After merge | Slower tests, stress tests |
-| `ravenwood-presubmit` | Before merge, host-only | Ravenwood framework tests |
-| `hwasan-presubmit` | Before merge, HWASAN builds | Memory-safety tests |
-| `auto-postsubmit` | After merge, automotive targets | Automotive-specific |
-| `wear-cts-presubmit` | Before merge, Wear targets | Wear-specific CTS subset |
-| Custom groups | CI-defined | Any custom grouping |
+| `presubmit` | 合并前，每次 CL | 快速、可靠的测试 |
+| `presubmit-large` | 合并前，更多资源 | 较大的集成测试 |
+| `postsubmit` | 合并后 | 较慢的测试、压力测试 |
+| `ravenwood-presubmit` | 合并前，仅主机 | Ravenwood 框架测试 |
+| `hwasan-presubmit` | 合并前，HWASAN 构建 | 内存安全测试 |
+| `auto-postsubmit` | 合并后，汽车目标 | 汽车专用 |
+| `wear-cts-presubmit` | 合并前，可穿戴目标 | 可穿戴专用 CTS 子集 |
+| 自定义组 | CI 定义 | 任意自定义分组 |
 
-### 57.4.5  Inheritance and Directory Walk
+### 57.4.5  继承与目录遍历
 
-The TEST_MAPPING system walks *up* the directory tree from the changed file.
-A test declared in `frameworks/base/TEST_MAPPING` applies to changes anywhere
-under `frameworks/base/`.  This allows broad test coverage with a single file,
-while subdirectories can add their own more specific tests.
+TEST_MAPPING 系统从更改文件所在目录*向上*遍历目录树。在 `frameworks/base/TEST_MAPPING` 中声明的测试适用于 `frameworks/base/` 下的任何更改。这使得单个文件能提供广泛的测试覆盖，同时子目录可以添加自己的更具体测试。
 
 ```mermaid
 flowchart BT
@@ -1181,37 +1046,28 @@ flowchart BT
 
 ### 57.4.6  TestMappingSuiteRunner
 
-TradeFed's `TestMappingSuiteRunner`
+TradeFed 的 `TestMappingSuiteRunner`
 (`tools/tradefederation/core/src/com/android/tradefed/testtype/suite/TestMappingSuiteRunner.java`)
-loads and executes tests from TEST_MAPPING files.  It:
+从 TEST_MAPPING 文件加载并执行测试。它：
 
-1. Collects all TEST_MAPPING files for the changed paths
-2. Filters by the requested test group (presubmit, postsubmit, etc.)
-3. Applies file_patterns filtering
-4. Resolves module names to test configurations
-5. Executes via the standard suite pipeline
+1. 收集更改路径的所有 TEST_MAPPING 文件
+2. 按请求的测试组（presubmit、postsubmit 等）进行过滤
+3. 应用 file_patterns 过滤
+4. 将模块名称解析为测试配置
+5. 通过标准套件流水线执行
 
-### 57.4.7  TEST_MAPPING Best Practices
+### 57.4.7  TEST_MAPPING 最佳实践
 
-1. **Keep presubmit fast**: Only include tests that complete in under 5 minutes
-2. **Use file_patterns**: For large directories, scope tests to relevant changes
-3. **Avoid duplication**: If a parent directory already tests a module, do not
-   re-declare it in child directories
+1. **保持 presubmit 快速**：只包含能在 5 分钟内完成的测试
+2. **使用 file_patterns**：对于大目录，将测试范围限定到相关更改
+3. **避免重复**：如果父目录已经测试了某个模块，不要在子目录中重新声明
+4. **逻辑分组测试**：为专门目标（汽车、可穿戴等）使用自定义组
+5. **尽可能指定 host**：为主机测试添加 `"host": true` 以避免不必要的设备分配
+6. **使用选项进行过滤**：应用 `include-filter` 仅从大模块运行相关的测试类
 
-4. **Group tests logically**: Use custom groups for specialized targets
-   (automotive, wear, etc.)
+### 57.4.8  查找 TEST_MAPPING 文件
 
-5. **Specify host where possible**: Add `"host": true` for host-only tests
-   to avoid unnecessary device allocation
-
-6. **Use options for filtering**: Apply `include-filter` to run only relevant
-   test classes from large modules
-
-### 57.4.8  Finding TEST_MAPPING Files
-
-The CI system and atest both walk the directory tree to find TEST_MAPPING files.
-The search starts from the changed file's directory and walks upward to the
-repository root.
+CI 系统和 atest 都会遍历目录树以查找 TEST_MAPPING 文件。搜索从更改文件所在目录开始，向上遍历到仓库根目录。
 
 ```python
 # From cli_translator.py
@@ -1220,37 +1076,33 @@ _COMMENTS_RE = re.compile(r'(?m)[\s\t]*(#|//).*|(\".*?\")')
 _COMMENTS = frozenset(['//', '#'])
 ```
 
-TEST_MAPPING supports comments (lines starting with `//` or `#`), which is
-non-standard JSON.  The parser strips these before JSON parsing.
+TEST_MAPPING 支持注释（以 `//` 或 `#` 开头的行），这是非标准 JSON。解析器会在 JSON 解析之前去除这些注释。
 
-### 57.4.9  Validation
+### 57.4.9  验证
 
-TEST_MAPPING files are validated at presubmit time.  The validation checks:
+TEST_MAPPING 文件会在预提交时进行验证。验证检查：
 
-- Valid JSON (after comment stripping)
-- All referenced test modules exist in the build
-- Test group names match known groups
-- Options are valid TradeFed options
-- No circular references
+- 有效的 JSON（去除注释后）
+- 所有引用的测试模块在构建中存在
+- 测试组名称与已知组匹配
+- 选项是有效的 TradeFed 选项
+- 无循环引用
 
 ---
+## 57.5  构建系统测试模块（Build System Test Modules）
 
-## 57.5  Build System Test Modules
+### 57.5.1  概述（Overview）
 
-### 57.5.1  Overview
+Soong 构建系统为每种支持的测试语言和框架提供了专用的模块类型。每种模块类型封装了：
 
-The Soong build system provides dedicated module types for every supported test
-language and framework.  Each module type encapsulates:
+- 编译规则
+- TradeFed XML 配置的自动生成
+- 测试套件（test suite）成员资格
+- 安装到正确目录
 
-- Compilation rules
-- Auto-generation of TradeFed XML configuration
-- Test suite membership
-- Installation to the correct directory
+### 57.5.2  android_test（Java/Kotlin 插桩测试）
 
-### 57.5.2  android_test (Java/Kotlin Instrumentation Test)
-
-The most common Java test module type.  It builds an APK containing test code
-and installs it on a device via `am instrument`.
+最常见的 Java 测试模块类型。它构建包含测试代码的 APK，并通过 `am instrument` 将其安装到设备上。
 
 ```blueprint
 android_test {
@@ -1269,13 +1121,11 @@ android_test {
 }
 ```
 
-The build system auto-generates `AndroidTest.xml` (the TradeFed config) using
-`AutoGenInstrumentationTestConfig()` from
-`build/soong/tradefed/autogen.go`.
+构建系统使用 `build/soong/tradefed/autogen.go` 中的 `AutoGenInstrumentationTestConfig()` 自动生成 `AndroidTest.xml`（TradeFed 配置文件）。
 
-### 57.5.3  cc_test (Native GoogleTest)
+### 57.5.3  cc_test（原生 GoogleTest）
 
-Defined in `build/soong/cc/test.go`.  Registered via:
+在 `build/soong/cc/test.go` 中定义。通过以下方式注册：
 
 ```go
 func init() {
@@ -1287,7 +1137,7 @@ func init() {
 }
 ```
 
-Key properties from the source:
+来自源码的关键属性：
 
 ```go
 type TestLinkerProperties struct {
@@ -1322,8 +1172,7 @@ type TestBinaryProperties struct {
 }
 ```
 
-When `gtest` is true (the default), the build system automatically links
-`libgtest_main` and `libgtest`:
+当 `gtest` 为 `true`（默认）时，构建系统自动链接 `libgtest_main` 和 `libgtest`：
 
 ```go
 func (test *testDecorator) linkerDeps(ctx BaseModuleContext, deps Deps) Deps {
@@ -1342,7 +1191,7 @@ func (test *testDecorator) linkerDeps(ctx BaseModuleContext, deps Deps) Deps {
 }
 ```
 
-The GTest flags are set based on the target platform:
+根据目标平台设置 GTest 标志：
 
 ```go
 func (test *testDecorator) linkerFlags(ctx ModuleContext, flags Flags) Flags {
@@ -1366,7 +1215,7 @@ func (test *testDecorator) linkerFlags(ctx ModuleContext, flags Flags) Flags {
 }
 ```
 
-Example `cc_test`:
+`cc_test` 示例：
 
 ```blueprint
 cc_test {
@@ -1392,36 +1241,15 @@ cc_test {
 }
 ```
 
-### 57.5.4  Process-Isolated GoogleTest (gtest_extras)
+### 57.5.4  进程隔离的 GoogleTest（gtest_extras）
 
-The `isolated: true` property seen in 57.5.3 swaps the default
-`libgtest_main` for `libgtest_isolated_main`, which is the static-library
-entry point of the process-isolated gtest runner in
-`system/testing/gtest_extras/` (~2.3K LOC of runner code, about 4.8K
-including its own tests). Instead of running every test
-method in one address space, the isolated runner (`gtest_isolated/`) forks a
-fresh child process per test (`fork()` in
-`system/testing/gtest_extras/gtest_isolated/Isolate.cpp`) and waits on it,
-running several at a time according to a configurable job count
-(`gtest_isolated/Options.h`).
+在 57.5.3 中见到的 `isolated: true` 属性将默认的 `libgtest_main` 替换为 `libgtest_isolated_main`，后者是 `system/testing/gtest_extras/` 中进程隔离 gtest 运行器的静态库入口点（运行器代码约 2.3K 行，加上其自身测试约 4.8K 行）。隔离运行器（`gtest_isolated/`）不会在一个地址空间中运行所有测试方法，而是为每个测试 `fork()` 一个子进程（位于 `system/testing/gtest_extras/gtest_isolated/Isolate.cpp`）并等待它完成，根据可配置的任务数（`gtest_isolated/Options.h`）同时运行多个测试。
 
-Process isolation buys two things the stock single-process runner cannot. A
-test that crashes or corrupts global state can no longer take down the rest of
-the binary: the failure is confined to its own child, the parent records the
-terminating signal (`Isolate.cpp` reports `terminated by signal:` via
-`WIFSIGNALED`), and the remaining tests still run. And each child is held to a
-per-test wall-clock deadline (`deadline_threshold_ms` in `Options.h`); a hung
-test is killed and reported as a timeout rather than wedging the whole run.
-This is why low-level suites that deliberately exercise faulting and
-signal-handling paths -- bionic, ART's native-bridge tests, and the
-jemalloc/scudo allocator tests -- opt into `isolated: true` and link
-`libgtest_isolated`. The runner is otherwise a drop-in: the same
-GoogleTest-authored `cc_test` source from 57.5.3 builds against either entry
-point.
+进程隔离带来了单进程运行器无法实现的两点好处。崩溃或损坏全局状态的测试不再会拖垮整个二进制文件：故障被限制在其自身的子进程中，父进程记录终止信号（`Isolate.cpp` 通过 `WIFSIGNALED` 报告 `terminated by signal:`），其余测试仍然可以运行。此外，每个子进程都有每个测试的挂钟截止时间（`Options.h` 中的 `deadline_threshold_ms`）；挂起的测试会被杀死并报告为超时，而不会阻塞整个运行过程。这就是为什么故意执行故障和信号处理路径的低级套件——如 bionic、ART 的原生桥测试以及 jemalloc/scudo 分配器测试——会选择 `isolated: true` 并链接 `libgtest_isolated`。除此之外，运行器是即插即用的：来自 57.5.3 的同一份 GoogleTest 编写的 `cc_test` 源码可以针对两个入口点进行构建。
 
-### 57.5.5  cc_test_host
+### 56.5.5  cc_test_host
 
-A convenience variant of `cc_test` that targets only the host:
+`cc_test` 的一个便捷变体，仅针对主机：
 
 ```go
 func TestHostFactory() android.Module {
@@ -1432,7 +1260,7 @@ func TestHostFactory() android.Module {
 
 ### 57.5.6  rust_test
 
-Defined in `build/soong/rust/test.go`.  Properties mirror `cc_test`:
+在 `build/soong/rust/test.go` 中定义。属性与 `cc_test` 类似：
 
 ```go
 type TestProperties struct {
@@ -1451,11 +1279,9 @@ type TestProperties struct {
 }
 ```
 
-When `test_harness` is true (default), the Rust compiler is invoked with
-`--test`, which enables the built-in test framework that discovers functions
-annotated with `#[test]`.
+当 `test_harness` 为 `true`（默认）时，Rust 编译器会使用 `--test` 调用，这会启用内置测试框架，发现带有 `#[test]` 注解的函数。
 
-Example:
+示例：
 
 ```blueprint
 rust_test {
@@ -1469,7 +1295,7 @@ rust_test {
 
 ### 57.5.7  python_test_host
 
-Defined in `build/soong/python/test.go`:
+在 `build/soong/python/test.go` 中定义：
 
 ```go
 func init() {
@@ -1482,7 +1308,7 @@ func registerPythonTestComponents(ctx android.RegistrationContext) {
 }
 ```
 
-Python test options include runner selection:
+Python 测试选项包括运行器选择：
 
 ```go
 type TestOptions struct {
@@ -1497,8 +1323,7 @@ type TestOptions struct {
 
 ### 57.5.8  java_test_host
 
-A Java test that runs on the host JVM.  Commonly used for host-side CTS tests
-that use `adb` to interact with the device programmatically.
+在主机 JVM 上运行的 Java 测试。通常用于主机端 CTS 测试，这些测试使用 `adb` 以编程方式与设备交互。
 
 ```blueprint
 java_test_host {
@@ -1513,11 +1338,9 @@ java_test_host {
 }
 ```
 
-### 57.5.9  Auto-Generated Test Configuration
+### 57.5.9  自动生成的测试配置（Auto-Generated Test Configuration）
 
-The build system's `tradefed` package (`build/soong/tradefed/autogen.go`)
-auto-generates TradeFed XML configs for test modules.  The key function is
-`AutoGenTestConfig()`:
+构建系统的 `tradefed` 包（`build/soong/tradefed/autogen.go`）自动为测试模块生成 TradeFed XML 配置。关键函数是 `AutoGenTestConfig()`：
 
 ```go
 type AutoGenTestConfigOptions struct {
@@ -1557,8 +1380,7 @@ func AutoGenTestConfig(ctx android.ModuleContext,
 }
 ```
 
-The auto-generation uses `sed` to substitute placeholders in template XML
-files:
+自动生成使用 `sed` 替换模板 XML 文件中的占位符：
 
 ```go
 var autogenTestConfig = pctx.StaticRule("autogenTestConfig", blueprint.RuleParams{
@@ -1571,7 +1393,7 @@ var autogenTestConfig = pctx.StaticRule("autogenTestConfig", blueprint.RuleParam
 })
 ```
 
-### 57.5.10  Module Type Summary
+### 57.5.10  模块类型总结（Module Type Summary）
 
 ```mermaid
 graph TB
@@ -1610,10 +1432,9 @@ graph TB
     PT --> TF
 ```
 
-### 57.5.11  Standalone Tests
+### 57.5.11  独立测试（Standalone Tests）
 
-The `standalone_test` property for `cc_test` enables self-contained test
-packages that bundle their shared library dependencies:
+`cc_test` 的 `standalone_test` 属性支持自包含的测试包，该包可以捆绑其共享库依赖：
 
 ```go
 // Install the test's dependencies into a folder named standalone-libs
@@ -1621,14 +1442,14 @@ packages that bundle their shared library dependencies:
 Standalone_test *bool
 ```
 
-When enabled, the build system:
+启用后，构建系统将：
 
-1. Collects all transitive shared library dependencies
-2. Installs them alongside the test binary
-3. Sets `ld-library-path` in the auto-generated config
-4. Creates packaging specs for the standalone directory
+1. 收集所有传递的共享库依赖
+2. 将它们安装到测试二进制文件旁边
+3. 在自动生成的配置中设置 `ld-library-path`
+4. 为独立目录创建打包规格
 
-From `build/soong/cc/test.go`:
+来自 `build/soong/cc/test.go`：
 
 ```go
 if Bool(test.Properties.Standalone_test) {
@@ -1649,7 +1470,7 @@ if Bool(test.Properties.Standalone_test) {
 }
 ```
 
-And the TradeFed config gets the library path:
+并且 TradeFed 配置会获得库路径：
 
 ```go
 if Bool(options.StandaloneTest) {
@@ -1661,10 +1482,9 @@ if Bool(options.StandaloneTest) {
 }
 ```
 
-### 57.5.12  Benchmark Modules
+### 57.5.12  基准测试模块（Benchmark Modules）
 
-The `cc_benchmark` module type builds performance benchmark binaries using
-Google Benchmark:
+`cc_benchmark` 模块类型使用 Google Benchmark 构建性能基准测试二进制文件：
 
 ```go
 func BenchmarkFactory() android.Module {
@@ -1674,7 +1494,7 @@ func BenchmarkFactory() android.Module {
 }
 ```
 
-Benchmarks automatically link against `libgoogle-benchmark`:
+基准测试会自动链接 `libgoogle-benchmark`：
 
 ```go
 func (benchmark *benchmarkDecorator) linkerDeps(ctx DepsContext, deps Deps) Deps {
@@ -1684,7 +1504,7 @@ func (benchmark *benchmarkDecorator) linkerDeps(ctx DepsContext, deps Deps) Deps
 }
 ```
 
-Benchmarks are installed to a separate directory:
+基准测试会安装到单独的目录：
 
 ```go
 benchmark.binaryDecorator.baseInstaller.dir = filepath.Join(
@@ -1693,7 +1513,7 @@ benchmark.binaryDecorator.baseInstaller.dir64 = filepath.Join(
     "benchmarktest64", ctx.ModuleName())
 ```
 
-Example benchmark:
+基准测试示例：
 
 ```blueprint
 cc_benchmark {
@@ -1704,32 +1524,30 @@ cc_benchmark {
 }
 ```
 
-### 57.5.13  Test Config Templates
+### 57.5.13  测试配置模板（Test Config Templates）
 
-The build system uses template XML files for auto-generating TradeFed configs.
-Key templates referenced in the code:
+构建系统使用模板 XML 文件自动生成 TradeFed 配置。代码中引用的关键模板：
 
-| Template Variable | Usage |
-|------------------|-------|
-| `${NativeTestConfigTemplate}` | Device cc_test |
-| `${NativeHostTestConfigTemplate}` | Host cc_test |
+| 模板变量 | 用途 |
+|----------|------|
+| `${NativeTestConfigTemplate}` | 设备 cc_test |
+| `${NativeHostTestConfigTemplate}` | 主机 cc_test |
 | `${NativeBenchmarkTestConfigTemplate}` | cc_benchmark |
 | `${InstrumentationTestConfigTemplate}` | android_test |
 | `${RobolectricTestConfigTemplate}` | android_robolectric_test |
 | `${RavenwoodTestConfigTemplate}` | android_ravenwood_test |
 
-Templates contain placeholders that get substituted:
+模板包含需要被替换的占位符：
 
-- `{MODULE}` -- Module name
-- `{EXTRA_CONFIGS}` -- Additional XML config elements
-- `{EXTRA_TEST_RUNNER_CONFIGS}` -- Runner-specific options
-- `{OUTPUT_FILENAME}` -- Output file name
-- `{TEST_INSTALL_BASE}` -- Installation base directory
+- `{MODULE}` — 模块名称
+- `{EXTRA_CONFIGS}` — 额外的 XML 配置元素
+- `{EXTRA_TEST_RUNNER_CONFIGS}` — 运行器特定选项
+- `{OUTPUT_FILENAME}` — 输出文件名
+- `{TEST_INSTALL_BASE}` — 安装基目录
 
-### 57.5.14  TestSuiteInfo Provider
+### 57.5.14  TestSuiteInfo 提供器（TestSuiteInfo Provider）
 
-All test modules set the `TestSuiteInfoProvider` so that the build system and
-CI can discover test attributes:
+所有测试模块都设置了 `TestSuiteInfoProvider`，以便构建系统和 CI 可以发现测试属性：
 
 ```go
 ctx.SetTestSuiteInfo(android.TestSuiteInfo{
@@ -1746,24 +1564,18 @@ ctx.SetTestSuiteInfo(android.TestSuiteInfo{
 })
 ```
 
-The `IsUnitTest` flag marks host tests as unit tests, which:
+`IsUnitTest` 标志将主机测试标记为单元测试（unit tests），这将会：
 
-- Adds them to the `host-unit-tests` suite
-- Enables faster execution paths in CI
-- Allows filtering in atest with `--host`
+- 将它们添加到 `host-unit-tests` 套件
+- 在 CI 中启用更快的执行路径
+- 允许在 `atest` 中使用 `--host` 进行过滤
+## 57.6  CTS——兼容性测试套件
 
----
+### 57.6.1  概述
 
-## 57.6  CTS -- Compatibility Test Suite
+兼容性测试套件（Compatibility Test Suite，CTS）是 Android 生态系统兼容性保证的基石。每台搭载 Google Play 的设备都必须通过 CTS。CTS 验证公共 SDK  API 的行为是否符合其记录的约定。
 
-### 57.6.1  Overview
-
-The Compatibility Test Suite (CTS) is the cornerstone of Android's ecosystem
-compatibility guarantees.  Every device that ships with Google Play must pass CTS.
-CTS verifies that the public SDK APIs behave according to their documented
-contracts.
-
-Source location: `cts/`
+源代码位置：`cts/`
 
 ```
 cts/
@@ -1777,40 +1589,37 @@ cts/
   build/          -- Build configuration
 ```
 
-### 57.6.2  Test Organization
+### 57.6.2  测试组织
 
-CTS organizes tests by Android API area.  Most CTS device-side test packages
-live under `cts/tests/tests/`, and each directory there typically maps to a
-framework package or subsystem:
+CTS 按照 Android API 领域组织测试。大多数 CTS 设备端测试包位于 `cts/tests/tests/` 下，每个目录通常对应一个框架包或子系统：
 
-| Directory | API Area |
+| 目录 | API 领域 |
 |-----------|----------|
-| `cts/tests/tests/app/` | Activity, Service, ContentProvider |
-| `cts/tests/tests/net/` | Networking APIs |
-| `cts/tests/tests/media/` | Media codecs, player, recorder |
-| `cts/tests/tests/security/` | Security/crypto APIs |
-| `cts/tests/netlegacy22.permission/` | Legacy permission model |
-| `cts/tests/tests/widget/` | UI widgets |
-| `cts/tests/tests/graphics/` | Graphics, Canvas, OpenGL |
+| `cts/tests/tests/app/` | 活动（Activity）、服务（Service）、内容提供者（ContentProvider） |
+| `cts/tests/tests/net/` | 网络 API |
+| `cts/tests/tests/media/` | 媒体编解码器、播放器、录音机 |
+| `cts/tests/tests/security/` | 安全/加密 API |
+| `cts/tests/netlegacy22.permission/` | 旧版权限模型 |
+| `cts/tests/tests/widget/` | UI 小部件 |
+| `cts/tests/tests/graphics/` | 图形、画布（Canvas）、OpenGL |
 | `cts/tests/camera/` | Camera2 API |
-| `cts/tests/tests/telecom/` | Telephony/telecom |
-| `cts/tests/accessibility/` | Accessibility services |
+| `cts/tests/tests/telecom/` | 电话/电信 |
+| `cts/tests/accessibility/` | 无障碍服务 |
 
-Host-side tests under `cts/hostsidetests/` test behaviors that require
-host-level orchestration, such as:
+位于 `cts/hostsidetests/` 下的主机端测试测试需要主机级协调的行为，例如：
 
-| Directory | Purpose |
+| 目录 | 目的 |
 |-----------|---------|
-| `cts/hostsidetests/appsecurity/` | App signing, permissions, isolation |
-| `cts/hostsidetests/devicepolicy/` | Device admin, managed profiles |
-| `cts/hostsidetests/apex/` | APEX module testing |
-| `cts/hostsidetests/backup/` | Backup and restore |
-| `cts/hostsidetests/car/` | Automotive features |
-| `cts/hostsidetests/blobstore/` | Blob store API |
+| `cts/hostsidetests/appsecurity/` | 应用签名、权限、隔离 |
+| `cts/hostsidetests/devicepolicy/` | 设备管理、托管配置文件 |
+| `cts/hostsidetests/apex/` | APEX 模块测试 |
+| `cts/hostsidetests/backup/` | 备份与恢复 |
+| `cts/hostsidetests/car/` | 汽车功能 |
+| `cts/hostsidetests/blobstore/` | Blob 存储 API |
 
-### 57.6.3  CTS Module Structure
+### 57.6.3  CTS 模块结构
 
-A typical CTS device test module:
+一个典型的 CTS 设备测试模块：
 
 ```
 cts/tests/net/
@@ -1821,7 +1630,7 @@ cts/tests/net/
   res/                   -- Test resources (if needed)
 ```
 
-The build rule declares CTS suite membership:
+构建规则声明 CTS 套件成员资格：
 
 ```blueprint
 android_test {
@@ -1841,8 +1650,7 @@ android_test {
 
 ### 57.6.4  CtsVerifier
 
-CtsVerifier (`cts/apps/CtsVerifier/`) is a special interactive test app that
-verifies hardware-dependent behaviors that cannot be automated:
+CtsVerifier（位于 `cts/apps/CtsVerifier/`）是一个特殊的交互式测试应用，用于验证无法自动化的硬件相关行为：
 
 ```
 cts/apps/CtsVerifier/
@@ -1853,19 +1661,17 @@ cts/apps/CtsVerifier/
   assets/            -- Test data
 ```
 
-CtsVerifier covers:
+CtsVerifier 涵盖：
+- 传感器精度（加速度计、陀螺仪）
+- 音频路由和延迟
+- 相机图像质量
+- 蓝牙、NFC、Wi-Fi 行为
+- USB 连接
+- 生物识别注册
 
-- Sensor accuracy (accelerometer, gyroscope)
-- Audio routing and latency
-- Camera image quality
-- Bluetooth, NFC, Wi-Fi behavior
-- USB connectivity
-- Biometric enrollment
+操作员使用 CtsVerifier 应用手动执行每个测试，并确认通过/失败结果。
 
-Operators manually perform each test using the CtsVerifier app and confirm
-pass/fail results.
-
-### 57.6.5  Running CTS
+### 57.6.5  运行 CTS
 
 ```bash
 # Full CTS run
@@ -1885,7 +1691,7 @@ cts-tradefed run retry --retry <session_id>
 atest CtsNetTestCases
 ```
 
-### 57.6.6  CTS Architecture
+### 57.6.6  CTS 架构
 
 ```mermaid
 flowchart TB
@@ -1910,9 +1716,9 @@ flowchart TB
     Runner --> |"results"| Results["Result XML"]
 ```
 
-### 57.6.7  CTS Defaults
+### 57.6.7  CTS 默认值
 
-CTS tests use a shared `cts_defaults` to ensure consistent configuration:
+CTS 测试使用共享的 `cts_defaults` 来确保一致配置：
 
 ```blueprint
 java_defaults {
@@ -1934,14 +1740,13 @@ java_defaults {
 }
 ```
 
-### 57.6.8  CTS Sharding Across Devices
+### 57.6.8  跨设备 CTS 分片
 
-For large CTS runs (10,000+ test cases), sharding is essential.  CTS supports:
-
-- **Static sharding**: Split modules into N equal shards
-- **Dynamic sharding**: Use a pool-based approach for load balancing
-- **Module-level sharding**: Each module runs on one device
-- **Test-level sharding**: Individual test cases within a module split
+对于大型 CTS 运行（10,000+ 测试用例），分片至关重要。CTS 支持：
+- **静态分片**：将模块拆分为 N 个相等的分片
+- **动态分片**：使用基于池的方法进行负载均衡
+- **模块级分片**：每个模块在一个设备上运行
+- **测试级分片**：模块内的单个测试用例进行拆分
 
 ```bash
 # Shard across 4 devices
@@ -1951,9 +1756,9 @@ cts-tradefed run cts --shard-count 4
 cts-tradefed run cts --enable-token-sharding
 ```
 
-### 57.6.9  CTS Result Structure
+### 57.6.9  CTS 结果结构
 
-CTS produces structured results:
+CTS 生成结构化结果：
 
 ```
 android-cts/results/
@@ -1967,10 +1772,9 @@ android-cts/results/
     host_log*.txt             -- Host logs
 ```
 
-The `test_result.xml` is the canonical result file used for compliance
-certification submission.
+`test_result.xml` 是用于合规认证提交的规范结果文件。
 
-### 57.6.10  CTS Module Development Workflow
+### 57.6.10  CTS 模块开发工作流
 
 ```mermaid
 flowchart TB
@@ -1984,66 +1788,59 @@ flowchart TB
 ```
 
 ---
+## 57.7  VTS——供应商测试套件（Vendor Test Suite）
 
-## 57.7  VTS -- Vendor Test Suite
+### 57.7.1  概览
 
-### 57.7.1  Overview
+供应商测试套件（VTS）验证 Android 框架与供应商实现之间跨越 Treble 架构边界的约定。CTS 测试的是公共 SDK，而 VTS 测试的是 HAL 实现、VNDK 以及内核接口。
 
-The Vendor Test Suite (VTS) verifies the contract between the Android framework
-and vendor implementations across the Treble architecture boundary.  While CTS
-tests the public SDK, VTS tests HAL implementations, the VNDK, and kernel
-interfaces.
-
-Source locations:
+源代码位置：
 ```
 test/vts/          -- VTS infrastructure and tools
 test/vts-testcase/ -- VTS test cases
 ```
 
-### 57.7.2  Test Categories
+### 57.7.2  测试类别
 
-VTS test cases are organized under `test/vts-testcase/`:
+VTS 测试用例组织在 `test/vts-testcase/` 下：
 
-**HAL Tests** (`test/vts-testcase/hal/`):
+**HAL 测试**（`test/vts-testcase/hal/`）：
 
-- `automotive/` -- Automotive HAL tests
-- `neuralnetworks/` -- NNAPI HAL tests
-- `thermal/` -- Thermal HAL tests
-- `treble/` -- Treble compliance tests
-- `usb/` -- USB HAL tests
+- `automotive/`——汽车 HAL 测试
+- `neuralnetworks/`——NNAPI HAL 测试
+- `thermal/`——热 HAL 测试
+- `treble/`——Treble 合规性测试
+- `usb/`——USB HAL 测试
 
-**Kernel Tests** (`test/vts-testcase/kernel/`):
+**内核测试**（`test/vts-testcase/kernel/`）：
 
-- `abi/` -- Kernel ABI stability
-- `api/` -- Kernel API compliance
-- `bow/` -- Block on write testing
-- `checkpoint/` -- Checkpoint support
-- `encryption/` -- Disk encryption
-- `f2fs/` -- F2FS filesystem tests
-- `fuse_bpf/` -- FUSE BPF tests
-- `gki/` -- Generic Kernel Image tests
-- `ltp/` -- Linux Test Project integration
-- `virtual_ab/` -- Virtual A/B testing
-- `zram/` -- ZRAM compression tests
+- `abi/`——内核 ABI 稳定性
+- `api/`——内核 API 合规性
+- `bow/`——写入时阻塞（Block on write）测试
+- `checkpoint/`——检查点支持
+- `encryption/`——磁盘加密
+- `f2fs/`——F2FS 文件系统测试
+- `fuse_bpf/`——FUSE BPF 测试
+- `gki/`——通用内核映像（Generic Kernel Image）测试
+- `ltp/`——Linux 测试项目（Linux Test Project）集成
+- `virtual_ab/`——虚拟 A/B 测试
+- `zram/`——ZRAM 压缩测试
 
-**VNDK Tests** (`test/vts-testcase/vndk/`):
+**VNDK 测试**（`test/vts-testcase/vndk/`）：
 
-- `abi/` -- VNDK ABI stability
-- `dependency/` -- VNDK dependency verification
-- `files/` -- VNDK file list validation
-- `golden/` -- Golden image comparison
+- `abi/`——VNDK ABI 稳定性
+- `dependency/`——VNDK 依赖关系验证
+- `files/`——VNDK 文件列表校验
+- `golden/`——黄金映像对比
 
-### 57.7.3  HAL Testing Methodology
+### 57.7.3  HAL 测试方法
 
-VTS HAL tests verify that vendor HAL implementations conform to their HIDL/AIDL
-interface definitions.  The test framework:
+VTS HAL 测试验证供应商 HAL 实现是否符合其 HIDL/AIDL 接口定义。测试框架：
 
-1. Discovers HAL instances on the device via `hwservicemanager` or
-   `servicemanager`
-
-2. Opens a client connection to each HAL
-3. Exercises the interface methods with known inputs
-4. Validates outputs against the interface specification
+1. 通过 `hwservicemanager` 或 `servicemanager` 发现设备上的 HAL 实例
+2. 打开到每个 HAL 的客户端连接
+3. 使用已知输入调用接口方法
+4. 根据接口规范校验输出
 
 ```mermaid
 sequenceDiagram
@@ -2058,29 +1855,24 @@ sequenceDiagram
     VTS->>VTS: assert temperatures within valid range
 ```
 
-### 57.7.4  Treble Compliance
+### 57.7.4  Treble 合规性
 
-The Treble tests under `test/vts-testcase/hal/treble/` verify the architectural
-separation:
+位于 `test/vts-testcase/hal/treble/` 下的 Treble 测试验证架构分离：
 
-- **VINTF manifest validation**: Verifies that the vendor manifest correctly
-  declares all HALs
+- **VINTF 清单校验**：验证供应商清单是否正确声明了所有 HAL
+- **框架-供应商分离**：确保不存在未授权的跨边界依赖
+- **VNDK 使用**：校验供应商代码仅使用 VNDK 库
 
-- **Framework-vendor separation**: Ensures no unauthorized cross-boundary
-  dependencies
+### 57.7.5  内核测试
 
-- **VNDK usage**: Validates that vendor code only uses VNDK libraries
+VTS 内核测试（`test/vts-testcase/kernel/`）验证内核行为：
 
-### 57.7.5  Kernel Tests
+- **GKI 测试**：验证通用内核映像（Generic Kernel Image）合规性
+- **ABI 测试**：确保内核 ABI 稳定性以支持模块加载
+- **LTP 集成**：在 Android 上运行 Linux 测试项目（Linux Test Project）测试
+- **系统调用测试**：验证系统调用行为是否符合要求
 
-VTS kernel tests (`test/vts-testcase/kernel/`) verify kernel behavior:
-
-- **GKI tests**: Validate Generic Kernel Image compliance
-- **ABI tests**: Ensure kernel ABI stability for module loading
-- **LTP integration**: Runs Linux Test Project tests on Android
-- **Syscall tests**: Verify syscall behavior matches requirements
-
-### 57.7.6  Running VTS
+### 57.7.6  运行 VTS
 
 ```bash
 # Full VTS run
@@ -2096,7 +1888,7 @@ atest VtsHalThermalV2_0TargetTest
 atest vts_kernel_gki_test
 ```
 
-### 57.7.7  VTS vs CTS: The Treble Boundary
+### 57.7.7  VTS 与 CTS：Treble 边界
 
 ```mermaid
 flowchart TB
@@ -2127,14 +1919,11 @@ flowchart TB
     classDef suite fill:#e3f2fd,stroke:#1565c0
 ```
 
-CTS tests the *framework* side of the boundary -- APIs that apps use.
-VTS tests the *vendor* side -- HAL implementations, VNDK compliance, and
-kernel behavior.  Together they enforce the Treble contract that allows
-framework and vendor components to be updated independently.
+CTS 测试的是边界的 *框架* 侧——即应用使用的 API。VTS 测试的是 *供应商* 侧——即 HAL 实现、VNDK 合规性以及内核行为。两者共同强制执行 Treble 约定，使得框架和供应商组件能够独立更新。
 
-### 57.7.8  Running VTS HAL Tests
+### 57.7.8  运行 VTS HAL 测试
 
-A typical VTS HAL test invocation:
+一个典型的 VTS HAL 测试调用：
 
 ```bash
 # Discover available HAL tests
@@ -2147,14 +1936,11 @@ vts-tradefed run vts --module VtsHalThermalTargetTest
 vts-tradefed run vts --include-filter 'VtsHal*Thermal*'
 ```
 
-VTS HAL tests use the `GTest` runner for C++ tests and `HostTest` for
-Python-based tests.  The test binaries are compiled against the HAL interface
-headers and linked against the HAL client libraries.
+VTS HAL 测试使用 `GTest` 运行器（用于 C++ 测试）和 `HostTest`（用于基于 Python 的测试）。测试二进制文件是针对 HAL 接口头文件编译的，并与 HAL 客户端库链接。
 
-### 57.7.9  VINTF Manifest Testing
+### 57.7.9  VINTF 清单测试
 
-A critical VTS test verifies the VINTF (Vendor Interface) manifest.  This
-manifest declares which HALs a device provides:
+一项关键的 VTS 测试验证 VINTF（供应商接口）清单。该清单声明设备提供哪些 HAL：
 
 ```xml
 <manifest version="2.0" type="device">
@@ -2166,29 +1952,25 @@ manifest declares which HALs a device provides:
 </manifest>
 ```
 
-VTS tests verify:
+VTS 测试验证：
 
-- Every declared HAL is actually available at runtime
-- No undeclared HALs are present (no hidden implementations)
-- Version numbers match the interface definitions
-- Framework compatibility matrix is satisfied
+- 每个声明的 HAL 在运行时实际可用
+- 不存在未声明的 HAL（即没有隐藏的实现）
+- 版本号与接口定义匹配
+- 满足框架兼容性矩阵（Framework Compatibility Matrix）的要求
 
 ---
+## 57.8 Ravenwood——主机端框架测试
 
-## 57.8  Ravenwood -- Host-Side Framework Testing
+### 57.8.1 概述
 
-### 57.8.1  Overview
+Ravenwood 是 Android 在主机 JVM 上运行框架测试的解决方案，无需设备或模拟器。它提供了一个轻量级环境，使 Android 框架类直接在 JDK 21+ 主机 JVM 上执行，将测试执行时间从数分钟大幅缩短至数秒。
 
-Ravenwood is Android's solution for running framework tests on the host JVM
-without requiring a device or emulator.  It provides a lightweight environment
-where Android framework classes execute directly on a JDK 21+ host JVM,
-dramatically reducing test execution time from minutes to seconds.
+来源：`build/soong/java/ravenwood.go`（约 602 行）
 
-Source: `build/soong/java/ravenwood.go` (~602 lines)
+### 57.8.2 模块类型：android_ravenwood_test
 
-### 57.8.2  Module Type: android_ravenwood_test
-
-The `android_ravenwood_test` module type is registered in `ravenwood.go`:
+`android_ravenwood_test` 模块类型在 `ravenwood.go` 中注册：
 
 ```go
 func RegisterRavenwoodBuildComponents(ctx android.RegistrationContext) {
@@ -2197,7 +1979,7 @@ func RegisterRavenwoodBuildComponents(ctx android.RegistrationContext) {
 }
 ```
 
-The factory function sets up default suite membership:
+工厂函数设置默认的测试套件成员：
 
 ```go
 func ravenwoodTestFactory() android.Module {
@@ -2218,10 +2000,9 @@ func ravenwoodTestFactory() android.Module {
 }
 ```
 
-### 57.8.3  Architecture
+### 57.8.3 架构
 
-Ravenwood tests declare `android.DeviceSupported` but are *forced* to the host
-OS at generation time:
+Ravenwood 测试声明了 `android.DeviceSupported`，但在生成时被*强制*指定为主机 OS：
 
 ```go
 func (r *ravenwoodTest) GenerateAndroidBuildActions(ctx android.ModuleContext) {
@@ -2231,9 +2012,7 @@ func (r *ravenwoodTest) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 }
 ```
 
-This means the test is compiled as a device JAR (using Android SDK classes) but
-executed on the host JVM.  The Ravenwood runtime provides stub/shadow
-implementations of Android framework classes that are not available on the host.
+这意味着测试被编译为设备 JAR（使用 Android SDK 类），但在主机 JVM 上执行。Ravenwood 运行时提供了主机上不可用的 Android 框架类的桩/影子（stub/shadow）实现。
 
 ```mermaid
 flowchart LR
@@ -2254,7 +2033,7 @@ flowchart LR
     Compile --> JAR
 ```
 
-### 57.8.4  Ravenwood Properties
+### 57.8.4 Ravenwood 属性
 
 ```go
 type ravenwoodTestProperties struct {
@@ -2273,16 +2052,14 @@ type ravenwoodTestProperties struct {
 }
 ```
 
-### 57.8.5  Runtime Components
+### 57.8.5 运行时组件
 
-Ravenwood depends on two library groups:
+Ravenwood 依赖于两个库组：
 
-- **ravenwood-utils**: Utility libraries needed at compile time
-- **ravenwood-runtime**: Runtime environment providing framework class
-  implementations
+- **ravenwood-utils**：编译时需要的工具库
+- **ravenwood-runtime**：提供框架类实现的运行时环境
 
-Both are `android_ravenwood_libgroup` modules that install JARs and JNI
-libraries alongside the test:
+两者都是 `android_ravenwood_libgroup` 模块，它们将 JAR 和 JNI 库安装到测试旁边：
 
 ```go
 func (r *ravenwoodLibgroup) GenerateAndroidBuildActions(ctx android.ModuleContext) {
@@ -2307,7 +2084,7 @@ func (r *ravenwoodLibgroup) GenerateAndroidBuildActions(ctx android.ModuleContex
 }
 ```
 
-The runtime also installs aconfig flag storage files for feature flag testing:
+运行时还安装 aconfig 标志存储文件，用于特性标志测试：
 
 ```go
 if r.Name() == ravenwoodRuntimeName {
@@ -2322,22 +2099,20 @@ if r.Name() == ravenwoodRuntimeName {
 }
 ```
 
-### 57.8.6  Ravenizer
+### 57.8.6 Ravenizer
 
-Ravenwood tests go through a "Ravenizer" bytecode transformation step:
+Ravenwood 测试会经过一个“Ravenizer”字节码转换步骤：
 
 ```go
 // Always enable Ravenizer for ravenwood tests.
 r.Library.ravenizer.enabled = true
 ```
 
-The Ravenizer rewrites bytecode to redirect framework calls to Ravenwood's
-host-compatible implementations, similar to how Robolectric's shadow system
-works but integrated more tightly with the platform build.
+Ravenizer 重写字节码，将框架调用重定向到 Ravenwood 的主机兼容实现，类似于 Robolectric 的影子系统，但与平台构建集成得更紧密。
 
-### 57.8.7  Manifest Properties
+### 57.8.7 清单属性
 
-Ravenwood generates a properties file for each test module:
+Ravenwood 为每个测试模块生成一个属性文件：
 
 ```go
 ctx.Build(pctx, android.BuildParams{
@@ -2357,7 +2132,7 @@ ctx.Build(pctx, android.BuildParams{
 })
 ```
 
-### 57.8.8  Example Ravenwood Test
+### 57.8.8 Ravenwood 测试示例
 
 ```blueprint
 android_ravenwood_test {
@@ -2374,9 +2149,9 @@ android_ravenwood_test {
 }
 ```
 
-### 57.8.9  Ravenwood in TEST_MAPPING
+### 57.8.9 Ravenwood 在 TEST_MAPPING 中
 
-Ravenwood tests appear in the `ravenwood-presubmit` group:
+Ravenwood 测试出现在 `ravenwood-presubmit` 组中：
 
 ```json
 {
@@ -2390,9 +2165,9 @@ Ravenwood tests appear in the `ravenwood-presubmit` group:
 }
 ```
 
-### 57.8.10  Ravenwood Test Lifecycle
+### 57.8.10 Ravenwood 测试生命周期
 
-The Ravenwood test lifecycle through TradeFed:
+Ravenwood 测试在 TradeFed 中的生命周期：
 
 ```mermaid
 sequenceDiagram
@@ -2421,9 +2196,9 @@ sequenceDiagram
     IHT-->>TF: results
 ```
 
-### 57.8.11  Resource Support
+### 57.8.11 资源支持
 
-Ravenwood supports Android resources via the `build_resources` property:
+Ravenwood 通过 `build_resources` 属性支持 Android 资源：
 
 ```go
 if proptools.Bool(r.ravenwoodTestProperties.Build_resources) {
@@ -2432,8 +2207,7 @@ if proptools.Bool(r.ravenwoodTestProperties.Build_resources) {
 }
 ```
 
-The `aaptBuildActions` method adapts the standard Android app resource
-processing pipeline for Ravenwood:
+`aaptBuildActions` 方法将标准的 Android 应用资源处理流水线适配到 Ravenwood：
 
 ```go
 func (r *ravenwoodTest) aaptBuildActions(ctx android.ModuleContext) {
@@ -2451,7 +2225,7 @@ func (r *ravenwoodTest) aaptBuildActions(ctx android.ModuleContext) {
 }
 ```
 
-Resource APKs are installed alongside the test:
+资源 APK 被安装到测试旁边：
 
 ```go
 if resourceApk != nil {
@@ -2462,21 +2236,13 @@ if resourceApk != nil {
 }
 ```
 
-### 57.8.12  Host Graphics Stubs (libhostgraphics)
+### 57.8.12 主机图形桩（libhostgraphics）
 
-Ravenwood (and other host-side framework tests) can compile and link against
-classes that internally call into `libhwui`, but `libhwui` was written to talk
-to a real `SurfaceFlinger`, a real `BufferQueue`, and a real `ANativeWindow`.
-On a host JVM running on a Linux/Mac/Windows workstation, none of those exist.
-`libhostgraphics` is the static C++ shim that lets `libhwui` build and link on
-the host by providing minimal, in-process replacements for the parts of the
-graphics stack it depends on.
+Ravenwood（以及其他主机端框架测试）可以编译并链接到内部调用 `libhwui` 的类，但 `libhwui` 当初被设计为与真实的 `SurfaceFlinger`、真实的 `BufferQueue` 和真实的 `ANativeWindow` 通信。在运行于 Linux/Mac/Windows 工作站的主机 JVM 上，这些都不存在。`libhostgraphics` 是一个静态 C++ 垫片（shim），它通过提供其所依赖的图形栈部分的轻量级进程内替代品，让 `libhwui` 能够在主机上构建和链接。
 
-Source: `frameworks/base/libs/hostgraphics/` (~435 lines of C++ across five
-files, plus 12 header shims in `include/gui/` and `include/ui/`).
+来源：`frameworks/base/libs/hostgraphics/`（五个文件中约 435 行 C++ 代码，以及 `include/gui/` 和 `include/ui/` 中的 12 个头文件垫片）
 
-The library is wired in as a static dependency under the `host:` target of
-`libhwui`'s `Android.bp`:
+该库作为 `libhwui` 的 `Android.bp` 中 `host:` 目标的静态依赖被引入：
 
 ```blueprint
 // Source: frameworks/base/libs/hwui/Android.bp:171
@@ -2489,27 +2255,19 @@ host: {
 },
 ```
 
-This `static_libs` line is what makes "host hwui" possible. On a device,
-`libhwui` pulls in `libgui`, `libui`, `libnativewindow`, `libnativedisplay`,
-and `libsurfaceflinger`; on the host, those `shared_libs` entries are absent
-and `libhostgraphics` provides the symbols the host build needs.
+这行 `static_libs` 使得“主机 hwui”成为可能。在设备上，`libhwui` 会引入 `libgui`、`libui`、`libnativewindow`、`libnativedisplay` 和 `libsurfaceflinger`；在主机上，这些 `shared_libs` 项不存在，而 `libhostgraphics` 提供了主机构建所需的符号。
 
-#### The five stub translation units
+#### 五个桩翻译单元
 
-| File | Lines | What it stubs |
-|------|-------|---------------|
-| `ANativeWindow.cpp` | 106 | The `ANativeWindow_*` C-API. Each function forwards directly to the underlying window's vtable (`window->perform`, `window->query`, `window->dequeueBuffer`, `incStrong`/`decStrong`) instead of going through `libnativewindow`. |
-| `HostBufferQueue.cpp` | 110 | A `HostBufferQueue` class that implements both `IGraphicBufferProducer` and `IGraphicBufferConsumer` over a single `GraphicBuffer`. `BufferQueue::createBufferQueue` returns the same object as both producer and consumer. |
-| `ADisplay.cpp` | 163 | A hardcoded 1080x1920@60 display config exposed through the `apex/display.h` `ADisplay_*` C-API. No HWC, no VSYNC offsets, no multi-display logic. |
-| `Fence.cpp` | 23 | Defines the `Fence::NO_FENCE` singleton, since `libui`'s `Fence.cpp` is not linked in. |
-| `PublicFormat.cpp` | 33 | No-op mapping functions between `PublicFormat`, HAL formats, and dataspaces (always returns the input value cast). |
+| 文件 | 行数 | 桩化的内容 |
+|------|------|------------|
+| `ANativeWindow.cpp` | 106 | `ANativeWindow_*` C-API。每个函数直接转发到底层窗口的虚函数表（`window->perform`、`window->query`、`window->dequeueBuffer`、`incStrong`/`decStrong`），而不是通过 `libnativewindow`。 |
+| `HostBufferQueue.cpp` | 110 | 一个 `HostBufferQueue` 类，它在单个 `GraphicBuffer` 上同时实现了 `IGraphicBufferProducer` 和 `IGraphicBufferConsumer`。`BufferQueue::createBufferQueue` 返回同一个对象作为生产者和消费者。 |
+| `ADisplay.cpp` | 163 | 通过 `apex/display.h` 的 `ADisplay_*` C-API 暴露一个硬编码的 1080x1920@60 显示配置。没有 HWC、没有 VSYNC 偏移、没有多显示器逻辑。 |
+| `Fence.cpp` | 23 | 定义 `Fence::NO_FENCE` 单例，因为 `libui` 的 `Fence.cpp` 未被链接。 |
+| `PublicFormat.cpp` | 33 | `PublicFormat`、HAL 格式和数据空间之间的无操作映射函数（总是返回输入值的强制类型转换）。 |
 
-The interesting case is `HostBufferQueue`. On device, producer (the app/hwui
-side) and consumer (SurfaceFlinger or a `BufferItemConsumer`) live in different
-processes, communicate via Binder, and exchange a ring of slot-indexed buffers
-guarded by fences. On host, there is no producer/consumer separation and no
-double-buffering — `createBufferQueue` hands back the same object as both
-endpoints, and every "buffer" is the same `GraphicBuffer`:
+有趣的是 `HostBufferQueue`。在设备上，生产者（应用/hwui 端）和消费者（SurfaceFlinger 或 `BufferItemConsumer`）位于不同进程，通过 Binder 通信，并交换一个由信号量保护的槽索引缓冲区环。在主机上，没有生产者/消费者分离，也没有双缓冲——`createBufferQueue` 将同一个对象作为两个端点返回，每个“缓冲区”都是同一个 `GraphicBuffer`：
 
 ```cpp
 // Source: frameworks/base/libs/hostgraphics/HostBufferQueue.cpp:101
@@ -2522,25 +2280,13 @@ void BufferQueue::createBufferQueue(sp<IGraphicBufferProducer>* outProducer,
 }
 ```
 
-That collapse is intentional: host tests only need to verify that hwui *issued
-the right draw calls* against *some* buffer, not that the buffer survived a
-round trip through SurfaceFlinger. Skipping the producer/consumer protocol
-also avoids dragging in Binder, `libgui`, and the `libnativedisplay` HWC
-shims, all of which would need their own host stubs.
+这种合并是有意为之：主机测试只需要验证 hwui 针对*某个*缓冲区*发出了正确的绘制调用*，而不需要验证该缓冲区是否通过 SurfaceFlinger 的往返。跳过生产者/消费者协议还可以避免引入 Binder、`libgui` 和 `libnativedisplay` 的 HWC 垫片，这些垫片都需要自己的主机桩。
 
-#### The header shims
+#### 头文件垫片
 
-The 12 headers under `include/gui/` and `include/ui/` are the other half of
-the trick. They are *not* the device headers — they are independent
-declarations with matching signatures (`Surface.h`, `BufferQueue.h`,
-`BufferItem.h`, `IGraphicBufferProducer.h`, `IGraphicBufferConsumer.h`,
-`ConsumerBase.h`, `BufferItemConsumer.h`, `Fence.h`, `GraphicBuffer.h`). The
-`libhostgraphics_headers` `cc_library_headers` exports them, and `libhwui`'s
-host target picks them up *instead of* the real `libgui_headers` /
-`libui_headers`. So hwui code like `Surface surf(producer);` compiles
-unchanged but resolves to the stub `Surface` class at link time.
+`include/gui/` 和 `include/ui/` 下的 12 个头文件是技巧的另一半。它们*不是*设备上的头文件——它们是具有匹配签名的独立声明（`Surface.h`、`BufferQueue.h`、`BufferItem.h`、`IGraphicBufferProducer.h`、`IGraphicBufferConsumer.h`、`ConsumerBase.h`、`BufferItemConsumer.h`、`Fence.h`、`GraphicBuffer.h`）。`libhostgraphics_headers` `cc_library_headers` 导出它们，而 `libhwui` 的主机目标会使用它们*替代*真实的 `libgui_headers` / `libui_headers`。因此，像 `Surface surf(producer);` 这样的 hwui 代码可以原封不动地编译，但在链接时解析到桩化的 `Surface` 类。
 
-#### Device vs host hwui composition
+#### 设备 vs 主机 hwui 组合
 
 ```mermaid
 flowchart LR
@@ -2560,14 +2306,11 @@ flowchart LR
     end
 ```
 
-The bottom row is the entire host graphics stack — no IPC, no separate
-process, no fence synchronization, one buffer that lives for the test's
-lifetime.
+最下面一行是完整的主机图形栈——没有 IPC、没有独立进程、没有信号量同步，只有一个在测试生命周期内存在的缓冲区。
 
-#### Windows support
+#### Windows 支持
 
-`libhostgraphics` is one of the few framework host libraries explicitly
-enabled on Windows builds:
+`libhostgraphics` 是少数明确在 Windows 构建中启用的框架主机库之一：
 
 ```blueprint
 target: {
@@ -2577,93 +2320,65 @@ target: {
 },
 ```
 
-That matters for SDK tools (`layoutlib`-style renderers, host APK build
-helpers) that need to link `libhwui` on a developer's Windows workstation.
+这对于需要在开发者 Windows 工作站上链接 `libhwui` 的 SDK 工具（`layoutlib` 风格的渲染器、主机 APK 构建辅助程序）至关重要。
 
-#### What you can't test with libhostgraphics
+#### 无法用 libhostgraphics 测试的内容
 
-Because the buffer is single-slot and the display is a fixed mock, host
-builds of hwui cannot exercise:
+由于缓冲区是单槽的，显示器是固定的模拟对象，hwui 的主机构建无法测试：
 
-- Real frame pacing or VSYNC-driven invalidation
-- Producer/consumer back-pressure (the host queue never blocks)
-- HDR / wide-color-gamut path selection (`PublicFormat` always returns the
-  raw cast)
-- HWC composition or display rotation
-- Fence-based GPU/CPU synchronization (`NO_FENCE` is the only fence that
-  ever exists)
+- 真实的帧节奏或 VSYNC 驱动的失效
+- 生产者/消费者反压（主机队列从不阻塞）
+- HDR / 宽色域路径选择（`PublicFormat` 总是返回原始类型转换结果）
+- HWC 合成或显示旋转
+- 基于信号量的 GPU/CPU 同步（存在的唯一信号量是 `NO_FENCE`）
 
-For those, you still need a device or an emulator. `libhostgraphics`'s job
-is only to keep the linker happy and let *unit* tests of hwui's algorithmic
-core (paint, canvas, font, hierarchy traversal) run on a developer laptop
-in milliseconds.
+对于这些，仍然需要设备或模拟器。`libhostgraphics` 的任务仅仅是让链接器满意，并让 hwui 算法核心（绘制、画布、字体、层级遍历）的*单元*测试能够在开发者笔记本电脑上毫秒级运行。
 
-### 57.8.13  In-Process System Server
+### 57.8.13 进程内系统服务
 
-Early Ravenwood could only host leaf utility classes. By Android 17 it stands up
-a lightweight, in-process **system server** so that code which looks up framework
-services through `Context.getSystemService()` or `ServiceManager` can run on the
-host. `RavenwoodSystemServer`
-(`frameworks/base/ravenwood/junit-impl-src/android/platform/test/ravenwood/RavenwoodSystemServer.java`)
-registers fake or proxied implementations into `ServiceManager` and
-`LocalServices` at runner startup, covering services such as:
+早期的 Ravenwood 只能托管叶子工具类。到 Android 17，它建立了一个轻量级的进程内**系统服务（system server）**，使得通过 `Context.getSystemService()` 或 `ServiceManager` 查找框架服务的代码可以在主机上运行。`RavenwoodSystemServer`（`frameworks/base/ravenwood/junit-impl-src/android/platform/test/ravenwood/RavenwoodSystemServer.java`）在测试运行器启动时向 `ServiceManager` 和 `LocalServices` 注册假的或代理的实现，涵盖的服务包括：
 
-- `PLATFORM_COMPAT_SERVICE` / `PLATFORM_COMPAT_NATIVE_SERVICE` (app-compat change gating)
-- `INPUT_SERVICE`, `INPUT_METHOD_SERVICE`, `AUTOFILL_SERVICE`
-- `USER_SERVICE`, `ACTIVITY_SERVICE`, `ACTIVITY_TASK_SERVICE`
-- `WINDOW_SERVICE`, `DISPLAY_SERVICE`
-- the content service (`ContentResolver.CONTENT_SERVICE_NAME`) and dream service
+- `PLATFORM_COMPAT_SERVICE` / `PLATFORM_COMPAT_NATIVE_SERVICE`（应用兼容性变更门控）
+- `INPUT_SERVICE`、`INPUT_METHOD_SERVICE`、`AUTOFILL_SERVICE`
+- `USER_SERVICE`、`ACTIVITY_SERVICE`、`ACTIVITY_TASK_SERVICE`
+- `WINDOW_SERVICE`、`DISPLAY_SERVICE`
+- 内容服务（`ContentResolver.CONTENT_SERVICE_NAME`）和梦境服务（dream service）
 
-These are not the real services -- most are proxies that either delegate to a
-fake or throw "not implemented" for unsupported calls. Only `PLATFORM_COMPAT_*`
-and `INPUT_SERVICE` register unconditionally; the rest register inside
-`maybeRegisterExperimentalServices()`, gated by `isExperimentalApiEnabled()`. A
-companion `RavenwoodAppDriver`
-(`frameworks/base/ravenwood/junit-impl-src/android/app/RavenwoodAppDriver.java`)
-brings up enough of `ActivityThread`/`Application` state that tests can obtain a
-real `Context`, settings provider, and compat configuration on the host. The
-practical effect is that the class of code Ravenwood can cover expands from data
-structures to framework logic that talks to system services -- still without a
-device, but no longer limited to dependency-free leaf classes.
+这些并非真实的服务——大多数是代理，要么委托给一个假实现，要么对不支持的调用抛出“未实现”。只有 `PLATFORM_COMPAT_*` 和 `INPUT_SERVICE` 无条件注册；其余在 `maybeRegisterExperimentalServices()` 中注册，受 `isExperimentalApiEnabled()` 门控。一个配套的 `RavenwoodAppDriver`（`frameworks/base/ravenwood/junit-impl-src/android/app/RavenwoodAppDriver.java`）带来了足够的 `ActivityThread`/`Application` 状态，使得测试可以在主机上获得真实的 `Context`、设置提供者和兼容性配置。实际效果是 Ravenwood 能够覆盖的代码类别从数据结构扩展到与系统服务交互的框架逻辑——仍然无需设备，但不再局限于无依赖的叶子类。
 
-### 57.8.14  When to Use Ravenwood
+### 57.8.14 何时使用 Ravenwood
 
-Ravenwood is ideal for:
+Ravenwood 适合以下场景：
 
-- Testing `android.os.*` utilities (Bundle, Parcel, Handler, etc.)
-- Testing `android.util.*` data structures (SparseArray, LruCache, etc.)
-- Testing `android.content.*` basic classes
-- Testing framework logic that reaches system services through the in-process
-  system server (57.8.13), e.g. app-compat change gating or user-service lookups
-- Testing code that uses Android feature flags (aconfig)
+- 测试 `android.os.*` 工具类（Bundle、Parcel、Handler 等）
+- 测试 `android.util.*` 数据结构（SparseArray、LruCache 等）
+- 测试 `android.content.*` 基础类
+- 测试通过进程内系统服务（57.8.13）访问系统服务的框架逻辑，例如应用兼容性变更门控或用户服务查找
+- 测试使用 Android 特性标志（aconfig）的代码
 
-Ravenwood is NOT suitable for:
+Ravenwood 不适合以下场景：
 
-- Tests requiring real UI rendering or GPU composition
-- Tests needing real hardware (camera, sensors)
-- Tests that depend on a service whose Ravenwood proxy is unimplemented (the
-  in-process system server fakes a curated set, not the whole platform)
-- Tests that need a full, real Activity lifecycle with windowing
+- 需要真实 UI 渲染或 GPU 合成的测试
+- 需要真实硬件（摄像头、传感器）的测试
+- 依赖于某个服务的测试，而该服务的 Ravenwood 代理未实现（进程内系统服务仅伪造一组精选服务，而非整个平台）
+- 需要完整、真实 Activity 生命周期和窗口管理的测试
 
 ---
+## 57.9 Robolectric
 
-## 57.9  Robolectric
+### 57.9.1 概述
 
-### 57.9.1  Overview
+Robolectric 是一个成熟的开源框架，用于在主机 JVM 上运行 Android 单元测试，而无需模拟器（emulator）。它提供 Android 框架类的「影子（shadow）」实现，在字节码层面拦截调用。
 
-Robolectric is the established open-source framework for running Android unit
-tests on a host JVM without an emulator.  It provides "shadow" implementations
-of Android framework classes, intercepting calls at the bytecode level.
-
-Source locations:
+源文件位置：
 ```
 external/robolectric/           -- Upstream Robolectric source
 build/soong/java/robolectric.go -- Build system integration (444 lines)
 ```
 
-### 57.9.2  Module Type: android_robolectric_test
+### 57.9.2 模块类型：android_robolectric_test
 
-Registered in `build/soong/java/robolectric.go`:
+注册在 `build/soong/java/robolectric.go` 中：
 
 ```go
 func RegisterRobolectricBuildComponents(ctx android.RegistrationContext) {
@@ -2672,7 +2387,7 @@ func RegisterRobolectricBuildComponents(ctx android.RegistrationContext) {
 }
 ```
 
-The factory function:
+工厂函数：
 
 ```go
 func RobolectricTestFactory() android.Module {
@@ -2692,7 +2407,7 @@ func RobolectricTestFactory() android.Module {
 }
 ```
 
-### 57.9.3  Properties
+### 57.9.3 属性
 
 ```go
 type robolectricProperties struct {
@@ -2719,9 +2434,9 @@ type robolectricProperties struct {
 }
 ```
 
-### 57.9.4  Default Dependencies
+### 57.9.4 默认依赖
 
-Robolectric tests automatically get these libraries:
+Robolectric 测试会自动获得以下库：
 
 ```go
 var robolectricDefaultLibs = []string{
@@ -2734,10 +2449,9 @@ const robolectricCurrentLib = "Robolectric_all-target"
 const clearcutJunitLib = "ClearcutJunitListenerAar"
 ```
 
-### 57.9.5  Strict Mode
+### 57.9.5 严格模式
 
-Robolectric strict mode (`strict_mode: true`, the default) limits direct access
-to Robolectric APIs, encouraging tests to use standard Android APIs:
+Robolectric 的严格模式（`strict_mode: true`，默认启用）限制对 Robolectric API 的直接访问，鼓励测试使用标准 Android API：
 
 ```go
 func (r *robolectricTest) DepsMutator(ctx android.BottomUpMutatorContext) {
@@ -2751,13 +2465,11 @@ func (r *robolectricTest) DepsMutator(ctx android.BottomUpMutatorContext) {
 }
 ```
 
-In strict mode, the Robolectric library is added as a runtime-only dependency
-(not compile-time), preventing test code from directly calling Robolectric
-shadow APIs.
+在严格模式下，Robolectric 库仅作为运行时依赖（runtime-only dependency）添加（而非编译时依赖），从而阻止测试代码直接调用 Robolectric 的影子 API。
 
-### 57.9.6  Test Config Generation
+### 57.9.6 测试配置生成
 
-Robolectric tests get a special config template:
+Robolectric 测试使用一个特殊的配置模板：
 
 ```go
 r.testConfig = tradefed.AutoGenTestConfig(ctx, tradefed.AutoGenTestConfigOptions{
@@ -2767,7 +2479,7 @@ r.testConfig = tradefed.AutoGenTestConfig(ctx, tradefed.AutoGenTestConfigOptions
 })
 ```
 
-Additional JVM flags are injected:
+额外的 JVM 标志会被注入：
 
 ```go
 var extraTestRunnerOptions []tradefed.Option
@@ -2779,11 +2491,9 @@ if proptools.BoolDefault(r.robolectricProperties.Strict_mode, true) {
 }
 ```
 
-### 57.9.7  Runtimes
+### 57.9.7 运行时库
 
-The `android_robolectric_runtimes` module provides pre-built Android framework
-JARs for each SDK level that Robolectric uses to simulate different API
-versions:
+`android_robolectric_runtimes` 模块为 Robolectric 提供每个 SDK 级别的预构建 Android 框架 JAR，用于模拟不同的 API 版本：
 
 ```go
 func (r *robolectricRuntimes) GenerateAndroidBuildActions(ctx android.ModuleContext) {
@@ -2803,9 +2513,9 @@ func (r *robolectricRuntimes) GenerateAndroidBuildActions(ctx android.ModuleCont
 }
 ```
 
-### 57.9.8  Shadow System
+### 57.9.8 影子系统
 
-Robolectric's shadows live under `external/robolectric/shadows/`:
+Robolectric 的影子类位于 `external/robolectric/shadows/` 目录下：
 
 ```
 external/robolectric/shadows/
@@ -2816,11 +2526,9 @@ external/robolectric/shadows/
   versioning/     -- SDK version handling
 ```
 
-Shadows intercept method calls using bytecode instrumentation.  For example,
-a shadow of `android.content.Context` provides host-compatible implementations
-of `getSharedPreferences()`, `getContentResolver()`, etc.
+影子类通过字节码插桩（bytecode instrumentation）拦截方法调用。例如，`android.content.Context` 的影子类提供了 `getSharedPreferences()`、`getContentResolver()` 等方法的宿主兼容实现。
 
-### 57.9.9  Example Robolectric Test
+### 57.9.9 Robolectric 测试示例
 
 ```blueprint
 android_robolectric_test {
@@ -2849,22 +2557,21 @@ public class SettingsActivityTest {
 }
 ```
 
-### 57.9.10  Robolectric vs Ravenwood
+### 57.9.10 Robolectric 与 Ravenwood 对比
 
-| Aspect | Robolectric | Ravenwood |
-|--------|-------------|-----------|
-| Origin | Open source (GitHub) | Google internal, AOSP |
-| Mechanism | Shadow classes (bytecode rewriting) | Actual framework code + Ravenizer |
-| Fidelity | Approximate (shadows may drift) | Higher (real framework classes) |
-| Framework coverage | Broad but shallow | Narrower but deeper |
-| Build module | `android_robolectric_test` | `android_ravenwood_test` |
-| Suite | `robolectric-tests` | `ravenwood-tests` |
-| JDK requirement | JDK 11+ | JDK 21+ |
+| 方面 | Robolectric | Ravenwood |
+|------|-------------|-----------|
+| 来源 | 开源（GitHub） | Google 内部，AOSP |
+| 机制 | 影子类（字节码重写） | 实际框架代码 + Ravenizer |
+| 保真度 | 近似（影子可能漂移） | 更高（使用真实框架类） |
+| 框架覆盖 | 广泛但浅层 | 较窄但深入 |
+| 构建模块 | `android_robolectric_test` | `android_ravenwood_test` |
+| 测试套件 | `robolectric-tests` | `ravenwood-tests` |
+| JDK 要求 | JDK 11+ | JDK 21+ |
 
-### 57.9.11  Robolectric Test Config Properties
+### 57.9.11 Robolectric 测试配置属性
 
-The `generateSameDirRoboTestConfigJar` function creates a configuration JAR
-that tells Robolectric where to find the app's manifest and resources:
+`generateSameDirRoboTestConfigJar` 函数会创建一个配置 JAR，告诉 Robolectric 应用的清单文件和资源文件的位置：
 
 ```go
 func generateSameDirRoboTestConfigJar(ctx android.ModuleContext,
@@ -2891,12 +2598,11 @@ func generateSameDirRoboTestConfigJar(ctx android.ModuleContext,
 }
 ```
 
-This config JAR is merged with the test JAR and instrumented app JAR so that
-Robolectric can find resources at runtime.
+该配置 JAR 会与测试 JAR 和插桩后的应用 JAR 合并，以便 Robolectric 在运行时能够找到资源。
 
-### 57.9.12  Coverage Integration
+### 57.9.12 覆盖率集成
 
-Robolectric tests can collect JaCoCo coverage for additional libraries:
+Robolectric 测试可以为额外的库收集 JaCoCo 覆盖率：
 
 ```go
 type robolectricProperties struct {
@@ -2906,14 +2612,14 @@ type robolectricProperties struct {
 }
 ```
 
-The coverage libraries are added as dependencies:
+覆盖率库会作为依赖添加：
 
 ```go
 ctx.AddVariationDependencies(nil, roboCoverageLibsTag,
     r.robolectricProperties.Coverage_libs...)
 ```
 
-### 57.9.13  Robolectric Architecture Diagram
+### 57.9.13 Robolectric 架构图
 
 ```mermaid
 flowchart TB
@@ -2942,15 +2648,13 @@ flowchart TB
 ```
 
 ---
+## 57.10  原生测试（GoogleTest）
 
-## 57.10  Native Testing (GoogleTest)
+### 57.10.1  AOSP 中的 GoogleTest
 
-### 57.10.1  GoogleTest in AOSP
+AOSP 将 Google Test（gtest）和 Google Mock（gmock）作为标准的原生 C/C++ 测试框架引入。
 
-AOSP includes Google Test (gtest) and Google Mock (gmock) as the standard
-native C/C++ testing framework.
-
-Source: `external/googletest/`
+来源：`external/googletest/`
 
 ```
 external/googletest/
@@ -2963,16 +2667,15 @@ external/googletest/
   Android.bp        -- Build rules
 ```
 
-### 57.10.2  How cc_test Uses GoogleTest
+### 57.10.2  cc_test 如何使用 GoogleTest
 
-When a `cc_test` module has `gtest: true` (the default), the build system
-automatically:
+当 `cc_test` 模块设置了 `gtest: true`（默认值）时，构建系统会自动：
 
-1. Links `libgtest_main` and `libgtest` as static libraries
-2. Adds compiler flags: `-DGTEST_HAS_STD_STRING`, platform-specific OS define
-3. Uses a TradeFed `GTest` runner in the auto-generated XML config
+1. 将 `libgtest_main` 和 `libgtest` 作为静态库链接进来
+2. 添加编译器标志：`-DGTEST_HAS_STD_STRING`、特定平台的操作系统定义
+3. 在自动生成的 XML 配置中使用 TradeFed 的 `GTest` 运行器
 
-From `build/soong/cc/test.go`:
+来自 `build/soong/cc/test.go`：
 
 ```go
 func (test *testDecorator) gtest() bool {
@@ -2980,7 +2683,7 @@ func (test *testDecorator) gtest() bool {
 }
 ```
 
-### 57.10.3  Writing a GoogleTest
+### 57.10.3  编写一个 GoogleTest
 
 ```cpp
 // my_module_test.cpp
@@ -3013,7 +2716,7 @@ TEST(MyModuleStandaloneTest, NullInput) {
 }
 ```
 
-### 57.10.4  Build Rule
+### 57.10.4  构建规则
 
 ```blueprint
 cc_test {
@@ -3027,7 +2730,7 @@ cc_test {
 
 ### 57.10.5  GoogleMock
 
-Google Mock (gmock) is included alongside gtest for creating mock objects:
+Google Mock（gmock）随 gtest 一同提供，用于创建模拟对象：
 
 ```cpp
 #include <gmock/gmock.h>
@@ -3049,10 +2752,9 @@ TEST(ServiceTest, HandlesConnectionFailure) {
 }
 ```
 
-### 57.10.6  Test Installation and Execution
+### 57.10.6  测试安装与执行
 
-Native tests are installed to `/data/local/tmp/nativetest/` (32-bit) or
-`/data/local/tmp/nativetest64/` (64-bit) on the device:
+原生测试安装在设备上的 `/data/local/tmp/nativetest/`（32 位）或 `/data/local/tmp/nativetest64/`（64 位）目录下：
 
 ```go
 func NewTestInstaller() *baseInstaller {
@@ -3060,7 +2762,7 @@ func NewTestInstaller() *baseInstaller {
 }
 ```
 
-For vendor tests:
+对于厂商测试：
 
 ```go
 func getTestInstallBase(useVendor bool) string {
@@ -3072,9 +2774,9 @@ func getTestInstallBase(useVendor bool) string {
 }
 ```
 
-### 57.10.7  GTest Properties in cc_test
+### 57.10.7  cc_test 中的 GTest 属性
 
-The `TestOptions` struct provides TradeFed-level configuration:
+`TestOptions` 结构体提供了 TradeFed 级别的配置：
 
 ```go
 type TestOptions struct {
@@ -3089,7 +2791,7 @@ type TestOptions struct {
 }
 ```
 
-These translate to TradeFed module controllers for API-level gating:
+这些配置会转换为 TradeFed 模块控制器，用于 API 级别门控：
 
 ```go
 if properties.Test_options.Min_shipping_api_level != nil {
@@ -3105,10 +2807,9 @@ if properties.Test_options.Min_shipping_api_level != nil {
 }
 ```
 
-### 57.10.8  Isolated GTest Runner
+### 57.10.8  隔离的 GTest 运行器
 
-The isolated gtest runner runs each test in a separate process for better
-isolation:
+隔离的 gtest 运行器将每个测试在独立进程中执行，以获得更好的隔离性：
 
 ```go
 func (test *testDecorator) isolated(ctx android.BaseModuleContext) bool {
@@ -3116,7 +2817,7 @@ func (test *testDecorator) isolated(ctx android.BaseModuleContext) bool {
 }
 ```
 
-When isolated:
+启用隔离时：
 ```go
 if test.isolated(ctx) {
     deps.StaticLibs = append(deps.StaticLibs, "libgtest_isolated_main")
@@ -3124,7 +2825,7 @@ if test.isolated(ctx) {
 }
 ```
 
-And the TradeFed config marks it as non-shardable:
+并且 TradeFed 配置将其标记为不可分片：
 
 ```go
 if isolated {
@@ -3133,10 +2834,9 @@ if isolated {
 }
 ```
 
-### 57.10.9  GoogleTest Parameterized Tests
+### 57.10.9  GoogleTest 参数化测试
 
-GoogleTest supports parameterized tests, commonly used for testing
-multiple input combinations:
+GoogleTest 支持参数化测试，常用于测试多种输入组合：
 
 ```cpp
 class ParseIntTest : public ::testing::TestWithParam<
@@ -3157,10 +2857,9 @@ INSTANTIATE_TEST_SUITE_P(
     ));
 ```
 
-### 57.10.10  Death Tests
+### 57.10.10  死亡测试
 
-GoogleTest's death test macros verify that code correctly terminates on
-invalid input:
+GoogleTest 的死亡测试宏用于验证代码在遇到无效输入时能正确终止：
 
 ```cpp
 TEST(SecurityTest, NullPointerCausesAbort) {
@@ -3174,11 +2873,11 @@ TEST(SecurityTest, BufferOverflowDetected) {
 }
 ```
 
-These are particularly important for Android's security-critical native code.
+这些对于 Android 安全关键的原生代码尤其重要。
 
-### 57.10.11  Test Data and Fixtures
+### 57.10.11  测试数据与测试夹具
 
-The `data` property in `cc_test` installs additional files alongside the test:
+`cc_test` 中的 `data` 属性用于在测试旁安装额外文件：
 
 ```blueprint
 cc_test {
@@ -3192,8 +2891,7 @@ cc_test {
 }
 ```
 
-Data files are installed to the same directory as the test binary and can be
-accessed via relative paths:
+数据文件会被安装到与测试二进制文件相同的目录中，可以通过相对路径访问：
 
 ```cpp
 TEST_F(MediaCodecTest, DecodeVideo) {
@@ -3204,9 +2902,9 @@ TEST_F(MediaCodecTest, DecodeVideo) {
 }
 ```
 
-### 57.10.12  Native Test Execution on Device
+### 57.10.12  在设备上执行原生测试
 
-When TradeFed runs a native test on device, the flow is:
+当 TradeFed 在设备上运行原生测试时，流程如下：
 
 ```mermaid
 sequenceDiagram
@@ -3232,19 +2930,15 @@ sequenceDiagram
 ```
 
 ---
+## 57.11  界面测试
 
-## 57.11  UI Testing
+### 57.11.1  概述
 
-### 57.11.1  Overview
-
-Android provides several frameworks for testing user interfaces, each targeting
-a different abstraction level and use case.
+Android 提供了多个用于测试用户界面的框架，每个框架针对不同的抽象层次和用例。
 
 ### 57.11.2  Espresso
 
-Espresso is Google's recommended framework for *within-app* UI testing.  It
-provides a fluent API for finding views, performing actions, and asserting
-states.
+Espresso 是 Google 推荐的「应用内（within-app）」界面测试框架。它提供了流畅的 API，用于查找视图、执行操作以及断言状态。
 
 ```java
 import static androidx.test.espresso.Espresso.onView;
@@ -3275,17 +2969,16 @@ public class LoginActivityTest {
 }
 ```
 
-Key characteristics:
+主要特点：
 
-- Synchronizes with the UI thread automatically
-- Waits for idle before performing actions
-- Runs in the same process as the app under test
-- Part of AndroidX Test libraries
+- 自动与 UI 线程同步
+- 在执行操作前等待空闲状态
+- 与被测应用运行在同一进程中
+- 属于 AndroidX Test 库的一部分
 
 ### 57.11.3  UIAutomator
 
-UIAutomator enables *cross-app* UI testing.  Unlike Espresso, it can interact
-with any visible UI element, including system UI, notifications, and other apps.
+UIAutomator 支持「跨应用（cross-app）」界面测试。与 Espresso 不同，它可以与任何可见的界面元素交互，包括系统界面、通知以及其他应用。
 
 ```java
 import androidx.test.uiautomator.UiDevice;
@@ -3314,22 +3007,21 @@ public class SystemUITest {
 }
 ```
 
-AOSP provides UIAutomator helpers in:
+AOSP 在以下位置提供 UIAutomator 辅助工具：
 ```
 platform_testing/libraries/uiautomator-helpers/
 ```
 
-### 57.11.4  TAPL (Test Automation Platform Library)
+### 57.11.4  TAPL（测试自动化平台库）
 
-TAPL provides high-level abstractions for testing system UI components like
-the Launcher, SystemUI, and Settings.  It lives in:
+TAPL 为测试系统界面组件（如 Launcher、SystemUI 和 Settings）提供了高级抽象。它位于：
 
 ```
 platform_testing/libraries/systemui-tapl/  -- SystemUI TAPL
 platform_testing/libraries/tapl-common/    -- Common TAPL utilities
 ```
 
-TAPL creates page objects for system components:
+TAPL 为系统组件创建页面对象：
 
 ```java
 // Using Launcher TAPL
@@ -3340,17 +3032,13 @@ AppIcon calculator = allApps.getAppIcon("Calculator");
 calculator.launch();
 ```
 
-The advantage of TAPL over raw UIAutomator is that it encapsulates the UI
-structure of system components, making tests more maintainable when the UI
-changes.
+与原始 UIAutomator 相比，TAPL 的优势在于它封装了系统组件的界面结构，使得当界面发生变化时，测试更具可维护性。
 
-### 57.11.5  Flicker Testing
+### 57.11.5  Flicker 测试
 
-The Flicker framework detects visual regressions in window transitions.  It
-captures window manager and surface flinger traces during transitions and
-validates invariants.
+Flicker 框架用于检测窗口切换过程中的视觉回归。它在切换过程中捕获窗口管理器和 SurfaceFlinger 的跟踪数据，并验证不变性。
 
-Source: `platform_testing/libraries/flicker/`
+源码位置：`platform_testing/libraries/flicker/`
 
 ```
 platform_testing/libraries/flicker/
@@ -3362,12 +3050,12 @@ platform_testing/libraries/flicker/
   collector/        -- Data collection
 ```
 
-Flicker tests verify properties like:
+Flicker 测试验证的属性包括：
 
-- No flickering (rapid visibility changes) during transitions
-- Correct layer ordering
-- No unexpected blank frames
-- Proper window animations
+- 切换过程中无闪烁（可见性快速变化）
+- 图层顺序正确
+- 无意外空白帧
+- 窗口动画正常
 
 ```java
 @RunWith(FlickerTestRunner.class)
@@ -3391,12 +3079,11 @@ public class OpenAppFromLauncherTest {
 }
 ```
 
-### 57.11.6  Screenshot Testing
+### 57.11.6  截图测试
 
-Screenshot testing captures rendered UI and compares it against golden images
-to detect visual regressions.
+截图测试用于捕获渲染后的界面，并与基准图像（golden images）进行比较，以检测视觉回归。
 
-Source: `platform_testing/libraries/screenshot/`
+源码位置：`platform_testing/libraries/screenshot/`
 
 ```
 platform_testing/libraries/screenshot/
@@ -3409,12 +3096,12 @@ platform_testing/libraries/screenshot/
   utils/                -- Utility functions
 ```
 
-The workflow:
+工作流程：
 
-1. Test renders a UI component
-2. Screenshot framework captures the rendered bitmap
-3. Bitmap is compared against a golden image
-4. Pixel-level differences are reported
+1. 测试渲染一个界面组件
+2. 截图框架捕获渲染后的位图
+3. 将位图与基准图像进行比较
+4. 报告像素级差异
 
 ```java
 @Test
@@ -3428,10 +3115,9 @@ public void testButtonAppearance() {
 }
 ```
 
-Golden images are updated with `update_goldens.py` when intentional visual
-changes occur.
+当有意的视觉变化发生时，可通过 `update_goldens.py` 更新基准图像。
 
-### 57.11.7  UI Testing Framework Comparison
+### 57.11.7  界面测试框架对比
 
 ```mermaid
 graph LR
@@ -3457,18 +3143,17 @@ graph LR
     Visual --- SS
 ```
 
-| Framework | Scope | Speed | Reliability | Use Case |
+| 框架 | 范围 | 速度 | 可靠性 | 用例 |
 |-----------|-------|-------|-------------|----------|
-| Espresso | In-app | Fast | High | Unit-level UI tests |
-| UIAutomator | Cross-app | Medium | Medium | System integration |
-| TAPL | System UI | Medium | High | Launcher, SystemUI |
-| Flicker | Transitions | Slow | Medium | Animation quality |
-| Screenshot | Visual | Medium | High | Design regression |
+| Espresso | 应用内 | 快 | 高 | 单元级 UI 测试 |
+| UIAutomator | 跨应用 | 中 | 中 | 系统集成 |
+| TAPL | 系统 UI | 中 | 高 | Launcher、SystemUI |
+| Flicker | 切换 | 慢 | 中 | 动画质量 |
+| 截图 | 视觉 | 中 | 高 | 设计回归 |
 
-### 57.11.8  Espresso Idling Resources
+### 57.11.8  Espresso 空闲资源
 
-Espresso's key advantage is synchronization with the UI thread.  For
-asynchronous operations, Espresso uses idling resources:
+Espresso 的关键优势在于与 UI 线程同步。对于异步操作，Espresso 使用空闲资源：
 
 ```java
 public class NetworkIdlingResource implements IdlingResource {
@@ -3506,9 +3191,9 @@ public void tearDown() {
 }
 ```
 
-### 57.11.9  Flicker Test Assertions
+### 57.11.9  Flicker 测试断言
 
-Flicker tests define assertions on WindowManager and SurfaceFlinger traces:
+Flicker 测试对 WindowManager 和 SurfaceFlinger 的跟踪数据定义断言：
 
 ```java
 // Common Flicker assertions:
@@ -3533,30 +3218,21 @@ flicker.assertLayersEnd { layerState ->
 }
 ```
 
-### 57.11.10  Gating UI Tests by Form Factor and Environment
+### 57.11.10  根据形态因子和环境门控 UI 测试
 
-As Android grew its desktop windowing, large-screen, and automotive surfaces,
-UI tests increasingly need to run on some form factors but not others, and to
-skip cleanly when running deviceless (Ravenwood/Robolectric) instead of failing.
-`LimitDevicesRule`
-(`platform_testing/libraries/health/rules/src/android/platform/test/rule/LimitDevicesRule.kt`)
-is the JUnit `TestRule` that enforces these constraints with annotations matched
-against `Build.PRODUCT`:
+随着 Android 扩展了桌面窗口化、大屏幕和汽车领域，UI 测试越来越多地需要在某些形态因子上运行，而在其他因子上跳过，并在无设备（Ravenwood/Robolectric）运行时干净地跳过（而不是失败）。`LimitDevicesRule`（`platform_testing/libraries/health/rules/src/android/platform/test/rule/LimitDevicesRule.kt`）是一个 JUnit `TestRule`，它通过注解与 `Build.PRODUCT` 匹配来强制执行这些约束。
 
-| Annotation | Effect |
+| 注解 | 效果 |
 |-----------|--------|
-| `@AllowedDevices(...)` | Run only on the listed `DeviceProduct` values |
-| `@DeniedDevices(...)` | Skip on the listed devices |
-| `@ScreenshotTestDevices(...)` | Restrict to the default screenshot devices (`CF_PHONE`, `CF_TABLET`) or an override list |
-| `@FlakyDevices(...)` | Run on the listed devices only when the `running-flaky-tests` instrumentation arg is set |
-| `@SkipOnDesktop` | Skip in desktop environments (`Build.PRODUCT` in the desktop product set) |
-| `@SkipOnDeviceless` | Skip when running off-device (Ravenwood/Robolectric) |
-| `@IgnoreLimit(true)` | Bypass the rule entirely (intended for local runs on arbitrary devices) |
+| `@AllowedDevices(...)` | 仅在列出的 `DeviceProduct` 值上运行 |
+| `@DeniedDevices(...)` | 在列出的设备上跳过 |
+| `@ScreenshotTestDevices(...)` | 限制为默认截图设备（`CF_PHONE`、`CF_TABLET`）或覆盖列表 |
+| `@FlakyDevices(...)` | 仅当设置了 `running-flaky-tests` 插桩参数时，在列出的设备上运行 |
+| `@SkipOnDesktop` | 在桌面环境中跳过（`Build.PRODUCT` 属于桌面产品集合） |
+| `@SkipOnDeviceless` | 在无设备运行时跳过（Ravenwood/Robolectric） |
+| `@IgnoreLimit(true)` | 完全绕过该规则（适用于在任意设备上进行本地运行） |
 
-The target devices are named by the `DeviceProduct` enum (Cuttlefish products
-such as `CF_PHONE`, `CF_TABLET`, `CF_FOLDABLE`, `CF_DESKTOP`, `CF_AUTO`, plus
-real products), and a free `isDesktop()` helper exposes the same desktop
-detection to test bodies. A test gates itself like this:
+目标设备由 `DeviceProduct` 枚举命名（Cuttlefish 产品如 `CF_PHONE`、`CF_TABLET`、`CF_FOLDABLE`、`CF_DESKTOP`、`CF_AUTO`，以及真实产品），并且一个自由的 `isDesktop()` 辅助方法可将相同的桌面检测暴露给测试体。测试通过如下方式自限：
 
 ```kotlin
 class MyLargeScreenTest {
@@ -3569,24 +3245,16 @@ class MyLargeScreenTest {
 }
 ```
 
-When the current device does not match the annotation, the rule throws an
-`AssumptionViolatedException` so the test is reported as skipped rather than
-failed. The same module thus participates in phone, tablet, foldable, desktop,
-and deviceless runs without per-configuration test forks. The companion
-`@SkipOnDesktop`/`@SkipOnDeviceless` annotations are the platform-side mechanism
-behind the 17 desktop-windowing and Ravenwood test sweeps: a test that cannot
-yet pass on a desktop window or off-device is annotated rather than disabled
-globally, keeping its phone coverage intact.
+当当前设备与注解不匹配时，该规则抛出 `AssumptionViolatedException`，因此测试被报告为已跳过而非失败。这样一来，同一个模块无需为每种配置创建测试分支，即可参与手机、平板、折叠屏、桌面和无设备运行。配套的 `@SkipOnDesktop`/`@SkipOnDeviceless` 注解是平台侧的机制，支持 17 个桌面窗口化和 Ravenwood 测试扫描：一个尚未能在桌面窗口或无设备上通过的测试会被加上注解，而不是全局禁用，从而保持其手机覆盖率不变。
 
 ---
+## 57.12 模拟框架（Mocking Frameworks）
 
-## 57.12  Mocking Frameworks
+### 57.12.1 Mockito
 
-### 57.12.1  Mockito
+Mockito 是 AOSP 中用于 Java 测试的主要模拟框架。
 
-Mockito is the primary mocking framework used throughout AOSP for Java tests.
-
-Source: `external/mockito/`
+源码：`external/mockito/`
 
 ```
 external/mockito/
@@ -3595,7 +3263,7 @@ external/mockito/
   subprojects/        -- Sub-modules
 ```
 
-Mockito provides the familiar `mock()`, `when()`, `verify()` API:
+Mockito 提供了熟悉的 `mock()`、`when()`、`verify()` API：
 
 ```java
 import static org.mockito.Mockito.*;
@@ -3616,15 +3284,15 @@ public class PackageManagerTest {
 }
 ```
 
-Common Mockito dependencies in Android builds:
+Android 构建中常见的 Mockito 依赖项：
 
-- `mockito-target-minus-junit4` -- For device tests
-- `mockito-robolectric-prebuilt` -- For Robolectric tests
-- `mockito-target-extended-minus-junit4` -- Extended mocking with inline support
+- `mockito-target-minus-junit4` —— 用于设备测试
+- `mockito-robolectric-prebuilt` —— 用于 Robolectric 测试
+- `mockito-target-extended-minus-junit4` —— 扩展模拟（支持内联）
 
-### 57.12.2  Mockito-Kotlin
+### 57.12.2 Mockito-Kotlin
 
-For Kotlin test code, Mockito-Kotlin provides idiomatic extensions:
+对于 Kotlin 测试代码，Mockito-Kotlin 提供了符合习惯的扩展：
 
 ```kotlin
 import org.mockito.kotlin.*
@@ -3643,12 +3311,11 @@ fun `test service binding`() {
 }
 ```
 
-### 57.12.3  Dexmaker
+### 57.12.3 Dexmaker
 
-Dexmaker enables runtime mock generation on Android's ART runtime, where
-standard Java byte-code manipulation libraries do not work.
+Dexmaker 能够在 Android 的 ART 运行时上生成运行时模拟对象，而标准的 Java 字节码操作库无法在此环境中工作。
 
-Source: `external/dexmaker/`
+源码：`external/dexmaker/`
 
 ```
 external/dexmaker/
@@ -3661,19 +3328,13 @@ external/dexmaker/
   dexmaker-mockito-inline-dispatcher/    -- Dispatch mechanism
 ```
 
-Dexmaker solves a fundamental Android challenge: the Dalvik/ART runtime cannot
-use cglib or ByteBuddy (the standard JVM mock generation libraries) because
-they generate JVM bytecode, not DEX bytecode.  Dexmaker generates DEX files
-at runtime for mock classes.
+Dexmaker 解决了 Android 的一个根本性难题：Dalvik/ART 运行时无法使用 cglib 或 ByteBuddy（标准的 JVM 模拟生成库），因为它们生成的是 JVM 字节码而非 DEX 字节码。Dexmaker 在运行时为模拟类生成 DEX 文件。
 
-The inline variant (`dexmaker-mockito-inline`) enables mocking of final classes
-and methods, which is essential for Android framework classes that are
-frequently declared final.
+内联变体（`dexmaker-mockito-inline`）允许模拟 final 类和 final 方法，这对于经常被声明为 final 的 Android 框架类至关重要。
 
-### 57.12.4  JUnit Integration
+### 57.12.4 JUnit 集成
 
-AOSP includes both JUnit 4 and JUnit 5 (jupiter).  Most platform tests use
-JUnit 4 with the AndroidJUnit4 runner:
+AOSP 同时包含了 JUnit 4 和 JUnit 5（jupiter）。大多数平台测试使用 JUnit 4 与 AndroidJUnit4 运行器（runner）：
 
 ```java
 @RunWith(AndroidJUnit4.class)
@@ -3701,18 +3362,18 @@ public class BundleTest {
 }
 ```
 
-Test annotations used in AOSP:
+AOSP 中使用的测试注解：
 
-- `@SmallTest` -- Unit tests (< 200ms)
-- `@MediumTest` -- Integration tests (< 1000ms)
-- `@LargeTest` -- End-to-end tests (no limit)
-- `@FlakyTest` -- Known flaky tests
-- `@Presubmit` -- Required for presubmit
-- `@RequiresDevice` -- Needs a physical device
+- `@SmallTest` —— 单元测试（< 200ms）
+- `@MediumTest` —— 集成测试（< 1000ms）
+- `@LargeTest` —— 端到端测试（无限制）
+- `@FlakyTest` —— 已知的不稳定测试
+- `@Presubmit` —— 预提交必需
+- `@RequiresDevice` —— 需要物理设备
 
-### 57.12.5  Mocking Android System Services
+### 57.12.5 模拟 Android 系统服务（Mocking Android System Services）
 
-A common pattern in Android testing is mocking system services:
+Android 测试中的一个常见模式是模拟系统服务：
 
 ```java
 @RunWith(AndroidJUnit4.class)
@@ -3747,10 +3408,9 @@ public class ConnectivityTest {
 }
 ```
 
-### 57.12.6  Extended Mockito for Final Classes
+### 57.12.6 用于 final 类的扩展 Mockito
 
-Android framework classes are often `final`, which standard Mockito cannot
-mock.  The extended variant uses Dexmaker inline mocking:
+Android 框架类通常是 `final` 的，标准 Mockito 无法模拟它们。扩展变体使用了 Dexmaker 的内联模拟：
 
 ```java
 // Use extended mockito for final class mocking
@@ -3776,9 +3436,9 @@ public class SettingsProviderTest {
 }
 ```
 
-### 57.12.7  Test Rules in AOSP
+### 57.12.7 AOSP 中的测试规则（Test Rules）
 
-AOSP provides many custom JUnit rules:
+AOSP 提供了许多自定义 JUnit 规则：
 
 ```java
 // DeviceState rule for managing device configuration
@@ -3799,7 +3459,7 @@ public ActivityScenarioRule<MyActivity> activityRule =
 public final SetFlagsRule flagRule = new SetFlagsRule();
 ```
 
-### 57.12.8  Mocking Architecture
+### 57.12.8 模拟架构（Mocking Architecture）
 
 ```mermaid
 flowchart TB
@@ -3820,18 +3480,15 @@ flowchart TB
 ```
 
 ---
+## 57.13 模糊测试（Fuzzing）
 
-## 57.13  Fuzzing
+### 57.13.1 概述
 
-### 57.13.1  Overview
+模糊测试（Fuzz testing）自动生成随机或半随机输入，以发现崩溃、内存损坏和未定义行为。Android 的模糊测试基础设施覆盖 C/C++、Rust 和 Java。
 
-Fuzzing (fuzz testing) automatically generates random or semi-random inputs to
-discover crashes, memory corruption, and undefined behavior.  Android's fuzzing
-infrastructure covers C/C++, Rust, and Java.
+### 57.13.2 cc_fuzz
 
-### 57.13.2  cc_fuzz
-
-Defined in `build/soong/cc/fuzz.go`:
+定义在 `build/soong/cc/fuzz.go` 中：
 
 ```go
 func init() {
@@ -3842,7 +3499,7 @@ func init() {
 }
 ```
 
-The factory automatically enables sanitizers:
+工厂类会自动启用消毒器（Sanitizers）：
 
 ```go
 func NewFuzzer(hod android.HostOrDeviceSupported) *Module {
@@ -3867,9 +3524,9 @@ func NewFuzzer(hod android.HostOrDeviceSupported) *Module {
 }
 ```
 
-### 57.13.3  Fuzz Frameworks
+### 57.13.3 模糊测试框架
 
-From `build/soong/fuzz/fuzz_common.go`:
+来自 `build/soong/fuzz/fuzz_common.go`：
 
 ```go
 type Framework string
@@ -3882,11 +3539,9 @@ const (
 )
 ```
 
-**LibFuzzer** (default): LLVM's coverage-guided fuzzer.  Links
-`libFuzzerRuntimeLibrary`.
+**LibFuzzer**（默认）：LLVM 的覆盖引导模糊器。链接 `libFuzzerRuntimeLibrary`。
 
-**AFL** (American Fuzzy Lop): Alternative fuzzer using compile-time
-instrumentation:
+**AFL**（American Fuzzy Lop）：使用编译时插桩的替代模糊器：
 
 ```go
 func (fuzzer *fuzzer) flags(ctx ModuleContext, flags Flags) Flags {
@@ -3902,11 +3557,11 @@ func (fuzzer *fuzzer) flags(ctx ModuleContext, flags Flags) Flags {
 }
 ```
 
-**Jazzer**: Java fuzzer (for `java_fuzz` modules).
+**Jazzer**：Java 模糊器（用于 `java_fuzz` 模块）。
 
-### 57.13.4  Fuzz Config
+### 57.13.4 模糊测试配置
 
-Each fuzzer can include a configuration specifying its risk profile:
+每个模糊器可以包含一个配置，指定其风险概况：
 
 ```go
 type Vector string
@@ -3919,7 +3574,7 @@ const (
 )
 ```
 
-The `fuzz_config` block in Android.bp:
+Android.bp 中的 `fuzz_config` 代码块：
 
 ```blueprint
 cc_fuzz {
@@ -3942,10 +3597,9 @@ cc_fuzz {
 }
 ```
 
-### 57.13.5  Fuzz Packaging
+### 57.13.5 模糊测试打包
 
-The `ccRustFuzzPackager` singleton collects all fuzz targets and creates
-distributable ZIP archives:
+`ccRustFuzzPackager` 单例收集所有模糊目标并创建可分发的 ZIP 归档：
 
 ```go
 func (s *ccRustFuzzPackager) GenerateBuildActions(ctx android.SingletonContext) {
@@ -3968,11 +3622,11 @@ func (s *ccRustFuzzPackager) GenerateBuildActions(ctx android.SingletonContext) 
 }
 ```
 
-The `make haiku` target builds and packages all fuzzers.
+`make haiku` 目标构建并打包所有模糊器。
 
-### 57.13.6  rust_fuzz
+### 57.13.6 rust_fuzz
 
-Rust fuzz targets use `libfuzzer-sys` or LLVM's libFuzzer backend:
+Rust 模糊目标使用 `libfuzzer-sys` 或 LLVM 的 libFuzzer 后端：
 
 ```blueprint
 rust_fuzz {
@@ -3985,9 +3639,9 @@ rust_fuzz {
 }
 ```
 
-### 57.13.7  java_fuzz
+### 57.13.7 java_fuzz
 
-Java fuzzing uses the Jazzer framework:
+Java 模糊测试使用 Jazzer 框架：
 
 ```blueprint
 java_fuzz {
@@ -4000,21 +3654,20 @@ java_fuzz {
 }
 ```
 
-### 57.13.8  Sanitizers
+### 57.13.8 消毒器（Sanitizers）
 
-Fuzzers work best with sanitizers enabled.  The build system supports:
+模糊器在启用消毒器时效果最佳。构建系统支持以下消毒器：
 
-| Sanitizer | Flag | Detects |
-|-----------|------|---------|
-| ASan | `-fsanitize=address` | Buffer overflows, use-after-free |
-| HWASan | `-fsanitize=hwaddress` | Same as ASan, lower overhead (ARM64) |
-| UBSan | `-fsanitize=undefined` | Undefined behavior |
-| MSan | `-fsanitize=memory` | Uninitialized memory reads |
-| TSan | `-fsanitize=thread` | Data races |
-| CFI | `-fsanitize=cfi` | Control-flow integrity violations |
+| 消毒器 | 标志 | 检测内容 |
+|--------|------|----------|
+| ASan | `-fsanitize=address` | 缓冲区溢出、释放后使用 |
+| HWASan | `-fsanitize=hwaddress` | 与 ASan 相同，开销较低（ARM64） |
+| UBSan | `-fsanitize=undefined` | 未定义行为 |
+| MSan | `-fsanitize=memory` | 未初始化内存读取 |
+| TSan | `-fsanitize=thread` | 数据竞争 |
+| CFI | `-fsanitize=cfi` | 控制流完整性违规 |
 
-When `Fuzzer` sanitizer is enabled, the build adds appropriate coverage
-instrumentation:
+当启用了 `Fuzzer` 消毒器时，构建系统会添加适当的覆盖插桩：
 
 ```go
 func (fuzzBin *fuzzBinary) linkerDeps(ctx DepsContext, deps Deps) Deps {
@@ -4034,7 +3687,7 @@ func (fuzzBin *fuzzBinary) linkerDeps(ctx DepsContext, deps Deps) Deps {
 }
 ```
 
-### 57.13.9  Fuzz Target Architecture
+### 57.13.9 模糊目标架构
 
 ```mermaid
 flowchart TB
@@ -4066,11 +3719,9 @@ flowchart TB
     Sanitizer --> |"detect"| Crash
 ```
 
-### 57.13.10  Fuzz Corpus Management
+### 57.13.10 模糊语料库管理
 
-A corpus is a collection of seed inputs that the fuzzer uses as starting
-points for mutation.  Good corpus management is critical for fuzzer
-effectiveness.
+语料库（corpus）是模糊器用作变异起点的种子输入集合。良好的语料库管理对模糊器有效性至关重要。
 
 ```blueprint
 cc_fuzz {
@@ -4081,7 +3732,7 @@ cc_fuzz {
 }
 ```
 
-The dictionary file contains tokens the fuzzer should try:
+字典文件包含模糊器应尝试的标记：
 
 ```
 # xml.dict
@@ -4096,9 +3747,9 @@ The dictionary file contains tokens the fuzzer should try:
 "&lt;"
 ```
 
-### 57.13.11  Fuzz Config Details
+### 57.13.11 模糊配置详情
 
-The fuzz config specifies metadata for the fuzzing infrastructure:
+模糊配置指定了模糊基础设施的元数据：
 
 ```go
 type FuzzConfig struct {
@@ -4123,27 +3774,27 @@ type FuzzConfig struct {
 }
 ```
 
-The `Vector` field categorizes the attack surface:
+`Vector` 字段对攻击面进行分类：
 
-| Vector | Meaning |
-|--------|---------|
-| `remote` | Reachable from network (e.g., media codecs) |
-| `local_no_privileges_required` | Reachable by any app |
-| `local_privileged` | Requires special permissions |
-| `physical` | Requires physical access |
+| 向量 | 含义 |
+|------|------|
+| `remote` | 可从网络访问（例如媒体编解码器） |
+| `local_no_privileges_required` | 任何应用均可访问 |
+| `local_privileged` | 需要特殊权限 |
+| `physical` | 需要物理接触 |
 
-### 57.13.12  Continuous Fuzzing Infrastructure
+### 57.13.12 持续模糊测试基础设施
 
-Android runs fuzzers continuously in the background.  The CI infrastructure:
+Android 在后台持续运行模糊器。CI 基础设施：
 
-1. Builds all `cc_fuzz` and `rust_fuzz` targets with sanitizers
-2. Distributes fuzzers across a fuzzing cluster
-3. Runs each fuzzer for extended periods (hours to weeks)
-4. Reports new crashes to the security team
-5. Minimizes crashing inputs
-6. Checks for regressions when code changes
+1. 构建所有 `cc_fuzz` 和 `rust_fuzz` 目标并启用消毒器
+2. 将模糊器分发到模糊集群
+3. 对每个模糊器运行较长时间（数小时到数周）
+4. 将新的崩溃报告给安全团队
+5. 最小化崩溃输入
+6. 在代码变更时检查回归
 
-The `make haiku` target packages all fuzzers for the cluster:
+`make haiku` 目标将所有模糊器打包到集群中：
 
 ```go
 func (s *ccRustFuzzPackager) GenerateBuildActions(
@@ -4155,8 +3806,7 @@ func (s *ccRustFuzzPackager) GenerateBuildActions(
 }
 ```
 
-The `haiku-presubmit` variant packages only fuzzers marked with
-`use_for_presubmit: true` for faster presubmit runs:
+`haiku-presubmit` 变体仅打包标记了 `use_for_presubmit: true` 的模糊器，以加快预提交运行速度：
 
 ```go
 func fuzzPackagingFactoryPresubmit() android.Singleton {
@@ -4168,9 +3818,9 @@ func fuzzPackagingFactoryPresubmit() android.Singleton {
 }
 ```
 
-### 57.13.13  Writing Effective Fuzz Targets
+### 57.13.13 编写有效的模糊目标
 
-Guidelines for writing effective fuzz targets:
+编写有效模糊目标的指南：
 
 ```cpp
 // GOOD: Focused on a single parser
@@ -4194,30 +3844,27 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 }
 ```
 
-Key principles:
+关键原则：
 
-1. **Single entry point**: One `LLVMFuzzerTestOneInput` per fuzzer
-2. **Structured fuzzing**: Use `FuzzedDataProvider` for complex inputs
-3. **No global state**: Each invocation should be independent
-4. **Fast execution**: Keep each iteration under 1ms
-5. **Cover all error paths**: Do not validate input before passing to SUT
-6. **No memory leaks**: The fuzzer runs millions of iterations
+1. **单一入口点**：每个模糊器只有一个 `LLVMFuzzerTestOneInput`
+2. **结构化模糊测试**：对复杂输入使用 `FuzzedDataProvider`
+3. **无全局状态**：每次调用应相互独立
+4. **快速执行**：每次迭代控制在 1 毫秒以内
+5. **覆盖所有错误路径**：在传递给被测系统（SUT）之前不要验证输入
+6. **无内存泄漏**：模糊器会运行数百万次迭代
 
 ---
+## 57.14 代码覆盖率（JaCoCo）
 
-## 57.14  Code Coverage (JaCoCo)
+### 57.14.1 概述
 
-### 57.14.1  Overview
+JaCoCo（Java 代码覆盖率）用于测量在测试执行过程中哪些 Java/Kotlin 代码路径被覆盖。AOSP 通过 `build/soong/java/jacoco.go` 在构建系统层面集成了 JaCoCo。
 
-JaCoCo (Java Code Coverage) measures which Java/Kotlin code paths are exercised
-during test execution.  AOSP integrates JaCoCo at the build system level via
-`build/soong/java/jacoco.go`.
+外部 JaCoCo 库位于 `external/jacoco/`。
 
-The external JaCoCo library lives at `external/jacoco/`.
+### 57.14.2 构建系统集成
 
-### 57.14.2  Build System Integration
-
-The JaCoCo build rule is defined in `build/soong/java/jacoco.go`:
+JaCoCo 构建规则定义在 `build/soong/java/jacoco.go`：
 
 ```go
 var (
@@ -4238,18 +3885,13 @@ var (
 )
 ```
 
-### 57.14.3  Instrumentation Pipeline
+### 57.14.3 插装管道
 
-The JaCoCo instrumentation pipeline works in three steps:
+JaCoCo 插装管道包含三个步骤：
 
-1. **Strip**: Extract relevant classes from the input JAR using `zip2zip`
-   with include/exclude filters
-
-2. **Instrument**: Run `jacoco instrument` on the stripped JAR to insert
-   coverage probes
-
-3. **Merge**: Combine the instrumented classes back with the original JAR,
-   preferring instrumented versions
+1. **剥离（Strip）**：使用 `zip2zip` 并配合包含/排除过滤器，从输入 JAR 中提取相关类。
+2. **插装（Instrument）**：在剥离后的 JAR 上运行 `jacoco instrument`，以插入覆盖率探针。
+3. **合并（Merge）**：将插装后的类与原 JAR 合并，优先使用插装版本。
 
 ```go
 func jacocoInstrumentJar(ctx android.ModuleContext,
@@ -4273,10 +3915,9 @@ func jacocoInstrumentJar(ctx android.ModuleContext,
 }
 ```
 
-### 57.14.4  Filter Specifications
+### 57.14.4 过滤器规范
 
-JaCoCo filters control which classes get instrumented.  The filter syntax uses
-Java package notation with wildcards:
+JaCoCo 过滤器控制哪些类会被插装。过滤器语法使用带通配符的 Java 包名表示法：
 
 ```go
 func jacocoFilterToSpec(filter string) (string, error) {
@@ -4300,7 +3941,7 @@ func jacocoFilterToSpec(filter string) (string, error) {
 }
 ```
 
-In `Android.bp`, modules specify coverage filters:
+在 `Android.bp` 中，模块指定覆盖率过滤器：
 
 ```blueprint
 java_library {
@@ -4313,10 +3954,9 @@ java_library {
 }
 ```
 
-### 57.14.5  Dependencies Mutator
+### 57.14.5 依赖关系变更器
 
-The `jacocoDepsMutator` automatically adds the `jacocoagent` dependency to
-instrumentable modules:
+`jacocoDepsMutator` 自动为可插装模块添加 `jacocoagent` 依赖：
 
 ```go
 func jacocoDepsMutator(ctx android.BottomUpMutatorContext) {
@@ -4336,10 +3976,9 @@ func jacocoDepsMutator(ctx android.BottomUpMutatorContext) {
 }
 ```
 
-### 57.14.6  Report ZIP Generation
+### 57.14.6 报告 ZIP 生成
 
-The `BuildJacocoZip()` function collects instrumented classes from all modules
-into a single ZIP for report generation:
+`BuildJacocoZip()` 函数从所有模块中收集插装后的类，并将其合并为一个 ZIP 文件，用于生成报告：
 
 ```go
 func BuildJacocoZip(ctx BuildJacocoZipContext,
@@ -4367,9 +4006,9 @@ func BuildJacocoZip(ctx BuildJacocoZipContext,
 }
 ```
 
-### 57.14.7  Device Test Coverage
+### 57.14.7 设备测试覆盖率
 
-Device test coverage can be included via an environment variable:
+可通过环境变量包含设备测试覆盖率：
 
 ```go
 func BuildJacocoZipWithPotentialDeviceTests(ctx android.ModuleContext,
@@ -4385,8 +4024,7 @@ func BuildJacocoZipWithPotentialDeviceTests(ctx android.ModuleContext,
 }
 ```
 
-The `device_tests_jacoco_zip` singleton collects JaCoCo data from all modules
-in the `device-tests` suite:
+`device_tests_jacoco_zip` 单例从 `device-tests` 套件中的所有模块收集 JaCoCo 数据：
 
 ```go
 func (d *deviceTestsJacocoZipSingleton) GenerateBuildActions(
@@ -4406,7 +4044,7 @@ func (d *deviceTestsJacocoZipSingleton) GenerateBuildActions(
 }
 ```
 
-### 57.14.8  Running with Coverage
+### 57.14.8 使用覆盖率运行
 
 ```bash
 # Build with coverage enabled
@@ -4422,7 +4060,7 @@ java -jar jacoco-cli.jar report \
     --html coverage-report/
 ```
 
-### 57.14.9  Coverage Architecture
+### 57.14.9 覆盖率架构
 
 ```mermaid
 flowchart LR
@@ -4451,20 +4089,18 @@ flowchart LR
     CLI --> XML
 ```
 
-### 57.14.10  Native Code Coverage
+### 57.14.10 本机代码覆盖率
 
-For C/C++ code, AOSP supports native coverage using LLVM's source-based
-coverage (`-fprofile-instr-generate -fcoverage-mapping`) and GCC-compatible
-gcov format.
+对于 C/C++ 代码，AOSP 支持使用 LLVM 的基于源代码的覆盖率（`-fprofile-instr-generate -fcoverage-mapping`）以及与 GCC 兼容的 gcov 格式的本机覆盖率。
 
-Native coverage is enabled via build flags:
+通过构建标志启用本机覆盖率：
 
 ```bash
 # Enable native coverage
 NATIVE_COVERAGE=true make my_module
 ```
 
-The coverage data can be collected using:
+覆盖率数据可通过以下方式收集：
 
 ```bash
 # Pull coverage data from device
@@ -4474,14 +4110,14 @@ adb pull /data/misc/trace/ coverage_data/
 llvm-cov show binary -instr-profile=coverage.profdata
 ```
 
-### 57.14.11  Coverage in CI
+### 57.14.11 CI 中的覆盖率
 
-The CI pipeline integrates coverage collection:
+CI 流水线集成了覆盖率收集：
 
-1. **Build phase**: Instrument modules with JaCoCo / LLVM coverage
-2. **Test phase**: Run tests, collect `.exec` files (Java) or `.profdata` (native)
-3. **Report phase**: Generate HTML/XML reports
-4. **Gate phase**: Block merge if coverage drops below threshold
+1. **构建阶段**：使用 JaCoCo / LLVM 覆盖率对模块进行插装。
+2. **测试阶段**：运行测试，收集 `.exec` 文件（Java）或 `.profdata`（本机代码）。
+3. **报告阶段**：生成 HTML/XML 报告。
+4. **门禁阶段**：如果覆盖率低于阈值，则阻止合并。
 
 ```mermaid
 flowchart LR
@@ -4494,17 +4130,13 @@ flowchart LR
 ```
 
 ---
+## 57.15  平台测试库（Platform Testing Libraries）
 
-## 57.15  Platform Testing Libraries
+### 57.15.1  概述
 
-### 57.15.1  Overview
+AOSP 在 `platform_testing/libraries/` 下提供了丰富的共享测试库集合（Android 17 中有 38 个子目录）。这些库封装了通用模式、减少了样板代码，并提供了设备交互辅助工具。
 
-AOSP provides a rich collection of shared testing libraries under
-`platform_testing/libraries/` (38 subdirectories in Android 17).  These libraries
-encapsulate common patterns, reduce boilerplate, and provide device interaction
-helpers.
-
-### 57.15.2  Directory Listing
+### 57.15.2  目录清单
 
 ```
 platform_testing/libraries/
@@ -4548,32 +4180,27 @@ platform_testing/libraries/
   uinput-device-test-helper/   -- Synthetic input device helpers
 ```
 
-The Android 17 tree adds `androidbuildinternal/`, `media/`, `sdv/` (Software
-Defined Vehicle, covered in Chapter 62 (Device Form Factors), §62.7), and `uiautomator-accessibility/`
-to the set, reflecting the growth of the automotive/SDV test surface and an
-accessibility-driven UI-helper layer.
+Android 17 树新增了 `androidbuildinternal/`、`media/`、`sdv/`（软件定义车辆，Software Defined Vehicle，涵盖于第 62 章（设备形态）§62.7）以及 `uiautomator-accessibility/`，这反映了汽车/SDV 测试面的增长和基于无障碍性的 UI 辅助层。
 
-### 57.15.3  Key Libraries
+### 57.15.3  关键库
 
-**device-collectors/**: Provides metric collectors that run alongside tests to
-gather performance data:
+**device-collectors/**：提供随测试一起运行以收集性能数据的指标收集器（metric collectors）：
 
-- CPU usage
-- Memory allocation
-- Battery drain
-- JankStats (frame timing)
-- Method tracing
+- CPU 使用率
+- 内存分配
+- 电池消耗
+- JankStats（帧时序，frame timing）
+- 方法跟踪（Method tracing）
 
-**collectors-helper/**: Helpers for device collectors that simplify the
-setup and teardown of metric collection.
+**collectors-helper/**：设备收集器的辅助工具，简化指标收集的设置与拆除（setup and teardown）。
 
-**junit-rules/**: Custom JUnit rules for common Android test patterns:
+**junit-rules/**：用于常见 Android 测试模式的自定义 JUnit 规则（JUnit rules）：
 
-- `DeviceStateRule` -- Manage device state across tests
-- `RavenRule` -- Ravenwood-specific test rules
-- `ScreenRecordRule` -- Record screen during test
+- `DeviceStateRule` — 管理测试间的设备状态
+- `RavenRule` — Ravenwood 专属测试规则
+- `ScreenRecordRule` — 在测试期间录制屏幕
 
-**flag-helpers/**: Utilities for testing with Android feature flags:
+**flag-helpers/**：用于测试 Android 特性标志（feature flags）的实用工具：
 ```java
 @EnableFlags(Flags.FLAG_NEW_FEATURE)
 @Test
@@ -4588,18 +4215,15 @@ public void testNewFeature_disabled() {
 }
 ```
 
-**health/**: Device health check utilities that verify device state before
-and after tests (battery level, disk space, network connectivity).
+**health/**：设备健康检查工具，在测试前后验证设备状态（电池电量、磁盘空间、网络连接）。
 
-**runner/**: Custom test runner implementations that extend AndroidJUnitRunner
-with additional capabilities like test orchestration and result formatting.
+**runner/**：自定义测试运行器实现，扩展了 AndroidJUnitRunner，增加了测试编排与结果格式化等能力。
 
-**sts-common-util/**: Shared utilities for Security Test Suite tests, including
-exploit helpers and vulnerability verification tools.
+**sts-common-util/**：安全测试套件（Security Test Suite）的共享工具，包含漏洞利用辅助工具和漏洞验证工具。
 
-### 57.15.4  Using Platform Testing Libraries
+### 57.15.4  使用平台测试库
 
-These libraries are available as build dependencies:
+这些库可作为构建依赖项使用：
 
 ```blueprint
 android_test {
@@ -4616,11 +4240,9 @@ android_test {
 }
 ```
 
-### 57.15.5  Device Collectors
+### 57.15.5  设备收集器（Device Collectors）
 
-Device collectors (`platform_testing/libraries/device-collectors/`) gather
-metrics during test execution.  They implement the `IMetricCollector` interface
-and are configured in TradeFed XML:
+设备收集器（`platform_testing/libraries/device-collectors/`）在测试执行期间收集指标。它们实现了 `IMetricCollector` 接口，并在 TradeFed XML 中配置：
 
 ```xml
 <metrics_collector
@@ -4633,19 +4255,18 @@ and are configured in TradeFed XML:
 </metrics_collector>
 ```
 
-Common collectors:
+常见收集器：
 
-- **CpuUsageHelper**: Measures CPU utilization during tests
-- **MemoryUsageHelper**: Tracks memory allocation patterns
-- **BatteryStatsHelper**: Records battery consumption
-- **JankHelper**: Measures frame timing and jank
-- **PerfettoHelper**: Captures system-wide Perfetto traces
-- **AppStartupHelper**: Measures app cold/warm/hot start times
+- **CpuUsageHelper**：测量测试期间的 CPU 利用率
+- **MemoryUsageHelper**：跟踪内存分配模式
+- **BatteryStatsHelper**：记录电池消耗
+- **JankHelper**：测量帧时序和卡顿（jank）
+- **PerfettoHelper**：捕获系统范围的 Perfetto 跟踪（traces）
+- **AppStartupHelper**：测量应用冷/温/热启动时间
 
-### 57.15.6  AUPT (Automated User Performance Testing)
+### 57.15.6  AUPT（自动化用户性能测试，Automated User Performance Testing）
 
-AUPT (`platform_testing/libraries/aupt-lib/`) provides a framework for
-long-running user-journey performance tests:
+AUPT（`platform_testing/libraries/aupt-lib/`）提供了一个用于长时间运行的用户旅程性能测试框架：
 
 ```java
 public class SettingsJourney extends AbstractAuptTestCase {
@@ -4667,13 +4288,11 @@ public class SettingsJourney extends AbstractAuptTestCase {
 }
 ```
 
-AUPT automatically collects memory, CPU, and battery metrics throughout the
-user journey.
+AUPT 会在整个用户旅程中自动收集内存、CPU 和电池指标。
 
-### 57.15.7  Annotations Library
+### 57.15.7  注解库（Annotations Library）
 
-The `platform_testing/libraries/annotations/` library provides custom
-annotations for Android tests:
+`platform_testing/libraries/annotations/` 库为 Android 测试提供了自定义注解（annotations）：
 
 ```java
 @Retention(RetentionPolicy.RUNTIME)
@@ -4695,9 +4314,9 @@ public @interface NonHermeticTest {
 }
 ```
 
-### 57.15.8  Compatibility Common Util
+### 57.15.8  兼容性通用工具（Compatibility Common Util）
 
-The `compatibility-common-util` library provides shared utilities for CTS/VTS:
+`compatibility-common-util` 库提供了 CTS/VTS 的共享工具：
 
 ```java
 // Device info collection
@@ -4717,7 +4336,7 @@ aggregator.addResult(moduleResult);
 TestResultSummary summary = aggregator.getSummary();
 ```
 
-### 57.15.9  Library Dependency Graph
+### 57.15.9  库依赖图
 
 ```mermaid
 graph TB
@@ -4735,16 +4354,13 @@ graph TB
 ```
 
 ---
+## 57.16  其他测试套件
 
-## 57.16  Other Test Suites
+### 57.16.1  MTS（Mainline 测试套件）
 
-### 57.16.1  MTS (Mainline Test Suite)
+MTS 验证可更新的 Mainline 模块。每个 Mainline 模块（网络、媒体、权限等）均可通过 Google Play 独立更新，MTS 确保更新不会破坏兼容性。
 
-MTS validates updatable Mainline modules.  Each Mainline module (networking,
-media, permissions, etc.) can be updated independently via Google Play, and MTS
-ensures updates do not break compatibility.
-
-MTS test modules declare their suite membership with `mts` prefix variants:
+MTS 测试模块使用 `mts` 前缀变体声明其套件成员身份：
 
 ```blueprint
 android_test {
@@ -4757,8 +4373,7 @@ android_test {
 }
 ```
 
-The build system automatically adds `mts` as a compatibility suite when any
-`mts-*` prefix is present:
+当存在任何 `mts-*` 前缀时，构建系统会自动添加 `mts` 作为兼容性套件：
 
 ```go
 func (test *testDecorator) moduleInfoJSON(ctx android.ModuleContext,
@@ -4771,8 +4386,7 @@ func (test *testDecorator) moduleInfoJSON(ctx android.ModuleContext,
 }
 ```
 
-MTS tests are parameterized with `Test_mainline_modules` to test specific module
-combinations:
+MTS 测试通过 `Test_mainline_modules` 参数化，以测试特定的模块组合：
 
 ```blueprint
 cc_test {
@@ -4786,9 +4400,7 @@ cc_test {
 
 ### 57.16.2  CTS-root
 
-CTS-root contains CTS test modules that require root access on the device.
-These tests verify behaviors that are only accessible with elevated privileges
-but are still part of the compatibility contract.
+CTS-root 包含需要在设备上获得 root 权限的 CTS 测试模块。这些测试验证仅通过提升权限才能访问的行为，但它们仍是兼容性契约的一部分。
 
 ```bash
 cts-root-tradefed run cts-root
@@ -4796,31 +4408,29 @@ cts-root-tradefed run cts-root
 
 ### 57.16.3  Catbox
 
-Catbox is the automotive compliance test suite.  It runs a subset of CTS tests
-relevant to Android Automotive OS along with automotive-specific tests:
+Catbox 是汽车兼容性测试套件。它运行与 Android Automotive OS 相关的一部分 CTS 测试，以及汽车专用的测试：
 
 ```bash
 catbox-tradefed run catbox
 ```
 
-Catbox validates automotive-specific APIs including:
+Catbox 验证汽车专用 API，包括：
 
-- Car service APIs
-- Vehicle HAL interactions
-- Automotive UI requirements
-- Multi-display support
+- 汽车服务 API
+- 车辆 HAL 交互
+- 汽车 UI 要求
+- 多显示支持
 
 ### 57.16.4  DittoSuite
 
-DittoSuite is a benchmark and stress-testing framework for storage I/O
-performance.  It generates configurable workloads to measure:
+DittoSuite 是一个用于存储 I/O 性能的基准测试和压力测试框架。它生成可配置的工作负载来测量：
 
-- Sequential and random read/write throughput
-- IOPS (Input/Output Operations Per Second)
-- Latency distribution
-- Storage behavior under pressure
+- 顺序和随机读写吞吐量
+- IOPS（每秒输入/输出操作数）
+- 延迟分布
+- 存储在高负载下的行为
 
-### 57.16.5  Suite Hierarchy
+### 57.16.5  套件层次结构
 
 ```mermaid
 graph TB
@@ -4852,17 +4462,15 @@ graph TB
 ```
 
 ---
+## 57.17 动手实践：在每个层级编写测试
 
-## 57.17  Try It: Write Tests at Every Level
+本实践部分将指导您使用一个假设的 `StringUtils` 模块作为被测系统，在 Android 测试金字塔的每个层级编写测试。
 
-This hands-on section walks through writing tests at each level of the Android
-test pyramid, using a hypothetical `StringUtils` module as the system under test.
+### 57.17.1 练习 1：主机端单元测试（cc_test_host）
 
-### 57.17.1  Exercise 1: Host-Side Unit Test (cc_test_host)
+为 C++ 工具库创建一个原生主机端单元测试（unit test）。
 
-Create a native host-side unit test for a C++ utility library.
-
-**Step 1: Create the test source**
+**步骤 1：创建测试源代码**
 
 ```cpp
 // frameworks/libs/stringutils/tests/string_utils_test.cpp
@@ -4890,7 +4498,7 @@ TEST(StringUtilsTest, TrimHandlesAllSpaces) {
 }
 ```
 
-**Step 2: Create the build rule**
+**步骤 2：创建构建规则**
 
 ```blueprint
 // frameworks/libs/stringutils/tests/Android.bp
@@ -4905,17 +4513,17 @@ cc_test_host {
 }
 ```
 
-**Step 3: Run it**
+**步骤 3：运行测试**
 
 ```bash
 atest string_utils_test
 ```
 
-### 57.17.2  Exercise 2: Ravenwood Framework Test
+### 57.17.2 练习 2：Ravenwood 框架测试
 
-Test an Android framework utility class on the host JVM.
+在主机 JVM 上测试 Android 框架工具类。
 
-**Step 1: Create the test source**
+**步骤 1：创建测试源代码**
 
 ```java
 // frameworks/base/core/tests/ravenwood/src/android/util/SparseArrayRavenwoodTest.java
@@ -4958,7 +4566,7 @@ public class SparseArrayRavenwoodTest {
 }
 ```
 
-**Step 2: Create the build rule**
+**步骤 2：创建构建规则**
 
 ```blueprint
 android_ravenwood_test {
@@ -4972,17 +4580,17 @@ android_ravenwood_test {
 }
 ```
 
-**Step 3: Run it**
+**步骤 3：运行测试**
 
 ```bash
 atest --host SparseArrayRavenwoodTest
 ```
 
-### 57.17.3  Exercise 3: Device Instrumentation Test
+### 57.17.3 练习 3：设备插桩测试
 
-Write a test that exercises real device behavior.
+编写一个测试，验证真实的设备行为。
 
-**Step 1: Create the test source**
+**步骤 1：创建测试源代码**
 
 ```java
 // packages/apps/MyApp/tests/src/com/example/myapp/MainActivityTest.java
@@ -5013,7 +4621,7 @@ public class MainActivityTest {
 }
 ```
 
-**Step 2: Create the build rule**
+**步骤 2：创建构建规则**
 
 ```blueprint
 android_test {
@@ -5030,7 +4638,7 @@ android_test {
 }
 ```
 
-**Step 3: Create TEST_MAPPING**
+**步骤 3：创建 TEST_MAPPING**
 
 ```json
 {
@@ -5042,17 +4650,17 @@ android_test {
 }
 ```
 
-**Step 4: Run it**
+**步骤 4：运行测试**
 
 ```bash
 atest MyAppTests
 ```
 
-### 57.17.4  Exercise 4: CTS-Style Compliance Test
+### 57.17.4 练习 4：CTS 风格合规性测试
 
-Write a test that verifies API behavior as a CTS module.
+编写一个测试，以 CTS 模块的形式验证 API 行为。
 
-**Step 1: Create the test source**
+**步骤 1：创建测试源代码**
 
 ```java
 // cts/tests/myapi/src/android/myapi/cts/MyApiTest.java
@@ -5087,7 +4695,7 @@ public class MyApiTest {
 }
 ```
 
-**Step 2: Create the build rule with CTS suite**
+**步骤 2：创建带 CTS 套件的构建规则**
 
 ```blueprint
 android_test {
@@ -5106,11 +4714,11 @@ android_test {
 }
 ```
 
-### 57.17.5  Exercise 5: Native Fuzz Target
+### 57.17.5 练习 5：原生模糊测试目标
 
-Write a fuzzer for a parsing function.
+为解析函数编写一个模糊测试器（fuzzer）。
 
-**Step 1: Create the fuzz target**
+**步骤 1：创建模糊测试目标（fuzz target）**
 
 ```cpp
 // frameworks/libs/stringutils/fuzz/string_parser_fuzzer.cpp
@@ -5130,7 +4738,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 }
 ```
 
-**Step 2: Create the build rule**
+**步骤 2：创建构建规则**
 
 ```blueprint
 cc_fuzz {
@@ -5146,7 +4754,7 @@ cc_fuzz {
 }
 ```
 
-**Step 3: Run it**
+**步骤 3：运行测试**
 
 ```bash
 # Build all fuzzers
@@ -5157,11 +4765,11 @@ $ANDROID_HOST_OUT/fuzz/x86_64/string_parser_fuzzer/string_parser_fuzzer \
     corpus/
 ```
 
-### 57.17.6  Exercise 6: Robolectric Test
+### 57.17.6 练习 6：Robolectric 测试
 
-Test an Activity's behavior without a device.
+无需设备即可测试 Activity 的行为。
 
-**Step 1: Create the test source**
+**步骤 1：创建测试源代码**
 
 ```java
 // packages/apps/Settings/tests/robotests/src/com/android/settings/
@@ -5197,7 +4805,7 @@ public class SettingsActivityRoboTest {
 }
 ```
 
-**Step 2: Build rule**
+**步骤 2：构建规则**
 
 ```blueprint
 android_robolectric_test {
@@ -5208,17 +4816,17 @@ android_robolectric_test {
 }
 ```
 
-**Step 3: Run it**
+**步骤 3：运行测试**
 
 ```bash
 atest SettingsRoboTests
 ```
 
-### 57.17.7  Exercise 7: Screenshot Test
+### 57.17.7 练习 7：截图测试
 
-Write a screenshot test to catch visual regressions.
+编写一个截图测试（screenshot test）以捕获视觉回归。
 
-**Step 1: Create the test source**
+**步骤 1：创建测试源代码**
 
 ```java
 // packages/apps/MyApp/tests/screenshot/src/com/example/myapp/
@@ -5267,7 +4875,7 @@ public class ButtonScreenshotTest {
 }
 ```
 
-**Step 2: Build rule**
+**步骤 2：构建规则**
 
 ```blueprint
 android_test {
@@ -5282,7 +4890,7 @@ android_test {
 }
 ```
 
-**Step 3: Update golden images when designs change**
+**步骤 3：设计变更时更新黄金图片**
 
 ```bash
 # Run tests to generate new golden images
@@ -5294,11 +4902,11 @@ python3 platform_testing/libraries/screenshot/update_goldens.py \
     --module MyAppScreenshotTests
 ```
 
-### 57.17.8  Exercise 8: Robolectric with Mockito
+### 57.17.8 练习 8：Robolectric 结合 Mockito
 
-Combine Robolectric's environment with Mockito for isolated testing.
+将 Robolectric 环境与 Mockito 结合使用，进行隔离测试（isolated testing）。
 
-**Step 1: Create the test**
+**步骤 1：创建测试**
 
 ```java
 package com.android.settings.wifi;
@@ -5352,11 +4960,11 @@ public class WifiControllerRoboTest {
 }
 ```
 
-### 57.17.9  Exercise 9: Multi-Level Test Strategy
+### 57.17.9 练习 9：多层级测试策略
 
-For a new system service, create tests at every level.
+针对一个新的系统服务，在每个层级创建测试。
 
-**Level 1: Ravenwood unit tests (host, no device)**
+**层级 1：Ravenwood 单元测试（主机端，无需设备）**
 ```blueprint
 android_ravenwood_test {
     name: "MyServiceUnitTestsRavenwood",
@@ -5365,7 +4973,7 @@ android_ravenwood_test {
 }
 ```
 
-**Level 2: Robolectric tests (host, with shadows)**
+**层级 2：Robolectric 测试（主机端，带影子对象）**
 ```blueprint
 android_robolectric_test {
     name: "MyServiceRoboTests",
@@ -5375,7 +4983,7 @@ android_robolectric_test {
 }
 ```
 
-**Level 3: Device integration tests**
+**层级 3：设备集成测试**
 ```blueprint
 android_test {
     name: "MyServiceIntegrationTests",
@@ -5385,7 +4993,7 @@ android_test {
 }
 ```
 
-**Level 4: CTS compliance tests**
+**层级 4：CTS 合规性测试**
 ```blueprint
 android_test {
     name: "CtsMyServiceTestCases",
@@ -5396,7 +5004,7 @@ android_test {
 }
 ```
 
-**Level 5: Fuzz targets**
+**层级 5：模糊测试目标**
 ```blueprint
 cc_fuzz {
     name: "my_service_input_fuzzer",
@@ -5425,39 +5033,37 @@ flowchart TB
     style L5 fill:#ffccbc
 ```
 
-### 57.17.10  Testing Checklist
+### 57.17.10 测试检查清单
 
-Use this checklist when adding tests to your AOSP module:
+在向 AOSP 模块添加测试时，请使用此清单：
 
-- [ ] **Unit tests exist** for all public functions/methods
-- [ ] **Host-preferred**: Can the test run without a device? Use
-      `cc_test_host`, `android_ravenwood_test`, or `android_robolectric_test`
+- [ ] **单元测试已存在** 覆盖所有公开函数/方法
+- [ ] **优先使用主机端**：测试能否在无设备的情况下运行？使用 `cc_test_host`、`android_ravenwood_test` 或 `android_robolectric_test`
+- [ ] **TEST_MAPPING 已更新**：将测试添加到 `presubmit` 组
+- [ ] **test_suites 已声明**：模块至少指定了 `general-tests`
+- [ ] **auto_gen_config**：让构建系统生成 TradeFed XML
+- [ ] **安全关键代码已进行模糊测试**：创建了 `cc_fuzz` 或 `rust_fuzz` 目标
+- [ ] **已测量覆盖率**：设置了 JaCoCo 过滤器以报告覆盖率
+- [ ] **无波动性**：测试能稳定通过 100 次以上的连续运行
+- [ ] **执行速度快**：单元测试完成时间 < 1 秒
+- [ ] **最小化设备依赖**：仅在真正必要时使用设备
 
-- [ ] **TEST_MAPPING updated**: Added test to `presubmit` group
-- [ ] **test_suites declared**: Module specifies `general-tests` at minimum
-- [ ] **auto_gen_config**: Let the build system generate TradeFed XML
-- [ ] **Security-critical code fuzzed**: Created `cc_fuzz` or `rust_fuzz` target
-- [ ] **Coverage measured**: JaCoCo filters set for coverage reporting
-- [ ] **No flakiness**: Test passes reliably in 100+ consecutive runs
-- [ ] **Fast execution**: Unit tests complete in < 1 second
-- [ ] **Minimal device dependency**: Only use device when truly necessary
+### 57.17.11 常见陷阱与解决方案
 
-### 57.17.11  Common Pitfalls and Solutions
+| 陷阱 | 现象 | 解决方案 |
+|------|------|----------|
+| 缺少 test_suites | CI 未选中测试 | 在 test_suites 中添加 `"general-tests"` |
+| 无 TEST_MAPPING | 无 presubmit 覆盖 | 在目录中创建 TEST_MAPPING |
+| 本可主机端却只用设备 | presubmit 速度慢 | 转换为 Ravenwood 或 Robolectric |
+| 不稳定的时序断言 | 间歇性失败 | 使用轮询/等待代替 sleep |
+| 硬编码的设备路径 | 在不同设备上失败 | 使用 Context/Environment API |
+| 缺少 auto_gen_config | 测试不能被 TradeFed 运行 | 提供 AndroidTest.xml 或设置 auto_gen_config: true |
+| 错误的运行器 | 测试执行但失败 | 确保运行器与测试框架匹配 |
+| 缺少 data 属性 | 测试找不到测试文件 | 将数据文件添加到 data 属性 |
+| 共享的可变状态 | 测试互相干扰 | 在 @Before 中使用新状态，在 @After 中清理 |
+| 缺少权限 | SecurityException | 使用 require_root 或正确的测试清单 |
 
-| Pitfall | Symptom | Solution |
-|---------|---------|----------|
-| Missing test_suites | Test not picked up by CI | Add `"general-tests"` to test_suites |
-| No TEST_MAPPING | No presubmit coverage | Create TEST_MAPPING in your directory |
-| Device-only when host possible | Slow presubmit | Convert to Ravenwood or Robolectric |
-| Flaky timing assertions | Intermittent failures | Use polling/waiting instead of sleep |
-| Hardcoded device paths | Fails on different devices | Use context/environment APIs |
-| Missing auto_gen_config | Test not runnable by TF | Either provide AndroidTest.xml or set auto_gen_config: true |
-| Wrong runner | Test executes but fails | Verify runner matches test framework |
-| No data property | Test cannot find test files | Add data files to the data property |
-| Shared mutable state | Tests interfere with each other | Use fresh state in @Before, clean in @After |
-| Missing permissions | SecurityException | Use require_root or proper test manifest |
-
-### 57.17.12  Test Decision Flowchart
+### 57.17.12 测试决策流程图
 
 ```mermaid
 flowchart TB
@@ -5487,10 +5093,9 @@ flowchart TB
     style JTH fill:#c8e6c9
 ```
 
-### 57.17.13  End-to-End Workflow: From Code Change to Test Execution
+### 57.17.13 端到端工作流：从代码变更到测试执行
 
-This section traces the complete path from a developer making a code change
-to the tests being executed in CI.
+本节追踪从开发者进行代码变更到 CI 中执行测试的完整路径。
 
 ```mermaid
 sequenceDiagram
@@ -5527,89 +5132,56 @@ sequenceDiagram
     end
 ```
 
-**Step 1: Change Detection**
-The CI system identifies which files changed in the CL and maps them to
-TEST_MAPPING files using directory walk-up.
+**步骤 1：变更检测**
+CI 系统识别出 CL 中哪些文件发生了变化，并通过目录向上查找将其映射到 TEST_MAPPING 文件。
 
-**Step 2: Test Selection**
-TEST_MAPPING files are parsed, and the `presubmit` group tests are collected.
-`file_patterns` are matched against the changed files to scope tests.
+**步骤 2：测试选择**
+解析 TEST_MAPPING 文件，收集 `presubmit` 组的测试。将 `file_patterns` 与变更的文件进行匹配，以限定测试范围。
 
-**Step 3: Build**
-Soong compiles the required test modules and all their dependencies.  It
-auto-generates TradeFed XML configs for each test module.
+**步骤 3：构建**
+Soong 编译所需的测试模块及其所有依赖项。它会为每个测试模块自动生成 TradeFed XML 配置。
 
-**Step 4: Execution**
-TradeFederation receives the test plan and:
+**步骤 4：执行**
+TradeFederation 接收测试计划并执行：
 
-- Allocates devices from the device pool
-- Runs target preparers (install APKs, push files, etc.)
-- Executes each test module
-- Collects results via ITestInvocationListener
-- Applies retry logic for failures
+- 从设备池中分配设备
+- 运行目标准备器（安装 APK、推送文件等）
+- 执行每个测试模块
+- 通过 ITestInvocationListener 收集结果
+- 对失败的测试应用重试逻辑
 
-**Step 5: Reporting**
-Results are aggregated and reported back to the CI system, which
-updates the CL status.
+**步骤 5：报告**
+汇总结果并报告给 CI 系统，由 CI 系统更新 CL 状态。
 
-### 57.17.14  Performance Optimization Tips
+### 57.17.14 性能优化技巧
 
-1. **Minimize build targets**: Use `--build-output brief` with atest to reduce
-   build noise
+1. **最小化构建目标**：使用 `--build-output brief` 配合 atest 减少构建输出噪音
+2. **使用 --host**：对于仅主机端的测试，始终添加 `--host` 以跳过设备设置
+3. **利用缓存**：atest 会缓存测试发现结果；除非必要，否则避免使用 `--clear-cache`
+4. **并行分片**：对于跨多个设备的大型测试套件，使用 `--sharding N`
+5. **增量测试**：使用 `atest --test-mapping` 只运行与你的变更相关的测试
+6. **跳过安装**：在迭代测试代码变更时（初次构建后），使用 `--steps test` 跳过构建和安装步骤
+## 摘要
 
-2. **Use --host**: Always add `--host` for host-only tests to skip device setup
-3. **Leverage caching**: atest caches test discovery results; avoid `--clear-cache`
-   unless necessary
+Android 的测试基础设施是一个全面的生态系统，覆盖从内核到 UI 的整个技术栈，支持数百家制造商生产的数十亿台设备。本章的关键要点如下：
 
-4. **Parallel sharding**: Use `--sharding N` for large test suites across
-   multiple devices
+1. **TradeFederation** 是统一所有测试执行的核心测试框架。其可插拔的 preparers（准备器）、runners（运行器）和 reporters（报告器）架构支持平台中的每种测试类型。
 
-5. **Incremental testing**: Use `atest --test-mapping` to run only tests
-   relevant to your change
+2. **构建系统** 提供专用的模块类型（`cc_test`、`android_test`、`rust_test` 等），这些模块类型会自动生成 TradeFed 配置、管理依赖关系并正确安装测试。
 
-6. **Skip install**: Use `--steps test` to skip build+install when iterating on
-   test code changes (after initial build)
+3. **TEST_MAPPING** 将代码变更与测试执行连接起来，无需手动配置即可实现有针对性的提交流前测试。
 
----
+4. **主机端测试**（Ravenwood、Robolectric、主机端 GTest）通过消除设备依赖提供快速反馈循环。新代码应尽可能优先使用主机端测试。
 
-## Summary
+5. **合规性测试套件**（CTS、VTS、MTS）强制执行契约，使 Android 生态系统能够在不同硬件上正常运行。
 
-Android's testing infrastructure is a comprehensive ecosystem that spans the
-entire stack from kernel to UI, supporting billions of devices across hundreds
-of manufacturers.  The key takeaways from this chapter:
+6. **模糊测试** 是一等公民，构建系统支持 `cc_fuzz`、`rust_fuzz` 和 `java_fuzz` 目标，这些目标与 LLVM sanitizers（消毒剂）集成，以实现全面的漏洞发现。
 
-1. **TradeFederation** is the central test harness that unifies all test
-   execution.  Its pluggable architecture of preparers, runners, and reporters
-   supports every test type in the platform.
+7. **atest** 弥合了开发者与测试基础设施之间的差距，提供一个简单的 CLI，可处理树中任何测试的构建、安装和运行。
 
-2. **The build system** provides dedicated module types (`cc_test`, `android_test`,
-   `rust_test`, etc.) that auto-generate TradeFed configurations, manage
-   dependencies, and install tests correctly.
+对于任何 AOSP 模块，最佳测试策略遵循金字塔原则：最大化快速的主机端单元测试，为需要真实硬件的行为添加有针对性的设备集成测试，并确保您的组件符合相关测试套件。
 
-3. **TEST_MAPPING** connects code changes to test execution, enabling targeted
-   presubmit testing without manual configuration.
-
-4. **Host-side testing** (Ravenwood, Robolectric, host GTest) provides fast
-   feedback loops by eliminating device dependencies.  New code should prefer
-   host-side tests wherever possible.
-
-5. **Compliance suites** (CTS, VTS, MTS) enforce the contracts that enable
-   Android's ecosystem to function across diverse hardware.
-
-6. **Fuzzing** is first-class, with build system support for `cc_fuzz`,
-   `rust_fuzz`, and `java_fuzz` targets that integrate with LLVM sanitizers
-   for comprehensive vulnerability discovery.
-
-7. **atest** bridges the gap between developers and the test infrastructure,
-   providing a simple CLI that handles building, installing, and running any
-   test in the tree.
-
-The best testing strategy for any AOSP module follows the pyramid: maximize
-fast host-side unit tests, add focused device integration tests for behavior
-that requires real hardware, and ensure compliance with the relevant test
-suites for your component.
-
-### Test Infrastructure Component Map
+### 测试基础设施组件图
 
 ```mermaid
 graph TB
@@ -5673,33 +5245,33 @@ graph TB
     Frameworks --> Coverage
 ```
 
-### Quick Reference: Module Type Selection
+### 快速参考：模块类型选择
 
-| I want to test... | Language | Module type | Needs device? |
+| 我想测试…… | 语言 | 模块类型 | 需要设备？ |
 |-------------------|----------|-------------|---------------|
-| Pure logic / data structures | Java/Kotlin | `android_ravenwood_test` | No |
-| Activity/Fragment behavior | Java/Kotlin | `android_robolectric_test` | No |
-| Public SDK API contracts | Java/Kotlin | `android_test` (CTS) | Yes |
-| App UI behavior | Java/Kotlin | `android_test` + Espresso | Yes |
-| Cross-app / system UI | Java/Kotlin | `android_test` + UIAutomator | Yes |
-| Native library logic | C/C++ | `cc_test_host` | No |
-| Native system behavior | C/C++ | `cc_test` | Yes |
-| HAL implementation | C/C++ | `cc_test` (VTS) | Yes |
-| Rust library | Rust | `rust_test` | Depends |
-| Python automation | Python | `python_test_host` | No |
-| Security fuzzing | C/C++ | `cc_fuzz` | No (host) |
-| Security fuzzing | Rust | `rust_fuzz` | No (host) |
-| Security fuzzing | Java | `java_fuzz` | No (host) |
-| Host-driven device test | Java | `java_test_host` | Yes (remote) |
-| Performance benchmark | C/C++ | `cc_benchmark` | Yes |
-| Window transitions | Java | Flicker library | Yes |
-| Visual regression | Java | Screenshot library | Yes |
+| 纯逻辑/数据结构 | Java/Kotlin | `android_ravenwood_test` | 否 |
+| Activity/Fragment 行为 | Java/Kotlin | `android_robolectric_test` | 否 |
+| 公共 SDK API 契约 | Java/Kotlin | `android_test` (CTS) | 是 |
+| 应用 UI 行为 | Java/Kotlin | `android_test` + Espresso | 是 |
+| 跨应用/系统 UI | Java/Kotlin | `android_test` + UIAutomator | 是 |
+| 原生库逻辑 | C/C++ | `cc_test_host` | 否 |
+| 原生系统行为 | C/C++ | `cc_test` | 是 |
+| HAL 实现 | C/C++ | `cc_test` (VTS) | 是 |
+| Rust 库 | Rust | `rust_test` | 取决于情况 |
+| Python 自动化 | Python | `python_test_host` | 否 |
+| 安全模糊测试 | C/C++ | `cc_fuzz` | 否（主机端） |
+| 安全模糊测试 | Rust | `rust_fuzz` | 否（主机端） |
+| 安全模糊测试 | Java | `java_fuzz` | 否（主机端） |
+| 主机驱动的设备测试 | Java | `java_test_host` | 是（远程） |
+| 性能基准测试 | C/C++ | `cc_benchmark` | 是 |
+| 窗口转换 | Java | Flicker 库 | 是 |
+| 视觉回归 | Java | Screenshot 库 | 是 |
 
 ---
 
-### Key Source Files Referenced
+### 引用的关键源文件
 
-| File | Section |
+| 文件 | 章节 |
 |------|---------|
 | `tools/tradefederation/core/src/com/android/tradefed/` | 57.2 |
 | `tools/tradefederation/core/src/com/android/tradefed/invoker/TestInvocation.java` | 57.2.2 |

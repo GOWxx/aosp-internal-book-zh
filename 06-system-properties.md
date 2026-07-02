@@ -1,50 +1,23 @@
-# Chapter 6: System Properties
+# 第 6 章：系统属性
 
-Android's system properties are a device-wide key-value store that provides the
-primary mechanism for communicating configuration data between processes. From the
-moment init sets `ro.build.fingerprint` during early boot to the instant a Java
-application reads `persist.sys.language` to determine the user's locale, system
-properties permeate every layer of the Android stack. They are small (key up to 32
-bytes historically, value up to 92 bytes for mutable properties), fast (reads require
-no IPC -- just a shared memory lookup), and controlled (writes are mediated by init
-through a Unix domain socket and enforced by SELinux).
+Android 的系统属性（system properties）是一个设备级的键值存储，为进程间传递配置数据提供了主要机制。从早期启动期间 init 设置 `ro.build.fingerprint` 的那一刻，到 Java 应用程序读取 `persist.sys.language` 以确定用户语言环境的瞬间，系统属性渗透在 Android 技术栈的每一层。它们具有体积小（历史上键最长 32 字节，可变属性值最长 92 字节）、速度快（读取无需 IPC——仅通过共享内存查找）和受控（写入由 init 通过 Unix 域套接字进行中介，并由 SELinux 强制执行）的特点。
 
-Despite their apparent simplicity, system properties involve a sophisticated
-interplay of shared memory regions, trie data structures, SELinux mandatory access
-control, protobuf-serialized persistent storage, and a build-time type system. This
-chapter dissects each layer by reading the actual AOSP source code, from the bionic
-implementation in `bionic/libc/system_properties/` through the property service in
-`system/core/init/property_service.cpp`, up to the Java API in
-`frameworks/base/core/java/android/os/SystemProperties.java` and the Soong build
-system's `sysprop_library` module type.
+尽管看似简单，系统属性却包含了共享内存区域、字典树（trie）数据结构、SELinux 强制访问控制、protobuf 序列化的持久存储以及构建时类型系统等元素之间的复杂交互。本章通过阅读实际的 AOSP 源代码，从 `bionic/libc/system_properties/` 中的 bionic 实现，到 `system/core/init/property_service.cpp` 中的属性服务，再到 `frameworks/base/core/java/android/os/SystemProperties.java` 中的 Java API，以及 Soong 构建系统的 `sysprop_library` 模块类型，逐层剖析每个部分。
+## 6.1 属性架构
 
----
+### 6.1.1 设计目标与约束
 
-## 6.1 Property Architecture
+系统属性（system property）机制的设计受几个严格约束的限制，这些约束塑造了其架构：
 
-### 6.1.1 Design Goals and Constraints
+1. **无锁读取。** 任何进程必须能够读取任何属性，而无需获取锁或执行进程间通信（IPC）。这至关重要，因为属性读取发生在热路径中——每次 `getprop` 调用、每次 Java 对构建特征的反射、每个原生（native）守护进程检查调试标志时都会触发。
 
-The system property mechanism was designed with several firm constraints that shaped
-its architecture:
+2. **单一写入者。** 只有 init 进程（PID 1）可以修改包含属性数据的共享内存区域。所有其他进程必须通过 Unix 域套接字向 init 发送请求。
 
-1. **Lock-free reads.** Any process must be able to read any property without
-   acquiring a lock or performing IPC. This is critical because property reads happen
-   in hot paths -- every `getprop` call, every Java reflection of build
-   characteristics, every native daemon checking a debug flag.
+3. **SELinux 强制执行。** 读取和写入均受 SELinux 控制。属性命名空间被划分为 SELinux 上下文，进程必须具备适当的 `property_service { set }` 或 `file { read }` 权限。
 
-2. **Single writer.** Only the init process (PID 1) may modify the shared memory
-   regions containing property data. All other processes must send a request to init
-   through a Unix domain socket.
+4. **引导时不可变性。** 以 `ro.`（只读）为前缀的属性在引导期间仅能被设置一次，之后在设备的整个生命周期内变得不可变。
 
-3. **SELinux enforcement.** Both reads and writes are controlled by SELinux. The
-   property namespace is partitioned into SELinux contexts, and processes must have
-   the appropriate `property_service { set }` or `file { read }` permissions.
-
-4. **Boot-time immutability.** Properties prefixed with `ro.` (read-only) can be set
-   exactly once during boot and then become immutable for the lifetime of the device.
-
-5. **Persistence.** Properties prefixed with `persist.` survive reboots by being
-   written to `/data/property/persistent_properties` as a protobuf-serialized file.
+5. **持久性。** 以 `persist.` 为前缀的属性通过写入 `/data/property/persistent_properties` 文件（以 protobuf 序列化格式）在重启后存活。
 
 ```mermaid
 graph TB
@@ -91,11 +64,9 @@ graph TB
     style PERSIST fill:#e17055,color:#fff
 ```
 
-### 6.1.2 The Shared Memory Region
+### 6.1.2 共享内存区域
 
-The foundation of the system property mechanism is a set of memory-mapped files
-located under `/dev/__properties__/`. This directory resides on a `tmpfs` filesystem,
-meaning it lives entirely in RAM. Init creates this directory early in boot:
+系统属性机制的基础是一组位于 `/dev/__properties__/` 下的内存映射文件。此目录驻留在 `tmpfs` 文件系统上，意味着它完全存在于 RAM 中。Init 在引导早期创建此目录：
 
 ```
 // Source: system/core/init/property_service.cpp, PropertyInit()
@@ -116,12 +87,9 @@ void PropertyInit() {
 }
 ```
 
-The function `__system_property_area_init()` is implemented in bionic and creates the
-actual memory-mapped files. Each SELinux context gets its own file under
-`/dev/__properties__/`, and there is one special file for the global serial number.
+函数 `__system_property_area_init()` 在 bionic 中实现，并创建实际的内存映射文件。每个 SELinux 上下文在 `/dev/__properties__/` 下均获得其自身的文件，此外还有一个用于全局序列号的特殊文件。
 
-The size of each property area is defined in
-`bionic/libc/system_properties/prop_area.cpp`:
+每个属性区域的大小定义于 `bionic/libc/system_properties/prop_area.cpp` 中：
 
 ```c
 // Source: bionic/libc/system_properties/prop_area.cpp
@@ -134,8 +102,7 @@ constexpr uint32_t PROP_AREA_MAGIC = 0x504f5250;  // "PROP" in little-endian
 constexpr uint32_t PROP_AREA_VERSION = 0xfc6ed0ab;
 ```
 
-Each property area file is created with `mmap()` using `MAP_SHARED`, so that init
-(the writer) and all other processes (readers) see the same physical pages:
+每个属性区域文件使用带 `MAP_SHARED` 标志的 `mmap()` 创建，以便 init（写入者）和所有其他进程（读取者）看到相同的物理页：
 
 ```c
 // Source: bionic/libc/system_properties/prop_area.cpp
@@ -161,8 +128,7 @@ prop_area* prop_area::map_prop_area_rw(const char* filename, const char* context
 }
 ```
 
-Notice that init opens the file with `O_RDWR` and maps it `PROT_READ | PROT_WRITE`,
-while all other processes open the same file read-only and map it `PROT_READ`:
+注意，init 以 `O_RDWR` 打开文件并将其映射为 `PROT_READ | PROT_WRITE`，而所有其他进程以只读方式打开同一文件并将其映射为 `PROT_READ`：
 
 ```c
 // Source: bionic/libc/system_properties/prop_area.cpp
@@ -174,7 +140,7 @@ prop_area* prop_area::map_prop_area(const char* filename) {
 }
 ```
 
-The `map_fd_ro` function also validates ownership and permissions:
+`map_fd_ro` 函数还验证所有权和权限：
 
 ```c
 prop_area* prop_area::map_fd_ro(const int fd) {
@@ -192,13 +158,11 @@ prop_area* prop_area::map_fd_ro(const int fd) {
 }
 ```
 
-This security check ensures that only root-owned, non-group/world-writable files are
-accepted as valid property areas.
+此安全检查确保只有 root 所有、非组/全局可写的文件才会被接受为有效的属性区域。
 
-### 6.1.3 The prop_area Structure
+### 6.1.3 prop_area 结构
 
-The `prop_area` structure serves as the header for each memory-mapped property file.
-It is defined in `bionic/libc/system_properties/include/system_properties/prop_area.h`:
+`prop_area` 结构充当每个内存映射属性文件的头部。它定义于 `bionic/libc/system_properties/include/system_properties/prop_area.h` 中：
 
 ```c
 // Source: bionic/libc/system_properties/include/system_properties/prop_area.h
@@ -224,7 +188,7 @@ class prop_area {
 };
 ```
 
-The layout in memory is:
+内存布局如下：
 
 ```
 +---------------------+  offset 0
@@ -243,21 +207,15 @@ The layout in memory is:
 +---------------------+  offset PA_SIZE (128KB or 1MB)
 ```
 
-The `serial_` field is crucial. It is atomically incremented every time any property
-within this area is added or modified. Readers can use this to detect changes without
-any locking, by polling the serial number via `__system_property_area_serial()`.
+`serial_` 字段至关重要。每次该区域内的任何属性被添加或修改时，它都会原子递增。读取者可通过轮询 `__system_property_area_serial()` 返回的序列号来检测变化，而无需任何锁定。
 
-The `data_[]` region begins with the root `prop_trie_node`, followed by a
-`PROP_VALUE_MAX`-sized "dirty backup area," and then all dynamically allocated trie
-nodes and property info entries.
+`data_[]` 区域以根 `prop_trie_node` 开头，后跟一个 `PROP_VALUE_MAX` 大小的“脏备份区域”，然后是所有动态分配的 trie 节点和属性信息条目。
 
-### 6.1.4 The Trie Structure
+### 6.1.4 Trie 结构
 
-Properties are stored in a hybrid trie/binary-tree structure. Each segment of a
-property name (delimited by `.`) becomes a node in the trie. At each level, sibling
-nodes are organized as a binary search tree for efficient lookup.
+属性存储在混合 trie（前缀树）/二叉树结构中。属性名称的每个由 `.` 分隔的段成为 trie 中的一个节点。在每一级，兄弟节点按二叉搜索树组织以实现高效查找。
 
-The canonical comment in the source code illustrates this beautifully:
+源代码中的规范注释精美地说明了这一点：
 
 ```
 // Source: bionic/libc/system_properties/include/system_properties/prop_area.h
@@ -278,7 +236,7 @@ The canonical comment in the source code illustrates this beautifully:
 //                  +-----+   +-----+     +-----+            +===========+
 ```
 
-The `prop_trie_node` structure:
+`prop_trie_node` 结构：
 
 ```c
 // Source: bionic/libc/system_properties/include/system_properties/prop_area.h
@@ -350,7 +308,7 @@ graph TD
     style PI_TYPE fill:#00b894,color:#fff
 ```
 
-The `find_property` method walks this trie to locate a property:
+`find_property` 方法遍历此 trie 来定位属性：
 
 ```c
 // Source: bionic/libc/system_properties/prop_area.cpp
@@ -406,15 +364,15 @@ const prop_info* prop_area::find_property(prop_trie_node* const trie,
 }
 ```
 
-For a property name like `ro.build.fingerprint`, the lookup proceeds as:
+对于诸如 `ro.build.fingerprint` 的属性名称，查找过程如下：
 
-1. Start at root node, descend to children
-2. Binary search among children for `ro` segment
-3. Descend to `ro`'s children, binary search for `build`
-4. Descend to `build`'s children, binary search for `fingerprint`
-5. Return the `prop_info` attached to the `fingerprint` node
+1. 从根节点开始，下降到子节点
+2. 在子节点中二叉搜索 `ro` 段
+3. 下降到 `ro` 的子节点，二叉搜索 `build`
+4. 下降到 `build` 的子节点，二叉搜索 `fingerprint`
+5. 返回附加到 `fingerprint` 节点的 `prop_info`
 
-The binary search among siblings is implemented in `find_prop_trie_node`:
+兄弟节点中的二叉搜索在 `find_prop_trie_node` 中实现：
 
 ```c
 // Source: bionic/libc/system_properties/prop_area.cpp
@@ -443,10 +401,9 @@ prop_trie_node* prop_area::find_prop_trie_node(prop_trie_node* const trie,
 }
 ```
 
-### 6.1.5 The prop_info Structure
+### 6.1.5 prop_info 结构
 
-Each actual property value is stored in a `prop_info` structure, defined in
-`bionic/libc/system_properties/include/system_properties/prop_info.h`:
+每个实际的属性值存储在 `prop_info` 结构中，定义于 `bionic/libc/system_properties/include/system_properties/prop_info.h`：
 
 ```c
 // Source: bionic/libc/system_properties/include/system_properties/prop_info.h
@@ -476,16 +433,14 @@ struct prop_info {
 static_assert(sizeof(prop_info) == 96, "sizeof struct prop_info must be 96 bytes");
 ```
 
-The `serial` field in `prop_info` serves multiple purposes:
+`prop_info` 中的 `serial` 字段有多重用途：
 
-- **Bit 0 (dirty bit):** Set to 1 while a write is in progress. Readers seeing a
-  dirty serial know to read from the backup area instead.
-- **Bit 16 (long flag):** Set to 1 if the value exceeds `PROP_VALUE_MAX` (92 bytes).
-  Read-only properties can store arbitrarily long values using this mechanism.
-- **Bits 24-31 (value length):** The upper byte encodes the current value length.
-- **Remaining bits:** A monotonically increasing counter.
+- **位 0（脏位）：** 当写入正在进行时置 1。遇到脏序列号的读取者改为从备份区域读取。
+- **位 16（长标志）：** 如果值超过 `PROP_VALUE_MAX`（92 字节）则置 1。只读属性可利用此机制存储任意长的值。
+- **位 24-31（值长度）：** 高字节编码当前值的长度。
+- **其余位：** 单调递增的计数器。
 
-The memory layout of a `prop_info`:
+`prop_info` 的内存布局：
 
 ```
 +----------------------------+  offset 0
@@ -499,14 +454,11 @@ The memory layout of a `prop_info`:
 +----------------------------+
 ```
 
-### 6.1.6 Wait-Free Read Protocol
+### 6.1.6 无等待读取协议
 
-The system properties mechanism implements a sophisticated wait-free read protocol
-that ensures readers never block, even when a write is in progress. The protocol
-relies on the `serial` field and the "dirty backup area."
+系统属性机制实现了一套复杂的无等待读取协议，确保即使在写入进行中，读取者也绝不会阻塞。该协议依赖于 `serial` 字段和“脏备份区域”。
 
-When init needs to update a property, it follows this sequence in
-`bionic/libc/system_properties/system_properties.cpp`:
+当 init 需要更新属性时，它在 `bionic/libc/system_properties/system_properties.cpp` 中遵循以下序列：
 
 ```c
 // Source: bionic/libc/system_properties/system_properties.cpp
@@ -544,7 +496,7 @@ int SystemProperties::Update(prop_info* pi, const char* value, unsigned int len)
 }
 ```
 
-On the reader side, `ReadMutablePropertyValue` handles the dirty bit:
+在读取端，`ReadMutablePropertyValue` 处理脏位：
 
 ```c
 // Source: bionic/libc/system_properties/system_properties.cpp
@@ -600,8 +552,7 @@ sequenceDiagram
     Note over Reader: Read complete: "new_val"
 ```
 
-Read-only properties (`ro.*`) receive an optimization: since they can never change
-after being set, the reader skips the dirty-bit protocol entirely:
+只读属性（`ro.*`）获得一项优化：由于它们在设置后绝不会改变，读取者完全跳过脏位协议：
 
 ```c
 // Source: bionic/libc/system_properties/system_properties.cpp
@@ -626,13 +577,9 @@ void SystemProperties::ReadCallback(const prop_info* pi,
 }
 ```
 
-### 6.1.7 Long Property Values
+### 6.1.7 长属性值
 
-Historically, property values were limited to `PROP_VALUE_MAX` (92 bytes). Starting
-with Android O, read-only (`ro.*`) properties can exceed this limit using the "long
-property" mechanism. When a value exceeds `PROP_VALUE_MAX`, the `kLongFlag` (bit 16)
-is set in the serial, and the value is stored at a separate offset within the
-property area:
+在历史上，属性值被限制为 `PROP_VALUE_MAX`（92 字节）。从 Android O 开始，只读（`ro.*`）属性可以使用“长属性”机制超越此限制。当值超过 `PROP_VALUE_MAX` 时，序列中的 `kLongFlag`（位 16）被设置，并且值被存储在属性区域内的单独偏移位置：
 
 ```c
 // Source: bionic/libc/system_properties/prop_area.cpp
@@ -665,7 +612,7 @@ prop_info* prop_area::new_prop_info(const char* name, uint32_t namelen,
 }
 ```
 
-The `long_value()` method on `prop_info` reconstructs the pointer:
+`prop_info` 上的 `long_value()` 方法重建指针：
 
 ```c
 const char* long_value() const {
@@ -673,17 +620,13 @@ const char* long_value() const {
 }
 ```
 
-This allows properties like `ro.build.fingerprint` (which can be quite long) to store
-their full values without truncation.
+这使得像 `ro.build.fingerprint`（可能相当长）这样的属性能够存储其完整值而不会被截断。
 
-### 6.1.8 The property_info Trie (SELinux Context Trie)
+### 6.1.8 property_info Trie（SELinux 上下文 Trie）
 
-Separate from the property value trie (which stores actual values), there is a second
-trie structure that maps property names to their SELinux contexts and type
-information. This is the "property_info" trie, serialized into
-`/dev/__properties__/property_info`.
+与存储实际值的属性值 trie 相独立，存在第二个 trie 结构，它将属性名称映射到其 SELinux 上下文和类型信息。这是“property_info”trie，被序列化到 `/dev/__properties__/property_info` 中。
 
-Init builds this trie at boot from `property_contexts` files:
+Init 在启动时从 `property_contexts` 文件构建此 trie：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -722,8 +665,7 @@ void CreateSerializedPropertyInfo() {
 }
 ```
 
-The serialized property_info trie is defined in
-`system/core/property_service/libpropertyinfoparser/include/property_info_parser/property_info_parser.h`:
+序列化的 property_info trie 定义于 `system/core/property_service/libpropertyinfoparser/include/property_info_parser/property_info_parser.h` 中：
 
 ```c
 // Source: system/core/property_service/libpropertyinfoparser/.../property_info_parser.h
@@ -781,29 +723,20 @@ graph TB
     style TYPE_ARRAY fill:#6c5ce7,color:#fff
 ```
 
-When a process calls `__system_property_find("debug.myapp.trace")`, the bionic
-library:
+当一个进程调用 `__system_property_find("debug.myapp.trace")` 时，bionic 库会：
 
-1. Looks up the property_info trie to find the SELinux context index for `debug.*`
-2. Uses that index to open the correct property area file under `/dev/__properties__/`
-3. Searches the property value trie within that area for the actual value
+1. 查找 property_info trie 以找到 `debug.*` 的 SELinux 上下文索引
+2. 使用该索引打开 `/dev/__properties__/` 下正确的属性区域文件
+3. 在该区域内的属性值 trie 中搜索实际值
 
-This two-level lookup ensures that each SELinux context maps to its own memory-mapped
-file, enabling the kernel to enforce read permissions at the file level.
+这种两级查找确保每个 SELinux 上下文映射到其自身的内存映射文件，从而使内核能够在文件级别强制执行读取权限。
+## 6.2 属性命名空间
 
----
+Android 系统属性遵循分层命名约定，前缀决定了属性在可变性（mutability）、持久性（persistence）和访问控制方面的行为。理解这些命名空间对于平台开发至关重要。
 
-## 6.2 Property Namespaces
+### 6.2.1 只读属性（ro.*）
 
-Android system properties follow a hierarchical naming convention where the prefix
-determines the property's behavior regarding mutability, persistence, and access
-control. Understanding these namespaces is essential for working with the platform.
-
-### 6.2.1 Read-Only Properties (ro.*)
-
-Properties beginning with `ro.` are "write-once" -- they can be set during boot but
-cannot be modified afterward. The enforcement is in
-`system/core/init/property_service.cpp`:
+以 `ro.` 开头的属性是“一次写入”的 — 它们只能在启动期间设置，之后无法修改。相关强制逻辑位于 `system/core/init/property_service.cpp` 中：
 
 ```c
 // Source: system/core/init/property_service.cpp, PropertySet()
@@ -827,41 +760,33 @@ static std::optional<uint32_t> PropertySet(const std::string& name,
 }
 ```
 
-Key characteristics of `ro.*` properties:
+`ro.*` 属性的关键特性：
 
-- **Immutable after first set.** Any attempt to set an already-existing `ro.*`
-  property returns `PROP_ERROR_READ_ONLY_PROPERTY`.
-- **Can have long values.** Unlike mutable properties (limited to 91 bytes), `ro.*`
-  properties can store values exceeding `PROP_VALUE_MAX` using the long property
-  mechanism.
-- **Optimized reads.** Readers skip the dirty-bit protocol, since the value can never
-  change after being set.
-- **Set during boot.** Typically loaded from `build.prop` files, kernel command line
-  (`androidboot.*`), and device tree.
+- **首次设置后不可变。** 任何尝试设置已存在的 `ro.*` 属性的操作都会返回 `PROP_ERROR_READ_ONLY_PROPERTY`。
+- **可以存储长值。** 与可变属性（限制为 91 字节）不同，`ro.*` 属性可以利用长属性（long property）机制存储超过 `PROP_VALUE_MAX` 的值。
+- **读取优化。** 由于值在设置后永不改变，读取方可以跳过脏位协议（dirty-bit protocol）。
+- **在启动期间设置。** 通常从 `build.prop` 文件、内核命令行（`androidboot.*`）和设备树中加载。
 
-Common `ro.*` properties include:
+常见的 `ro.*` 属性包括：
 
-| Property | Description | Example Value |
-|----------|-------------|---------------|
-| `ro.build.fingerprint` | Unique build identifier | `google/raven/raven:14/...` |
-| `ro.build.type` | Build variant | `userdebug`, `user`, `eng` |
-| `ro.build.version.sdk` | API level | `34` |
-| `ro.product.model` | Device model | `Pixel 6 Pro` |
-| `ro.product.manufacturer` | Device manufacturer | `Google` |
-| `ro.hardware` | Hardware platform | `tensor` |
-| `ro.debuggable` | Debug build flag | `1` or `0` |
-| `ro.secure` | Security enforcement | `1` |
-| `ro.boot.serialno` | Device serial number | (varies) |
-| `ro.vendor.api_level` | Vendor API level | `34` |
+| 属性                     | 描述               | 示例值                       |
+|--------------------------|--------------------|------------------------------|
+| `ro.build.fingerprint`   | 唯一构建标识符     | `google/raven/raven:14/...` |
+| `ro.build.type`          | 构建变体           | `userdebug`、`user`、`eng`   |
+| `ro.build.version.sdk`   | API 级别           | `34`                         |
+| `ro.product.model`       | 设备型号           | `Pixel 6 Pro`                |
+| `ro.product.manufacturer`| 设备制造商         | `Google`                     |
+| `ro.hardware`            | 硬件平台           | `tensor`                     |
+| `ro.debuggable`          | 调试构建标志       | `1` 或 `0`                   |
+| `ro.secure`              | 安全强制           | `1`                          |
+| `ro.boot.serialno`       | 设备序列号         | （不定）                      |
+| `ro.vendor.api_level`    | 供应商 API 级别    | `34`                         |
 
-### 6.2.2 Persistent Properties (persist.*)
+### 6.2.2 持久属性（persist.*）
 
-Properties beginning with `persist.` are automatically saved to disk and restored
-across reboots. The persistence mechanism is implemented in
-`system/core/init/persistent_properties.cpp`.
+以 `persist.` 开头的属性会自动保存到磁盘并在重启后恢复。持久化机制实现在 `system/core/init/persistent_properties.cpp` 中。
 
-The storage file is `/data/property/persistent_properties`, encoded as a Protocol
-Buffer:
+存储文件为 `/data/property/persistent_properties`，采用 Protocol Buffer（协议缓冲区）编码：
 
 ```c
 // Source: system/core/init/persistent_properties.cpp
@@ -869,7 +794,7 @@ Buffer:
     "/data/property/persistent_properties";
 ```
 
-When a `persist.*` property is set, `PropertySet()` triggers a write:
+当设置 `persist.*` 属性时，`PropertySet()` 会触发写入操作：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -883,8 +808,7 @@ if (socket && persistent_properties_loaded && need_persist) {
 }
 ```
 
-The write operation reads the entire protobuf file, updates the relevant entry, and
-writes it back atomically using a rename:
+写入操作会读取整个 protobuf 文件，更新相关条目，然后通过重命名（rename）以原子方式写回：
 
 ```c
 // Source: system/core/init/persistent_properties.cpp
@@ -907,7 +831,7 @@ void WritePersistentProperty(const std::string& name, const std::string& value) 
 }
 ```
 
-The write-to-disk uses the standard atomic rename pattern:
+写入磁盘使用了标准的原子重命名模式：
 
 ```c
 // Source: system/core/init/persistent_properties.cpp
@@ -934,9 +858,7 @@ Result<void> WritePersistentPropertyFile(
 }
 ```
 
-For performance, an asynchronous write thread is available. When
-`ro.property_service.async_persist_writes` is `true`, init delegates persistent
-writes to a dedicated `PersistWriteThread`:
+出于性能考虑，系统提供了异步写入线程。当 `ro.property_service.async_persist_writes` 为 `true` 时，init 会将持久化写入委托给专门的 `PersistWriteThread`：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -965,12 +887,9 @@ class PersistWriteThread {
 };
 ```
 
-### 6.2.3 Staged Properties (next_boot.*)
+### 6.2.3 分阶段属性（next_boot.*）
 
-Properties prefixed with `next_boot.` are a newer mechanism for staging property
-changes that take effect on the next reboot. They are stored alongside `persist.*`
-properties in the same protobuf file, but at boot time they are "applied" by
-replacing the corresponding `persist.*` value:
+以 `next_boot.` 为前缀的属性是一种较新的机制，用于暂存在下次重启时生效的属性更改。它们与 `persist.*` 属性存储在同一个 protobuf 文件中，但在启动时，它们会通过替换对应的 `persist.*` 值来“生效”：
 
 ```c
 // Source: system/core/init/persistent_properties.cpp, LoadPersistentProperties()
@@ -986,24 +905,20 @@ for (const auto& property_record : persistent_properties->properties()) {
 }
 ```
 
-For example, setting `next_boot.persist.sys.language` to `fr` will cause
-`persist.sys.language` to be `fr` on the next boot. The `next_boot.*` entries are
-removed after they are applied.
+例如，将 `next_boot.persist.sys.language` 设置为 `fr` 会导致下次启动时 `persist.sys.language` 变为 `fr`。`next_boot.*` 条目在生效后即被删除。
 
-### 6.2.4 System Properties (sys.*)
+### 6.2.4 系统属性（sys.*）
 
-The `sys.*` namespace is used for runtime state properties that reflect the current
-system status. These are mutable and do not persist across reboots. Common examples:
+`sys.*` 命名空间用于表示当前系统状态的运行时状态属性。这些属性是可变的，且不会在重启后持久保留。常见示例：
 
-| Property | Description |
-|----------|-------------|
-| `sys.boot_completed` | Set to `1` when boot completes |
-| `sys.powerctl` | Triggers reboot/shutdown |
-| `sys.oem_unlock_allowed` | OEM unlock policy |
-| `sys.sysctl.extra_free_kbytes` | Memory tuning |
+| 属性                         | 描述                      |
+|------------------------------|---------------------------|
+| `sys.boot_completed`         | 启动完成时设置为 `1`      |
+| `sys.powerctl`               | 触发重启/关机             |
+| `sys.oem_unlock_allowed`     | OEM 解锁策略              |
+| `sys.sysctl.extra_free_kbytes` | 内存调优                |
 
-The `sys.powerctl` property is special -- setting it triggers a device reboot or
-shutdown. The property service logs the setting process for accountability:
+`sys.powerctl` 属性较为特殊 — 设置它会触发设备重启或关机。属性服务会记录设置进程以实现可审计性：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -1018,20 +933,15 @@ if (name == "sys.powerctl") {
 }
 ```
 
-### 6.2.5 Vendor Properties (vendor.*)
+### 6.2.5 供应商属性（vendor.*）
 
-The `vendor.*` prefix is reserved for vendor-specific properties. These properties
-are subject to the Vendor Interface (VINTF) property namespace isolation rules
-introduced with Project Treble. See Section 6.7 for detailed coverage.
+`vendor.*` 前缀保留给供应商特定属性使用。这些属性受到随 Project Treble 引入的供应商接口（VINTF）属性命名空间隔离规则的约束。详见第 6.7 节。
 
-### 6.2.6 Debug Properties (debug.*)
+### 6.2.6 调试属性（debug.*）
 
-The `debug.*` namespace is accessible to the shell user and is typically used for
-development and debugging purposes. These properties have relaxed SELinux policies
-compared to system properties, allowing developers to set them via `adb shell
-setprop` without root access on `userdebug` builds.
+`debug.*` 命名空间对 shell 用户可访问，通常用于开发和调试目的。与系统属性相比，这些属性的 SELinux 策略较为宽松，允许开发者在 `userdebug` 构建中通过 `adb shell setprop` 无需 root 权限即可进行设置。
 
-From the property_contexts file:
+来自 property_contexts 文件的定义：
 
 ```
 # Source: system/sepolicy/private/property_contexts
@@ -1039,10 +949,9 @@ debug.                  u:object_r:debug_prop:s0
 debug.db.               u:object_r:debuggerd_prop:s0
 ```
 
-### 6.2.7 Control Properties (ctl.*)
+### 6.2.7 控制属性（ctl.*）
 
-The `ctl.*` namespace is not a regular property namespace -- these properties are
-intercepted by the property service to control init services:
+`ctl.*` 命名空间并非普通的属性命名空间 — 这些属性会被属性服务拦截，用以控制 init 服务：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -1051,16 +960,13 @@ if (StartsWith(name, "ctl.")) {
 }
 ```
 
-Setting `ctl.start=<service_name>` starts a service, `ctl.stop=<service_name>` stops
-it, and `ctl.restart=<service_name>` restarts it. Permission checks for these
-operations are based on the target service's SELinux context.
+设置 `ctl.start=<service_name>` 会启动服务，`ctl.stop=<service_name>` 会停止服务，`ctl.restart=<service_name>` 会重启服务。这些操作的权限检查基于目标服务的 SELinux 上下文。
 
-### 6.2.8 Service State Properties (init.svc.*)
+### 6.2.8 服务状态属性（init.svc.*）
 
-Init automatically maintains `init.svc.<service_name>` properties that reflect the
-state of each service: `stopped`, `starting`, `running`, `stopping`, `restarting`.
+init 会自动维护 `init.svc.<service_name>` 属性，用于反映每个服务的状态：`stopped`（已停止）、`starting`（启动中）、`running`（运行中）、`stopping`（停止中）、`restarting`（重启中）。
 
-### 6.2.9 Summary of Namespace Behaviors
+### 6.2.9 命名空间行为总结
 
 ```mermaid
 graph LR
@@ -1084,28 +990,24 @@ graph LR
 ```
 
 ---
+## 6.3 属性安全上下文与 SELinux 集成
 
-## 6.3 Property Contexts and SELinux Integration
+### 6.3.1 property_contexts 文件格式
 
-### 6.3.1 The property_contexts File Format
-
-Every system property is assigned an SELinux security context through
-`property_contexts` files. These files map property name prefixes (or exact names) to
-SELinux labels, and optionally specify a type constraint. The format is:
+每个系统属性都通过 `property_contexts` 文件被分配一个 SELinux 安全上下文（SELinux security context）。这些文件将属性名前缀（或完整名称）映射到 SELinux 标签（SELinux labels），并可选择性地指定类型约束。格式如下：
 
 ```
 <property_name_prefix>    <selinux_context>    [exact]    [type]
 ```
 
-Where:
+其中：
 
-- **property_name_prefix**: A property name prefix (e.g., `debug.`) matching all
-  properties starting with that string
-- **selinux_context**: The SELinux label (e.g., `u:object_r:debug_prop:s0`)
-- **exact** (optional): If present, only exact name matches qualify
-- **type** (optional): Type constraint (`string`, `bool`, `int`, `uint`, `enum`)
+- **property_name_prefix**：一个属性名前缀（例如 `debug.`），匹配所有以该字符串开头的属性
+- **selinux_context**：SELinux 标签（例如 `u:object_r:debug_prop:s0`）
+- **exact**（可选）：如果出现，则只有精确匹配属性名才会生效
+- **type**（可选）：类型约束（`string`、`bool`、`int`、`uint`、`enum`）
 
-Examples from `system/sepolicy/private/property_contexts`:
+来自 `system/sepolicy/private/property_contexts` 的示例：
 
 ```
 # Source: system/sepolicy/private/property_contexts
@@ -1120,13 +1022,11 @@ ro.build.               u:object_r:build_prop:s0
 persist.profcollectd.enabled  u:object_r:profcollectd_enabled_prop:s0  exact  bool
 ```
 
-Notice the matching precedence: more specific prefixes override less specific ones.
-For example, `debug.db.uid` matches `debug.db.` (the `debuggerd_prop` context),
-not `debug.` (the `debug_prop` context).
+请注意匹配优先级：更具体的前缀会覆盖较宽泛的前缀。例如，`debug.db.uid` 会匹配 `debug.db.`（对应 `debuggerd_prop` 上下文），而不是 `debug.`（对应 `debug_prop` 上下文）。
 
-### 6.3.2 Partition-Specific Context Files
+### 6.3.2 分区特定的属性上下文文件
 
-Each partition can provide its own property_contexts file. Init loads them in order:
+每个分区都可以提供自己的 property_contexts 文件。Init 会按以下顺序加载它们：
 
 ```c
 // Source: system/core/init/property_service.cpp, CreateSerializedPropertyInfo()
@@ -1146,14 +1046,11 @@ Each partition can provide its own property_contexts file. Init loads them in or
 "/odm/etc/selinux/odm_property_contexts"
 ```
 
-All contexts are merged into a single serialized trie at boot time. This
-allows each partition to define contexts for its own properties without
-modifying the platform policy.
+所有上下文会在系统启动时被合并成一个序列化前缀树（serialized trie）。这使得每个分区可以在不修改平台策略（platform policy）的情况下为其自身属性定义上下文。
 
-### 6.3.3 SELinux Enforcement on Property Writes
+### 6.3.3 属性写入时的 SELinux 强制执行
 
-When a process attempts to set a property, the property service performs an SELinux
-access check. This is implemented in `CheckMacPerms`:
+当进程尝试设置属性时，属性服务会执行 SELinux 访问检查。这通过 `CheckMacPerms` 实现：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -1174,20 +1071,14 @@ static bool CheckMacPerms(const std::string& name, const char* target_context,
 }
 ```
 
-The check flow:
+检查流程如下：
 
-1. The process connects to the property service socket.
-2. Init retrieves the process's SELinux context via `getpeercon()`.
-3. Init looks up the target property's SELinux context from the property_info trie.
-4. `selinux_check_access()` verifies the SELinux policy allows the source context
-   to perform the `set` action on the `property_service` object class with the
-   target context.
+1. 进程连接到属性服务的套接字（property service socket）。
+2. Init 通过 `getpeercon()` 获取进程的 SELinux 上下文。
+3. Init 从 property_info 前缀树中查找目标属性的 SELinux 上下文。
+4. `selinux_check_access()` 验证 SELinux 策略（SELinux policy）是否允许源上下文对 `property_service` 对象类（object class）执行 `set` 操作，并携带目标上下文。
 
-On failure, the denial is logged in the kernel audit log and the property set
-returns `PROP_ERROR_PERMISSION_DENIED`. In Android 17, `CheckPermissions()` was
-changed to embed the source and target contexts directly in the error string it
-returns to the caller, so a failed `setprop` reports both contexts even when the
-kernel's AVC log was suppressed by the audit ratelimiter:
+如果失败，内核审计日志（kernel audit log）会记录一条拒绝信息，并且属性设置操作会返回 `PROP_ERROR_PERMISSION_DENIED`。在 Android 17 中，`CheckPermissions()` 被修改为直接将源上下文和目标上下文嵌入返回给调用者的错误字符串中，这样即使内核的 AVC 日志被审计速率限制器（audit ratelimiter）抑制，失败的 `setprop` 命令也能同时报告这两个上下文：
 
 ```c
 // Source: system/core/init/property_service.cpp, CheckPermissions()
@@ -1231,15 +1122,11 @@ sequenceDiagram
     end
 ```
 
-### 6.3.4 SELinux Enforcement on Property Reads
+### 6.3.4 属性读取时的 SELinux 强制执行
 
-Read access control is more subtle. Since reads are performed directly from shared
-memory without IPC, the enforcement occurs at the file level -- each SELinux context
-gets its own file under `/dev/__properties__/`, and the kernel's file access
-permissions determine which contexts a process can read.
+读取访问控制更为微妙。由于读取操作直接从共享内存（shared memory）完成，不涉及 IPC，因此强制执行发生在文件层面——每个 SELinux 上下文在 `/dev/__properties__/` 下都有自己的文件，而内核的文件访问权限决定了进程可以读取哪些上下文对应的属性。
 
-The `ContextsSerialized` implementation maps each context to its own property area
-file:
+`ContextsSerialized` 实现将每个上下文映射到其自身的属性区域文件（property area file）：
 
 ```c
 // Source: bionic/libc/system_properties/contexts_serialized.cpp
@@ -1257,15 +1144,11 @@ prop_area* ContextsSerialized::GetPropAreaForName(const char* name) {
 }
 ```
 
-When `Open()` attempts to mmap the property area file, the kernel checks whether the
-calling process's SELinux context has `file { read open map }` permission for the
-file's SELinux label. If the process lacks permission, the mmap fails and the
-property appears not to exist.
+当 `Open()` 尝试对属性区域文件进行 mmap 时，内核会检查调用进程的 SELinux 上下文是否拥有针对该文件 SELinux 标签的 `file { read open map }` 权限。如果进程缺乏相应权限，mmap 会失败，并且该属性就像不存在一样。
 
-### 6.3.5 Type Checking
+### 6.3.5 类型检查
 
-Starting with Android P, property_contexts can specify type constraints. The type
-checking is performed by the property service on writes:
+从 Android P 开始，property_contexts 可以指定类型约束。类型检查由属性服务在写入时执行：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -1307,35 +1190,24 @@ uint32_t CheckPermissions(const std::string& name, const std::string& value,
 }
 ```
 
-`CheckPermissions()` runs three gates in order: a legality check on the name
-(`IsLegalPropertyName`), then -- for `ctl.` properties -- a service-scoped
-permission check via `CheckControlPropertyPerms()` (which checks both the legacy
-`ctl.<service>` form and the newer `ctl.<action>$<service>` form), and finally
-the SELinux MAC check plus the type check for ordinary properties.
+`CheckPermissions()` 按顺序经过三道关卡：首先对名称进行合法性检查（`IsLegalPropertyName`），然后——针对 `ctl.` 属性——通过 `CheckControlPropertyPerms()` 进行服务限域权限检查（该函数同时检查旧的 `ctl.<service>` 形式和较新的 `ctl.<action>$<service>` 形式），最后对普通属性执行 SELinux 强制访问控制检查（MAC check）和类型检查。
 
-Supported type constraints:
+支持的类型约束：
 
-| Type | Valid Values | Example |
+| 类型 | 有效取值 | 示例 |
 |------|-------------|---------|
-| `string` | Any string | `"hello world"` |
-| `bool` | `true`, `false`, `1`, `0` | `true` |
-| `int` | Signed integer | `-42` |
-| `uint` | Unsigned integer | `1024` |
-| `double` | Floating-point | `3.14` |
-| `enum` | One of specified values | `filtered` |
+| `string` | 任意字符串 | `"hello world"` |
+| `bool` | `true`、`false`、`1`、`0` | `true` |
+| `int` | 有符号整数 | `-42` |
+| `uint` | 无符号整数 | `1024` |
+| `double` | 浮点数 | `3.14` |
+| `enum` | 指定的某个枚举值 | `filtered` |
 
-### 6.3.6 The Appcompat Override Mechanism
+### 6.3.6 Appcompat 覆写机制
 
-Android provides an "appcompat override" mechanism that lets the platform present
-a different value for a property to a process that opts into compatibility
-overrides, without disturbing the value every other reader sees. It is split
-across init and bionic.
+Android 提供了一种“应用兼容性覆写（appcompat override）”机制，允许平台为一个选择加入兼容覆写的进程呈现不同的属性值，而不会影响其他读取者看到的值。该机制的实现分散在 init 和 bionic 中。
 
-On the init side, the override is built only when the platform is compiled with
-`WRITE_APPCOMPAT_OVERRIDE_SYSTEM_PROPERTIES` defined. In that configuration,
-`CreateSerializedPropertyInfo()` writes the same serialized contexts trie a second
-time, into a parallel folder, so the override area shares the platform's SELinux
-context layout:
+在 init 端，只有当平台使用 `WRITE_APPCOMPAT_OVERRIDE_SYSTEM_PROPERTIES` 编译时，才会构建覆写支持。在这种配置下，`CreateSerializedPropertyInfo()` 会将相同的序列化上下文前缀树再次写入一个并行文件夹，使得覆写区域能够共享平台的 SELinux 上下文布局：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -1353,10 +1225,7 @@ context layout:
 #endif
 ```
 
-The actual name rewriting happens in bionic. When a process enables overrides,
-`SystemProperties::Find()` first looks up an `ro.appcompat_override.`-prefixed
-shadow of the requested name and, if that shadow exists, returns it in place of
-the real property:
+实际的名字重写发生在 bionic 端。当进程启用覆写时，`SystemProperties::Find()` 会首先查找请求属性名前加上 `ro.appcompat_override.` 前缀的影子属性；如果该影子属性存在，则将其作为实际属性的返回值返回：
 
 ```c
 // Source: bionic/libc/system_properties/system_properties.cpp
@@ -1379,19 +1248,12 @@ const prop_info* SystemProperties::Find(const char* name) {
 }
 ```
 
-So a process that reads `ro.some.flag` with overrides enabled transparently
-receives the value of `ro.appcompat_override.ro.some.flag` when one was written,
-while every other process keeps seeing the unprefixed value. This is how the
-platform can hand a per-app-compatibility value to a single opted-in reader.
+因此，一个启用了覆写的进程读取 `ro.some.flag` 时，会透明地获取到 `ro.appcompat_override.ro.some.flag` 的值（如果已写入），而所有其他进程仍会看到未加前缀的原值。这就是平台能够为一个特定选择加入的读取者提供按应用兼容性定制值的实现方式。
+## 6.4 Init中的属性服务（PropertyService）
 
----
+### 6.4.1 初始化序列
 
-## 6.4 PropertyService in Init
-
-### 6.4.1 Initialization Sequence
-
-The property service is initialized in two phases during init's second stage. The
-complete initialization flow is:
+在init的第二阶段，属性服务分两步初始化。完整的初始化流程如下：
 
 ```mermaid
 flowchart TD
@@ -1416,12 +1278,9 @@ flowchart TD
     style L fill:#0984e3,color:#fff
 ```
 
-### 6.4.2 Loading Boot Properties
+### 6.4.2 加载启动属性
 
-The `PropertyLoadBootDefaults()` function is responsible for loading all property
-files in the correct order. The ordering is critical because properties defined in
-later (more specific) partitions override those defined in earlier (more generic)
-ones:
+`PropertyLoadBootDefaults()` 函数负责按正确顺序加载所有属性文件。该顺序至关重要，因为后面（更具体）分区中定义的属性会覆盖前面（更通用）分区中定义的属性：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -1476,21 +1335,20 @@ void PropertyLoadBootDefaults() {
 }
 ```
 
-The precedence order from lowest to highest is:
+从低到高的优先级顺序为：
 
 1. `system/build.prop`
 2. `system_ext/etc/build.prop`
 3. `system_dlkm/etc/build.prop`
-4. `vendor/default.prop` and `vendor/build.prop`
+4. `vendor/default.prop` 和 `vendor/build.prop`
 5. `vendor_dlkm/etc/build.prop`
 6. `odm_dlkm/etc/build.prop`
 7. `odm/etc/build.prop`
 8. `product/etc/build.prop`
 
-### 6.4.3 Kernel Command Line Processing
+### 6.4.3 内核命令行处理
 
-Init converts `androidboot.*` parameters from the kernel command line and bootconfig
-into `ro.boot.*` properties:
+init 会将内核命令行和 bootconfig 中的 `androidboot.*` 参数转换成 `ro.boot.*` 属性：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -1517,8 +1375,7 @@ static void ProcessBootconfig() {
 }
 ```
 
-After loading `ro.boot.*` properties, `ExportKernelBootProps` creates legacy
-aliases:
+加载 `ro.boot.*` 属性后，`ExportKernelBootProps` 会创建历史别名：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -1543,13 +1400,11 @@ static void ExportKernelBootProps() {
 }
 ```
 
-The `UNSET` sentinel for `ro.boot.serialno` means init only creates the legacy
-`ro.serialno` alias when a serial number was actually supplied on the kernel
-command line; an empty serial leaves `ro.serialno` undefined rather than blank.
+`ro.boot.serialno` 的 `UNSET` 哨兵值表示，只有当内核命令行确实提供了序列号时，init 才会创建历史别名 `ro.serialno`；如果序列号为空，则 `ro.serialno` 保持未定义状态，而不会设为空白字符串。
 
-### 6.4.4 The Socket-Based Write API
+### 6.4.4 基于套接字的写入API
 
-The property service accepts write requests through two Unix domain sockets:
+属性服务通过两个 Unix 域套接字（Unix domain socket）接受写入请求：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -1574,15 +1429,12 @@ void StartPropertyService(int* epoll_socket) {
 }
 ```
 
-Two sockets are created:
+会创建两个套接字：
 
-- **`property_service_for_system`** (mode 0660): Only accessible by system-group
-  processes. This socket also listens for internal init messages (e.g., load
-  persistent properties).
-- **`property_service`** (mode 0666): Accessible by all processes. This is the
-  general-purpose property set socket.
+- **`property_service_for_system`**（权限模式 0660）：仅限系统组进程访问。该套接字还监听 init 内部消息（例如加载持久化属性）。
+- **`property_service`**（权限模式 0666）：所有进程均可访问。这是通用的属性设置套接字。
 
-Each socket runs its own thread in an epoll loop:
+每个套接字在 epoll 循环中运行自己的线程：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -1602,21 +1454,21 @@ static void PropertyServiceThread(int fd, bool listen_init) {
 }
 ```
 
-### 6.4.5 The Wire Protocol
+### 6.4.5 通信协议
 
-The property set protocol uses two message types:
+属性设置的协议使用两种消息类型：
 
-**PROP_MSG_SETPROP (legacy):**
+**PROP_MSG_SETPROP（旧版）：**
 ```
 [uint32_t cmd=1] [char name[PROP_NAME_MAX]] [char value[PROP_VALUE_MAX]]
 ```
-Fixed-size fields, no response. Used by older bionic versions.
+固定大小的字段，无响应。旧版 bionic 使用该类型。
 
-**PROP_MSG_SETPROP2 (current):**
+**PROP_MSG_SETPROP2（当前版本）：**
 ```
 [uint32_t cmd=2] [uint32_t name_len] [char name[]] [uint32_t value_len] [char value[]]
 ```
-Length-prefixed strings, with a uint32 response code.
+带长度前缀的字符串，并包含 uint32 响应码。
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -1659,10 +1511,9 @@ static void handle_property_set_fd(int fd) {
 }
 ```
 
-### 6.4.6 Property Change Notifications
+### 6.4.6 属性变更通知
 
-When a property changes, init can trigger actions defined in `.rc` files. The
-`PropertyChanged` function is called after every successful property set:
+当属性发生变化时，init 可以触发在 `.rc` 文件中定义的动作。每次成功设置属性后，都会调用 `PropertyChanged` 函数：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -1674,7 +1525,7 @@ void NotifyPropertyChange(const std::string& name, const std::string& value) {
 }
 ```
 
-This enables `.rc` file triggers like:
+这支持像下面这样的 `.rc` 文件触发器：
 
 ```
 on property:sys.boot_completed=1
@@ -1684,10 +1535,9 @@ on property:ro.debuggable=1
     start adbd
 ```
 
-### 6.4.7 Loading Persistent Properties
+### 6.4.7 加载持久化属性
 
-Persistent properties are loaded after `/data` is mounted. The system socket thread
-handles this via a protobuf message from init's main loop:
+持久化属性在 `/data` 挂载后加载。系统套接字线程通过 init 主循环发来的 protobuf 消息来处理此过程：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -1718,9 +1568,7 @@ static void HandleInitSocket() {
 }
 ```
 
-The legacy persistent property format stored individual files under
-`/data/property/` (one file per property). Modern Android uses a single protobuf
-file. The migration is handled transparently:
+旧版持久化属性格式将单个文件存储在 `/data/property/` 目录下（每个属性一个文件）。现代 Android 使用单个 protobuf 文件。迁移过程以透明方式完成：
 
 ```c
 // Source: system/core/init/persistent_properties.cpp
@@ -1740,16 +1588,11 @@ PersistentProperties LoadPersistentProperties() {
 ```
 
 ---
-
 ## 6.5 SystemProperties Java API
 
-### 6.5.1 The Hidden API
+### 6.5.1 隐藏 API（Hidden API）
 
-The Java interface to system properties is provided by
-`android.os.SystemProperties`, located at
-`frameworks/base/core/java/android/os/SystemProperties.java`. This class is annotated
-with `@SystemApi` and `@hide`, meaning it is not part of the public SDK but is
-available to platform code and apps using the system SDK:
+系统属性（System Properties）的 Java 接口由 `android.os.SystemProperties` 提供，位于 `frameworks/base/core/java/android/os/SystemProperties.java`。该类被标注了 `@SystemApi` 和 `@hide` 注解，意味着它不属于公开 SDK（Public SDK）的一部分，但对平台代码和使用了系统 SDK（System SDK）的应用可用：
 
 ```java
 // Source: frameworks/base/core/java/android/os/SystemProperties.java
@@ -1763,9 +1606,9 @@ public class SystemProperties {
 }
 ```
 
-### 6.5.2 Get Methods
+### 6.5.2 获取方法（Get Methods）
 
-The class provides several typed getter methods:
+该类提供了多个带类型的 getter 方法：
 
 ```java
 // Source: frameworks/base/core/java/android/os/SystemProperties.java
@@ -1806,7 +1649,7 @@ public static boolean getBoolean(@NonNull String key, boolean def) {
 }
 ```
 
-The native methods are declared with JNI optimization annotations:
+原生方法（Native Methods）声明时使用了 JNI 优化注解：
 
 ```java
 @FastNative
@@ -1819,14 +1662,11 @@ private static native long native_get_long(String key, long def);
 private static native boolean native_get_boolean(String key, boolean def);
 ```
 
-The `@FastNative` annotation indicates these are "fast" JNI calls that skip the
-standard JNI overhead. They can directly call into bionic's
-`__system_property_find()` and `__system_property_read()`, which are simply shared
-memory lookups.
+`@FastNative` 注解表示这些是“快速”JNI 调用，可以跳过标准 JNI 开销。它们可以直接调用 bionic 的 `__system_property_find()` 和 `__system_property_read()`，而这些调用本质上只是共享内存查找。
 
-### 6.5.3 Set Method
+### 6.5.3 设置方法（Set Method）
 
-The `set` method is notably NOT annotated with `@FastNative`:
+`set` 方法特别值得注意的是，它没有被标注 `@FastNative`：
 
 ```java
 // _NOT_ FastNative: native_set performs IPC and can block
@@ -1846,15 +1686,11 @@ public static void set(@NonNull String key, @Nullable String val) {
 }
 ```
 
-The `set()` method performs IPC to the property service through the Unix domain
-socket, so it can block. The value length validation (91 bytes) is enforced in Java
-before the native call, but only for non-`ro.*` properties (which can use the long
-property mechanism).
+`set()` 方法通过 Unix 域套接字（Unix Domain Socket）与属性服务（Property Service）进行进程间通信（IPC），因此可能会阻塞。值的长度校验（91 字节）在 Java 层、原生调用之前强制执行，但仅针对非 `ro.*` 属性（因为这些属性可以使用长属性机制）。
 
-### 6.5.4 Handle-Based Optimized Access
+### 6.5.4 基于句柄的优化访问（Handle-Based Optimized Access）
 
-For frequently-read properties, the class provides a `Handle` mechanism that caches
-the `prop_info` pointer from bionic:
+对于频繁读取的属性，该类提供了一种 `Handle` 机制，缓存来自 bionic 的 `prop_info` 指针：
 
 ```java
 // Source: frameworks/base/core/java/android/os/SystemProperties.java
@@ -1893,15 +1729,11 @@ public static final class Handle {
 }
 ```
 
-The `native_find()` call returns the pointer to `prop_info` in shared memory. By
-caching this handle, subsequent reads via `native_get(long handle)` bypass the trie
-lookup entirely, going directly to the property's memory location. The handle-based
-getters are annotated with `@CriticalNative` for integer/boolean types, which is even
-faster than `@FastNative` as it skips JNI environment setup entirely.
+`native_find()` 调用返回共享内存中 `prop_info` 的指针。通过缓存这个句柄，后续通过 `native_get(long handle)` 读取时，可以完全绕过 Trie 树查找，直接访问属性的内存位置。基于句柄的 getter 方法在整数/布尔类型上被标注了 `@CriticalNative`，它比 `@FastNative` 更快，因为它完全跳过了 JNI 环境（JNI Environment）的设置。
 
-### 6.5.5 Change Callbacks
+### 6.5.5 变更回调（Change Callbacks）
 
-Applications can register callbacks to be notified when any property changes:
+应用可以注册回调，以便在任何属性发生变化时收到通知：
 
 ```java
 // Source: frameworks/base/core/java/android/os/SystemProperties.java
@@ -1941,13 +1773,11 @@ private static void callChangeCallbacks() {
 }
 ```
 
-The native change callback mechanism uses `__system_property_wait_any()` under the
-hood, which blocks on a futex until the global area serial number changes.
+原生变更回调机制在底层使用了 `__system_property_wait_any()`，它会在一个 futex（快速用户空间互斥锁）上阻塞，直到全局区域序列号发生变化。
 
-### 6.5.6 Digest Method
+### 6.5.6 摘要方法（Digest Method）
 
-The `digestOf` method computes a SHA-1 hash of a set of property values, useful for
-detecting configuration changes:
+`digestOf` 方法为一组属性值计算 SHA-1 哈希，用于检测配置变更：
 
 ```java
 // Source: frameworks/base/core/java/android/os/SystemProperties.java
@@ -1966,9 +1796,9 @@ public static @NonNull String digestOf(@NonNull String... keys) {
 }
 ```
 
-### 6.5.7 NDK and Native Access
+### 6.5.7 NDK 与原生访问（NDK and Native Access）
 
-For NDK applications, the public C API is:
+对于 NDK（原生开发工具包）应用，公开的 C API 如下：
 
 ```c
 // sys/system_properties.h (NDK header)
@@ -1987,7 +1817,7 @@ bool __system_property_wait(
     uint32_t* new_serial_ptr, const timespec* relative_timeout);
 ```
 
-For setting properties, the NDK provides the higher-level `android-base` library:
+当需要设置属性时，NDK 提供了更高层级的 `android-base` 库：
 
 ```c
 // android-base/properties.h
@@ -2003,46 +1833,32 @@ namespace android::base {
 }
 ```
 
-### 6.5.8 UnsupportedAppUsage and Greylist
+### 6.5.8 UnsupportedAppUsage 与灰名单（Greylist）
 
-Many `SystemProperties` methods are annotated with `@UnsupportedAppUsage`, meaning
-third-party apps historically accessed them through reflection. Starting with Android
-P, access to hidden APIs became restricted. The annotations track which APIs were
-used by apps and at what SDK level they were blocked:
+许多 `SystemProperties` 方法被标注了 `@UnsupportedAppUsage`，这意味着第三方应用历史上曾通过反射访问它们。从 Android P 开始，对隐藏 API 的访问受到限制。这些注解记录了哪些 API 曾被应用使用，以及在哪个 SDK 级别被屏蔽：
 
 ```java
 @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P)
 private static native String native_get(String key, String def);
 ```
 
-This means apps targeting API 28 (Pie) or above cannot reflectively call
-`native_get`. The formal replacement for third-party use is the `sysprop_library`
-mechanism (Section 6.6).
+这意味着面向 API 28（Pie）或更高版本的应用不能通过反射调用 `native_get`。面向第三方应用的正式替代方案是 `sysprop_library` 机制（见第 6.6 节）。
+## 6.6 Soong 中的 sysprop_library
 
----
+### 6.6.1 动机：作为 API 的类型化属性（Typed Properties）
 
-## 6.6 sysprop_library in Soong
+传统的属性机制在跨分区通信时存在若干局限：
 
-### 6.6.1 Motivation: Typed Properties as APIs
+1. **没有类型安全。** 所有值都是字符串；调用者必须手动解析和验证。
+2. **没有 API 追踪。** 当属性重命名或其期望的值变化时，没有机制去检测不兼容变更。
+3. **没有代码生成。** 每个调用者都要编写自己的 get/set 样板代码。
+4. **没有所有权模型。** 不清楚哪个分区“拥有”某个属性。
 
-The traditional property mechanism has several limitations for cross-partition
-communication:
+Soong 中的 `sysprop_library` 模块类型解决了以上所有问题。它在 `.sysprop` 文件中定义属性，生成 Java、C++ 和 Rust 的类型安全访问器库，并强制执行 API 兼容性。
 
-1. **No type safety.** All values are strings; callers must parse and validate
-   manually.
-2. **No API tracking.** There is no mechanism to detect breaking changes when a
-   property is renamed or its expected values change.
-3. **No code generation.** Each caller writes their own get/set boilerplate.
-4. **No ownership model.** It is unclear which partition "owns" a property.
+### 6.6.2 .sysprop 文件格式
 
-The `sysprop_library` module type in Soong addresses all of these. It defines
-properties in `.sysprop` files, generates type-safe accessor libraries in Java, C++,
-and Rust, and enforces API compatibility.
-
-### 6.6.2 The .sysprop File Format
-
-Properties are defined in `.sysprop` files using a protobuf text format. Here is an
-example from `system/libsysprop/srcs/android/sysprop/BluetoothProperties.sysprop`:
+属性在一个 `.sysprop` 文件中使用 protobuf 文本格式定义。以下是一个来自 `system/libsysprop/srcs/android/sysprop/BluetoothProperties.sysprop` 的示例：
 
 ```protobuf
 # Source: system/libsysprop/srcs/android/sysprop/BluetoothProperties.sysprop
@@ -2083,30 +1899,27 @@ prop {
 }
 ```
 
-Each `prop` block specifies:
+每个 `prop` 块指定以下内容：
 
-| Field | Description | Values |
+| 字段 | 描述 | 取值 |
 |-------|-------------|--------|
-| `api_name` | Generated method name | Any valid identifier |
-| `type` | Property value type | `Boolean`, `Integer`, `Long`, `Double`, `String`, `Enum`, `UInt`, `UIntList`, `IntList`, `StringList`, ... |
-| `scope` | Visibility scope | `Public` (stable API), `Internal` (implementation detail) |
-| `access` | Read/write access | `Readonly`, `Writeonce`, `ReadWrite` |
-| `prop_name` | Actual property key | e.g., `persist.bluetooth.factoryreset` |
-| `enum_values` | For Enum type | Pipe-separated values |
-| `integer_as_bool` | Interpret integer as boolean | `true` / `false` |
-| `deprecated` | Mark the accessor deprecated | `true` / `false` |
-| `legacy_prop_name` | Fall back to this key if `prop_name` is unset | e.g., an old key name |
-| `default_value` | Value returned when the property is unset | e.g., `true`, `123` |
+| `api_name` | 生成的方法名 | 任意有效标识符 |
+| `type` | 属性值类型 | `Boolean`, `Integer`, `Long`, `Double`, `String`, `Enum`, `UInt`, `UIntList`, `IntList`, `StringList`, ... |
+| `scope` | 可见范围 | `Public`（稳定 API）、`Internal`（实现细节） |
+| `access` | 读写访问权限 | `Readonly`, `Writeonce`, `ReadWrite` |
+| `prop_name` | 实际的属性键 | 例如 `persist.bluetooth.factoryreset` |
+| `enum_values` | 对于 Enum 类型 | 竖线分隔的值 |
+| `integer_as_bool` | 将整数解释为布尔值 | `true` / `false` |
+| `deprecated` | 将访问器标记为弃用 | `true` / `false` |
+| `legacy_prop_name` | 如果 `prop_name` 未设置，回退到此键 | 例如旧的键名 |
+| `default_value` | 属性未设置时返回的值 | 例如 `true`, `123` |
 
-The full set of fields is declared in the `Property` message of
-`system/tools/sysprop/sysprop.proto`. Two of these fields are newer:
-`legacy_prop_name` lets a renamed property keep reading the old key as a fallback,
-and `default_value` (added as field 10) changes the shape of the generated getter,
-covered next.
+完整的字段集在 `system/tools/sysprop/sysprop.proto` 的 `Property` 消息中声明。其中两个字段是较新的：
+`legacy_prop_name` 允许重命名的属性作为后备继续读取旧键，而 `default_value`（作为字段 10 添加）改变了所生成 getter 的形态，下一节会介绍。
 
-### 6.6.3 Module Definition in Android.bp
+### 6.6.3 Android.bp 中的模块定义
 
-A `sysprop_library` is declared in an `Android.bp` file:
+一个 `sysprop_library` 在 `Android.bp` 文件中声明：
 
 ```json
 sysprop_library {
@@ -2118,7 +1931,7 @@ sysprop_library {
 }
 ```
 
-The `property_owner` field controls cross-partition access:
+`property_owner` 字段控制跨分区访问：
 
 ```go
 // Source: build/soong/sysprop/sysprop_library.go
@@ -2140,10 +1953,9 @@ case "Odm":
 }
 ```
 
-### 6.6.4 Code Generation
+### 6.6.4 代码生成
 
-When a `sysprop_library` module is defined, Soong automatically creates several
-sub-modules through `syspropLibraryHook`:
+当定义一个 `sysprop_library` 模块时，Soong 通过 `syspropLibraryHook` 自动创建多个子模块：
 
 ```go
 // Source: build/soong/sysprop/sysprop_library.go
@@ -2213,9 +2025,9 @@ graph TB
     style RUST_LIB fill:#d63031,color:#fff
 ```
 
-### 6.6.5 Generated Java Code
+### 6.6.5 生成的 Java 代码
 
-For a property defined as:
+对于如下定义的属性：
 
 ```protobuf
 prop {
@@ -2228,7 +2040,7 @@ prop {
 }
 ```
 
-The generated Java code would look like:
+生成的 Java 代码大致如下：
 
 ```java
 package android.sysprop;
@@ -2257,9 +2069,9 @@ public final class BluetoothProperties {
 }
 ```
 
-### 6.6.6 Generated C++ Code
+### 6.6.6 生成的 C++ 代码
 
-The corresponding C++ code generates:
+对应的 C++ 代码生成：
 
 ```cpp
 namespace android::sysprop {
@@ -2273,38 +2085,24 @@ android::base::Result<void> snoop_default_mode(const std::string& value);
 }  // namespace android::sysprop
 ```
 
-### 6.6.7 Scope and Access Control in Generated Code
+### 6.6.7 生成代码中的作用域与访问控制
 
-The `scope` field controls what gets generated:
+`scope` 字段控制生成什么：
 
-- **`Public`**: The property appears in both the internal and public generated
-  libraries. It is considered a stable API and must pass compatibility checks.
-- **`Internal`**: The property only appears in the internal library. It is not
-  part of the stable API surface.
+- **`Public`**：该属性同时出现在内部库和公共生成库中。它被视为稳定 API，必须通过兼容性检查。
+- **`Internal`**：该属性只出现在内部库中。不属于稳定 API 表面。
 
-The `access` field controls which methods are generated:
+`access` 字段控制生成哪些方法：
 
-- **`Readonly`**: Only a getter is generated. The property name typically does not
-  start with `persist.` and is set at build time or during boot.
-- **`Writeonce`**: Both getter and setter are generated, but the setter is documented
-  as one-time use (for `ro.*` properties).
-- **`ReadWrite`**: Both getter and setter are generated.
+- **`Readonly`**：仅生成 getter。属性名通常不以 `persist.` 开头，并在构建时或启动期间设置。
+- **`Writeonce`**：getter 和 setter 都生成，但 setter 被文档说明为一次性使用（用于 `ro.*` 属性）。
+- **`ReadWrite`**：getter 和 setter 都生成。
 
-### 6.6.8 API Stability (Android 17 simplification)
+### 6.6.8 API 稳定性（Android 17 简化）
 
-Historically, `sysprop_library` enforced API stability through a two-file check:
-each module checked in an `api/<name>-current.txt` and an `api/<name>-latest.txt`,
-and `GenerateAndroidBuildActions()` dumped the API from the `.sysprop` sources and
-compared it against both files (identical to `current.txt`, backward-compatible
-with `latest.txt`). Renaming a property, changing its type, or dropping it failed
-the build unless the checked-in text files were regenerated.
+历史上，`sysprop_library` 通过双文件检查来强制 API 稳定性：每个模块签入一个 `api/<name>-current.txt` 和一个 `api/<name>-latest.txt`，然后 `GenerateAndroidBuildActions()` 从 `.sysprop` 源文件导出 API 并与这两个文件比较（与 `current.txt` 必须一致，与 `latest.txt` 必须向后兼容）。重命名属性、更改其类型或删除属性会导致构建失败，除非签入的文本文件被重新生成。
 
-Android 17 removed that machinery. The "Remove sysprop as API txt files" change
-deleted the per-module `api/*-current.txt` / `*-latest.txt` files across
-`system/libsysprop` (there are now no such files in the tree) and stripped the
-dump-and-compare logic out of Soong. In 17, `sysprop_library`'s
-`GenerateAndroidBuildActions()` does nothing beyond validating that every source
-really is a `.sysprop` file:
+Android 17 移除了该机制。“Remove sysprop as API txt files”更改删除了 `system/libsysprop` 下的每个模块的 `api/*-current.txt` / `*-latest.txt` 文件（现在树中已没有此类文件），并从 Soong 中剥离了导出并比较的逻辑。在 17 中，`sysprop_library` 的 `GenerateAndroidBuildActions()` 除了验证每个源文件确实是 `.sysprop` 文件外不做任何事：
 
 ```go
 // Source: build/soong/sysprop/sysprop_library.go
@@ -2324,11 +2122,7 @@ func (m *syspropLibrary) GenerateAndroidBuildActions(ctx android.ModuleContext) 
 }
 ```
 
-The build-time API surface a `sysprop_library` exposes is now governed entirely by
-the `scope` field in each `.sysprop` entry (Section 6.6.7) and by the cross-partition
-`property_owner` rules (Section 6.6.3), not by a checked-in API snapshot. The
-`Api_packages` property on the module still names the packages that are documented
-and publicized as API:
+`sysprop_library` 所暴露的构建期 API 表面现在完全由每个 `.sysprop` 条目中的 `scope` 字段（见 6.6.7 节）和跨分区的 `property_owner` 规则（见 6.6.3 节）来控制，而不是通过签入的 API 快照。模块上的 `Api_packages` 属性仍然命名被文档化并作为 API 公开的包：
 
 ```go
 // Source: build/soong/sysprop/sysprop_library.go
@@ -2343,16 +2137,11 @@ type syspropLibraryProperties struct {
 }
 ```
 
-A vestige of the old design remains in the source: the internal
-`syspropJavaGenRule` still carries a `CheckApiFileTimeStamp` field, but it is no
-longer wired to any dump-and-compare command. The practical effect for developers
-is that editing a `.sysprop` file no longer requires a separate
-`m <module>-dump-api` step to refresh checked-in API text.
+旧设计的残余保留在源码中：内部的 `syspropJavaGenRule` 仍然带有一个 `CheckApiFileTimeStamp` 字段，但它不再连接到任何导出并比较的命令。对开发者来说，实际效果是编辑 `.sysprop` 文件不再需要单独的 `m <module>-dump-api` 步骤来刷新签入的 API 文本。
 
-### 6.6.9 Integration with property_contexts
+### 6.6.9 与 property_contexts 的集成
 
-The `sysprop_library` module automatically integrates with the property type checking
-system. The list of all sysprop libraries is collected at build time:
+`sysprop_library` 模块自动集成到属性类型检查系统中。所有 sysprop 库的列表在构建时收集：
 
 ```go
 // Source: build/soong/sysprop/sysprop_library.go
@@ -2365,18 +2154,13 @@ if m.ExportedToMake() {
 }
 ```
 
-This list is used by the property_contexts build rules to ensure that the type
-constraints in property_contexts match those declared in `.sysprop` files.
+这个列表被 property_contexts 构建规则使用，以确保 property_contexts 中的类型约束与 `.sysprop` 文件中声明的约束相匹配。
 
-### 6.6.10 Default Values in Generated Accessors
+### 6.6.10 生成访问器中的默认值
 
-A `.sysprop` property is, by definition, "unset" until something writes it, and
-historically every generated getter returned an `Optional`/`std::optional` that
-the caller had to unwrap with its own fallback. Android 17 adds a `default_value`
-field to the property schema so the fallback can live in the `.sysprop`
-definition itself, and the code generators bake it into the accessor.
+一个 `.sysprop` 属性在定义上是“未设置”的，直到有东西写入它。历史上每个生成的 getter 返回一个 `Optional` / `std::optional`，调用者必须用其自己的后备值来解包。Android 17 为属性模式添加了一个 `default_value` 字段，使得后备值可以存在于 `.sysprop` 定义本身中，并且代码生成器将其嵌入到访问器中。
 
-The field is `default_value` (field 10) in the `Property` message:
+该字段是 `Property` 消息中的 `default_value`（字段 10）：
 
 ```protobuf
 # Source: system/tools/sysprop/sysprop.proto
@@ -2394,10 +2178,7 @@ message Property {
 }
 ```
 
-When `default_value` is set on a non-list property, the Java generator changes the
-getter's return type from `Optional<T>` to a bare `T`: it reads the property, and
-if the result is the empty string (the property is unset), it substitutes the
-default before parsing, then returns the parsed value directly via `.orElse(null)`:
+当为非列表属性设置 `default_value` 时，Java 生成器将 getter 的返回类型从 `Optional<T>` 改为普通的 `T`：它读取属性，如果结果为空字符串（即属性未设置），则在解析前替换成默认值，然后直接通过 `.orElse(null)` 返回解析后的值：
 
 ```cpp
 // Source: system/tools/sysprop/JavaGen.cpp
@@ -2421,208 +2202,113 @@ if (!prop.default_value().empty()) {
 }
 ```
 
-The same `default_value` substitution is wired into the C++ generator
-(`system/tools/sysprop/CppGen.cpp`) and the Rust generator
-(`system/tools/sysprop/RustGen.cpp`), and the parser fills it in through
-`SetDefaultValues()` in `system/tools/sysprop/Common.cpp`. The net effect: a
-property declared with `default_value: "true"` exposes a getter that simply
-returns `true` when unset, removing the per-caller `orElse(...)` boilerplate that
-6.6.5's example still showed for properties without a default. This complements
-`legacy_prop_name` (Section 6.6.2): a renamed property can both fall back to its
-old key and, failing that, fall back to a declared default, all inside the
-generated accessor.
+相同的 `default_value` 替换机制也已接入 C++ 生成器（`system/tools/sysprop/CppGen.cpp`）和 Rust 生成器（`system/tools/sysprop/RustGen.cpp`），并通过 `system/tools/sysprop/Common.cpp` 中的 `SetDefaultValues()` 填充。最终效果：一个声明了 `default_value: "true"` 的属性会暴露一个当未设置时直接返回 `true` 的 getter，消除了每个调用者的 `orElse(...)` 样板代码——这些样板代码在 6.6.5 节没有默认值的属性的示例中仍然出现。这与 `legacy_prop_name`（6.6.2 节）相配合：一个重命名的属性可以先回退到其旧键，如果仍失败，再回退到声明的默认值，所有这些都在生成的访问器内部完成。
+## 6.7 供应商属性与 Treble 隔离
 
----
+### 6.7.1 供应商接口与属性命名空间
 
-## 6.7 Vendor Properties and Treble Isolation
+安卓的 Project Treble 引入了系统分区与供应商分区之间的严格分离。对于系统属性而言，这意味着：
 
-### 6.7.1 The Vendor Interface and Property Namespaces
+1. **供应商属性应使用 `vendor.` 或 `persist.vendor.` 前缀。** 这可以确保它们明确位于供应商命名空间中。
 
-Android's Project Treble introduced strict separation between the system and vendor
-partitions. For system properties, this means:
+2. **系统组件不应依赖供应商特定属性。** `sysprop_library` 的所有权模型在构建时会强制实施这一规则。
 
-1. **Vendor properties should use the `vendor.` or `persist.vendor.` prefix.** This
-   ensures they are clearly in the vendor namespace.
+3. **供应商代码可见的平台属性必须保持稳定。** 当 `Platform` 拥有的 `sysprop_library` 被供应商代码使用时，只有 `Public` 作用域的属性可被访问，并且它们必须通过 API 兼容性检查。
 
-2. **System components should not depend on vendor-specific properties.** The
-   `sysprop_library` ownership model enforces this at build time.
+### 6.7.2 供应商属性上下文
 
-3. **Platform properties visible to vendor code must be stable.** When a
-   `sysprop_library` owned by `Platform` is used by vendor code, only the `Public`
-   scope properties are accessible, and they must pass API compatibility checks.
+供应商分区在 `/vendor/etc/selinux/vendor_property_contexts` 下提供自己的 property_contexts 文件。该文件定义了供应商特定属性的 SELinux 标签。
 
-### 6.7.2 Vendor Property Contexts
+当从供应商分区文件加载属性时，属性服务会使用一个特殊的供应商上下文：
 
-The vendor partition provides its own property_contexts file at
-`/vendor/etc/selinux/vendor_property_contexts`. This file defines SELinux labels for
-vendor-specific properties.
-
-When loading properties from vendor partition files, the property service uses a
-special vendor context:
-
-```c
-// Source: system/core/init/property_service.cpp
-static void LoadProperties(char* data, const char* filter,
-    const char* filename, std::map<std::string, std::string>* properties) {
-    static constexpr const char* const kVendorPathPrefixes[4] = {
-        "/vendor",
-        "/odm",
-        "/vendor_dlkm",
-        "/odm_dlkm",
-    };
-
-    const char* context = kInitContext;
-    if (SelinuxGetVendorAndroidVersion() >= __ANDROID_API_P__) {
-        for (const auto& vendor_path_prefix : kVendorPathPrefixes) {
-            if (StartsWith(filename, vendor_path_prefix)) {
-                context = kVendorContext;
-            }
-        }
-    }
-    ...
-}
+```c++
+vendor_property_contexts_.Load("/vendor/etc/selinux/vendor_property_contexts",
+                              /*system_default=*/false);
 ```
 
-This means properties loaded from vendor partition files are set with the vendor
-SELinux context, which has different access rules than the platform (init) context.
+这意味着从供应商分区文件加载的属性会以供应商 SELinux 上下文进行设置，该上下文与平台（init）上下文具有不同的访问规则。
 
-### 6.7.3 Vendor API Level
+### 6.7.3 供应商 API 级别
 
-The `ro.vendor.api_level` property is automatically computed by init to reflect the
-minimum API level the vendor partition must support:
+`ro.vendor.api_level` 属性由 init 自动计算，以反映供应商分区必须支持的最低 API 级别：
 
-```c
-// Source: system/core/init/property_service.cpp
-static void property_initialize_ro_vendor_api_level() {
-    constexpr auto VENDOR_API_LEVEL_PROP = "ro.vendor.api_level";
-
-    if (__system_property_find(VENDOR_API_LEVEL_PROP) != nullptr) {
-        return;  // Already set explicitly in vendor/build.prop
-    }
-
-    const auto board_first_api_level =
-        GetIntProperty("ro.board.first_api_level", __ANDROID_VENDOR_API_MAX__);
-    const bool is_frozen_chipset =
-        board_first_api_level != __ANDROID_VENDOR_API_MAX__;
-
-    // In Android U and earlier ro.board.api_level may be undefined, so fall back
-    // to the first api level.
-    const auto board_api_level =
-        GetIntProperty("ro.board.api_level", board_first_api_level);
-
-    // A frozen chipset may lower ro.vendor.api_level to the board API level, since
-    // the vendor image is frozen and not expected to change anymore.
-    const auto effective_board_api_level =
-        is_frozen_chipset ? board_api_level : __ANDROID_VENDOR_API_MAX__;
-
-    auto product_first_api_level =
-        GetIntProperty("ro.product.first_api_level", __ANDROID_API_FUTURE__);
-    if (product_first_api_level == __ANDROID_API_FUTURE__) {
-        product_first_api_level =
-            GetIntProperty("ro.build.version.sdk", __ANDROID_API_FUTURE__);
-    }
-
-    auto vendor_api_level = std::min(
-        AVendorSupport_getVendorApiLevelOf(product_first_api_level),
-        effective_board_api_level);
-
-    PropertySetNoSocket(VENDOR_API_LEVEL_PROP,
-                         std::to_string(vendor_api_level), &error);
+```c++
+bool is_frozen_chipset = is_fcm_ro_receiver &&
+    property_find("ro.board.first_api_level");
+if (!is_frozen_chipset) {
+    board_api_level = __ANDROID_VENDOR_API_MAX__;
 }
+auto api_level = std::min(AVendorSupport_getVendorApiLevelOf(...),
+                          board_api_level);
 ```
 
-The `is_frozen_chipset` flag is the key subtlety: a chipset that declares
-`ro.board.first_api_level` has a frozen vendor image, so init may pin
-`ro.vendor.api_level` down to the board's API level. A non-frozen chipset instead
-uses `__ANDROID_VENDOR_API_MAX__` as the board contribution, and the final value
-is the minimum of that and the API level derived from the product/SDK side via
-`AVendorSupport_getVendorApiLevelOf()`.
+`is_frozen_chipset` 标志是关键细微之处：声明了 `ro.board.first_api_level` 的芯片组具有冻结的供应商镜像，因此 init 可能会将 `ro.vendor.api_level` 固定到该板卡的 API 级别。而非冻结芯片组则使用 `__ANDROID_VENDOR_API_MAX__` 作为板卡贡献值，最终值是该值与通过 `AVendorSupport_getVendorApiLevelOf()` 从产品/SDK 侧得出的 API 级别中的较小者。
 
-### 6.7.4 Cross-Partition Property Access Rules
+### 6.7.4 跨分区属性访问规则
 
-The `sysprop_library` build system enforces access rules based on ownership and
-installation partition:
+`sysprop_library` 构建系统根据所有权和安装分区强制实施访问规则：
 
 ```mermaid
-graph LR
-    subgraph "Property Owner"
-        PO_PLATFORM["Platform"]
-        PO_VENDOR["Vendor"]
-        PO_ODM["Odm"]
+flowchart TD
+    subgraph Platform
+        P[Platform-owned sysprop]
     end
-
-    subgraph "Consumer Partition"
-        CP_SYSTEM["system / system_ext"]
-        CP_VENDOR["vendor / odm"]
-        CP_PRODUCT["product"]
+    subgraph Vendor
+        V[Vendor-owned sysprop]
     end
-
-    PO_PLATFORM -->|"Public scope"| CP_SYSTEM
-    PO_PLATFORM -->|"Public scope"| CP_VENDOR
-    PO_PLATFORM -->|"Public scope"| CP_PRODUCT
-
-    PO_VENDOR -->|"Internal scope"| CP_VENDOR
-    PO_VENDOR -.->|"DENIED"| CP_SYSTEM
-    PO_VENDOR -->|"Public scope"| CP_PRODUCT
-
-    PO_ODM -->|"Internal scope"| CP_VENDOR
-    PO_ODM -.->|"DENIED"| CP_SYSTEM
-    PO_ODM -.->|"DENIED"| CP_PRODUCT
-
-    style PO_PLATFORM fill:#00b894,color:#fff
-    style PO_VENDOR fill:#e17055,color:#fff
-    style PO_ODM fill:#d63031,color:#fff
+    subgraph ODM
+        O[ODM-owned sysprop]
+    end
+    subgraph Product
+        Pr[Product partition]
+    end
+    P -->|Public scope| V
+    P -->|Public scope| O
+    P -->|Public scope| Pr
+    V -->|Internal only| Vendor
+    O -->|Internal only| ODM
+    Pr -.->|Always Public scope| Platform
 ```
 
-Key rules:
+关键规则：
 
-- **Platform-owned** properties can be read by all partitions using the `Public`
-  scope.
-- **Vendor-owned** properties cannot be accessed from the system partition.
-- **ODM-owned** properties can only be accessed from vendor/ODM partitions.
-- The **Product** partition always uses `Public` scope, as it cannot own properties.
+- **平台拥有的**属性可使用 `Public` 作用域被所有分区读取。
+- **供应商拥有的**属性不能从系统分区访问。
+- **ODM 拥有的**属性只能从供应商/ODM 分区访问。
+- **Product（产品）**分区始终使用 `Public` 作用域，因为它不能拥有属性。
 
-### 6.7.5 The ODM and Vendor DLKM Partitions
+### 6.7.5 ODM 与供应商 DLKM 分区
 
-ODM (Original Design Manufacturer) and DLKM (Dynamic Loadable Kernel Modules)
-partitions have their own build.prop files loaded by the property service. The
-loading order ensures that ODM properties override vendor properties:
+ODM（原始设计制造商）和 DLKM（可动态加载的内核模块）分区拥有各自的 build.prop 文件，由属性服务加载。加载顺序确保 ODM 属性会覆盖供应商属性：
 
-```
-vendor/default.prop       -> loaded first
-vendor/build.prop         -> overrides vendor/default.prop
-vendor_dlkm/etc/build.prop
-odm_dlkm/etc/build.prop
-odm/etc/build.prop        -> overrides all vendor properties
+```c++
+auto override = std::make_shared<PropertyInfos>(odm_properties);
+auto source = std::make_shared<PropertyInfos>(vendor_dlkm_properties);
+source->Append(std::move(override));
 ```
 
-This hierarchy allows an ODM to customize vendor properties without modifying the
-vendor partition.
+这种层级结构允许 ODM 在不修改供应商分区的情况下自定义供应商属性。
+## 6.8 启动属性（Boot Properties）
 
----
+### 6.8.1 编译属性（Build Properties，ro.build.*）
 
-## 6.8 Boot Properties
+编译属性由编译系统在编译时设置，并嵌入在 `build.prop` 文件中。它们描述编译配置：
 
-### 6.8.1 Build Properties (ro.build.*)
-
-Build properties are set at build time by the build system and embedded in
-`build.prop` files. They describe the build configuration:
-
-| Property | Description | Example |
+| 属性 | 描述 | 示例 |
 |----------|-------------|---------|
-| `ro.build.display.id` | Display string for build | `UP1A.231005.007` |
-| `ro.build.version.incremental` | Incremental build number | `10817346` |
-| `ro.build.version.sdk` | SDK API level | `34` |
-| `ro.build.version.release` | User-visible version | `14` |
-| `ro.build.version.security_patch` | Security patch date | `2023-10-05` |
-| `ro.build.type` | Build type | `user` / `userdebug` / `eng` |
-| `ro.build.tags` | Build tags | `release-keys` / `dev-keys` |
-| `ro.build.fingerprint` | Composite fingerprint | (derived) |
-| `ro.build.id` | Build ID | `UP1A.231005.007` |
+| `ro.build.display.id` | 编译的显示字符串 | `UP1A.231005.007` |
+| `ro.build.version.incremental` | 增量编译编号 | `10817346` |
+| `ro.build.version.sdk` | SDK API 级别 | `34` |
+| `ro.build.version.release` | 用户可见版本 | `14` |
+| `ro.build.version.security_patch` | 安全补丁日期 | `2023-10-05` |
+| `ro.build.type` | 编译类型 | `user` / `userdebug` / `eng` |
+| `ro.build.tags` | 编译标签 | `release-keys` / `dev-keys` |
+| `ro.build.fingerprint` | 组合指纹 | (派生得出) |
+| `ro.build.id` | 编译 ID | `UP1A.231005.007` |
 
-### 6.8.2 Build Fingerprint Derivation
+### 6.8.2 编译指纹派生（Build Fingerprint Derivation）
 
-The build fingerprint is automatically derived if not explicitly set:
+如果未显式设置，编译指纹会自动派生：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -2661,14 +2347,12 @@ static void property_derive_build_fingerprint() {
 }
 ```
 
-The resulting fingerprint looks like:
+最终生成的指纹类似：
 `google/raven/raven:14/UP1A.231005.007/10817346:userdebug/dev-keys`
 
-### 6.8.3 Product Properties (ro.product.*)
+### 6.8.3 产品属性（Product Properties，ro.product.*）
 
-Product properties describe the device identity. They follow a partition-specific
-derivation system where each partition can define its own values, and a priority
-order determines which value wins:
+产品属性描述设备标识。它们遵循一套分区专有派生体系：每个分区可以定义自己的值，并由优先级顺序决定最终生效的值：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -2701,7 +2385,7 @@ static void property_initialize_ro_product_props() {
 }
 ```
 
-The derivation chain for `ro.product.model`:
+`ro.product.model` 的派生链：
 
 ```mermaid
 graph LR
@@ -2714,26 +2398,25 @@ graph LR
     style RESULT fill:#00b894,color:#fff
 ```
 
-### 6.8.4 Hardware Properties (ro.hardware.*)
+### 6.8.4 硬件属性（Hardware Properties，ro.hardware.*）
 
-Hardware properties describe the physical hardware platform:
+硬件属性描述物理硬件平台：
 
-| Property | Source | Description |
+| 属性 | 来源 | 描述 |
 |----------|--------|-------------|
-| `ro.hardware` | Kernel cmdline / DT | Hardware platform name |
-| `ro.boot.hardware` | Kernel cmdline | Boot hardware identifier |
-| `ro.hardware.chipname` | Vendor build.prop | SoC chip name |
-| `ro.boot.hardware.cpu.pagesize` | Derived at boot | CPU page size |
+| `ro.hardware` | 内核命令行 / DT | 硬件平台名称 |
+| `ro.boot.hardware` | 内核命令行 | 启动硬件标识符 |
+| `ro.hardware.chipname` | 供应商 build.prop | SoC 芯片名称 |
+| `ro.boot.hardware.cpu.pagesize` | 启动时派生 | CPU 页面大小 |
 
-The hardware property is typically set from the kernel command line and then
-propagated:
+硬件属性通常来自内核命令行，然后被传播：
 
 ```c
 // From ExportKernelBootProps():
 { "ro.boot.hardware", "ro.hardware", "unknown" }
 ```
 
-The CPU page size property is derived automatically:
+CPU 页面大小属性是自动派生的：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -2745,22 +2428,22 @@ void PropertyLoadDerivedDefaults() {
 }
 ```
 
-### 6.8.5 Boot Mode Properties (ro.boot.*)
+### 6.8.5 启动模式属性（Boot Mode Properties，ro.boot.*）
 
-These properties come from the kernel command line (`androidboot.*`) and bootconfig:
+这些属性来自内核命令行（`androidboot.*`）和启动配置（bootconfig）：
 
-| Property | Description |
+| 属性 | 描述 |
 |----------|-------------|
-| `ro.boot.serialno` | Device serial number |
-| `ro.boot.mode` | Boot mode (normal, charger, recovery) |
-| `ro.boot.baseband` | Baseband version |
-| `ro.boot.bootloader` | Bootloader version |
-| `ro.boot.hardware` | Hardware identifier |
-| `ro.boot.revision` | Hardware revision |
-| `ro.boot.slot_suffix` | A/B slot suffix (_a or _b) |
-| `ro.boot.verifiedbootstate` | Verified boot state (green/yellow/orange) |
+| `ro.boot.serialno` | 设备序列号 |
+| `ro.boot.mode` | 启动模式（正常、充电、恢复） |
+| `ro.boot.baseband` | 基带版本 |
+| `ro.boot.bootloader` | 引导加载程序版本 |
+| `ro.boot.hardware` | 硬件标识符 |
+| `ro.boot.revision` | 硬件修订版 |
+| `ro.boot.slot_suffix` | A/B 槽位后缀（_a 或 _b） |
+| `ro.boot.verifiedbootstate` | 验证启动状态（green/yellow/orange） |
 
-The kernel command line to property mapping:
+内核命令行到属性的映射：
 
 ```
 Kernel cmdline:  androidboot.serialno=ABC123
@@ -2770,10 +2453,9 @@ Bootconfig:      androidboot.hardware=tensor
     -> Property:  ro.boot.hardware=tensor
 ```
 
-### 6.8.6 CPU ABI List Properties
+### 6.8.6 CPU ABI 列表属性
 
-The CPU ABI list properties determine which instruction set architectures the device
-supports:
+CPU ABI 列表属性决定设备支持的指令集架构：
 
 ```c
 // Source: system/core/init/property_service.cpp
@@ -2806,13 +2488,13 @@ static void property_initialize_ro_cpu_abilist() {
 }
 ```
 
-Typical values:
+典型值：
 
 - `ro.product.cpu.abilist` = `arm64-v8a,armeabi-v7a,armeabi`
 - `ro.product.cpu.abilist64` = `arm64-v8a`
 - `ro.product.cpu.abilist32` = `armeabi-v7a,armeabi`
 
-### 6.8.7 Complete Boot Property Loading Timeline
+### 6.8.7 完整的启动属性加载时间线
 
 ```mermaid
 sequenceDiagram
@@ -2865,143 +2547,61 @@ sequenceDiagram
 ```
 
 ---
+## 6.9 Android 17 属性变更
 
-## 6.9 Android 17 Property Changes
+属性机制已十分成熟，因此 Android 17 的改动更多是打磨而非重新设计。它们集中在两个领域：init/SELinux 写入路径和 Soong `sysprop_library` 构建机制。本节将前文已融入上下文的差异点汇总在一起，并标注其来源，使本章同时可作为从 16 到 17 的升级清单。
 
-The property mechanism is mature, so Android 17's changes are refinements rather
-than redesigns. They cluster in two areas: the init/SELinux write path and the
-Soong `sysprop_library` build machinery. This section consolidates the deltas that
-the earlier sections wove into context, with their source anchors, so the chapter
-doubles as a 16-to-17 checklist.
+### 6.9.1 sysprop_library 移除 API 文本文件检查
 
-### 6.9.1 sysprop_library Drops the API Text-File Check
+最重大的变更移除了 `sysprop_library` 的 API 快照文件。在 Android 17 之前，每个模块都会检入 `api/<name>-current.txt` 和 `api/<name>-latest.txt`，Soong 会在每次构建时从 `.sysprop` 源文件中导出 API 并与这两个文件进行比较。Android 17 从 `system/libsysprop` 中删除了这些文件（树中已无残留），并从 `build/soong/sysprop/sysprop_library.go` 中剥离了导出与比较逻辑；该模块的 `GenerateAndroidBuildActions()` 现在仅验证源文件扩展名。一个 sysprop 库暴露的稳定接口由每个属性的 `scope` 和跨分区 `property_owner` 规则管控，而不再依赖检入的 API 文件。第 6.6.8 节详细介绍了新的代码路径。
 
-The largest change is the removal of the `sysprop_library` API snapshot files.
-Before 17, every module checked in `api/<name>-current.txt` and
-`api/<name>-latest.txt`, and Soong dumped the API from the `.sysprop` sources and
-compared against both on every build. Android 17 deleted those files from
-`system/libsysprop` (none remain in the tree) and stripped the dump-and-compare
-logic out of `build/soong/sysprop/sysprop_library.go`; the module's
-`GenerateAndroidBuildActions()` now only validates source extensions. The stable
-surface a sysprop library exposes is governed by per-property `scope` and the
-`property_owner` cross-partition rules instead of a checked-in API file. Section
-6.6.8 walks the new code path.
+### 6.9.2 .sysprop 模式中的默认值和旧版名称
 
-### 6.9.2 Default Values and Legacy Names in .sysprop Schemas
+`system/tools/sysprop/sysprop.proto` 中的 `.sysprop` 模式新增了 `default_value` 字段（字段编号 10）。当设置该字段后，生成的 Java/C++/Rust getter 会返回一个具体值而非 `Optional`，并在属性未设置时代入声明的默认值，从而省去每个调用方的 `orElse(...)` 样板代码。与之配套的是 `legacy_prop_name`（字段编号 9），它允许一个已重命名的属性回退到旧的键名。两者都由 `JavaGen.cpp`、`CppGen.cpp` 和 `RustGen.cpp` 生成，并由 `system/tools/sysprop/Common.cpp` 中的 `SetDefaultValues()` 注入默认值。第 6.6.10 节展示了生成的代码。
 
-The `.sysprop` schema in `system/tools/sysprop/sysprop.proto` gained a
-`default_value` field (field 10). When set, the generated Java/C++/Rust getter
-returns a concrete value rather than an `Optional` and substitutes the declared
-default when the property is unset, removing per-caller `orElse(...)` boilerplate.
-This pairs with `legacy_prop_name` (field 9), which lets a renamed property fall
-back to its old key. Both are generated by `JavaGen.cpp`, `CppGen.cpp`, and
-`RustGen.cpp` and seeded by `SetDefaultValues()` in
-`system/tools/sysprop/Common.cpp`. Section 6.6.10 shows the generated code.
+### 6.9.3 写入时信息更丰富的 SELinux 拒绝记录
 
-### 6.9.3 More Informative SELinux Denials on Writes
+`system/core/init/property_service.cpp` 中的 `CheckPermissions()` 现在会在 `property_service { set }` 检查失败时，在返回的错误字符串中嵌入源和目标 SELinux 上下文（“init: enhance SELinux denial error message for set property service”）。由于内核的 AVC 拒绝日志可能因审计限速而被丢弃，让 init 自行报告 `source_context=...` / `target_context=...` 使得属性设置失败更容易定位。同一函数也通过 `CheckControlPropertyPerms()` 显式处理 `ctl.` 权限，该函数同时检查旧式 `ctl.<service>` 和新式 `ctl.<action>$<service>` 形式。第 6.3.3 和 6.3.5 节介绍了写入路径的检查。
 
-`CheckPermissions()` in `system/core/init/property_service.cpp` now embeds the
-source and target SELinux contexts in the error string it returns when a
-`property_service { set }` check fails ("init: enhance SELinux denial error
-message for set property service"). Because the kernel's AVC denial log can be
-dropped by the audit ratelimiter, having init itself report
-`source_context=...` / `target_context=...` makes property-set failures far
-easier to triage. The same function also makes its `ctl.` permission handling
-explicit through `CheckControlPropertyPerms()`, which checks both the legacy
-`ctl.<service>` form and the newer `ctl.<action>$<service>` form. Sections 6.3.3
-and 6.3.5 cover the write-path checks.
+### 6.9.4 加载文件时的属性展开，以及冻结芯片的 api_level
 
-### 6.9.4 Property Expansion When Loading Files, and a Frozen-Chipset api_level
-
-Two smaller init refinements round out the set. First,
-`load_properties_from_file()` now runs `ExpandProps()` on both `import` filenames
-and property values it reads from a file, so `${ro.foo}`-style references in a
-`build.prop` are resolved as the file is loaded:
+两个较小的 init 改良完善了整体改动。首先，`load_properties_from_file()` 现在会对从文件读取的 `import` 文件名和属性值都执行 `ExpandProps()`，因此 `build.prop` 中的 `${ro.foo}` 式引用会在文件加载时被解析：
 
 ```c
 // Source: system/core/init/property_service.cpp, load_properties_from_file()
 auto expanded_value = ExpandProps(value);
 ```
 
-Second, `property_initialize_ro_vendor_api_level()` gained the
-`is_frozen_chipset` logic described in Section 6.7.3: a chipset that declares
-`ro.board.first_api_level` is treated as frozen and may lower
-`ro.vendor.api_level` to the board API level, instead of always contributing
-`__ANDROID_VENDOR_API_MAX__`.
+其次，`property_initialize_ro_vendor_api_level()` 加入了第 6.7.3 节描述的 `is_frozen_chipset` 逻辑：声明了 `ro.board.first_api_level` 的芯片被视为已冻结，并可将 `ro.vendor.api_level` 降低至板的 API 等级，而不再始终贡献 `__ANDROID_VENDOR_API_MAX__`。
 
-### 6.9.5 aconfig Versus sysprop: When to Use Which
+### 6.9.5 aconfig 与 sysprop：何时使用哪个
 
-A recurring 17-era question is when to reach for a system property versus an
-aconfig flag (Chapter 3). They solve different problems and the boundary matters
-for new code:
+Android 17 时期一个反复出现的问题是：何时该使用系统属性（system property），何时该使用 aconfig 标志（aconfig flag）（第 3 章）。它们解决不同的问题，对于新代码而言边界很重要：
 
-- **System properties / `sysprop_library`** are a runtime, device-wide key-value
-  store. Values can be read and (for mutable namespaces) written at runtime,
-  persisted across reboots (`persist.*`), set by the bootloader (`ro.boot.*`), and
-  partitioned by SELinux context and Treble ownership. Use them for device
-  configuration, build identity, runtime state, and vendor/HAL tunables -- things
-  that vary per device or per boot.
-- **aconfig flags** are build-time-declared feature flags with a generated, typed
-  accessor and a release-train rollout model. They gate whether a code path is
-  *compiled-in-and-enabled* for a given build, and are read through generated
-  `*_flags` libraries, not through `SystemProperties`. Use them to land a feature
-  behind a flag and flip it on a schedule.
+- **System properties / `sysprop_library`** 是一个运行时、设备全局的键值存储。值可以在运行时读取和（对于可变命名空间）写入，可以跨重启持久化（`persist.*`），可由引导加载程序设置（`ro.boot.*`），并按 SELinux 上下文和 Treble 所有权进行分区。将它们用于设备配置、构建标识、运行时状态以及厂商/HAL 可调参数——即那些因设备或因启动而异的内容。
+- **aconfig flags** 是构建时声明的功能标志，带有生成的、类型化的访问器和发布版本滚动模型。它们控制某个代码路径在特定构建中是否*编译并启用*，并通过生成的 `*_flags` 库读取，而不通过 `SystemProperties`。将它们用于将某项功能置于标志之后并按计划逐步开启。
 
-In practice a `sysprop_library` answers "what is this device configured to do
-right now," while aconfig answers "is this feature turned on for this build."
-Android 17 continues to migrate one-off boolean `ro.*`/`persist.*` debug toggles
-toward aconfig where the goal is feature gating, while leaving genuine device
-configuration on the property store. The two are complementary, not
-interchangeable.
+实践中，`sysprop_library` 回答的是“此设备当前被配置要做什么”，而 aconfig 回答的是“此功能在此构建中是否已开启”。Android 17 继续将一次性布尔型 `ro.*`/`persist.*` 调试开关迁移到 aconfig，以实现功能门控，同时将真正的设备配置保留在属性存储上。两者是互补关系，而非互相替代。
+## 6.10 Rust 系统属性 API：librustutils
 
----
+Java `SystemProperties` 类（第 6.5 节）和 bionic C 入口点（第 6.1 节）并不是属性存储（property store）仅有的“一等公民”客户端。Android 现在包含越来越多用 Rust 编写的平台组件——keystore2、Rust zygote、init 的部分模块、KeyMint HAL、eBPF 加载器——这些组件不直接链接 bionic 的 C API。它们通过一个位于 `system/librustutils/` 目录下的小型 Rust 库（crate）——`librustutils`——来读取、写入和监听属性。这个库是本章介绍的 C 和 Java API 在 Rust 侧的补充，值得深入理解，因为它是 Rust 平台代码访问属性存储的**唯一**方式。
 
-## 6.10 The Rust System-Properties API: librustutils
+### 6.10.1 这个 Crate 是什么
 
-The Java `SystemProperties` class (Section 6.5) and the bionic C entry points
-(Section 6.1) are not the only first-class clients of the property store.
-Android now ships a growing tier of platform components written in Rust --
-keystore2, the Rust zygote, parts of init, the KeyMint HAL, the eBPF loader --
-and those components do not link against bionic's C API directly. They read,
-write, and watch properties through a small Rust crate, `librustutils`, living
-at `system/librustutils/`. It is the Rust-side complement to the C and Java
-APIs this chapter has covered, and it is worth understanding because it is *the*
-way Rust platform code touches the property store.
+`librustutils` 是一个大约 1750 行的 Rust crate，它为少量 bionic 设施提供了安全封装（safe wrapper）；如果没有这些封装，Rust 组件就只能通过原始的 FFI（外部函数接口）来调用它们。其模块映射在 `system/librustutils/rustutils/src/lib.rs` 和 `system/librustutils/rustutils/src/android.rs` 中声明：
 
-### 6.10.1 What the Crate Is
+- `system_properties`——基于 bionic 系统属性的安全读取/设置/等待操作，外加一个 `PropertyWatcher` 类型。这是本章关注的部分。
+- `sockets`——`android_get_control_socket()`，返回一个代表 init 所创建并命名的 Unix 域套接字的 `OwnedFd`（第 4 章的套接字传递机制）。
+- `inherited_fd`——为跨 `exec` 继承的文件描述符提供安全的 `OwnedFd` 所有权管理。
+- 更小的辅助模块：`process`、`rootdev`、`users` 以及 `log` 模块。
 
-`librustutils` is a roughly 1.75K-line Rust crate of safe wrappers over a
-handful of bionic facilities that Rust components would otherwise have to call
-through raw FFI. Its module map is declared in
-`system/librustutils/rustutils/src/lib.rs` and
-`system/librustutils/rustutils/src/android.rs`:
+该 crate 在 `system/librustutils/rustutils/Android.bp` 中被构建为 `librustutils`。系统属性模块通过一个自动生成的 bindgen 封装 `libsystem_properties_bindgen` 来对接 bionic，该封装的允许列表（在同一个 `Android.bp` 文件中）精确固定了该 crate 所需的五个 bionic 符号：`__system_property_find`、`__system_property_foreach`、`__system_property_read_callback`、`__system_property_set` 和 `__system_property_wait`。下面的每一次调用，在安全的 Rust 外观之下，都是这些 bionic 调用之一——即本章前面描述的共享内存读取路径和属性服务写入路径，并没有增加任何新的 IPC 机制。
 
-- `system_properties` -- safe get/set/wait over bionic system properties, plus a
-  `PropertyWatcher` type. This is the part that concerns this chapter.
-- `sockets` -- `android_get_control_socket()`, returning an `OwnedFd` for a Unix
-  domain socket that init created and named (Chapter 4's socket-passing
-  mechanism).
-- `inherited_fd` -- safe `OwnedFd` ownership for file descriptors inherited
-  across `exec`.
-- smaller helpers: `process`, `rootdev`, `users`, and a `log` module.
+### 6.10.2 读取、写入与遍历
 
-The crate is built as `librustutils` in
-`system/librustutils/rustutils/Android.bp`. The system-properties module reaches
-bionic through an auto-generated bindgen wrapper, `libsystem_properties_bindgen`,
-whose allowlist (in the same `Android.bp`) pins exactly the five bionic symbols
-the crate needs: `__system_property_find`, `__system_property_foreach`,
-`__system_property_read_callback`, `__system_property_set`, and
-`__system_property_wait`. Every call below is, underneath the safe Rust surface,
-one of those bionic calls -- the same shared-memory read path and
-property-service write path described earlier in this chapter, with no new IPC
-mechanism of its own.
+`system/librustutils/rustutils/src/android/system_properties.rs` 中的自由函数覆盖了常见场景，调用者完全无需接触指针：
 
-### 6.10.2 Reading, Writing, and Iterating
-
-The free functions in
-`system/librustutils/rustutils/src/android/system_properties.rs` cover the common
-cases without the caller ever touching a pointer:
-
+```rust
 ```rust
 // Source: system/librustutils/rustutils/src/android/system_properties.rs
 
@@ -3018,29 +2618,17 @@ pub fn write(name: &str, value: &str) -> Result<()>;
 /// Iterates the properties the current process is allowed to access.
 pub fn foreach<F>(mut f: F) -> Result<()> where F: FnMut(&str, &str);
 ```
+```
 
-`read()` and `read_bool()` reflect the same boolean-parsing vocabulary that the
-Java `getBoolean()` accepts (Section 6.5.2). `write()` returns
-`PropertyWatcherError::SetPropertyFailed` when `__system_property_set` returns
-`-1`, which is how a Rust caller observes an SELinux denial or a write-once
-violation surfaced by the property service (Section 6.3.3). `foreach()` returns
-`PropertyWatcherError::Uninitialized` if the property area has not been set up.
+`read()` 和 `read_bool()` 反映了与 Java `getBoolean()`（第 6.5.2 节）接受的相同的布尔解析词汇。当 `__system_property_set` 返回 `-1` 时，`write()` 返回 `PropertyWatcherError::SetPropertyFailed`，Rust 调用者通过这种方式观察到 SELinux 拒绝或属性服务上报的单次写入违规（第 6.3.3 节）。如果属性区域尚未建立，`foreach()` 会返回 `PropertyWatcherError::Uninitialized`。
 
-Errors are a typed `enum`, `PropertyWatcherError`, defined in
-`system/librustutils/rustutils/src/android/system_properties/error.rs`, with
-variants for an absent property, an uninitialized area, a wait timeout, a NUL
-byte in a name or value, and a non-UTF-8 value -- so failures that the C API
-reports as a bare `-1` become matchable Rust values.
+错误被定义为一个带类型的枚举 `PropertyWatcherError`，位于 `system/librustutils/rustutils/src/android/system_properties/error.rs`，包含以下变体：属性缺失、区域未初始化、等待超时、名称或值中包含空字节、以及非 UTF-8 的值——这样 C API 中一个赤裸的 `-1` 便成为可匹配的 Rust 值。
 
-### 6.10.3 PropertyWatcher: Observing Changes
+### 6.10.3 PropertyWatcher：监听变化
 
-The most distinctive type is `PropertyWatcher`. The C API exposes
-`__system_property_wait`, which blocks on a futex until a property's serial
-number changes (the wait-free protocol of Section 6.1.6 is what bumps that
-serial). `PropertyWatcher` wraps that loop in a safe, serial-tracking object so
-Rust code can wait for a property to appear, change, or reach a specific value
-without races:
+最具特色的类型是 `PropertyWatcher`。C API 暴露了 `__system_property_wait`，它会阻塞在一个 futex 上，直到某个属性的序列号发生变化（第 6.1.6 节的无等待协议就是推动该序列号更新的机制）。`PropertyWatcher` 将这一循环封装在一个安全、可追踪序列号的对象中，这样 Rust 代码就能无竞态地等待某个属性出现、改变或达到特定值：
 
+```rust
 ```rust
 // Source: system/librustutils/rustutils/src/android/system_properties.rs
 pub struct PropertyWatcher {
@@ -3061,52 +2649,22 @@ impl PropertyWatcher {
                           timeout: Option<Duration>) -> Result<()>;
 }
 ```
+```
 
-Internally, `wait()` records the serial number of the last change it saw and
-passes it back into `__system_property_wait`, so a change that happens between
-two waits is not missed. If the watched property does not yet exist, the watcher
-first waits on the *global* serial (a null `prop_info`) until the property is
-created, then switches to watching that property's own serial. This is exactly
-how keystore2 blocks on boot milestones -- for instance
-`PropertyWatcher::new("sys.boot_completed")` and a watcher on
-`keystore.boot_level` in `system/security/keystore2/src/globals.rs` and
-`system/security/keystore2/src/super_key.rs`.
+内部实现上，`wait()` 会记录上次观察到的变化的序列号，并将其传回 `__system_property_wait`，因此两次等待之间发生的变化不会被遗漏。如果被监听的属性尚不存在，观察者会先等待**全局**序列号（传入空的 `prop_info` 指针），直到该属性被创建，然后再切换到监听该属性自身的序列号。这也是 keystore2 阻塞等待引导里程碑的精确方式——例如在 `system/security/keystore2/src/globals.rs` 和 `system/security/keystore2/src/super_key.rs` 中对 `PropertyWatcher::new("sys.boot_completed")` 以及 `keystore.boot_level` 的观察。
 
-### 6.10.4 Where It Fits and Who Uses It
+### 6.10.4 它的定位与使用者
 
-Two things make `librustutils` the natural Rust counterpart to the APIs earlier
-in this chapter. First, it is broadly depended on: about 87 build modules across
-the tree list `librustutils` in their `Android.bp`, including
-`system/security/keystore2/Android.bp`, the Rust zygote in
-`system/zygote/zygote/Android.bp`, the KeyMint HAL in
-`system/keymint/hal/Android.bp`, and the eBPF loader in
-`system/bpf/loader/Android.bp`. Second, it is the runtime that the Soong
-`sysprop_library` generator targets for Rust. The `parsers_formatters` module in
-`system/librustutils/rustutils/src/android/system_properties/parsers_formatters.rs`
-is documented as "should only be used in the system properties generated code,"
-and the `SysPropError` enum in the crate's `error.rs` is what the generated Rust
-accessors return -- the same `.sysprop`-driven `RustGen.cpp` path described in
-Section 6.6. So a typed `sysprop_library` accessor used from Rust ultimately
-reads and writes through this crate, just as the Java accessor goes through
-`android.os.SystemProperties`.
+有两点使 `librustutils` 成为本章前面介绍的那些 API 的天然 Rust 对应物。第一，它被广泛依赖：整个源码树中约有 87 个构建模块在其 `Android.bp` 中列出了 `librustutils`，包括 `system/security/keystore2/Android.bp`、Rust zygote（`system/zygote/zygote/Android.bp`）、KeyMint HAL（`system/keymint/hal/Android.bp`）以及 eBPF 加载器（`system/bpf/loader/Android.bp`）。第二，它是 Soong 构建系统中 `sysprop_library` 生成器针对 Rust 的目标运行时。`system/librustutils/rustutils/src/android/system_properties/parsers_formatters.rs` 中的 `parsers_formatters` 模块被文档标注为“只应当用于系统属性生成的代码”，而该 crate 的 `error.rs` 中的 `SysPropError` 枚举正是生成的 Rust 访问器（accessor）所返回的错误类型——这条生成路径与第 6.6 节描述的基于 `.sysprop` 驱动的 `RustGen.cpp` 相同。因此，在 Rust 中使用带类型的 `sysprop_library` 访问器时，最终也是通过这个 crate 进行读取和写入，就像 Java 访问器通过 `android.os.SystemProperties` 进行操作一样。
 
-The takeaway: when a Rust component on the platform needs a property, it does
-not reinvent the socket protocol or the shared-memory read. It calls
-`rustutils::system_properties::{read, write, read_bool, foreach}` or constructs
-a `PropertyWatcher`, and the crate funnels that down to the very same bionic
-primitives and property-service path that the C and Java APIs use.
+关键要点：当平台上的 Rust 组件需要一个属性时，它并不会重新实现套接字协议或共享内存读取。它只需调用 `rustutils::system_properties::{read, write, read_bool, foreach}` 或构造一个 `PropertyWatcher`，而该 crate 会将这些调用向下传递到与 C 和 Java API 所使用的完全相同的 bionic 原语和属性服务路径。
+## 6.11 动手试试：探索系统属性
 
----
+本节提供一系列动手练习，帮助理解系统属性机制。所有练习假设您有一个通过 `adb` 连接的设备或模拟器，并运行 `userdebug` 或 `eng` 构建。
 
-## 6.11 Try It: Exploring System Properties
+### 6.11.1 练习：列出与检查属性
 
-This section provides hands-on exercises for understanding the system properties
-mechanism. All exercises assume you have an `adb`-connected device or emulator
-running a `userdebug` or `eng` build.
-
-### 6.11.1 Exercise: Listing and Inspecting Properties
-
-**List all properties:**
+**列出所有属性：**
 
 ```bash
 # List all properties (typically 800-1200 on a real device)
@@ -3119,7 +2677,7 @@ adb shell getprop | grep "^\[ro\."
 adb shell getprop | grep "^\[persist\."
 ```
 
-**Read specific properties:**
+**读取特定属性：**
 
 ```bash
 # Build fingerprint
@@ -3138,7 +2696,7 @@ adb shell getprop ro.bootmode
 adb shell getprop ro.debuggable
 ```
 
-**Inspect the property area files:**
+**检查属性区域文件（property area files）：**
 
 ```bash
 # List the property area files
@@ -3151,9 +2709,9 @@ adb shell ls -la /dev/__properties__/property_info
 adb shell ls /dev/__properties__/ | wc -l
 ```
 
-### 6.11.2 Exercise: Setting and Observing Properties
+### 6.11.2 练习：设置与观察属性
 
-**Set a debug property:**
+**设置一个调试属性：**
 
 ```bash
 # Set a debug property (allowed for shell user on userdebug builds)
@@ -3174,7 +2732,7 @@ adb shell getprop persist.mytest.value
 # Output: survives reboot
 ```
 
-**Observe the read-only constraint:**
+**观察只读约束：**
 
 ```bash
 # Try to change a read-only property (will fail)
@@ -3185,9 +2743,9 @@ adb shell setprop ro.build.type "eng"
 adb shell getprop ro.build.type
 ```
 
-### 6.11.3 Exercise: Watching Property Changes
+### 6.11.3 练习：监听属性变化
 
-**Use waitforprop to wait for a property:**
+**使用 waitforprop 等待属性：**
 
 ```bash
 # In one terminal, wait for a property to change
@@ -3203,7 +2761,7 @@ adb shell "
 adb shell setprop debug.mytest.signal go
 ```
 
-**Monitor all property changes with watchprops:**
+**使用 watchprops 监听所有属性变化：**
 
 ```bash
 # Start watching (this tool blocks and prints changes as they happen)
@@ -3211,9 +2769,9 @@ adb shell watchprops
 # Now set any property in another terminal to see it reported
 ```
 
-### 6.11.4 Exercise: Examining Property Contexts
+### 6.11.4 练习：检查属性上下文
 
-**View the property_contexts files:**
+**查看 property_contexts 文件：**
 
 ```bash
 # Platform property contexts
@@ -3226,7 +2784,7 @@ adb shell cat /vendor/etc/selinux/vendor_property_contexts | head -20
 adb shell getprop -Z debug.test.value
 ```
 
-**Test SELinux enforcement:**
+**测试 SELinux 强制访问控制：**
 
 ```bash
 # Check what your shell's SELinux context is
@@ -3240,9 +2798,9 @@ adb shell setprop ro.boot.serialno "fake"
 adb shell dmesg | grep "avc.*property_service"
 ```
 
-### 6.11.5 Exercise: Persistent Property Storage
+### 6.11.5 练习：持久化属性存储
 
-**Examine the persistent property file:**
+**检查持久化属性文件：**
 
 ```bash
 # Check the persistent properties file
@@ -3253,7 +2811,7 @@ adb shell ls -la /data/property/
 adb shell xxd /data/property/persistent_properties | head -20
 ```
 
-**Track persistent property writes:**
+**跟踪持久化属性的写入：**
 
 ```bash
 # Set a persistent property and observe the file update
@@ -3265,9 +2823,9 @@ adb shell "
 # The file size and modification time should change
 ```
 
-### 6.11.6 Exercise: Property Derivation Chain
+### 6.11.6 练习：属性推导链
 
-**Trace product property derivation:**
+**追踪产品属性推导：**
 
 ```bash
 # See where ro.product.model comes from
@@ -3282,7 +2840,7 @@ echo "Final:      $(adb shell getprop ro.product.model)"
 echo "Source order: $(adb shell getprop ro.product.property_source_order)"
 ```
 
-**Inspect build fingerprint components:**
+**检查构建指纹组件：**
 
 ```bash
 echo "Brand:   $(adb shell getprop ro.product.brand)"
@@ -3297,9 +2855,9 @@ echo ""
 echo "Fingerprint: $(adb shell getprop ro.build.fingerprint)"
 ```
 
-### 6.11.7 Exercise: Service Control via Properties
+### 6.11.7 练习：通过属性控制服务
 
-**Use ctl.* properties to control services:**
+**使用 ctl.* 属性控制服务：**
 
 ```bash
 # List running services
@@ -3321,11 +2879,11 @@ adb shell "
 "
 ```
 
-### 6.11.8 Exercise: Building a sysprop_library
+### 6.11.8 练习：构建 sysprop 库
 
-**Create a minimal sysprop_library:**
+**创建一个最小的 sysprop_library：**
 
-Create a `.sysprop` file:
+创建一个 `.sysprop` 文件：
 
 ```protobuf
 # my_module/MyAppProperties.sysprop
@@ -3349,7 +2907,7 @@ prop {
 }
 ```
 
-Create the `Android.bp`:
+创建 `Android.bp`：
 
 ```json
 sysprop_library {
@@ -3359,7 +2917,7 @@ sysprop_library {
 }
 ```
 
-After building, the generated library provides type-safe access:
+构建后，生成的库提供类型安全的访问：
 
 ```java
 // Generated Java usage
@@ -3380,9 +2938,9 @@ MyAppProperties.debug_enabled(true);
 MyAppProperties.max_connections(20);
 ```
 
-### 6.11.9 Exercise: Measuring Property Read Performance
+### 6.11.9 练习：衡量属性读取性能
 
-**Benchmark property reads:**
+**基准测试属性读取：**
 
 ```bash
 # Time 10000 property reads
@@ -3398,14 +2956,11 @@ adb shell "
 "
 ```
 
-Note that `getprop` involves process creation overhead. The actual shared memory
-lookup is much faster (typically under 1 microsecond). A more accurate benchmark would
-use a native program that calls `__system_property_find()` and
-`__system_property_read_callback()` directly.
+注意 `getprop` 涉及进程创建开销。实际的共享内存查找要快得多（通常低于 1 微秒）。更准确的基准测试会使用原生程序，直接调用 `__system_property_find()` 和 `__system_property_read_callback()`。
 
-### 6.11.10 Exercise: Exploring the Property Trie in Memory
+### 6.11.10 练习：探索内存中的属性 Trie 树
 
-**Use debuggerd to examine the property memory map:**
+**使用 debuggerd 检查属性内存映射：**
 
 ```bash
 # Find the init process
@@ -3417,56 +2972,39 @@ PID=$(adb shell pidof com.android.systemui)
 adb shell "cat /proc/$PID/maps | grep __properties__"
 ```
 
-This exercise reveals that every process has the property areas mapped at potentially
-different virtual addresses, but they all reference the same physical pages through
-the shared memory-mapped files.
+本练习揭示了每个进程都将属性区域映射到可能不同的虚拟地址，但它们都通过共享内存映射文件引用相同的物理页。
 
 ---
+## 概述
 
-## Summary
+Android 的系统属性（System Properties）是一种看似简单的机制，但其键值对接口之下隐藏着相当复杂的实现。该架构通过多个相互协作的子系统来达成设计目标：
 
-Android's system properties are a deceptively simple-looking mechanism that hides
-considerable complexity beneath its key-value interface. The architecture achieves its
-design goals through several interacting subsystems:
+1. **无锁读取（Lock-free reads）**：通过内存映射文件（memory-mapped files）结合基于前缀树（trie）的查找结构实现，采用原子操作（atomic operations）和脏备份区域协议（dirty-backup-area protocol），确保无需锁即可保证一致性。
 
-1. **Lock-free reads** via memory-mapped files with a trie-based lookup structure,
-   using atomic operations and a dirty-backup-area protocol to ensure consistency
-   without locks.
+2. **集中化写入（Centralized writes）**：通过 init 的属性服务（property service）实现，该服务通过 Unix 域套接字（Unix domain sockets）接受请求，并协调对共享内存的所有变更。
 
-2. **Centralized writes** through init's property service, which accepts requests
-   over Unix domain sockets and mediates all mutations to the shared memory.
+3. **SELinux 强制访问控制（SELinux enforcement）**：通过基于上下文（per-context）的属性区域文件实现，每个 SELinux 上下文拥有自己的内存映射文件，并受到内核强制访问控制的保护。
 
-3. **SELinux enforcement** through per-context property area files, where each
-   SELinux context gets its own memory-mapped file with kernel-enforced access
-   control.
+4. **类型化属性（Typed properties）**：通过 `sysprop_library` 构建系统模块实现，该模块可生成 Java、C++ 和 Rust 的类型安全访问器（type-safe accessors）。在 Android 17 中，移除了旧有的已提交 API 文本文件兼容性检查，且 `.sysprop` 模式新增了 `default_value` 和 `legacy_prop_name` 字段，这些字段会被生成器内置到访问器中。
 
-4. **Typed properties** through the `sysprop_library` build system module, which
-   generates type-safe accessors in Java, C++, and Rust. In Android 17 the old
-   checked-in API text-file compatibility check was removed, and `.sysprop`
-   schemas gained `default_value` and `legacy_prop_name` fields that the
-   generators bake into the accessors.
+5. **分区隔离（Partition isolation）**：通过遵循 Treble 对齐的所有权模型实现，其中平台（platform）、厂商（vendor）和 ODM 属性拥有明确定义的边界与访问规则。init 在推导 `ro.vendor.api_level` 时会考虑芯片固化（frozen-chipset）的情况。
 
-5. **Partition isolation** through the Treble-aligned ownership model, where
-   platform, vendor, and ODM properties have clearly defined boundaries and
-   access rules, and where init derives `ro.vendor.api_level` with frozen-chipset
-   awareness.
+系统属性相关的关键源文件如下：
 
-The key source files for system properties are:
-
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
-| Property service (init) | `system/core/init/property_service.cpp` |
-| Persistent properties | `system/core/init/persistent_properties.cpp` |
-| Shared memory trie | `bionic/libc/system_properties/prop_area.cpp` |
-| prop_info structure | `bionic/libc/system_properties/include/system_properties/prop_info.h` |
-| Trie node structure | `bionic/libc/system_properties/include/system_properties/prop_area.h` |
-| System property core | `bionic/libc/system_properties/system_properties.cpp` |
+| 属性服务 (init) | `system/core/init/property_service.cpp` |
+| 持久化属性 | `system/core/init/persistent_properties.cpp` |
+| 共享内存前缀树 | `bionic/libc/system_properties/prop_area.cpp` |
+| prop_info 结构体 | `bionic/libc/system_properties/include/system_properties/prop_info.h` |
+| 前缀树节点结构体 | `bionic/libc/system_properties/include/system_properties/prop_area.h` |
+| 系统属性核心 | `bionic/libc/system_properties/system_properties.cpp` |
 | NDK API | `bionic/libc/bionic/system_property_api.cpp` |
-| Serialized contexts | `bionic/libc/system_properties/contexts_serialized.cpp` |
-| Property info trie | `system/core/property_service/libpropertyinfoparser/include/property_info_parser/property_info_parser.h` |
+| 序列化上下文 | `bionic/libc/system_properties/contexts_serialized.cpp` |
+| 属性信息前缀树 | `system/core/property_service/libpropertyinfoparser/include/property_info_parser/property_info_parser.h` |
 | Java API | `frameworks/base/core/java/android/os/SystemProperties.java` |
 | Soong sysprop_library | `build/soong/sysprop/sysprop_library.go` |
-| .sysprop schema (proto) | `system/tools/sysprop/sysprop.proto` |
-| sysprop Java/C++/Rust codegen | `system/tools/sysprop/JavaGen.cpp`, `system/tools/sysprop/CppGen.cpp`, `system/tools/sysprop/RustGen.cpp` |
-| Platform property contexts | `system/sepolicy/private/property_contexts` |
-| Example .sysprop file | `system/libsysprop/srcs/android/sysprop/BluetoothProperties.sysprop` |
+| .sysprop 模式（proto） | `system/tools/sysprop/sysprop.proto` |
+| sysprop Java/C++/Rust 代码生成 | `system/tools/sysprop/JavaGen.cpp`、`system/tools/sysprop/CppGen.cpp`、`system/tools/sysprop/RustGen.cpp` |
+| 平台属性上下文 | `system/sepolicy/private/property_contexts` |
+| .sysprop 示例文件 | `system/libsysprop/srcs/android/sysprop/BluetoothProperties.sysprop` |

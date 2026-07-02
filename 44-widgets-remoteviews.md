@@ -1,50 +1,38 @@
-# Chapter 44: Widgets, RemoteViews, and RemoteCompose
+# 第44章：小部件（Widgets）、远程视图（RemoteViews）与远程组合（RemoteCompose）
 
-Android widgets are one of the platform's oldest and most architecturally distinctive
-features. Unlike normal app UI, a widget's view hierarchy lives in a process that did
-not create it -- typically the launcher. This cross-process rendering requirement
-drives the entire design of `RemoteViews`, `AppWidgetService`, and the new
-`RemoteCompose` subsystem. This chapter traces every layer, from the provider-side
-`AppWidgetProvider` through the system service that brokers updates, through
-`RemoteViews`' action serialization and inflation pipeline, and finally into the
-RemoteCompose engine that may eventually replace the XML-layout approach altogether.
+Android 小部件（Widgets）是该平台最古老且架构上最具特色的功能之一。与普通应用 UI 不同，小部件的视图层级（view hierarchy）存在于一个并非由它创建的进程中——通常是启动器（launcher）。这种跨进程（cross-process）渲染需求驱动了 `RemoteViews`、`AppWidgetService` 以及新的 `RemoteCompose` 子系统的整个设计。本章追溯了每一层：从提供者端的 `AppWidgetProvider`，到协调更新的系统服务，再到 `RemoteViews` 的操作序列化（action serialization）和布局填充管道（inflation pipeline），最后介绍可能最终完全取代 XML 布局方式的远程组合（RemoteCompose）引擎。
 
 ---
+**注**：行内代码（如 `RemoteViews`）严格保留原样，未做翻译。技术术语首次出现时以「中文（English）」格式标注，后续沿用中文。
+## 44.1 AppWidget 框架（AppWidget Framework）
 
-## 44.1 AppWidget Framework
+客户端侧的 AppWidget 框架定义在
+`frameworks/base/core/java/android/appwidget/` 目录中。它由 9 个 Java 文件组成（并非全部公开——`AppWidgetManagerInternal` 是一个系统内部接口），这些文件共同定义了微件提供者（widget providers，提供微件内容的应用）与微件宿主（widget hosts，显示微件的应用）之间的契约。
 
-The client-side AppWidget framework is defined in
-`frameworks/base/core/java/android/appwidget/`. It consists of 9 Java files (not
-all public -- `AppWidgetManagerInternal` is a system-internal interface) that
-together define the contract between widget providers (apps that supply widget
-content) and widget hosts (apps that display them).
+### 44.1.1 核心类（Core Classes）
 
-### 44.1.1 Core Classes
+该框架围绕五个核心类构建：
 
-The framework revolves around five central classes:
-
-| Class | Role | Lines |
+| 类（Class） | 角色（Role） | 行数（Lines） |
 |---|---|---|
-| `AppWidgetProvider` | BroadcastReceiver convenience wrapper for providers | 220 |
-| `AppWidgetHost` | Host-side connection to AppWidgetService | 751 |
-| `AppWidgetHostView` | The actual View container that renders RemoteViews | 1,241 |
-| `AppWidgetManager` | System-service client proxy (singleton) | 1,876 |
-| `AppWidgetProviderInfo` | Parcelable metadata describing a widget provider | 647 |
+| `AppWidgetProvider` | 为提供者提供的 BroadcastReceiver 便捷封装 | 220 |
+| `AppWidgetHost` | 宿主侧到 AppWidgetService 的连接 | 751 |
+| `AppWidgetHostView` | 实际渲染 RemoteViews 的 View 容器 | 1,241 |
+| `AppWidgetManager` | 系统服务客户端代理（单例） | 1,876 |
+| `AppWidgetProviderInfo` | 描述微件提供者的 Parcelable 元数据 | 647 |
 
-Plus newer additions:
+以及较新的补充类：
 
-| Class | Role | Lines |
+| 类（Class） | 角色（Role） | 行数（Lines） |
 |---|---|---|
-| `AppWidgetEvent` | Engagement metrics for widget interactions | 401 |
-| `PendingHostUpdate` | Queued update types during host reconnection | ~100 |
-| `AppWidgetConfigActivityProxy` | Proxy for cross-profile config activities | ~100 |
-| `AppWidgetManagerInternal` | System-server-internal API surface | ~50 |
+| `AppWidgetEvent` | 微件交互的参与度指标 | 401 |
+| `PendingHostUpdate` | 宿主重连期间排队的更新类型 | ~100 |
+| `AppWidgetConfigActivityProxy` | 跨配置文件配置活动的代理 | ~100 |
+| `AppWidgetManagerInternal` | 系统服务器内部 API 接口 | ~50 |
 
-### 44.1.2 AppWidgetProvider -- The Provider Entry Point
+### 44.1.2 AppWidgetProvider——提供者入口点（The Provider Entry Point）
 
-`AppWidgetProvider` (220 lines) extends `BroadcastReceiver`. It is a pure convenience
-class: everything it does can be accomplished with a raw receiver. Its `onReceive()`
-method dispatches to hook methods based on the received intent action:
+`AppWidgetProvider`（220 行）继承自 `BroadcastReceiver`。它纯粹是一个便捷类：其所有功能均可通过原始广播接收器实现。它的 `onReceive()` 方法根据收到的 Intent 动作分发到对应的钩子方法：
 
 ```java
 // frameworks/base/core/java/android/appwidget/AppWidgetProvider.java
@@ -79,30 +67,26 @@ public void onReceive(Context context, Intent intent) {
 }
 ```
 
-The dispatch is straightforward, but notice the combined broadcast action
-`ACTION_APPWIDGET_ENABLE_AND_UPDATE`. This is a newer optimization (controlled by
-the `COMBINED_BROADCAST_ENABLED` DeviceConfig flag) that merges the enable and
-initial update into a single broadcast, reducing widget startup latency.
+分发逻辑很直观，但请注意组合广播动作 `ACTION_APPWIDGET_ENABLE_AND_UPDATE`。这是一个较新的优化（由 `COMBINED_BROADCAST_ENABLED` DeviceConfig 标志控制），它将启用和初始更新合并为一次广播，从而减少微件启动延迟。
 
-The hook methods that subclasses override:
+子类可覆盖的钩子方法：
 
-| Callback | When Called |
+| 回调（Callback） | 何时调用（When Called） |
 |---|---|
-| `onUpdate()` | Periodic update timer fires, or widget first bound |
-| `onEnabled()` | First instance of this provider placed on any host |
-| `onDisabled()` | Last instance of this provider removed from all hosts |
-| `onDeleted()` | A specific widget instance is removed |
-| `onAppWidgetOptionsChanged()` | Widget resized or options changed |
-| `onRestored()` | Widget instances restored from backup (followed by onUpdate) |
+| `onUpdate()` | 周期性更新定时器触发，或微件首次绑定 |
+| `onEnabled()` | 该提供者的第一个实例被放置在任意宿主机上 |
+| `onDisabled()` | 该提供者的最后一个实例从所有宿主机中移除 |
+| `onDeleted()` | 特定的微件实例被移除 |
+| `onAppWidgetOptionsChanged()` | 微件大小或选项发生变化 |
+| `onRestored()` | 微件实例从备份中恢复（随后会调用 onUpdate） |
 
-### 44.1.3 AppWidgetHost -- The Host Entry Point
+### 44.1.3 AppWidgetHost——宿主入口点（The Host Entry Point）
 
-`AppWidgetHost` (751 lines) is the host application's handle to the widget system.
-Launcher3, for example, creates an `AppWidgetHost` with a fixed host ID of 1024.
+`AppWidgetHost`（751 行）是宿主应用访问微件系统的句柄。例如，Launcher3 会创建一个宿主 ID 固定为 1024 的 `AppWidgetHost`。
 
-The class has three critical architectural elements:
+该类具有三个关键的架构元素：
 
-**1. IPC Callback Stub:**
+**1. IPC 回调桩（IPC Callback Stub）：**
 
 ```java
 // frameworks/base/core/java/android/appwidget/AppWidgetHost.java
@@ -123,39 +107,36 @@ static class Callbacks extends IAppWidgetHost.Stub {
 }
 ```
 
-Note the `isLocalBinder()` check -- when the call originates in the same process
-(system_server calling itself), the `RemoteViews` must be cloned to prevent shared
-mutable state corruption.
+注意 `isLocalBinder()` 检查——当调用来自同一进程（system_server 调用自身）时，必须克隆 `RemoteViews` 以防止共享可变状态的损坏。
 
-**2. Handler-based message dispatch:**
+**2. 基于 Handler 的消息分发：**
 
-Six message types flow from the callback stub through the Handler:
+六种消息类型通过 Handler 从回调桩流向处理程序：
 
-| Constant | Value | Meaning |
+| 常量（Constant） | 值（Value） | 含义（Meaning） |
 |---|---|---|
-| `HANDLE_UPDATE` | 1 | New RemoteViews available |
-| `HANDLE_PROVIDER_CHANGED` | 2 | Provider APK updated |
-| `HANDLE_PROVIDERS_CHANGED` | 3 | Available widget list changed |
-| `HANDLE_VIEW_DATA_CHANGED` | 4 | Collection data invalidated |
-| `HANDLE_APP_WIDGET_REMOVED` | 5 | Widget instance removed server-side |
-| `HANDLE_VIEW_UPDATE_DEFERRED` | 6 | Deferred update for lazy inflation |
+| `HANDLE_UPDATE` | 1 | 新的 RemoteViews 可用 |
+| `HANDLE_PROVIDER_CHANGED` | 2 | 提供者 APK 已更新 |
+| `HANDLE_PROVIDERS_CHANGED` | 3 | 可用微件列表已更改 |
+| `HANDLE_VIEW_DATA_CHANGED` | 4 | 集合数据失效 |
+| `HANDLE_APP_WIDGET_REMOVED` | 5 | 微件实例在服务器端被移除 |
+| `HANDLE_VIEW_UPDATE_DEFERRED` | 6 | 延迟更新的惰性展平 |
 
-**3. Listener registry (SparseArray):**
+**3. 监听器注册表（SparseArray）：**
 
 ```java
 private final SparseArray<AppWidgetHostListener> mListeners = new SparseArray<>();
 ```
 
-Each widget instance is identified by an integer `appWidgetId`. The listener
-interface (`AppWidgetHostListener`) defines:
+每个微件实例由一个整数 `appWidgetId` 标识。监听器接口（`AppWidgetHostListener`）定义了：
 
-- `updateAppWidget(RemoteViews views)` -- apply new content
-- `onUpdateProviderInfo(AppWidgetProviderInfo)` -- provider changed
-- `onViewDataChanged(int viewId)` -- collection data changed
-- `updateAppWidgetDeferred(String, int)` -- lazy evaluation path
-- `collectWidgetEvent()` -- engagement metrics collection
+- `updateAppWidget(RemoteViews views)`——应用新内容
+- `onUpdateProviderInfo(AppWidgetProviderInfo)`——提供者发生更改
+- `onViewDataChanged(int viewId)`——集合数据发生变化
+- `updateAppWidgetDeferred(String, int)`——惰性求值路径
+- `collectWidgetEvent()`——参与度指标收集
 
-**Service binding** happens lazily on first construction:
+**服务绑定**在首次构建时惰性执行：
 
 ```java
 private static void bindService(Context context) {
@@ -169,35 +150,31 @@ private static void bindService(Context context) {
 }
 ```
 
-### 44.1.4 AppWidgetProviderInfo -- Widget Metadata
+### 44.1.4 AppWidgetProviderInfo——微件元数据（Widget Metadata）
 
-`AppWidgetProviderInfo` (647 lines) is a `Parcelable` that describes a widget's
-capabilities. It is populated from the `<appwidget-provider>` XML metadata in the
-provider's manifest.
+`AppWidgetProviderInfo`（647 行）是一个 `Parcelable`，描述微件的功能。它由提供者清单中的 `<appwidget-provider>` XML 元数据填充。
 
-Key fields:
+关键字段：
 
-| Field | Type | Description |
+| 字段（Field） | 类型（Type） | 描述（Description） |
 |---|---|---|
-| `provider` | `ComponentName` | Identity of the BroadcastReceiver |
-| `minWidth/minHeight` | `int` | Minimum dimensions in pixels |
-| `minResizeWidth/Height` | `int` | Minimum resize dimensions |
-| `maxResizeWidth/Height` | `int` | Maximum resize dimensions |
-| `targetCellWidth/Height` | `int` | Default size in grid cells |
-| `updatePeriodMillis` | `int` | Requested update interval (min 30 minutes) |
-| `initialLayout` | `int` | Resource ID of the initial layout |
-| `initialKeyguardLayout` | `int` | Layout for keyguard display |
-| `configure` | `ComponentName` | Configuration activity |
-| `resizeMode` | `int` | Bitmask: RESIZE_HORIZONTAL, RESIZE_VERTICAL |
+| `provider` | `ComponentName` | BroadcastReceiver 的身份标识 |
+| `minWidth/minHeight` | `int` | 以像素为单位的最小尺寸 |
+| `minResizeWidth/Height` | `int` | 最小可调整尺寸 |
+| `maxResizeWidth/Height` | `int` | 最大可调整尺寸 |
+| `targetCellWidth/Height` | `int` | 网格单元格中的默认大小 |
+| `updatePeriodMillis` | `int` | 请求的更新间隔（最短 30 分钟） |
+| `initialLayout` | `int` | 初始布局的资源 ID |
+| `initialKeyguardLayout` | `int` | 用于锁屏显示的布局 |
+| `configure` | `ComponentName` | 配置活动 |
+| `resizeMode` | `int` | 位掩码：RESIZE_HORIZONTAL, RESIZE_VERTICAL |
 | `widgetCategory` | `int` | HOME_SCREEN, KEYGUARD, SEARCHBOX, NOT_KEYGUARD |
 | `widgetFeatures` | `int` | RECONFIGURABLE, HIDE_FROM_PICKER, CONFIGURATION_OPTIONAL |
-| `generatedPreviewCategories` | `int` | Categories with generated previews available |
+| `generatedPreviewCategories` | `int` | 具有可用生成预览的类别 |
 
-### 44.1.5 AppWidgetEvent -- Engagement Metrics
+### 44.1.5 AppWidgetEvent——参与度指标（Engagement Metrics）
 
-`AppWidgetEvent` (401 lines) is a newer addition (still flagged under
-`engagement_metrics` in `frameworks/base/core/java/android/appwidget/flags.aconfig`)
-that tracks user interactions with widgets:
+`AppWidgetEvent`（401 行）是一个较新的补充（仍在 `frameworks/base/core/java/android/appwidget/flags.aconfig` 中的 `engagement_metrics` 标志下），用于跟踪用户与微件的交互：
 
 ```java
 // frameworks/base/core/java/android/appwidget/AppWidgetEvent.java
@@ -214,7 +191,7 @@ public final class AppWidgetEvent implements Parcelable {
 }
 ```
 
-The `Builder` class tracks visibility windows:
+`Builder` 类跟踪可见性窗口：
 
 ```java
 public Builder startVisibility() {
@@ -232,13 +209,9 @@ public Builder endVisibility() {
 }
 ```
 
-Events are serialized to `PersistableBundle` and reported to `UsageStatsManager` via
-`AppWidgetHost.reportAllWidgetEvents()`
-(`frameworks/base/core/java/android/appwidget/AppWidgetHost.java:693`). A provider
-queries its own widgets' events through `AppWidgetManager.queryAppWidgetEvents()`
-(see Section 44.10.3).
+事件被序列化为 `PersistableBundle`，并通过 `AppWidgetHost.reportAllWidgetEvents()`（`frameworks/base/core/java/android/appwidget/AppWidgetHost.java:693`）报告给 `UsageStatsManager`。提供者通过 `AppWidgetManager.queryAppWidgetEvents()`（见第 44.10.3 节）查询其自身微件的事件。
 
-### 44.1.6 Widget Lifecycle
+### 44.1.6 微件生命周期（Widget Lifecycle）
 
 ```mermaid
 sequenceDiagram
@@ -272,20 +245,17 @@ sequenceDiagram
     AWS->>Provider: ACTION_APPWIDGET_DISABLED (last instance)
 ```
 
-### 44.1.7 AppWidgetHostView -- View Container
+### 44.1.7 AppWidgetHostView——视图容器（View Container）
 
-`AppWidgetHostView` (in `frameworks/base/core/java/android/appwidget/AppWidgetHostView.java`)
-extends `FrameLayout` and implements `AppWidgetHostListener`. It is the actual
-`View` placed in the host's layout hierarchy. Key responsibilities:
+`AppWidgetHostView`（位于 `frameworks/base/core/java/android/appwidget/AppWidgetHostView.java`）继承自 `FrameLayout` 并实现 `AppWidgetHostListener`。它是实际放置在宿主布局层级中的 `View`。关键职责：
 
-1. **Inflate or reapply RemoteViews** when `updateAppWidget()` is called
-2. **Handle error states** -- display an error layout when the provider crashes
-3. **Support engagement metrics** via `AppWidgetEvent.Builder`
-4. **Apply color resources** for dynamic theming
-5. **Manage keyguard vs. home screen** layout switching based on `OPTION_APPWIDGET_HOST_CATEGORY`
+1. **当调用 `updateAppWidget()` 时展平或重新应用 RemoteViews**
+2. **处理错误状态**——当提供者崩溃时显示错误布局
+3. **通过 `AppWidgetEvent.Builder` 支持参与度指标**
+4. **应用颜色资源以实现动态主题**
+5. **基于 `OPTION_APPWIDGET_HOST_CATEGORY` 管理锁屏与主屏幕布局切换**
 
-The `updateAppWidget()` method decides between `apply()` (first time) and
-`reapply()` (subsequent updates with compatible layouts):
+`updateAppWidget()` 方法在 `apply()`（首次）和 `reapply()`（后续兼容布局的更新）之间作出选择：
 
 ```java
 public void updateAppWidget(RemoteViews remoteViews) {
@@ -299,28 +269,24 @@ public void updateAppWidget(RemoteViews remoteViews) {
 ```
 
 ---
-
 ## 44.2 AppWidgetService
 
-The system-side `AppWidgetService` manages registration, binding, updates, and
-security policy for all widgets across all users. The implementation lives in
-`frameworks/base/services/appwidget/java/com/android/server/appwidget/`.
+系统侧的 `AppWidgetService` 管理所有用户所有小组件的注册、绑定、更新和安全策略。其实现位于 `frameworks/base/services/appwidget/java/com/android/server/appwidget/`。
 
-### 44.2.1 Service Architecture
+### 44.2.1 服务架构
 
-The service is split into two classes:
+该服务拆分为两个类：
 
-| Class | Role |
+| 类 | 角色 |
 |---|---|
-| `AppWidgetService.java` | Lifecycle wrapper, registered as `APPWIDGET_SERVICE` |
-| `AppWidgetServiceImpl.java` | The actual IPC implementation (~7,500 lines) |
+| `AppWidgetService.java` | 生命周期包装器，注册为 `APPWIDGET_SERVICE` |
+| `AppWidgetServiceImpl.java` | 实际的 IPC 实现（约 7,500 行） |
 
-`AppWidgetServiceImpl` extends `IAppWidgetService.Stub` and implements
-`WidgetBackupProvider` and `OnCrossProfileWidgetProvidersChangeListener`.
+`AppWidgetServiceImpl` 继承自 `IAppWidgetService.Stub`，并实现了 `WidgetBackupProvider` 和 `OnCrossProfileWidgetProvidersChangeListener`。
 
-### 44.2.2 Internal Data Model
+### 44.2.2 内部数据模型
 
-The service maintains five core data structures, all protected by `mLock`:
+该服务维护五个核心数据结构，全部由 `mLock` 保护：
 
 ```java
 // frameworks/base/services/appwidget/java/.../AppWidgetServiceImpl.java
@@ -332,7 +298,7 @@ private final ArraySet<Pair<Integer, String>> mPackagesWithBindWidgetPermission
 private final SparseBooleanArray mLoadedUserIds = new SparseBooleanArray();
 ```
 
-The relationships form a many-to-many graph:
+这些关系构成一个多对多图：
 
 ```mermaid
 erDiagram
@@ -356,24 +322,20 @@ erDiagram
     }
 ```
 
-### 44.2.3 Widget Allocation and Binding
+### 44.2.3 小组件分配与绑定
 
-When a host requests a new widget:
+当宿主要求新小组件时：
 
-1. **`allocateAppWidgetId()`** assigns a monotonically increasing integer from
-   `mNextAppWidgetIds` (per-user). Creates a `Widget` object and associates it
-   with the calling `Host`.
+1. **`allocateAppWidgetId()`** 分配一个单调递增的整数（按用户从 `mNextAppWidgetIds` 获取）。创建一个 `Widget` 对象并将其与调用方的 `Host` 关联。
 
-2. **`bindAppWidgetIdIfAllowed()`** or **`bindAppWidgetId()`** links the widget
-   to a specific `Provider`. This triggers:
-   - Security policy check (caller must have `BIND_APPWIDGET` permission or
-     per-package allowlist in `mPackagesWithBindWidgetPermission`)
-   - Cross-profile checks via `DevicePolicyManagerInternal`
-   - Scheduling the initial `ACTION_APPWIDGET_UPDATE` broadcast
+2. **`bindAppWidgetIdIfAllowed()`** 或 **`bindAppWidgetId()`** 将小组件链接到特定的 `Provider`。这会触发：
+   - 安全策略检查（调用方必须拥有 `BIND_APPWIDGET` 权限，或在 `mPackagesWithBindWidgetPermission` 的按包白名单中）
+   - 通过 `DevicePolicyManagerInternal` 进行跨用户配置检查
+   - 安排初始的 `ACTION_APPWIDGET_UPDATE` 广播
 
-### 44.2.4 Update Pipeline
+### 44.2.4 更新流水线
 
-When a provider calls `AppWidgetManager.updateAppWidget()`:
+当提供者调用 `AppWidgetManager.updateAppWidget()` 时：
 
 ```mermaid
 flowchart TD
@@ -390,9 +352,7 @@ flowchart TD
     J --> L[Delivered on next startListening]
 ```
 
-The `PendingHostUpdate` mechanism handles the case when a host calls
-`stopListening()` (e.g., activity goes to background). When `startListening()`
-is called again, all queued updates are delivered in order:
+`PendingHostUpdate` 机制处理宿主调用 `stopListening()`（例如 Activity 进入后台）的情况。当再次调用 `startListening()` 时，所有排队的更新将按顺序传递：
 
 ```java
 public void startListening() {
@@ -410,19 +370,18 @@ public void startListening() {
 }
 ```
 
-### 44.2.5 Periodic Updates via AlarmManager
+### 44.2.5 通过 AlarmManager 进行定期更新
 
-The service schedules periodic updates using `AlarmManager` with a minimum
-period of 30 minutes (enforced by `MIN_UPDATE_PERIOD`):
+该服务使用 `AlarmManager` 安排定期更新，最小周期为 30 分钟（由 `MIN_UPDATE_PERIOD` 强制）：
 
 ```java
 // AppWidgetServiceImpl.java
 private static final int MIN_UPDATE_PERIOD = DEBUG ? 0 : 30 * 60 * 1000;
 ```
 
-### 44.2.6 Bitmap Memory Limits
+### 44.2.6 位图内存限制
 
-The service computes a maximum bitmap memory budget based on the display size:
+该服务基于显示尺寸计算最大位图内存预算：
 
 ```java
 private void computeMaximumWidgetBitmapMemory() {
@@ -434,27 +393,22 @@ private void computeMaximumWidgetBitmapMemory() {
 }
 ```
 
-This limit is enforced during `RemoteViews` serialization. On a 1080x2400 display,
-the budget is approximately 15.5 MB.
+此限制在 `RemoteViews` 序列化期间强制执行。在 1080x2400 的显示屏上，预算约为 15.5 MB。
 
-### 44.2.7 State Persistence
+### 44.2.7 状态持久化
 
-Widget state is persisted to XML files at
-`/data/system/appwidgets.xml` (per-user variant under `/data/system_ce/<user>/`):
+小组件状态持久化到 XML 文件，位置为 `/data/system/appwidgets.xml`（按用户的变体位于 `/data/system_ce/<user>/`）：
 
 ```java
 private static final String STATE_FILENAME = "appwidgets.xml";
 private static final int CURRENT_VERSION = 1;
 ```
 
-The `handleSaveMessage()` method converts state to bytes under `mLock`, then
-writes to disk outside the lock to minimize contention.
+`handleSaveMessage()` 方法在 `mLock` 下将状态转换为字节，然后在锁外写入磁盘，以最大限度地减少争用。
 
-### 44.2.8 Generated Previews
+### 44.2.8 生成的预览
 
-Widget providers can set generated previews (snapshots of widget content for the
-picker) via `AppWidgetManager.setWidgetPreview()`. These are stored in
-`/data/system_ce/<user>/appwidget/previews/` and are rate-limited:
+小组件提供者可以通过 `AppWidgetManager.setWidgetPreview()` 设置生成的预览（选择器中小组件内容的快照）。这些预览存储在 `/data/system_ce/<user>/appwidget/previews/` 中，并进行速率限制：
 
 ```java
 private static final long DEFAULT_GENERATED_PREVIEW_RESET_INTERVAL_MS =
@@ -463,39 +417,33 @@ private static final int DEFAULT_GENERATED_PREVIEW_MAX_CALLS_PER_INTERVAL = 2;
 private static final int DEFAULT_GENERATED_PREVIEW_MAX_PROVIDERS = 50;
 ```
 
-### 44.2.9 Engagement Metrics Reporting
+### 44.2.9 参与度指标报告
 
-The `reportWidgetEvents()` method accepts `AppWidgetEvent[]` from hosts and
-forwards them to `UsageStatsManager` as `USER_INTERACTION` events. A
-`ReportWidgetEventsJob` periodically triggers collection:
+`reportWidgetEvents()` 方法接受来自宿主的 `AppWidgetEvent[]`，并将其作为 `USER_INTERACTION` 事件转发给 `UsageStatsManager`。`ReportWidgetEventsJob` 定期触发收集：
 
 ```java
 private static final long DEFAULT_WIDGET_EVENTS_REPORT_INTERVAL_MS =
         Duration.ofHours(1).toMillis();
 ```
 
-### 44.2.10 Security Policy and Limits
+### 44.2.10 安全策略与限制
 
-Hard limits prevent abuse:
+硬限制可防止滥用：
 
-| Limit | Value |
+| 限制 | 值 |
 |---|---|
-| Maximum hosts per package | 20 |
-| Maximum widgets per host | 200 |
-| Minimum update period | 30 minutes |
-| Generated preview API calls per hour | 2 |
-| Maximum providers with previews | 50 |
+| 每个包的最大宿主数 | 20 |
+| 每个宿主的最大小组件数 | 200 |
+| 最小更新周期 | 30 分钟 |
+| 每小时生成的预览 API 调用次数 | 2 |
+| 具有预览的最大提供者数 | 50 |
 
 ---
-
 ## 44.3 RemoteViews
 
-`RemoteViews` is the central mechanism for cross-process UI in Android. Defined in
-`frameworks/base/core/java/android/widget/RemoteViews.java` (11,236 lines), it
-serializes a description of view modifications as `Parcelable` actions that can be
-sent over Binder, then applied (inflated) in the receiving process.
+`RemoteViews` 是 Android 中跨进程 UI 的核心机制。定义在 `frameworks/base/core/java/android/widget/RemoteViews.java`（11236 行），它将视图修改的描述序列化为 `Parcelable` 动作（Action），这些动作可以通过 Binder 发送，然后在接收进程中应用（inflate）。
 
-### 44.3.1 Architecture Overview
+### 44.3.1 架构概览
 
 ```mermaid
 flowchart LR
@@ -516,12 +464,11 @@ flowchart LR
     end
 ```
 
-### 44.3.2 Supported Views
+### 44.3.2 支持的视图
 
-`RemoteViews` restricts which `View` classes can be used. Views must be annotated
-with `@RemoteView`:
+`RemoteViews` 限制了可使用的 `View` 类。视图必须使用 `@RemoteView` 注解：
 
-**Layouts (ViewGroups):**
+**布局（ViewGroups）：**
 
 - `AdapterViewFlipper`
 - `FrameLayout`
@@ -533,16 +480,16 @@ with `@RemoteView`:
 - `StackView`
 - `ViewFlipper`
 
-**Widgets (Leaf Views):**
+**控件（Leaf Views）：**
 
-- `AnalogClock`, `Button`, `Chronometer`, `ImageButton`, `ImageView`
-- `ProgressBar`, `TextClock`, `TextView`
+- `AnalogClock`、`Button`、`Chronometer`、`ImageButton`、`ImageView`
+- `ProgressBar`、`TextClock`、`TextView`
 
-**API 31+ additions:**
+**API 31+ 新增：**
 
-- `CheckBox`, `RadioButton`, `RadioGroup`, `Switch`
+- `CheckBox`、`RadioButton`、`RadioGroup`、`Switch`
 
-The filter is enforced at inflation time:
+在 inflation 时执行过滤：
 
 ```java
 // RemoteViews.java
@@ -550,52 +497,51 @@ private static final LayoutInflater.Filter INFLATER_FILTER =
         (clazz) -> clazz.isAnnotationPresent(RemoteViews.RemoteView.class);
 ```
 
-### 44.3.3 Action System
+### 44.3.3 动作系统
 
-Every mutation to a `RemoteViews` object creates an `Action` that is appended to
-an internal `ArrayList<Action>`:
+对 `RemoteViews` 对象的每次修改都会创建一个 `Action`，并追加到内部的 `ArrayList<Action>` 中：
 
 ```java
 @UnsupportedAppUsage
 private ArrayList<Action> mActions;
 ```
 
-Each `Action` subclass has a unique tag for parceling. Here are the defined tags:
+每个 `Action` 子类都有一个唯一的标签用于打包（parceling）。以下是已定义的标签：
 
-| Tag Constant | Value | Purpose |
+| 标签常量 | 值 | 用途 |
 |---|---|---|
-| `SET_ON_CLICK_RESPONSE_TAG` | 1 | Click handlers |
-| `REFLECTION_ACTION_TAG` | 2 | Generic setter via reflection |
-| `SET_DRAWABLE_TINT_TAG` | 3 | Drawable tinting |
-| `VIEW_GROUP_ACTION_ADD_TAG` | 4 | Add child RemoteViews |
-| `VIEW_CONTENT_NAVIGATION_TAG` | 5 | Content navigation |
-| `SET_EMPTY_VIEW_ACTION_TAG` | 6 | Set empty view for adapter |
-| `VIEW_GROUP_ACTION_REMOVE_TAG` | 7 | Remove child views |
-| `SET_PENDING_INTENT_TEMPLATE_TAG` | 8 | Collection click template |
-| `SET_REMOTE_VIEW_ADAPTER_INTENT_TAG` | 10 | Legacy collection adapter |
-| `TEXT_VIEW_DRAWABLE_ACTION_TAG` | 11 | Compound drawables |
-| `BITMAP_REFLECTION_ACTION_TAG` | 12 | Bitmap via reflection |
-| `TEXT_VIEW_SIZE_ACTION_TAG` | 13 | Text size |
-| `VIEW_PADDING_ACTION_TAG` | 14 | View padding |
-| `SET_REMOTE_INPUTS_ACTION_TAG` | 18 | Remote input for notifications |
-| `LAYOUT_PARAM_ACTION_TAG` | 19 | Layout parameters |
-| `SET_RIPPLE_DRAWABLE_COLOR_TAG` | 21 | Ripple effect color |
-| `SET_INT_TAG_TAG` | 22 | Integer tag on view |
-| `REMOVE_FROM_PARENT_ACTION_TAG` | 23 | Remove from parent |
-| `RESOURCE_REFLECTION_ACTION_TAG` | 24 | Resource-based reflection |
-| `COMPLEX_UNIT_DIMENSION_REFLECTION_ACTION_TAG` | 25 | Dimension units |
-| `SET_COMPOUND_BUTTON_CHECKED_TAG` | 26 | CheckBox/Switch checked |
-| `SET_RADIO_GROUP_CHECKED` | 27 | RadioGroup selection |
-| `SET_VIEW_OUTLINE_RADIUS_TAG` | 28 | View outline radius |
-| `SET_ON_CHECKED_CHANGE_RESPONSE_TAG` | 29 | Checked change handler |
-| `NIGHT_MODE_REFLECTION_ACTION_TAG` | 30 | Dark mode variant |
-| `SET_REMOTE_COLLECTION_ITEMS_ADAPTER_TAG` | 31 | Collection items |
-| `ATTRIBUTE_REFLECTION_ACTION_TAG` | 32 | Theme attribute |
-| `SET_REMOTE_ADAPTER_TAG` | 33 | New-style adapter |
-| `SET_ON_STYLUS_HANDWRITING_RESPONSE_TAG` | 34 | Stylus handwriting |
-| `SET_DRAW_INSTRUCTION_TAG` | 35 | RemoteCompose instructions |
+| `SET_ON_CLICK_RESPONSE_TAG` | 1 | 点击处理 |
+| `REFLECTION_ACTION_TAG` | 2 | 通过反射的通用设置方法 |
+| `SET_DRAWABLE_TINT_TAG` | 3 | Drawable 着色 |
+| `VIEW_GROUP_ACTION_ADD_TAG` | 4 | 添加子 RemoteViews |
+| `VIEW_CONTENT_NAVIGATION_TAG` | 5 | 内容导航 |
+| `SET_EMPTY_VIEW_ACTION_TAG` | 6 | 设置适配器的空视图 |
+| `VIEW_GROUP_ACTION_REMOVE_TAG` | 7 | 移除子视图 |
+| `SET_PENDING_INTENT_TEMPLATE_TAG` | 8 | 集合点击模板 |
+| `SET_REMOTE_VIEW_ADAPTER_INTENT_TAG` | 10 | 遗留集合适配器 |
+| `TEXT_VIEW_DRAWABLE_ACTION_TAG` | 11 | 复合 drawable |
+| `BITMAP_REFLECTION_ACTION_TAG` | 12 | 通过反射的 Bitmap |
+| `TEXT_VIEW_SIZE_ACTION_TAG` | 13 | 文本大小 |
+| `VIEW_PADDING_ACTION_TAG` | 14 | 视图内边距 |
+| `SET_REMOTE_INPUTS_ACTION_TAG` | 18 | 通知的远程输入 |
+| `LAYOUT_PARAM_ACTION_TAG` | 19 | 布局参数 |
+| `SET_RIPPLE_DRAWABLE_COLOR_TAG` | 21 | 涟漪效果颜色 |
+| `SET_INT_TAG_TAG` | 22 | 视图上的整型标签 |
+| `REMOVE_FROM_PARENT_ACTION_TAG` | 23 | 从父视图中移除 |
+| `RESOURCE_REFLECTION_ACTION_TAG` | 24 | 基于资源的反射 |
+| `COMPLEX_UNIT_DIMENSION_REFLECTION_ACTION_TAG` | 25 | 尺寸单位 |
+| `SET_COMPOUND_BUTTON_CHECKED_TAG` | 26 | CheckBox/Switch 选中状态 |
+| `SET_RADIO_GROUP_CHECKED` | 27 | RadioGroup 选择 |
+| `SET_VIEW_OUTLINE_RADIUS_TAG` | 28 | 视图轮廓圆角半径 |
+| `SET_ON_CHECKED_CHANGE_RESPONSE_TAG` | 29 | 选中变化处理 |
+| `NIGHT_MODE_REFLECTION_ACTION_TAG` | 30 | 深色模式变体 |
+| `SET_REMOTE_COLLECTION_ITEMS_ADAPTER_TAG` | 31 | 集合项 |
+| `ATTRIBUTE_REFLECTION_ACTION_TAG` | 32 | 主题属性 |
+| `SET_REMOTE_ADAPTER_TAG` | 33 | 新样式适配器 |
+| `SET_ON_STYLUS_HANDWRITING_RESPONSE_TAG` | 34 | 手写笔输入 |
+| `SET_DRAW_INSTRUCTION_TAG` | 35 | RemoteCompose 指令 |
 
-The `Action` base class defines the contract:
+`Action` 基类定义了契约：
 
 ```java
 // RemoteViews.java
@@ -623,11 +569,9 @@ private abstract static class Action {
 }
 ```
 
-### 44.3.4 Reflection Actions
+### 44.3.4 反射动作
 
-The most general `Action` type is `ReflectionAction`, which invokes arbitrary
-setter methods on views. When you call `RemoteViews.setTextViewText()`, it creates
-a `ReflectionAction` that calls `setText()`:
+最通用的 `Action` 类型是 `ReflectionAction`，它调用视图上的任意 setter 方法。当调用 `RemoteViews.setTextViewText()` 时，会创建一个调用 `setText()` 的 `ReflectionAction`：
 
 ```java
 public void setTextViewText(@IdRes int viewId, CharSequence text) {
@@ -635,21 +579,19 @@ public void setTextViewText(@IdRes int viewId, CharSequence text) {
 }
 ```
 
-The reflection lookup is cached in `sMethods` (an `ArrayMap<MethodKey, MethodArgs>`)
-using `MethodHandle` for efficient invocation.
+反射查找结果缓存在 `sMethods`（一个 `ArrayMap<MethodKey, MethodArgs>`）中，使用 `MethodHandle` 进行高效调用。
 
-### 44.3.5 Layout Modes
+### 44.3.5 布局模式
 
-`RemoteViews` supports three modes for responsive layouts:
+`RemoteViews` 支持三种响应式布局模式：
 
-| Mode | Constant | Description |
+| 模式 | 常量 | 描述 |
 |---|---|---|
-| Normal | `MODE_NORMAL` | Single layout |
-| Landscape/Portrait | `MODE_HAS_LANDSCAPE_AND_PORTRAIT` | Two layouts by orientation |
-| Sized | `MODE_HAS_SIZED_REMOTEVIEWS` | Multiple layouts by size (up to 16) |
+| 普通 | `MODE_NORMAL` | 单一布局 |
+| 横屏/竖屏 | `MODE_HAS_LANDSCAPE_AND_PORTRAIT` | 两种布局按方向 |
+| 尺寸 | `MODE_HAS_SIZED_REMOTEVIEWS` | 多种布局按尺寸（最多 16 种） |
 
-The sized mode (API 31+) allows providers to supply multiple `RemoteViews` at
-different breakpoints:
+尺寸模式（API 31+）允许提供方在不同断点处提供多个 `RemoteViews`：
 
 ```java
 public RemoteViews(Map<SizeF, RemoteViews> remoteViews) {
@@ -657,18 +599,16 @@ public RemoteViews(Map<SizeF, RemoteViews> remoteViews) {
 }
 ```
 
-### 44.3.6 Bitmap Cache
+### 44.3.6 Bitmap 缓存
 
-Bitmaps are deduplicated via `BitmapCache`:
+Bitmap 通过 `BitmapCache` 进行去重：
 
 ```java
 @UnsupportedAppUsage
 private BitmapCache mBitmapCache = new BitmapCache();
 ```
 
-Only the root `RemoteViews` in a hierarchy stores the cache. Nested `RemoteViews`
-(from `addView` or landscape/portrait) reference the parent's cache via index.
-The `reduceImageSizes()` method enforces maximum dimensions:
+只有视图层级中的根 `RemoteViews` 才存储缓存。嵌套的 `RemoteViews`（来自 `addView` 或横屏/竖屏模式）通过索引引用父级缓存。`reduceImageSizes()` 方法强制限制最大尺寸：
 
 ```java
 public void reduceImageSizes(int maxWidth, int maxHeight) {
@@ -680,24 +620,24 @@ public void reduceImageSizes(int maxWidth, int maxHeight) {
 }
 ```
 
-### 44.3.7 Apply vs. Reapply
+### 44.3.7 应用（Apply）与重新应用（Reapply）
 
-The two core operations:
+两个核心操作：
 
-**`apply()`** -- Full inflation:
+**`apply()`** —— 完全 inflate：
 
-1. Inflates the XML layout resource using `LayoutInflater` with the `INFLATER_FILTER`
-2. Walks the action list and applies each action to the inflated view tree
-3. Returns the inflated root `View`
+1. 使用 `LayoutInflater` 和 `INFLATER_FILTER` inflate XML 布局资源
+2. 遍历动作列表，将每个动作应用到 inflate 后的视图树
+3. 返回 inflate 后的根 `View`
 
-**`reapply()`** -- Incremental update:
+**`reapply()`** —— 增量更新：
 
-1. Reuses the existing view hierarchy
-2. Only applies the new actions, using merge semantics
-3. Actions with `MERGE_REPLACE` overwrite previous actions for the same view/type
-4. Actions with `MERGE_APPEND` accumulate (e.g., adding children)
+1. 重用现有视图层级
+2. 仅应用新动作，使用合并语义
+3. 使用 `MERGE_REPLACE` 的动作会覆盖相同视图/类型的先前动作
+4. 使用 `MERGE_APPEND` 的动作会累积（例如添加子视图）
 
-The merge logic in `mergeRemoteViews()`:
+`mergeRemoteViews()` 中的合并逻辑：
 
 ```java
 public void mergeRemoteViews(RemoteViews newRv) {
@@ -719,9 +659,9 @@ public void mergeRemoteViews(RemoteViews newRv) {
 }
 ```
 
-### 44.3.8 Async Apply
+### 44.3.8 异步应用
 
-For smoother UI, `RemoteViews` supports async inflation:
+为获得更流畅的 UI，`RemoteViews` 支持异步 inflation：
 
 ```java
 public CancellationSignal applyAsync(Context context, ViewGroup parent,
@@ -730,11 +670,9 @@ public CancellationSignal applyAsync(Context context, ViewGroup parent,
 }
 ```
 
-Actions can override `initActionAsync()` to perform expensive work (like parsing
-RemoteCompose documents) off the UI thread, then return a lightweight `RuntimeAction`
-that runs on UI.
+动作可以重写 `initActionAsync()` 以在 UI 线程外执行耗时工作（如解析 RemoteCompose 文档），然后返回一个轻量级的 `RuntimeAction` 在 UI 线程上运行。
 
-### 44.3.9 The Serialization Pipeline
+### 44.3.9 序列化管道
 
 ```mermaid
 flowchart TD
@@ -761,23 +699,21 @@ flowchart TD
     end
 ```
 
-The parceling process writes:
+打包（parceling）过程写入：
 
-1. Mode byte (normal, landscape/portrait, or sized)
-2. `BitmapCache` (only at root)
-3. `RemoteCollectionCache` (only at root)
+1. 模式字节（普通、横屏/竖屏或尺寸）
+2. `BitmapCache`（仅根视图）
+3. `RemoteCollectionCache`（仅根视图）
 4. `ApplicationInfo`
-5. Layout ID, View ID, light background layout ID
-6. Action count, then each action (tag + data)
-7. Apply flags, provider instance ID, hasDrawInstructions flag
+5. 布局 ID、视图 ID、浅色背景布局 ID
+6. 动作数量，然后每个动作（标签 + 数据）
+7. 应用标志（apply flags）、提供方实例 ID、hasDrawInstructions 标志
 
-### 44.3.10 RemoteViewsAdapter and RemoteViewsService
+### 44.3.10 RemoteViewsAdapter 与 RemoteViewsService
 
-For collection widgets (ListView, GridView, StackView), a different mechanism
-is needed because the adapter data may be large and dynamic.
+对于集合类控件（ListView、GridView、StackView），需要不同的机制，因为适配器数据可能很大且动态。
 
-**`RemoteViewsService`** (321 lines) is an abstract `Service` that hosts
-`RemoteViewsFactory` instances:
+**`RemoteViewsService`**（321 行）是一个抽象的 `Service`，托管 `RemoteViewsFactory` 实例：
 
 ```java
 // frameworks/base/core/java/android/widget/RemoteViewsService.java
@@ -794,16 +730,14 @@ public interface RemoteViewsFactory {
 }
 ```
 
-**`RemoteViewsAdapter`** (1,305 lines) is the host-side adapter that connects
-to the `RemoteViewsService` via `IRemoteViewsFactory` (AIDL). It manages:
+**`RemoteViewsAdapter`**（1305 行）是宿主端适配器，通过 `IRemoteViewsFactory`（AIDL）连接到 `RemoteViewsService`。它管理：
 
-- Service connection lifecycle
-- View caching and recycling
-- Loading views during async fetch
-- Data change notifications via `notifyDataSetChanged()`
+- 服务连接生命周期
+- 视图缓存与回收
+- 异步获取视图
+- 通过 `notifyDataSetChanged()` 发送数据变更通知
 
-The newer `RemoteCollectionItems` API (API 31+) allows inline collection data
-without a service, reducing IPC overhead:
+较新的 `RemoteCollectionItems` API（API 31+）允许内联集合数据，无需服务，从而减少 IPC 开销：
 
 ```java
 new RemoteViews.RemoteCollectionItems.Builder()
@@ -812,10 +746,9 @@ new RemoteViews.RemoteCollectionItems.Builder()
     .build();
 ```
 
-### 44.3.11 DrawInstructions -- Bridge to RemoteCompose
+### 44.3.11 DrawInstructions —— 连接 RemoteCompose
 
-The `SET_DRAW_INSTRUCTION_TAG` (35) action connects `RemoteViews` to the new
-`RemoteCompose` system:
+`SET_DRAW_INSTRUCTION_TAG`（35）动作将 `RemoteViews` 连接到新的 `RemoteCompose` 系统：
 
 ```java
 // RemoteViews.java
@@ -827,7 +760,7 @@ public RemoteViews(@NonNull final DrawInstructions drawInstructions) {
 }
 ```
 
-`SetDrawInstructionAction` applies the draw instructions to a `RemoteComposePlayer`:
+`SetDrawInstructionAction` 将绘制指令应用到 `RemoteComposePlayer`：
 
 ```java
 private class SetDrawInstructionAction extends Action {
@@ -857,19 +790,16 @@ private class SetDrawInstructionAction extends Action {
 }
 ```
 
-The `initActionAsync` variant enables background document parsing, keeping the
-UI thread responsive.
+`initActionAsync` 变体支持后台文档解析，使 UI 线程保持响应。
 
 ---
+## 44.4 通知中的 RemoteViews（远程视图）
 
-## 44.4 RemoteViews in Notifications
+通知是 `RemoteViews` 的另一个主要消费者。尽管大多数通知使用平台的标准模板，但自定义通知直接使用 `RemoteViews`。
 
-Notifications are the other major consumer of `RemoteViews`. While most notifications
-use the platform's standard templates, custom notifications use `RemoteViews` directly.
+### 44.4.1 通知模板系统
 
-### 44.4.1 Notification Template System
-
-The `Notification.Builder` creates `RemoteViews` internally for standard templates:
+`Notification.Builder` 在内部为标准模板创建 `RemoteViews`：
 
 ```java
 Notification.Builder builder = new Notification.Builder(context, channelId)
@@ -877,10 +807,9 @@ Notification.Builder builder = new Notification.Builder(context, channelId)
     .setContentText("Content");
 ```
 
-Internally, `Notification.Builder.createContentView()` constructs a `RemoteViews`
-from system layout resources and populates it with actions for title, text, icon, etc.
+在内部，`Notification.Builder.createContentView()` 从系统布局资源构造一个 `RemoteViews`，并用标题、文本、图标等操作填充它。
 
-Custom notifications provide their own RemoteViews:
+自定义通知则提供自己的 RemoteViews：
 
 ```java
 RemoteViews customView = new RemoteViews(getPackageName(),
@@ -889,11 +818,9 @@ customView.setTextViewText(R.id.title, "Custom Title");
 builder.setCustomContentView(customView);
 ```
 
-### 44.4.2 SystemUI's NotifRemoteViewsFactory
+### 44.4.2 SystemUI 的 NotifRemoteViewsFactory
 
-SystemUI uses `NotifRemoteViewsFactory` (in
-`frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/NotifRemoteViewsFactory.kt`)
-to intercept view inflation within notification RemoteViews:
+SystemUI 使用 `NotifRemoteViewsFactory`（位于 `frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/NotifRemoteViewsFactory.kt`）来拦截通知 RemoteViews 中的视图填充：
 
 ```kotlin
 // NotifRemoteViewsFactory.kt
@@ -909,14 +836,11 @@ interface NotifRemoteViewsFactory {
 }
 ```
 
-This factory pattern allows SystemUI to substitute custom implementations for
-standard views within notifications. For example, `RemoteComposePlayer` views
-can be injected when the notification uses `DrawInstructions`.
+这种工厂模式允许 SystemUI 在通知中为标准视图替换自定义实现。例如，当通知使用 `DrawInstructions` 时，可以注入 `RemoteComposePlayer` 视图。
 
 ### 44.4.3 NotifRemoteViewCache
 
-The `NotifRemoteViewCacheImpl` caches inflated notification views to avoid
-re-inflation when a notification is rebound:
+`NotifRemoteViewCacheImpl` 缓存已填充的通知视图，以避免在重新绑定通知时重复填充：
 
 ```java
 // NotifRemoteViewCacheImpl.java
@@ -928,44 +852,33 @@ public interface NotifRemoteViewCache {
 }
 ```
 
-### 44.4.4 Security Considerations
+### 44.4.4 安全考量
 
-Notification RemoteViews run in SystemUI's process with elevated privileges.
-Several security measures apply:
+通知 RemoteViews 在 SystemUI 的进程中运行，具有提升的权限。以下安全措施即被应用：
 
-1. **View filtering**: The `INFLATER_FILTER` ensures only `@RemoteView`-annotated
-   classes can be instantiated
-2. **Nesting limits**: `MAX_NESTED_VIEWS = 10` prevents stack overflow
-3. **Bitmap limits**: `reduceImageSizes()` is called before display
-4. **URI grants**: `visitUris()` collects all referenced URIs so appropriate
-   permission grants can be issued
-5. **PendingIntent validation**: Actions with PendingIntents are validated
-   against the calling package
+1. **视图过滤**：`INFLATER_FILTER` 确保只有带有 `@RemoteView` 注解的类才能被实例化
+2. **嵌套限制**：`MAX_NESTED_VIEWS = 10` 防止堆栈溢出
+3. **位图限制**：在显示前调用 `reduceImageSizes()`
+4. **URI 授权**：`visitUris()` 收集所有引用的 URI，以便颁发适当的权限授权
+5. **PendingIntent 验证**：带有 PendingIntent 的操作会根据调用包进行验证
 
 ---
+## 44.5 RemoteCompose 架构
 
-## 44.5 RemoteCompose Architecture
+RemoteCompose 是 AOSP 中的一种新型渲染系统，为跨进程渲染提供了 XML 布局的程序化替代方案。它位于 `frameworks/base/core/java/com/android/internal/widget/remotecompose/`，包含 299 个 Java 文件，总代码约 77,000 行。
 
-RemoteCompose is a new rendering system within AOSP that provides a
-programmatic alternative to XML layouts for cross-process rendering. Located in
-`frameworks/base/core/java/com/android/internal/widget/remotecompose/`, it
-comprises 299 Java files totaling roughly 77,000 lines of code.
+### 44.5.1 设计目标
 
-### 44.5.1 Design Goals
+RemoteCompose 解决了基于 XML 的 `RemoteViews` 的根本局限性：
 
-RemoteCompose addresses fundamental limitations of the XML-based `RemoteViews`:
+1. **静态布局（Static layout）**：XML 布局无法表达动画、数据驱动值或条件渲染，而无需完全重新序列化
+2. **有限的视图集合（Limited view set）**：只有标注了 `@RemoteView` 的视图可用
+3. **性能（Performance）**：每次更新都需要通过 Binder 进行完整的 Parcel 序列化
+4. **表现力（Expressiveness）**：复杂的视觉设计需要大量操作
 
-1. **Static layout**: XML layouts cannot express animations, data-driven values,
-   or conditional rendering without full re-serialization
-2. **Limited view set**: Only `@RemoteView`-annotated views are available
-3. **Performance**: Each update requires full Parcel serialization over Binder
-4. **Expressiveness**: Complex visual designs require many actions
+RemoteCompose 用二进制字节码格式（`WireBuffer`）替代了这一切，该格式将绘制操作、布局指令、变量、表达式和动画编码为一个紧凑的文档，可由播放器（player）渲染。
 
-RemoteCompose replaces this with a binary bytecode format (`WireBuffer`) that
-encodes draw operations, layout instructions, variables, expressions, and
-animations into a compact document that can be rendered by a player.
-
-### 44.5.2 Architecture Split: core/ and player/
+### 44.5.2 架构划分：core/ 和 player/
 
 ```mermaid
 flowchart TB
@@ -992,14 +905,11 @@ flowchart TB
     L -.->|"implements"| P[PaintContext]
 ```
 
-The `core/` package is designed to be platform-independent -- it could theoretically
-run on non-Android JVMs. The `player/` package binds to Android APIs (`Canvas`,
-`Paint`, `View` system, accessibility).
+`core/` 包设计为平台无关——理论上可以在非 Android JVM 上运行。`player/` 包则绑定到 Android API（`Canvas`、`Paint`、`View` 系统、无障碍功能）。
 
 ### 44.5.3 CoreDocument
 
-`CoreDocument` (in `core/CoreDocument.java`) is the central data structure. It
-contains:
+`CoreDocument`（位于 `core/CoreDocument.java`）是核心数据结构。它包含：
 
 ```java
 // frameworks/base/.../remotecompose/core/CoreDocument.java
@@ -1025,18 +935,18 @@ public class CoreDocument implements Serializable {
 }
 ```
 
-The document lifecycle:
+文档生命周期：
 
-1. **Construction**: Created on the provider side, operations are appended
-2. **Serialization**: Written to a `RemoteComposeBuffer` (byte stream)
-3. **Transport**: Embedded in `RemoteViews` as `DrawInstructions`
-4. **Deserialization**: `initFromBuffer()` reconstructs operations
-5. **Initialization**: `initializeContext()` loads resources, caches bitmaps
-6. **Painting**: `paint()` executes operations via a `PaintContext`
+1. **构造（Construction）**：在提供方侧创建，操作被追加
+2. **序列化（Serialization）**：写入 `RemoteComposeBuffer`（字节流）
+3. **传输（Transport）**：作为 `DrawInstructions` 嵌入到 `RemoteViews` 中
+4. **反序列化（Deserialization）**：`initFromBuffer()` 重建操作
+5. **初始化（Initialization）**：`initializeContext()` 加载资源、缓存位图
+6. **绘制（Painting）**：`paint()` 通过 `PaintContext` 执行操作
 
 ### 44.5.4 WireBuffer
 
-`WireBuffer` (in `core/WireBuffer.java`) is the binary encoding layer:
+`WireBuffer`（位于 `core/WireBuffer.java`）是二进制编码层：
 
 ```java
 // frameworks/base/.../remotecompose/core/WireBuffer.java
@@ -1063,16 +973,16 @@ public class WireBuffer {
 }
 ```
 
-The buffer supports:
+缓冲区支持：
 
-- Primitive types: `writeByte`, `writeInt`, `writeFloat`, `writeLong`
-- Strings via length-prefixed encoding
-- Auto-resizing when capacity is exceeded
-- Version-gated operations via `mValidOperations` array
+- 基本类型：`writeByte`、`writeInt`、`writeFloat`、`writeLong`
+- 通过长度前缀编码的字符串
+- 超出容量时自动调整大小
+- 通过 `mValidOperations` 数组进行版本控制的操作
 
 ### 44.5.5 PaintContext
 
-`PaintContext` (in `core/PaintContext.java`) is the abstract rendering interface:
+`PaintContext`（位于 `core/PaintContext.java`）是抽象渲染接口：
 
 ```java
 // frameworks/base/.../remotecompose/core/PaintContext.java
@@ -1104,13 +1014,11 @@ public abstract class PaintContext {
 }
 ```
 
-This abstraction allows the core to express rendering without depending on
-Android's `Canvas` API directly.
+此抽象层使核心层能够表达渲染，而无需直接依赖 Android 的 `Canvas` API。
 
 ### 44.5.6 RemoteComposeState
 
-`RemoteComposeState` (in `core/RemoteComposeState.java`) manages the runtime
-state of a document:
+`RemoteComposeState`（位于 `core/RemoteComposeState.java`）管理文档的运行时状态：
 
 ```java
 // frameworks/base/.../remotecompose/core/RemoteComposeState.java
@@ -1128,28 +1036,25 @@ public class RemoteComposeState implements CollectionsAccess {
 }
 ```
 
-This state holds:
+此状态包含：
 
-- **Named data**: Bitmaps, text strings, paths, shaders -- all indexed by integer ID
-- **Variables**: Floats, integers, colors -- with override flags for host-side values
-- **Collections**: Lists and maps for data-driven content
-- **Path data**: Pre-computed path coordinates and winding rules
+- **命名数据（Named data）**：位图、文本字符串、路径、着色器——全部通过整数 ID 索引
+- **变量（Variables）**：浮点数、整数、颜色——带有用于宿主侧值的覆盖标志
+- **集合（Collections）**：用于数据驱动内容的列表和映射
+- **路径数据（Path data）**：预计算的路径坐标和环绕规则
 
 ---
+## 44.6 RemoteCompose 操作（Operations）
 
-## 44.6 RemoteCompose Operations
+`core/` 下的 `operations/` 目录包含 100 多个操作类。每个操作在 `Operations.java` 中都有一个唯一的操作码。
 
-The `operations/` directory under `core/` contains 100+ operation classes. Each
-operation has a unique opcode defined in `Operations.java`.
+### 44.6.1 操作注册表（Operation Registry）
 
-### 44.6.1 Operation Registry
+`Operations.java` 定义了所有操作码并注册了它们的伴生工厂对象。操作码涵盖以下几个类别：
 
-`Operations.java` defines all opcodes and registers their companion
-(factory) objects. The opcodes span several categories:
+**协议操作（Protocol operations）：**
 
-**Protocol operations:**
-
-| Opcode | Value | Class |
+| 操作码（Opcode） | 值（Value） | 类（Class） |
 |---|---|---|
 | `HEADER` | 0 | `Header` |
 | `THEME` | 63 | `Theme` |
@@ -1158,9 +1063,9 @@ operation has a unique opcode defined in `Operations.java`.
 | `ROOT_CONTENT_DESCRIPTION` | 103 | `RootContentDescription` |
 | `ACCESSIBILITY_SEMANTICS` | 250 | `CoreSemantics` |
 
-**Draw operations:**
+**绘制操作（Draw operations）：**
 
-| Opcode | Value | Class |
+| 操作码（Opcode） | 值（Value） | 类（Class） |
 |---|---|---|
 | `DRAW_RECT` | 42 | `DrawRect` |
 | `DRAW_TEXT_RUN` | 43 | `DrawText` |
@@ -1181,9 +1086,9 @@ operation has a unique opcode defined in `Operations.java`.
 | `DRAW_TO_BITMAP` | 190 | `DrawToBitmap` |
 | `DRAW_BITMAP_TEXT_ANCHORED` | 184 | `DrawBitmapTextAnchored` |
 
-**Data operations:**
+**数据操作（Data operations）：**
 
-| Opcode | Value | Class |
+| 操作码（Opcode） | 值（Value） | 类（Class） |
 |---|---|---|
 | `DATA_TEXT` | 102 | `TextData` |
 | `DATA_BITMAP` | 101 | `BitmapData` |
@@ -1196,9 +1101,9 @@ operation has a unique opcode defined in `Operations.java`.
 | `DATA_FONT` | 189 | `FontData` |
 | `DATA_BITMAP_FONT` | 167 | `BitmapFontData` |
 
-**Matrix operations:**
+**矩阵操作（Matrix operations）：**
 
-| Opcode | Value | Class |
+| 操作码（Opcode） | 值（Value） | 类（Class） |
 |---|---|---|
 | `MATRIX_SCALE` | 126 | `MatrixScale` |
 | `MATRIX_TRANSLATE` | 127 | `MatrixTranslate` |
@@ -1211,22 +1116,22 @@ operation has a unique opcode defined in `Operations.java`.
 | `MATRIX_EXPRESSION` | 187 | `MatrixExpression` |
 | `MATRIX_VECTOR_MATH` | 188 | `MatrixVectorMath` |
 
-**Clipping operations:**
+**裁剪操作（Clipping operations）：**
 
-| Opcode | Value | Class |
+| 操作码（Opcode） | 值（Value） | 类（Class） |
 |---|---|---|
 | `CLIP_PATH` | 38 | `ClipPath` |
 | `CLIP_RECT` | 39 | `ClipRect` |
 
-**Paint operations:**
+**画笔操作（Paint operations）：**
 
-| Opcode | Value | Class |
+| 操作码（Opcode） | 值（Value） | 类（Class） |
 |---|---|---|
 | `PAINT_VALUES` | 40 | `PaintData` |
 
-### 44.6.2 Draw Operation Detail: DrawText
+### 44.6.2 绘制操作详解：DrawText
 
-`DrawText` demonstrates the variable-binding pattern used throughout:
+`DrawText` 展示了整个系统中使用的变量绑定模式：
 
 ```java
 // frameworks/base/.../remotecompose/core/operations/DrawText.java
@@ -1250,14 +1155,11 @@ public class DrawText extends PaintOperation implements VariableSupport {
 }
 ```
 
-The NaN-encoding trick is clever: coordinate values that are `Float.NaN` with
-specific bit patterns encode variable IDs. `Utils.idFromNan()` extracts the ID
-from the NaN payload. This allows the same serialization format to hold both
-literal values and variable references.
+NaN 编码技巧非常巧妙：坐标值为 `Float.NaN` 并带有特定比特模式时，可以编码变量 ID。`Utils.idFromNan()` 方法从 NaN 有效载荷中提取 ID。这使得同一序列化格式既能保存字面量值，又能保存变量引用。
 
-### 44.6.3 Bitmap Operations
+### 44.6.3 位图操作（Bitmap Operations）
 
-`BitmapData` (opcode 101) loads a bitmap into the document state:
+`BitmapData`（操作码 101）将位图加载到文档状态中：
 
 ```java
 public class BitmapData extends Operation {
@@ -1267,49 +1169,48 @@ public class BitmapData extends Operation {
 }
 ```
 
-Multiple draw variants exist:
+存在多种绘制变体：
 
-- `DrawBitmap`: Source/destination rect mapping
-- `DrawBitmapInt`: Integer coordinates for pixel-perfect rendering
-- `DrawBitmapScaled`: Scaled rendering with automatic fitting
-- `DrawBitmapTextAnchored`: Text rendered from bitmap font glyphs
+- `DrawBitmap`：源/目标矩形映射
+- `DrawBitmapInt`：用于像素完美渲染的整数坐标
+- `DrawBitmapScaled`：带自动适配的缩放渲染
+- `DrawBitmapTextAnchored`：从位图字体字形渲染的文本
 
-### 44.6.4 Path Operations
+### 44.6.4 路径操作（Path Operations）
 
-Paths are first-class objects in RemoteCompose:
+路径在 RemoteCompose 中是第一类对象：
 
-| Operation | Description |
+| 操作（Operation） | 描述（Description） |
 |---|---|
-| `PathData` | Raw path coordinate data |
-| `PathCreate` | Construct path from primitives |
-| `PathAppend` | Append segments to existing path |
-| `PathCombine` | Boolean operations on paths |
-| `PathTween` | Interpolate between two paths |
-| `PathExpression` | Dynamic path from expressions |
-| `DrawPath` | Render a stored path |
-| `DrawTweenPath` | Render an animated path transition |
+| `PathData` | 原始路径坐标数据 |
+| `PathCreate` | 从基元构造路径 |
+| `PathAppend` | 向现有路径追加线段 |
+| `PathCombine` | 路径的布尔运算 |
+| `PathTween` | 在两个路径之间插值 |
+| `PathExpression` | 基于表达式的动态路径 |
+| `DrawPath` | 渲染存储的路径 |
+| `DrawTweenPath` | 渲染动画路径过渡 |
 
-### 44.6.5 Expression and Animation Operations
+### 44.6.5 表达式与动画操作（Expression and Animation Operations）
 
-RemoteCompose supports data-driven rendering through expression operations:
+RemoteCompose 通过表达式操作支持数据驱动渲染：
 
-| Opcode | Value | Description |
+| 操作码（Opcode） | 值（Value） | 描述（Description） |
 |---|---|---|
-| `ANIMATED_FLOAT` | 81 | Animated float value |
-| `COLOR_EXPRESSIONS` | 134 | Color computed from expressions |
-| `FLOAT_LIST` | 147 | List of float values |
-| `INTEGER_EXPRESSION` | 144 | Integer computed from expression |
-| `TEXT_FROM_FLOAT` | 135 | Text generated from float value |
-| `TEXT_MERGE` | 136 | Concatenate text values |
-| `TEXT_LOOKUP` | 151 | Look up text by key |
-| `TEXT_LOOKUP_INT` | 153 | Look up text by integer key |
-| `DATA_MAP_LOOKUP` | 154 | Look up value in data map |
-| `TOUCH_EXPRESSION` | 157 | Expression driven by touch input |
+| `ANIMATED_FLOAT` | 81 | 动画浮点值 |
+| `COLOR_EXPRESSIONS` | 134 | 由表达式计算的颜色 |
+| `FLOAT_LIST` | 147 | 浮点值列表 |
+| `INTEGER_EXPRESSION` | 144 | 由表达式计算的整数 |
+| `TEXT_FROM_FLOAT` | 135 | 根据浮点值生成的文本 |
+| `TEXT_MERGE` | 136 | 拼接文本值 |
+| `TEXT_LOOKUP` | 151 | 按键查找文本 |
+| `TEXT_LOOKUP_INT` | 153 | 按整数键查找文本 |
+| `DATA_MAP_LOOKUP` | 154 | 在数据映射中查找值 |
+| `TOUCH_EXPRESSION` | 157 | 由触摸输入驱动的表达式 |
 
-### 44.6.6 Haptic Feedback
+### 44.6.6 触觉反馈（Haptic Feedback）
 
-The `HapticFeedback` operation (opcode 177) triggers device haptics from the
-document:
+`HapticFeedback` 操作（操作码 177）从文档触发设备触觉：
 
 ```java
 // frameworks/base/.../remotecompose/core/operations/HapticFeedback.java
@@ -1323,71 +1224,68 @@ public class HapticFeedback extends Operation {
 }
 ```
 
-The player-side `HapticSupport` class translates feedback type constants to
-Android `HapticFeedbackConstants`.
+播放器端的 `HapticSupport` 类将反馈类型常量转换为 Android 的 `HapticFeedbackConstants`。
 
-### 44.6.7 Particle System
+### 44.6.7 粒子系统（Particle System）
 
-RemoteCompose includes a particle system for animated effects:
+RemoteCompose 包含用于动画效果的粒子系统：
 
-| Opcode | Value | Description |
+| 操作码（Opcode） | 值（Value） | 描述（Description） |
 |---|---|---|
-| `PARTICLE_DEFINE` | 161 | Define particle emitter parameters |
-| `PARTICLE_PROCESS` | 162 | Process particle simulation step |
-| `PARTICLE_LOOP` | 163 | Loop particle rendering |
-| `IMPULSE_START` | 164 | Trigger impulse animation |
-| `IMPULSE_PROCESS` | 165 | Process impulse state |
+| `PARTICLE_DEFINE` | 161 | 定义粒子发射器参数 |
+| `PARTICLE_PROCESS` | 162 | 处理粒子模拟步骤 |
+| `PARTICLE_LOOP` | 163 | 循环粒子渲染 |
+| `IMPULSE_START` | 164 | 触发脉冲动画 |
+| `IMPULSE_PROCESS` | 165 | 处理脉冲状态 |
 
-### 44.6.8 Conditional and Control Flow
+### 44.6.8 条件与流程控制（Conditional and Control Flow）
 
-| Opcode | Value | Description |
+| 操作码（Opcode） | 值（Value） | 描述（Description） |
 |---|---|---|
-| `CONDITIONAL_OPERATIONS` | 178 | Execute operations based on condition |
-| `FUNCTION_DEFINE` | 168 | Define reusable function |
-| `FUNCTION_CALL` | 166 | Call defined function |
-| `DEBUG_MESSAGE` | 179 | Emit debug output |
-| `WAKE_IN` | 191 | Schedule a repaint after delay |
+| `CONDITIONAL_OPERATIONS` | 178 | 根据条件执行操作 |
+| `FUNCTION_DEFINE` | 168 | 定义可复用函数 |
+| `FUNCTION_CALL` | 166 | 调用已定义函数 |
+| `DEBUG_MESSAGE` | 179 | 发出调试输出 |
+| `WAKE_IN` | 191 | 在延迟后安排重绘 |
 
 ---
+## 44.7 RemoteCompose 布局与状态（Layout and State）
 
-## 44.7 RemoteCompose Layout and State
+### 44.7.1 布局系统（Layout System）
 
-### 44.7.1 Layout System
+RemoteCompose 包含一个完整的布局系统，其操作码（opcode）范围在 200 以上：
 
-RemoteCompose includes a full layout system with opcodes in the 200+ range:
+**布局容器（Layout containers）：**
 
-**Layout containers:**
-
-| Opcode | Value | Class | Description |
+| 操作码（Opcode） | 值（Value） | 类（Class） | 描述（Description） |
 |---|---|---|---|
-| `LAYOUT_ROOT` | 200 | `RootLayoutComponent` | Document root |
-| `LAYOUT_CONTENT` | 201 | `LayoutComponentContent` | Content placeholder |
-| `LAYOUT_BOX` | 202 | `BoxLayout` | Overlay layout (like FrameLayout) |
-| `LAYOUT_FIT_BOX` | 176 | `FitBoxLayout` | Scale-to-fit layout |
-| `LAYOUT_ROW` | 203 | `RowLayout` | Horizontal layout |
-| `LAYOUT_COLUMN` | 204 | `ColumnLayout` | Vertical layout |
-| `LAYOUT_CANVAS` | 205 | `CanvasLayout` | Free-form canvas |
-| `LAYOUT_CANVAS_CONTENT` | 207 | `CanvasContent` | Canvas child |
-| `LAYOUT_TEXT` | 208 | `TextLayout` | Text component |
-| `LAYOUT_STATE` | 217 | `StateLayout` | State-driven layout |
-| `LAYOUT_IMAGE` | 234 | `ImageLayout` | Image component |
-| `LAYOUT_COLLAPSIBLE_ROW` | 230 | `CollapsibleRowLayout` | Collapsible horizontal |
-| `LAYOUT_COLLAPSIBLE_COLUMN` | 233 | `CollapsibleColumnLayout` | Collapsible vertical |
+| `LAYOUT_ROOT` | 200 | `RootLayoutComponent` | 文档根节点（Document root） |
+| `LAYOUT_CONTENT` | 201 | `LayoutComponentContent` | 内容占位符（Content placeholder） |
+| `LAYOUT_BOX` | 202 | `BoxLayout` | 层叠布局（Overlay layout，类似 FrameLayout） |
+| `LAYOUT_FIT_BOX` | 176 | `FitBoxLayout` | 自适应缩放布局（Scale-to-fit layout） |
+| `LAYOUT_ROW` | 203 | `RowLayout` | 水平布局（Horizontal layout） |
+| `LAYOUT_COLUMN` | 204 | `ColumnLayout` | 垂直布局（Vertical layout） |
+| `LAYOUT_CANVAS` | 205 | `CanvasLayout` | 自由画布（Free-form canvas） |
+| `LAYOUT_CANVAS_CONTENT` | 207 | `CanvasContent` | 画布子元素（Canvas child） |
+| `LAYOUT_TEXT` | 208 | `TextLayout` | 文本组件（Text component） |
+| `LAYOUT_STATE` | 217 | `StateLayout` | 状态驱动布局（State-driven layout） |
+| `LAYOUT_IMAGE` | 234 | `ImageLayout` | 图像组件（Image component） |
+| `LAYOUT_COLLAPSIBLE_ROW` | 230 | `CollapsibleRowLayout` | 可折叠水平布局（Collapsible horizontal） |
+| `LAYOUT_COLLAPSIBLE_COLUMN` | 233 | `CollapsibleColumnLayout` | 可折叠垂直布局（Collapsible vertical） |
 
-**Structural operations:**
+**结构操作（Structural operations）：**
 
-| Opcode | Value | Description |
+| 操作码（Opcode） | 值（Value） | 描述（Description） |
 |---|---|---|
-| `COMPONENT_START` | 2 | Begin component definition |
-| `CONTAINER_END` | 214 | End container scope |
-| `LOOP_START` | 215 | Begin loop iteration |
+| `COMPONENT_START` | 2 | 开始组件定义（Begin component definition） |
+| `CONTAINER_END` | 214 | 结束容器作用域（End container scope） |
+| `LOOP_START` | 215 | 开始循环迭代（Begin loop iteration） |
 
-The layout managers (in `operations/layout/managers/`) implement a measure-layout-draw
-cycle similar to Android's `View` system but entirely within RemoteCompose.
+布局管理器（在 `operations/layout/managers/` 中）实现了一个测量-布局-绘制（measure-layout-draw）循环，类似于 Android 的 `View` 系统，但完全在 RemoteCompose 内部运行。
 
-### 44.7.2 Layout Managers
+### 44.7.2 布局管理器（Layout Managers）
 
-Each layout type has a corresponding manager class:
+每种布局类型都有一个对应的管理器类：
 
 ```
 core/operations/layout/managers/
@@ -1404,29 +1302,28 @@ core/operations/layout/managers/
     TextLayout.java
 ```
 
-`LayoutManager` is the base class. Each manager implements:
+`LayoutManager` 是基类。每个管理器实现以下功能：
 
-- **Measurement**: Calculate intrinsic and constrained sizes
-- **Layout**: Position children within the allocated space
-- **Drawing**: Delegate to paint operations
+- **测量（Measurement）**：计算固有尺寸和约束尺寸
+- **布局（Layout）**：在分配的空间内定位子元素
+- **绘制（Drawing）**：委托给绘制操作
 
-### 44.7.3 Modifier System
+### 44.7.3 修饰符系统（Modifier System）
 
-Modifiers adjust component behavior without changing the layout type. They
-are applied as a chain, similar to Jetpack Compose's modifier pattern:
+修饰符（Modifiers）在不改变布局类型的前提下调整组件行为。它们以链式方式应用，类似于 Jetpack Compose 的修饰符模式：
 
-**Dimension modifiers:**
+**尺寸修饰符（Dimension modifiers）：**
 
-| Opcode | Value | Class |
+| 操作码（Opcode） | 值（Value） | 类（Class） |
 |---|---|---|
 | `MODIFIER_WIDTH` | 16 | `WidthModifierOperation` |
 | `MODIFIER_HEIGHT` | 67 | `HeightModifierOperation` |
 | `MODIFIER_WIDTH_IN` | 231 | `WidthInModifierOperation` |
 | `MODIFIER_HEIGHT_IN` | 232 | `HeightInModifierOperation` |
 
-**Visual modifiers:**
+**视觉修饰符（Visual modifiers）：**
 
-| Opcode | Value | Class |
+| 操作码（Opcode） | 值（Value） | 类（Class） |
 |---|---|---|
 | `MODIFIER_BACKGROUND` | 55 | `BackgroundModifierOperation` |
 | `MODIFIER_BORDER` | 107 | `BorderModifierOperation` |
@@ -1437,9 +1334,9 @@ are applied as a chain, similar to Jetpack Compose's modifier pattern:
 | `MODIFIER_RIPPLE` | 229 | `RippleModifierOperation` |
 | `MODIFIER_MARQUEE` | 228 | `MarqueeModifierOperation` |
 
-**Layout modifiers:**
+**布局修饰符（Layout modifiers）：**
 
-| Opcode | Value | Class |
+| 操作码（Opcode） | 值（Value） | 类（Class） |
 |---|---|---|
 | `MODIFIER_OFFSET` | 221 | `OffsetModifierOperation` |
 | `MODIFIER_ZINDEX` | 223 | `ZIndexModifierOperation` |
@@ -1447,9 +1344,9 @@ are applied as a chain, similar to Jetpack Compose's modifier pattern:
 | `MODIFIER_VISIBILITY` | 211 | `ComponentVisibilityOperation` |
 | `MODIFIER_COLLAPSIBLE_PRIORITY` | 235 | `CollapsiblePriorityModifierOperation` |
 
-**Interaction modifiers:**
+**交互修饰符（Interaction modifiers）：**
 
-| Opcode | Value | Class |
+| 操作码（Opcode） | 值（Value） | 类（Class） |
 |---|---|---|
 | `MODIFIER_CLICK` | 59 | `ClickModifierOperation` |
 | `MODIFIER_TOUCH_DOWN` | 219 | `TouchDownModifierOperation` |
@@ -1457,9 +1354,9 @@ are applied as a chain, similar to Jetpack Compose's modifier pattern:
 | `MODIFIER_TOUCH_CANCEL` | 225 | `TouchCancelModifierOperation` |
 | `MODIFIER_DRAW_CONTENT` | 174 | `DrawContentOperation` |
 
-**Action modifiers:**
+**动作修饰符（Action modifiers）：**
 
-| Opcode | Value | Class |
+| 操作码（Opcode） | 值（Value） | 类（Class） |
 |---|---|---|
 | `HOST_ACTION` | 209 | `HostActionOperation` |
 | `HOST_METADATA_ACTION` | 216 | `HostActionMetadataOperation` |
@@ -1469,15 +1366,15 @@ are applied as a chain, similar to Jetpack Compose's modifier pattern:
 | `VALUE_STRING_CHANGE_ACTION` | 213 | `ValueStringChangeActionOperation` |
 | `VALUE_FLOAT_CHANGE_ACTION` | 222 | `ValueFloatChangeActionOperation` |
 
-The `ComponentModifiers` class aggregates modifiers into a chain:
+`ComponentModifiers` 类将修饰符聚合为一个链：
 
 ```
 core/operations/layout/modifiers/ComponentModifiers.java
 ```
 
-### 44.7.4 State and Variables
+### 44.7.4 状态与变量（State and Variables）
 
-**VariableSupport interface:**
+**VariableSupport 接口：**
 
 ```java
 // frameworks/base/.../remotecompose/core/VariableSupport.java
@@ -1488,12 +1385,9 @@ public interface VariableSupport {
 }
 ```
 
-Operations that depend on runtime values implement `VariableSupport`. They
-register interest in specific variable IDs via `context.listensTo(id, this)`.
-When the variable changes, `updateVariables()` is called and the operation
-recalculates its output values.
+依赖于运行时值的操作需要实现 `VariableSupport`。它们通过 `context.listensTo(id, this)` 注册对特定变量 ID 的关注。当变量发生变化时，会调用 `updateVariables()`，操作会重新计算其输出值。
 
-**TimeVariables:**
+**TimeVariables：**
 
 ```java
 // frameworks/base/.../remotecompose/core/TimeVariables.java
@@ -1518,24 +1412,22 @@ public class TimeVariables {
 }
 ```
 
-This enables clock-face widgets and time-dependent animations without any
-Binder round-trips -- the player locally updates time variables and repaints.
+这使得表盘控件和随时间变化的动画能够在没有任何 Binder 往返的情况下运行——播放器会在本地更新时间变量并重新绘制。
 
-**Named Variables:**
+**命名变量（Named Variables）：**
 
-The `NamedVariable` operation (opcode 137) associates a human-readable name
-with a variable ID and type. Types include:
+`NamedVariable` 操作（操作码 137）将人类可读的名称与变量 ID 和类型关联。类型包括：
 
 - `COLOR_TYPE`
 - `STRING_TYPE`
 - `FLOAT_TYPE`
 - `INTEGER_TYPE`
 
-This allows hosts to discover and set document variables by name.
+这使得宿主能够通过名称发现和设置文档变量。
 
-**RemoteComposeState data maps:**
+**RemoteComposeState 数据映射：**
 
-The state uses efficient specialized maps:
+状态使用高效的特化映射：
 
 ```java
 private final IntFloatMap mFloatMap = new IntFloatMap();
@@ -1544,20 +1436,19 @@ private final IntIntMap mColorMap = new IntIntMap();
 private final IntMap<DataMap> mDataMapMap = new IntMap<>();
 ```
 
-Override flags (`mColorOverride[]`, `mFloatOverride[]`, etc.) track which values
-have been set by the host vs. the document itself.
+覆盖标志（`mColorOverride[]`、`mFloatOverride[]` 等）用于跟踪哪些值是由宿主设置的，哪些是由文档自身设置的。
 
-### 44.7.5 Serialization
+### 44.7.5 序列化（Serialization）
 
-**WireBuffer encoding:**
+**WireBuffer 编码：**
 
-Each operation writes itself to the `WireBuffer`:
+每个操作都将其自身写入 `WireBuffer`：
 
-1. `buffer.start(opcode)` -- writes the 1-byte opcode
-2. Operation-specific data (primitives, strings, byte arrays)
-3. No explicit end marker -- the reader knows each operation's exact format
+1. `buffer.start(opcode)` — 写入 1 字节的操作码
+2. 特定于操作的数据（原始类型、字符串、字节数组）
+3. 没有显式的结束标记——读取器知道每个操作的确切格式
 
-**Serializable interface:**
+**Serializable 接口：**
 
 ```java
 // frameworks/base/.../remotecompose/core/serialize/Serializable.java
@@ -1566,14 +1457,14 @@ public interface Serializable {
 }
 ```
 
-**SerializeTags:**
+**SerializeTags：**
 
 ```java
 // frameworks/base/.../remotecompose/core/serialize/SerializeTags.java
 // Tag constants for map-based serialization format
 ```
 
-**MapSerializer:**
+**MapSerializer：**
 
 ```java
 // frameworks/base/.../remotecompose/core/serialize/MapSerializer.java
@@ -1586,10 +1477,9 @@ public interface MapSerializer {
 }
 ```
 
-The `MapSerializer` provides a structured serialization format for debugging,
-testing, and potential JSON export of documents.
+`MapSerializer` 提供了一种结构化的序列化格式，用于调试、测试以及文档的潜在 JSON 导出。
 
-### 44.7.6 Document Flow
+### 44.7.6 文档流程（Document Flow）
 
 ```mermaid
 flowchart TD
@@ -1607,15 +1497,13 @@ flowchart TD
 ```
 
 ---
-
 ## 44.8 RemoteCompose Player
 
-The `player/` directory provides the Android-specific rendering implementation.
+`player/` 目录提供了 Android 特定的渲染实现。
 
 ### 44.8.1 RemoteComposePlayer
 
-`RemoteComposePlayer` (in `player/RemoteComposePlayer.java`) extends `FrameLayout`
-and is the primary widget for rendering RemoteCompose documents:
+`RemoteComposePlayer`（位于 `player/RemoteComposePlayer.java`）继承自 `FrameLayout`，是渲染 RemoteCompose 文档的主要 widget（控件）：
 
 ```java
 // frameworks/base/.../remotecompose/player/RemoteComposePlayer.java
@@ -1639,20 +1527,19 @@ public class RemoteComposePlayer extends FrameLayout
 }
 ```
 
-Key capabilities:
+关键能力：
 
-- **Document loading**: `setDocument()` or `setPreparedDocument()` (for async)
-- **Theme support**: Light/dark theme switching
-- **Sensor integration**: Accelerometer, gyroscope values as variables
-- **Haptic feedback**: Translate document haptic requests to device vibrations
-- **Touch handling**: Propagate touch events to document components
-- **Scroll support**: `showOnScreen()`, `scrollByOffset()`, `scrollDirection()`
-- **Click handling**: `performClick()` routes to document click areas
+- **文档加载**：`setDocument()` 或 `setPreparedDocument()`（用于异步加载）
+- **主题支持**：亮色/暗色主题切换
+- **传感器集成**：将加速度计、陀螺仪值作为变量使用
+- **触觉反馈**：将文档中的触觉请求转换为设备振动
+- **触摸处理**：将触摸事件传递到文档组件
+- **滚动支持**：`showOnScreen()`、`scrollByOffset()`、`scrollDirection()`
+- **点击处理**：`performClick()` 路由到文档的点击区域
 
 ### 44.8.2 RemoteComposeDocument
 
-`RemoteComposeDocument` (in `player/RemoteComposeDocument.java`) is the public
-API for loading documents:
+`RemoteComposeDocument`（位于 `player/RemoteComposeDocument.java`）是加载文档的公开 API（应用程序编程接口）：
 
 ```java
 // frameworks/base/.../remotecompose/player/RemoteComposeDocument.java
@@ -1684,9 +1571,9 @@ public class RemoteComposeDocument {
 }
 ```
 
-### 44.8.3 PreparedDocument and Async Loading
+### 44.8.3 PreparedDocument 与异步加载
 
-For smooth UI, documents can be prepared on a background thread:
+为获得流畅的 UI，可在后台线程上准备文档：
 
 ```java
 public class RemoteComposePlayer extends FrameLayout {
@@ -1701,12 +1588,11 @@ public class RemoteComposePlayer extends FrameLayout {
 }
 ```
 
-This maps to the `SetDrawInstructionAction.initActionAsync()` path in RemoteViews.
+这对应 RemoteViews 中的 `SetDrawInstructionAction.initActionAsync()` 路径。
 
 ### 44.8.4 AndroidPaintContext
 
-`AndroidPaintContext` (in `player/platform/AndroidPaintContext.java`) is the
-concrete `PaintContext` implementation for Android:
+`AndroidPaintContext`（位于 `player/platform/AndroidPaintContext.java`）是 Android 平台的具体 `PaintContext` 实现：
 
 ```java
 // frameworks/base/.../player/platform/AndroidPaintContext.java
@@ -1727,56 +1613,53 @@ public class AndroidPaintContext extends PaintContext {
 }
 ```
 
-### 44.8.5 Platform Support Classes
+### 44.8.5 平台支持类
 
-The `player/platform/` directory contains Android integration classes:
+`player/platform/` 目录包含 Android 集成类：
 
-| Class | Role |
+| 类名 | 角色 |
 |---|---|
-| `RemoteComposeView` | Custom View that draws the CoreDocument |
-| `AndroidRemoteContext` | Android implementation of RemoteContext |
-| `AndroidPaintContext` | Canvas-based PaintContext implementation |
-| `ThemeSupport` | Resolves Android theme attributes to RemoteCompose values |
-| `SensorSupport` | Feeds device sensor data into document variables |
-| `HapticSupport` | Translates haptic feedback requests |
-| `FloatsToPath` | Converts float arrays to android.graphics.Path |
-| `ClickAreaView` | Transparent view overlays for click detection |
-| `RemotePreparedDocument` | Async-prepared document holder |
-| `AndroidRcPlatformServices` | Platform service resolution |
-| `AndroidComputedTextLayout` | Text measurement using Android APIs |
-| `SettingsRetriever` | System settings access |
+| `RemoteComposeView` | 绘制 CoreDocument 的自定义 View（视图） |
+| `AndroidRemoteContext` | RemoteContext 的 Android 实现 |
+| `AndroidPaintContext` | 基于 Canvas 的 PaintContext 实现 |
+| `ThemeSupport` | 将 Android 主题属性解析为 RemoteCompose 值 |
+| `SensorSupport` | 将设备传感器数据输入到文档变量中 |
+| `HapticSupport` | 转换触觉反馈请求 |
+| `FloatsToPath` | 将浮点数组转换为 `android.graphics.Path` |
+| `ClickAreaView` | 用于点击检测的透明视图叠加层 |
+| `RemotePreparedDocument` | 异步准备的文档持有者 |
+| `AndroidRcPlatformServices` | 平台服务解析 |
+| `AndroidComputedTextLayout` | 使用 Android API 进行文本测量 |
+| `SettingsRetriever` | 系统设置获取 |
 
-### 44.8.6 Accessibility
+### 44.8.6 无障碍
 
-The `player/accessibility/` directory implements accessibility support:
+`player/accessibility/` 目录实现了无障碍支持：
 
-| Class | Role |
+| 类名 | 角色 |
 |---|---|
-| `RemoteComposeTouchHelper` | `ExploreByTouchHelper` implementation |
-| `PlatformRemoteComposeTouchHelper` | Platform-specific touch accessibility |
-| `CoreDocumentAccessibility` | Extract semantic tree from CoreDocument |
-| `RemoteComposeDocumentAccessibility` | Public accessibility API |
-| `RemoteComposeAccessibilityRegistrar` | Register with accessibility framework |
-| `SemanticNodeApplier` | Apply semantics to accessibility nodes |
-| `AndroidPlatformSemanticNodeApplier` | Android-specific node population |
+| `RemoteComposeTouchHelper` | `ExploreByTouchHelper` 的实现 |
+| `PlatformRemoteComposeTouchHelper` | 平台特定的触摸无障碍 |
+| `CoreDocumentAccessibility` | 从 CoreDocument 提取语义树 |
+| `RemoteComposeDocumentAccessibility` | 公开的无障碍 API |
+| `RemoteComposeAccessibilityRegistrar` | 向无障碍框架注册 |
+| `SemanticNodeApplier` | 将语义应用到无障碍节点 |
+| `AndroidPlatformSemanticNodeApplier` | Android 特定的节点填充 |
 
-The accessibility layer traverses the document's component tree and exposes
-semantic information (content descriptions, click actions, scroll state) through
-Android's `AccessibilityNodeInfo` framework.
+无障碍层遍历文档的组件树，并通过 Android 的 `AccessibilityNodeInfo` 框架暴露语义信息（内容描述、点击操作、滚动状态）。
 
-### 44.8.7 State Management
+### 44.8.7 状态管理
 
-The `player/state/` directory contains:
+`player/state/` 目录包含：
 
-| Class | Role |
+| 类名 | 角色 |
 |---|---|
-| `StateUpdater` | Interface for external state injection |
-| `StateUpdaterImpl` | Default implementation |
+| `StateUpdater` | 外部状态注入的接口 |
+| `StateUpdaterImpl` | 默认实现 |
 
-State updates allow the host to inject values (e.g., weather data, notification
-counts) into document variables without rebuilding the document.
+状态更新允许宿主将值（如天气数据、通知计数）注入到文档变量中，而无需重建文档。
 
-### 44.8.8 Rendering Pipeline
+### 44.8.8 渲染管线
 
 ```mermaid
 sequenceDiagram
@@ -1817,32 +1700,28 @@ sequenceDiagram
 ```
 
 ---
+## 44.9 Launcher3 微件集成
 
-## 44.9 Launcher3 Widget Integration
+Launcher3 应用（位于 `packages/apps/Launcher3/`）是大多数 Android 设备上主要的微件宿主。其微件集成层负责发现、固定、调整大小和生命周期管理。
 
-The Launcher3 app (in `packages/apps/Launcher3/`) is the primary widget host on
-most Android devices. Its widget integration layer handles discovery, pinning,
-resizing, and lifecycle management.
+### 44.9.1 关键微件类
 
-### 44.9.1 Key Widget Classes
-
-| Class | Path | Role |
+| 类 | 路径 | 作用 |
 |---|---|---|
-| `LauncherWidgetHolder` | `widget/LauncherWidgetHolder.java` | AppWidgetHost wrapper for background execution |
-| `LauncherAppWidgetHostView` | `widget/LauncherAppWidgetHostView.java` | Custom host view with long-press, auto-advance |
-| `WidgetManagerHelper` | `widget/WidgetManagerHelper.java` | AppWidgetManager wrapper |
-| `PendingAddWidgetInfo` | `widget/PendingAddWidgetInfo.java` | Widget being added (not yet bound) |
-| `PendingAppWidgetHostView` | `widget/PendingAppWidgetHostView.java` | Placeholder during widget load |
-| `WidgetHostViewLoader` | `widget/WidgetHostViewLoader.java` | Async widget loading |
-| `WidgetAddFlowHandler` | `widget/WidgetAddFlowHandler.java` | Widget add/configure flow |
-| `LauncherAppWidgetProviderInfo` | `widget/LauncherAppWidgetProviderInfo.java` | Extended provider info |
-| `DatabaseWidgetPreviewLoader` | `widget/DatabaseWidgetPreviewLoader.java` | Preview image loading |
-| `LocalColorExtractor` | `widget/LocalColorExtractor.java` | Dynamic theme color extraction |
+| `LauncherWidgetHolder` | `widget/LauncherWidgetHolder.java` | 用于后台执行的 AppWidgetHost 包装器 |
+| `LauncherAppWidgetHostView` | `widget/LauncherAppWidgetHostView.java` | 自定义宿主视图，支持长按、自动前进 |
+| `WidgetManagerHelper` | `widget/WidgetManagerHelper.java` | AppWidgetManager 包装器 |
+| `PendingAddWidgetInfo` | `widget/PendingAddWidgetInfo.java` | 正在添加（尚未绑定）的微件 |
+| `PendingAppWidgetHostView` | `widget/PendingAppWidgetHostView.java` | 微件加载期间的占位符 |
+| `WidgetHostViewLoader` | `widget/WidgetHostViewLoader.java` | 异步加载微件 |
+| `WidgetAddFlowHandler` | `widget/WidgetAddFlowHandler.java` | 微件添加/配置流程 |
+| `LauncherAppWidgetProviderInfo` | `widget/LauncherAppWidgetProviderInfo.java` | 扩展的提供者信息 |
+| `DatabaseWidgetPreviewLoader` | `widget/DatabaseWidgetPreviewLoader.java` | 预览图像加载 |
+| `LocalColorExtractor` | `widget/LocalColorExtractor.java` | 动态主题颜色提取 |
 
 ### 44.9.2 LauncherWidgetHolder
 
-`LauncherWidgetHolder` wraps `AppWidgetHost` to run widget operations on a
-background thread:
+`LauncherWidgetHolder` 封装了 `AppWidgetHost`，以便在后台线程上执行微件操作：
 
 ```java
 // packages/apps/Launcher3/src/com/android/launcher3/widget/LauncherWidgetHolder.java
@@ -1862,13 +1741,11 @@ public class LauncherWidgetHolder {
 }
 ```
 
-The flag system ensures listening only when the launcher is fully visible and
-in normal state (not in overview mode or being paused).
+标志系统确保仅在 Launcher 完全可见且处于正常状态（不在概览模式或暂停中）时才进行监听。
 
 ### 44.9.3 LauncherAppWidgetHostView
 
-`LauncherAppWidgetHostView` extends the framework's `AppWidgetHostView` with
-launcher-specific features:
+`LauncherAppWidgetHostView` 扩展了框架的 `AppWidgetHostView`，增加了 Launcher 特有的功能：
 
 ```java
 // packages/apps/Launcher3/.../widget/LauncherAppWidgetHostView.java
@@ -1887,33 +1764,30 @@ public class LauncherAppWidgetHostView extends BaseLauncherAppWidgetHostView
 }
 ```
 
-Key features:
+关键特性：
 
-- **Long-press handling**: `CheckLongPressHelper` detects long-press for
-  widget resizing or removal
-- **Auto-advance**: Widgets like `StackView` are auto-advanced every 20 seconds
-  with 250ms stagger between widgets
-- **Update deferral**: During animations or transitions, updates are deferred
-  for up to 1 second to prevent visual glitches
-- **Color resources**: `setColorResources()` applies dynamic theme colors
-- **Scrollability detection**: Tracks whether the widget contains scrollable content
+- **长按处理**：`CheckLongPressHelper` 检测长按以进行微件调整大小或移除
+- **自动前进**：像 `StackView` 这样的微件每 20 秒自动前进一次，微件之间间隔 250 毫秒
+- **更新延迟**：在动画或过渡期间，更新最多延迟 1 秒，以防止视觉闪烁
+- **颜色资源**：`setColorResources()` 应用动态主题颜色
+- **可滚动检测**：追踪微件是否包含可滚动内容
 
-### 44.9.4 Widget Picker
+### 44.9.4 微件选择器
 
-The picker (in `widget/picker/`) presents available widgets to the user:
+选择器（位于 `widget/picker/`）向用户展示可用的微件：
 
-| Class | Role |
+| 类 | 作用 |
 |---|---|
-| `WidgetsListAdapter` | RecyclerView adapter for widget list |
-| `WidgetPagedView` | Paged widget carousel |
-| `WidgetRecommendationsView` | AI/recommendation-based widget suggestions |
-| `WidgetsListHeaderViewHolderBinder` | Bind header entries (app name) |
-| `WidgetsListTableViewHolderBinder` | Bind widget preview tables |
-| `SimpleWidgetsSearchAlgorithm` | Search filtering |
+| `WidgetsListAdapter` | 微件列表的 RecyclerView 适配器 |
+| `WidgetPagedView` | 分页微件轮播 |
+| `WidgetRecommendationsView` | 基于 AI/推荐的微件建议 |
+| `WidgetsListHeaderViewHolderBinder` | 绑定头部条目（应用名称） |
+| `WidgetsListTableViewHolderBinder` | 绑定微件预览表格 |
+| `SimpleWidgetsSearchAlgorithm` | 搜索过滤 |
 
-### 44.9.5 Widget Pinning Flow
+### 44.9.5 微件固定流程
 
-When a user adds a widget:
+当用户添加微件时：
 
 ```mermaid
 sequenceDiagram
@@ -1942,46 +1816,36 @@ sequenceDiagram
     Holder->>Holder: Apply RemoteViews to host view
 ```
 
-### 44.9.6 Widget Resizing
+### 44.9.6 微件调整大小
 
-Widget resizing involves:
+微件调整大小涉及：
 
-1. User enters resize mode (long-press then tap resize handle)
-2. `AppWidgetResizeFrame` draws the resize handles
-3. User drags to new size
-4. Launcher calculates new cell dimensions
-5. Calls `AppWidgetManager.updateAppWidgetOptions()` with new size bundle
-6. Service sends `ACTION_APPWIDGET_OPTIONS_CHANGED` to provider
-7. Provider rebuilds RemoteViews for new size (or uses sized RemoteViews)
+1. 用户进入调整大小模式（长按，然后点击调整大小手柄）
+2. `AppWidgetResizeFrame` 绘制调整大小手柄
+3. 用户拖动到新大小
+4. Launcher 计算新的单元格尺寸
+5. 调用 `AppWidgetManager.updateAppWidgetOptions()` 并传入新大小包
+6. 服务向提供者发送 `ACTION_APPWIDGET_OPTIONS_CHANGED` 广播
+7. 提供者为新大小重建 RemoteViews（或使用已分大小的 RemoteViews）
 
-### 44.9.7 Widget Utilities
+### 44.9.7 微件工具类
 
-| Class | Purpose |
+| 类 | 用途 |
 |---|---|
-| `WidgetSizes` | Calculate widget sizes from grid cells |
-| `WidgetsTableUtils` | Arrange widgets in preview table grid |
-| `WidgetDragScaleUtils` | Scale calculations during drag |
+| `WidgetSizes` | 从网格单元格计算微件大小 |
+| `WidgetsTableUtils` | 在预览表格网格中排列微件 |
+| `WidgetDragScaleUtils` | 拖动期间的缩放计算 |
 
 ---
+## 44.10 Android 17 Widget 变更
 
-## 44.10 Android 17 Widget Changes
+Android 17 中的 Widget 栈经历了几项虽小但影响深远的变更。它们由 `frameworks/base/core/java/android/appwidget/flags.aconfig` 中的标志位控制，该文件是平台正在进行中的变更的权威列表。本节涵盖那些改变开发者可见契约或渲染管线的变更。
 
-The widget stack received several incremental but consequential changes in
-Android 17. They are gated behind flags in
-`frameworks/base/core/java/android/appwidget/flags.aconfig`, which is the
-authoritative list of what is in flight for the platform. This section covers the
-ones that change the developer-visible contract or the rendering pipeline.
+### 44.10.1 连接显示感知
 
-### 44.10.1 Connected-Display Awareness
+随着更多设备驱动外部和连接显示屏，Widget 现在需要知道它渲染在*哪个*显示屏上，以便正确调整自身大小并读取正确的 `DisplayMetrics`。Android 17 在 `widget_display_changes` 标志（`FLAG_WIDGET_DISPLAY_CHANGES`）下添加了此功能。
 
-With more devices driving external and connected displays, a widget now needs to
-know *which* display it is rendering on so it can size itself and read the correct
-`DisplayMetrics`. Android 17 adds this under the `widget_display_changes` flag
-(`FLAG_WIDGET_DISPLAY_CHANGES`).
-
-The framework exposes a new option key on the widget's option bundle,
-`AppWidgetManager.OPTION_APPWIDGET_DISPLAY_ID`
-(`frameworks/base/core/java/android/appwidget/AppWidgetManager.java:270`):
+框架在 Widget 选项包上公开了一个新的选项键 `AppWidgetManager.OPTION_APPWIDGET_DISPLAY_ID`（`frameworks/base/core/java/android/appwidget/AppWidgetManager.java:270`）：
 
 ```java
 // frameworks/base/core/java/android/appwidget/AppWidgetManager.java
@@ -1989,9 +1853,7 @@ The framework exposes a new option key on the widget's option bundle,
 public static final String OPTION_APPWIDGET_DISPLAY_ID = "appWidgetDisplayId";
 ```
 
-`AppWidgetHostView` populates this key whenever it pushes new size options to the
-service, reading its own attached display
-(`frameworks/base/core/java/android/appwidget/AppWidgetHostView.java:450`):
+`AppWidgetHostView` 在推送新的大小选项给服务时，会填充此键，读取其自身附加的显示屏（`frameworks/base/core/java/android/appwidget/AppWidgetHostView.java:450`）：
 
 ```java
 // frameworks/base/core/java/android/appwidget/AppWidgetHostView.java
@@ -2001,34 +1863,15 @@ if (widgetDisplayChanges() && getDisplay() != null) {
 }
 ```
 
-A provider reading `OPTION_APPWIDGET_DISPLAY_ID` from the options bundle can hand
-the id to `DisplayManager.getDisplay(int)` to recover the `Display` and its
-density, then build appropriately scaled `RemoteViews`. Before this change a widget
-moved to a secondary display could only infer sizing from the min/max width and
-height extras.
+从选项包中读取 `OPTION_APPWIDGET_DISPLAY_ID` 的提供程序可以将该 ID 交给 `DisplayManager.getDisplay(int)` 来恢复 `Display` 及其密度，然后构建适当缩放的 `RemoteViews`。在此变更之前，移动到次级显示屏的 Widget 只能通过最小/最大宽度和高度附加信息推断大小。
 
-The same flag also gates the public complex-unit padding overload,
-`setViewPadding(int, float, float, float, float, int)`
-(`frameworks/base/core/java/android/widget/RemoteViews.java:7624`), which lets a
-provider express padding in any `TypedValue.COMPLEX_UNIT_*` (such as `COMPLEX_UNIT_DIP`)
-instead of being limited to a pixel `ViewPaddingAction`. This matters precisely
-because pixel values do not survive a move between displays of different densities.
+同一标志还控制了公共复杂单位填充的重载方法 `setViewPadding(int, float, float, float, float, int)`（`frameworks/base/core/java/android/widget/RemoteViews.java:7624`），它允许提供程序以任意 `TypedValue.COMPLEX_UNIT_*`（例如 `COMPLEX_UNIT_DIP`）表示填充，而不限于像素的 `ViewPaddingAction`。这一点之所以重要，正是因为在不同密度的显示屏之间移动时，像素值无法保持不变。
 
-### 44.10.2 Persisting RemoteViews Previews to Protobuf
+### 44.10.2 将 RemoteViews 预览持久化为 Protobuf
 
-Generated previews (Section 44.2.8) are `RemoteViews` snapshots of widget content
-shown in the picker. Persisting a live `RemoteViews` parcel across reboots is
-fragile because a `Parcel` is not a stable on-disk format. Android 17 adds a stable
-protobuf representation under the `remote_views_proto` flag
-(`FLAG_REMOTE_VIEWS_PROTO`).
+生成的预览（Section 44.2.8）是 Widget 内容的 `RemoteViews` 快照，在选取器中显示。将实时的 `RemoteViews` Parcel 持久化到重启之间是脆弱的，因为 `Parcel` 不是稳定的磁盘格式。Android 17 在 `remote_views_proto` 标志（`FLAG_REMOTE_VIEWS_PROTO`）下添加了稳定的 protobuf 表示。
 
-The wire format is defined in
-`frameworks/base/core/proto/android/widget/remoteviews.proto` as the
-`RemoteViewsProto` message, and the encode/decode logic lives in a dedicated
-1,597-line companion,
-`frameworks/base/core/java/android/widget/RemoteViewsSerializers.java`. `RemoteViews`
-itself gains two flagged methods
-(`frameworks/base/core/java/android/widget/RemoteViews.java:10681` and `:10752`):
+线缆格式定义在 `frameworks/base/core/proto/android/widget/remoteviews.proto` 中，作为 `RemoteViewsProto` 消息，编码/解码逻辑位于一个专用的 1,597 行伴侣文件 `frameworks/base/core/java/android/widget/RemoteViewsSerializers.java`。`RemoteViews` 自身增加了两个受标志控制的方法（`frameworks/base/core/java/android/widget/RemoteViews.java:10681` 和 `:10752`）：
 
 ```java
 // frameworks/base/core/java/android/widget/RemoteViews.java
@@ -2040,21 +1883,11 @@ public static RemoteViews createPreviewFromProto(Context context, ProtoInputStre
         throws Exception { ... }
 ```
 
-Unlike a `Parcel`, the proto encodes resource *names* rather than raw integer
-resource IDs (for example `out.write(RemoteViewsProto.LAYOUT_ID, ...)` writes the
-resource name), so a preview survives an APK update that reshuffles resource ID
-allocation. The `.proto` carries an explicit `Next tag` marker and documents that
-deleted fields must be `reserved`, signalling that this is intended as a durable,
-forward-compatible format. `RemoteViewsSerializers` knows how to round-trip
-`CharSequence` spans, `ColorStateList`, `Icon`, and `BlendMode` through the same
-proto schema.
+与 `Parcel` 不同，proto 编码的是资源*名称*而非原始整数资源 ID（例如 `out.write(RemoteViewsProto.LAYOUT_ID, ...)` 写入的是资源名称），因此预览在 APK 更新重新分配资源 ID 后仍能存活。`.proto` 文件带有显式的 `Next tag` 标记，并注明已删除的字段必须被 `reserved`，表明这被设计为一种持久且向前兼容的格式。`RemoteViewsSerializers` 知道如何通过相同的 proto 模式对 `CharSequence` 跨度、`ColorStateList`、`Icon` 和 `BlendMode` 进行往返序列化。
 
-### 44.10.3 Querying Engagement Events
+### 44.10.3 查询互动事件
 
-Section 44.1.5 introduced `AppWidgetEvent`. Android 17 closes the loop with a
-provider-facing read API, `AppWidgetManager.queryAppWidgetEvents()`
-(`frameworks/base/core/java/android/appwidget/AppWidgetManager.java:1688`), still
-flagged under `engagement_metrics`:
+Section 44.1.5 引入了 `AppWidgetEvent`。Android 17 通过一个面向提供程序的读取 API 闭环了该功能：`AppWidgetManager.queryAppWidgetEvents()`（`frameworks/base/core/java/android/appwidget/AppWidgetManager.java:1688`），该 API 仍受 `engagement_metrics` 标志控制：
 
 ```java
 // frameworks/base/core/java/android/appwidget/AppWidgetManager.java
@@ -2067,31 +1900,15 @@ public List<AppWidgetEvent> queryAppWidgetEvents(long beginTime, long endTime) {
 }
 ```
 
-The method returns only events for widgets provided by the calling package and
-requires no additional permission. Events are retained by the system for only a few
-days. The host side feeds the pipeline: `AppWidgetHost.reportAllWidgetEvents()`
-(`frameworks/base/core/java/android/appwidget/AppWidgetHost.java:693`) flushes
-collected `AppWidgetEvent`s to the service, which forwards them to
-`UsageStatsManager` and triggers periodic collection through
-`ReportWidgetEventsJob`
-(`frameworks/base/services/appwidget/java/com/android/server/appwidget/ReportWidgetEventsJob.java`).
+该方法仅返回由调用包提供的 Widget 的事件，且不需要额外权限。系统仅保留事件几天。宿主端通过以下方式提供输入：`AppWidgetHost.reportAllWidgetEvents()`（`frameworks/base/core/java/android/appwidget/AppWidgetHost.java:693`）将收集到的 `AppWidgetEvent` 刷新到服务，服务将其转发给 `UsageStatsManager`，并通过 `ReportWidgetEventsJob`（`frameworks/base/services/appwidget/java/com/android/server/appwidget/ReportWidgetEventsJob.java`）触发定期收集。
 
-### 44.10.4 List Setters and Smaller System Corner Radius
+### 44.10.4 列表设置器和更小的系统圆角半径
 
-Two smaller refinements round out the release:
+两项较小的改进完善了本版本：
 
-- **`setCharSequenceList()`** — a new generic setter
-  (`frameworks/base/core/java/android/widget/RemoteViews.java:8262`) that invokes a
-  view method taking a single `List<CharSequence>` argument. The action serializes
-  the list with `Parcel.writeCharSequenceList()` and, under `remote_views_proto`,
-  round-trips through `writeCharSequenceListToProto()`. This fills a long-standing
-  gap where only scalar `CharSequence` setters were reachable through reflection.
+- **`setCharSequenceList()`** — 一个新的通用设置器（`frameworks/base/core/java/android/widget/RemoteViews.java:8262`），它调用一个接受单个 `List<CharSequence>` 参数的视图方法。该操作使用 `Parcel.writeCharSequenceList()` 序列化列表，并在 `remote_views_proto` 下通过 `writeCharSequenceListToProto()` 进行往返。这填补了一个长期存在的空白：之前只有标量 `CharSequence` 设置器可以通过反射访问。
 
-- **Smaller default widget corner radius** — the `use_smaller_app_widget_system_radius`
-  flag (fixed read-only) changes the system-provided background radius from 28dp to
-  24dp. The two values coexist in
-  `frameworks/base/core/res/res/values/dimens.xml:1115`, each tagged with the
-  feature flag so the resource resolves to the right value at runtime:
+- **更小的默认 Widget 圆角半径** — `use_smaller_app_widget_system_radius` 标志（固定为只读）将系统提供的背景半径从 28dp 减小为 24dp。这两个值共存于 `frameworks/base/core/res/res/values/dimens.xml:1115` 中，每个值都带有功能标志标签，以便资源在运行时解析为正确的值：
 
 ```xml
 <!-- frameworks/base/core/res/res/values/dimens.xml -->
@@ -2101,33 +1918,21 @@ Two smaller refinements round out the release:
     android:featureFlag="android.appwidget.flags.use_smaller_app_widget_system_radius">24dp</dimen>
 ```
 
-### 44.10.5 New Widget Categories and App-Lock Removal
+### 44.10.5 新的 Widget 类别和移除应用锁
 
-`AppWidgetProviderInfo` gains `WIDGET_CATEGORY_NOT_KEYGUARD` (value 8,
-`frameworks/base/core/java/android/appwidget/AppWidgetProviderInfo.java:108`),
-gated by the `not_keyguard_category` flag. A provider tags a widget with this
-category to declare that it should be offered everywhere *except* the keyguard,
-which is a cleaner contract than the previous all-or-nothing
-`WIDGET_CATEGORY_KEYGUARD`.
+`AppWidgetProviderInfo` 新增了 `WIDGET_CATEGORY_NOT_KEYGUARD`（值为 8，`frameworks/base/core/java/android/appwidget/AppWidgetProviderInfo.java:108`），由 `not_keyguard_category` 标志控制。提供程序通过此类别标记 Widget，声明它应在除锁屏之外的任何地方提供，这比之前全有或全无的 `WIDGET_CATEGORY_KEYGUARD` 契约更清晰。
 
-On the service side, the `app_lock_widget_removal` flag wires
-`AppWidgetServiceImpl`
-(`frameworks/base/services/appwidget/java/com/android/server/appwidget/AppWidgetServiceImpl.java`)
-to remove widgets that belong to packages placed under an app lock, so a locked
-app's content is not left exposed on the home screen.
+在服务端，`app_lock_widget_removal` 标志连接了 `AppWidgetServiceImpl`（`frameworks/base/services/appwidget/java/com/android/server/appwidget/AppWidgetServiceImpl.java`），以移除属于应用锁下包的 Widget，从而防止锁定应用的内容在主屏幕上暴露。
+## 44.11 Android 17 RemoteCompose 变更
 
-## 44.11 Android 17 RemoteCompose Changes
+RemoteCompose 仍然是该子系统中变化最快的部分。从 Android 16 到 Android 17，树内包增长至 299 个 Java 文件（约 77,000 行），文档格式版本也已升级。
 
-RemoteCompose continues to be the fastest-moving part of this subsystem. Between
-Android 16 and 17 the in-tree package grew to 299 Java files (roughly 77,000
-lines), and the document format version advanced.
-
-### 44.11.1 Document Version Bump
+### 44.11.1 文档版本提升
 
 `CoreDocument`
-(`frameworks/base/core/java/com/android/internal/widget/remotecompose/core/CoreDocument.java`)
-now declares `MINOR_VERSION = 3` and `DOCUMENT_API_LEVEL = 9` (Android 16 shipped
-`MINOR_VERSION = 2` / `DOCUMENT_API_LEVEL = 8`):
+（`frameworks/base/core/java/com/android/internal/widget/remotecompose/core/CoreDocument.java`）
+现在声明了 `MINOR_VERSION = 3` 和 `DOCUMENT_API_LEVEL = 9`（Android 16 发布的是
+`MINOR_VERSION = 2` / `DOCUMENT_API_LEVEL = 8`）：
 
 ```java
 // frameworks/base/.../remotecompose/core/CoreDocument.java
@@ -2137,41 +1942,18 @@ public static final int PATCH_VERSION = 0;
 public static final int DOCUMENT_API_LEVEL = 9;
 ```
 
-The API level is the contract a player advertises and a document requires. A player
-exposes its supported level through the `ID_API_LEVEL` time variable
-(`TimeVariables.updateTime()` loads `DOCUMENT_API_LEVEL + BUILD`), and a document
-gates operations on it via `WireBuffer.mValidOperations[]` (Section 44.5.4). When a
-host's player advertises level 9, a document built against level 8 still loads,
-because the `canBeDisplayed()` check
-(`frameworks/base/core/java/com/android/internal/widget/remotecompose/player/RemoteComposeDocument.java`)
-compares both the major/minor version and the required-capability bitmask before
-the player attempts to paint. This forward/backward-compatibility handshake is what
-lets a widget host and a provider compiled against different platform levels still
-interoperate.
+API 级别是播放器（player）声明且文档要求的契约。播放器通过 `ID_API_LEVEL` 时间变量（`TimeVariables.updateTime()` 加载 `DOCUMENT_API_LEVEL + BUILD`）暴露其支持的级别，文档则通过 `WireBuffer.mValidOperations[]`（第 44.5.4 节）控制操作。当主机的播放器声明级别 9 时，针对级别 8 构建的文档仍可加载，因为 `canBeDisplayed()` 检查（`frameworks/base/core/java/com/android/internal/widget/remotecompose/player/RemoteComposeDocument.java`）会在播放器尝试绘制前同时比较主/次版本号和所需能力位掩码。这种向前/向后兼容握手机制使得针对不同平台级别编译的微件宿主和提供者仍能互通。
 
-### 44.11.2 Continued Growth of the Operation Set
+### 44.11.2 操作集的持续增长
 
-The operation registry in
-`frameworks/base/core/java/com/android/internal/widget/remotecompose/core/Operations.java`
-keeps the opcode assignments stable across versions (the draw, data, matrix,
-modifier, and layout opcodes documented in Sections 44.6 and 44.7 are unchanged),
-which is exactly what the version-gating mechanism requires: an opcode's numeric
-value must never be reused so that an older player can reliably reject an operation
-it does not understand rather than misinterpret it. New capabilities are added by
-appending new opcodes and bumping `MINOR_VERSION`, not by repurposing existing ones.
-The `remote_document_features_2025q4` flag in `flags.aconfig` tracks the latest
-round of additions feeding into this growth.
+`frameworks/base/core/java/com/android/internal/widget/remotecompose/core/Operations.java` 中的操作注册表保持操作码（opcode）分配跨版本稳定（第 44.6 和 44.7 节中记录的绘制、数据、矩阵、修饰符和布局操作码均未更改），这正是版本门控机制所要求的：操作码的数值绝不能重用，以便较旧的播放器能够可靠地拒绝其无法理解的操作，而不是误解它。新能力通过追加新操作码并提升 `MINOR_VERSION` 来添加，而不是重新利用现有操作码。`flags.aconfig` 中的 `remote_document_features_2025q4` 标志跟踪了融入这一增长的最新一轮添加。
+## 44.12 动手实践：构建自定义微件（Widget）
 
----
+本节提供一个实操练习，演示本章涵盖的概念。
 
-## 44.12 Try It: Build a Custom Widget
+### 44.12.1 基于 XML 的微件（传统方式）
 
-This section provides a practical exercise demonstrating the concepts covered
-in this chapter.
-
-### 44.12.1 XML-Based Widget (Traditional)
-
-**Step 1: Create the AppWidgetProvider**
+**步骤 1：创建 AppWidgetProvider**
 
 ```java
 // src/com/example/widget/MyWidgetProvider.java
@@ -2211,7 +1993,7 @@ public class MyWidgetProvider extends AppWidgetProvider {
 }
 ```
 
-**Step 2: Define the widget layout**
+**步骤 2：定义微件布局**
 
 ```xml
 <!-- res/layout/widget_layout.xml -->
@@ -2239,7 +2021,7 @@ public class MyWidgetProvider extends AppWidgetProvider {
 </LinearLayout>
 ```
 
-**Step 3: Define widget metadata**
+**步骤 3：定义微件元数据**
 
 ```xml
 <!-- res/xml/widget_info.xml -->
@@ -2257,7 +2039,7 @@ public class MyWidgetProvider extends AppWidgetProvider {
     android:description="@string/widget_description" />
 ```
 
-**Step 4: Register in AndroidManifest.xml**
+**步骤 4：在 AndroidManifest.xml 中注册**
 
 ```xml
 <receiver android:name=".widget.MyWidgetProvider"
@@ -2271,9 +2053,9 @@ public class MyWidgetProvider extends AppWidgetProvider {
 </receiver>
 ```
 
-### 44.12.2 Collection Widget with RemoteViewsService
+### 44.12.2 带 RemoteViewsService 的集合微件（Collection Widget）
 
-**Step 1: Implement the factory**
+**步骤 1：实现工厂（Factory）**
 
 ```java
 // src/com/example/widget/MyRemoteViewsFactory.java
@@ -2332,7 +2114,7 @@ class MyRemoteViewsFactory implements RemoteViewsService.RemoteViewsFactory {
 }
 ```
 
-**Step 2: Set up the adapter in the provider**
+**步骤 2：在提供者（Provider）中设置适配器（Adapter）**
 
 ```java
 @Override
@@ -2359,7 +2141,7 @@ public void onUpdate(Context context, AppWidgetManager manager,
 }
 ```
 
-### 44.12.3 Sized RemoteViews for Responsive Layout
+### 44.12.3 用于响应式布局的尺寸自适应 RemoteViews（Sized RemoteViews）
 
 ```java
 @Override
@@ -2394,7 +2176,7 @@ public void onUpdate(Context context, AppWidgetManager manager,
 }
 ```
 
-### 44.12.4 RemoteCompose Widget (DrawInstructions)
+### 44.12.4 RemoteCompose 微件（DrawInstructions）
 
 ```java
 @Override
@@ -2420,11 +2202,9 @@ public void onUpdate(Context context, AppWidgetManager manager,
 }
 ```
 
-When the host's `AppWidgetHostView` receives these RemoteViews, it detects
-`mHasDrawInstructions == true` and uses a `RemoteComposePlayer` instead of
-inflating an XML layout.
+当宿主（Host）的 `AppWidgetHostView` 接收到这些 RemoteViews 时，它会检测到 `mHasDrawInstructions == true`，并使用 `RemoteComposePlayer` 而非解析 XML 布局。
 
-### 44.12.5 Engagement Metrics
+### 44.12.5 互动指标（Engagement Metrics）
 
 ```java
 // In your widget's AppWidgetHostView setup
@@ -2446,9 +2226,9 @@ for (AppWidgetEvent event : events) {
 }
 ```
 
-### 44.12.6 Build and Test
+### 44.12.6 构建与测试
 
-To build a widget within the AOSP tree:
+在 AOSP 源码树内构建微件：
 
 ```bash
 # Build the widget app
@@ -2469,35 +2249,25 @@ adb shell dumpsys appwidget
 adb shell dumpsys meminfo com.example.widget
 ```
 
-### 44.12.7 Debugging Tips
+### 44.12.7 调试提示
 
-1. **Widget not appearing in picker**: Verify the `<receiver>` has the correct
-   intent-filter and `<meta-data>` in the manifest. Check `adb shell dumpsys
-   appwidget` for registered providers.
+1. **微件在选取器中不显示**：确认清单（Manifest）中的 `<receiver>` 包含正确的 intent-filter 和 `<meta-data>`。通过 `adb shell dumpsys appwidget` 检查注册的提供者。
 
-2. **Updates not arriving**: Check `updatePeriodMillis` (minimum 30 minutes in
-   production). Use `AlarmManager` or `WorkManager` for more frequent updates.
+2. **更新未到达**：检查 `updatePeriodMillis`（生产环境中最低 30 分钟）。如需更频繁的更新，请使用 `AlarmManager` 或 `WorkManager`。
 
-3. **RemoteViews crash**: The `ActionException` message typically includes the
-   method name and parameter type that failed. Common causes:
-   - Using a non-`@RemoteView` view class
-   - Nesting depth exceeding `MAX_NESTED_VIEWS` (10)
-   - Bitmap size exceeding `mMaxWidgetBitmapMemory`
+3. **RemoteViews 崩溃**：`ActionException` 消息通常包含失败的方法名和参数类型。常见原因：
+   - 使用了非 `@RemoteView` 的视图类
+   - 嵌套深度超过 `MAX_NESTED_VIEWS`（10 层）
+   - Bitmap 大小超过 `mMaxWidgetBitmapMemory`
 
-4. **RemoteCompose not rendering**: Ensure the host's `AppWidgetHostView` creates
-   a `RemoteComposePlayer` when `mHasDrawInstructions` is true. Check document
-   version compatibility with `canBeDisplayed()`.
+4. **RemoteCompose 不渲染**：确保宿主的 `AppWidgetHostView` 在 `mHasDrawInstructions` 为 true 时创建了 `RemoteComposePlayer`。通过 `canBeDisplayed()` 检查文档版本兼容性。
 
-5. **Engagement metrics not collecting**: Verify the `FLAG_ENGAGEMENT_METRICS`
-   feature flag is enabled. Check that `setAppWidgetEventTag()` is called
-   before the views are applied.
+5. **互动指标未收集**：确认 `FLAG_ENGAGEMENT_METRICS` 功能标志已启用。检查在视图应用前是否调用了 `setAppWidgetEventTag()`。
 
 ---
+## 摘要
 
-## Summary
-
-The Android widget system is a multi-layer architecture connecting app providers to
-host processes through a system service broker:
+Android 小部件系统是一个多层架构，通过系统服务代理将应用提供者与宿主进程连接起来：
 
 ```mermaid
 flowchart TB
@@ -2530,51 +2300,41 @@ flowchart TB
     H2 -->|"DrawInstructions path"| H4
 ```
 
-The key takeaways:
+关键要点：
 
-1. **RemoteViews** serializes view mutations as an ordered list of typed `Action`
-   objects (35 action types) that are applied to an inflated XML layout.
+1. **RemoteViews** 将视图变更序列化为按类型排序的 `Action` 对象列表（共 35 种操作类型），这些操作会应用于一个已解析的 XML 布局。
 
-2. **AppWidgetService** brokers the relationship between providers and hosts,
-   enforcing security policy, managing state persistence, and handling periodic
-   updates via `AlarmManager`.
+2. **AppWidgetService** 作为提供者与宿主之间的中间人，强制执行安全策略、管理状态持久化，并通过 `AlarmManager` 处理定期更新。
 
-3. **RemoteCompose** is a significant new addition (299 files, ~77,000 lines)
-   that provides a binary bytecode format for rendering. It supports draw
-   operations, layout containers, modifiers, variables, expressions, animations,
-   haptics, and accessibility -- far exceeding what `RemoteViews` can express.
+3. **RemoteCompose** 是一个重要的新增功能（涉及 299 个文件，约 77,000 行代码），它提供了一种用于渲染的二进制字节码格式。该格式支持绘制操作、布局容器、修饰符、变量、表达式、动画、触觉反馈以及无障碍功能——其表达能力远超 `RemoteViews`。
 
-4. **The bridge** between old and new is the `DrawInstructions` class and
-   `SET_DRAW_INSTRUCTION_TAG` (35), which embeds RemoteCompose documents
-   inside traditional `RemoteViews` parcels.
+4. **新旧之间的桥梁** 是 `DrawInstructions` 类和 `SET_DRAW_INSTRUCTION_TAG`（编号 35），它将 RemoteCompose 文档嵌入到传统的 `RemoteViews` 数据包中。
 
-5. **Launcher3** adds substantial widget-specific logic on top of the framework:
-   background-thread host operations, update deferral during animations,
-   auto-advance for collection widgets, and a full widget picker UI.
+5. **Launcher3** 在框架之上增加了大量小部件相关的专属逻辑：后台线程的宿主操作、动画期间的更新延迟、集合小部件的自动推进，以及完整的小部件选择器界面。
 
-### Key Source Paths
+### 关键源码路径
 
-| Path | Description |
+| 路径 | 说明 |
 |---|---|
-| `frameworks/base/core/java/android/appwidget/AppWidgetProvider.java` | AppWidget provider base class (220 lines) |
-| `frameworks/base/core/java/android/appwidget/AppWidgetHost.java` | AppWidget host abstraction (751 lines) |
-| `frameworks/base/core/java/android/appwidget/AppWidgetEvent.java` | Widget event model (401 lines) |
-| `frameworks/base/core/java/android/appwidget/AppWidgetHostView.java` | Host view that renders widgets |
-| `frameworks/base/core/java/android/appwidget/AppWidgetManager.java` | Public API entry point |
-| `frameworks/base/core/java/android/appwidget/AppWidgetProviderInfo.java` | Widget metadata (647 lines) |
-| `frameworks/base/services/appwidget/java/com/android/server/appwidget/AppWidgetServiceImpl.java` | system_server implementation |
-| `frameworks/base/core/java/android/widget/RemoteViews.java` | RemoteViews action serialization (11,236 lines) |
-| `frameworks/base/core/java/android/widget/RemoteViewsSerializers.java` | RemoteViews protobuf preview serialization (1,597 lines) |
-| `frameworks/base/core/proto/android/widget/remoteviews.proto` | `RemoteViewsProto` preview wire format |
-| `frameworks/base/core/java/android/widget/RemoteViewsService.java` | Collection widget service (321 lines) |
-| `frameworks/base/core/java/android/widget/RemoteViewsAdapter.java` | Collection widget adapter (1,305 lines) |
-| `frameworks/base/core/java/com/android/internal/widget/remotecompose/core/CoreDocument.java` | RemoteCompose document model |
-| `frameworks/base/core/java/com/android/internal/widget/remotecompose/core/Operations.java` | RemoteCompose operations registry |
-| `frameworks/base/core/java/com/android/internal/widget/remotecompose/core/WireBuffer.java` | RemoteCompose wire format |
-| `frameworks/base/core/java/com/android/internal/widget/remotecompose/core/PaintContext.java` | RemoteCompose paint context |
-| `frameworks/base/core/java/com/android/internal/widget/remotecompose/player/RemoteComposePlayer.java` | RemoteCompose player |
-| `frameworks/base/core/java/com/android/internal/widget/remotecompose/player/RemoteComposeDocument.java` | RemoteCompose document loader |
-| `frameworks/base/core/java/com/android/internal/widget/remotecompose/player/platform/AndroidPaintContext.java` | Android-specific paint context |
-| `frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/NotifRemoteViewsFactory.kt` | Notification RemoteViews factory |
-| `packages/apps/Launcher3/src/com/android/launcher3/widget/LauncherWidgetHolder.java` | Launcher3 widget host holder |
-| `packages/apps/Launcher3/src/com/android/launcher3/widget/LauncherAppWidgetHostView.java` | Launcher3 host view |
+| `frameworks/base/core/java/android/appwidget/AppWidgetProvider.java` | AppWidget 提供者基类（220 行） |
+| `frameworks/base/core/java/android/appwidget/AppWidgetHost.java` | AppWidget 宿主抽象（751 行） |
+| `frameworks/base/core/java/android/appwidget/AppWidgetEvent.java` | 小部件事件模型（401 行） |
+| `frameworks/base/core/java/android/appwidget/AppWidgetHostView.java` | 渲染小部件的宿主视图 |
+| `frameworks/base/core/java/android/appwidget/AppWidgetManager.java` | 公开 API 入口点 |
+| `frameworks/base/core/java/android/appwidget/AppWidgetProviderInfo.java` | 小部件元数据（647 行） |
+| `frameworks/base/services/appwidget/java/com/android/server/appwidget/AppWidgetServiceImpl.java` | system_server 实现 |
+| `frameworks/base/core/java/android/widget/RemoteViews.java` | RemoteViews 操作序列化（11,236 行） |
+| `frameworks/base/core/java/android/widget/RemoteViewsSerializers.java` | RemoteViews protobuf 预览序列化（1,597 行） |
+| `frameworks/base/core/proto/android/widget/remoteviews.proto` | `RemoteViewsProto` 预览线格式 |
+| `frameworks/base/core/java/android/widget/RemoteViewsService.java` | 集合小部件服务（321 行） |
+| `frameworks/base/core/java/android/widget/RemoteViewsAdapter.java` | 集合小部件适配器（1,305 行） |
+| `frameworks/base/core/java/com/android/internal/widget/remotecompose/core/CoreDocument.java` | RemoteCompose 文档模型 |
+| `frameworks/base/core/java/com/android/internal/widget/remotecompose/core/Operations.java` | RemoteCompose 操作注册表 |
+| `frameworks/base/core/java/com/android/internal/widget/remotecompose/core/WireBuffer.java` | RemoteCompose 线格式 |
+| `frameworks/base/core/java/com/android/internal/widget/remotecompose/core/PaintContext.java` | RemoteCompose 绘制上下文 |
+| `frameworks/base/core/java/com/android/internal/widget/remotecompose/player/RemoteComposePlayer.java` | RemoteCompose 播放器 |
+| `frameworks/base/core/java/com/android/internal/widget/remotecompose/player/RemoteComposeDocument.java` | RemoteCompose 文档加载器 |
+| `frameworks/base/core/java/com/android/internal/widget/remotecompose/player/platform/AndroidPaintContext.java` | Android 专用绘制上下文 |
+| `frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/NotifRemoteViewsFactory.kt` | 通知 RemoteViews 工厂 |
+| `packages/apps/Launcher3/src/com/android/launcher3/widget/LauncherWidgetHolder.java` | Launcher3 小部件宿主持有者 |
+| `packages/apps/Launcher3/src/com/android/launcher3/widget/LauncherAppWidgetHostView.java` | Launcher3 宿主视图 |

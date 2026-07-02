@@ -1,35 +1,15 @@
-# Chapter 47: Internationalization
+# 第 47 章：国际化
 
-Android runs on more than three billion devices across nearly every country on
-Earth. Users read text in Arabic, Chinese, Devanagari, Thai, Korean, and
-hundreds of other scripts. They expect dates, numbers, currencies, and sort
-orders to follow their local conventions. They switch between multiple languages
-within a single session. Supporting all of this -- correctly, efficiently, and
-without requiring application developers to become Unicode experts -- is one of
-the most technically demanding aspects of the platform.
+Android 运行在地球上几乎每个国家超过三十亿台设备上。用户阅读阿拉伯文、中文、天城文、泰文、韩文以及数百种其他文字。他们期望日期、数字、货币和排序顺序遵循本地惯例。他们在单次会话中就能切换多种语言。支持所有这些——正确、高效且无需应用开发者成为 Unicode 专家——是平台技术难度最高的方面之一。
 
-This chapter dives deep into the internationalization (i18n) infrastructure that
-makes it all possible. We will trace the path from the ICU libraries that
-provide Unicode algorithms, through the locale management system that tracks
-user preferences, the resource qualifier mechanism that selects locale-specific
-assets, the right-to-left (RTL) layout system, the text rendering pipeline that
-shapes and rasterizes glyphs for every script on the planet, and the font system
-that supplies the actual glyph outlines.
+本章深入探讨使这一切成为可能的国际化（i18n）基础设施。我们将追溯从提供 Unicode 算法的 ICU 库，到跟踪用户偏好的语言环境管理系统，选择特定语言环境资源的资源限定符机制，从右到左（RTL）布局系统，为地球上每种文字进行字形整形和渲染的文本渲染管线，以及提供实际字形轮廓的字体系统的路径。
 
 ---
+## 47.1 Android 开放源代码项目中的 ICU
 
-## 47.1 ICU in AOSP
+「Unicode 国际化组件（International Components for Unicode，ICU）」库是 Android 中几乎所有国际化的基础。它提供了 Unicode 字符属性、正规化、排序、日期/时间格式、数字格式、音译、断词迭代和正则表达式支持。没有 ICU，Android 将无法正确排序德文姓名列表、将泰语句子切分为单词，或者格式化日语日期。
 
-The International Components for Unicode (ICU) library is the foundation of
-nearly all internationalization in Android. It provides Unicode character
-properties, normalization, collation, date/time formatting, number formatting,
-transliteration, break iteration, and regular expression support. Without ICU,
-Android could not correctly sort a list of German names, break a Thai sentence
-into words, or format a Japanese date.
-
-Android 17 ships **ICU 78.3**, which implements **Unicode 17.0** and the
-**CLDR 48.2** locale dataset. The version constants are defined in
-`external/icu/icu4c/source/common/unicode/uvernum.h`:
+Android 17 搭载了 **ICU 78.3**，它实现了 **Unicode 17.0** 和 **CLDR 48.2** 区域数据集。版本常量定义在 `external/icu/icu4c/source/common/unicode/uvernum.h` 中：
 
 ```c
 // external/icu/icu4c/source/common/unicode/uvernum.h
@@ -40,23 +20,18 @@ Android 17 ships **ICU 78.3**, which implements **Unicode 17.0** and the
 #define U_ICU_VERSION_SHORT "78"
 ```
 
-and the Unicode version is pinned in
-`external/icu/icu4c/source/common/unicode/uchar.h`:
+Unicode 版本在 `external/icu/icu4c/source/common/unicode/uchar.h` 中固定：
 
 ```c
 // external/icu/icu4c/source/common/unicode/uchar.h
 #define U_UNICODE_VERSION "17.0"
 ```
 
-This is a significant uprev over the prior release (which carried ICU 77).
-Section 47.8 details what the bump brings: new Unicode 17.0 code points and
-emoji, refreshed CLDR collation and formatting data, and updated time-zone
-rules. Because ICU rides in the i18n APEX (see 47.1.3), the new data can reach
-devices through a Mainline update rather than a full platform OTA.
+与之前的发布版本（搭载 ICU 77）相比，这是一个重大升级。第 47.8 节详细说明了此次升级带来的变化：新的 Unicode 17.0 码点和表情符号、刷新后的 CLDR 排序和格式化数据，以及更新的时区规则。由于 ICU 位于 i18n APEX 中（见 47.1.3），新数据可以通过 Mainline 更新而不是完整平台 OTA 到达设备。
 
-### 47.1.1 Source Layout
+### 47.1.1 源代码布局
 
-ICU exists in AOSP at `external/icu/`. The directory is substantial:
+ICU 在 AOSP 中位于 `external/icu/` 目录下。该目录相当庞大：
 
 ```
 external/icu/
@@ -85,42 +60,30 @@ external/icu/
     tools/           # Scripts for ICU version upgrades
 ```
 
-**Source path**: `external/icu/`
+**源码路径**：`external/icu/`
 
-### 47.1.2 Dual Implementation: ICU4C and ICU4J
+### 47.1.2 双实现：ICU4C 和 ICU4J
 
-Android ships *both* the C/C++ (ICU4C) and Java (ICU4J) implementations:
+Android 同时提供了 C/C++（ICU4C）和 Java（ICU4J）两种实现：
 
-| Library | Language | AOSP Path | Consumers |
+| 库 | 语言 | AOSP 路径 | 消费者 |
 |---------|----------|-----------|-----------|
-| `libicuuc.so` | C/C++ | `external/icu/icu4c/source/common/` | Minikin, HarfBuzz, Skia, native services |
-| `libicui18n.so` | C/C++ | `external/icu/icu4c/source/i18n/` | Native formatting, collation |
-| `android.icu.*` | Java | `external/icu/android_icu4j/` | Framework, apps via SDK |
-| `libandroidicu.so` | C (stable) | `external/icu/libandroidicu/` | NDK apps |
+| `libicuuc.so` | C/C++ | `external/icu/icu4c/source/common/` | Minikin、HarfBuzz、Skia、原生服务 |
+| `libicui18n.so` | C/C++ | `external/icu/icu4c/source/i18n/` | 原生格式化、排序 |
+| `android.icu.*` | Java | `external/icu/android_icu4j/` | 框架、通过 SDK 的应用 |
+| `libandroidicu.so` | C（稳定） | `external/icu/libandroidicu/` | NDK 应用 |
 
-The native libraries are critical-path dependencies. Every text layout
-operation -- from measuring a `TextView` to breaking a paragraph into lines --
-goes through HarfBuzz, which in turn calls ICU4C for Unicode character
-properties and bidirectional analysis.
+原生库是关键路径依赖。每个文本布局操作——从测量 `TextView` 到将段落拆分为行——都要经过 HarfBuzz，而 HarfBuzz 又会调用 ICU4C 进行 Unicode 字符属性和双向分析。
 
-### 47.1.3 ICU Data
+### 47.1.3 ICU 数据
 
-ICU's runtime behavior is driven by a compiled data file that contains locale
-rules, character property tables, break iterator rules, collation tailorings,
-and transliteration transforms. In AOSP, this data lives at:
+ICU 的运行时行为由一个编译后的数据文件驱动，该文件包含区域规则、字符属性表、断词迭代器规则、排序定制和音译转换。在 AOSP 中，这些数据位于：
 
 ```
 external/icu/icu4c/source/data/
 ```
 
-At build time, the data is compiled into a `.dat` file and installed on device
-at `/apex/com.android.i18n/etc/icu/icudt<major>l.dat` — on Android 17 that is
-`icudt78l.dat`, matching ICU major version 78. The exact path is asserted by
-`external/icu/android_icu4j/testing/src/android/icu/extratest/platform/AndroidDataFilesTest.java`,
-which builds it as `"/apex/com.android.i18n/etc/icu/icudt" +
-VersionInfo.ICU_VERSION.getMajor() + "l.dat"`. Since Android 10, ICU is
-delivered as part of the **i18n APEX module** (`com.android.i18n`), which allows
-ICU data and code to be updated independently of full platform OTA updates.
+在构建时，数据被编译成一个 `.dat` 文件，并安装在设备的 `/apex/com.android.i18n/etc/icu/icudt<major>l.dat` 路径下——在 Android 17 上，该文件是 `icudt78l.dat`，对应 ICU 主版本 78。确切路径由 `external/icu/android_icu4j/testing/src/android/icu/extratest/platform/AndroidDataFilesTest.java` 断言，该文件将其构建为 `"/apex/com.android.i18n/etc/icu/icudt" + VersionInfo.ICU_VERSION.getMajor() + "l.dat"`。自 Android 10 起，ICU 作为 **i18n APEX 模块**（`com.android.i18n`）的一部分交付，这使得 ICU 数据和代码可以独立于完整平台 OTA 更新进行更新。
 
 ```mermaid
 graph TD
@@ -150,16 +113,11 @@ graph TD
     ICU_DATA --> ICU4J_LIB
 ```
 
-### 47.1.4 Unicode Character Properties
+### 47.1.4 Unicode 字符属性
 
-The most fundamental ICU service is character property lookup. Given a Unicode
-code point, ICU can tell you its general category (letter, digit, punctuation),
-its bidirectional class (left-to-right, right-to-left, Arabic number), its
-script (Latin, Han, Devanagari), whether it is an emoji, and dozens of other
-properties.
+最基础的 ICU 服务便是字符属性查找。给定一个 Unicode 码点，ICU 可以告诉你它的通用类别（字母、数字、标点）、双向类别（从左到右、从右到左、阿拉伯数字）、所属文字（拉丁、汉字、天城文）、是否为表情符号，以及其他数十种属性。
 
-The C API is defined in `external/icu/icu4c/source/common/unicode/uchar.h`.
-Key functions include:
+C API 定义在 `external/icu/icu4c/source/common/unicode/uchar.h` 中。关键函数包括：
 
 ```c
 // Get the general category of a code point
@@ -175,7 +133,7 @@ UCharDirection u_charDirection(UChar32 c);
 UScriptCode uscript_getScript(UChar32 c, UErrorCode *pErrorCode);
 ```
 
-The Java equivalent is `android.icu.lang.UCharacter`:
+Java 等效类是 `android.icu.lang.UCharacter`：
 
 ```java
 // Get the general category
@@ -188,28 +146,22 @@ int dir = UCharacter.getDirection(codePoint);
 boolean isLetter = UCharacter.isLetter(codePoint);
 ```
 
-These property lookups are performance-critical. A single paragraph of mixed
-Arabic and Latin text may require thousands of property lookups during
-bidirectional analysis and shaping. ICU stores the data in compact trie
-structures (UTrie2) that provide O(1) lookup time.
+这些属性查找对性能至关重要。单个混合了阿拉伯文和拉丁文的段落，在双向分析和造型过程中可能需要数千次属性查找。ICU 将数据存储在紧凑的字典树结构（UTrie2）中，提供 O(1) 的查找时间。
 
-### 47.1.5 Text Normalization
+### 47.1.5 文本正规化（Text Normalization）
 
-Unicode allows the same visual text to be encoded in multiple ways. The letter
-"a" (U+00E4) can also be represented as "a" (U+0061) followed by a combining
-diaeresis (U+0308). Normalization converts text to a canonical form so that
-equivalent sequences compare as equal.
+Unicode 允许同一视觉文本以多种方式编码。字母 "ä" (U+00E4) 也可以表示为 "a" (U+0061) 后跟一个组合分音符 (U+0308)。正规化将文本转换为一种规范形式，使得等效的序列比较起来相等。
 
-ICU provides four normalization forms:
+ICU 提供了四种正规化形式：
 
-| Form | Name | Description |
+| 形式 | 名称 | 描述 |
 |------|------|-------------|
-| NFC | Canonical Decomposition + Composition | Composes characters when possible (most common) |
-| NFD | Canonical Decomposition | Decomposes all characters to base + combining marks |
-| NFKC | Compatibility Decomposition + Composition | Also decomposes compatibility characters |
-| NFKD | Compatibility Decomposition | Full decomposition including compatibility |
+| NFC | 规范分解 + 组合 | 尽可能组合字符（最常见） |
+| NFD | 规范分解 | 将所有字符分解为基本字符 + 组合符号 |
+| NFKC | 兼容分解 + 组合 | 同时分解兼容字符 |
+| NFKD | 兼容分解 | 完全分解，包括兼容字符 |
 
-The C API is in `external/icu/icu4c/source/common/unicode/unorm2.h`:
+C API 位于 `external/icu/icu4c/source/common/unicode/unorm2.h`：
 
 ```c
 const UNormalizer2 *nfc = unorm2_getNFCInstance(&status);
@@ -217,24 +169,18 @@ int32_t len = unorm2_normalize(nfc, src, srcLen, dst, dstCap, &status);
 UBool isNormalized = unorm2_isNormalized(nfc, src, srcLen, &status);
 ```
 
-Minikin's `FontCollection` uses normalization when performing font fallback.
-When a character is not found in the preferred font, Minikin may decompose it
-(using NFD) and try to find the base character and combining marks separately.
-This is visible in the include for the FontCollection implementation:
+Minikin 的 `FontCollection` 在执行字体回退时使用正规化。当一个字符在首选字体中未找到时，Minikin 可能会分解它（使用 NFD），然后分别查找基本字符和组合符号。这在 FontCollection 实现的 include 中可见：
 
 ```cpp
 // frameworks/minikin/libs/minikin/FontCollection.cpp
 #include <unicode/unorm2.h>
 ```
 
-### 47.1.6 Collation (Sorting)
+### 47.1.6 排序（Collation）
 
-Sorting text correctly is far more complex than comparing byte values. German
-sorts "a" as equivalent to "ae" in phonebook ordering. Swedish sorts "o" after
-"z". Japanese has multiple sort orders depending on the reading of kanji.
+正确排序文本远比比较字节值复杂。德语在电话簿排序中将 "ä" 视为 "ae" 的等价物。瑞典语将 "ö" 排在 "z" 之后。日语根据汉字的读音有多种排序顺序。
 
-ICU's collation engine, exposed at `external/icu/icu4c/source/i18n/`, supports
-all of these rules through locale-specific tailorings. The Java API is:
+ICU 的排序引擎（位于 `external/icu/icu4c/source/i18n/`）通过特定区域的定制支持所有这些规则。Java API 为：
 
 ```java
 import android.icu.text.Collator;
@@ -243,14 +189,11 @@ Collator collator = Collator.getInstance(Locale.GERMAN);
 int result = collator.compare("Muller", "Mueller"); // locale-aware comparison
 ```
 
-### 47.1.7 Break Iteration
+### 47.1.7 断词迭代（Break Iteration）
 
-Break iteration identifies boundaries in text: where characters, words,
-sentences, and lines begin and end. This is trivial for space-separated
-languages like English but essential for scripts that do not use spaces between
-words, such as Thai, Lao, Khmer, Chinese, and Japanese.
+断词迭代识别文本中的边界：字符、词、句子和行的起止位置。对于像英语这样以空格分隔的语言来说这很简单，但对于像泰语、老挝语、高棉语、汉语和日语这类词之间不使用空格的语言则至关重要。
 
-ICU provides five types of break iterators:
+ICU 提供了五种类型的断词迭代器：
 
 ```java
 import android.icu.text.BreakIterator;
@@ -269,17 +212,16 @@ BreakIterator sentIter = BreakIterator.getSentenceInstance(locale);
 BreakIterator charIter = BreakIterator.getCharacterInstance(locale);
 ```
 
-The `BreakIterator` source lives at:
+`BreakIterator` 的源代码位于：
 
-- Java: `external/icu/android_icu4j/src/main/java/android/icu/text/BreakIterator.java`
-- C: `external/icu/icu4c/source/common/unicode/brkiter.h`
+- Java：`external/icu/android_icu4j/src/main/java/android/icu/text/BreakIterator.java`
+- C：`external/icu/icu4c/source/common/unicode/brkiter.h`
 
-The line break iterator is particularly important because Minikin calls it
-during paragraph layout to determine where lines can be broken.
+行断词迭代器尤为重要，因为 Minikin 在段落布局期间会调用它来确定行可以在何处断开。
 
-### 47.1.8 Date, Time, and Number Formatting
+### 47.1.8 日期、时间和数字格式化
 
-ICU provides locale-aware formatting for dates, times, numbers, and currencies:
+ICU 提供区域感知的日期、时间、数字和货币格式化：
 
 ```java
 import android.icu.text.DateFormat;
@@ -301,23 +243,19 @@ String currency = NumberFormatter.withLocale(Locale.US)
     .toString(); // "$42.99"
 ```
 
-These classes live in `external/icu/android_icu4j/src/main/java/android/icu/text/`
-and `external/icu/android_icu4j/src/main/java/android/icu/number/`.
+这些类位于 `external/icu/android_icu4j/src/main/java/android/icu/text/` 和 `external/icu/android_icu4j/src/main/java/android/icu/number/`。
 
-### 47.1.9 ICU Version Management
+### 47.1.9 ICU 版本管理
 
-ICU is updated regularly to track new Unicode releases. The upgrade process
-is documented in `external/icu/icu_version_upgrade.md` and involves:
+ICU 会定期更新以跟踪新的 Unicode 发布。升级过程记录在 `external/icu/icu_version_upgrade.md` 中，涉及：
 
-1. Importing the new upstream ICU release
-2. Regenerating the Android-specific data subsets
-3. Updating the `android_icu4j` and `android_icu4c` wrappers
-4. Running CTS and ICU conformance tests
-5. Updating the i18n APEX module
+1. 导入新的上游 ICU 发布版本
+2. 重新生成 Android 特定的数据子集
+3. 更新 `android_icu4j` 和 `android_icu4c` 封装器
+4. 运行 CTS 和 ICU 一致性测试
+5. 更新 i18n APEX 模块
 
-Because ICU ships as an APEX, updates can reach devices without a full platform
-OTA. This is critical for Unicode version upgrades that add new emoji, scripts,
-or corrected collation rules.
+由于 ICU 作为 APEX 发布，更新可以在无需完整平台 OTA 的情况下到达设备。这对于添加新表情符号、新文字或修正排序规则的 Unicode 版本升级至关重要。
 
 ```mermaid
 flowchart LR
@@ -330,24 +268,17 @@ flowchart LR
 ```
 
 ---
+## 47.2 语言区域管理
 
-## 47.2 Locale Management
+语言区域（Locale）是语言、文字、区域和变体的组合，决定了文本的处理、格式化和显示方式。Android 的区域设置管理系统会追踪用户偏好，将其应用于框架，并公开 API 供应用查询和响应区域设置变更。
 
-A locale is a combination of language, script, region, and variant that
-determines how text is processed, formatted, and displayed. Android's locale
-management system tracks user preferences, applies them to the framework, and
-exposes APIs for applications to query and respond to locale changes.
+### 47.2.1 LocaleList：有序的区域设置偏好
 
-### 47.2.1 LocaleList: Ordered Locale Preferences
+从 Android 7.0（API 24）开始，平台支持一个*有序列表*的首选区域设置，而非单一区域设置。用户可能首选法语，其次英语，再次德语。当某资源无法以法语提供时，系统会在尝试德语之前回退到英语。
 
-Since Android 7.0 (API 24), the platform supports an *ordered list* of
-preferred locales rather than a single locale. A user might prefer French first,
-then English, then German. When a resource is not available in French, the
-system falls back to English before trying German.
+`LocaleList` 类定义在：
 
-The `LocaleList` class is defined at:
-
-**Source path**: `frameworks/base/core/java/android/os/LocaleList.java`
+**源路径**：`frameworks/base/core/java/android/os/LocaleList.java`
 
 ```java
 // frameworks/base/core/java/android/os/LocaleList.java
@@ -370,13 +301,11 @@ public final class LocaleList implements Parcelable {
 }
 ```
 
-The `LocaleList` is an immutable, parcelable list of `java.util.Locale`
-objects. Its string representation is a comma-separated list of BCP-47 language
-tags (e.g., `"fr-FR,en-US,de-DE"`).
+`LocaleList` 是一个不可变的、可打包的 `java.util.Locale` 对象列表。其字符串表示是由逗号分隔的 BCP-47 语言标签列表（例如 `"fr-FR,en-US,de-DE"`）。
 
-### 47.2.2 System vs. Application Locales
+### 47.2.2 系统区域设置与应用区域设置
 
-Android distinguishes between two locale scopes:
+Android 区分两种区域设置作用域：
 
 ```mermaid
 graph TD
@@ -400,16 +329,13 @@ graph TD
     end
 ```
 
-1. **System locale**: Set by the user in Settings. Stored in
-   `persist.sys.locale` (legacy) and the system `Configuration`. Applies to all
-   apps by default.
+1. **系统区域设置**：用户在设置中设置，存储在 `persist.sys.locale`（旧版）和系统的 `Configuration` 中。默认应用于所有应用。
 
-2. **Per-app locale**: Introduced in Android 13 (API 33) via `LocaleManager`.
-   Allows individual apps to use a different locale than the system default.
+2. **按应用区域设置**：在 Android 13（API 33）中通过 `LocaleManager` 引入。允许单个应用使用与系统默认不同的区域设置。
 
-### 47.2.3 LocaleManager and LocaleManagerService
+### 47.2.3 LocaleManager 与 LocaleManagerService
 
-The `LocaleManager` API allows apps to query and set per-app locales:
+`LocaleManager` API 允许应用查询和设置按应用区域设置：
 
 ```java
 // Setting per-app locales (API 33+)
@@ -420,16 +346,11 @@ localeManager.setApplicationLocales(LocaleList.forLanguageTags("ja-JP,en-US"));
 LocaleList appLocales = localeManager.getApplicationLocales();
 ```
 
-`LocaleManager` also exposes the system-locale list (`getSystemLocales()` /
-`setSystemLocales()`) and lets an app supply a runtime override for its declared
-supported locales via `setOverrideLocaleConfig(LocaleConfig)`. The override
-LocaleConfig is what lets an app expand or shrink the language list that Settings
-offers for that app without shipping a new build; it is declared statically in
-`frameworks/base/core/java/android/app/LocaleConfig.java`.
+`LocaleManager` 还暴露系统区域设置列表（`getSystemLocales()` / `setSystemLocales()`），并允许应用通过 `setOverrideLocaleConfig(LocaleConfig)` 为其声明的支持区域设置提供运行时覆盖。覆盖的 `LocaleConfig` 让应用能够无需发布新版本即可扩大或缩小设置在「设置」中为该应用提供的语言列表；它在 `frameworks/base/core/java/android/app/LocaleConfig.java` 中静态声明。
 
-The server-side implementation lives at:
+服务端实现位于：
 
-**Source path**: `frameworks/base/services/core/java/com/android/server/locales/LocaleManagerService.java`
+**源路径**：`frameworks/base/services/core/java/com/android/server/locales/LocaleManagerService.java`
 
 ```java
 // frameworks/base/services/core/java/com/android/server/locales/LocaleManagerService.java
@@ -446,31 +367,28 @@ public class LocaleManagerService extends SystemService {
 }
 ```
 
-The service manages several responsibilities:
+该服务负责以下几项职责：
 
-| Responsibility | Description |
+| 职责 | 描述 |
 |---------------|-------------|
-| Per-app locale storage | Persists locale preferences to disk |
-| Configuration override | Applies locale overrides when apps launch |
-| Backup/restore | Backs up locale preferences via `LocaleManagerBackupHelper` |
-| Package monitoring | Tracks app install/uninstall via `LocaleManagerServicePackageMonitor` |
-| LocaleConfig override | Allows system to override an app's declared supported locales |
+| 按应用区域设置存储 | 将区域设置偏好持久化到磁盘 |
+| 配置覆盖 | 在应用启动时应用区域设置覆盖 |
+| 备份/恢复 | 通过 `LocaleManagerBackupHelper` 备份区域设置偏好 |
+| 包监控 | 通过 `LocaleManagerServicePackageMonitor` 追踪应用的安装/卸载 |
+| LocaleConfig 覆盖 | 允许系统覆盖应用声明的支持区域设置 |
 
-Supporting files in the same package
-(`frameworks/base/services/core/java/com/android/server/locales/`):
+同一包（`frameworks/base/services/core/java/com/android/server/locales/`）中的支持文件：
 
-- `LocaleManagerBackupHelper.java` -- Backup agent integration
-- `LocaleManagerServicePackageMonitor.java` -- Tracks package changes
-- `LocaleManagerShellCommand.java` -- `cmd locale_manager` shell interface
-- `LocaleManagerInternal.java` -- Internal API for system services
-- `SystemAppUpdateTracker.java` -- Re-applies stored locales after a system-app update
-- `AppLocaleChangedAtomRecord.java` / `AppSupportedLocalesChangedAtomRecord.java` --
-  Statsd atom records logged when an app's locales or supported-locale config change
+- `LocaleManagerBackupHelper.java` – 备份代理集成
+- `LocaleManagerServicePackageMonitor.java` – 追踪包的变更
+- `LocaleManagerShellCommand.java` – `cmd locale_manager` shell 接口
+- `LocaleManagerInternal.java` – 系统服务内部 API
+- `SystemAppUpdateTracker.java` – 在系统应用更新后重新应用已存储的区域设置
+- `AppLocaleChangedAtomRecord.java` / `AppSupportedLocalesChangedAtomRecord.java` – 当应用的区域设置或支持的区域设置配置发生变化时记录的 Statsd 原子记录
 
-### 47.2.4 Locale Resolution Algorithm
+### 47.2.4 区域设置解析算法
 
-When the system needs to select the best locale for a resource or service, it
-runs a negotiation algorithm:
+当系统需要选择最佳区域设置来获取资源或提供服务时，它会运行一个协商算法：
 
 ```mermaid
 flowchart TD
@@ -486,20 +404,16 @@ flowchart TD
     I -->|Exhausted| J["Fall back to<br/>default resources"]
 ```
 
-The resolution considers:
+解析考虑以下因素：
 
-1. **Exact match**: Language, script, region all match
-2. **Script-aware fallback**: `sr-Latn` (Serbian Latin) will not fall back to
-   `sr` (Serbian Cyrillic) because the scripts differ
-3. **Region fallback**: `en-AU` falls back to `en-GB` before `en-US` (because
-   Australian English is closer to British English)
-4. **Macro-region support**: `es-419` (Latin American Spanish) serves as
-   fallback for `es-MX`, `es-AR`, etc.
+1. **精确匹配**：语言、文字、区域都匹配
+2. **文字感知回退**：`sr-Latn`（塞尔维亚语拉丁字母）不会回退到 `sr`（塞尔维亚语西里尔字母），因为文字不同
+3. **区域回退**：`en-AU` 在 `en-US` 之前回退到 `en-GB`（因为澳大利亚英语更接近英国英语）
+4. **宏区域支持**：`es-419`（拉丁美洲西班牙语）作为 `es-MX`、`es-AR` 等的回退
 
-### 47.2.5 Configuration Propagation
+### 47.2.5 配置传播
 
-When the system locale changes (or a per-app locale is set), the change
-propagates through the system:
+当系统区域设置发生变化（或设置了按应用区域设置）时，变更会通过系统传播：
 
 ```mermaid
 sequenceDiagram
@@ -520,14 +434,11 @@ sequenceDiagram
     Process->>Process: Recreate Activities (if needed)
 ```
 
-Each activity receives `onConfigurationChanged()` if it declares
-`android:configChanges="locale"` in its manifest. Otherwise, the activity is
-destroyed and recreated with the new locale.
+如果 Activity 在其清单中声明了 `android:configChanges="locale"`，则它会收到 `onConfigurationChanged()` 调用。否则，Activity 会被销毁并使用新的区域设置重新创建。
 
-### 47.2.6 BCP-47 Language Tags
+### 47.2.6 BCP-47 语言标签
 
-Android uses BCP-47 (IETF Best Current Practice 47) language tags throughout.
-These tags have a structured format:
+Android 在整个系统中使用 BCP-47（IETF 最佳当前实践 47）语言标签。这些标签具有结构化格式：
 
 ```
 language[-script][-region][-variant][-extension]
@@ -541,7 +452,7 @@ Examples:
   en-u-nu-thai    English with Thai numerals (Unicode extension)
 ```
 
-The `Locale` class in Java parses and generates these tags:
+Java 中的 `Locale` 类解析和生成这些标签：
 
 ```java
 Locale locale = Locale.forLanguageTag("zh-Hant-TW");
@@ -551,35 +462,25 @@ String region   = locale.getCountry();   // "TW"
 String tag      = locale.toLanguageTag(); // "zh-Hant-TW"
 ```
 
-ICU's `ULocale` extends this with additional Unicode extension keywords for
-calendar, collation, number system, and other preferences.
+ICU 的 `ULocale` 通过附加的 Unicode 扩展关键字（用于日历、排序、数字系统和其他偏好）扩展了这一功能。
 
-### 47.2.7 Locale Change Broadcast
+### 47.2.7 区域设置变更广播
 
-When the system locale changes, the platform sends a broadcast:
+当系统区域设置发生变化时，平台会发送一条广播：
 
 ```java
 // System broadcast for locale changes
 Intent.ACTION_LOCALE_CHANGED  // "android.intent.action.LOCALE_CHANGED"
 ```
 
-This broadcast is sent to all running and registered receivers. Applications
-that cache locale-dependent data (formatted strings, sort keys, etc.) should
-listen for this broadcast to invalidate their caches.
+该广播会发送给所有正在运行和已注册的接收器。缓存了区域设置相关数据（格式化字符串、排序键等）的应用应监听此广播以使其缓存失效。
+## 47.3 资源限定符（Resource Qualifiers）
 
----
+Android 的资源系统允许应用为任何资源提供特定语言环境（locale）的替代方案：字符串、布局、可绘制对象、尺寸、样式等。该机制基于目录命名惯例以及编译时/运行时的解析系统。
 
-## 47.3 Resource Qualifiers
+### 47.3.1 限定符目录命名（Qualifier Directory Naming）
 
-Android's resource system allows applications to provide locale-specific
-alternatives for any resource: strings, layouts, drawables, dimensions, styles,
-and more. The mechanism is based on directory naming conventions and a
-compile-time/runtime resolution system.
-
-### 47.3.1 Qualifier Directory Naming
-
-Locale-specific resources are placed in directories with language and region
-qualifiers:
+特定语言环境的资源放置在带有语言和区域限定符的目录中：
 
 ```
 res/
@@ -605,43 +506,39 @@ res/
     activity_main.xml
 ```
 
-The `b+` prefix is used for BCP-47 tags that include a script subtag, which
-the older two-letter qualifier format cannot express.
+`b+` 前缀用于包含脚本子标签（script subtag）的 BCP-47 标签，旧的两位字母限定符格式无法表示这些标签。
 
-### 47.3.2 Qualifier Precedence
+### 47.3.2 限定符优先级（Qualifier Precedence）
 
-When multiple qualifier dimensions apply, Android uses a strict elimination
-algorithm to select the best match. The locale qualifier has one of the highest
-precedences:
+当多个限定符维度适用时，Android 使用严格的消除算法来选择最佳匹配。语言环境限定符具有最高优先级之一：
 
-| Priority | Qualifier | Example |
-|----------|-----------|---------|
+| 优先级 | 限定符 | 示例 |
+|--------|--------|------|
 | 1 | MCC/MNC | `mcc310-mnc004` |
-| 2 | Language/Region | `en-rUS`, `b+zh+Hant` |
-| 3 | Layout direction | `ldrtl`, `ldltr` |
-| 4 | Smallest width | `sw600dp` |
-| 5 | Available width/height | `w720dp`, `h1024dp` |
-| 6 | Screen size | `small`, `normal`, `large`, `xlarge` |
-| 7 | Screen aspect | `long`, `notlong` |
-| 8 | Round screen | `round`, `notround` |
-| 9 | Wide color gamut | `widecg`, `nowidecg` |
-| 10 | HDR | `highdr`, `lowdr` |
-| 11 | Orientation | `port`, `land` |
-| 12 | UI mode | `car`, `desk`, `television`, `watch` |
-| 13 | Night mode | `night`, `notnight` |
-| 14 | DPI | `ldpi`, `mdpi`, `hdpi`, `xhdpi`, `xxhdpi`, `xxxhdpi` |
-| 15 | Touchscreen | `notouch`, `finger` |
-| 16 | Keyboard | `keysexposed`, `keyshidden`, `keyssoft` |
-| 17 | Input method | `nokeys`, `qwerty`, `12key` |
-| 18 | Navigation | `nonav`, `dpad`, `trackball`, `wheel` |
-| 19 | API level | `v21`, `v26`, `v33` |
+| 2 | 语言/区域（Language/Region） | `en-rUS`、`b+zh+Hant` |
+| 3 | 布局方向（Layout direction） | `ldrtl`、`ldltr` |
+| 4 | 最小宽度（Smallest width） | `sw600dp` |
+| 5 | 可用宽度/高度（Available width/height） | `w720dp`、`h1024dp` |
+| 6 | 屏幕尺寸（Screen size） | `small`、`normal`、`large`、`xlarge` |
+| 7 | 屏幕纵横比（Screen aspect） | `long`、`notlong` |
+| 8 | 圆形屏幕（Round screen） | `round`、`notround` |
+| 9 | 广色域（Wide color gamut） | `widecg`、`nowidecg` |
+| 10 | HDR | `highdr`、`lowdr` |
+| 11 | 屏幕方向（Orientation） | `port`、`land` |
+| 12 | UI 模式（UI mode） | `car`、`desk`、`television`、`watch` |
+| 13 | 夜间模式（Night mode） | `night`、`notnight` |
+| 14 | DPI | `ldpi`、`mdpi`、`hdpi`、`xhdpi`、`xxhdpi`、`xxxhdpi` |
+| 15 | 触摸屏（Touchscreen） | `notouch`、`finger` |
+| 16 | 键盘（Keyboard） | `keysexposed`、`keyshidden`、`keyssoft` |
+| 17 | 输入法（Input method） | `nokeys`、`qwerty`、`12key` |
+| 18 | 导航（Navigation） | `nonav`、`dpad`、`trackball`、`wheel` |
+| 19 | API 级别（API level） | `v21`、`v26`、`v33` |
 
-### 47.3.3 Resource Resolution Algorithm
+### 47.3.3 资源解析算法（Resource Resolution Algorithm）
 
-The resource selection algorithm is implemented in the native `AssetManager`
-and the Java `ResourcesImpl` class.
+资源选择算法在原生 `AssetManager` 和 Java 的 `ResourcesImpl` 类中实现。
 
-**Source path**: `frameworks/base/core/java/android/content/res/ResourcesImpl.java`
+**源码路径**：`frameworks/base/core/java/android/content/res/ResourcesImpl.java`
 
 ```mermaid
 flowchart TD
@@ -658,8 +555,7 @@ flowchart TD
     I -->|No| J["Use the one remaining<br/>directory's resource"]
 ```
 
-Consider a device with locale `fr-CA`, screen density `xhdpi`, and orientation
-`port`. For `R.string.app_name`, the system might have:
+假设一台设备使用语言环境 `fr-CA`、屏幕密度 `xhdpi` 和屏幕方向 `port`。对于 `R.string.app_name`，系统可能包含：
 
 ```
 values/strings.xml            (default)
@@ -668,18 +564,16 @@ values-fr-rCA/strings.xml     (French Canada)
 values-en/strings.xml         (English)
 ```
 
-The algorithm:
+算法如下：
 
-1. Eliminate `values-en/` (wrong language)
-2. Among remaining: `values/`, `values-fr/`, `values-fr-rCA/`
-3. `values-fr-rCA/` matches language+region exactly, so eliminate `values/` and
-   `values-fr/`
-4. Result: use `values-fr-rCA/strings.xml`
+1. 排除 `values-en/`（语言错误）
+2. 在剩余的选项中：`values/`、`values-fr/`、`values-fr-rCA/`
+3. `values-fr-rCA/` 精确匹配语言+区域，因此排除 `values/` 和 `values-fr/`
+4. 结果：使用 `values-fr-rCA/strings.xml`
 
-### 47.3.4 String Resources and Plurals
+### 47.3.4 字符串资源与复数（String Resources and Plurals）
 
-String resources are the most common locale-specific resource. Android supports
-several types:
+字符串资源是最常见的特定语言环境资源。Android 支持以下几种类型：
 
 ```xml
 <!-- Simple string -->
@@ -706,12 +600,9 @@ several types:
 </string-array>
 ```
 
-The plural categories (`zero`, `one`, `two`, `few`, `many`, `other`) follow
-the Unicode CLDR plural rules. English uses only `one` and `other`. Russian
-uses `one`, `few`, `many`, and `other`. Arabic uses all six categories.
+复数类别（`zero`、`one`、`two`、`few`、`many`、`other`）遵循 Unicode CLDR 复数规则。英语只使用 `one` 和 `other`。俄语使用 `one`、`few`、`many` 和 `other`。阿拉伯语则使用全部六个类别。
 
-ICU's `PluralRules` class determines the correct category for a given number
-and locale:
+ICU 的 `PluralRules` 类可根据给定的数字和语言环境确定正确的类别：
 
 ```java
 import android.icu.text.PluralRules;
@@ -721,10 +612,9 @@ String keyword = rules.select(3);  // "few" (Arabic: 3-10 are "few")
 String keyword2 = rules.select(100); // "other"
 ```
 
-### 47.3.5 Translation Workflow
+### 47.3.5 翻译工作流（Translation Workflow）
 
-AOSP uses the XLIFF (XML Localisation Interchange File Format) standard for
-translations. The workflow:
+AOSP 使用 XLIFF（XML 本地化交换文件格式，XML Localisation Interchange File Format）标准进行翻译。工作流如下：
 
 ```mermaid
 flowchart LR
@@ -735,41 +625,32 @@ flowchart LR
     E --> F["Build into APK<br/>(AAPT2 compiles)"]
 ```
 
-AAPT2 (Android Asset Packaging Tool) compiles all string resources into a
-binary format in the `resources.arsc` table, which is packed into the APK.
-At runtime, `ResourcesImpl` reads from this table to resolve string resources
-based on the current configuration.
+AAPT2（Android 资产打包工具，Android Asset Packaging Tool）将所有字符串资源编译为 `resources.arsc` 表中的二进制格式，并打包到 APK 中。在运行时，`ResourcesImpl` 从该表中读取数据，根据当前配置解析字符串资源。
 
-### 47.3.6 Pseudo-Locales for Testing
+### 47.3.6 用于测试的伪语言环境（Pseudo-Locales for Testing）
 
-Android provides two pseudo-locales that help developers find i18n issues
-without waiting for translations:
+Android 提供了两个伪语言环境，帮助开发者在不等待翻译的情况下发现国际化（i18n）问题：
 
-| Pseudo-locale | Tag | Effect |
-|--------------|-----|--------|
-| Accented English | `en-XA` | Adds accents, lengthens text (e.g., "Hello" becomes "[Heeelllloo]") |
-| Bidi (RTL) | `ar-XB` | Mirrors text direction, wraps in RTL markers |
+| 伪语言环境 | 标签 | 效果 |
+|------------|------|------|
+| 带重音的英语（Accented English） | `en-XA` | 添加重音符号，拉长文本（例如 "Hello" 变成 "[Heeelllloo]"） |
+| 双向文本（Bidi (RTL)） | `ar-XB` | 镜像文本方向，包裹在 RTL 标记中 |
 
-These are enabled in Developer Options and work by transforming strings at
-resource load time. They are invaluable for catching:
+这些伪语言环境在开发者选项中启用，并在资源加载时对字符串进行转换。它们对于发现以下问题非常有用：
 
-- Hardcoded strings (not extracted to resources)
-- Layouts that break with longer text
-- RTL layout issues
-- Concatenated strings that break in other word orders
+- 硬编码的字符串（未提取到资源中）
+- 布局在文本变长时出现断裂
+- RTL 布局问题
+- 拼接字符串在其他词序下出错
 
 ---
+## 47.4 右至左（RTL）支持
 
-## 47.4 RTL Support
+右至左（Right-to-left，RTL）文字——阿拉伯语、希伯来语、波斯语、乌尔都语等——要求整个用户界面镜像显示。文本从右向左流动，布局水平翻转，许多看似方向中立的元素（进度条、滑块、导航图标）也必须镜像。
 
-Right-to-left (RTL) scripts -- Arabic, Hebrew, Farsi, Urdu, and others --
-require the entire user interface to be mirrored. Text flows from right to left,
-layouts flip horizontally, and many elements that seem directionally neutral
-(progress bars, sliders, navigation icons) must be mirrored.
+### 47.4.1 布局方向
 
-### 47.4.1 Layout Direction
-
-Since Android 4.2 (API 17), the view system supports two layout directions:
+从 Android 4.2（API 17）起，视图系统支持两种布局方向：
 
 ```java
 // View.java
@@ -779,7 +660,7 @@ public static final int LAYOUT_DIRECTION_INHERIT = 2;  // Inherit from parent
 public static final int LAYOUT_DIRECTION_LOCALE = 3;   // Follow locale
 ```
 
-The direction is set in XML:
+方向在 XML 中设置：
 
 ```xml
 <!-- In the manifest to enable RTL support globally -->
@@ -792,27 +673,25 @@ The direction is set in XML:
     android:textAlignment="viewStart">
 ```
 
-### 47.4.2 Start/End vs. Left/Right
+### 47.4.2 Start/End 与 Left/Right 的区别
 
-The critical API change for RTL support was replacing `left`/`right` with
-`start`/`end`:
+RTL 支持的关键 API 变更在于用 `start`/`end` 替换了 `left`/`right`：
 
-| Old (LTR-only) | New (direction-aware) | RTL behavior |
+| 旧（仅 LTR） | 新（方向感知） | RTL 行为 |
 |----------------|----------------------|-------------|
-| `layout_marginLeft` | `layout_marginStart` | Maps to right margin |
-| `layout_marginRight` | `layout_marginEnd` | Maps to left margin |
-| `paddingLeft` | `paddingStart` | Maps to right padding |
-| `paddingRight` | `paddingEnd` | Maps to left padding |
-| `layout_alignParentLeft` | `layout_alignParentStart` | Aligns to right |
-| `gravity="left"` | `gravity="start"` | Aligns to right |
-| `drawableLeft` | `drawableStart` | Appears on right |
+| `layout_marginLeft` | `layout_marginStart` | 映射到右边距 |
+| `layout_marginRight` | `layout_marginEnd` | 映射到左边距 |
+| `paddingLeft` | `paddingStart` | 映射到右内边距 |
+| `paddingRight` | `paddingEnd` | 映射到左内边距 |
+| `layout_alignParentLeft` | `layout_alignParentStart` | 右对齐 |
+| `gravity="left"` | `gravity="start"` | 右对齐 |
+| `drawableLeft` | `drawableStart` | 显示在右侧 |
 
-The view system resolves `start` and `end` to physical `left` and `right`
-based on the resolved layout direction at measure/layout time.
+视图系统在测量/布局时根据解析出的布局方向将 `start` 和 `end` 解析为物理的 `left` 和 `right`。
 
-### 47.4.3 View Layout Direction Resolution
+### 47.4.3 视图布局方向解析
 
-The layout direction resolution follows the view hierarchy:
+布局方向解析遵循视图层级：
 
 ```mermaid
 flowchart TD
@@ -829,12 +708,9 @@ flowchart TD
     J -->|No| L["Return LTR"]
 ```
 
-**Source path**: `frameworks/base/core/java/android/text/TextUtils.java`
+**源码路径**：`frameworks/base/core/java/android/text/TextUtils.java`
 
-The `TextUtils.getLayoutDirectionFromLocale()` method asks ICU whether the
-locale is inherently RTL. In Android 17 it delegates to
-`ULocale.forLocale(locale).isRightToLeft()` rather than poking at the script's
-first code point directly, and it also honours the developer "force RTL" toggle:
+`TextUtils.getLayoutDirectionFromLocale()` 方法询问 ICU 该区域设置（locale）是否为固有的 RTL。在 Android 17 中，该方法委托给 `ULocale.forLocale(locale).isRightToLeft()`，而不是直接检查文字的第一个码点，同时还支持开发者“强制 RTL”开关：
 
 ```java
 // frameworks/base/core/java/android/text/TextUtils.java
@@ -848,30 +724,20 @@ public static int getLayoutDirectionFromLocale(Locale locale) {
 }
 ```
 
-`ULocale.isRightToLeft()` consults ICU's locale data, so a locale like
-`ar` (Arabic) or `he` (Hebrew) resolves to RTL even when no script subtag is
-present, while Serbian (`sr`, whether written in Latin or Cyrillic) resolves to
-LTR because neither script is right-to-left. The `DisplayProperties.debug_force_rtl()`
-branch is what the "Force RTL layout direction" developer option flips.
+`ULocale.isRightToLeft()` 查询 ICU 的区域设置数据，因此诸如 `ar`（阿拉伯语）或 `he`（希伯来语）的区域设置即使没有文字子标签也会解析为 RTL，而塞尔维亚语（`sr`，无论用拉丁字母还是西里尔字母书写）则解析为 LTR，因为这两种文字都不是右至左文字。`DisplayProperties.debug_force_rtl()` 分支就是“强制 RTL 布局方向”开发者选项所切换的。
 
-### 47.4.4 Bidirectional (Bidi) Text
+### 47.4.4 双向（Bidi）文本
 
-The most complex aspect of RTL support is bidirectional text -- text that
-contains both RTL and LTR runs within the same paragraph. For example, an
-Arabic sentence that includes an English product name, or a Hebrew paragraph
-with numbers.
+RTL 支持中最复杂的方面是双向文本——同一段落内同时包含 RTL 和 LTR 文本片段。例如，包含英文产品名称的阿拉伯语句子，或带有数字的希伯来语段落。
 
-The Unicode Bidirectional Algorithm (UBA, UAX #9) defines how to reorder
-characters for display. The algorithm:
+Unicode 双向算法（UBA，UAX #9）定义了如何为显示重新排序字符。该算法：
 
-1. Assigns a bidi class to each character (L, R, AL, EN, AN, ES, CS, ...)
-2. Resolves explicit embedding levels (from LRE, RLE, LRO, RLO, PDF markers
-   and LRI, RLI, FSI, PDI isolates)
-3. Resolves implicit levels based on character classes
-4. Reorders characters for display based on their resolved levels
+1. 为每个字符分配双向类别（L、R、AL、EN、AN、ES、CS 等）
+2. 解析显式嵌入层级（来自 LRE、RLE、LRO、RLO、PDF 标记以及 LRI、RLI、FSI、PDI 隔离）
+3. 根据字符类别解析隐式层级
+4. 根据解析出的层级重新排序字符以供显示
 
-ICU implements UBA in `external/icu/icu4c/source/common/ubidi.cpp`. Minikin uses
-this through its `BidiUtils` wrapper:
+ICU 在 `external/icu/icu4c/source/common/ubidi.cpp` 中实现了 UBA。Minikin 通过其 `BidiUtils` 包装器使用该算法：
 
 ```cpp
 // frameworks/minikin/libs/minikin/BidiUtils.cpp
@@ -895,19 +761,16 @@ graph LR
     L7 -.->|"Level 0 (LTR)"| V3
 ```
 
-### 47.4.5 RTL Mirroring
+### 47.4.5 RTL 镜像
 
-Many Unicode characters have mirrored counterparts for RTL context. For
-example, parentheses `(` and `)` are swapped in RTL text so that visual nesting
-remains correct. ICU provides the mirroring information:
+许多 Unicode 字符在 RTL 上下文中有镜像副本。例如，括号 `(` 和 `)` 在 RTL 文本中会互换，以使视觉嵌套保持正确。ICU 提供了镜像信息：
 
 ```c
 // Get the Bidi mirroring glyph
 UChar32 mirrored = u_charMirror(0x0028); // '(' -> ')' in RTL context
 ```
 
-Beyond character-level mirroring, Android's drawable system supports
-auto-mirroring for icons:
+除字符级镜像外，Android 的可绘制对象系统支持图标的自动镜像：
 
 ```xml
 <!-- Drawable that auto-mirrors in RTL -->
@@ -918,13 +781,11 @@ auto-mirroring for icons:
     ...>
 ```
 
-Navigation icons (back arrows, forward arrows), progress indicators, and
-other directional elements should use `autoMirrored="true"`.
+导航图标（返回箭头、前进箭头）、进度指示器以及其他方向性元素应使用 `autoMirrored="true"`。
 
-### 47.4.6 RTL-Aware Layout Containers
+### 47.4.6 感知 RTL 的布局容器
 
-The standard layout containers handle RTL automatically when `start`/`end`
-attributes are used:
+当使用 `start`/`end` 属性时，标准布局容器会自动处理 RTL：
 
 ```java
 // LinearLayout resolves gravity
@@ -935,14 +796,11 @@ int resolvedGravity = Gravity.getAbsoluteGravity(gravity, layoutDirection);
 // In RTL mode, START_OF resolves to RIGHT_OF
 ```
 
-`ConstraintLayout`, `RecyclerView`, and `ViewPager2` are all RTL-aware.
-`ViewPager` (deprecated) was not RTL-aware, which was one reason for the
-`ViewPager2` replacement.
+`ConstraintLayout`、`RecyclerView` 和 `ViewPager2` 都支持 RTL。`ViewPager`（已弃用）不支持 RTL，这也是被 `ViewPager2` 替换的原因之一。
 
-### 47.4.7 TextDirection and TextAlignment
+### 47.4.7 TextDirection 和 TextAlignment
 
-In addition to layout direction, Android provides separate control over text
-direction and text alignment:
+除了布局方向外，Android 还提供了对文本方向和文本对齐的独立控制：
 
 ```xml
 <!-- Text direction options -->
@@ -963,22 +821,14 @@ android:textAlignment="center"      <!-- Center -->
 android:textAlignment="gravity"     <!-- Follow gravity -->
 ```
 
-The distinction between `viewStart` and `textStart` matters when the view's
-layout direction differs from the text's inherent direction. For example, an
-Arabic text in an LTR view would have `viewStart` on the left but `textStart`
-on the right.
+`viewStart` 和 `textStart` 之间的区别在于：当视图的布局方向与文本的固有方向不同时，例如，LTR 视图中的阿拉伯语文本，`viewStart` 在左侧，而 `textStart` 在右侧。
 
 ---
+## 47.5 文本渲染管线
 
-## 47.5 Text Rendering Pipeline
+为全球文字正确渲染文本是 Android 中最复杂的子系统之一。它涉及四个主要组件协同工作：ICU（Unicode 算法）、HarfBuzz（文字整形）、Minikin（字体选择与布局）以及 FreeType/Skia（光栅化）。屏幕上出现的每个字符都经过了整个管线处理。
 
-Rendering text correctly for the world's scripts is one of the most complex
-subsystems in Android. It involves four major components working in concert:
-ICU (Unicode algorithms), HarfBuzz (text shaping), Minikin (font selection and
-layout), and FreeType/Skia (rasterization). Each character that appears on
-screen has passed through this entire pipeline.
-
-### 47.5.1 Pipeline Overview
+### 47.5.1 管线概览
 
 ```mermaid
 flowchart TD
@@ -1005,11 +855,9 @@ flowchart TD
     style D5 fill:#fff3e0
 ```
 
-### 47.5.2 Step 1: BiDi Analysis
+### 47.5.2 第一步：双向（BiDi）分析
 
-The first step of layout is bidirectional analysis. The input text is analyzed
-using the Unicode Bidirectional Algorithm (via ICU's `ubidi.h`) to determine
-the embedding level of each character.
+布局的第一步是双向分析。输入文本通过 Unicode 双向算法（经由 ICU 的 `ubidi.h`）进行分析，以确定每个字符的嵌入层级。
 
 ```cpp
 // frameworks/minikin/libs/minikin/Layout.cpp
@@ -1018,33 +866,27 @@ the embedding level of each character.
 // Layout.cpp uses BidiUtils to split text into runs of uniform direction
 ```
 
-The result is a sequence of **bidi runs**, each with a uniform direction level.
-For text like "Hello مرحبا World", the result might be:
+结果是**双向（bidi）运行**序列，每个序列具有统一的方向层级。例如，对于文本 "Hello مرحبا World"，结果可能为：
 
-| Run | Text | Level | Direction |
-|-----|------|-------|-----------|
+| 运行 | 文本 | 层级 | 方向 |
+|------|------|------|------|
 | 0 | "Hello " | 0 | LTR |
 | 1 | "مرحبا" | 1 | RTL |
 | 2 | " World" | 0 | LTR |
 
-### 47.5.3 Step 2: Script Itemization
+### 47.5.3 第二步：文字项分类
 
-Within each bidi run, the text is further divided by script. ICU's
-`uscript_getScript()` identifies the script of each character. Mixed-script
-text like "Tokyo東京" would produce separate runs for Latin and Han characters.
+在每个双向运行内部，文本进一步按文字划分。ICU 的 `uscript_getScript()` 识别每个字符的文字。像 "Tokyo東京" 这样的混合文字文本会为拉丁文字和汉字文字生成独立的运行。
 
-This matters because different scripts require different shaping engines and
-font files. Latin text, CJK text, Arabic text, and Devanagari text all use
-different shaping rules and different fonts.
+这一点很重要，因为不同的文字需要不同的整形引擎和字体文件。拉丁文字、CJK 文字、阿拉伯文字和天城文都使用不同的整形规则和不同的字体。
 
-### 47.5.4 Step 3: Font Itemization (Minikin)
+### 47.5.4 第三步：字体分类（Minikin）
 
-For each script run, Minikin's `FontCollection` selects the best font. This is
-one of Minikin's primary responsibilities.
+对于每个文字运行，Minikin 的 `FontCollection` 选择最佳字体。这是 Minikin 的主要职责之一。
 
-**Source path**: `frameworks/minikin/libs/minikin/FontCollection.cpp`
+**源路径**：`frameworks/minikin/libs/minikin/FontCollection.cpp`
 
-The font selection algorithm:
+字体选择算法：
 
 ```mermaid
 flowchart TD
@@ -1058,12 +900,7 @@ flowchart TD
     H --> I["Return FakedFont<br/>(Font + fakery flags)"]
 ```
 
-The `FontCollection` class maintains a list of font families ordered by
-priority. The first family to cover a given code point wins, but locale
-preferences can override this. For example, the CJK character U+8FD4 has
-different preferred glyphs in Japanese (ja), Chinese Simplified (zh-Hans), and
-Chinese Traditional (zh-Hant). Minikin checks the locale to select the correct
-variant.
+`FontCollection` 类维护一个按优先级排序的字体族列表。第一个覆盖给定码位的字体族获胜，但区域设置偏好可以覆盖此规则。例如，CJK 字符 U+8FD4 在日语（ja）、简体中文（zh-Hans）和繁体中文（zh-Hant）中具有不同的首选字形。Minikin 检查区域设置以选择正确的变体。
 
 ```cpp
 // frameworks/minikin/include/minikin/FontCollection.h
@@ -1078,32 +915,23 @@ public:
 };
 ```
 
-The `FakedFont` struct contains the selected `Font` object plus fakery flags
-that indicate whether the font engine should synthesize bold or italic if the
-exact style was not found.
+`FakedFont` 结构体包含所选 `Font` 对象以及仿制标志，这些标志指示如果未找到确切的样式，字体引擎是否应合成粗体或斜体。
 
-### 47.5.5 Step 4: Text Shaping (HarfBuzz)
+### 47.5.5 第四步：文字整形（HarfBuzz）
 
-Text shaping is the process of converting a sequence of Unicode code points into
-a sequence of positioned glyphs. For simple scripts like Latin, this is mostly a
-1:1 mapping from characters to glyphs. For complex scripts, shaping involves:
+文字整形是将一串 Unicode 码位转换为一系列定位字形的过程。对于像拉丁文这样的简单文字，这主要是从字符到字形的 1:1 映射。对于复杂文字，整形涉及：
 
-- **Ligature formation**: "fi" -> a single "fi" ligature glyph
-- **Contextual substitution**: Arabic letters change shape based on their
-  position (initial, medial, final, isolated)
-- **Mark positioning**: Combining diacritics are positioned relative to their
-  base characters
-- **Reordering**: Devanagari and other Indic scripts reorder characters during
-  shaping (e.g., "ki" in Devanagari is typed vowel-after-consonant but displayed
-  vowel-before-consonant)
-- **Cluster formation**: Multiple code points that form a single visual unit
+- **合字形成**："fi" → 一个单独的 "fi" 合字字形
+- **上下文替换**：阿拉伯字母根据其位置（初始、中间、末尾、独立）改变形状
+- **标记定位**：组合变音符号相对于其基字定位
+- **重排序**：天城文和其他印度文字在整形期间重排字符（例如，天城文中的 "ki" 是辅音后键入元音，但显示为元音前辅音后）
+- **簇形成**：多个码位形成一个视觉单元
 
-HarfBuzz is the industry-standard open-source text shaping engine. It lives at
-`external/harfbuzz_ng/` in AOSP.
+HarfBuzz 是行业标准的开源文字整形引擎。它在 AOSP 中的位置为 `external/harfbuzz_ng/`。
 
-**Source path**: `external/harfbuzz_ng/src/`
+**源路径**：`external/harfbuzz_ng/src/`
 
-The core shaping call:
+核心整形调用：
 
 ```c
 // HarfBuzz shaping API (external/harfbuzz_ng/src/hb-buffer.h, hb-shape.h)
@@ -1121,28 +949,24 @@ hb_glyph_info_t *glyph_info = hb_buffer_get_glyph_infos(buf, &glyph_count);
 hb_glyph_position_t *glyph_pos = hb_buffer_get_glyph_positions(buf, &glyph_count);
 ```
 
-Each output glyph has:
+每个输出的字形都具有：
 
-- **Glyph ID**: The index into the font's glyph table
-- **Cluster**: Which input character(s) this glyph corresponds to
-- **X advance/Y advance**: How far to move after drawing this glyph
-- **X offset/Y offset**: Adjustment to the drawing position (for mark
-  positioning)
+- **字形 ID**：字体字形表中的索引
+- **簇（Cluster）**：该字形对应的输入字符
+- **X 偏移 / Y 偏移**：绘制此字形后移动的距离
+- **X 偏移量 / Y 偏移量**：绘制位置的调整（用于标记定位）
 
-### 47.5.6 Shaping Example: Arabic Text
+### 47.5.6 整形示例：阿拉伯文字
 
-Arabic is one of the most complex scripts to shape. Each letter has up to four
-forms depending on its position in the word:
+阿拉伯语是最复杂的整形文字之一。每个字母根据其在单词中的位置有最多四种形式：
 
-| Letter | Isolated | Initial | Medial | Final |
-|--------|----------|---------|--------|-------|
+| 字母 | 独立 | 初始 | 中间 | 末尾 |
+|------|------|------|------|------|
 | Ba (ب) | ﺏ | ﺑ | ﺒ | ﺐ |
 | Seen (س) | ﺱ | ﺳ | ﺴ | ﺲ |
 | Lam (ل) | ﻝ | ﻟ | ﻠ | ﻞ |
 
-Additionally, Arabic has mandatory ligatures. The most famous is the Lam-Alef
-ligature: ل + ا = لا. HarfBuzz reads the font's OpenType tables (GSUB for
-glyph substitution, GPOS for glyph positioning) to apply all of these rules.
+此外，阿拉伯语有强制性合字。最著名的是 Lam-Alef 合字：ل + ا = لا。HarfBuzz 读取字体的 OpenType 表（GSUB 用于字形替换，GPOS 用于字形定位）以应用所有这些规则。
 
 ```mermaid
 flowchart LR
@@ -1159,10 +983,9 @@ flowchart LR
     end
 ```
 
-### 47.5.7 Step 5: Glyph Positioning and Layout
+### 47.5.7 第五步：字形定位与布局
 
-After shaping, Minikin accumulates the glyph positions to produce the final
-layout. The `Layout` class stores the result:
+整形后，Minikin 累加字形位置以生成最终布局。`Layout` 类存储结果：
 
 ```cpp
 // frameworks/minikin/include/minikin/Layout.h
@@ -1178,10 +1001,9 @@ struct LayoutGlyph {
 };
 ```
 
-The layout also handles:
+布局还处理：
 
-- **Letter spacing**: Adjusting space between characters. The implementation
-  handles edge cases to avoid adding space at the start/end of a line:
+- **字符间距**：调整字符之间的空间。实现处理边界情况以避免在行首/行尾添加空间：
 
 ```cpp
 // frameworks/minikin/libs/minikin/Layout.cpp
@@ -1195,13 +1017,11 @@ void adjustGlyphLetterSpacingEdge(const U16StringPiece& textBuf,
 }
 ```
 
-- **Caching**: Minikin maintains an LRU cache of layout results to avoid
-  re-shaping identical text runs. The cache key includes the text, style,
-  locale, and font.
+- **缓存**：Minikin 维护一个布局结果的 LRU 缓存，以避免重新整形相同的文本运行。缓存键包括文本、样式、区域设置和字体。
 
-### 47.5.8 Line Breaking
+### 47.5.8 断行
 
-Minikin includes a sophisticated line breaker that supports three strategies:
+Minikin 包含一个支持三种策略的复杂断行器：
 
 ```cpp
 // frameworks/minikin/include/minikin/LineBreaker.h
@@ -1218,7 +1038,7 @@ enum class HyphenationFrequency : uint8_t {
 };
 ```
 
-The line breaker implementation:
+断行器实现：
 
 ```cpp
 // frameworks/minikin/libs/minikin/LineBreaker.cpp
@@ -1242,16 +1062,9 @@ LineBreakResult breakIntoLines(const U16StringPiece& textBuffer,
 }
 ```
 
-The **greedy** strategy breaks at the first opportunity that fits the line
-width. The **optimal** strategy (based on the Knuth-Plass algorithm from TeX)
-considers all possible break points globally to minimize visual inconsistency
-across the entire paragraph. The **balanced** strategy tries to make all lines
-approximately the same width.
+**贪心（Greedy）**策略在第一个适合行宽的机会处断开。**最优（Optimal）**策略（基于 TeX 的 Knuth-Plass 算法）全局考虑所有可能的断点，以最小化整个段落的视觉不一致性。**平衡（Balanced）**策略试图使所有行的宽度大致相同。
 
-Orthogonal to the break *strategy*, Minikin also carries CLDR-derived line-break
-*style* and *word-style* settings, exposed to apps through
-`android.graphics.text.LineBreakConfig` and defined natively in
-`frameworks/minikin/include/minikin/LineBreakStyle.h`:
+与断开策略正交的是，Minikin 还携带来自 CLDR 的断行**样式**和**单词样式**设置，通过 `android.graphics.text.LineBreakConfig` 向应用公开，并在 `frameworks/minikin/include/minikin/LineBreakStyle.h` 中本地定义：
 
 ```cpp
 // frameworks/minikin/include/minikin/LineBreakStyle.h
@@ -1263,11 +1076,7 @@ enum class LineBreakWordStyle : uint8_t {
 };
 ```
 
-These map to the Unicode `lb` and `lw` locale keywords (UTS #35). `Strict`,
-`Normal`, and `Loose` control how aggressively CJK text may break around small
-kana and certain punctuation, while `LineBreakWordStyle::Phrase` enables
-phrase-based breaking that keeps short Japanese and Korean phrases intact rather
-than breaking mid-phrase. `Auto` lets Minikin choose per locale and line count.
+这些映射到 Unicode 的 `lb` 和 `lw` 区域设置关键字（UTS #35）。`Strict`、`Normal` 和 `Loose` 控制 CJK 文本在小型假名和某些标点符号周围断开的激进程度，而 `LineBreakWordStyle::Phrase` 启用基于短语的断开，保持短日语和韩语短语完整而不在短语中断开。`Auto` 让 Minikin 根据区域设置和行数自行选择。
 
 ```mermaid
 flowchart TD
@@ -1281,11 +1090,9 @@ flowchart TD
     end
 ```
 
-### 47.5.9 Hyphenation
+### 47.5.9 断字
 
-Minikin includes a hyphenation engine that uses pattern files derived from the
-TeX hyphenation patterns. The `Hyphenator` class loads language-specific
-patterns:
+Minikin 包含一个断字引擎，使用来源于 TeX 断字模式的文件。`Hyphenator` 类加载特定语言的模式：
 
 ```cpp
 // frameworks/minikin/include/minikin/Hyphenator.h
@@ -1297,24 +1104,20 @@ class Hyphenator {
 // Maps locales to their hyphenation patterns
 ```
 
-Hyphenation patterns are installed on device at
-`/system/usr/hyphen-data/hyph-*.hyb`. Each file contains compiled patterns for
-one language. The line breaker consults the hyphenator when a word does not fit
-on the current line and hyphenation frequency is not `None`.
+断字模式文件安装在设备上的 `/system/usr/hyphen-data/hyph-*.hyb`。每个文件包含一种语言的编译模式。当单词不适合当前行且断字频率不为 `None` 时，断行器会咨询断字器。
 
-### 47.5.10 Rasterization: FreeType and Skia
+### 47.5.10 光栅化：FreeType 和 Skia
 
-After Minikin produces glyph IDs and positions, the actual rendering is handled
-by Skia (Android's 2D graphics library) and FreeType (the font rasterizer).
+Minikin 生成字形 ID 和位置后，实际渲染由 Skia（Android 的 2D 图形库）和 FreeType（字体光栅化器）处理。
 
-**Source path**: `external/freetype/` (FreeType library)
+**源路径**：`external/freetype/`（FreeType 库）
 
-FreeType's role:
+FreeType 的角色：
 
-1. Parse font files (TrueType, OpenType, WOFF)
-2. Load glyph outlines from the `glyf` or `CFF` tables
-3. Apply hinting instructions (if present)
-4. Rasterize outlines to bitmaps (or provide outlines for GPU rendering)
+1. 解析字体文件（TrueType、OpenType、WOFF）
+2. 从 `glyf` 或 `CFF` 表加载字形轮廓
+3. 应用微调指令（如果存在）
+4. 将轮廓光栅化为位图（或为 GPU 渲染提供轮廓）
 
 ```mermaid
 flowchart LR
@@ -1328,20 +1131,18 @@ flowchart LR
     G --> H["Final pixels<br/>on screen"]
 ```
 
-Skia sits between the framework and FreeType/GPU. It manages:
+Skia 位于框架和 FreeType/GPU 之间。它管理：
 
-- Glyph caching (avoiding re-rasterization of previously seen glyphs)
-- Subpixel positioning (for smooth text scrolling)
-- Text blob construction (batching multiple glyph draws for GPU efficiency)
-- Color emoji rendering (using CBDT/CBLC or COLRv1 font tables)
+- 字形缓存（避免重新光栅化之前见过的字形）
+- 亚像素定位（用于平滑文本滚动）
+- 文本块构建（批量多个字形绘制以实现 GPU 效率）
+- 彩色表情符号渲染（使用 CBDT/CBLC 或 COLRv1 字体表）
 
-### 47.5.11 Emoji Rendering
+### 47.5.11 表情符号渲染
 
-Emoji present a special case in the text rendering pipeline. Android uses the
-Noto Color Emoji font, which contains color bitmap glyphs (CBDT/CBLC format)
-or vector color glyphs (COLRv1).
+表情符号在文本渲染管线中是一个特殊情况。Android 使用 Noto Color Emoji 字体，其中包含彩色位图字形（CBDT/CBLC 格式）或矢量彩色字形（COLRv1）。
 
-Minikin's `FontCollection` gives special treatment to emoji:
+Minikin 的 `FontCollection` 对表情符号给予特殊处理：
 
 ```cpp
 // frameworks/minikin/libs/minikin/FontCollection.cpp
@@ -1349,14 +1150,9 @@ const uint32_t EMOJI_STYLE_VS = 0xFE0F;  // Variation Selector 16 (emoji style)
 const uint32_t TEXT_STYLE_VS = 0xFE0E;    // Variation Selector 15 (text style)
 ```
 
-When a character is followed by VS16 (U+FE0F), the system prefers the emoji
-font. When followed by VS15 (U+FE0E), it prefers a text-style font. This is
-how users can see "heart emoji" vs. "heart text symbol" for the same base code
-point.
+当字符后面跟着 VS16（U+FE0F）时，系统优先使用表情符号字体。当后面跟着 VS15（U+FE0E）时，优先使用文本样式字体。这样用户可以在同一基本码位上看到"心形表情符号"与"心形文本符号"。
 
-Emoji sequences (skin tone modifiers, ZWJ sequences for family/profession
-emojis, flag sequences from regional indicator pairs) are all handled through
-the shaping pipeline:
+表情符号序列（肤色修饰符、用于家庭/职业表情符号的 ZWJ 序列、由区域指示符对组成的国旗序列）全部通过整形管线处理：
 
 ```mermaid
 flowchart LR
@@ -1366,25 +1162,20 @@ flowchart LR
     C -->|No| E["Render individual<br/>emoji separately"]
 ```
 
-The `Emoji.cpp` module in Minikin identifies emoji-related code points and
-ensures they are routed to the emoji font:
+Minikin 中的 `Emoji.cpp` 模块识别与表情符号相关的码位，并确保它们被路由到表情符号字体：
 
-**Source path**: `frameworks/minikin/libs/minikin/Emoji.cpp`
+**源路径**：`frameworks/minikin/libs/minikin/Emoji.cpp`
 
 ---
+## 47.6 字体系统
 
-## 47.6 Font System
+Android 的字体系统管理设备上安装的字体，将字体请求匹配到实际的字体文件，并支持可变字体，可在不同字重、字宽和其他轴之间进行插值。
 
-Android's font system manages the fonts installed on the device, matches
-typeface requests to physical font files, and supports variable fonts that
-can interpolate between different weights, widths, and other axes.
+### 47.6.1 系统字体配置
 
-### 47.6.1 System Fonts Configuration
+系统字体配置使用 XML 定义。历史上，`fonts.xml` 是主要的配置文件：
 
-The system font configuration is defined in XML. Historically, `fonts.xml` was
-the primary configuration file:
-
-**Source path**: `frameworks/base/data/fonts/fonts.xml`
+**源路径**：`frameworks/base/data/fonts/fonts.xml`
 
 ```xml
 <!-- frameworks/base/data/fonts/fonts.xml (excerpt) -->
@@ -1411,16 +1202,11 @@ the primary configuration file:
 </familyset>
 ```
 
-However, the `fonts.xml` comment in the current AOSP source makes the
-evolution clear:
+然而，当前 AOSP 源码中 `fonts.xml` 的注释表明了演变方向：
 
-> DEPRECATED: This XML file is no longer a source of the font files installed
-> in the system. For the device vendors: please add your font configurations to
-> the `platform/frameworks/base/data/font_fallback.xml`.
+> 已弃用：此 XML 文件不再是系统中安装字体的来源。对于设备厂商：请将您的字体配置添加到 `platform/frameworks/base/data/font_fallback.xml`。
 
-Note that the `font_fallback.xml` the comment points vendors toward is not
-actually present in the tree; the modern configuration is the trio of JSON files
-that sit alongside the legacy `fonts.xml`:
+请注意，注释中指示厂商使用的 `font_fallback.xml` 实际上并不存在于代码树中；现代配置是三个 JSON 文件，与遗留的 `fonts.xml` 并存：
 
 ```
 frameworks/base/data/fonts/
@@ -1431,11 +1217,9 @@ frameworks/base/data/fonts/
     fonts.mk               # Build rules for font installation
 ```
 
-### 47.6.2 Font Family Architecture
+### 47.6.2 字体系列架构
 
-Android organizes fonts into **families**. A family contains multiple font files
-that vary in weight and style (normal/italic). The system selects the best
-match within a family based on the requested style.
+Android 将字体组织成「系列（families）」。一个系列包含多个字体文件，它们在字重和样式（常规/斜体）上有所不同。系统根据请求的样式在系列内选择最佳匹配。
 
 ```mermaid
 graph TD
@@ -1465,11 +1249,9 @@ graph TD
     REQUEST2["Request: serif, weight=400, normal"] --> NS400
 ```
 
-### 47.6.3 Fallback Chains
+### 47.6.3 后备链
 
-When the primary font family does not contain a glyph for a character, the
-system walks a **fallback chain** to find a font that does. The fallback chain
-is ordered so that script-specific fonts are tried before generic ones:
+当主要字体系列不包含某个字符的字形时，系统会遍历一条「后备链（fallback chain）」来查找包含该字形的字体。后备链的顺序经过安排，使得特定脚本的字体在通用字体之前被尝试：
 
 ```mermaid
 flowchart TD
@@ -1485,26 +1267,21 @@ flowchart TD
     B3 -->|Found!| D3["Use Roboto glyph"]
 ```
 
-The fallback order is locale-sensitive. For a device set to Japanese, the
-Japanese variant of Noto Sans CJK is tried before the Chinese variant. This
-ensures that characters shared between CJK languages (Han unification) use the
-locale-appropriate glyph form.
+后备顺序是区域敏感的。对于设置为日语的设备，Noto Sans CJK 的日语变体会在中文变体之前被尝试。这确保了 CJK 语言之间共享的字符（汉字统一）使用适合区域的字形形式。
 
-### 47.6.4 Variable Fonts
+### 47.6.4 可变字体
 
-Modern Android (API 26+) supports OpenType variable fonts. Instead of shipping
-separate files for each weight, a variable font contains a single outline that
-can be interpolated along one or more **axes**:
+现代 Android（API 26+）支持 OpenType 可变字体无需为每个字重提供单独的文件，可变字体包含一个单一的轮廓，可以沿一个或多个「轴（axes）」进行插值：
 
-| Axis Tag | Name | Range | Example |
-|----------|------|-------|---------|
-| `wght` | Weight | 1-1000 | 100=Thin, 400=Regular, 700=Bold |
-| `wdth` | Width | 25-200 | 100=Normal, 75=Condensed, 125=Expanded |
-| `ital` | Italic | 0-1 | 0=Upright, 1=Italic |
-| `slnt` | Slant | -90-90 | Oblique angle in degrees |
-| `opsz` | Optical Size | varies | Adjusts design for text size |
+| 轴标签 | 名称 | 范围 | 示例 |
+|--------|------|------|------|
+| `wght` | 字重 | 1-1000 | 100=细体, 400=常规, 700=粗体 |
+| `wdth` | 字宽 | 25-200 | 100=常规, 75=窄体, 125=宽体 |
+| `ital` | 斜体 | 0-1 | 0=直立, 1=斜体 |
+| `slnt` | 倾斜 | -90-90 | 倾斜角度（度） |
+| `opsz` | 光学尺寸 | 变化 | 根据文本大小调整设计 |
 
-In `fonts.xml`, variable font axes are specified per entry:
+在 `fonts.xml` 中，可变字体轴按条目指定：
 
 ```xml
 <font weight="400" style="normal">Roboto-Regular.ttf
@@ -1514,8 +1291,7 @@ In `fonts.xml`, variable font axes are specified per entry:
 </font>
 ```
 
-Minikin processes variable font axes through the `FontVariation` and
-`FVarTable` classes:
+Minikin 通过 `FontVariation` 和 `FVarTable` 类处理可变字体轴：
 
 ```cpp
 // frameworks/minikin/include/minikin/FontVariation.h
@@ -1525,19 +1301,18 @@ Minikin processes variable font axes through the `FontVariation` and
 // Parses the 'fvar' table from OpenType font files
 ```
 
-The advantage of variable fonts is significant:
+可变字体的优势非常显著：
 
-- **Smaller total file size**: One variable font replaces 12-18 static files
-- **Arbitrary weight/width**: Not limited to the predefined 9 weight values
-- **Smooth animations**: Weight can be animated continuously
-- **Optical sizing**: Text automatically adjusts design details at different
-  point sizes
+- **更小的总文件大小**：一个可变字体替代 12-18 个静态文件
+- **任意字重/字宽**：不限于预定义的 9 个字重值
+- **平滑动画**：字重可以连续动画
+- **光学尺寸调整**：文本在不同字号下自动调整设计细节
 
 ### 47.6.5 Typeface API
 
-The Java-side entry point for fonts is the `Typeface` class:
+字体的 Java 端入口是 `Typeface` 类：
 
-**Source path**: `frameworks/base/graphics/java/android/graphics/Typeface.java`
+**源路径**：`frameworks/base/graphics/java/android/graphics/Typeface.java`
 
 ```java
 // frameworks/base/graphics/java/android/graphics/Typeface.java
@@ -1559,19 +1334,16 @@ Typeface variable = new Typeface.Builder(assetManager, "fonts/Variable.ttf")
     .build();
 ```
 
-`Typeface` wraps a native pointer to a Minikin `FontCollection`. When you call
-`Typeface.create("sans-serif", Typeface.BOLD)`, the framework:
+`Typeface` 封装了一个指向 Minikin `FontCollection` 的原生指针。当您调用 `Typeface.create("sans-serif", Typeface.BOLD)` 时，框架将：
 
-1. Looks up the "sans-serif" `FontFamily` in the system font configuration
-2. Creates a `FontCollection` containing all families in the fallback chain
-3. Sets the style to bold (weight 700, slant upright)
-4. Returns a `Typeface` wrapping the native object
+1. 在系统字体配置中查找 "sans-serif" 的 `FontFamily`
+2. 创建一个包含后备链中所有系列的 `FontCollection`
+3. 将样式设置为粗体（字重 700，直立倾斜）
+4. 返回一个封装了原生对象的 `Typeface`
 
-### 47.6.6 Font Providers and Downloadable Fonts
+### 47.6.6 字体提供者和可下载字体
 
-Android 8.0 (API 26) introduced **downloadable fonts** through `FontsContract`
-and font providers. This allows apps to request fonts from a provider (such as
-Google Fonts) at runtime:
+Android 8.0（API 26）通过 `FontsContract` 和字体提供者引入了「可下载字体」。这允许应用在运行时从提供者（如 Google Fonts）请求字体：
 
 ```xml
 <!-- In res/font/lobster.xml -->
@@ -1583,7 +1355,7 @@ Google Fonts) at runtime:
 </font-family>
 ```
 
-The font provider architecture:
+字体提供者架构：
 
 ```mermaid
 sequenceDiagram
@@ -1604,13 +1376,11 @@ sequenceDiagram
     FContract-->>App: Typeface object
 ```
 
-This avoids bundling large font files in every APK and enables font sharing
-across applications.
+这避免了在每个 APK 中捆绑大型字体文件，并支持跨应用共享字体。
 
-### 47.6.7 System Font Discovery
+### 47.6.7 系统字体发现
 
-Apps can enumerate all installed system fonts using the `SystemFonts` API
-(API 29+):
+应用可以使用 `SystemFonts` API（API 29+）枚举所有已安装的系统字体：
 
 ```java
 import android.graphics.fonts.SystemFonts;
@@ -1624,8 +1394,7 @@ for (Font font : fonts) {
 }
 ```
 
-On the native side, Minikin's `SystemFonts` class provides the same
-functionality:
+在原生端，Minikin 的 `SystemFonts` 类提供了相同的功能：
 
 ```cpp
 // frameworks/minikin/include/minikin/SystemFonts.h
@@ -1642,22 +1411,18 @@ public:
 };
 ```
 
-### 47.6.8 CJK Font Handling
+### 47.6.8 CJK 字体处理
 
-Chinese, Japanese, and Korean (CJK) fonts are among the largest font files on
-the system because they contain tens of thousands of glyphs. AOSP ships the
-Noto Sans CJK font, which covers all CJK unified ideographs.
+中文、日文和韩文（CJK）字体是系统中最大的字体文件之一，因为它们包含数万个字形。AOSP 提供了 Noto Sans CJK 字体，覆盖了所有 CJK 统一表意文字。
 
-Due to Han unification in Unicode, the same code point may have different
-preferred glyph forms in different CJK locales:
+由于 Unicode 中的汉字统一，相同的码点在不同的 CJK 区域中可能具有不同的首选字形形式：
 
-| Code Point | Japanese | Chinese (Simplified) | Chinese (Traditional) | Korean |
-|-----------|----------|---------------------|---------------------|--------|
-| U+9AA8 (bone) | 骨 (different stroke) | 骨 | 骨 | 骨 |
-| U+76F4 (straight) | 直 (different stroke) | 直 | 直 | 直 |
+| 码点 | 日语 | 简体中文 | 繁体中文 | 韩语 |
+|------|------|---------|---------|------|
+| U+9AA8（骨） | 骨（不同笔画） | 骨 | 骨 | 骨 |
+| U+76F4（直） | 直（不同笔画） | 直 | 直 | 直 |
 
-Minikin handles this through locale-aware font selection. The font configuration
-defines CJK fallback entries with locale restrictions:
+Minikin 通过区域感知的字体选择处理这个问题。字体配置定义了带有区域限制的 CJK 后备条目：
 
 ```xml
 <!-- Noto Sans CJK JP (Japanese variant) -->
@@ -1675,23 +1440,21 @@ defines CJK fallback entries with locale restrictions:
 </family>
 ```
 
-The same physical file (`NotoSansCJK-Regular.ttc`, a TrueType Collection) can
-contain multiple font instances, each with CJK glyphs tailored to a specific
-locale.
+同一个物理文件（`NotoSansCJK-Regular.ttc`，一个 TrueType 集合）可以包含多个字体实例，每个实例都有针对特定区域定制的 CJK 字形。
 
-### 47.6.9 Font File Formats
+### 47.6.9 字体文件格式
 
-Android supports several font file formats:
+Android 支持多种字体文件格式：
 
-| Format | Extension | Description |
-|--------|-----------|-------------|
-| TrueType | `.ttf` | Single font, TrueType outlines |
-| OpenType | `.otf` | Single font, CFF outlines |
-| TrueType Collection | `.ttc` | Multiple fonts in one file (CJK) |
-| OpenType Collection | `.otc` | Multiple fonts in one file (CFF) |
-| Variable Font | `.ttf` (with `fvar`) | Single file, multiple styles |
+| 格式 | 扩展名 | 描述 |
+|------|--------|------|
+| TrueType | `.ttf` | 单个字体，TrueType 轮廓 |
+| OpenType | `.otf` | 单个字体，CFF 轮廓 |
+| TrueType 集合 | `.ttc` | 一个文件中多个字体（CJK） |
+| OpenType 集合 | `.otc` | 一个文件中多个字体（CFF） |
+| 可变字体 | `.ttf`（带有 `fvar`） | 单个文件，多种样式 |
 
-Minikin's `FontFileParser` class parses font file headers to extract metadata:
+Minikin 的 `FontFileParser` 类解析字体文件头以提取元数据：
 
 ```cpp
 // frameworks/minikin/include/minikin/FontFileParser.h
@@ -1700,8 +1463,7 @@ class FontFileParser {
 };
 ```
 
-The `CmapCoverage` class builds a compact representation of which Unicode code
-points a font covers:
+`CmapCoverage` 类构建了一个紧凑的表示，表明字体覆盖了哪些 Unicode 码点：
 
 ```cpp
 // frameworks/minikin/include/minikin/CmapCoverage.h
@@ -1709,24 +1471,13 @@ points a font covers:
 ```
 
 ---
+## 47.7 Android 17 中的国际化变更
 
-## 47.7 Internationalization Changes in Android 17
-
-Android 17 does not redesign the i18n stack; the architecture in the preceding
-sections is intact. What changes is the *data and version layer* underneath it,
-plus a handful of locale-aware APIs that graduated or expanded. This section
-collects the differences that matter when porting prose or code from an earlier
-release.
+Android 17 并未重新设计 i18n 技术栈；前文所述架构保持不变。变更的是底层的「数据和版本层」，以及一批已成熟或扩展的 locale 敏感 API。本节汇总了将文档或代码从早期版本迁移时需要注意的差异。
 
 ### 47.7.1 ICU 78 / Unicode 17.0 / CLDR 48.2
 
-The headline change is the ICU uprev. Android 17 carries **ICU 78.3**
-(`external/icu/icu4c/source/common/unicode/uvernum.h`), which implements
-**Unicode 17.0** (`external/icu/icu4c/source/common/unicode/uchar.h`) and
-integrates the **CLDR 48.2** locale dataset. The bundled
-`external/icu/icu4c/source/data/misc/icuver.txt` records both stamps
-(`CLDRVersion{"48"}`, `DataVersion{"78.3.0.0"}`). The integration is visible
-in the 16-to-17 changeset as a run of cherry-picks against ICU `maint-78`:
+最显著的变更是 ICU 升级。Android 17 搭载 **ICU 78.3**（`external/icu/icu4c/source/common/unicode/uvernum.h`），它实现了 **Unicode 17.0**（`external/icu/icu4c/source/common/unicode/uchar.h`）并集成了 **CLDR 48.2** locale 数据集。捆绑的 `external/icu/icu4c/source/data/misc/icuver.txt` 记录了这两个版本戳（`CLDRVersion{"48"}`，`DataVersion{"78.3.0.0"}`）。在 16 到 17 版本的变更集中，这一集成表现为针对 ICU `maint-78` 的一系列 cherry-pick：
 
 ```text
 ICU-23316 ICU 78.3 BRS Update version number to 78.3
@@ -1734,59 +1485,34 @@ ICU-23316 Integrate CLDR 48.2 (final) to ICU maint-78
 ICU-23290 Integrate CLDR 48.1 final1 to ICU maint-78
 ```
 
-The practical effects ripple through every section above:
+实际影响波及上述所有层面：
 
-| Layer | What the uprev brings |
+| 层级 | 升级带来的变化 |
 |-------|-----------------------|
-| Character properties (47.1.4) | New Unicode 17.0 code points gain general category, script, and bidi class data |
-| Collation (47.1.6) | Refreshed CLDR collation tailorings; some locales sort slightly differently |
-| Break iteration (47.1.7) | Updated dictionary/segmentation data for Thai, Khmer, Lao, CJK |
-| Formatting (47.1.8) | New/changed date, number, and currency patterns from CLDR 48.2 |
-| Plurals (47.3.4) | Plural-rule refinements for locales whose CLDR data changed |
+| 字符属性（47.1.4） | 新的 Unicode 17.0 码点获得通用类别、文字和双向类别数据 |
+| 排序（47.1.6） | 刷新后的 CLDR 排序定制；部分 locale 排序方式略有不同 |
+| 断词迭代（47.1.7） | 更新了泰语、高棉语、老挝语、中日韩的字典/分段数据 |
+| 格式化（47.1.8） | 来自 CLDR 48.2 的新增/变更的日期、数字和货币模式 |
+| 复数（47.3.4） | 针对 CLDR 数据发生变化的 locale 进行复数规则细化 |
 
-Because ICU rides in the `com.android.i18n` APEX, this entire data set can be
-shipped to devices through Mainline rather than a full OS image.
+由于 ICU 位于 `com.android.i18n` APEX 中，整个数据集可以通过 Mainline 模块推送到设备，而无需完整系统镜像。
 
-### 47.7.2 Time Zone Data
+### 47.7.2 时区数据
 
-The time-zone database that ICU and `libcore` consult is updated independently
-of the ICU code, in the `system/timezone` module. Android 17's tree carries the
-IANA **2025c** release at distro format version `010`
-(`system/timezone/output_data/version/tz_version`). The 16-to-17 changeset shows
-the data rolling forward (`Update Android TZDB from 2025a to 2025b`, then to
-2025c), with the distro format incremented to version `010`. Like ICU, tzdata is
-APEX-delivered, so DST and
-zone-offset corrections reach devices without an OS update.
+ICU 和 `libcore` 所使用的时区数据库独立于 ICU 代码进行更新，位于 `system/timezone` 模块中。Android 17 的代码树携带 IANA **2025c** 版本，发行格式为 `010`（`system/timezone/output_data/version/tz_version`）。16 到 17 版本的变更集显示了数据的向前滚动（`Update Android TZDB from 2025a to 2025b`，然后到 2025c），发行格式增加到版本 `010`。与 ICU 一样，tzdata 通过 APEX 交付，因此夏令时和时区偏移修正无需系统更新即可到达设备。
 
-### 47.7.3 Modern ICU APIs: MessageFormat 2.0 and Segmentation
+### 47.7.3 现代 ICU API：MessageFormat 2.0 和分段
 
-ICU 78 brings two newer API surfaces into `android_icu4j`:
+ICU 78 为 `android_icu4j` 带来了两个较新的 API 表面：
 
-- **MessageFormat 2.0** lives in `external/icu/android_icu4j/src/main/java/android/icu/message2/`
-  (`MessageFormatter`, `MFParser`, `MFDataModel`, function factories for numbers,
-  dates, and text). It is a redesign of the classic `MessageFormat` that handles
-  grammatical agreement, gendered selection, and nested formatters in a single
-  declarative message string. On Android it is still marked a *technology
-  preview* (every public entry point in `MessageFormatter.java` is annotated
-  `@Deprecated` with "This API is for technology preview only"), so it is exposed
-  for experimentation rather than as a stable app API.
-- A **modern segmentation API** lives in
-  `external/icu/android_icu4j/src/main/java/android/icu/segmenter/` (`Segmenter`,
-  `Segments`, `LocalizedSegmenter`, `RuleBasedSegmenter`). It is a Streams-style
-  alternative to `BreakIterator`, but on Android it is `@hide` ("draft /
-  provisional / internal are hidden on Android"), so apps continue to use
-  `BreakIterator` (47.1.7) for word, line, and sentence boundaries.
+- **MessageFormat 2.0** 位于 `external/icu/android_icu4j/src/main/java/android/icu/message2/`（`MessageFormatter`、`MFParser`、`MFDataModel`，以及数字、日期和文本的函数工厂）。它是对经典 `MessageFormat` 的重新设计，在单个声明性消息字符串中处理语法一致、性别选择和嵌套格式化器。在 Android 上，它仍被标记为「技术预览」（`MessageFormatter.java` 中的每个公共入口点都使用 `@Deprecated` 注解，并带有「此 API 仅供技术预览使用」的说明），因此它仅供实验之用，而非稳定的应用 API。
+- **现代分段 API** 位于 `external/icu/android_icu4j/src/main/java/android/icu/segmenter/`（`Segmenter`、`Segments`、`LocalizedSegmenter`、`RuleBasedSegmenter`）。它是 `BreakIterator` 的 Streams 风格替代方案，但在 Android 上被标记为 `@hide`（「草稿/临时/内部 API 在 Android 上隐藏」），因此应用继续使用 `BreakIterator`（47.1.7）进行词、行和句子边界划分。
 
-The takeaway: prefer the established `BreakIterator`, `NumberFormatter`, and
-`DateFormat` APIs for production code; treat `message2` and `segmenter` as
-upstream-tracking previews.
+要点：生产代码优先使用成熟的 `BreakIterator`、`NumberFormatter` 和 `DateFormat` API；将 `message2` 和 `segmenter` 视为追踪上游的预览版。
 
-### 47.7.4 Grammatical Inflection and System Terms of Address
+### 47.7.4 语法屈折与系统称谓
 
-Android introduced the `grammatical-gender` configuration dimension and the
-`GrammaticalInflectionManager` API in an earlier release so that apps could
-select masculine, feminine, or neutral phrasing. The grammatical-gender values
-are defined on `Configuration`:
+Android 在早期版本中引入了 `grammatical-gender` 配置维度和 `GrammaticalInflectionManager` API，以便应用选择阳性、阴性或中性措辞。语法性别值定义在 `Configuration` 上：
 
 ```java
 // frameworks/base/core/java/android/content/res/Configuration.java
@@ -1796,11 +1522,7 @@ public static final int GRAMMATICAL_GENDER_FEMININE      = 2;
 public static final int GRAMMATICAL_GENDER_MASCULINE     = 3;
 ```
 
-What is newer is the **system-wide "terms of address"** path. Behind the
-`android.app.system_terms_of_address_enabled` flag
-(`frameworks/base/core/java/android/app/grammatical_inflection_manager.aconfig`),
-`GrammaticalInflectionManager` adds a system-level grammatical gender that the
-user sets once and that apps read rather than each prompting individually:
+较新的内容是「系统级称谓」路径。在 `android.app.system_terms_of_address_enabled` 标志（`frameworks/base/core/java/android/app/grammatical_inflection_manager.aconfig`）背后，`GrammaticalInflectionManager` 增加了一个系统级语法性别，由用户一次性设置，应用读取该值，而无需各自单独提示：
 
 ```java
 // frameworks/base/core/java/android/app/GrammaticalInflectionManager.java
@@ -1811,37 +1533,20 @@ public int getSystemGrammaticalGender() { /* ... */ }
 public void setSystemWideGrammaticalGender(int grammaticalGender) { /* ... */ }
 ```
 
-`getSystemGrammaticalGender()` is the public, flag-gated read path; the
-matching `setSystemWideGrammaticalGender()` is a hidden system API that Settings
-uses to record the user's choice. The server side lives in its own package,
-`frameworks/base/services/core/java/com/android/server/grammaticalinflection/`
-(`GrammaticalInflectionService`, plus backup, package-monitor, and shell-command
-helpers that mirror the `LocaleManagerService` layout in 47.2.3). A per-app
-gender still flows through `setRequestedApplicationGrammaticalGender()`; the
-system value is the fallback when an app has not set its own.
+`getSystemGrammaticalGender()` 是受标志保护的公共读取路径；对应的 `setSystemWideGrammaticalGender()` 是隐藏的系统 API，由设置应用用于记录用户的选择。服务端位于自己的包中：`frameworks/base/services/core/java/com/android/server/grammaticalinflection/`（`GrammaticalInflectionService`，以及备份、包监控和 shell 命令辅助程序，这些程序镜像了 47.2.3 中 `LocaleManagerService` 的布局）。每个应用的性别仍通过 `setRequestedApplicationGrammaticalGender()` 传递；当应用未设置自己的值时，系统值作为回退。
 
-### 47.7.5 CJK Line-Break Word Style
+### 47.7.5 中日韩换行词组样式
 
-The phrase-based line-break controls described in 47.5.8
-(`LineBreakStyle` / `LineBreakWordStyle` in
-`frameworks/minikin/include/minikin/LineBreakStyle.h`, surfaced to apps through
-`android.graphics.text.LineBreakConfig`) remain the recommended way to get
-natural Japanese and Korean wrapping. `LINE_BREAK_WORD_STYLE_PHRASE` keeps short
-phrases together; `LINE_BREAK_STYLE_STRICT`/`NORMAL`/`LOOSE` tune CJK break
-permissiveness. With the CLDR 48.2 refresh these styles draw on updated
-segmentation data, so existing code does not change but the resulting line
-breaks track current CLDR conventions.
+47.5.8 中描述的基于短语的换行控制（`LineBreakStyle` / `LineBreakWordStyle` 位于 `frameworks/minikin/include/minikin/LineBreakStyle.h`，通过 `android.graphics.text.LineBreakConfig` 对应用可见）仍然是实现自然日语和韩语换行的推荐方式。`LINE_BREAK_WORD_STYLE_PHRASE` 将短短语保持在一起；`LINE_BREAK_STYLE_STRICT`/`NORMAL`/`LOOSE` 调节中日韩断行的宽松程度。随着 CLDR 48.2 的刷新，这些样式使用了更新的分段数据，因此现有代码无需更改，但生成的换行结果会遵循最新的 CLDR 约定。
 
 ---
+## 47.8 动手实践
 
-## 47.8 Try It
+本节提供动手练习，以探索 Android 的国际化基础设施。
 
-This section provides hands-on exercises to explore Android's
-internationalization infrastructure.
+### 47.8.1 练习：检查设备上的 ICU 数据
 
-### 47.8.1 Exercise: Inspect ICU Data on a Device
-
-Connect to a device or emulator and inspect the ICU installation:
+连接到设备或模拟器，并检查 ICU 安装情况：
 
 ```bash
 # Check the i18n APEX
@@ -1853,7 +1558,7 @@ adb shell ls -la /apex/com.android.i18n/etc/icu/
 # On Android 17: icudt78l.dat  (the "78" is the ICU major version)
 ```
 
-### 47.8.2 Exercise: Explore Locale Settings
+### 47.8.2 练习：探索语言区域（Locale）设置
 
 ```bash
 # List the device's supported locales
@@ -1872,20 +1577,20 @@ adb shell cmd locale_manager get-app-locales com.example.myapp
 adb shell cmd locale_manager get-app-localeconfig com.example.myapp
 ```
 
-### 47.8.3 Exercise: Enable Pseudo-Locales
+### 47.8.3 练习：启用伪语言区域（Pseudo-Locale）
 
-1. Enable Developer Options on the device
-2. Navigate to **Developer Options > Force RTL layout direction**
-   - This globally forces RTL without changing the language
-3. Navigate to **Settings > System > Languages & input > Languages**
-4. Add "English (XA)" or "Arabic (XB)" as the primary language
-5. Observe how text is transformed:
-   - `en-XA`: Text becomes "[Heeelllloo Wooorrrlllddd]" style
-   - `ar-XB`: Text is reversed and wrapped in RTL markers
+1. 在设备上启用开发者选项
+2. 导航至 **开发者选项 > 强制 RTL 布局方向**
+   - 这会全局强制使用从右到左（RTL）布局，而无需更改语言
+3. 导航至 **设置 > 系统 > 语言与输入 > 语言**
+4. 添加 "English (XA)" 或 "Arabic (XB)" 作为主要语言
+5. 观察文本是如何转换的：
+   - `en-XA`：文本变为类似 "[Heeelllloo Wooorrrlllddd]" 的格式
+   - `ar-XB`：文本反转并包裹在 RTL 标记中
 
-### 47.8.4 Exercise: Build a Multi-Locale App
+### 47.8.4 练习：构建一个多语言区域应用
 
-Create a minimal app that demonstrates locale-aware behavior:
+创建一个小型应用，展示语言区域感知行为：
 
 ```java
 public class I18nDemoActivity extends Activity {
@@ -1922,7 +1627,7 @@ public class I18nDemoActivity extends Activity {
 }
 ```
 
-Create locale-specific strings:
+创建语言区域特定的字符串资源：
 
 ```xml
 <!-- res/values/strings.xml -->
@@ -1966,16 +1671,15 @@ Create locale-specific strings:
 </resources>
 ```
 
-### 47.8.5 Exercise: Inspect the Text Rendering Pipeline with Layout Inspector
+### 47.8.5 练习：使用布局检查器（Layout Inspector）检查文本渲染管线
 
-1. Launch your app on a device or emulator
-2. Open Android Studio's Layout Inspector (Tools > Layout Inspector)
-3. Select a `TextView` displaying mixed-direction text
-4. Observe the text direction, alignment, and bidi properties
-5. Use `adb shell dumpsys activity` to see the current `Configuration`
-   including locale and layout direction
+1. 在设备或模拟器上启动你的应用
+2. 打开 Android Studio 的布局检查器（Tools > Layout Inspector）
+3. 选择一个显示混合方向文本的 `TextView`
+4. 观察文本方向、对齐方式以及双向（bidi）属性
+5. 使用 `adb shell dumpsys activity` 查看当前的 `Configuration`，包括语言区域和布局方向
 
-### 47.8.6 Exercise: Explore System Fonts
+### 47.8.6 练习：探索系统字体
 
 ```bash
 # List all system fonts
@@ -1994,9 +1698,9 @@ adb shell cmd font status
 adb shell ls -la /system/fonts/NotoSansCJK*
 ```
 
-### 47.8.7 Exercise: Test RTL Layout
+### 47.8.7 练习：测试 RTL 布局
 
-Create a layout that works correctly in both LTR and RTL:
+创建一个在从左到右（LTR）和从右到左（RTL）下都能正常工作的布局：
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -2048,14 +1752,14 @@ Create a layout that works correctly in both LTR and RTL:
 </LinearLayout>
 ```
 
-Test by:
+通过以下方式进行测试：
 
-1. Running with the default locale (LTR)
-2. Switching to an RTL locale (Arabic or Hebrew)
-3. Enabling "Force RTL layout direction" in Developer Options
-4. Using the `ar-XB` pseudo-locale
+1. 使用默认语言区域（LTR）运行
+2. 切换至 RTL 语言区域（阿拉伯语或希伯来语）
+3. 在开发者选项中启用「强制 RTL 布局方向」
+4. 使用 `ar-XB` 伪语言区域
 
-### 47.8.8 Exercise: Use ICU4J Directly
+### 47.8.8 练习：直接使用 ICU4J
 
 ```java
 import android.icu.text.BreakIterator;
@@ -2092,9 +1796,9 @@ boolean isNormalized = nfc.isNormalized("Cafe\u0301");  // false (not NFC)
 String normalized = nfc.normalize("Cafe\u0301");         // "Cafe" (NFC)
 ```
 
-### 47.8.9 Exercise: Trace the Text Rendering Pipeline
+### 47.8.9 练习：跟踪文本渲染管线
 
-Enable systrace/perfetto tracing to observe the text rendering pipeline:
+启用 systrace/perfetto 跟踪，观察文本渲染管线：
 
 ```bash
 # Capture a trace with text rendering events
@@ -2126,15 +1830,15 @@ adb pull /data/misc/perfetto-traces/trace.pftrace .
 # Open in https://ui.perfetto.dev/
 ```
 
-In the trace, look for:
+在跟踪结果中，查找：
 
-- `TextView.onMeasure` and `TextView.onDraw` slices
-- `StaticLayout.generate` for text layout computation
-- Canvas `drawTextBlob` for the actual rendering
+- `TextView.onMeasure` 和 `TextView.onDraw` 切片
+- `StaticLayout.generate` 用于文本布局计算
+- Canvas 的 `drawTextBlob` 用于实际渲染
 
-### 47.8.10 Exercise: Build a Custom Font Configuration
+### 47.8.10 练习：构建自定义字体配置
 
-For device vendors, create a custom font overlay:
+对于设备厂商，创建一个自定义字体叠加层（overlay）：
 
 ```xml
 <!-- vendor/my_device/overlay/fonts/fonts.xml -->
@@ -2154,7 +1858,7 @@ For device vendors, create a custom font overlay:
 </familyset>
 ```
 
-Install the fonts and configuration:
+安装字体和配置文件：
 
 ```makefile
 # In device.mk
@@ -2164,49 +1868,29 @@ PRODUCT_COPY_FILES += \
 ```
 
 ---
+## 总结
 
-## Summary
+本章的核心要点：
 
-Key takeaways from this chapter:
+1. **国际化组件（ICU）是基础**：几乎所有国际化（i18n）功能——字符属性、归一化、排序、断词迭代、格式化——都通过 ICU 实现，并且以 i18n APEX 模块的形式交付。
 
-1. **ICU is the foundation**: Nearly all i18n functionality -- character
-   properties, normalization, collation, break iteration, formatting -- flows
-   through ICU, delivered as the i18n APEX module.
+2. **语言区域管理是多层次的**：系统语言区域、应用语言区域以及配置传播协同工作，在整个平台内实现与语言区域适配的行为。
 
-2. **Locale management is multi-layered**: System locales, per-app locales, and
-   configuration propagation work together to deliver locale-appropriate
-   behavior across the platform.
+3. **资源限定符功能强大但需遵循规则**：资源选择的消除算法遵循严格的优先级，且语言区域位于优先级较高位置。
 
-3. **Resource qualifiers are powerful but have rules**: The elimination algorithm
-   for resource selection follows strict precedence, and locale is near the top.
+4. **从右到左（RTL）不仅是文本方向**：它需要镜像整个用户界面（UI），使用 `start`/`end` 替代 `left`/`right`，并通过 Unicode 双向算法（Unicode Bidirectional Algorithm）处理双向文本。
 
-4. **RTL is not just text direction**: It requires mirroring the entire UI,
-   using `start`/`end` instead of `left`/`right`, and handling bidirectional
-   text through the Unicode Bidirectional Algorithm.
+5. **文本渲染是一条深度流水线**：从 Unicode 码点到屏幕上的像素，文本需经过双向分析（bidi analysis）、文字项划分（script itemization）、字体选择（Minikin）、字形塑造（HarfBuzz）以及光栅化（FreeType/Skia）——每一步对全球文字的正确渲染都至关重要。
 
-5. **Text rendering is a deep pipeline**: From Unicode code points to pixels on
-   screen, text passes through bidi analysis, script itemization, font
-   selection (Minikin), shaping (HarfBuzz), and rasterization
-   (FreeType/Skia) -- each step essential for correct rendering of the world's
-   scripts.
+6. **字体系统感知语言区域**：中日韩（CJK）汉字统一、可变字体轴（variable font axes）、回退字体链（fallback chains）以及可下载字体共同确保了跨语言的正确且高效的文本显示。
 
-6. **The font system is locale-aware**: CJK Han unification, variable font axes,
-   fallback chains, and downloadable fonts all contribute to correct and
-   efficient text display across languages.
-
-7. **Android 17 advances the data layer, not the architecture**: the stack moves
-   to ICU 78.3 (Unicode 17.0, CLDR 48.2) and IANA 2025c time-zone data, both
-   APEX-delivered; MessageFormat 2.0 and the modern segmentation API arrive as
-   previews; and grammatical inflection gains a system-wide "terms of address"
-   path. Existing i18n code keeps working while formatting, collation, and
-   segmentation track current CLDR conventions.
+7. **Android 17 推动了数据层而非架构的更新**：该技术栈升级至 ICU 78.3（Unicode 17.0、CLDR 48.2）以及 IANA 2025c 时区数据，两者均通过 APEX 交付；MessageFormat 2.0 和现代分段 API（modern segmentation API）作为预览功能引入；语法变形（grammatical inflection）新增了系统级“称谓”路径。现有的国际化代码继续可用，而格式化、排序和分段功能则跟随最新的 CLDR 惯例。
 
 ---
+## 关键源文件参考
 
-## Key Source Files Reference
-
-| Component | Source Path |
-|-----------|------------|
+| 组件 | 源路径 |
+|------|--------|
 | ICU4C | `external/icu/icu4c/source/` |
 | ICU4J (Android) | `external/icu/android_icu4j/` |
 | ICU NDK library | `external/icu/libandroidicu/` |

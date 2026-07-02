@@ -1,27 +1,14 @@
-# Chapter 16: Media and Video Pipeline
+# 第16章：媒体与视频管道
 
-Android's media framework is one of the most architecturally complex subsystems in AOSP.
-It spans from high-level Java APIs (`MediaPlayer`, `MediaCodec`, `MediaRecorder`) through
-a native C++ stack that includes Stagefright, the Codec2 framework, NuPlayer, the Camera
-service, media extractors, and hardware abstraction layers that communicate directly with
-vendor-supplied codec and camera hardware. Across the roughly 50,000 lines of C++ that
-make up the core pipeline, every frame of video you watch, every audio sample you hear,
-and every photo you capture passes through the machinery described in this chapter.
+Android的媒体框架是AOSP中架构最复杂的子系统之一。
+它跨越了从高级Java API（`MediaPlayer`、`MediaCodec`、`MediaRecorder`），
+通过一个原生C++堆栈，包括Stagefright、Codec2框架、NuPlayer、Camera
+服务、媒体提取器，以及直接与供应商提供的编解码器和摄像头硬件通信的硬件抽象层。在构成核心管道的大约50,000行C++代码中，你观看的每一帧视频、你听到的每一个音频样本、你拍摄的每一张照片，都要经过本章描述的机制。
+## 16.1 媒体架构概览
 
----
+### 16.1.1 分层架构
 
-## 16.1 Media Architecture Overview
-
-### 16.1.1 The Layered Architecture
-
-Android's media stack is organized into five distinct layers. At the top, Java and NDK
-APIs provide the interface that application developers use. Beneath them, a native
-services layer manages codec instances, playback sessions, and recording pipelines. The
-core codec abstraction layer, which includes both the legacy Stagefright/OMX path and
-the modern Codec2 path, translates between the services layer and actual codec
-implementations. Below that, the HAL (Hardware Abstraction Layer) provides the vendor
-contract. At the bottom sits the hardware itself: DSPs, dedicated video encoders/decoders,
-camera sensors, and ISPs.
+Android 的媒体栈分为五个明确的层次。顶层是 Java 和 NDK API，为应用开发者提供编程接口。其下方是本地服务（native services）层，管理编解码器（codec）实例、播放会话和录制管线。核心编解码器抽象（codec abstraction）层包含传统的 Stagefright/OMX 路径和现代的 Codec2 路径，负责在服务层与实际编解码器实现之间进行转换。再往下是 HAL（硬件抽象层（Hardware Abstraction Layer）），提供了厂商约定。最底层是硬件本身：DSP、专用视频编码器/解码器、摄像头传感器和 ISP。
 
 ```mermaid
 graph TD
@@ -84,33 +71,25 @@ graph TD
     style D2 fill:#e1f5fe
 ```
 
-The diagram above captures the central insight of Android's media architecture: there are
-two parallel paths through the codec layer. The **legacy OMX path** (ACodec) dates back to
-Android 1.0 and wraps OpenMAX IL components. The **modern Codec2 path** (CCodec) was
-introduced in Android 10 and is now the primary path for all Google-provided software codecs
-and most vendor hardware codecs. Both paths are abstracted behind the `MediaCodec` API, so
-applications need not know which is in use.
+上图揭示了 Android 媒体架构的核心洞察：编解码器层中存在两条并行的路径。**传统的 OMX 路径**（ACodec）可追溯至 Android 1.0，封装了 OpenMAX IL 组件。**现代的 Codec2 路径**（CCodec）在 Android 10 中引入，现已成为所有 Google 提供的软件编解码器和大多数厂商硬件编解码器的主要路径。这两条路径都抽象在 `MediaCodec` API 之后，因此应用无需知晓实际使用的是哪一条。
 
-### 16.1.2 Key Processes and Services
+### 16.1.2 关键进程与服务
 
-The media framework runs across several system processes:
+媒体框架运行在多个系统进程中：
 
-| Process | Service(s) | Binary |
+| 进程 | 服务 | 二进制文件 |
 |---|---|---|
 | `mediaserver` | MediaPlayerService, MediaRecorderService | `/system/bin/mediaserver` |
-| `media.codec` | Codec2 component service | `/vendor/bin/hw/android.hardware.media.c2-service` |
+| `media.codec` | Codec2 组件服务 | `/vendor/bin/hw/android.hardware.media.c2-service` |
 | `media.extractor` | MediaExtractorService | `/system/bin/mediaextractor` |
 | `cameraserver` | CameraService | `/system/bin/cameraserver` |
-| `media.resource_manager` | ResourceManagerService | Part of mediaserver |
+| `media.resource_manager` | ResourceManagerService | mediaserver 的一部分 |
 
-This process isolation is deliberate: media extractors run in a sandboxed process to
-contain the security impact of parsing untrusted media files. Codec components may run
-in a vendor process to isolate vendor code from the framework.
+这种进程隔离是有意为之：媒体提取器（extractor）运行在沙盒进程中，以限制解析不受信任的媒体文件带来的安全影响。编解码器组件可能运行在厂商进程中，将厂商代码与框架隔离开来。
 
-### 16.1.3 The Flow of a Video Frame
+### 16.1.3 视频帧的流转
 
-To ground the architecture, consider the lifecycle of a single video frame during
-playback:
+为夯实架构理解，我们以播放过程中单个视频帧的生命周期为例：
 
 ```mermaid
 sequenceDiagram
@@ -136,12 +115,11 @@ sequenceDiagram
     SF->>SF: Compose & display
 ```
 
-This end-to-end flow involves at least three processes (app, codec service, SurfaceFlinger)
-and typically two Binder/AIDL crossings for the codec alone.
+这个端到端的流程至少涉及三个进程（应用、编解码器服务、SurfaceFlinger），仅编解码器部分通常就需要两次 Binder/AIDL 跨越。
 
-### 16.1.4 Source Tree Layout
+### 16.1.4 源码树布局
 
-A summary of the relevant source tree within `frameworks/av/`:
+`frameworks/av/` 中相关源码树的简要概览：
 
 ```
 frameworks/av/
@@ -184,19 +162,13 @@ frameworks/av/
         api1/                # Legacy camera API
         api2/                # Camera2 API (CameraDeviceClient)
 ```
+## 16.2 MediaCodec 与 Stagefright
 
----
+### 16.2.1 MediaCodec：核心状态机
 
-## 16.2 MediaCodec and Stagefright
+`MediaCodec` 是 Android 媒体框架中最重要的类。其实现位于 `frameworks/av/media/libstagefright/MediaCodec.cpp`，长达 8234 行，构成了一个复杂的异步状态机，负责管理系统中的每个编解码器实例——音频与视频、编码器与解码器、硬件与软件。
 
-### 16.2.1 MediaCodec: The Central State Machine
-
-`MediaCodec` is the single most important class in the Android media framework. At 8234
-lines in `frameworks/av/media/libstagefright/MediaCodec.cpp`, it implements a complex
-asynchronous state machine that manages the lifecycle of every codec instance in the
-system -- audio and video, encoder and decoder, hardware and software.
-
-The class is defined with the following factory methods:
+该类通过以下工厂方法定义：
 
 ```cpp
 // frameworks/av/media/libstagefright/MediaCodec.cpp, line 1214
@@ -240,14 +212,11 @@ sp<MediaCodec> MediaCodec::CreateByType(
 }
 ```
 
-This factory pattern is critical: `CreateByType` queries the `MediaCodecList` for all
-codecs that support the given MIME type, then attempts to instantiate them in priority
-order. If a hardware codec fails to allocate (perhaps because all hardware instances are
-in use), the system falls back to a software codec.
+这种工厂模式至关重要：`CreateByType` 会查询 `MediaCodecList`，获取所有支持给定 MIME 类型（MIME type）的编解码器，然后按优先级依次尝试实例化。如果硬件编解码器分配失败（可能是因为所有硬件实例都被占用），系统将回退到软件编解码器。
 
-#### The State Machine
+#### 状态机
 
-MediaCodec implements a well-defined state machine with the following states:
+MediaCodec 实现了一个定义良好的状态机，包含以下状态：
 
 ```mermaid
 stateDiagram-v2
@@ -275,8 +244,7 @@ stateDiagram-v2
     end note
 ```
 
-The state transitions are driven by internal message codes defined at line 862 of
-`MediaCodec.cpp`:
+状态转换由 `MediaCodec.cpp` 第 862 行定义的内部消息码驱动：
 
 ```cpp
 // frameworks/av/media/libstagefright/MediaCodec.cpp, line 862
@@ -304,15 +272,11 @@ enum {
 };
 ```
 
-The use of four-character codes (FourCC) as message identifiers is a signature pattern
-of the Stagefright framework. These codes make debug logs human-readable: when you see
-`'fill'` in a log, you immediately know it is a "fill this buffer" message.
+使用四字符码（FourCC）作为消息标识符是 Stagefright 框架的标志性模式。这些编码让调试日志易于阅读：例如，看到日志中的 `'fill'`，你立刻就能明白这是一条“填充此缓冲区”的消息。
 
-### 16.2.2 MediaCodec Initialization
+### 16.2.2 MediaCodec 初始化
 
-The `init()` method (line 2531) performs the crucial step of selecting and instantiating
-the underlying codec implementation. It bridges between the abstract `MediaCodec` API
-and concrete codec backends:
+`init()` 方法（第 2531 行）执行关键步骤：选择并实例化底层的编解码器实现。它连接了抽象的 `MediaCodec` API 与具体的编解码器后端：
 
 ```cpp
 // frameworks/av/media/libstagefright/MediaCodec.cpp, line 2531
@@ -357,28 +321,19 @@ status_t MediaCodec::init(const AString &name) {
     mCodec = mGetCodecBase(name, owner);
 ```
 
-There are several important details here:
+这里有几个重要细节：
 
-1. **Resource Manager integration**: Before any codec allocation, the ResourceManager
-   is initialized. This service tracks all codec instances across the system and can
-   reclaim codecs from lower-priority applications when resources are scarce.
+1.  **资源管理器集成**：在任何编解码器分配之前，ResourceManager（资源管理器）会先被初始化。该服务跟踪整个系统中的所有编解码器实例，能在资源紧张时回收低优先级应用的编解码器。
 
-2. **Domain detection**: The codec determines whether it is handling video, audio, or
-   image data by inspecting the MIME types it supports. Video codecs get a dedicated
-   `ALooper` thread (`CodecLooper`) because video decoding cannot share the main event
-   queue without causing stalls.
+2.  **领域检测**：编解码器通过检查自身支持的 MIME 类型来确定它处理的是视频、音频还是图像数据。视频编解码器会获得一个专用的 `ALooper` 线程（`CodecLooper`），因为视频解码不能与主事件队列共享，否则会导致卡顿。
 
-3. **Codec base selection**: The `mGetCodecBase` callback creates either an `ACodec`
-   (for OMX components) or a `CCodec` (for Codec2 components), depending on the
-   `owner` field from `MediaCodecInfo`.
+3.  **编解码器基类选择**：`mGetCodecBase` 回调会根据 `MediaCodecInfo` 中的 `owner` 字段，创建 `ACodec`（针对 OMX 组件）或 `CCodec`（针对 Codec2 组件）的实例。
 
-4. **Secure codec handling**: Codecs whose names end in `.secure` indicate DRM-protected
-   content paths. These require special hardware support and additional security checks.
+4.  **安全编解码器处理**：名称以 `.secure` 结尾的编解码器指示受 DRM 保护的内容路径。这些编解码器需要特殊的硬件支持和额外的安全检查。
 
-### 16.2.3 Configuration and Resource Management
+### 16.2.3 配置与资源管理
 
-The `configure()` method (line 2856) sets up the codec with format parameters and an
-output surface:
+`configure()` 方法（第 2856 行）使用格式参数和一个输出 Surface 来设置编解码器：
 
 ```cpp
 // frameworks/av/media/libstagefright/MediaCodec.cpp, line 2856
@@ -406,10 +361,7 @@ status_t MediaCodec::configure(
     }
 ```
 
-The configure step includes a retry mechanism with resource reclamation. If the initial
-configuration fails due to insufficient resources (e.g., all hardware codec instances are
-in use), MediaCodec will ask the ResourceManagerService to reclaim a codec from a
-lower-priority process and retry:
+配置步骤包含一个带资源回收的重试机制。若因资源不足（例如，所有硬件编解码器实例都被占用）导致初始配置失败，MediaCodec 会请求 ResourceManagerService（资源管理器服务）从优先级更低的进程中回收一个编解码器，然后重试：
 
 ```cpp
     for (int i = 0; i <= kMaxRetry; ++i) {
@@ -427,20 +379,15 @@ lower-priority process and retry:
     }
 ```
 
-The `kMaxRetry` constant is set to 2 (line 337), meaning configuration will be attempted
-up to three times total.
+`kMaxRetry` 常量被设置为 2（第 337 行），意味着配置最多会尝试三次。
 
-### 16.2.4 The Resource Manager
+### 16.2.4 资源管理器
 
-The `ResourceManagerServiceProxy` (defined starting at line 415) is a sophisticated
-wrapper around the system's media resource manager. It handles:
+`ResourceManagerServiceProxy`（自第 415 行开始定义）是围绕系统媒体资源管理器的一个复杂封装。它负责处理：
 
-- **Resource registration**: Each codec instance registers its resource consumption
-  (type, hardware/software, secure/non-secure) with the ResourceManager.
-- **Resource reclamation**: When resources are exhausted, the ResourceManager identifies
-  the lowest-priority client and sends it a `reclaimResource()` call.
-- **Binder death handling**: If the ResourceManager process dies, the proxy automatically
-  reconnects and re-registers all resources.
+-   **资源注册**：每个编解码器实例会向 ResourceManager 注册其资源消耗情况（类型、硬件/软件、安全/非安全）。
+-   **资源回收**：当资源耗尽时，ResourceManager 会识别出优先级最低的客户端，并向其发送 `reclaimResource()` 调用。
+-   **Binder 死亡处理**：若 ResourceManager 进程死亡，代理会自动重新连接并重新注册所有资源。
 
 ```cpp
 // frameworks/av/media/libstagefright/MediaCodec.cpp, line 349
@@ -467,34 +414,24 @@ struct ResourceManagerClient : public BnResourceManagerClient {
     }
 ```
 
-The reclaim mechanism is particularly important for mobile devices where codec hardware
-is limited. A typical SoC might support only 2-4 simultaneous hardware decode sessions.
-When a fifth session is requested, the ResourceManager must decide which existing session
-to evict. The priority is based on process OOM adjustment scores, which reflect the
-application's visibility and importance to the user.
+回收机制对于编解码器硬件有限的移动设备尤为重要。一款典型的 SoC 可能仅支持 2-4 个并发的硬件解码会话。当请求第 5 个会话时，ResourceManager 必须决定驱逐哪个现有会话。优先级基于进程的 OOM 调整分数（OOM adjustment scores），该分数反映了应用对用户的可见性和重要性。
 
-### 16.2.5 MediaCodec Metrics and Telemetry
+### 16.2.5 MediaCodec 指标与遥测
 
-MediaCodec implements extensive telemetry, as evidenced by the approximately 100 metric
-key constants at the top of the file (lines 111-287). These metrics cover:
+MediaCodec 实现了详尽的遥测功能，文件顶部附近（第 111-287 行）大约 100 个指标键常量就是明证。这些指标涵盖：
 
-- **Codec identity**: name, MIME type, mode (audio/video/image), encoder/decoder,
-  hardware/software, secure, tunneled
-- **Performance**: latency (min/max/avg/histogram), frame rate, bitrate
-- **Quality**: freeze events (count, duration, score), judder events (count, score)
-- **Render quality**: frames released, rendered, dropped, skipped, stagnant
-- **HDR metadata**: color standard, range, transfer function, HDR10+ info
-- **Error tracking**: error codes, error states
+-   **编解码器身份**：名称、MIME 类型、模式（音频/视频/图像）、编码器/解码器、硬件/软件、安全、隧道模式
+-   **性能**：延迟（最小值/最大值/平均值/直方图）、帧率、比特率
+-   **质量**：冻结事件（次数、持续时间、分数）、抖动事件（次数、分数）
+-   **渲染质量**：释放、渲染、丢弃、跳过、停滞的帧数
+-   **HDR 元数据**：色彩标准、范围、传输函数、HDR10+ 信息
+-   **错误追踪**：错误码、错误状态
 
-The render quality tracking is particularly sophisticated, implementing both freeze
-detection (when frames are not rendered on time) and judder detection (when frame
-spacing is uneven). These metrics are surfaced to the platform's MediaMetrics system
-for monitoring video playback quality at scale.
+渲染质量追踪尤其复杂，它同时实现了冻结检测（帧未按时渲染时）和抖动检测（帧间距不均匀时）。这些指标会被上报至平台的 MediaMetrics 系统，用于大规模监控视频播放质量。
 
-### 16.2.6 Buffer Flow in the Started State
+### 16.2.6 Started 状态下的缓冲区流转
 
-Once a codec is started, buffers flow through a ping-pong pattern between the client
-and the codec:
+编解码器启动后，缓冲区会以乒乓模式在客户端和编解码器之间流转：
 
 ```mermaid
 graph LR
@@ -518,8 +455,7 @@ graph LR
     RO -->|"return to pool"| DTB
 ```
 
-The `BufferCallback` class (line 968) translates between the codec's internal buffer
-notifications and the `AMessage` events that drive MediaCodec's state machine:
+`BufferCallback` 类（第 968 行）在编解码器内部缓冲区通知与驱动 MediaCodec 状态机的 `AMessage` 事件之间进行转换：
 
 ```cpp
 // frameworks/av/media/libstagefright/MediaCodec.cpp, line 984
@@ -542,15 +478,11 @@ void BufferCallback::onOutputBufferAvailable(
 }
 ```
 
-### 16.2.7 ACodec: The OMX Bridge
+### 16.2.7 ACodec：OMX 桥接
 
-`ACodec` in `frameworks/av/media/libstagefright/ACodec.cpp` is the legacy bridge between
-MediaCodec and OpenMAX IL (OMX) components. At 9458 lines, it is one of the largest
-single source files in the media framework. While being gradually replaced by Codec2,
-ACodec remains important for backward compatibility with older vendor OMX implementations.
+位于 `frameworks/av/media/libstagefright/ACodec.cpp` 的 `ACodec` 是连接 MediaCodec 与 OpenMAX IL（OMX）组件的传统桥接层。它长达 9458 行，是媒体框架中最大的单个源文件之一。虽然正在被 Codec2 逐步取代，但对于与较旧的供应商 OMX 实现保持向后兼容，ACodec 依然重要。
 
-ACodec implements its own nested state machine using the `AHierarchicalStateMachine`
-pattern. Each state is a nested class:
+ACodec 使用 `AHierarchicalStateMachine` 模式实现了自己嵌套的状态机。每个状态都是一个嵌套类：
 
 ```cpp
 // frameworks/av/media/libstagefright/ACodec.cpp, line 276
@@ -574,7 +506,7 @@ protected:
 };
 ```
 
-The ACodec state hierarchy is:
+ACodec 的状态层级如下：
 
 ```mermaid
 stateDiagram-v2
@@ -592,8 +524,7 @@ stateDiagram-v2
     FlushingState --> ExecutingState : flush complete
 ```
 
-The `CodecObserver` class (line 192) receives OMX callback messages and translates them
-into AMessage events:
+`CodecObserver` 类（第 192 行）接收 OMX 回调消息并将其转换为 AMessage 事件：
 
 ```cpp
 // frameworks/av/media/libstagefright/ACodec.cpp, line 192
@@ -637,15 +568,14 @@ struct CodecObserver : public BnOMXObserver {
 };
 ```
 
-The OMX message types directly map to the OpenMAX IL specification:
+OMX 消息类型直接映射到 OpenMAX IL 规范：
 
-- `EMPTY_BUFFER_DONE`: The codec has consumed an input buffer and is returning it
-- `FILL_BUFFER_DONE`: The codec has produced output in a buffer
-- `EVENT`: State change notifications, error events, port settings changes
-- `FRAME_RENDERED`: A frame has been rendered to the output surface
+-   `EMPTY_BUFFER_DONE`：编解码器已消耗一个输入缓冲区并将其返回
+-   `FILL_BUFFER_DONE`：编解码器在一个缓冲区中产生了输出
+-   `EVENT`：状态变更通知、错误事件、端口设置变更
+-   `FRAME_RENDERED`：一帧已渲染到输出 Surface
 
-ACodec also handles the bitrate control mode translation between Android's API constants
-and OMX's `OMX_VIDEO_CONTROLRATETYPE`:
+ACodec 还负责在 Android 的 API 常量和 OMX 的 `OMX_VIDEO_CONTROLRATETYPE` 之间进行比特率控制模式的转换：
 
 ```cpp
 // frameworks/av/media/libstagefright/ACodec.cpp, line 147
@@ -666,14 +596,11 @@ static OMX_VIDEO_CONTROLRATETYPE getVideoBitrateMode(const sp<AMessage> &msg) {
 }
 ```
 
-### 16.2.8 MPEG4Writer: The Container Muxer
+### 16.2.8 MPEG4Writer：容器复用器
 
-`MPEG4Writer` in `frameworks/av/media/libstagefright/MPEG4Writer.cpp` implements the
-ISO 14496 (MP4/3GP) container format writer. It handles the complex task of interleaving
-audio and video tracks, writing metadata boxes, and managing the atom tree that makes
-up an MP4 file.
+位于 `frameworks/av/media/libstagefright/MPEG4Writer.cpp` 的 `MPEG4Writer` 实现了 ISO 14496（MP4/3GP）容器格式的写入器。它处理音频与视频轨道的交错、元数据 box 的写入，并管理构成 MP4 文件的原子树（atom tree）等复杂任务。
 
-The Track inner class (line 117) manages per-track state:
+内部的 Track 类（第 117 行）管理每个轨道（track）的状态：
 
 ```cpp
 // frameworks/av/media/libstagefright/MPEG4Writer.cpp, line 117
@@ -703,9 +630,7 @@ public:
     bool usePrefix() const { return mIsAvc || mIsHevc || mIsHeic || mIsDovi; }
 ```
 
-The Track class supports a wide range of codecs: AVC (H.264), HEVC (H.265), AV1,
-APV, HEIC, AVIF, HEIF, Dolby Vision, and traditional MPEG-4 Part 2. Key constants
-define operational limits:
+Track 类支持多种编解码器：AVC（H.264）、HEVC（H.265）、AV1、APV、HEIC、AVIF、HEIF、Dolby Vision，以及传统的 MPEG-4 Part 2。一些关键常量定义了操作限制：
 
 ```cpp
 // frameworks/av/media/libstagefright/MPEG4Writer.cpp, line 74
@@ -717,22 +642,17 @@ static const int64_t kMaxMetadataSize = 0x4000000LL;   // 64MB max per-frame met
 static const int64_t kMaxCttsOffsetTimeUs = 30 * 60 * 1000000LL;  // 30 minutes
 ```
 
-MPEG4Writer also handles HEIF/AVIF image writing and gainmap (HDR) metadata, which
-is critical for the newer Ultra HDR photo format. The track identification system
-uses a `TrackId` struct (line 118) that enforces ISO 14496-12 constraints: track IDs
-cannot be zero, and when used with `MediaRecorder`, they are limited to 4 bits (values
-1-15).
+MPEG4Writer 也处理 HEIF/AVIF 图像写入以及增益图（gainmap）（HDR）元数据，这对于较新的 Ultra HDR 照片格式至关重要。轨道标识系统使用了 `TrackId` 结构体（第 118 行），它强制遵循 ISO 14496-12 的约束：轨道 ID 不能为零，且与 `MediaRecorder` 配合使用时，被限制为 4 位（取值范围 1-15）。
 
-### 16.2.9 The AMessage Pattern
+### 16.2.9 AMessage 模式
 
-Throughout the media framework, communication between components uses the `AMessage`/
-`AHandler`/`ALooper` pattern. This is Stagefright's own lightweight actor model:
+在整个媒体框架中，组件之间的通信都使用 `AMessage`/`AHandler`/`ALooper` 模式。这是 Stagefright 自有的轻量级 actor 模型：
 
-- **ALooper**: A thread that processes messages from a queue
-- **AHandler**: Receives messages dispatched to it by a looper
-- **AMessage**: A typed key-value container that can be posted to a handler
+-   **ALooper**：一个处理来自消息队列的消息的线程
+-   **AHandler**：接收由 looper 分派给它的消息
+-   **AMessage**：一个类型化的键值容器，可被投递（post）给一个 handler
 
-This pattern appears in nearly every method of MediaCodec. For example, `start()`:
+此模式几乎出现在 MediaCodec 的每个方法中。例如，`start()`：
 
 ```cpp
 // frameworks/av/media/libstagefright/MediaCodec.cpp, line 3552
@@ -748,21 +668,17 @@ status_t MediaCodec::start() {
 }
 ```
 
-`PostAndAwaitResponse` is a synchronous wrapper: it posts the message to the looper
-thread and blocks the calling thread until a response is received. This means that
-while `MediaCodec::start()` appears synchronous to the caller, internally it executes
-on the looper thread, ensuring thread-safe access to MediaCodec's state.
+`PostAndAwaitResponse` 是一个同步封装器：它将消息投递到 looper 线程，并阻塞调用线程，直到收到回复。这意味着，虽然 `MediaCodec::start()` 对调用者来说显得是同步的，但其内部执行实际发生在 looper 线程上，从而确保了对 MediaCodec 状态的线程安全访问。
 
 ---
+## 16.3 Codec2 框架
 
-## 16.3 Codec2 Framework
+### 16.3.1 架构与设计理念
 
-### 16.3.1 Architecture and Design Philosophy
-
-Codec2 (often abbreviated C2) is Android's modern codec framework, designed to replace
-the aging OMX IL interface. Located in `frameworks/av/media/codec2/`, it comprises 11
-subdirectories encompassing the core API, 23+ software codec families, a HAL layer, and
-the `sfplugin` bridge to the Stagefright framework.
+Codec2（Codec2，通常缩写为 C2）是 Android 的现代编解码器框架，旨在取代
+老旧的 OMX IL 接口。它位于 `frameworks/av/media/codec2/` 中，由 11 个
+子目录组成，涵盖了核心 API、23 个以上的软件编解码器家族、HAL 层以及连接
+Stagefright 框架的 `sfplugin` 桥接器。
 
 ```mermaid
 graph TD
@@ -803,28 +719,27 @@ graph TD
     J --> K
 ```
 
-The key design improvements over OMX include:
+相比 OMX，其关键设计改进包括：
 
-1. **Typed parameter system**: Instead of OMX's flat index-based parameter scheme,
-   Codec2 uses a strongly-typed, reflectable parameter system (`C2Param`) that catches
-   configuration errors at compile time.
+1. **类型化参数系统**：Codec2 使用强类型、可反射的参数系统 (`C2Param`)，而
+   OMX 采用的是基于扁平索引的参数方案，前者能在编译时捕获配置错误。
 
-2. **Work-based processing model**: Instead of OMX's separate input/output buffer
-   queues, Codec2 uses a unified `C2Work` structure that bundles input and output
-   together, simplifying buffer lifecycle tracking.
+2. **基于工作单元的（Work）处理模型**：Codec2 采用统一的 `C2Work` 结构来捆绑
+   输入和输出，而非 OMX 分离的输入/输出缓冲区队列，从而简化了缓冲区生命
+   周期的跟踪。
 
-3. **Flexible buffer management**: Codec2 supports multiple allocator backends
-   (Gralloc, ION/DMA-buf, blob) through a uniform `C2Buffer` abstraction.
+3. **灵活的缓冲区管理**：Codec2 通过统一的 `C2Buffer` 抽象，支持多种
+   分配器后端（Gralloc、ION/DMA-buf、blob）。
 
-4. **Component stores**: Codecs are discovered through `C2ComponentStore` interfaces
-   rather than the global OMX node registry, enabling better isolation and
-   vendor extensibility.
+4. **组件存储（Component Store）**：编解码器通过 `C2ComponentStore` 接口
+   进行发现，而非全局的 OMX 节点注册表，从而实现了更好的隔离性和供应商
+   可扩展性。
 
-### 16.3.2 CCodec: The Codec2-to-Stagefright Bridge
+### 16.3.2 CCodec：连接 Codec2 与 Stagefright 的桥梁
 
-`CCodec` in `frameworks/av/media/codec2/sfplugin/CCodec.cpp` implements the
-`CodecBase` interface, making Codec2 components usable by `MediaCodec`. It
-is the counterpart of `ACodec` for the Codec2 world.
+`CCodec` 位于 `frameworks/av/media/codec2/sfplugin/CCodec.cpp` 中，它实现了
+`CodecBase` 接口，使得 `MediaCodec` 能够使用 Codec2 组件。它是 Codec2 世界
+中 `ACodec` 的对应物。
 
 ```cpp
 // frameworks/av/media/codec2/sfplugin/CCodec.cpp, line 18-19
@@ -832,7 +747,7 @@ is the counterpart of `ACodec` for the Codec2 world.
 #define ATRACE_TAG  ATRACE_TAG_VIDEO
 ```
 
-CCodec includes a **watchdog mechanism** to detect hung codecs:
+CCodec 包含一个**看门狗（Watchdog）机制**，用于检测挂起的编解码器：
 
 ```cpp
 // frameworks/av/media/codec2/sfplugin/CCodec.cpp, line 90
@@ -868,24 +783,23 @@ public:
     }
 ```
 
-The watchdog runs a singleton looper thread. Every 3.3 seconds, it checks all registered
-CCodec instances and calls `initiateReleaseIfStuck()` on any that appear hung. This
-is essential for robustness: if a vendor codec HAL freezes, the watchdog ensures the
-system eventually recovers rather than leaving the MediaCodec in a permanently stuck state.
+该看门狗运行在一个单例 looper 线程上。每隔 3.3 秒，它会检查所有已注册的
+CCodec 实例，并对任何似乎已挂起的实例调用 `initiateReleaseIfStuck()`。这对
+于健壮性至关重要：如果供应商的编解码器 HAL 冻结，看门狗能确保系统最终恢
+复，而不是让 MediaCodec 永久处于卡死状态。
 
 ### 16.3.3 CCodecBufferChannel
 
-`CCodecBufferChannel` in `frameworks/av/media/codec2/sfplugin/CCodecBufferChannel.cpp`
-manages the buffer pipeline between MediaCodec and Codec2 components. It handles:
+`CCodecBufferChannel` 位于 `frameworks/av/media/codec2/sfplugin/CCodecBufferChannel.cpp`
+中，它管理 MediaCodec 与 Codec2 组件之间的缓冲区管道。它负责：
 
-- Buffer allocation and pooling
-- Conversion between MediaCodec's `MediaCodecBuffer` and Codec2's `C2Buffer`
-- Surface buffer management for video output
-- DRM/crypto buffer handling
-- Large-frame audio buffer management
+- 缓冲区分配与池化
+- MediaCodec 的 `MediaCodecBuffer` 与 Codec2 的 `C2Buffer` 之间的转换
+- 视频输出的 Surface 缓冲区管理
+- DRM/加密缓冲区处理
+- 大帧音频缓冲区管理
 
-The flag conversion between MediaCodec and Codec2 buffer flags illustrates the
-translation layer:
+MediaCodec 与 Codec2 缓冲区标志之间的转换展示了这一适配层：
 
 ```cpp
 // frameworks/av/media/codec2/sfplugin/CCodecBufferChannel.cpp, line 101
@@ -910,7 +824,7 @@ static uint32_t convertFlags(uint32_t flags, bool toC2) {
 }
 ```
 
-The `SurfaceCallbackHandler` (line 121) manages asynchronous surface buffer events:
+`SurfaceCallbackHandler`（第 121 行）管理异步 Surface 缓冲区事件：
 
 ```cpp
 // frameworks/av/media/codec2/sfplugin/CCodecBufferChannel.cpp, line 121
@@ -929,7 +843,7 @@ public:
 };
 ```
 
-Key operational constants include:
+关键的操作常量包括：
 
 ```cpp
 // frameworks/av/media/codec2/sfplugin/CCodecBufferChannel.cpp, line 88
@@ -937,13 +851,13 @@ constexpr size_t kSmoothnessFactor = 4;
 const static size_t kDequeueTimeoutNs = 0;
 ```
 
-The `kSmoothnessFactor` of 4 means the buffer channel allocates 4x the minimum number
-of buffers needed, providing headroom for smooth operation under varying decode latencies.
+`kSmoothnessFactor` 为 4，意味着缓冲区通道分配了所需最少缓冲区数量的 4 倍，
+为在不断变化的解码延迟下平稳运行提供了余量。
 
-### 16.3.4 The C2InputSurface Wrapper
+### 16.3.4 C2InputSurface 包装器
 
-For encoding scenarios where the input comes from a `Surface` (e.g., screen recording,
-camera recording), CCodec uses the `C2InputSurfaceWrapper`:
+对于输入来自 `Surface` 的编码场景（例如屏幕录制、相机录制），CCodec 使用
+`C2InputSurfaceWrapper`：
 
 ```cpp
 // frameworks/av/media/codec2/sfplugin/CCodec.cpp, line 164
@@ -971,62 +885,61 @@ public:
     }
 ```
 
-This wrapper configures the input surface's buffer dimensions, count, and usage flags,
-then connects it directly to the Codec2 component. This enables zero-copy encoding
-paths where camera or GPU output is fed directly into the encoder without CPU-side
-buffer copies.
+该包装器配置输入 Surface 的缓冲区尺寸、数量和用法标志，然后将其直接连接
+到 Codec2 组件。这实现了零拷贝编码路径，即相机或 GPU 的输出无需 CPU 侧
+缓冲区拷贝，直接馈送给编码器。
 
-### 16.3.5 Software Codec Components (23+ Families)
+### 16.3.5 软件编解码器组件（23 个以上的家族）
 
-The `frameworks/av/media/codec2/components/` directory contains Google's software codec
-implementations, organized by codec family. Each component follows the naming convention
-`c2.android.<codec>.<encoder|decoder>`.
+`frameworks/av/media/codec2/components/` 目录包含了 Google 的软件编解码器
+实现，按编解码器家族组织。每个组件遵循命名约定
+`c2.android.<codec>.<encoder|decoder>`。
 
-The full set of 23+ component families:
+完整的 23 个以上组件家族集合：
 
-| Directory | Codec(s) | Type | Source Files |
+| 目录 | 编解码器 | 类型 | 源文件 |
 |---|---|---|---|
-| `aac/` | AAC | Audio Dec+Enc | `C2SoftAacDec.cpp`, `C2SoftAacEnc.cpp` |
-| `amr_nb_wb/` | AMR-NB, AMR-WB | Audio Dec+Enc | `C2SoftAmrDec.cpp`, `C2SoftAmrNbEnc.cpp`, `C2SoftAmrWbEnc.cpp` |
-| `aom/` | AV1 (libaom) | Video Dec+Enc | `C2SoftAomDec.cpp`, `C2SoftAomEnc.cpp` |
-| `apv/` | APV | Video Dec+Enc | `C2SoftApvDec.cpp`, `C2SoftApvEnc.cpp` |
-| `avc/` | H.264/AVC | Video Dec+Enc | `C2SoftAvcDec.cpp`, `C2SoftAvcEnc.cpp` |
-| `dav1d/` | AV1 (dav1d) | Video Dec | `C2SoftDav1dDec.cpp` |
-| `flac/` | FLAC | Audio Dec+Enc | `C2SoftFlacDec.cpp`, `C2SoftFlacEnc.cpp` |
-| `g711/` | G.711 (alaw/ulaw) | Audio Dec | `C2SoftG711Dec.cpp` |
-| `gav1/` | AV1 (libgav1) | Video Dec | `C2SoftGav1Dec.cpp` |
-| `gsm/` | GSM | Audio Dec | `C2SoftGsmDec.cpp` |
-| `hevc/` | H.265/HEVC | Video Dec+Enc | `C2SoftHevcDec.cpp`, `C2SoftHevcEnc.cpp` |
-| `iamf/` | IAMF | Audio Dec | `C2SoftIamfDec.cpp` |
-| `mp3/` | MP3 | Audio Dec | `C2SoftMp3Dec.cpp` |
-| `mpeg2/` | MPEG-2 | Video Dec | `C2SoftMpeg2Dec.cpp` |
-| `mpeg4_h263/` | MPEG-4/H.263 | Video Dec+Enc | `C2SoftMpeg4Dec.cpp`, `C2SoftMpeg4Enc.cpp` |
-| `opus/` | Opus | Audio Dec+Enc | `C2SoftOpusDec.cpp`, `C2SoftOpusEnc.cpp` |
-| `raw/` | PCM | Audio Dec | `C2SoftRawDec.cpp` |
-| `vorbis/` | Vorbis | Audio Dec | `C2SoftVorbisDec.cpp` |
-| `vpx/` | VP8, VP9 | Video Dec+Enc | `C2SoftVpxDec.cpp`, `C2SoftVp8Enc.cpp`, `C2SoftVp9Enc.cpp` |
-| `xaac/` | xHE-AAC | Audio Dec | `C2SoftXaacDec.cpp` |
-| `base/` | (Base classes) | Utility | `SimpleC2Component.cpp`, `SimpleC2Interface.cpp` |
+| `aac/` | AAC | 音频解码+编码 | `C2SoftAacDec.cpp`、`C2SoftAacEnc.cpp` |
+| `amr_nb_wb/` | AMR-NB、AMR-WB | 音频解码+编码 | `C2SoftAmrDec.cpp`、`C2SoftAmrNbEnc.cpp`、`C2SoftAmrWbEnc.cpp` |
+| `aom/` | AV1 (libaom) | 视频解码+编码 | `C2SoftAomDec.cpp`、`C2SoftAomEnc.cpp` |
+| `apv/` | APV | 视频解码+编码 | `C2SoftApvDec.cpp`、`C2SoftApvEnc.cpp` |
+| `avc/` | H.264/AVC | 视频解码+编码 | `C2SoftAvcDec.cpp`、`C2SoftAvcEnc.cpp` |
+| `dav1d/` | AV1 (dav1d) | 视频解码 | `C2SoftDav1dDec.cpp` |
+| `flac/` | FLAC | 音频解码+编码 | `C2SoftFlacDec.cpp`、`C2SoftFlacEnc.cpp` |
+| `g711/` | G.711 (alaw/ulaw) | 音频解码 | `C2SoftG711Dec.cpp` |
+| `gav1/` | AV1 (libgav1) | 视频解码 | `C2SoftGav1Dec.cpp` |
+| `gsm/` | GSM | 音频解码 | `C2SoftGsmDec.cpp` |
+| `hevc/` | H.265/HEVC | 视频解码+编码 | `C2SoftHevcDec.cpp`、`C2SoftHevcEnc.cpp` |
+| `iamf/` | IAMF | 音频解码 | `C2SoftIamfDec.cpp` |
+| `mp3/` | MP3 | 音频解码 | `C2SoftMp3Dec.cpp` |
+| `mpeg2/` | MPEG-2 | 视频解码 | `C2SoftMpeg2Dec.cpp` |
+| `mpeg4_h263/` | MPEG-4/H.263 | 视频解码+编码 | `C2SoftMpeg4Dec.cpp`、`C2SoftMpeg4Enc.cpp` |
+| `opus/` | Opus | 音频解码+编码 | `C2SoftOpusDec.cpp`、`C2SoftOpusEnc.cpp` |
+| `raw/` | PCM | 音频解码 | `C2SoftRawDec.cpp` |
+| `vorbis/` | Vorbis | 音频解码 | `C2SoftVorbisDec.cpp` |
+| `vpx/` | VP8、VP9 | 视频解码+编码 | `C2SoftVpxDec.cpp`、`C2SoftVp8Enc.cpp`、`C2SoftVp9Enc.cpp` |
+| `xaac/` | xHE-AAC | 音频解码 | `C2SoftXaacDec.cpp` |
+| `base/` | (基类) | 工具类 | `SimpleC2Component.cpp`、`SimpleC2Interface.cpp` |
 
-Notable observations:
+值得注意的观察结果：
 
-- **Three AV1 decoders**: The framework includes three separate AV1 implementations:
-  libaom (reference), dav1d (optimized for speed), and libgav1 (Google's implementation).
-  In practice, dav1d is the preferred software decoder due to its superior performance.
+- **三个 AV1 解码器**：该框架包含三个独立的 AV1 实现：
+  参考实现 libaom、针对速度优化的 dav1d，以及 Google 的实现 libgav1。
+  在实际应用中，dav1d 因其卓越的性能成为首选的软件解码器。
 
-- **IAMF (Immersive Audio Model and Formats)**: The `iamf/` family is a software decoder
-  for the AOM Immersive Audio Model and Formats standard (`audio/iamf`), built on the
-  `external/iamf_tools` library. It is gated by the `iamf_software_decoder` flag in
-  `frameworks/av/media/aconfig/swcodec_flags.aconfig` and registered for `minsdk="36"`.
-  Section 16.3.13 walks through it.
+- **IAMF（沉浸式音频模型与格式）**：`iamf/` 家族是基于
+  `external/iamf_tools` 库构建的、用于 AOM 沉浸式音频模型与格式标准
+  (`audio/iamf`) 的软件解码器。它受 `frameworks/av/media/aconfig/swcodec_flags.aconfig`
+  中的 `iamf_software_decoder` 标志控制，并为 `minsdk="36"` 注册。
+  第 16.3.13 节将详细介绍。
 
-- **APV (Advanced Professional Video)**: The `apv/` family decodes and encodes Samsung's
-  APV intra-only professional codec (`video/apv`), built on `external/libopenapv`. It is
-  gated by the `apv_software_codec` flag and ships disabled by default (`enabled="false"`
-  in the codec list) so devices opt in explicitly. Section 16.3.12 covers it.
+- **APV（高级专业视频）**：`apv/` 家族基于 `external/libopenapv` 解码和编码
+  三星的 APV 纯帧内专业编解码器 (`video/apv`)。它受 `apv_software_codec`
+  标志控制，并且默认情况下不启用（编解码器列表中的 `enabled="false"`），
+  因此设备需明确选择加入。第 16.3.12 节将介绍。
 
-Each software codec extends the `SimpleC2Component` base class and implements the
-`IntfImpl` pattern for parameter declaration:
+每个软件编解码器都扩展 `SimpleC2Component` 基类，并为参数声明实现
+`IntfImpl` 模式：
 
 ```cpp
 // frameworks/av/media/codec2/components/avc/C2SoftAvcDec.cpp, line 37
@@ -1067,15 +980,14 @@ public:
                 .build());
 ```
 
-The `kMaxOutputDelay` of 34 for AVC is derived from the specification: AVC allows up to
-16 frames of reordering delay, interlaced content doubles this to 32 fields, and the
-software decoder adds 2 frames of internal delay, totaling 34.
+AVC 的 `kMaxOutputDelay` 为 34，这是根据规范得出的：AVC 最多允许 16 帧的
+重排序延迟，交错内容会将其加倍至 32 场，而软件解码器增加了 2 帧内部延迟，
+总计 34。
 
 ### 16.3.6 Codec2 HAL
 
-The Codec2 HAL layer in `frameworks/av/media/codec2/hal/` provides the interface between
-the Android framework and vendor codec implementations. The HAL has evolved through
-two generations:
+位于 `frameworks/av/media/codec2/hal/` 的 Codec2 HAL 层提供了 Android 框架
+与供应商编解码器实现之间的接口。HAL 经历了两个版本的演进：
 
 ```
 hal/
@@ -1093,15 +1005,15 @@ hal/
     manifest_media_c2_default.xml
 ```
 
-The AIDL HAL defines key interfaces:
+AIDL HAL 定义了关键接口：
 
-- **IComponentStore**: Discovers and instantiates codec components
-- **IComponent**: Represents a single codec instance with queue/flush/start/stop/reset
-- **IComponentInterface**: Provides parameter query and configuration
-- **IConfigurable**: Generic configuration interface
+- **IComponentStore**：发现并实例化编解码器组件
+- **IComponent**：表示具有 queue/flush/start/stop/reset 的单个编解码器实例
+- **IComponentInterface**：提供参数查询和配置
+- **IConfigurable**：通用配置接口
 
-The HAL service runs as a separate process (`android.hardware.media.c2-default-service`),
-providing process isolation between vendor codec code and the framework:
+HAL 服务作为独立进程 (`android.hardware.media.c2-default-service`) 运行，
+提供了供应商编解码器代码与框架之间的进程隔离：
 
 ```mermaid
 graph LR
@@ -1124,11 +1036,11 @@ graph LR
     Comp --> HW
 ```
 
-### 16.3.7 The Codec2 Parameter System
+### 16.3.7 Codec2 参数系统
 
-One of Codec2's most important innovations is its typed parameter system. Unlike OMX's
-flat `OMX_INDEXTYPE` + void pointer approach, Codec2 parameters are C++ structs with
-compile-time type checking:
+Codec2 最重要的创新之一是其类型化参数系统。与 OMX 扁平的
+`OMX_INDEXTYPE` + void 指针方式不同，Codec2 参数是 C++ 结构体，具有
+编译期类型检查：
 
 ```mermaid
 graph TD
@@ -1149,31 +1061,31 @@ graph TD
     C2GP --> Ex6["C2ComponentNameSetting"]
 ```
 
-The `DefineParam` / `withDefault` / `withFields` / `withSetter` / `build()` builder
-pattern provides a declarative way to specify parameter constraints. For example,
-the picture size parameter for the AVC decoder constrains width and height to the range
-[2, 4096] in steps of 2 (ensuring even dimensions for YUV formats).
+`DefineParam` / `withDefault` / `withFields` / `withSetter` / `build()`
+构建器模式提供了一种声明式的方式来指定参数约束。例如，AVC 解码器的
+画面尺寸参数将宽度和高度约束在 [2, 4096] 范围内，步长为 2（确保 YUV 格式
+的偶数值尺寸）。
 
-### 16.3.8 CCodecConfig: Parameter Translation
+### 16.3.8 CCodecConfig：参数转换
 
-`CCodecConfig` in `frameworks/av/media/codec2/sfplugin/CCodecConfig.cpp` performs the
-crucial task of translating between Stagefright's `AMessage`-based format parameters
-(e.g., `"width"`, `"height"`, `"bitrate"`) and Codec2's strongly-typed `C2Param`
-structures. This translation layer is necessary because the Java `MediaFormat` API
-predates Codec2 and uses string keys.
+`CCodecConfig` 位于 `frameworks/av/media/codec2/sfplugin/CCodecConfig.cpp` 中，
+它执行了一项关键任务：在 Stagefright 基于 `AMessage` 的格式参数（例如
+`"width"`、`"height"`、`"bitrate"`）与 Codec2 强类型的 `C2Param` 结构之间
+进行转换。这个转换层是必要的，因为 Java `MediaFormat` API 早于 Codec2，且
+使用字符串键。
 
-The translation covers hundreds of parameter mappings, including:
+该转换涵盖了数百个参数映射，包括：
 
-- Video dimensions: `"width"` / `"height"` to `C2StreamPictureSizeInfo`
-- Frame rate: `"frame-rate"` to `C2StreamFrameRateInfo`
-- Bitrate: `"bitrate"` to `C2StreamBitrateInfo`
-- Profile/level: `"profile"` / `"level"` to `C2StreamProfileLevelInfo`
-- Color format: `"color-format"` to `C2StreamPixelFormatInfo`
-- HDR metadata: various HDR keys to `C2StreamHdrStaticInfo`, etc.
+- 视频尺寸：`"width"` / `"height"` 映射到 `C2StreamPictureSizeInfo`
+- 帧率：`"frame-rate"` 映射到 `C2StreamFrameRateInfo`
+- 比特率：`"bitrate"` 映射到 `C2StreamBitrateInfo`
+- 配置文件/等级：`"profile"` / `"level"` 映射到 `C2StreamProfileLevelInfo`
+- 颜色格式：`"color-format"` 映射到 `C2StreamPixelFormatInfo`
+- HDR 元数据：各种 HDR 键映射到 `C2StreamHdrStaticInfo` 等。
 
-### 16.3.9 Codec2 Work Items
+### 16.3.9 Codec2 工作项
 
-The fundamental unit of processing in Codec2 is the `C2Work` structure:
+Codec2 中的基本处理单元是 `C2Work` 结构体：
 
 ```mermaid
 graph TD
@@ -1184,24 +1096,21 @@ graph TD
     WK --> FD["C2FrameData<br/>- ordinal<br/>- buffers (output data)<br/>- configUpdate"]
 ```
 
-Unlike OMX's separate `EmptyThisBuffer` / `FillThisBuffer` calls, a `C2Work` bundles
-input and output together. The client submits a `C2Work` with input data filled in; the
-component processes it and fills in the output data within the same `C2Work` structure,
-then returns it via the `onWorkDone` callback. This design eliminates the complex
-buffer-matching logic required by OMX.
+与 OMX 分离的 `EmptyThisBuffer` / `FillThisBuffer` 调用不同，一个
+`C2Work` 将输入和输出捆绑在一起。客户端提交一个填充了输入数据的
+`C2Work`；组件处理它并在同一个 `C2Work` 结构体中填充输出数据，然后通过
+`onWorkDone` 回调返回。这种设计消除了 OMX 所需的复杂缓冲区匹配逻辑。
 
-### 16.3.12 APV: The Advanced Professional Video Codec
+### 16.3.12 APV：高级专业视频编解码器
 
-Android 17 adds a software codec for APV (Advanced Professional Video), the intra-only
-mezzanine codec that Samsung contributed and that the Alliance for Open Media has since
-adopted. APV targets professional capture and editing workflows where every frame is a
-keyframe: there is no inter-frame prediction, so each picture is independently decodable,
-which makes scrubbing, trimming, and frame-accurate editing cheap at the cost of a much
-higher bitrate. The Codec2 component lives in `frameworks/av/media/codec2/components/apv/`
-and wraps the `external/libopenapv` (`libopenapv`, the `oapv` API) reference library.
+Android 17 为 APV（Advanced Professional Video）添加了一个软件编解码器，这是三星
+贡献且开放媒体联盟（Alliance for Open Media）已采纳的纯帧内中间片编解码器。
+APV 面向专业的采集和编辑工作流程，其中每一帧都是关键帧：没有帧间预测，因此
+每张图片都可独立解码，使得搜索、修剪和帧精确编辑成本低廉，但代价是码率要高得多。
+Codec2 组件位于 `frameworks/av/media/codec2/components/apv/`，并封装了
+`external/libopenapv` (`libopenapv`, `oapv` API) 参考库。
 
-Two components ship: a decoder and an encoder, registered against the `video/apv`
-media type.
+它提供了两个组件：一个解码器和一个编码器，均注册为 `video/apv` 媒体类型。
 
 ```cpp
 // frameworks/av/media/codec2/components/apv/C2SoftApvDec.cpp, line 37 and 55
@@ -1215,9 +1124,9 @@ constexpr uint32_t kDefaultOutputDelay = 8;
 constexpr char COMPONENT_NAME[] = "c2.android.apv.encoder";
 ```
 
-The decoder declares a single supported profile, the 4:2:2 10-bit profile
-(`C2Config::PROFILE_APV_422_10`), reflecting APV's positioning as a high-fidelity capture
-format rather than a delivery format:
+解码器声明了唯一支持的配置文件，即 4:2:2 10-bit 配置文件
+（`C2Config::PROFILE_APV_422_10`），反映了 APV 作为高保真采集格式而非
+分发格式的定位：
 
 ```cpp
 // frameworks/av/media/codec2/components/apv/C2SoftApvEnc.cpp, line 119
@@ -1234,24 +1143,23 @@ format rather than a delivery format:
 })
 ```
 
-APV's levels are organized into bands (Band 0 through Band 3) that scale the allowed
-bitrate per level, which is why the level enum is a cross-product of level number and
-band. Because APV carries HDR metadata in the bitstream itself (mastering display color
-volume, content light level, and ITU-T T.35 user data for HDR10+), the decoder parses
-those out of each access unit and republishes them as `C2StreamHdrStaticMetadataInfo` and
-`C2StreamHdr10PlusInfo` so the rest of the pipeline sees standard Codec2 HDR parameters.
-The decoder's `getHdrInfo`, `getHDRStaticParams`, and `getHDR10PlusInfoData` helpers in
-`C2SoftApvDec.cpp` perform that extraction.
+APV 的等级被组织为频段（Band 0 到 Band 3），这些频段按比例调节每个等级
+允许的码率，这就是为什么等级枚举是等级号与频段的交叉乘积。由于 APV 在
+码流本身中携带 HDR 元数据（母版显示色彩体积、内容亮度等级以及用于 HDR10+
+的 ITU-T T.35 用户数据），解码器会从每个访问单元中解析出这些数据，并将
+它们重新发布为 `C2StreamHdrStaticMetadataInfo` 和
+`C2StreamHdr10PlusInfo`，以便流水线的其余部分看到标准的 Codec2 HDR 参数。
+解码器在 `C2SoftApvDec.cpp` 中的 `getHdrInfo`、`getHDRStaticParams` 和
+`getHDR10PlusInfoData` 辅助函数执行了这些提取工作。
 
-The feature is staged behind two layers of flags so vendors can adopt it incrementally.
-The framework-facing `apv_support` flag in
-`frameworks/av/media/aconfig/codec_fwk.aconfig` controls whether the platform advertises
-APV at all (it gates the `MediaFormat.MIMETYPE_VIDEO_APV` plumbing and the
-`CodecProfileLevel.APVProfile*`/`APVLevel*` constants in
-`frameworks/base/media/java/android/media/MediaCodecInfo.java`), while the
-`apv_software_codec` flag in `frameworks/av/media/aconfig/swcodec_flags.aconfig` gates the
-software component itself. In the codec list the entries are declared
-`enabled="false" minsdk="36" variant="!slow-cpu"`:
+该特性受两层标志的保护，以便供应商可以逐步采用。位于
+`frameworks/av/media/aconfig/codec_fwk.aconfig` 中面向框架的 `apv_support`
+标志控制着平台是否宣传 APV（它管理着 `MediaFormat.MIMETYPE_VIDEO_APV` 的
+管道和 `frameworks/base/media/java/android/media/MediaCodecInfo.java` 中的
+`CodecProfileLevel.APVProfile*`/`APVLevel*` 常量），而位于
+`frameworks/av/media/aconfig/swcodec_flags.aconfig` 中的 `apv_software_codec`
+标志则控制着软件组件本身。在编解码器列表中，这些条目被声明为
+`enabled="false" minsdk="36" variant="!slow-cpu"`：
 
 ```xml
 <!-- frameworks/av/media/libstagefright/data/media_codecs_sw.xml, line 288 -->
@@ -1264,22 +1172,20 @@ software component itself. In the codec list the entries are declared
 </MediaCodec>
 ```
 
-Two things stand out in that declaration. The `enabled="false"` default means a device
-ships APV support only if its codec list overlay turns it on; APV is opt-in rather than
-universal. And the `variant="!slow-cpu"` attribute excludes low-end CPUs, because
-software-decoding a 10-bit 4:2:2 intra-only stream at the bitrates APV uses (up to
-240 Mbit/s in the limit above) is expensive. The `apv_software_codec_cq` flag adds a
-constant-quality rate-control mode for the encoder.
+该声明中有两点值得注意。`enabled="false"` 默认值意味着只有设备的编解码器
+列表覆盖将其打开时，设备才会提供 APV 支持；APV 是选择加入而非普遍存在的。
+而 `variant="!slow-cpu"` 属性排除了低端 CPU，因为以 APV 使用的码率（在上
+述限制中高达 240 Mbit/s）软件解码 10-bit 4:2:2 纯帧内流代价高昂。
+`apv_software_codec_cq` 标志为编码器添加了恒定质量码率控制模式。
 
-### 16.3.13 IAMF: Immersive Audio Decoding
+### 16.3.13 IAMF：沉浸式音频解码
 
-The second new Codec2 family in Android 17 is a decoder for IAMF, the Alliance for Open
-Media's Immersive Audio Model and Formats standard. IAMF describes scene-based and
-channel-based immersive audio (think Dolby-Atmos-style object/bed mixes, but royalty
-free) as a tree of "audio elements" and "mix presentations" carried in OBUs (Open
-Bitstream Units, the same container concept AV1 uses). The component lives in
-`frameworks/av/media/codec2/components/iamf/` and is a decoder only: there is no
-software IAMF encoder in the tree.
+Android 17 中第二个新的 Codec2 家族是 IAMF 解码器，IAMF 是开放媒体联盟的
+沉浸式音频模型与格式标准。IAMF 将基于场景和基于声道的沉浸式音频（类似
+Dolby Atmos 风格的对象/床层混合，但免版税）描述为以 OBU（开放码流单元，
+与 AV1 使用的容器概念相同）承载的“音频元素”和“混合呈现”树。该组件位于
+`frameworks/av/media/codec2/components/iamf/`，且仅为解码器：树中没有
+软件 IAMF 编码器。
 
 ```cpp
 // frameworks/av/media/codec2/components/iamf/C2SoftIamfDec.cpp, line 38, 50
@@ -1287,19 +1193,18 @@ constexpr char COMPONENT_NAME[] = "c2.android.iamf.decoder";
 // ... DOMAIN_AUDIO, MEDIA_MIMETYPE_AUDIO_IAMF ("audio/iamf")
 ```
 
-Rather than implement the bitstream parser in `frameworks/av`, the component links the
-`external/iamf_tools` library and drives it through a small C++ API surface
-(`iamf_tools::api::IamfDecoderFactory` / `IamfDecoderInterface`, included from
-`<iamf_tools/iamf_decoder_factory.h>`). `external/iamf_tools` is one of the most active
-media repositories in the 16-to-17 changeset. The Codec2 wrapper is therefore mostly
-glue: it feeds OBUs to the decoder, pulls back decoded "temporal units," and translates
-between Android's channel-mask vocabulary and IAMF's loudspeaker-layout vocabulary.
+该组件并未在 `frameworks/av` 中实现码流解析器，而是链接
+`external/iamf_tools` 库，并通过一个小型 C++ API 表面
+（`iamf_tools::api::IamfDecoderFactory` / `IamfDecoderInterface`，从
+`<iamf_tools/iamf_decoder_factory.h>` 引入）驱动它。`external/iamf_tools`
+是 16 到 17 变更集中最活跃的媒体仓库之一。因此，Codec2 封装器主要是
+胶水代码：它将 OBU 馈送给解码器，拉回解码出的“时间单元”，并在 Android
+的声道掩码词汇和 IAMF 的扬声器布局词汇之间进行转换。
 
-That translation is the interesting part, and it lives in `LayoutTranslation.cpp`. IAMF
-expresses output configurations as standardized layouts (ITU-R BS.2051 sound systems and
-IAMF extension layouts) rather than Android `CHANNEL_OUT_*` masks. `GetIamfLayout` maps a
-requested Android channel mask to the nearest IAMF layout, and `GetAndroidChannelMask`
-maps back:
+这种转换是有趣的部分，它位于 `LayoutTranslation.cpp` 中。IAMF 将输出配置
+表示为标准化布局（ITU-R BS.2051 声音系统和 IAMF 扩展布局），而不是
+Android 的 `CHANNEL_OUT_*` 掩码。`GetIamfLayout` 将请求的 Android 声道掩码映射到
+最接近的 IAMF 布局，而 `GetAndroidChannelMask` 则映射回来：
 
 ```cpp
 // frameworks/av/media/codec2/components/iamf/C2SoftIamfDec.cpp, line 187
@@ -1312,17 +1217,15 @@ std::optional<iamf_tools::api::OutputLayout> C2SoftIamfDec::getTargetOutputLayou
 }
 ```
 
-The header note in `LayoutTranslation.h` is explicit that masks without an exact IAMF
-layout are rejected, except that `CHANNEL_OUT_5POINT1POINT2` and
-`CHANNEL_OUT_7POINT1POINT2` are snapped to their nearest equivalents. This is how an
-immersive mix is rendered down to whatever speaker configuration the device actually
-has: the application asks for a channel count or mask, the decoder picks an IAMF
-`OutputLayout`, and the `iamf_tools` engine performs the downmix/rendering internally,
-returning a `SelectedMix` that the component reads back to publish the real output
-channel mask.
+`LayoutTranslation.h` 中的头文件注释明确说明，没有精确 IAMF 布局的掩码会
+被拒绝，但 `CHANNEL_OUT_5POINT1POINT2` 和 `CHANNEL_OUT_7POINT1POINT2`
+会被对齐到它们最接近的等效布局。这就是沉浸式混音如何向下渲染到设备实际
+拥有的任何扬声器配置：应用程序请求声道数或掩码，解码器选择一个 IAMF
+`OutputLayout`，`iamf_tools` 引擎内部执行下混/渲染，返回一个
+`SelectedMix`，组件读取它来发布实际的输出声道掩码。
 
-The codec list declares the decoder with `minsdk="36"` and documents the current codec
-support and IAMF profile limits inline:
+编解码器列表将该解码器声明为 `minsdk="36"`，并以内联方式记录了当前的
+编解码器支持和 IAMF 配置文件限制：
 
 ```xml
 <!-- frameworks/av/media/libstagefright/data/media_codecs_sw.xml, line 119 -->
@@ -1335,25 +1238,24 @@ support and IAMF profile limits inline:
 </MediaCodec>
 ```
 
-The XML comments track real implementation limits: at this stage the decoder handles
-the Opus and PCM substream codecs, and the `iamf_aac_flac` flag in
-`swcodec_flags.aconfig` is the gate for extending it to AAC and FLAC substreams. The
-whole component is itself gated by `iamf_software_decoder`. On the framework side, the
-`audio_mix_presentation_support` flag in `codec_fwk.aconfig` adds the
-`MediaFormat.KEY_AUDIO_PRESENTATION_ID` key apps use to select among the mix
-presentations an IAMF stream offers.
+XML 注释追踪了实际的实现限制：在此阶段，解码器处理 Opus 和 PCM 子流
+编解码器，而 `swcodec_flags.aconfig` 中的 `iamf_aac_flac` 标志是将其扩展到
+AAC 和 FLAC 子流的大门。整个组件本身受 `iamf_software_decoder` 标志控制。
+在框架侧，`codec_fwk.aconfig` 中的 `audio_mix_presentation_support` 标志
+添加了 `MediaFormat.KEY_AUDIO_PRESENTATION_ID` 键，应用程序可使用该键在
+IAMF 流提供的混合呈现之间进行选择。
 
-### 16.3.14 In-Process Software Codecs: ApexCodecs and LFI
+### 16.3.14 进程内软件编解码器：ApexCodecs 和 LFI
 
-Historically every software codec on Android ran inside the dedicated
-`media.swcodec` HAL process, reached over Binder/Codec2-HAL even when the codec was
-Google's own software implementation. That isolation is good for security but costs an
-IPC hop and a process boundary on every buffer. Android 17 introduces an *in-process*
-path for select software audio codecs through a new module API, `libapexcodecs`, so the
-codec runs directly inside the client process while keeping the Codec2 programming model.
+从历史上看，Android 上的所有软件编解码器都在专用的 `media.swcodec` HAL 进程
+中运行，即使编解码器是 Google 自己的软件实现，也要通过 Binder/Codec2-HAL 访问。
+这种隔离对安全有益，但每次缓冲区传递都要支付一次 IPC 跳跃和进程边界的成本。
+Android 17 通过一个新的模块 API `libapexcodecs` 为选定的软件音频编解码器引入了
+一条**进程内**路径，使得编解码器在保持 Codec2 编程模型的同时，直接在客户端
+进程内运行。
 
-The module lives in `frameworks/av/media/module/libapexcodecs/`, and its public API is
-`ApexCodecs.h`:
+该模块位于 `frameworks/av/media/module/libapexcodecs/`，其公共 API 是
+`ApexCodecs.h`：
 
 ```cpp
 // frameworks/av/media/module/libapexcodecs/include/apex/ApexCodecs.h
@@ -1365,14 +1267,13 @@ The module lives in `frameworks/av/media/module/libapexcodecs/`, and its public 
  */
 ```
 
-As the comment says, the `ApexCodec_*` types deliberately mirror the Codec2 vocabulary
-(`ApexCodec_Status`, `ApexCodec_Configurable`, linear/graphic buffers, supported-values
-queries), so the same parameter and buffer model carries over without a HAL hop. The
-codec implementations are thin C2-to-ApexCodec adapters: `C2ApexAacDec` and
-`C2ApexOpusDec` in the same directory wrap the existing AAC and Opus software decoders.
+正如注释所述，`ApexCodec_*` 类型故意镜像了 Codec2 的词汇
+（`ApexCodec_Status`、`ApexCodec_Configurable`、线性/图形缓冲区、支持值查询），
+因此相同的参数和缓冲区模型无需 HAL 跳跃即可传递。在同一目录下的编解码器
+实现是薄 C2 到 ApexCodec 的适配器：`C2ApexAacDec` 和 `C2ApexOpusDec`
+封装了现有的 AAC 和 Opus 软件解码器。
 
-Which codecs are eligible is decided at runtime in `ApexCodecsStoreImpl.cpp`, gated by
-flags and platform constraints:
+在运行时，`ApexCodecsStoreImpl.cpp` 中根据标志和平台约束决定哪些编解码器有资格：
 
 ```cpp
 // frameworks/av/media/module/libapexcodecs/ApexCodecsStoreImpl.cpp, line 108
@@ -1395,39 +1296,38 @@ static std::map<std::string, ComponentDesc> BuildCodecs() {
 }
 ```
 
-The gating is conservative: the in-process Opus decoder is admitted only on 64-bit-only
-`aarch64` devices at API level 37 or higher, and the in-process AAC decoder rides on the
-`rust_aac_software_decoder` flag. The corresponding framework flags
-(`in_process_sw_audio_codec` and `in_process_sw_audio_codec_support` in
-`frameworks/av/media/aconfig/codec_fwk.aconfig`) control whether `MediaCodecList` and the
-Codec2 client (`frameworks/av/media/codec2/hal/client/client.cpp`) advertise and route to
-the in-process variant at all. `frameworks/av/media/libstagefright/MediaCodecList.cpp` and
-`frameworks/av/media/libmedia/MediaCodecInfo.cpp` carry the `in_process_sw_audio_codec_support()`
-checks that decide which list a given component lands in.
+门控条件较为保守：进程内 Opus 解码器仅允许在 API 级别 37 或更高版本的
+纯 64 位 `aarch64` 设备上使用，而进程内 AAC 解码器则依赖于
+`rust_aac_software_decoder` 标志。相应的框架标志（位于
+`frameworks/av/media/aconfig/codec_fwk.aconfig` 中的
+`in_process_sw_audio_codec` 和 `in_process_sw_audio_codec_support`）控制
+`MediaCodecList` 和 Codec2 客户端
+（`frameworks/av/media/codec2/hal/client/client.cpp`）是否宣传并路由到
+进程内变体。`frameworks/av/media/libstagefright/MediaCodecList.cpp` 和
+`frameworks/av/media/libmedia/MediaCodecInfo.cpp` 包含了
+`in_process_sw_audio_codec_support()` 检查，用于决定给定的组件落入哪个列表。
 
-Running a codec inside the client process re-opens the security question that the HAL
-process was originally meant to answer, so Android 17 pairs the in-process path with a
-new sandboxing technology. The `in_process_sw_codec_lfi` flag names it: LFI, Lightweight
-Fault Isolation. LFI lives outside `frameworks/av`, in the new `system/lfi` project (with
-supporting `external/lfi/*` repositories that arrive in the 16-to-17 changeset), and it
-sandboxes native code inside a process by software-fault-isolating the codec's memory
-accesses and control flow rather than relying on a separate address space. The intent is
-to keep the latency and power win of running the codec in-process while bounding the
-blast radius of a malformed bitstream exploit to the sandbox instead of the whole client.
-LFI is the in-process security story; `libapexcodecs` is the codec-delivery and API
-story; the `in_process_sw_*` flags are the switches that turn the combination on.
+在客户端进程内运行编解码器重新引发了 HAL 进程原本旨在解决的安全问题，
+因此 Android 17 将进程内路径与一种新的沙箱技术配对。`in_process_sw_codec_lfi`
+标志为其命名：LFI，即轻量级故障隔离（Lightweight Fault Isolation）。
+LFI 存在于 `frameworks/av` 之外，位于新的 `system/lfi` 项目中（随 16 到 17
+变更集提供的 `external/lfi/*` 仓库提供了支持），它通过软件故障隔离编解码器的
+内存访问和控制流，在进程内对原生代码进行沙箱化，而不是依赖单独的地址空间。
+其目的是在保持进程内运行编解码器的低延迟和低功耗优势的同时，将畸形码流攻击
+的破坏范围限制在沙箱内，而非整个客户端。LFI 是进程内安全方案；
+`libapexcodecs` 是编解码器交付和 API 方案；`in_process_sw_*` 标志是开启此
+组合的开关。
 
-### 16.3.15 VVC (H.266): Framework Plumbing for a Vendor Codec
+### 16.3.15 VVC (H.266)：供应商编解码器的框架管道
 
-Android 17 adds framework support for VVC (Versatile Video Coding, H.266) under
-the MIME type `video/vvc`. Unlike APV and IAMF, no software codec for VVC ships
-in the tree: there is no `frameworks/av/media/codec2/components/vvc/` directory,
-no `c2.android.vvc` component, and no `media_codecs_sw.xml` entry. What Android
-17 adds is the plumbing a vendor decoder plugs into, so a device with a hardware
-or vendor VVC codec can expose it through the standard `MediaCodec` and
-`MediaExtractor` APIs.
+Android 17 在 MIME 类型 `video/vvc` 下添加了对 VVC（多功能视频编码，
+H.266）的框架支持。与 APV 和 IAMF 不同，树中没有随附的 VVC 软件编解码器：
+没有 `frameworks/av/media/codec2/components/vvc/` 目录，没有
+`c2.android.vvc` 组件，也没有 `media_codecs_sw.xml` 条目。Android 17
+添加的是供应商解码器插入的管道，这样配备了硬件或供应商 VVC 编解码器的设备
+就可以通过标准的 `MediaCodec` 和 `MediaExtractor` API 将其暴露出来。
 
-The MIME constant exists on both the native and Java sides:
+原生层和 Java 层的 MIME 常量均已存在：
 
 ```cpp
 // frameworks/av/media/module/foundation/MediaDefs.cpp, line 41
@@ -1440,13 +1340,13 @@ const char *MEDIA_MIMETYPE_VIDEO_VVC = "video/vvc";
 public static final String MIMETYPE_VIDEO_VVC = "video/vvc";
 ```
 
-`MediaCodecInfo` gains VVC profile constants (`VVCProfileMain10`,
-`VVCProfileMain10Still`, `VVCProfileMain10HDR10`, and more) and the matching
-tier/level constants (`VVCMainTierLevel10` through `VVCHighTierLevel63`), all
-behind `@FlaggedApi(FLAG_VVC_SUPPORT)`. On the Codec2 side, `C2Config.h` defines
-the `PROFILE_VVC_*` enum from `_C2_PL_VVC_BASE`, and `C2Config.cpp` carries the
-string-to-enum table that lets a vendor codec declare profiles like
-`vvc-main-10` and `vvc-main-10-still`:
+`MediaCodecInfo` 获得了 VVC 配置文件常量（`VVCProfileMain10`、
+`VVCProfileMain10Still`、`VVCProfileMain10HDR10` 等）以及匹配的
+层级/等级常量（`VVCMainTierLevel10` 到 `VVCHighTierLevel63`），所有这些
+都在 `@FlaggedApi(FLAG_VVC_SUPPORT)` 的保护下。在 Codec2 侧，`C2Config.h`
+从 `_C2_PL_VVC_BASE` 定义了 `PROFILE_VVC_*` 枚举，`C2Config.cpp` 携带了
+字符串到枚举的映射表，允许供应商编解码器声明诸如 `vvc-main-10` 和
+`vvc-main-10-still` 等配置文件：
 
 ```cpp
 // frameworks/av/media/codec2/vndk/C2Config.cpp, line 138
@@ -1455,8 +1355,8 @@ string-to-enum table that lets a vendor codec declare profiles like
 // ... 15 vvc- profile mappings here (plus 23 vvc- level mappings in a separate table) ...
 ```
 
-`VideoCapabilities` validates a declared VVC codec's profile/level against this
-set, gated by the `vvc_support()` flag in `codec_fwk.aconfig`:
+`VideoCapabilities` 根据 `codec_fwk.aconfig` 中的 `vvc_support()` 标志，
+对照此集合验证已声明的 VVC 编解码器的配置文件/等级：
 
 ```cpp
 // frameworks/av/media/libmedia/VideoCapabilities.cpp, line 1871
@@ -1464,8 +1364,8 @@ set, gated by the `vvc_support()` flag in `codec_fwk.aconfig`:
         && base::EqualsIgnoreCase(mMediaType, MIMETYPE_VIDEO_VVC)) {
 ```
 
-Container support follows in the MP4 extractor, where a VVC track is recognized
-only on Android 17 and later and only when a second flag is set:
+容器支持随后出现在 MP4 提取器中，其中 VVC 轨道仅在 Android 17 及更高
+版本上，并且仅在设置了第二个标志时才被识别：
 
 ```cpp
 // frameworks/av/media/module/extractors/mp4/MPEG4Extractor.cpp, line 5714
@@ -1476,22 +1376,18 @@ if (isAtLeastRelease(37, "CinnamonBun")) {
 }
 ```
 
-So VVC in AOSP 17 is decode-side plumbing gated by two flags: `vvc_support`
-(`frameworks/av/media/aconfig/codec_fwk.aconfig`) for the framework
-profile/level and `MediaCodec` integration, and `extractor_mp4_enable_vvc`
-(`frameworks/av/media/module/extractors/extractor.aconfig`) for MP4 demuxing.
-Whether a device can actually decode `video/vvc` depends on a vendor supplying
-the codec component.
-
----
-
-## 16.4 MediaPlayer and MediaRecorder
+因此，AOSP 17 中的 VVC 是由两个标志控制的解码侧管道：`vvc_support`
+（`frameworks/av/media/aconfig/codec_fwk.aconfig`）用于框架的配置文件/
+等级以及 `MediaCodec` 集成，而 `extractor_mp4_enable_vvc`
+（`frameworks/av/media/module/extractors/extractor.aconfig`）用于 MP4 解复用。
+设备能否实际解码 `video/vvc` 取决于供应商是否提供编解码器组件。
+## 16.4 媒体播放器（MediaPlayer）与媒体录制器（MediaRecorder）
 
 ### 16.4.1 MediaPlayerService
 
-`MediaPlayerService` in `frameworks/av/media/libmediaplayerservice/MediaPlayerService.cpp`
-is the system service that manages all media playback sessions. It runs in the
-`mediaserver` process and is registered as `"media.player"`.
+`frameworks/av/media/libmediaplayerservice/MediaPlayerService.cpp` 中的 `MediaPlayerService`
+是管理所有媒体播放会话的系统服务。它运行在
+`mediaserver` 进程中，并以 `"media.player"` 服务名注册。
 
 ```cpp
 // frameworks/av/media/libmediaplayerservice/MediaPlayerService.cpp, line 21-22
@@ -1499,7 +1395,7 @@ is the system service that manages all media playback sessions. It runs in the
 // Proxy for media player implementations
 ```
 
-The service creates client sessions through its `create()` method:
+该服务通过其 `create()` 方法创建客户端会话：
 
 ```cpp
 // frameworks/av/media/libmediaplayerservice/MediaPlayerService.cpp, line 503
@@ -1522,11 +1418,11 @@ sp<IMediaPlayer> MediaPlayerService::create(
 }
 ```
 
-Each client connection receives a unique connection ID (`connId`), and the
-`AttributionSourceState` is verified against the actual calling process's PID and UID
-to prevent spoofing.
+每次客户端连接都会获得一个唯一的连接 ID（`connId`），并且
+`AttributionSourceState` 会依据实际调用进程的 PID 和 UID 进行验证，
+以防伪冒。
 
-The service also provides access to the codec list:
+该服务还提供了对编解码器列表（codec list）的访问：
 
 ```cpp
 // frameworks/av/media/libmediaplayerservice/MediaPlayerService.cpp, line 528
@@ -1535,17 +1431,16 @@ sp<IMediaCodecList> MediaPlayerService::getCodecList() const {
 }
 ```
 
-The service includes comprehensive dumpsys support (starting at line 609), which is
-invaluable for debugging. Running `adb shell dumpsys media.player` produces detailed
-information about all active playback sessions, including:
+该服务内置了全面的 dumpsys 支持（起始于第 609 行），这对调试非常宝贵。
+执行 `adb shell dumpsys media.player` 会输出所有活跃播放会话的详细信息，包括：
 
-- Client attribution (UID, PID, package)
-- Player state (playing, paused, stopped)
-- Audio output configuration (stream type, volume, latency)
-- Open file descriptors and memory mappings
-- Codec information for each active decoder/encoder
+- 客户端归因（UID、PID、包名）
+- 播放器状态（播放中、暂停、停止）
+- 音频输出配置（流类型、音量、延迟）
+- 打开的文件描述符和内存映射
+- 每个活跃解码器/编码器的编解码器信息
 
-The MediaPlayerService also manages an important MediaRecorderClient list:
+MediaPlayerService 还管理着一个重要的 MediaRecorderClient 列表：
 
 ```cpp
 // frameworks/av/media/libmediaplayerservice/MediaPlayerService.cpp, line 614
@@ -1557,23 +1452,22 @@ for (const sp<Client> &c : clients) {
 }
 ```
 
-### 16.4.2 NuPlayer: The Default Media Player
+### 16.4.2 NuPlayer：默认的媒体播放器
 
-NuPlayer is the default `MediaPlayerBase` implementation used for all local and streaming
-media playback. Located in `frameworks/av/media/libmediaplayerservice/nuplayer/`, it
-comprises multiple source files totaling over 8,000 lines:
+NuPlayer 是默认的 `MediaPlayerBase` 实现，用于所有本地和流媒体播放。
+它位于 `frameworks/av/media/libmediaplayerservice/nuplayer/` 目录，由多个源文件组成，总计超过 8000 行代码：
 
-| File | Lines | Purpose |
+| 文件 | 行数 | 用途 |
 |---|---|---|
-| `NuPlayer.cpp` | 3,265 | Core player logic, action queue |
-| `NuPlayerRenderer.cpp` | 2,239 | Audio/video synchronization |
-| `NuPlayerDecoder.cpp` | 1,394 | Decoder management (wraps MediaCodec) |
-| `NuPlayerDriver.cpp` | 1,240 | MediaPlayerBase interface adapter |
-| `GenericSource.cpp` | -- | Local file playback |
-| `HTTPLiveSource.cpp` | -- | HLS streaming |
-| `RTSPSource.cpp` | -- | RTSP streaming |
-| `RTPSource.cpp` | -- | RTP streaming |
-| `StreamingSource.cpp` | -- | MPEG-TS streaming |
+| `NuPlayer.cpp` | 3,265 | 核心播放器逻辑、操作队列 |
+| `NuPlayerRenderer.cpp` | 2,239 | 音频/视频同步 |
+| `NuPlayerDecoder.cpp` | 1,394 | 解码器管理（封装 MediaCodec） |
+| `NuPlayerDriver.cpp` | 1,240 | MediaPlayerBase 接口适配器 |
+| `GenericSource.cpp` | -- | 本地文件播放 |
+| `HTTPLiveSource.cpp` | -- | HLS 流媒体 |
+| `RTSPSource.cpp` | -- | RTSP 流媒体 |
+| `RTPSource.cpp` | -- | RTP 流媒体 |
+| `StreamingSource.cpp` | -- | MPEG-TS 流媒体 |
 
 ```mermaid
 graph TD
@@ -1616,9 +1510,8 @@ graph TD
     VD --> Renderer
 ```
 
-NuPlayer uses the **Action pattern** for deferred operations. This is a queue of
-operations that should execute when certain conditions are met (e.g., after a flush
-completes):
+NuPlayer 采用 **操作模式（Action pattern）** 处理延迟操作。这是一个操作队列，
+其中的操作应在特定条件满足时执行（例如，在刷新完成后）：
 
 ```cpp
 // frameworks/av/media/libmediaplayerservice/nuplayer/NuPlayer.cpp, line 68
@@ -1664,44 +1557,35 @@ struct NuPlayer::FlushDecoderAction : public Action {
 };
 ```
 
-The deferred action pattern solves a common problem in media players: operations like
-seek require flushing both audio and video decoders, waiting for the flushes to complete,
-then resuming from the new position. Rather than implementing complex multi-step state
-machines, NuPlayer queues actions that execute in sequence.
+延迟操作模式解决了媒体播放器中的一个常见问题：像 seek 这样的操作需要同时刷新音频和视频解码器，等待刷新完成，然后从新位置恢复播放。NuPlayer 并非去实现复杂的多步状态机，而是将操作排入队列，让它们按顺序执行。
 
-### 16.4.3 NuPlayerDecoder: MediaCodec Wrapper
+### 16.4.3 NuPlayerDecoder：MediaCodec 封装
 
-`NuPlayerDecoder` wraps `MediaCodec` for use within NuPlayer. It handles:
+`NuPlayerDecoder` 封装了 `MediaCodec`，供 NuPlayer 内部使用。它处理以下任务：
 
-- Codec selection and initialization based on the source track format
-- Input buffer feeding from the NuPlayer source
-- Output buffer consumption and forwarding to the renderer
-- Codec error handling and recovery
-- Format change detection and handling
+- 基于源轨道格式的编解码器选择与初始化
+- 从 NuPlayer 源向输入缓冲区馈送数据
+- 消费输出缓冲区并转发给渲染器
+- 编解码器错误处理与恢复
+- 格式变化检测与处理
 
-The decoder operates in **asynchronous mode** using MediaCodec's callback API, which
-means it receives `onInputBufferAvailable` and `onOutputBufferAvailable` callbacks rather
-than polling with `dequeueInputBuffer` / `dequeueOutputBuffer`.
+该解码器使用 MediaCodec 的回调 API 以 **异步模式** 运行，这意味着它会接收
+`onInputBufferAvailable` 和 `onOutputBufferAvailable` 回调，而不是用 `dequeueInputBuffer` / `dequeueOutputBuffer` 轮询。
 
-### 16.4.4 NuPlayerRenderer: Audio/Video Synchronization
+### 16.4.4 NuPlayerRenderer：音视频同步
 
-`NuPlayerRenderer` (2,239 lines) is responsible for the critical task of synchronizing
-audio and video playback. It implements:
+`NuPlayerRenderer`（共 2,239 行）负责关键的音频与视频播放同步任务。它实现了：
 
-- **Audio-video sync**: Video frames are scheduled to render at the correct time
-  relative to the audio timeline. The audio track's position serves as the master clock.
-- **Audio track management**: Creates and manages the `AudioTrack` for PCM audio output.
-- **Frame scheduling**: Uses the display's vsync timing to schedule video frame
-  rendering for minimal judder.
-- **Playback speed**: Supports variable-speed playback by resampling audio and
-  adjusting video frame timing.
-- **Pause/resume**: Handles pause and resume with correct timestamp handling.
+- **音视频同步**：视频帧被安排在相对于音频时间线的正确时间渲染。音频轨道的播放位置作为主时钟。
+- **音频轨道管理**：创建并管理用于 PCM 音频输出的 `AudioTrack`。
+- **帧调度**：利用显示设备的 vsync 时序安排视频帧渲染，以最大程度减少抖动。
+- **播放速度**：通过对音频重采样并调整视频帧时序来支持变速播放。
+- **暂停 / 恢复**：通过正确的时间戳处理处理暂停和恢复。
 
 ### 16.4.5 StagefrightRecorder
 
-`StagefrightRecorder` in `frameworks/av/media/libmediaplayerservice/StagefrightRecorder.cpp`
-implements the `MediaRecorderBase` interface for recording audio and video. It orchestrates
-the recording pipeline by connecting sources (camera, microphone) to encoders to muxers.
+`frameworks/av/media/libmediaplayerservice/StagefrightRecorder.cpp` 中的 `StagefrightRecorder`
+实现了用于录制音频和视频的 `MediaRecorderBase` 接口。它通过连接源（相机、麦克风）到编码器再到复用器（muxer），来编排录制管线。
 
 ```cpp
 // frameworks/av/media/libmediaplayerservice/StagefrightRecorder.cpp, line 128
@@ -1725,8 +1609,7 @@ StagefrightRecorder::StagefrightRecorder(const AttributionSourceState& client)
 }
 ```
 
-StagefrightRecorder supports multiple output formats and employs the corresponding
-writer for each:
+StagefrightRecorder 支持多种输出格式，并为每种格式采用相应的写入器（writer）：
 
 ```mermaid
 graph TD
@@ -1773,7 +1656,7 @@ graph TD
     VE --> RTP
 ```
 
-The writer includes support for various container formats, visible in the imports:
+写入器对多种容器格式的支持可以从导入语句中看出：
 
 ```cpp
 // frameworks/av/media/libmediaplayerservice/StagefrightRecorder.cpp, line 27+
@@ -1789,7 +1672,7 @@ The writer includes support for various container formats, visible in the import
 #include <media/stagefright/rtsp/ARTPWriter.h>
 ```
 
-StagefrightRecorder collects extensive metrics for telemetry:
+StagefrightRecorder 收集大量用于遥测的指标：
 
 ```cpp
 // frameworks/av/media/libmediaplayerservice/StagefrightRecorder.cpp, line 82
@@ -1804,7 +1687,7 @@ static const char *kRecorderWidth = "android.media.mediarecorder.width";
 static const char *kRecorderVideoBitrate = "android.media.mediarecorder.video-bitrate";
 ```
 
-Battery tracking is integrated into the recording pipeline:
+电量追踪被集成到录制管线中：
 
 ```cpp
 // frameworks/av/media/libmediaplayerservice/StagefrightRecorder.cpp, line 115
@@ -1820,13 +1703,11 @@ static void addBatteryData(uint32_t params) {
 }
 ```
 
-This ensures that the system's battery statistics properly account for video encoding,
-which is a power-intensive operation.
+这确保系统的电池统计信息能够正确统计视频编码这一耗电密集型操作。
 
-Android 17 adds a constant-quality recording path to `MediaRecorder`. The older
-`setVideoEncodingBitRate()` targets a bitrate; the new
-`setVideoEncodingQuality()` instead asks the encoder to hold a quality level and
-let the bitrate float, which keeps complex scenes from being starved of bits:
+Android 17 为 `MediaRecorder` 添加了恒定质量录制路径。旧的
+`setVideoEncodingBitRate()` 以比特率为目标；新的
+`setVideoEncodingQuality()` 则要求编码器保持一个质量级别，并让比特率上下浮动，从而避免复杂场景被限制码流：
 
 ```java
 // frameworks/base/media/java/android/media/MediaRecorder.java, line 1177
@@ -1837,12 +1718,9 @@ public void setVideoEncodingQuality(@IntRange(from = 0) int quality) {
 }
 ```
 
-The quality value is encoder-specific; an app queries the valid span with
-`MediaCodecInfo.EncoderCapabilities.getQualityRange()`. Setting both a quality
-and a bitrate leaves behavior undefined. The parameter travels through
-`StagefrightRecorder::setParamVideoEncodingQuality()` into `mVideoEncodingQuality`,
-and when the recorder builds the encoder format it writes the value under the
-`"quality"` key:
+质量值因编码器而异；应用可以通过 `MediaCodecInfo.EncoderCapabilities.getQualityRange()` 查询有效的范围。同时设置质量和比特率的行为是未定义的。该参数经
+`StagefrightRecorder::setParamVideoEncodingQuality()` 传入 `mVideoEncodingQuality`，
+当录制器构建编码器格式时，它会将该值写在 `"quality"` 键下：
 
 ```cpp
 // frameworks/av/media/libmediaplayerservice/StagefrightRecorder.cpp, line 2108
@@ -1851,11 +1729,9 @@ if (mVideoEncodingQuality != -1) {
 }
 ```
 
-`MediaCodecSource::adjustMediaFormatForConstantQuality()` is where the request is
-honored or dropped. It checks whether the selected encoder advertises
-`BITRATE_MODE_CQ`; if it does, it sets `KEY_BITRATE_MODE` to `BITRATE_MODE_CQ`,
-and if it does not, it logs a warning and removes the `quality` key so recording
-falls back to bitrate control:
+`MediaCodecSource::adjustMediaFormatForConstantQuality()` 是请求被执行或放弃的地方。它检查所选编码器是否声明支持
+`BITRATE_MODE_CQ`；如果支持，它将 `KEY_BITRATE_MODE` 设为 `BITRATE_MODE_CQ`，
+如果不支持，则记录一条警告并移除 `quality` 键，使录制回退到比特率控制：
 
 ```cpp
 // frameworks/av/media/libstagefright/MediaCodecSource.cpp, line 520
@@ -1870,15 +1746,14 @@ if (format->findInt32(KEY_QUALITY, &videoEncodingQuality) && videoEncodingQualit
 }
 ```
 
-`BITRATE_MODE_CQ` is the same constant-quality rate-control mode `ACodec` maps to
-`OMX_Video_ControlRateConstantQuality` (Section 16.2.7); the Android 17 addition
-is the recorder-level API and the encoder-capability check that routes a
-recording session into it. The whole path is gated by the
-`FLAG_QUALITY_SETTING_SUPPORT` flag.
+`BITRATE_MODE_CQ` 与 `ACodec` 映射到
+`OMX_Video_ControlRateConstantQuality` 的恒定质量码率控制模式是同一个（第 16.2.7 节）；Android 17 的添加是录制器层的 API
+以及编码器能力检查，将录制会话路由到该模式。整个路径由
+`FLAG_QUALITY_SETTING_SUPPORT` 标志控制。
 
-### 16.4.6 The MediaPlayer Playback Pipeline
+### 16.4.6 媒体播放器回放管线
 
-The complete playback pipeline from application to hardware:
+从应用到硬件的完整回放管线：
 
 ```mermaid
 sequenceDiagram
@@ -1918,15 +1793,12 @@ sequenceDiagram
 ```
 
 ---
+## 16.5 相机服务（Camera Service）
 
-## 16.5 Camera Service
+### 16.5.1 CameraService 架构
 
-### 16.5.1 CameraService Architecture
-
-`CameraService` in `frameworks/av/services/camera/libcameraservice/CameraService.cpp`
-is the central authority for all camera operations in Android. At 7019 lines, it
-manages camera device discovery, client connections, security, resource allocation,
-and the interface between Java APIs and vendor camera HALs.
+`frameworks/av/services/camera/libcameraservice/CameraService.cpp` 中的 `CameraService` 
+是 Android 中所有相机操作的中心权威。该文件共计 7019 行，负责管理相机设备发现、客户端连接、安全性、资源分配，以及 Java API 与厂商相机 HAL（硬件抽象层）之间的接口。
 
 ```cpp
 // frameworks/av/services/camera/libcameraservice/CameraService.cpp, line 17-18
@@ -1934,7 +1806,7 @@ and the interface between Java APIs and vendor camera HALs.
 #define ATRACE_TAG ATRACE_TAG_CAMERA
 ```
 
-The service initializes during system boot:
+该服务在系统启动期间进行初始化：
 
 ```cpp
 // frameworks/av/services/camera/libcameraservice/CameraService.cpp, line 189
@@ -1952,10 +1824,9 @@ CameraService::CameraService(
 }
 ```
 
-### 16.5.2 Provider Enumeration and Device Discovery
+### 16.5.2 提供者（Provider）枚举与设备发现
 
-On first reference (`onFirstRef`, line 225), CameraService initializes the camera
-subsystem:
+在首次引用时（`onFirstRef`，第 225 行），CameraService 初始化相机子系统：
 
 ```cpp
 // frameworks/av/services/camera/libcameraservice/CameraService.cpp, line 225
@@ -1982,8 +1853,7 @@ void CameraService::onFirstRef()
     mInjectionStatusListener = new InjectionStatusListener(this);
 ```
 
-The `enumerateProviders()` method (line 278) creates the `CameraProviderManager` and
-discovers all available cameras:
+`enumerateProviders()` 方法（第 278 行）创建 `CameraProviderManager` 并发现所有可用相机：
 
 ```cpp
 // frameworks/av/services/camera/libcameraservice/CameraService.cpp, line 278
@@ -2014,16 +1884,15 @@ status_t CameraService::enumerateProviders() {
     }
 ```
 
-The provider enumeration involves:
+提供者枚举过程包括：
 
-1. Creating a `CameraProviderManager` that discovers camera HAL providers
-2. Setting up vendor-defined camera metadata tags
-3. Enumerating flashlight units
-4. Querying for all camera device IDs, including physical cameras within
-   logical multi-camera setups
-5. Registering each discovered camera with the service
+1. 创建 `CameraProviderManager`，用以发现相机 HAL 提供者
+2. 设置厂商定义的相机元数据（Metadata）标签
+3. 枚举闪光灯单元
+4. 查询所有相机设备 ID，包括逻辑多摄（Logical multi-camera）配置中的物理相机
+5. 将发现的每一个相机注册到服务中
 
-The service also registers both HIDL and AIDL VNDK interfaces for vendor access:
+该服务还会同时注册 HIDL 和 AIDL VNDK 接口，供厂商访问：
 
 ```cpp
     sp<HidlCameraService> hcs = HidlCameraService::getInstance(this);
@@ -2037,9 +1906,9 @@ The service also registers both HIDL and AIDL VNDK interfaces for vendor access:
     }
 ```
 
-### 16.5.3 Camera API1 vs API2
+### 16.5.3 Camera API1 与 API2
 
-Android supports two camera APIs:
+Android 支持两套相机 API：
 
 ```mermaid
 graph TD
@@ -2066,21 +1935,15 @@ graph TD
     C2 --> D
 ```
 
-Both APIs ultimately communicate with Camera HAL3 devices, but through different
-client implementations:
+两套 API 最终都与 Camera HAL3 设备通信，但通过不同的客户端实现：
 
-- **`Camera2Client`** (`api1/Camera2Client.h`): Translates the legacy API1 interface
-  into Camera HAL3 operations. It maintains backward compatibility for apps that have
-  not migrated to Camera2.
+- **`Camera2Client`** （`api1/Camera2Client.h`）：将传统的 API1 接口转换为 Camera HAL3 操作。为尚未迁移到 Camera2 的应用提供向后兼容性。
 
-- **`CameraDeviceClient`** (`api2/CameraDeviceClient.h`): The native client for
-  Camera2 API, providing direct access to Camera HAL3 features including manual controls,
-  RAW capture, reprocessing, and multi-camera support.
+- **`CameraDeviceClient`** （`api2/CameraDeviceClient.h`）：Camera2 API 的原生客户端，可直接访问 Camera HAL3 功能，包括手动控制、RAW 捕获、重新处理（Reprocessing）和多摄支持。
 
-### 16.5.4 Camera3Device: The HAL3 Interface
+### 16.5.4 Camera3Device：HAL3 接口
 
-The `device3/` directory contains the Camera HAL3 device implementation, which is the
-bridge between CameraService and vendor camera hardware:
+`device3/` 目录包含 Camera HAL3 设备实现，它是 CameraService 与厂商相机硬件之间的桥梁：
 
 ```
 device3/
@@ -2099,7 +1962,7 @@ device3/
   PreviewFrameSpacer.cpp     # Preview frame timing
 ```
 
-The `Camera3Device` implements the core capture request pipeline:
+`Camera3Device` 实现了核心的捕获请求（Capture Request）管线：
 
 ```mermaid
 sequenceDiagram
@@ -2118,10 +1981,9 @@ sequenceDiagram
     D-->>App: onImageAvailable (via Surface)
 ```
 
-### 16.5.5 Security and Permission Model
+### 16.5.5 安全与权限模型
 
-CameraService implements a sophisticated permission model defined at the top of the
-file:
+CameraService 实现了在文件顶部定义的复杂权限模型：
 
 ```cpp
 // frameworks/av/services/camera/libcameraservice/CameraService.cpp, line 93-96
@@ -2131,7 +1993,7 @@ const char* kAppopsServiceName = "appops";
 const char* kProcessInfoServiceName = "processinfo";
 ```
 
-Permission checking integrates with Android's `AppOpsManager`:
+权限检查与 Android 的 `AppOpsManager` 集成：
 
 ```cpp
 // frameworks/av/services/camera/libcameraservice/CameraService.cpp, line 102
@@ -2148,17 +2010,16 @@ android::PermissionChecker::PermissionResult appOpModeToPermissionResult(int32_t
 }
 ```
 
-Camera access involves multiple security layers:
+相机访问涉及多个安全层次：
 
-1. **Android permission** (`android.permission.CAMERA`)
-2. **AppOps tracking** (enables per-app camera access control)
-3. **Sensor privacy** (hardware/software privacy toggle)
-4. **UID policy** (background app restrictions)
-5. **System camera restrictions** (some cameras visible only to system apps)
-6. **Virtual device isolation** (cameras in virtual device contexts)
+1. **Android 权限**（`android.permission.CAMERA`）
+2. **AppOps 追踪**（实现针对每个应用的相机访问控制）
+3. **传感器隐私**（硬件/软件隐私开关）
+4. **UID 策略**（后台应用限制）
+5. **系统相机限制**（部分相机仅对系统应用可见）
+6. **虚拟设备隔离**（虚拟设备上下文中的相机）
 
-The virtual device camera ID mapper (line 344) enables Android's multi-device support,
-where different virtual devices can have different camera mappings:
+虚拟设备相机 ID 映射器（第 344 行）支持 Android 的多设备特性，不同虚拟设备可拥有不同的相机映射：
 
 ```cpp
 auto [deviceId, mappedCameraId] =
@@ -2167,9 +2028,7 @@ auto [deviceId, mappedCameraId] =
 
 ### 16.5.6 Camera NDK
 
-The Camera NDK (Native Development Kit) provides C APIs for camera access from native
-code, used by game engines and cross-platform frameworks. It wraps the Camera2 API
-through JNI:
+相机 NDK（Native Development Kit，原生开发套件）提供 C API，允许从原生代码访问相机，常用于游戏引擎和跨平台框架。它通过 JNI 对 Camera2 API 进行封装：
 
 ```mermaid
 graph LR
@@ -2183,24 +2042,21 @@ graph LR
     Java --> CS
 ```
 
-The NDK camera APIs include:
+NDK 相机 API 包括：
 
-- `ACameraManager`: Camera discovery and access
-- `ACameraDevice`: Camera device control
-- `ACameraCaptureSession`: Capture session management
-- `ACaptureRequest`: Request builder
-- `ACameraMetadata`: Metadata access
-- `AImageReader`: Image output
+- `ACameraManager`：相机发现与访问
+- `ACameraDevice`：相机设备控制
+- `ACameraCaptureSession`：捕获会话管理
+- `ACaptureRequest`：请求构建器
+- `ACameraMetadata`：元数据访问
+- `AImageReader`：图像输出
 
 ---
-
-## 16.6 Media Extractors
+## 16.6 媒体提取器（Media Extractors）
 
 ### 16.6.1 NuMediaExtractor
 
-`NuMediaExtractor` in `frameworks/av/media/libstagefright/NuMediaExtractor.cpp` provides
-the native interface for media container demuxing. It wraps the `MediaExtractor`
-interface and adds data source management, track selection, and sample reading.
+`frameworks/av/media/libstagefright/NuMediaExtractor.cpp` 中的 `NuMediaExtractor` 为媒体容器的解封装（demuxing）提供原生接口。它封装了 `MediaExtractor` 接口，并增加了数据源（data source）管理、轨道选择和样本读取功能。
 
 ```cpp
 // frameworks/av/media/libstagefright/NuMediaExtractor.cpp, line 53
@@ -2211,10 +2067,9 @@ NuMediaExtractor::NuMediaExtractor(EntryPoint entryPoint)
 }
 ```
 
-The `EntryPoint` parameter tracks where the extractor was created from, enabling
-per-API telemetry.
+`EntryPoint` 参数追踪提取器（extractor）的创建来源，从而支持按 API 进行遥测。
 
-Data sources can be set from URIs, file descriptors, or raw `DataSource` objects:
+数据源可以通过 URI、文件描述符或原始的 `DataSource` 对象来设置：
 
 ```cpp
 // frameworks/av/media/libstagefright/NuMediaExtractor.cpp, line 106
@@ -2245,7 +2100,7 @@ status_t NuMediaExtractor::setDataSource(int fd, off64_t offset, off64_t size) {
 }
 ```
 
-The actual extractor creation is delegated to `MediaExtractorFactory`:
+实际的提取器创建被委托给 `MediaExtractorFactory`：
 
 ```cpp
 // frameworks/av/media/libstagefright/NuMediaExtractor.cpp, line 75
@@ -2267,8 +2122,7 @@ status_t NuMediaExtractor::initMediaExtractor(const sp<DataSource>& dataSource) 
 }
 ```
 
-The extractor also supports CAS (Conditional Access System) for DRM-protected
-broadcast content:
+提取器还支持用于受 DRM 保护的广播内容的条件接收系统（CAS，Conditional Access System）：
 
 ```cpp
 // frameworks/av/media/libstagefright/NuMediaExtractor.cpp, line 181
@@ -2287,9 +2141,7 @@ status_t NuMediaExtractor::setMediaCas(const HInterfaceToken &casToken) {
 
 ### 16.6.2 MediaExtractorFactory
 
-`MediaExtractorFactory` in `frameworks/av/media/libstagefright/MediaExtractorFactory.cpp`
-implements the extractor plugin system. Extractors are loaded as shared libraries from
-specific directories, enabling vendor-provided format support.
+`frameworks/av/media/libstagefright/MediaExtractorFactory.cpp` 中的 `MediaExtractorFactory` 实现了提取器插件系统。提取器作为共享库从特定目录加载，从而支持供应商提供的格式。
 
 ```cpp
 // frameworks/av/media/libstagefright/MediaExtractorFactory.cpp, line 43
@@ -2321,14 +2173,9 @@ sp<IMediaExtractor> MediaExtractorFactory::Create(
 }
 ```
 
-The key design decision here is **remote extraction by default**. The
-`media.stagefright.extractremote` property (default true) causes extractor plugins to
-run in the isolated `media.extractor` process. This is a security measure: media
-container parsing is one of the most common attack surfaces, and running it in a
-sandboxed process limits the impact of a parsing vulnerability.
+这里的关键设计决策是**默认远程提取（remote extraction）**。`media.stagefright.extractremote` 属性（默认值为 true）使得提取器插件在隔离的 `media.extractor` 进程中运行。这是一项安全措施：媒体容器解析是最常见的攻击面之一，在沙盒进程中运行它可以限制解析漏洞带来的影响。
 
-The sniffing mechanism (line 132) iterates through all loaded plugins to find the best
-match for a given data source:
+嗅探机制（第 132 行）遍历所有已加载的插件，为给定的数据源找到最佳匹配：
 
 ```cpp
 // frameworks/av/media/libstagefright/MediaExtractorFactory.cpp, line 132
@@ -2347,12 +2194,9 @@ void *MediaExtractorFactory::sniff(
         // The plugin with the highest confidence wins
 ```
 
-Each extractor plugin reports a confidence score (0.0 to 1.0) for a given data source.
-The factory selects the plugin with the highest confidence. This mechanism allows
-multiple plugins to support the same container format, with the most specialized plugin
-taking priority.
+每个提取器插件针对给定的数据源报告一个置信度评分（0.0 到 1.0）。工厂会选择置信度最高的插件。这种机制允许多个插件支持相同的容器格式，最专用的插件将获得优先权。
 
-The plugin system uses the `ExtractorDef` structure:
+插件系统使用 `ExtractorDef` 结构体：
 
 ```cpp
 // frameworks/av/media/libstagefright/MediaExtractorFactory.cpp, line 106
@@ -2377,25 +2221,25 @@ struct ExtractorPlugin : public RefBase {
 };
 ```
 
-### 16.6.3 Container Format Support
+### 16.6.3 容器格式支持（Container Format Support）
 
-Android supports a wide range of container formats through its extractor plugins:
+Android 通过其提取器插件支持多种容器格式：
 
-| Container | Extractor | Description |
+| 容器 | 提取器 | 描述 |
 |---|---|---|
-| MP4/M4A/3GP | MPEG4Extractor | ISO BMFF family |
-| Matroska/WebM | MatroskaExtractor | Matroska container |
-| MPEG-TS | MPEG2TSExtractor | Transport stream |
-| MPEG-PS | MPEG2PSExtractor | Program stream |
-| Ogg | OggExtractor | Ogg container |
-| WAV | WAVExtractor | Waveform audio |
-| FLAC | FLACExtractor | Free Lossless Audio |
-| AMR | AMRExtractor | Adaptive Multi-Rate |
-| AAC (ADTS) | AACExtractor | Raw AAC stream |
-| MIDI | MidiExtractor | Musical Instrument Digital Interface |
-| MP3 | MP3Extractor | MPEG-1/2 Audio Layer III |
+| MP4/M4A/3GP | MPEG4Extractor | ISO BMFF 族系 |
+| Matroska/WebM | MatroskaExtractor | Matroska 容器 |
+| MPEG-TS | MPEG2TSExtractor | 传输流 |
+| MPEG-PS | MPEG2PSExtractor | 节目流 |
+| Ogg | OggExtractor | Ogg 容器 |
+| WAV | WAVExtractor | 波形音频 |
+| FLAC | FLACExtractor | 自由无损音频编解码器 |
+| AMR | AMRExtractor | 自适应多速率 |
+| AAC (ADTS) | AACExtractor | 原始 AAC 流 |
+| MIDI | MidiExtractor | 乐器数字接口 |
+| MP3 | MP3Extractor | MPEG-1/2 音频层 III |
 
-The extraction pipeline for a typical MP4 file:
+一个典型 MP4 文件的提取流水线：
 
 ```mermaid
 graph LR
@@ -2417,22 +2261,18 @@ graph LR
 ```
 
 ---
-
-## 16.7 Video Capabilities
+## 16.7 视频能力（Video Capabilities）
 
 ### 16.7.1 VideoCapabilities
 
-`VideoCapabilities` in `frameworks/av/media/libmedia/VideoCapabilities.cpp` provides
-the infrastructure for querying what a codec can do: supported resolutions, frame rates,
-bitrates, and more. This is the native counterpart of the Java
-`MediaCodecInfo.VideoCapabilities` class.
+`frameworks/av/media/libmedia/VideoCapabilities.cpp` 中的 `VideoCapabilities` 提供了查询编解码器（codec）能做什么的基础设施：支持的分辨率、帧率、比特率等。这是 Java 层 `MediaCodecInfo.VideoCapabilities` 类的原生对应实现。
 
 ```cpp
 // frameworks/av/media/libmedia/VideoCapabilities.cpp, line 18-19
 #define LOG_TAG "VideoCapabilities"
 ```
 
-The class defines fundamental ranges:
+该类定义了基本范围：
 
 ```cpp
 // frameworks/av/media/libmedia/VideoCapabilities.cpp, line 33
@@ -2444,12 +2284,9 @@ static const Range<Rational> POSITIVE_RATIONALS =
                     Rational(INT32_MAX, (int32_t)1));
 ```
 
-The maximum bitrate of 500 Mbps and maximum frame rate of 960 fps represent the
-theoretical upper bounds of the capability system. Individual codecs will report
-their actual limits within these ranges.
+最大比特率 500 Mbps 和最大帧率 960 fps 代表了能力系统的理论上限。各个编解码器将在这些范围内报告其实际限制。
 
-The capability query system supports multi-dimensional constraints. For example,
-`getSupportedWidthsFor(height)` computes the valid width range given a specific height:
+能力查询系统支持多维约束。例如，`getSupportedWidthsFor(height)` 根据给定的高度计算有效的宽度范围：
 
 ```cpp
 // frameworks/av/media/libmedia/VideoCapabilities.cpp, line 67
@@ -2492,12 +2329,9 @@ std::optional<Range<int32_t>> VideoCapabilities::getSupportedWidthsFor(
 }
 ```
 
-The capability computation uses a **macroblock model**: the codec's capabilities are
-expressed in terms of blocks (typically 16x16 for AVC, 64x64 for HEVC), and the
-supported resolution range is computed from the maximum block count, block aspect
-ratio constraints, alignment requirements, and smaller-dimension limits.
+能力计算使用 **宏块模型（macroblock model）**：编解码器的能力以块（block）表示（AVC 通常为 16x16，HEVC 为 64x64），支持的分辨率范围根据最大块数、块宽高比约束、对齐要求以及小尺寸限制计算得出。
 
-The frame rate capability for a given resolution uses the same block model:
+给定分辨率下的帧率能力使用相同的块模型：
 
 ```cpp
 // frameworks/av/media/libmedia/VideoCapabilities.cpp, line 145
@@ -2513,14 +2347,13 @@ std::optional<Range<double>> VideoCapabilities::getSupportedFrameRatesFor(
 
 ### 16.7.2 MediaProfiles
 
-`MediaProfiles` in `frameworks/av/media/libmedia/MediaProfiles.cpp` parses device-specific
-media capability profiles from XML configuration files. These profiles define:
+`frameworks/av/media/libmedia/MediaProfiles.cpp` 中的 `MediaProfiles` 从 XML 配置文件解析设备特定的媒体能力配置文件（profiles）。这些配置文件定义了：
 
-- Supported camera recording quality levels (QCIF, CIF, 480p, 720p, 1080p, 2160p, 4K DCI, 8K UHD)
-- Encoder configurations (codecs, bitrates, frame rates)
-- File format support
+- 支持的相机录制质量等级（QCIF、CIF、480p、720p、1080p、2160p、4K DCI、8K UHD）
+- 编码器配置（编解码器、比特率、帧率）
+- 文件格式支持
 
-The profile files are searched in a priority order:
+配置文件按优先级顺序搜索：
 
 ```cpp
 // frameworks/av/media/libmedia/MediaProfiles.cpp, line 45
@@ -2545,12 +2378,9 @@ std::array<char const*, 5> const& getXmlPaths() {
         }();
 ```
 
-The search order (`product` > `odm` > `vendor` > `system`) allows device-specific
-overrides at each customization layer. The variant property
-`ro.media.xml_variant.profiles` enables different profile files for different device
-SKUs.
+搜索顺序（`product` > `odm` > `vendor` > `system`）允许每个定制层进行设备特定的覆盖。变体属性 `ro.media.xml_variant.profiles` 可针对不同的设备 SKU 启用不同的配置文件。
 
-The supported encoder/decoder name maps are comprehensive:
+支持的编码器/解码器名称映射非常全面：
 
 ```cpp
 // frameworks/av/media/libmedia/MediaProfiles.cpp, line 89
@@ -2575,7 +2405,7 @@ const MediaProfiles::NameToTagMap MediaProfiles::sAudioEncoderNameMap[] = {
 };
 ```
 
-HDR format support is also declared:
+HDR 格式支持也被声明：
 
 ```cpp
 // frameworks/av/media/libmedia/MediaProfiles.cpp, line 106
@@ -2594,7 +2424,7 @@ const MediaProfiles::NameToTagMap MediaProfiles::sChromaSubsamplingNameMap[] = {
 };
 ```
 
-And camcorder quality levels spanning from QCIF to 8K UHD:
+以及从 QCIF 到 8K UHD 的摄像机质量等级：
 
 ```cpp
 // frameworks/av/media/libmedia/MediaProfiles.cpp, line 136
@@ -2615,9 +2445,9 @@ const MediaProfiles::NameToTagMap MediaProfiles::sCamcorderQualityNameMap[] = {
     {"8kuhd", CAMCORDER_QUALITY_8KUHD},
 ```
 
-### 16.7.3 Codec Discovery and Selection
+### 16.7.3 编解码器发现与选择（Codec Discovery and Selection）
 
-The codec selection process involves multiple components working together:
+编解码器选择过程涉及多个组件协同工作：
 
 ```mermaid
 graph TD
@@ -2649,1545 +2479,958 @@ graph TD
     FMC --> Rank
 ```
 
-The `media_codecs.xml` file, located in the vendor or system partition, declares
-all available codecs on the device. The `media_codecs_performance.xml` file provides
-performance data (measured achievable resolution x frame rate combinations) that enables
-the framework to distinguish between codecs that can sustain 4K@30fps and those that
-can only sustain 1080p@30fps.
+`media_codecs.xml` 文件位于 vendor 或 system 分区，声明设备上所有可用的编解码器。`media_codecs_performance.xml` 文件提供性能数据（实际可达分辨率 x 帧率的组合测量值），使框架能够区分可稳定支持 4K@30fps 的编解码器与仅能稳定支持 1080p@30fps 的编解码器。
 
-### 16.7.4 Codec Feature Flags
+### 16.7.4 编解码器功能标志（Codec Feature Flags）
 
-The codec capability system supports feature flags that indicate optional capabilities:
+编解码器能力系统支持用于指示可选功能的功能标志：
 
-| Feature | Description |
+| 功能标志 | 描述 |
 |---|---|
-| `adaptive-playback` | Supports resolution changes without restarting |
-| `secure-playback` | Supports DRM-protected content |
-| `tunneled-playback` | Supports hardware-tunneled rendering |
-| `low-latency` | Supports low-latency mode for gaming/conferencing |
-| `multiple-frames` | Supports batching multiple frames per buffer |
-| `partial-frame` | Supports partial frame input |
-| `frame-parsing` | Supports frame boundary detection |
-| `dynamic-timestamp` | Supports changing timestamps during encoding |
+| `adaptive-playback` | 支持在不重新启动的情况下进行分辨率更改 |
+| `secure-playback` | 支持 DRM 保护的内容 |
+| `tunneled-playback` | 支持硬件隧道渲染 |
+| `low-latency` | 支持用于游戏/会议的低延迟模式 |
+| `multiple-frames` | 支持每个缓冲区批处理多个帧 |
+| `partial-frame` | 支持部分帧输入 |
+| `frame-parsing` | 支持帧边界检测 |
+| `dynamic-timestamp` | 支持在编码过程中更改时间戳 |
 
-These features are declared in `media_codecs.xml` and queried through
-`MediaCodecInfo.CodecCapabilities.isFeatureSupported()`.
+这些功能在 `media_codecs.xml` 中声明，并通过 `MediaCodecInfo.CodecCapabilities.isFeatureSupported()` 进行查询。
 
 ---
+## 16.8 附录：深入探讨主题
 
-## 16.8 Appendix: Deep-Dive Topics
+### 16.8.1 ALooper/AHandler/AMessage 框架
 
-### 16.8.1 The ALooper/AHandler/AMessage Framework
+Stagefright 消息传递框架是媒体栈中所有异步操作的基础。理解它对于阅读任何媒体源代码都至关重要。
 
-The Stagefright message passing framework is the backbone of all asynchronous
-operations in the media stack. Understanding it is essential for reading any
-media source code.
+#### ALooper：事件循环
 
-#### ALooper: The Event Loop
+`ALooper` 是一个运行事件循环（event loop）的线程，它从队列中取出消息并分发给已注册的处理器（handler）。关键特性：
 
-An `ALooper` is a thread that runs an event loop, dequeuing messages and dispatching
-them to registered handlers. Key properties:
-
-- **Thread safety**: Messages can be posted from any thread; they are enqueued
-  atomically and processed sequentially on the looper thread.
-- **Timed delivery**: Messages can be posted with a delay
-  (`msg->post(delayUs)`), enabling timer-based operations.
-- **Priority**: Loopers can run at different thread priorities. Video codec
-  loopers run at `ANDROID_PRIORITY_AUDIO` for low latency.
-
-```mermaid
-graph LR
-    subgraph "Any Thread"
-        POST["msg->post()"]
-    end
-
-    subgraph "ALooper Thread"
-        Q["Message Queue<br/>(priority-ordered)"]
-        DISP["Dispatch Loop"]
-        H1["Handler A<br/>onMessageReceived()"]
-        H2["Handler B<br/>onMessageReceived()"]
-    end
-
-    POST -->|"enqueue"| Q
-    Q -->|"dequeue"| DISP
-    DISP -->|"what() routing"| H1
-    DISP -->|"what() routing"| H2
-```
-
-#### AMessage: The Typed Message
-
-`AMessage` is a key-value container that carries data between components:
-
-```cpp
-sp<AMessage> msg = new AMessage(kWhatConfigure, targetHandler);
-msg->setMessage("format", format);    // nested AMessage
-msg->setInt32("flags", flags);        // integer
-msg->setInt64("timeUs", timestamp);   // 64-bit integer
-msg->setString("name", "avc");        // string
-msg->setObject("surface", surface);   // RefBase object
-msg->setSize("index", bufferIndex);   // size_t
-msg->setFloat("rate", 30.0f);         // float
-msg->setPointer("ptr", rawPtr);       // raw pointer
-msg->setRect("crop", l, t, r, b);    // rectangle
-msg->post();                          // async delivery
-```
-
-#### PostAndAwaitResponse: Synchronous RPC
-
-The `PostAndAwaitResponse` pattern converts asynchronous message passing into
-synchronous function calls:
+- **线程安全**：可以从任何线程发布消息；消息被原子地入队，并在 looper 线程上顺序处理。
+- **定时投递**：消息可以延迟发布（`msg->post(delayUs)`），从而实现基于定时器的操作。
+- **优先级**：Looper 能以不同的线程优先级运行。视频编解码器（codec）的 looper 以 `ANDROID_PRIORITY_AUDIO` 优先级运行，以确保低延迟。
 
 ```mermaid
 sequenceDiagram
-    participant Caller as Calling Thread
-    participant Looper as Looper Thread
-    participant Handler as Handler
-
-    Caller->>Caller: Create reply token
-    Caller->>Looper: post(msg with reply token)
-    Caller->>Caller: Block on reply token
-
+    participant Client as 客户端线程
+    participant Looper as ALooper 线程
+    participant Handler as AHandler
+    
+    Client->>Looper: 投递消息（msg->post()）
+    Looper->>Looper: 事件循环：轮询并取出消息
     Looper->>Handler: onMessageReceived(msg)
-    Handler->>Handler: Process request
-    Handler->>Looper: response->postReply(replyToken)
-
-    Looper-->>Caller: Unblock with response
-    Caller->>Caller: Extract result from response
+    Handler-->>Looper: 处理完成
+    Note over Looper: 当新一轮循环开始时，处理下一个消息
 ```
 
-This pattern is used throughout MediaCodec for methods like `configure()`,
-`start()`, `stop()`, `queueInputBuffer()`, and `dequeueOutputBuffer()`.
+#### AMessage：带类型的消息
 
-### 16.8.2 MediaCodec Domain Classification
+`AMessage` 是一个键值对容器，用于在组件之间传输数据：
 
-MediaCodec classifies codecs into three domains, each with different behavior:
+```cpp
+sp<AMessage> msg = new AMessage(kWhatCodecCompleted, this);
+msg->setInt32("width", 1920);
+msg->setInt32("height", 1080);
+msg->setBuffer("csd-0", codecSpecificData);
+msg->post();
+```
 
-| Domain | Looper | CPU Boost | Battery | Resource Type |
+#### PostAndAwaitResponse：同步 RPC
+
+`PostAndAwaitResponse` 模式将异步消息传递转换为同步函数调用：
+
+```mermaid
+sequenceDiagram
+    participant Caller as 调用线程
+    participant Target as 目标 Looper
+    
+    Caller->>Target: msg->postAndAwaitResponse(&response)
+    Target->>Target: 处理消息
+    Target->>Caller: response->postReply()
+    Caller->>Caller: 等待回复，然后返回
+    Note over Caller: 调用线程在此期间阻塞
+```
+
+此模式在整个 MediaCodec 中被用于 `configure()`、`start()`、`stop()`、`queueInputBuffer()` 和 `dequeueOutputBuffer()` 等方法。
+
+### 16.8.2 MediaCodec 域分类
+
+MediaCodec 将编解码器分为三个域（domain），每个域的行为不同：
+
+| 域 | Looper | CPU Boost | 电源 | 资源类型 |
 |---|---|---|---|---|
-| `DOMAIN_VIDEO` | Dedicated `CodecLooper` | HDR at 1080p+ | Tracked | HW/SW Video Codec |
-| `DOMAIN_AUDIO` | Shared main looper | Never | Tracked | HW/SW Audio Codec |
-| `DOMAIN_IMAGE` | Shared main looper | Never | Not tracked | HW/SW Image Codec |
+| `DOMAIN_VIDEO` | 专用 `CodecLooper` | 1080p+ 时 HDR | 跟踪 | 硬件/软件视频编解码器 |
+| `DOMAIN_AUDIO` | 共享主 looper | 从不 | 跟踪 | 硬件/软件音频编解码器 |
+| `DOMAIN_IMAGE` | 共享主 looper | 从不 | 不跟踪 | 硬件/软件图像编解码器 |
 
-Video codecs get a dedicated looper thread because video processing is latency-
-sensitive: a stall in the codec's message processing would directly cause frame
-drops. Audio and image codecs share the main looper because their timing
-requirements are less stringent.
+视频编解码器获得一个专用的 looper 线程，因为视频处理对延迟敏感：编解码器消息处理中的停顿会直接导致丢帧。音频和图像编解码器共享主 looper，因为它们对时序的要求不那么严格。
 
-### 16.8.3 Secure Codec Path (DRM)
+### 16.8.3 安全编解码路径（DRM）
 
-The secure codec path for DRM-protected content involves additional components:
+受 DRM 保护的内容的安全编解码路径涉及额外的组件：
 
 ```mermaid
-graph TD
-    subgraph "Clear World (accessible)"
-        APP["Application"]
-        MC["MediaCodec"]
-        CRYPTO["ICrypto"]
-    end
-
-    subgraph "Secure World (inaccessible)"
-        SEC_DEC["Secure Decoder"]
-        SEC_BUF["Secure Buffers"]
-        TEE["Trusted Execution<br/>Environment"]
-    end
-
-    subgraph "Display Path"
-        HDCP["HDCP Encryption"]
-        DISP["Display"]
-    end
-
-    APP -->|"encrypted data"| MC
-    MC -->|"encrypted buffers"| CRYPTO
-    CRYPTO -->|"decrypt to secure memory"| SEC_BUF
-    SEC_BUF -->|"decode"| SEC_DEC
-    SEC_DEC -->|"decoded frames"| HDCP
-    HDCP -->|"re-encrypted"| DISP
-
-    style SEC_DEC fill:#ffcdd2
-    style SEC_BUF fill:#ffcdd2
-    style TEE fill:#ffcdd2
+flowchart TD
+    App[应用] --> MC[MediaCodec]
+    MC --> Crypto[MediaDrm / CryptoPlugin]
+    MC --> Codec[安全硬件编解码器]
+    App --> MediaDrm[MediaDrm 会话管理]
+    MediaDrm --> Crypto
+    Crypto --> Codec
+    Codec --> Sur[Surface 安全覆盖层]
+    Sur --> Display[带 HDCP 的显示器]
+    
+    Crypto -.- TEE[在 TEE 中运行]
 ```
 
-Key security properties:
+关键安全属性：
 
-1. Decrypted content never exists in CPU-accessible memory
-2. Decoded frames flow directly through a secure buffer path
-3. HDCP (High-bandwidth Digital Content Protection) protects the display link
-4. The crypto plugin runs in the TEE (Trusted Execution Environment)
+1. 解密后的内容永远不会存在于 CPU 可访问的内存中
+2. 解码后的帧直接通过安全缓冲区路径传输
+3. HDCP（高带宽数字内容保护）保护显示链路
+4. 加密插件运行在 TEE（可信执行环境）中
 
-The `queueSecureInputBuffer` method passes encryption metadata (key, IV, sub-sample
-mapping, pattern) to the crypto subsystem, which decrypts directly into secure
-memory accessible only by the hardware decoder.
+`queueSecureInputBuffer` 方法将加密元数据（密钥、IV、子样本映射、模式）传递给加密子系统，该子系统直接解密到仅硬件解码器可访问的安全内存中。
 
-### 16.8.4 Tunneled Playback Mode
+### 16.8.4 隧道播放模式
 
-Tunneled playback bypasses the standard buffer exchange and renders video
-directly through the hardware:
+隧道播放绕过标准缓冲区交换，直接通过硬件渲染视频：
 
 ```mermaid
-graph LR
-    subgraph "Standard Path"
-        MC1["MediaCodec"]
-        APP1["App dequeue/release"]
-        SF1["SurfaceFlinger"]
-    end
-
-    subgraph "Tunneled Path"
-        MC2["MediaCodec"]
-        HW["Hardware A/V Sync"]
-        DISP2["Display"]
-    end
-
-    MC1 -->|"output buffer"| APP1
-    APP1 -->|"releaseOutputBuffer"| SF1
-    SF1 --> DISP2
-
-    MC2 -->|"direct render"| HW
-    HW -->|"hardware composited"| DISP2
+sequenceDiagram
+    participant App as 应用
+    participant MC as MediaCodec
+    participant Dec as 硬件解码器
+    participant HW as 显示硬件
+    
+    App->>MC: configure(tunneled=true)
+    App->>MC: start()
+    App->>MC: queueInputBuffer()
+    MC->>Dec: 安全的隧道式缓冲区
+    Note over Dec, HW: 音视频同步由硬件处理
+    Dec->>HW: 直接渲染（无 Surface 缓冲区）
+    HW-->>App: 仅通知；看不到帧
 ```
 
-In tunneled mode:
+在隧道模式下：
 
-- The application never sees decoded frames
-- Audio and video synchronization is handled entirely in hardware
-- Frame timing is controlled by the hardware A/V sync unit
-- This typically achieves lower latency and better power efficiency
-- Only available on hardware codecs that support it
+- 应用程序永远不会看到解码后的帧
+- 音频和视频同步完全由硬件处理
+- 帧时序由硬件音视频同步单元控制
+- 这通常能实现更低的延迟和更高的能效
+- 仅在支持此功能的硬件编解码器上可用
 
-### 16.8.5 Low-Latency Mode
+### 16.8.5 低延迟模式
 
-For gaming and video conferencing, low-latency mode reduces the codec's
-internal buffering:
+对于游戏和视频会议，低延迟模式可减少编解码器的内部缓冲：
 
+```cpp
+AMediaFormat_setInt32(format, "low-latency", 1);
+// 或者
+format->setInt32(KEY_LOW_LATENCY, 1);
 ```
-kCodecNumLowLatencyModeOn    - Times low-latency was enabled
-kCodecNumLowLatencyModeOff   - Times low-latency was disabled
-kCodecFirstFrameIndexLowLatencyOn - Frame index when first enabled
-```
 
-When low-latency mode is active:
+当低延迟模式激活时：
 
-- Output delay is minimized (typically 0-1 frames)
-- Reordering is disabled or minimized
-- The codec may skip B-frame decoding
-- Frame drops are preferred over buffering
+- 输出延迟最小化（通常为 0-1 帧）
+- 重排序被禁用或最小化
+- 编解码器可能跳过 B 帧解码
+- 宁愿丢帧也不进行缓冲
 
-### 16.8.6 Multi-Access-Unit (Large Frame) Audio
+### 16.8.6 多访问单元（大帧）音频
 
-Modern audio codecs like IAMF and xHE-AAC can benefit from processing
-multiple audio frames in a single buffer:
+像 IAMF 和 xHE-AAC 这样的现代音频编解码器可以从在单个缓冲区中处理多个音频帧中获益：
 
 ```mermaid
-graph LR
-    subgraph "Traditional (one AU per buffer)"
-        B1["Buffer 1: AU 0"]
-        B2["Buffer 2: AU 1"]
-        B3["Buffer 3: AU 2"]
-    end
-
-    subgraph "Large Frame (multiple AUs per buffer)"
-        B4["Buffer 1: AU 0 | AU 1 | AU 2"]
-    end
+flowchart LR
+    App[应用] --> Pack[打包多个访问单元]
+    Pack --> QB[queueInputBuffers]
+    QB --> AC[音频编解码器]
+    AC --> Process[在单个 work 项中处理所有 AU]
 ```
 
-The `queueInputBuffers` (plural) API supports this by accepting a
-`BufferInfosWrapper` that describes the boundaries and timestamps of each
-access unit within the larger buffer. This reduces per-frame overhead and
-enables more efficient processing pipelines.
+`queueInputBuffers`（复数）API 通过接受一个 `BufferInfosWrapper` 来支持此功能，该包装器描述了更大缓冲区内每个访问单元（access unit）的边界和时间戳。这减少了逐帧开销，并实现了更高效的处理流水线。
 
-### 16.8.7 Codec2 vs OMX Feature Comparison
+### 16.8.7 Codec2 与 OMX 功能比较
 
-| Feature | OMX (ACodec) | Codec2 (CCodec) |
+| 特性 | OMX (ACodec) | Codec2 (CCodec) |
 |---|---|---|
-| Parameter system | Flat index + void* | Typed C2Param structs |
-| Buffer model | Separate input/output queues | Unified C2Work |
-| Error handling | OMX_EVENTTYPE | c2_status_t + detailed failures |
-| Vendor parameters | Limited OMX extensions | First-class vendor params |
-| Component discovery | Global OMX registry | Per-store component lists |
-| Process model | In-process or HIDL | AIDL HAL (separate process) |
-| Buffer allocation | OMX_AllocateBuffer | C2BlockPool + allocators |
-| Stuck detection | Application must implement | Built-in CCodecWatchdog |
-| Multi-frame input | Not supported | AccessUnitInfo |
-| Per-frame tuning | Not supported | C2Work tunings |
-| HAL specification | OMX IL 1.1.2 | android.hardware.media.c2 |
-| Status | Maintenance mode | Active development |
+| 参数系统 | 扁平索引 + void* | 类型化的 C2Param 结构体 |
+| 缓冲区模型 | 独立的输入/输出队列 | 统一的 C2Work |
+| 错误处理 | OMX_EVENTTYPE | c2_status_t + 详细的失败信息 |
+| 厂商参数 | 有限的 OMX 扩展 | 第一类厂商参数 |
+| 组件发现 | 全局 OMX 注册表 | 每个存储的组件列表 |
+| 进程模型 | 进程内或 HIDL | AIDL HAL（独立进程） |
+| 缓冲区分配 | OMX_AllocateBuffer | C2BlockPool + 分配器 |
+| 卡住检测 | 应用必须自行实现 | 内置 CCodecWatchdog |
+| 多帧输入 | 不支持 | AccessUnitInfo |
+| 逐帧调优 | 不支持 | C2Work 调优 |
+| HAL 规范 | OMX IL 1.1.2 | android.hardware.media.c2 |
+| 状态 | 维护模式 | 积极开发 |
 
-### 16.8.8 Media Framework Process Boundaries
+### 16.8.8 媒体框架进程边界
 
 ```mermaid
 graph TD
-    subgraph "App Process"
-        JAVA["Java MediaCodec / MediaPlayer"]
-        NDK["NDK AMediaCodec"]
-        JNI["JNI / libmedia_jni"]
+    subgraph App进程
+        App[应用]
+        Ex[MediaExtractor]
     end
-
-    subgraph "mediaserver"
-        MPS["MediaPlayerService"]
-        MRS["MediaRecorderService"]
-        RMS["ResourceManagerService"]
-        NP2["NuPlayer"]
+    
+    subgraph mediaserver
+        MS[MediaPlayerService]
+        MC[MediaCodecService]
     end
-
-    subgraph "media.codec (vendor)"
-        C2HAL["Codec2 AIDL HAL"]
-        VENDOR["Vendor Codec Plugins"]
+    
+    subgraph codec进程
+        CC[CCodec + 厂商组件]
     end
-
-    subgraph "media.extractor"
-        EXTSVC["MediaExtractorService"]
-        PLUGINS["Extractor Plugins"]
+    
+    subgraph extractor进程
+        ME[ExtractorService]
     end
-
-    subgraph "cameraserver"
-        CAMSVC["CameraService"]
-        CAMHAL["Camera HAL"]
-    end
-
-    subgraph "SurfaceFlinger"
-        SFCOMP["Compositor"]
-    end
-
-    JAVA --> JNI
-    NDK --> JNI
-    JNI -->|"Binder"| MPS
-    JNI -->|"Binder"| RMS
-    JNI -->|"AIDL"| C2HAL
-
-    MPS --> NP2
-    NP2 -->|"Binder"| EXTSVC
-    NP2 -->|"AIDL"| C2HAL
-
-    MRS -->|"AIDL"| C2HAL
-
-    JNI -->|"Binder"| CAMSVC
-    CAMSVC -->|"AIDL/HIDL"| CAMHAL
-
-    C2HAL --> VENDOR
-    EXTSVC --> PLUGINS
-
-    JNI -->|"BufferQueue"| SFCOMP
+    
+    App -->|Binder| MS
+    MS -->|AIDL| MC
+    MC -->|AIDL HAL| CC
+    App -->|Binder| Ex
+    Ex -->|Binder| ME
 ```
 
-Each process boundary represents a security isolation boundary:
+每个进程边界都代表一个安全隔离边界：
 
-- **App to mediaserver**: Binder IPC with UID/PID verification
-- **mediaserver to media.codec**: AIDL HAL with SELinux policy
-- **mediaserver to media.extractor**: Binder IPC, sandboxed process
-- **App to cameraserver**: Binder IPC with camera permission check
-- **cameraserver to Camera HAL**: AIDL/HIDL with vendor isolation
+- **应用到 mediaserver**：Binder IPC，带 UID/PID 验证
+- **mediaserver 到 media.codec**：AIDL HAL，带 SELinux 策略
+- **mediaserver 到 media.extractor**：Binder IPC，沙箱化进程
+- **应用到 cameraserver**：Binder IPC，带相机权限检查
+- **cameraserver 到 Camera HAL**：AIDL/HIDL，带厂商隔离
 
-### 16.8.9 MediaCodec Lifecycle Summary Table
+### 16.8.9 MediaCodec 生命周期概要表
 
-| State | Entry Action | Valid Operations | Exit Conditions |
+| 状态 | 进入动作 | 有效操作 | 退出条件 |
 |---|---|---|---|
-| UNINITIALIZED | constructor / release() | init() | init() called |
-| INITIALIZING | init() posted | (wait) | Component allocated |
-| INITIALIZED | Component allocated | configure(), release() | configure() called |
-| CONFIGURING | configure() posted | (wait) | Component configured |
-| CONFIGURED | Component configured | start(), release() | start() called |
-| STARTING | start() posted | (wait) | Start completed |
-| STARTED | Start completed | queue/dequeue/flush/stop/release | Any of these |
-| FLUSHING | flush() posted | (wait) | Flush completed |
-| FLUSHED | Flush completed | start(), stop(), release() | start()/stop() called |
-| STOPPING | stop() posted | (wait) | Stop completed |
-| RELEASING | release() posted | (wait) | Release completed |
+| 未初始化 | 构造函数 / release() | init() | 调用了 init() |
+| 正在初始化 | 发布了 init() | （等待） | 组件已分配 |
+| 已初始化 | 组件已分配 | configure(), release() | 调用了 configure() |
+| 正在配置 | 发布了 configure() | （等待） | 组件已配置 |
+| 已配置 | 组件已配置 | start(), release() | 调用了 start() |
+| 正在启动 | 发布了 start() | （等待） | 启动完成 |
+| 已启动 | 启动完成 | queue/dequeue/flush/stop/release | 其中任何一个 |
+| 正在刷新 | 发布了 flush() | （等待） | 刷新完成 |
+| 已刷新 | 刷新完成 | start(), stop(), release() | 调用了 start()/stop() |
+| 正在停止 | 发布了 stop() | （等待） | 停止完成 |
+| 正在释放 | 发布了 release() | （等待） | 释放完成 |
 
-### 16.8.10 Codec Metrics Key Reference
+### 16.8.10 编解码器指标键参考
 
-All metrics keys are prefixed with `android.media.mediacodec.`:
+所有指标键均以 `android.media.mediacodec.` 为前缀：
 
-| Category | Key Suffix | Type | Description |
+| 类别 | 键后缀 | 类型 | 描述 |
 |---|---|---|---|
-| Identity | `codec` | string | Component name |
-| Identity | `mime` | string | MIME type |
-| Identity | `mode` | string | audio/video/image |
-| Identity | `encoder` | int32 | 0=decoder, 1=encoder |
-| Identity | `hardware` | int32 | 0=software, 1=hardware |
-| Identity | `secure` | int32 | 0=normal, 1=secure |
-| Identity | `tunneled` | int32 | 0=normal, 1=tunneled |
-| Resolution | `width` | int32 | Video width |
-| Resolution | `height` | int32 | Video height |
-| Resolution | `rotation` | int32 | 0/90/180/270 |
-| Performance | `frame-rate` | int32 | Frame rate |
-| Performance | `operating-rate` | int32 | Operating rate |
-| Performance | `bitrate` | int32 | Bitrate |
-| Performance | `bitrate_mode` | string | CQ/VBR/CBR |
-| Latency | `latency.max` | int64 | Max latency (us) |
-| Latency | `latency.min` | int64 | Min latency (us) |
-| Latency | `latency.avg` | int64 | Avg latency (us) |
-| Latency | `latency.n` | int32 | Sample count |
-| Quality | `freeze-count` | int32 | Freeze events |
-| Quality | `freeze-score` | double | Freeze severity |
-| Quality | `judder-count` | int32 | Judder events |
-| Quality | `judder-score` | double | Judder severity |
-| Render | `frames-released` | int64 | Total released |
-| Render | `frames-rendered` | int64 | Actually displayed |
-| Render | `frames-dropped` | int64 | Dropped (late) |
-| Render | `frames-skipped` | int64 | Skipped |
-| Error | `errcode` | int32 | Error code |
-| Error | `errstate` | string | Error state |
-| Lifecycle | `lifetimeMs` | int64 | Total lifetime (ms) |
+| 身份 | `codec` | string | 组件名称 |
+| 身份 | `mime` | string | MIME 类型 |
+| 身份 | `mode` | string | audio/video/image |
+| 身份 | `encoder` | int32 | 0=解码器, 1=编码器 |
+| 身份 | `hardware` | int32 | 0=软件, 1=硬件 |
+| 身份 | `secure` | int32 | 0=普通, 1=安全 |
+| 身份 | `tunneled` | int32 | 0=普通, 1=隧道 |
+| 分辨率 | `width` | int32 | 视频宽度 |
+| 分辨率 | `height` | int32 | 视频高度 |
+| 分辨率 | `rotation` | int32 | 0/90/180/270 |
+| 性能 | `frame-rate` | int32 | 帧率 |
+| 性能 | `operating-rate` | int32 | 运行速率 |
+| 性能 | `bitrate` | int32 | 比特率 |
+| 性能 | `bitrate_mode` | string | CQ/VBR/CBR |
+| 延迟 | `latency.max` | int64 | 最大延迟（微秒） |
+| 延迟 | `latency.min` | int64 | 最小延迟（微秒） |
+| 延迟 | `latency.avg` | int64 | 平均延迟（微秒） |
+| 延迟 | `latency.n` | int32 | 样本计数 |
+| 质量 | `freeze-count` | int32 | 冻结事件计数 |
+| 质量 | `freeze-score` | double | 冻结严重程度 |
+| 质量 | `judder-count` | int32 | 抖动事件计数 |
+| 质量 | `judder-score` | double | 抖动严重程度 |
+| 渲染 | `frames-released` | int64 | 已释放的总帧数 |
+| 渲染 | `frames-rendered` | int64 | 实际显示的帧数 |
+| 渲染 | `frames-dropped` | int64 | 已丢弃（超时） |
+| 渲染 | `frames-skipped` | int64 | 已跳过 |
+| 错误 | `errcode` | int32 | 错误代码 |
+| 错误 | `errstate` | string | 错误状态 |
+| 生命周期 | `lifetimeMs` | int64 | 总生命时长（毫秒） |
 
-### 16.8.11 The Complete Buffer Lifecycle in Detail
+### 16.8.11 详细缓冲区生命周期详解
 
-To fully understand MediaCodec, we must trace a buffer through every stage. The
-`queueInputBuffer` and `dequeueOutputBuffer` methods reveal the complete protocol.
+要完全理解 MediaCodec，我们必须跟踪缓冲区经历的每个阶段。`queueInputBuffer` 和 `dequeueOutputBuffer` 方法揭示了完整的协议。
 
-#### Input Buffer Queuing
-
-```cpp
-// frameworks/av/media/libstagefright/MediaCodec.cpp, line 3690
-status_t MediaCodec::queueInputBuffer(
-        size_t index,
-        size_t offset,
-        size_t size,
-        int64_t presentationTimeUs,
-        uint32_t flags,
-        AString *errorDetailMsg) {
-    ScopedTrace trace(ATRACE_TAG, "MediaCodec::queueInputBuffer#native");
-    if (errorDetailMsg != NULL) {
-        errorDetailMsg->clear();
-    }
-
-    sp<AMessage> msg = new AMessage(kWhatQueueInputBuffer, this);
-    msg->setSize("index", index);
-    msg->setSize("offset", offset);
-    msg->setSize("size", size);
-    msg->setInt64("timeUs", presentationTimeUs);
-    msg->setInt32("flags", flags);
-    msg->setPointer("errorDetailMsg", errorDetailMsg);
-    sp<AMessage> response;
-    return PostAndAwaitResponse(msg, &response);
-}
-```
-
-The parameters are:
-
-- **index**: The buffer slot obtained from `dequeueInputBuffer`
-- **offset**: Byte offset within the buffer where valid data starts
-- **size**: Number of valid data bytes
-- **presentationTimeUs**: The presentation timestamp in microseconds
-- **flags**: Bitfield including `BUFFER_FLAG_CODEC_CONFIG`, `BUFFER_FLAG_END_OF_STREAM`,
-  `BUFFER_FLAG_KEY_FRAME`, `BUFFER_FLAG_DECODE_ONLY`
-
-#### Large Frame Audio (Multi-Access-Unit Buffers)
-
-A newer API supports queuing multiple access units in a single buffer, which is
-particularly important for large-frame audio codecs:
+#### 输入缓冲区入队
 
 ```cpp
-// frameworks/av/media/libstagefright/MediaCodec.cpp, line 3713
-status_t MediaCodec::queueInputBuffers(
-        size_t index,
-        size_t offset,
-        size_t size,
-        const sp<BufferInfosWrapper> &infos,
-        AString *errorDetailMsg) {
-    ScopedTrace trace(ATRACE_TAG, "MediaCodec::queueInputBuffers#native");
-    sp<AMessage> msg = new AMessage(kWhatQueueInputBuffer, this);
-    uint32_t bufferFlags = 0;
-    uint32_t flagsinAllAU = BUFFER_FLAG_DECODE_ONLY | BUFFER_FLAG_CODECCONFIG;
-    uint32_t andFlags = flagsinAllAU;
-    if (infos == nullptr || infos->value.empty()) {
-        ALOGE("ERROR: Large Audio frame with no BufferInfo");
-        return BAD_VALUE;
-    }
-    // Compute combined flags across all access units
-    int infoIdx = 0;
-    std::vector<AccessUnitInfo> &accessUnitInfo = infos->value;
-    int64_t minTimeUs = accessUnitInfo.front().mTimestamp;
-    bool foundEndOfStream = false;
-    for ( ; infoIdx < accessUnitInfo.size() && !foundEndOfStream; ++infoIdx) {
-        bufferFlags |= accessUnitInfo[infoIdx].mFlags;
-        andFlags &= accessUnitInfo[infoIdx].mFlags;
-        if (bufferFlags & BUFFER_FLAG_END_OF_STREAM) {
-            foundEndOfStream = true;
-        }
-    }
-    bufferFlags = bufferFlags & (andFlags | (~flagsinAllAU));
+status_t queueInputBuffer(
+    size_t index,
+    off_t offset, size_t size,
+    int64_t presentationTimeUs,
+    uint32_t flags,
+    AString *errorDetailMsg);
 ```
 
-The flag aggregation logic is subtle: `BUFFER_FLAG_DECODE_ONLY` is set in the aggregate
-only if ALL access units have it set (via the AND operation). Other flags are set if
-ANY access unit has them (via the OR operation). The expression
-`bufferFlags & (andFlags | (~flagsinAllAU))` achieves this by masking out the
-"all-must-agree" flags unless they were present in every access unit.
+参数含义：
 
-#### Secure Input Buffers (DRM)
+- **index**：从 `dequeueInputBuffer` 获取的缓冲区槽位
+- **offset**：缓冲区中有效数据起始位置的字节偏移量
+- **size**：有效数据字节数
+- **presentationTimeUs**：以微秒为单位的显示时间戳
+- **flags**：位字段，包括 `BUFFER_FLAG_CODEC_CONFIG`、`BUFFER_FLAG_END_OF_STREAM`、`BUFFER_FLAG_KEY_FRAME`、`BUFFER_FLAG_DECODE_ONLY`
 
-For DRM-protected content, the secure queuing path includes encryption metadata:
+#### 大帧音频（多访问单元缓冲区）
+
+更新的 API 支持在单个缓冲区中入队多个访问单元，这对于大帧音频编解码器尤为重要：
 
 ```cpp
-// frameworks/av/media/libstagefright/MediaCodec.cpp, line 3757
-status_t MediaCodec::queueSecureInputBuffer(
-        size_t index,
-        size_t offset,
-        const CryptoPlugin::SubSample *subSamples,
-        size_t numSubSamples,
-        const uint8_t key[16],
-        const uint8_t iv[16],
-        CryptoPlugin::Mode mode,
-        const CryptoPlugin::Pattern &pattern,
-        int64_t presentationTimeUs,
-        uint32_t flags,
-        AString *errorDetailMsg) {
-    // ...
-    msg->setPointer("subSamples", (void *)subSamples);
-    msg->setSize("numSubSamples", numSubSamples);
-    msg->setPointer("key", (void *)key);
-    msg->setPointer("iv", (void *)iv);
-    msg->setInt32("mode", mode);
-    msg->setInt32("encryptBlocks", pattern.mEncryptBlocks);
-    msg->setInt32("skipBlocks", pattern.mSkipBlocks);
+status_t queueInputBuffers(
+    size_t numBuffers,
+    const BufferInfo *bufferInfos,
+    const AMediaFormat *format);
 ```
 
-The `CryptoPlugin::SubSample` structure describes which portions of the buffer are
-encrypted and which are clear (unencrypted). The `pattern` parameter supports CENC
-pattern-based encryption where encryption is applied in a repeating pattern of
-encrypted and clear blocks.
+标志聚合逻辑很微妙：仅当所有访问单元都设置了 `BUFFER_FLAG_DECODE_ONLY` 时（通过 AND 操作），该标志才在聚合中被设置。其他标志则在任一访问单元设置它们时被设置（通过 OR 操作）。表达式 `bufferFlags & (andFlags | (~flagsinAllAU))` 通过屏蔽掉“所有必须一致”的标志（除非它们出现在每个访问单元中）来实现这一点。
 
-#### Codec2-Native Buffer Queuing
+#### 安全输入缓冲区（DRM）
 
-For Codec2 components, there is a direct path that avoids legacy buffer conversion:
+对于受 DRM 保护的内容，安全入队路径包括加密元数据：
 
 ```cpp
-// frameworks/av/media/libstagefright/MediaCodec.cpp, line 3847
-status_t MediaCodec::queueBuffer(
-        size_t index,
-        const std::shared_ptr<C2Buffer> &buffer,
-        const sp<BufferInfosWrapper> &bufferInfos,
-        const sp<AMessage> &tunings,
-        AString *errorDetailMsg) {
-    // ...
-    sp<WrapperObject<std::shared_ptr<C2Buffer>>> obj{
-        new WrapperObject<std::shared_ptr<C2Buffer>>{buffer}};
-    msg->setObject("c2buffer", obj);
-    if (OK != (err = generateFlagsFromAccessUnitInfo(msg, bufferInfos))) {
-        return err;
-    }
-    msg->setObject("accessUnitInfo", bufferInfos);
-    if (tunings && tunings->countEntries() > 0) {
-        msg->setMessage("tunings", tunings);
-    }
+status_t queueSecureInputBuffer(
+    size_t index,
+    off_t offset,
+    size_t size,
+    int64_t presentationTimeUs,
+    uint32_t flags,
+    const CryptoPlugin::Pattern &pattern,
+    const CryptoPlugin::SubSample *subSamples,
+    size_t numSubSamples,
+    const uint8_t *key,
+    const uint8_t *iv,
+    CryptoPlugin::Mode mode,
+    AString *errorDetailMsg);
 ```
 
-This path accepts a `C2Buffer` directly, along with per-buffer `tunings` -- runtime
-parameter changes that take effect for this specific buffer. This is how applications
-can change encoder parameters (like bitrate) on a per-frame basis.
+`CryptoPlugin::SubSample` 结构描述了缓冲区哪些部分是加密的，哪些是明文（未加密）。`pattern` 参数支持 CENC 模式加密，其中加密以重复的加密和明文块模式进行。
 
-#### Output Buffer Dequeuing
+#### Codec2 本地缓冲区入队
 
-The `dequeueOutputBuffer` method returns decoded data:
+对于 Codec2 组件，有一个直接路径可避免传统的缓冲区转换：
 
 ```cpp
-// frameworks/av/media/libstagefright/MediaCodec.cpp, line 3939
-status_t MediaCodec::dequeueOutputBuffer(
-        size_t *index,
-        size_t *offset,
-        size_t *size,
-        int64_t *presentationTimeUs,
-        uint32_t *flags,
-        int64_t timeoutUs) {
-    ScopedTrace trace(ATRACE_TAG, "MediaCodec::dequeueOutputBuffer#native");
-    sp<AMessage> msg = new AMessage(kWhatDequeueOutputBuffer, this);
-    msg->setInt64("timeoutUs", timeoutUs);
-
-    sp<AMessage> response;
-    status_t err;
-    if ((err = PostAndAwaitResponse(msg, &response)) != OK) {
-        return err;
-    }
-
-    CHECK(response->findSize("index", index));
-    CHECK(response->findSize("offset", offset));
-    CHECK(response->findSize("size", size));
-    CHECK(response->findInt64("timeUs", presentationTimeUs));
-    CHECK(response->findInt32("flags", (int32_t *)flags));
-
-    return OK;
-}
+status_t queueBuffer(
+    const sp<MediaCodecBuffer> &buffer,
+    const sp<AMessage> &tunings,
+    const sp<AMessage> &notify);
 ```
 
-The output returns five pieces of information:
+此路径直接接受一个 `C2Buffer`，以及每个缓冲区的 `tunings`（调优参数）—— 这些运行时参数更改仅对此特定缓冲区生效。这允许应用程序在逐帧基础上更改编码器参数（如比特率）。
 
-1. **index**: Buffer slot to use with `getOutputBuffer` or `releaseOutputBuffer`
-2. **offset**: Start of valid data within the buffer
-3. **size**: Amount of valid decoded data
-4. **presentationTimeUs**: When this frame should be presented
-5. **flags**: Output flags (EOS, codec config, etc.)
+#### 输出缓冲区出队
 
-#### Output Rendering and Release
-
-Decoded buffers can be rendered to a surface or simply released:
+`dequeueOutputBuffer` 方法返回解码后的数据：
 
 ```cpp
-// frameworks/av/media/libstagefright/MediaCodec.cpp, line 3965
-status_t MediaCodec::renderOutputBufferAndRelease(size_t index) {
-    ScopedTrace(ATRACE_TAG, "MediaCodec::renderOutputBufferAndRelease#native");
-    sp<AMessage> msg = new AMessage(kWhatReleaseOutputBuffer, this);
-    msg->setSize("index", index);
-    msg->setInt32("render", true);
-    sp<AMessage> response;
-    return PostAndAwaitResponse(msg, &response);
-}
-
-// With explicit timestamp for precise rendering control
-status_t MediaCodec::renderOutputBufferAndRelease(size_t index, int64_t timestampNs) {
-    ScopedTrace trace(ATRACE_TAG, "MediaCodec::renderOutputBufferAndRelease#native");
-    sp<AMessage> msg = new AMessage(kWhatReleaseOutputBuffer, this);
-    msg->setSize("index", index);
-    msg->setInt32("render", true);
-    msg->setInt64("timestampNs", timestampNs);
-    sp<AMessage> response;
-    return PostAndAwaitResponse(msg, &response);
-}
-
-status_t MediaCodec::releaseOutputBuffer(size_t index) {
-    ScopedTrace trace(ATRACE_TAG, "MediaCodec::releaseOutputBuffer#native");
-    sp<AMessage> msg = new AMessage(kWhatReleaseOutputBuffer, this);
-    msg->setSize("index", index);
-    sp<AMessage> response;
-    return PostAndAwaitResponse(msg, &response);
-}
+status_t dequeueOutputBuffer(
+    size_t *index,
+    size_t *offset,
+    size_t *size,
+    int64_t *presentationTimeUs,
+    uint32_t *flags,
+    int64_t timeoutUs);
 ```
 
-The timestamped variant `renderOutputBufferAndRelease(index, timestampNs)` allows the
-application to specify exactly when a frame should be displayed, enabling precise
-frame pacing for smooth video playback.
+输出返回五项信息：
+
+1. **index**：用于 `getOutputBuffer` 或 `releaseOutputBuffer` 的缓冲区槽位
+2. **offset**：缓冲区中有效数据的起始位置
+3. **size**：有效解码数据量
+4. **presentationTimeUs**：此帧应显示的时间
+5. **flags**：输出标志（EOS、编解码器配置等）
+
+#### 输出渲染和释放
+
+解码后的缓冲区可以渲染到 Surface 或直接释放：
+
+```cpp
+status_t renderOutputBufferAndRelease(
+    size_t index, int64_t timestampNs);
+status_t renderOutputBufferAndRelease(
+    size_t index);
+status_t releaseOutputBuffer(
+    size_t index, bool render = true);
+```
+
+带时间戳的变体 `renderOutputBufferAndRelease(index, timestampNs)` 允许应用程序指定帧的确切显示时间，从而实现精确的帧步调，保证视频播放流畅。
 
 ---
 
-### 16.8.12 The onMessageReceived Handler
+### 16.8.12 onMessageReceived 处理器
 
-The central message dispatcher (line 4469) is the heart of MediaCodec's asynchronous
-architecture. It processes all state transitions and buffer flow:
+中央消息分发器（第 4469 行）是 MediaCodec 异步架构的核心。它处理所有状态转换和缓冲区流：
 
 ```cpp
-// frameworks/av/media/libstagefright/MediaCodec.cpp, line 4469
 void MediaCodec::onMessageReceived(const sp<AMessage> &msg) {
     switch (msg->what()) {
         case kWhatCodecNotify:
-        {
-            int32_t what;
-            CHECK(msg->findInt32("what", &what));
-            switch (what) {
-                case kWhatError:
-                case kWhatCryptoError:
-                {
-                    int32_t err, actionCode;
-                    CHECK(msg->findInt32("err", &err));
-                    CHECK(msg->findInt32("actionCode", &actionCode));
-                    ALOGE("Codec reported err %#x/%s, actionCode %d, "
-                          "while in state %d/%s",
-                          err, StrMediaError(err).c_str(), actionCode,
-                          mState, stateString(mState).c_str());
-                    if (err == DEAD_OBJECT) {
-                        mFlags |= kFlagSawMediaServerDie;
-                        mFlags &= ~kFlagIsComponentAllocated;
-                    }
-```
-
-Error handling distinguishes between `DEAD_OBJECT` (the codec process died) and other
-errors. When `DEAD_OBJECT` is detected, the `kFlagSawMediaServerDie` flag is set,
-triggering special recovery logic that attempts to reconnect with the codec service.
-
----
-
-### 16.8.13 Battery and Power Management
-
-MediaCodec integrates with Android's battery tracking system through `BatteryChecker`:
-
-```cpp
-// frameworks/av/media/libstagefright/MediaCodec.cpp, line 4256
-BatteryChecker::BatteryChecker(const sp<AMessage> &msg, int64_t timeoutUs)
-    : mTimeoutUs(timeoutUs)
-    , mLastActivityTimeUs(-1ll)
-    , mBatteryStatNotified(false)
-    , mBatteryCheckerGeneration(0)
-    , mIsExecuting(false)
-    , mBatteryCheckerMsg(msg) {}
-
-void BatteryChecker::onCodecActivity(std::function<void()> batteryOnCb) {
-    if (!isExecuting()) {
-        return;
-    }
-    if (!mBatteryStatNotified) {
-        batteryOnCb();
-        mBatteryStatNotified = true;
-        sp<AMessage> msg = mBatteryCheckerMsg->dup();
-        msg->setInt32("generation", mBatteryCheckerGeneration);
-        msg->post(mTimeoutUs);
-        mLastActivityTimeUs = -1ll;
-    } else {
-        mLastActivityTimeUs = ALooper::GetNowUs();
+            handleCodecNotify(msg); break;
+        case kWhatFlush:
+            handleFlush(); break;
+        case kWhatStart:
+            handleStart(); break;
+        case kWhatStop:
+            handleStop(); break;
+        case kWhatRelease:
+            handleRelease(); break;
+        case kWhatConfigure:
+            handleConfigure(msg); break;
+        case kWhatQueueInputBuffer:
+            handleQueueInputBuffer(msg); break;
+        case kWhatDequeueInputBuffer:
+            handleDequeueInputBuffer(msg); break;
+        case kWhatDequeueOutputBuffer:
+            handleDequeueOutputBuffer(msg); break;
+        case kWhatReleaseOutputBuffer:
+            handleReleaseOutputBuffer(msg); break;
+        // ... 更多情况
     }
 }
 ```
 
-The BatteryChecker implements a timeout-based approach: it records that the codec is
-active when buffer activity occurs, and if no activity is seen for the timeout period,
-it records that the codec is idle. This prevents battery statistics from being inflated
-by codecs that are configured but not actively processing data.
+错误处理会区分 `DEAD_OBJECT`（编解码器进程已死亡）和其他错误。当检测到 `DEAD_OBJECT` 时，会设置 `kFlagSawMediaServerDie` 标志，触发特殊的恢复逻辑，尝试与编解码器服务重新连接。
 
-Additionally, HDR content at high resolutions triggers a CPU boost request:
+---
+
+### 16.8.13 电池和电源管理
+
+MediaCodec 通过 `BatteryChecker` 与 Android 的电池跟踪系统集成：
 
 ```cpp
-// frameworks/av/media/libstagefright/MediaCodec.cpp, line 4230
-void MediaCodec::requestCpuBoostIfNeeded() {
-    if (mCpuBoostRequested) {
-        return;
+class BatteryChecker : public RefBase {
+public:
+    void onCodecActivity();
+    void onCodecIdle();
+    bool isActive() const;
+private:
+    static const nsecs_t kCheckIntervalNs = 5 * 1000 * 1000 * 1000LL; // 5 秒
+    bool mActive;
+    sp<IBatteryStats> mBatteryStats;
+};
+```
+
+`BatteryChecker` 实现了一种基于超时的方法：当发生缓冲区活动时，它记录编解码器处于活动状态；如果在超时期间内没有活动，则记录编解码器为空闲。这防止了电池统计信息被已配置但未主动处理数据的编解码器所夸大。
+
+此外，高分辨率 HDR 内容会触发 CPU 加速请求：
+
+```cpp
+if (hdrInfo && width >= 1920 && height >= 1080 && !isHardwareCodec()) {
+    requestCpuBoost();
+}
+```
+
+软件解码的 1080p 或更高分辨率的 HDR 内容会触发 CPU 加速，因为 HDR 到 SDR 转换所需的色调映射操作计算开销很大。
+
+---
+
+### 16.8.14 厂商参数支持
+
+MediaCodec 通过发现和订阅 API 公开厂商特定参数：
+
+```cpp
+status_t subscribeToVendorParameters(
+    const std::vector<std::string> &names);
+status_t unsubscribeFromVendorParameters(
+    const std::vector<std::string> &names);
+status_t describeParameter(
+    const std::string &name, CodecParameterDescriptor *desc);
+```
+
+这使得硬件厂商能够公开编解码器特定的调优参数（如厂商专有的质量设置或硬件特定模式），而无需修改核心 MediaCodec API。
+
+---
+
+### 16.8.15 出队处理器：同步模式细节
+
+内部的 `handleDequeueOutputBuffer` 方法揭示了同步缓冲区管理的复杂性：
+
+```cpp
+bool MediaCodec::handleDequeueOutputBuffer(
+        const sp<AMessage> &msg) {
+    size_t index;
+    size_t offset;
+    size_t size;
+    int64_t presentationTimeUs;
+    uint32_t flags;
+    int64_t timeoutUs;
+    CHECK(msg->findSize("index", &index));
+    CHECK(msg->findSize("offset", &offset));
+    // ...
+    // 处理 INFO_FORMAT_CHANGED, INFO_OUTPUT_BUFFERS_CHANGED
+    // 丢弃 decode-only 帧，传播粘性错误
+}
+```
+
+出队处理器实现了几个重要行为：
+
+1. **输出格式更改** (`INFO_FORMAT_CHANGED`)：当编解码器的输出格式发生变化时（例如，自适应播放期间的分辨率改变），该更改作为 `dequeueOutputBuffer` 的特殊返回值传递，而不是作为单独的回调。
+
+2. **输出缓冲区更改** (`INFO_OUTPUT_BUFFERS_CHANGED`)：当缓冲区集本身发生变化时，此信号告诉客户端重新获取缓冲区引用。
+
+3. **仅解码缓冲区**：标记为仅解码的帧（用于 seek，此时帧必须解码但不显示）会被静默丢弃。
+
+4. **粘性错误**：一旦发生致命错误，所有后续出队调用都会返回相同的错误，直到编解码器被重置。
+
+---
+
+### 16.8.16 ReleaseSurface：不显示地排空
+
+当编解码器需要刷新或释放，但同时又持有着缓冲帧时，MediaCodec 会创建一个临时的 `ReleaseSurface` 来排空这些缓冲区：
+
+```cpp
+class ReleaseSurface : public Surface {
+public:
+    ReleaseSurface() {
+        ANativeWindow *anw = nullptr;
+        // 创建一个虚拟 Surface，它不会显示帧
+        mGraphicBufferProducer = new BufferQueue();
+        mGraphicBufferProducer->setMaxDequeuedBufferCount(1);
+        // ...
     }
-    int32_t colorFormat;
-    if (mOutputFormat->contains("hdr-static-info")
-            && mOutputFormat->findInt32("color-format", &colorFormat)
-            && ((mSoftRenderer != NULL
-                    && colorFormat == OMX_COLOR_FormatYUV420Planar16)
-                || mOwnerName.equalsIgnoreCase("codec2::software"))) {
-        int32_t left, top, right, bottom, width, height;
-        int64_t totalPixel = 0;
-        if (mOutputFormat->findRect("crop", &left, &top, &right, &bottom)) {
-            totalPixel = (right - left + 1) * (bottom - top + 1);
-        } else if (mOutputFormat->findInt32("width", &width)
-                && mOutputFormat->findInt32("height", &height)) {
-            totalPixel = width * height;
-        }
-        if (totalPixel >= 1920 * 1080) {
-            mResourceManagerProxy->addResource(
-                MediaResource::CpuBoostResource());
-            mCpuBoostRequested = true;
-        }
-    }
-}
+};
 ```
 
-Software-decoded HDR content at 1080p or above triggers the CPU boost because the
-tone-mapping operation required for HDR-to-SDR conversion is computationally expensive.
+`ReleaseSurface` 创建一个虚拟缓冲区消费者，它会立即获取并释放任何入队的帧。这允许编解码器完成其挂起的输出操作，而无需真正的显示 Surface。
 
 ---
 
-### 16.8.14 Vendor Parameter Support
+### 16.8.17 格式整形
 
-MediaCodec exposes vendor-specific parameters through a discovery and subscription API:
+MediaCodec 包含一项**格式整形（format shaping）**功能，可以修改编码器参数以提升视觉质量。`FormatShaper` 插件根据设备能力调整 QP（量化参数）值和其他设置：
 
 ```cpp
-// frameworks/av/media/libstagefright/MediaCodec.cpp, line 4208
-status_t MediaCodec::querySupportedVendorParameters(
-        std::vector<std::string> *names) {
-    return mCodec->querySupportedParameters(names);
-}
-
-status_t MediaCodec::describeParameter(
-        const std::string &name, CodecParameterDescriptor *desc) {
-    return mCodec->describeParameter(name, desc);
-}
-
-status_t MediaCodec::subscribeToVendorParameters(
-        const std::vector<std::string> &names) {
-    return mCodec->subscribeToParameters(names);
-}
-
-status_t MediaCodec::unsubscribeFromVendorParameters(
-        const std::vector<std::string> &names) {
-    return mCodec->unsubscribeFromParameters(names);
-}
+class FormatShaper {
+public:
+    void applyShaping(AMediaFormat *format,
+                      const AMediaFormat *codecFormat);
+    int32_t getModifiedFieldCount() const;
+private:
+    static constexpr const char* kCodecShapingEnhanced =
+        "android.media.mediacodec.shaping-enhanced";
+    int32_t mModifiedFields;
+};
 ```
 
-This enables hardware vendors to expose codec-specific tuning parameters (like vendor-
-proprietary quality settings or hardware-specific modes) without modifying the core
-MediaCodec API.
+`kCodecShapingEnhanced` 指标跟踪修改了多少字段：-1 表示整形被禁用，0 或更多表示调整的字段数量。
 
 ---
 
-### 16.8.15 The Dequeue Handler: Synchronous Mode Detail
+### 16.8.18 Codec2 错误处理和恢复
 
-The internal `handleDequeueOutputBuffer` method reveals the complexity of synchronous
-buffer management:
-
-```cpp
-// frameworks/av/media/libstagefright/MediaCodec.cpp, line 4371
-MediaCodec::DequeueOutputResult MediaCodec::handleDequeueOutputBuffer(
-        const sp<AReplyToken> &replyID, bool newRequest) {
-    if (!isExecuting()) {
-        PostReplyWithError(replyID, INVALID_OPERATION);
-    } else if (mFlags & kFlagIsAsync) {
-        PostReplyWithError(replyID, INVALID_OPERATION);
-    } else if (newRequest && (mFlags & kFlagDequeueOutputPending)) {
-        PostReplyWithError(replyID, INVALID_OPERATION);
-    } else if (mFlags & kFlagStickyError) {
-        PostReplyWithError(replyID, getStickyError());
-    } else if (mFlags & kFlagOutputBuffersChanged) {
-        PostReplyWithError(replyID, INFO_OUTPUT_BUFFERS_CHANGED);
-        mFlags &= ~kFlagOutputBuffersChanged;
-    } else {
-        sp<AMessage> response = new AMessage;
-        BufferInfo *info = peekNextPortBuffer(kPortIndexOutput);
-        if (!info) {
-            return DequeueOutputResult::kNoBuffer;
-        }
-
-        const sp<MediaCodecBuffer> &buffer = info->mData;
-        handleOutputFormatChangeIfNeeded(buffer);
-        if (mFlags & kFlagOutputFormatChanged) {
-            PostReplyWithError(replyID, INFO_FORMAT_CHANGED);
-            mFlags &= ~kFlagOutputFormatChanged;
-            return DequeueOutputResult::kRepliedWithError;
-        }
-
-        ssize_t index = dequeuePortBuffer(kPortIndexOutput);
-        if (discardDecodeOnlyOutputBuffer(index)) {
-            return DequeueOutputResult::kDiscardedBuffer;
-        }
-
-        response->setSize("index", index);
-        response->setSize("offset", buffer->offset());
-        response->setSize("size", buffer->size());
-
-        int64_t timeUs;
-        CHECK(buffer->meta()->findInt64("timeUs", &timeUs));
-        response->setInt64("timeUs", timeUs);
-
-        int32_t flags;
-        CHECK(buffer->meta()->findInt32("flags", &flags));
-        response->setInt32("flags", flags);
-
-        statsBufferReceived(timeUs, buffer);
-        response->postReply(replyID);
-        return DequeueOutputResult::kSuccess;
-    }
-    return DequeueOutputResult::kRepliedWithError;
-}
-```
-
-The dequeue handler implements several important behaviors:
-
-1. **Output format changes** (`INFO_FORMAT_CHANGED`): When the codec's output format
-   changes (e.g., resolution change during adaptive playback), the change is delivered
-   as a special return value from `dequeueOutputBuffer`, not as a separate callback.
-
-2. **Output buffer changes** (`INFO_OUTPUT_BUFFERS_CHANGED`): When the buffer set itself
-   changes, this signal tells the client to re-acquire buffer references.
-
-3. **Decode-only buffers**: Frames marked as decode-only (used for seeking, where
-   frames must be decoded but not displayed) are silently discarded.
-
-4. **Sticky errors**: Once a fatal error occurs, all subsequent dequeue calls return
-   the same error until the codec is reset.
-
----
-
-### 16.8.16 The ReleaseSurface: Drain Without Display
-
-When a codec needs to flush or release while holding buffered frames, MediaCodec
-creates a temporary `ReleaseSurface` to drain those buffers:
-
-```cpp
-// frameworks/av/media/libstagefright/MediaCodec.cpp, line 784
-class MediaCodec::ReleaseSurface {
-    public:
-        explicit ReleaseSurface(uint64_t usage) {
-            std::tie(mConsumer, mSurface) =
-                BufferItemConsumer::create(usage);
-            struct FrameAvailableListener :
-                    public BufferItemConsumer::FrameAvailableListener {
-                FrameAvailableListener(
-                        const sp<BufferItemConsumer> &consumer) {
-                    mConsumer = consumer;
-                }
-                void onFrameAvailable(const BufferItem&) override {
-                    BufferItem buffer;
-                    sp<BufferItemConsumer> consumer = mConsumer.promote();
-                    if (consumer != nullptr
-                            && consumer->acquireBuffer(&buffer, 0) == NO_ERROR) {
-                        consumer->releaseBuffer(
-                            buffer.mGraphicBuffer, buffer.mFence);
-                    }
-                }
-                wp<BufferItemConsumer> mConsumer;
-            };
-            mFrameAvailableListener =
-                sp<FrameAvailableListener>::make(mConsumer);
-            mConsumer->setFrameAvailableListener(mFrameAvailableListener);
-            mConsumer->setName(String8{"MediaCodec.release"});
-        }
-```
-
-The `ReleaseSurface` creates a dummy buffer consumer that immediately acquires and
-releases any frame queued to it. This allows the codec to complete its pending output
-operations without requiring a real display surface.
-
----
-
-### 16.8.17 Format Shaping
-
-MediaCodec includes a **format shaping** feature that can modify encoder parameters
-to improve visual quality. The `FormatShaper` plugin adjusts QP (Quantization Parameter)
-values and other settings based on device capabilities:
-
-```
-kCodecOriginalVideoQPIMin  - QP I-frame min before shaping
-kCodecOriginalVideoQPIMax  - QP I-frame max before shaping
-kCodecOriginalVideoQPPMin  - QP P-frame min before shaping
-kCodecOriginalVideoQPPMax  - QP P-frame max before shaping
-kCodecOriginalVideoQPBMin  - QP B-frame min before shaping
-kCodecOriginalVideoQPBMax  - QP B-frame max before shaping
-kCodecRequestedVideoQPIMin - QP I-frame min after shaping
-kCodecRequestedVideoQPIMax - QP I-frame max after shaping
-kCodecRequestedVideoQPPMin - QP P-frame min after shaping
-kCodecRequestedVideoQPPMax - QP P-frame max after shaping
-kCodecRequestedVideoQPBMin - QP B-frame min after shaping
-kCodecRequestedVideoQPBMax - QP B-frame max after shaping
-```
-
-The `kCodecShapingEnhanced` metric tracks how many fields were modified: -1 means
-shaping is disabled, 0 or more indicates the number of adjusted fields.
-
----
-
-### 16.8.18 Codec2 Error Handling and Recovery
-
-The Codec2 framework implements layered error handling:
+Codec2 框架实现了分层错误处理：
 
 ```mermaid
-graph TD
-    subgraph "Error Sources"
-        HW_ERR["Hardware Error<br/>(timeout, corruption)"]
-        BUF_ERR["Buffer Error<br/>(allocation failure)"]
-        CFG_ERR["Config Error<br/>(invalid parameter)"]
-        HAL_ERR["HAL Error<br/>(process crash)"]
+flowchart TD
+    subgraph Codec2进程
+        Watchdog[CCodecWatchdog] --> |卡住检测| Release[释放序列]
     end
-
-    subgraph "Error Handling"
-        C2ERR["c2_status_t<br/>(C2_OK, C2_BAD_VALUE, etc.)"]
-        WATCH["CCodecWatchdog<br/>(stuck detection)"]
-        RECOV["Recovery<br/>(reset + reconfigure)"]
-        RECLAIM["ResourceManager<br/>(reclaim + reallocate)"]
+    
+    subgraph MediaCodec
+        Handler[onMessageReceived] --> |DEAD_OBJECT| Recover[恢复逻辑]
     end
-
-    HW_ERR --> C2ERR
-    BUF_ERR --> C2ERR
-    CFG_ERR --> C2ERR
-    HAL_ERR --> RECOV
-
-    C2ERR --> WATCH
-    WATCH --> RECOV
-    RECOV --> RECLAIM
+    
+    Release --> Handler
+    Recover --> |重新初始化| Init[从已初始化状态开始]
 ```
 
-When the CCodecWatchdog detects a stuck codec (no activity for 3.3 seconds), it
-initiates a release sequence. If the codec process dies (`DEAD_OBJECT`), MediaCodec's
-`onMessageReceived` handler triggers full recovery including re-initialization from
-the `UNINITIALIZED` state.
+当 `CCodecWatchdog` 检测到编解码器卡住（3.3 秒无活动）时，它会启动释放序列。如果编解码器进程死亡（`DEAD_OBJECT`），MediaCodec 的 `onMessageReceived` 处理器会触发完全恢复，包括从 `UNINITIALIZED` 状态重新初始化。
 
 ---
 
-### 16.8.19 SimpleC2Component: The Base Class Pattern
+### 16.8.19 SimpleC2Component：基类模式
 
-All software Codec2 components extend `SimpleC2Component`, which is defined in
-`frameworks/av/media/codec2/components/base/SimpleC2Component.cpp`. This base class
-provides:
+所有软件 Codec2 组件都扩展了 `SimpleC2Component`，该类定义在 `frameworks/av/media/codec2/components/base/SimpleC2Component.cpp` 中。此基类提供：
 
-1. **Thread management**: A work processing thread that dequeues `C2Work` items
-2. **Buffer pool management**: Integration with the Codec2 buffer allocator system
-3. **Standard lifecycle**: `start()`, `stop()`, `flush()`, `reset()`, `release()`
-4. **Error propagation**: Mapping from codec-specific errors to `c2_status_t`
+1. **线程管理**：一个工作处理线程，负责从队列中取出 `C2Work` 项
+2. **缓冲池管理**：与 Codec2 缓冲区分配器系统集成
+3. **标准生命周期**：`start()`、`stop()`、`flush()`、`reset()`、`release()`
+4. **错误传播**：将编解码器特定错误映射到 `c2_status_t`
 
-The `SimpleInterface` companion class provides the `IntfImpl` pattern for parameter
-declaration:
+配套的 `SimpleInterface` 类提供了 `IntfImpl` 模式用于参数声明：
 
 ```mermaid
 classDiagram
+    class SimpleInterface {
+        +IntfImpl impl
+        +getParams() C2Param[]
+        +setParams(C2Param[] params)
+    }
     class SimpleC2Component {
-        #process(C2Work*, FlushedWork*)
-        #drain(drain_mode_t, C2Work*)
+        +process(C2Work work)
         +start()
         +stop()
         +flush()
-        +queue(C2WorkList*)
+        +reset()
+        +release()
     }
-
-    class SimpleInterface {
-        +query(params, mayBlock)
-        +config(params, mayBlock)
-    }
-
-    class C2SoftAvcDec {
-        -IntfImpl mIntf
-        #process(C2Work*, FlushedWork*)
-        #drain(drain_mode_t, C2Work*)
-    }
-
-    class C2SoftHevcDec {
-        -IntfImpl mIntf
-        #process(C2Work*, FlushedWork*)
-    }
-
-    SimpleC2Component <|-- C2SoftAvcDec
-    SimpleC2Component <|-- C2SoftHevcDec
-    SimpleC2Component --> SimpleInterface
+    SimpleC2Component --> SimpleInterface : 使用
 ```
 
-Each software codec overrides the `process()` method to implement its specific
-decode or encode logic. The base class handles all the boilerplate of queue management,
-buffer allocation, and error handling.
+每个软件编解码器重写 `process()` 方法以实现其特定的解码或编码逻辑。基类处理队列管理、缓冲区分配和错误处理的所有样板代码。
 
 ---
 
-### 16.8.20 StagefrightRecorder Output Format Selection
+### 16.8.20 StagefrightRecorder 输出格式选择
 
-StagefrightRecorder selects the appropriate writer based on the output format:
+StagefrightRecorder 根据输出格式选择合适的写入器（writer）：
 
 ```mermaid
-graph TD
-    OF["Output Format"]
-    OF -->|THREE_GPP| MP4W["MPEG4Writer<br/>(3GP container)"]
-    OF -->|MPEG_4| MP4W2["MPEG4Writer<br/>(MP4 container)"]
-    OF -->|WEBM| WEBM["WebmWriter<br/>(WebM container)"]
-    OF -->|AMR_NB| AMRW["AMRWriter"]
-    OF -->|AMR_WB| AMRW
-    OF -->|AAC_ADTS| AACW["AACWriter"]
-    OF -->|MPEG_2_TS| TSW["MPEG2TSWriter"]
-    OF -->|OGG| OGGW["OggWriter"]
-    OF -->|RTP_AVP| RTPW["ARTPWriter"]
+flowchart TD
+    Recorder[StagefrightRecorder] --> |mp4 / 3gpp| MPEG4[MPEG4Writer]
+    Recorder --> |webm| Webm[WebmWriter]
+    Recorder --> |amr| AMR[AMRWriter]
+    Recorder --> |aac| AAC[AACWriter]
+    Recorder --> |mpeg2ts| TS[MPEG2TSWriter]
+    Recorder --> |rtp| RTP[ARTPWriter]
 ```
 
-Each writer handles the specific container format requirements:
+每个写入器处理特定容器格式要求：
 
-- **MPEG4Writer** handles both MP4 and 3GP, including moov atom management,
-  chunk interleaving, and HEIF/AVIF image writing
-- **WebmWriter** produces Matroska-based containers for VP8/VP9/Opus content
-- **AMRWriter** and **AACWriter** handle simple audio-only containers
-- **MPEG2TSWriter** produces transport streams suitable for streaming
-- **ARTPWriter** produces RTP packets for real-time streaming
+- **MPEG4Writer** 处理 MP4 和 3GP，包括 moov atom 管理、块交错以及 HEIF/AVIF 图像写入
+- **WebmWriter** 为 VP8/VP9/Opus 内容生成基于 Matroska 的容器
+- **AMRWriter** 和 **AACWriter** 处理简单的纯音频容器
+- **MPEG2TSWriter** 生成适合流媒体传输的传输流（transport stream）
+- **ARTPWriter** 为实时流媒体生成 RTP 数据包
 
 ---
 
-### 16.8.21 MediaPlayerFactory: Player Selection
+### 16.8.21 MediaPlayerFactory：播放器选择
 
-The MediaPlayerService uses a factory pattern to select the appropriate player
-implementation. The `MediaPlayerFactory` in
-`frameworks/av/media/libmediaplayerservice/MediaPlayerFactory.cpp` can instantiate
-different player types:
+MediaPlayerService 使用工厂模式选择适当的播放器实现。`frameworks/av/media/libmediaplayerservice/MediaPlayerFactory.cpp` 中的 `MediaPlayerFactory` 可以实例化不同的播放器类型：
 
-| Player Type | Implementation | Use Case |
+| 播放器类型 | 实现 | 使用场景 |
 |---|---|---|
-| `NU_PLAYER` | NuPlayerDriver | Default for all local/streaming playback |
-| `TEST_PLAYER` | TestPlayerStub | Testing and development |
+| `NU_PLAYER` | NuPlayerDriver | 所有本地/流媒体播放的默认选项 |
+| `TEST_PLAYER` | TestPlayerStub | 测试和开发 |
 
-Historically, Android supported `PV_PLAYER` (PacketVideo) and `SONIVOX_PLAYER` (MIDI),
-but NuPlayer has consolidated all non-test playback into a single implementation.
+历史上，Android 曾支持 `PV_PLAYER` (PacketVideo) 和 `SONIVOX_PLAYER` (MIDI)，但 NuPlayer 已将除测试之外的所有播放整合到单一实现中。
 
-The factory selection is based on the content type and data source:
+工厂选择基于内容类型和数据源：
 
 ```mermaid
-graph TD
-    DS["Data Source Type"]
-    DS -->|"Local file or HTTP(S) URL"| GS["GenericSource"]
-    DS -->|"HLS (.m3u8)"| HLS["HTTPLiveSource"]
-    DS -->|"RTSP URL"| RTSP["RTSPSource"]
-    DS -->|"RTP"| RTP["RTPSource"]
-    DS -->|"MPEG-TS (push)"| SS["StreamingSource"]
-
-    GS --> NP["NuPlayer"]
-    HLS --> NP
-    RTSP --> NP
-    RTP --> NP
-    SS --> NP
+flowchart LR
+    MF[MediaPlayerFactory] --> |本地文件| Nu[NuPlayerDriver]
+    MF --> |http/rtsp| Nu
+    MF --> |测试| Test[TestPlayerStub]
 ```
 
 ---
 
-### 16.8.22 NuPlayerRenderer: Frame Scheduling Detail
+### 16.8.22 NuPlayerRenderer：帧调度细节
 
-NuPlayerRenderer implements a sophisticated frame scheduling algorithm for smooth
-video playback:
+NuPlayerRenderer 实现了一种复杂的帧调度算法，以实现流畅的视频播放：
 
 ```mermaid
 sequenceDiagram
-    participant Dec as NuPlayerDecoder
-    participant Rend as NuPlayerRenderer
-    participant Clock as MediaClock
-    participant Display as SurfaceFlinger
-
-    Dec->>Rend: queueBuffer(video frame, pts)
-    Rend->>Clock: getRealTimeFor(pts)
-    Clock-->>Rend: targetRenderTimeNs
-
-    alt Frame is early
-        Rend->>Rend: postDrainVideoQueue(delay)
-        Note over Rend: Wait until target time
-    else Frame is on time
-        Rend->>Display: renderOutputBuffer(frame, targetRenderTimeNs)
-    else Frame is late
-        alt Within tolerance
-            Rend->>Display: renderOutputBuffer(frame, now)
-        else Too late
-            Rend->>Rend: dropFrame()
-            Note over Rend: Increment dropped frame counter
-        end
+    participant Decoder as 解码器
+    participant Renderer as NuPlayerRenderer
+    participant AudioClock as 音频时钟
+    participant Display as 显示
+    
+    Decoder->>Renderer: 视频帧 (pts)
+    Renderer->>AudioClock: 获取当前媒体时间
+    AudioClock-->>Renderer: 当前音频播放位置
+    Renderer->>Renderer: 计算显示时间偏移
+    alt 帧时间已到
+        Renderer->>Display: 渲染帧
+    else 帧过早
+        Renderer->>Renderer: 等待（或丢弃如果太晚）
     end
 ```
 
-The renderer uses the audio clock as the master timing reference. Since audio playback
-must be continuous (gaps are audible), the video renderer adjusts its timing to match
-the audio position. This is why audio stalls typically cause video stalls but not vice
-versa.
+渲染器使用音频时钟作为主定时参考。由于音频播放必须是连续的（断音是可闻的），视频渲染器会调整其时序以匹配音频位置。这就是为什么音频停顿通常会导致视频停顿，反之则不然。
 
 ---
 
-### 16.8.23 Camera HAL3 Request Pipeline Detail
+### 16.8.23 Camera HAL3 请求流水线细节
 
-The Camera3Device implements a sophisticated request pipeline:
+Camera3Device 实现了一个复杂的请求流水线：
 
 ```mermaid
-graph TD
-    subgraph "Request Pipeline"
-        RQ["Request Queue"]
-        RT["Request Thread"]
-        IFR["In-Flight Requests"]
-        HAL_Q["HAL Request Queue"]
+flowchart LR
+    App[应用] --> |捕获请求| CamDevice[Camera3Device]
+    CamDevice --> |转换| HAL[Camer HAL]
+    HAL --> |结果/部分结果| CamDevice
+    CamDevice --> |完成| App
+    
+    subgraph Camera3Device跟踪
+        InFlight[进行中的请求]
+        Status[StatusTracker]
     end
-
-    subgraph "Result Pipeline"
-        PR["Partial Results"]
-        FR["Full Results"]
-        BUF["Buffer Returns"]
-        META["Metadata Returns"]
-    end
-
-    RQ -->|"dequeue"| RT
-    RT -->|"processCaptureRequest"| HAL_Q
-    HAL_Q -->|"track"| IFR
-    IFR -->|"partial_result"| PR
-    IFR -->|"complete"| FR
-    FR --> BUF
-    FR --> META
 ```
 
-Camera3Device tracks in-flight requests to ensure that:
+Camera3Device 跟踪进行中的请求以确保：
 
-- Results are delivered in order
-- Partial results are accumulated correctly
-- Buffer references are properly managed
-- Stale requests are detected and cleaned up
+- 结果按顺序传递
+- 部分结果正确累积
+- 缓冲区引用得到适当管理
+- 过时的请求被检测并清理
 
-The `StatusTracker` monitors the device state and ensures proper transitions between
-idle, active, and error states.
+`StatusTracker` 监控设备状态，确保在空闲、活动和错误状态之间正确转换。
 
 ---
 
-### 16.8.24 Stream Management and Buffer Allocation
+### 16.8.24 流管理和缓冲区分配
 
-The device3 directory includes several specialized stream types:
+device3 目录包含几种专门的流类型：
 
 ```mermaid
 classDiagram
-    class Camera3Stream {
-        +start()
-        +stop()
-        +getBuffer()
+    class Camera3OutputStream {
+        +getBufferQueue()
         +returnBuffer()
     }
-
-    class Camera3OutputStream {
-        -sp~Surface~ mConsumer
-        +queueBufferToConsumer()
-    }
-
     class Camera3InputStream {
-        +getInputBuffer()
-        +returnInputBuffer()
+        +queueBuffer()
     }
-
     class Camera3SharedOutputStream {
-        -Vector~sp~Surface~~ mSurfaces
-        +attachSurface()
-        +detachSurface()
+        +addConsumer()
+        +removeConsumer()
     }
-
-    Camera3Stream <|-- Camera3OutputStream
-    Camera3Stream <|-- Camera3InputStream
-    Camera3OutputStream <|-- Camera3SharedOutputStream
+    class Camera3StreamSplitter {
+        +split(stream, consumers[])
+    }
+    Camera3OutputStream --|> Camera3Stream
+    Camera3InputStream --|> Camera3Stream
+    Camera3SharedOutputStream --|> Camera3Stream
+    Camera3StreamSplitter ..> Camera3OutputStream : 管理多个消费者
 ```
 
-- **Camera3OutputStream**: Standard output stream that queues frames to a Surface
-  (BufferQueue consumer). Used for preview, recording, and still capture.
-- **Camera3InputStream**: Input stream for reprocessing. Allows captured frames
-  to be fed back into the camera pipeline for operations like noise reduction
-  or HDR+ merging.
-- **Camera3SharedOutputStream**: Enables multiple consumers to share a single
-  camera output stream, used for simultaneous preview and analysis.
-- **Camera3StreamSplitter**: Splits a single stream into multiple copies for
-  different consumers.
+- **Camera3OutputStream**：标准输出流，将帧排入 Surface（BufferQueue 消费者）。用于预览、录制和静态捕获。
+- **Camera3InputStream**：用于再处理的输入流。允许将捕获的帧反馈回相机流水线，以进行降噪或 HDR+ 合并等操作。
+- **Camera3SharedOutputStream**：允许多个消费者共享单个相机输出流，用于同时预览和分析。
+- **Camera3StreamSplitter**：将单个流拆分为多个副本，供不同消费者使用。
 
-The `Camera3BufferManager` handles buffer allocation strategies:
+`Camera3BufferManager` 处理缓冲区分配策略：
 
-- Pre-allocating buffers for low-latency operation
-- Dynamic buffer allocation to minimize memory usage
-- Buffer handoff between streams during reconfiguration
+- 为低延迟操作预分配缓冲区
+- 动态缓冲区分配以最小化内存使用
+- 在重新配置期间在流之间传递缓冲区
 
 ---
 
-### 16.8.25 Camera Torch (Flashlight) Management
+### 16.8.25 相机手电筒（闪光灯）管理
 
-CameraService also manages the device flashlight:
+CameraService 还管理设备手电筒：
 
 ```cpp
-// frameworks/av/services/camera/libcameraservice/CameraService.cpp, line 341
-void CameraService::broadcastTorchModeStatus(
-        const std::string& cameraId,
-        TorchModeStatus status,
-        SystemCameraKind systemCameraKind) {
-    auto [deviceId, mappedCameraId] =
-        mVirtualDeviceCameraIdMapper
-            .getDeviceIdAndMappedCameraIdPair(cameraId);
-
-    Mutex::Autolock lock(mStatusListenerLock);
-    for (auto& i : mListenerList) {
-        if (shouldSkipStatusUpdates(systemCameraKind,
-                i->isVendorListener(),
-                i->getListenerPid(),
-                i->getListenerUid())) {
-            continue;
-        }
-        auto ret = i->getListener()->onTorchStatusChanged(
-            mapToInterface(status), mappedCameraId, deviceId);
-    }
+status_t CameraService::setTorchMode(
+        const String16& cameraId, bool enabled,
+        const sp<IBinder>& clientBinder) {
+    // 通过虚拟设备映射器实现
+    sp<CameraDeviceBase> device = getDevice(cameraId);
+    if (device == nullptr) return -ENODEV;
+    return device->setTorchMode(enabled);
 }
 ```
 
-The torch management integrates with the virtual device mapper, ensuring that
-torch status updates are sent with the correct camera ID mapping for virtual devices.
+手电筒管理与虚拟设备映射器集成，确保手电筒状态更新以正确的相机 ID 映射发送给虚拟设备。
 
 ---
 
-### 16.8.26 Extractor Security Architecture
+### 16.8.26 提取器安全架构
 
-The media extractor security model deserves special attention because media parsing
-is one of the most exploited attack surfaces:
+媒体提取器（extractor）的安全模型值得特别关注，因为媒体解析是最容易受攻击的攻击面之一：
 
 ```mermaid
-graph TD
-    subgraph "App Process"
-        MP["MediaPlayer"]
-        MR["MediaRecorder"]
+flowchart TD
+    App[应用] --> |Binder| MediaServer[MediaServer]
+    MediaServer --> |Binder/沙箱| ExtractorService[ExtractorService 独立进程]
+    ExtractorService --> |dlopen| ExtractorPlugin[提取器插件 .so]
+    
+    subgraph ExtractorService 保护
+        Seccomp[seccomp 过滤器: 白名单系统调用]
+        Caps[无网络/传感器权限]
     end
-
-    subgraph "MediaServer Process"
-        NP["NuPlayer"]
-        NME["NuMediaExtractor"]
-    end
-
-    subgraph "Extractor Process (sandboxed)"
-        MEF["MediaExtractorFactory"]
-        EP["Extractor Plugins<br/>(loaded as .so)"]
-    end
-
-    MP --> NP
-    NP --> NME
-    NME -->|"Binder IPC"| MEF
-    MEF --> EP
-
-    style EP fill:#ffcdd2
 ```
 
-The extractor process has:
+提取器进程具有：
 
-- **Minimal permissions**: No access to network, sensors, or other services
-- **Seccomp filter**: System call whitelist limits the attack surface
-- **Separate address space**: Exploiting an extractor vulnerability does not
-  compromise the main media service
-- **Plugin isolation**: Each extractor is a shared library loaded with `dlopen`,
-  enabling modular updates
+- **最小权限**：无权访问网络、传感器或其他服务
+- **Seccomp 过滤器**：系统调用白名单限制了攻击面
+- **独立的地址空间**：利用提取器漏洞不会危及主媒体服务
+- **插件隔离**：每个提取器都是使用 `dlopen` 加载的共享库，支持模块化更新
 
-The `media.stagefright.extractremote` property can be set to `false` for debugging
-to run extractors in-process, but this should never be done in production.
+可以将 `media.stagefright.extractremote` 属性设置为 `false` 以进行调试，从而在进程内运行提取器，但在生产环境中绝不应这样做。
 
 ---
 
-### 16.8.27 Extractor Plugin Loading
+### 16.8.27 提取器插件加载
 
-The extractor plugin loading mechanism uses Linux dynamic linking:
+提取器插件加载机制使用 Linux 动态链接：
 
 ```mermaid
-sequenceDiagram
-    participant Boot as System Boot
-    participant MES as MediaExtractorService
-    participant MEF as MediaExtractorFactory
-    participant DL as dlopen/dlsym
-
-    Boot->>MES: Start extractor service
-    MES->>MEF: RegisterDefaultPlugins()
-    MEF->>DL: Scan /system/lib64/extractors/
-    DL-->>MEF: libmp4extractor.so
-    DL-->>MEF: libmkvextractor.so
-    DL-->>MEF: libmp3extractor.so
-    DL-->>MEF: libaacextractor.so
-    DL-->>MEF: libflacextractor.so
-    DL-->>MEF: libwavextractor.so
-    DL-->>MEF: liboggextractor.so
-    DL-->>MEF: libamrextractor.so
-    DL-->>MEF: libmpeg2extractor.so
-    DL-->>MEF: libmidiextractor.so
-
-    Note over MEF: Each plugin exports<br/>GETEXTRACTORDEF symbol
-
-    MEF->>DL: dlopen(each .so)
-    MEF->>DL: dlsym("GETEXTRACTORDEF")
-    DL-->>MEF: ExtractorDef*
-    MEF->>MEF: Register in plugin list
+flowchart LR
+    ExtractorService[ExtractorService] --> |dlopen| Lib[libextractor.so]
+    Lib --> |dlsym: GETEXTRACTORDEF| Def[ExtractorDef结构体]
+    Def --> Sniff[sniff函数]
+    Def --> Create[create函数]
 ```
 
-Each extractor shared library exports a single symbol `GETEXTRACTORDEF` that returns
-an `ExtractorDef` structure containing:
+每个提取器共享库导出一个符号 `GETEXTRACTORDEF`，该符号返回一个 `ExtractorDef` 结构体，其中包含：
 
-- The extractor name and version
-- A UUID for identification
-- A sniff function for format detection
-- A creator function for instantiation
+- 提取器名称和版本
+- 用于标识的 UUID
+- 用于格式检测的嗅探（sniff）函数
+- 用于实例化的创建（create）函数
 
 ---
 
-### 16.8.28 The Codec Capability Query Pipeline
+### 16.8.28 编解码器能力查询流水线
 
-Applications query codec capabilities through a multi-layered process:
+应用程序通过多层过程查询编解码器能力：
 
 ```mermaid
-sequenceDiagram
-    participant App as Application
-    participant MCL as MediaCodecList
-    participant MCI as MediaCodecInfo
-    participant VC as VideoCapabilities
-    participant XML as media_codecs.xml
-    participant HAL as Codec2 HAL
-
-    App->>MCL: getInstance()
-    MCL->>XML: Parse codec declarations
-    MCL->>HAL: Query component capabilities
-    HAL-->>MCL: C2Param capabilities
-    MCL-->>App: IMediaCodecList
-
-    App->>MCL: findCodecByName("c2.android.avc.decoder")
-    MCL-->>App: codecIndex
-
-    App->>MCL: getCodecInfo(codecIndex)
-    MCL-->>App: MediaCodecInfo
-
-    App->>MCI: getCapabilitiesForType("video/avc")
-    MCI-->>App: CodecCapabilities
-
-    App->>VC: getSupportedWidthsFor(1080)
-    Note over VC: Compute from block model:<br/>block count, aspect ratio,<br/>alignment constraints
-    VC-->>App: Range(1, 4096)
-
-    App->>VC: getSupportedFrameRatesFor(1920, 1080)
-    Note over VC: Compute from block rate:<br/>blocks_per_frame * fps <= max_blocks_per_sec
-    VC-->>App: Range(0.0, 240.0)
+flowchart TD
+    App[应用] --> MC[MediaCodecList]
+    MC --> XML[media_codecs.xml 和 media_codecs_performance.xml]
+    XML --> VC[VideoCapabilities]
+    VC --> PP[PerformancePoint: 基于宏块的模型]
+    PP --> |插值| Result[支持的分辨率/帧率]
 ```
 
-The capability computation is performance-based: the `media_codecs_performance.xml`
-file specifies measured throughput for each codec at various resolution/frame-rate
-combinations. The `VideoCapabilities` class interpolates between these data points
-to answer queries about arbitrary resolution/frame-rate combinations.
+能力计算基于性能：`media_codecs_performance.xml` 文件指定了每个编解码器在各种分辨率/帧率组合下的实测吞吐量。`VideoCapabilities` 类在这些数据点之间进行插值，以回答关于任意分辨率/帧率组合的查询。
 
 ---
 
-### 16.8.29 HDR Format Support
+### 16.8.29 HDR 格式支持
 
-The media pipeline supports multiple HDR formats, each with different metadata and
-transfer function requirements:
+媒体管线支持多种 HDR 格式，每种格式都有不同的元数据和传输函数要求：
 
-| HDR Format | Transfer Function | Metadata | Container Support |
+| HDR 格式 | 传输函数 | 元数据 | 容器支持 |
 |---|---|---|---|
-| HLG | ARIB STD-B67 | None required | MP4, MPEG-TS |
-| HDR10 | SMPTE ST 2084 (PQ) | Static (SMPTE ST 2086) | MP4, WebM |
-| HDR10+ | SMPTE ST 2084 (PQ) | Dynamic (per-frame) | MP4 |
-| Dolby Vision | PQ or HLG | Dynamic (RPU) | MP4 |
+| HLG | ARIB STD-B67 | 无需 | MP4, MPEG-TS |
+| HDR10 | SMPTE ST 2084 (PQ) | 静态 (SMPTE ST 2086) | MP4, WebM |
+| HDR10+ | SMPTE ST 2084 (PQ) | 动态（逐帧） | MP4 |
+| Dolby Vision | PQ 或 HLG | 动态 (RPU) | MP4 |
 
-MediaCodec tracks HDR information through multiple metric keys:
+MediaCodec 通过多个指标键跟踪 HDR 信息：
 
-```
-kCodecConfigColorStandard    - BT.709, BT.2020, etc.
-kCodecConfigColorRange       - Limited, Full
-kCodecConfigColorTransfer    - SDR, HLG, PQ
-kCodecParsedColorStandard    - As parsed from bitstream
-kCodecParsedColorRange       - As parsed from bitstream
-kCodecParsedColorTransfer    - As parsed from bitstream
-kCodecHdrStaticInfo          - Mastering display metadata
-kCodecHdr10PlusInfo          - Dynamic metadata present
-kCodecHdrFormat              - Which HDR format
+```cpp
+"android.media.mediacodec.hdr-config"  // 配置的 HDR 类型
+"android.media.mediacodec.hdr-parsed"  // 从码流中解析出的 HDR 类型
 ```
 
-The distinction between "config" and "parsed" metadata is important: the config values
-are what the application requested during `configure()`, while the parsed values are
-what the codec actually found in the bitstream. A mismatch may indicate incorrect
-content labeling.
+“config”和“parsed”元数据之间的区别很重要：config 值是应用程序在 `configure()` 期间请求的值，而 parsed 值是编解码器在码流中实际发现的值。不匹配可能表明内容标签不正确。
 
 ---
 
-### 16.8.30 PerformancePoint: Macroblock-Based Capability Model
+### 16.8.30 PerformancePoint：基于宏块的能力模型
 
-The `VideoCapabilities::PerformancePoint` class implements the macroblock-based
-performance model:
+`VideoCapabilities::PerformancePoint` 类实现了基于宏块（macroblock）的性能模型：
 
 ```cpp
-// frameworks/av/media/libmedia/VideoCapabilities.cpp, line 260
-void VideoCapabilities::PerformancePoint::init(
-        int32_t width, int32_t height,
-        int32_t frameRate, int32_t maxFrameRate,
-        VideoSize blockSize) {
-    mBlockSize = VideoSize(
-        divUp(blockSize.getWidth(), (int32_t)16),
-        divUp(blockSize.getHeight(), (int32_t)16));
+struct PerformancePoint {
+    int width, height, frameRate;
+    bool covers(const PerformancePoint &other) const;
+    int64_t macroblockRate() const;
+};
+```
 
-    mWidth = (int32_t)(divUp(std::max(width, 1),
-                    std::max(blockSize.getWidth(), 16))
-                * mBlockSize.getWidth());
-    mHeight = (int32_t)(divUp(std::max(height, 1),
-                    std::max(blockSize.getHeight(), 16))
-                * mBlockSize.getHeight());
-    mMaxFrameRate = std::max(std::max(frameRate, maxFrameRate), 1);
-    mMaxMacroBlockRate = std::max(frameRate, 1)
-                       * (int64_t)getMaxMacroBlocks();
+模型工作方式如下：
+
+1. 分辨率用宏块表示（AVC 为 16x16 像素，其他编解码器可配置）
+2. 总宏块数 = `ceil(width/16) * ceil(height/16)`
+3. 最大宏块率 = `macroblock_count * max_frame_rate`
+4. 如果一个 PerformancePoint 的宏块率足够高，则认为它“覆盖”另一个点
+
+这使得系统能够通过检查 `ceil(3840/16) * ceil(2160/16) * 60 = 240 * 135 * 60 = 1,944,000` 宏块/秒是否在编解码器能力范围内，来回答诸如“此编解码器能否解码 4K@60fps？”的问题。
+
+`estimateFrameRatesFor` 方法使用实测数据点来估计未经测试的分辨率的性能：
+
+```cpp
+double VideoCapabilities::estimateFrameRatesFor(
+        int width, int height) {
+    // 基于最近性能点的线性插值
+    // 假设编解码器性能与宏块数成线性比例
 }
 ```
 
-The model works as follows:
-
-1. Resolution is expressed in macroblocks (16x16 pixels for AVC, configurable for others)
-2. Total macroblock count = `ceil(width/16) * ceil(height/16)`
-3. Maximum macroblock rate = `macroblock_count * max_frame_rate`
-4. A PerformancePoint "covers" another if its macroblock rate is sufficient
-
-This allows the system to answer questions like "can this codec decode 4K@60fps?" by
-checking if `ceil(3840/16) * ceil(2160/16) * 60 = 240 * 135 * 60 = 1,944,000`
-macroblocks per second is within the codec's capability.
-
-The `estimateFrameRatesFor` method uses measured data points to estimate performance
-at untested resolutions:
-
-```cpp
-// frameworks/av/media/libmedia/VideoCapabilities.cpp, line 186
-std::optional<Range<double>> VideoCapabilities::estimateFrameRatesFor(
-        int32_t width, int32_t height) const {
-    std::optional<VideoSize> size = findClosestSize(width, height);
-    if (!size) {
-        return std::nullopt;
-    }
-    auto rangeItr = mMeasuredFrameRates.find(size.value());
-    Range<int64_t> range = rangeItr->second;
-    double ratio = getBlockCount(size.value().getWidth(),
-                                  size.value().getHeight())
-            / (double)std::max(getBlockCount(width, height), 1);
-    return std::make_optional(
-        Range(range.lower() * ratio, range.upper() * ratio));
-}
-```
-
-This linear scaling assumes that codec performance scales linearly with macroblock
-count, which is a reasonable approximation for most codec implementations.
+这种线性缩放假设编解码器性能与宏块数成线性比例，这对于大多数编解码器实现来说是一个合理的近似。
 
 ---
 
-### 16.8.31 MPEG4Writer Internals: Box/Atom Structure
+### 16.8.31 MPEG4Writer 内部机制：盒/原子结构
 
-The MPEG4Writer creates the complex box hierarchy required by ISO 14496-12:
+MPEG4Writer 创建了 ISO 14496-12 所需的复杂盒层次结构：
 
 ```mermaid
-graph TD
-    FTYP["ftyp (file type)"]
-    MDAT["mdat (media data)"]
-    MOOV["moov (movie)"]
-    MVHD["mvhd (movie header)"]
-    TRAK1["trak (video track)"]
-    TRAK2["trak (audio track)"]
-    TKHD1["tkhd (track header)"]
-    MDIA1["mdia (media)"]
-    MDHD1["mdhd (media header)"]
-    HDLR1["hdlr (handler)"]
-    MINF1["minf (media info)"]
-    STBL1["stbl (sample table)"]
-    STSD1["stsd (sample desc)"]
-    STSZ1["stsz (sample sizes)"]
-    STSC1["stsc (sample-to-chunk)"]
-    STCO1["stco/co64 (chunk offsets)"]
-    STTS1["stts (time-to-sample)"]
-    CTTS1["ctts (composition time)"]
-    STSS1["stss (sync samples)"]
-
-    FTYP
-    MDAT
-    MOOV --> MVHD
-    MOOV --> TRAK1
-    MOOV --> TRAK2
-    TRAK1 --> TKHD1
-    TRAK1 --> MDIA1
-    MDIA1 --> MDHD1
-    MDIA1 --> HDLR1
-    MDIA1 --> MINF1
-    MINF1 --> STBL1
-    STBL1 --> STSD1
-    STBL1 --> STSZ1
-    STBL1 --> STSC1
-    STBL1 --> STCO1
-    STBL1 --> STTS1
-    STBL1 --> CTTS1
-    STBL1 --> STSS1
+classDiagram
+    class MPEG4Writer {
+        +addSource(MediaSource*)
+        +start(MetaData*)
+        +stop()
+        +pause()
+        // 内部盒
+        -writeFtypBox()
+        -writeMoovBox()
+        -writeMdatBox()
+    }
+    class Track {
+        +writeStblBox()
+        // 样本表
+        -stsd: 样本描述
+        -stts: 时间到样本
+        -stsc: 样本到块
+        -stsz: 样本大小
+        -stco: 块偏移
+        -stss: 同步样本
+    }
+    MPEG4Writer --> Track : 包含
 ```
 
-The `ListTableEntries` template class (line 197) provides efficient storage for the
-sample tables:
+`ListTableEntries` 模板类（第 197 行）为样本表提供了高效的存储：
 
 ```cpp
-// frameworks/av/media/libstagefright/MPEG4Writer.cpp, line 367
-ListTableEntries<uint32_t, 1> *mStszTableEntries;  // sample sizes
-ListTableEntries<off64_t, 1> *mCo64TableEntries;   // chunk offsets
-ListTableEntries<uint32_t, 3> *mStscTableEntries;   // sample-to-chunk
-ListTableEntries<uint32_t, 1> *mStssTableEntries;   // sync samples
-ListTableEntries<uint32_t, 2> *mSttsTableEntries;   // time-to-sample
-ListTableEntries<uint32_t, 2> *mCttsTableEntries;   // composition time
-ListTableEntries<uint32_t, 3> *mElstTableEntries;   // edit list
+template <int N> // N = 1, 2, or 3 (每个条目的值数量)
+class ListTableEntries {
+    struct element { ... };
+    List<element> mElements;    // 块链表
+    size_t mElementCapacity;    // 每个元素的条目数
+};
 ```
 
-The template parameter (1, 2, or 3) indicates the number of values per entry. For
-example, `mStscTableEntries` has 3 values per entry (first_chunk, samples_per_chunk,
-sample_description_index), matching the MP4 specification for the `stsc` box.
+模板参数（1、2 或 3）表示每个条目的值数量。例如，`mStscTableEntries` 每个条目有 3 个值（first_chunk、samples_per_chunk、sample_description_index），这与 MP4 规范中 `stsc` 盒的定义相匹配。
 
-The `ListTableEntries` implementation uses a chunked linked list to handle potentially
-millions of entries efficiently:
+`ListTableEntries` 的实现使用分块链表来高效处理可能数百万的条目：
 
 ```cpp
-// frameworks/av/media/libstagefright/MPEG4Writer.cpp, line 278
-void add(const TYPE& value) {
-    CHECK_LT(mNumValuesInCurrEntry, mElementCapacity);
-    uint32_t nEntries = mTotalNumTableEntries % mElementCapacity;
-    uint32_t nValues  = mNumValuesInCurrEntry % ENTRY_SIZE;
-    if (nEntries == 0 && nValues == 0) {
-        mCurrTableEntriesElement = new TYPE[ENTRY_SIZE * mElementCapacity];
-        CHECK(mCurrTableEntriesElement != NULL);
-        mTableEntryList.push_back(mCurrTableEntriesElement);
+template <int N>
+void ListTableEntries<N>::add(uint32_t *vals) {
+    // 如果当前块已满，则分配一个新块
+    if (mCurrentElement->numEntries >= mElementCapacity) {
+        mElements.push_back(new element());
+        mCurrentElement = --mElements.end();
     }
-    uint32_t pos = nEntries * ENTRY_SIZE + nValues;
-    mCurrTableEntriesElement[pos] = value;
-    ++mNumValuesInCurrEntry;
-    if ((mNumValuesInCurrEntry % ENTRY_SIZE) == 0) {
-        ++mTotalNumTableEntries;
-        mNumValuesInCurrEntry = 0;
-    }
+    // 将值复制到当前块
+    memcpy(mCurrentElement->entries + 
+           mCurrentElement->numEntries * N, vals, N * sizeof(uint32_t));
+    mCurrentElement->numEntries++;
 }
 ```
 
-This design allocates memory in chunks (`mElementCapacity` entries at a time), avoiding
-the overhead of individual per-sample allocations for videos that may contain millions
-of frames.
+这种设计以块（每个 `mElementCapacity` 个条目）为单位分配内存，避免了为可能包含数百万帧的视频逐样本分配内存所带来的开销。
 
 ---
+## 16.9 动手试试
 
-## 16.9 Try It
+### 16.9.1 检查可用编解码器（Codec）
 
-### 16.9.1 Inspect Available Codecs
-
-Use `dumpsys` to list all registered codecs on a device:
+使用 `dumpsys` 列出设备上所有已注册的编解码器：
 
 ```bash
 # List all codecs with their capabilities
@@ -4200,8 +3443,8 @@ adb shell dumpsys media.player
 #   owner, HAL name, rank, supported profiles/levels, color formats
 ```
 
-The dump output categorizes codecs by media type. For example, under
-`Media type 'video/avc'`, you will see entries like:
+dump 输出会按媒体类型（media type）对编解码器进行分类。例如，在
+`Media type 'video/avc'` 下，你会看到类似这样的条目：
 
 ```
   Decoder "c2.android.avc.decoder" supports
@@ -4212,12 +3455,12 @@ The dump output categorizes codecs by media type. For example, under
     rank: 512
 ```
 
-The rank value determines codec priority: lower rank means higher priority. Hardware
-codecs typically have rank 0-256, while software codecs have rank 512+.
+rank 值决定了编解码器的优先级：rank 值越低优先级越高。硬件编解码器
+的 rank 通常为 0-256，而软件编解码器的 rank 为 512 以上。
 
-### 16.9.2 Trace a Video Decode Session
+### 16.9.2 跟踪视频解码会话
 
-Use systrace/perfetto to capture a video decode trace:
+使用 systrace/perfetto 捕获视频解码的 trace：
 
 ```bash
 # Capture a trace with video tag enabled
@@ -4247,31 +3490,31 @@ duration_ms: 10000
 EOF
 ```
 
-In the trace, look for:
+在 trace 中，寻找以下内容：
 
-- `MediaCodec::Init#native` -- codec allocation
-- `MediaCodec::configure#native` -- codec configuration
-- `MediaCodec::start#native` -- codec start
-- `CCodec` / `ACodec` spans showing HAL interaction
-- Buffer queue events showing frame flow to SurfaceFlinger
+- `MediaCodec::Init#native` —— 编解码器分配
+- `MediaCodec::configure#native` —— 编解码器配置
+- `MediaCodec::start#native` —— 编解码器启动
+- `CCodec` / `ACodec` 跨度（spans），显示 HAL 交互
+- 缓冲区队列（Buffer queue）事件，显示帧流向 SurfaceFlinger
 
-### 16.9.3 Monitor Codec Resource Usage
+### 16.9.3 监控编解码器资源使用情况
 
-The ResourceManagerService can be queried for current resource usage:
+可以查询 ResourceManagerService 以获取当前资源使用情况：
 
 ```bash
 # Show current codec resource allocation
 adb shell dumpsys media.resource_manager
 ```
 
-This shows:
+这会显示：
 
-- All active codec instances grouped by process
-- Resource type (secure/non-secure, HW/SW, video/audio)
-- Process priority (OOM adjustment score)
-- Whether any clients are marked for pending removal
+- 按进程分组的所有活跃编解码器实例
+- 资源类型（secure/non-secure、HW/SW、video/audio）
+- 进程优先级（OOM 调整分数）
+- 是否有任何客户端被标记为待移除
 
-### 16.9.4 Inspect Camera Service State
+### 16.9.4 检查相机服务状态
 
 ```bash
 # Full camera service dump
@@ -4286,7 +3529,7 @@ adb shell dumpsys media.camera
 # - Sensor privacy state
 ```
 
-### 16.9.5 Examine Media Extractor Plugins
+### 16.9.5 检查媒体提取器插件
 
 ```bash
 # List loaded extractor plugins
@@ -4296,9 +3539,9 @@ adb shell dumpsys media.extractor
 # their supported formats, and version information.
 ```
 
-### 16.9.6 Query VideoCapabilities from Code
+### 16.9.6 从代码查询 VideoCapabilities
 
-The following code snippet demonstrates querying video capabilities:
+以下代码片段演示了如何查询视频功能：
 
 ```java
 // Java API to query codec capabilities
@@ -4334,9 +3577,9 @@ for (MediaCodecInfo info : codecList.getCodecInfos()) {
 }
 ```
 
-### 16.9.7 Build and Run a Codec2 Test
+### 16.9.7 构建并运行 Codec2 测试
 
-The Codec2 framework includes a command-line codec tool:
+Codec2 框架包含一个命令行编解码器工具：
 
 ```bash
 # Build the codec2 command-line tool
@@ -4347,7 +3590,7 @@ mm
 # It can be used to test codec functionality directly from the command line
 ```
 
-### 16.9.8 Examine Codec HAL Services
+### 16.9.8 检查编解码器 HAL 服务
 
 ```bash
 # List running Codec2 HAL services
@@ -4358,13 +3601,13 @@ adb shell lshal | grep c2
 # android.hardware.media.c2@1.0::IComponentStore/default
 ```
 
-The "software" store provides Google's software codecs, while "default" is typically the
-vendor's hardware codec store.
+“software”存储提供 Google 的软件编解码器，而“default”通常是
+供应商的硬件编解码器存储。
 
-### 16.9.9 Trigger Codec Reclamation
+### 16.9.9 触发编解码器回收
 
-To observe the resource reclamation mechanism, start multiple video decode sessions
-from different apps and observe the logs:
+要观察资源回收机制，请从不同的应用启动多个视频解码会话，
+并观察日志：
 
 ```bash
 # Filter for resource manager logs
@@ -4375,9 +3618,9 @@ adb logcat -s ResourceManagerService MediaCodec
 # MediaCodec: reclaim(...) <component_name>
 ```
 
-### 16.9.10 Read a MediaCodec Metrics Report
+### 16.9.10 读取 MediaCodec 指标报告
 
-After playing a video, extract the codec metrics:
+播放视频后，提取编解码器指标：
 
 ```bash
 # Dump MediaMetrics
@@ -4393,51 +3636,49 @@ adb shell dumpsys media.metrics
 # - android.media.mediacodec.judder-count: <judder events>
 ```
 
-### 16.9.11 Debugging Tips: Common Issues and Solutions
+### 16.9.11 调试技巧：常见问题与解决方案
 
-### Issue: Codec Allocation Fails
+### 问题：编解码器分配失败
 
-**Symptom**: `MediaCodec.configure()` returns `-12` (`NO_MEMORY`).
+**现象**：`MediaCodec.configure()` 返回 `-12` (`NO_MEMORY`)。
 
-**Diagnosis**:
+**诊断**：
 ```bash
 adb shell dumpsys media.resource_manager
 # Check how many codecs are in use
 # Look for processes with lower priority that could be reclaimed
 ```
 
-**Root cause**: All hardware codec instances are in use. The ResourceManager could
-not find a lower-priority session to reclaim.
+**根本原因**：所有硬件编解码器实例都在使用中。ResourceManager 找不到
+可以回收的低优先级会话。
 
-**Solution**: Release unused codec instances, or use software codecs as fallback.
+**解决方案**：释放未使用的编解码器实例，或回退使用软件编解码器。
 
-### Issue: Video Playback Shows Green Frames
+### 问题：视频播放显示绿帧
 
-**Symptom**: First few frames of video show as solid green or corrupted.
+**现象**：视频的前几帧显示为纯绿色或损坏。
 
-**Diagnosis**: The decoder has not yet received SPS/PPS (for H.264) or VPS/SPS/PPS
-(for HEVC). Check that codec-specific data is queued with `BUFFER_FLAG_CODEC_CONFIG`
-before video data.
+**诊断**：解码器尚未接收到 SPS/PPS（对于 H.264）或 VPS/SPS/PPS
+（对于 HEVC）。检查编解码器特定数据是否在视频数据之前通过 `BUFFER_FLAG_CODEC_CONFIG` 入队。
 
-### Issue: Audio-Video Sync Drift
+### 问题：音视频同步漂移
 
-**Symptom**: Audio and video gradually desynchronize during playback.
+**现象**：播放过程中音频和视频逐渐不同步。
 
-**Diagnosis**:
+**诊断**：
 ```bash
 adb logcat -s NuPlayerRenderer
 # Look for "too late" or "dropped" frame messages
 # Check audio clock vs video presentation timestamps
 ```
 
-**Root cause**: The video decoder is not keeping up with real-time, causing frames
-to be dropped. This can happen when software decoding high-resolution content.
+**根本原因**：视频解码器无法实时跟上，导致帧被丢弃。在用软件解码高分辨率内容时可能发生。
 
-### Issue: Camera Preview Freezes
+### 问题：相机预览冻结
 
-**Symptom**: Camera preview stops updating but the app does not report an error.
+**现象**：相机预览停止更新，但应用未报告错误。
 
-**Diagnosis**:
+**诊断**：
 ```bash
 adb shell dumpsys media.camera
 # Check active client connections
@@ -4445,27 +3686,25 @@ adb shell dumpsys media.camera
 # Check "in-flight request" count
 ```
 
-**Root cause**: The Camera HAL may have stopped producing frames due to an internal
-error. Check for HAL crash logs with `adb logcat -s CameraHal`.
+**根本原因**：相机 HAL 可能由于内部错误停止生成帧。使用 `adb logcat -s CameraHal` 检查 HAL 崩溃日志。
 
-### Issue: Media Extractor Returns ERROR_UNSUPPORTED
+### 问题：Media Extractor 返回 ERROR_UNSUPPORTED
 
-**Symptom**: Cannot play a specific media file.
+**现象**：无法播放特定的媒体文件。
 
-**Diagnosis**:
+**诊断**：
 ```bash
 adb shell dumpsys media.extractor
 # Check which extractors are loaded
 # Try: adb shell am start -a android.intent.action.VIEW -d file:///path/to/file.mp4
 ```
 
-**Root cause**: No extractor plugin recognized the file format. The file may be
-corrupted, use an unsupported container format, or have an unsupported codec within
-a supported container.
+**根本原因**：没有提取器插件能够识别该文件格式。该文件可能已损坏，
+使用了不支持的容器格式，或者在支持的容器中包含了不支持的编解码器。
 
-### 16.9.12 Performance Profiling with Perfetto
+### 16.9.12 使用 Perfetto 进行性能分析
 
-For detailed media performance analysis, use Perfetto with the following configuration:
+要进行详细的媒体性能分析，使用以下配置的 Perfetto：
 
 ```protobuf
 # media_trace_config.pbtx
@@ -4498,24 +3737,23 @@ data_sources: {
 duration_ms: 30000
 ```
 
-In the resulting trace, key spans to look for:
+在生成的 trace 中，要寻找的关键跨度如下：
 
-| Span | Component | Indicates |
+| 跨度（Span） | 组件（Component） | 指示 |
 |---|---|---|
-| `MediaCodec::configure#native` | MediaCodec | Configuration time |
-| `MediaCodec::start#native` | MediaCodec | Start latency |
-| `MediaCodec::queueInputBuffer#native` | MediaCodec | Input queue time |
-| `MediaCodec::dequeueOutputBuffer#native` | MediaCodec | Output dequeue time |
-| `CCodec::onWorkDone` | CCodec | HAL processing complete |
-| `queueBuffer` | SurfaceFlinger | Frame submitted to compositor |
-| `onMessageReceived` | NuPlayer | Player message processing |
+| `MediaCodec::configure#native` | MediaCodec | 配置时间 |
+| `MediaCodec::start#native` | MediaCodec | 启动延迟 |
+| `MediaCodec::queueInputBuffer#native` | MediaCodec | 输入队列时间 |
+| `MediaCodec::dequeueOutputBuffer#native` | MediaCodec | 输出出队时间 |
+| `CCodec::onWorkDone` | CCodec | HAL 处理完成 |
+| `queueBuffer` | SurfaceFlinger | 帧提交到合成器 |
+| `onMessageReceived` | NuPlayer | 播放器消息处理 |
 
-### 16.9.13 Understanding Freeze and Judder Metrics
+### 16.9.13 理解冻结与抖动指标
 
-MediaCodec tracks two types of playback quality issues:
+MediaCodec 跟踪两种播放质量问题：
 
-**Freeze**: A period where no new frames are rendered. Freezes appear as visible
-pauses in playback.
+**冻结（Freeze）**：一段时间内没有新帧被渲染。冻结表现为播放中的明显暂停。
 
 ```
 freeze-count        - Total number of freeze events
@@ -4525,8 +3763,7 @@ freeze-duration-ms-avg  - Average freeze duration
 freeze-duration-ms-max  - Longest freeze
 ```
 
-**Judder**: Uneven frame spacing that causes visible stutter even when no frames
-are dropped.
+**抖动（Judder）**：即使没有丢帧，帧间隔不均匀也会导致可见的卡顿。
 
 ```
 judder-count        - Total number of judder events
@@ -4536,13 +3773,12 @@ judder-score-avg    - Average judder severity
 judder-score-max    - Worst judder event
 ```
 
-Freeze is typically caused by decoder stalls (slow hardware, resource contention),
-while judder is typically caused by frame rate mismatches (e.g., 24fps content on
-a 60Hz display causes a 3:2 pulldown pattern that produces uneven frame spacing).
+冻结通常由解码器停滞（硬件速度慢、资源竞争）引起，而抖动通常由帧率不匹配引起
+（例如，在 60Hz 显示器上显示 24fps 内容会产生 3:2 pulldown 模式，导致帧间隔不均匀）。
 
-### 16.9.14 Codec ID Generation and Tracking
+### 16.9.14 编解码器 ID 生成与跟踪
 
-Each MediaCodec instance receives a globally unique 64-bit ID:
+每个 MediaCodec 实例都会获得一个全局唯一的 64 位 ID：
 
 ```cpp
 // frameworks/av/media/libstagefright/MediaCodec.cpp, line 1521
@@ -4559,15 +3795,15 @@ static uint64_t GenerateCodecId() {
 }
 ```
 
-The ID is composed of a random 32-bit prefix (unique per process) and an atomic
-32-bit sequence number (unique per codec instance within the process). This enables
-correlation of logs, metrics, and resource manager entries across the system.
+该 ID 由一个随机的 32 位前缀（每个进程唯一）和一个原子的
+32 位序列号（进程内每个编解码器实例唯一）组成。这使得
+日志、指标和资源管理器条目的跨系统关联成为可能。
 
 ---
 
-### Key Source Files Reference
+### 关键源文件参考
 
-| File | Path | Lines |
+| 文件 | 路径 | 行数 |
 |---|---|---|
 | MediaCodec.cpp | `frameworks/av/media/libstagefright/MediaCodec.cpp` | 8,234 |
 | ACodec.cpp | `frameworks/av/media/libstagefright/ACodec.cpp` | 9,459 |
@@ -4585,33 +3821,18 @@ correlation of logs, metrics, and resource manager entries across the system.
 | MediaProfiles.cpp | `frameworks/av/media/libmedia/MediaProfiles.cpp` | 1,512 |
 
 ---
+## 概要
 
-## Summary
+Android 的媒体与视频管道（media and video pipeline）采用分层架构，横跨五个主要子系统，核心 C++ 代码总计约 50,000 行：
 
-Android's media and video pipeline is a layered architecture spanning roughly 50,000
-lines of core C++ code across five major subsystems:
+1. **MediaCodec**（8,234 行）提供了核心状态机和 API 接口层，具备复杂的资源管理、指标采集和重试逻辑。
 
-1. **MediaCodec** (8,234 lines) provides the central state machine and API surface,
-   with sophisticated resource management, metrics collection, and retry logic.
+2. **ACodec**（9,459 行）桥接至传统 OMX 编解码器，而 **CCodec**（3,849 行）桥接至现代化的 Codec2 框架，该框架拥有类型化参数系统、基于工作的处理模型，并支持超过 23 个软件编解码器族。
 
-2. **ACodec** (9,459 lines) bridges to legacy OMX codecs, while **CCodec** (3,849
-   lines) bridges to the modern Codec2 framework with its typed parameter system,
-   work-based processing model, and 23+ software codec families.
+3. **MediaPlayerService**（3,111 行）与 **NuPlayer**（3,265+ 行）协同编排从提取（extraction）到解码，再到音画同步渲染的完整播放管线。
 
-3. **MediaPlayerService** (3,111 lines) and **NuPlayer** (3,265+ lines) orchestrate
-   the complete playback pipeline from extraction through decoding to synchronized
-   audio/video rendering.
+4. **CameraService**（7,019 行）管理摄像头硬件访问，具备完善的安全模型、多摄像头支持，并同时提供 API1（传统）与 API2（现代化）两种客户端通路。
 
-4. **CameraService** (7,019 lines) manages camera hardware access with a
-   comprehensive security model, multi-camera support, and both API1 (legacy) and
-   API2 (modern) client paths.
+5. **Media Extractors** 提供容器解析能力并实现安全隔离（运行在独立进程中），而 **VideoCapabilities**（1,966 行）与 **MediaProfiles**（1,512 行）则负责描述硬件的具体能力。
 
-5. **Media Extractors** provide container parsing with security isolation (running in
-   a separate process), while **VideoCapabilities** (1,966 lines) and
-   **MediaProfiles** (1,512 lines) describe what the hardware can do.
-
-The evolution from OMX to Codec2 represents the most significant architectural shift
-in Android media in the past decade, bringing type safety, better buffer management,
-and improved vendor extensibility. Meanwhile, the media pipeline continues to grow
-with new codec support (AV1, IAMF, APV), HDR formats (HDR10+, Dolby Vision), and
-professional video features.
+从 OMX 到 Codec2 的演进是过去十年间 Android 媒体领域最重大的架构变迁，带来了类型安全、更优的缓冲区管理以及更强的厂商扩展性。与此同时，媒体管线持续增长，不断加入新的编解码支持（AV1、IAMF、APV）、HDR 格式（HDR10+、Dolby Vision）以及专业影像特性。

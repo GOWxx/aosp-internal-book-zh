@@ -1,27 +1,11 @@
-# Chapter 62: Device Form Factors
+# 第 62 章：设备形态（Device Form Factors）
 
-Android is not a single-device operating system. The same platform that powers phones also drives
-car dashboards, living-room televisions, wrist-worn wearables, and -- increasingly -- head-worn
-XR devices. Each form factor imposes radically different constraints -- an instrument cluster must
-never crash, a TV must respond to a D-pad, a watch must survive on a tiny battery for days -- yet
-all of them share the core Android framework. This chapter dissects how AOSP adapts itself to its
-most divergent device form factors: Android Automotive OS (AAOS), Android TV, Wear OS, and the
-emerging Android XR surface. It then turns to the **Software Defined Vehicle (SDV)** platform that
-arrives in Android 17 -- a separate, vehicle-spanning stack that runs a headless "Core" VM of
-vehicle service bundles beside AAOS, with its own middleware, SOME/IP transport, and gateway into
-the AAOS image. We will trace each vertical from the HAL layer through system services, window
-management, specialized UI shells, and the SDV service fabric, quoting real source code and
-referencing actual file paths throughout.
+Android 并非单设备操作系统。支撑手机的同一平台也驱动着汽车仪表盘、客厅电视、腕部可穿戴设备，以及日益兴起的头戴式 XR 设备。每种形态都施加了截然不同的约束——仪表集群绝不能崩溃，电视必须响应 D-pad，手表必须靠微小电池续航数天——然而它们都共享核心 Android 框架。本章剖析 AOSP 如何适配其最迥异的设备形态：Android Automotive OS (AAOS)、Android TV、Wear OS 以及新兴的 Android XR 表面。随后转向 Android 17 中引入的**软件定义车辆（Software Defined Vehicle, SDV）**平台——这是一个独立、跨车辆的技术栈，在 AAOS 之外运行一个无头的「Core」虚拟机，承载车辆服务包，拥有自己的中间件、SOME/IP 传输以及与 AAOS 映像的网关。我们将从 HAL 层开始，通过系统服务、窗口管理、专用 UI 外壳以及 SDV 服务结构追踪每个垂直领域，全程引用真实源代码并参考实际文件路径。
 
 ---
+## 62.1 汽车（AAOS）
 
-## 62.1 Automotive (AAOS)
-
-Android Automotive OS is the most architecturally ambitious form-factor adaptation in AOSP. Unlike
-Android Auto (a phone-projection protocol), AAOS runs as the primary head-unit operating system.
-It controls HVAC, reads vehicle telemetry, manages multiple displays for driver and passengers,
-handles power states tied to ignition, and enforces driver-distraction restrictions. The core
-automotive code lives under:
+Android Automotive OS 是 AOSP 中架构层面最具野心的形态适配。与 Android Auto（一种手机投射协议）不同，AAOS 作为主要的车载单元操作系统运行。它控制暖通空调（HVAC）、读取车辆遥测数据、管理面向驾驶员和乘客的多个显示屏、处理与点火相关联的电源状态，并强制执行驾驶员分心限制。核心汽车代码位于：
 
 ```
 packages/services/Car/           -- CarService and all car-specific system services
@@ -29,10 +13,9 @@ packages/apps/Car/               -- Car launcher, SystemUI, Settings, Cluster
 hardware/interfaces/automotive/  -- Vehicle HAL, EVS, audio control, CAN
 ```
 
-### 62.1.1 CarService: The Central Automotive Daemon
+### 62.1.1 CarService：中央汽车守护进程
 
-CarService is a persistent Android service that bootstraps all car-specific subsystems. Its
-lifecycle begins in `CarServiceImpl`, which is the actual `Service` subclass:
+CarService 是一个持久的 Android 服务，负责引导所有汽车特定子系统。其生命周期始于 `CarServiceImpl`，它是实际的 `Service` 子类：
 
 ```java
 // packages/services/Car/service/src/com/android/car/CarServiceImpl.java
@@ -64,12 +47,9 @@ public class CarServiceImpl extends ProxiedService {
 }
 ```
 
-The key pattern: `CarServiceImpl` creates a `VehicleStub` (the connection to the Vehicle HAL),
-then constructs `ICarImpl`, which is the actual `ICar.Stub` binder service that clients connect
-to. The `car_service` name is published to ServiceManager, making it globally accessible.
+关键模式：`CarServiceImpl` 创建一个 `VehicleStub`（连接到车辆 HAL），然后构造 `ICarImpl`，这是客户端连接的 `ICar.Stub` Binder 服务。`car_service` 名称发布到 ServiceManager，使其全局可访问。
 
-`ICarImpl` is where every individual car subsystem is instantiated. The constructor uses a
-`CarServiceCreator` helper that manages dependency injection and tracing:
+`ICarImpl` 是每个独立汽车子系统实例化的地方。构造函数使用 `CarServiceCreator` 辅助类来管理依赖注入和跟踪：
 
 ```java
 // packages/services/Car/service/src/com/android/car/ICarImpl.java
@@ -99,10 +79,7 @@ public class ICarImpl extends ICar.Stub {
 }
 ```
 
-The initialization ordering is critical. The HAL must be up before property services, which must
-be up before driving-state services, which must be up before UX-restrictions. The
-`CarServiceCreator.createService()` method ensures each service is added to a global list in
-construction order:
+初始化顺序至关重要。HAL 必须在属性服务之前启动，属性服务必须在驾驶状态服务之前启动，而驾驶状态服务则必须在 UX 限制之前启动。`CarServiceCreator.createService()` 方法确保每个服务按构造顺序添加到全局列表中：
 
 ```java
 // packages/services/Car/service/src/com/android/car/ICarImpl.java
@@ -131,7 +108,7 @@ private ICarImpl(Builder builder) {
 }
 ```
 
-The following diagram shows the overall CarService architecture:
+下图展示了 CarService 的整体架构：
 
 ```mermaid
 graph TB
@@ -208,14 +185,11 @@ graph TB
     CAS --> AC_HAL
 ```
 
-### 62.1.2 The Vehicle HAL
+### 62.1.2 车辆 HAL
 
-The Vehicle HAL is the boundary between Android and the vehicle's electronic control units (ECUs).
-It defines a property-based abstraction: every piece of vehicle data (speed, gear, HVAC
-temperature, door lock status) is exposed as a `VehicleProperty` with a property ID, area ID,
-value type, and change mode.
+车辆 HAL 是 Android 与车辆电子控制单元（ECU）之间的边界。它定义了一个基于属性的抽象：每一条车辆数据（速度、档位、HVAC 温度、门锁状态）都作为 `VehicleProperty` 公开，包含属性 ID、区域 ID、值类型和变更模式。
 
-The AIDL interface is defined at:
+AIDL 接口定义在：
 `hardware/interfaces/automotive/vehicle/aidl/android/hardware/automotive/vehicle/IVehicle.aidl`
 
 ```
@@ -241,23 +215,17 @@ interface IVehicle {
 }
 ```
 
-Key design decisions in the Vehicle HAL:
+车辆 HAL 中的关键设计决策：
 
-1. **Asynchronous operations**: `getValues()` and `setValues()` use callbacks, not blocking
-   returns. This prevents the car service from stalling on slow ECU communication.
+1. **异步操作**：`getValues()` 和 `setValues()` 使用回调而非阻塞返回。这防止了 CarService 因 ECU 通信缓慢而停滞。
 
-2. **Shared memory for large payloads**: The `returnSharedMemory` mechanism allows efficient
-   transfer of bulk sensor data without repeated binder parceling.
+2. **大负载的共享内存**：`returnSharedMemory` 机制允许高效传输批量传感器数据，无需重复的 Binder 打包（parceling）。
 
-3. **Property change modes**: Properties are either `STATIC` (never change, like VIN number),
-   `ON_CHANGE` (event-driven, like door state), or `CONTINUOUS` (polled, like vehicle speed).
+3. **属性变更模式**：属性可以是 `STATIC`（永不变化，如 VIN 号）、`ON_CHANGE`（事件驱动，如车门状态）或 `CONTINUOUS`（轮询，如车速）。
 
-4. **Area IDs**: Properties can be scoped to vehicle areas. HVAC temperature might have
-   different area IDs for driver-side and passenger-side. Seat-related properties use
-   `VehicleAreaSeat` bit masks.
+4. **区域 ID**：属性可以限定到车辆区域。HVAC 温度可能对驾驶员侧和乘客侧有不同的区域 ID。座椅相关属性使用 `VehicleAreaSeat` 位掩码。
 
-On the Java side, `VehicleHal` dispatches incoming property events to specialized
-`HalServiceBase` implementations:
+在 Java 端，`VehicleHal` 将传入的属性事件分派给专门的 `HalServiceBase` 实现：
 
 ```java
 // packages/services/Car/service/src/com/android/car/hal/VehicleHal.java
@@ -276,12 +244,9 @@ public class VehicleHal implements VehicleHalCallback, CarSystemService {
 }
 ```
 
-Each `HalServiceBase` is responsible for subscribing to the VHAL properties it cares about,
-converting raw `HalPropValue` events into higher-level data, and routing that data to the
-corresponding `Car*Service`.
+每个 `HalServiceBase` 负责订阅它关心的 VHAL 属性，将原始的 `HalPropValue` 事件转换为更高级别的数据，并将该数据路由到相应的 `Car*Service`。
 
-The event dispatch mechanism uses specialized `DispatchList` classes that route events
-to the correct `HalServiceBase` on its dedicated executor:
+事件分派机制使用专门的 `DispatchList` 类，将事件路由到其专用执行器上的正确 `HalServiceBase`：
 
 ```java
 // packages/services/Car/service/src/com/android/car/hal/VehicleHal.java
@@ -315,8 +280,7 @@ private final class PropertySetErrorDispatchList extends
 }
 ```
 
-The subscription system tracks rates and variable update rate (VUR) settings per
-property-area pair:
+订阅系统跟踪每个属性-区域对的速率和可变更新速率（VUR）设置：
 
 ```java
 // packages/services/Car/service/src/com/android/car/hal/VehicleHal.java
@@ -339,12 +303,9 @@ property-area pair:
 }
 ```
 
-Variable Update Rate (VUR) is an important optimization: when enabled, the VHAL only delivers
-events when the property value actually changes by more than the specified resolution, even if
-the polling rate would trigger more frequent deliveries. This reduces CPU and binder overhead
-for high-frequency properties like vehicle speed.
+可变更新速率（VUR）是一项重要优化：启用后，VHAL 仅在属性值实际变化超过指定分辨率时才传递事件，即使轮询频率本应触发更频繁的传递。这降低了车速等高频率属性的 CPU 和 Binder 开销。
 
-The `VehicleStub` abstraction supports both AIDL and legacy HIDL interfaces:
+`VehicleStub` 抽象同时支持 AIDL 和遗留的 HIDL 接口：
 
 ```java
 // packages/services/Car/service/src/com/android/car/VehicleStub.java
@@ -362,8 +323,7 @@ public abstract class VehicleStub {
 }
 ```
 
-The concrete implementations `AidlVehicleStub` and `HidlVehicleStub` handle protocol-specific
-details. A `FakeVehicleStub` (`SimulationVehicleStub`) exists for testing without real hardware.
+具体实现 `AidlVehicleStub` 和 `HidlVehicleStub` 处理协议特定的细节。存在用于测试的 `FakeVehicleStub`（`SimulationVehicleStub`），无需真实硬件。
 
 ```mermaid
 graph LR
@@ -389,10 +349,9 @@ graph LR
     VP --> AT
 ```
 
-### 62.1.3 Car Property System
+### 62.1.3 车辆属性系统
 
-The car property system is the primary interface for applications to read and write vehicle data.
-`CarPropertyService` exposes properties to apps through `CarPropertyManager`:
+车辆属性系统是应用程序读取和写入车辆数据的主要接口。`CarPropertyService` 通过 `CarPropertyManager` 向应用公开属性：
 
 ```java
 // packages/services/Car/service/src/com/android/car/CarPropertyService.java
@@ -406,7 +365,7 @@ mCarPropertyService = carServiceCreator.createService(
                 .build());
 ```
 
-The property flow from app to hardware:
+从应用到硬件的属性流程：
 
 ```mermaid
 sequenceDiagram
@@ -435,8 +394,7 @@ sequenceDiagram
     CPM-->>App: CarPropertyValue<Float>
 ```
 
-For subscription-based access (event-driven properties like speed or gear), apps register
-callbacks that fire when the HAL pushes new values:
+对于基于订阅的访问（事件驱动属性，如速度或档位），应用注册回调，当 HAL 推送新值时触发：
 
 ```mermaid
 sequenceDiagram
@@ -461,11 +419,9 @@ sequenceDiagram
     CPM-->>App: onChangeEvent(CarPropertyValue)
 ```
 
-### 62.1.4 Occupant Zones
+### 62.1.4 乘员区域
 
-Multi-zone vehicles have separate displays and user sessions for different seating positions.
-`CarOccupantZoneService` manages the mapping between physical seat positions, displays, Android
-users, and input devices.
+多区域车辆具有针对不同座位位置的独立显示屏和用户会话。`CarOccupantZoneService` 管理物理座位位置、显示屏、Android 用户和输入设备之间的映射。
 
 ```java
 // packages/services/Car/service/src/com/android/car/CarOccupantZoneService.java
@@ -502,16 +458,13 @@ public final class CarOccupantZoneService extends ICarOccupantZone.Stub
 }
 ```
 
-The occupant zone model has several key concepts:
+乘员区域模型有几个关键概念：
 
-- **OccupantZoneInfo**: Represents a physical seating position (driver, front passenger, rear
-  left, rear right, etc.), each identified by a unique zone ID.
+- **OccupantZoneInfo**：表示物理座位位置（驾驶员、前排乘客、后排左侧、后排右侧等），每个位置由唯一的区域 ID 标识。
 
-- **DisplayConfig**: Maps a display type (main, instrument cluster, HUD) to an occupant zone and
-  specifies what input types that display supports.
+- **DisplayConfig**：将显示类型（主屏、仪表盘、HUD）映射到乘员区域，并指定该显示屏支持哪些输入类型。
 
-- **OccupantConfig**: The runtime state linking a zone to an Android user ID, a set of displays,
-  and an audio zone.
+- **OccupantConfig**：运行时状态，将区域与 Android 用户 ID、一组显示屏和音频区域关联起来。
 
 ```mermaid
 graph TB
@@ -553,8 +506,7 @@ graph TB
     Z2 --> A2
 ```
 
-The service listens for display changes and user lifecycle events to dynamically reconfigure
-zones:
+该服务监听显示屏变化和用户生命周期事件，以动态重新配置区域：
 
 ```java
 // packages/services/Car/service/src/com/android/car/CarOccupantZoneService.java
@@ -585,10 +537,9 @@ final DisplayManager.DisplayListener mDisplayListener =
         };
 ```
 
-When a display is hotplugged (a rear-seat entertainment screen is connected, for example), the
-service re-evaluates the zone-to-display mapping and notifies all registered callbacks.
+当显示屏被热插拔（例如，连接了后排娱乐屏幕）时，服务重新评估区域到显示屏的映射，并通知所有注册的回调。
 
-The `init()` method shows the full initialization sequence:
+`init()` 方法展示了完整的初始化序列：
 
 ```java
 // packages/services/Car/service/src/com/android/car/CarOccupantZoneService.java
@@ -624,22 +575,13 @@ public void init() {
 }
 ```
 
-The occupant zone configuration is read from the RRO config resource
-`config_occupant_zones`. If this resource is empty, the service automatically creates a
-single driver zone. The configuration specifies seat positions, display types, and input
-support for each zone.
+乘员区域配置从 RRO 配置资源 `config_occupant_zones` 读取。如果此资源为空，服务会自动创建单个驾驶员区域。配置指定每个区域的座位位置、显示类型和输入支持。
 
-The profile user assignment feature (`mEnableProfileUserAssignmentForMultiDisplay`) allows
-different Android user profiles to be assigned to different zones. A child profile might
-be assigned to the rear-seat display while the primary user controls the driver display.
-This requires both the `enableProfileUserAssignmentForMultiDisplay` config boolean and the
-`FEATURE_MANAGED_USERS` system feature.
+配置文件用户分配功能（`mEnableProfileUserAssignmentForMultiDisplay`）允许将不同的 Android 用户配置文件分配给不同的区域。子配置文件可能分配给后排显示屏，而主要用户控制驾驶员显示屏。这需要 `enableProfileUserAssignmentForMultiDisplay` 配置布尔值和 `FEATURE_MANAGED_USERS` 系统功能。
 
-### 62.1.5 Instrument Cluster
+### 62.1.5 仪表盘
 
-The instrument cluster is the display behind the steering wheel. AAOS supports rendering
-navigation, phone-call, and media information on this display. The
-`InstrumentClusterService` binds to a vendor-provided rendering service:
+仪表盘是方向盘后面的显示屏。AAOS 支持在此显示屏上渲染导航、电话和媒体信息。`InstrumentClusterService` 绑定到供应商提供的渲染服务：
 
 ```java
 // packages/services/Car/service/src/com/android/car/cluster/InstrumentClusterService.java
@@ -660,22 +602,19 @@ public class InstrumentClusterService implements CarServiceBase, KeyEventListene
 }
 ```
 
-The newer `ClusterHomeService` provides a more modern approach where the cluster display runs
-a full Android activity (the "Cluster Home" app), and content is rendered via
-`ClusterHalService` communicating cluster state through VHAL properties.
+较新的 `ClusterHomeService` 提供了一种更现代的方法，其中仪表盘显示屏运行完整的 Android 活动（"Cluster Home" 应用），内容通过 `ClusterHalService` 渲染，通过 VHAL 属性传递集群状态。
 
-The sample cluster application lives at:
+示例集群应用位于：
 `packages/apps/Car/Cluster/ClusterOsDouble/`
 
-This ClusterOsDouble acts as a testing app for the Cluster2 framework, handling Cluster VHAL
-properties and performing Cluster OS role functions. It includes:
+此 ClusterOsDouble 作为 Cluster2 框架的测试应用，处理集群 VHAL 属性并执行集群操作系统角色功能。它包括：
 
-- `ClusterOsDoubleActivity` -- Main activity displaying cluster information
-- `NavStateController` -- Handles navigation state display
-- `ClusterViewModel` -- ViewModel for cluster data
-- Sensor integration classes for vehicle telemetry visualization
+- `ClusterOsDoubleActivity` — 显示集群信息的主活动
+- `NavStateController` — 处理导航状态显示
+- `ClusterViewModel` — 集群数据的 ViewModel
+- 用于车辆遥测可视化的传感器集成类
 
-The cluster rendering flow:
+集群渲染流程：
 
 ```mermaid
 sequenceDiagram
@@ -698,13 +637,9 @@ sequenceDiagram
 
 ### 62.1.6 FixedActivityService
 
-In automotive, certain displays must always show specific activities. The driver's instrument
-cluster must always show the cluster UI; a rear-seat entertainment screen might always show a
-media player. `FixedActivityService` guarantees that a designated activity is always in the
-foreground on a given display, re-launching it if it crashes or is covered.
+在汽车领域，某些显示屏必须始终显示特定活动。驾驶员的仪表盘必须始终显示集群 UI；后排娱乐屏幕可能始终显示媒体播放器。`FixedActivityService` 保证指定活动始终在给定显示屏的前台运行，如果崩溃或被覆盖，则重新启动。
 
-The service uses multiple monitoring mechanisms to detect when the fixed activity is no longer
-visible and needs to be relaunched:
+该服务使用多种监控机制来检测固定活动何时不再可见并需要重新启动：
 
 ```java
 // packages/services/Car/service/src/com/android/car/am/FixedActivityService.java
@@ -737,13 +672,9 @@ public final class FixedActivityService implements CarServiceBase {
 }
 ```
 
-The service maintains `RunningActivityInfo` records per display. Every 500ms it rechecks
-whether the expected activity is on top. If the activity has crashed more than 5 times
-consecutively, it backs off. After 2 minutes without a crash, the consecutive-retry counter
-resets.
+该服务维护每个显示屏的 `RunningActivityInfo` 记录。每 500 毫秒重新检查预期活动是否位于顶层。如果活动连续崩溃超过 5 次，则退避。如果没有崩溃持续 2 分钟，则连续重试计数器重置。
 
-The monitoring infrastructure is comprehensive. `FixedActivityService` registers four
-different event sources to detect when intervention is needed:
+监控基础设施非常全面。`FixedActivityService` 注册了四种不同的事件源来检测何时需要干预：
 
 ```java
 // packages/services/Car/service/src/com/android/car/am/FixedActivityService.java
@@ -790,8 +721,7 @@ private final CarPowerManager.CarPowerStateListener mCarPowerStateListener =
 };
 ```
 
-The `mRunningActivities` `SparseArray` maps display IDs to their `RunningActivityInfo`. The
-default capacity is 1, optimized for the common case of a single instrument cluster:
+`mRunningActivities` `SparseArray` 将显示 ID 映射到其 `RunningActivityInfo`。默认容量为 1，针对单个仪表盘的常见情况进行了优化：
 
 ```java
 // key: displayId
@@ -800,10 +730,7 @@ private final SparseArray<RunningActivityInfo> mRunningActivities =
         new SparseArray<>(/* capacity= */ 1); // default to one cluster only case
 ```
 
-When `launchIfNecessary()` fires, it checks each monitored display, compares the current top
-activity against the expected activity, and calls `startActivity()` if they differ. The
-`activityOptions` Bundle in `RunningActivityInfo` contains the display ID targeting
-information.
+当 `launchIfNecessary()` 触发时，它检查每个受监视的显示屏，将当前顶层活动与预期活动进行比较，如果不同则调用 `startActivity()`。`RunningActivityInfo` 中的 `activityOptions` Bundle 包含显示 ID 定位信息。
 
 ```mermaid
 stateDiagram-v2
@@ -819,9 +746,7 @@ stateDiagram-v2
 
 ### 62.1.7 CarActivityService
 
-`CarActivityService` manages activity placement across multiple displays, handles launch-on-
-display routing, and provides the `CarSystemUIProxy` interface that lets Car SystemUI control
-task organization:
+`CarActivityService` 管理跨多个显示屏的活动放置、处理按显示屏启动路由，并提供 `CarSystemUIProxy` 接口，使 Car SystemUI 能够控制任务组织：
 
 ```java
 // packages/services/Car/service/src/com/android/car/am/CarActivityService.java
@@ -833,13 +758,11 @@ public class CarActivityService extends ICarActivityService.Stub
 }
 ```
 
-This service works closely with `CarPackageManagerService` to enforce which activities are
-allowed on which displays based on driving state and UX restrictions.
+该服务与 `CarPackageManagerService` 紧密配合，根据驾驶状态和 UX 限制来强制哪些活动允许在哪些显示屏上运行。
 
-The `CarActivityService` provides several critical capabilities:
+`CarActivityService` 提供了几个关键能力：
 
-1. **Display-specific activity launching**: When an app targets a specific occupant zone,
-   the service routes the activity to the correct display using `ActivityOptions`:
+1. **特定显示屏的活动启动**：当应用针对特定乘员区域时，服务使用 `ActivityOptions` 将活动路由到正确的显示屏：
 
     ```java
     // Usage pattern for launching on a specific display:
@@ -848,8 +771,7 @@ The `CarActivityService` provides several critical capabilities:
     context.startActivity(intent, options.toBundle());
     ```
 
-2. **SystemUI proxy registration**: Car SystemUI registers itself as a proxy through
-   `ICarSystemUIProxy`, allowing the service to control task presentation:
+2. **SystemUI 代理注册**：Car SystemUI 通过 `ICarSystemUIProxy` 注册自身为代理，允许服务控制任务展示：
 
     ```java
     // packages/services/Car/service/src/com/android/car/am/CarActivityService.java
@@ -857,17 +779,14 @@ The `CarActivityService` provides several critical capabilities:
     // Uses ICarSystemUIProxy and ICarSystemUIProxyCallback
     ```
 
-3. **Blocking activity management**: When a non-distraction-optimized activity attempts
-   to display while driving, the service intercepts and replaces it with a blocking
-   activity that shows a safety message. The display ID is passed via:
+3. **阻止活动管理**：当非免分心优化的活动在驾驶时尝试显示，服务会拦截并用显示安全消息的阻止活动替换它。显示 ID 通过以下方式传递：
 
     ```java
     // From the import:
     // import static android.car.content.pm.CarPackageManager.BLOCKING_INTENT_EXTRA_DISPLAY_ID;
     ```
 
-4. **Task mirroring and movement**: Tasks can be moved between displays (e.g., moving a
-   passenger's navigation session to the driver's display).
+4. **任务镜像和移动**：任务可以在显示屏之间移动（例如，将乘客的导航会话移动到驾驶员的显示屏）。
 
 ```mermaid
 sequenceDiagram
@@ -896,11 +815,9 @@ sequenceDiagram
     end
 ```
 
-### 62.1.8 Car Power Management
+### 62.1.8 车辆电源管理
 
-Automotive power management differs fundamentally from mobile. A car's power state is driven
-by the vehicle's ignition system, not a user pressing a power button. The
-`CarPowerManagementService` manages transitions between power states:
+汽车电源管理与手机完全不同。汽车的电源状态由车辆的点火系统驱动，而不是用户按下电源按钮。`CarPowerManagementService` 管理电源状态之间的转换：
 
 ```java
 // packages/services/Car/service/src/com/android/car/power/CarPowerManagementService.java
@@ -922,7 +839,7 @@ public class CarPowerManagementService extends ICarPower.Stub implements
 }
 ```
 
-The automotive power state machine:
+汽车电源状态机：
 
 ```mermaid
 stateDiagram-v2
@@ -948,9 +865,7 @@ stateDiagram-v2
     end note
 ```
 
-The power policy system controls which hardware components are powered on in each state.
-For example, during deep sleep, displays and audio might be off, but the cellular modem
-stays on for remote access:
+电源策略系统控制每种状态下哪些硬件组件通电。例如，在深度睡眠期间，显示屏和音频可能关闭，但蜂窝调制解调器保持开启以进行远程访问：
 
 ```java
 // packages/services/Car/service/src/com/android/car/power/CarPowerManagementService.java
@@ -961,13 +876,12 @@ private static final String COMPONENT_STATE_MODIFIED = "forcibly_disabled";
 private static final String COMPONENT_STATE_ORIGINAL = "original";
 ```
 
-Power policy definitions interact with the native power policy daemon at:
+电源策略定义与原生电源策略守护进程交互，位置为：
 `android.frameworks.automotive.powerpolicy.internal.ICarPowerPolicySystemNotification`
 
-### 62.1.9 Garage Mode
+### 62.1.9 车库模式
 
-Garage Mode is the period after the driver turns off the ignition but before the vehicle
-fully shuts down. During this window, AAOS performs maintenance tasks:
+车库模式是驾驶员关闭点火开关后但车辆完全关闭之前的时间段。在此窗口期间，AAOS 执行维护任务：
 
 ```java
 // packages/services/Car/service/src/com/android/car/garagemode/GarageModeService.java
@@ -982,8 +896,7 @@ public class GarageModeService implements CarServiceBase {
 }
 ```
 
-The `GarageModeController` is the brain of garage mode, implementing `ICarPowerStateListener`
-to respond to power state transitions:
+`GarageModeController` 是车库模式的大脑，实现 `ICarPowerStateListener` 以响应电源状态转换：
 
 ```java
 // packages/services/Car/service/src/com/android/car/garagemode/GarageModeController.java
@@ -1025,26 +938,17 @@ public class GarageModeController extends ICarPowerStateListener.Stub {
 }
 ```
 
-The critical state transition is `STATE_SHUTDOWN_PREPARE`, which triggers
-`initiateGarageMode()`. When garage mode completes (either all jobs finish or the timeout
-expires), it calls `completeHandlingPowerStateChange()` to signal that the power service
-can proceed with the actual shutdown or suspend.
+关键状态转换是 `STATE_SHUTDOWN_PREPARE`，它触发 `initiateGarageMode()`。当车库模式完成（所有作业完成或超时到期）时，它调用 `completeHandlingPowerStateChange()` 以通知电源服务可以继续实际关闭或挂起。
 
-The controller coordinates with `JobScheduler` to run deferred jobs that have
-the `REQUIRE_DEVICE_IDLE` constraint. OEMs configure the maximum garage mode duration
-through the system property `android.car.garagemodeduration`. The minimum enforced duration
-is 15 minutes, ensuring enough time for critical updates.
+控制器与 `JobScheduler` 协调，以运行具有 `REQUIRE_DEVICE_IDLE` 约束的延迟作业。OEM 通过系统属性 `android.car.garagemodeduration` 配置最大车库模式持续时间。强制执行的最小持续时间为 15 分钟，以确保为关键更新留出足够时间。
 
-Garage mode also handles edge cases:
+车库模式还处理边缘情况：
 
-- `STATE_SHUTDOWN_CANCELLED`: If the driver turns the ignition back on during shutdown
-  preparation, garage mode is immediately cancelled.
+- `STATE_SHUTDOWN_CANCELLED`：如果驾驶员在关闭准备期间重新打开点火开关，车库模式会立即取消。
 
-- `STATE_SUSPEND_ENTER` / `STATE_HIBERNATION_ENTER`: Different paths for deep sleep vs.
-  hibernate, both requiring garage mode cleanup before proceeding.
+- `STATE_SUSPEND_ENTER` / `STATE_HIBERNATION_ENTER`：深度睡眠与休眠的不同路径，两者都需要在继续之前进行车库模式清理。
 
-- The completion callback pattern ensures the power state machine does not proceed until
-  garage mode has properly cleaned up.
+- 完成回调模式确保电源状态机在车库模式正确清理之前不会继续。
 
 ```mermaid
 sequenceDiagram
@@ -1069,11 +973,9 @@ sequenceDiagram
     Note over VHAL: System enters deep sleep
 ```
 
-### 62.1.10 Car Audio Multi-Zone Architecture
+### 62.1.10 汽车音频多区域架构
 
-Automotive audio is fundamentally more complex than phone audio. A car may have separate
-speaker zones for driver, passenger, and rear seats, each playing different media. The
-`CarAudioService` manages this through audio zone abstraction:
+汽车音频本质上比手机音频更复杂。一辆车可能拥有独立的扬声器区域，供驾驶员、乘客和后座使用，每个区域播放不同的媒体。`CarAudioService` 通过音频区域抽象来管理这一点：
 
 ```mermaid
 graph TB
@@ -1114,16 +1016,11 @@ graph TB
     AC --> SZ2
 ```
 
-Audio zones are mapped to occupant zones, so each passenger gets independent volume
-control and audio focus. Navigation audio in the driver zone can duck the driver's music
-without affecting the passenger's audio.
+音频区域映射到乘员区域，因此每位乘客都能获得独立的音量控制和音频焦点。驾驶员区域中的导航音频可以降低驾驶员音乐的音量，而不会影响乘客的音频。
 
-### 62.1.11 Driver Distraction and UX Restrictions
+### 62.1.11 驾驶员分心与 UX 限制
 
-AAOS enforces safety by restricting UI complexity while driving. The
-`CarDrivingStateService` monitors vehicle speed and gear to determine whether the car is
-parked, idling, or moving. The `CarUxRestrictionsManagerService` translates driving state into
-concrete UX restrictions that apps must obey:
+AAOS 通过限制驾驶时的 UI 复杂性来强制执行安全。`CarDrivingStateService` 监控车辆速度和档位以确定汽车是停放、怠速还是行驶中。`CarUxRestrictionsManagerService` 将驾驶状态转换为应用必须遵守的具体 UX 限制：
 
 ```mermaid
 graph LR
@@ -1134,16 +1031,14 @@ graph LR
     UXR --> CPMS2["CarPackageManagerService<br/>blocks non-compliant activities"]
 ```
 
-When the driving state is `MOVING`, activities that are not marked as distraction-optimized
-are blocked and replaced with a blocking activity that informs the user.
+当驾驶状态为 `MOVING` 时，未标记为免分心优化的活动会被阻止，并替换为告知用户的阻止活动。
 
-### 62.1.12 Car-Specific SystemUI
+### 62.1.12 汽车专属 SystemUI
 
-AAOS replaces the phone's SystemUI with a car-specific variant located at:
+AAOS 将手机 SystemUI 替换为汽车特定变体，位于：
 `packages/apps/Car/SystemUI/`
 
-This variant replaces the status bar with a car-specific system bar, adds HVAC controls, volume
-controls tailored for multi-zone audio, and a user picker for multi-user vehicles.
+该变体将状态栏替换为汽车特定的系统栏，添加 HVAC 控制、为多区域音频定制的音量控制以及用于多用户车辆的用户选择器。
 
 ```java
 // packages/apps/Car/SystemUI/src/com/android/systemui/car/systembar/CarSystemBar.java
@@ -1164,7 +1059,7 @@ public class CarSystemBar implements CoreStartable {
 }
 ```
 
-The Car SystemUI connects to CarService through `CarServiceProvider`:
+Car SystemUI 通过 `CarServiceProvider` 连接到 CarService：
 
 ```java
 // packages/apps/Car/SystemUI/src/com/android/systemui/car/CarServiceProvider.java
@@ -1191,19 +1086,19 @@ public class CarServiceProvider {
 }
 ```
 
-Key Car SystemUI components:
+关键 Car SystemUI 组件：
 
-| Component | Directory | Purpose |
+| 组件 | 目录 | 用途 |
 |-----------|-----------|---------|
-| System Bar | `car/systembar/` | Navigation bar replacement with car-specific buttons |
-| HVAC Panel | `car/hvac/` | Climate control overlay |
-| Volume UI | `car/volume/` | Multi-zone audio volume control |
-| User Picker | `car/userpicker/` | Switch between vehicle occupant users |
-| Keyguard | `car/keyguard/` | Car-specific lock screen |
-| Notifications | `car/notification/` | Automotive notification handling |
-| Status Icons | `car/statusicon/` | Vehicle status indicators |
+| 系统栏 | `car/systembar/` | 带有汽车特定按钮的导航栏替换 |
+| HVAC 面板 | `car/hvac/` | 气候控制覆盖层 |
+| 音量 UI | `car/volume/` | 多区域音频音量控制 |
+| 用户选择器 | `car/userpicker/` | 切换车辆乘员用户 |
+| 锁屏 | `car/keyguard/` | 汽车特定锁屏 |
+| 通知 | `car/notification/` | 汽车通知处理 |
+| 状态图标 | `car/statusicon/` | 车辆状态指示器 |
 
-The HVAC module demonstrates how Car SystemUI integrates with vehicle properties:
+HVAC 模块演示了 Car SystemUI 如何与车辆属性集成：
 
 ```
 packages/apps/Car/SystemUI/src/com/android/systemui/car/hvac/
@@ -1217,10 +1112,9 @@ packages/apps/Car/SystemUI/src/com/android/systemui/car/hvac/
     FanDirectionButtons.java       -- Air direction buttons
 ```
 
-### 62.1.13 Car Launcher
+### 62.1.13 汽车启动器
 
-The automotive launcher is significantly different from the phone launcher. It provides a
-home screen designed for large touchscreens with minimal distraction:
+汽车启动器与手机启动器显著不同。它提供了一个专为大尺寸触摸屏设计且尽量减少分心的主屏幕：
 
 ```
 packages/apps/Car/Launcher/
@@ -1237,22 +1131,17 @@ packages/apps/Car/Launcher/
     task/DockTaskStackChangeListener.java -- Task stack monitoring
 ```
 
-The Car Launcher differs from phone Launcher3 in several fundamental ways:
+Car Launcher 与手机 Launcher3 有以下几个根本不同点：
 
-1. **No home screen widgets**: The automotive home screen emphasizes quick app access
-   and essential information (maps, media) rather than customizable widget grids.
+1. **无主屏幕小部件**：汽车主屏幕强调快速应用访问和基本信息（地图、媒体），而不是可定制的小部件网格。
 
-2. **Dock-based navigation**: The dock at the bottom provides persistent access to
-   navigation, phone, media, and app grid.
+2. **基于底座的导航**：底部的底座提供对导航、电话、媒体和应用网格的持久访问。
 
-3. **Task stack awareness**: The `DockTaskStackChangeListener` monitors the task stack
-   to keep the dock state synchronized with what is actually running.
+3. **任务栈感知**：`DockTaskStackChangeListener` 监控任务栈，使底座状态与实际运行的内容保持同步。
 
-4. **Package filtering**: `AppLauncherUtils` filters the app list to show only
-   distraction-optimized applications when driving restrictions are active.
+4. **包过滤**：`AppLauncherUtils` 在驾驶限制激活时过滤应用列表，仅显示免分心优化的应用。
 
-5. **Multi-display awareness**: The launcher must account for activities launching on
-   different displays (driver vs passenger) and adjust its behavior accordingly.
+5. **多显示屏感知**：启动器必须考虑活动在不同显示屏（驾驶员与乘客）上启动的情况，并相应调整其行为。
 
 ```mermaid
 graph TB
@@ -1282,21 +1171,18 @@ graph TB
     Infra --> DockGroup
 ```
 
-Many of the apps the launcher lists are "templated" car apps written against the Android-for-Cars App Library, which run inside a separate host process rather than drawing their own UI. Android 17 bundles that host as a prebuilt: `packages/apps/Car/TemplatesPrebuilt/Android.bp` declares an `android_app_import` named `CarAppHost` for `CarAppHost.apk`, installed platform-signed (`certificate: "platform"`) and `privileged`. There is no source for the host in AOSP; the project ships only the build glue that imports the binary APK, so an AAOS build pulls in the host without building it.
+启动器列出的许多应用都是针对 Android-for-Cars 应用库编写的“模板化”汽车应用，它们运行在独立的宿主进程中，而不是绘制自己的 UI。Android 17 将该宿主捆绑为预构建：`packages/apps/Car/TemplatesPrebuilt/Android.bp` 声明了一个名为 `CarAppHost` 的 `android_app_import`，用于 `CarAppHost.apk`，它使用平台签名安装（`certificate: "platform"`）并且是特权应用。AOSP 中没有宿主的源代码；该项目只提供导入二进制 APK 的构建胶水，因此 AAOS 构建会拉入该宿主而不构建它。
 
-### 62.1.14 External View System (EVS)
+### 62.1.14 外部视图系统（EVS）
 
-The Exterior View System provides camera-based features like rearview, surround view, and
-parking assistance. The EVS HAL is defined at:
+外部视图系统提供基于摄像头的功能，如后视、环视和泊车辅助。EVS HAL 定义在：
 `hardware/interfaces/automotive/evs/`
 
-It supports both AIDL (current) and HIDL (legacy 1.1) interfaces. The `CarEvsService` in
-CarService manages camera lifecycle, display routing, and integrates with the occupant zone
-system to determine which display should show the camera feed.
+它同时支持 AIDL（当前）和 HIDL（遗留 1.1）接口。CarService 中的 `CarEvsService` 管理摄像头生命周期、显示路由，并与乘员区域系统集成以确定应显示摄像头画面的显示屏。
 
-### 62.1.15 Automotive HAL Directory Structure
+### 62.1.15 汽车 HAL 目录结构
 
-The full set of automotive HAL interfaces:
+完整的汽车 HAL 接口集：
 
 ```
 hardware/interfaces/automotive/
@@ -1309,9 +1195,9 @@ hardware/interfaces/automotive/
   remoteaccess/        -- Remote wake and task execution
 ```
 
-### 62.1.16 Product Configuration
+### 62.1.16 产品配置
 
-Automotive product builds are configured through makefiles in:
+汽车产品构建通过以下位置的 makefile 配置：
 `packages/services/Car/car_product/build/`
 
 ```makefile
@@ -1331,11 +1217,9 @@ PRODUCT_PROPERTY_OVERRIDES += \
     ro.hardware.type=automotive
 ```
 
-The `ro.hardware.type=automotive` property is the fundamental flag that tells the framework
-this is an automotive build. Feature flags, SEPolicy, and overlay configurations branch
-on this property throughout the system.
+属性 `ro.hardware.type=automotive` 是告诉框架这是汽车构建的基本标志。整个系统的功能标志、SEPolicy 和覆盖配置都基于此属性进行分支。
 
-Runtime Resource Overlays (RROs) customize the look and feel:
+运行时资源覆盖（RROs）自定义外观和感觉：
 
 ```
 packages/services/Car/car_product/rro/
@@ -1351,19 +1235,13 @@ packages/services/Car/car_product/rro/
 ```
 
 ---
-
 ## 62.2 Android TV
 
-Android TV transforms Android into a 10-foot UI experience. The framework additions focus on
-three areas: a TV Input Framework (TIF) for managing broadcast and HDMI sources, HDMI-CEC
-control for device coordination, and a specialized windowing system for D-pad navigation
-and picture-in-picture.
+Android TV 将 Android 转化为 10 英尺用户界面（10-foot UI）体验。框架的扩展集中在三个方面：用于管理广播和 HDMI 信源的「TV 输入框架（TV Input Framework，TIF）」、用于设备协调的 HDMI-CEC 控制，以及专为 D-pad 导航和画中画（Picture-in-Picture，PIP）设计的特殊窗口系统。
 
-### 62.2.1 TV Input Framework (TIF) Architecture
+### 62.2.1 TV 输入框架（TIF）架构
 
-The TV Input Framework is the cornerstone of Android TV. It abstracts TV input sources --
-built-in tuners, HDMI ports, IP streams, and third-party inputs -- into a uniform model.
-The key system service is `TvInputManagerService`:
+TV 输入框架是 Android TV 的基石。它将 TV 输入信源——内置调谐器、HDMI 端口、IP 流和第三方输入——抽象为统一的模型。关键系统服务是 `TvInputManagerService`：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/tv/TvInputManagerService.java
@@ -1375,7 +1253,7 @@ public final class TvInputManagerService extends SystemService {
 }
 ```
 
-The TIF has four layers:
+TIF 包含四个层次：
 
 ```mermaid
 graph TB
@@ -1422,9 +1300,7 @@ graph TB
 
 ### 62.2.2 TvInputService
 
-`TvInputService` is the abstract base class that all TV input providers must extend. It follows
-a pattern similar to `InputMethodService` -- each provider runs as a bound service that creates
-sessions on demand:
+`TvInputService` 是所有 TV 输入提供者必须扩展的抽象基类。它遵循与 `InputMethodService` 类似的模式——每个提供者作为绑定服务（bound service）运行，按需创建会话（session）：
 
 ```java
 // frameworks/base/media/java/android/media/tv/TvInputService.java
@@ -1444,8 +1320,7 @@ public abstract class TvInputService extends Service {
 }
 ```
 
-Each `TvInputService` creates `Session` objects that handle individual tuning requests.
-The session lifecycle:
+每个 `TvInputService` 创建处理单个调谐请求的 `Session` 对象。会话生命周期如下：
 
 ```mermaid
 sequenceDiagram
@@ -1474,7 +1349,7 @@ sequenceDiagram
     TIMS->>Session: onTune(newChannelUri)
 ```
 
-A `TvInputService` declares itself in the manifest with the `BIND_TV_INPUT` permission:
+`TvInputService` 在清单文件中使用 `BIND_TV_INPUT` 权限声明自身：
 
 ```xml
 <service android:name=".MyTvInputService"
@@ -1487,10 +1362,9 @@ A `TvInputService` declares itself in the manifest with the `BIND_TV_INPUT` perm
 </service>
 ```
 
-### 62.2.3 TvInputManagerService Internals
+### 62.2.3 TvInputManagerService 内部机制
 
-Looking deeper at `TvInputManagerService`, the service manages per-user state and handles
-DVB device discovery:
+深入分析 `TvInputManagerService`，该服务管理每个用户的状态并处理 DVB 设备发现：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/tv/TvInputManagerService.java
@@ -1531,7 +1405,7 @@ public final class TvInputManagerService extends SystemService {
 }
 ```
 
-The service constructor initializes the HDMI-CEC integration:
+服务构造函数初始化 HDMI-CEC 集成：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/tv/TvInputManagerService.java
@@ -1555,14 +1429,11 @@ public void onStart() {
 }
 ```
 
-When the TV wakes up, the service sends a delayed message to claim CEC active source
-status. This message is cancelled if the TV switches inputs or goes back to sleep, preventing
-unnecessary CEC traffic.
+当 TV 唤醒时，服务发送延迟消息以声明 CEC 活动源（active source）状态。如果 TV 切换输入或重新进入睡眠状态，该消息会被取消，从而避免不必要的 CEC 流量。
 
 ### 62.2.4 TvInputHardwareManager
 
-`TvInputHardwareManager` bridges the framework with physical TV input hardware. It manages
-HDMI port connections, routes audio/video, and tracks hardware-backed TV inputs:
+`TvInputHardwareManager` 桥接框架与物理 TV 输入硬件。它管理 HDMI 端口连接、路由音频/视频，并跟踪基于硬件的 TV 输入：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/tv/TvInputHardwareManager.java
@@ -1585,15 +1456,11 @@ class TvInputHardwareManager implements TvInputHal.Callback {
 }
 ```
 
-When an HDMI device is connected or disconnected, the hardware manager receives callbacks
-from the HDMI-CEC service and updates the input list accordingly. This enables automatic
-input source discovery -- when a user plugs in a Blu-ray player, it appears as a TV input
-without manual configuration.
+当 HDMI 设备连接或断开时，硬件管理器从 HDMI-CEC 服务接收回调并相应更新输入列表。这实现了自动输入信源发现——当用户插入蓝光播放器时，它会作为 TV 输入出现，无需手动配置。
 
-### 62.2.5 Tuner Resource Manager
+### 62.2.5 调谐器资源管理器
 
-The `TunerResourceManagerService` arbitrates access to limited hardware tuner resources
-(frontends, demuxes, LNBs, CAS sessions) among competing clients:
+`TunerResourceManagerService` 在竞争客户端之间仲裁对有限硬件调谐器资源（前端、解复用器、LNB、CAS 会话）的访问：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/tv/
@@ -1606,9 +1473,7 @@ public class TunerResourceManagerService extends SystemService
 }
 ```
 
-The resource manager uses a priority system. Live TV viewing gets higher priority than
-background recording. When a higher-priority client needs a tuner that is already in use,
-the resource manager can reclaim it from the lower-priority client:
+资源管理器使用优先级系统。直播电视观看的优先级高于后台录制。当高优先级客户端需要已在使用中的调谐器时，资源管理器可以从低优先级客户端回收该资源：
 
 ```mermaid
 graph TB
@@ -1646,7 +1511,7 @@ graph TB
     TRM --> CICAM
 ```
 
-Resource types managed by the service:
+该服务管理的资源类型：
 
 ```
 frameworks/base/services/core/java/com/android/server/tv/tunerresourcemanager/
@@ -1662,9 +1527,7 @@ frameworks/base/services/core/java/com/android/server/tv/tunerresourcemanager/
 
 ### 62.2.6 HDMI-CEC
 
-Consumer Electronics Control (CEC) allows HDMI-connected devices to control each other.
-When you turn on a TV, CEC can automatically turn on the connected soundbar and switch
-inputs. The CEC HAL is defined at:
+消费电子控制（Consumer Electronics Control，CEC）允许 HDMI 连接的设备相互控制。当你打开电视时，CEC 可以自动打开已连接的条形音箱并切换输入。CEC HAL 定义在：
 `hardware/interfaces/tv/cec/1.0/IHdmiCec.hal`
 
 ```
@@ -1684,7 +1547,7 @@ interface IHdmiCec {
 };
 ```
 
-The Java-side CEC implementation lives in the HDMI control service:
+Java 侧的 CEC 实现位于 HDMI 控制服务中：
 
 ```
 frameworks/base/services/core/java/com/android/server/hdmi/
@@ -1701,7 +1564,7 @@ frameworks/base/services/core/java/com/android/server/hdmi/
   NewDeviceAction.java           -- New device discovery
 ```
 
-The `HdmiCecLocalDeviceTv` represents the TV endpoint in CEC communication:
+`HdmiCecLocalDeviceTv` 表示 CEC 通信中的 TV 端点：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/hdmi/HdmiCecLocalDeviceTv.java
@@ -1717,7 +1580,7 @@ public class HdmiCecLocalDeviceTv extends HdmiCecLocalDevice {
 }
 ```
 
-CEC message flow for "one-touch play" (user presses Play on a Blu-ray remote):
+用于“一键播放”（用户按下蓝光遥控器上的播放键）的 CEC 消息流程：
 
 ```mermaid
 sequenceDiagram
@@ -1743,9 +1606,9 @@ sequenceDiagram
     TV_DEV->>TV_DEV: Wake up display
 ```
 
-### 62.2.7 TV HAL Interfaces
+### 62.2.7 TV HAL 接口
 
-The complete TV HAL surface:
+完整的 TV HAL 接口：
 
 ```
 hardware/interfaces/tv/
@@ -1765,7 +1628,7 @@ hardware/interfaces/tv/
   mediaquality/   -- Media quality processing HAL
 ```
 
-The Tuner HAL (AIDL-based) provides a comprehensive digital TV stack:
+调谐器 HAL（基于 AIDL）提供了全面的数字电视栈：
 
 ```mermaid
 graph TB
@@ -1785,11 +1648,9 @@ graph TB
     LNB2 --> FE
 ```
 
-### 62.2.8 TV Picture-in-Picture (PIP)
+### 62.2.8 TV 画中画（PIP）
 
-Android TV has its own PIP implementation tailored for the big-screen experience. Unlike
-the phone PIP (which shows a small floating window), TV PIP places the secondary content
-in a fixed position appropriate for the lean-back experience:
+Android TV 拥有自己专为大屏幕体验量身定制的 PIP 实现。与手机 PIP（显示一个小的浮动窗口）不同，TV PIP 将次要内容放置在适合慵懒体验的固定位置：
 
 ```java
 // frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/pip/tv/TvPipController.java
@@ -1802,7 +1663,7 @@ public class TvPipController implements PipTransitionController.PipTransitionCal
 }
 ```
 
-The TV PIP implementation consists of:
+TV PIP 实现包括：
 
 ```
 frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/pip/tv/
@@ -1823,7 +1684,7 @@ frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/pip/tv/
   TvPipMenuEduTextDrawer.java     -- Educational tooltip rendering
 ```
 
-The `TvPipController` maintains a clear state machine for PIP lifecycle:
+`TvPipController` 维护了一个清晰的状态机用于 PIP 生命周期：
 
 ```java
 // frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/pip/tv/TvPipController.java
@@ -1852,7 +1713,7 @@ static final String ACTION_TO_FULLSCREEN =
         "com.android.wm.shell.pip.tv.notification.action.FULLSCREEN";
 ```
 
-The TV PIP state machine:
+TV PIP 状态机：
 
 ```mermaid
 stateDiagram-v2
@@ -1878,8 +1739,7 @@ stateDiagram-v2
     end note
 ```
 
-The controller collaborates with an extensive set of components. The constructor takes
-over 20 dependencies, demonstrating the complexity of TV PIP management:
+控制器与大量组件协作。构造函数接受超过 20 个依赖项，展示了 TV PIP 管理的复杂性：
 
 ```java
 // frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/pip/tv/TvPipController.java
@@ -1909,16 +1769,15 @@ private TvPipController(
 }
 ```
 
-TV PIP key differences from phone PIP:
+TV PIP 与手机 PIP 的主要区别：
 
-- Position is typically a fixed corner, not user-draggable
-- Menu is accessed via D-pad, not touch gestures
-- Background content dims to avoid visual competition
-- Actions include media controls (play/pause) prominent in the menu
-- Broadcast-based actions (`ACTION_SHOW_PIP_MENU`, `ACTION_CLOSE_PIP`) allow
-  the notification system to control PIP remotely
+- 位置通常是固定的角落，不可由用户拖动
+- 菜单通过 D-pad 访问，而非触摸手势
+- 后台内容变暗以避免视觉竞争
+- 操作包括菜单中显著显示的媒体控制（播放/暂停）
+- 基于广播的操作（`ACTION_SHOW_PIP_MENU`、`ACTION_CLOSE_PIP`）允许通知系统远程控制 PIP
 
-The `TvPipModule` provides Dagger dependency injection:
+`TvPipModule` 提供 Dagger 依赖注入：
 
 ```java
 // frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/dagger/pip/TvPipModule.java
@@ -1939,22 +1798,14 @@ public abstract class TvPipModule {
 }
 ```
 
-### 62.2.9 D-pad Navigation
+### 62.2.9 D-pad 导航
 
-Android TV uses D-pad (directional pad) navigation instead of touch. This fundamentally changes
-how focus management works in the framework. The key infrastructure:
+Android TV 使用 D-pad（方向键）导航而非触摸。这从根本上改变了框架中的焦点管理方式。关键基础设施包括：
 
-1. **Focus search algorithm**: `View.focusSearch()` uses `FocusFinder` to determine which view
-   should receive focus when the user presses Up/Down/Left/Right.
-
-2. **Touch mode**: TV devices are always in "non-touch" mode. Views must handle focus state
-   drawing (focused rings, highlights) explicitly.
-
-3. **BrowseFragment / Leanback library**: The `androidx.leanback` library provides pre-built
-   UI components optimized for D-pad navigation: `BrowseFragment`, `DetailsFragment`,
-   `SearchFragment`, `PlaybackFragment`.
-
-4. **Sound feedback**: D-pad presses trigger audible click sounds for spatial feedback.
+1. **焦点搜索算法**：`View.focusSearch()` 使用 `FocusFinder` 确定用户按下上/下/左/右时哪个视图应获得焦点。
+2. **触摸模式**：TV 设备始终处于“非触摸”模式。视图必须显式处理焦点状态绘制（焦点环、高亮）。
+3. **BrowseFragment / Leanback 库**：`androidx.leanback` 库提供预构建的、针对 D-pad 导航优化的 UI 组件：`BrowseFragment`、`DetailsFragment`、`SearchFragment`、`PlaybackFragment`。
+4. **声音反馈**：D-pad 按键会触发可听的点击声以提供空间反馈。
 
 ```mermaid
 graph LR
@@ -1976,47 +1827,37 @@ graph LR
 
 ### 62.2.10 TvSettings
 
-Android TV uses a specialized settings application rather than the standard phone Settings app.
-The TV Settings app (`packages/apps/TvSettings/` -- typically vendor-specific) provides a
-sidebar navigation pattern appropriate for D-pad control, with large text and high-contrast
-visual design.
+Android TV 使用专门的设置应用，而非标准的手机设置应用。TV 设置应用（`packages/apps/TvSettings/`——通常为厂商定制）提供了适合 D-pad 控制的侧边栏导航模式，具有大字体和高对比度的视觉设计。
 
-TV-specific settings include:
+TV 特有设置包括：
 
-- **Input management**: HDMI input naming and ordering
-- **Display and Sound**: Resolution, HDR, Audio output (HDMI ARC, Bluetooth, etc.)
-- **CEC controls**: Enable/disable HDMI-CEC, one-touch play, system audio
-- **Screen saver (Daydream)**: Ambient mode displays (photos, clock, etc.)
-- **Accessibility**: Large text, high contrast, TalkBack navigation
+- **输入管理**：HDMI 输入命名和排序
+- **显示与声音**：分辨率、HDR、音频输出（HDMI ARC、蓝牙等）
+- **CEC 控制**：启用/禁用 HDMI-CEC、一键播放、系统音频
+- **屏幕保护（Daydream）**：环境模式显示（照片、时钟等）
+- **无障碍**：大字体、高对比度、TalkBack 导航
 
-To let OEM TV apps such as TvSettings and tuner apps reach platform capabilities without
-holding full platform-signature access, the TV form factor ships a thin system-API bridge
-library, the `java_sdk_library com.android.libraries.tv.tvsystem`
-(`frameworks/opt/tv/tvsystem/`), which exposes TV-flavored shims over hidden system APIs
-such as `TvUserManager`, `TvAudioManager`, `TvWifiManager`, and `TvPackageInstaller`.
+为了让 OEM TV 应用（如 TvSettings 和调谐器应用）在不持有完整平台签名权限的情况下访问平台能力，TV 形态设备附带了一个精简的系统 API 桥接库 `java_sdk_library com.android.libraries.tv.tvsystem`（`frameworks/opt/tv/tvsystem/`），该库通过隐藏的系统 API（如 `TvUserManager`、`TvAudioManager`、`TvWifiManager` 和 `TvPackageInstaller`）暴露了 TV 风格的 shim。
 
-### 62.2.11 TV Interactive App Framework
+### 62.2.11 TV 互动应用框架
 
-The TV Interactive App framework extends TIF to support hybrid broadcast/broadband (HBB-TV),
-interactive advertisements, and two-screen experiences:
+TV 互动应用框架扩展了 TIF，以支持混合广播/宽带（HBB-TV）、互动广告和双屏体验：
 
 ```
 frameworks/base/services/core/java/com/android/server/tv/interactive/
   TvInteractiveAppManagerService.java
 ```
 
-This service manages `TvInteractiveAppService` instances that can overlay interactive content
-on top of TV video streams, responding to both broadcast signals and internet data.
+该服务管理 `TvInteractiveAppService` 实例，这些实例可以在 TV 视频流之上叠加互动内容，并响应广播信号和互联网数据。
 
-### 62.2.12 Media Quality HAL
+### 62.2.12 媒体质量 HAL
 
-The Media Quality HAL (`hardware/interfaces/tv/mediaquality/`) enables TV-specific video
-processing features:
+媒体质量 HAL（`hardware/interfaces/tv/mediaquality/`）支持 TV 特定的视频处理功能：
 
-- Picture mode presets (Standard, Cinema, Vivid, Game)
-- Dynamic backlight control
-- Content-adaptive processing
-- Ambient light backlight adjustment
+- 画面模式预设（标准、影院、鲜艳、游戏）
+- 动态背光控制
+- 内容自适应处理
+- 环境光背光调节
 
 ```java
 // frameworks/base/media/java/android/media/quality/AmbientBacklightSettings.java
@@ -2026,24 +1867,17 @@ processing features:
 ```
 
 ---
-
 ## 62.3 Wear OS
 
-Wear OS adapts Android for wrist-worn devices with tiny circular displays, extreme battery
-constraints, and a UI paradigm centered on glanceable information. While much of Wear OS's
-proprietary implementation lives outside AOSP (in Google Play Services for Wear), the
-framework-level adaptations are visible in the base platform.
+Wear OS 针对手腕佩戴设备对 Android 进行了适配，这些设备具有微小的圆形显示屏、极端的电池限制，以及以 glanceable 信息为中心的用户界面范式。虽然 Wear OS 的大部分专有实现位于 AOSP 之外（在 Google Play Services for Wear 中），但框架层面的适配在基础平台中可见。
 
-### 62.3.1 Round Display Support
+### 62.3.1 圆形显示屏支持
 
-The most visible Wear adaptation is support for circular displays. The framework provides
-several mechanisms:
+最显眼的 Wear 适配是支持圆形显示屏。框架提供了几种机制：
 
-**Window Insets for Round Screens**
+**圆形屏幕的窗口 Inset**
 
-The `WindowInsets` system reports whether the display is round via
-`WindowInsets.isRound()`. Apps use this to adjust padding so content is not clipped
-by the curved edges:
+`WindowInsets` 系统通过 `WindowInsets.isRound()` 报告显示屏是否为圆形。应用使用它来调整内边距，以确保内容不会被弧形边缘裁剪：
 
 ```mermaid
 graph TB
@@ -2059,14 +1893,11 @@ graph TB
     WIC --> SafeArea
 ```
 
-The `BoxInsetLayout` (from the Wear support library) automatically applies insets to child
-views, ensuring content stays within the inscribed rectangle of a circular display. Without
-this, content at the edges would be clipped or unreadable.
+`BoxInsetLayout`（来自 Wear 支持库）自动对子视图应用 inset，确保内容保持在圆形显示屏的内接矩形内。如果没有此功能，边缘的内容将被裁剪或无法阅读。
 
-**Configuration Reporting**
+**配置报告**
 
-The framework reports `Configuration.UI_MODE_TYPE_WATCH` for Wear devices. This allows
-apps and the system to branch behavior:
+框架为 Wear 设备报告 `Configuration.UI_MODE_TYPE_WATCH`。这使得应用和系统可以分支行为：
 
 ```java
 int uiMode = context.getResources().getConfiguration().uiMode;
@@ -2074,23 +1905,17 @@ boolean isWatch = (uiMode & Configuration.UI_MODE_TYPE_MASK)
         == Configuration.UI_MODE_TYPE_WATCH;
 ```
 
-Resource qualifiers (`-watch`, `-round`, `-notround`) enable dimension, layout, and drawable
-overrides per display shape.
+资源限定符（`-watch`、`-round`、`-notround`）支持按显示形状覆盖尺寸、布局和可绘制对象。
 
-### 62.3.2 Ambient Mode and Always-On Display
+### 62.3.2 Ambient Mode（环境模式）与 Always-On Display（常亮显示）
 
-Wear devices support an ambient mode where the watch face continues to be visible but in a
-low-power state. This involves:
+Wear 设备支持环境模式，在该模式下表盘持续可见但处于低功耗状态。这涉及：
 
-1. **Reduced refresh rate**: The display drops to 1 Hz or lower update rate.
-2. **Limited color palette**: The screen switches to a grayscale or limited-color mode to
-   reduce OLED pixel power consumption.
+1. **降低刷新率**：显示屏降至 1 Hz 或更低的更新率。
+2. **有限调色板**：屏幕切换至灰度或有限颜色模式，以减少 OLED 像素功耗。
+3. **简化渲染**：表盘从全彩交互模式切换为简化的环境渲染。
 
-3. **Simplified rendering**: Watch faces switch from full-color interactive mode to a
-   simplified ambient rendering.
-
-The `AmbientModeSupport` class (from the Wear support library) provides the lifecycle
-callbacks:
+`AmbientModeSupport` 类（来自 Wear 支持库）提供了生命周期回调：
 
 ```mermaid
 stateDiagram-v2
@@ -2116,21 +1941,15 @@ stateDiagram-v2
     end note
 ```
 
-### 62.3.3 Burn-in Protection
+### 62.3.3 烧屏保护
 
-OLED displays on watches are susceptible to burn-in if static pixels remain illuminated
-continuously. The framework implements burn-in protection through:
+手表上的 OLED 显示屏如果静态像素持续点亮，容易产生烧屏。框架通过以下方式实现烧屏保护：
 
-1. **Pixel shifting**: In ambient mode, the entire display content shifts by a few pixels
-   periodically (every minute or so). This is handled at the WindowManager level.
+1. **像素偏移**：在环境模式下，整个显示内容会周期性地（大约每分钟）偏移几个像素。这在 WindowManager 层面处理。
+2. **仅轮廓渲染**：环境模式下的表盘使用轮廓数字而非填充形状，减少点亮的像素数量。
+3. **低位环境**：某些显示屏支持真正的低位模式，每个像素要么全开要么全关（无抗锯齿），进一步降低烧屏风险。
 
-2. **Outline-only rendering**: Watch faces in ambient mode use outlined digits rather than
-   filled shapes, reducing the number of lit pixels.
-
-3. **Low-bit ambient**: Some displays support a true low-bit mode where each pixel is either
-   fully on or fully off (no anti-aliasing), further reducing burn-in risk.
-
-The watch face framework exposes burn-in protection information via `WatchFaceService`:
+表盘框架通过 `WatchFaceService` 暴露烧屏保护信息：
 
 ```mermaid
 graph LR
@@ -2153,13 +1972,11 @@ graph LR
     TC --> DP
 ```
 
-### 62.3.4 Watch Face Framework
+### 62.3.4 表盘框架
 
-Watch faces are the most distinctive Wear UI element. The framework defines a
-`WatchFaceService` that extends `WallpaperService` to provide always-visible, continuously
-updating face rendering:
+表盘是最具特色的 Wear UI 元素。框架定义了一个 `WatchFaceService`，它扩展了 `WallpaperService`，以提供始终可见、持续更新的表盘渲染：
 
-The watch face lifecycle:
+表盘生命周期：
 
 ```mermaid
 sequenceDiagram
@@ -2188,8 +2005,7 @@ sequenceDiagram
     WM->>WM: Apply pixel shift offset
 ```
 
-Watch face complications (small data displays showing weather, steps, battery, etc.) are
-provided through the Complication API:
+表盘的 complications（显示天气、步数、电量等的小数据展示）通过 Complication API 提供：
 
 ```mermaid
 graph TB
@@ -2222,9 +2038,7 @@ graph TB
 
 ### 62.3.5 Tiles API
 
-Wear OS Tiles provide glanceable information surfaces that users swipe between from the
-watch face. Unlike full activities, Tiles are declaratively defined using a layout DSL and
-updated by a `TileService`:
+Wear OS 的 Tiles 提供可一览的信息面，用户可从表盘滑动切换。与完整活动不同，Tiles 使用布局 DSL 声明式定义，并由 `TileService` 更新：
 
 ```mermaid
 graph LR
@@ -2248,27 +2062,20 @@ graph LR
     UPD --> REQ
 ```
 
-Tiles are built using a protobuf-based layout schema:
+Tiles 使用基于 protobuf 的布局模式构建：
 
-- **LayoutElement**: Row, Column, Box, Spacer, Image, Text, Arc
-- **TimelineEntry**: Tiles can define time-based layouts that automatically switch
-- **Clickable**: Elements can trigger actions (launch activity, send message)
+- **LayoutElement**：Row、Column、Box、Spacer、Image、Text、Arc
+- **TimelineEntry**：Tiles 可以定义基于时间的布局，自动切换
+- **Clickable**：元素可以触发动作（启动活动、发送消息）
 
-### 62.3.6 Reduced Windowing
+### 62.3.6 简化的窗口管理
 
-Wear OS significantly simplifies the windowing system compared to phone:
+与手机相比，Wear OS 显著简化了窗口系统：
 
-1. **Single-task model**: Only one activity is visible at a time. There is no split-screen,
-   freeform, or PIP support.
-
-2. **No navigation bar**: The system back gesture is handled by the physical button or a
-   swipe gesture, not an on-screen button.
-
-3. **Simplified recent apps**: The recent apps list is either absent or a simple vertical
-   scroll, not the full phone-style overview.
-
-4. **Reduced display areas**: No status bar in the traditional sense. Notifications appear
-   as cards swiped in from the bottom.
+1. **单任务模型**：一次只显示一个活动。不支持分屏、自由形式或画中画。
+2. **无导航栏**：系统返回手势由物理按钮或滑动手势处理，而非屏幕按钮。
+3. **简化的最近应用**：最近应用列表要么不存在，要么是一个简单的垂直滚动，而非手机风格的全览。
+4. **减少显示区域**：没有传统意义上的状态栏。通知以从底部滑入的卡片形式出现。
 
 ```mermaid
 graph TB
@@ -2296,25 +2103,15 @@ graph TB
     end
 ```
 
-### 62.3.7 Battery Optimization for Wearables
+### 62.3.7 可穿戴设备的电池优化
 
-Wear OS employs aggressive battery optimization beyond standard Android:
+Wear OS 采用了超越标准 Android 的激进电池优化措施：
 
-1. **Doze on wrist-down**: When the accelerometer detects the wrist is lowered, the device
-   enters a doze-like state much faster than a phone would.
-
-2. **Network efficiency**: Wearable devices preferentially route network requests through a
-   connected phone (Bluetooth proxy) rather than using their own Wi-Fi or cellular radio,
-   saving significant power.
-
-3. **Sensor batching**: Sensors batch readings and deliver them in bursts rather than
-   continuously, allowing the processor to sleep between batches.
-
-4. **Reduced background activity**: `JobScheduler` constraints are tighter on Wear. Fewer
-   concurrent background services are allowed.
-
-5. **Bedtime mode**: A special mode that disables always-on display, notifications, and
-   tilt-to-wake during sleep hours.
+1. **手腕放下时进入休眠**：当加速度计检测到手臂放下时，设备进入休眠状态的速度比手机快得多。
+2. **网络效率**：可穿戴设备优先通过连接的手机（蓝牙代理）路由网络请求，而非使用自身的 Wi-Fi 或蜂窝无线电，从而大幅节省电量。
+3. **传感器批处理**：传感器批量读取数据并突发传递，而非持续传递，使处理器在批次之间可以休眠。
+4. **减少后台活动**：Wear 上的 `JobScheduler` 约束更严格，允许的并发后台服务更少。
+5. **就寝模式**：一种特殊模式，在睡眠时间段禁用常亮显示、通知和抬腕唤醒。
 
 ```mermaid
 graph TB
@@ -2347,19 +2144,19 @@ graph TB
     DOZE --> BATCH
 ```
 
-### 62.3.8 Wear-Specific Resource Qualifiers and Configuration
+### 62.3.8 Wear 特定的资源限定符与配置
 
-Wear devices use a comprehensive set of resource qualifiers for adapting layouts:
+Wear 设备使用一套全面的资源限定符来适配布局：
 
-| Qualifier | Values | Purpose |
-|-----------|--------|---------|
-| `-watch` | N/A | Applied to watch devices |
-| `-round` | N/A | Round display shape |
-| `-notround` | N/A | Square or rectangular display |
-| `UI_MODE_TYPE_WATCH` | 6 | Configuration UI mode |
-| `smallestScreenWidthDp` | ~180-220dp | Typical watch screen sizes |
+| 限定符 | 值 | 用途 |
+|--------|------|-------|
+| `-watch` | N/A | 应用于手表设备 |
+| `-round` | N/A | 圆形显示形状 |
+| `-notround` | N/A | 方形或矩形显示 |
+| `UI_MODE_TYPE_WATCH` | 6 | 配置 UI 模式 |
+| `smallestScreenWidthDp` | ~180-220dp | 典型手表屏幕尺寸 |
 
-The framework reports several watch-specific configuration values:
+框架报告几个特定于手表的配置值：
 
 ```java
 // Configuration checks in framework code:
@@ -2374,7 +2171,7 @@ boolean isRound = config.isScreenRound();
 // 320x320 pixels at ~280 dpi for smaller models
 ```
 
-Layout adaptations for round displays follow a specific pattern:
+针对圆形显示屏的布局适配遵循特定模式：
 
 ```mermaid
 graph TB
@@ -2396,13 +2193,11 @@ graph TB
     FC --> CZ2
 ```
 
-Apps targeting Wear must account for the ~30% of screen area near the edges of a round
-display being partially clipped. The `BoxInsetLayout` and curved text APIs help manage
-this constraint automatically.
+针对 Wear 的应用必须考虑到圆形显示屏边缘附近约 30% 的屏幕区域会被部分裁剪。`BoxInsetLayout` 和弧形文本 API 有助于自动管理这一约束。
 
-### 62.3.9 Wearable Sensing Framework
+### 62.3.9 可穿戴传感框架
 
-AOSP includes a framework for wearable-specific sensing capabilities:
+AOSP 包含一个针对可穿戴设备的特定传感能力框架：
 
 ```
 frameworks/base/services/core/java/com/android/server/wearable/
@@ -2421,13 +2216,12 @@ frameworks/base/services/core/java/com/android/server/wearable/
 // -- Service that processes wearable sensor data
 ```
 
-The wearable sensing framework provides a secure channel for processing sensitive health
-and activity data from wearable sensors. It supports:
+可穿戴传感框架提供了一个安全通道，用于处理来自可穿戴传感器的敏感健康和活动数据。它支持：
 
-- Accelerometer and gyroscope data for activity recognition
-- Heart rate and SpO2 monitoring
-- Fall detection algorithms
-- Context-aware ambient computing
+- 加速度计和陀螺仪数据用于活动识别
+- 心率和 SpO2 监测
+- 跌倒检测算法
+- 上下文感知的泛在计算
 
 ```mermaid
 graph TB
@@ -2448,17 +2242,13 @@ graph TB
 ```
 
 ---
+## 62.4 形态因素定制点
 
-## 62.4 Form Factor Customization Points
+在三种形态因素中，核心架构设计思路是：AOSP 不使用编译时的 `#ifdef` 分支。相反，定制通过运行时覆盖层（runtime overlays）、Dagger 模块替换、产品配置和抽象层来实现。本节详细列出了具体的定制点。
 
-The key architectural insight across all three form factors is that AOSP does not use
-compile-time `#ifdef` branching. Instead, customization is achieved through runtime
-overlays, Dagger module substitution, product configuration, and abstraction layers. This
-section catalogs the specific customization points.
+### 62.4.1 SystemUI 变体
 
-### 62.4.1 SystemUI Variants
-
-SystemUI is the most visibly customized component. AOSP provides three variants:
+SystemUI 是外观上定制程度最高的组件。AOSP 提供了三种变体：
 
 ```
 frameworks/base/packages/SystemUI/       -- Phone/tablet SystemUI (default)
@@ -2466,11 +2256,9 @@ packages/apps/Car/SystemUI/              -- Automotive SystemUI
 (vendor-specific)/TvSystemUI/            -- TV SystemUI (vendor-provided)
 ```
 
-The phone SystemUI is the default and most feature-rich. Car SystemUI replaces it entirely
-with automotive-specific UI components. TV SystemUI is typically much simpler, focusing on
-a minimal notification system and settings access.
+电话形态的 SystemUI 是默认版本，功能最为丰富。汽车形态的 SystemUI 被完全替换为汽车专用的 UI 组件。电视形态的 SystemUI 通常更简单，专注于最小化的通知系统和设置访问。
 
-The selection is made at build time through product configuration:
+选择在构建时通过产品配置来决定：
 
 ```makefile
 # For automotive builds:
@@ -2479,10 +2267,9 @@ PRODUCT_PACKAGES += CarSystemUI
 # PRODUCT_PACKAGES += SystemUI
 ```
 
-### 62.4.2 WMShell Module Variants
+### 62.4.2 WMShell 模块变体
 
-The Window Manager Shell provides Dagger module variants for different form factors. The
-base module is shared, with form-factor-specific modules layered on top:
+窗口管理器 Shell（Window Manager Shell）为不同形态因素提供了 Dagger 模块变体。基础模块是共享的，形态因素特定的模块堆叠在其之上：
 
 ```
 frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/dagger/
@@ -2492,7 +2279,7 @@ frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/dagger/
   WMShellConcurrencyModule.java -- Thread pool configuration
 ```
 
-The `TvWMShellModule` substitutes TV-specific implementations:
+`TvWMShellModule` 替换了电视特定的实现：
 
 ```java
 // frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/dagger/
@@ -2517,15 +2304,15 @@ public class TvWMShellModule {
 }
 ```
 
-Key substitutions made by `TvWMShellModule`:
+`TvWMShellModule` 所做的关键替换：
 
-| Component | Phone | TV |
+| 组件 | 电话 | 电视 |
 |-----------|-------|----|
-| StartingWindowTypeAlgorithm | Default | TvStartingWindowTypeAlgorithm |
-| SplitScreenController | SplitScreenController | TvSplitScreenController |
-| PIP | Pip1Module / Pip2Module | TvPipModule |
-| PIP Controller | PipController | TvPipController |
-| PIP Bounds | PipBoundsAlgorithm | TvPipBoundsAlgorithm |
+| StartingWindowTypeAlgorithm | Default（默认） | TvStartingWindowTypeAlgorithm |
+| SplitScreenController（分屏控制器） | SplitScreenController | TvSplitScreenController |
+| PIP（画中画） | Pip1Module / Pip2Module | TvPipModule |
+| PIP Controller（画中画控制器） | PipController | TvPipController |
+| PIP Bounds（画中画边界） | PipBoundsAlgorithm | TvPipBoundsAlgorithm |
 
 ```mermaid
 graph TB
@@ -2552,12 +2339,11 @@ graph TB
     TV --> TVPIP
 ```
 
-### 62.4.3 Device Overlays (Runtime Resource Overlays)
+### 62.4.3 设备覆盖层（运行时资源覆盖）
 
-Runtime Resource Overlays (RROs) are the primary mechanism for visual and behavioral
-customization without source code changes. Each form factor uses RROs extensively:
+运行时资源覆盖（Runtime Resource Overlay, RRO）是在不修改源代码的情况下实现视觉和行为定制的主要机制。每种形态因素都广泛使用 RRO：
 
-**Automotive RROs:**
+**汽车形态 RRO：**
 ```
 packages/services/Car/car_product/rro/
   CarSystemUIRRO/             -- SystemUI visual overrides
@@ -2574,7 +2360,7 @@ packages/services/Car/car_product/rro/
     OEMDesignTokenCarUiPluginRRO/   -- Car UI plugin tokens
 ```
 
-**Distant Display RROs** (for secondary screens):
+**远端显示 RRO**（用于副屏幕）：
 ```
 packages/services/Car/car_product/distant_display/rro/
   distant_display_rro.mk
@@ -2583,8 +2369,7 @@ packages/services/Car/car_product/distant_display/rro/
   DriverUiRRO/
 ```
 
-RROs work by overlaying resource values at runtime without modifying the target APK. An
-overlay package declares which target package and resources it overrides:
+RRO 的工作原理是在运行时覆盖资源值，而无需修改目标 APK。一个覆盖包声明了它覆盖的目标包和资源：
 
 ```xml
 <!-- Example: CarSystemUIRRO/AndroidManifest.xml -->
@@ -2595,16 +2380,13 @@ overlay package declares which target package and resources it overrides:
 </manifest>
 ```
 
-The overlay can then replace any resource -- colors, dimensions, layouts, strings, booleans --
-in the target package. This is how OEMs customize the look and feel of the car UI without
-forking SystemUI source code.
+然后覆盖层可以替换目标包中的任何资源——颜色、尺寸、布局、字符串、布尔值等。这就是 OEM 如何在不派生 SystemUI 源代码的情况下定制汽车 UI 外观和感觉的方式。
 
-### 62.4.4 Product Configuration
+### 62.4.4 产品配置
 
-Product configuration is where form-factor selection begins. The build system reads makefile
-variables to determine which packages, overlays, and properties to include.
+产品配置是形态因素选择的起点。构建系统读取 Makefile 变量以决定包含哪些包、覆盖层和属性。
 
-**Automotive product configuration:**
+**汽车形态产品配置：**
 
 ```makefile
 # packages/services/Car/car_product/build/car_base.mk
@@ -2622,19 +2404,19 @@ PRODUCT_PACKAGES += \
     CarSettings
 ```
 
-The `car_product/build/` directory hierarchy:
+`car_product/build/` 目录层级：
 
-| File | Purpose |
+| 文件 | 用途 |
 |------|---------|
-| `car.mk` | Common packages for all car builds |
-| `car_base.mk` | Base product definition |
-| `car_product.mk` | Full product packages |
-| `car_system.mk` | System partition packages |
-| `car_system_ext.mk` | System extension packages |
-| `car_vendor.mk` | Vendor partition packages |
-| `car_generic_system.mk` | Generic system image |
+| `car.mk` | 所有汽车构建的公共包 |
+| `car_base.mk` | 基础产品定义 |
+| `car_product.mk` | 完整产品包 |
+| `car_system.mk` | 系统分区包 |
+| `car_system_ext.mk` | 系统扩展包 |
+| `car_vendor.mk` | 供应商分区包 |
+| `car_generic_system.mk` | 通用系统映像 |
 
-**TV product configuration** typically includes:
+**电视形态产品配置**通常包括：
 
 ```makefile
 # (vendor-specific or device-specific makefile)
@@ -2648,7 +2430,7 @@ PRODUCT_PACKAGES += \
     TvLauncher
 ```
 
-**Wear product configuration** typically includes:
+**穿戴形态产品配置**通常包括：
 
 ```makefile
 # (vendor-specific)
@@ -2663,12 +2445,11 @@ PRODUCT_PACKAGES += \
     WearSystemUI
 ```
 
-### 62.4.5 Feature Flags and Configuration
+### 62.4.5 功能标志和配置
 
-Beyond properties and overlays, form-factor behavior is controlled through:
+除了属性和覆盖层之外，形态因素的行为还通过以下方式控制：
 
-1. **PackageManager feature flags**: Each form factor declares features in `system/etc/
-   permissions/`:
+1. **PackageManager 功能标志**：每种形态因素在 `system/etc/permissions/` 中声明功能：
 
 ```xml
 <!-- Automotive -->
@@ -2682,8 +2463,7 @@ Beyond properties and overlays, form-factor behavior is controlled through:
 <feature name="android.hardware.type.watch" />
 ```
 
-2. **Config resources**: `frameworks/base/core/res/res/values/config.xml` contains hundreds
-   of configurable values. Form-factor overlays change these:
+2. **配置资源**：`frameworks/base/core/res/res/values/config.xml` 包含数百个可配置的值。形态因素覆盖层会更改这些值：
 
 ```xml
 <!-- Example: config_supportsPictureInPicture -->
@@ -2691,15 +2471,15 @@ Beyond properties and overlays, form-factor behavior is controlled through:
 <!-- config_hasAutomotiveDock: true for automotive -->
 ```
 
-3. **SELinux policies**: Each form factor has specific SELinux policies:
+3. **SELinux 策略**：每种形态因素都有特定的 SELinux 策略：
 
 ```
 packages/services/Car/car_product/sepolicy/  -- Automotive SEPolicy
 ```
 
-### 62.4.6 How OEMs Customize Per Form Factor
+### 62.4.6 OEM 如何按形态因素进行定制
 
-The OEM customization stack for any form factor follows a layered pattern:
+任何形态因素的 OEM 定制堆栈都遵循分层模式：
 
 ```mermaid
 graph TB
@@ -2719,36 +2499,36 @@ graph TB
     OEM_APK --> VENDOR
 ```
 
-Specific OEM customization patterns by form factor:
+按形态因素划分的具体 OEM 定制模式：
 
-**Automotive OEM Customization:**
+**汽车形态 OEM 定制：**
 
-- Custom `IVehicle` HAL implementation mapping to their specific ECU protocol
-- Custom instrument cluster renderer bound by `InstrumentClusterService`
-- Custom HVAC control panel via RRO on Car SystemUI
-- Custom car launcher with brand-specific widgets
-- OEM design tokens for brand-consistent visual identity
-- Custom audio routing through AudioControl HAL
+- 自定义 `IVehicle` HAL 实现，映射到其特定的 ECU 协议
+- 由 `InstrumentClusterService` 绑定的自定义仪表盘渲染器
+- 通过 Car SystemUI 上的 RRO 实现自定义 HVAC 控制面板
+- 带有品牌特定小部件的自定义车载启动器
+- 用于品牌一致视觉标识的 OEM 设计令牌（design tokens）
+- 通过 AudioControl HAL 实现自定义音频路由
 
-**TV OEM Customization:**
+**电视形态 OEM 定制：**
 
-- Custom `TvInputService` implementations for proprietary tuner hardware
-- Custom TV launcher with brand-specific content recommendations
-- Custom CEC behavior for their specific device ecosystem
-- Picture quality processing via Media Quality HAL
-- Custom remote control integration
+- 针对专有调谐器硬件的自定义 `TvInputService` 实现
+- 带有品牌特定内容推荐的自定义电视启动器
+- 针对其特定设备生态系统的自定义 CEC 行为
+- 通过 Media Quality HAL 实现画质处理
+- 自定义遥控器集成
 
-**Wear OEM Customization:**
+**穿戴形态 OEM 定制：**
 
-- Custom watch face packs
-- Custom sensor implementations for health features
-- Custom tiles for device-specific features
-- Battery optimization tuning for specific hardware
-- Custom complications providers for device sensors
+- 自定义表盘包
+- 用于健康功能的自定义传感器实现
+- 用于设备特定功能的自定义磁贴
+- 针对特定硬件的电池优化调优
+- 用于设备传感器的自定义复杂功能提供程序
 
-### 62.4.7 Multi-Display Architecture Across Form Factors
+### 62.4.7 跨形态因素的多显示架构
 
-Multi-display support varies dramatically across form factors:
+多显示支持在不同形态因素之间差异很大：
 
 ```mermaid
 graph TB
@@ -2776,13 +2556,11 @@ graph TB
     end
 ```
 
-Automotive has the most complex multi-display needs, which is why the occupant zone system
-exists exclusively in the Car framework. TV handles multi-content through PIP on a single
-display. Wear has the simplest model with a single, small display.
+汽车形态具有最复杂的多显示需求，这就是为什么乘员分区系统（occupant zone system）仅存在于 Car 框架中。电视形态通过单个显示器上的画中画（PIP）处理多内容。穿戴形态拥有最简单的模型，只有一个小的单显示器。
 
-### 62.4.8 Service Registration Differences
+### 62.4.8 服务注册差异
 
-Each form factor registers different system services during `SystemServer` startup:
+每种形态因素在 `SystemServer` 启动期间注册不同的系统服务：
 
 ```mermaid
 graph TB
@@ -2816,7 +2594,7 @@ graph TB
     end
 ```
 
-The services are conditionally started based on device features:
+这些服务根据设备功能有条件地启动：
 
 ```java
 // Automotive: started when ro.hardware.type == automotive
@@ -2840,9 +2618,9 @@ if (pm.hasSystemFeature(PackageManager.FEATURE_TUNER)) {
 }
 ```
 
-### 62.4.9 Input Model Differences
+### 62.4.9 输入模型差异
 
-Each form factor has a fundamentally different input model:
+每种形态因素都有根本不同的输入模型：
 
 ```mermaid
 graph TB
@@ -2874,9 +2652,7 @@ graph TB
     end
 ```
 
-For automotive, the `RotaryController` app (`packages/apps/Car/RotaryController/`) handles
-rotary knob input, translating it into focus navigation similar to D-pad on TV. The
-`CarInputService` in CarService manages input routing across occupant zones:
+对于汽车形态，`RotaryController` 应用（`packages/apps/Car/RotaryController/`）处理旋钮输入，将其转换为类似于电视上方向键的焦点导航。CarService 中的 `CarInputService` 管理跨乘员分区的输入路由：
 
 ```java
 // Referenced in ICarImpl field declarations:
@@ -2884,33 +2660,15 @@ private final CarInputService mCarInputService;
 ```
 
 ---
+## 62.5 Android 17：汽车窗口管理、可见性屏障与 SDV 之路
 
-## 62.5 Android 17: Automotive Windowing, Visibility Barriers, and the Road to SDV
+Android 17 在汽车形态上投入了大量精力。此版本中 `packages/services/Car/` 下的大部分新代码并非关于新的车辆属性或新的 HAL，而是关于*窗口管理（windowing）*。AAOS 车载主机越来越多地在单个大屏幕上并排运行多个应用（地图、媒体播放器、空调面板相邻），为多个乘客驱动多个物理显示屏，并通过 OEM 编写且完全可配置的布局来呈现每个显示屏。手机端的 WindowManager Shell 从未为此设计，因此 17 提供了一个专用的汽车 shell 库以及一个构建在其之上的声明式面板框架。本节将介绍为 17 落地的三个组件——`Car-WindowManager-Shell` 库、自动可见性屏障（auto visibility barrier）和可扩展 UI 面板框架——然后指出更宏大的软件定义汽车（Software Defined Vehicle, SDV）故事的讲述位置。
 
-Android 17 invests heavily in the automotive form factor. Most of the new code in
-`packages/services/Car/` for this release is not about new vehicle properties or new HALs --
-it is about *windowing*. AAOS head units increasingly run several apps side by side on a single
-large display (a map next to a media player next to a climate panel), drive multiple physical
-displays for multiple occupants, and present each display through an OEM-authored, fully
-configurable layout. The phone WindowManager Shell was never designed for any of this, so 17
-ships a dedicated automotive shell library and a declarative panel framework on top of it. This
-section walks the three pieces that landed for 17 -- the `Car-WindowManager-Shell` library, the
-auto visibility barrier, and the Scalable UI panel framework -- and then points to where the
-larger Software Defined Vehicle (SDV) story is told.
+### 62.5.1 Car WindowManager Shell 库
 
-### 62.5.1 The Car WindowManager Shell Library
+手机和平板的窗口管理基于 `frameworks/base/libs/WindowManager/Shell/`（`WMShellModule`、`WMShellBaseModule`）构建，如 62.4.2 节所述。汽车需要不同的模型：每个容器都是一个*多窗口根任务（multi-window root task）*（不存在拥有显示器的单个全屏任务），容器必须由系统 UI 显式分层和界定边界，并且容器必须能够在不绘制不透明 Activity 覆盖其上的情况下隐藏。Android 17 将其分解为一个独立的库 `Car-WindowManager-Shell`，声明在 `packages/services/Car/libs/car-wm-shell-lib/Android.bp` 中。其公共接口很小，位于 `packages/services/Car/libs/car-wm-shell-lib/src/com/android/wm/shell/automotive/` 下。
 
-Phone and tablet windowing is built from `frameworks/base/libs/WindowManager/Shell/`
-(`WMShellModule`, `WMShellBaseModule`), as Section 62.4.2 described. Automotive needs a different
-model: every container is a *multi-window root task* (there is no single fullscreen task that owns
-the display), containers must be layered and bounded explicitly by the system UI, and a container
-must be hideable without painting an opaque activity on top of it. Android 17 factors this into a
-standalone library, `Car-WindowManager-Shell`, declared in
-`packages/services/Car/libs/car-wm-shell-lib/Android.bp`. Its public surface is small and lives
-under `packages/services/Car/libs/car-wm-shell-lib/src/com/android/wm/shell/automotive/`.
-
-The central abstraction is the `AutoTaskStack` -- a task stack that is *always* in multi-window
-mode -- and its concrete form, the `RootTaskStack`:
+核心抽象是 `AutoTaskStack`——一个*始终*处于多窗口模式的任务栈——及其具体形式 `RootTaskStack`：
 
 ```kotlin
 // packages/services/Car/libs/car-wm-shell-lib/src/com/android/wm/shell/automotive/
@@ -2941,14 +2699,9 @@ data class RootTaskStack(
 ) : AutoTaskStack
 ```
 
-Two fields in `AutoTaskStackState` are the heart of the new model. `layer` gives the system UI
-explicit Z-order control over containers (the phone shell mostly relies on activity order).
-`isAboveBarrier` ties the container to the visibility barrier described in Section 62.5.2: a
-stack below the barrier is hidden by WindowManager without any occluding surface. The `bounds`
-field lets the system UI place and resize each container deterministically, which is what makes
-fixed multi-pane car layouts possible.
+`AutoTaskStackState` 中的两个字段是新模型的核心。`layer` 为系统 UI 提供了对容器的显式 Z 轴顺序控制（手机 shell 主要依赖 Activity 顺序）。`isAboveBarrier` 将容器与 62.5.2 节描述的可见性屏障相关联：屏障下方的栈会被 WindowManager 隐藏，无需任何遮挡表面。`bounds` 字段使系统 UI 能够确定性地放置和调整每个容器的大小，这正是实现固定多面板汽车布局的关键。
 
-Clients drive the shell through the `AutoTaskStackController` interface:
+客户端通过 `AutoTaskStackController` 接口驱动 shell：
 
 ```kotlin
 // packages/services/Car/libs/car-wm-shell-lib/src/com/android/wm/shell/automotive/
@@ -2974,19 +2727,9 @@ interface AutoTaskStackController {
 }
 ```
 
-The controller follows a transaction-and-transition discipline rather than imperative window
-moves. A caller composes an `AutoTaskStackTransaction` (reparent a task into a stack, change a
-stack's `AutoTaskStackState`, send a `PendingIntent` into a stack) and calls `startTransition`;
-WindowManager then drives the change through a normal Shell transition, calling back into the
-caller's `AutoTaskStackTransitionHandlerDelegate` (`handleRequest`, `startAnimation`,
-`onTransitionConsumed`, `mergeAnimation`) so the animation stays in sync with the underlying
-window operations. `setDefaultRootTaskStackOnDisplay` registers a stack as the launch root for a
-display, so newly started activities are routed into a managed container instead of going
-fullscreen.
+该控制器遵循事务与转换（transaction-and-transition）规范，而非命令式窗口移动。调用方组合一个 `AutoTaskStackTransaction`（将任务重新父级到栈中、更改栈的 `AutoTaskStackState`、向栈发送 `PendingIntent`）并调用 `startTransition`；然后 WindowManager 通过正常的 Shell 转换驱动更改，回调调用方的 `AutoTaskStackTransitionHandlerDelegate`（`handleRequest`、`startAnimation`、`onTransitionConsumed`、`mergeAnimation`），使动画与底层窗口操作保持同步。`setDefaultRootTaskStackOnDisplay` 将一个栈注册为显示器的启动根，因此新启动的 Activity 会被路由到受控的容器中，而不是全屏显示。
 
-Container lifecycle is reported through `RootTaskStackListener`, which adapts
-`ShellTaskOrganizer.TaskListener` so that callbacks split cleanly between the root container and
-its child tasks:
+容器生命周期通过 `RootTaskStackListener` 报告，该接口适配了 `ShellTaskOrganizer.TaskListener`，因此回调可以清晰地在根容器及其子任务之间分离：
 
 ```kotlin
 // packages/services/Car/libs/car-wm-shell-lib/src/com/android/wm/shell/automotive/
@@ -2999,10 +2742,7 @@ interface RootTaskStackListener : ShellTaskOrganizer.TaskListener {
 }
 ```
 
-On the CarService side, `CarActivityService` grew its own lightweight `RootTaskListener`
-interface plus `registerRootTaskListener`/`unregisterRootTaskListener` so that automotive system
-services can observe root-task appear/vanish events without depending on the shell library
-directly:
+在 CarService 侧，`CarActivityService` 发展了自己的轻量级 `RootTaskListener` 接口，以及 `registerRootTaskListener`/`unregisterRootTaskListener`，以便汽车系统服务能够直接观察根任务的显隐事件，而无需直接依赖 shell 库：
 
 ```java
 // packages/services/Car/service/src/com/android/car/am/CarActivityService.java
@@ -3014,7 +2754,7 @@ public interface RootTaskListener {
 }
 ```
 
-The library and shell architecture:
+库与 shell 架构：
 
 ```mermaid
 graph TB
@@ -3052,20 +2792,11 @@ graph TB
     CTRL --> RTS3
 ```
 
-### 62.5.2 The Auto Visibility Barrier
+### 62.5.2 自动可见性屏障（Auto Visibility Barrier）
 
-A recurring automotive problem is hiding a container reliably. On phones a task is hidden because
-something opaque covers it; in a multi-pane car layout there may be nothing opaque to cover a pane
-you want to dismiss, and leaving it visible underneath is both a UX and a driver-distraction
-problem. Android 17 solves this with the *visibility barrier*, implemented by
-`AutoVisibilityBarrierController` under
-`packages/services/Car/libs/car-wm-shell-lib/src/com/android/wm/shell/automotive/visibilitybarrier/`.
+一个反复出现的汽车问题是可靠地隐藏容器。在手机上，任务因不透明物体覆盖而被隐藏；在多面板汽车布局中，可能没有不透明物体来覆盖你想关闭的面板，将其留在下方可见既影响用户体验又分散驾驶员注意力。Android 17 通过*可见性屏障（visibility barrier）*解决此问题，该屏障由 `AutoVisibilityBarrierController` 实现，位于 `packages/services/Car/libs/car-wm-shell-lib/src/com/android/wm/shell/automotive/visibilitybarrier/` 下。
 
-The mechanism is deliberately simple. The controller creates one empty, Shell-organized task per
-display -- the barrier -- and relies on a WindowManager rule that siblings ordered *below* the
-barrier are made invisible. Any container can therefore be hidden by ordering it under the
-barrier (its `AutoTaskStackState.isAboveBarrier` becomes `false`) with no occluding activity
-required. The class documentation states the contract directly:
+该机制故意保持简单。控制器为每个显示器创建一个由 Shell 组织的空任务——即屏障——并依赖一条 WindowManager 规则：排序在*屏障下方*的兄弟任务将被设为不可见。因此，任何容器都可以通过将其排序到屏障下方来隐藏（其 `AutoTaskStackState.isAboveBarrier` 变为 `false`），无需遮挡的 Activity。类文档直接说明了此契约：
 
 ```kotlin
 // packages/services/Car/libs/car-wm-shell-lib/src/com/android/wm/shell/automotive/
@@ -3094,10 +2825,7 @@ class AutoVisibilityBarrierController @Inject constructor(/* ... */) :
 }
 ```
 
-The controller listens for displays through `DisplayController.OnDisplaysChangedListener` and
-maintains one barrier per display, recording each barrier's token in `AutoTaskRepository` and
-dropping it on `onTaskVanished`. Like nearly every new windowing behavior in 17, it is gated by
-an aconfig flag so OEMs and the platform can stage the rollout:
+控制器通过 `DisplayController.OnDisplaysChangedListener` 监听显示器，并为每个显示器维护一个屏障，将每个屏障的令牌记录在 `AutoTaskRepository` 中，并在 `onTaskVanished` 时丢弃。与 17 中几乎所有新的窗口行为一样，它由一个 aconfig 标志控制，以便 OEM 和平台可以分阶段推出：
 
 ```
 # packages/services/Car/libs/car-wm-shell-lib/aconfig/flags.aconfig
@@ -3117,39 +2845,23 @@ flag {
 }
 ```
 
-The `enable_mumd_car_wm_shell` flag is the second half of the story: in a Multi-User
-Multi-Display (MUMD) vehicle, the shell runs a proxy-and-host split so that the per-occupant
-system UI processes can each drive their own display's containers through the same
-`AutoTaskStackController` API.
+`enable_mumd_car_wm_shell` 标志是故事的后半部分：在多用户多显示器（Multi-User Multi-Display, MUMD）车辆中，shell 运行一个代理与主机的分离，使得每个乘客的系统 UI 进程能够通过相同的 `AutoTaskStackController` API 驱动各自显示器的容器。
 
-### 62.5.3 Scalable UI: Declarative Car Panels
+### 62.5.3 可扩展 UI（Scalable UI）：声明式汽车面板（Declarative Car Panels）
 
-The shell library gives Car SystemUI primitives, but OEMs do not want to write transition code.
-Android 17 layers a declarative *Scalable UI* framework over the shell so a head-unit layout is
-described as a set of configurable **panels** with states, variants, and animations, rather than
-imperative window calls. The framework spans two locations: the reusable model and panel library
-at `packages/apps/Car/systemlibs/car-scalable-ui-lib/` (package `com.android.car.scalableui`,
-providing `Event`, `PanelTransaction`, `Panel`, and the variant/keyframe model), and the
-SystemUI wiring at `packages/apps/Car/SystemUI/src/com/android/systemui/car/wm/scalableui/`.
+Shell 库为 Car SystemUI 提供了原语，但 OEM 不想编写转换代码。Android 17 在 Shell 之上层叠了一个声明式的*可扩展 UI（Scalable UI）*框架，因此车载主机的布局被描述为一组带有状态、变体和动画的可配置**面板（panels）**，而非命令式的窗口调用。该框架分布于两个位置：可复用的模型和面板库位于 `packages/apps/Car/systemlibs/car-scalable-ui-lib/`（包 `com.android.car.scalableui`，提供 `Event`、`PanelTransaction`、`Panel` 以及变体/关键帧模型），SystemUI 的连接代码位于 `packages/apps/Car/SystemUI/src/com/android/systemui/car/wm/scalableui/`。
 
-The bridge class is `PanelAutoTaskStackTransitionHandlerDelegate` -- it implements the shell's
-`AutoTaskStackTransitionHandlerDelegate` and translates WindowManager transitions into panel
-events. Its companion pieces, documented in
-`packages/apps/Car/SystemUI/src/com/android/systemui/car/wm/scalableui/README.md`, are:
+桥梁类是 `PanelAutoTaskStackTransitionHandlerDelegate`——它实现了 Shell 的 `AutoTaskStackTransitionHandlerDelegate`，并将 WindowManager 的转换转换为面板事件。其配套组件在 `packages/apps/Car/SystemUI/src/com/android/systemui/car/wm/scalableui/README.md` 中有文档说明，如下表所示：
 
-| Component | Role |
-|-----------|------|
-| `PanelAutoTaskStackTransitionHandlerDelegate` | Bridge between Shell transitions and Scalable UI |
-| `PanelTransitionCoordinator` | Orchestrates panel animations and state changes |
-| `EventDispatcher` | Maps system events to `PanelTransaction`s |
-| `PanelConfigReader` / `ActionConfigReader` | Read declarative panel and action configuration |
-| `TaskPanel` / `DecorPanel` / `SysUIPanel` | The panel container types |
+| 组件 | 角色 |
+|------|------|
+| `PanelAutoTaskStackTransitionHandlerDelegate` | Shell 转换与可扩展 UI 之间的桥梁 |
+| `PanelTransitionCoordinator` | 协调面板动画和状态变化 |
+| `EventDispatcher` | 将系统事件映射到 `PanelTransaction` |
+| `PanelConfigReader` / `ActionConfigReader` | 读取声明式面板和动作配置 |
+| `TaskPanel` / `DecorPanel` / `SysUIPanel` | 面板容器类型 |
 
-The README draws the distinction that makes the framework efficient: *window state* (visibility,
-size, position, Z-order) is heavyweight and goes through WindowManager via an
-`AutoTaskStackTransaction`, while *surface* properties (alpha, scale, translation, crop) are
-animated cheaply on SurfaceFlinger through `AutoSurfaceTransaction`. A pure surface change (for
-example, fading a panel) never round-trips through WindowManager.
+README 中指出了使框架高效的区分：*窗口状态*（可见性、大小、位置、Z 轴顺序）是重量级的，通过 `AutoTaskStackTransaction` 经由 WindowManager 处理；而*表面*属性（透明度、缩放、平移、裁剪）则通过 `AutoSurfaceTransaction` 在 SurfaceFlinger 上廉价地进行动画处理。纯表面的变化（例如淡入淡出面板）无需经过 WindowManager 的往返。
 
 ```mermaid
 sequenceDiagram
@@ -3172,53 +2884,22 @@ sequenceDiagram
     Coord->>Surf: AutoSurfaceTransaction (alpha/scale/crop)
 ```
 
-Scalable UI is where the secondary-display work also lands. The distant-display and driver/
-distant-display ("dewd") system UIs wire the framework in explicitly -- for example
-`packages/services/Car/car_product/distant_display/apps/CarDistantDisplaySystemUI/` constructs its
-initializer with `setScalableUIWMInitializer(...)` and `setScalableUIEventDispatcher(...)`, and the
-`packages/services/Car/car_product/dewd/` product carries its own Scalable UI sample RROs. As with
-the shell pieces, Scalable UI is staged behind flags so a given product can opt in per display
-(and MUMD products deliberately disable it on the per-occupant path while it matures).
+可扩展 UI 也是辅助显示器相关工作的落脚点。远端显示器（distant-display）和驾驶员/远端显示器（driver/distant-display, "dewd"）系统 UI 显式地接入该框架——例如 `packages/services/Car/car_product/distant_display/apps/CarDistantDisplaySystemUI/` 通过 `setScalableUIWMInitializer(...)` 和 `setScalableUIEventDispatcher(...)` 构建其初始化器，而 `packages/services/Car/car_product/dewd/` 产品则带有自己的可扩展 UI 示例 RRO。与 Shell 组件一样，可扩展 UI 也通过标志进行分阶段部署，因此特定产品可以按显示器选择启用（而 MUMD 产品在其成熟期间会故意在每乘客路径上禁用它）。
 
-### 62.5.4 Cross-Reference: Software Defined Vehicle
+### 62.5.4 交叉参考：软件定义汽车（Software Defined Vehicle）
 
-The windowing work above is the part of the 17 automotive story that lives inside CarService and
-Car SystemUI. The larger architectural shift in this release is the **Software Defined Vehicle
-(SDV)** platform -- a separate, vehicle-spanning stack (under trees such as
-`system/software_defined_vehicle/`, `hardware/sdv/`, and `device/google/sdv*`) that decouples
-vehicle functions from fixed ECUs, runs services across virtualized domains, and adds a gateway
-and middleware layer between Android and the rest of the car. SDV is a subsystem in its own right,
-not a CarService feature, so it is covered in its own sections of this chapter: Section 62.7
-walks the SDV platform architecture (the headless Core VM, the service-bundle model, and the
-control-plane agents that supervise it), and Section 62.8 walks the SDV middleware and vehicle
-communication fabric (VSIDL, the three middleware agents, SOME/IP, and the gateway).
+上述窗口工作属于 17 汽车故事的一部分，位于 CarService 和 Car SystemUI 内部。此版本中更大的架构转变是**软件定义汽车（Software Defined Vehicle, SDV）**平台——一个独立的、跨车辆的技术栈（位于诸如 `system/software_defined_vehicle/`、`hardware/sdv/` 和 `device/google/sdv*` 等树目录下），它将车辆功能与固定 ECU 解耦，在虚拟化域中运行服务，并在 Android 与车辆其他部分之间添加网关和中间件层。SDV 本身就是一个子系统，而非 CarService 的功能，因此在本章的独立章节中介绍：第 62.7 节介绍 SDV 平台架构（无头核心虚拟机、服务包模型以及监督它的控制平面代理），第 62.8 节介绍 SDV 中间件和车辆通信结构（VSIDL、三个中间件代理、SOME/IP 和网关）。
 
-For this chapter the takeaway is the boundary: CarService, the Vehicle HAL, occupant zones, and
-the new `Car-WindowManager-Shell`/Scalable UI windowing stack remain the Android-side automotive
-platform; the SDV sections (§62.7 and §62.8) pick up where the vehicle abstraction leaves off.
+对于本章而言，关键结论是界限：CarService、Vehicle HAL、乘客区域以及新的 `Car-WindowManager-Shell`/可扩展 UI 窗口栈仍然是 Android 侧的汽车平台；SDV 章节（第 62.7 节和第 62.8 节）则从车辆抽象结束的地方开始继续讲述。
 
 ---
-
 ## 62.6 Android XR
 
-Automotive, TV, and Wear are the form factors AOSP ships and supports as full vertical stacks
-today. Android 17 adds the first platform-level groundwork for a fourth one: **Android XR**, the
-head-worn headset and glasses form factor built on the Khronos **OpenXR** standard. It is worth
-understanding this groundwork precisely, because it is easy to overstate. The blunt version, which
-the rest of this section backs up file by file: **Android XR is not merged into AOSP.** Android 17
-upstreams only the *API-usage surface XR apps compile against* -- the feature strings, manifest
-properties, tracking permissions and AppOps, the vendored OpenXR headers, and a few telemetry atom
-definitions -- **not a working XR stack.** There is no XR runtime, no OpenXR loader, no compositor,
-no scene/spatial SDK, no XR HAL, and no XR device or emulator target in the AOSP 17 tree. Those
-pieces live off-tree: a vendor runtime on the device implements the OpenXR ABI, and the
-separately-distributed Jetpack XR SDK gives apps the high-level scene API. The sections below walk
-what AOSP 17 actually contains -- and keep insisting on the distinction, because the upstream
-footprint is small enough to be mistaken for the whole thing.
+当前，AOSP 作为完整垂直技术栈发布和支持的产品形态包括汽车（Automotive）、电视（TV）和手表（Wear）。Android 17 为第四种形态——**Android XR** 添加了首个平台级基础工作，这种形态是建立在 Khronos **OpenXR** 标准上的头戴式耳机和眼镜产品形态。值得精确理解基础工作的内容，因为很容易夸大其词。简而言之（本节其余部分会逐个文件支持这一点）：**Android XR 并未合并到 AOSP 中。** Android 17 上游仅包含 *XR 应用编译时依赖的 API 使用层*——功能字符串、清单属性、追踪权限和 AppOps、供应商提供的 OpenXR 头文件以及一些遥测原子定义——**而非一个可正常运行的 XR 栈。** 在 AOSP 17 树中，没有 XR 运行时、没有 OpenXR 加载器、没有合成器（compositor）、没有场景/空间 SDK、没有 XR HAL，也没有 XR 设备或模拟器目标。这些部分位于树外：设备上的供应商运行时实现 OpenXR ABI，而单独分发的 Jetpack XR SDK 则向应用提供高层场景 API。以下各节详细说明 AOSP 17 实际包含的内容——并持续强调区别，因为上游的印记很小，容易误以为这就是全部。
 
-### 62.6.1 What "Android XR" Is in AOSP 17 -- and What It Isn't
+### 62.6.1 AOSP 17 中的“Android XR”是什么——以及它不是什么
 
-Almost the entire in-tree XR surface is hidden behind a single aconfig flag. The flag is declared
-in `frameworks/base/core/java/android/content/pm/xr.aconfig`:
+树内几乎整个 XR 表面都隐藏在一个 aconfig 标志后面。该标志在 `frameworks/base/core/java/android/content/pm/xr.aconfig` 中声明：
 
 ```
 flag {
@@ -3230,51 +2911,24 @@ flag {
 }
 ```
 
-The flag is `is_exported`, so the `@FlaggedApi("android.xr.xr_manifest_entries")` annotation can be
-applied to public API in `frameworks/base`. Its default value is **disabled**: there is no release
-override for `xr_manifest_entries` anywhere under `build/release`, so on a stock AOSP 17 build the
-flag stays off and the XR API surface, permissions, and manifest properties it gates are inert. A
-device that actually ships XR turns the flag on through its release configuration.
+该标志是 `is_exported`，因此 `@FlaggedApi("android.xr.xr_manifest_entries")` 注解可以应用于 `frameworks/base` 中的公共 API。其默认值为 **disabled**：在 `build/release` 下没有任何地方对 `xr_manifest_entries` 存在发布覆盖，因此在标准的 AOSP 17 构建中，该标志处于关闭状态，它所控制的 XR API 表面、权限和清单属性均无效。实际发货的 XR 设备通过其发布配置打开该标志。
 
-What is *not* in the tree is everything that would make a headset boot:
+树内**未包含**的内容是让头显启动所需的一切：
 
-- **No XR HAL.** There is no `hardware/interfaces/xr/` and no XR HAL AIDL/HIDL package.
-- **No XR runtime or OpenXR loader.** The compositor and the loader that resolves the OpenXR ABI to
-  a runtime live on the device, supplied by the vendor (see Section 62.6.2).
-- **No XR system service.** There is no XR equivalent of `CarService` or `TvInputManagerService`
-  under `frameworks/base/services`; nothing implements an `android.xr.*` runtime service.
-- **No XR device, lunch target, or emulator.** AOSP 17 has no XR reference device and no XR
-  emulator image. (Do not mistake `emu64xr` for one -- that is a RISC-V binary-translation
-  emulator target, unrelated to XR; likewise `IDvr` is TV tuner, `VrrConfig` is variable refresh
-  rate, `RtcpXr` is VoIP statistics, and `uxr` is an automotive UX-restrictions abbreviation. None
-  of these are Android XR.)
+- **无 XR HAL。** 没有 `hardware/interfaces/xr/`，也没有 XR HAL AIDL/HIDL 包。
+- **无 XR 运行时或 OpenXR 加载器。** 合成器以及将 OpenXR ABI 解析为运行时的加载器位于设备上，由供应商提供（参见第 62.6.2 节）。
+- **无 XR 系统服务。** 在 `frameworks/base/services` 下没有 XR 对应的 `CarService` 或 `TvInputManagerService`；不存在实现 `android.xr.*` 运行时服务的组件。
+- **无 XR 设备、lunch 目标或模拟器。** AOSP 17 没有 XR 参考设备，也没有 XR 模拟器镜像。（不要将 `emu64xr` 误认为是其中之一——那是一个 RISC-V 二进制转译模拟器目标，与 XR 无关；同样，`IDvr` 是电视调谐器，`VrrConfig` 是可变刷新率，`RtcpXr` 是 VoIP 统计，`uxr` 是汽车 UX 限制的缩写。这些都与 Android XR 无关。）
 
-The headset context for this groundwork surfaces only in telemetry: the statsd atom file
-`frameworks/proto_logging/stats/atoms/xr/recorder/xr_recorder_extension_atoms.proto` logs XR
-recorder state changes and, in its logging-source comment, references the "Moohan" headset that
-the first Android XR devices are built around. The atom is a logging definition, not a runtime --
-it is another instance of the platform reserving vocabulary ahead of the device.
+此基础工作的头显上下文仅在遥测中显现：statsd 原子文件 `frameworks/proto_logging/stats/atoms/xr/recorder/xr_recorder_extension_atoms.proto` 记录了 XR 录像机状态变化，并在其日志来源注释中引用了首个 Android XR 设备所基于的“Moohan”头显。该原子是一个日志定义，而非运行时——这是平台在设备到来前预留术语的又一个实例。
 
-The intended division of labor mirrors how the other form factors handle hardware-specific stacks:
-the platform defines the *contract* (the OpenXR ABI via vendored headers, the feature strings apps
-declare, the tracking permissions the framework enforces), a *vendor* runtime implements the
-OpenXR ABI on the device, and the off-tree Jetpack XR SDK gives apps a high-level scene API on top.
-Only the contract lives in AOSP 17. Put plainly: Android 17 upstreams the API-usage surface XR apps
-compile against, not a working XR stack.
+分工方式与其他产品形态处理硬件特定栈的方式类似：平台定义了*契约*（通过供应商提供的头文件定义 OpenXR ABI、应用声明所需的功能字符串、框架执行的追踪权限），*供应商*运行时在设备上实现 OpenXR ABI，而树外的 Jetpack XR SDK 则在其上向应用提供高层场景 API。只有契约存在于 AOSP 17 中。直白地说：Android 17 上游包含了 XR 应用编译时依赖的 API 使用层，而非一个可运行的 XR 栈。
 
-How small that footprint really is shows up in the 16-to-17 changeset. Across that window AOSP
-gains exactly **one** new XR project: `external/openxr-sdk` (the OpenXR SDK pinned to
-`release-1.1.50`, covered in Section 62.6.2). The platform commits that mention "spatial,"
-"head-tracking," or "passthrough" in the same window are almost all about spatial *audio* -- the
-audio `Spatializer` (`frameworks/av/services/audiopolicy`) and `frameworks/av/media/libheadtracking` (Section 62.6.8) -- not about
-XR. In other words, the XR *platform-code* footprint added in 17 is deliberately minimal: a vendored
-header package and a flag-gated contract, with the runtime left entirely to the vendor.
+这个印记到底有多小，从 16 到 17 的变更集中可以看出。在此期间，AOSP 恰好增加了**一个**新的 XR 项目：`external/openxr-sdk`（OpenXR SDK，固定到 `release-1.1.50`，在第 62.6.2 节中介绍）。在同一时期，平台提交中提及“spatial”、“head-tracking”或“passthrough”的几乎全部是关于空间*音频*——音频 `Spatializer`（`frameworks/av/services/audiopolicy`）和 `frameworks/av/media/libheadtracking`（第 62.6.8 节）——而不是关于 XR。换句话说，17 中新增的 XR *平台代码* 印记是刻意最小化的：一个供应商提供的头文件包和一个受标志控制的契约，运行时完全留给供应商。
 
-### 62.6.2 The OpenXR SDK in the Tree
+### 62.6.2 树中的 OpenXR SDK
 
-The one piece of XR *code* vendored into AOSP 17 is the Khronos OpenXR SDK at
-`external/openxr-sdk/`. Its `METADATA` pins the version to `release-1.1.50`, and
-`external/openxr-sdk/include/openxr/openxr.h` defines the matching API version:
+供应商到 AOSP 17 中的 XR *代码* 之一就是位于 `external/openxr-sdk/` 的 Khronos OpenXR SDK。其 `METADATA` 将版本固定为 `release-1.1.50`，`external/openxr-sdk/include/openxr/openxr.h` 定义了匹配的 API 版本：
 
 ```c
 #define XR_MAKE_VERSION(major, minor, patch) \
@@ -3283,8 +2937,7 @@ The one piece of XR *code* vendored into AOSP 17 is the Khronos OpenXR SDK at
 #define XR_CURRENT_API_VERSION XR_MAKE_VERSION(1, 1, 50)
 ```
 
-What matters for AOSP is what the build exposes. `external/openxr-sdk/Android.bp` declares exactly
-one module:
+对于 AOSP 来说重要的是构建暴露了什么。`external/openxr-sdk/Android.bp` 声明了恰好一个模块：
 
 ```
 cc_library_headers {
@@ -3293,70 +2946,33 @@ cc_library_headers {
 }
 ```
 
-That is the entire built surface -- the OpenXR *headers*, nothing more. The SDK's loader source
-under `external/openxr-sdk/src/loader/` is present in the checkout but is **not** built by
-`Android.bp`: there is no `cc_library` for it. And grepping the whole AOSP 17 tree for modules that
-depend on `openxr_headers` returns zero in-tree consumers -- no platform module compiles against
-the OpenXR ABI.
+这就是整个构建表面——只有 OpenXR *头文件*，没有更多。SDK 在 `external/openxr-sdk/src/loader/` 下的加载器源代码存在于检出中，但**没有**被 `Android.bp` 构建：没有对应的 `cc_library`。而在整个 AOSP 17 树中搜索依赖于 `openxr_headers` 的模块，得到零个树内使用者——没有平台模块针对 OpenXR ABI 进行编译。
 
-Headers-only is the deliberate shape. The OpenXR ABI is a contract between an application (or a
-higher-level SDK) and a *runtime*: on a real headset the runtime and the loader that finds it are
-supplied by the vendor, the same way a GPU vendor supplies the Vulkan ICD rather than AOSP shipping
-one. Vendoring just the headers makes the standard XR ABI available to native code that opts in,
-without committing AOSP to a particular runtime implementation.
+仅头文件是刻意的形态。OpenXR ABI 是应用（或高层 SDK）与*运行时*之间的契约：在真实头显上，运行时和查找它的加载器由供应商提供，就像 GPU 供应商提供 Vulkan ICD 而非 AOSP 自带一样。只提供头文件使标准 XR ABI 可供选择加入的原生代码使用，而无需 AOSP 承诺特定的运行时实现。
 
-### 62.6.3 The Flag-Gated XR API Surface
+### 62.6.3 标志控制的 XR API 表面
 
-On top of the headers, Android 17 adds a public Java API surface that lets an app *declare* what XR
-capabilities it needs and *describe* how it wants to be presented. All of it is gated by
-`@FlaggedApi("android.xr.xr_manifest_entries")` and is therefore inert on a stock build, but it is
-present in `frameworks/base/core/api/current.txt`, so it is part of the public SDK contract.
+在头文件之上，Android 17 添加了一个公共 Java API 表面，允许应用*声明*其所需的 XR 能力，并*描述*其呈现方式。所有这些都由 `@FlaggedApi("android.xr.xr_manifest_entries")` 控制，因此在标准构建中处于无效状态，但它们存在于 `frameworks/base/core/api/current.txt` 中，因此是公共 SDK 契约的一部分。
 
-The feature strings live in `frameworks/base/core/java/android/content/pm/PackageManager.java`. An
-app names them in `<uses-feature>` to require an XR-capable device:
+功能字符串位于 `frameworks/base/core/java/android/content/pm/PackageManager.java` 中。应用在 `<uses-feature>` 中引用它们以要求 XR 能力设备：
 
-- `FEATURE_XR_API_OPENXR` (`"android.software.xr.api.openxr"`) -- the device exposes an OpenXR
-  runtime. Its declared *version* is encoded as `major << 16 | minor` (major in bits 31-16, minor
-  in bits 15-0), so OpenXR 1.1 is `0x00010001`. The same encoding is used by the feature XML in
-  Section 62.6.5.
-- `FEATURE_XR_API_SPATIAL` (`"android.software.xr.api.spatial"`) -- the device supports the spatial
-  (system-composited) presentation model.
-- `FEATURE_XR_INPUT_CONTROLLER` (`"android.hardware.xr.input.controller"`),
-  `FEATURE_XR_INPUT_HAND_TRACKING` (`"android.hardware.xr.input.hand_tracking"`), and
-  `FEATURE_XR_INPUT_EYE_TRACKING` (`"android.hardware.xr.input.eye_tracking"`) -- the available XR
-  input modalities.
-- `FEATURE_XR_PERIPHERAL` (`"android.hardware.type.xr_peripheral"`) -- this one is gated by a
-  *separate* flag, `@FlaggedApi(com.android.microxr.Flags.FLAG_XR_GLASSES_FEATURE)`
-  (`"com.android.microxr.xr_glasses_feature"`), reflecting the lighter glasses peripheral form
-  factor rather than a full headset.
+- `FEATURE_XR_API_OPENXR`（`"android.software.xr.api.openxr"`）——设备暴露 OpenXR 运行时。其声明的*版本*编码为 `major << 16 | minor`（major 在 bit 31-16，minor 在 bit 15-0），因此 OpenXR 1.1 为 `0x00010001`。第 62.6.5 节中的功能 XML 也使用相同的编码。
+- `FEATURE_XR_API_SPATIAL`（`"android.software.xr.api.spatial"`）——设备支持空间（系统合成）呈现模型。
+- `FEATURE_XR_INPUT_CONTROLLER`（`"android.hardware.xr.input.controller"`）、`FEATURE_XR_INPUT_HAND_TRACKING`（`"android.hardware.xr.input.hand_tracking"`）和 `FEATURE_XR_INPUT_EYE_TRACKING`（`"android.hardware.xr.input.eye_tracking"`）——可用的 XR 输入模态。
+- `FEATURE_XR_PERIPHERAL`（`"android.hardware.type.xr_peripheral"`）——此标志由*单独*的标志控制：`@FlaggedApi(com.android.microxr.Flags.FLAG_XR_GLASSES_FEATURE)`（`"com.android.microxr.xr_glasses_feature"`），反映较轻量的眼镜外设形态，而非完整头显。
 
-How an XR activity is presented is described with window properties in
-`frameworks/base/core/java/android/view/XrWindowProperties.java`. The central one is
-`PROPERTY_XR_ACTIVITY_START_MODE` (`"android.window.PROPERTY_XR_ACTIVITY_START_MODE"`), whose value
-selects one of (each a full `XR_ACTIVITY_START_MODE_*` constant, abbreviated here by suffix):
+XR 活动如何呈现由 `frameworks/base/core/java/android/view/XrWindowProperties.java` 中的窗口属性描述。核心属性是 `PROPERTY_XR_ACTIVITY_START_MODE`（`"android.window.PROPERTY_XR_ACTIVITY_START_MODE"`），其值选择以下之一（每个都是完整的 `XR_ACTIVITY_START_MODE_*` 常量，此处用后缀缩写）：
 
-- `FULL_SPACE_UNMANAGED` -- the activity renders its own scene graph and "controls its own scene
-  graph," the mode documented for activities that use OpenXR directly to draw their world.
-- `FULL_SPACE_MANAGED` -- the system renders the activity from a scene graph it composites.
-- `HOME_SPACE` -- the activity sits in the shared home-space environment alongside other windows.
-- `UNDEFINED` -- the reset/default value.
+- `FULL_SPACE_UNMANAGED`——活动渲染自己的场景图并“控制自己的场景图”，是记录为直接使用 OpenXR 绘制其世界的活动模式。
+- `FULL_SPACE_MANAGED`——系统根据其合成的场景图渲染活动。
+- `HOME_SPACE`——活动与其他窗口一起位于共享的家庭空间环境中。
+- `UNDEFINED`——重置/默认值。
 
-Two more properties tune presentation: `PROPERTY_XR_BOUNDARY_TYPE_RECOMMENDED` (the recommended
-play-area boundary type) and `PROPERTY_XR_USES_CUSTOM_FULL_SPACE_MANAGED_ANIMATION` (the app draws
-its own enter/exit animation in managed full-space mode). Separately,
-`DisplayManager.DISPLAY_CATEGORY_XR_PROJECTED`
-(`"android.hardware.display.category.XR_PROJECTED"`,
-`frameworks/base/core/java/android/hardware/display/DisplayManager.java`) lets a caller enumerate
-projected XR displays.
+另外两个属性调整呈现：`PROPERTY_XR_BOUNDARY_TYPE_RECOMMENDED`（推荐的游玩区域边界类型）和 `PROPERTY_XR_USES_CUSTOM_FULL_SPACE_MANAGED_ANIMATION`（应用在托管全空间模式下绘制自己的进入/退出动画）。另外，`DisplayManager.DISPLAY_CATEGORY_XR_PROJECTED`（`"android.hardware.display.category.XR_PROJECTED"`，位于 `frameworks/base/core/java/android/hardware/display/DisplayManager.java`）允许调用者枚举投影的 XR 显示器。
 
-This is purely declarative API. There is no `android.xr.*` runtime service or scene SDK in AOSP 17
-to *act* on these declarations -- the runtime that reads the start mode and composites the scene is
-the off-tree vendor stack, and the high-level scene API apps write against is the off-tree Jetpack
-XR SDK.
+这是纯粹的声明式 API。AOSP 17 中没有 `android.xr.*` 运行时服务或场景 SDK 来*执行*这些声明——读取启动模式并合成场景的运行时是树外的供应商栈，而应用编写时使用的高层场景 API 是树外的 Jetpack XR SDK。
 
-The following diagram shows the flag-gated XR contract: what an app declares, the flag that gates
-it, the platform's in-tree declarations, and the off-tree pieces (shown dashed) that actually run
-the experience.
+下图显示了受标志控制的 XR 契约：应用声明了什么、控制它的标志、平台树内声明以及实际运行体验的树外部分（以虚线显示）。
 
 ```mermaid
 graph TB
@@ -3391,40 +3007,25 @@ graph TB
     RT -.implements contract.-> Platform
 ```
 
-### 62.6.4 XR Privacy: Tracking Permissions and AppOps
+### 62.6.4 XR 隐私：追踪权限和 AppOps
 
-The most concrete and consequential XR surface in AOSP 17 is the privacy machinery. A headset
-continuously senses the wearer's body and surroundings -- where the eyes look, the geometry of the
-face, the pose of the hands, the orientation of the head, and a reconstructed mesh of the room.
-That is a class of data Android had no permissions for, so 17 introduces a dedicated XR
-tracking permission family in `frameworks/base/core/res/AndroidManifest.xml`, every entry carrying
-`android:featureFlag="android.xr.xr_manifest_entries"`.
+AOSP 17 中最具体、影响最大的 XR 表面是隐私机制。头显持续感知佩戴者的身体和周围环境——目光看向何处、面部几何形状、手部姿势、头部方向以及重构的房间网格。这是一类 Android 之前没有权限的数据，因此 17 在 `frameworks/base/core/res/AndroidManifest.xml` 中引入了专用的 XR 追踪权限系列，每个条目都带有 `android:featureFlag="android.xr.xr_manifest_entries"`。
 
-The runtime (dangerous) permissions -- the ones an app must request and the user must grant -- are:
+运行时（危险）权限——应用必须请求且用户必须授予的权限——如下：
 
-| Permission | What it exposes |
+| 权限 | 暴露的内容 |
 | --- | --- |
-| `EYE_TRACKING_COARSE` / `EYE_TRACKING_FINE` | gaze direction at two fidelities |
-| `FACE_TRACKING` | facial geometry / expression |
-| `HAND_TRACKING` | hand and finger pose |
-| `HEAD_TRACKING` | head pose and orientation |
-| `SCENE_UNDERSTANDING_COARSE` / `SCENE_UNDERSTANDING_FINE` | reconstructed environment geometry |
+| `EYE_TRACKING_COARSE` / `EYE_TRACKING_FINE` | 两种精度的视线方向 |
+| `FACE_TRACKING` | 面部几何/表情 |
+| `HAND_TRACKING` | 手部和手指姿势 |
+| `HEAD_TRACKING` | 头部姿势和方向 |
+| `SCENE_UNDERSTANDING_COARSE` / `SCENE_UNDERSTANDING_FINE` | 重构的环境几何 |
 
-Alongside these, Android 17 defines XR-specific permission-groups -- `XR_TRACKING`, plus the more
-sensitive `XR_EYE_SENSITIVE` and `XR_TRACKING_SENSITIVE` -- intended for the eye and fine-tracking
-data, which are especially identifying, so it can be surfaced separately from coarse tracking. (In
-the manifest the individual permissions still sit in the `UNDEFINED` group; the XR grouping is
-applied at runtime, not via a static `permissionGroup` attribute.) A
-second tier of `signature|privileged` permissions is reserved for the system and OEM components:
-`EYE_CALIBRATION`, `FACE_TRACKING_CALIBRATION`, `IMPORT_XR_ANCHOR`, and
-`XR_TRACKING_IN_BACKGROUND` (the right to keep tracking the wearer while not in the foreground,
-which is exactly why it is privileged).
+此外，Android 17 定义了 XR 特定的权限组——`XR_TRACKING`，以及更敏感的 `XR_EYE_SENSITIVE` 和 `XR_TRACKING_SENSITIVE`——这些组专为眼睛和精细追踪数据设计，因为这些数据特别具有识别性，因此可以与粗略追踪分开暴露。（在清单中，各个权限仍位于 `UNDEFINED` 组中；XR 分组在运行时应用，而不是通过静态的 `permissionGroup` 属性。）第二层 `signature|privileged` 权限保留给系统和 OEM 组件：`EYE_CALIBRATION`、`FACE_TRACKING_CALIBRATION`、`IMPORT_XR_ANCHOR` 和 `XR_TRACKING_IN_BACKGROUND`（在非前台时保持追踪佩戴者的权利，这正是它被设为特权的原因）。
 
-Each runtime tracking permission is paired with an AppOp in
-`frameworks/base/core/java/android/app/AppOpsManager.java`, so the framework can audit and revoke
-access at runtime, per app, the same way it does for camera and location:
+每个运行时追踪权限都与 `frameworks/base/core/java/android/app/AppOpsManager.java` 中的一个 AppOp 配对，以便框架可以在运行时按应用审计和撤销访问权限，方式与相机和位置权限相同：
 
-| AppOp constant | Op string |
+| AppOp 常量 | Op 字符串 |
 | --- | --- |
 | `OP_EYE_TRACKING_COARSE` / `OP_EYE_TRACKING_FINE` | `android:eye_tracking_coarse` / `android:eye_tracking_fine` |
 | `OP_FACE_TRACKING` | `android:face_tracking` |
@@ -3432,17 +3033,9 @@ access at runtime, per app, the same way it does for camera and location:
 | `OP_HEAD_TRACKING` | `android:head_tracking` |
 | `OP_SCENE_UNDERSTANDING_COARSE` / `OP_SCENE_UNDERSTANDING_FINE` | `android:scene_understanding_coarse` / `android:scene_understanding_fine` |
 
-The reason XR needs an entirely new permission *class* rather than reusing camera or sensor
-permissions is that the data is qualitatively different. Eye gaze is biometric and reveals
-attention and intent; face and hand tracking reconstruct the body; scene understanding builds a
-persistent 3D map of the user's home. None of these map cleanly onto "take a photo" or "read the
-accelerometer," and they carry distinct consent and retention concerns, so the platform models
-each as its own permission with its own AppOp. The permissions and AppOps ship in 17 even though no
-in-tree runtime produces the data yet -- the privacy contract is deliberately in place before any
-device can sense it.
+XR 需要一个全新的权限*类别*，而不是重用相机或传感器权限，原因在于数据本质上是不同的。眼睛凝视是生物识别信息，揭示了注意力和意图；面部和手部追踪重构了身体；场景理解构建了用户家中的持久 3D 地图。这些都无法干净地映射到“拍照”或“读取加速度计”上，并且它们涉及不同的同意和保留要求，因此平台将每个权限建模为独立的权限及其自己的 AppOp。尽管树内还没有运行时产生这些数据，权限和 AppOps 还是在 17 中发货——隐私契约刻意在任何设备能够感知之前就已部署。
 
-The following diagram shows the body- and environment-tracking permission-to-AppOp model and where
-the (off-tree) runtime sits relative to it.
+下图显示了身体和环境追踪的权限到 AppOp 模型，以及（树外）运行时相对于它的位置。
 
 ```mermaid
 graph LR
@@ -3480,41 +3073,29 @@ graph LR
     RT -.guarded by.-> Ops
 ```
 
-### 62.6.5 Feature Declarations and Device Opt-In
+### 62.6.5 功能声明与设备选择加入
 
-For the `<uses-feature>` strings of Section 62.6.3 to mean anything, a device has to *declare* the
-matching system features. The declaration XML for that lives in `frameworks/native/data/etc/`:
+要使第 62.6.3 节的 `<uses-feature>` 字符串有意义，设备必须*声明*匹配的系统功能。声明的 XML 位于 `frameworks/native/data/etc/`：
 
-| File | Feature declared | Version |
+| 文件 | 声明的功能 | 版本 |
 | --- | --- | --- |
-| `android.software.xr.api.openxr-1_0.xml` | `android.software.xr.api.openxr` | `65536` (= `0x00010000`, OpenXR 1.0) |
-| `android.software.xr.api.openxr-1_1.xml` | `android.software.xr.api.openxr` | `65537` (= `0x00010001`, OpenXR 1.1) |
-| `android.software.xr.api.openxr-1_2.xml` | `android.software.xr.api.openxr` | `65538` (= `0x00010002`, OpenXR 1.2) |
+| `android.software.xr.api.openxr-1_0.xml` | `android.software.xr.api.openxr` | `65536`（= `0x00010000`，OpenXR 1.0） |
+| `android.software.xr.api.openxr-1_1.xml` | `android.software.xr.api.openxr` | `65537`（= `0x00010001`，OpenXR 1.1） |
+| `android.software.xr.api.openxr-1_2.xml` | `android.software.xr.api.openxr` | `65538`（= `0x00010002`，OpenXR 1.2） |
 | `android.software.xr.api.spatial-1.xml` | `android.software.xr.api.spatial` | `1` |
-| `android.hardware.xr.input.controller.xml` | `android.hardware.xr.input.controller` | (none) |
-| `android.hardware.xr.input.hand_tracking.xml` | `android.hardware.xr.input.hand_tracking` | (none) |
-| `android.hardware.xr.input.eye_tracking.xml` | `android.hardware.xr.input.eye_tracking` | (none) |
+| `android.hardware.xr.input.controller.xml` | `android.hardware.xr.input.controller` | （无） |
+| `android.hardware.xr.input.hand_tracking.xml` | `android.hardware.xr.input.hand_tracking` | （无） |
+| `android.hardware.xr.input.eye_tracking.xml` | `android.hardware.xr.input.eye_tracking` | （无） |
 
-The OpenXR version attribute is the same `major << 16 | minor` integer encoding used by
-`FEATURE_XR_API_OPENXR` -- a device declares the highest OpenXR version its runtime supports, and
-`PackageManager` lets an app require at least that version.
+OpenXR 版本属性与 `FEATURE_XR_API_OPENXR` 使用的 `major << 16 | minor` 整数编码相同——设备声明其运行时支持的最高 OpenXR 版本，而 `PackageManager` 允许应用要求至少该版本。
 
-Crucially, AOSP installs **none** of these by default. They are not listed in the permission
-makefiles that base and handheld products copy; they sit in `frameworks/native/data/etc/` purely as
-opt-in fragments. An XR device pulls the ones it supports into its system image with
-`PRODUCT_COPY_FILES` in its own device makefile, the same mechanism every optional hardware feature
-uses. Because there is no XR HAL, no XR input backing, and no lunch target in AOSP 17, declaring
-these features only becomes meaningful on a vendor build that also supplies the runtime; on a stock
-build there is nothing to declare them against.
+关键在于，AOSP **默认不安装**这些文件中的任何一个。它们未在基本产品和手持产品复制的权限 makefile 中列出；它们纯粹作为选择加入片段存在于 `frameworks/native/data/etc/` 中。XR 设备通过其设备 makefile 中的 `PRODUCT_COPY_FILES` 将自身支持的 XML 拉入系统镜像，这与每个可选硬件功能使用的机制相同。由于 AOSP 17 中没有 XR HAL、没有 XR 输入支持、也没有 lunch 目标，声明这些功能仅在同时提供运行时的供应商构建上才有意义；在标准构建上，没有任何东西可以声明这些功能。
 
-### 62.6.6 MicroXR: The XR Glasses Split
+### 62.6.6 MicroXR：XR 眼镜分离
 
-Everything in Sections 62.6.1 through 62.6.5 is the *headset* story, gated by the `android.xr`
-flag `xr_manifest_entries`. Android 17 carves out a second, lighter form factor at the flag level:
-**XR glasses**, which ride a separate aconfig package, `com.android.microxr`.
+第 62.6.1 节到第 62.6.5 节中的所有内容都是*头显*的故事，由 `android.xr` 标志 `xr_manifest_entries` 控制。Android 17 在标志级别划出了第二种较轻量级的产品形态：**XR 眼镜**，它使用独立的 aconfig 包 `com.android.microxr`。
 
-The split starts in the flag itself. The glasses flag is declared in a file of its own,
-`frameworks/base/core/java/android/content/pm/glasses.aconfig`:
+分割始于标志本身。眼镜标志在其自己的文件中声明：`frameworks/base/core/java/android/content/pm/glasses.aconfig`：
 
 ```
 package: "com.android.microxr"
@@ -3529,19 +3110,9 @@ flag {
 }
 ```
 
-Like `xr_manifest_entries`, `xr_glasses_feature` is `is_exported` (so it can gate public API) and is
-**disabled by default** -- there is no release override for it under `build/release`, so on a stock
-AOSP 17 build the glasses surface is inert. The two flags are independent: full XR headsets ride
-`android.xr` / `xr_manifest_entries` (Section 62.6.3), and XR glasses ride
-`com.android.microxr` / `xr_glasses_feature`. The build wiring sits in
-`frameworks/base/AconfigFlags.bp`, under a `// XR - Glasses` comment, which declares
-`com.android.microxr.flags-aconfig` from `core/java/android/content/pm/glasses.aconfig` and a
-`com.android.microxr.flags-aconfig-java` library whose `apex_available` lists both the platform and
-`com.android.permission` -- so the glasses flag is reachable from the permission module, not just
-the framework.
+与 `xr_manifest_entries` 类似，`xr_glasses_feature` 是 `is_exported`（因此可以控制公共 API），且**默认禁用**——在 `build/release` 下没有发布覆盖，因此在标准 AOSP 17 构建中，眼镜表面无效。两个标志是独立的：完整 XR 头显基于 `android.xr` / `xr_manifest_entries`（第 62.6.3 节），而 XR 眼镜基于 `com.android.microxr` / `xr_glasses_feature`。构建连接位于 `frameworks/base/AconfigFlags.bp` 中 `// XR - Glasses` 注释下，该注释从 `core/java/android/content/pm/glasses.aconfig` 声明了 `com.android.microxr.flags-aconfig`，以及一个 `com.android.microxr.flags-aconfig-java` 库，其 `apex_available` 列出了平台和 `com.android.permission`——因此眼镜标志可以从权限模块访问，而不仅限于框架。
 
-The one public API the glasses flag gates is a *device-class* feature string in
-`frameworks/base/core/java/android/content/pm/PackageManager.java` (around lines 4596-4604):
+眼镜标志控制的一个公共 API 是 `frameworks/base/core/java/android/content/pm/PackageManager.java` 中的*设备类别*功能字符串（大约第 4596-4604 行）：
 
 ```java
 /**
@@ -3555,193 +3126,92 @@ The one public API the glasses flag gates is a *device-class* feature string in
 public static final String FEATURE_XR_PERIPHERAL = "android.hardware.type.xr_peripheral";
 ```
 
-Two things about `FEATURE_XR_PERIPHERAL` matter. First, it is gated by
-`com.android.microxr.Flags.FLAG_XR_GLASSES_FEATURE` (`"com.android.microxr.xr_glasses_feature"`),
-not by the headset flag. Second, and easy to miss, it is an `android.hardware.type.*` string -- a
-**device-class marker**, a peer of `FEATURE_PC` (`android.hardware.type.pc`), `FEATURE_WATCH`, and
-`FEATURE_TELEVISION` -- *not* an `android.software.xr.*` / `android.hardware.xr.*` *capability* like
-the headset features in Section 62.6.3. It says "this device is an XR peripheral," the way other
-features say "this device is a PC" or "a watch." And unlike the headset capability features, it
-ships **no opt-in feature XML** in `frameworks/native/data/etc/`: there is no
-`android.hardware.type.xr_peripheral.xml` fragment for a device to copy in, so a glasses device
-declares the class through its own configuration rather than by pulling a stock fragment.
+关于 `FEATURE_XR_PERIPHERAL` 有两件事很重要。首先，它由 `com.android.microxr.Flags.FLAG_XR_GLASSES_FEATURE`（`"com.android.microxr.xr_glasses_feature"`）控制，而不是头显标志。其次，容易忽略的是，它是一个 `android.hardware.type.*` 字符串——一个**设备类别标记**，是 `FEATURE_PC`（`android.hardware.type.pc`）、`FEATURE_WATCH` 和 `FEATURE_TELEVISION` 的对等体——*而不是*如第 62.6.3 节头显功能那样的 `android.software.xr.*` / `android.hardware.xr.*` *能力*。它表明“此设备是 XR 外设”，就像其他功能表明“此设备是 PC”或“手表”一样。与头显能力功能不同，它在 `frameworks/native/data/etc/` 中**没有**附带选择加入功能 XML：没有 `android.hardware.type.xr_peripheral.xml` 片段供设备复制，因此眼镜设备通过其自身的配置声明类别，而非通过拉取标准片段。
 
-#### Where in-tree code actually acts on the glasses class
+#### 树内代码实际对眼镜类别做出反应的地方
 
-`FEATURE_XR_PERIPHERAL` is almost entirely a contract -- but not *only* a contract. Unlike the
-headset feature strings, which nothing in AOSP reads, a handful of modules already branch on the XR
-peripheral class, each treating glasses as a constrained device alongside WATCH, TV, and
-AUTOMOTIVE:
+`FEATURE_XR_PERIPHERAL` 几乎完全是契约——但并不*只是*契约。与 AOSP 中无人读取的头显功能字符串不同，少数模块已经根据 XR 外设类别进行分支，每个模块都将眼镜视为与 WATCH、TV 和 AUTOMOTIVE 并列的受限设备：
 
-- **Wi-Fi.** `WifiGlobals` caches the class at construction:
-  `mIsXrPeripheral = mContext.getPackageManager().hasSystemFeature(PackageManager.FEATURE_XR_PERIPHERAL)`
-  (`packages/modules/Wifi/service/java/com/android/server/wifi/WifiGlobals.java:104`), then consults
-  the flag to tune Wi-Fi behavior for the peripheral.
-- **Bluetooth.** `Util.isXrDevice()`
-  (`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/Util.kt:266`) is defined right
-  next to `isTv()` and `isWatch()` and resolves to `hasSystemFeature(FEATURE_XR_PERIPHERAL)`. Its
-  consumer, `media_audio/sink/MediaAudioServer.kt:605`, lumps XR devices with IoT and TV devices
-  (`if (context.isIotDevice() || context.isTv() || context.isXrDevice())`) when deciding media-audio
-  sink behavior.
-- **MediaProvider.** `ProcessingUtils`
-  (`packages/providers/MediaProvider/src/com/android/providers/media/localsearch/ProcessingUtils.java:112`)
-  disables on-device media processing on XR peripherals, listing `FEATURE_XR_PERIPHERAL` alongside
-  `FEATURE_WATCH`, `FEATURE_AUTOMOTIVE`, `FEATURE_TELEVISION`, and `FEATURE_EMBEDDED` as device types
-  that "can possibly support UI for search services" only on phones, tablets, and PCs.
+- **Wi-Fi。** `WifiGlobals` 在构造时缓存类别：`mIsXrPeripheral = mContext.getPackageManager().hasSystemFeature(PackageManager.FEATURE_XR_PERIPHERAL)`（`packages/modules/Wifi/service/java/com/android/server/wifi/WifiGlobals.java:104`），然后查询标志以调整外设的 Wi-Fi 行为。
+- **蓝牙。** `Util.isXrDevice()`（`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/Util.kt:266`）定义在 `isTv()` 和 `isWatch()` 旁边，解析为 `hasSystemFeature(FEATURE_XR_PERIPHERAL)`。其使用者 `media_audio/sink/MediaAudioServer.kt:605` 在决定媒体音频接收器行为时，将 XR 设备与 IoT 和 TV 设备归为一类（`if (context.isIotDevice() || context.isTv() || context.isXrDevice())`）。
+- **MediaProvider。** `ProcessingUtils`（`packages/providers/MediaProvider/src/com/android/providers/media/localsearch/ProcessingUtils.java:112`）在 XR 外设上禁用设备端媒体处理，将 `FEATURE_XR_PERIPHERAL` 与 `FEATURE_WATCH`、`FEATURE_AUTOMOTIVE`、`FEATURE_TELEVISION` 和 `FEATURE_EMBEDDED` 并列列出，作为仅限手机、平板和 PC 上“可能支持搜索服务 UI”的设备类型。
 
-That is the whole of it: three modules that special-case glasses as a stripped-down device class.
-There is no MicroXR *runtime*, *service*, *app*, *HAL*, or *device target* behind the flag -- the
-behavior is "do less" gating, the same shape as the existing WATCH/TV/AUTOMOTIVE checks.
+以上就是全部内容：三个根据眼镜作为简化设备类别进行特殊处理的模块。该标志背后没有 MicroXR *运行时、服务、应用、HAL 或设备目标*——行为是“做更少”的控制，与现有的 WATCH/TV/AUTOMOTIVE 检查形态相同。
 
-#### MicroXR telemetry: the glasses counterpart to the headset recorder atoms
+#### MicroXR 遥测：眼镜与头显录像机原子对应的部分
 
-Where the headset groundwork surfaces only as the "Moohan" recorder atoms (Section 62.6.1), the
-glasses groundwork surfaces as a parallel statsd atom family under
-`frameworks/proto_logging/stats/atoms/microxr/microxr_extension_atoms.proto` (with shared enums in
-`frameworks/proto_logging/stats/enums/microxr/enums.proto`). These atoms read as a portrait of the
-glasses hardware Google plans to ship:
+头显基础工作仅作为“Moohan”录像机原子出现（第 62.6.1 节），而眼镜基础工作则作为 `frameworks/proto_logging/stats/atoms/microxr/microxr_extension_atoms.proto` 中的并行 statsd 原子家族出现（共享枚举在 `frameworks/proto_logging/stats/enums/microxr/enums.proto`）。这些原子描绘了 Google 计划发货的眼镜硬件：
 
-- **Wear state.** `MicroXrDonDoffStateChanged` logs a `DonDoffState` of `DONNED` (worn), `DOFFED`
-  (not worn), or `DISABLED` -- the don/doff detection a body-worn device needs.
-- **Capture.** `MicroXrPhotoCaptured` / `MicroXrVideoCaptured` log captures triggered by a button
-  press on the glasses or by a voice command (`PhotoOrVideoTrigger` = `BUTTON` / `VOICE`), including
-  latency through a **"Darklight"** HDR capture pipeline and an HDR-vs-non-HDR `CaptureMode`.
-- **A separate MCU co-processor.** A cluster of atoms reports the glasses' microcontroller as a
-  distinct chip from the application processor: `MicroXrMcuCrashOccurred` (crash dump or watchdog
-  failure), `MicroXrMcuPowerDeepSleepInfo`, `MicroXrMcuBootTimeReported`, and
-  `MicroXrMcuMemorySnapshotReported`.
-- **Power and updates.** `MicroXrApWakeupReported` (the MCU waking the application processor) and
-  `MicroXrOtaReported` (over-the-air update outcomes) round out the set.
+- **佩戴状态。** `MicroXrDonDoffStateChanged` 记录 `DonDoffState` 为 `DONNED`（已佩戴）、`DOFFED`（未佩戴）或 `DISABLED`——身体佩戴设备所需的佩戴/摘除检测。
+- **捕获。** `MicroXrPhotoCaptured` / `MicroXrVideoCaptured` 记录由眼镜按钮按下或语音命令（`PhotoOrVideoTrigger` = `BUTTON` / `VOICE`）触发的捕获，包括通过 **"Darklight"** HDR 捕获管道的延迟，以及 HDR 与非 HDR 的 `CaptureMode`。
+- **独立的 MCU 协处理器。** 一组原子报告眼镜的微控制器作为与应用处理器不同的芯片：`MicroXrMcuCrashOccurred`（崩溃转储或看门狗故障）、`MicroXrMcuPowerDeepSleepInfo`、`MicroXrMcuBootTimeReported` 和 `MicroXrMcuMemorySnapshotReported`。
+- **电源和更新。** `MicroXrApWakeupReported`（MCU 唤醒应用处理器）和 `MicroXrOtaReported`（无线更新结果）完善了集合。
 
-This is Google/vendor *glasses telemetry* living in `proto_logging` -- statsd definitions, not a
-public framework API an app can call -- and, exactly as with the headset side, there is **no**
-MicroXR module, service, app, HAL, or device target anywhere in AOSP to produce or consume it. The
-atoms reserve the logging vocabulary ahead of the hardware, the same pattern the headset XR
-contract follows.
+这是存于 `proto_logging` 中的 Google/供应商*眼镜遥测*——是 statsd 定义，而非应用可调用的公共框架 API——并且，与头显侧完全一样，AOSP 中**没有**任何 MicroXR 模块、服务、应用、HAL 或设备目标来产生或使用它。这些原子在硬件到来前预留了日志术语，与头显 XR 契约遵循的相同模式。
 
-### 62.6.7 The Legacy VR Framework Android XR Succeeds
+### 62.6.7 Android XR 取代的旧版 VR 框架
 
-Android XR is not the platform's first attempt at head-worn computing. The earlier **Daydream-era
-VR framework** is, by Android 17, almost entirely gone. The `android.hardware.vr@1.0` `IVr` HAL was
-removed -- there is no `hardware/interfaces/vr/` tree (only a stale name in a Watchdog HAL-monitor
-list remains). The orchestrating `VrManagerService` is gone from `frameworks/base/services`; only
-the internal `VrManagerInternal` interface used by ActivityManager/WindowManager survives.
+Android XR 并非平台首次尝试头戴式计算。之前的 **Daydream 时代 VR 框架**在 Android 17 中几乎完全消失。`android.hardware.vr@1.0` `IVr` HAL 已被移除——没有 `hardware/interfaces/vr/` 树（仅有一个过时名称残留在看门狗 HAL 监视器列表中）。编排性的 `VrManagerService` 已从 `frameworks/base/services` 中删除；仅保留 ActivityManager/WindowManager 使用的内部 `VrManagerInternal` 接口。
 
-What remains is a set of inert API remnants kept for source compatibility:
+剩下的是为保持源代码兼容性而保留的一组惰性 API 残留：
 
-- `android.app.VrManager` (`frameworks/base/core/java/android/app/VrManager.java`) -- still a
-  `@SystemApi`, but its calls reach a system service that no longer exists.
-- `android.service.vr.VrListenerService` -- the abstract service apps once extended.
-- `Vr2dDisplay` (`frameworks/base/services/core/java/com/android/server/vr/Vr2dDisplay.java`) --
-  the virtual display that hosted 2D apps inside a VR scene.
-- `PackageManager.FEATURE_VR_MODE` (`"android.software.vr.mode"`), now `@Deprecated`, plus the
-  still-declared `FEATURE_VR_MODE_HIGH_PERFORMANCE` (`"android.hardware.vr.high_performance"`) and
-  `FEATURE_VR_HEADTRACKING` (`"android.hardware.vr.headtracking"`), which no AOSP device populates.
-- `Activity.setVrModeEnabled(...)` (`frameworks/base/core/java/android/app/Activity.java`) still
-  exists, routing through `ActivityClient.setVrMode` and throwing
-  `PackageManager.NameNotFoundException` if the requested `VrListenerService` is not installed or
-  enabled; with the VR HAL and service removed, the path no longer activates a VR mode.
+- `android.app.VrManager`（`frameworks/base/core/java/android/app/VrManager.java`）——仍是 `@SystemApi`，但其调用到达一个已不存在的系统服务。
+- `android.service.vr.VrListenerService`——应用曾继承的抽象服务。
+- `Vr2dDisplay`（`frameworks/base/services/core/java/com/android/server/vr/Vr2dDisplay.java`）——在 VR 场景中托管 2D 应用的虚拟显示器。
+- `PackageManager.FEATURE_VR_MODE`（`"android.software.vr.mode"`），现为 `@Deprecated`，加上仍声明的 `FEATURE_VR_MODE_HIGH_PERFORMANCE`（`"android.hardware.vr.high_performance"`）和 `FEATURE_VR_HEADTRACKING`（`"android.hardware.vr.headtracking"`），但没有 AOSP 设备填充。
+- `Activity.setVrModeEnabled(...)`（`frameworks/base/core/java/android/app/Activity.java`）仍然存在，通过 `ActivityClient.setVrMode` 路由，并在请求的 `VrListenerService` 未安装或未启用时抛出 `PackageManager.NameNotFoundException`；由于 VR HAL 和服务已移除，该路径不再激活 VR 模式。
 
-The contrast is the point. The old VR framework was an Android-side mode toggle layered on a thin
-HAL; Android XR is architecturally distinct -- it is built on the cross-vendor OpenXR ABI, defines
-a body- and environment-tracking privacy model, and pushes the runtime and compositor entirely to
-the vendor side. The 17 tree reflects a clean break: the Daydream-era code is being retired to
-inert remnants while the OpenXR-based contract is laid down fresh.
+对比是重点。旧的 VR 框架是建立在薄 HAL 之上的 Android 侧模式切换；Android XR 在架构上是不同的——它建立在跨供应商 OpenXR ABI 之上，定义了身体和环境追踪隐私模型，并将运行时和合成器完全推到了供应商一侧。17 树反映了干净的拆分：Daydream 时代的代码正在退役为惰性残留，而基于 OpenXR 的契约则全新铺设。
 
-### 62.6.8 Cross-Reference: Head-Tracked Spatial Audio
+### 62.6.8 交叉引用：头部追踪空间音频
 
-One subsystem XR builds on does already ship in AOSP, and it predates XR: the audio
-**Spatializer**. Chapter 15 (Audio System, Section 15.2.17) covers the `SpatializerThread`, the
-specialized `MixerThread` in AudioFlinger that renders spatial audio and drives HAL latency modes
-for low-latency **head-tracked** audio. Head-tracked spatialization is exactly the kind of platform
-capability an XR runtime composes with -- a headset wants room-anchored sound that stays fixed as
-the wearer turns their head -- but it is *not* XR-exclusive: the Spatializer serves regular phones,
-tablets, and TVs with spatial-audio output and head-tracking headphones. It is an example of an
-adjacent, already-real subsystem that Android XR will lean on, rather than a piece of the XR
-groundwork that 17 newly added.
+XR 所依赖的一个子系统已经在 AOSP 中发货，并且早于 XR：音频 **Spatializer**。第 15 章（音频系统，第 15.2.17 节）涵盖了 `SpatializerThread`，即 AudioFlinger 中专门渲染空间音频并驱动 HAL 延迟模式以实现低延迟**头部追踪**音频的 `MixerThread`。头部追踪空间化正是 XR 运行时与之组合的那种平台能力——头显希望声音锚定在房间里，当佩戴者转头时保持固定——但它*并非* XR 专属：Spatializer 服务于普通手机、平板和电视，具备空间音频输出和头部追踪耳机。它是 Android XR 将依赖的一个相邻且已经实现的子系统示例，而不是 17 新增的 XR 基础工作的一部分。
 
-### 62.6.9 What's Next: Predicting Android XR's Path into AOSP
+### 62.6.9 下一步：预测 Android XR 进入 AOSP 的路径
 
-Everything above is what AOSP 17 *contains*. This section is the opposite: it is an **informed
-prediction** of how the rest of the stack might land upstream, read off what 17 already stages and
-what is conspicuously missing. It is **forward-looking, not a published roadmap** -- Google has not
-committed to any of it in the tree, so treat each item as "this is the shape the gaps suggest,"
-hedged with *likely* and *would*, not as a statement of plans.
+以上都是 AOSP 17 *包含*的内容。本节则相反：这是一个**基于信息的预测**，关于剩余的栈可能如何进入上游，基于 17 已经搭建的内容以及明显缺失的部分。这是**前瞻性，而非已公布的路线图**——Google 在树中尚未承诺任何这些内容，因此请将每项视为“空缺所暗示的形态”，并附上 *likely* 和 *would* 作为缓冲，而非计划的陈述。
 
-The reasoning is straightforward: 17 lays down a contract with no implementation, and a contract
-with no implementation is the kind of thing that usually precedes the implementation. The most
-likely next steps, each tied to something already half-present:
+推理很直接：17 铺设了一个没有实现的契约，而没有实现的契约通常是实现的前奏。最可能的后续步骤，每一项都与已部分存在的内容相关：
 
-- **The flags flip on.** `xr_manifest_entries` (headsets) and `xr_glasses_feature` (glasses) are
-  both `is_exported` and default-off with no release override (Sections 62.6.1, 62.6.6). The cheapest
-  possible change once devices ship is a release override that flips them on for XR products,
-  activating the API surface that is already merged. This needs no new code at all.
-- **A loader/runtime built from the vendored SDK.** `external/openxr-sdk` ships the OpenXR
-  *headers* only -- the loader source is present in the checkout but not built by `Android.bp`
-  (Section 62.6.2). The obvious next move is a `cc_library` (or similar) that actually compiles the
-  OpenXR loader from that already-vendored source, giving AOSP an in-tree way to resolve the OpenXR
-  ABI to a runtime instead of leaving both to the vendor.
-- **An XR HAL under `hardware/interfaces/`.** There is no `hardware/interfaces/xr/` today
-  (Section 62.6.1). A device-tracking/compositor HAL contract is the natural place for the
-  platform-vendor boundary to be specified, the way every other form factor has one; if XR is to be
-  more than a vendor black box, an `xr` (or `microxr`) HAL package would likely appear here.
-- **Real compositor support in WindowManager/SurfaceFlinger.** `XrWindowProperties` already lets an
-  app declare `FULL_SPACE_UNMANAGED` / `FULL_SPACE_MANAGED` / `HOME_SPACE` start modes
-  (Section 62.6.3), but nothing in-tree composites them. Honoring those modes would mean
-  WindowManager and SurfaceFlinger gaining genuine full-space / home-space compositor paths behind
-  `XrWindowProperties`, rather than the declarations being inert.
-- **A scene/spatial system service.** The `android.xr.*` runtime and scene classes live only in the
-  off-tree Jetpack XR SDK today; AOSP has no XR system service (Section 62.6.1). If the scene model
-  is to be a platform guarantee rather than an app-bundled library, some of that runtime would
-  likely move or be mirrored into a system service under `frameworks/base/services`, the role
-  `CarService` and `TvInputManagerService` play for their form factors.
-- **Feature XMLs installed by default.** The opt-in fragments in `frameworks/native/data/etc/`
-  (Section 62.6.5) are copied by no product today. An XR reference product would add them to its
-  `PRODUCT_COPY_FILES`, and the glasses class -- which has *no* fragment at all today (Section 62.6.6)
-  -- would likely gain one if it is to be declared the stock way.
-- **An XR device / emulator (lunch) target.** There is no XR reference device or emulator image in
-  17, which means there is nothing to run XR CTS against (Section 62.6.1). A lunch target -- a
-  reference device or an emulator image -- is what would let the contract above be tested in CI, so
-  it is a plausible precondition for any of the rest to be exercised upstream.
+- **标志被打开。** `xr_manifest_entries`（头显）和 `xr_glasses_feature`（眼镜）都是 `is_exported` 且默认关闭，没有发布覆盖（第 62.6.1、62.6.6 节）。设备发货后最便宜的改动是为 XR 产品添加发布覆盖以打开它们，从而激活已经合并的 API 表面。这完全不需要新代码。
+- **从供应商提供的 SDK 构建加载器/运行时。** `external/openxr-sdk` 只提供了 OpenXR *头文件*——加载器源代码存在于检出中但未被 `Android.bp` 构建（第 62.6.2 节）。明显的下一步是添加一个 `cc_library`（或类似）从已供应商化的源代码实际编译 OpenXR 加载器，为 AOSP 提供一种在树内将 OpenXR ABI 解析为运行时的方式，而不是将两者都留给供应商。
+- **`hardware/interfaces/` 下的 XR HAL。** 目前没有 `hardware/interfaces/xr/`（第 62.6.1 节）。设备追踪/合成器 HAL 契约是平台与供应商边界自然应该被指定的地方，就像其他每种产品形态都有一个那样；如果 XR 要超越供应商黑盒，则 `xr`（或 `microxr`）HAL 包很可能会出现在这里。
+- **WindowManager/SurfaceFlinger 中的真实合成器支持。** `XrWindowProperties` 已经允许应用声明 `FULL_SPACE_UNMANAGED` / `FULL_SPACE_MANAGED` / `HOME_SPACE` 启动模式（第 62.6.3 节），但树内没有内容合成它们。尊重这些模式将意味着 WindowManager 和 SurfaceFlinger 在 `XrWindowProperties` 后面获得真正的全空间/家庭空间合成器路径，而不是声明无效。
+- **场景/空间系统服务。** `android.xr.*` 运行时和场景类目前仅存在于树外的 Jetpack XR SDK 中；AOSP 没有 XR 系统服务（第 62.6.1 节）。如果场景模型要成为平台保证而不是应用捆绑库，该运行时的某些部分可能会移动或镜像到 `frameworks/base/services` 下的系统服务中，扮演 `CarService` 和 `TvInputManagerService` 为其产品形态所扮演的角色。
+- **默认安装功能 XML。** `frameworks/native/data/etc/` 中的选择加入片段（第 62.6.5 节）目前没有被任何产品复制。XR 参考产品会将它们添加到其 `PRODUCT_COPY_FILES` 中，而眼镜类别——目前*没有*任何片段（第 62.6.6 节）——如果要通过标准方式声明，很可能会获得一个。
+- **XR 设备/模拟器（lunch）目标。** 17 中没有 XR 参考设备或模拟器镜像，这意味着没有东西可以运行 XR CTS（第 62.6.1 节）。lunch 目标——参考设备或模拟器镜像——将允许上述契约在 CI 中测试，因此它是任何其他内容在上游得到锻炼的合理先决条件。
 
-None of this is promised by the 17 tree. The point of cataloguing it is that the absences are
-specific and the staged pieces are specific, so the missing layers can be named precisely: a built
-loader, a HAL, compositor paths, a system service, default-installed feature XMLs, and a test
-target. If and when Android XR lands in AOSP as a vertical stack the way Automotive, TV, and Wear
-have, these are the slots it would fill.
+17 树未承诺上述任何内容。列举这些的目的是，缺失是具体的，已搭建的部分也是具体的，因此可以精确地命名缺失的层：已构建的加载器、HAL、合成器路径、系统服务、默认安装的功能 XML 和测试目标。如果有一天 Android XR 像 Automotive、TV 和 Wear 一样作为垂直栈进入 AOSP，这些就是它将填补的槽位。
+## 62.7 软件定义车辆：架构
 
----
+Android 17 的重大设备支持新增功能是**软件定义车辆（SDV）**平台：一个全新的顶级源代码树（`system/software_defined_vehicle/`）、一个旗舰参考设备（`device/google/sdv`）、一个新的 HAL/AIDL 契约包（`hardware/sdv/interfaces`）以及一个汽车显示安全服务（`packages/services/display_safety`）。SDV 并非像 Android Automotive OS（AAOS）那样是“仪表盘上的 Android”。它是一个*无头*车辆操作系统：一个“核心”虚拟机运行车辆的安全和电源相关服务，完全没有用户界面，而一个或多个 AAOS 车载信息娱乐（IVI）虚拟机——加上非 Android 汽车 ECU——通过一个服务结构与其通信。核心虚拟机没有显示屏、没有启动器，也没有 AAOS 意义上的应用；它托管*服务包*，这些包是以新的接口语言描述、生成 Rust 代码的车辆功能单元，由生命周期管理器和编排器监控，随着车辆改变电源和驾驶状态而启动或停止包。
 
-## 62.7 Software Defined Vehicle: Architecture
+本节是架构概述。它介绍了无头核心虚拟机、服务包模型和 VSIDL-to-Rust 工具链、监控包的四个控制平面代理（编排、生命周期管理、服务包注册表和健康监控器）、更新管理器、车辆电源状态管理器（vpm）、汽车显示安全运行时，以及 AAOS IVI 虚拟机如何通过 SDV 网关集成。底层传输——中间件通信栈、SOME/IP、VSIDL 语法和网关的网络管道——是第 62.8 节的主题；本节仅交叉引用而不重复。
 
-Android 17's marquee device-support addition is the **Software Defined Vehicle (SDV)** platform: an entire new top-level source tree (`system/software_defined_vehicle/`), a flagship reference device (`device/google/sdv`), a new HAL/AIDL contract package (`hardware/sdv/interfaces`), and an automotive display-safety service (`packages/services/display_safety`). SDV is not "Android in the dashboard" the way Android Automotive OS (AAOS) is. It is a *headless* vehicle operating system: a "Core" VM runs the vehicle's safety- and power-relevant services with no UI at all, and one or more AAOS In-Vehicle Infotainment (IVI) VMs — plus non-Android automotive ECUs — talk to it over a service fabric. The Core VM has no display, no launcher, and no apps in the AAOS sense; it hosts *service bundles*, units of vehicle functionality described in a new interface language and generated to Rust, supervised by a lifecycle manager and an orchestrator that bring bundles up and down as the vehicle changes power and driving state.
+### 62.7.1 这里“软件定义车辆”的含义
 
-This section is the architecture overview. It walks the headless Core VM, the service-bundle model and the VSIDL-to-Rust toolchain, the four control-plane agents that supervise bundles (orchestration, lifecycle management, the service-bundles registry, and the health monitor), the update manager, the vehicle power-state manager (vpm), the automotive display-safety runtime, and how an AAOS IVI VM integrates through the SDV Gateway. The wire-level transport — the middleware comm stack, SOME/IP, the VSIDL grammar, and the gateway's network plumbing — is the subject of Section 62.8; this section cross-references it rather than duplicating it.
+#### 无头核心虚拟机
 
-### 62.7.1 What "Software Defined Vehicle" Means Here
+SDV 的定义性架构决策是车辆的服务运行在无用户界面的虚拟机中。`device/google/sdv/sdv_core_base/sdv_core_base.mk` 在其头部注释中直接说明：“软件定义车辆（SDV）是一种无头车辆 Android 操作系统。”核心虚拟机就是 Android——它启动 `init`，运行 Binder，使用 APEX 模块——但它不包含 SystemUI、启动器和 AAOS 应用栈。它的工作是托管车辆*服务包*以及监控它们的代理。
 
-#### The Headless Core VM
+Cuttlefish 目标具体体现了无头特性。SDV 设计为在同一主机上以多个协作虚拟机的方式运行：一个核心虚拟机和一个或多个 IVI 虚拟机。`device/google/sdv/cuttlefish_multi_tenancy/` 包含示例多虚拟机启动配置，可启动多个虚拟机实例，每个实例通过 bootconfig 获得不同的 `androidboot.sdv.instance_name`，并且由于没有要绘制的内容，每个实例在无 GPU 模式下运行（`gpu_mode: "none"`）。这些虚拟机通过虚拟网络相互通信，SDV-RPC 流量固定到由 `androidboot.sdv.rpc.interface` bootconfig 属性（默认 `sdv_rpc`）指定的专用 VLAN 上，并通过 `SDV_RPC_INTERFACE` 构建变量（`device/google/sdv/sdv_core_base/BoardConfig.mk`；`system/software_defined_vehicle/sdv_gateway/README.md`）进行配置。
 
-The defining architectural decision of SDV is that the vehicle's services run in a VM with no user interface. `device/google/sdv/sdv_core_base/sdv_core_base.mk` states it directly in its header comment: "Software-Defined Vehicle (SDV) is a headless vehicle Android OS." The Core VM is Android — it boots `init`, it runs Binder, it uses APEX modules — but it ships none of SystemUI, no launcher, and no AAOS app stack. Its job is to host vehicle *service bundles* and the agents that supervise them.
+#### 四个代码树
 
-The Cuttlefish targets make the headlessness concrete. SDV is designed to run as multiple cooperating VMs on one host: a Core VM and one or more IVI VMs. `device/google/sdv/cuttlefish_multi_tenancy/` carries example multi-VM launch configurations that boot several VM instances, each given a distinct `androidboot.sdv.instance_name` via bootconfig and each running with no GPU (`gpu_mode: "none"`) because there is nothing to draw. The VMs reach each other over a virtual network, and SDV-RPC traffic is pinned to a dedicated VLAN named by the `androidboot.sdv.rpc.interface` bootconfig property (default `sdv_rpc`), configured through the `SDV_RPC_INTERFACE` build variable (`device/google/sdv/sdv_core_base/BoardConfig.mk`; `system/software_defined_vehicle/sdv_gateway/README.md`).
+SDV 有意识地分布在代码树的四个位置，每个位置都有不同的角色：
 
-#### The Four Trees
+- `system/software_defined_vehicle/`——平台本身：16 个子仓库，包含代理、中间件通信栈、VSIDL 工具链和共享库。这是运行时代码所在。
+- `device/google/sdv`——参考设备。它将平台代码组合成 lunch 目标（`sdv_core_base`、`sdv_ivi_base` 等），并决定哪些代理和 APEX 放入哪个虚拟机。
+- `hardware/sdv/interfaces`——稳定的契约包。每个需要版本稳定性的跨进程边界（网关、注册表、生命周期内部接口、vpm、遥测、RPC 代理）都在此下的 `aidl_api/` 中冻结了其 `@VintfStability` AIDL。
+- `packages/services/display_safety`——汽车驾驶员 UI 运行时（“HARry”）及其安全监控器，运行在 IVI 侧。
 
-SDV is deliberately spread across four locations in the tree, each with a distinct role:
+本节介绍 `system/software_defined_vehicle/` 和设备/HAL 组合；第 62.8 节深入介绍中间件和 SOME/IP 子仓库。
 
-- `system/software_defined_vehicle/` — the platform itself: 16 subrepos holding the agents, the middleware comm stack, the VSIDL toolchain, and shared libraries. This is where the running code lives.
-- `device/google/sdv` — the reference device. It composes the platform code into lunch targets (`sdv_core_base`, `sdv_ivi_base`, and friends) and decides which agents and APEXes land in which VM.
-- `hardware/sdv/interfaces` — the stable contract package. Every cross-process boundary that needs version stability (the gateway, the registry, the lifecycle internal interface, vpm, telemetry, the RPC agent) has its `@VintfStability` AIDL frozen here under `aidl_api/`.
-- `packages/services/display_safety` — the automotive Driver-UI runtime ("HARry") and its safety monitor, which runs on the IVI side.
+#### 分层结构
 
-This section treats `system/software_defined_vehicle/` and the device/HAL composition; Section 62.8 treats the middleware and SOME/IP subrepos in depth.
+高层图景是在 AAOS 之下和之旁的车辆服务结构。包在核心虚拟机中运行；通信栈承载它们的数据流；SOME/IP 桥接跨虚拟机和 ECU 的通信；AAOS IVI 虚拟机通过 SDV 网关访问该结构。
 
-#### The Layering
-
-The high-level picture is a vehicle-service fabric beneath and beside AAOS. Bundles run in the Core VM; the comm stack carries their traffic; SOME/IP bridges across VMs and ECUs; and an AAOS IVI VM reaches the fabric through the SDV Gateway.
-
-The SDV platform stack and the seam to AAOS
+SDV 平台栈及与 AAOS 的接缝
 
 ```mermaid
 graph TB
@@ -3792,25 +3262,25 @@ graph TB
     DS --> GW
 ```
 
-### 62.7.2 The Service Bundle Model
+### 62.7.2 服务包模型
 
-#### What a Service Bundle Is
+#### 服务包是什么
 
-The unit of deployment in the Core VM is the **service bundle**, not the Android app or the standalone daemon. A service bundle is a shared library — VSIDL-generated Rust compiled to a `.so` — that the lifecycle manager loads into a host process and drives through a fixed lifecycle. Bundles ship inside APEX modules; the APEX carries the bundle's native library plus a manifest entry describing where everything lives.
+核心虚拟机中的部署单元是**服务包**，而非 Android 应用或独立守护进程。服务包是一个共享库——由 VSIDL 生成的 Rust 代码编译为 `.so`——生命周期管理器将其加载到宿主进程中，并通过固定的生命周期驱动它。包打包在 APEX 模块内；APEX 包含包的原生库以及描述所有内容位置的清单条目。
 
-The metadata contract is the `SdvServiceBundleManifest` proto (`system/software_defined_vehicle/service_bundles_registry/proto/sdv_service_bundles_manifest.proto`). Each entry carries the bundle `name`, a `version_number` and `version_name`, the `native_library_path` (relative to the APEX root), and a set of optional config paths: `orchestration_config_path`, `scheduling_config_path`, `health_config_path`, `diagnostics_config_path`, `user_config_path`, `vsidl_schemas_path`, `external_protocol_mapping_path` (the SOME/IP mapping), and `authorization_policy_path` (which superseded the deprecated `access_control_list_policy_path`). The proto reserves three field-number ranges by audience — low numbers for bundle execution, a middle range for the SDV agents, and a high range for OEM custom metadata — so that a bundle's manifest never collides between layers.
+元数据契约是 `SdvServiceBundleManifest` 原型（`system/software_defined_vehicle/service_bundles_registry/proto/sdv_service_bundles_manifest.proto`）。每个条目包含包 `name`、`version_number` 和 `version_name`、`native_library_path`（相对于 APEX 根目录），以及一组可选的配置路径：`orchestration_config_path`、`scheduling_config_path`、`health_config_path`、`diagnostics_config_path`、`user_config_path`、`vsidl_schemas_path`、`external_protocol_mapping_path`（SOME/IP 映射）和 `authorization_policy_path`（取代已废弃的 `access_control_list_policy_path`）。该原型根据受众保留了三个字段编号范围——低编号用于包执行，中间范围用于 SDV 代理，高范围用于 OEM 自定义元数据——这样包的清单在不同层之间永远不会冲突。
 
-#### VSIDL Generates Rust
+#### VSIDL 生成 Rust
 
-Service interfaces are not written in AIDL. They are described in `.vsidl` service-bundle definitions plus `.proto` message schemas, and the `vsidlc` compiler (`system/software_defined_vehicle/vsidl/vsidlc`) walks the catalog and emits Rust middleware bindings into `generated_rs/` directories. The companion `someip_translation_generator` emits the SOME/IP-to-proto translation code, and `vsidl_rc_generator` (the "Runtime Configuration generator") emits the runtime-configuration outputs that bundles consume through the VSIDL provider library (`libsdv_config_provider`). All three are host tools installed by the Core target (`device/google/sdv/sdv_core_base/sdv_packages_core_services.mk` lists `vsidlc`, `vsidl_rc_generator`, and `someip_translation_generator` under `SDV_CORE_SERVICES_HOST_PACKAGES`). On-device, the `sdv_vsidl_provider_agent` (APEX `com.android.sdv.vsidl_provider`) serves bundle VSIDL schemas at runtime. This is the SDV equivalent of AIDL stub generation, and the full grammar and transport mapping belong to Section 62.8.
+服务接口不是用 AIDL 编写的。它们用 `.vsidl` 服务包定义加上 `.proto` 消息模式来描述，`vsidlc` 编译器（`system/software_defined_vehicle/vsidl/vsidlc`）遍历目录并发出 Rust 中间件绑定到 `generated_rs/` 目录中。配套的 `someip_translation_generator` 发出 SOME/IP 到原型的转换代码，而 `vsidl_rc_generator`（“运行时配置生成器”）发出运行时配置输出，包通过 VSIDL 提供程序库（`libsdv_config_provider`）使用这些输出。这三个都是核心目标安装的主机工具（`device/google/sdv/sdv_core_base/sdv_packages_core_services.mk` 在 `SDV_CORE_SERVICES_HOST_PACKAGES` 下列出 `vsidlc`、`vsidl_rc_generator` 和 `someip_translation_generator`）。在设备上，`sdv_vsidl_provider_agent`（APEX `com.android.sdv.vsidl_provider`）在运行时提供包 VSIDL 模式。这相当于 SDV 的 AIDL 桩生成，完整的语法和传输映射属于第 62.8 节。
 
-A concrete `.vsidl` makes the shape clear. The vehicle power manager's bundle definition (`system/software_defined_vehicle/vpm/stable/vsidl/vpm.vsidl`) declares a `service_bundle` named `VpmSystemServiceBundle` with three interface slots: a `server` exporting the RPC service `com.android.sdv.vpm.VpmSystemService`, a `client` of `com.android.sdv.vpm.client.PowerNotificationService`, and a Data Tunnel `publisher` of `com.android.sdv.vpm.vehicle.VehicleStateChange`. A bundle therefore declares, in one place, what it serves over RPC, what it consumes, and what it publishes on the pub/sub fabric.
+一个具体的 `.vsidl` 文件使形状清晰。车辆电源管理器的包定义（`system/software_defined_vehicle/vpm/stable/vsidl/vpm.vsidl`）声明了一个名为 `VpmSystemServiceBundle` 的 `service_bundle`，具有三个接口插槽：一个 `server` 导出 RPC 服务 `com.android.sdv.vpm.VpmSystemService`，一个 `client` 使用 `com.android.sdv.vpm.client.PowerNotificationService`，以及一个数据隧道 `publisher` 发送 `com.android.sdv.vpm.vehicle.VehicleStateChange`。因此，一个包在一个地方声明了它通过 RPC 提供什么、消费什么以及在发布/订阅结构上发布什么。
 
-#### Fully Qualified Instance Names
+#### 完全限定实例名
 
-Bundles can run in multiple instances, so SDV identifies a running unit by a **Fully Qualified Instance Name (FQIN)**. In the orchestrator's common crate (`system/software_defined_vehicle/orchestration/common/src/fqin.rs`) an FQIN is three fields — `package_name`, `service_bundle_name`, and `instance_name` — formatted as `package/bundle/instance`. The orchestrator's FQIN converts to the lifecycle manager's `ServiceFqin` representation, which additionally carries a VM name (`local-vm` for the current VM). The FQIN is the key the control-plane agents use everywhere: the lifecycle manager keys its process table by it, the orchestrator keys its desired-state map by it, and the health monitor keys heartbeat tracking by it.
+包可以运行多个实例，因此 SDV 通过**完全限定实例名（FQIN）**来标识正在运行的单元。在编排器的公共 crate（`system/software_defined_vehicle/orchestration/common/src/fqin.rs`）中，FQIN 由三个字段组成——`package_name`、`service_bundle_name` 和 `instance_name`——格式为 `package/bundle/instance`。编排器的 FQIN 转换为生命周期管理器的 `ServiceFqin` 表示，后者还包含一个 VM 名称（当前 VM 的 `local-vm`）。FQIN 是控制平面代理随处使用的键：生命周期管理器用它来索引进程表，编排器用它来索引期望状态映射，健康监控器用它来索引心跳跟踪。
 
-The service-bundle model, from APEX to running instance
+服务包模型，从 APEX 到运行实例
 
 ```mermaid
 flowchart TD
@@ -3844,36 +3314,36 @@ flowchart TD
     end
 ```
 
-### 62.7.3 The Service Bundles Registry
+### 62.7.3 服务包注册表
 
-The first control-plane agent in the boot order is the **Service Bundles Registry**. Its README (`system/software_defined_vehicle/service_bundles_registry/README.md`) gives it three jobs: scan, detect, and cache the metadata of locally available SDV service bundles; verify their security restrictions; and provide that cached metadata to a limited set of SDV agents and automotive services. It is the catalog the rest of the control plane reads from — the orchestrator and the lifecycle manager both ask the registry "what bundles exist and where are their config files" before they can do anything.
+启动顺序中的第一个控制平面代理是**服务包注册表**。其 README（`system/software_defined_vehicle/service_bundles_registry/README.md`）给出了三项工作：扫描、检测和缓存本地可用的 SDV 服务包的元数据；验证它们的安全限制；并将该缓存的元数据提供给有限的 SDV 代理和汽车服务集。它是其余控制平面读取的目录——编排器和生命周期管理器在能做任何事情之前都会询问注册表“存在哪些包以及它们的配置文件在哪里”。
 
-The registry's public interface is the stable, `@VintfStability` `IRegistry.aidl` (`hardware/sdv/interfaces/service_bundles_registry/google/sdv/service_bundles_registry/IRegistry.aidl`). The frozen contract is small: a single method `getAvailableServiceBundlesMetadata()` returning a `List<ServiceBundleMetadata>`. The interface is currently at frozen API version 3 (the versioned snapshots live under `hardware/sdv/interfaces/service_bundles_registry/aidl_api/google.sdv.service_bundles_registry/`, with `3/` being the current frozen version). The `ServiceBundleMetadata` parcelable mirrors the manifest proto: it carries `name`, `versionNumber`, `versionName`, `packageName`, `nativeLibraryPath`, and the nullable config-path fields (`orchestrationConfigPath`, `healthConfigPath`, `authorizationPolicyPath`, `vsidlSchemasPath`, and the rest), plus a `customMetadata` array of `KeyValuePair`.
+注册表的公共接口是稳定的、`@VintfStability` 的 `IRegistry.aidl`（`hardware/sdv/interfaces/service_bundles_registry/google/sdv/service_bundles_registry/IRegistry.aidl`）。冻结的契约很小：一个单一方法 `getAvailableServiceBundlesMetadata()` 返回 `List<ServiceBundleMetadata>`。该接口当前冻结在 API 版本 3（版本化快照位于 `hardware/sdv/interfaces/service_bundles_registry/aidl_api/google.sdv.service_bundles_registry/`，`3/` 是当前冻结版本）。`ServiceBundleMetadata` 可序列化对象镜像了清单原型：它包含 `name`、`versionNumber`、`versionName`、`packageName`、`nativeLibraryPath` 以及可空配置路径字段（`orchestrationConfigPath`、`healthConfigPath`、`authorizationPolicyPath`、`vsidlSchemasPath` 等），再加上一个 `customMetadata` 数组（`KeyValuePair`）。
 
-The agent binary is `sdv_service_bundles_registry_agent`, installed by the Core target and registered as a system service rather than shipped in its own APEX. When the registry has finished its scan and is ready to serve, it registers the binder service descriptor `google.sdv.service_bundles_registry.IRegistry/default` and sets the system property `ro.sdv.sbr.state.ready` to `true` — a readiness signal the other agents wait on (`system/software_defined_vehicle/service_bundles_registry/src/registry/binder.rs`).
+代理二进制文件是 `sdv_service_bundles_registry_agent`，由核心目标安装并注册为系统服务，而非打包在自己的 APEX 中。当注册表完成扫描并准备好服务时，它会注册 binder 服务描述符 `google.sdv.service_bundles_registry.IRegistry/default` 并将系统属性 `ro.sdv.sbr.state.ready` 设置为 `true`——这是其他代理等待的就绪信号（`system/software_defined_vehicle/service_bundles_registry/src/registry/binder.rs`）。
 
-### 62.7.4 Lifecycle Management
+### 62.7.4 生命周期管理
 
-#### The Lifecycle Manager's Job
+#### 生命周期管理器的工作
 
-The **Lifecycle Manager** (`system/software_defined_vehicle/lifecycle_management/`) is the agent that actually launches, starts, stops, and kills bundle processes. Its README describes it as the central dispatcher through which SDV agents control service-bundle lifecycles. Other agents — chiefly the orchestrator — drive it through the `ILifecycleManager` AIDL (`system/software_defined_vehicle/lifecycle_management/aidl/google/sdv/lifecycle/ILifecycleManager.aidl`):
+**生命周期管理器**（`system/software_defined_vehicle/lifecycle_management/`）是实际启动、停止和杀死包进程的代理。其 README 将其描述为中央调度器，通过它 SDV 代理控制服务包生命周期。其他代理——主要是编排器——通过 `ILifecycleManager` AIDL（`system/software_defined_vehicle/lifecycle_management/aidl/google/sdv/lifecycle/ILifecycleManager.aidl`）驱动它：
 
-- `launchService(ServiceFqin)` — bring a bundle to the CREATED state (loaded, constructed, but not yet running).
-- `startService(ServiceFqin)` — transition CREATED to STARTED (running).
-- `stopService(ServiceFqin)` — transition STARTED back to CREATED (stopped but still loaded).
-- `shutdownService(ServiceFqin)` — gracefully bring a bundle to DESTROYED.
-- `killService(ServiceFqin)` — forcefully stop a bundle.
-- `getServiceBundleState(ServiceFqin)` — return the current `IServiceBundleState`.
+- `launchService(ServiceFqin)`——将包带到 CREATED 状态（已加载、已构造，但尚未运行）。
+- `startService(ServiceFqin)`——将 CREATED 转换为 STARTED（运行中）。
+- `stopService(ServiceFqin)`——将 STARTED 转换回 CREATED（已停止但仍加载）。
+- `shutdownService(ServiceFqin)`——优雅地将包带到 DESTROYED。
+- `killService(ServiceFqin)`——强制停止包。
+- `getServiceBundleState(ServiceFqin)`——返回当前 `IServiceBundleState`。
 
-The two persistent states a loaded bundle can hold are defined in `IServiceBundleState.aidl` as an int-backed enum: `CREATED = 1` (reached after `onCreate` or after `onStop`) and `STARTED = 2` (reached after `onStart`). Error returns use the `ResponseCode` enum (`SERVICE_NOT_FOUND`, `PERMISSION_DENIED`, `OPERATION_FAILED`, `VALUE_CORRUPTED`, `INVALID_ARGUMENT`, `INTERNAL_ERROR`).
+加载的包可以保持的两个持久状态在 `IServiceBundleState.aidl` 中定义为基于整数的枚举：`CREATED = 1`（在 `onCreate` 或 `onStop` 之后达到）和 `STARTED = 2`（在 `onStart` 之后达到）。错误返回使用 `ResponseCode` 枚举（`SERVICE_NOT_FOUND`、`PERMISSION_DENIED`、`OPERATION_FAILED`、`VALUE_CORRUPTED`、`INVALID_ARGUMENT`、`INTERNAL_ERROR`）。
 
-#### The Bundle Lifecycle and the Runner
+#### 包生命周期和运行器
 
-A bundle's own code sees the lifecycle through the `IService` interface, which is frozen in the stable HAL package (`hardware/sdv/interfaces/lifecycle_management/aidl/google/sdv/lifecycle/internal/IService.aidl`). It is four callbacks that mirror a native constructor/destructor pair around a start/stop pair: `onCreate()`, `onStart()`, `onStop()`, `onDestroy()`. `onCreate` and `onDestroy` are guaranteed to be called exactly once; `onStart`/`onStop` can cycle. The matching `IServiceManager` (same package) is how a bundle process registers itself back with the manager: `registerService(ServiceFqin, IService)`, `unregisterService(ServiceFqin)`, and `getPid()`.
+包自身的代码通过 `IService` 接口看到生命周期，该接口冻结在稳定的 HAL 包中（`hardware/sdv/interfaces/lifecycle_management/aidl/google/sdv/lifecycle/internal/IService.aidl`）。它是四个回调，围绕一对启动/停止镜像了一对原生构造/析构函数：`onCreate()`、`onStart()`、`onStop()`、`onDestroy()`。`onCreate` 和 `onDestroy` 保证只调用一次；`onStart`/`onStop` 可以循环。匹配的 `IServiceManager`（同一包）是包进程向管理器注册自身的方式：`registerService(ServiceFqin, IService)`、`unregisterService(ServiceFqin)` 和 `getPid()`。
 
-The mechanism that turns a bundle library into a running process is the `lifecycle_service_bundle_runner`. The lifecycle agent does not load bundle code into its own address space; instead, for each instance it spawns a fresh `lifecycle_service_bundle_runner` process, passing the bundle's native-library path and the FQIN as arguments (`system/software_defined_vehicle/lifecycle_management/service_bundle_runner/src/main.rs`). The runner dynamically loads the bundle `.so` from its APEX, starts a binder thread pool, registers an `IService` back with the manager via `IServiceManager`, and then runs the bundle's executor on its main thread. When the agent launches an instance it allocates a per-bundle user ID, creates the bundle's data directory, applies the SELinux domain, spawns the runner, and waits (with a registration timeout) for the runner to register before considering the launch successful (`system/software_defined_vehicle/lifecycle_management/src/lifecycle_manager/agent.rs`). Isolation is therefore per instance: one process, one UID, one SELinux context per running bundle. The agent binary `sdv_lifecycle_agent` and the `lifecycle_service_bundle_runner` are both system binaries installed by the Core target.
+将包库转换为运行进程的机制是 `lifecycle_service_bundle_runner`。生命周期代理不会将包代码加载到自己的地址空间；相反，对于每个实例，它都会生成一个全新的 `lifecycle_service_bundle_runner` 进程，传递包的原生库路径和 FQIN 作为参数（`system/software_defined_vehicle/lifecycle_management/service_bundle_runner/src/main.rs`）。运行器动态加载其 APEX 中的包 `.so`，启动一个 binder 线程池，通过 `IServiceManager` 向管理器注册一个 `IService`，然后在主线程上运行包的执行器。当代理启动一个实例时，它会分配一个每包用户 ID，创建包的数据目录，应用 SELinux 域，生成运行器，并等待（带有注册超时）运行器注册后才认为启动成功（`system/software_defined_vehicle/lifecycle_management/src/lifecycle_manager/agent.rs`）。因此隔离是按实例进行的：每个运行的包一个进程、一个 UID、一个 SELinux 上下文。代理二进制文件 `sdv_lifecycle_agent` 和 `lifecycle_service_bundle_runner` 都是核心目标安装的系统二进制文件。
 
-The service-bundle lifecycle state machine
+服务包生命周期状态机
 
 ```mermaid
 stateDiagram-v2
@@ -3888,27 +3358,27 @@ stateDiagram-v2
     Destroyed --> [*]
 ```
 
-### 62.7.5 Orchestration
+### 62.7.5 编排
 
-#### Desired State, Not Imperative Control
+#### 期望状态，而非命令式控制
 
-The **Orchestrator** is the brain of the Core VM control plane. Where the lifecycle manager is imperative ("launch this, start that"), the orchestrator is declarative: it holds a *desired* lifecycle state for every bundle instance, recomputes that desired state whenever the vehicle changes mode, and drives the lifecycle manager until reality matches. Its README (`system/software_defined_vehicle/orchestration/README.md`) calls it "an SDV agent responsible for managing the lifecycle of service bundles based on orchestrator configurations." The binary is `sdv_orchestration_agent`, shipped in the APEX `com.android.sdv.orchestrator`.
+**编排器**是核心虚拟机控制平面的大脑。生命周期管理器是命令式的（“启动这个，开始那个”），而编排器是声明式的：它持有每个包实例的*期望*生命周期状态，每当车辆改变模式时重新计算该期望状态，并驱动生命周期管理器直到现实匹配。其 README（`system/software_defined_vehicle/orchestration/README.md`）称其为“负责根据编排器配置管理服务包生命周期的 SDV 代理”。二进制文件是 `sdv_orchestration_agent`，打包在 APEX `com.android.sdv.orchestrator` 中。
 
-At startup the orchestrator's `Agent::new()` (`system/software_defined_vehicle/orchestration/engine/src/agent.rs`) reads a VM-level config path from the system property `persist.sdv.orchestrator_config_path`, fetches per-bundle orchestration configs from the registry, builds an `Evaluator` from the combined configuration, restores the previously persisted modes from backup, and constructs the `OrchestratorEngine`. The engine sets `ro.sdv.orchestrator.state.ready` once it is up.
+启动时，编排器的 `Agent::new()`（`system/software_defined_vehicle/orchestration/engine/src/agent.rs`）从系统属性 `persist.sdv.orchestrator_config_path` 读取 VM 级别的配置路径，从注册表获取每包编排配置，从组合配置构建一个 `Evaluator`，从备份恢复先前持久化的模式，并构造 `OrchestratorEngine`。引擎一旦启动，就设置 `ro.sdv.orchestrator.state.ready`。
 
-#### Modes, Conditions, and the Evaluator
+#### 模式、条件和评估器
 
-Orchestration configuration is textproto. The schema lives in `system/software_defined_vehicle/orchestration/distributed_config/src/protos/` as `vm_config.proto`, `service_bundle_config.proto`, and the shared `common.proto`. A `ServiceBundleConfig` lists the bundle's instances and a set of `InstancesStateConfiguration` entries; each entry pairs an optional `condition` with the instance states it wants (`created`, `started`, `destroyed`). The condition is a boolean expression over the system's current modes — `common.proto` defines `Condition` as a oneof of `power_state`, `vehicle_state`, `custom_state`, and the logical operators `not`/`and`/`or`. The Rust side mirrors this with a `Condition` enum (`distributed_config/src/condition.rs`) carrying `State { mode, state }`, `And`, `Or`, `Not`, and `Empty` (always true), evaluated with three-valued logic so partially-undefined conditions behave sanely.
+编排配置是文本原型。模式定义在 `system/software_defined_vehicle/orchestration/distributed_config/src/protos/` 中，作为 `vm_config.proto`、`service_bundle_config.proto` 和共享的 `common.proto`。一个 `ServiceBundleConfig` 列出了包的实例和一组 `InstancesStateConfiguration` 条目；每个条目将一个可选的 `condition` 与所需实例状态（`created`、`started`、`destroyed`）配对。条件是一个关于系统当前模式的布尔表达式——`common.proto` 将 `Condition` 定义为 `power_state`、`vehicle_state`、`custom_state` 以及逻辑运算符 `not`/`and`/`or` 的 oneof。Rust 侧用 `Condition` 枚举（`distributed_config/src/condition.rs`）镜像了这一点，包含 `State { mode, state }`、`And`、`Or`、`Not` 和 `Empty`（始终为真），使用三值逻辑进行评估，以便部分未定义的条件能合理处理。
 
-A **mode** is what the orchestrator tracks (`orchestration/common/src/mode.rs`): `Power`, `Vehicle`, and OEM-defined `Custom(String)`. When a mode changes, the `Evaluator` updates its orchestration state (with timestamp validation so stale updates are dropped) and evaluates every bundle's conditions to produce a fresh `HashMap<Fqin, InstanceState>` of what each instance should be. Where several conditions apply to one instance, the states merge by precedence: `Destroyed` beats `Started` beats `Created` (`orchestration/common/src/instance_state.rs`). The "config can live VM-wide or per-bundle" design is why this subtree is named *distributed* config (`orchestration/distributed_config/README.md`): a bundle ships its own slice of orchestration policy in its APEX, and the orchestrator stitches the slices together at startup.
+**模式**是编排器跟踪的内容（`orchestration/common/src/mode.rs`）：`Power`、`Vehicle` 和 OEM 定义的 `Custom(String)`。当模式改变时，`Evaluator` 更新其编排状态（带有时间戳验证，因此丢弃过时更新）并评估每个包的条件，以生成每个实例应处于状态的新的 `HashMap<Fqin, InstanceState>`。当多个条件应用于同一实例时，状态按优先级合并：`Destroyed` 优先于 `Started`，`Started` 优先于 `Created`（`orchestration/common/src/instance_state.rs`）。“配置可以存在于 VM 级别或每包”的设计就是为什么此子树名为*分布式*配置（`orchestration/distributed_config/README.md`）：一个包在其 APEX 中携带自己的编排策略片段，编排器在启动时将片段拼接在一起。
 
-#### Enforcement, Crashes, and Retry
+#### 实施、崩溃和重试
 
-The engine's `enforce_instances_states()` (`orchestration/engine/src/engine.rs`) reconciles desired state against reality, calling the lifecycle manager concurrently across instances up to a thread cap (default 12). Each instance is managed by an `InstanceManager` (`orchestration/engine/src/instance_manager.rs`) that tracks the last known state and classifies failures as transient (retry), persistent (kill, then retry), or permanent (give up). It is bounded by a `RetryConfiguration` (`orchestration/common/src/retry_configuration.rs`) carrying `max_retries`.
+引擎的 `enforce_instances_states()`（`orchestration/engine/src/engine.rs`）将期望状态与现实进行调和，并发调用生命周期管理器（线程上限默认为 12）。每个实例由一个 `InstanceManager`（`orchestration/engine/src/instance_manager.rs`）管理，它跟踪最后已知状态并将失败分类为临时（重试）、持久（杀死然后重试）或永久（放弃）。它受 `RetryConfiguration`（`orchestration/common/src/retry_configuration.rs`）的约束，携带 `max_retries`。
 
-The orchestrator publishes instance state outward through `IOrchestrationAgent.aidl`: a subscriber registers an `IServiceBundleInstanceStateChangeListener`, and the orchestrator calls back `onServiceBundleInstanceStateChanged(fqin, newRecoveryState, expectedLifecycleState)`. Two enums carry that state. `ServiceBundleInstanceLifecycleState` is the *intent* — `STARTED`, `CREATED`, or `DESTROYED`. `ServiceBundleInstanceRecoveryState` is the *health* — `OPERATIONAL` (reached its required state), `RETRYING` (recovering from a crash or a failed transition), or `RETRY_FAILED` (the orchestrator has given up). Because the lifecycle manager can itself crash, the orchestrator holds its connection through a `PersistentBinderConnection` (`orchestration/persistent_binder/lib.rs`) that relinks death notifications and reconnects transparently; after a lifecycle-manager crash the engine processes a `Recovery` event (`orchestration/common/src/mode.rs`) to re-enforce every instance.
+编排器通过 `IOrchestrationAgent.aidl` 向外发布实例状态：订阅者注册一个 `IServiceBundleInstanceStateChangeListener`，编排器回调 `onServiceBundleInstanceStateChanged(fqin, newRecoveryState, expectedLifecycleState)`。两个枚举携带该状态。`ServiceBundleInstanceLifecycleState` 是*意图*——`STARTED`、`CREATED` 或 `DESTROYED`。`ServiceBundleInstanceRecoveryState` 是*健康*——`OPERATIONAL`（已达到所需状态）、`RETRYING`（正在从崩溃或失败转换中恢复）或 `RETRY_FAILED`（编排器已放弃）。由于生命周期管理器本身可能崩溃，编排器通过 `PersistentBinderConnection`（`orchestration/persistent_binder/lib.rs`）持有其连接，该连接重新链接死亡通知并透明地重新连接；在生命周期管理器崩溃后，引擎处理一个 `Recovery` 事件（`orchestration/common/src/mode.rs`）以重新强制每个实例。
 
-How the orchestrator reconciles desired state on a mode change
+编排器如何在模式更改时调和期望状态
 
 ```mermaid
 sequenceDiagram
@@ -3929,77 +3399,77 @@ sequenceDiagram
     ORCH-->>ORCH: notify listeners (lifecycle + recovery state)
 ```
 
-### 62.7.6 Health Monitoring
+### 62.7.6 健康监控
 
-The **Health Monitor** (`system/software_defined_vehicle/health_monitor/`) is, per its README, "a VM-internal service which is responsible for monitoring heartbeats from critical services and generating VM health report." It is the watchdog tier beneath the orchestrator: the orchestrator decides what *should* run, the health monitor notices when something that is running has gone silent. The binary is `sdv_health_monitor`, shipped in the APEX `com.android.sdv.health`.
+**健康监控器**（`system/software_defined_vehicle/health_monitor/`）根据其 README 是“一个 VM 内部服务，负责监控关键服务的心跳并生成 VM 健康报告。”它是编排器之下的看门狗层级：编排器决定什么*应该*运行，健康监控器则注意到正在运行的东西何时变得沉默。二进制文件是 `sdv_health_monitor`，打包在 APEX `com.android.sdv.health` 中。
 
-Bundles opt into monitoring by registering a heartbeat configuration rather than being watched implicitly. The monitor's registration path (`system/software_defined_vehicle/health_monitor/src/hb_explicit_registration.rs`) takes a `RegisterConfiguration` keyed by FQIN, and the configuration itself (`hb_config.rs`) is four numbers: `initial_delay_ms` (grace period between start and the first expected heartbeat), `period_ms` (how often the bundle should beat), `num_periods` (how many beats may be missed before the bundle is considered unhealthy), and `task_duration_ms` (the expected length of the bundle's work). A bundle is marked unhealthy when no heartbeat has arrived within `period_ms * num_periods + task_duration_ms`. The monitor tracks each bundle through a small state machine (`sb_recovery_monitor.rs`): `Normal` while healthy, `Recovering` once recovery has been triggered, and `FailedRecovery` if recovery did not restore it. The health verdict feeds back into the orchestrator's recovery/retry handling, so a bundle that stops beating is restarted by the same machinery that restarts one that crashed.
+包通过注册心跳配置来选择性加入监控，而不是被隐式监控。监控器的注册路径（`system/software_defined_vehicle/health_monitor/src/hb_explicit_registration.rs`）接受一个以 FQIN 为键的 `RegisterConfiguration`，配置本身（`hb_config.rs`）是四个数字：`initial_delay_ms`（启动和第一个预期心跳之间的宽限期）、`period_ms`（包应该心跳的频率）、`num_periods`（在包被认为不健康之前可能错过的次数）和 `task_duration_ms`（包工作的预期长度）。当在 `period_ms * num_periods + task_duration_ms` 内没有心跳到来时，包被标记为不健康。监控器通过一个小状态机（`sb_recovery_monitor.rs`）跟踪每个包：健康时为 `Normal`，一旦触发恢复则为 `Recovering`，如果恢复未成功则为 `FailedRecovery`。健康 verdict 反馈到编排器的恢复/重试处理中，因此停止心跳的包由与重新启动崩溃包相同的机制重新启动。
 
-### 62.7.7 Vehicle Power-State Manager (vpm)
+### 62.7.7 车辆电源状态管理器（vpm）
 
-#### Power and Vehicle States
+#### 电源和车辆状态
 
-The **Vehicle Power-state Manager (vpm)** is the agent that owns the VM's relationship to the vehicle's power and driving state, and it is the upstream that drives the orchestrator's `Power` and `Vehicle` modes. The agent binary is `sdv_vpm_agent` (`system/software_defined_vehicle/vpm/android/sdv/vpm/Android.bp`), packaged in the APEX `com.android.sdv.vpm`.
+**车辆电源状态管理器（vpm）**是拥有虚拟机与车辆电源和驾驶状态关系的代理，也是驱动编排器 `Power` 和 `Vehicle` 模式的上游。代理二进制文件是 `sdv_vpm_agent`（`system/software_defined_vehicle/vpm/android/sdv/vpm/Android.bp`），打包在 APEX `com.android.sdv.vpm` 中。
 
-vpm's state vocabulary is defined as VSIDL protos. The power side (`system/software_defined_vehicle/vpm/stable/vsidl/power.proto`) defines `PowerStateReport` with a full suspend/resume lifecycle: `POWER_OFF_EXIT` (cold boot), `SUSPEND_TO_RAM_EXIT` / `SUSPEND_TO_DISK_EXIT` (resume), `ON` (running normally), the `_ENTER` states that begin a shutdown or suspend, `WAIT_FOR_FINISH` (the VM has done initial cleanup and is waiting for the OEM's go/cancel signal), `SHUTDOWN_CANCELLED`, and the `_POST_FINISH` states where SDV agents do their final cleanup before the platform powers off or suspends. The comments are precise about who may rely on whom in each phase — for instance, during `POWER_OFF_ENTER` agents must stay up because OEM applications may still need them, but during `POWER_OFF_POST_FINISH` everyone cleans up.
+vpm 的状态词汇表定义为 VSIDL 原型。电源侧（`system/software_defined_vehicle/vpm/stable/vsidl/power.proto`）定义了 `PowerStateReport`，具有完整的挂起/恢复生命周期：`POWER_OFF_EXIT`（冷启动）、`SUSPEND_TO_RAM_EXIT` / `SUSPEND_TO_DISK_EXIT`（恢复）、`ON`（正常运行）、开始关机或挂起的 `_ENTER` 状态、`WAIT_FOR_FINISH`（虚拟机已完成初步清理，等待 OEM 的继续/取消信号）、`SHUTDOWN_CANCELLED`，以及 SDV 代理在平台关机或挂起之前进行最终清理的 `_POST_FINISH` 状态。注释精确说明了在每个阶段谁可以依赖谁——例如，在 `POWER_OFF_ENTER` 期间，代理必须保持运行，因为 OEM 应用可能仍然需要它们，但在 `POWER_OFF_POST_FINISH` 期间，每个人都进行清理。
 
-The vehicle side (`system/software_defined_vehicle/vpm/stable/vsidl/vehicle.proto`) defines `VpmVehicleState` as a ladder of vehicle activity: `LOW_POWER` (car off from the user's view but the power-control unit still sees it), `SOFTWARE_UPDATE`, `PARK` (a few ECUs powered for a specific activity), `LIFE_ON_BOARD` (comfort ECUs, customer present), `VEHICLE_ON` (engine ECUs powered, driving not yet possible), and `TRACTION_ON` (driving possible). These are the values an orchestration `condition` matches against when it gates a bundle by `vehicle_state`.
+车辆侧（`system/software_defined_vehicle/vpm/stable/vsidl/vehicle.proto`）将 `VpmVehicleState` 定义为车辆活动阶梯：`LOW_POWER`（从用户视角来看车已关闭，但电源控制单元仍然可见）、`SOFTWARE_UPDATE`、`PARK`（少数 ECU 为特定活动供电）、`LIFE_ON_BOARD`（舒适性 ECU，客户在场）、`VEHICLE_ON`（发动机 ECU 已供电，尚不能驾驶）和 `TRACTION_ON`（可驾驶）。这些是编排 `condition` 在通过 `vehicle_state` 门控包时匹配的值。
 
-#### The OEM-Facing and Client-Facing Interfaces
+#### OEM 面向和客户端面向的接口
 
-vpm exposes two faces. The OEM-facing RPC service `VpmSystemService` lets the OEM's platform integration set the vehicle state and request power transitions (the requests are `TURN_ON`, `PREPARE_SHUTDOWN`, `CANCEL_SHUTDOWN`, `FINISH_SHUTDOWN`, with a `ShutdownType` of `POWER_OFF`, `SUSPEND_TO_RAM`, or `SUSPEND_TO_DISK`). After a successful vehicle-state change, vpm publishes the new state on the Data Tunnel topic `com.android.sdv.vpm.vehicle.VehicleStateChange` so any bundle can react. The bundle-facing client side is the stable HAL AIDL: `IPowerStateClientApi.aidl` (`hardware/sdv/interfaces/vehicle_power_manager/aidl/google/sdv/vpm/IPowerStateClientApi.aidl`) lets a client `subscribeToPowerStateReport(IPowerStateReportListener)` and receive `PowerStateReport` callbacks. This is the path by which the orchestrator (and any power-aware bundle) learns of power transitions and recomputes desired state.
+vpm 暴露两个面。OEM 面向 RPC 服务 `VpmSystemService` 允许 OEM 的平台集成设置车辆状态并请求电源转换（请求为 `TURN_ON`、`PREPARE_SHUTDOWN`、`CANCEL_SHUTDOWN`、`FINISH_SHUTDOWN`，带有 `ShutdownType` 为 `POWER_OFF`、`SUSPEND_TO_RAM` 或 `SUSPEND_TO_DISK`）。在车辆状态更改成功后，vpm 在数据隧道主题 `com.android.sdv.vpm.vehicle.VehicleStateChange` 上发布新状态，以便任何包都可以做出反应。包面向的客户端侧是稳定的 HAL AIDL：`IPowerStateClientApi.aidl`（`hardware/sdv/interfaces/vehicle_power_manager/aidl/google/sdv/vpm/IPowerStateClientApi.aidl`）允许客户端 `subscribeToPowerStateReport(IPowerStateReportListener)` 并接收 `PowerStateReport` 回调。这是编排器（以及任何意识到电源的包）了解电源转换并重新计算期望状态的路径。
 
-### 62.7.8 Update Manager
+### 62.7.8 更新管理器
 
-The **Update Manager** (`system/software_defined_vehicle/update_manager/`) handles both system (partition) updates and service-bundle (APEX) updates for the VM. The agent binary is `sdv_update_manager_agent`, shipped in the APEX `com.android.sdv.update_manager`. Its interfaces are VSIDL service definitions (`update_manager/catalog/update_manager_agent.vsidl` and `update_manager_client.vsidl`) exposing an `UpdateManagerService` and a client-side `UpdateManagerListenerService` for status callbacks.
+**更新管理器**（`system/software_defined_vehicle/update_manager/`）处理虚拟机的系统（分区）更新和服务包（APEX）更新。代理二进制文件是 `sdv_update_manager_agent`，打包在 APEX `com.android.sdv.update_manager` 中。其接口是 VSIDL 服务定义（`update_manager/catalog/update_manager_agent.vsidl` 和 `update_manager_client.vsidl`），暴露一个 `UpdateManagerService` 和一个客户端侧 `UpdateManagerListenerService` 用于状态回调。
 
-The update model is a small state machine over a payload. The payload proto (`update_manager/catalog/payload.proto`) distinguishes a `SystemUpdatePayload` (a path to an OTA image, with optional offset/size) from a `ServiceBundleUpdatePayload` (one or more APEX paths plus a `boot_attempts` count for retry). The service proto (`update_manager/catalog/update_manager_service.proto`) drives them through `Prepare`, `Activate`, `Commit`, and `Rollback`, with `Suspend`/`Resume` available for system updates and `UninstallApex` for removing a bundle. Crucially, the update path is power-aware: the service proto documents that if the Update Manager is in the `PREPARE` state and vpm signals the VM is suspending or powering off, the update is suspended — the same power modes that gate bundle lifecycles also gate the update flow.
+更新模型是一个基于 payload 的小状态机。Payload 原型（`update_manager/catalog/payload.proto`）区分了 `SystemUpdatePayload`（OTA 映像的路径，带有可选的 offset/size）和 `ServiceBundleUpdatePayload`（一个或多个 APEX 路径加上用于重试的 `boot_attempts` 计数）。服务原型（`update_manager/catalog/update_manager_service.proto`）通过 `Prepare`、`Activate`、`Commit` 和 `Rollback` 驱动它们，系统更新可使用 `Suspend`/`Resume`，`UninstallApex` 用于移除包。关键的是，更新路径是电源感知的：服务原型记录，如果更新管理器处于 `PREPARE` 状态且 vpm 信号表明虚拟机正在挂起或关机，则更新被挂起——同样的电源模式既门控包生命周期，也门控更新流程。
 
-### 62.7.9 The Platform Layer and Shared Common Code
+### 62.7.9 平台层和共享公共代码
 
 #### platform
 
-The `system/software_defined_vehicle/platform/` tree is the native foundation the agents and bundles build on. Its README describes it as "native libraries and wrappers ... Log & Trace, Time Sync and others," and the subtree carries those wrappers in C, C++, and Rust flavors. The most load-bearing is `platform/status/`, which defines the SDV error/status API: `libsdv_status` (a C ABI-stable core), `libsdv_status_cpp` (the C++ `SdvStatus`/`SdvStatusOr` wrappers), and `libsdv_status_rs` (the Rust `SdvStatus`/`SdvResult` types) — the result type every agent returns. Alongside it the platform tree carries logging and tracing libraries, a `power` library, open-DICE initialization, and `adbd_auth` glue, giving every SDV component the same observability, error-handling, and attestation primitives regardless of which language it is written in.
+`system/software_defined_vehicle/platform/` 代码树是代理和包构建的基础原生层。其 README 描述为“原生库和包装器……日志和跟踪、时间同步等”，该子树以 C、C++ 和 Rust 版本携带这些包装器。最负载的是 `platform/status/`，它定义了 SDV 错误/状态 API：`libsdv_status`（C ABI 稳定核心）、`libsdv_status_cpp`（C++ `SdvStatus`/`SdvStatusOr` 包装器）和 `libsdv_status_rs`（Rust `SdvStatus`/`SdvResult` 类型）——每个代理返回的结果类型。在旁边，平台树携带了日志和跟踪库、一个 `power` 库、open-DICE 初始化和 `adbd_auth` 粘合代码，为每个 SDV 组件提供了相同的可观测性、错误处理和认证原语，无论其使用哪种语言编写。
 
 #### common
 
-The `system/software_defined_vehicle/common/` tree holds shared infrastructure. The piece worth naming is `common/lib_dump/`, a thin wrapper around `libbinder_rust` that exposes the `ISdvAgent.aidl` interface (`common/lib_dump/aidl/google/sdv/agent/ISdvAgent.aidl`) so every agent gets uniform `dumpsys` support — a single, simple interface that the registry, orchestrator, lifecycle manager, and the rest implement so an operator can dump any agent the same way. The tree also carries shared protos, vendored third-party code, and the `performance_image_generator` used to build the SDV "performance" image variants (`sdv_core_perf_cf`).
+`system/software_defined_vehicle/common/` 代码树持有共享基础设施。值得命名的部分是 `common/lib_dump/`，它是围绕 `libbinder_rust` 的薄层，暴露 `ISdvAgent.aidl` 接口（`common/lib_dump/aidl/google/sdv/agent/ISdvAgent.aidl`），以便每个代理获得统一的 `dumpsys` 支持——注册表、编排器、生命周期管理器等实现的一个单一、简单的接口，这样操作员可以以相同方式转储任何代理。该树还携带了共享原型、第三方代码的 vendored 副本，以及用于构建 SDV“性能”映像变体（`sdv_core_perf_cf`）的 `performance_image_generator`。
 
-### 62.7.10 Display Safety: the HARry Driver-UI Runtime
+### 62.7.10 显示安全：HARry 驾驶员 UI 运行时
 
-#### What Display Safety Is
+#### 显示安全是什么
 
-On the IVI side, `packages/services/display_safety` implements the automotive Driver-UI runtime and its safety enforcement. It is a large Rust workspace (the root `packages/services/display_safety/Cargo.toml` enumerates dozens of crates) split into three tiers: a `framework/` of reusable rendering, audio, layout, and monitoring crates; a `reference/` implementation (`harry-app`, the `safety-monitor`, and ADAS visualization); and a `service/` layer that bridges the UI to the SDV fabric. The motivation is regulatory: a driver-facing display must not show distracting or non-compliant content while the vehicle is in motion, and the cluster/Driver-UI must render deterministically. The framework's graphics path wraps the Impeller engine (`framework/graphics/impeller`), drives layout through a Taffy-based engine (`framework/har-layout`), and instruments itself with a performance-monitoring crate (`framework/har-monitoring`).
+在 IVI 侧，`packages/services/display_safety` 实现了汽车驾驶员 UI 运行时及其安全执法。它是一个大型 Rust 工作空间（根目录 `packages/services/display_safety/Cargo.toml` 列举了数十个 crate），分为三层：一个 `framework/`，包含可复用的渲染、音频、布局和监控 crate；一个 `reference/` 实现（`harry-app`、`safety-monitor` 和 ADAS 可视化）；以及一个 `service/` 层，将 UI 桥接到 SDV 结构。动机是监管：驾驶员面向的显示屏在车辆行驶中不得显示分散注意力或不合规的内容，并且仪表盘/驾驶员 UI 必须确定性渲染。框架的图形路径包装了 Impeller 引擎（`framework/graphics/impeller`），通过基于 Taffy 的引擎（`framework/har-layout`）驱动布局，并使用性能监控 crate（`framework/har-monitoring`）进行自检测。
 
-#### The Safety Monitor
+#### 安全监控器
 
-The distraction-and-compliance enforcement lives in `packages/services/display_safety/reference/safety-monitor`, which builds the `har_safety_monitor` binary. It captures the rendered screen, takes vehicle data over gRPC, and runs a set of pluggable algorithms over the result — a static-pixel check, a TFLite inference path for ML-based classification, and correlation/computer-vision filters — to decide whether what is on screen is safe for the current vehicle state, issuing verdicts back over a gRPC control interface. It is, in effect, an independent referee watching the Driver-UI's output.
+分散注意力和合规执法位于 `packages/services/display_safety/reference/safety-monitor`，它构建了 `har_safety_monitor` 二进制文件。它捕获渲染的屏幕，通过 gRPC 获取车辆数据，并在结果上运行一组可插拔算法——静态像素检查、用于基于 ML 分类的 TFLite 推理路径以及相关性/计算机视觉过滤器——以决定屏幕上显示的内容对于当前车辆状态是否安全，并通过 gRPC 控制接口发出 verdict。它本质上是一个独立裁判，监视驾驶员 UI 的输出。
 
-#### The SDV Service Bundle Bridge
+#### SDV 服务包桥接
 
-The seam between this IVI-side Rust runtime and the SDV fabric is `packages/services/display_safety/service/har-sdv-service`, which builds `libhar_sdv_service_bundle` — an SDV service bundle. Its `Android.bp` depends on the bundle's generated SDV middleware/comms bindings (`libsdv_mw_rs_com_sdv_google_display_safety_har_sdv_service_bundle`, plus the core SDV libraries `libsdv_rs` and `libsdv_log_rust`) on one side and on the gRPC services (`libhar_grpc_services`, generated from `vehicledata.proto` and `driverui.proto`) on the other, so it publishes vehicle data and serves the Driver-UI over gRPC *through* the SDV middleware. Vehicle data flows in from a publisher service bundle (`service/vehicledata/`), through the SDV fabric, into the HARry app and the safety monitor.
+此 IVI 侧 Rust 运行时与 SDV 结构之间的接缝是 `packages/services/display_safety/service/har-sdv-service`，它构建了 `libhar_sdv_service_bundle`——一个 SDV 服务包。其 `Android.bp` 一方面依赖于包生成的 SDV 中间件/通信绑定（`libsdv_mw_rs_com_sdv_google_display_safety_har_sdv_service_bundle`，加上核心 SDV 库 `libsdv_rs` 和 `libsdv_log_rust`），另一方面依赖于 gRPC 服务（`libhar_grpc_services`，从 `vehicledata.proto` 和 `driverui.proto` 生成），因此它通过 SDV 中间件发布车辆数据并服务于通过 gRPC 的驾驶员 UI。车辆数据从发布者服务包（`service/vehicledata/`）流入，经过 SDV 结构，进入 HARry 应用和安全监控器。
 
-The whole runtime ships as APEXes built only for SDV/display-safety products: `com.google.display_safety.har` carries the `harry_app`, the `har_safety_monitor`, and the rendering assets, while `com.sdv.google.display_safety.services_bundle.apex` carries the service-bundle `.so`s and their orchestration/ACL configs. The product wiring lives in `device/google/sdv_display_safety`, whose makefiles (`sdv_harry_common.mk`, `sdv_ivi_cf_ds.mk`, `sdv_ivi_arm64_ds.mk`, `sdv_media_har_cf.mk`) layer the display-safety stack onto the IVI and media products and pull in the AAOS DriverUI app from `packages/services/Car`.
+整个运行时作为仅针对 SDV/显示安全产品构建的 APEX 打包：`com.google.display_safety.har` 包含 `harry_app`、`har_safety_monitor` 和渲染资源，而 `com.sdv.google.display_safety.services_bundle.apex` 包含服务包 `.so` 及其编排/ACL 配置。产品接线位于 `device/google/sdv_display_safety`，其 makefile（`sdv_harry_common.mk`、`sdv_ivi_cf_ds.mk`、`sdv_ivi_arm64_ds.mk`、`sdv_media_har_cf.mk`）将显示安全栈叠加到 IVI 和媒体产品上，并从 `packages/services/Car` 引入 AAOS DriverUI 应用。
 
-### 62.7.11 Integrating AAOS Through the SDV Gateway
+### 62.7.11 通过 SDV 网关集成 AAOS
 
-#### The Gateway as the IVI's Door to the Fabric
+#### 网关作为 IVI 通向结构的大门
 
-The AAOS IVI VM is a full Android Automotive image; it is not built from SDV-aware code top to bottom. So how does CarService, or a Vehicle HAL service, reach vehicle data that physically lives in another VM? Through the **SDV Gateway**. The gateway (`system/software_defined_vehicle/sdv_gateway/`, contract in `hardware/sdv/interfaces/sdv_gateway/`) is a `@VintfStability` AIDL service that runs on the IVI VM and gives non-SDV-aware native and Java clients a controlled entry point into the comm stack.
+AAOS IVI 虚拟机是一个完整的 Android Automotive 映像；它并非从头到尾由 SDV 感知代码构建。那么，CarService 或 Vehicle HAL 服务如何到达物理上位于另一个虚拟机中的车辆数据？通过 **SDV 网关**。网关（`system/software_defined_vehicle/sdv_gateway/`，契约在 `hardware/sdv/interfaces/sdv_gateway/`）是一个 `@VintfStability` AIDL 服务，在 IVI 虚拟机上运行，为不了解 SDV 的原生和 Java 客户端提供进入通信栈的受控入口点。
 
-The entry interface `ISdvGateway.aidl` is intentionally tiny — `getVersion()` and `createSession()` — and all the work happens on the returned `ISdvGatewaySession`. A session is per-process and isolated; through it a client calls `initComms(InitCommsParams)` to bring up bidirectional communication with remote SDV services, then `registerRpcServer(...)` / `findRpcServerByName(...)` to expose or locate RPC servers in Service Discovery, and `createPublication(...)` / `subscribeToPublicationByName(...)` to use the Data Tunnel pub/sub. The session also exposes the calling app's `ServiceIdentity`, an authorization service, and handles to the underlying Service Discovery and Data Tunnel agents. In other words, the gateway is the IVI-side adaptor that turns "I am an ordinary Android service" into "I am a participant in the SDV fabric" — without the IVI client linking the full SDV middleware.
+入口接口 `ISdvGateway.aidl` 故意很小——`getVersion()` 和 `createSession()`——所有工作都在返回的 `ISdvGatewaySession` 上进行。会话是按进程隔离的；通过它，客户端调用 `initComms(InitCommsParams)` 建立与远程 SDV 服务的双向通信，然后 `registerRpcServer(...)` / `findRpcServerByName(...)` 在服务发现中暴露或定位 RPC 服务器，以及 `createPublication(...)` / `subscribeToPublicationByName(...)` 使用数据隧道发布/订阅。会话还暴露调用应用的 `ServiceIdentity`、一个授权服务，以及底层服务发现和数据隧道代理的句柄。换句话说，网关是 IVI 侧的适配器，将“我是一个普通的 Android 服务”转换为“我是 SDV 结构的参与者”——而不需要 IVI 客户端链接完整的 SDV 中间件。
 
-#### Gating: the Gateway Config
+#### 门控：网关配置
 
-Because the gateway hands ordinary Android processes the keys to the vehicle fabric, access is allowlisted. The gateway requires a config file installed at `/vendor/etc/sdv_gateway_config.json` that declares, per process UID, which SDV package names (the second element of the FQIN) that UID's native service is permitted to use when calling `initComms` (`system/software_defined_vehicle/sdv_gateway/README.md`). The format maps a UID to an array of allowed package names — for example a UID `2942` allowed to use `com.oemspecific.vhal`; a UID of `-1` grants a package name to all UIDs. The README recommends defining unique AIDs for the gateway's native clients and restricting each to only the package names it needs. An empty config blocks every native application from using the gateway. The reference config (`device/google/sdv/sdv_ivi_base/sdv_gateway_config.json`) ships with only the propagation flags (`propagate_rpc_network_changes_to_data_tunnel`, `propagate_rpc_network_changes_to_service_discovery`, both `false`), meaning the reference image's separate VLANs for RPC, Service Discovery, and Data Tunnel are kept independent.
+由于网关将普通 Android 进程的钥匙交给车辆结构，访问是允许列表式的。网关需要一个安装到 `/vendor/etc/sdv_gateway_config.json` 的配置文件，该文件声明每个进程 UID 允许使用的 SDV 包名称（FQIN 的第二个元素），当该 UID 的原生服务调用 `initComms` 时（`system/software_defined_vehicle/sdv_gateway/README.md`）。格式将 UID 映射到允许包名称的数组——例如，UID `2942` 允许使用 `com.oemspecific.vhal`；UID 为 `-1` 将包名称授予所有 UID。README 建议为网关的原生客户端定义唯一的 AID，并将每个客户端限制为仅其需要的包名称。空的配置文件阻止每个原生应用使用网关。参考配置文件（`device/google/sdv/sdv_ivi_base/sdv_gateway_config.json`）仅随传播标志一起提供（`propagate_rpc_network_changes_to_data_tunnel`、`propagate_rpc_network_changes_to_service_discovery`，均为 `false`），这意味着参考映像中用于 RPC、服务发现和数据隧道的单独 VLAN 保持独立。
 
-#### VHAL Proxy: Vehicle Properties Across VMs
+#### VHAL 代理：跨虚拟机的车辆属性
 
-The concrete CarService integration is the Vehicle HAL. On the IVI VM the SDV products wire a SDV-specific VHAL — `device/google/sdv/sdv_ivi_cf/sdv_ivi_cf.mk` sets `LOCAL_VHAL_PRODUCT_PACKAGE := android.hardware.automotive.vehicle@V1-sdv-emulator-service`. That VHAL uses the gateway's **vhal_proxy** library (`system/software_defined_vehicle/sdv_gateway/vhal_proxy/libvhal_proxy`). The `VhalProxy` class reads and writes Android `VehiclePropValue`s by translating them to and from SDV proto messages and routing them over the gateway: `ReadMessages`/`WriteMessages` move properties, `Subscribe`/`Unsubscribe` register for incoming updates, and the proxy's config (a JSON of protobuf descriptors and property-to-service-unit mappings) decides which property maps to which SDV publication and whether each is an `ACTION_SUBSCRIBE` or `ACTION_PUBLISH`. CarService, sitting above the VHAL exactly as it does on a normal automotive build, is therefore unaware that the vehicle property it reads originated in a service bundle in the Core VM: the gateway and vhal_proxy make the cross-VM hop invisible.
+具体的 CarService 集成是 Vehicle HAL。在 IVI 虚拟机上，SDV 产品连接一个 SDV 特定的 VHAL——`device/google/sdv/sdv_ivi_cf/sdv_ivi_cf.mk` 设置 `LOCAL_VHAL_PRODUCT_PACKAGE := android.hardware.automotive.vehicle@V1-sdv-emulator-service`。该 VHAL 使用网关的 **vhal_proxy** 库（`system/software_defined_vehicle/sdv_gateway/vhal_proxy/libvhal_proxy`）。`VhalProxy` 类通过将 Android `VehiclePropValue` 与 SDV 原型消息相互转换，并通过网关路由它们来读写：`ReadMessages`/`WriteMessages` 移动属性，`Subscribe`/`Unsubscribe` 注册传入更新，代理的配置（一个包含 protobuf 描述符和属性到服务单元映射的 JSON）决定哪个属性映射到哪个 SDV 发布以及每个是 `ACTION_SUBSCRIBE` 还是 `ACTION_PUBLISH`。位于 VHAL 之上的 CarService，与在普通汽车构建中完全相同，因此不知道它读取的车辆属性源自核心虚拟机中的服务包：网关和 vhal_proxy 使得跨虚拟机跳跃不可见。
 
-The IVI's SDV-facing services are installed by `device/google/sdv/sdv_ivi_base/sdv_packages_ivi_services.mk` (the gateway, `libvhal_proxy`, the gateway networking service, and the SDV IVI runtime) and started by `device/google/sdv/sdv_ivi_base/sdv.agents.rc`, which brings up the gateway, Service Discovery, and RPC agents in order once the SDV network is ready. The transport beneath them — RPC, Data Tunnel, SOME/IP across VMs and to external ECUs — is the subject of Section 62.8.
+IVI 的 SDV 面向服务由 `device/google/sdv/sdv_ivi_base/sdv_packages_ivi_services.mk`（网关、`libvhal_proxy`、网关网络服务和 SDV IVI 运行时）安装，并由 `device/google/sdv/sdv_ivi_base/sdv.agents.rc` 启动，该脚本在 SDV 网络就绪后按顺序启动网关、服务发现和 RPC 代理。它们底层的传输——RPC、数据隧道、跨虚拟机和到外部 ECU 的 SOME/IP——是第 62.8 节的主题。
 
-How a CarService VHAL read reaches a Core VM service bundle
+CarService VHAL 读取如何到达核心虚拟机服务包
 
 ```mermaid
 flowchart LR
@@ -4012,37 +3482,34 @@ flowchart LR
     XVM --> BUNDLE["Vehicle service bundle<br/>in SDV Core VM"]
 ```
 
-### 62.7.12 Composing It All: the Reference Device
+### 62.7.12 组合一切：参考设备
 
-`device/google/sdv` ties the platform into buildable products. OEM products are meant to inherit one SDV "base" target plus a vendor target (`device/google/sdv/README.md`). The bases are `sdv_base` (comm stack only), `sdv_core_base` (the full set of Core services), `sdv_media_base` (Core plus media APIs), and `sdv_ivi_base` (an AAOS IVI capable of talking to SDV services on other VMs). The canonical "what runs in the Core VM" list is `device/google/sdv/sdv_core_base/sdv_packages_core_services.mk`: the lifecycle client libraries, `orch_config.textproto`, `sdv_lifecycle_agent`, `sdv_orchestration_agent`, `sdv_service_bundles_registry_agent`, `lifecycle_service_bundle_runner`, `sdv_someip_broker_agent_comms`, `sdv_update_manager_agent`, `sdv_health_monitor`, `sdv_vsidl_provider_agent`, the comm-stack agents (`dt_agent`, `rpcagent`, `sdv_sd_agent`), and the matching APEXes (`com.android.sdv.health`, `com.android.sdv.orchestrator`, `com.android.sdv.update_manager`, `com.android.sdv.vsidl_provider`, `com.android.sdv.dt`). The same file demands a SOME/IP broker config and warns if no SOME/IP agent is installed, because a Core VM with no transport agent cannot talk to anything.
+`device/google/sdv` 将平台连接到可构建的产品中。OEM 产品打算继承一个 SDV“基础”目标加上一个供应商目标（`device/google/sdv/README.md`）。基础目标是 `sdv_base`（仅通信栈）、`sdv_core_base`（完整的核心服务集）、`sdv_media_base`（核心加媒体 API）和 `sdv_ivi_base`（能够与另一个虚拟机上的 SDV 服务通信的 AAOS IVI）。规范性的“核心虚拟机中运行什么”列表是 `device/google/sdv/sdv_core_base/sdv_packages_core_services.mk`：生命周期客户端库、`orch_config.textproto`、`sdv_lifecycle_agent`、`sdv_orchestration_agent`、`sdv_service_bundles_registry_agent`、`lifecycle_service_bundle_runner`、`sdv_someip_broker_agent_comms`、`sdv_update_manager_agent`、`sdv_health_monitor`、`sdv_vsidl_provider_agent`、通信栈代理（`dt_agent`、`rpcagent`、`sdv_sd_agent`）以及匹配的 APEX（`com.android.sdv.health`、`com.android.sdv.orchestrator`、`com.android.sdv.update_manager`、`com.android.sdv.vsidl_provider`、`com.android.sdv.dt`）。同一文件要求一个 SOME/IP 代理配置，并警告如果未安装 SOME/IP 代理，因为未配置传输代理的核心虚拟机无法与任何东西通信。
 
-The sample lunch targets (`device/google/sdv/AndroidProducts.mk`) are the Cuttlefish and ARM64 instances of these bases: `sdv_core_cf`, `sdv_core_perf_cf`, `sdv_core_tiny_cf`, `sdv_ivi_cf`, `sdv_media_cf`, `sdv_media_har_arm64`, and their `*_arm64`/`*_cf` peers. (The display-safety media-HAR Cuttlefish target `sdv_media_har_cf` lives in a separate device tree, `device/google/sdv_display_safety/`, not in `device/google/sdv/`.) Booting a Core VM plus an IVI VM together — as `device/google/sdv/cuttlefish_multi_tenancy/` configures — is the smallest end-to-end SDV system: a headless Core hosting bundles, an AAOS IVI reaching them through the gateway, and the comm fabric between.
+示例 lunch 目标（`device/google/sdv/AndroidProducts.mk`）是这些基础的 Cuttlefish 和 ARM64 实例：`sdv_core_cf`、`sdv_core_perf_cf`、`sdv_core_tiny_cf`、`sdv_ivi_cf`、`sdv_media_cf`、`sdv_media_har_arm64` 及其 `*_arm64`/`*_cf` 对等体。（显示安全媒体-HAR Cuttlefish 目标 `sdv_media_har_cf` 位于单独的设备树 `device/google/sdv_display_safety/` 中，而非 `device/google/sdv/`。）将核心虚拟机和 IVI 虚拟机一起启动——如 `device/google/sdv/cuttlefish_multi_tenancy/` 所配置——是最小的端到端 SDV 系统：一个托管包的无头核心，一个通过网关访问它们的 AAOS IVI，以及它们之间的通信结构。
+## 62.8 SDV 中间件与车辆通信
 
----
+第 62.7 节介绍了 Android 17 中引入的软件定义车辆（Software Defined Vehicle，SDV）平台：一个无头（headless）车辆 Android 操作系统，其中 *Core* VM 运行无界面的车辆服务，同时运行一个或多个 Android Automotive OS（AAOS）车载信息娱乐（In-Vehicle Infotainment，IVI）VM 以及非 Android 汽车 ECU。该节涵盖了架构概览、Core VM 以及驱动捆绑包（bundle）生命周期的编排。本节将进一步深入到将所有这些组件连接在一起的 *通信结构（communication fabric）*：VSIDL 接口定义语言及其 Rust 代码生成器、包含安全网格的三代理中间件（服务发现、数据隧道、RPC）、承载跨 VM 和跨 ECU 流量的 SOME/IP 协议栈、允许普通 AAOS 应用和 VHAL 接入该结构的 SDV 网关，以及构建在此之上的汽车域服务目录（诊断、配置、校准、车辆模式、用户配置文件）。源代码几乎全部位于 `system/software_defined_vehicle/` 下，稳定的契约位于 `hardware/sdv/interfaces/`。
 
-## 62.8 SDV Middleware and Vehicle Communication
+### 62.8.1 结构的形态
 
-Section 62.7 introduced the Software Defined Vehicle (SDV) platform that arrives in Android 17: a headless vehicle Android OS where a *Core* VM runs vehicle services with no UI, alongside one or more Android Automotive OS (AAOS) In-Vehicle Infotainment (IVI) VMs and non-Android automotive ECUs. That section covered the architecture overview, the Core VM, and the orchestration that drives bundle lifecycle. This section goes one layer down, into the *communication fabric* that ties all of those pieces together: the VSIDL interface-definition language and its Rust code generator, the three-agent middleware (Service Discovery, Data Tunnel, RPC) with its secure mesh, the SOME/IP stack that carries cross-VM and cross-ECU traffic, the SDV Gateway that lets ordinary AAOS apps and the VHAL reach the fabric, and the automotive-domain service catalog (diagnostics, configuration, calibration, vehicle mode, user profile) layered on top. The source lives almost entirely under `system/software_defined_vehicle/`, with the stable contracts in `hardware/sdv/interfaces/`.
+如果说 Binder 是进程在 *单个* Android VM *内部* 通信的方式（第 9 章），那么 SDV 中间件就是服务捆绑包 *跨* VM 以及与物理上独立的 ECU *之间* 通信的方式。其设计借鉴了 Android 的惯用风格——AIDL 契约、注册表、身份感知调用——但将其扩展到单个车辆内互不信任的计算节点网络中。
 
-### 62.8.1 The Shape of the Fabric
+本节中反复出现三个概念：
 
-If Binder is how processes talk *inside* one Android VM (Chapter 9), the SDV middleware is how Service Bundles talk *across* VMs and out to physically separate ECUs. The design borrows Android's idioms — AIDL contracts, a registry, identity-aware calls — but stretches them over a network of mutually distrusting compute nodes inside a single vehicle.
+- **Service Bundle（服务捆绑包）**——SDV 的部署单元，相当于 Android 中的服务。一个捆绑包发布主题、订阅主题，并提供或消费 RPC 服务。其接口使用 VSIDL 描述（§62.8.2）。
+- **FQIN（完全限定实例名称，Fully Qualified Instance Name）**——捆绑包实例在车辆范围内的身份标识。`ServiceFqin`（`hardware/sdv/interfaces/middleware/service_discovery/google/sdv/identity/ServiceFqin.aidl`）由四个字符串组成：`sdvVmName`、`sdvPackageName`、`serviceBundleName` 和 `serviceInstanceName`（最后一个由编排器在加载时分配）。FQIN 会被嵌入 TLS 证书中，以便网格可以对等体验证。
+- **SID（服务 ID，Service ID）**——一个 64 位数字标识，运行时用于快速查找。`ServiceIdentity`（`.../identity/ServiceIdentity.aidl`）将 `long sid` 与一个 EC 公钥以及人类可读的 FQIN 配对。
 
-Three concepts recur throughout this section:
+#### 三个中间件代理
 
-- **Service Bundle** — the SDV unit of deployment and the analogue of an Android service. A bundle publishes topics, subscribes to topics, and offers or consumes RPC services. Its interface is described in VSIDL (§62.8.2).
-- **FQIN (Fully Qualified Instance Name)** — the vehicle-wide identity of a bundle instance. `ServiceFqin` (`hardware/sdv/interfaces/middleware/service_discovery/google/sdv/identity/ServiceFqin.aidl`) is four strings: `sdvVmName`, `sdvPackageName`, `serviceBundleName`, and `serviceInstanceName` (the last assigned by the Orchestrator at load time). The FQIN is what gets baked into TLS certificates so the mesh can authenticate peers.
-- **SID (Service ID)** — a 64-bit numeric identity that fast lookups use at runtime. `ServiceIdentity` (`.../identity/ServiceIdentity.aidl`) pairs the `long sid` with an EC public key and the human-readable FQIN.
+在任何 VM 内部，服务捆绑包通过三个代理访问结构，每个代理都是在 `hardware/sdv/interfaces/middleware/` 中定义的 Binder 服务：
 
-#### The three middleware agents
+- **服务发现（Service Discovery）**（`service_discovery/`）负责注册、查找和监视服务单元和主题。
+- **数据隧道（Data Tunnel）**（`data_tunnel/`）通过 Android 快速消息队列（FastMessageQueue，FMQ）传输命名主题的发布/订阅流量。
+- **RPC**（`rpc/`）通过套接字（socket）传输请求/响应调用。
 
-Inside any one VM, a Service Bundle reaches the fabric through three agents, each a Binder service defined in `hardware/sdv/interfaces/middleware/`:
-
-- **Service Discovery** (`service_discovery/`) registers, finds, and watches service units and topics.
-- **Data Tunnel** (`data_tunnel/`) carries named-topic publish/subscribe traffic over Android FastMessageQueues (FMQ).
-- **RPC** (`rpc/`) carries request/response calls over sockets.
-
-A bundle does not connect to those agents one by one. The Lifecycle Manager (§62.7.4) hands each bundle a single use-once `ContextInitializationToken` (`hardware/sdv/interfaces/middleware/ctx/aidl/google/sdv/comms/ContextInitializationToken.aidl`) that bundles all four Binder connections it needs:
+捆绑包不需要逐一连接这些代理。生命周期管理器（§62.7.4）会向每个捆绑包提供一个一次性的 `ContextInitializationToken`（`hardware/sdv/interfaces/middleware/ctx/aidl/google/sdv/comms/ContextInitializationToken.aidl`），该令牌包含了它所需的所有四个 Binder 连接：
 
 ```java
 // Source: hardware/sdv/interfaces/middleware/ctx/aidl/google/sdv/comms/ContextInitializationToken.aidl:31
@@ -4055,11 +3522,11 @@ parcelable ContextInitializationToken {
 }
 ```
 
-The comment on the token states its lifecycle plainly: it is "the use-once Context initialisation value issued by LifecycleManager to Service Bundles that enables them to create the SDV SDK Context object." From that token the bundle builds its SDK `Context`, and everything else flows from there.
+令牌的注释明确说明了其生命周期：它是“由 LifecycleManager 向服务捆绑包签发的一次性 Context 初始化值，使它们能够创建 SDV SDK Context 对象。”捆绑包从该令牌构建其 SDK `Context`，其余一切都是在此基础上进行的。
 
-The overall layering, from the bundle down to the wire, looks like this.
+从捆绑包到线路的整体分层如下所示。
 
-How a Service Bundle reaches the fabric, and how the fabric reaches other VMs and ECUs
+服务捆绑包如何访问结构，以及结构如何访问其他 VM 和 ECU
 
 ```mermaid
 graph TB
@@ -4098,15 +3565,15 @@ graph TB
     STACK <--> ECU
 ```
 
-### 62.8.2 VSIDL: Describing Services and Generating Rust
+### 62.8.2 VSIDL：描述服务并生成 Rust 代码
 
-SDV does not hand-write the marshalling code that moves messages between bundles. It describes services in a *Vehicle Service Interface Definition Language* (VSIDL) and generates the middleware bindings, the same way AIDL generates Binder stubs. The toolchain lives under `system/software_defined_vehicle/vsidl/` and is written in Rust.
+SDV 不会手动编写在捆绑包之间移动消息的编组（marshalling）代码。它使用 *车辆服务接口定义语言（Vehicle Service Interface Definition Language，VSIDL）* 描述服务，并生成中间件绑定，就像 AIDL 生成 Binder 桩代码一样。该工具链位于 `system/software_defined_vehicle/vsidl/` 下，使用 Rust 编写。
 
-#### The .vsidl and .proto catalog
+#### .vsidl 和 .proto 目录
 
-A *catalog* is a directory holding two kinds of files: `.proto` files that define message types, and `.vsidl` files that define service bundles. The compiler README spells out the split: "From `.proto` files it reads message names, rpc interfaces, and type definitions. From `.vsidl` files it reads service bundle definitions" (`system/software_defined_vehicle/vsidl/vsidlc/README.md`).
+一个 *目录（catalog）* 是包含两类文件的目录：定义消息类型的 `.proto` 文件，以及定义服务捆绑包的 `.vsidl` 文件。编译器 README 说明了这种划分：“从 `.proto` 文件中读取消息名称、RPC 接口和类型定义。从 `.vsidl` 文件中读取服务捆绑包定义”（`system/software_defined_vehicle/vsidl/vsidlc/README.md`）。
 
-A `.vsidl` file is itself textproto, conforming to the grammar in `system/software_defined_vehicle/vsidl/language/src/protos/sdv/vsidl/v1/syntax.proto`. A bundle declares the topics it publishes and subscribes to and the RPC services it serves or calls:
+`.vsidl` 文件本身是 textproto 格式，符合 `system/software_defined_vehicle/vsidl/language/src/protos/sdv/vsidl/v1/syntax.proto` 中的语法。一个捆绑包声明它发布和订阅的主题，以及它提供或调用的 RPC 服务：
 
 ```protobuf
 // Source: system/software_defined_vehicle/samples/vsidl/complex/catalog/complex_message_publisher.vsidl:18
@@ -4128,29 +3595,29 @@ service_bundle {
 }
 ```
 
-A subscriber/client bundle is the mirror image: a `subscriber` block naming the same topic, and a `client` block naming the same RPC channel. Topics are *named* — `complex-message` here — and that name is the rendezvous point the two halves use without ever knowing each other's FQIN at authoring time.
+订阅者/客户端捆绑包是镜像结构：一个 `subscriber` 块命名相同的主题，一个 `client` 块命名相同的 RPC 通道。主题是 *命名的*——这里为 `complex-message`——并且该名称是两端的汇合点，在编写时无需知道对方的 FQIN。
 
-#### vsidlc and generated_rs
+#### vsidlc 和 generated_rs
 
-The compiler `vsidlc` (`system/software_defined_vehicle/vsidl/vsidlc/`) walks the catalog recursively and emits Rust middleware bindings into an `output/generated_rs` directory (per its README). Internally it runs a small pipeline of generation steps — service-bundle bindings, RPC bindings, diagnostics bindings, and a generated `Android.bp` — under `system/software_defined_vehicle/vsidl/vsidlc/src/rust/steps/`. The output is the SDV equivalent of an AIDL stub: typed publisher/subscriber/server/client handles the bundle code links against, so application logic never touches the wire format directly.
+编译器 `vsidlc`（`system/software_defined_vehicle/vsidl/vsidlc/`）递归遍历目录，并将 Rust 中间件绑定输出到 `output/generated_rs` 目录（根据其 README）。它内部运行一个小型的生成步骤流水线——服务捆绑包绑定、RPC 绑定、诊断绑定以及生成的 `Android.bp`——位于 `system/software_defined_vehicle/vsidl/vsidlc/src/rust/steps/` 下。输出是 SDV 版的 AIDL 桩代码：捆绑包代码链接的带类型发布者/订阅者/服务器/客户端句柄，因此应用逻辑永远不会直接接触线路格式。
 
-A companion tool, `vsidl_rc_generator` (`system/software_defined_vehicle/vsidl/vsidl_rc_generator/`), produces the *runtime* configuration the agents load rather than the code the bundle links. Its README lists the outputs: "Schemas of Protobuf messages used in the catalog, SOME/IP mapping files, [and] Diagnostic declarations," serialized as `vsidl-config.binpb`, `someip-config.binpb`, and `diagnostics-config.binpb`.
+一个配套工具 `vsidl_rc_generator`（`system/software_defined_vehicle/vsidl/vsidl_rc_generator/`）生成代理加载的 *运行时* 配置，而不是捆绑包链接的代码。其 README 列出了输出：“目录中使用的 Protobuf 消息的模式、SOME/IP 映射文件、诊断声明”，序列化为 `vsidl-config.binpb`、`someip-config.binpb` 和 `diagnostics-config.binpb`。
 
-#### SOME/IP translation modes
+#### SOME/IP 转换模式
 
-Because a topic may have to cross onto a SOME/IP bus to reach a non-Android ECU, message types carry a *translation mode* that decides how the SOME/IP layer treats their bytes. The parser recognizes three modes (`system/software_defined_vehicle/vsidl/language/src/parser/converter.rs`): `INTERPRET_AS_BYTES`, `DYNAMIC_LIBRARY`, and a default `REFLECTION`. The `someip_translation_generator` (`system/software_defined_vehicle/some_ip/someip_translation_generator/`) reads these tags and emits translation code: its README documents a `static-lib` mode that handles messages tagged `INTERPRET_AS_BYTES` (the bytes go on the wire as-is) and a `dyn-lib` mode for messages tagged `DYNAMIC_LIBRARY` (translation code is compiled into a shared library). This is the seam where SDV's protobuf-shaped messages meet SOME/IP's fixed wire layout.
+由于主题可能需要跨越 SOME/IP 总线才能到达非 Android ECU，消息类型会携带一个 *转换模式（translation mode）*，用于决定 SOME/IP 层如何处理其字节。解析器识别三种模式（`system/software_defined_vehicle/vsidl/language/src/parser/converter.rs`）：`INTERPRET_AS_BYTES`、`DYNAMIC_LIBRARY` 和默认的 `REFLECTION`。`someip_translation_generator`（`system/software_defined_vehicle/some_ip/someip_translation_generator/`）读取这些标签并生成转换代码：其 README 记录了处理标记为 `INTERPRET_AS_BYTES` 的消息的 `static-lib` 模式（字节按原样发送到线上），以及用于标记为 `DYNAMIC_LIBRARY` 的消息的 `dyn-lib` 模式（转换代码编译成共享库）。这是 SDV 的 protobuf 格式消息与 SOME/IP 固定线路布局之间的接缝。
 
-#### The VSIDL provider agent
+#### VSIDL 提供者代理
 
-Catalog metadata also has to be queryable at runtime — sometimes from a different VM. `sdv_vsidl_provider_agent` (`system/software_defined_vehicle/vsidl/provider/agent/sdv/`) is an RPC service that answers descriptor queries: publication descriptors, RPC method descriptors, message descriptors, and diagnostics declarations. Its client library (`system/software_defined_vehicle/vsidl/provider/clientlib/`) can source that metadata three ways — from local config files, from on-device APEXes, or by delegating to another VM's provider agent — so a tool or bundle can introspect a service bundle that lives on a peer VM. There is an `ivi/` variant of the agent for the IVI side as well.
+目录元数据还必须在运行时是可查询的——有时是从不同的 VM。`sdv_vsidl_provider_agent`（`system/software_defined_vehicle/vsidl/provider/agent/sdv/`）是一个 RPC 服务，用于回答描述符查询：发布描述符、RPC 方法描述符、消息描述符和诊断声明。其客户端库（`system/software_defined_vehicle/vsidl/provider/clientlib/`）可以通过三种方式获取这些元数据——从本地配置文件、从设备上的 APEX 文件，或通过委托给另一个 VM 的提供者代理——因此工具或捆绑包可以内省（introspect）位于对等 VM 上的服务捆绑包。也存在一个用于 IVI 侧的 `ivi/` 变体代理。
 
-### 62.8.3 The Middleware: Discovery, Data Tunnel, RPC, and the Secure Mesh
+### 62.8.3 中间件：发现、数据隧道、RPC 和安全网格
 
-With VSIDL covering the contract, the runtime fabric is the three agents plus the identity and security layer beneath them. The implementations live under `system/software_defined_vehicle/middleware/`; the contracts under `hardware/sdv/interfaces/middleware/`.
+VSIDL 涵盖了契约，而运行时结构则是三个代理及其下层的身份和安全层。实现位于 `system/software_defined_vehicle/middleware/` 下；契约位于 `hardware/sdv/interfaces/middleware/`。
 
-#### Service Discovery
+#### 服务发现
 
-`IServiceRegistrationAgent` registers a service unit and returns a one-use `RegistrationToken`; `IServiceDiscoveryAgent` finds and watches units. The registration call carries the unit name, its `UnitType`, an ACL, and application metadata (`.../service_discovery/discovery/IServiceRegistrationAgent.aidl`), and discovery offers both type-based and name-based lookups plus topic enumeration:
+`IServiceRegistrationAgent` 注册服务单元并返回一次性的 `RegistrationToken`；`IServiceDiscoveryAgent` 查找和监视单元。注册调用携带单元名称、其 `UnitType`、ACL 和应用元数据（`.../service_discovery/discovery/IServiceRegistrationAgent.aidl`），而发现提供基于类型和名称的查找以及主题枚举：
 
 ```java
 // Source: hardware/sdv/interfaces/middleware/service_discovery/google/sdv/service_discovery/discovery/IServiceDiscoveryAgent.aidl
@@ -4158,22 +3625,22 @@ ServiceUnitDefinition getServiceUnit(in ServiceFqin fqin, in String unitName);
 // ... plus listServiceUnitsByType/ByName, fetchPublishersByTopicName, listTopics
 ```
 
-A third interface, `ITransportSupportAgent`, lets a transport (such as the SOME/IP broker) redeem a `RegistrationToken` for the full `ServiceUnitDefinition` and attach transport-specific metadata to it. That indirection is how the wire layer learns where to actually send bytes for a logically-registered service. The Service Discovery agent itself, `sdv_sd_agent`, is Rust (`system/software_defined_vehicle/middleware/service_discovery/sdv_sd_agent/srcs/main.rs`).
+第三个接口 `ITransportSupportAgent` 允许传输层（例如 SOME/IP 代理）将 `RegistrationToken` 兑换成完整的 `ServiceUnitDefinition`，并附加传输特定的元数据。这种间接方式使得线路层能够了解对于逻辑上注册的服务，实际上应该将字节发送到哪里。服务发现代理本身 `sdv_sd_agent` 使用 Rust 编写（`system/software_defined_vehicle/middleware/service_discovery/sdv_sd_agent/srcs/main.rs`）。
 
-#### Data Tunnel
+#### 数据隧道
 
-Data Tunnel is named-topic pub/sub. `IAgentService` (`hardware/sdv/interfaces/middleware/data_tunnel/aidl/google/sdv/data_tunnel/IAgentService.aidl`) has a publisher register a publication — handing over an `MQDescriptor` for the FastMessageQueue it will write into — and subscribers attach by unit identifier or by topic name:
+数据隧道是命名主题的发布/订阅（pub/sub）。`IAgentService`（`hardware/sdv/interfaces/middleware/data_tunnel/aidl/google/sdv/data_tunnel/IAgentService.aidl`）允许发布者注册一个发布——交出它将写入的快速消息队列的 `MQDescriptor`——并且订阅者通过单元标识符或主题名称进行连接：
 
-- `Connect(long sid, out ClientDescriptor)` establishes the per-client channel.
-- `RegisterPublication(RegistrationToken, MQDescriptor<byte,...>, out PublicationDescriptor)` registers a topic backed by an FMQ the publisher allocates.
-- `SubscribeToPublicationExtended(SubscriptionParams, out SubscriptionResult)` subscribes with a readiness listener.
-- `GetLastMessageByTopic(UnitType, String topicName, out byte[])` reads the most recent value of a topic.
+- `Connect(long sid, out ClientDescriptor)` 建立每个客户端的通道。
+- `RegisterPublication(RegistrationToken, MQDescriptor<byte,...>, out PublicationDescriptor)` 注册一个由发布者分配的 FMQ 支持的主题。
+- `SubscribeToPublicationExtended(SubscriptionParams, out SubscriptionResult)` 订阅并带有就绪监听器。
+- `GetLastMessageByTopic(UnitType, String topicName, out byte[])` 读取主题的最新值。
 
-Using FMQ means same-VM pub/sub is effectively zero-copy through shared memory; cross-VM topics ride the SOME/IP broker instead. The Data Tunnel agent is C++, and it ships with a companion APEX `com.android.sdv.dt` that carries the ACLs governing inter-VM Data Tunnel communication (`system/software_defined_vehicle/middleware/data_tunnel/apex/Android.bp`).
+使用 FMQ 意味着同一 VM 内的发布/订阅实际上是通过共享内存的零拷贝；跨 VM 的主题则通过 SOME/IP 代理传输。数据隧道代理使用 C++ 编写，并附带一个配套的 APEX `com.android.sdv.dt`，该 APEX 包含控制跨 VM 数据隧道通信的 ACL（`system/software_defined_vehicle/middleware/data_tunnel/apex/Android.bp`）。
 
 #### RPC
 
-RPC is socket-based request/response. `IRpcAgent` (`hardware/sdv/interfaces/middleware/rpc/google/sdv/rpc/IRpcAgent.aidl`) is small and pointed: a server redeems a `RegistrationToken` to get a socket to listen on, and a client asks for a connection to a named server:
+RPC 是基于套接字的请求/响应。`IRpcAgent`（`hardware/sdv/interfaces/middleware/rpc/google/sdv/rpc/IRpcAgent.aidl`）小而精确：服务器兑换 `RegistrationToken` 以获取要监听的套接字，客户端请求连接到命名服务器：
 
 ```java
 // Source: hardware/sdv/interfaces/middleware/rpc/google/sdv/rpc/IRpcAgent.aidl:26
@@ -4186,21 +3653,21 @@ interface IRpcAgent {
 }
 ```
 
-`getNetworkInterfaceName()` returns the network interface the agent binds to — by default the dedicated SDV-RPC VLAN discussed in §62.8.4.
+`getNetworkInterfaceName()` 返回代理绑定的网络接口——默认是 §62.8.4 中讨论的专用 SDV-RPC VLAN。
 
-#### Identity, the certificate mesh, and authorization
+#### 身份、证书网格和授权
 
-The agents above are only safe because of a security layer that runs beneath them. It has three parts, all under `hardware/sdv/interfaces/middleware/service_discovery/google/sdv/`:
+上述代理之所以安全，是因为其下层有一个安全层。它包含三个部分，全部位于 `hardware/sdv/interfaces/middleware/service_discovery/google/sdv/` 下：
 
-- **Identity** (`identity/IIdentityAgent.aidl`) mints and verifies `ServiceIdentity` records: `createIdentity(EcPublicKey, ServiceFqin, ...)`, `verifyIdentity(...)`, and lookups by SID, by FQIN, or by OS process identifier.
-- **Certificate Authority** (`ca/ICertificateAuthority.aidl`) issues X.509 certificates for FQINs. `requestCertification(String request)` takes a PEM PKCS#10 request whose subject-alternative DNS name encodes the FQIN; `addAuthoritiesListener(...)` lets a peer learn as VMs join or leave. The CA is gated on boot state — `isEnabled()` returns false in the UNLOCKED boot mode and true when LOCKED.
-- **Authorization** (`authz/IAuthzService.aidl`) answers `isAuthorized(subject_fqin, object_fqin, object_service_unit_name)` so the middleware can deny calls between bundles that policy does not permit.
+- **身份（Identity）**（`identity/IIdentityAgent.aidl`）创建和验证 `ServiceIdentity` 记录：`createIdentity(EcPublicKey, ServiceFqin, ...)`、`verifyIdentity(...)` 以及按 SID、FQIN 或操作系统进程标识符进行查找。
+- **证书颁发机构（Certificate Authority，CA）**（`ca/ICertificateAuthority.aidl`）为 FQIN 颁发 X.509 证书。`requestCertification(String request)` 接受一个 PEM PKCS#10 请求，其主题备用 DNS 名称编码了 FQIN；`addAuthoritiesListener(...)` 允许对等方在 VM 加入或离开时获知。CA 受启动状态限制——在 UNLOCKED 启动模式下 `isEnabled()` 返回 false，在 LOCKED 模式下返回 true。
+- **授权（Authorization）**（`authz/IAuthzService.aidl`）回答 `isAuthorized(subject_fqin, object_fqin, object_service_unit_name)` 问题，以便中间件可以拒绝策略不允许的捆绑包之间的调用。
 
-The certificate material is EC (P-256); the helper that builds the self-signed per-VM root encodes the BASE32 FQIN into the certificate subject and subject-alternative name (`system/software_defined_vehicle/middleware/crypto_rpc/src/cert.rs`). The `crypto_rpc` library README states the coupling directly: it "enables TLS for RPC," and "Service Discovery and SDV RPC library depend on each other in terms of X509 certificate signing and usage."
+证书材料为 EC（P-256）；构建自签名每 VM 根证书的辅助代码将 BASE32 FQIN 编码到证书主题和主题备用名称中（`system/software_defined_vehicle/middleware/crypto_rpc/src/cert.rs`）。`crypto_rpc` 库的 README 直接说明了耦合关系：它“为 RPC 启用 TLS”，并且“服务发现和 SDV RPC 库在 X509 证书签名和使用方面相互依赖。”
 
-The result is the **secure mesh**: each SDV VM runs its own CA, and the set of CAs is shared across VMs so any node can validate any peer's certificate. `IMeshStatus` (`.../mesh/IMeshStatus.aidl`) reports whether this VM is connected to every other VM declared in the vehicle's `vvmconfig` (`isComplete()`) and the per-peer `PeerConnectionStatus`. Mesh provisioning writes a truststore file `/vvmtruststore/uds_pubs` via `IUdsPubsProvisioner` (`.../mesh/provisioning/IUdsPubsProvisioner.aidl`), and that step is only available in the UNLOCKED boot mode — the device is provisioned, then locked.
+结果是 **安全网格（secure mesh）**：每个 SDV VM 运行自己的 CA，并且 CA 集合在 VM 之间共享，以便任何节点都可以验证任何对等方的证书。`IMeshStatus`（`.../mesh/IMeshStatus.aidl`）报告此 VM 是否已连接到车辆的 `vvmconfig` 中声明的所有其他 VM（`isComplete()`）以及每个对等方的 `PeerConnectionStatus`。网格配置通过 `IUdsPubsProvisioner`（`.../mesh/provisioning/IUdsPubsProvisioner.aidl`）写入信任存储文件 `/vvmtruststore/uds_pubs`，并且该步骤仅在 UNLOCKED 启动模式下可用——设备先配置，然后锁定。
 
-The security and identity layer beneath the three agents
+三个代理之下的安全和身份层
 
 ```mermaid
 graph LR
@@ -4213,15 +3680,15 @@ graph LR
     AZ -->|"allow / deny"| RPC["RPC / Data Tunnel<br/>over mTLS"]
 ```
 
-### 62.8.4 SOME/IP: Crossing VM and ECU Boundaries
+### 62.8.4 SOME/IP：跨越 VM 和 ECU 边界
 
-Same-VM traffic stays in Binder and FMQ. The moment a topic or RPC has to reach another VM or a non-Android ECU, it goes onto **SOME/IP** — the AUTOSAR automotive service protocol — through two cooperating processes under `system/software_defined_vehicle/some_ip/`.
+同一 VM 内的流量保持在 Binder 和 FMQ 内。一旦主题或 RPC 需要到达另一个 VM 或非 Android ECU，它就会通过两个协作的进程进入 **SOME/IP**——AUTOSAR 汽车服务协议——这两个进程位于 `system/software_defined_vehicle/some_ip/` 下。
 
-#### The stack agent and vsomeip
+#### 协议栈代理与 vsomeip
 
-`sdv_someip_stack_agent` is C++. It wraps the open-source `vsomeip` library: `StackImpl` constructs `vsomeip::runtime::get()` and creates a vsomeip application (`system/software_defined_vehicle/some_ip/vsomeip_stack/src/stack.cpp`), then exposes a Binder interface, `ISomeIpStack`. The wire configuration — which SOME/IP service IDs and instance IDs this node offers, their TCP/UDP ports, and the service-discovery multicast group — lives in `system/software_defined_vehicle/some_ip/vsomeip_stack/vsomeip_config.json`, the standard vsomeip configuration format.
+`sdv_someip_stack_agent` 使用 C++ 编写。它封装了开源的 `vsomeip` 库：`StackImpl` 构造 `vsomeip::runtime::get()` 并创建一个 vsomeip 应用程序（`system/software_defined_vehicle/some_ip/vsomeip_stack/src/stack.cpp`），然后暴露一个 Binder 接口 `ISomeIpStack`。线路配置——此节点提供的 SOME/IP 服务 ID 和实例 ID、它们的 TCP/UDP 端口以及服务发现多播组——位于 `system/software_defined_vehicle/some_ip/vsomeip_stack/vsomeip_config.json` 中，这是标准的 vsomeip 配置文件格式。
 
-`ISomeIpStack` (`hardware/sdv/interfaces/some_ip/stack_agent/aidl/google/sdv/someip/ISomeIpStack.aidl`) is the boundary between SDV's world and the SOME/IP wire, and it speaks in raw `byte[]` payloads on both sides:
+`ISomeIpStack`（`hardware/sdv/interfaces/some_ip/stack_agent/aidl/google/sdv/someip/ISomeIpStack.aidl`）是 SDV 世界与 SOME/IP 线路之间的边界，并且在两侧都使用原始的 `byte[]` 负载进行通信：
 
 ```java
 // Source: hardware/sdv/interfaces/some_ip/stack_agent/aidl/google/sdv/someip/ISomeIpStack.aidl
@@ -4232,23 +3699,23 @@ oneway void publish(in SomeIpService service, char event_id, in byte[] payload);
 void subscribe_eventgroup(in SomeIpService service, char eventgroup, in char[] event_ids);
 ```
 
-A `SomeIpService` is the SOME/IP triple — a 16-bit `service_id`, a 16-bit `instance_id`, and a `SomeIpServiceVersion` (`byte major`, `int minor`) — defined in `SomeIpService.aidl` and `SomeIpServiceVersion.aidl` in the same directory.
+`SomeIpService` 是 SOME/IP 三元组——一个 16 位 `service_id`、一个 16 位 `instance_id` 和一个 `SomeIpServiceVersion`（`byte major`、`int minor`）——定义在相同目录下的 `SomeIpService.aidl` 和 `SomeIpServiceVersion.aidl` 中。
 
-#### The broker
+#### 代理
 
-The stack agent only knows SOME/IP. Mapping SDV's topics, RPC channels, and protobuf messages onto SOME/IP services, events, and method IDs is the job of `sdv_someip_broker_agent_comms`, which is Rust. Its module header states its purpose: "This agent is responsible for enabling communication between SOME/IP communication and SDV" (`system/software_defined_vehicle/some_ip/broker_agent_comms/src/main.rs`). The broker has sub-modules for service discovery, pub/sub, and RPC, plus a `translator` that converts between SOME/IP bytes and SDV types using the mappings generated by `vsidl_rc_generator` (§62.8.2). It connects to the stack agent over Binder (`google.sdv.someip.ISomeIpStack/default`) and registers callbacks so SOME/IP events, availability changes, and inbound RPC requests are routed back into the SDV agents.
+协议栈代理只知道 SOME/IP。将 SDV 的主题、RPC 通道和 protobuf 消息映射到 SOME/IP 服务、事件和方法 ID 是 `sdv_someip_broker_agent_comms` 的职责，该代理使用 Rust 编写。其模块标头说明了其用途：“此代理负责启用 SOME/IP 通信与 SDV 之间的通信”（`system/software_defined_vehicle/some_ip/broker_agent_comms/src/main.rs`）。代理具有用于服务发现、发布/订阅和 RPC 的子模块，以及一个 `translator`，它使用 `vsidl_rc_generator`（§62.8.2）生成的映射在 SOME/IP 字节和 SDV 类型之间进行转换。它通过 Binder（`google.sdv.someip.ISomeIpStack/default`）连接到协议栈代理，并注册回调，以便 SOME/IP 事件、可用性更改和入站 RPC 请求被路由回 SDV 代理。
 
-#### Callbacks: how traffic flows in both directions
+#### 回调：双向流量流动方式
 
-`ISomeIpStack` is paired with three callback interfaces the broker registers so the flow is bidirectional:
+`ISomeIpStack` 与代理注册的三个回调接口配对，以实现双向流量：
 
-- `ISomeIpServiceAvailabilityCallback` — the stack tells the broker when a SOME/IP service appears or disappears (SOME/IP service discovery).
-- `IEventNotificationCallback` — the stack delivers a subscribed SOME/IP event up to the broker, which fans it out to Data Tunnel subscribers.
-- `IRpcRequestCallback` — `byte[] onRpcRequest(SomeIpService, char method_id, byte[] payload)`: the stack hands an inbound SOME/IP RPC request to the broker and sends the returned bytes back as the response.
+- `ISomeIpServiceAvailabilityCallback`——协议栈告诉代理 SOME/IP 服务何时出现或消失（SOME/IP 服务发现）。
+- `IEventNotificationCallback`——协议栈将订阅的 SOME/IP 事件传递给代理，代理将其分发给数据隧道订阅者。
+- `IRpcRequestCallback`——`byte[] onRpcRequest(SomeIpService, char method_id, byte[] payload)`：协议栈将入站 SOME/IP RPC 请求传递给代理，并将返回的字节作为响应发送回去。
 
-A separate, tiny interface, `ISomeIpLoadIndicators` (`hardware/sdv/interfaces/some_ip/load_indicators/aidl/.../ISomeIpLoadIndicators.aidl`), reports a single `int pendingSomeIpEventCounter`: zero means idle, a positive value is the depth of the unprocessed SOME/IP event queue, and a negative value signals an error — a cheap real-time backpressure signal the stack agent samples periodically.
+另一个小型接口 `ISomeIpLoadIndicators`（`hardware/sdv/interfaces/some_ip/load_indicators/aidl/.../ISomeIpLoadIndicators.aidl`）报告一个单一的 `int pendingSomeIpEventCounter`：零表示空闲，正值表示未处理 SOME/IP 事件队列的深度，负值表示错误——协议栈代理定期采样的廉价实时背压信号。
 
-The round trip for an outbound RPC and an inbound event
+出站 RPC 和入站事件的完整往返流程
 
 ```mermaid
 sequenceDiagram
@@ -4275,45 +3742,45 @@ sequenceDiagram
     RA->>B: deliver to subscriber
 ```
 
-#### The SDV-RPC VLAN
+#### SDV-RPC VLAN
 
-SDV-RPC traffic rides a dedicated VLAN so it can be isolated and policed separately from ordinary networking. The interface name is set either as a bootconfig variable, `androidboot.sdv.rpc.interface=sdv_rpc`, or via the `SDV_RPC_INTERFACE` build variable, and the reference Cuttlefish targets (`sdv_core_cf`, `sdv_ivi_cf`) default it to `sdv_rpc` (`system/software_defined_vehicle/sdv_gateway/README.md`). At runtime the gateway and networking services read it from the `ro.boot.sdv.rpc.interface` system property (`system/software_defined_vehicle/sdv_gateway/service/cpp/SdvGatewayService.cpp`).
+SDV-RPC 流量在一个专用的 VLAN 上传输，以便与普通网络隔离和单独管制。接口名称可以设置为引导配置变量 `androidboot.sdv.rpc.interface=sdv_rpc`，或通过 `SDV_RPC_INTERFACE` 构建变量设置，参考 Cuttlefish 目标（`sdv_core_cf`、`sdv_ivi_cf`）默认使用 `sdv_rpc`（`system/software_defined_vehicle/sdv_gateway/README.md`）。运行时，网关和网络服务从 `ro.boot.sdv.rpc.interface` 系统属性中读取它（`system/software_defined_vehicle/sdv_gateway/service/cpp/SdvGatewayService.cpp`）。
 
-### 62.8.5 The SDV Gateway: Bringing the IVI and the VHAL onto the Fabric
+### 62.8.5 SDV 网关：将 IVI 和 VHAL 引入结构
 
-The middleware so far assumes SDV-aware Rust bundles built from VSIDL. But an AAOS IVI VM is full of ordinary Java apps and a Vehicle HAL that know nothing about FQINs, registration tokens, or the secure mesh. The **SDV Gateway** (`system/software_defined_vehicle/sdv_gateway/`) is the adapter that lets those non-SDV-aware clients reach the fabric. It is implemented mainly in C++ (the `service/`, `libsdvgateway`, and `vhal_proxy` pieces) with Java for the networking service and client SDK. Section 62.7.11 introduced the gateway from the AAOS side; this section details its interfaces.
+到目前为止，中间件假设的是基于 VSIDL 构建的、感知 SDV 的 Rust 捆绑包。但 AAOS IVI VM 中充满了普通的 Java 应用和一个 Vehicle HAL，它们对 FQIN、注册令牌或安全网格一无所知。**SDV 网关（SDV Gateway）**（`system/software_defined_vehicle/sdv_gateway/`）是允许这些非 SDV 感知客户端访问结构的适配器。它主要使用 C++ 实现（`service/`、`libsdvgateway` 和 `vhal_proxy` 部分），并使用 Java 实现网络服务和客户端 SDK。第 62.7.11 节从 AAOS 方面介绍了网关；本节详细说明其接口。
 
-#### The session model
+#### 会话模型
 
-A client first obtains the gateway, then opens a session. `ISdvGateway` (`hardware/sdv/interfaces/sdv_gateway/google/sdv/gateway/ISdvGateway.aidl`) is deliberately minimal — `getVersion()` and `createSession()` — and a process may hold only one session at a time. `ISdvGatewaySession` (`.../ISdvGatewaySession.aidl`) is the substantial interface; it mirrors the three middleware agents but for an untrusted caller:
+客户端首先获取网关，然后打开一个会话。`ISdvGateway`（`hardware/sdv/interfaces/sdv_gateway/google/sdv/gateway/ISdvGateway.aidl`）故意保持最小——只有 `getVersion()` 和 `createSession()`——并且一个进程一次只能持有一个会话。`ISdvGatewaySession`（`.../ISdvGatewaySession.aidl`）是重要的接口；它镜像了三个中间件代理，但面向不受信任的调用者：
 
-- `initComms(InitCommsParams)` — establishes the session's comms. `InitCommsParams` (`.../InitCommsParams.aidl`) carries the caller's `PublicKey` plus the three FQIN strings it is asking to use: `sdvPackageName`, `serviceBundleName`, `serviceInstanceName`.
-- `registerRpcServer(RegisterRpcServerParams)` / `findRpcServerByName(FindRpcServerByNameParams)` — the gateway side of RPC; the find result returns a `SocketAddress`, a subject-alternative name, and the peer VM name.
-- `createPublication(CreatePublicationParams)` returning `IDataTunnelPublication`, and `subscribeToPublicationByName(...)` — the gateway side of Data Tunnel.
-- `rpcCredentialsConfig()` returning `RpcCredentialsConfigResult` (a `useInsecureRpc` flag plus the subject-alternative name), `requestCertificateChain(...)`, and `setAuthoritiesListener(...)` — the gateway side of the certificate mesh.
+- `initComms(InitCommsParams)`——建立会话的通信。`InitCommsParams`（`.../InitCommsParams.aidl`）携带调用者的 `PublicKey` 以及它请求使用的三个 FQIN 字符串：`sdvPackageName`、`serviceBundleName`、`serviceInstanceName`。
+- `registerRpcServer(RegisterRpcServerParams)` / `findRpcServerByName(FindRpcServerByNameParams)`——RPC 的网关端；查找结果返回一个 `SocketAddress`、一个主题备用名称和对等 VM 名称。
+- `createPublication(CreatePublicationParams)` 返回 `IDataTunnelPublication`，以及 `subscribeToPublicationByName(...)`——数据隧道的网关端。
+- `rpcCredentialsConfig()` 返回 `RpcCredentialsConfigResult`（一个 `useInsecureRpc` 标志加上主题备用名称），`requestCertificateChain(...)` 和 `setAuthoritiesListener(...)`——证书网格的网关端。
 
-Status comes back as `SdvGatewayStatusCode` (`.../SdvGatewayStatusCode.aidl`), a gRPC-style enum (`OK`, `CANCELLED`, … `UNAUTHENTICATED`).
+状态以 `SdvGatewayStatusCode`（`.../SdvGatewayStatusCode.aidl`）形式返回，这是一个 gRPC 风格的枚举（`OK`、`CANCELLED`、… `UNAUTHENTICATED`）。
 
-#### The privileged interfaces
+#### 特权接口
 
-Behind the public session, the gateway also exposes a set of *privileged* interfaces under `hardware/sdv/interfaces/sdv_gateway/google/sdv/privileged/`, reserved for trusted system services rather than arbitrary apps:
+在公共会话之后，网关还暴露了一组 *特权* 接口，位于 `hardware/sdv/interfaces/sdv_gateway/google/sdv/privileged/` 下，保留给受信任的系统服务而非任意应用使用：
 
-- `IPrivilegedGatewayNetworking` (`privileged/gatewaynetworking/`) — used only by the Java `sdv_gatewaynetworking_service`. It supplies `getRpcNetworkInterfaceName()`, `setRpcNetworkHandle(long)`, `onCarPowerStateChanged(CarPowerState)`, and listener registration. `CarPowerState` enumerates the AAOS power states (`WAIT_FOR_VHAL`, `ON`, `SHUTDOWN_PREPARE`, `SUSPEND_ENTER`, `HIBERNATION_ENTER`, …) so the fabric can react to vehicle power transitions.
-- `IPrivilegedIdentityAgent`, `IPrivilegedServiceRegistrationAgent`, `IPrivilegedServiceDiscoveryAgent` — the same identity/registration/discovery operations as §62.8.3, but taking an explicit *process identifier* argument so the gateway can act on behalf of a specific client process rather than its own.
+- `IPrivilegedGatewayNetworking`（`privileged/gatewaynetworking/`）——仅由 Java 的 `sdv_gatewaynetworking_service` 使用。它提供 `getRpcNetworkInterfaceName()`、`setRpcNetworkHandle(long)`、`onCarPowerStateChanged(CarPowerState)` 和监听器注册。`CarPowerState` 枚举了 AAOS 电源状态（`WAIT_FOR_VHAL`、`ON`、`SHUTDOWN_PREPARE`、`SUSPEND_ENTER`、`HIBERNATION_ENTER`、…），以便结构能够响应车辆电源转换。
+- `IPrivilegedIdentityAgent`、`IPrivilegedServiceRegistrationAgent`、`IPrivilegedServiceDiscoveryAgent`——与 §62.8.3 中相同的身份/注册/发现操作，但带有一个显式的 *进程标识符* 参数，以便网关可以代表特定客户端进程而不是自身行事。
 
-The gateway AIDL is versioned and frozen under `hardware/sdv/interfaces/sdv_gateway/aidl_api/`: the public `google.sdv.gateway` package is at API v3 (with v1/v2 snapshots retained), and the privileged packages are at mixed versions — `gatewaynetworking` at v3, `identity` and `service_discovery` at v2 — the same backward-compatibility discipline as any stable AIDL HAL (Chapter 10).
+网关 AIDL 是版本化的并冻结在 `hardware/sdv/interfaces/sdv_gateway/aidl_api/` 下：公共 `google.sdv.gateway` 包为 API v3（保留了 v1/v2 快照），特权包为混合版本——`gatewaynetworking` 为 v3，`identity` 和 `service_discovery` 为 v2——与任何稳定的 AIDL HAL 相同的向后兼容性规则（第 10 章）。
 
-#### The VHAL proxy
+#### VHAL 代理
 
-The flagship gateway client is the **VHAL proxy** (`system/software_defined_vehicle/sdv_gateway/vhal_proxy/libvhal_proxy/`). It lets a Vehicle HAL service surface vehicle properties as Data Tunnel topics and vice versa. Per its README, `VhalProxy` "handles parsing a VHAL proxy configuration file, subscribing to the services defined via Data Tunnel Publishers, and reading protobuf messages from those services. For every message, this library handles converting the protobuf value for each property ID and area ID pair, and creating a corresponding `VehiclePropValue`." Its API surface is four calls: `ReadMessages`, `WriteMessages`, `Subscribe`, and `Unsubscribe`. The config maps protobuf message types to VHAL property/area pairs and a Data Tunnel action (subscribe or publish) — a sample lives at `system/software_defined_vehicle/samples/vhal_proxy/sdv_emulated_vhal/VhalProxySampleConfig.json`.
+网关的旗舰客户端是 **VHAL 代理（VHAL proxy）**（`system/software_defined_vehicle/sdv_gateway/vhal_proxy/libvhal_proxy/`）。它允许 Vehicle HAL 服务将车辆属性作为数据隧道主题对外提供，反之亦然。根据其 README，`VhalProxy`“处理解析 VHAL 代理配置文件、订阅通过数据隧道发布者定义的服务，以及从这些服务读取 protobuf 消息。对于每条消息，此库处理将每个属性 ID 和区域 ID 对的 protobuf 值转换为对应的 `VehiclePropValue`。”其 API 表面包含四个调用：`ReadMessages`、`WriteMessages`、`Subscribe` 和 `Unsubscribe`。配置文件将 protobuf 消息类型映射到 VHAL 属性/区域对以及数据隧道操作（订阅或发布）——示例位于 `system/software_defined_vehicle/samples/vhal_proxy/sdv_emulated_vhal/VhalProxySampleConfig.json`。
 
-This is what makes a stock AAOS CarService (§62.1) work over SDV: CarService reads vehicle properties from the VHAL exactly as on a one-VM device, and the VHAL proxy quietly sources those properties from vehicle services running in the Core VM, through the gateway, over the fabric.
+这就是使标准的 AAOS CarService（§62.1）能够在 SDV 上工作的原因：CarService 从 VHAL 读取车辆属性，就像在单 VM 设备上一样，而 VHAL 代理静默地从 Core VM 中运行的车辆服务获取这些属性，通过网关，经过结构。
 
-#### The UID allowlist
+#### UID 白名单
 
-Because the gateway lets an untrusted process claim an SDV package name (the second FQIN element), it must police which process may claim which name. That is the job of `sdv_gateway_config.json`, installed at `/vendor/etc/sdv_gateway_config.json`. The README is explicit: the file contains "the SDV package names (the second element of the FQIN) that native service (e.g. VHAL) are allowed to use when calling `initComms`," and "an empty config would prevent all native applications from using the SDV Gateway."
+由于网关允许不受信任的进程声明 SDV 包名称（FQIN 的第二个元素），它必须监管哪个进程可以声明哪个名称。这就是 `sdv_gateway_config.json` 的职责，安装于 `/vendor/etc/sdv_gateway_config.json`。README 明确指出：该文件包含“本机服务（例如 VHAL）在调用 `initComms` 时允许使用的 SDV 包名称（FQIN 的第二个元素）”，并且“空的配置将阻止所有本机应用使用 SDV 网关。”
 
-The allowlist is keyed by process UID (the same key §62.7.11 uses):
+白名单以进程 UID 为键（与 §62.7.11 使用的键相同）：
 
 ```json
 // Source: system/software_defined_vehicle/sdv_gateway/README.md (config example)
@@ -4326,66 +3793,63 @@ The allowlist is keyed by process UID (the same key §62.7.11 uses):
 }
 ```
 
-UID `2942` here may register only the `com.oemspecific.vhal` SDV package name; a UID of `-1` grants a name to all UIDs. The README recommends giving each native gateway client a unique AID and allowlisting only the names it truly needs, "to add another layer of security against the compromise or misuse of service discovery identities." The two `propagate_rpc_network_changes_*` flags, both `false` in the reference `device/google/sdv/sdv_ivi_base/sdv_gateway_config.json`, control whether an SDV-RPC VLAN change is pushed to the Data Tunnel and Service Discovery agents (relevant only when those agents share the RPC interface rather than running on separate VLANs).
+这里的 UID `2942` 只能注册 `com.oemspecific.vhal` SDV 包名称；UID 为 `-1` 表示将所有名称授予所有 UID。README 建议为每个本机网关客户端分配一个唯一的 AID，并且只白名单化它真正需要的名称，“以增加一层安全性，防止服务发现身份被危及或滥用。”两个 `propagate_rpc_network_changes_*` 标志在参考配置文件 `device/google/sdv/sdv_ivi_base/sdv_gateway_config.json` 中均为 `false`，它们控制 SDV-RPC VLAN 更改是否推送到数据隧道和服务发现代理（仅当这些代理共享 RPC 接口而不是运行在单独的 VLAN 上时才相关）。
 
-### 62.8.6 Automotive Services: the Domain Catalog
+### 62.8.6 汽车服务：域目录
 
-The fabric so far is domain-agnostic plumbing. On top of it, `system/software_defined_vehicle/automotive_services/` ships the *automotive-specific* service catalog. The repo README names the five: "Diagnostics, Configuration, Calibration, Vehicle Mode, User Profile." These are defined in VSIDL/proto and implemented in Rust as ordinary service bundles riding the Data Tunnel and RPC agents.
+到目前为止的结构是与域无关的基础管道。在此基础上，`system/software_defined_vehicle/automotive_services/` 提供了 *汽车特定* 的目录服务。该仓库的 README 列出了五个服务：“诊断、配置、校准、车辆模式、用户配置文件。”这些服务使用 VSIDL/proto 定义，并使用 Rust 实现为普通服务捆绑包，运行在数据隧道和 RPC 代理之上。
 
-#### Diagnostics (ISO 14229-1 / AUTOSAR)
+#### 诊断（ISO 14229-1 / AUTOSAR）
 
-Diagnostics is the most developed of the five and the one that most clearly shows SDV adopting an automotive standard rather than inventing one. Its README states the lineage outright: "APIs are based on ISO 14229-1:2020 and AUTOSAR Diagnostic Event Manager standards" (`system/software_defined_vehicle/automotive_services/diagnostics/README.md`), and links the ISO 14229-1:2020 (UDS) and AUTOSAR DEM specifications as external references.
+诊断是五个服务中最为完善的，也是最清晰地展示了 SDV 采纳汽车标准而非自行发明。其 README 直接说明了血统：“API 基于 ISO 14229-1:2020 和 AUTOSAR 诊断事件管理器标准”（`system/software_defined_vehicle/automotive_services/diagnostics/README.md`），并链接了 ISO 14229-1:2020（UDS）和 AUTOSAR DEM 规范作为外部参考。
 
-The interface set under `system/software_defined_vehicle/automotive_services/diagnostics/vsidl/v1/` maps directly onto UDS:
+位于 `system/software_defined_vehicle/automotive_services/diagnostics/vsidl/v1/` 下的接口集直接映射到 UDS：
 
-- `diagnostics_manager_service.proto` — the RPC API a service uses to query connection parameters from the Diagnostics Manager.
-- `connection.proto` — `SessionType` (default, programming, extended-diagnostic, safety-system-diagnostic sessions per UDS) and `ConnectionParameters` (source/target address, session type).
-- `event.proto` — fault events whose `Status` enum (PASS, FAIL, PRE_PASS, PRE_FAIL) follows the AUTOSAR Diagnostic Event Manager, with an `OperationCycle` (START/STOP/RESTART) and an `EnableCondition` published over Data Tunnel.
-- `response_code.proto` — the ISO 14229-1 negative-response codes.
-- Per-service interfaces for the standard UDS routines: `routine_control_service.proto`, `io_control_service.proto`, `ecu_reset_service.proto`, `security_access_service.proto`, `authentication_service.proto`, `file_transfer_service.proto`, and `fault_listener_service.proto`.
+- `diagnostics_manager_service.proto`——服务用于从诊断管理器查询连接参数的 RPC API。
+- `connection.proto`——`SessionType`（根据 UDS，包括默认、编程、扩展诊断、安全系统诊断会话）和 `ConnectionParameters`（源/目标地址、会话类型）。
+- `event.proto`——故障事件，其 `Status` 枚举（PASS、FAIL、PRE_PASS、PRE_FAIL）遵循 AUTOSAR 诊断事件管理器，并包含一个 `OperationCycle`（START/STOP/RESTART）和一个通过数据隧道发布的 `EnableCondition`。
+- `response_code.proto`——ISO 14229-1 否定响应码。
+- 标准 UDS 例程的每个服务接口：`routine_control_service.proto`、`io_control_service.proto`、`ecu_reset_service.proto`、`security_access_service.proto`、`authentication_service.proto`、`file_transfer_service.proto` 和 `fault_listener_service.proto`。
 
-A reference `sdv_diagnostics_agent` (`system/software_defined_vehicle/automotive_services/diagnostics/tests/agent/src/main.rs`) wires these together and listens for DoIP (Diagnostics over IP, ISO 13400) traffic — the path an external diagnostic tester uses to reach the vehicle.
+一个参考实现 `sdv_diagnostics_agent`（`system/software_defined_vehicle/automotive_services/diagnostics/tests/agent/src/main.rs`）将这些连接在一起，并监听 DoIP（基于 IP 的诊断，ISO 13400）流量——外部诊断测试仪到达车辆的路径。
 
-#### Configuration, Calibration, Vehicle Mode, User Profile
+#### 配置、校准、车辆模式、用户配置文件
 
-The remaining four follow the same pattern — proto-defined VSIDL services, Rust implementations:
+其余四个服务遵循相同的模式——proto 定义的 VSIDL 服务，Rust 实现：
 
-- **Configuration / Calibration (ConCal)** (`automotive_services/concal/`) lets services be reconfigured and calibrated at runtime. `ConCalCalibrationService` (`concal/catalog/concal_calibration_service.proto`) exposes `GetCalibrationConfigIds`, `StartCalibration`, `UpdateConfigForCalibration`, and `FinishCalibration`, with companion registration, update, and notification services.
-- **User Profile** (`automotive_services/user_preferences/`) manages per-user settings. `UserPreferencesManagementService` (`user_preferences/vsidl/v1/user_preferences_management_service.proto`) offers `RequestSettingsChange`, `SubscribeToSettingsChangeAndGetSettings`, and `UnsubscribeFromSettingsChange`, alongside admin, registry, and change-notifier services.
-- **Vehicle Mode** is named in the catalog README as one of the five automotive services; vehicle power-state handling itself lives in the Vehicle Power Manager (`system/software_defined_vehicle/vpm/`), covered with orchestration in §62.7.7.
+- **配置 / 校准（ConCal）**（`automotive_services/concal/`）允许服务在运行时重新配置和校准。`ConCalCalibrationService`（`concal/catalog/concal_calibration_service.proto`）暴露 `GetCalibrationConfigIds`、`StartCalibration`、`UpdateConfigForCalibration` 和 `FinishCalibration`，并带有配套的注册、更新和通知服务。
+- **用户配置文件（User Profile）**（`automotive_services/user_preferences/`）管理每个用户的设置。`UserPreferencesManagementService`（`user_preferences/vsidl/v1/user_preferences_management_service.proto`）提供 `RequestSettingsChange`、`SubscribeToSettingsChangeAndGetSettings` 和 `UnsubscribeFromSettingsChange`，以及管理、注册和更改通知服务。
+- **车辆模式（Vehicle Mode）**在目录 README 中被列为五个汽车服务之一；车辆电源状态处理本身位于 Vehicle Power Manager（`system/software_defined_vehicle/vpm/`）中，与编排一起在第 62.7.7 节中介绍。
 
-### 62.8.7 Samples and Tools
+### 62.8.7 示例和工具
 
-SDV ships an unusually large body of runnable examples and host tooling, because a distributed multi-VM fabric is hard to learn from contracts alone.
+SDV 附带了异常大量的可运行示例和主机工具，因为一个分布式的多 VM 结构很难仅从契约中学习。
 
-#### Samples
+#### 示例
 
-`system/software_defined_vehicle/samples/` holds reference bundles, each with its own README:
+`system/software_defined_vehicle/samples/` 包含参考捆绑包，每个都有其自己的 README：
 
-- **quickstart** (`samples/quickstart/`) packages two bundles (a `Manager` and a `Monitor`) into an APEX, with `vsidlc`-generated Rust middleware, demonstrating the end-to-end flow from `.vsidl` to a deployable, lifecycle-launched bundle.
-- **qos_scheduling** (`samples/qos_scheduling/`) shows scheduling profiles affecting CPU-bound bundles.
-- **tracing** instruments both C++ (Perfetto SDK) and Rust (the `tracing` crate plus `libatrace_rust`) bundles and shows AIDL calls auto-emitting ATrace events.
-- **sdv_gateway** (`samples/sdv_gateway/`) is an IVI app reaching SDV services through the gateway client library, exercising Service Discovery, Data Tunnel, and RPC together with TLS.
-- **oem_partition_update_client** demonstrates the OEM A/B partition update flow (prepare, activate, commit, rollback) via an `OemUpdater` crate.
-- **cujs** (`samples/cujs/`) is a large set of Critical User Journeys — pub/sub, RPC, pub/sub-with-power-suspend, multi-publisher, and robustness scenarios — that double as integration tests across VMs.
+- **quickstart**（`samples/quickstart/`）将两个捆绑包（一个 `Manager` 和一个 `Monitor`）打包到一个 APEX 中，使用 `vsidlc` 生成的 Rust 中间件，演示从 `.vsidl` 到可部署、生命周期启动的捆绑包的端到端流程。
+- **qos_scheduling**（`samples/qos_scheduling/`）展示影响 CPU 密集型捆绑包的调度配置文件。
+- **tracing** 对 C++（Perfetto SDK）和 Rust（`tracing` crate 加 `libatrace_rust`）捆绑包进行插桩，并显示 AIDL 调用自动发出 ATrace 事件。
+- **sdv_gateway**（`samples/sdv_gateway/`）是一个通过网关客户端库访问 SDV 服务的 IVI 应用，结合 TLS 执行服务发现、数据隧道和 RPC。
+- **oem_partition_update_client** 演示 OEM A/B 分区更新流程（准备、激活、提交、回滚），通过一个 `OemUpdater` crate 实现。
+- **cujs**（`samples/cujs/`）是一大组关键用户旅程（Critical User Journeys）——发布/订阅、RPC、带电源休眠的发布/订阅、多发布者和鲁棒性场景——同时也作为跨 VM 的集成测试。
 
-#### Host tools
+#### 主机工具
 
-`system/software_defined_vehicle/tools/` holds the host-side, mostly-Rust tooling that supports the build and provisioning flows:
+`system/software_defined_vehicle/tools/` 包含主机端、主要用 Rust 编写的工具，支持构建和配置流程：
 
-- **regenerator** (`tools/regenerator/`) re-runs `vsidlc` to refresh generated middleware catalogs, driven by `CATALOG_UPDATE` textproto files that record the output path, dependency catalogs, and generator flags.
-- **vvmconfig_generator** (`tools/vvmconfig_generator/`) converts a human-readable JSON vehicle-VM topology into the CBOR `vvmconfig` blob the Service Discovery agent consumes — JSON in git, binary CBOR at build time.
-- **sdv_provisioning_tool** (`tools/sdv_provisioning_tool/`) drives secure-mesh provisioning: it waits until the mesh is complete, writes `/vvmtruststore/uds_pubs`, and returns its SHA-256 as the factory trust anchor.
-- **vhal_json_generator** (`tools/vhal_json_generator/`) is a Rust host binary that reads VSIDL VHAL mappings and emits the JSON config the VHAL proxy (§62.8.5) loads.
-- **test_uds_certs_generator** (`tools/test_uds_certs_generator/`) generates `uds_certs` files for development and testing of the mesh.
+- **regenerator**（`tools/regenerator/`）重新运行 `vsidlc` 以刷新生成的中间件目录，由记录输出路径、依赖目录和生成器标志的 `CATALOG_UPDATE` textproto 文件驱动。
+- **vvmconfig_generator**（`tools/vvmconfig_generator/`）将人类可读的 JSON 车辆-VM 拓扑转换为服务发现代理使用的 CBOR `vvmconfig` 二进制大对象——JSON 保存在 git 中，构建时生成二进制 CBOR。
+- **sdv_provisioning_tool**（`tools/sdv_provisioning_tool/`）驱动安全网格配置：它等待网格完成，写入 `/vvmtruststore/uds_pubs`，并返回其 SHA-256 作为工厂信任锚。
+- **vhal_json_generator**（`tools/vhal_json_generator/`）是一个 Rust 主机二进制文件，读取 VSIDL VHAL 映射并生成 VHAL 代理（§62.8.5）加载的 JSON 配置。
+- **test_uds_certs_generator**（`tools/test_uds_certs_generator/`）生成用于开发和测试网格的 `uds_certs` 文件。
+## 62.9 动手实践
 
----
+### 练习 62.1：探索 CarService 服务
 
-## 62.9 Try It
-
-### Exercise 62.1: Explore CarService Services
-
-List all services registered by `ICarImpl`:
+列出由 `ICarImpl` 注册的所有服务：
 
 ```bash
 # On an automotive emulator or device:
@@ -4398,7 +3862,7 @@ adb shell dumpsys car_service --hal
 adb shell dumpsys car_service --occ-zone
 ```
 
-Examine the CarService initialization timing:
+检查 CarService 的初始化时机：
 
 ```bash
 # View initialization trace:
@@ -4408,9 +3872,9 @@ adb shell dumpsys car_service --print-timing
 adb shell getprop boot.car_service_created
 ```
 
-### Exercise 62.2: Inspect Vehicle HAL Properties
+### 练习 62.2：检查车辆 HAL 属性
 
-Query vehicle properties using the car service shell:
+使用汽车服务 shell 查询车辆属性：
 
 ```bash
 # Get vehicle speed:
@@ -4427,9 +3891,9 @@ adb shell cmd car_service get-carpropertyconfig
 adb shell cmd car_service set-property-value HVAC_TEMPERATURE_SET 49 22.5
 ```
 
-### Exercise 62.3: Trace a VHAL Property Event
+### 练习 62.3：追踪 VHAL 属性事件
 
-Use `atrace` to follow a property change through the stack:
+使用 `atrace` 跟踪整个软件栈中的属性变化：
 
 ```bash
 # Start tracing with car_service tag:
@@ -4447,9 +3911,9 @@ adb shell atrace --async_stop > car_trace.html
 # CarPropertyService.onPropertyChange
 ```
 
-### Exercise 62.4: Examine TV Input Framework
+### 练习 62.4：检查 TV 输入框架
 
-On a TV emulator or device:
+在 TV 模拟器或设备上执行：
 
 ```bash
 # List registered TV inputs:
@@ -4465,9 +3929,9 @@ adb shell dumpsys hdmi_control
 adb shell cmd hdmi_control cec_setting set hdmi_cec_enabled 1
 ```
 
-### Exercise 62.5: Investigate TV PIP Behavior
+### 练习 62.5：调查 TV 画中画（PIP）行为
 
-On a TV emulator:
+在 TV 模拟器上执行：
 
 ```bash
 # Check PIP state:
@@ -4481,9 +3945,9 @@ adb shell input keyevent KEYCODE_DPAD_LEFT
 adb shell input keyevent KEYCODE_DPAD_RIGHT
 ```
 
-### Exercise 62.6: Check Device Form Factor
+### 练习 62.6：检查设备外形规格
 
-Determine the form factor programmatically:
+通过编程方式确定外形规格：
 
 ```bash
 # Check hardware type:
@@ -4500,9 +3964,9 @@ adb shell pm list features | grep -E "automotive|leanback|watch"
 # android.hardware.type.watch
 ```
 
-### Exercise 62.7: Inspect Automotive Power States
+### 练习 62.7：检查汽车电源状态
 
-On an automotive emulator:
+在汽车模拟器上执行：
 
 ```bash
 # Check current power state:
@@ -4518,7 +3982,7 @@ adb shell cmd car_service garage-mode query
 adb shell cmd car_service power-off --skip-garagemode
 ```
 
-### Exercise 62.8: Explore Car SystemUI Components
+### 练习 62.8：探索 Car SystemUI 组件
 
 ```bash
 # List Car SystemUI services:
@@ -4532,7 +3996,7 @@ adb shell cmd car_service get-property-value HVAC_TEMPERATURE_SET
 adb shell cmd car_service get-property-value HVAC_FAN_SPEED
 ```
 
-### Exercise 62.9: Examine Occupant Zones
+### 练习 62.9：检查乘客区域（Occupant Zones）
 
 ```bash
 # Dump occupant zone configuration:
@@ -4546,7 +4010,7 @@ adb shell dumpsys car_service --occ-zone
 # - Input type support per display
 ```
 
-### Exercise 62.10: Build Automotive Emulator Image
+### 练习 62.10：构建汽车模拟器镜像
 
 ```bash
 # Set up the build environment:
@@ -4562,7 +4026,7 @@ m -j$(nproc)
 emulator -no-snapshot
 ```
 
-### Exercise 62.11: Trace CEC Message Handling
+### 练习 62.11：追踪 CEC 消息处理
 
 ```bash
 # Enable CEC debug logging:
@@ -4576,9 +4040,9 @@ adb logcat -s HdmiControlService:D HdmiCecLocalDeviceTv:D
 adb shell cmd hdmi_control onetouchplay
 ```
 
-### Exercise 62.12: Investigate WMShell Module Selection
+### 练习 62.12：调查 WMShell 模块选择
 
-Examine which WMShell module is active:
+检查哪个 WMShell 模块处于活动状态：
 
 ```bash
 # On phone:
@@ -4591,16 +4055,16 @@ adb shell dumpsys activity service SystemUIService | grep "TvPip"
 adb shell dumpsys activity service SystemUIService | grep -A 5 "Pip"
 ```
 
-Compare the `TvWMShellModule` dependencies with the default `WMShellModule` by examining:
+通过检查以下内容来比较 `TvWMShellModule` 的依赖关系与默认的 `WMShellModule`：
 
 ```
 frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/dagger/WMShellModule.java
 frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/dagger/TvWMShellModule.java
 ```
 
-### Exercise 62.13: Measure Wear Battery Impact of AOD
+### 练习 62.13：测量 AOD（始终显示）对 Wear 电池的影响
 
-On a Wear emulator or device:
+在 Wear 模拟器或设备上执行：
 
 ```bash
 # Check display state:
@@ -4617,9 +4081,9 @@ adb shell input keyevent KEYCODE_WAKEUP
 adb shell dumpsys batterystats --checkin
 ```
 
-### Exercise 62.14: Compare RRO Layering
+### 练习 62.14：比较 RRO 分层
 
-Examine how RROs stack across an automotive product:
+检查 RRO 如何在汽车产品中叠加：
 
 ```bash
 # List all overlays:
@@ -4632,221 +4096,175 @@ adb shell cmd overlay list com.android.systemui
 adb shell dumpsys overlay | grep -A 3 "car"
 ```
 
-### Exercise 62.15: Source Code Exploration Tasks
+### 练习 62.15：源代码探索任务
 
-Study the following files to understand form-factor abstractions:
+学习以下文件以理解外形规格抽象（form-factor abstractions）：
 
-1. **CarService bootstrap chain**:
-      - `packages/services/Car/service/src/com/android/car/CarServiceImpl.java`
-      - `packages/services/Car/service/src/com/android/car/ICarImpl.java`
-      - `packages/services/Car/service/src/com/android/car/VehicleStub.java`
+1. **CarService 引导链**：
+   - `packages/services/Car/service/src/com/android/car/CarServiceImpl.java`
+   - `packages/services/Car/service/src/com/android/car/ICarImpl.java`
+   - `packages/services/Car/service/src/com/android/car/VehicleStub.java`
 
-2. **Vehicle HAL interface**:
+2. **车辆 HAL 接口**：
    - `hardware/interfaces/automotive/vehicle/aidl/android/hardware/automotive/vehicle/IVehicle.aidl`
 
-3. **TV Input Framework**:
-      - `frameworks/base/media/java/android/media/tv/TvInputService.java`
-      - `frameworks/base/services/core/java/com/android/server/tv/TvInputManagerService.java`
-      - `frameworks/base/services/core/java/com/android/server/tv/TvInputHardwareManager.java`
+3. **TV 输入框架**：
+   - `frameworks/base/media/java/android/media/tv/TvInputService.java`
+   - `frameworks/base/services/core/java/com/android/server/tv/TvInputManagerService.java`
+   - `frameworks/base/services/core/java/com/android/server/tv/TvInputHardwareManager.java`
 
-4. **HDMI-CEC**:
-      - `hardware/interfaces/tv/cec/1.0/IHdmiCec.hal`
-      - `frameworks/base/services/core/java/com/android/server/hdmi/HdmiCecLocalDeviceTv.java`
+4. **HDMI-CEC**：
+   - `hardware/interfaces/tv/cec/1.0/IHdmiCec.hal`
+   - `frameworks/base/services/core/java/com/android/server/hdmi/HdmiCecLocalDeviceTv.java`
 
-5. **WMShell TV variant**:
-      - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/dagger/TvWMShellModule.java`
-      - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/dagger/pip/TvPipModule.java`
-      - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/pip/tv/TvPipController.java`
+5. **WMShell TV 变体**：
+   - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/dagger/TvWMShellModule.java`
+   - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/dagger/pip/TvPipModule.java`
+   - `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/pip/tv/TvPipController.java`
 
-6. **Car SystemUI**:
-      - `packages/apps/Car/SystemUI/src/com/android/systemui/car/CarServiceProvider.java`
-      - `packages/apps/Car/SystemUI/src/com/android/systemui/car/systembar/CarSystemBar.java`
+6. **Car SystemUI**：
+   - `packages/apps/Car/SystemUI/src/com/android/systemui/car/CarServiceProvider.java`
+   - `packages/apps/Car/SystemUI/src/com/android/systemui/car/systembar/CarSystemBar.java`
 
-7. **Occupant Zones**:
-      - `packages/services/Car/service/src/com/android/car/CarOccupantZoneService.java`
+7. **乘客区域（Occupant Zones）**：
+   - `packages/services/Car/service/src/com/android/car/CarOccupantZoneService.java`
 
-8. **Fixed Activity**:
-      - `packages/services/Car/service/src/com/android/car/am/FixedActivityService.java`
+8. **固定活动（Fixed Activity）**：
+   - `packages/services/Car/service/src/com/android/car/am/FixedActivityService.java`
 
-9. **Automotive Power**:
-      - `packages/services/Car/service/src/com/android/car/power/CarPowerManagementService.java`
-      - `packages/services/Car/service/src/com/android/car/garagemode/GarageModeService.java`
+9. **汽车电源管理**：
+   - `packages/services/Car/service/src/com/android/car/power/CarPowerManagementService.java`
+   - `packages/services/Car/service/src/com/android/car/garagemode/GarageModeService.java`
 
-10. **Wearable Sensing**:
-        - `frameworks/base/services/core/java/com/android/server/wearable/WearableSensingManagerService.java`
-        - `frameworks/base/core/java/android/app/wearable/WearableSensingManager.java`
+10. **可穿戴感知**：
+    - `frameworks/base/services/core/java/com/android/server/wearable/WearableSensingManagerService.java`
+    - `frameworks/base/core/java/android/app/wearable/WearableSensingManager.java`
 
-### Exercise 62.16: Explore the SDV Platform (Architecture)
+### 练习 62.16：探索 SDV 平台（架构）
 
-These exercises use the AOSP 17 source tree; none require building a vehicle. Run them from the root of a synced `android17-release` checkout.
+这些练习使用 AOSP 17 源码树；无需构建车辆。从已同步的 `android17-release` 签出的根目录运行它们。
 
-1. **List the Core VM's agents.** Open `device/google/sdv/sdv_core_base/sdv_packages_core_services.mk` and map each `SDV_CORE_SERVICES_PACKAGES` entry to a subsection of §62.7. Which entries are agents, which are APEXes, and which are host build tools?
+1. **列出 Core VM 的 Agent**。打开 `device/google/sdv/sdv_core_base/sdv_packages_core_services.mk`，并将每个 `SDV_CORE_SERVICES_PACKAGES` 条目映射到 §62.7 的某个小节。哪些条目是 agent，哪些是 APEX，哪些是主机构建工具？
 
-2. **Read a real service-bundle definition.** Open `system/software_defined_vehicle/vpm/stable/vsidl/vpm.vsidl`. Identify the bundle's `server`, `client`, and `publisher` slots. Then open `system/software_defined_vehicle/vpm/stable/vsidl/power.proto` and `vehicle.proto` and list the `PowerStateReport` and `VpmVehicleState` enum values. Which of these would an orchestration `condition` match against?
+2. **阅读一个真实的服务捆绑定义**。打开 `system/software_defined_vehicle/vpm/stable/vsidl/vpm.vsidl`。标识捆绑包的 `server`、`client` 和 `publisher` 槽位。然后打开 `system/software_defined_vehicle/vpm/stable/vsidl/power.proto` 和 `vehicle.proto`，列出 `PowerStateReport` 和 `VpmVehicleState` 枚举值。其中哪些值会被编排（orchestration）中的 `condition` 匹配？
 
-3. **Trace the lifecycle contract.** Read `system/software_defined_vehicle/lifecycle_management/aidl/google/sdv/lifecycle/ILifecycleManager.aidl` and `hardware/sdv/interfaces/lifecycle_management/aidl/google/sdv/lifecycle/internal/IService.aidl`. Match each `ILifecycleManager` method (`launchService`, `startService`, `stopService`, `shutdownService`) to the `IService` callback it triggers (`onCreate`, `onStart`, `onStop`, `onDestroy`).
+3. **追踪生命周期契约**。阅读 `system/software_defined_vehicle/lifecycle_management/aidl/google/sdv/lifecycle/ILifecycleManager.aidl` 和 `hardware/sdv/interfaces/lifecycle_management/aidl/google/sdv/lifecycle/internal/IService.aidl`。将每个 `ILifecycleManager` 方法（`launchService`、`startService`、`stopService`、`shutdownService`）与它触发的 `IService` 回调（`onCreate`、`onStart`、`onStop`、`onDestroy`）对应起来。
 
-4. **Inspect the orchestration config schema.** Open `system/software_defined_vehicle/orchestration/distributed_config/src/protos/service_bundle_config.proto` and `common.proto`. How does an `InstancesStateConfiguration` pair a `condition` with desired instance states? What are the three logical operators a `Condition` can use?
+4. **检查编排配置模式**。打开 `system/software_defined_vehicle/orchestration/distributed_config/src/protos/service_bundle_config.proto` 和 `common.proto`。`InstancesStateConfiguration` 如何将 `condition` 与期望的实例状态配对？`Condition` 可以使用的三种逻辑运算符是什么？
 
-5. **Find the frozen registry API.** List `hardware/sdv/interfaces/service_bundles_registry/aidl_api/google.sdv.service_bundles_registry/` and confirm the current frozen version. Open the version-3 `IRegistry.aidl` and confirm it exposes only `getAvailableServiceBundlesMetadata()`.
+5. **找到冻结的注册表 API**。列出 `hardware/sdv/interfaces/service_bundles_registry/aidl_api/google.sdv.service_bundles_registry/` 并确认当前冻结的版本。打开版本 3 的 `IRegistry.aidl`，确认它只暴露了 `getAvailableServiceBundlesMetadata()`。
 
-6. **Read the gateway allowlist.** Open `system/software_defined_vehicle/sdv_gateway/README.md` and `device/google/sdv/sdv_ivi_base/sdv_gateway_config.json`. Explain what `allowed_native_packagename` gates, and why a UID of `-1` is a security risk worth avoiding.
+6. **读取网关许可列表**。打开 `system/software_defined_vehicle/sdv_gateway/README.md` 和 `device/google/sdv/sdv_ivi_base/sdv_gateway_config.json`。解释 `allowed_native_packagename` 限制了什么，以及为什么 UID 为 `-1` 是一种值得避免的安全风险。
 
-7. **Find the display-safety bundle.** In `packages/services/display_safety/service/har-sdv-service/Android.bp`, find the `libhar_sdv_service_bundle` module and list its dependencies. Which dependency is the SDV middleware, and which is the gRPC service layer?
+7. **找到显示安全（Display Safety）捆绑包**。在 `packages/services/display_safety/service/har-sdv-service/Android.bp` 中，找到 `libhar_sdv_service_bundle` 模块并列出其依赖项。哪个依赖项是 SDV 中间件，哪个是 gRPC 服务层？
 
-### Exercise 62.17: Explore the SDV Communication Fabric (Middleware)
+### 练习 62.17：探索 SDV 通信框架（中间件）
 
-These commands assume an SDV Core VM or a Cuttlefish SDV target (`sdv_core_cf`, `sdv_ivi_cf`) and a checked-out tree at `system/software_defined_vehicle/`.
+这些命令假设拥有一个 SDV Core VM 或 Cuttlefish SDV 目标（`sdv_core_cf`、`sdv_ivi_cf`），且已经在 `system/software_defined_vehicle/` 下签出源码树。
 
-1. **Read a service bundle's contract.** Open `system/software_defined_vehicle/samples/vsidl/complex/catalog/complex_message_publisher.vsidl` and its subscriber peer. Identify the shared `topic` name and the shared RPC `channel` — that is the only thing the two halves agree on at authoring time.
+1. **读取服务捆绑包的契约**。打开 `system/software_defined_vehicle/samples/vsidl/complex/catalog/complex_message_publisher.vsidl` 及其对等的订阅者。标识共享的 `topic` 名称和共享的 RPC `channel`——这是两个部分在编写时唯一达成一致的内容。
 
-2. **See what `vsidlc` would generate.** Read `system/software_defined_vehicle/vsidl/vsidlc/README.md`, then look at the generation steps under `system/software_defined_vehicle/vsidl/vsidlc/src/rust/steps/`. Note that the output goes into `output/generated_rs`, the SDV analogue of AIDL stubs.
+2. **查看 `vsidlc` 会生成什么**。阅读 `system/software_defined_vehicle/vsidl/vsidlc/README.md`，然后查看 `system/software_defined_vehicle/vsidl/vsidlc/src/rust/steps/` 下的生成步骤。注意输出进入 `output/generated_rs`，这是 AIDL 桩（stubs）的 SDV 对应物。
 
-3. **Trace the SOME/IP boundary.** Read `hardware/sdv/interfaces/some_ip/stack_agent/aidl/google/sdv/someip/ISomeIpStack.aidl`. Find `rpc_transact`, `publish`, and `subscribe_eventgroup`, and confirm that every payload crossing this interface is a raw `byte[]` — translation happens in the broker, not the stack.
+3. **追踪 SOME/IP 边界**。阅读 `hardware/sdv/interfaces/some_ip/stack_agent/aidl/google/sdv/someip/ISomeIpStack.aidl`。找到 `rpc_transact`、`publish` 和 `subscribe_eventgroup`，并确认通过此接口传递的每个负载都是原始的 `byte[]`——转换发生在 broker 中，而不是栈中。
 
-4. **Inspect the gateway allowlist.** Read `device/google/sdv/sdv_ivi_base/sdv_gateway_config.json` and the "Service config" section of `system/software_defined_vehicle/sdv_gateway/README.md`. Work out which UID is allowed to claim which SDV package name, and what an empty config would do.
+4. **检查网关许可列表**。阅读 `device/google/sdv/sdv_ivi_base/sdv_gateway_config.json` 和 `system/software_defined_vehicle/sdv_gateway/README.md` 中的“Service config”部分。推算出哪个 UID 被允许声明哪个 SDV 包名，以及空的配置将导致什么。
 
-5. **Map a UDS routine to a proto.** Open `system/software_defined_vehicle/automotive_services/diagnostics/vsidl/v1/connection.proto` and find the `SessionType` enum. Match each value against ISO 14229-1's diagnostic session types (default, programming, extended, safety-system).
+5. **将 UDS 例程映射到 proto**。打开 `system/software_defined_vehicle/automotive_services/diagnostics/vsidl/v1/connection.proto`，找到 `SessionType` 枚举。将每个值与 ISO 14229-1 的诊断会话类型（默认、编程、扩展、安全系统）对应起来。
 
-6. **Check the mesh on a running target.** On a Core VM, `adb shell` and list the SDV agent services with `service list | grep sdv` (or `dumpsys`), then look for the Data Tunnel APEX `com.android.sdv.dt`. Inspecting `/vvmtruststore/` shows the mesh truststore the provisioning tool wrote.
+6. **在运行中的目标上检查网络（mesh）**。在 Core VM 上，执行 `adb shell` 并使用 `service list | grep sdv`（或 `dumpsys`）列出 SDV agent 服务，然后查找数据隧道 APEX `com.android.sdv.dt`。检查 `/vvmtruststore/` 以查看配置工具写入的网络信任存储。
+## 摘要
 
----
+### 形态因子对比矩阵
 
-## Summary
-
-### Form Factor Comparison Matrix
-
-| Aspect | Phone | Automotive | TV | Wear |
+| 方面 | 手机 (Phone) | 汽车 (Automotive) | 电视 (TV) | 手表 (Wear) |
 |--------|-------|------------|----|----|
-| **Primary input** | Touch | Touch + Rotary + Voice | D-pad remote | Touch + Crown button |
-| **Display count** | 1-2 | 2-6+ | 1 | 1 |
-| **Display shape** | Rectangle | Rectangle | Rectangle | Round or square |
-| **SystemUI** | Default SystemUI | Car SystemUI | TV SystemUI | Wear SystemUI |
-| **Launcher** | Launcher3 | Car Launcher | TV Launcher | Clock/Tiles |
-| **WMShell module** | WMShellModule | N/A (own SystemUI) | TvWMShellModule | Simplified |
-| **PIP support** | Full (touch, drag) | None (safety) | TV PIP (D-pad) | None |
-| **Split screen** | Yes | Per-display | TV Split | No |
-| **Navigation** | Gesture/3-button | System bar buttons | D-pad focus | Swipe + button |
-| **Power model** | Battery + charger | Vehicle ignition | Wall power | Small battery |
-| **Special power state** | Doze | Garage Mode | Screen saver | Ambient/AOD |
-| **Multi-user** | Single active | Per-zone users | Single | Single |
-| **Safety restrictions** | None | UX restrictions while driving | None | None |
-| **Key HAL interfaces** | Standard | Vehicle, EVS, AudioControl | TvInput, CEC, Tuner | Sensors |
-| **Feature flag** | (default) | android.hardware.type.automotive | android.software.leanback | android.hardware.type.watch |
-| **hardware.type** | (none) | automotive | tv | watch |
+| **主要输入方式** | 触摸 (Touch) | 触摸 + 旋钮 (Rotary) + 语音 (Voice) | 方向键 (D-pad) 遥控器 | 触摸 + 表冠按钮 (Crown button) |
+| **显示屏数量** | 1-2 | 2-6+ | 1 | 1 |
+| **显示屏形状** | 矩形 (Rectangle) | 矩形 | 矩形 | 圆形或方形 |
+| **SystemUI** | 默认 SystemUI | 汽车 SystemUI | 电视 SystemUI | 手表 SystemUI |
+| **启动器 (Launcher)** | Launcher3 | 汽车启动器 | 电视启动器 | 时钟/磁贴 (Clock/Tiles) |
+| **WMShell 模块** | WMShellModule | 不适用 (自含 SystemUI) | TvWMShellModule | 简化版 |
+| **画中画 (PIP) 支持** | 完整 (触摸、拖动) | 无 (安全考虑) | 电视 PIP (方向键) | 无 |
+| **分屏** | 支持 | 按显示屏 | 电视分屏 | 不支持 |
+| **导航** | 手势/三按钮 | 系统栏按钮 | 方向键聚焦 | 滑动 + 按钮 |
+| **电源模式** | 电池 + 充电器 | 车辆点火 | 外接电源 | 小型电池 |
+| **特殊电源状态** | 休眠 (Doze) | 车库模式 (Garage Mode) | 屏幕保护 | 环境/常亮显示 (Ambient/AOD) |
+| **多用户** | 单活跃用户 | 按区域用户 (Per-zone users) | 单用户 | 单用户 |
+| **安全限制** | 无 | 驾驶时 UX 限制 | 无 | 无 |
+| **关键硬件抽象层 (HAL) 接口** | 标准 | Vehicle, EVS, AudioControl | TvInput, CEC, Tuner | 传感器 (Sensors) |
+| **特性标志 (Feature flag)** | (默认) | android.hardware.type.automotive | android.software.leanback | android.hardware.type.watch |
+| **hardware.type** | (无) | automotive | tv | watch |
 
-### Key Source Trees by Form Factor
+### 按形态因子划分的关键源码树
 
-| Form Factor | Service Code | Apps | HAL Interfaces | Product Config |
+| 形态因子 | 服务代码 | 应用 | 硬件抽象层 (HAL) 接口 | 产品配置 |
 |-------------|-------------|------|----------------|---------------|
-| Automotive | `packages/services/Car/service/` | `packages/apps/Car/` | `hardware/interfaces/automotive/` | `packages/services/Car/car_product/` |
-| TV | `frameworks/base/services/core/.../tv/` | (vendor-specific) | `hardware/interfaces/tv/` | (vendor-specific) |
-| Wear | `frameworks/base/services/core/.../wearable/` | (vendor-specific) | Standard + sensors | (vendor-specific) |
+| 汽车 (Automotive) | `packages/services/Car/service/` | `packages/apps/Car/` | `hardware/interfaces/automotive/` | `packages/services/Car/car_product/` |
+| 电视 (TV) | `frameworks/base/services/core/.../tv/` | (厂商特定) | `hardware/interfaces/tv/` | (厂商特定) |
+| 手表 (Wear) | `frameworks/base/services/core/.../wearable/` | (厂商特定) | 标准 + 传感器 | (厂商特定) |
 
-Android's form-factor extensibility is one of its most impressive architectural features. Rather
-than maintaining separate codebases, the platform uses a layered customization approach:
+Android 的形态因子可扩展性是其最令人印象深刻的架构特性之一。该平台并非维护独立的代码库，而是采用分层定制方法：
 
-1. **HAL abstraction** separates hardware-specific details (Vehicle HAL, TV tuner HAL, CEC HAL)
-   from framework logic.
+1. **硬件抽象层 (HAL) 抽象**将硬件特定细节（车辆硬件抽象层 Vehicle HAL、电视调谐器硬件抽象层 TV tuner HAL、消费电子控制硬件抽象层 CEC HAL）与框架逻辑分离。
 
-2. **System services** extend the base framework with form-factor-specific functionality
-   (CarService with ~40 subsystems, TvInputManagerService, TunerResourceManagerService).
+2. **系统服务 (System services)**通过形态因子特定功能扩展基本框架（CarService 包含约 40 个子系统，TvInputManagerService，TunerResourceManagerService）。
 
-3. **Dagger module substitution** (WMShellModule vs. TvWMShellModule) swaps entire subsystem
-   implementations at build time without forking the base code.
+3. **Dagger 模块替换 (Dagger module substitution)**（WMShellModule vs. TvWMShellModule）在构建时无需分支基础代码即可交换整个子系统实现。
 
-4. **SystemUI replacement** (Car SystemUI, TV SystemUI) provides completely different user
-   shells while sharing the underlying window management infrastructure.
+4. **SystemUI 替换**（汽车 SystemUI、电视 SystemUI）在共享底层窗口管理基础设施的同时提供完全不同的用户外壳。
 
-5. **Runtime Resource Overlays** enable visual and behavioral customization without source
-   changes, organized in product-specific overlay trees.
+5. **运行时资源覆盖 (Runtime Resource Overlays)**支持无需修改源代码即可实现可视化和行为定制，组织在特定产品的覆盖树中。
 
-6. **Product configuration** (makefiles, properties, feature flags) wires everything together,
-   selecting which packages, overlays, and policies constitute a complete form-factor product.
+6. **产品配置**（makefile、属性、特性标志）将所有内容串联起来，选择哪些包、覆盖和策略构成完整的形态因子产品。
 
-The automotive stack is by far the most complex, with multi-zone displays, vehicle power
-management, driver distraction enforcement, and a complete Vehicle HAL abstraction. TV adds
-the TIF, CEC, and specialized PIP. Wear strips away complexity, simplifying windowing and
-adding round-display and battery-optimization support. All three prove that Android's
-architecture -- despite its complexity -- is genuinely modular enough to serve radically
-different device categories from a single codebase.
+汽车栈是目前最复杂的，具有多区域显示屏、车辆电源管理、驾驶员分心强制执行以及完整的车辆硬件抽象层 (Vehicle HAL) 抽象。电视增加了电视输入框架 (TIF)、消费电子控制 (CEC) 和专门的画中画 (PIP)。手表则剥离了复杂性，简化了窗口管理并增加了圆形显示屏和电池优化支持。三者都证明了 Android 的架构——尽管复杂——确实足够模块化，能够从单一代码库服务于截然不同的设备类别。
 
-### Software Defined Vehicle
+### 软件定义汽车 (Software Defined Vehicle)
 
-The SDV platform (§62.7 and §62.8) is the next step beyond AAOS: rather than running the whole
-vehicle stack inside one Android image, it splits the vehicle into a headless Core VM of service
-bundles and one or more AAOS IVI VMs that reach them over a service fabric.
+软件定义汽车 (SDV) 平台（§62.7 和 §62.8）是 Android 汽车操作系统 (AAOS) 的下一步演进：它不是在一个 Android 镜像中运行整个车辆栈，而是将车辆拆分为一个无界面的核心虚拟机 (Core VM)（包含服务包）和一个或多个通过服务织物 (service fabric) 连接这些服务包的 AAOS 车载信息娱乐系统 (IVI) 虚拟机。
 
-- **SDV is a headless vehicle OS.** The Core VM runs Android with no UI
-  (`device/google/sdv/sdv_core_base/sdv_core_base.mk`), hosting *service bundles* and the agents
-  that supervise them, while AAOS IVI VMs and external ECUs talk to it over a service fabric.
-- **The unit of deployment is the service bundle**, a VSIDL-generated Rust `.so` shipped in an
-  APEX with an `SdvServiceBundleManifest` entry, identified at runtime by a Fully Qualified
-  Instance Name (`package/bundle/instance`).
-- **VSIDL replaces AIDL for bundle interfaces.** `vsidlc` and its companions generate Rust
-  middleware bindings (`generated_rs`) and SOME/IP translation from `.vsidl` + `.proto` catalogs;
-  per-message translation modes (`INTERPRET_AS_BYTES`, `DYNAMIC_LIBRARY`) decide how a type
-  crosses onto SOME/IP.
-- **Four control-plane agents supervise bundles.** The Service Bundles Registry (`IRegistry`,
-  frozen at v3) catalogs them; the Lifecycle Manager (`ILifecycleManager` + the `IService`
-  callbacks, via `lifecycle_service_bundle_runner` processes) launches/starts/stops them; the
-  Orchestrator holds a *desired* state per FQIN and reconciles it on every mode change with
-  retry/recovery semantics; the Health Monitor watches per-bundle heartbeats and feeds failures
-  back into recovery.
-- **vpm drives the modes.** The vehicle power-state manager (`sdv_vpm_agent`) defines the
-  `PowerStateReport` and `VpmVehicleState` ladders and publishes transitions, which are exactly
-  what orchestration conditions match against; the Update Manager is power-aware in the same way.
-- **The communication fabric is a network-spanning version of Android's IPC idioms.** Three
-  Binder agents — Service Discovery (Rust), Data Tunnel (C++, named-topic pub/sub over FMQ), and
-  RPC (socket-based) — are handed to a bundle as one `ContextInitializationToken`. Beneath them, a
-  per-VM certificate authority, identity agent, and authorization service form a
-  mutually-authenticated **secure mesh** over mTLS with P-256 certificates that encode the FQIN.
-- **SOME/IP carries cross-VM and cross-ECU traffic.** A C++ `vsomeip` stack agent presents
-  `ISomeIpStack` (raw `byte[]` payloads), and a Rust broker maps SDV topics/RPC/messages onto
-  SOME/IP services, events, and methods.
-- **AAOS integrates through the SDV Gateway.** `ISdvGateway`/`ISdvGatewaySession`, plus privileged
-  interfaces, give ordinary IVI native/Java clients and the VHAL proxy a UID-allowlisted door into
-  the fabric (`/vendor/etc/sdv_gateway_config.json`); `libvhal_proxy` makes a Core-VM vehicle
-  property look like an ordinary VHAL property to CarService, with SDV-RPC traffic on a dedicated
-  VLAN.
-- **The domain catalog and tooling round it out.** `automotive_services/` layers Diagnostics
-  (ISO 14229-1 / AUTOSAR DEM, DoIP), Configuration, Calibration, Vehicle Mode, and User Profile on
-  top, while `samples/` and `tools/` provide runnable references and the host-side
-  codegen/provisioning toolchain. Display safety (HARry) is an IVI-side Rust runtime whose
-  `libhar_sdv_service_bundle` joins the SDV fabric, with a `har_safety_monitor` enforcing
-  distraction/compliance constraints, shipped as SDV-only APEXes.
+- **软件定义汽车 (SDV) 是一个无界面的车辆操作系统。** 核心虚拟机运行不带用户界面的 Android（`device/google/sdv/sdv_core_base/sdv_core_base.mk`），托管*服务包 (service bundles)* 及其管理代理，而 AAOS 车载信息娱乐系统 (IVI) 虚拟机和外部电子控制单元 (ECU) 通过服务织物与之通信。
+- **部署单元是服务包**，它是一个由车辆系统接口定义语言 (VSIDL) 生成的 Rust `.so` 文件，打包在 Android 可扩展包 (APEX) 中，带有 `SdvServiceBundleManifest` 条目，在运行时通过完全限定实例名称 (Fully Qualified Instance Name)（`package/bundle/instance`）进行标识。
+- **车辆系统接口定义语言 (VSIDL) 取代了 Android 接口定义语言 (AIDL) 用于包接口。** `vsidlc` 及其同伴从 `.vsidl` + `.proto` 目录生成 Rust 中间件绑定 (`generated_rs`) 和面向服务的可扩展中间件接口 (SOME/IP) 转换；每条消息的转换模式（`INTERPRET_AS_BYTES`、`DYNAMIC_LIBRARY`）决定类型如何跨越到面向服务的可扩展中间件接口 (SOME/IP)。
+- **四个控制平面代理监督服务包。** 服务包注册表 (`IRegistry`，冻结于 v3) 对它们进行编目；生命周期管理器 (`ILifecycleManager` + `IService` 回调，通过 `lifecycle_service_bundle_runner` 进程) 负责启动/开始/停止它们；编排器 (Orchestrator) 为每个完全限定实例名称 (FQIN) 持有*期望*状态，并在每次模式更改时通过重试/恢复语义进行协调；健康监视器 (Health Monitor) 监控每个包的心跳并将故障反馈到恢复过程中。
+- **车辆电源管理器 (vpm) 驱动模式。** 车辆电源状态管理器 (`sdv_vpm_agent`) 定义了 `PowerStateReport` 和 `VpmVehicleState` 阶梯并发布转换，这恰好是编排条件匹配的对象；更新管理器以相同方式感知电源状态。
+- **通信织物 (Communication fabric) 是 Android 进程间通信 (IPC) 习语的网络范围版本。** 三个活页夹 (Binder) 代理——服务发现 (Rust)、数据隧道 (C++，基于快速消息队列 (FMQ) 的命名主题发布/订阅) 和远程过程调用 (RPC) (基于套接字)——作为一个 `ContextInitializationToken` 提供给包。在它们之下，每个虚拟机的证书颁发机构、身份代理和授权服务形成一个**安全网格 (secure mesh)**，通过基于传输层安全协议 (mTLS) 的相互认证，使用编码了完全限定实例名称 (FQIN) 的 P-256 证书。
+- **面向服务的可扩展中间件接口 (SOME/IP) 承载跨虚拟机和跨电子控制单元 (ECU) 的流量。** 一个 C++ `vsomeip` 栈代理呈现 `ISomeIpStack`（原始 `byte[]` 负载），而一个 Rust 代理将软件定义汽车 (SDV) 主题/远程过程调用 (RPC)/消息映射到面向服务的可扩展中间件接口 (SOME/IP) 服务、事件和方法上。
+- **Android 汽车操作系统 (AAOS) 通过软件定义汽车 (SDV) 网关集成。** `ISdvGateway`/`ISdvGatewaySession`，加上特权接口，为普通的车载信息娱乐系统 (IVI) 原生/Java 客户端和车辆硬件抽象层 (VHAL) 代理提供一个基于用户标识符 (UID) 白名单的入口进入织物（`/vendor/etc/sdv_gateway_config.json`）；`libvhal_proxy` 使核心虚拟机 (Core VM) 的车辆属性看起来像 CarService 的普通车辆硬件抽象层 (VHAL) 属性，并在专用虚拟局域网 (VLAN) 上使用软件定义汽车 (SDV)-远程过程调用 (RPC) 流量。
+- **领域目录和工具链完善了整个系统。** `automotive_services/` 在顶层添加了诊断（ISO 14229-1 / AUTOSAR 诊断事件管理器 (DEM)，基于 IP 的诊断 (DoIP)）、配置、校准、车辆模式和用户配置文件，而 `samples/` 和 `tools/` 提供了可运行的参考和主机端代码生成/配置工具链。显示安全 (HARry) 是一个车载信息娱乐系统 (IVI) 端的 Rust 运行时，其 `libhar_sdv_service_bundle` 加入软件定义汽车 (SDV) 织物，`har_safety_monitor` 强制执行分心/合规约束，作为仅限软件定义汽车 (SDV) 的 Android 可扩展包 (APEX) 发布。
 
-### Key Source Files Reference
+### 关键源文件参考
 
-SDV platform (§62.7) and middleware (§62.8):
+软件定义汽车 (SDV) 平台（§62.7）和中间件（§62.8）：
 
-| File | Purpose |
+| 文件 | 用途 |
 |------|---------|
-| `device/google/sdv/sdv_core_base/sdv_packages_core_services.mk` | Canonical list of agents/APEXes installed in the Core VM |
-| `device/google/sdv/AndroidProducts.mk` | SDV lunch targets (Core/IVI/Media, cf and arm64) |
-| `device/google/sdv/sdv_core_base/sdv_core_base.mk` | Declares SDV a headless vehicle Android OS |
-| `system/software_defined_vehicle/service_bundles_registry/proto/sdv_service_bundles_manifest.proto` | Service-bundle manifest schema |
-| `hardware/sdv/interfaces/service_bundles_registry/google/sdv/service_bundles_registry/IRegistry.aidl` | Registry stable AIDL (frozen v3) |
-| `system/software_defined_vehicle/lifecycle_management/aidl/google/sdv/lifecycle/ILifecycleManager.aidl` | Lifecycle control interface |
-| `hardware/sdv/interfaces/lifecycle_management/aidl/google/sdv/lifecycle/internal/IService.aidl` | Bundle lifecycle callbacks (onCreate/onStart/onStop/onDestroy) |
-| `system/software_defined_vehicle/lifecycle_management/service_bundle_runner/src/main.rs` | The per-instance bundle runner process |
-| `system/software_defined_vehicle/orchestration/engine/src/engine.rs` | Orchestrator reconciliation engine |
-| `system/software_defined_vehicle/health_monitor/src/hb_config.rs` | Heartbeat monitoring configuration |
-| `system/software_defined_vehicle/vpm/stable/vsidl/power.proto` | `PowerStateReport` enum |
-| `system/software_defined_vehicle/vpm/stable/vsidl/vehicle.proto` | `VpmVehicleState` enum |
-| `hardware/sdv/interfaces/vehicle_power_manager/aidl/google/sdv/vpm/IPowerStateClientApi.aidl` | Client power-state subscription AIDL |
-| `system/software_defined_vehicle/update_manager/catalog/update_manager_service.proto` | Update Manager state machine |
-| `hardware/sdv/interfaces/middleware/ctx/aidl/google/sdv/comms/ContextInitializationToken.aidl` | The use-once token bundling a Service Bundle's four agent connections |
-| `hardware/sdv/interfaces/middleware/service_discovery/google/sdv/identity/ServiceFqin.aidl` | Vehicle-wide bundle identity (the FQIN) |
-| `hardware/sdv/interfaces/middleware/rpc/google/sdv/rpc/IRpcAgent.aidl` | Socket-based RPC agent contract |
-| `hardware/sdv/interfaces/middleware/data_tunnel/aidl/google/sdv/data_tunnel/IAgentService.aidl` | Named-topic pub/sub over FMQ |
-| `hardware/sdv/interfaces/middleware/service_discovery/google/sdv/ca/ICertificateAuthority.aidl` | Per-VM CA for the secure mesh |
-| `system/software_defined_vehicle/vsidl/vsidlc/README.md` | VSIDL compiler: catalog to `generated_rs` |
-| `system/software_defined_vehicle/vsidl/language/src/protos/sdv/vsidl/v1/syntax.proto` | The VSIDL textproto grammar |
-| `hardware/sdv/interfaces/some_ip/stack_agent/aidl/google/sdv/someip/ISomeIpStack.aidl` | SOME/IP stack boundary (raw bytes) |
-| `system/software_defined_vehicle/some_ip/broker_agent_comms/src/main.rs` | SOME/IP-to-SDV broker (Rust) |
-| `hardware/sdv/interfaces/sdv_gateway/google/sdv/gateway/ISdvGatewaySession.aidl` | Gateway session for non-SDV-aware clients |
-| `system/software_defined_vehicle/sdv_gateway/README.md` | Gateway config, UID allowlist, SDV-RPC VLAN |
-| `system/software_defined_vehicle/sdv_gateway/vhal_proxy/libvhal_proxy/README.md` | VHAL proxy: properties to Data Tunnel topics |
-| `system/software_defined_vehicle/automotive_services/diagnostics/README.md` | Diagnostics: ISO 14229-1 / AUTOSAR DEM |
-| `packages/services/display_safety/service/har-sdv-service/Android.bp` | The display-safety SDV service bundle |
+| `device/google/sdv/sdv_core_base/sdv_packages_core_services.mk` | 核心虚拟机中安装的代理/Android 可扩展包 (APEX) 的规范列表 |
+| `device/google/sdv/AndroidProducts.mk` | 软件定义汽车 (SDV) lunch 目标（核心/车载信息娱乐系统/多媒体，cf 和 arm64） |
+| `device/google/sdv/sdv_core_base/sdv_core_base.mk` | 声明软件定义汽车 (SDV) 为无界面车辆 Android 操作系统 |
+| `system/software_defined_vehicle/service_bundles_registry/proto/sdv_service_bundles_manifest.proto` | 服务包清单模式 |
+| `hardware/sdv/interfaces/service_bundles_registry/google/sdv/service_bundles_registry/IRegistry.aidl` | 注册表稳定 Android 接口定义语言 (AIDL)（冻结 v3） |
+| `system/software_defined_vehicle/lifecycle_management/aidl/google/sdv/lifecycle/ILifecycleManager.aidl` | 生命周期控制接口 |
+| `hardware/sdv/interfaces/lifecycle_management/aidl/google/sdv/lifecycle/internal/IService.aidl` | 包生命周期回调（onCreate/onStart/onStop/onDestroy） |
+| `system/software_defined_vehicle/lifecycle_management/service_bundle_runner/src/main.rs` | 每个实例的包运行进程 |
+| `system/software_defined_vehicle/orchestration/engine/src/engine.rs` | 编排器协调引擎 |
+| `system/software_defined_vehicle/health_monitor/src/hb_config.rs` | 心跳监控配置 |
+| `system/software_defined_vehicle/vpm/stable/vsidl/power.proto` | `PowerStateReport` 枚举 |
+| `system/software_defined_vehicle/vpm/stable/vsidl/vehicle.proto` | `VpmVehicleState` 枚举 |
+| `hardware/sdv/interfaces/vehicle_power_manager/aidl/google/sdv/vpm/IPowerStateClientApi.aidl` | 客户端电源状态订阅 Android 接口定义语言 (AIDL) |
+| `system/software_defined_vehicle/update_manager/catalog/update_manager_service.proto` | 更新管理器状态机 |
+| `hardware/sdv/interfaces/middleware/ctx/aidl/google/sdv/comms/ContextInitializationToken.aidl` | 一次性令牌，绑定一个服务包的四个代理连接 |
+| `hardware/sdv/interfaces/middleware/service_discovery/google/sdv/identity/ServiceFqin.aidl` | 车辆范围的包身份（完全限定实例名称 (FQIN)） |
+| `hardware/sdv/interfaces/middleware/rpc/google/sdv/rpc/IRpcAgent.aidl` | 基于套接字的远程过程调用 (RPC) 代理合同 |
+| `hardware/sdv/interfaces/middleware/data_tunnel/aidl/google/sdv/data_tunnel/IAgentService.aidl` | 基于快速消息队列 (FMQ) 的命名主题发布/订阅 |
+| `hardware/sdv/interfaces/middleware/service_discovery/google/sdv/ca/ICertificateAuthority.aidl` | 安全网格的每虚拟机证书颁发机构 (CA) |
+| `system/software_defined_vehicle/vsidl/vsidlc/README.md` | 车辆系统接口定义语言 (VSIDL) 编译器：目录到 `generated_rs` |
+| `system/software_defined_vehicle/vsidl/language/src/protos/sdv/vsidl/v1/syntax.proto` | 车辆系统接口定义语言 (VSIDL) textproto 语法 |
+| `hardware/sdv/interfaces/some_ip/stack_agent/aidl/google/sdv/someip/ISomeIpStack.aidl` | 面向服务的可扩展中间件接口 (SOME/IP) 栈边界（原始字节） |
+| `system/software_defined_vehicle/some_ip/broker_agent_comms/src/main.rs` | 面向服务的可扩展中间件接口 (SOME/IP) 到软件定义汽车 (SDV) 代理 (Rust) |
+| `hardware/sdv/interfaces/sdv_gateway/google/sdv/gateway/ISdvGatewaySession.aidl` | 网关会话，用于非软件定义汽车 (SDV) 感知客户端 |
+| `system/software_defined_vehicle/sdv_gateway/README.md` | 网关配置、用户标识符 (UID) 白名单、软件定义汽车 (SDV)-远程过程调用 (RPC) 虚拟局域网 (VLAN) |
+| `system/software_defined_vehicle/sdv_gateway/vhal_proxy/libvhal_proxy/README.md` | 车辆硬件抽象层 (VHAL) 代理：属性到数据隧道主题 |
+| `system/software_defined_vehicle/automotive_services/diagnostics/README.md` | 诊断：ISO 14229-1 / AUTOSAR 诊断事件管理器 (DEM) |
+| `packages/services/display_safety/service/har-sdv-service/Android.bp` | 显示安全软件定义汽车 (SDV) 服务包 |

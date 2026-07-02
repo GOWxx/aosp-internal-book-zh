@@ -1,35 +1,18 @@
-# Chapter 36: Telephony and RIL
+# 第36章：电话和RIL
 
-Android's telephony subsystem is one of the most complex and heavily layered pieces of
-the platform.  It spans from public SDK APIs that any application can call
-(`TelephonyManager`, `SmsManager`) through a privileged system service
-(`PhoneInterfaceManager`), an internal "phone" object hierarchy, the Radio
-Interface Layer (RIL) that serialises requests to the cellular modem, and finally
-an AIDL HAL that hardware vendors implement.  This chapter traces every hop of
-that chain in the AOSP source, explains the SIM, SMS, IMS, carrier
-configuration, and data-connection machinery, and provides hands-on exercises to
-explore the stack on a real device or emulator.
+Android 的电话子系统是平台中最复杂且层次最重的部分之一。它从任何应用都可以调用的公共 SDK API（`TelephonyManager`、`SmsManager`）延伸到特权系统服务（`PhoneInterfaceManager`）、内部「电话」对象层次结构、将请求序列化到蜂窝调制解调器的无线接口层（Radio Interface Layer，RIL），最后是硬件供应商实现的 AIDL HAL。本章追踪该链在 AOSP 源代码中的每一步，解释 SIM、SMS、IMS、运营商配置和数据连接机制，并提供动手练习来在实际设备或模拟器上探索该堆栈。
 
 ---
+## 36.1 电话架构
 
-## 36.1 Telephony Architecture
+### 36.1.1 整体概览
 
-### 36.1.1 The Big Picture
+Android 电话系统被组织为四个主要层次，每一层运行在不同的进程或地址空间中：
 
-Android telephony is organised into four major layers, each running in a
-different process or address space:
-
-1. **Application layer** -- third-party or system apps that use the public
-   `TelephonyManager`, `SmsManager`, `SubscriptionManager`, or `TelecomManager`
-   APIs.
-2. **Framework layer** -- the telephony service running inside the
-   `com.android.phone` process, including `PhoneInterfaceManager` (the Binder
-   stub of `ITelephony`) and the `Phone` object hierarchy.
-3. **RIL layer** -- the `RIL.java` class that translates high-level commands
-   into AIDL/HIDL calls directed at the vendor radio daemon.
-4. **HAL / modem layer** -- the vendor-supplied radio HAL implementation
-   (`IRadioModem`, `IRadioSim`, `IRadioNetwork`, etc.) that actually talks to
-   the baseband processor.
+1. **应用层**——使用公共 `TelephonyManager`、`SmsManager`、`SubscriptionManager` 或 `TelecomManager` API 的第三方或系统应用。
+2. **框架层**——在 `com.android.phone` 进程中运行的电话服务，包括 `PhoneInterfaceManager`（`ITelephony` 的 Binder 存根）和 `Phone` 对象层次结构。
+3. **RIL 层**——`RIL.java` 类，它将高级命令转换为针对供应商无线电守护进程的 AIDL/HIDL 调用。
+4. **HAL / 调制解调器层**——供应商提供的无线电 HAL 实现（`IRadioModem`、`IRadioSim`、`IRadioNetwork` 等），它实际与基带处理器通信。
 
 ```mermaid
 graph TD
@@ -47,30 +30,27 @@ graph TD
     style F fill:#e8f5e9
 ```
 
-The telephony framework code lives in several distinct repositories inside the
-AOSP tree.  The key source locations are:
+电话框架代码位于 AOSP 树中的几个不同仓库中。关键的源代码位置如下：
 
-| Layer | Path | Description |
+| 层 | 路径 | 描述 |
 |-------|------|-------------|
-| Public API | `frameworks/base/telephony/java/android/telephony/` | `TelephonyManager` (19 705 lines), `SubscriptionManager`, `SmsManager`, `CarrierConfigManager` |
-| Internal framework | `frameworks/opt/telephony/src/java/com/android/internal/telephony/` | `Phone` (5 408 lines), `GsmCdmaPhone` (4 333 lines), `RIL` (6 017 lines), `ServiceStateTracker`, `CommandsInterface` |
-| Phone process | `packages/services/Telephony/src/com/android/phone/` | `PhoneInterfaceManager` (14 737 lines), `PhoneGlobals`, `CarrierConfigLoader` |
-| Telephony module | `packages/modules/Telephony/` | Mainline-modularised telephony code (apex, framework, libs) |
-| Radio HAL | `hardware/interfaces/radio/aidl/` | AIDL-based HAL interfaces: modem, sim, network, data, voice, messaging, ims |
-| Telecom | `packages/services/Telecomm/` | `CallsManager`, call routing, `InCallService` binding |
+| 公共 API | `frameworks/base/telephony/java/android/telephony/` | `TelephonyManager`（19705行）、`SubscriptionManager`、`SmsManager`、`CarrierConfigManager` |
+| 内部框架 | `frameworks/opt/telephony/src/java/com/android/internal/telephony/` | `Phone`（5408行）、`GsmCdmaPhone`（4333行）、`RIL`（6017行）、`ServiceStateTracker`、`CommandsInterface` |
+| 电话进程 | `packages/services/Telephony/src/com/android/phone/` | `PhoneInterfaceManager`（14737行）、`PhoneGlobals`、`CarrierConfigLoader` |
+| 电话模块 | `packages/modules/Telephony/` | 主线段模块化的电话代码（apex、framework、libs） |
+| 无线电 HAL | `hardware/interfaces/radio/aidl/` | 基于AIDL的HAL接口：modem、sim、network、data、voice、messaging、ims |
+| 电信 | `packages/services/Telecomm/` | `CallsManager`、呼叫路由、`InCallService` 绑定 |
 
-Source reference -- the top-level class that receives every Binder call from
-`TelephonyManager`:
+源码参考——接收来自 `TelephonyManager` 的每个 Binder 调用的顶层类：
 
 ```
 // packages/services/Telephony/src/com/android/phone/PhoneInterfaceManager.java
 public class PhoneInterfaceManager extends ITelephony.Stub {
 ```
 
-### 36.1.2 TelephonyManager -- the Public Entry Point
+### 36.1.2 TelephonyManager——公共入口点
 
-`TelephonyManager` is the SDK-visible face of the telephony stack.  It is
-annotated as a `@SystemService`:
+`TelephonyManager` 是电话栈在 SDK 中可见的一面。它被标注为 `@SystemService`：
 
 ```
 // frameworks/base/telephony/java/android/telephony/TelephonyManager.java
@@ -78,12 +58,9 @@ annotated as a `@SystemService`:
 public class TelephonyManager {
 ```
 
-Applications obtain it via `Context.getSystemService(TelephonyManager.class)`.
-Internally, every method on `TelephonyManager` forwards to
-`ITelephony.Stub.Proxy` over Binder IPC, which resolves to
-`PhoneInterfaceManager` in the phone process.
+应用通过 `Context.getSystemService(TelephonyManager.class)` 获取它。在内部，`TelephonyManager` 上的每个方法都通过 Binder IPC 转发到 `ITelephony.Stub.Proxy`，后者解析为电话进程中的 `PhoneInterfaceManager`。
 
-A simplified view of a `getNetworkOperatorName()` call:
+`getNetworkOperatorName()` 调用的简化视图：
 
 ```mermaid
 sequenceDiagram
@@ -106,31 +83,24 @@ sequenceDiagram
     TM-->>App: "T-Mobile"
 ```
 
-Key public API groupings on `TelephonyManager`:
+`TelephonyManager` 上的关键公共 API 分组：
 
-- **Device identity**: `getImei()`, `getMeid()`, `getDeviceId()`
-- **SIM info**: `getSimState()`, `getSimOperator()`, `getSimSerialNumber()`
-- **Network state**: `getNetworkType()`, `getNetworkOperatorName()`,
-  `getServiceState()`
-- **Call state**: `getCallState()`, `listen()` (deprecated), `registerTelephonyCallback()`
-- **Data**: `getDataState()`, `getDataNetworkType()`, `isDataEnabled()`
-- **Radio control** (privileged): `setRadioPower()`, `setPreferredNetworkType()`
+- **设备标识**：`getImei()`、`getMeid()`、`getDeviceId()`
+- **SIM 信息**：`getSimState()`、`getSimOperator()`、`getSimSerialNumber()`
+- **网络状态**：`getNetworkType()`、`getNetworkOperatorName()`、`getServiceState()`
+- **呼叫状态**：`getCallState()`、`listen()`（已弃用）、`registerTelephonyCallback()`
+- **数据**：`getDataState()`、`getDataNetworkType()`、`isDataEnabled()`
+- **无线电控制**（特权）：`setRadioPower()`、`setPreferredNetworkType()`
 
-### 36.1.3 PhoneInterfaceManager -- the Binder Gateway
+### 36.1.3 PhoneInterfaceManager——Binder 网关
 
-`PhoneInterfaceManager` lives in `packages/services/Telephony/` and extends
-`ITelephony.Stub`.  At 14 737 lines it is the single largest class in the
-telephony stack.  It performs three critical functions:
+`PhoneInterfaceManager` 位于 `packages/services/Telephony/` 中，并继承 `ITelephony.Stub`。它有 14737 行，是电话栈中最大的单一类。它执行三个关键功能：
 
-1. **Permission enforcement** -- every method checks the caller's UID against
-   required permissions (`READ_PHONE_STATE`, `MODIFY_PHONE_STATE`,
-   `READ_PRIVILEGED_PHONE_STATE`, carrier privileges, etc.).
-2. **Phone selection** -- for multi-SIM devices, it maps the caller's
-   subscription ID to the correct `Phone` object using `PhoneFactory`.
-3. **Delegation** -- it calls into the internal `Phone` hierarchy and returns
-   the result.
+1. **权限强制**——每个方法根据所需权限（`READ_PHONE_STATE`、`MODIFY_PHONE_STATE`、`READ_PRIVILEGED_PHONE_STATE`、运营商特权等）检查调用者的 UID。
+2. **电话选择**——对于多 SIM 卡设备，它使用 `PhoneFactory` 将调用者的订阅 ID 映射到正确的 `Phone` 对象。
+3. **委托**——它调用内部的 `Phone` 层次结构并返回结果。
 
-Example permission check pattern:
+权限检查模式示例：
 
 ```java
 // packages/services/Telephony/src/com/android/phone/PhoneInterfaceManager.java
@@ -142,18 +112,16 @@ public String getImeiForSlot(int slotIndex, String callingPackage,
 }
 ```
 
-### 36.1.4 Phone Class Hierarchy
+### 36.1.4 Phone 类层次结构
 
-The internal `Phone` abstract class is the heart of the telephony framework.
-It extends `Handler` (so it can process asynchronous modem responses) and
-defines the common interface that the rest of the stack programs against.
+内部的 `Phone` 抽象类是电话框架的核心。它继承 `Handler`（以便处理异步调制解调器响应），并定义了其余栈编程所依赖的公共接口。
 
 ```
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/Phone.java
 public abstract class Phone extends Handler implements PhoneInternalInterface {
 ```
 
-The class hierarchy:
+类层次结构：
 
 ```mermaid
 classDiagram
@@ -188,9 +156,7 @@ classDiagram
     ImsPhoneBase <|-- ImsPhone
 ```
 
-`GsmCdmaPhone` is the unified phone implementation for both GSM and CDMA
-networks (the two were merged in Android 7).  It is the class instantiated by
-`PhoneFactory` for each SIM slot:
+`GsmCdmaPhone` 是用于 GSM 和 CDMA 网络（两者在 Android 7 中合并）的统一电话实现。它是 `PhoneFactory` 为每个 SIM 插槽实例化的类：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/GsmCdmaPhone.java
@@ -202,26 +168,23 @@ public class GsmCdmaPhone extends Phone {
     public EmergencyNumberTracker mEmergencyNumberTracker;
 ```
 
-`ImsPhone` is an overlay phone that handles IMS (Voice over LTE / Wi-Fi)
-calling.  It delegates to `ImsPhoneCallTracker` for call control:
+`ImsPhone` 是一个叠加电话，处理 IMS（LTE/Wi-Fi 语音）呼叫。它将呼叫控制委托给 `ImsPhoneCallTracker`：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/imsphone/ImsPhone.java
 package com.android.internal.telephony.imsphone;
 ```
 
-### 36.1.5 PhoneFactory -- Bootstrapping the Stack
+### 36.1.5 PhoneFactory——启动栈
 
-`PhoneFactory` is the static factory that wires everything together at boot
-time.  `PhoneGlobals.onCreate()` calls `PhoneFactory.makeDefaultPhones()`,
-which:
+`PhoneFactory` 是静态工厂，在启动时将所有内容连接在一起。`PhoneGlobals.onCreate()` 调用 `PhoneFactory.makeDefaultPhones()`，后者：
 
-1. Creates `CommandsInterface[]` (one RIL per modem).
-2. Creates `UiccController` (the UICC/SIM manager singleton).
-3. Creates `GsmCdmaPhone[]` (one per SIM slot).
-4. Creates `PhoneSwitcher` (for multi-SIM data switching).
-5. Creates `SubscriptionManagerService`.
-6. Creates `EuiccController` (for eSIM management).
+1. 创建 `CommandsInterface[]`（每个调制解调器一个 RIL）。
+2. 创建 `UiccController`（UICC/SIM 管理器单例）。
+3. 创建 `GsmCdmaPhone[]`（每个 SIM 插槽一个）。
+4. 创建 `PhoneSwitcher`（用于多 SIM 数据切换）。
+5. 创建 `SubscriptionManagerService`。
+6. 创建 `EuiccController`（用于 eSIM 管理）。
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/PhoneFactory.java
@@ -234,7 +197,7 @@ public class PhoneFactory {
             @NonNull FeatureFlags featureFlags) {
 ```
 
-The complete boot sequence:
+完整的启动序列：
 
 ```mermaid
 sequenceDiagram
@@ -258,10 +221,9 @@ sequenceDiagram
     PG->>PG: Register with ServiceManager
 ```
 
-### 36.1.6 Key Event Constants
+### 36.1.6 关键事件常量
 
-The `Phone` base class defines a rich set of event constants used in its
-`Handler` message loop.  These drive the asynchronous state machine:
+`Phone` 基类定义了丰富的常量集，用于其 `Handler` 消息循环。这些驱动异步状态机：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/Phone.java
@@ -296,14 +258,11 @@ protected static final int EVENT_SECURITY_ALGORITHM_UPDATE   = 74;
 protected static final int EVENT_LAST = EVENT_SET_SECURITY_ALGORITHMS_UPDATED_ENABLED_DONE;
 ```
 
-The event numbering extends to 75 as of the current codebase, reflecting
-decades of accumulation from the original GSM-only phone through CDMA support,
-IMS integration, security notifications, and 5G NR capabilities.
+事件编号在当前代码库中扩展到 75，反映了从最初的仅 GSM 电话到支持 CDMA、IMS 集成、安全通知和 5G NR 功能数十年的积累。
 
-### 36.1.7 Phone Instance Variables and Sub-Components
+### 36.1.7 Phone 实例变量和子组件
 
-The `Phone` base class holds references to dozens of sub-components that manage
-different aspects of telephony:
+`Phone` 基类持有对数十个子组件的引用，这些子组件管理电话的不同方面：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/Phone.java
@@ -322,7 +281,7 @@ protected Phone mImsPhone = null;
 protected UiccController mUiccController = null;
 ```
 
-The registrant pattern is used extensively for observer notifications:
+注册者模式广泛用于观察者通知：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/Phone.java
@@ -336,15 +295,11 @@ protected final RegistrantList mMmiCompleteRegistrants = new RegistrantList();
 protected final RegistrantList mMmiRegistrants = new RegistrantList();
 ```
 
-These `RegistrantList` objects implement the observer pattern used throughout
-the telephony stack.  Components call `registerForXxx()` to add themselves, and
-receive `Message` callbacks when events occur.
+这些 `RegistrantList` 对象实现了电话栈中普遍使用的观察者模式。组件调用 `registerForXxx()` 来添加自身，并在事件发生时接收 `Message` 回调。
 
-### 36.1.8 GsmCdmaPhone Constructor -- Wiring Everything Together
+### 36.1.8 GsmCdmaPhone 构造函数——连接所有内容
 
-The `GsmCdmaPhone` constructor demonstrates how all sub-components are created
-and wired together.  It uses `TelephonyComponentFactory` for dependency
-injection:
+`GsmCdmaPhone` 构造函数演示了如何创建和连接所有子组件。它使用 `TelephonyComponentFactory` 进行依赖注入：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/GsmCdmaPhone.java
@@ -379,30 +334,25 @@ public GsmCdmaPhone(Context context, CommandsInterface ci, PhoneNotifier notifie
             .makeDataNetworkController(this, getLooper(), featureFlags);
 ```
 
-The factory pattern (`TelephonyComponentFactory`) allows test code to inject
-mocks, which is essential for the extensive telephony unit test suite.
+工厂模式（`TelephonyComponentFactory`）允许测试代码注入模拟对象，这对于广泛的电话单元测试套件至关重要。
 
-### 36.1.9 ServiceStateTracker -- Network Registration
+### 36.1.9 ServiceStateTracker——网络注册
 
-`ServiceStateTracker` (SST) is one of the most important sub-components.  It
-continuously monitors and reports the device's registration state on the
-cellular network:
+`ServiceStateTracker`（SST）是最重要的子组件之一。它持续监控并报告设备在蜂窝网络上的注册状态：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/ServiceStateTracker.java
 ```
 
-SST polls the modem for registration state changes, processes unsolicited
-network indications, and maintains the `ServiceState` object that the rest of
-the stack queries.  The `ServiceState` contains:
+SST 轮询调制解调器以获取注册状态变化，处理未请求的网络指示，并维护 `ServiceState` 对象，供其余栈查询。`ServiceState` 包含：
 
-- Voice registration state (in-service, emergency-only, out-of-service)
-- Data registration state
-- Radio access technology (LTE, NR, WCDMA, etc.)
-- Roaming status
-- Operator name and PLMN codes
-- Cell identity (cell ID, TAC, etc.)
-- NR state (connected, not restricted, restricted)
+- 语音注册状态（在服务中、仅紧急、无服务）
+- 数据注册状态
+- 无线接入技术（LTE、NR、WCDMA 等）
+- 漫游状态
+- 运营商名称和 PLMN 码
+- 小区标识（小区 ID、TAC 等）
+- NR 状态（已连接、未受限、受限）
 
 ```mermaid
 graph TD
@@ -420,10 +370,9 @@ graph TD
     SS --> DNC["DataNetworkController"]
 ```
 
-### 36.1.10 The Telephony Module (Mainline)
+### 36.1.10 电话模块（Mainline）
 
-Starting with Android 12, parts of the telephony stack are modularised as a
-Mainline module:
+从 Android 12 开始，电话栈的部分内容被模块化为主线段模块：
 
 ```
 packages/modules/Telephony/
@@ -434,29 +383,25 @@ packages/modules/Telephony/
     tests/         -- Module tests
 ```
 
-This allows Google to deliver telephony updates via the Play Store without a
-full OS upgrade.  The APEX contains the `com.android.telephony` module,
-packaging framework components and optionally the telephony service.
+这使得 Google 能够通过 Play 商店交付电话更新，而无需完整的系统升级。APEX 包含 `com.android.telephony` 模块，打包框架组件以及可选的电话服务。
 
-### 36.1.11 Security Considerations
+### 36.1.11 安全考虑
 
-The telephony stack handles sensitive data (IMSI, phone numbers, SMS content)
-and enforces strict permission boundaries:
+电话栈处理敏感数据（IMSI、电话号码、短信内容）并强制实施严格的权限边界：
 
-| Permission | Protection Level | Grants Access To |
+| 权限 | 保护级别 | 授予访问权限 |
 |-----------|-----------------|------------------|
-| `READ_PHONE_STATE` | dangerous | Phone number, call state, network operator |
-| `READ_PHONE_NUMBERS` | dangerous | Phone numbers specifically |
-| `CALL_PHONE` | dangerous | Outgoing calls |
-| `SEND_SMS` | dangerous | Sending SMS |
-| `READ_SMS` | dangerous | Reading SMS database |
-| `RECEIVE_SMS` | dangerous | Incoming SMS broadcasts |
-| `MODIFY_PHONE_STATE` | signature\|privileged | Radio power, network mode |
-| `READ_PRIVILEGED_PHONE_STATE` | signature\|privileged | IMEI, IMSI |
-| `CARRIER_PRIVILEGES` | dynamic (SIM-based) | Carrier-privileged operations |
+| `READ_PHONE_STATE` | 危险 | 电话号码、呼叫状态、网络运营商 |
+| `READ_PHONE_NUMBERS` | 危险 | 专门电话号码 |
+| `CALL_PHONE` | 危险 | 拨出电话 |
+| `SEND_SMS` | 危险 | 发送短信 |
+| `READ_SMS` | 危险 | 阅读短信数据库 |
+| `RECEIVE_SMS` | 危险 | 接收短信广播 |
+| `MODIFY_PHONE_STATE` | signature\|privileged | 无线电电源、网络模式 |
+| `READ_PRIVILEGED_PHONE_STATE` | signature\|privileged | IMEI、IMSI |
+| `CARRIER_PRIVILEGES` | 动态（基于 SIM） | 运营商特权的操作 |
 
-New in recent Android versions, the telephony stack adds cellular security
-transparency features:
+在最近的 Android 版本中，电话栈新增了蜂窝安全透明性功能：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/Phone.java
@@ -464,8 +409,7 @@ protected static final int EVENT_CELL_IDENTIFIER_DISCLOSURE  = 72;
 protected static final int EVENT_SECURITY_ALGORITHM_UPDATE   = 74;
 ```
 
-These notify users when null ciphers are used or when IMSI catchers are
-detected.  The related classes:
+这些功能在使用空密码或检测到 IMSI 捕获器时通知用户。相关类：
 
 ```
 frameworks/opt/telephony/src/java/com/android/internal/telephony/security/CellularIdentifierDisclosureNotifier.java
@@ -474,17 +418,11 @@ frameworks/opt/telephony/src/java/com/android/internal/telephony/security/Cellul
 ```
 
 ---
+## 36.2 无线接口层（Radio Interface Layer, RIL）
 
-## 36.2 Radio Interface Layer (RIL)
+### 36.2.1 概述
 
-### 36.2.1 Overview
-
-The Radio Interface Layer is the bridge between the Java telephony framework
-and the vendor-specific modem firmware.  Historically, the RIL was a C daemon
-(`rild`) that communicated with the framework over a Unix socket using a
-custom binary protocol.  Modern Android (12+) has migrated to a stable
-AIDL-based HAL, splitting the old monolithic `IRadio` HIDL interface into
-domain-specific AIDL interfaces.
+无线接口层是 Java 电话框架与供应商特定的调制解调器固件之间的桥梁。历史上，RIL 是一个 C 守护进程（`rild`），它通过 Unix 套接字使用自定义二进制协议与框架通信。现代的 Android（12+）已迁移到基于稳定 AIDL 的 HAL，将旧的单体 `IRadio` HIDL 接口拆分为领域特定的 AIDL 接口。
 
 ```mermaid
 graph LR
@@ -522,11 +460,9 @@ graph LR
     IRI --> BP
 ```
 
-### 36.2.2 RIL.java -- the Java Side
+### 36.2.2 RIL.java —— Java 侧
 
-`RIL.java` implements the `CommandsInterface` that every `Phone` object
-programs against.  It is 6 017 lines of asynchronous request/response
-plumbing:
+`RIL.java` 实现了每个 `Phone` 对象所编程的 `CommandsInterface`。它包含 6,017 行异步请求/响应管道代码：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/RIL.java
@@ -535,7 +471,7 @@ public class RIL extends BaseCommands implements CommandsInterface {
     static final String RILJ_WAKELOCK_TAG = "*telephony-radio*";
 ```
 
-The class maintains separate service proxy objects for each HAL domain:
+该类为每个 HAL 领域维护独立的服务代理对象：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/RIL.java
@@ -558,17 +494,15 @@ private VoiceResponse mVoiceResponse;
 private VoiceIndication mVoiceIndication;
 ```
 
-Each service proxy is stored in a `SparseArray` keyed by the HAL service type:
+每个服务代理存储在以 HAL 服务类型为键的 `SparseArray` 中：
 
 ```java
 private SparseArray<RadioServiceProxy> mServiceProxies = new SparseArray<>();
 ```
 
-### 36.2.3 CommandsInterface -- the Abstraction Boundary
+### 36.2.3 CommandsInterface —— 抽象边界
 
-`CommandsInterface` defines the complete set of operations that the
-telephony framework can request of the modem.  It includes both solicited
-commands (requests) and unsolicited indication registration:
+`CommandsInterface` 定义了电话框架可以向调制解调器请求的完整操作集。它包括主动请求（solicited commands）和被动指示注册（unsolicited indication registration）：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/CommandsInterface.java
@@ -594,20 +528,20 @@ public interface CommandsInterface {
     int IMS_RCS_CAPABILITIES       = 1 << 3;
 ```
 
-Key solicited command categories:
+关键主动请求命令类别：
 
-| Category | Example Methods |
+| 类别 | 示例方法 |
 |----------|----------------|
-| Voice | `dial()`, `acceptCall()`, `hangupConnection()`, `conference()` |
-| Data | `setupDataCall()`, `deactivateDataCall()`, `getDataCallList()` |
-| Network | `setNetworkSelectionModeAutomatic()`, `getAvailableNetworks()`, `setAllowedNetworkTypesBitmap()` |
+| 语音 | `dial()`, `acceptCall()`, `hangupConnection()`, `conference()` |
+| 数据 | `setupDataCall()`, `deactivateDataCall()`, `getDataCallList()` |
+| 网络 | `setNetworkSelectionModeAutomatic()`, `getAvailableNetworks()`, `setAllowedNetworkTypesBitmap()` |
 | SIM | `getIccCardStatus()`, `supplyIccPin()`, `iccIO()`, `changeIccPin()` |
-| SMS | `sendSMS()`, `acknowledgeLastIncomingGsmSms()`, `writeSmsToSim()` |
-| Modem | `setRadioPower()`, `getBasebandVersion()`, `getDeviceIdentity()` |
+| 短信 | `sendSMS()`, `acknowledgeLastIncomingGsmSms()`, `writeSmsToSim()` |
+| 调制解调器 | `setRadioPower()`, `getBasebandVersion()`, `getDeviceIdentity()` |
 
-### 36.2.4 HAL Version Evolution
+### 36.2.4 HAL 版本演进
 
-The RIL class tracks supported HAL versions for backward compatibility:
+RIL 类跟踪支持的 HAL 版本以实现向后兼容：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/RIL.java
@@ -624,10 +558,7 @@ public static final HalVersion RADIO_HAL_VERSION_2_3 = new HalVersion(2, 3);
 public static final HalVersion RADIO_HAL_VERSION_2_4 = new HalVersion(2, 4);
 ```
 
-Versions 1.x use the legacy HIDL `IRadio` monolithic interface.  Version 2.0+
-represents the modern AIDL split HAL.  The RIL class transparently falls back
-to HIDL when AIDL services are not available, using a compatibility override
-map:
+版本 1.x 使用传统的 HIDL `IRadio` 单体接口。版本 2.0+ 代表现代的 AIDL 拆分 HAL。当 AIDL 服务不可用时，RIL 类会透明地回退到 HIDL，使用兼容性覆盖映射表：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/RIL.java
@@ -635,25 +566,23 @@ private final ConcurrentHashMap<Integer, HalVersion> mCompatOverrides =
         new ConcurrentHashMap<>();
 ```
 
-### 36.2.5 AIDL Radio HAL Interfaces
+### 36.2.5 AIDL 无线 HAL 接口
 
-Starting with Android 13, the radio HAL is defined as a set of AIDL
-interfaces under `hardware/interfaces/radio/aidl/`.  Each interface is
-annotated with `@VintfStability` for vendor interface stability guarantees.
+从 Android 13 开始，无线 HAL 被定义为 `hardware/interfaces/radio/aidl/` 下的一组 AIDL 接口。每个接口都用 `@VintfStability` 注解以保证供应商接口稳定性。
 
-The seven domain interfaces and their AIDL source locations:
+七个领域接口及其 AIDL 源位置：
 
-| Interface | Path | Responsibility |
+| 接口 | 路径 | 职责 |
 |-----------|------|----------------|
-| `IRadioModem` | `hardware/interfaces/radio/aidl/android/hardware/radio/modem/IRadioModem.aidl` | Radio power, device identity, baseband version, hardware config |
-| `IRadioSim` | `hardware/interfaces/radio/aidl/android/hardware/radio/sim/IRadioSim.aidl` | SIM PIN/PUK, ICC I/O, phonebook, carrier restrictions |
-| `IRadioNetwork` | `hardware/interfaces/radio/aidl/android/hardware/radio/network/IRadioNetwork.aidl` | Network scan, registration, signal strength, barring info |
-| `IRadioData` | `hardware/interfaces/radio/aidl/android/hardware/radio/data/IRadioData.aidl` | Data call setup/teardown, keepalive, QoS, slicing |
-| `IRadioVoice` | `hardware/interfaces/radio/aidl/android/hardware/radio/voice/IRadioVoice.aidl` | Dial, accept, hangup, DTMF, call forwarding, USSD |
-| `IRadioMessaging` | `hardware/interfaces/radio/aidl/android/hardware/radio/messaging/IRadioMessaging.aidl` | SMS send/receive, cell broadcast, MMS support |
-| `IRadioIms` | `hardware/interfaces/radio/aidl/android/hardware/radio/ims/IRadioIms.aidl` | IMS registration info, SRVCC, IMS traffic type |
+| `IRadioModem` | `hardware/interfaces/radio/aidl/android/hardware/radio/modem/IRadioModem.aidl` | 无线电源、设备身份、基带版本、硬件配置 |
+| `IRadioSim` | `hardware/interfaces/radio/aidl/android/hardware/radio/sim/IRadioSim.aidl` | SIM PIN/PUK、ICC I/O、电话簿、运营商限制 |
+| `IRadioNetwork` | `hardware/interfaces/radio/aidl/android/hardware/radio/network/IRadioNetwork.aidl` | 网络扫描、注册、信号强度、限制信息 |
+| `IRadioData` | `hardware/interfaces/radio/aidl/android/hardware/radio/data/IRadioData.aidl` | 数据呼叫建立/拆除、保活、QoS、切片 |
+| `IRadioVoice` | `hardware/interfaces/radio/aidl/android/hardware/radio/voice/IRadioVoice.aidl` | 拨号、接听、挂断、DTMF、呼叫转移、USSD |
+| `IRadioMessaging` | `hardware/interfaces/radio/aidl/android/hardware/radio/messaging/IRadioMessaging.aidl` | 短信发送/接收、小区广播、MMS 支持 |
+| `IRadioIms` | `hardware/interfaces/radio/aidl/android/hardware/radio/ims/IRadioIms.aidl` | IMS 注册信息、SRVCC、IMS 流量类型 |
 
-Each domain interface follows a triplet pattern:
+每个领域接口遵循三元组模式：
 
 ```mermaid
 graph TD
@@ -666,7 +595,7 @@ graph TD
     A -.->|"setResponseFunctions()"| C
 ```
 
-For example, from the modem domain:
+例如，来自调制解调器领域：
 
 ```
 // hardware/interfaces/radio/aidl/android/hardware/radio/modem/IRadioModem.aidl
@@ -681,15 +610,13 @@ oneway interface IRadioModem {
 }
 ```
 
-Every method takes a `serial` parameter that the framework uses to match
-asynchronous responses.  The `oneway` modifier means calls are fire-and-forget;
-responses arrive through the callback interfaces.
+每个方法都接受一个 `serial` 参数，框架用它来匹配异步响应。`oneway` 修饰符意味着调用是即发即忘的；响应通过回调接口到达。
 
-### 36.2.6 Solicited vs Unsolicited Messages
+### 36.2.6 主动消息 vs 被动消息
 
-The RIL communication model has two distinct flows:
+RIL 通信模型有两个不同的流程：
 
-**Solicited messages** -- the framework sends a request and expects a response:
+**主动消息** —— 框架发送请求并期望响应：
 
 ```mermaid
 sequenceDiagram
@@ -703,8 +630,7 @@ sequenceDiagram
     Resp->>RIL: processResponse(serial=42)
 ```
 
-**Unsolicited indications** -- the modem sends notifications without being
-asked:
+**被动指示** —— 调制解调器在未被请求时发送通知：
 
 ```mermaid
 sequenceDiagram
@@ -719,20 +645,19 @@ sequenceDiagram
     SST->>SST: pollState()
 ```
 
-Common unsolicited indications include:
+常见的被动指示包括：
 
-- `radioStateChanged` -- modem power state change
-- `networkStateChanged` -- registration / roaming changes
-- `newSms` -- incoming SMS received
-- `callStateChanged` -- active calls changed
-- `dataCallListChanged` -- data bearer state changed
-- `simStatusChanged` -- SIM card inserted / removed
-- `signalStrengthUpdate` -- signal bars changed
+- `radioStateChanged` —— 调制解调器电源状态变化
+- `networkStateChanged` —— 注册/漫游变化
+- `newSms` —— 收到新短信
+- `callStateChanged` —— 通话状态变化
+- `dataCallListChanged` —— 数据承载状态变化
+- `simStatusChanged` —— SIM 卡插入/移除
+- `signalStrengthUpdate` —— 信号强度变化
 
-### 36.2.7 Wake Lock Management
+### 36.2.7 唤醒锁管理
 
-The RIL uses Android wake locks to keep the device awake while waiting for
-modem responses.  Two separate wake locks are maintained:
+RIL 使用 Android 唤醒锁在等待调制解调器响应时保持设备唤醒。维护两个独立的唤醒锁：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/RIL.java
@@ -743,18 +668,15 @@ private static final int DEFAULT_WAKE_LOCK_TIMEOUT_MS = 60000;
 private static final int DEFAULT_ACK_WAKE_LOCK_TIMEOUT_MS = 200;
 ```
 
-The request wake lock is acquired when a request is sent and released when
-the response arrives (or a timeout fires).  The pending requests are tracked
-in a `SparseArray`:
+请求唤醒锁在发送请求时获取，在响应到达（或超时触发）时释放。待处理请求在 `SparseArray` 中跟踪：
 
 ```java
 SparseArray<RILRequest> mRequestList = new SparseArray<>();
 ```
 
-### 36.2.8 Feature-to-Service Mapping
+### 36.2.8 特性到服务的映射
 
-The RIL maps Android feature flags to specific HAL services, allowing graceful
-degradation when a device does not support certain capabilities:
+RIL 将 Android 特性标志映射到特定的 HAL 服务，当设备不支持某些能力时允许优雅降级：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/RIL.java
@@ -766,7 +688,7 @@ private static final Map<String, Integer> FEATURES_TO_SERVICES = Map.ofEntries(
 );
 ```
 
-The HAL service constants are defined in `TelephonyManager`:
+HAL 服务常量定义在 `TelephonyManager` 中：
 
 ```java
 // frameworks/base/telephony/java/android/telephony/TelephonyManager.java
@@ -780,10 +702,9 @@ public static final int HAL_SERVICE_VOICE     = 6;
 public static final int HAL_SERVICE_IMS       = 7;
 ```
 
-### 36.2.9 Death Recipient and Recovery
+### 36.2.9 死亡接收与恢复
 
-If the radio HAL process crashes, the RIL detects it through Binder death
-recipients and attempts recovery:
+如果无线 HAL 进程崩溃，RIL 通过 Binder 死亡接收（Death Recipient）检测并尝试恢复：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/RIL.java
@@ -791,17 +712,16 @@ static final int EVENT_RADIO_PROXY_DEAD = 6;
 static final int EVENT_AIDL_PROXY_DEAD  = 7;
 ```
 
-When a death notification is received, the RIL:
+当收到死亡通知时，RIL 会：
 
-1. Marks all pending requests as failed.
-2. Clears the proxy reference.
-3. Notifies `ServiceStateTracker` and `DataNetworkController`.
-4. Attempts to rebind to the HAL service.
+1. 将所有待处理请求标记为失败。
+2. 清除代理引用。
+3. 通知 `ServiceStateTracker` 和 `DataNetworkController`。
+4. 尝试重新绑定 HAL 服务。
 
-### 36.2.10 RilHandler -- Internal Event Processing
+### 36.2.10 RilHandler —— 内部事件处理
 
-The RIL has its own internal `Handler` subclass that processes timeout and
-death events:
+RIL 有自己的内部 `Handler` 子类，用于处理超时和死亡事件：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/RIL.java
@@ -866,10 +786,9 @@ public class RilHandler extends Handler {
 }
 ```
 
-### 36.2.11 Radio Bug Detection
+### 36.2.11 无线错误检测
 
-The `RadioBugDetector` automatically detects stuck modems by monitoring wake
-lock timeouts:
+`RadioBugDetector` 通过监控唤醒锁超时自动检测卡顿的调制解调器：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/RIL.java
@@ -878,15 +797,13 @@ if (mRadioBugDetector != null) {
 }
 ```
 
-When the modem consistently fails to respond, the detector reports an anomaly
-through `AnomalyReporter`, which triggers diagnostic data collection.
+当调制解调器持续无响应时，检测器通过 `AnomalyReporter` 报告异常，触发诊断数据收集。
 
-### 36.2.12 Binder Death Handling
+### 36.2.12 Binder 死亡处理
 
-The RIL uses two different death recipient mechanisms depending on the HAL
-binding:
+RIL 根据 HAL 绑定使用两种不同的死亡接收机制：
 
-**HIDL (legacy)**: `HwBinder.DeathRecipient`
+**HIDL（传统）**：`HwBinder.DeathRecipient`
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/RIL.java
@@ -901,7 +818,7 @@ final class RadioProxyDeathRecipient implements HwBinder.DeathRecipient {
 }
 ```
 
-**AIDL (modern)**: `IBinder.DeathRecipient`
+**AIDL（现代）**：`IBinder.DeathRecipient`
 
 ```java
 private final class BinderServiceDeathRecipient implements IBinder.DeathRecipient {
@@ -918,20 +835,18 @@ private final class BinderServiceDeathRecipient implements IBinder.DeathRecipien
 }
 ```
 
-When any service dies, `resetProxyAndRequestList()` is called, which:
+当任何服务死亡时，调用 `resetProxyAndRequestList()`，它执行：
 
-1. Clears the service proxy reference.
-2. Sends error responses for all pending requests.
-3. Releases all held wake locks.
-4. Triggers re-connection attempts.
+1. 清除服务代理引用。
+2. 为所有待处理请求发送错误响应。
+3. 释放所有持有的唤醒锁。
+4. 触发重新连接尝试。
 
-For AIDL services, resetting one service triggers a reset of all AIDL services
-since they typically live in the same vendor process.
+对于 AIDL 服务，重置一个服务会触发重置所有 AIDL 服务，因为它们通常位于同一个供应商进程中。
 
-### 36.2.13 Request Serialisation and Histograms
+### 36.2.13 请求序列化与直方图
 
-Every RIL request gets a unique serial number.  The framework maintains
-histograms of request/response latencies:
+每个 RIL 请求都有一个唯一的序列号。框架维护请求/响应延迟的直方图：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/RIL.java
@@ -951,36 +866,33 @@ public static List<TelephonyHistogram> getTelephonyRILTimingHistograms() {
 }
 ```
 
-These histograms are accessible via `TelephonyManager.requestModemActivityInfo()`
-and are used for power attribution and performance monitoring.
+这些直方图可通过 `TelephonyManager.requestModemActivityInfo()` 访问，用于功耗归因和性能监控。
 
-### 36.2.14 Mock Modem for Testing
+### 36.2.14 用于测试的模拟调制解调器
 
-The RIL class includes built-in support for a mock modem, allowing integration
-testing without real hardware:
+RIL 类内置了对模拟调制解调器的支持，允许在没有真实硬件的情况下进行集成测试：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/RIL.java
 private MockModem mMockModem;
 ```
 
-This is activated via `TelephonyShellCommand` and replaces the real HAL
-service proxies with test doubles.  The MockModem framework lives at:
+这通过 `TelephonyShellCommand` 激活，并用测试替身替换真实的 HAL 服务代理。MockModem 框架位于：
 
 ```
 frameworks/opt/telephony/src/java/com/android/internal/telephony/MockModem.java
 ```
 
-It allows test scripts to:
+它允许测试脚本：
 
-- Simulate SIM insertion/removal
-- Simulate network registration changes
-- Simulate incoming calls and SMS
-- Simulate radio power state changes
+- 模拟 SIM 卡插入/移除
+- 模拟网络注册变化
+- 模拟来电和短信
+- 模拟无线电源状态变化
 
-### 36.2.15 HIDL to AIDL Migration
+### 36.2.15 HIDL 到 AIDL 的迁移
 
-The evolution from HIDL to AIDL is a significant architectural shift:
+从 HIDL 到 AIDL 的演进是一个重要的架构转变：
 
 ```mermaid
 graph LR
@@ -1008,7 +920,7 @@ graph LR
     H1 -->|"Split into domains"| A7
 ```
 
-The HIDL versions are preserved for backward compatibility:
+保留 HIDL 版本以实现向后兼容：
 
 ```
 hardware/interfaces/radio/1.0/   -- Android 8 (original HIDL)
@@ -1021,25 +933,22 @@ hardware/interfaces/radio/1.6/   -- Android 12
 hardware/interfaces/radio/aidl/  -- Android 13+ (AIDL split)
 ```
 
-Benefits of the AIDL split:
+AIDL 拆分的优势：
 
-| Aspect | HIDL (Monolithic) | AIDL (Split) |
+| 方面 | HIDL（单体） | AIDL（拆分） |
 |--------|-------------------|--------------|
-| Update scope | Any change touches all domains | Each domain updates independently |
-| Process isolation | Single process | Each service can be in its own process |
-| Stability | VINTF but harder to extend | `@VintfStability` with cleaner versioning |
-| Type safety | Struct + enum types | Full AIDL parcelable support |
-| Testing | Must mock entire interface | Mock individual domains |
+| 更新范围 | 任何更改都影响所有领域 | 每个领域独立更新 |
+| 进程隔离 | 单一进程 | 每个服务可以在自己的进程中 |
+| 稳定性 | VINTF 但扩展困难 | `@VintfStability` 且版本管理更清晰 |
+| 类型安全 | 结构体+枚举类型 | 完整的 AIDL Parcelable 支持 |
+| 测试 | 必须模拟整个接口 | 模拟单个领域 |
 
 ---
+## 36.3 SIM 管理
 
-## 36.3 SIM Management
+### 36.3.1 UICC 框架概述
 
-### 36.3.1 UICC Framework Overview
-
-The Universal Integrated Circuit Card (UICC) is the smart card that holds the
-SIM application.  Android models the physical card hierarchy through a set of
-classes in `frameworks/opt/telephony/src/java/com/android/internal/telephony/uicc/`:
+通用集成电路卡（Universal Integrated Circuit Card，UICC）是承载 SIM 应用的智能卡。Android 通过 `frameworks/opt/telephony/src/java/com/android/internal/telephony/uicc/` 中的一组类来建模物理卡层次结构：
 
 ```mermaid
 graph TD
@@ -1058,8 +967,7 @@ graph TD
     App2 --> Rec2["SIMRecords / IsimRecords"]
 ```
 
-`UiccController` is the entry point.  It is a singleton created during
-`PhoneFactory.makeDefaultPhones()`:
+`UiccController` 是入口点。它是一个单例，在 `PhoneFactory.makeDefaultPhones()` 期间创建：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/uicc/UiccController.java
@@ -1076,24 +984,24 @@ graph TD
  */
 ```
 
-The key UICC classes and their files:
+关键的 UICC 类及其文件：
 
-| Class | File | Role |
+| 类 | 文件 | 角色 |
 |-------|------|------|
-| `UiccController` | `uicc/UiccController.java` | Singleton; manages all slots and cards |
-| `UiccSlot` | `uicc/UiccSlot.java` | Physical card slot (can be physical or eSIM) |
-| `UiccPort` | `uicc/UiccPort.java` | Logical port on a slot (for MEP -- Multiple Enabled Profiles) |
-| `UiccCard` | `uicc/UiccCard.java` | Represents the smart card itself |
-| `UiccProfile` | `uicc/UiccProfile.java` | Represents a carrier profile on the card |
-| `UiccCardApplication` | `uicc/UiccCardApplication.java` | SIM/USIM/ISIM application on the card |
-| `SIMRecords` | `uicc/SIMRecords.java` | Reads/caches EF (Elementary File) data from the SIM |
-| `IsimRecords` | `uicc/IsimRecords.java` | ISIM application records (for IMS) |
-| `IccFileHandler` | `uicc/IccFileHandler.java` | Reads/writes SIM files via ICC I/O commands |
-| `PinStorage` | `uicc/PinStorage.java` | Stores cached SIM PINs for unattended reboot |
+| `UiccController` | `uicc/UiccController.java` | 单例；管理所有卡槽和卡片 |
+| `UiccSlot` | `uicc/UiccSlot.java` | 物理卡槽（可以是物理卡或 eSIM） |
+| `UiccPort` | `uicc/UiccPort.java` | 卡槽上的逻辑端口（用于 MEP——多启用配置文件） |
+| `UiccCard` | `uicc/UiccCard.java` | 表示智能卡本身 |
+| `UiccProfile` | `uicc/UiccProfile.java` | 表示卡上的运营商配置文件 |
+| `UiccCardApplication` | `uicc/UiccCardApplication.java` | 卡上的 SIM/USIM/ISIM 应用 |
+| `SIMRecords` | `uicc/SIMRecords.java` | 从 SIM 读取/缓存 EF（基本文件）数据 |
+| `IsimRecords` | `uicc/IsimRecords.java` | ISIM 应用记录（用于 IMS） |
+| `IccFileHandler` | `uicc/IccFileHandler.java` | 通过 ICC I/O 命令读写 SIM 文件 |
+| `PinStorage` | `uicc/PinStorage.java` | 存储缓存的 SIM PIN，用于无人值守重启 |
 
-### 36.3.2 SIM Card Status Flow
+### 36.3.2 SIM 卡状态流程
 
-When a SIM card is inserted (or at boot), the following sequence occurs:
+当插入 SIM 卡（或开机时），会发生以下序列：
 
 ```mermaid
 sequenceDiagram
@@ -1120,7 +1028,7 @@ sequenceDiagram
     UC->>SubMgr: Update subscription info
 ```
 
-The `IccCardApplicationStatus` contains the application state:
+`IccCardApplicationStatus` 包含应用状态：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/uicc/IccCardApplicationStatus.java
@@ -1136,7 +1044,7 @@ public enum AppType {
 
 ### 36.3.3 IRadioSim HAL
 
-The SIM-related operations go through `IRadioSim`:
+与 SIM 相关的操作通过 `IRadioSim` 进行：
 
 ```
 // hardware/interfaces/radio/aidl/android/hardware/radio/sim/IRadioSim.aidl
@@ -1150,24 +1058,23 @@ oneway interface IRadioSim {
     void enableUiccApplications(in int serial, in boolean enable);
 ```
 
-Key SIM HAL operations:
+关键的 SIM HAL 操作：
 
-| Method | Purpose |
+| 方法 | 用途 |
 |--------|---------|
-| `getIccCardStatus` | Get current card/app status |
-| `supplyIccPinForApp` | Enter SIM PIN |
-| `supplyIccPukForApp` | Enter PUK code |
-| `changeIccPinForApp` | Change SIM PIN |
-| `iccIOForApp` | Raw ICC I/O (read/write SIM files) |
-| `iccOpenLogicalChannel` | Open logical channel for APDU |
-| `iccTransmitApduLogicalChannel` | Send APDU to SIM |
-| `setCarrierRestrictions` | Carrier lock (SIM lock) |
-| `getSimPhonebookRecords` | Read SIM phonebook |
+| `getIccCardStatus` | 获取当前卡/应用状态 |
+| `supplyIccPinForApp` | 输入 SIM PIN |
+| `supplyIccPukForApp` | 输入 PUK 码 |
+| `changeIccPinForApp` | 更改 SIM PIN |
+| `iccIOForApp` | 原始 ICC I/O（读写 SIM 文件） |
+| `iccOpenLogicalChannel` | 打开逻辑通道以进行 APDU |
+| `iccTransmitApduLogicalChannel` | 向 SIM 发送 APDU |
+| `setCarrierRestrictions` | 运营商锁定（SIM 锁定） |
+| `getSimPhonebookRecords` | 读取 SIM 电话簿 |
 
-### 36.3.4 SubscriptionManager and SubscriptionManagerService
+### 36.3.4 SubscriptionManager 和 SubscriptionManagerService
 
-`SubscriptionManager` is the public API for managing SIM subscriptions.  It
-exposes information about active and inactive SIM cards:
+`SubscriptionManager` 是用于管理 SIM 订阅的公共 API。它公开有关活动和非活动 SIM 卡的信息：
 
 ```java
 // frameworks/base/telephony/java/android/telephony/SubscriptionManager.java
@@ -1180,53 +1087,50 @@ public class SubscriptionManager {
     public int getDefaultDataSubscriptionId()
 ```
 
-On the implementation side, `SubscriptionManagerService` (replacing the older
-`SubscriptionController`) is a comprehensive service at:
+在实现端，`SubscriptionManagerService`（替代旧的 `SubscriptionController`）是一项综合服务，位于：
 
 ```
 frameworks/opt/telephony/src/java/com/android/internal/telephony/subscription/SubscriptionManagerService.java
 ```
 
-It manages the subscription database stored in the Telephony provider
-(`content://telephony/siminfo`), handles subscription lifecycle events,
-and coordinates multi-SIM settings.
+它管理存储在 Telephony 提供程序（`content://telephony/siminfo`）中的订阅数据库，处理订阅生命周期事件，并协调多 SIM 设置。
 
-### 36.3.5 Multi-SIM Support: DSDS and DSDA
+### 36.3.5 多 SIM 支持：DSDS 和 DSDA
 
-Android supports multiple SIM configurations:
+Android 支持多种 SIM 配置：
 
-| Mode | Description | Radio Configuration |
+| 模式 | 描述 | 无线配置 |
 |------|-------------|---------------------|
-| **Single SIM** | One SIM slot | One modem instance |
-| **DSDS** (Dual SIM Dual Standby) | Two SIMs, one active at a time for data/voice | Two logical modems, one active RF chain |
-| **DSDA** (Dual SIM Dual Active) | Two SIMs, both can be active simultaneously | Two modems, two RF chains |
-| **TSTS** (Triple SIM Triple Standby) | Three SIMs | Three logical modems |
+| **单 SIM** | 一个 SIM 卡槽 | 一个调制解调器实例 |
+| **DSDS**（双 SIM 双待） | 两个 SIM，一次只有一个用于数据/语音 | 两个逻辑调制解调器，一个活动 RF 链 |
+| **DSDA**（双 SIM 双通） | 两个 SIM，可同时激活 | 两个调制解调器，两个 RF 链 |
+| **TSTS**（三 SIM 三待） | 三个 SIM | 三个逻辑调制解调器 |
 
-The number of SIM slots is managed by `PhoneConfigurationManager`:
+SIM 卡槽数量由 `PhoneConfigurationManager` 管理：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/PhoneConfigurationManager.java
 ```
 
-`MultiSimSettingController` coordinates cross-SIM settings:
+`MultiSimSettingController` 协调跨 SIM 设置：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/MultiSimSettingController.java
 ```
 
-`PhoneSwitcher` handles data SIM switching in DSDS mode:
+`PhoneSwitcher` 处理 DSDS 模式下的数据 SIM 切换：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/PhoneSwitcher.java
 ```
 
-`SimultaneousCallingTracker` manages DSDA simultaneous call scenarios:
+`SimultaneousCallingTracker` 管理 DSDA 同时通话场景：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/SimultaneousCallingTracker.java
 ```
 
-The multi-SIM architecture:
+多 SIM 架构：
 
 ```mermaid
 graph TD
@@ -1251,9 +1155,9 @@ graph TD
     R1 -->|AIDL| HAL1["IRadio* (slot1)"]
 ```
 
-### 36.3.6 eSIM (eUICC) Support
+### 36.3.6 eSIM（eUICC）支持
 
-Embedded SIM support is implemented through the eUICC framework:
+嵌入式 SIM 支持通过 eUICC 框架实现：
 
 ```
 frameworks/opt/telephony/src/java/com/android/internal/telephony/euicc/EuiccController.java
@@ -1261,14 +1165,13 @@ frameworks/opt/telephony/src/java/com/android/internal/telephony/euicc/EuiccCard
 frameworks/opt/telephony/src/java/com/android/internal/telephony/euicc/EuiccConnector.java
 ```
 
-`EuiccController` delegates to an `EuiccService` implementation (typically
-provided by the carrier or Google):
+`EuiccController` 委托给一个 `EuiccService` 实现（通常由运营商或 Google 提供）：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/euicc/EuiccController.java
 ```
 
-The eSIM profile lifecycle:
+eSIM 配置文件生命周期：
 
 ```mermaid
 stateDiagram-v2
@@ -1281,17 +1184,16 @@ stateDiagram-v2
     Deleted --> [*]
 ```
 
-Key eSIM APIs on `EuiccManager`:
+`EuiccManager` 上的关键 eSIM API：
 
-- `downloadSubscription()` -- download an eSIM profile from a carrier server
-- `switchToSubscription()` -- activate a downloaded profile
-- `deleteSubscription()` -- remove a profile
-- `getEid()` -- get the eUICC hardware identifier
+- `downloadSubscription()` —— 从运营商服务器下载 eSIM 配置文件
+- `switchToSubscription()` —— 激活已下载的配置文件
+- `deleteSubscription()` —— 删除配置文件
+- `getEid()` —— 获取 eUICC 硬件标识符
 
-### 36.3.7 SubscriptionInfo -- the Data Model
+### 36.3.7 SubscriptionInfo —— 数据模型
 
-`SubscriptionInfo` is the public data class that represents a SIM subscription.
-It contains:
+`SubscriptionInfo` 是表示 SIM 订阅的公共数据类。它包含：
 
 ```java
 // frameworks/base/telephony/java/android/telephony/SubscriptionInfo.java
@@ -1324,16 +1226,15 @@ public class SubscriptionInfo implements Parcelable {
 }
 ```
 
-The internal `SubscriptionInfoInternal` adds additional fields not exposed to
-the public API:
+内部的 `SubscriptionInfoInternal` 添加了未暴露给公共 API 的额外字段：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/subscription/SubscriptionInfoInternal.java
 ```
 
-### 36.3.8 Multi-SIM Settings and Defaults
+### 36.3.8 多 SIM 设置与默认值
 
-`SubscriptionManager` provides methods to query and set default subscriptions:
+`SubscriptionManager` 提供了查询和设置默认订阅的方法：
 
 ```java
 // frameworks/base/telephony/java/android/telephony/SubscriptionManager.java
@@ -1343,31 +1244,28 @@ public int getDefaultDataSubscriptionId()     // Default for mobile data
 public int getActiveDataSubscriptionId()      // Currently active data sub
 ```
 
-In DSDS mode, the user can set different defaults for voice, SMS, and data.
-The `MultiSimSettingController` enforces consistency:
+在 DSDS 模式下，用户可以为语音、短信和数据设置不同的默认值。`MultiSimSettingController` 强制执行一致性：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/MultiSimSettingController.java
 ```
 
-For example, if a SIM is removed, the controller automatically updates the
-default to the remaining SIM.
+例如，如果移除了一个 SIM，控制器会自动将默认值更新为剩余的 SIM。
 
-### 36.3.9 PhoneSwitcher -- Data SIM Switching
+### 36.3.9 PhoneSwitcher —— 数据 SIM 切换
 
-In DSDS mode, only one SIM can be active for data at a time.  `PhoneSwitcher`
-manages the DDS (Default Data Subscription) switching:
+在 DSDS 模式下，一次只能有一个 SIM 处于数据活动状态。`PhoneSwitcher` 管理 DDS（默认数据订阅）切换：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/PhoneSwitcher.java
 ```
 
-The switching logic considers:
+切换逻辑考虑：
 
-1. User's explicit data SIM preference
-2. Emergency call requirements
-3. Opportunistic subscription presence
-4. Carrier-requested temporary switches (e.g., for MMS on a non-data SIM)
+1. 用户明确的数据 SIM 偏好
+2. 紧急通话需求
+3. 机会性订阅的存在
+4. 运营商请求的临时切换（例如，为了在非数据 SIM 上使用 MMS）
 
 ```mermaid
 flowchart TD
@@ -1381,9 +1279,9 @@ flowchart TD
     H --> I["PhoneSwitcher: Switch DDS back"]
 ```
 
-### 36.3.10 SIM State Machine
+### 36.3.10 SIM 状态机
 
-The SIM goes through several states during initialization:
+SIM 在初始化过程中经历多个状态：
 
 ```mermaid
 stateDiagram-v2
@@ -1401,7 +1299,7 @@ stateDiagram-v2
     UNKNOWN --> CARD_IO_ERROR : SIM error
 ```
 
-These states are defined as constants in `TelephonyManager`:
+这些状态在 `TelephonyManager` 中定义为常量：
 
 ```java
 // frameworks/base/telephony/java/android/telephony/TelephonyManager.java
@@ -1418,50 +1316,45 @@ public static final int SIM_STATE_LOADED        = 10;
 public static final int SIM_STATE_PRESENT       = 11;
 ```
 
-### 36.3.11 SIM File System and EFs
+### 36.3.11 SIM 文件系统与 EF
 
-The SIM card contains a hierarchical file system defined by 3GPP.  Key
-Elementary Files (EFs) that Android reads:
+SIM 卡包含由 3GPP 定义的层次化文件系统。Android 读取的关键基本文件（EF）包括：
 
-| EF Name | EF ID | Content |
+| EF 名称 | EF ID | 内容 |
 |---------|-------|---------|
-| EF_IMSI | 6F07 | International Mobile Subscriber Identity |
-| EF_ICCID | 2FE2 | SIM card unique identifier |
-| EF_AD | 6FAD | Administrative data (MNC length) |
-| EF_MSISDN | 6F40 | Phone number(s) |
-| EF_SPN | 6F46 | Service Provider Name |
-| EF_SMS | 6F3C | SMS messages stored on SIM |
-| EF_ADN | 6F3A | Abbreviated Dialing Numbers (phonebook) |
-| EF_FDN | 6F3B | Fixed Dialing Numbers |
-| EF_PLMN_ACT | 6F60 | User-controlled PLMN selector with access technology |
-| EF_HPLMN | 6F31 | HPLMN search period |
-| EF_SST | 6F38 | SIM Service Table |
+| EF_IMSI | 6F07 | 国际移动用户识别码 |
+| EF_ICCID | 2FE2 | SIM 卡唯一标识符 |
+| EF_AD | 6FAD | 管理数据（MNC 长度） |
+| EF_MSISDN | 6F40 | 电话号码 |
+| EF_SPN | 6F46 | 服务提供商名称 |
+| EF_SMS | 6F3C | 存储在 SIM 上的短信 |
+| EF_ADN | 6F3A | 缩位拨号（电话簿） |
+| EF_FDN | 6F3B | 固定拨号 |
+| EF_PLMN_ACT | 6F60 | 用户控制的 PLMN 选择器（含接入技术） |
+| EF_HPLMN | 6F31 | HPLMN 搜索周期 |
+| EF_SST | 6F38 | SIM 服务表 |
 
-The `SIMRecords` class reads these files using the `IccFileHandler`:
+`SIMRecords` 类使用 `IccFileHandler` 读取这些文件：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/uicc/SIMRecords.java
 ```
 
-For USIM (3G+), the files live under the ADF (Application Dedicated File) for
-the USIM application, identified by its AID (Application Identifier).
+对于 USIM（3G+），文件位于 USIM 应用的 ADF（应用专用文件）下，由其 AID（应用标识符）标识。
 
-### 36.3.12 PIN Storage and Unattended Reboot
+### 36.3.12 PIN 存储与无人值守重启
 
-`PinStorage` provides secure caching of SIM PINs to support unattended reboot
-(e.g., after an OTA update):
+`PinStorage` 提供 SIM PIN 的安全缓存，以支持无人值守重启（例如 OTA 更新后）：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/uicc/PinStorage.java
 ```
 
-The PIN is stored encrypted in memory and automatically supplied to the SIM
-after a reboot, so the device can reconnect to the network without user
-intervention.  This is critical for devices that receive OTA updates overnight.
+PIN 以加密形式存储在内存中，并在重启后自动提供给 SIM，从而设备无需用户干预即可重新连接网络。这对于在夜间接收 OTA 更新的设备至关重要。
 
-### 36.3.13 Carrier Restriction (SIM Lock)
+### 36.3.13 运营商限制（SIM 锁定）
 
-The `IRadioSim` HAL supports carrier restrictions (SIM locking):
+`IRadioSim` HAL 支持运营商限制（SIM 锁定）：
 
 ```
 void setCarrierRestrictions(in int serial,
@@ -1470,18 +1363,14 @@ void setCarrierRestrictions(in int serial,
 void getCarrierRestrictions(in int serial);
 ```
 
-This allows carriers and device manufacturers to restrict which SIM cards can
-be used in a device.  The `CarrierRestrictions` structure specifies allowed
-and excluded carriers by MCC/MNC and optionally GID (Group Identifier).
+这允许运营商和设备制造商限制哪些 SIM 卡可以在设备中使用。`CarrierRestrictions` 结构通过 MCC/MNC 以及可选的 GID（组标识符）指定允许和排除的运营商。
 
 ---
+## 36.4 短信/彩信
 
-## 36.4 SMS/MMS
+### 36.4.1 短信架构概述
 
-### 36.4.1 SMS Architecture Overview
-
-Android SMS handling involves multiple components spanning the framework,
-carrier services, and the modem:
+Android 的短信处理涉及框架、运营商服务和调制解调器等多个组件：
 
 ```mermaid
 graph TD
@@ -1503,9 +1392,9 @@ graph TD
     InboundSms -->|"SMS_RECEIVED broadcast"| DefaultApp["Default SMS App"]
 ```
 
-### 36.4.2 Outbound SMS Flow
+### 36.4.2 外发短信流程
 
-When an application sends an SMS via `SmsManager.sendTextMessage()`:
+当应用通过 `SmsManager.sendTextMessage()` 发送短信时：
 
 ```mermaid
 sequenceDiagram
@@ -1533,8 +1422,7 @@ sequenceDiagram
     Disp-->>App: sentPI.send(RESULT_OK)
 ```
 
-The `SmsDispatchersController` determines which dispatcher to use based on the
-current IMS registration state and the service state:
+`SmsDispatchersController` 根据当前的 IMS 注册状态和服务状态决定使用哪个分发器：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/SmsDispatchersController.java
@@ -1551,9 +1439,9 @@ public class SmsDispatchersController extends Handler {
     private static final int EVENT_SERVICE_STATE_CHANGED = 14;
 ```
 
-### 36.4.3 Inbound SMS Flow
+### 36.4.3 入站短信流程
 
-Incoming SMS messages arrive as unsolicited indications from the modem:
+入站短信作为来自调制解调器的未请求指示到达：
 
 ```mermaid
 sequenceDiagram
@@ -1576,21 +1464,21 @@ sequenceDiagram
     RIL->>HAL: acknowledgeLastIncomingGsmSms(serial, true, cause)
 ```
 
-`InboundSmsHandler` is a state machine with several states:
+`InboundSmsHandler` 是一个具有多种状态的状态机：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/InboundSmsHandler.java
 ```
 
-The states manage:
+各状态管理以下内容：
 
-- **IdleState** -- waiting for incoming SMS
-- **DeliveringState** -- processing an incoming message
-- **WaitingState** -- waiting for the default SMS app to acknowledge
+- **IdleState** —— 等待入站短信
+- **DeliveringState** —— 处理入站消息
+- **WaitingState** —— 等待默认短信应用确认
 
 ### 36.4.4 IRadioMessaging HAL
 
-The messaging HAL interface handles SMS at the modem level:
+消息 HAL 接口在调制解调器层面处理短信：
 
 ```
 // hardware/interfaces/radio/aidl/android/hardware/radio/messaging/IRadioMessaging.aidl
@@ -1605,38 +1493,35 @@ oneway interface IRadioMessaging {
     void sendImsSms(in int serial, in ImsSmsMessage message);
 ```
 
-Key messaging data structures defined in the AIDL directory
-`hardware/interfaces/radio/aidl/android/hardware/radio/messaging/`:
+在 AIDL 目录 `hardware/interfaces/radio/aidl/android/hardware/radio/messaging/` 中定义的关键消息数据结构：
 
-| Type | File | Purpose |
+| 类型 | 文件 | 用途 |
 |------|------|---------|
-| `GsmSmsMessage` | `GsmSmsMessage.aidl` | GSM SMS PDU + SMSC address |
-| `CdmaSmsMessage` | `CdmaSmsMessage.aidl` | CDMA SMS message |
-| `ImsSmsMessage` | `ImsSmsMessage.aidl` | IMS SMS message (over IP) |
-| `SendSmsResult` | `SendSmsResult.aidl` | Result with message reference and ack PDU |
-| `SmsWriteArgs` | `SmsWriteArgs.aidl` | For writing SMS to SIM |
+| `GsmSmsMessage` | `GsmSmsMessage.aidl` | GSM 短信 PDU + SMSC 地址 |
+| `CdmaSmsMessage` | `CdmaSmsMessage.aidl` | CDMA 短信消息 |
+| `ImsSmsMessage` | `ImsSmsMessage.aidl` | IMS 短信消息（基于 IP） |
+| `SendSmsResult` | `SendSmsResult.aidl` | 包含消息引用和确认 PDU 的结果 |
+| `SmsWriteArgs` | `SmsWriteArgs.aidl` | 用于将短信写入 SIM 卡 |
 
-### 36.4.5 SMS Rate Limiting and Security
+### 36.4.5 短信速率限制与安全
 
-The `SMSDispatcher` enforces rate limiting to prevent SMS abuse:
+`SMSDispatcher` 实施速率限制以防止短信滥用：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/SMSDispatcher.java
 ```
 
-Key security measures:
+关键安全措施：
 
-- **Permission check**: `SEND_SMS` permission required
-- **Rate limiting**: Configurable max SMS per period
-- **Premium number detection**: Warns before sending to premium-rate numbers
-- **Carrier filter**: `CarrierMessagingService` can intercept and filter messages
-- **User confirmation dialog**: Shown for suspicious send patterns
+- **权限检查**：需要 `SEND_SMS` 权限
+- **速率限制**：每个时间段可配置的最大短信数量
+- **高级号码检测**：在发送到付费号码前发出警告
+- **运营商过滤器**：`CarrierMessagingService` 可以拦截和过滤消息
+- **用户确认对话框**：对可疑发送模式显示
 
-### 36.4.6 MMS Handling
+### 36.4.6 MMS 处理
 
-MMS (Multimedia Messaging Service) is handled differently from SMS.  MMS
-messages are sent and received over mobile data connections, not through the
-RIL SMS channel:
+MMS（多媒体消息服务）的处理方式与短信不同。MMS 消息通过移动数据连接发送和接收，而不是通过 RIL 短信通道：
 
 ```mermaid
 graph TD
@@ -1651,17 +1536,15 @@ graph TD
     MmsApp --> HttpGet["HTTP GET from MMSC"]
 ```
 
-MMS notifications arrive as WAP Push SMS messages.  The `WapPushOverSms` class
-dispatches these:
+MMS 通知作为 WAP 推送短信消息到达。`WapPushOverSms` 类分发这些消息：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/WapPushOverSms.java
 ```
 
-### 36.4.7 Carrier Messaging Service
+### 36.4.7 运营商消息服务
 
-Carriers can intercept and filter both incoming and outgoing SMS/MMS by
-implementing `CarrierMessagingService`:
+运营商可以通过实现 `CarrierMessagingService` 来拦截和过滤传入和传出的短信/彩信：
 
 ```java
 // android.service.carrier.CarrierMessagingService
@@ -1680,18 +1563,16 @@ public abstract class CarrierMessagingService extends Service {
 }
 ```
 
-The `CarrierServicesSmsFilter` in `InboundSmsHandler` checks for carrier
-filtering before delivering messages to the default SMS app.
+`InboundSmsHandler` 中的 `CarrierServicesSmsFilter` 在将消息传递给默认短信应用之前检查运营商过滤。
 
-### 36.4.8 SMS Domain Selection
+### 36.4.8 短信域选择
 
-Modern Android uses domain selection to route SMS over the best available
-network.  The `SmsDispatchersController` evaluates:
+现代 Android 使用域选择将短信路由到最佳可用网络。`SmsDispatchersController` 评估：
 
-1. Is IMS SMS available? (Use `ImsSmsDispatcher`)
-2. Is the device in LTE-only mode? (Use IMS or wait)
-3. Is CDMA the current RAT? (Use `CdmaSMSDispatcher`)
-4. Default: Use `GsmSMSDispatcher`
+1. IMS 短信是否可用？（使用 `ImsSmsDispatcher`）
+2. 设备是否处于仅 LTE 模式？（使用 IMS 或等待）
+3. CDMA 是否为当前 RAT（无线接入技术）？（使用 `CdmaSMSDispatcher`）
+4. 默认：使用 `GsmSMSDispatcher`
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/SmsDispatchersController.java
@@ -1705,42 +1586,37 @@ private static final int EVENT_IMS_STATE_DONE = 13;
 private static final int EVENT_SERVICE_STATE_CHANGED = 14;
 ```
 
-The domain selection framework also supports emergency SMS:
+域选择框架也支持紧急短信：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/domainselection/EmergencySmsDomainSelectionConnection.java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/domainselection/SmsDomainSelectionConnection.java
 ```
 
-### 36.4.9 SMS Storage on SIM
+### 36.4.9 SIM 卡上的短信存储
 
-SMS messages can be stored on the SIM card's EF_SMS file.  The
-`IRadioMessaging` HAL provides methods for this:
+短信可以存储在 SIM 卡的 EF_SMS 文件中。`IRadioMessaging` HAL 提供了相关方法：
 
 ```
 void writeSmsToSim(in int serial, in SmsWriteArgs smsWriteArgs);
 void deleteSmsOnSim(in int serial, in int index);
 ```
 
-The `SmsWriteArgs` structure specifies the status (read, unread, sent, unsent)
-and the PDU to write.
+`SmsWriteArgs` 结构指定状态（已读、未读、已发送、未发送）和要写入的 PDU。
 
-### 36.4.10 Cell Broadcast SMS
+### 36.4.10 小区广播短信
 
-Cell broadcast (also known as wireless emergency alerts, ETWS, and CMAS)
-delivers messages to all devices in a cell area.  It uses a separate channel
-from point-to-point SMS:
+小区广播（也称为无线紧急警报、ETWS 和 CMAS）向小区区域内的所有设备发送消息。它使用与点对点短信不同的通道：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/CellBroadcastConfigTracker.java
 ```
 
-The modem delivers cell broadcast messages through unsolicited indications, and
-the `CellBroadcastService` processes them for emergency alerting.
+调制解调器通过未请求指示传递小区广播消息，`CellBroadcastService` 处理这些消息以发出紧急警报。
 
-### 36.4.11 SmsManager Public API
+### 36.4.11 SmsManager 公开 API
 
-`SmsManager` is the public SDK interface for SMS:
+`SmsManager` 是短信的公开 SDK 接口：
 
 ```java
 // frameworks/base/telephony/java/android/telephony/SmsManager.java
@@ -1757,28 +1633,25 @@ public final class SmsManager {
 }
 ```
 
-The `sentIntent` receives one of these result codes:
+`sentIntent` 收到以下结果代码之一：
 
-| Code | Meaning |
+| 代码 | 含义 |
 |------|---------|
-| `RESULT_OK` | SMS sent successfully |
-| `RESULT_ERROR_GENERIC_FAILURE` | Generic failure |
-| `RESULT_ERROR_RADIO_OFF` | Radio is off |
-| `RESULT_ERROR_NULL_PDU` | Null PDU |
-| `RESULT_ERROR_NO_SERVICE` | No network service |
-| `RESULT_ERROR_LIMIT_EXCEEDED` | Rate limit exceeded |
-| `RESULT_ERROR_SHORT_CODE_NOT_ALLOWED` | Premium SMS blocked |
-| `RESULT_ERROR_SHORT_CODE_NEVER_ALLOWED` | Premium SMS permanently blocked |
+| `RESULT_OK` | 短信发送成功 |
+| `RESULT_ERROR_GENERIC_FAILURE` | 一般性失败 |
+| `RESULT_ERROR_RADIO_OFF` | 无线电关闭 |
+| `RESULT_ERROR_NULL_PDU` | 空 PDU |
+| `RESULT_ERROR_NO_SERVICE` | 无网络服务 |
+| `RESULT_ERROR_LIMIT_EXCEEDED` | 超出速率限制 |
+| `RESULT_ERROR_SHORT_CODE_NOT_ALLOWED` | 付费短信被阻止 |
+| `RESULT_ERROR_SHORT_CODE_NEVER_ALLOWED` | 付费短信永久被阻止 |
 
 ---
+## 36.5 IMS（IP Multimedia Subsystem）
 
-## 36.5 IMS (IP Multimedia Subsystem)
+### 36.5.1 IMS 架构概览
 
-### 36.5.1 IMS Architecture Overview
-
-IMS enables voice (VoLTE), video, and messaging over IP networks rather than
-traditional circuit-switched paths.  Android's IMS architecture has three
-layers:
+IMS 使语音（VoLTE）、视频和消息能够通过 IP 网络而非传统的电路交换路径进行传输。Android 的 IMS 架构分为三层：
 
 ```mermaid
 graph TD
@@ -1821,10 +1694,9 @@ graph TD
     ImsS -->|optional| IHAL
 ```
 
-### 36.5.2 ImsResolver -- Finding the Right ImsService
+### 36.5.2 ImsResolver——查找正确的 ImsService
 
-`ImsResolver` discovers and binds to `ImsService` implementations.  It
-prioritises carrier-configured packages over device defaults:
+`ImsResolver` 负责发现并绑定到 `ImsService` 实现。它会优先选择运营商配置的软件包，而非设备默认值：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/ims/ImsResolver.java
@@ -1843,7 +1715,7 @@ public class ImsResolver implements
         ImsServiceController.ImsServiceControllerCallbacks {
 ```
 
-The binding priority:
+绑定优先级：
 
 ```mermaid
 flowchart TD
@@ -1853,23 +1725,22 @@ flowchart TD
     C -->|No| E["No IMS available"]
 ```
 
-### 36.5.3 ImsPhone and ImsPhoneCallTracker
+### 36.5.3 ImsPhone 与 ImsPhoneCallTracker
 
-`ImsPhone` is the phone object that handles IMS calls.  It is created as a
-companion to `GsmCdmaPhone`:
+`ImsPhone` 是处理 IMS 通话的电话对象，作为 `GsmCdmaPhone` 的伴生对象创建：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/imsphone/ImsPhone.java
 package com.android.internal.telephony.imsphone;
 ```
 
-`ImsPhoneCallTracker` manages the actual IMS call lifecycle:
+`ImsPhoneCallTracker` 管理实际的 IMS 通话生命周期：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/imsphone/ImsPhoneCallTracker.java
 ```
 
-The IMS call flow:
+IMS 通话流程：
 
 ```mermaid
 sequenceDiagram
@@ -1894,17 +1765,15 @@ sequenceDiagram
     IP-->>Telecom: Connection state ACTIVE
 ```
 
-### 36.5.4 VoLTE (Voice over LTE)
+### 36.5.4 VoLTE（Voice over LTE）
 
-VoLTE routes voice calls over the LTE data path using SIP/RTP rather than
-circuit-switched fallback (CSFB).  The key components:
+VoLTE 通过 SIP/RTP 在 LTE 数据通道上路由语音通话，而非使用电路交换回落（CSFB）。关键组件包括：
 
-1. **MmTelFeature** -- the vendor's implementation of multimedia telephony
-   features (voice, video, SMS over IMS).
-2. **ImsCall** -- represents an active IMS session with SIP state.
-3. **ImsCallProfile** -- call attributes (audio codec, video state, etc.).
+1. **MmTelFeature**——供应商对多媒体电话功能（IMS 上的语音、视频、短信）的实现。
+2. **ImsCall**——表示带有 SIP 状态的活跃 IMS 会话。
+3. **ImsCallProfile**——通话属性（音频编解码器、视频状态等）。
 
-The `MmTelFeature` capability flags control what services are available:
+`MmTelFeature` 的能力标志控制哪些服务可用：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/CommandsInterface.java
@@ -1913,11 +1782,9 @@ int IMS_MMTEL_CAPABILITY_VIDEO = 1 << 1;
 int IMS_MMTEL_CAPABILITY_SMS   = 1 << 2;
 ```
 
-### 36.5.5 VoWiFi (Wi-Fi Calling)
+### 36.5.5 VoWiFi（Wi-Fi 通话）
 
-Wi-Fi calling uses the same IMS infrastructure but routes SIP/RTP traffic
-over Wi-Fi instead of LTE.  The key enabler is the `ImsRegistrationImplBase`
-registration technology:
+Wi-Fi 通话使用相同的 IMS 基础设施，但通过 Wi-Fi 而非 LTE 路由 SIP/RTP 流量。关键的启用因素是 `ImsRegistrationImplBase` 注册技术：
 
 ```java
 // android.telephony.ims.stub.ImsRegistrationImplBase
@@ -1927,12 +1794,11 @@ public static final int REGISTRATION_TECH_CROSS_SIM = 2;
 public static final int REGISTRATION_TECH_NR    = 3;
 ```
 
-When registered over IWLAN (IP Wireless Access Network), the device can
-make and receive calls through Wi-Fi.
+当通过 IWLAN（IP 无线接入网络）注册时，设备可以通过 Wi-Fi 拨打和接听电话。
 
 ### 36.5.6 IRadioIms HAL
 
-The IMS radio HAL provides modem-level IMS support:
+IMS 无线 HAL 提供调制解调器级别的 IMS 支持：
 
 ```
 // hardware/interfaces/radio/aidl/android/hardware/radio/ims/IRadioIms.aidl
@@ -1942,28 +1808,26 @@ oneway interface IRadioIms {
     void updateImsRegistrationInfo(int serial, in ImsRegistration imsRegistration);
 ```
 
-Key IMS HAL operations:
+关键的 IMS HAL 操作：
 
-| Method | Purpose |
+| 方法 | 用途 |
 |--------|---------|
-| `setSrvccCallInfo` | Provide SRVCC call info to radio |
-| `updateImsRegistrationInfo` | Inform modem of IMS registration state |
-| `startImsTraffic` | Notify modem of upcoming IMS traffic type |
-| `stopImsTraffic` | Notify modem IMS traffic has ended |
-| `triggerEpsFallback` | Request EPS fallback from NR |
+| `setSrvccCallInfo` | 向无线层提供 SRVCC 通话信息 |
+| `updateImsRegistrationInfo` | 告知调制解调器 IMS 注册状态 |
+| `startImsTraffic` | 通知调制解调器即将开始的 IMS 流量类型 |
+| `stopImsTraffic` | 通知调制解调器 IMS 流量已结束 |
+| `triggerEpsFallback` | 请求从 NR 进行 EPS 回落 |
 
-The IMS traffic types indicate priority to the modem for RF resource allocation
-in DSDS scenarios:
+IMS 流量类型用于在 DSDS 场景中向调制解调器指示 RF 资源分配的优先级：
 
 ```
 // hardware/interfaces/radio/aidl/android/hardware/radio/ims/ImsTrafficType.aidl
 // Priority: EMERGENCY > EMERGENCY_SMS > VOICE > VIDEO > SMS > REGISTRATION > Ut/XCAP
 ```
 
-### 36.5.7 SRVCC (Single Radio Voice Call Continuity)
+### 36.5.7 SRVCC（单无线语音通话连续性）
 
-SRVCC handles the handover of an active IMS voice call from LTE/NR to a legacy
-circuit-switched network (2G/3G) when the device moves out of VoLTE coverage:
+当设备移出 VoLTE 覆盖范围时，SRVCC 负责将活跃的 IMS 语音通话从 LTE/NR 切换至传统的电路交换网络（2G/3G）：
 
 ```mermaid
 sequenceDiagram
@@ -1984,9 +1848,9 @@ sequenceDiagram
     Note over Call: Call continues on 2G/3G
 ```
 
-### 36.5.8 Video Calling (ViLTE)
+### 36.5.8 视频通话（ViLTE）
 
-Video calling over LTE extends VoLTE with bidirectional video streams:
+LTE 上的视频通话通过双向视频流扩展了 VoLTE：
 
 ```java
 // android.telecom.VideoProfile
@@ -1999,25 +1863,24 @@ public class VideoProfile implements Parcelable {
 }
 ```
 
-The `ImsCallProfile` carries video state information, and `ImsPhoneCallTracker`
-manages the video stream lifecycle.
+`ImsCallProfile` 携带视频状态信息，`ImsPhoneCallTracker` 管理视频流的生命周期。
 
-### 36.5.9 ImsServiceController -- Managing the Binding
+### 36.5.9 ImsServiceController——管理绑定
 
-`ImsServiceController` manages the lifecycle of the bound ImsService:
+`ImsServiceController` 管理已绑定的 `ImsService` 的生命周期：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/ims/ImsServiceController.java
 ```
 
-It handles:
+它处理以下事项：
 
-- Binding and unbinding to the ImsService
-- Feature creation (`createMmTelFeature()`, `createRcsFeature()`)
-- Feature removal on unbind
-- Crash recovery (rebinding after unexpected death)
+- 绑定与解绑 ImsService
+- 功能创建（`createMmTelFeature()`、`createRcsFeature()`）
+- 解绑时的功能移除
+- 崩溃恢复（意外死亡后重新绑定）
 
-The ImsServiceController maintains a state machine for each feature:
+ImsServiceController 为每个功能维护一个状态机：
 
 ```mermaid
 stateDiagram-v2
@@ -2029,44 +1892,42 @@ stateDiagram-v2
     NOT_AVAILABLE --> INITIALIZING : rebind after crash
 ```
 
-### 36.5.10 RCS (Rich Communication Services)
+### 36.5.10 RCS（Rich Communication Services）
 
-RCS is handled through the `RcsFeature` of the ImsService.  The Android
-framework provides:
+RCS 通过 ImsService 的 `RcsFeature` 进行处理。Android 框架提供以下内容：
 
-- `ImsRcsController` -- manages RCS features from the phone process
-- `RcsFeature` -- the vendor's RCS implementation
-- UCE (User Capability Exchange) -- for sharing capabilities between users
-- RCS provisioning -- auto-configuration support
+- `ImsRcsController`——管理电话进程中的 RCS 功能
+- `RcsFeature`——供应商的 RCS 实现
+- UCE（用户能力交换）——用于在用户之间共享能力
+- RCS 配置——自动配置支持
 
 ```java
 // packages/services/Telephony/src/com/android/phone/ImsRcsController.java
 // packages/services/Telephony/src/com/android/phone/RcsProvisioningMonitor.java
 ```
 
-The `TelephonyRcsService` integrates RCS into the telephony framework:
+`TelephonyRcsService` 将 RCS 集成到电话框架中：
 
 ```java
 // packages/services/Telephony/src/com/android/services/telephony/rcs/TelephonyRcsService.java
 ```
 
-### 36.5.11 IMS Provisioning
+### 36.5.11 IMS 配置
 
-IMS features often require provisioning from the carrier before they can be
-used.  The provisioning state is managed by `ImsProvisioningController`:
+IMS 功能通常需要先由运营商进行配置（Provisioning）才能使用。配置状态由 `ImsProvisioningController` 管理：
 
 ```java
 // packages/services/Telephony/src/com/android/phone/ImsProvisioningController.java
 // packages/services/Telephony/src/com/android/phone/ImsProvisioningLoader.java
 ```
 
-Provisioning can be delivered through:
+配置可以通过以下方式提供：
 
-- **Carrier config** -- static provisioning in carrier configuration
-- **XML auto-configuration** -- downloaded from a carrier server
-- **Device management** -- provisioned via OMA-DM or similar
+- **运营商配置（Carrier config）**——运营商配置中的静态配置
+- **XML 自动配置**——从运营商服务器下载
+- **设备管理（Device management）**——通过 OMA-DM 或类似方式进行配置
 
-The `ProvisioningManager` API exposes provisioning status:
+`ProvisioningManager` API 公开配置状态：
 
 ```java
 // android.telephony.ims.ProvisioningManager
@@ -2078,9 +1939,9 @@ public class ProvisioningManager {
 }
 ```
 
-### 36.5.12 IMS Enablement and Registration Flow
+### 36.5.12 IMS 启用与注册流程
 
-The complete IMS enablement flow involves multiple components:
+完整的 IMS 启用流程涉及多个组件：
 
 ```mermaid
 flowchart TD
@@ -2099,7 +1960,7 @@ flowchart TD
     F -->|No| N["IMS disabled"]
 ```
 
-Related files:
+相关文件：
 
 ```
 frameworks/opt/telephony/src/java/com/android/internal/telephony/ims/ImsEnablementTracker.java
@@ -2108,14 +1969,11 @@ frameworks/opt/telephony/src/java/com/android/internal/telephony/imsphone/ImsReg
 ```
 
 ---
+## 36.6 运营商配置（Carrier Configuration）
 
-## 36.6 Carrier Configuration
+### 36.6.1 CarrierConfigManager（运营商配置管理器）
 
-### 36.6.1 CarrierConfigManager
-
-`CarrierConfigManager` provides per-carrier configuration overrides that
-control the behaviour of the telephony stack.  This is how carriers customise
-Android telephony without modifying the platform code:
+`CarrierConfigManager` 提供按运营商定制的配置覆盖项，用于控制电话协议栈的行为。运营商通过这种方式定制 Android 电话功能，而无需修改平台代码：
 
 ```java
 // frameworks/base/telephony/java/android/telephony/CarrierConfigManager.java
@@ -2124,17 +1982,13 @@ Android telephony without modifying the platform code:
 public class CarrierConfigManager {
 ```
 
-Configuration values are delivered as `PersistableBundle` objects containing
-key-value pairs.  The framework ships a comprehensive set of default values,
-and carriers override them through:
+配置值以包含键值对的 `PersistableBundle` 对象形式下发。框架附带了一套全面的默认值，运营商可通过以下方式覆盖：
 
-1. **Static XML overlay** -- `carrier_config.xml` files in the build.
-2. **CarrierService** -- a carrier-privileged app that dynamically provides
-   configuration.
-3. **CarrierConfigLoader** -- the system component that loads and caches
-   configurations.
+1. **静态 XML 叠加层（Static XML overlay）**——构建中的 `carrier_config.xml` 文件。
+2. **CarrierService（运营商服务）**——一个具有运营商权限的应用，可动态提供配置。
+3. **CarrierConfigLoader（运营商配置加载器）**——负责加载和缓存配置的系统组件。
 
-### 36.6.2 Configuration Loading Flow
+### 36.6.2 配置加载流程（Configuration Loading Flow）
 
 ```mermaid
 sequenceDiagram
@@ -2154,53 +2008,52 @@ sequenceDiagram
     Note over CCM: Apps can now query<br/>getConfigForSubId()
 ```
 
-### 36.6.3 Key Configuration Categories
+### 36.6.3 关键配置类别（Key Configuration Categories）
 
-The `CarrierConfigManager` defines hundreds of configuration keys.  Here are
-the major categories:
+`CarrierConfigManager` 定义了数百个配置键。以下是主要类别：
 
-**Voice and Calling**:
+**语音与通话（Voice and Calling）**：
 
-- `KEY_CARRIER_VOLTE_AVAILABLE_BOOL` -- enable VoLTE
-- `KEY_CARRIER_WFC_IMS_AVAILABLE_BOOL` -- enable Wi-Fi Calling
-- `KEY_CARRIER_SUPPORTS_SS_OVER_UT_BOOL` -- Supplementary Services over UT interface
-- `KEY_ADDITIONAL_CALL_SETTING_BOOL` -- show additional call settings
-- `KEY_SUPPORT_CONFERENCE_CALL_BOOL` -- conference call support
+- `KEY_CARRIER_VOLTE_AVAILABLE_BOOL` —— 启用 VoLTE
+- `KEY_CARRIER_WFC_IMS_AVAILABLE_BOOL` —— 启用 Wi-Fi 通话
+- `KEY_CARRIER_SUPPORTS_SS_OVER_UT_BOOL` —— 通过 UT 接口的补充业务（Supplementary Services over UT）
+- `KEY_ADDITIONAL_CALL_SETTING_BOOL` —— 显示附加通话设置
+- `KEY_SUPPORT_CONFERENCE_CALL_BOOL` —— 支持会议电话
 
-**Data**:
+**数据（Data）**：
 
-- `KEY_DATA_SWITCH_VALIDATION_TIMEOUT_LONG` -- DDS switch timeout
-- `KEY_CARRIER_METERED_APN_TYPES_STRINGS` -- metered APN types
-- `KEY_CARRIER_NR_AVAILABILITIES_INT_ARRAY` -- NR SA/NSA config
-- `KEY_BANDWIDTH_STRING_ARRAY` -- expected bandwidths per RAT
+- `KEY_DATA_SWITCH_VALIDATION_TIMEOUT_LONG` —— DDS 切换超时
+- `KEY_CARRIER_METERED_APN_TYPES_STRINGS` —— 计费 APN 类型
+- `KEY_CARRIER_NR_AVAILABILITIES_INT_ARRAY` —— NR SA/NSA 配置
+- `KEY_BANDWIDTH_STRING_ARRAY` —— 每种 RAT 的预期带宽
 
-**SMS/MMS**:
+**短信/彩信（SMS/MMS）**：
 
-- `KEY_MMS_USER_AGENT_STRING` -- MMS HTTP user agent
+- `KEY_MMS_USER_AGENT_STRING` —— MMS HTTP 用户代理
 - `KEY_SMS_REQUIRES_DESTINATION_NUMBER_CONVERSION_BOOL`
-- `KEY_MMS_MAX_MESSAGE_SIZE_INT` -- max MMS size
+- `KEY_MMS_MAX_MESSAGE_SIZE_INT` —— MMS 最大大小
 
-**IMS**:
+**IMS（IMS）**：
 
-- `KEY_IMS_CONFERENCE_SIZE_LIMIT_INT` -- max conference size
-- `KEY_CARRIER_IMS_PACKAGE_OVERRIDE_STRING` -- custom IMS package
-- `KEY_CARRIER_RCS_PROVISIONING_REQUIRED_BOOL` -- RCS provisioning
+- `KEY_IMS_CONFERENCE_SIZE_LIMIT_INT` —— 最大会议规模
+- `KEY_CARRIER_IMS_PACKAGE_OVERRIDE_STRING` —— 自定义 IMS 包
+- `KEY_CARRIER_RCS_PROVISIONING_REQUIRED_BOOL` —— RCS 配置
 
-**Network**:
+**网络（Network）**：
 
-- `KEY_PREFERRED_NETWORK_TYPE_BOOL` -- preferred RAT
-- `KEY_HIDE_ENHANCED_4G_LTE_BOOL` -- UI toggle visibility
-- `KEY_CARRIER_NR_AVAILABILITIES_INT_ARRAY` -- 5G NR config
+- `KEY_PREFERRED_NETWORK_TYPE_BOOL` —— 首选 RAT
+- `KEY_HIDE_ENHANCED_4G_LTE_BOOL` —— UI 开关可见性
+- `KEY_CARRIER_NR_AVAILABILITIES_INT_ARRAY` —— 5G NR 配置
 
-### 36.6.4 CarrierConfigLoader
+### 36.6.4 CarrierConfigLoader（运营商配置加载器）
 
-`CarrierConfigLoader` in the phone process manages the loading lifecycle:
+电话进程中的 `CarrierConfigLoader` 管理加载生命周期：
 
 ```java
 // packages/services/Telephony/src/com/android/phone/CarrierConfigLoader.java
 ```
 
-It implements a multi-tier configuration system:
+它实现了一个多层配置系统：
 
 ```mermaid
 graph TD
@@ -2214,12 +2067,11 @@ graph TD
     style D fill:#f3e5f5
 ```
 
-Each higher tier overrides values from the lower tier.  The final merged
-`PersistableBundle` is cached and served to callers.
+每个更高层覆盖较低层的值。最终的合并 `PersistableBundle` 会被缓存并提供给调用方。
 
-### 36.6.5 Listening for Configuration Changes
+### 36.6.5 监听配置变更（Listening for Configuration Changes）
 
-Applications and framework components listen for carrier config changes:
+应用和框架组件监听运营商配置变更：
 
 ```java
 // Broadcast intent
@@ -2230,21 +2082,18 @@ CarrierConfigManager.EXTRA_SLOT_INDEX
 CarrierConfigManager.EXTRA_SUBSCRIPTION_INDEX
 ```
 
-Within the telephony framework, many components register for this broadcast:
+在电话框架内，许多组件注册此广播：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/Phone.java
 protected static final int EVENT_CARRIER_CONFIG_CHANGED = 43;
 ```
 
-When carrier config changes (e.g., after a SIM swap), the entire telephony
-stack re-evaluates its configuration: data APNs are reloaded, IMS settings
-are re-checked, and network preferences are updated.
+当运营商配置发生变更时（例如，SIM 卡交换后），整个电话协议栈会重新评估其配置：数据 APN 被重新加载，IMS 设置被重新检查，网络偏好被更新。
 
-### 36.6.6 Configuration Reload Sequence
+### 36.6.6 配置重新加载序列（Configuration Reload Sequence）
 
-When a carrier config change is detected (SIM swap, OTA update, carrier app
-push), the entire telephony stack reacts:
+当检测到运营商配置变更（SIM 卡交换、OTA 更新、运营商应用推送）时，整个电话协议栈会做出反应：
 
 ```mermaid
 sequenceDiagram
@@ -2267,14 +2116,11 @@ sequenceDiagram
     IMS->>IMS: Rebind to correct ImsService if carrier changed
 ```
 
-This cascade ensures that every component picks up the new carrier-specific
-behaviour.
+这种级联更新确保每个组件都能获取新的运营商特定行为。
 
-### 36.6.7 Per-SIM Configuration
+### 36.6.7 按 SIM 配置（Per-SIM Configuration）
 
-In multi-SIM devices, carrier configuration is maintained per-subscription.
-The `CarrierConfigManager.getConfigForSubId(int subId)` method returns the
-merged config for a specific SIM:
+在多 SIM 设备中，每个订阅（subscription）维护独立的运营商配置。`CarrierConfigManager.getConfigForSubId(int subId)` 方法返回指定 SIM 的合并配置：
 
 ```java
 // Usage pattern in telephony framework
@@ -2284,12 +2130,11 @@ boolean volteAvailable = config.getBoolean(
         CarrierConfigManager.KEY_CARRIER_VOLTE_AVAILABLE_BOOL, false);
 ```
 
-This pattern is used throughout the telephony stack, with components caching
-the relevant config values and re-reading them on `EVENT_CARRIER_CONFIG_CHANGED`.
+这种模式在电话协议栈中普遍使用，组件会缓存相关配置值，并在 `EVENT_CARRIER_CONFIG_CHANGED` 事件发生时重新读取。
 
-### 36.6.8 Configuration Debugging
+### 36.6.8 配置调试（Configuration Debugging）
 
-The `TelephonyShellCommand` provides a comprehensive carrier config CLI:
+`TelephonyShellCommand` 提供了一个完整的运营商配置命令行接口：
 
 ```bash
 # Get a specific value
@@ -2307,25 +2152,22 @@ adb shell cmd phone cc set-value -s <subId> -s <key> <value>  # string
 adb shell cmd phone cc clear-values -s <subId>
 ```
 
-### 36.6.9 Carrier Privileges
+### 36.6.9 运营商权限（Carrier Privileges）
 
-Not all carrier configuration comes from static files.  Carrier-privileged
-applications can dynamically provide configuration through `CarrierService`.
-Carrier privilege is granted by matching the app's signing certificate
-against certificates stored on the SIM card's UICC Access Rules (ARA-M):
+并非所有运营商配置都来自静态文件。具有运营商权限的应用可以通过 `CarrierService` 动态提供配置。运营商权限通过将应用的签名证书与 SIM 卡 UICC 访问规则（ARA-M）中存储的证书进行匹配来授予：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/CarrierPrivilegesTracker.java
 ```
 
-This allows carrier apps (pre-installed or downloaded) to:
+这使得运营商应用（预装或下载）能够：
 
-- Override carrier configuration
-- Access privileged telephony APIs
-- Send/receive carrier-specific SMS
-- Manage data profiles
+- 覆盖运营商配置
+- 访问有权限的电话 API
+- 发送/接收运营商特定的短信
+- 管理数据配置文件
 
-The privilege check flow:
+权限检查流程：
 
 ```mermaid
 sequenceDiagram
@@ -2346,7 +2188,7 @@ sequenceDiagram
     PIM-->>App: API response
 ```
 
-The carrier privilege status values:
+运营商权限状态值：
 
 ```java
 // frameworks/base/telephony/java/android/telephony/TelephonyManager.java
@@ -2356,10 +2198,9 @@ public static final int CARRIER_PRIVILEGE_STATUS_RULES_NOT_LOADED = -1;
 public static final int CARRIER_PRIVILEGE_STATUS_ERROR_LOADING_RULES = -2;
 ```
 
-### 36.6.10 CarrierService Dynamic Configuration
+### 36.6.10 CarrierService 动态配置（CarrierService Dynamic Configuration）
 
-A carrier-privileged app can implement `CarrierService` to dynamically provide
-configuration:
+具有运营商权限的应用可以实现 `CarrierService` 来动态提供配置：
 
 ```java
 // android.service.carrier.CarrierService
@@ -2369,29 +2210,23 @@ public abstract class CarrierService extends Service {
 }
 ```
 
-When `onLoadConfig()` returns, the `CarrierConfigLoader` merges the result
-with the static defaults and XML overlays, with the dynamic values taking
-highest priority.
+当 `onLoadConfig()` 返回时，`CarrierConfigLoader` 会将结果与静态默认值和 XML 叠加层合并，其中动态值具有最高优先级。
 
-The carrier can also signal network changes to the platform through
-`notifyCarrierNetworkChange()`, which temporarily changes the network icon in
-the status bar to indicate carrier-specific network events.
+运营商还可以通过 `notifyCarrierNetworkChange()` 向平台发送网络变更信号，这会在状态栏中临时更改网络图标以指示运营商特定的网络事件。
 
 ---
+## 36.7 电话状态与通话管理（Phone State and Call Management）
 
-## 36.7 Phone State and Call Management
+### 36.7.1 电信系统与电话系统（Telecom and Telephony）——两个系统
 
-### 36.7.1 Telecom and Telephony -- the Two Systems
+Android 的通话管理分为两个不同的系统：
 
-Android call management is split between two distinct systems:
-
-| System | Package | Role |
+| 系统（System） | 包（Package） | 作用（Role） |
 |--------|---------|------|
-| **Telecom** | `packages/services/Telecomm/` | Call routing, UI binding, audio routing, multi-call management |
-| **Telephony** | `packages/services/Telephony/` | Modem interaction, radio state, SIM, SMS |
+| **电信系统（Telecom）** | `packages/services/Telecomm/` | 呼叫路由、UI 绑定、音频路由、多通话管理 |
+| **电话系统（Telephony）** | `packages/services/Telephony/` | 调制解调器交互、无线状态、SIM、短信 |
 
-Telecom is the higher-level system that manages calls across multiple sources
-(cellular, VoIP, SIP), while Telephony handles the cellular-specific details.
+电信系统（Telecom）是上层系统，负责管理来自多个来源（蜂窝、VoIP、SIP）的通话，而电话系统（Telephony）处理蜂窝特定的细节。
 
 ```mermaid
 graph TD
@@ -2421,9 +2256,9 @@ graph TD
     CM --> CAM
 ```
 
-### 36.7.2 TelecomManager -- the Call Control API
+### 36.7.2 TelecomManager——通话控制 API
 
-`TelecomManager` is the public API for call management.  Key operations:
+`TelecomManager` 是用于通话管理的公共 API。关键操作：
 
 ```java
 // frameworks/base/telecomm/java/android/telecom/TelecomManager.java
@@ -2438,16 +2273,15 @@ public class TelecomManager {
 }
 ```
 
-### 36.7.3 ConnectionService -- the Bridge
+### 36.7.3 ConnectionService——桥梁
 
-`ConnectionService` is the abstract service that Telecom binds to for call
-control.  The telephony implementation is `TelephonyConnectionService`:
+`ConnectionService` 是 Telecom 绑定的抽象服务，用于通话控制。电话实现是 `TelephonyConnectionService`：
 
 ```java
 // packages/services/Telephony/src/com/android/services/telephony/TelephonyConnectionService.java
 ```
 
-It translates Telecom's `Connection` abstraction into telephony `Phone` calls:
+它将 Telecom 的 `Connection` 抽象转换为电话的 `Phone` 调用：
 
 ```mermaid
 sequenceDiagram
@@ -2475,7 +2309,7 @@ sequenceDiagram
 
 ### 36.7.4 IRadioVoice HAL
 
-The voice HAL handles call control at the modem level:
+语音 HAL（IRadioVoice HAL）在调制解调器层面处理通话控制：
 
 ```
 // hardware/interfaces/radio/aidl/android/hardware/radio/voice/IRadioVoice.aidl
@@ -2490,21 +2324,21 @@ oneway interface IRadioVoice {
             in EmergencyCallRouting routing, ...);
 ```
 
-Key voice operations:
+关键语音操作（Key voice operations）：
 
-| Method | AT Command Equivalent | Purpose |
+| 方法（Method） | AT 命令等价物 | 用途（Purpose） |
 |--------|----------------------|---------|
-| `dial` | `ATD` | Initiate a call |
-| `acceptCall` | `ATA` | Answer incoming call |
-| `hangup` | `ATH` | End a specific call |
-| `conference` | `AT+CHLD=3` | Merge calls |
-| `switchWaitingOrHoldingAndActive` | `AT+CHLD=2` | Swap active/held calls |
-| `getCurrentCalls` | `AT+CLCC` | List active calls |
-| `sendDtmf` | `AT+VTS` | Send DTMF tone |
+| `dial` | `ATD` | 发起呼叫 |
+| `acceptCall` | `ATA` | 接听来电 |
+| `hangup` | `ATH` | 结束特定通话 |
+| `conference` | `AT+CHLD=3` | 合并通话（会议） |
+| `switchWaitingOrHoldingAndActive` | `AT+CHLD=2` | 切换激活/保持通话 |
+| `getCurrentCalls` | `AT+CLCC` | 列出当前通话 |
+| `sendDtmf` | `AT+VTS` | 发送 DTMF 音 |
 
-### 36.7.5 Call State Machine
+### 36.7.5 通话状态机（Call State Machine）
 
-A telephony call goes through several states:
+电话通话经历多个状态：
 
 ```mermaid
 stateDiagram-v2
@@ -2523,39 +2357,35 @@ stateDiagram-v2
     DIALING --> DISCONNECTED : Call fails
 ```
 
-The `GsmCdmaCallTracker` and `ImsPhoneCallTracker` maintain this state for
-circuit-switched and IMS calls respectively:
+`GsmCdmaCallTracker` 和 `ImsPhoneCallTracker` 分别维护电路交换和 IMS 通话的状态：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/GsmCdmaCallTracker.java
 ```
 
-### 36.7.6 Emergency Calls
+### 36.7.6 紧急呼叫（Emergency Calls）
 
-Emergency calls receive special treatment throughout the stack:
+紧急呼叫在整个栈中得到特殊处理：
 
-1. **EmergencyNumberTracker** maintains the emergency number database
-   (compiled from multiple sources: modem, SIM, carrier config, database):
+1. **EmergencyNumberTracker** 维护紧急号码数据库（从多个来源编译而来：调制解调器、SIM、运营商配置、数据库）：
 
     ```java
     // frameworks/opt/telephony/src/java/com/android/internal/telephony/emergency/EmergencyNumberTracker.java
     ```
 
-2. **EmergencyStateTracker** coordinates the emergency call state machine:
+2. **EmergencyStateTracker** 协调紧急呼叫状态机：
 
     ```java
     // frameworks/opt/telephony/src/java/com/android/internal/telephony/emergency/EmergencyStateTracker.java
     ```
 
-3. **Domain Selection** determines whether to route emergency calls over
-   CS (circuit-switched) or IMS:
+3. **域选择（Domain Selection）** 决定是通过 CS（电路交换）还是 IMS 路由紧急呼叫：
 
     ```java
     // frameworks/opt/telephony/src/java/com/android/internal/telephony/domainselection/DomainSelectionResolver.java
     ```
 
-4. The `IRadioVoice.emergencyDial()` HAL method provides enhanced information
-   to the modem:
+4. `IRadioVoice.emergencyDial()` HAL 方法向调制解调器提供增强信息：
 
     ```
     // hardware/interfaces/radio/aidl/android/hardware/radio/voice/IRadioVoice.aidl
@@ -2564,7 +2394,7 @@ Emergency calls receive special treatment throughout the stack:
             in EmergencyCallRouting routing, ...);
     ```
 
-    Emergency call routing options:
+    紧急呼叫路由选项：
 
     ```
     // hardware/interfaces/radio/aidl/android/hardware/radio/voice/EmergencyCallRouting.aidl
@@ -2573,10 +2403,9 @@ Emergency calls receive special treatment throughout the stack:
     // NORMAL -- Try normal routing first, then emergency
     ```
 
-### 36.7.7 InCallService -- the UI Connection
+### 36.7.7 InCallService——UI 连接
 
-The dialer app implements `InCallService` to receive call state updates and
-display the in-call UI:
+拨号器应用实现 `InCallService` 以接收通话状态更新并显示通话中界面：
 
 ```java
 // frameworks/base/telecomm/java/android/telecom/InCallService.java
@@ -2587,14 +2416,11 @@ public abstract class InCallService extends Service {
 }
 ```
 
-The Telecom system binds to the default dialer's `InCallService` and the
-system `InCallService` (for emergency calls and car mode).
+Telecom 系统绑定到默认拨号器的 `InCallService` 和系统 `InCallService`（用于紧急呼叫和汽车模式）。
 
-### 36.7.8 Call Forwarding and Supplementary Services
+### 36.7.8 呼叫转移与补充业务（Call Forwarding and Supplementary Services）
 
-The telephony stack supports GSM/IMS supplementary services (SS) through MMI
-codes.  When a user dials a code like `*21*number#` (activate call forwarding),
-the framework parses it and routes the request:
+电话栈通过 MMI 代码支持 GSM/IMS 补充业务（SS）。当用户拨打像 `*21*number#`（激活呼叫转移）这样的代码时，框架解析并将其路由到请求：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/CommandsInterface.java
@@ -2611,7 +2437,7 @@ static final int CF_REASON_ALL              = 4;
 static final int CF_REASON_ALL_CONDITIONAL  = 5;
 ```
 
-The call forward flow:
+呼叫转移流程：
 
 ```mermaid
 sequenceDiagram
@@ -2633,7 +2459,7 @@ sequenceDiagram
     Phone-->>User: MMI complete notification
 ```
 
-Call barring uses facility codes:
+呼叫限制（Call barring）使用设施代码（facility codes）：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/CommandsInterface.java
@@ -2649,10 +2475,9 @@ static final String CB_FACILITY_BA_SIM       = "SC";  // SIM PIN lock
 static final String CB_FACILITY_BA_FD        = "FD";  // Fixed Dialing
 ```
 
-### 36.7.9 USSD (Unstructured Supplementary Service Data)
+### 36.7.9 USSD（非结构化补充业务数据）
 
-USSD allows interactive communication with the network for services like
-balance inquiry, prepaid recharge, etc.:
+USSD 允许与网络进行交互式通信，用于余额查询、预付费充值等服务：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/CommandsInterface.java
@@ -2661,13 +2486,11 @@ static final int USSD_MODE_REQUEST       = 1;  // Further user action needed
 static final int USSD_MODE_NW_RELEASE    = 2;  // Network terminated session
 ```
 
-The flow: user dials a USSD code (e.g., `*123#`) -> GsmCdmaPhone sends
-`sendUssd()` through RIL -> IRadioVoice.sendUssd() -> modem sends to network
--> response arrives as unsolicited indication -> displayed to user.
+流程：用户拨打 USSD 代码（如 `*123#`）-> GsmCdmaPhone 通过 RIL 发送 `sendUssd()` -> IRadioVoice.sendUssd() -> 调制解调器发送到网络 -> 响应作为非请求指示（unsolicited indication）到达 -> 显示给用户。
 
-### 36.7.10 DTMF Tones
+### 36.7.10 DTMF 音
 
-During an active call, DTMF (Dual-Tone Multi-Frequency) tones are sent through:
+在通话进行中，DTMF（双音多频）音通过以下方式发送：
 
 ```
 // hardware/interfaces/radio/aidl/android/hardware/radio/voice/IRadioVoice.aidl
@@ -2676,25 +2499,22 @@ void startDtmf(in int serial, in String s);
 void stopDtmf(in int serial);
 ```
 
-`sendDtmf()` sends a single brief tone, while `startDtmf()`/`stopDtmf()`
-allow the user to hold a key for a longer tone.
+`sendDtmf()` 发送一个短暂的音，而 `startDtmf()`/`stopDtmf()` 允许用户按住键以产生更长的音。
 
-### 36.7.11 PhoneAccount and Call Routing
+### 36.7.11 PhoneAccount 与呼叫路由（Call Routing）
 
-A `PhoneAccount` represents a source of phone calls.  In a multi-SIM device,
-there is one PhoneAccount per SIM:
+`PhoneAccount` 代表通话的来源。在多 SIM 设备上，每个 SIM 对应一个 PhoneAccount：
 
 ```java
 // frameworks/base/telecomm/java/android/telecom/PhoneAccount.java
 ```
 
-Telecom uses PhoneAccounts to route outgoing calls to the correct SIM / call
-provider.  The `CallsManager` in the Telecom service evaluates:
+Telecom 使用 PhoneAccount 将拨出通话路由到正确的 SIM/通话提供商。Telecom 服务中的 `CallsManager` 评估：
 
-1. User's default outgoing account preference.
-2. Call-specific account (if specified by the caller).
-3. Emergency call routing rules.
-4. Available network state per SIM.
+1. 用户的默认拨出账户偏好。
+2. 特定通话的账户（如果由呼叫者指定）。
+3. 紧急呼叫路由规则。
+4. 每个 SIM 的可用网络状态。
 
 ```mermaid
 flowchart TD
@@ -2708,61 +2528,24 @@ flowchart TD
     F --> G
 ```
 
-### 36.7.12 Integrated VoIP Call Logs
+### 36.7.12 集成 VoIP 通话记录（Integrated VoIP Call Logs）
 
-Until Android 17 the system call log was effectively a cellular log. A VoIP app
-managing its own calls through Telecom (a self-managed `ConnectionService` or
-the `CallControl` API) had to keep its own in-app history; its calls did not
-appear in the system dialer's recents alongside cellular calls. Android 17 adds
-*integrated call logs* so a VoIP call can be written into the shared
-`CallLog.Calls` provider and shown by the system dialer, with a user opt-out and
-a per-call avatar. The work is gated by two aconfig flags that live in different
-git projects and packages: the stage-1 flag `integrated_call_logs`
-(`packages/services/Telecomm/flags/telecom_integrated_call_log.aconfig`, package
-`com.android.server.telecom.flags`) and the stage-2 flag
-`integrated_call_logs_stage2` (`packages/modules/Telephony/telecom/flags/26Q2_migration_flags.aconfig`,
-package `android.telecom.flags`).
+在 Android 17 之前，系统通话记录实际上是蜂窝通话记录。一个通过 Telecom 管理自己通话的 VoIP 应用（自管理的 `ConnectionService` 或 `CallControl` API）必须在应用内部维护自己的历史记录；其通话不会与蜂窝通话一起出现在系统拨号器的最近记录中。Android 17 增加了*集成通话记录（integrated call logs）*，使得 VoIP 通话可以写入共享的 `CallLog.Calls` 提供程序并由系统拨号器显示，同时提供用户选择退出和每个通话的头像功能。该工作由两个位于不同 Git 项目和包中的 aconfig 标志控制：阶段 1 标志 `integrated_call_logs`（路径 `packages/services/Telecomm/flags/telecom_integrated_call_log.aconfig`，包 `com.android.server.telecom.flags`）和阶段 2 标志 `integrated_call_logs_stage2`（路径 `packages/modules/Telephony/telecom/flags/26Q2_migration_flags.aconfig`，包 `android.telecom.flags`）。
 
-A VoIP app opts a call in or out at call-creation time through `CallAttributes`
-(`frameworks/base/telecomm/framework/java/android/telecom/CallAttributes.java`).
-The builder gains:
+VoIP 应用在创建通话时通过 `CallAttributes`（路径 `frameworks/base/telecomm/framework/java/android/telecom/CallAttributes.java`）选择将通话纳入记录或排除。构建器新增：
 
-- `setLogExcluded(boolean)` (flag `FLAG_INTEGRATED_CALL_LOGS`) -- exclude this
-  call from the system log entirely.
-- `setIsGroupCall(boolean)` and a new call type `CallAttributes.MESSAGING`
-  (flag `FLAG_INTEGRATED_CALL_LOGS_STAGE2`) -- mark group/conference calls and
-  callback-style messaging calls.
-- `setContactUri(Uri)` (flag `FLAG_INTEGRATED_CALL_LOGS_STAGE2`) -- a URI into
-  the app's VoIP contact directory or a CP2 contact, which is how the dialer
-  resolves the participant's display name and avatar image for the log entry.
+- `setLogExcluded(boolean)`（标志 `FLAG_INTEGRATED_CALL_LOGS`）——将此通话完全排除在系统记录之外。
+- `setIsGroupCall(boolean)` 和新的通话类型 `CallAttributes.MESSAGING`（标志 `FLAG_INTEGRATED_CALL_LOGS_STAGE2`）——标记群组/会议通话和回调式消息通话。
+- `setContactUri(Uri)`（标志 `FLAG_INTEGRATED_CALL_LOGS_STAGE2`）——指向应用 VoIP 联系人目录或 CP2 联系人的 URI，拨号器通过它解析记录条目中参与者的显示名称和头像图片。
 
-The call-log contract picks up matching additions in `CallLog.Calls`
-(`frameworks/base/core/java/android/provider/CallLog.java`): a `UUID` column
-keyed to the Telecom call (flag `FLAG_INTEGRATED_CALL_LOGS`), a
-`FEATURES_GROUP_CALL` feature bit, and a separate query surface for VoIP rows so
-older dialers are not disturbed -- `CONTENT_VOIP_URI`, the
-`INCLUDE_VOIP_CALLS_PARAM_KEY` query parameter, and the pre-built
-`CONTENT_URI_WITH_VOIP_CALLS` (the latter two under `FLAG_FILTER_VOIP_CALL_LOGS`).
-A dialer that understands integrated logs queries with VoIP calls included; one
-that does not keeps seeing only cellular rows.
+通话记录合约 `CallLog.Calls`（路径 `frameworks/base/core/java/android/provider/CallLog.java`）新增对应的列：一个映射到 Telecom 通话的 `UUID` 列（标志 `FLAG_INTEGRATED_CALL_LOGS`）、一个 `FEATURES_GROUP_CALL` 功能位，以及一个独立的 VoIP 行查询界面，以免干扰旧拨号器——包括 `CONTENT_VOIP_URI`、`INCLUDE_VOIP_CALLS_PARAM_KEY` 查询参数和预构建的 `CONTENT_URI_WITH_VOIP_CALLS`（后两者在标志 `FLAG_FILTER_VOIP_CALL_LOGS` 下）。能够理解集成记录的拨号器会查询包含 VoIP 通话的结果；不能理解的拨号器则只看到蜂窝行。
 
-The user preference is plumbed through `TelecomManager`
-(`frameworks/base/telecomm/framework/java/android/telecom/TelecomManager.java`).
-`ACTION_CONFIGURE_CALL_LOG_INTEGRATION` launches the settings surface where the
-user enables or disables logging for a VoIP app, and when that choice changes,
-Telecom broadcasts `ACTION_VOIP_CALL_LOG_PREFERENCE` to the affected app with the
-new state in `EXTRA_VOIP_CALL_LOG_PREFERENCE_STATUS`. The app re-reads the
-preference and stops or resumes contributing entries accordingly. All three are
-gated by `FLAG_INTEGRATED_CALL_LOGS_STAGE2`.
+用户偏好通过 `TelecomManager`（路径 `frameworks/base/telecomm/framework/java/android/telecom/TelecomManager.java`）传递。`ACTION_CONFIGURE_CALL_LOG_INTEGRATION` 启动设置界面，用户可在其中启用或禁用某个 VoIP 应用的记录，当选择发生变化时，Telecom 会向受影响的 app 广播 `ACTION_VOIP_CALL_LOG_PREFERENCE`，并将新状态放在 `EXTRA_VOIP_CALL_LOG_PREFERENCE_STATUS` 中。应用重新读取偏好，并相应停止或恢复贡献条目。以上三者均由 `FLAG_INTEGRATED_CALL_LOGS_STAGE2` 管控。
+## 36.8 数据连接（Data Connection）
 
----
+### 36.8.1 数据网络控制器（DataNetworkController）—— 核心模块
 
-## 36.8 Data Connection
-
-### 36.8.1 DataNetworkController -- the Central Module
-
-The data connection management was completely rewritten in Android 13.  The
-central class is `DataNetworkController`:
+数据连接管理在 Android 13 中被完全重写。核心类是 `DataNetworkController`：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/DataNetworkController.java
@@ -2777,7 +2560,7 @@ central class is `DataNetworkController`:
 public class DataNetworkController extends Handler {
 ```
 
-The data subsystem architecture:
+数据子系统架构：
 
 ```mermaid
 graph TD
@@ -2817,28 +2600,28 @@ graph TD
     DN3 --> NA
 ```
 
-Key companion classes in `frameworks/opt/telephony/src/java/com/android/internal/telephony/data/`:
+`frameworks/opt/telephony/src/java/com/android/internal/telephony/data/` 中的主要伴生类：
 
-| Class | File | Responsibility |
+| 类 | 文件 | 职责 |
 |-------|------|----------------|
-| `DataNetworkController` | `DataNetworkController.java` | Central orchestrator (4 575 lines) |
-| `DataNetwork` | `DataNetwork.java` | Individual data bearer, state machine |
-| `DataProfileManager` | `DataProfileManager.java` | APN/data profile management |
-| `DataConfigManager` | `DataConfigManager.java` | Carrier config for data |
-| `DataSettingsManager` | `DataSettingsManager.java` | User data settings |
-| `DataRetryManager` | `DataRetryManager.java` | Retry policies |
-| `DataStallRecoveryManager` | `DataStallRecoveryManager.java` | Stall detection and recovery |
-| `DataServiceManager` | `DataServiceManager.java` | Interface to data services |
-| `AccessNetworksManager` | `AccessNetworksManager.java` | Transport (cellular/IWLAN) selection |
-| `PhoneSwitcher` | `PhoneSwitcher.java` | DDS (Default Data Subscription) switching |
-| `LinkBandwidthEstimator` | `LinkBandwidthEstimator.java` | Bandwidth estimation |
-| `TelephonyNetworkAgent` | `TelephonyNetworkAgent.java` | ConnectivityService agent |
-| `TelephonyNetworkProvider` | `TelephonyNetworkProvider.java` | Network provider |
-| `AutoDataSwitchController` | `AutoDataSwitchController.java` | Automatic DDS switching |
+| `DataNetworkController` | `DataNetworkController.java` | 中央协调器（4,575 行） |
+| `DataNetwork` | `DataNetwork.java` | 单个数据承载通道，状态机 |
+| `DataProfileManager` | `DataProfileManager.java` | APN/数据配置文件管理 |
+| `DataConfigManager` | `DataConfigManager.java` | 数据相关的运营商配置 |
+| `DataSettingsManager` | `DataSettingsManager.java` | 用户数据设置 |
+| `DataRetryManager` | `DataRetryManager.java` | 重试策略 |
+| `DataStallRecoveryManager` | `DataStallRecoveryManager.java` | 数据连接停滞检测与恢复 |
+| `DataServiceManager` | `DataServiceManager.java` | 数据服务接口 |
+| `AccessNetworksManager` | `AccessNetworksManager.java` | 传输方式（蜂窝 / IWLAN）选择 |
+| `PhoneSwitcher` | `PhoneSwitcher.java` | 默认数据订阅（DDS）切换 |
+| `LinkBandwidthEstimator` | `LinkBandwidthEstimator.java` | 带宽估算 |
+| `TelephonyNetworkAgent` | `TelephonyNetworkAgent.java` | ConnectivityService 代理 |
+| `TelephonyNetworkProvider` | `TelephonyNetworkProvider.java` | 网络提供者 |
+| `AutoDataSwitchController` | `AutoDataSwitchController.java` | 自动 DDS 切换 |
 
-### 36.8.2 DataNetworkController Events
+### 36.8.2 数据网络控制器（DataNetworkController）事件
 
-The controller uses a rich event system to drive its state machine:
+控制器使用丰富的事件系统来驱动其状态机：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/DataNetworkController.java
@@ -2861,9 +2644,9 @@ private static final int EVENT_SUBSCRIPTION_PLANS_CHANGED = 22;
 private static final int EVENT_SLICE_CONFIG_CHANGED = 24;
 ```
 
-### 36.8.3 Data Call Setup Flow
+### 36.8.3 数据呼叫建立流程
 
-Setting up a mobile data connection involves multiple components:
+建立移动数据连接涉及多个组件：
 
 ```mermaid
 sequenceDiagram
@@ -2896,7 +2679,7 @@ sequenceDiagram
 
 ### 36.8.4 IRadioData HAL
 
-The data HAL manages PDN (Packet Data Network) connections:
+数据 HAL 管理 PDN（分组数据网络）连接：
 
 ```
 // hardware/interfaces/radio/aidl/android/hardware/radio/data/IRadioData.aidl
@@ -2921,23 +2704,21 @@ oneway interface IRadioData {
     void stopKeepalive(in int serial, in int sessionHandle);
 ```
 
-Key data types defined in `hardware/interfaces/radio/aidl/android/hardware/radio/data/`:
+`hardware/interfaces/radio/aidl/android/hardware/radio/data/` 中定义的关键数据类型：
 
-| Type | Description |
+| 类型 | 描述 |
 |------|-------------|
-| `DataProfileInfo` | APN name, protocol, auth, type |
-| `SetupDataCallResult` | CID, addresses, DNS, MTU, QoS |
-| `DataCallFailCause` | Error codes (e.g., `INSUFFICIENT_RESOURCES`, `MISSING_UNKNOWN_APN`) |
-| `SliceInfo` | 5G network slice parameters |
-| `TrafficDescriptor` | URSP traffic descriptors |
-| `QosSession` | QoS bearer session info |
-| `KeepaliveRequest` | NAT keepalive parameters |
+| `DataProfileInfo` | APN 名称、协议、鉴权、类型 |
+| `SetupDataCallResult` | CID、地址、DNS、MTU、QoS |
+| `DataCallFailCause` | 错误码（例如 `INSUFFICIENT_RESOURCES`、`MISSING_UNKNOWN_APN`） |
+| `SliceInfo` | 5G 网络切片参数 |
+| `TrafficDescriptor` | URSP 流量描述符 |
+| `QosSession` | QoS 承载会话信息 |
+| `KeepaliveRequest` | NAT 保活参数 |
 
-### 36.8.5 APN Management
+### 36.8.5 APN 管理
 
-Access Point Names (APNs) define how the device connects to the carrier's
-packet network.  The `DataProfileManager` loads APNs from the Telephony
-provider database:
+接入点名称（APN）定义了设备如何连接到运营商的包交换网络。`DataProfileManager` 从电话提供者数据库加载 APN：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/DataProfileManager.java
@@ -2950,26 +2731,25 @@ public class DataProfileManager extends Handler {
     private static final int EVENT_APN_DATABASE_CHANGED = 2;
 ```
 
-APNs are stored in the content provider at `content://telephony/carriers` and
-categorized by type:
+APN 存储在内容提供者 `content://telephony/carriers` 中，并按类型分类：
 
-| APN Type | `ApnSetting` Constant | Usage |
+| APN 类型 | `ApnSetting` 常量 | 用途 |
 |----------|----------------------|-------|
-| `default` | `TYPE_DEFAULT` | General internet |
-| `mms` | `TYPE_MMS` | MMS messages |
-| `supl` | `TYPE_SUPL` | GPS assistance |
-| `dun` | `TYPE_DUN` | Tethering |
-| `hipri` | `TYPE_HIPRI` | High-priority |
-| `fota` | `TYPE_FOTA` | Firmware OTA |
-| `ims` | `TYPE_IMS` | IMS/VoLTE |
-| `ia` | `TYPE_IA` | Initial attach |
-| `emergency` | `TYPE_EMERGENCY` | Emergency data |
-| `xcap` | `TYPE_XCAP` | XCAP (call settings over UT) |
-| `enterprise` | `TYPE_ENTERPRISE` | Enterprise slicing |
+| `default` | `TYPE_DEFAULT` | 常规互联网 |
+| `mms` | `TYPE_MMS` | 彩信 |
+| `supl` | `TYPE_SUPL` | GPS 辅助 |
+| `dun` | `TYPE_DUN` | 网络共享 |
+| `hipri` | `TYPE_HIPRI` | 高优先级 |
+| `fota` | `TYPE_FOTA` | 固件 OTA 升级 |
+| `ims` | `TYPE_IMS` | IMS / VoLTE |
+| `ia` | `TYPE_IA` | 初始附着 |
+| `emergency` | `TYPE_EMERGENCY` | 紧急数据 |
+| `xcap` | `TYPE_XCAP` | XCAP（通过 UT 进行呼叫设置） |
+| `enterprise` | `TYPE_ENTERPRISE` | 企业切片 |
 
-### 36.8.6 DataNetwork State Machine
+### 36.8.6 数据网络（DataNetwork）状态机
 
-Each `DataNetwork` object manages its own state machine:
+每个 `DataNetwork` 对象管理自己的状态机：
 
 ```mermaid
 stateDiagram-v2
@@ -2989,39 +2769,37 @@ stateDiagram-v2
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/DataNetwork.java
 ```
 
-The `DataNetwork` creates a `TelephonyNetworkAgent` when connected, which
-registers with `ConnectivityService` to make the network available to apps:
+`DataNetwork` 在连接时创建 `TelephonyNetworkAgent`，该代理向 `ConnectivityService` 注册，使网络可供应用使用：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/TelephonyNetworkAgent.java
 ```
 
-### 36.8.7 Data Evaluation
+### 36.8.7 数据评估
 
-Before setting up a data call, `DataNetworkController` evaluates whether data
-is allowed.  The `DataEvaluation` class checks multiple conditions:
+在建立数据呼叫之前，`DataNetworkController` 会评估是否允许数据连接。`DataEvaluation` 类检查多个条件：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/DataEvaluation.java
 ```
 
-Disallowed reasons include:
+被禁用的原因包括：
 
-| Reason | Description |
+| 原因 | 描述 |
 |--------|-------------|
-| `DATA_DISABLED` | User turned off mobile data |
-| `ROAMING_DISABLED` | Data roaming is off and device is roaming |
-| `NOT_IN_SERVICE` | No network registration |
-| `EMERGENCY_CALL` | Emergency call in progress |
-| `SIM_NOT_READY` | SIM not loaded |
-| `RADIO_POWER_OFF` | Radio is off |
-| `CONCURRENT_VOICE_NOT_ALLOWED` | Voice call blocks data (DSDS) |
-| `DATA_THROTTLED` | Carrier throttling active |
-| `CARRIER_ACTION_DISABLED` | Carrier signaled data off |
+| `DATA_DISABLED` | 用户关闭了移动数据 |
+| `ROAMING_DISABLED` | 数据漫游已关闭且设备处于漫游状态 |
+| `NOT_IN_SERVICE` | 未注册网络 |
+| `EMERGENCY_CALL` | 正在进行紧急呼叫 |
+| `SIM_NOT_READY` | SIM 卡未加载 |
+| `RADIO_POWER_OFF` | 无线功能关闭 |
+| `CONCURRENT_VOICE_NOT_ALLOWED` | 语音通话阻止数据（DSDS） |
+| `DATA_THROTTLED` | 运营商限速生效 |
+| `CARRIER_ACTION_DISABLED` | 运营商信号指示数据关闭 |
 
-### 36.8.8 DataNetworkController Internal State
+### 36.8.8 数据网络控制器（DataNetworkController）内部状态
 
-The controller maintains extensive internal state for decision-making:
+控制器维护大量的内部状态用于决策：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/DataNetworkController.java
@@ -3062,7 +2840,7 @@ private int mSimState = TelephonyManager.SIM_STATE_UNKNOWN;
 private int mDataActivity = TelephonyManager.DATA_ACTIVITY_NONE;
 ```
 
-The controller also tracks IMS state for graceful IMS teardown:
+控制器还跟踪 IMS 状态以实现优雅的 IMS 断开：
 
 ```java
 private final Map<DataNetwork, Runnable> mPendingImsDeregDataNetworks = new ArrayMap<>();
@@ -3070,74 +2848,64 @@ private final SparseIntArray mRegisteredImsFeaturesTransport = new SparseIntArra
 private final SparseArray<String> mImsFeaturePackageName = new SparseArray<>();
 ```
 
-### 36.8.9 Data Settings Manager
+### 36.8.9 数据设置管理器（DataSettingsManager）
 
-`DataSettingsManager` tracks user-visible data settings:
+`DataSettingsManager` 跟踪用户可见的数据设置：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/DataSettingsManager.java
 ```
 
-Settings managed:
+管理的设置项：
+- 移动数据启用/禁用
+- 数据漫游启用/禁用
+- 通话期间的数据（适用于 DSDS）
+- 自动数据切换偏好
 
-- Mobile data enabled/disabled
-- Data roaming enabled/disabled
-- Data during calls (for DSDS)
-- Auto data switch preference
+这些设置持久化在 `Settings.Global` 中，并由 `DataNetworkController` 观察，以触发数据连接的建立/断开。
 
-These settings are persisted in `Settings.Global` and observed by the
-`DataNetworkController` to trigger data connection setup/teardown.
+### 36.8.10 数据重试管理器（DataRetryManager）
 
-### 36.8.10 Data Retry Manager
-
-`DataRetryManager` implements exponential backoff for failed data setup
-attempts:
+`DataRetryManager` 实现了针对失败数据建立尝试的指数退避：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/DataRetryManager.java
 ```
 
-Retry types:
+重试类型：
+- `DataSetupRetryEntry` —— 初始建立失败后重试
+- `DataHandoverRetryEntry` —— 切换失败后重试
 
-- `DataSetupRetryEntry` -- retry after initial setup failure
-- `DataHandoverRetryEntry` -- retry after handover failure
+重试策略可通过 `DataConfigManager` 按运营商配置，允许运营商指定：
+- 初始重试延迟
+- 最大重试次数
+- 退避倍数
+- 最大延迟
+- 哪些失败原因应触发重试
 
-The retry policy is configurable per carrier through `DataConfigManager`,
-allowing carriers to specify:
+### 36.8.11 数据连接停滞恢复（Data Stall Recovery）
 
-- Initial retry delay
-- Maximum retry count
-- Backoff multiplier
-- Maximum delay
-- Which failure causes should trigger retries
-
-### 36.8.11 Data Stall Recovery
-
-`DataStallRecoveryManager` detects and recovers from situations where a data
-connection exists but traffic is not flowing:
+`DataStallRecoveryManager` 检测并恢复数据连接存在但流量不通的情况：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/DataStallRecoveryManager.java
 ```
 
-Recovery actions escalate:
+恢复措施依次升级：
+1. **获取数据呼叫列表** —— 验证调制解调器状态
+2. **清理数据连接** —— 断开并重新连接
+3. **重置无线功能** —— 切换飞行模式
+4. **重启调制解调器** —— 请求调制解调器重启
 
-1. **Get data call list** -- verify modem state
-2. **Cleanup data connection** -- tear down and reconnect
-3. **Reset radio** -- toggle airplane mode
-4. **Restart modem** -- request modem reboot
+### 36.8.12 传输方式选择：蜂窝网络与 IWLAN
 
-### 36.8.12 Transport Selection: Cellular vs IWLAN
-
-The `AccessNetworksManager` decides whether data should flow over cellular
-(WWAN) or IWLAN (Wi-Fi offload):
+`AccessNetworksManager` 决定数据应通过蜂窝网络（WWAN）还是 IWLAN（Wi-Fi 分流）传输：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/AccessNetworksManager.java
 ```
 
-When a handover between transports is needed (e.g., moving from Wi-Fi to
-cellular for IMS data), the `DataNetwork` performs a seamless handover:
+当需要在不同传输方式之间进行切换时（例如，IMS 数据从 Wi-Fi 迁移到蜂窝网络），`DataNetwork` 会执行无缝切换：
 
 ```mermaid
 sequenceDiagram
@@ -3156,10 +2924,9 @@ sequenceDiagram
     Note over DN: Seamless handover complete
 ```
 
-### 36.8.13 Keepalive Support
+### 36.8.13 保活（Keepalive）支持
 
-The data stack supports NAT (Network Address Translation) keepalive to prevent
-data connections from being dropped by intermediate network equipment:
+数据栈支持 NAT（网络地址转换）保活，以防止数据连接被中间网络设备中断：
 
 ```
 // hardware/interfaces/radio/aidl/android/hardware/radio/data/IRadioData.aidl
@@ -3167,25 +2934,23 @@ void startKeepalive(in int serial, in KeepaliveRequest keepalive);
 void stopKeepalive(in int serial, in int sessionHandle);
 ```
 
-The `KeepaliveTracker` in the framework manages active keepalive sessions:
+框架中的 `KeepaliveTracker` 管理活跃的保活会话：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/KeepaliveTracker.java
 ```
 
-Keepalive packets are typically UDP or TCP packets sent at regular intervals
-to maintain NAT mappings, which is particularly important for VoWiFi
-connections behind NAT.
+保活数据包通常是以固定间隔发送的 UDP 或 TCP 数据包，以保持 NAT 映射，这对于 NAT 后面的 VoWiFi 连接尤其重要。
 
-### 36.8.14 QoS (Quality of Service)
+### 36.8.14 服务质量（QoS）
 
-The data stack supports QoS bearers for differentiated service:
+数据栈支持用于差异化服务的 QoS 承载：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/QosCallbackTracker.java
 ```
 
-QoS information flows from the modem through the HAL:
+QoS 信息从调制解调器通过 HAL 传递：
 
 ```
 // hardware/interfaces/radio/aidl/android/hardware/radio/data/QosSession.aidl
@@ -3194,87 +2959,76 @@ QoS information flows from the modem through the HAL:
 // hardware/interfaces/radio/aidl/android/hardware/radio/data/NrQos.aidl
 ```
 
-QoS sessions are associated with specific data flows, allowing the modem to
-provide differentiated treatment for voice vs. data vs. video traffic.
+QoS 会话与特定数据流关联，允许调制解调器为语音、数据、视频流量提供不同的处理。
 
-### 36.8.15 Auto Data Switch
+### 36.8.15 自动数据切换（Auto Data Switch）
 
-The `AutoDataSwitchController` automatically switches the DDS (Default Data
-Subscription) to a SIM with better connectivity:
+`AutoDataSwitchController` 自动将默认数据订阅（DDS）切换到连接性更好的 SIM 卡：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/AutoDataSwitchController.java
 ```
 
-Criteria for automatic switching include:
+自动切换的标准包括：
+- SIM 卡之间的信号强度比较
+- 网络类型（优先选择 5G 而非 4G）
+- 数据连接停滞检测
+- 用户原始偏好（用于回退）
 
-- Signal strength comparison between SIMs
-- Network type (prefer 5G over 4G)
-- Data stall detection
-- User's original preference (for reverting)
+### 36.8.16 数据指标与分析
 
-### 36.8.16 Data Metrics and Analytics
-
-The telephony stack collects extensive metrics about data connections:
+电话栈收集关于数据连接的广泛指标：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/metrics/MetricsCollector.java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/analytics/TelephonyAnalytics.java
 ```
 
-Metrics include:
+指标包括：
+- 数据呼叫建立时间及成功率
+- 切换成功/失败率
+- 数据停滞频率
+- QoS 承载创建/断开次数
+- 每种无线接入技术（RAT）的数据用量
 
-- Data call setup time and success rate
-- Handover success/failure rates
-- Data stall frequency
-- QoS bearer creation/teardown counts
-- Per-RAT data usage
+这些数据通过 `TelephonyStatsLog` 原子报告，用于服务端分析。
 
-These are reported through `TelephonyStatsLog` atoms for server-side analysis.
+### 36.8.17 数据配置管理器（DataConfigManager）
 
-### 36.8.17 Data Config Manager
-
-`DataConfigManager` loads data-specific carrier configuration and provides
-it to the rest of the data stack:
+`DataConfigManager` 加载数据相关的运营商配置，并将其提供给数据栈的其他部分：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/DataConfigManager.java
 ```
 
-Key configuration items it manages:
+它管理的关键配置项：
+- 重试策略（初始延迟、最大次数、退避）
+- 计费/非计费 APN 类型
+- 每种 RAT 的带宽估算
+- 切换策略
+- 数据停滞恢复步骤
+- 网络类型约束
 
-- Retry policies (initial delay, max count, backoff)
-- Metered/unmetered APN types
-- Bandwidth estimates per RAT
-- Handover policies
-- Data stall recovery steps
-- Network type constraints
+当运营商配置变更时，`DataConfigManager` 会广播给所有回调，导致 `DataNetworkController`、`DataRetryManager`、`DataStallRecoveryManager` 等组件重新加载其配置。
 
-When carrier config changes, `DataConfigManager` broadcasts to all its
-callbacks, causing `DataNetworkController`, `DataRetryManager`,
-`DataStallRecoveryManager`, and others to reload their configuration.
+### 36.8.18 链路带宽估算器（Link Bandwidth Estimator）
 
-### 36.8.18 Link Bandwidth Estimator
-
-`LinkBandwidthEstimator` provides real-time bandwidth estimates to
-ConnectivityService, which uses them for network selection:
+`LinkBandwidthEstimator` 向 ConnectivityService 提供实时带宽估算，用于网络选择：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/data/LinkBandwidthEstimator.java
 ```
 
-The estimator uses multiple inputs:
+估算器使用多种输入：
+- 调制解调器报告的 `LinkCapacityEstimate`（来自 IRadioNetwork）
+- 每种 RAT/信号等级的历史带宽数据
+- 活跃传输测量值
 
-- Modem-reported `LinkCapacityEstimate` (from IRadioNetwork)
-- Historical bandwidth data per RAT/signal level
-- Active transfer measurements
+这些估算结果纳入 ConnectivityService 在 Wi-Fi 和蜂窝网络之间选择时使用的 `NetworkScore` 中。
 
-These estimates feed into the `NetworkScore` that ConnectivityService uses
-when choosing between Wi-Fi and cellular.
+### 36.8.19 5G 网络切片（Network Slicing）
 
-### 36.8.19 5G Network Slicing
-
-Network slicing support is integrated into the data stack:
+网络切片支持已集成到数据栈中：
 
 ```
 // hardware/interfaces/radio/aidl/android/hardware/radio/data/SliceInfo.aidl
@@ -3283,55 +3037,23 @@ Network slicing support is integrated into the data stack:
 // hardware/interfaces/radio/aidl/android/hardware/radio/data/UrspRule.aidl
 ```
 
-The `DataNetworkController` processes slice config changes:
+`DataNetworkController` 处理切片配置变更：
 
 ```java
 private static final int EVENT_SLICE_CONFIG_CHANGED = 24;
 ```
 
-URSP (UE Route Selection Policy) rules map traffic descriptors to network
-slices, allowing different apps or traffic types to use different network
-slices for QoS guarantees.
+URSP（UE 路由选择策略）规则将流量描述符映射到网络切片，允许不同的应用或流量类型使用不同的网络切片以获得 QoS 保障。
 
-### 36.8.20 Auto-Routing OTT Calls onto a Premium Slice (Android 17)
+### 36.8.20 自动路由 OTT 通话到优质切片（Android 17）
 
-Network slicing (Section 36.8.19) gives the platform a way to put specific
-traffic on a dedicated 5G connection, but it leaves open the question of *which*
-traffic should get a slice. Android 17 wires up one concrete answer: when an
-over-the-top (OTT) voice or video call is in progress, the system can request a
-premium slice on the calling app's behalf so the call gets a low-latency path
-without the app having to plumb slice requests itself.
+网络切片（第 36.8.19 节）为平台提供了一种将特定流量置于专用 5G 连接上的方法，但*哪些*流量应获得切片这一问题仍未解决。Android 17 实现了一个具体答案：当正在进行 OTT（过顶）语音或视频通话时，系统可以代表通话应用请求一个优质切片，从而使通话获得低延迟路径，而无需应用自行处理切片请求。
 
-The mechanism lives in the Connectivity Mainline module
-(`packages/modules/Connectivity`), not in the telephony stack, but it sits on
-top of the same URSP/slice plumbing. The key capability is a new
-`NetworkCapabilities` constant,
-`NET_CAPABILITY_PRIORITIZE_UNIFIED_COMMUNICATIONS` (value 38, in
-`packages/modules/Connectivity/framework/src/android/net/NetworkCapabilities.java`).
-Its javadoc states that the network "may offer a dedicated slice for
-high-priority, low-latency data paths" and that the capability can be requested
-either by an OTT app directly through `ConnectivityManager.requestNetwork()`
-or by the system on the app's behalf when it detects an active OTT call.
+该机制位于 Connectivity Mainline 模块（`packages/modules/Connectivity`）中，而非电话栈，但它建立在相同的 URSP/切片基础设施之上。关键能力是一个新的 `NetworkCapabilities` 常量 `NET_CAPABILITY_PRIORITIZE_UNIFIED_COMMUNICATIONS`（值为 38，位于 `packages/modules/Connectivity/framework/src/android/net/NetworkCapabilities.java`）。其 Javadoc 说明该网络“可能提供一个专用于高优先级、低延迟数据路径的切片”，并且该能力可以由 OTT 应用直接通过 `ConnectivityManager.requestNetwork()` 请求，也可以在系统检测到活跃的 OTT 通话时代替应用请求。
 
-The system-driven path is the new part. A `ConnectivityCallListenerService`
-(`packages/modules/Connectivity/framework/src/android/net/ConnectivityCallListenerService.java`)
-listens for Telecom call events and decides, in `isCallEligibleForSlicing()`,
-whether a call qualifies. A call is eligible when it is a transactional,
-self-managed VoIP call (it carries `Call.Details.PROPERTY_IS_TRANSACTIONAL` and
-is self-managed) and the app has not set the
-`PhoneAccount.CAPABILITY_OPT_OUT_OF_PREMIUM_NETWORK` flag
-(`frameworks/base/telecomm/framework/java/android/telecom/PhoneAccount.java`,
-value `0x200000`). When such a call starts, the service resolves the app's UID
-and calls `ConnectivityManager.onOttCallStateChanged(uid, true)`; when the call
-ends it calls the same method with `false`. The whole behaviour is gated behind
-the `ConnectivityManager.FEATURE_OTT_NETWORK_SLICING` feature bit, so a build or
-module that does not enable it keeps the prior behaviour.
+系统驱动的路径是新增部分。`ConnectivityCallListenerService`（`packages/modules/Connectivity/framework/src/android/net/ConnectivityCallListenerService.java`）监听 Telecom 通话事件，并在 `isCallEligibleForSlicing()` 中判断通话是否符合条件。当通话是事务性的、自管理的 VoIP 通话（带有 `Call.Details.PROPERTY_IS_TRANSACTIONAL` 属性且为自管理），并且应用未设置 `PhoneAccount.CAPABILITY_OPT_OUT_OF_PREMIUM_NETWORK` 标志（`frameworks/base/telecomm/framework/java/android/telecom/PhoneAccount.java`，值 `0x200000`）时，该通话符合条件。当此类通话开始时，服务解析应用的 UID 并调用 `ConnectivityManager.onOttCallStateChanged(uid, true)`；通话结束时，以 `false` 调用同一方法。整个行为受 `ConnectivityManager.FEATURE_OTT_NETWORK_SLICING` 特性位控制，因此未启用该特性的构建或模块将保持原有行为。
 
-Inside `ConnectivityService` the UID is tracked by
-`AppOptInDefaultNetworkController`, which tags the UID with a `POLICY_OTT` flag
-while the call is active. For each such UID the service builds the slice request
-in `getOttSlicingRequests()`
-(`packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java`):
+在 `ConnectivityService` 内部，UID 由 `AppOptInDefaultNetworkController` 跟踪，在通话活跃期间将 UID 标记为 `POLICY_OTT` 标志。对于每个此类 UID，服务在 `getOttSlicingRequests()` 中构建切片请求（`packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java`）：
 
 ```java
 // ConnectivityService.getOttSlicingRequests()
@@ -3349,16 +3071,7 @@ new NetworkCapabilities.Builder()
         .build();
 ```
 
-The two-layer request prefers an unmetered network when one is present and falls
-back to the cellular slice otherwise. The cellular leg carries the unified-
-communications capability, which the data stack maps onto a slice through the
-URSP machinery already described: the modem's URSP rules and
-`TrafficDescriptor` connection capability `CONNECTION_CAPABILITY_UNIFIED_COMMUNICATIONS`
-(`frameworks/base/telephony/java/android/telephony/data/TrafficDescriptor.java`)
-select the route, and `DataNetworkController` brings up the matching data
-network. As the capability javadoc notes, this is a hint: a carrier that has not
-provisioned a unified-communications slice simply serves the request on its best
-available network.
+这种双层请求优先选择非计量网络（当存在时），否则回退到蜂窝切片。蜂窝支路携带着统一通信能力，数据栈通过已描述的 URSP 机制将该能力映射到切片上：调制解调器的 URSP 规则和 `TrafficDescriptor` 的连接能力 `CONNECTION_CAPABILITY_UNIFIED_COMMUNICATIONS`（`frameworks/base/telephony/java/android/telephony/data/TrafficDescriptor.java`）选择路由，`DataNetworkController` 则拉起匹配的数据网络。正如能力 Javadoc 所指出的，这只是一个提示：未配置统一通信切片的运营商只需在其最佳可用网络上提供服务即可。
 
 ```mermaid
 graph TD
@@ -3379,22 +3092,15 @@ graph TD
 ```
 
 ---
+## 36.9 ImsMedia —— 用于 VoLTE 和 VoWiFi 的 RTP/RTCP
 
-## 36.9 ImsMedia -- RTP/RTCP for VoLTE and VoWiFi
+ImsMedia 模块为 IMS 语音和视频通话提供实时媒体传输层（real-time media transport layer）。其中 IMS 框架（第 36.5 节）通过 SIP 处理呼叫信令，而 ImsMedia 负责实际的音频和视频数据——编码、封装为 RTP、通过 RTCP 进行质量监控，以及 DTMF 音调生成。它作为独立的 Mainline 模块运行，通过 AIDL HAL 接口与供应商提供的 RTP 协议栈硬件通信。
 
-The ImsMedia module provides the real-time media transport layer for IMS voice
-and video calls. Where the IMS framework (Section 36.5) handles call signalling
-via SIP, ImsMedia handles the actual audio and video data -- encoding,
-packetisation into RTP, quality monitoring via RTCP, and DTMF tone generation.
-It runs as a separate Mainline module, communicating with vendor-provided
-RTP stack hardware through an AIDL HAL interface.
+### 36.9.1 架构概览
 
-### 36.9.1 Architecture Overview
+**模块根目录：** `packages/modules/ImsMedia/`
 
-**Module root:** `packages/modules/ImsMedia/`
-
-ImsMedia is structured as a three-layer stack: a framework API layer, a Java
-service layer, and a native C++ media engine backed by a vendor HAL:
+ImsMedia 采用三层栈结构：框架 API 层、Java 服务层以及由供应商 HAL 支撑的本地 C++ 媒体引擎：
 
 ```mermaid
 graph TD
@@ -3448,10 +3154,9 @@ graph TD
     HAL_M --> HAL_S
 ```
 
-### 36.9.2 Session Types
+### 36.9.2 会话类型（Session Types）
 
-ImsMedia supports three distinct media session types, each encapsulating
-audio, video, or real-time text:
+ImsMedia 支持三种不同的媒体会话类型，分别封装音频、视频或实时文本：
 
 ```java
 // Source: packages/modules/ImsMedia/framework/src/android/telephony/imsmedia/ImsMediaSession.java
@@ -3475,10 +3180,9 @@ public interface ImsMediaSession {
 }
 ```
 
-### 36.9.3 ImsMediaManager -- Opening Sessions
+### 36.9.3 ImsMediaManager —— 打开会话
 
-`ImsMediaManager` is the framework-level entry point. It binds to the
-`ImsMediaController` service and provides the `openSession()` API:
+`ImsMediaManager` 是框架级别的入口点。它绑定到 `ImsMediaController` 服务，并提供 `openSession()` API：
 
 ```java
 // Source: packages/modules/ImsMedia/framework/src/android/telephony/imsmedia/ImsMediaManager.java
@@ -3509,11 +3213,9 @@ public class ImsMediaManager {
 }
 ```
 
-### 36.9.4 ImsMediaController -- The Service
+### 36.9.4 ImsMediaController —— 服务
 
-`ImsMediaController` is an Android `Service` that runs in its own process. It
-manages all active media sessions and delegates to type-specific session
-implementations:
+`ImsMediaController` 是一个在自身进程中运行的 Android `Service`。它管理所有活跃的媒体会话，并将工作委托给特定类型的会话实现：
 
 ```java
 // Source: packages/modules/ImsMedia/service/src/com/android/telephony/imsmedia/ImsMediaController.java
@@ -3536,8 +3238,7 @@ public class ImsMediaController extends Service {
 }
 ```
 
-The service also provides SPROP (Sequence Parameter Set) generation for H.264
-video via the native layer:
+该服务还通过本地层为 H.264 视频提供 SPROP（序列参数集，Sequence Parameter Set）生成：
 
 ```java
 // ImsMediaController.java
@@ -3555,10 +3256,9 @@ public void generateVideoSprop(VideoConfig[] videoConfigList,
 }
 ```
 
-### 36.9.5 RTP Configuration
+### 36.9.5 RTP 配置（RTP Configuration）
 
-The `RtpConfig` base class encapsulates all parameters needed for an RTP stream.
-It defines media direction modes and carries codec-specific sub-configurations:
+`RtpConfig` 基类封装了 RTP 流所需的所有参数。它定义了媒体方向模式，并携带编解码器特定的子配置：
 
 ```java
 // Source: packages/modules/ImsMedia/framework/src/android/telephony/imsmedia/RtpConfig.java
@@ -3584,7 +3284,7 @@ public abstract class RtpConfig implements Parcelable {
 }
 ```
 
-The media direction state machine:
+媒体方向状态机：
 
 ```mermaid
 stateDiagram-v2
@@ -3598,9 +3298,9 @@ stateDiagram-v2
     RECEIVE_ONLY --> SEND_RECEIVE : Local unmuted
 ```
 
-### 36.9.6 Audio Configuration and Codecs
+### 36.9.6 音频配置与编解码器（Audio Configuration and Codecs）
 
-`AudioConfig` extends `RtpConfig` with audio-specific codec parameters:
+`AudioConfig` 通过音频特定的编解码器参数扩展了 `RtpConfig`：
 
 ```java
 // Source: packages/modules/ImsMedia/framework/src/android/telephony/imsmedia/AudioConfig.java
@@ -3624,7 +3324,7 @@ public final class AudioConfig extends RtpConfig {
 }
 ```
 
-Codec negotiation typically follows this flow during VoLTE call setup:
+在 VoLTE 呼叫建立过程中，编解码器协商通常遵循以下流程：
 
 ```mermaid
 sequenceDiagram
@@ -3646,11 +3346,9 @@ sequenceDiagram
     Note over HAL: Codec or direction changed mid-call
 ```
 
-### 36.9.7 RTCP Configuration
+### 36.9.7 RTCP 配置（RTCP Configuration）
 
-RTCP (Real-Time Control Protocol) runs alongside RTP, providing reception
-quality feedback. `RtcpConfig` supports standard RTCP and extended reports
-per RFC 3611:
+RTCP（实时控制协议，Real-Time Control Protocol）与 RTP 并行运行，提供接收质量反馈。`RtcpConfig` 支持标准 RTCP 以及基于 RFC 3611 的扩展报告：
 
 ```java
 // Source: packages/modules/ImsMedia/framework/src/android/telephony/imsmedia/RtcpConfig.java
@@ -3671,11 +3369,9 @@ public final class RtcpConfig implements Parcelable {
 }
 ```
 
-### 36.9.8 Media Quality Monitoring
+### 36.9.8 媒体质量监控（Media Quality Monitoring）
 
-ImsMedia provides real-time media quality monitoring through the
-`MediaQualityThreshold` mechanism. Applications set thresholds and receive
-callbacks when quality degrades:
+ImsMedia 通过 `MediaQualityThreshold` 机制提供实时媒体质量监控。应用程序设置阈值，并在质量下降时接收回调：
 
 ```java
 // Source: packages/modules/ImsMedia/framework/src/android/telephony/imsmedia/MediaQualityThreshold.java
@@ -3691,18 +3387,18 @@ public final class MediaQualityThreshold implements Parcelable {
 }
 ```
 
-Quality events are reported through `AudioSessionCallback`:
+质量事件通过 `AudioSessionCallback` 上报：
 
-| Callback | Trigger |
+| 回调（Callback） | 触发条件（Trigger） |
 |----------|---------|
-| `onMediaQualityStatusChanged()` | Packet loss or jitter crosses threshold |
-| `onMediaInactivityChanged()` | RTP/RTCP inactivity timer expired |
-| `onRtpReceptionStats()` | Periodic reception statistics |
-| `onCallQualityChanged()` | Aggregated quality score changed |
+| `onMediaQualityStatusChanged()` | 丢包或抖动超过阈值 |
+| `onMediaInactivityChanged()` | RTP/RTCP 无活动定时器超时 |
+| `onRtpReceptionStats()` | 周期性接收统计信息 |
+| `onCallQualityChanged()` | 聚合质量评分发生变化 |
 
-### 36.9.9 Audio Session Capabilities
+### 36.9.9 音频会话能力（Audio Session Capabilities）
 
-The `ImsAudioSession` provides rich audio-specific operations:
+`ImsAudioSession` 提供丰富的音频特定操作：
 
 ```java
 // Source: packages/modules/ImsMedia/framework/src/android/telephony/imsmedia/ImsAudioSession.java
@@ -3719,13 +3415,11 @@ public class ImsAudioSession implements ImsMediaSession {
 }
 ```
 
-Early media support is notable: during call establishment, the IMS network
-may provide multiple candidate media endpoints. The session accumulates these
-via `addConfig()` and commits to one via `confirmConfig()`.
+早期媒体（early media）支持值得注意：在呼叫建立期间，IMS 网络可能提供多个候选媒体端点。会话通过 `addConfig()` 累积这些端点，并通过 `confirmConfig()` 提交到其中一个。
 
-### 36.9.10 Video Session
+### 36.9.10 视频会话（Video Session）
 
-`ImsVideoSession` adds video-specific operations:
+`ImsVideoSession` 添加了视频特定的操作：
 
 ```java
 // Source: packages/modules/ImsMedia/framework/src/android/telephony/imsmedia/ImsVideoSession.java
@@ -3736,9 +3430,9 @@ public class ImsVideoSession implements ImsMediaSession {
 }
 ```
 
-### 36.9.11 AIDL HAL Interface
+### 36.9.11 AIDL HAL 接口（AIDL HAL Interface）
 
-The vendor-side RTP stack implements the `@VintfStability` AIDL HAL:
+供应商侧的 RTP 协议栈实现了带有 `@VintfStability` 注解的 AIDL HAL：
 
 ```
 // Source: hardware/interfaces/radio/aidl/android/hardware/radio/ims/media/IImsMedia.aidl
@@ -3765,13 +3459,11 @@ oneway interface IImsMediaSession {
 }
 ```
 
-The `oneway` modifier means all calls are asynchronous fire-and-forget;
-results come back through the listener callbacks.
+`oneway` 修饰符意味着所有调用都是异步的“发后即忘”；结果通过监听器回调返回。
 
-### 36.9.12 Native Media Engine
+### 36.9.12 本地媒体引擎（Native Media Engine）
 
-The C++ native layer (`libimsmedia`) implements the actual media processing
-pipeline as a graph of stream nodes:
+C++ 本地层（`libimsmedia`）将实际媒体处理流水线实现为流节点图：
 
 ```
 packages/modules/ImsMedia/service/src/com/android/telephony/imsmedia/lib/libimsmedia/core/
@@ -3791,7 +3483,7 @@ packages/modules/ImsMedia/service/src/com/android/telephony/imsmedia/lib/libimsm
     TextJitterBuffer.cpp        - Jitter buffer for text
 ```
 
-Each stream type uses a graph of processing nodes connected in a pipeline:
+每种流类型使用一条由处理节点按流水线方式连接而成的图：
 
 ```mermaid
 graph LR
@@ -3814,9 +3506,9 @@ graph LR
     end
 ```
 
-### 36.9.13 Key Source Files
+### 36.9.13 关键源文件（Key Source Files）
 
-| Component | Path |
+| 组件（Component） | 路径（Path） |
 |-----------|------|
 | ImsMediaManager | `packages/modules/ImsMedia/framework/src/android/telephony/imsmedia/ImsMediaManager.java` |
 | ImsMediaSession | `packages/modules/ImsMedia/framework/src/android/telephony/imsmedia/ImsMediaSession.java` |
@@ -3829,48 +3521,33 @@ graph LR
 | ImsMediaController | `packages/modules/ImsMedia/service/src/com/android/telephony/imsmedia/ImsMediaController.java` |
 | IImsMedia HAL | `hardware/interfaces/radio/aidl/android/hardware/radio/ims/media/IImsMedia.aidl` |
 | IImsMediaSession HAL | `hardware/interfaces/radio/aidl/android/hardware/radio/ims/media/IImsMediaSession.aidl` |
+## 36.10 WAP 推送（WAP Push）
 
----
+WAP 推送是一项传统的、但至今仍被积极使用的机制，用于通过 SMS 向移动设备传递小型数据负载。尽管名称源于「无线应用协议（Wireless Application Protocol）」，WAP 推送在现代最重要的作用是传递 **MMS 通知指示**——这些通过 SMS 承载的消息告知设备有一条 MMS 消息等待下载。每当你收到一条图片消息时，首先到达的便是一条 WAP 推送 PDU。
 
-## 36.10 WAP Push
+### 36.10.1 什么是 WAP 推送？
 
-WAP Push is a legacy but still actively used mechanism for delivering small
-data payloads over SMS to mobile devices. Despite the name referencing the
-Wireless Application Protocol, WAP Push's most important modern role is
-delivering **MMS notification indicators** -- the SMS-borne messages that tell
-the device an MMS message is waiting for download. Every time you receive a
-picture message, a WAP Push PDU arrives first.
+WAP 推送由开放移动联盟（OMA）的 WAP 规范（WAP-235、WAP-230-WSP）定义。一条 WAP 推送消息是一个二进制 PDU（协议数据单元），承载在一条或多条 SMS 消息内部。该 PDU 包含：
 
-### 36.10.1 What is WAP Push?
+1. **事务 ID**（Transaction ID）：标识推送事务。
+2. **PDU 类型**：PUSH（0x06）或 CONFIRMED-PUSH（0x07）。
+3. **内容类型**（Content-Type）：负载的 MIME 类型（例如 MMS 通知的 `application/vnd.wap.mms-message`）。
+4. **头部**（Headers）：无线会话协议（WSP）头部，包括用于路由的可选应用 ID。
+5. **正文**（Body）：实际的推送数据负载。
 
-WAP Push is defined by the Open Mobile Alliance (OMA) WAP specifications
-(WAP-235, WAP-230-WSP). A WAP Push message is a binary PDU (Protocol Data
-Unit) carried inside one or more SMS messages. The PDU contains:
+常见的 WAP 推送内容类型：
 
-1. **Transaction ID**: Identifies the push transaction.
-2. **PDU Type**: PUSH (0x06) or CONFIRMED-PUSH (0x07).
-3. **Content-Type**: MIME type of the payload (e.g.,
-   `application/vnd.wap.mms-message` for MMS notifications).
-4. **Headers**: WSP (Wireless Session Protocol) headers, including optional
-   application ID for routing.
-5. **Body**: The actual push data payload.
-
-Common WAP Push content types:
-
-| Content Type | Purpose |
+| 内容类型 | 用途 |
 |-------------|---------|
-| `application/vnd.wap.mms-message` | MMS notification (most common) |
-| `application/vnd.wap.sic` | Service Indication (URL push) |
-| `application/vnd.wap.slc` | Service Loading (auto-fetch URL) |
-| `application/vnd.wap.coc` | Cache Operation |
-| `text/vnd.wap.si` | Service Indication (text form) |
+| `application/vnd.wap.mms-message` | MMS 通知（最常见） |
+| `application/vnd.wap.sic` | 服务指示（URL 推送） |
+| `application/vnd.wap.slc` | 服务加载（自动获取 URL） |
+| `application/vnd.wap.coc` | 缓存操作 |
+| `text/vnd.wap.si` | 服务指示（文本形式） |
 
-### 36.10.2 Architecture
+### 36.10.2 架构
 
-WAP Push processing in AOSP involves three components: the inbound SMS
-handler that identifies WAP Push PDUs, the `WapPushOverSms` class that
-decodes and dispatches them, and the optional `WapPushManager` service for
-application-ID-based routing:
+AOSP 中的 WAP 推送处理涉及三个组件：识别 WAP 推送 PDU 的入站 SMS 处理器、解码并分发这些 PDU 的 `WapPushOverSms` 类，以及基于应用 ID 进行路由的可选 `WapPushManager` 服务：
 
 ```mermaid
 graph TD
@@ -3908,10 +3585,9 @@ graph TD
     WPOS -->|"other WAP push"| BCAST
 ```
 
-### 36.10.3 WapPushOverSms -- The Core Dispatcher
+### 36.10.3 WapPushOverSms —— 核心分发器
 
-`WapPushOverSms` is the central class for WAP Push processing. It implements
-`ServiceConnection` to bind to the optional `WapPushManager` service:
+`WapPushOverSms` 是 WAP 推送处理的核心类。它实现了 `ServiceConnection` 以绑定到可选的 `WapPushManager` 服务：
 
 ```java
 // Source: frameworks/opt/telephony/src/java/com/android/internal/telephony/WapPushOverSms.java
@@ -3934,10 +3610,9 @@ public class WapPushOverSms implements ServiceConnection {
 }
 ```
 
-### 36.10.4 PDU Decoding
+### 36.10.4 PDU 解码
 
-The `decodeWapPdu()` method performs the binary PDU parsing. The WSP format
-is compact but complex:
+`decodeWapPdu()` 方法执行二进制 PDU 解析。WSP 格式紧凑但复杂：
 
 ```java
 // Source: WapPushOverSms.java (simplified decode flow)
@@ -3992,14 +3667,11 @@ private DecodedResult decodeWapPdu(byte[] pdu, InboundSmsHandler handler) {
 }
 ```
 
-The binary format, while compact, reflects the constraints of early 2000s
-mobile networks where every byte of SMS payload was precious.
+二进制格式虽然紧凑，但反映了 21 世纪初移动网络的约束——那时 SMS 负载的每一个字节都弥足珍贵。
 
-### 36.10.5 Application-ID Routing
+### 36.10.5 应用 ID 路由
 
-If the WAP Push PDU contains an `X-Wap-Application-Id` header, the system
-attempts to route it through the `WapPushManager` service. This allows
-specific applications to register for specific WAP Push content types:
+如果 WAP 推送 PDU 包含 `X-Wap-Application-Id` 头部，系统会尝试通过 `WapPushManager` 服务进行路由。这使得特定应用可以注册以接收特定的 WAP 推送内容类型：
 
 ```java
 // Source: WapPushOverSms.java (dispatch with app ID)
@@ -4024,7 +3696,7 @@ if (result.wapAppId != null) {
 }
 ```
 
-The `WapPushManagerParams` define the processing result flags:
+`WapPushManagerParams` 定义了处理结果标志：
 
 ```java
 // Source: frameworks/opt/telephony/src/java/com/android/internal/telephony/WapPushManagerParams.java
@@ -4040,11 +3712,9 @@ public class WapPushManagerParams {
 }
 ```
 
-### 36.10.6 MMS Notification Dispatch
+### 36.10.6 MMS 通知分发
 
-The most common WAP Push flow is MMS notification delivery. When the MIME type
-is `application/vnd.wap.mms-message`, the system directs the intent to the
-default MMS app:
+最常见的 WAP 推送流程是 MMS 通知投递。当 MIME 类型为 `application/vnd.wap.mms-message` 时，系统将 Intent 定向到默认的 MMS 应用：
 
 ```java
 // Source: WapPushOverSms.java
@@ -4074,18 +3744,16 @@ handler.dispatchIntent(intent,
         options, receiver, userHandle, subId);
 ```
 
-The permission check depends on content type:
+权限检查取决于内容类型：
 
-| MIME Type | Required Permission |
+| MIME 类型 | 所需的权限 |
 |-----------|-------------------|
 | `application/vnd.wap.mms-message` | `RECEIVE_MMS` |
-| All other WAP Push types | `RECEIVE_WAP_PUSH` |
+| 所有其他 WAP 推送类型 | `RECEIVE_WAP_PUSH` |
 
 ### 36.10.7 WapPushCache
 
-`WapPushCache` stores metadata about received MMS notification PDUs, primarily
-the message size. This is used for satellite connectivity scenarios where
-large MMS downloads may not be feasible:
+`WapPushCache` 存储有关接收到的 MMS 通知 PDU 的元数据，主要是消息大小。这用于卫星连接场景——在这种场景中，大的 MMS 下载可能不可行：
 
 ```java
 // Source: frameworks/opt/telephony/src/java/com/android/internal/telephony/WapPushCache.java
@@ -4096,10 +3764,9 @@ WapPushCache.putWapMessageSize(
         nInd.getMessageSize());
 ```
 
-### 36.10.8 WAP Push in the Messaging App
+### 36.10.8 消息应用中的 WAP 推送
 
-On the receiving end, the default messaging app (e.g., `packages/apps/Messaging/`)
-registers broadcast receivers for WAP Push:
+在接收端，默认的消息应用（例如 `packages/apps/Messaging/`）会注册 WAP 推送的广播接收器：
 
 ```
 // packages/apps/Messaging/src/com/android/messaging/receiver/
@@ -4108,11 +3775,9 @@ MmsWapPushDeliverReceiver.java    // Receives WAP_PUSH_DELIVER_ACTION
 AbortMmsWapPushReceiver.java      // Aborts WAP push for non-default apps
 ```
 
-The `MmsWapPushDeliverReceiver` parses the MMS notification indicator and
-initiates the actual MMS download over HTTP from the carrier's MMSC
-(Multimedia Messaging Service Centre).
+`MmsWapPushDeliverReceiver` 解析 MMS 通知指示，并启动从运营商的 MMSC（多媒体消息服务中心）通过 HTTP 进行实际 MMS 下载。
 
-### 36.10.9 End-to-End MMS Flow via WAP Push
+### 36.10.9 通过 WAP 推送的端到端 MMS 流程
 
 ```mermaid
 sequenceDiagram
@@ -4139,9 +3804,9 @@ sequenceDiagram
     APP->>APP: Store and display MMS message
 ```
 
-### 36.10.10 Key Source Files
+### 36.10.10 关键源文件
 
-| File | Path | Lines |
+| 文件 | 路径 | 行数 |
 |------|------|-------|
 | WapPushOverSms | `frameworks/opt/telephony/src/java/com/android/internal/telephony/WapPushOverSms.java` | 505 |
 | WapPushManagerParams | `frameworks/opt/telephony/src/java/com/android/internal/telephony/WapPushManagerParams.java` | 70 |
@@ -4150,41 +3815,18 @@ sequenceDiagram
 | MmsWapPushDeliverReceiver | `packages/apps/Messaging/src/com/android/messaging/receiver/MmsWapPushDeliverReceiver.java` | ~50 |
 
 ---
+## 36.11 卫星和非地面网络（NTN）
 
-## 36.11 Satellite and Non-Terrestrial Networks (NTN)
+Android 17 拥有完整的卫星消息传递和连接协议栈。这项功能最初作为单个 OEM 设备上的紧急 SOS 功能而开发，现已发展为一个通用框架：公开的 `SatelliteManager` API、`frameworks/opt/telephony` 中的大型内部控制器图、面向供应商的 `SatelliteService` HAL，以及运营商漫游「非地面网络（NTN）」模式——在此模式下，普通 SIM 卡可以驻留在运营商已布设的卫星上。本节将自上而下地介绍该架构，并指出 Android 17 在 Android 16 基础上新增的内容。
 
-Android 17 carries a full satellite messaging and connectivity stack. The work
-started as an emergency SOS feature on a single OEM device and has grown into a
-general framework: a public `SatelliteManager` API, a large internal controller
-graph in `frameworks/opt/telephony`, a vendor-facing `SatelliteService` HAL, and
-carrier-roaming "non-terrestrial network" (NTN) modes where a normal SIM camps
-on a satellite the carrier has provisioned. This section walks the architecture
-top to bottom and calls out what 17 added on top of 16.
+### 36.11.1 两种卫星模式：OEM 预配 vs 运营商漫游
 
-### 36.11.1 Two Flavours of Satellite: OEM-Provisioned vs Carrier-Roaming
+存在两种不同的连接模型，协议栈中几乎每个类都会根据当前激活的是哪一种进行分支：
 
-There are two distinct connection models, and almost every class in the stack
-branches on which one is active:
+- **OEM 预配（P2P/SOS）。** 设备（而非运营商）拥有与卫星运营商的关系。调制解调器切换到专用卫星模式，并交换**数据报**（SOS、类 SMS 形状的心跳包），而非 IP 数据。这是最初的紧急消息路径。
+- **运营商漫游 NTN。** 普通运营商 SIM 卡在其运营商配置中列出卫星 PLMN；当地面覆盖丢失时，设备「漫游」到运营商的卫星网络，并可传输 SMS、MMS，在某些配置下还可传输数据和语音。连接行为由 `CarrierConfigManager.KEY_CARRIER_ROAMING_NTN_CONNECT_TYPE_INT` 控制，其值包括 `CARRIER_ROAMING_NTN_CONNECT_AUTOMATIC`、`CARRIER_ROAMING_NTN_CONNECT_MANUAL` 以及（新增的）`CARRIER_ROAMING_NTN_CONNECT_HYBRID`（位于 `frameworks/base/telephony/java/android/telephony/CarrierConfigManager.java`）。
 
-- **OEM-provisioned (P2P/SOS).** The device — not the carrier — owns the
-  relationship with the satellite operator. The modem switches into a dedicated
-  satellite mode and exchanges *datagrams* (SOS, SMS-shaped, or keep-alive)
-  rather than IP. This is the original emergency-messaging path.
-- **Carrier-roaming NTN.** A regular carrier SIM lists satellite PLMNs in its
-  carrier config; when terrestrial coverage drops, the device "roams" onto the
-  carrier's satellite network and can carry SMS, MMS, and in some
-  configurations data and voice. The connect behaviour is governed by
-  `CarrierConfigManager.KEY_CARRIER_ROAMING_NTN_CONNECT_TYPE_INT`, whose values
-  are `CARRIER_ROAMING_NTN_CONNECT_AUTOMATIC`, `CARRIER_ROAMING_NTN_CONNECT_MANUAL`,
-  and (new) `CARRIER_ROAMING_NTN_CONNECT_HYBRID`
-  (`frameworks/base/telephony/java/android/telephony/CarrierConfigManager.java`).
-
-The non-terrestrial radio technology in use is one of
-`NT_RADIO_TECHNOLOGY_NB_IOT_NTN`, `NT_RADIO_TECHNOLOGY_NR_NTN`, or
-`NT_RADIO_TECHNOLOGY_EMTC_NTN`
-(`frameworks/base/telephony/java/android/telephony/satellite/SatelliteManager.java`).
-Android 17 fills in the **NR-NTN** path (the 3GPP Release-17 5G-NR satellite
-profile) behind the `nr_ntn` flag, alongside the older NB-IoT-NTN path.
+所使用的非地面无线电技术为 `NT_RADIO_TECHNOLOGY_NB_IOT_NTN`、`NT_RADIO_TECHNOLOGY_NR_NTN` 或 `NT_RADIO_TECHNOLOGY_EMTC_NTN` 之一（位于 `frameworks/base/telephony/java/android/telephony/satellite/SatelliteManager.java`）。Android 17 在 `nr_ntn` 标志后填补了 **NR-NTN** 路径（3GPP Release-17 5G-NR 卫星配置文件），同时保留了较旧的 NB-IoT-NTN 路径。
 
 ```mermaid
 graph TD
@@ -4226,13 +3868,9 @@ graph TD
     HAL --> Modem
 ```
 
-### 36.11.2 SatelliteController -- the Central Coordinator
+### 36.11.2 SatelliteController——中央协调器
 
-`SatelliteController` is the brain of the stack and, at roughly twelve thousand
-lines, the largest single class in the telephony module
-(`frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/SatelliteController.java`).
-It is a singleton `Handler` that owns the other satellite objects and arbitrates
-every enable/disable request:
+`SatelliteController` 是协议栈的核心，大约有一万二千行代码，是电话模块中最大的单个类（`frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/SatelliteController.java`）。它是一个单例 `Handler`，拥有其他卫星对象并仲裁每个启用/禁用请求：
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/SatelliteController.java
@@ -4246,22 +3884,11 @@ public class SatelliteController extends Handler {
 }
 ```
 
-Its responsibilities include: tracking provisioning state per subscription;
-loading and validating the satellite carrier config (`SatelliteConfig` /
-`SatelliteConfigParser`, refreshable through the config updater in 17); resolving
-which PLMNs are allowed and which connect type applies; driving NTN signal-strength
-reporting; and serialising enable requests. Android 17 reworked enablement into a
-**strategy pattern** with bitmask-based arbitration — `SatelliteEnablementController`,
-`SatelliteEnablementStrategy`, plus `AutoEnablementController` and
-`ManualEnablementController` — so that an automatic carrier-roaming trigger and an
-explicit user toggle no longer fight over the modem
-(`frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/SatelliteEnablementController.java`).
+其职责包括：跟踪每个订阅的预配状态；加载并验证卫星运营商配置（`SatelliteConfig` / `SatelliteConfigParser`，可通过 Android 17 中的配置更新器刷新）；解析允许的 PLMN 以及适用的连接类型；驱动 NTN 信号强度报告；以及序列化启用请求。Android 17 将启用逻辑重构为一种基于位掩码仲裁的**策略模式**——`SatelliteEnablementController`、`SatelliteEnablementStrategy`，加上 `AutoEnablementController` 和 `ManualEnablementController`——这样，自动运营商漫游触发和用户显式切换不再争夺调制解调器控制权（`frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/SatelliteEnablementController.java`）。
 
-### 36.11.3 The Session State Machine
+### 36.11.3 会话状态机
 
-`SatelliteSessionController` is a `StateMachine` that mirrors the modem's
-satellite mode and gates datagram transfer. Its states map onto
-`SatelliteManager.SATELLITE_MODEM_STATE_*`:
+`SatelliteSessionController` 是一个 `StateMachine`，它镜像调制解调器的卫星模式并控制数据报传输。其状态映射到 `SatelliteManager.SATELLITE_MODEM_STATE_*`：
 
 ```mermaid
 stateDiagram-v2
@@ -4279,27 +3906,15 @@ stateDiagram-v2
     Disabling --> PowerOff : modem off
 ```
 
-The `Suspended` state is new in Android 17, gated by the `satellite_suspend`
-flag: it lets the framework park a carrier-roaming NTN session (for example, to
-let a higher-priority terrestrial network take over) without tearing the modem
-down (`frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/SatelliteSessionController.java`).
-The `Listening` state exists because satellite links are half-duplex and
-expensive; after a send or receive the modem stays in a short listening window
-(`DEFAULT_SATELLITE_STAY_AT_LISTENING_FROM_SENDING_MILLIS`) before dropping back
-to idle.
+`Suspended` 状态是 Android 17 新增的，受 `satellite_suspend` 标志控制：它允许框架暂停运营商漫游 NTN 会话（例如，让更高优先级的地面网络接管），而无需完全关闭调制解调器（`frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/SatelliteSessionController.java`）。`Listening` 状态的存在是因为卫星链路是半双工且昂贵的；在发送或接收之后，调制解调器会停留在一个短暂的监听窗口内（`DEFAULT_SATELLITE_STAY_AT_LISTENING_FROM_SENDING_MILLIS`），然后回退到空闲状态。
 
-### 36.11.4 Datagrams: Dispatch and Receive
+### 36.11.4 数据报：分发和接收
 
-Satellite messaging does not use the normal SMS/data paths. Payloads are
-`SatelliteDatagram` blobs routed through three classes:
+卫星消息传递不使用普通的 SMS/数据路径。有效负载是 `SatelliteDatagram` 数据块，通过以下三个类进行路由：
 
-- `DatagramController` — the front door; tracks send/receive transfer state and
-  the active datagram type (`DATAGRAM_TYPE_SOS_MESSAGE`, `DATAGRAM_TYPE_SMS`,
-  `DATAGRAM_TYPE_KEEP_ALIVE`, `DATAGRAM_TYPE_CHECK_PENDING_INCOMING_SMS`).
-- `DatagramDispatcher` — queues and sends outbound datagrams, retrying as the
-  link allows.
-- `DatagramReceiver` — polls the modem for pending inbound datagrams and fans
-  them out to registered `SatelliteDatagramCallback`s.
+- `DatagramController` — 入口；跟踪发送/接收传输状态和活动数据报类型（`DATAGRAM_TYPE_SOS_MESSAGE`、`DATAGRAM_TYPE_SMS`、`DATAGRAM_TYPE_KEEP_ALIVE`、`DATAGRAM_TYPE_CHECK_PENDING_INCOMING_SMS`）。
+- `DatagramDispatcher` — 队列并发送出站数据报，在链路允许时进行重试。
+- `DatagramReceiver` — 轮询调制解调器以获取待处理的入站数据报，并将其分发给已注册的 `SatelliteDatagramCallback`。
 
 ```java
 // frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/DatagramController.java
@@ -4313,7 +3928,7 @@ public class DatagramController {
 }
 ```
 
-The flow for sending an SOS message:
+发送 SOS 消息的流程：
 
 ```mermaid
 sequenceDiagram
@@ -4334,77 +3949,26 @@ sequenceDiagram
     DC-->>App: onSendDatagramStateChanged
 ```
 
-### 36.11.5 Pointing the Antenna
+### 36.11.5 对准天线
 
-Satellites in the NB-IoT-NTN profile are not geostationary from the handset's
-point of view; the user often has to aim the phone. `PointingAppController`
-launches the OEM pointing UI and streams `PointingInfo` (antenna azimuth/
-elevation derived from `AntennaPosition` and `AntennaDirection`) so the UI can
-show an arrow guiding the user toward the satellite
-(`frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/PointingAppController.java`).
-The launch intent attributes are described by
-`PointingUiAppLaunchIntentAttributes`
-(`frameworks/base/telephony/java/android/telephony/satellite/PointingUiAppLaunchIntentAttributes.java`).
+在 NB-IoT-NTN 配置文件中，卫星从手机的角度看并非静止不动；用户通常需要瞄准手机。`PointingAppController` 启动 OEM 指向 UI 并流式传输 `PointingInfo`（从 `AntennaPosition` 和 `AntennaDirection` 导出的天线方位角/仰角），以便 UI 可以显示箭头引导用户对准卫星（`frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/PointingAppController.java`）。启动 intent 属性由 `PointingUiAppLaunchIntentAttributes` 描述（`frameworks/base/telephony/java/android/telephony/satellite/PointingUiAppLaunchIntentAttributes.java`）。
 
-### 36.11.6 NTN Signal Strength
+### 36.11.6 NTN 信号强度
 
-Satellite links report their own signal metric, distinct from cellular bars.
-`NtnSignalStrength` exposes five levels — `NTN_SIGNAL_STRENGTH_NONE`, `POOR`,
-`MODERATE`, `GOOD`, `GREAT`
-(`frameworks/base/telephony/java/android/telephony/satellite/NtnSignalStrength.java`).
-`SatelliteController` registers with the modem for NTN signal changes and
-notifies app callbacks via `INtnSignalStrengthCallback`. For carrier-roaming
-NTN, the per-RAT thresholds that decide how many "bars" to draw come from
-carrier config: `KEY_NTN_LTE_RSRP_THRESHOLDS_INT_ARRAY`,
-`KEY_NTN_LTE_RSRQ_THRESHOLDS_INT_ARRAY`, and `KEY_NTN_LTE_RSSNR_THRESHOLDS_INT_ARRAY`,
-selected by `KEY_PARAMETERS_USED_FOR_NTN_LTE_SIGNAL_BAR_INT`
-(`frameworks/base/telephony/java/android/telephony/CarrierConfigManager.java`).
-`NtnCapabilityResolver` decides, for a given network registration, whether the
-serving cell is terrestrial or non-terrestrial and which NT radio technology it
-is using when the modem does not report it directly
-(`frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/NtnCapabilityResolver.java`).
+卫星链路报告其自身的信号指标，与蜂窝信号格数不同。`NtnSignalStrength` 暴露五个级别——`NTN_SIGNAL_STRENGTH_NONE`、`POOR`、`MODERATE`、`GOOD`、`GREAT`（`frameworks/base/telephony/java/android/telephony/satellite/NtnSignalStrength.java`）。`SatelliteController` 向调制解调器注册以获取 NTN 信号变化，并通过 `INtnSignalStrengthCallback` 通知应用回调。对于运营商漫游 NTN，决定绘制多少「信号格」的每个 RAT 阈值来自运营商配置：`KEY_NTN_LTE_RSRP_THRESHOLDS_INT_ARRAY`、`KEY_NTN_LTE_RSRQ_THRESHOLDS_INT_ARRAY` 和 `KEY_NTN_LTE_RSSNR_THRESHOLDS_INT_ARRAY`，由 `KEY_PARAMETERS_USED_FOR_NTN_LTE_SIGNAL_BAR_INT` 选择（`frameworks/base/telephony/java/android/telephony/CarrierConfigManager.java`）。`NtnCapabilityResolver` 决定对于给定的网络注册，服务小区是地面还是非地面，以及当调制解调器未直接报告时，它使用的是哪种 NT 无线电技术（`frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/NtnCapabilityResolver.java`）。
 
-### 36.11.7 The SatelliteService HAL and the Public API
+### 36.11.7 SatelliteService HAL 和公开 API
 
-The framework talks to the modem through a vendor `SatelliteService`, bound on
-the `android.telephony.satellite.SatelliteService` action, with
-`SatelliteImplBase` as the convenience base class
-(`frameworks/base/telephony/java/android/telephony/satellite/stub/SatelliteService.java`,
-`SatelliteImplBase.java`). On the framework side, `SatelliteModemInterface`
-wraps that binding and, for older HAL versions, routes newer requests such as
-`SatelliteNetworkInfo` and prioritized network scans through compatibility paths
-(`frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/SatelliteModemInterface.java`).
+框架通过供应商 `SatelliteService` 与调制解调器通信，该服务绑定在 `android.telephony.satellite.SatelliteService` action 上，并以 `SatelliteImplBase` 作为便捷基类（`frameworks/base/telephony/java/android/telephony/satellite/stub/SatelliteService.java`、`SatelliteImplBase.java`）。在框架侧，`SatelliteModemInterface` 封装了该绑定，并且对于较旧 HAL 版本，通过兼容路径路由较新的请求，例如 `SatelliteNetworkInfo` 和优先级网络扫描（`frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/SatelliteModemInterface.java`）。
 
-Apps reach all of this through `SatelliteManager`, whose entry points are
-enforced and dispatched by `PhoneInterfaceManager`
-(`packages/services/Telephony/src/com/android/phone/PhoneInterfaceManager.java`)
-behind the `SATELLITE_COMMUNICATION` permission — for example
-`requestSatelliteEnabled`, `provisionSatelliteService`, `sendSatelliteDatagram`,
-`pollPendingSatelliteDatagrams`, and the registration calls. Android 17 adds the
-carrier-enablement entry points (`requestEnableSatelliteForCarrier`, automatic
-carrier mode, and `getManualConnectSatellitePlmnsForCarrier`) plus a richer
-metrics surface (`ControllerMetricsStats`, `CarrierRoamingSatelliteSessionStats`,
-separate Rx/Tx data-usage metrics) under
-`frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/metrics/`.
+应用通过 `SatelliteManager` 访问所有这些功能，其入口点由 `PhoneInterfaceManager` 在 `SATELLITE_COMMUNICATION` 权限后执行和分发（`packages/services/Telephony/src/com/android/phone/PhoneInterfaceManager.java`）——例如 `requestSatelliteEnabled`、`provisionSatelliteService`、`sendSatelliteDatagram`、`pollPendingSatelliteDatagrams` 以及注册调用。Android 17 新增了运营商启用入口点（`requestEnableSatelliteForCarrier`、自动运营商模式和 `getManualConnectSatellitePlmnsForCarrier`），以及更丰富的指标表面（`ControllerMetricsStats`、`CarrierRoamingSatelliteSessionStats`、独立的 Rx/Tx 数据使用指标），位于 `frameworks/opt/telephony/src/java/com/android/internal/telephony/satellite/metrics/` 下。
+## 36.12 ImsStack 模块 —— AOSP 参考 IMS 实现
 
----
+第 36.5 节描述了 IMS *框架* —— `ImsResolver`、`ImsServiceController`以及运营商或 OEM IMS 实现必须满足的 `android.telephony.ims.ImsService` 契约。历史上的实现是封闭的供应商 APK，AOSP 并未提供真实的实现。Android 17 通过在 `packages/modules/ImsStack` 提供一个完整的树内 IMS 协议栈填补了空白：一个特权系统应用 `com.android.imsstack`，由原生 SIP 引擎 `libimsstack` 支撑。这是该平台首次在开源中携带一套端到端的 VoLTE/VoWiFi/RCS 协议栈。
 
-## 36.12 The ImsStack Module -- AOSP's Reference IMS Implementation
+### 36.12.1 打包：带原生 SIP 引擎的特权 system_ext 应用
 
-Section 36.5 described the IMS *framework* — `ImsResolver`, `ImsServiceController`,
-and the `android.telephony.ims.ImsService` contract that a carrier or OEM IMS
-implementation must satisfy. Historically that implementation was a closed
-vendor APK, and AOSP shipped no real one. Android 17 fills the gap with a
-complete in-tree IMS stack at `packages/modules/ImsStack`: a privileged system
-app, `com.android.imsstack`, backed by a native SIP engine, `libimsstack`. This
-is the first time the platform carries an end-to-end VoLTE/VoWiFi/RCS stack in
-open source.
-
-### 36.12.1 Packaging: a Privileged system_ext App with a Native SIP Engine
-
-The module builds the `ImsStack` APK as a privileged, platform-signed,
-`system_ext` app that bundles the native engine as a JNI library
-(`packages/modules/ImsStack/java/Android.bp`):
+该模块将 `ImsStack` APK 构建为一个特权、平台签名、`system_ext` 应用，并将原生引擎作为 JNI 库捆绑（`packages/modules/ImsStack/java/Android.bp`）：
 
 ```
 android_app {
@@ -4417,18 +3981,11 @@ android_app {
 }
 ```
 
-Its manifest declares the package `com.android.imsstack`, runs `persistent` in
-its own process, and is `directBootAware` so IMS can come up before the user
-unlocks (important for emergency calling). It requests a broad set of
-privileged permissions — `MODIFY_PHONE_STATE`, `READ_PRIVILEGED_PHONE_STATE`,
-`CONNECTIVITY_USE_RESTRICTED_NETWORKS`, `USE_ICC_AUTH_WITH_DEVICE_IDENTIFIER`,
-`com.android.telephony.permission.USE_IMSMEDIA`, and more — that an ordinary app
-could never hold (`packages/modules/ImsStack/java/AndroidManifest.xml`).
+其清单声明包 `com.android.imsstack`，在自身进程中以 `persistent` 运行，并且是 `directBootAware`，这样 IMS 就能在用户解锁前启动（对紧急呼叫至关重要）。它请求一组广泛的特权权限——`MODIFY_PHONE_STATE`、`READ_PRIVILEGED_PHONE_STATE`、`CONNECTIVITY_USE_RESTRICTED_NETWORKS`、`USE_ICC_AUTH_WITH_DEVICE_IDENTIFIER`、`com.android.telephony.permission.USE_IMSMEDIA` 等——普通应用根本无法获取（`packages/modules/ImsStack/java/AndroidManifest.xml`）。
 
-### 36.12.2 Plugging into the IMS Framework
+### 36.12.2 接入 IMS 框架
 
-The app's service is declared on the standard IMS action so `ImsResolver` can
-discover and bind it exactly like any vendor IMS service:
+该应用的服务在标准 IMS 动作上声明，因此 `ImsResolver` 可以像发现任何供应商 IMS 服务一样发现并绑定它：
 
 ```xml
 <!-- packages/modules/ImsStack/java/AndroidManifest.xml -->
@@ -4439,10 +3996,7 @@ discover and bind it exactly like any vendor IMS service:
 </service>
 ```
 
-`com.android.imsstack.imsservice.ImsService` extends
-`android.telephony.ims.ImsService` and creates `MmTelFeature` and `RcsFeature`
-instances on demand — the same features the framework expects from any IMS
-provider (`packages/modules/ImsStack/java/src/com/android/imsstack/imsservice/ImsService.java`):
+`com.android.imsstack.imsservice.ImsService` 继承自 `android.telephony.ims.ImsService`，并按需创建 `MmTelFeature` 和 `RcsFeature` 实例——这些正是框架期望从任何 IMS 提供者那里获得的特性（`packages/modules/ImsStack/java/src/com/android/imsstack/imsservice/ImsService.java`）：
 
 ```java
 // packages/modules/ImsStack/java/src/com/android/imsstack/imsservice/ImsService.java
@@ -4454,12 +4008,9 @@ public class ImsService extends android.telephony.ims.ImsService {
 }
 ```
 
-`ImsServiceController` is a singleton that manages the MMTel and RCS features
-(`packages/modules/ImsStack/java/src/com/android/imsstack/imsservice/ImsServiceController.java`),
-and `ImsMmTelService` implements the call/SMS/registration surface
-(`packages/modules/ImsStack/java/src/com/android/imsstack/imsservice/mmtel/ImsMmTelService.java`).
+`ImsServiceController` 是一个管理 MMTel 和 RCS 特性的单例（`packages/modules/ImsStack/java/src/com/android/imsstack/imsservice/ImsServiceController.java`），而 `ImsMmTelService` 实现呼叫/SMS/注册面的逻辑（`packages/modules/ImsStack/java/src/com/android/imsstack/imsservice/mmtel/ImsMmTelService.java`）。
 
-### 36.12.3 Layered Internals
+### 36.12.3 分层内部结构
 
 ```mermaid
 graph TD
@@ -4485,72 +4036,29 @@ graph TD
     ENG --> PLAT
 ```
 
-The Java side splits into `imsservice` (the framework-facing features),
-`enabler` (feature enablers: always-on session, MT call setup, SMS-over-IP, UCE
-presence, media), and `core` (config and the data-connection agents). The
-`jni` package (`JniIms`, `NativeCommands`,
-`packages/modules/ImsStack/java/src/com/android/imsstack/jni/`) marshals calls
-across to the native library.
+Java 侧分为 `imsservice`（面向框架的特性）、`enabler`（特性启用器：始终在线会话、MT 呼叫建立、IP 短信、UCE 在线状态、媒体）以及 `core`（配置和数据连接代理）。`jni` 包（`JniIms`、`NativeCommands`、`packages/modules/ImsStack/java/src/com/android/imsstack/jni/`）负责跨层调用到原生库。
 
-### 36.12.4 libimsstack -- the Native SIP Engine
+### 36.12.4 libimsstack —— 原生 SIP 引擎
 
-The heavy lifting lives in C++ under
-`packages/modules/ImsStack/native/libimsstack`, built as a single
-`cc_library_shared` named `libimsstack` that statically links the engine,
-protocol, config, enabler, platform, and JNI sublibraries
-(`packages/modules/ImsStack/native/libimsstack/Android.bp`). `JNI_OnLoad` in
-`libimsstack.cpp` wires the native commands to the Java `jni` package
-(`packages/modules/ImsStack/native/libimsstack/libimsstack.cpp`). The two most
-important subtrees are:
+繁重的工作由 C++ 完成，位于 `packages/modules/ImsStack/native/libimsstack`，构建为一个单一的 `cc_library_shared` 库，名为 `libimsstack`，它静态链接了引擎、协议、配置、启用器、平台和 JNI 子库（`packages/modules/ImsStack/native/libimsstack/Android.bp`）。`libimsstack.cpp` 中的 `JNI_OnLoad` 将原生命令连接到 Java 的 `jni` 包（`packages/modules/ImsStack/native/libimsstack/libimsstack.cpp`）。两个最重要的子树是：
 
-- **protocol** — a from-scratch SIP and SDP implementation: header parsers
-  (`SipCSeqHeader`, `SipContentTypeHeader`, `SipGeolocationRoutingHeader`, …),
-  an SDP model (`SdpDescription`, `SdpMediaDescription`, `SdpAvCodec`), and a DOM
-  XML parser used for IMS XML bodies
-  (`packages/modules/ImsStack/native/libimsstack/protocol/sip/`,
-  `.../protocol/SipStackManager.cpp`).
-- **engine** — the SIP transaction and dialog state machines that turn those
-  messages into call/registration logic: `SipStack`, `SipStackTransaction`,
-  `SipForkedTransactionManager`, plus the `CoreService`/`Connection` call model
-  (`packages/modules/ImsStack/native/libimsstack/engine/sipcore/SipStack.cpp`).
+- **protocol** —— 从头实现的 SIP 和 SDP：头部解析器（`SipCSeqHeader`、`SipContentTypeHeader`、`SipGeolocationRoutingHeader`……）、SDP 模型（`SdpDescription`、`SdpMediaDescription`、`SdpAvCodec`）以及用于 IMS XML 体的 DOM XML 解析器（`packages/modules/ImsStack/native/libimsstack/protocol/sip/`、`.../protocol/SipStackManager.cpp`）。
+- **engine** —— SIP 事务和对话状态机，将这些消息转化为呼叫/注册逻辑：`SipStack`、`SipStackTransaction`、`SipForkedTransactionManager`，以及 `CoreService`/`Connection` 呼叫模型（`packages/modules/ImsStack/native/libimsstack/engine/sipcore/SipStack.cpp`）。
 
-A `platform` layer abstracts sockets, timers, and TLS so the engine can run on
-the Android networking stack
-(`packages/modules/ImsStack/native/libimsstack/platform/`).
+`platform` 层抽象了套接字、定时器和 TLS，使引擎能够运行在 Android 网络协议栈之上（`packages/modules/ImsStack/native/libimsstack/platform/`）。
 
-### 36.12.5 Where It Fits
+### 36.12.5 适用场景
 
-Because `ImsStack` is just another `ImsService` discovered by `ImsResolver`
-(§36.5.2), a device that ships it gets working VoLTE, VoWiFi, and RCS without a
-proprietary blob, while a carrier override can still point `ImsResolver` at a
-vendor implementation. The IMS *media* plane (RTP/RTCP) is still handled by the
-separate `ImsMedia` service covered in §36.9; `ImsStack` requests it through the
-`USE_IMSMEDIA` permission and the enabler's media package.
+由于 `ImsStack` 只是另一个被 `ImsResolver`（§36.5.2）发现的 `ImsService`，预装该模块的设备无需专有二进制文件即可获得可用的 VoLTE、VoWiFi 和 RCS，而运营商覆盖配置仍可将 `ImsResolver` 指向供应商实现。IMS *媒体* 平面（RTP/RTCP）仍由第 36.9 节中介绍的独立 `ImsMedia` 服务处理；`ImsStack` 通过 `USE_IMSMEDIA` 权限和启用器的媒体包来请求该服务。
 
 ---
+## 36.13 通用引导架构（GBA / BSF）
 
-## 36.13 Generic Bootstrapping Architecture (GBA / BSF)
+部分 IMS 和运营商服务（用于补充业务配置的 XCAP/Ut，以及一些 MBMS 和授权服务器）利用 3GPP「通用引导架构（Generic Bootstrapping Architecture）」在运营商网络中验证设备：SIM 卡的 AKA 凭据通过运营商的引导服务器功能（BSF）进行引导，以推导出共享密钥（Ks）和引导事务标识符（B-TID），进而为每个网络应用功能（NAF）计算出每个应用的密钥（Ks_NAF）。Android 17 提供了此功能的 AOSP 默认实现，作为一个独立模块，位于 `packages/modules/GenericBootstrappingArchitecture`。
 
-A handful of IMS and carrier services (XCAP/Ut for supplementary-service
-provisioning, some MBMS and entitlement servers) authenticate the device against
-the operator network using 3GPP **Generic Bootstrapping Architecture**: the
-SIM's AKA credentials are bootstrapped with the operator's Bootstrapping Server
-Function (BSF) to derive a shared key (Ks) and a bootstrapping transaction
-identifier (B-TID), from which per-application keys (Ks_NAF) are computed for
-each Network Application Function (NAF). Android 17 ships an AOSP default
-implementation of this as a standalone module,
-`packages/modules/GenericBootstrappingArchitecture`.
+### 36.13.1 GbaService 契约
 
-### 36.13.1 The GbaService Contract
-
-The framework defines an extensible service contract: a `GbaService` bound on
-`android.telephony.gba.GbaService`, guarded by the `BIND_GBA_SERVICE`
-permission, that receives `onAuthenticationRequest` and replies with
-`reportKeysAvailable(token, gbaKey, btId, …)` or `reportAuthenticationFailure`
-(`frameworks/base/telephony/java/android/telephony/gba/GbaService.java`). On the
-telephony side, `GbaManager` is the client: it binds the configured GBA service,
-forwards `GbaAuthRequest`s, and tracks the binding across deaths and config
-changes (`frameworks/opt/telephony/src/java/com/android/internal/telephony/GbaManager.java`).
+框架定义了一个可扩展的服务契约：一个绑定在 `android.telephony.gba.GbaService` 上的 `GbaService`，受 `BIND_GBA_SERVICE` 权限保护，它接收 `onAuthenticationRequest` 并回复 `reportKeysAvailable(token, gbaKey, btId, …)` 或 `reportAuthenticationFailure`（代码位于 `frameworks/base/telephony/java/android/telephony/gba/GbaService.java`）。在电话侧，`GbaManager` 是客户端：它绑定已配置的 GBA 服务，转发 `GbaAuthRequest`，并在进程死亡或配置变更时跟踪绑定状态（代码位于 `frameworks/opt/telephony/src/java/com/android/internal/telephony/GbaManager.java`）。
 
 ```mermaid
 sequenceDiagram
@@ -4571,72 +4079,22 @@ sequenceDiagram
     GM-->>Caller: GbaAuthResult
 ```
 
-### 36.13.2 The DefaultGbaService Module
+### 36.13.2 DefaultGbaService 模块
 
-The module builds a privileged, platform-signed app, `com.android.gbaservice`,
-that runs as `android.uid.system`, is `directBootAware`, and declares its
-service on the GBA action behind `BIND_GBA_SERVICE`
-(`packages/modules/GenericBootstrappingArchitecture/Android.bp`,
-`AndroidManifest.xml`). `DefaultGbaService` extends
-`android.telephony.gba.GbaService` and serialises requests through a
-single-threaded executor, since each bootstrap touches the SIM
-(`packages/modules/GenericBootstrappingArchitecture/src/com/android/gbaservice/DefaultGbaService.java`).
+该模块构建了一个特权级、平台签名的应用 `com.android.gbaservice`，运行在 `android.uid.system` 身份下，支持 `directBootAware`，并在 `BIND_GBA_SERVICE` 之后针对 GBA 动作声明其服务（`packages/modules/GenericBootstrappingArchitecture/Android.bp`、`AndroidManifest.xml`）。`DefaultGbaService` 扩展了 `android.telephony.gba.GbaService`，并通过单线程执行器序列化请求，因为每次引导都会访问 SIM 卡（`packages/modules/GenericBootstrappingArchitecture/src/com/android/gbaservice/DefaultGbaService.java`）。
 
-The real protocol work is in `GbaAuthManagerImpl`, which builds a
-`GbaNetworkTask` parameterised for either `3GPP-bootstrapping` (GBA_ME) or the
-UICC-based variant (GBA_U), runs the HTTP Digest-AKA exchange against the BSF,
-and returns a `GbaResult` carrying Ks_NAF, the B-TID, and the key lifetime
-(`packages/modules/GenericBootstrappingArchitecture/src/com/android/gbaservice/GbaAuthManagerImpl.java`,
-`GbaNetworkTask.java`). The AKA challenge itself is answered by the SIM through
-`TelephonyManager` ICC authentication (`TelephonyManagerGbaMe` /
-`TelephonyManagerGbaU`), which is why the app holds the
-`USE_ICC_AUTH_WITH_DEVICE_IDENTIFIER`-class privileges. Derived bootstrap keys
-are cached in a small SQLite database (`GbaDbHelper`) keyed by NAF id so repeat
-requests can skip the round trip until the key lifetime expires.
+实际的协议工作在 `GbaAuthManagerImpl` 中完成，它构建了一个参数化为「3GPP-bootstrapping」（GBA_ME）或基于 UICC 的变体（GBA_U）的 `GbaNetworkTask`，对 BSF 运行 HTTP Digest-AKA 交互，并返回携带 Ks_NAF、B-TID 和密钥有效期的 `GbaResult`（`packages/modules/GenericBootstrappingArchitecture/src/com/android/gbaservice/GbaAuthManagerImpl.java`、`GbaNetworkTask.java`）。AKA 挑战本身通过 `TelephonyManager` 的 ICC 认证（`TelephonyManagerGbaMe` / `TelephonyManagerGbaU`）由 SIM 卡应答，因此应用需要拥有 `USE_ICC_AUTH_WITH_DEVICE_IDENTIFIER` 类权限。导出的引导密钥会缓存在一个小型 SQLite 数据库（`GbaDbHelper`）中，以 NAF ID 为键，这样重复请求在密钥有效期到期前可以跳过往返过程。
 
-The default service can be overridden: a vendor GBA service named in the
-relevant config replaces `DefaultGbaService` while keeping the same framework
-contract, exactly as the IMS service can be overridden in §36.5.2.
+默认服务可以被覆盖：相关配置中命名的厂商 GBA 服务将替换 `DefaultGbaService`，同时保持相同的框架契约，这与第 36.5.2 节中 IMS 服务可被覆盖的方式完全相同。
+## 36.14 额外的电话服务与库
 
----
+前文追溯了核心堆栈及其几个较大的附属部分（`ImsStack`、卫星控制器、GBA）。围绕核心的是一系列较小的库和独立的应用程序/服务，本章在提及它们时一笔带过但未深入展开：所有 IMS 链接所用的进程内 IMS 客户端库、`AccessNetworksManager` 背后的传输选择服务、机会网络服务、小区广播紧急警报应用以及 TS.43 授权组件。本节将填补这些空白，以使绑定脉络完整。
 
-## 36.14 Additional Telephony Services and Libraries
+### 36.14.1 ims-common——进程内 IMS 客户端库
 
-The sections above traced the core stack and several of its larger appendages
-(`ImsStack`, the satellite controller, GBA). Around that core sit a ring of
-smaller libraries and standalone apps/services that the chapter has referenced
-in passing but not opened up: the in-process IMS client library that everything
-IMS links against, the transport-selection service behind
-`AccessNetworksManager`, the opportunistic-network service, the cell-broadcast
-emergency-alert app, and the TS.43 entitlement pieces. This section fills those
-gaps so the binding story is complete.
+第 36.5 节和第 36.12 节讨论了 IMS *框架*（`ImsResolver`）以及框架绑定的一个 *IMS 服务*（`ImsStack` 或供应商 APK）。它们之间的粘合剂是一个独立的库 `ims-common`，构建自 `frameworks/opt/net/ims`（在 `frameworks/opt/net/ims/Android.bp` 中声明为 `java_library`）。它包含 `com.android.ims` 包，并且是运行在需要与绑定的 `ImsService` 通信的任何进程内部的进程内客户端——最重要的是电话进程中的 `ImsPhone` / `ImsPhoneCallTracker`，但也包括设置和 `QualifiedNetworksService`。
 
-### 36.14.1 ims-common -- the In-Process IMS Client Library
-
-Sections 36.5 and 36.12 talked about the IMS *framework* (`ImsResolver`) and an
-*IMS service* (`ImsStack`, or a vendor APK) that the framework binds. The glue
-between them is a separate library, `ims-common`, built from
-`frameworks/opt/net/ims` (a `java_library` declared in
-`frameworks/opt/net/ims/Android.bp`). It carries the `com.android.ims` package
-and is the in-process client that runs inside whatever process needs to talk to
-the bound `ImsService` — most importantly the phone process for `ImsPhone` /
-`ImsPhoneCallTracker`, but also Settings and `QualifiedNetworksService`.
-
-The two classes that matter most are `ImsManager` and the feature connections.
-`ImsManager` is the MMTel entry point that the telephony stack programs against;
-its own javadoc flags it as "for internal use ONLY"
-(`frameworks/opt/net/ims/src/java/com/android/ims/ImsManager.java`), with the
-public `android.telephony.ims.ImsMmTelManager` layered on top of it.
-`ImsCall` represents an active IMS session with its SIP/`ImsCallProfile` state
-(`frameworks/opt/net/ims/src/java/com/android/ims/ImsCall.java`). The actual
-cross-process plumbing lives in a small connection hierarchy: `FeatureConnection`
-is the base that holds the feature binder (`IImsMmTelFeature` / `IImsRcsFeature`,
-set via `setBinder()`) plus the `IImsRegistration` and `IImsConfig` binders, and
-`MmTelFeatureConnection` / `RcsFeatureConnection` are the MMTel and RCS
-specialisations that expose the typed `IImsMmTelFeature` / `IImsRcsFeature`
-interfaces and keep callback registration in sync across the binder
-boundary (`frameworks/opt/net/ims/src/java/com/android/ims/FeatureConnection.java`,
-`MmTelFeatureConnection.java`, `RcsFeatureConnection.java`).
+最重要的两个类是 `ImsManager` 和功能连接（feature connections）。`ImsManager` 是电话堆栈编程针对的 MMTel 入口点；其自身的 javadoc 将其标记为“仅限内部使用”（`frameworks/opt/net/ims/src/java/com/android/ims/ImsManager.java`），公共的 `android.telephony.ims.ImsMmTelManager` 则位于其上层。`ImsCall` 代表一个活动的 IMS 会话，包含其 SIP/`ImsCallProfile` 状态（`frameworks/opt/net/ims/src/java/com/android/ims/ImsCall.java`）。实际的跨进程管道存在于一个小的连接层级中：`FeatureConnection` 是基类，持有功能 binder（`IImsMmTelFeature` / `IImsRcsFeature`，通过 `setBinder()` 设置）以及 `IImsRegistration` 和 `IImsConfig` binder，而 `MmTelFeatureConnection` / `RcsFeatureConnection` 是 MMTel 和 RCS 的特化，它们暴露了类型化的 `IImsMmTelFeature` / `IImsRcsFeature` 接口，并在 binder 边界上保持回调注册的同步（`frameworks/opt/net/ims/src/java/com/android/ims/FeatureConnection.java`，`MmTelFeatureConnection.java`，`RcsFeatureConnection.java`）。
 
 ```mermaid
 graph TD
@@ -4665,41 +4123,13 @@ graph TD
     RFC -->|"Binder (IImsRcsFeature)"| SVC
 ```
 
-The RCS side carries a substantial subtree of its own: `com.android.ims.rcs.uce`
-implements RCS User Capability Exchange — the presence publish/subscribe, the SIP
-OPTIONS exchange, and the Enhanced Address Book cache, coordinated by
-`UceController` (`frameworks/opt/net/ims/src/java/com/android/ims/rcs/uce/UceController.java`
-and the `presence/`, `options/`, `eab/`, and `request/` subpackages beneath it).
-Because `ims-common` is an ordinary `java_library`, both the AOSP `ImsStack`
-module and a vendor's IMS service link it (the dependency appears in
-`packages/modules/ImsStack/java/Android.bp` and
-`frameworks/opt/telephony/Android.bp`, among others), which is what makes the
-client API uniform regardless of which `ImsService` implementation a device
-binds.
+RCS 侧拥有一个相当大的子树：`com.android.ims.rcs.uce` 实现了 RCS 用户能力交换——包括在线状态发布/订阅、SIP OPTIONS 交换以及增强地址簿缓存，由 `UceController` 协调（`frameworks/opt/net/ims/src/java/com/android/ims/rcs/uce/UceController.java` 及其下的 `presence/`、`options/`、`eab/` 和 `request/` 子包）。由于 `ims-common` 是一个普通的 `java_library`，AOSP 的 `ImsStack` 模块和供应商的 IMS 服务都会链接它（该依赖出现在 `packages/modules/ImsStack/java/Android.bp` 和 `frameworks/opt/telephony/Android.bp` 等文件中），这使得无论设备绑定哪个 `ImsService` 实现，客户端 API 都是一致的。
 
-### 36.14.2 QualifiedNetworksService -- Per-APN Transport Selection
+### 36.14.2 QualifiedNetworksService——按 APN 的传输选择
 
-Section 36.8.12 noted that `AccessNetworksManager` decides whether a given APN's
-traffic flows over cellular (WWAN) or IWLAN (Wi-Fi). It does not make that
-decision itself: `AccessNetworksManager` is a *client* that binds a
-`QualifiedNetworksService` and asks it for a prioritised list of access networks
-per APN type. The framework base class and binding action are
-`android.telephony.data.QualifiedNetworksService`
-(`frameworks/base/telephony/java/android/telephony/data/QualifiedNetworksService.java`,
-constant `QUALIFIED_NETWORKS_SERVICE_INTERFACE`), and the bind happens through a
-`QualifiedNetworksServiceConnection` inside
-`frameworks/opt/telephony/src/java/com/android/internal/telephony/data/AccessNetworksManager.java`.
+第 36.8.12 节指出 `AccessNetworksManager` 决定特定 APN 的流量是通过蜂窝网络（WWAN）还是 IWLAN（Wi-Fi）传输。它本身并不做出此决定：`AccessNetworksManager` 是一个 *客户端*，它绑定一个 `QualifiedNetworksService` 并请求它按 APN 类型提供一个优先级排序的接入网络列表。框架基类和绑定动作是 `android.telephony.data.QualifiedNetworksService`（`frameworks/base/telephony/java/android/telephony/data/QualifiedNetworksService.java`，常量 `QUALIFIED_NETWORKS_SERVICE_INTERFACE`），而绑定通过 `frameworks/opt/telephony/src/java/com/android/internal/telephony/data/AccessNetworksManager.java` 内部的 `QualifiedNetworksServiceConnection` 发生。
 
-AOSP ships a default, vendor-extensible implementation as a standalone service,
-`packages/services/QualifiedNetworksService` (package `com.android.telephony.qns`,
-declared in `packages/services/QualifiedNetworksService/AndroidManifest.xml` on
-the `android.telephony.data.QualifiedNetworksService` action behind
-`BIND_TELEPHONY_DATA_SERVICE`). Its core, `QualifiedNetworksServiceImpl` extends
-the framework base class, and `AccessNetworkEvaluator` produces the ordered
-cellular-vs-IWLAN-vs-NR-SA list per APN by combining cellular service state, the
-IWLAN reachability tracked by `IwlanNetworkStatusTracker`, and carrier policy
-(`packages/services/QualifiedNetworksService/src/com/android/telephony/qns/QualifiedNetworksServiceImpl.java`,
-`AccessNetworkEvaluator.java`, `IwlanNetworkStatusTracker.java`).
+AOSP 提供了一个默认的、可供应商扩展的实现作为独立服务，即 `packages/services/QualifiedNetworksService`（包 `com.android.telephony.qns`，在 `packages/services/QualifiedNetworksService/AndroidManifest.xml` 中声明，在 `BIND_TELEPHONY_DATA_SERVICE` 后针对 `android.telephony.data.QualifiedNetworksService` 动作）。其核心 `QualifiedNetworksServiceImpl` 扩展了框架基类，而 `AccessNetworkEvaluator` 通过结合蜂窝服务状态、由 `IwlanNetworkStatusTracker` 跟踪的 IWLAN 可达性以及运营商策略，为每个 APN 生成有序的蜂窝-vs-IWLAN-vs-NR-SA 列表（`packages/services/QualifiedNetworksService/src/com/android/telephony/qns/QualifiedNetworksServiceImpl.java`，`AccessNetworkEvaluator.java`，`IwlanNetworkStatusTracker.java`）。
 
 ```mermaid
 sequenceDiagram
@@ -4717,136 +4147,37 @@ sequenceDiagram
     ANM-->>DNC: preferred transport changed
 ```
 
-Two extra responsibilities live in this service. `RestrictManager` applies
-throttling and handover-guard restrictions so the device does not thrash between
-transports (`packages/services/QualifiedNetworksService/src/com/android/telephony/qns/RestrictManager.java`),
-and a Wi-Fi-calling activation path under
-`packages/services/QualifiedNetworksService/src/com/android/telephony/qns/wfc/`
-(`WfcActivationActivity`, `WfcActivationHelper`) drives the ePDG/WFC connectivity
-check that has to succeed before IWLAN can be offered as a voice transport.
+此服务还承担两个额外职责。`RestrictManager` 应用节流和切换保护限制，以避免设备在传输之间频繁切换（`packages/services/QualifiedNetworksService/src/com/android/telephony/qns/RestrictManager.java`），并且位于 `packages/services/QualifiedNetworksService/src/com/android/telephony/qns/wfc/` 下的 Wi-Fi 通话激活路径（`WfcActivationActivity`，`WfcActivationHelper`）驱动 ePDG/WFC 连接检查，该检查必须在 IWLAN 可作为语音传输提供之前成功。
 
-### 36.14.3 AlternativeNetworkAccess -- the Opportunistic Network Service (ONS)
+### 36.14.3 AlternativeNetworkAccess——机会网络服务（ONS）
 
-`packages/services/AlternativeNetworkAccess` is the Opportunistic Network Service
-(ONS), package `com.android.ons`. Its job is the eSIM/multi-SIM "opportunistic
-data" feature: scanning for, selecting, and activating a secondary
-(opportunistic) subscription that carries data in areas served by a partner
-network — for example a CBRS profile — without disturbing the user's primary SIM
-for voice. `OpportunisticNetworkService` is the bound service whose javadoc
-states it "scans network and matches the results with opportunistic
-subscriptions … to provide user opportunistic data in areas with corresponding
-networks" (`packages/services/AlternativeNetworkAccess/src/com/android/ons/OpportunisticNetworkService.java`).
+`packages/services/AlternativeNetworkAccess` 是机会网络服务（ONS），包名为 `com.android.ons`。其任务是 eSIM/多SIM“机会数据”功能：扫描、选择并激活一个二级（机会）订阅，该订阅在合作伙伴网络（例如 CBRS 配置文件）覆盖的区域承载数据，而不会干扰用户的主 SIM 卡用于语音。`OpportunisticNetworkService` 是绑定的服务，其 javadoc 说明它“扫描网络并将结果与机会订阅匹配……以在具有相应网络的区域为用户提供机会数据”（`packages/services/AlternativeNetworkAccess/src/com/android/ons/OpportunisticNetworkService.java`）。
 
-The work splits across three helpers:
-`ONSNetworkScanCtlr` runs the network scans and reports availability,
-`ONSProfileSelector` matches scan results to candidate opportunistic profiles and
-picks one, and `ONSProfileActivator` ensures the chosen CBRS/eSIM profile is
-downloaded, activated, and grouped when an opportunistic-data pSIM is inserted
-(`packages/services/AlternativeNetworkAccess/src/com/android/ons/ONSNetworkScanCtlr.java`,
-`ONSProfileSelector.java`, `ONSProfileActivator.java`). Selecting an
-opportunistic subscription ties back into the data switching covered in §36.8.15:
-once ONS activates a profile, `PhoneSwitcher` / `AutoDataSwitchController` can
-route data over it.
+工作分为三个辅助部分：`ONSNetworkScanCtlr` 运行网络扫描并报告可用性，`ONSProfileSelector` 将扫描结果匹配到候选机会配置文件并选择一个，而 `ONSProfileActivator` 确保在插入机会数据 pSIM 时下载、激活并分组所选的 CBRS/eSIM 配置文件（`packages/services/AlternativeNetworkAccess/src/com/android/ons/ONSNetworkScanCtlr.java`，`ONSProfileSelector.java`，`ONSProfileActivator.java`）。选择机会订阅可回溯到第 36.8.15 节介绍的数据切换：一旦 ONS 激活了一个配置文件，`PhoneSwitcher` / `AutoDataSwitchController` 便可将数据路由到该配置文件上。
 
-### 36.14.4 CellBroadcastReceiver -- the Emergency-Alert App
+### 36.14.4 CellBroadcastReceiver——紧急警报应用
 
-Section 36.4.10 covered the framework `CellBroadcastService` that parses 3GPP and
-3GPP2 cell-broadcast PDUs. What it does *not* cover is the app that turns a parsed
-alert into the full-screen warning, siren, and vibration a user actually sees.
-That is `packages/apps/CellBroadcastReceiver` (package
-`com.android.cellbroadcastreceiver`), an updatable Mainline module — it ships in
-the `com.android.cellbroadcast` APEX (`packages/apps/CellBroadcastReceiver/apex/Android.bp`),
-the same APEX that carries the `CellBroadcastService` module and which Chapter 54's
-Mainline catalog lists as module 6 (R-launched, "Emergency alert message handling
-(CMAS/ETWS)").
+第 36.4.10 节介绍了解析 3GPP 和 3GPP2 小区广播 PDU 的框架 `CellBroadcastService`。但它没有介绍的是将解析后的警报转换为用户实际看到的全屏警告、警笛和振动的应用。那就是 `packages/apps/CellBroadcastReceiver`（包 `com.android.cellbroadcastreceiver`），一个可更新的 Mainline 模块——它随 `com.android.cellbroadcast` APEX（`packages/apps/CellBroadcastReceiver/apex/Android.bp`）一起发布，该 APEX 也包含了 `CellBroadcastService` 模块，在第 54 章的 Mainline 目录中列为模块 6（R 启动，“紧急警报消息处理（CMAS/ETWS）”）。
 
-The division is clean: the service decodes the bytes, the app presents the alert.
-On the app side, `CellBroadcastReceiver` is the broadcast receiver for incoming
-alert intents, `CellBroadcastAlertService` decides whether and how to alert,
-`CellBroadcastAlertDialog` is the full-screen warning activity,
-`CellBroadcastAlertAudio` plays the standardised alert tone and drives vibration,
-and `CellBroadcastContentProvider` persists received alerts for the history view
-(all under
-`packages/apps/CellBroadcastReceiver/src/com/android/cellbroadcastreceiver/`). The
-alert categories it renders are the regulated emergency standards — CMAS
-(Commercial Mobile Alert System: presidential, imminent-threat, and AMBER alerts)
-and ETWS (Earthquake and Tsunami Warning System) — with the type constants and
-strings resolved in `CellBroadcastResources.java`.
+分工很清晰：服务解码字节，应用呈现警报。在应用侧，`CellBroadcastReceiver` 是传入警报意图的广播接收器，`CellBroadcastAlertService` 决定是否以及如何发出警报，`CellBroadcastAlertDialog` 是全屏警告活动，`CellBroadcastAlertAudio` 播放标准化警报音并驱动振动，`CellBroadcastContentProvider` 持久化已接收的警报用于历史视图（全部位于 `packages/apps/CellBroadcastReceiver/src/com/android/cellbroadcastreceiver/` 下）。它呈现的警报类别是受监管的紧急标准——CMAS（商业移动警报系统：总统级、迫在眉睫的威胁和 AMBER 警报）和 ETWS（地震和海啸预警系统）——类型常量和字符串在 `CellBroadcastResources.java` 中解析。
 
-### 36.14.5 ImsServiceEntitlement -- TS.43 Entitlement and WFC Activation
+### 36.14.5 ImsServiceEntitlement——TS.43 授权与 WFC 激活
 
-Before a carrier will let a device use Wi-Fi calling, VoLTE, or VoNR, the device
-usually has to *check in* with the carrier's entitlement server using the GSMA
-**TS.43** protocol and obtain a service entitlement. `packages/apps/ImsServiceEntitlement`
-(package `com.android.imsserviceentitlement`) is the AOSP app that does this. It
-polls the entitlement server, parses the TS.43 status documents
-(`ts43/Ts43VowifiStatus`, `Ts43VolteStatus`, `Ts43VonrStatus`,
-`Ts43SmsOverIpStatus`), and where the carrier requires interactive provisioning it
-drives a WebView-based activation flow in `WfcActivationActivity` /
-`WfcWebPortalFragment`, whose javadoc cites "TS.43 v5.0 section 3.4"
-(`packages/apps/ImsServiceEntitlement/src/com/android/imsserviceentitlement/`).
+在运营商允许设备使用 Wi-Fi 通话、VoLTE 或 VoNR 之前，设备通常需要使用 GSMA **TS.43** 协议向运营商的授权服务器 *签到* 并获得服务授权。`packages/apps/ImsServiceEntitlement`（包 `com.android.imsserviceentitlement`）是执行此操作的 AOSP 应用。它轮询授权服务器，解析 TS.43 状态文档（`ts43/Ts43VowifiStatus`，`Ts43VolteStatus`，`Ts43VonrStatus`，`Ts43SmsOverIpStatus`），并在运营商要求交互式配置时，驱动基于 WebView 的激活流程，位于 `WfcActivationActivity` / `WfcWebPortalFragment`，其 javadoc 引用了“TS.43 v5.0 第 3.4 节”（`packages/apps/ImsServiceEntitlement/src/com/android/imsserviceentitlement/`）。
 
-Polling is carrier-config driven: an `ImsEntitlementReceiver` listens for
-`android.telephony.action.CARRIER_CONFIG_CHANGED`
-(`packages/apps/ImsServiceEntitlement/AndroidManifest.xml`) and, when the active
-carrier config enables TS.43 entitlement, schedules `ImsEntitlementPollingService`
-to (re)query the server. The HTTP exchange and result handling go through
-`ImsEntitlementApi` and `EntitlementConfiguration`. The outcome ultimately gates
-whether the IMS features described in §36.5 are offered to the user.
+轮询由运营商配置驱动：`ImsEntitlementReceiver` 监听 `android.telephony.action.CARRIER_CONFIG_CHANGED`（`packages/apps/ImsServiceEntitlement/AndroidManifest.xml`），当活动运营商配置启用 TS.43 授权时，安排 `ImsEntitlementPollingService` 以（重新）查询服务器。HTTP 交换和结果处理通过 `ImsEntitlementApi` 和 `EntitlementConfiguration` 进行。结果最终决定是否向用户提供第 36.5 节描述的 IMS 功能。
 
-### 36.14.6 gsma_services -- SatelliteClient and the TS.43 Auth Library
+### 36.14.6 gsma_services——SatelliteClient 与 TS.43 认证库
 
-Two reusable libraries that the entitlement and satellite paths build on live
-under `frameworks/libs/gsma_services`. `SatelliteClient` (module `SatelliteClient`,
-`frameworks/libs/gsma_services/satellite_client/Android.bp`) is a *versioned
-wrapper* around the satellite framework API in `SatelliteManagerWrapper`,
-exposing numbered callback variants so a client can compile against a stable
-surface across platform versions for the satellite stack of §36.11.
-`Ts43AuthenticationLibrary` (module `Ts43AuthenticationLibrary`,
-`frameworks/libs/gsma_services/ts43authentication/src/com/android/libraries/ts43authentication/Ts43AuthenticationLibrary.java`)
-provides the TS.43 carrier-entitlement authentication (EAP-AKA and OIDC) that the
-entitlement flow in §36.14.5 relies on to obtain an authenticated token from the
-carrier's entitlement server.
+授权和卫星路径所依赖的两个可重用库位于 `frameworks/libs/gsma_services` 下。`SatelliteClient`（模块 `SatelliteClient`，`frameworks/libs/gsma_services/satellite_client/Android.bp`）是卫星框架 API 在 `SatelliteManagerWrapper` 中的 *版本化包装器*，公开编号的回调变体，以便客户端可以跨平台版本针对稳定的表面进行编译，用于第 36.11 节的卫星堆栈。`Ts43AuthenticationLibrary`（模块 `Ts43AuthenticationLibrary`，`frameworks/libs/gsma_services/ts43authentication/src/com/android/libraries/ts43authentication/Ts43AuthenticationLibrary.java`）提供 TS.43 运营商授权认证（EAP-AKA 和 OIDC），这是第 36.14.5 节中的授权流程从运营商的授权服务器获取已认证令牌所依赖的。
 
-### 36.14.7 Stk -- the SIM Application Toolkit App
+### 36.14.7 Stk——SIM 应用工具包应用
 
-The SIM Application Toolkit (STK, the 3GPP "card application toolkit" / CAT) lets
-the SIM itself drive the UI: the card can ask the phone to show text, present a
-menu, prompt for input, place a call, send an SMS, play a tone, or open a browser.
-The card issues these as **proactive commands**, and the phone executes each one
-and returns a *terminal response*. Two pieces split the work: a framework-side
-service that parses the card's command bytes, and a standalone app that renders
-them.
+SIM 应用工具包（STK，3GPP“卡应用工具包”/CAT）允许 SIM 卡本身驱动 UI：卡可以要求手机显示文本、呈现菜单、提示输入、拨打电话、发送短信、播放音调或打开浏览器。卡将这些作为 **主动命令**（proactive commands）发出，手机执行每条命令并返回一条 *终端响应*（terminal response）。工作分为两部分：框架侧解析卡命令字节的服务，以及呈现这些命令的独立应用。
 
-The parser is `CatService` in the `com.android.internal.telephony.cat` package
-(`frameworks/opt/telephony/src/java/com/android/internal/telephony/cat/CatService.java`),
-constructed per UICC profile by `UiccProfile` (`CatService.getInstance(...)` in
-`frameworks/opt/telephony/src/java/com/android/internal/telephony/uicc/UiccProfile.java`).
-It registers for `RIL_UNSOL_STK_PROACTIVE_COMMAND` (handled as
-`MSG_ID_PROACTIVE_COMMAND`) and decodes the raw APDU into a typed `CatCmdMessage`
-using the BER-TLV / comprehension-TLV parsers and `CommandParamsFactory` in the
-same package. The command kinds are the `AppInterface.CommandType` enum —
-`DISPLAY_TEXT` (0x21), `GET_INKEY` (0x22), `GET_INPUT` (0x23), `SET_UP_MENU`
-(0x25), `SELECT_ITEM`, `SET_UP_CALL` (0x10), `SEND_SMS`, `PLAY_TONE`,
-`LAUNCH_BROWSER`, `REFRESH`, and the rest
-(`frameworks/opt/telephony/src/java/com/android/internal/telephony/cat/AppInterface.java`).
+解析器是 `CatService`，位于 `com.android.internal.telephony.cat` 包中（`frameworks/opt/telephony/src/java/com/android/internal/telephony/cat/CatService.java`），由 `UiccProfile` 为每个 UICC 配置文件构建（`CatService.getInstance(...)` 在 `frameworks/opt/telephony/src/java/com/android/internal/telephony/uicc/UiccProfile.java` 中）。它注册 `RIL_UNSOL_STK_PROACTIVE_COMMAND`（作为 `MSG_ID_PROACTIVE_COMMAND` 处理），并使用同一包中的 BER-TLV / comprehension-TLV 解析器和 `CommandParamsFactory` 将原始 APDU 解码为类型化的 `CatCmdMessage`。命令种类是 `AppInterface.CommandType` 枚举——`DISPLAY_TEXT`（0x21）、`GET_INKEY`（0x22）、`GET_INPUT`（0x23）、`SET_UP_MENU`（0x25）、`SELECT_ITEM`、`SET_UP_CALL`（0x10）、`SEND_SMS`、`PLAY_TONE`、`LAUNCH_BROWSER`、`REFRESH` 等（`frameworks/opt/telephony/src/java/com/android/internal/telephony/cat/AppInterface.java`）。
 
-`CatService` does not draw anything. For commands that need UI it calls
-`broadcastCatCmdIntent`, which sends `CAT_CMD_ACTION`
-(`com.android.internal.stk.command`) carrying the `CatCmdMessage` to the default
-STK app, guarded by the `RECEIVE_STK_COMMANDS` permission
-(`AppInterface.STK_PERMISSION`). The app is `Stk` (package `com.android.stk`,
-`packages/apps/Stk`), which runs inside the phone process
-(`android:process="com.android.phone"` in `packages/apps/Stk/AndroidManifest.xml`).
-`StkCmdReceiver` receives the broadcast and forwards it to `StkAppService` (a
-long-lived `Service`); `StkAppService.handleCmd` switches on the `CommandType` and
-launches the matching UI — `StkDialogActivity` for `DISPLAY_TEXT`,
-`StkMenuActivity` for `SET_UP_MENU` / `SELECT_ITEM`, `StkInputActivity` for
-`GET_INPUT` / `GET_INKEY`, the tone player for `PLAY_TONE`, and so on
-(`packages/apps/Stk/src/com/android/stk/StkAppService.java`). When the user
-answers (or a command completes), the result flows back through `StkAppService`
-to `CatService.sendTerminalResponse`, which encodes the terminal response and
-returns it to the card over RIL.
+`CatService` 不绘制任何内容。对于需要 UI 的命令，它调用 `broadcastCatCmdIntent`，发送携带 `CatCmdMessage` 的 `CAT_CMD_ACTION`（`com.android.internal.stk.command`）到默认的 STK 应用，由 `RECEIVE_STK_COMMANDS` 权限（`AppInterface.STK_PERMISSION`）保护。该应用是 `Stk`（包 `com.android.stk`，`packages/apps/Stk`），它在电话进程内运行（`packages/apps/Stk/AndroidManifest.xml` 中的 `android:process="com.android.phone"`）。`StkCmdReceiver` 接收广播并将其转发给 `StkAppService`（一个长期运行的 `Service`）；`StkAppService.handleCmd` 根据 `CommandType` 进行切换并启动匹配的 UI——`StkDialogActivity` 用于 `DISPLAY_TEXT`，`StkMenuActivity` 用于 `SET_UP_MENU` / `SELECT_ITEM`，`StkInputActivity` 用于 `GET_INPUT` / `GET_INKEY`，音调播放器用于 `PLAY_TONE`，等等（`packages/apps/Stk/src/com/android/stk/StkAppService.java`）。当用户应答（或命令完成）时，结果通过 `StkAppService` 流回 `CatService.sendTerminalResponse`，后者编码终端响应并通过 RIL 将其返回给卡。
 
 ```mermaid
 sequenceDiagram
@@ -4869,24 +4200,12 @@ sequenceDiagram
     RIL->>Card: terminal response (APDU)
 ```
 
-The app's launcher entry point is `StkMain`, the activity that carries the
-MAIN/LAUNCHER intent filter; it is the icon the user taps to open the card's
-top-level menu (delivered earlier by a `SET_UP_MENU` command), and it routes
-into the separate `StkLauncherActivity`. Because not every SIM provides a
-toolkit menu, `StkAppInstaller` enables or disables the `StkMain` component with
-`PackageManager.setComponentEnabledSetting` so the icon only appears when the card
-has registered a main menu (`packages/apps/Stk/src/com/android/stk/StkAppInstaller.java`,
-`StkMain.java`). The result is a clean split: `CatService` owns the protocol
-(parsing commands and emitting terminal responses), and the `Stk` app owns the
-presentation.
+应用的启动器入口点是 `StkMain`，这是携带 MAIN/LAUNCHER 意图过滤器的活动；它是用户点击以打开卡顶层菜单（由先前的 `SET_UP_MENU` 命令传递）的图标，并路由到单独的 `StkLauncherActivity`。由于并非每个 SIM 都提供工具包菜单，`StkAppInstaller` 使用 `PackageManager.setComponentEnabledSetting` 启用或禁用 `StkMain` 组件，以便仅当卡注册了主菜单时才显示图标（`packages/apps/Stk/src/com/android/stk/StkAppInstaller.java`，`StkMain.java`）。结果是清晰的分工：`CatService` 拥有协议（解析命令并发出终端响应），而 `Stk` 应用拥有呈现。
+## 36.15 动手试试
 
----
+### 练习 36-1：使用 dumpsys 检查电话服务
 
-## 36.15 Try It
-
-### Exercise 36-1: Inspect the Telephony Service with dumpsys
-
-Connect to a device or emulator and dump the telephony state:
+连接设备或模拟器，并转储电话状态：
 
 ```bash
 # Full telephony dump (very long)
@@ -4902,9 +4221,9 @@ adb shell dumpsys telephony.registry | grep -A10 "mServiceState"
 adb shell dumpsys telephony.registry | grep "mSignalStrength"
 ```
 
-### Exercise 36-2: Explore RIL Communication with Logcat
+### 练习 36-2：通过 Logcat 探索 RIL 通信
 
-The RIL logs every request and response.  Filter for the `RILJ` tag:
+RIL 会记录每一个请求和响应。过滤 `RILJ` 标签：
 
 ```bash
 # Watch RIL solicited requests and responses
@@ -4914,7 +4233,7 @@ adb logcat -b radio -s RILJ:V
 adb logcat -b radio | grep -E "RILJ|RIL_REQUEST|RIL_UNSOL"
 ```
 
-Try triggering events and watch the logs:
+尝试触发事件并观察日志：
 
 ```bash
 # Toggle airplane mode
@@ -4929,9 +4248,9 @@ adb shell cmd connectivity airplane-mode disable
 # < radioStateChanged(RADIO_ON)
 ```
 
-### Exercise 36-3: Query Telephony State Programmatically
+### 练习 36-3：通过编程方式查询电话状态
 
-Write a simple ADB shell command to explore telephony state:
+编写一个简单的 ADB shell 命令来探索电话状态：
 
 ```bash
 # Get IMEI
@@ -4950,7 +4269,7 @@ adb shell cmd phone cc get-value -s 1 carrier_volte_available_bool
 adb shell cmd phone ims get-registration
 ```
 
-### Exercise 36-4: Examine SIM Card Status
+### 练习 36-4：检查 SIM 卡状态
 
 ```bash
 # SIM state
@@ -4963,7 +4282,7 @@ adb shell dumpsys phone | grep -A20 "UiccController"
 adb shell content query --uri content://telephony/siminfo
 ```
 
-### Exercise 36-5: Trace a Data Connection Setup
+### 练习 36-5：追踪数据连接的建立
 
 ```bash
 # Watch DataNetworkController logs
@@ -4982,9 +4301,9 @@ adb shell svc data enable
 # DataNetwork: createNetworkAgent
 ```
 
-### Exercise 36-6: Read the AIDL HAL Definitions
+### 练习 36-6：阅读 AIDL HAL 定义
 
-Explore the radio HAL AIDL interfaces directly:
+直接探索 Radio HAL 的 AIDL 接口：
 
 ```bash
 # List all radio HAL interface files
@@ -5000,9 +4319,9 @@ grep "void " hardware/interfaces/radio/aidl/android/hardware/radio/data/IRadioDa
 cat hardware/interfaces/radio/aidl/android/hardware/radio/voice/Call.aidl
 ```
 
-### Exercise 36-7: Simulate an Incoming SMS (Emulator Only)
+### 练习 36-7：模拟来电短信（仅限模拟器）
 
-On the Android Emulator, you can inject SMS through the emulator console:
+在 Android 模拟器中，可以通过模拟器控制台注入短信：
 
 ```bash
 # Connect to the emulator console
@@ -5015,7 +4334,7 @@ sms send +15551234567 "Hello from Chapter 36!"
 adb logcat -b radio -s InboundSmsHandler:V GsmInboundSmsHandler:V
 ```
 
-### Exercise 36-8: Inspect Carrier Configuration
+### 练习 36-8：检查运营商配置
 
 ```bash
 # Dump carrier config for slot 0
@@ -5027,7 +4346,7 @@ adb shell cmd phone cc get-value -s 1 carrier_wfc_ims_available_bool
 adb shell cmd phone cc get-value -s 1 carrier_supports_ss_over_ut_bool
 ```
 
-### Exercise 36-9: Monitor IMS Registration
+### 练习 36-9：监控 IMS 注册
 
 ```bash
 # IMS registration state
@@ -5041,7 +4360,7 @@ adb shell svc wifi disable
 adb shell svc wifi enable
 ```
 
-### Exercise 36-10: Explore the UICC Object Hierarchy
+### 练习 36-10：探索 UICC 对象层次结构
 
 ```bash
 # Dump the UICC controller state
@@ -5057,7 +4376,7 @@ adb shell dumpsys phone | grep -A 10 "UiccCardApplication"
 adb shell dumpsys phone | grep -A 20 "SIMRecords"
 ```
 
-The dump shows the complete UICC object tree:
+转储结果显示了完整的 UICC 对象树：
 
 ```
 UiccController:
@@ -5072,7 +4391,7 @@ UiccController:
           mPersoSubState=PERSOSUBSTATE_READY
 ```
 
-### Exercise 36-11: Monitor Data Network Lifecycle
+### 练习 36-11：监控数据网络生命周期
 
 ```bash
 # Watch data network creation and teardown
@@ -5092,7 +4411,7 @@ adb shell svc data enable
 # DataNetwork: createNetworkAgent
 ```
 
-### Exercise 36-12: Inspect APN Configuration
+### 练习 36-12：检查 APN 配置
 
 ```bash
 # List all APNs for the current carrier
@@ -5109,7 +4428,7 @@ adb shell content query --uri content://telephony/carriers/preferapn \
 adb shell dumpsys phone | grep -A 30 "DataProfileManager"
 ```
 
-### Exercise 36-13: Test Emergency Number Recognition
+### 练习 36-13：测试紧急号码识别
 
 ```bash
 # List all emergency numbers
@@ -5122,7 +4441,7 @@ adb shell cmd phone emergency-number-list
 #   [Phone0][SIM   ] 911 GSM(POLICE)
 ```
 
-### Exercise 36-14: Explore Multi-SIM Configuration
+### 练习 36-14：探索多 SIM 卡配置
 
 ```bash
 # Check phone count and active subscriptions
@@ -5141,7 +4460,7 @@ adb shell settings get global multi_sim_data_call
 adb shell dumpsys phone | grep -A 20 "PhoneSwitcher"
 ```
 
-### Exercise 36-15: Trace IMS Registration
+### 练习 36-15：追踪 IMS 注册
 
 ```bash
 # Watch the complete IMS registration sequence
@@ -5159,7 +4478,7 @@ adb shell cmd phone cc set-value -s 1 -b carrier_volte_available_bool true
 adb shell cmd phone cc set-value -s 1 -b carrier_wfc_ims_available_bool true
 ```
 
-### Exercise 36-16: Analyze Signal Strength
+### 练习 36-16：分析信号强度
 
 ```bash
 # Get current signal strength
@@ -5175,7 +4494,7 @@ adb logcat -b radio -s SignalStrengthController:V
 #                  mNr=NrSignalStrength: ssRsrp=-95 ...}
 ```
 
-### Exercise 36-17: Examine Carrier Config Keys
+### 练习 36-17：检查运营商配置键
 
 ```bash
 # List all known carrier config keys
@@ -5194,7 +4513,7 @@ adb shell cmd phone cc set-value -s 1 -b carrier_volte_available_bool false
 adb shell cmd phone cc clear-values -s 1
 ```
 
-### Exercise 36-18: Dump the Complete Phone State
+### 练习 36-18：转储完整的电话状态
 
 ```bash
 # The phone dumpsys provides an enormous amount of state information.
@@ -5226,9 +4545,9 @@ grep -A 30 "SubscriptionManagerService" /tmp/phone_dump.txt
 grep -A 50 "CarrierConfigLoader" /tmp/phone_dump.txt
 ```
 
-### Exercise 36-19: Observe the Radio HAL with Vendor Logs
+### 练习 36-19：通过供应商日志观察 Radio HAL
 
-On userdebug or eng builds, the vendor radio HAL often provides its own logs:
+在 userdebug 或 eng 版本中，供应商 Radio HAL 通常会提供自己的日志：
 
 ```bash
 # Watch vendor radio logs
@@ -5247,9 +4566,9 @@ adb shell service list | grep radio
 adb shell dumpsys -l | grep radio
 ```
 
-### Exercise 36-20: Simulate Network Changes on Emulator
+### 练习 36-20：在模拟器上模拟网络变化
 
-The Android Emulator provides console commands for network simulation:
+Android 模拟器提供用于网络模拟的控制台命令：
 
 ```bash
 # Connect to emulator console
@@ -5282,33 +4601,31 @@ gsm data roaming       # Data roaming
 gsm data off           # Data off
 ```
 
-### Exercise 36-21: Walk Through a Voice Call in Code
+### 练习 36-21：从代码层面走读一次语音通话
 
-Follow the code path of an outgoing voice call through the AOSP source:
+跟踪一次拨出语音通话在 AOSP 源码中的代码路径：
 
-1. **Entry point**: `TelephonyManager` or `TelecomManager.placeCall()`
+1. **入口点**：`TelephonyManager` 或 `TelecomManager.placeCall()`
 
-2. **Telecom routing**: `CallsManager` selects the `PhoneAccount` and calls
+2. **Telecom 路由**：`CallsManager` 选择 `PhoneAccount` 并调用
    `TelephonyConnectionService.onCreateOutgoingConnection()`
 
-3. **Phone selection**: `TelephonyConnectionService` picks the `GsmCdmaPhone`
-   for the subscription
+3. **Phone 选择**：`TelephonyConnectionService` 为该订阅选择 `GsmCdmaPhone`
 
-4. **Call tracker**: `GsmCdmaPhone.dial()` delegates to
+4. **通话追踪器**：`GsmCdmaPhone.dial()` 委托给
    `GsmCdmaCallTracker.dial()`
 
-5. **RIL request**: `GsmCdmaCallTracker` calls `mCi.dial()` on the
-   `CommandsInterface`
+5. **RIL 请求**：`GsmCdmaCallTracker` 调用 `mCi.dial()` 方法于
+   `CommandsInterface` 上
 
-6. **HAL call**: `RIL.dial()` serialises the request to
+6. **HAL 调用**：`RIL.dial()` 将请求序列化并发送给
    `IRadioVoice.dial(serial, Dial{address, clir})`
 
-7. **Modem response**: The HAL responds via `IRadioVoiceResponse.dialResponse()`
+7. **Modem 响应**：HAL 通过 `IRadioVoiceResponse.dialResponse()` 进行响应
 
-8. **State update**: `GsmCdmaCallTracker.handlePollCalls()` picks up the new
-   call state
+8. **状态更新**：`GsmCdmaCallTracker.handlePollCalls()` 获取新的通话状态
 
-The key files to read for this trace:
+此追踪需要阅读的关键文件：
 
 ```
 packages/services/Telecomm/src/com/android/server/telecom/CallsManager.java
@@ -5319,10 +4636,9 @@ frameworks/opt/telephony/src/java/com/android/internal/telephony/RIL.java
 hardware/interfaces/radio/aidl/android/hardware/radio/voice/IRadioVoice.aidl
 ```
 
-### Exercise 36-22: Understand the Data Evaluation Decision Tree
+### 练习 36-22：理解数据评估决策树
 
-When a data request arrives, the `DataNetworkController` runs through a
-comprehensive evaluation.  Trace this by watching the logs:
+当数据请求到达时，`DataNetworkController` 会执行全面的评估。通过观察日志来追踪此过程：
 
 ```bash
 # Enable verbose data logging
@@ -5334,7 +4650,7 @@ sleep 3
 adb shell svc data enable
 ```
 
-The log output reveals the evaluation process:
+日志输出会揭示评估过程：
 
 ```
 DataNetworkController: onAddNetworkRequest: INTERNET
@@ -5350,9 +4666,9 @@ DataEvaluation: Result: DATA_ALLOWED (NORMAL)
 DataNetworkController: Creating DataNetwork for INTERNET
 ```
 
-### Exercise 36-23: Build and Run Telephony Unit Tests
+### 练习 36-23：构建并运行电话单元测试
 
-The telephony stack has an extensive unit test suite:
+电话协议栈拥有大量的单元测试套件：
 
 ```bash
 # Run all telephony unit tests
@@ -5371,9 +4687,9 @@ atest --verbose TeleServiceTests
 # modem behavior without real hardware.
 ```
 
-### Exercise 36-24: Explore the Telephony Shell Command
+### 练习 36-24：探索电话 Shell 命令
 
-The `cmd phone` shell command provides a rich CLI for telephony exploration:
+`cmd phone` shell 命令为电话功能探索提供了丰富的命令行接口：
 
 ```bash
 # List all available subcommands
@@ -5398,37 +4714,23 @@ adb shell cmd phone data disable -s 1  # Disable mobile data
 ```
 
 ---
+## 总结
 
-## Summary
+### 架构经验
 
-### Architectural Lessons
+电话子系统展示了 Android 架构中反复出现的几个主题：
 
-The telephony subsystem illustrates several recurring Android architectural
-themes:
+- **分层抽象**：每一层（SDK -> 服务 -> 框架 -> RIL -> HAL -> 调制解调器）都有清晰的边界，并且可以独立替换。
+- **异步 Handler/Message 模式**：`Phone`、`RIL`、`DataNetwork` 和 `InboundSmsHandler` 类都继承自 `Handler`，并通过消息传递驱动有限状态机。
+- **AIDL HAL 稳定性**：无线 HAL 从 HIDL 迁移到带有 `@VintfStability` 的 AIDL，确保厂商实现能够跨越平台版本升级。
+- **领域分解**：单一的 `IRadio` 被拆分为七个聚焦的接口（`IRadioModem`、`IRadioSim`、`IRadioNetwork`、`IRadioData`、`IRadioVoice`、`IRadioMessaging`、`IRadioIms`），每个接口拥有独立的响应和指示回调。
+- **运营商定制**：`CarrierConfigManager` 系统允许在不修改平台代码的情况下，为数百个运营商行为提供覆盖配置。
 
-- **Layered abstraction**: each layer (SDK -> service -> framework -> RIL ->
-  HAL -> modem) has a clean boundary and can be replaced independently.
-- **Asynchronous Handler/Message pattern**: the `Phone`, `RIL`, `DataNetwork`,
-  and `InboundSmsHandler` classes all extend `Handler` and drive state machines
-  through message passing.
-- **AIDL HAL stability**: the radio HAL's migration from HIDL to AIDL with
-  `@VintfStability` ensures vendor implementations survive platform upgrades.
-- **Domain decomposition**: the monolithic `IRadio` was split into seven
-  focused interfaces (`IRadioModem`, `IRadioSim`, `IRadioNetwork`,
-  `IRadioData`, `IRadioVoice`, `IRadioMessaging`, `IRadioIms`), each with its
-  own response and indication callbacks.
-- **Carrier customisation**: the `CarrierConfigManager` system allows hundreds
-  of per-carrier behaviour overrides without modifying platform code.
+电话协议栈是 Android 中最古老的代码之一，它从简单的 GSM 电话层演进为支持多 SIM、IMS、5G 切片感知的系统，展示了平台模块化架构如何支持即使是最关键的子系统也能进行增量现代化。
 
-The telephony stack is among the oldest code in Android, and its evolution from
-a simple GSM phone layer to a multi-SIM, IMS-capable, 5G-slicing-aware system
-demonstrates how the platform's modular architecture supports incremental
-modernisation of even the most critical subsystems.
+### 完整的电话流程——从拨号到调制解调器
 
-### The Complete Telephony Flow -- from Dial to Modem
-
-To fully appreciate the architecture, consider the complete flow of an
-outgoing voice call:
+要全面理解该架构，请考虑一个外拨语音呼叫的完整流程：
 
 ```mermaid
 graph TD
@@ -5453,44 +4755,27 @@ graph TD
     S --> T["20. Telecom notifies InCallService (Dialer UI)"]
 ```
 
-This 20-step path spans five processes (dialer app, Telecom, phone service,
-RIL Java, vendor HAL) and four Binder boundaries, yet completes in under 200ms
-on modern hardware.
+该 20 步路径跨越五个进程（拨号器应用、Telecom、电话服务、RIL Java、厂商 HAL）和四个 Binder 边界，但在现代硬件上完成时间不超过 200ms。
 
-### Design Principles
+### 设计原则
 
-The telephony stack embodies several design principles worth noting:
+电话协议栈体现了几个值得注意的设计原则：
 
-1. **Separation of Telecom and Telephony**: Call routing (Telecom) is separated
-   from radio control (Telephony), allowing VoIP and other call sources to
-   integrate through the same `ConnectionService` interface.
+1. **Telecom 和 Telephony 的分离**：呼叫路由（Telecom）与无线控制（Telephony）分离，使得 VoIP 和其他呼叫源可以通过相同的 `ConnectionService` 接口集成。
 
-2. **Per-SIM Isolation**: Each SIM slot gets its own `Phone`, `RIL`,
-   `ServiceStateTracker`, `DataNetworkController`, and `ImsPhone`.  This
-   ensures multi-SIM correctness through structural isolation rather than
-   conditional logic.
+2. **每 SIM 隔离**：每个 SIM 卡槽拥有自己的 `Phone`、`RIL`、`ServiceStateTracker`、`DataNetworkController` 和 `ImsPhone`。这通过结构隔离而非条件逻辑确保了多 SIM 的正确性。
 
-3. **Asynchronous Everything**: Every modem operation is asynchronous (the RIL
-   uses wake locks, serial numbers, and callback messages).  This prevents
-   any single slow modem response from blocking the entire telephony stack.
+3. **万物异步**：所有调制解调器操作都是异步的（RIL 使用唤醒锁、序列号和回调消息）。这防止任何单个慢速调制解调器响应阻塞整个电话协议栈。
 
-4. **Feature Flags**: The `FeatureFlags` interface
-   (`frameworks/opt/telephony/src/java/com/android/internal/telephony/flags/FeatureFlags.java`)
-   allows individual telephony features to be enabled/disabled per build, which
-   is essential for the incremental rollout of complex telephony changes.
+4. **特性标志**：`FeatureFlags` 接口（`frameworks/opt/telephony/src/java/com/android/internal/telephony/flags/FeatureFlags.java`）允许按构建启用/禁用单个电话特性，这对于复杂电话变更的增量推出至关重要。
 
-5. **Carrier Extensibility**: The `CarrierConfigManager` + `CarrierService`
-   system allows any carrier to customise hundreds of telephony behaviours
-   without modifying or forking the platform code.
+5. **运营商可扩展性**：`CarrierConfigManager` + `CarrierService` 系统允许任何运营商自定义数百个电话行为，而无需修改或分支平台代码。
 
-6. **HAL Stability Contract**: The `@VintfStability` annotation on every radio
-   HAL interface ensures that vendor modem implementations survive Android
-   version upgrades -- a critical requirement for the cellular ecosystem where
-   modem firmware development cycles are independent of Android releases.
+6. **HAL 稳定性契约**：每个无线 HAL 接口上的 `@VintfStability` 注解确保厂商调制解调器实现能够经受 Android 版本升级——这对于蜂窝生态系统至关重要，因为调制解调器固件开发周期独立于 Android 发布周期。
 
-### Key Source File Reference
+### 关键源文件参考
 
-| File | Path | Lines |
+| 文件 | 路径 | 行数 |
 |------|------|-------|
 | `TelephonyManager.java` | `frameworks/base/telephony/java/android/telephony/TelephonyManager.java` | 19 705 |
 | `PhoneInterfaceManager.java` | `packages/services/Telephony/src/com/android/phone/PhoneInterfaceManager.java` | 14 737 |
@@ -5528,9 +4813,9 @@ The telephony stack embodies several design principles worth noting:
 | `DefaultGbaService.java` | `packages/modules/GenericBootstrappingArchitecture/src/com/android/gbaservice/DefaultGbaService.java` | |
 | `GbaManager.java` | `frameworks/opt/telephony/src/java/com/android/internal/telephony/GbaManager.java` | |
 
-### Directory Structure Reference
+### 目录结构参考
 
-The telephony source tree follows a logical organisation:
+电话源代码树遵循逻辑组织：
 
 ```
 frameworks/
@@ -5605,74 +4890,73 @@ hardware/
     ims/IRadioIms.aidl             -- IMS HAL
 ```
 
-### Glossary of Telephony Terms
+### 电话术语表
 
-| Term | Full Name | Description |
+| 术语 | 全称 | 描述 |
 |------|-----------|-------------|
-| APN | Access Point Name | Gateway configuration for mobile data |
-| CSFB | Circuit-Switched Fallback | Falling back to 2G/3G for voice when VoLTE is unavailable |
-| DDS | Default Data Subscription | The SIM currently used for mobile data |
-| DSDA | Dual SIM Dual Active | Both SIMs can have active calls simultaneously |
-| DSDS | Dual SIM Dual Standby | Both SIMs register, but only one active at a time |
-| EF | Elementary File | A file on the SIM card (e.g., EF_IMSI) |
-| eSIM | Embedded SIM | Software-programmable SIM (eUICC) |
-| eUICC | Embedded Universal Integrated Circuit Card | The hardware chip for eSIM |
-| HIDL | HAL Interface Definition Language | Legacy Android HAL interface system |
-| ICCID | Integrated Circuit Card Identifier | Unique SIM card serial number |
-| IMS | IP Multimedia Subsystem | IP-based voice/video/messaging |
-| IMSI | International Mobile Subscriber Identity | Unique subscriber identity on SIM |
-| IWLAN | IP Wireless Local Area Network | WiFi-based IMS transport |
-| MEP | Multiple Enabled Profiles | Multiple active eSIM profiles on one eUICC |
-| MMS | Multimedia Messaging Service | Rich messaging over data |
-| MMSC | Multimedia Messaging Service Center | MMS server |
-| NR | New Radio | 5G radio access technology |
-| PDN | Packet Data Network | A data connection (bearer) |
-| PLMN | Public Land Mobile Network | Carrier network identifier (MCC+MNC) |
-| QMI | Qualcomm MSM Interface | Qualcomm's modem communication protocol |
-| RCS | Rich Communication Services | Enhanced messaging standard |
-| RIL | Radio Interface Layer | Framework-to-modem bridge |
-| SRVCC | Single Radio Voice Call Continuity | VoLTE-to-CS handover |
-| TAC | Tracking Area Code | LTE location identifier |
-| UICC | Universal Integrated Circuit Card | The smart card (SIM) |
-| URSP | UE Route Selection Policy | 5G traffic routing rules |
-| USSD | Unstructured Supplementary Service Data | Interactive network service |
-| ViLTE | Video over LTE | Video calling over 4G |
-| VINTF | Vendor Interface | Android's vendor interface stability framework |
-| VoLTE | Voice over LTE | Voice calling over 4G |
-| VoNR | Voice over New Radio | Voice calling over 5G |
-| VoWiFi | Voice over Wi-Fi | Wi-Fi calling |
+| APN | 接入点名称 | 移动数据的网关配置 |
+| CSFB | 电路域回落 | 当 VoLTE 不可用时回退到 2G/3G 进行语音通话 |
+| DDS | 默认数据订阅 | 当前用于移动数据的 SIM 卡 |
+| DSDA | 双卡双通 | 两张 SIM 卡可以同时进行活跃通话 |
+| DSDS | 双卡双待 | 两张 SIM 卡都在网，但一次只有一张活跃 |
+| EF | 基本文件 | SIM 卡上的文件（例如 EF_IMSI） |
+| eSIM | 嵌入式 SIM | 可软件编程的 SIM（eUICC） |
+| eUICC | 嵌入式通用集成电路卡 | eSIM 的硬件芯片 |
+| HIDL | HAL 接口定义语言 | 旧版 Android HAL 接口系统 |
+| ICCID | 集成电路卡标识符 | 唯一 SIM 卡序列号 |
+| IMS | IP 多媒体子系统 | 基于 IP 的语音/视频/消息 |
+| IMSI | 国际移动用户识别码 | SIM 卡上的唯一用户标识 |
+| IWLAN | IP 无线局域网 | 基于 WiFi 的 IMS 传输 |
+| MEP | 多启用配置文件 | 单个 eUICC 上的多个活跃 eSIM 配置文件 |
+| MMS | 多媒体消息服务 | 基于数据网络的富媒体消息 |
+| MMSC | 多媒体消息服务中心 | MMS 服务器 |
+| NR | 新空口 | 5G 无线接入技术 |
+| PDN | 分组数据网络 | 一个数据连接（承载） |
+| PLMN | 公共陆地移动网络 | 运营商网络标识（MCC+MNC） |
+| QMI | 高通 MSM 接口 | 高通的调制解调器通信协议 |
+| RCS | 富通信服务 | 增强型消息标准 |
+| RIL | 无线接口层 | 框架到调制解调器的桥接 |
+| SRVCC | 单一无线语音呼叫连续性 | VoLTE 到 CS 的切换 |
+| TAC | 跟踪区码 | LTE 位置标识符 |
+| UICC | 通用集成电路卡 | 智能卡（SIM） |
+| URSP | 用户设备路由选择策略 | 5G 流量路由规则 |
+| USSD | 非结构化补充业务数据 | 交互式网络服务 |
+| ViLTE | LTE 视频通话 | 4G 视频通话 |
+| VINTF | 厂商接口 | Android 厂商接口稳定性框架 |
+| VoLTE | LTE 语音通话 | 4G 语音通话 |
+| VoNR | 新空口语音通话 | 5G 语音通话 |
+| VoWiFi | WiFi 语音通话 | WiFi 通话 |
 
-### Further Reading
+### 进一步阅读
 
-For deeper exploration of the telephony stack, the following source files are
-recommended starting points, listed by topic:
+为了更深入地探索电话协议栈，建议从以下源文件开始，按主题列出：
 
-**Understanding the Phone lifecycle:**
+**理解 Phone 生命周期：**
 
-- `PhoneFactory.makeDefaultPhone()` -- how phones are created at boot
-- `PhoneGlobals.onCreate()` -- the phone process entry point
-- `GsmCdmaPhone` constructor -- how sub-components are wired together
+- `PhoneFactory.makeDefaultPhone()` —— 电话如何在启动时创建
+- `PhoneGlobals.onCreate()` —— 电话进程入口点
+- `GsmCdmaPhone` 构造函数 —— 子组件如何连接
 
-**Understanding RIL communication:**
+**理解 RIL 通信：**
 
-- `RIL.java` `getRadioServiceProxy()` -- how HAL services are obtained
-- `RILRequest.java` -- the request/response tracking data structure
-- `RadioResponse.java` -- how HAL responses are dispatched
+- `RIL.java` `getRadioServiceProxy()` —— 如何获取 HAL 服务
+- `RILRequest.java` —— 请求/响应跟踪数据结构
+- `RadioResponse.java` —— HAL 响应如何分发
 
-**Understanding data connections:**
+**理解数据连接：**
 
-- `DataNetworkController.onAddNetworkRequest()` -- how a new data request flows
-- `DataNetwork.setupDataCall()` -- the actual data call setup
-- `DataEvaluation.java` -- the data allow/disallow decision tree
+- `DataNetworkController.onAddNetworkRequest()` —— 新的数据请求如何流动
+- `DataNetwork.setupDataCall()` —— 实际的数据呼叫设置
+- `DataEvaluation.java` —— 数据允许/禁止决策树
 
-**Understanding IMS:**
+**理解 IMS：**
 
-- `ImsResolver.queryServiceInfo()` -- how ImsServices are discovered
-- `ImsPhoneCallTracker.dial()` -- how an IMS call is placed
-- `ImsRegistrationCallbackHelper.java` -- IMS registration state tracking
+- `ImsResolver.queryServiceInfo()` —— ImsService 如何被发现
+- `ImsPhoneCallTracker.dial()` —— IMS 呼叫如何发起
+- `ImsRegistrationCallbackHelper.java` —— IMS 注册状态跟踪
 
-**Understanding the radio HAL:**
+**理解无线 HAL：**
 
-- `IRadioModem.aidl` -- read the full interface to understand modem capabilities
-- `IRadioNetwork.aidl` -- understand network scanning and registration
-- `IRadioData.aidl` -- understand data call setup at the HAL level
+- `IRadioModem.aidl` —— 阅读完整接口以理解调制解调器能力
+- `IRadioNetwork.aidl` —— 理解网络扫描和注册
+- `IRadioData.aidl` —— 理解 HAL 层级的数据呼叫设置

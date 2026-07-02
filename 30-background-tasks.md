@@ -1,57 +1,33 @@
-# Chapter 30: Background Task Scheduling
+# 第 30 章：后台任务调度
 
-Background work is the eternal tension in mobile operating systems. Users want
-their email synced, their photos backed up, their news feeds refreshed, and
-their notifications delivered promptly. But every background operation drains
-battery, consumes network bandwidth, and competes for CPU and memory with the
-foreground application. Multiply this by the hundreds of apps installed on a
-typical device, and you have a tragedy of the commons: each app's background
-work is individually reasonable but collectively devastating to battery life.
+后台工作是移动操作系统中永恒的张力。用户希望邮件能同步、照片能备份、新闻推送能刷新、通知能及时送达。但每次后台操作都会消耗电池、占用网络带宽，并与前台应用争夺 CPU 和内存。将这一点乘以典型设备上安装的数百个应用，便会演变成一场公地悲剧：每个应用的后台工作单独来看都合情合理，但累积起来却会严重损害电池续航。
 
-Android's answer has evolved over a decade of increasingly aggressive
-restrictions. This chapter traces the entire background execution infrastructure:
-the execution limits introduced in Android 8.0, the JobScheduler that replaced
-ad hoc background work with a constraint-aware scheduler, the AlarmManager that
-handles time-based wakeups, the WorkManager abstraction layer, foreground
-services and their evolving requirements, and broadcast restrictions that limit
-implicit wakeups.
+Android 对此的应对措施经过十多年愈发严格的限制而不断演进。本章将追溯整个后台执行基础设施：Android 8.0 引入的执行限制、以约束感知调度器取代临时后台任务的 JobScheduler、处理基于时间的唤醒的 AlarmManager、WorkManager 抽象层、前台服务及其不断变化的要求，以及限制隐式唤醒的广播限制。
 
 ---
+## 30.1 后台执行限制
 
-## 30.1 Background Execution Limits
+Android 8.0（Oreo，API 26）引入了平台历史上最严格的「后台执行（background execution）」限制。在 Oreo 之前，任何应用都可以在后台启动服务、注册广播接收器并执行工作，几乎不受限制。其结果是电池续航差、系统性能下降。
 
-Android 8.0 (Oreo, API 26) introduced the most significant restrictions on
-background execution in the platform's history. Prior to Oreo, any application
-could start services, register broadcast receivers, and perform work in the
-background with minimal restrictions. The result was poor battery life and
-degraded system performance.
+### 30.1.1 Oreo 之前的问题
 
-### 30.1.1 The Pre-Oreo Problem
+在 Android 8.0 之前，后台滥用现象十分普遍：
 
-Before Android 8.0, background abuse was rampant:
+- 应用启动了长期运行的服务，持久不停止
+- 数十个应用注册了相同的隐式广播（例如 `CONNECTIVITY_CHANGED`），导致广播风暴，唤醒所有注册的应用
+- 后台服务无协调地消耗 CPU、内存和网络
+- 用户无法了解哪些应用在后台消耗资源
 
-- Apps started long-running services that persisted indefinitely
-- Dozens of apps registered for the same implicit broadcasts (e.g.,
-  `CONNECTIVITY_CHANGED`), causing broadcast storms that woke every registered
-  app
-- Background services consumed CPU, memory, and network with no coordination
-- Users had no visibility into which apps were consuming resources in the
-  background
+### 30.1.2 后台服务限制
 
-### 30.1.2 Background Service Limitations
+从 Android 8.0 开始，目标 API 26+ 的应用受到以下限制：
 
-Starting with Android 8.0, apps targeting API 26+ are subject to:
+1. **后台服务限制**：处于后台的应用不能自由调用 `startService()`。如果应用不在前台（没有可见的 Activity、未运行前台服务），调用 `startService()` 会抛出 `IllegalStateException`。
 
-1. **Background service restrictions**: An app in the background cannot freely
-   call `startService()`. If the app is not in the foreground (no visible
-   activities, no foreground service running), calling `startService()` throws
-   an `IllegalStateException`.
-
-2. **Allowed alternatives**:
-   - `startForegroundService()` -- starts a service that must post a
-     notification within 5 seconds
-   - `JobScheduler.schedule()` -- schedules constraint-aware work
-   - `WorkManager.enqueue()` -- schedules deferrable work (AndroidX)
+2. **允许的替代方案**：
+   - `startForegroundService()` —— 启动一个必须在 5 秒内发布通知的服务
+   - `JobScheduler.schedule()` —— 调度受约束的工作
+   - `WorkManager.enqueue()` —— 调度可延迟的工作（AndroidX）
 
 ```mermaid
 flowchart TD
@@ -70,37 +46,32 @@ flowchart TD
     style G fill:#e8f5e9
 ```
 
-### 30.1.3 Foreground State Definition
+### 30.1.3 前台状态定义
 
-The system defines an app as "in the foreground" if any of the following are
-true:
+系统将满足以下任一条件的应用定义为「前台（in the foreground）」：
 
-| Condition | Example |
-|-----------|---------|
-| Has a visible Activity | App is open and on screen |
-| Has a foreground Service | Music player, navigation, file upload |
-| Connected via a foreground app | ContentProvider being used by a foreground app |
-| Is in a temporary allowlist | Just received a high-priority FCM message |
+| 条件 | 示例 |
+|------|------|
+| 有可见的 Activity | 应用正在打开并显示在屏幕上 |
+| 有前台 Service | 音乐播放器、导航、文件上传 |
+| 通过前台应用连接 | 被前台应用使用的 ContentProvider |
+| 处于临时允许列表 | 刚刚收到高优先级 FCM 消息 |
 
-The precise foreground/background state is tracked by `ActivityManagerService`
-and its `UidRecord` for each application UID.
+具体的前台/后台状态由 `ActivityManagerService` 及其为每个应用 UID 维护的 `UidRecord` 跟踪。
 
-### 30.1.4 App Standby Buckets
+### 30.1.4 应用待机分组
 
-Android 9.0 (Pie, API 28) introduced **App Standby Buckets**, which further
-tiered background restrictions based on how recently and frequently the user
-interacted with each app:
+Android 9.0（Pie，API 28）引入了「应用待机分组（App Standby Buckets）」，根据用户使用每个应用的频率和最近一次使用时间，进一步划分了后台限制级别：
 
-| Bucket | Criteria | Job Frequency | Alarm Frequency |
-|--------|----------|--------------|-----------------|
-| **Active** | Currently in use or very recently used | No restrictions | No restrictions |
-| **Working Set** | Used regularly, not currently active | Up to 2 hours deferred | Up to 6 minutes deferred |
-| **Frequent** | Used often but not daily | Up to 8 hours deferred | Up to 30 minutes deferred |
-| **Rare** | Rarely used | Up to 24 hours deferred | Up to 2 hours deferred |
-| **Restricted** | Minimal user interaction, high battery use | Up to 24 hours, 1 job/day | Up to 24 hours deferred |
+| 分组 | 条件 | 任务延迟 | 闹钟延迟 |
+|------|------|----------|----------|
+| **Active** | 当前正在使用或最近刚使用 | 无限制 | 无限制 |
+| **Working Set** | 定期使用，当前不活跃 | 最多延迟 2 小时 | 最多延迟 6 分钟 |
+| **Frequent** | 经常使用但不是每天使用 | 最多延迟 8 小时 | 最多延迟 30 分钟 |
+| **Rare** | 极少使用 | 最多延迟 24 小时 | 最多延迟 2 小时 |
+| **Restricted** | 用户交互极少，耗电高 | 最多延迟 24 小时，每天 1 个任务 | 最多延迟 24 小时 |
 
-The bucket assignments are managed by `UsageStatsManagerInternal` and
-`AppStandbyInternal`:
+分组分配由 `UsageStatsManagerInternal` 和 `AppStandbyInternal` 管理：
 
 ```java
 // Bucket indices defined in JobSchedulerService
@@ -115,12 +86,9 @@ public static final int RESTRICTED_INDEX = 5;
 public static final int EXEMPTED_INDEX = 6;
 ```
 
-### 30.1.5 Doze Mode and App Standby
+### 30.1.5 低耗电模式与应用待机
 
-Android 6.0 introduced **Doze mode**, which restricts background activity when
-the device is stationary, unplugged, and the screen is off for an extended
-period. Android 7.0 added a lighter "Doze on the go" that activates when the
-screen is off (even if the device is moving).
+Android 6.0 引入了「低耗电模式（Doze mode）」，当设备静止、未插电且屏幕关闭较长时间时，限制后台活动。Android 7.0 增加了「边走边低耗电（Doze on the go）」，在屏幕关闭时（即使设备在移动）激活。
 
 ```mermaid
 stateDiagram-v2
@@ -145,54 +113,46 @@ stateDiagram-v2
     end note
 ```
 
-During Doze, the system:
+在低耗电期间，系统会：
 
-- Defers all alarms (except `setAlarmClock()` and allowlisted exact alarms)
-- Blocks network access
-- Suspends jobs and syncs
-- Ignores wakelocks
-- Periodically opens **maintenance windows** where deferred work can execute
+- 延迟所有闹钟（`setAlarmClock()` 和白名单中的精确闹钟除外）
+- 阻止网络访问
+- 挂起任务和同步
+- 忽略唤醒锁
+- 定期打开「维护窗口（maintenance windows）」，期间可执行延迟的工作
 
-### 30.1.6 Battery Saver
+### 30.1.6 省电模式
 
-Battery Saver mode (user-activated or auto-triggered at low battery) adds
-further restrictions:
+省电模式（用户手动开启或低电量时自动触发）会增加进一步限制：
 
-- Reduces background network access
-- Defers jobs and alarms
-- Reduces location accuracy
-- Limits background CPU usage
-- Restricts visual effects (animations, live wallpapers)
+- 减少后台网络访问
+- 延迟任务和闹钟
+- 降低定位精度
+- 限制后台 CPU 使用
+- 限制视觉特效（动画、动态壁纸）
 
-### 30.1.7 Historical Evolution of Background Restrictions
+### 30.1.7 后台限制的历史演进
 
-| Android Version | API | Key Restriction |
-|----------------|-----|-----------------|
-| 6.0 (Marshmallow) | 23 | Doze mode, App Standby |
-| 7.0 (Nougat) | 24 | Doze on the go, limited implicit broadcasts |
-| 8.0 (Oreo) | 26 | Background service limits, broadcast limits |
-| 9.0 (Pie) | 28 | App Standby Buckets |
-| 10 (Q) | 29 | Background activity launch restrictions |
-| 11 (R) | 30 | Foreground service type requirements |
-| 12 (S) | 31 | Exact alarm restrictions, foreground service launch from background |
-| 12L | 32 | Further foreground service restrictions |
-| 13 (T) | 33 | Per-app language, refined runtime permissions |
-| 14 (U) | 34 | Foreground service types enforced, SCHEDULE_EXACT_ALARM restricted |
-| 15 (V) | 35 | `dataSync` foreground service 6 hour timeout |
-| 16 | 36 | User-initiated job (UIJ) notifications centralized, UIJ notification dismissal restricted |
-| 17 | 37 | New `getPendingJobReasons*()` diagnostics, abandoned-job detection, per-network connectivity batching, Perfetto job tracing, start-user-before-alarm |
-
----
-
+| Android 版本 | API | 主要限制 |
+|--------------|-----|----------|
+| 6.0 (Marshmallow) | 23 | 低耗电模式、应用待机 |
+| 7.0 (Nougat) | 24 | 边走边低耗电、有限隐式广播 |
+| 8.0 (Oreo) | 26 | 后台服务限制、广播限制 |
+| 9.0 (Pie) | 28 | 应用待机分组 |
+| 10 (Q) | 29 | 后台启动 Activity 限制 |
+| 11 (R) | 30 | 前台服务类型要求 |
+| 12 (S) | 31 | 精确闹钟限制、从后台启动前台服务 |
+| 12L | 32 | 进一步的前台服务限制 |
+| 13 (T) | 33 | 按应用语言、精细化运行时权限 |
+| 14 (U) | 34 | 强制执行前台服务类型、限制 `SCHEDULE_EXACT_ALARM` |
+| 15 (V) | 35 | `dataSync` 前台服务 6 小时超时 |
+| 16 | 36 | 用户发起的任务（UIJ）通知集中管理、限制 UIJ 通知关闭 |
+| 17 | 37 | 新增 `getPendingJobReasons*()` 诊断、废弃任务检测、按网络连接批量处理、Perfetto 任务跟踪、alarm 之前启动用户 |
 ## 30.2 JobScheduler
 
-JobScheduler is Android's primary mechanism for scheduling deferrable
-background work. Introduced in Android 5.0 (API 21), it allows apps to declare
-*what* work needs to be done and *under what conditions*, and the system decides
-*when* to run it. This enables the system to batch work, defer it to optimal
-times (e.g., when charging and on Wi-Fi), and enforce standby bucket quotas.
+JobScheduler 是 Android 用于调度可延迟后台工作的主要机制。它在 Android 5.0（API 21）中引入，允许应用声明需要完成的*工作*及*所需条件*，而由系统决定*何时*执行。这使得系统能够批量处理工作，将其推迟到最佳时机（例如充电且连接 Wi-Fi 时），并强制执行待机存储分区配额。
 
-### 30.2.1 Architecture Overview
+### 30.2.1 架构概览
 
 ```mermaid
 graph TD
@@ -228,14 +188,13 @@ graph TD
     style CONTROLLERS fill:#fff3e0
 ```
 
-The key components all live in the JobScheduler APEX module:
+关键组件均位于 JobScheduler APEX 模块内：
 
-**Source path**: `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/`
+**源路径**：`frameworks/base/apex/jobscheduler/service/java/com/android/server/job/`
 
 ### 30.2.2 JobSchedulerService
 
-`JobSchedulerService` is the central coordinator. It extends `SystemService`
-and implements two listener interfaces:
+`JobSchedulerService` 是中央协调器。它扩展了 `SystemService` 并实现了两个监听器接口：
 
 ```java
 // frameworks/base/apex/jobscheduler/service/java/com/android/server/job/
@@ -264,16 +223,12 @@ public class JobSchedulerService extends com.android.server.SystemService
 }
 ```
 
-Key constants and limits:
+关键常量和限制：
 
-- **DEFAULT_MAX_JOBS_PER_APP = 150**: Each app can have at most 150 scheduled
-  jobs by default. The actual ceiling is passed into the constructor, so it is
-  configurable rather than a hard `MAX_JOBS_PER_APP` constant.
-- **NUM_COMPLETED_JOB_HISTORY = 20**: The system keeps track of the 20 most
-  recently completed jobs for debugging
+- **DEFAULT_MAX_JOBS_PER_APP = 150**：默认情况下每个应用最多可调度 150 个作业。实际上限通过构造函数传入，因此是可配置的，而不是硬编码的 `MAX_JOBS_PER_APP` 常量。
+- **NUM_COMPLETED_JOB_HISTORY = 20**：系统会记录最近完成的最多 20 个作业，用于调试。
 
-The constructor also wires in a `JobPerfettoTracer` (see §30.7) so that each
-job's lifecycle can be emitted to a Perfetto trace:
+构造函数中还连接了一个 `JobPerfettoTracer`（参见 §30.7），以便将每个作业的生命周期输出到 Perfetto 跟踪中：
 
 ```java
 // frameworks/base/apex/jobscheduler/service/java/com/android/server/job/
@@ -281,9 +236,9 @@ job's lifecycle can be emitted to a Perfetto trace:
 this(context, DEFAULT_MAX_JOBS_PER_APP, null, JobPerfettoTracer.create());
 ```
 
-### 30.2.3 JobInfo: Declaring Work and Constraints
+### 30.2.3 JobInfo：声明工作与约束
 
-Applications describe their jobs using `JobInfo.Builder`:
+应用使用 `JobInfo.Builder` 来描述作业：
 
 ```java
 JobInfo jobInfo = new JobInfo.Builder(JOB_ID,
@@ -328,45 +283,34 @@ int result = scheduler.schedule(jobInfo);
 // result == JobScheduler.RESULT_SUCCESS or RESULT_FAILURE
 ```
 
-### 30.2.4 Constraint Types
+### 30.2.4 约束类型
 
-The constraint system is the core of JobScheduler's value. Each constraint is
-managed by a dedicated `StateController`:
+约束系统是 JobScheduler 核心价值所在。每个约束由一个专用的 `StateController` 管理：
 
-| Constraint | Controller | Source File |
+| 约束 | 控制器 | 源文件 |
 |-----------|-----------|------------|
-| Network type/connectivity | `ConnectivityController` | `controllers/ConnectivityController.java` |
-| Timing (delay, deadline, periodic) | `TimeController` | `controllers/TimeController.java` |
-| Device idle | `IdleController` | `controllers/IdleController.java` |
-| Charging / battery not low | `BatteryController` | `controllers/BatteryController.java` |
-| Storage not low | `StorageController` | `controllers/StorageController.java` |
-| Content URI changes | `ContentObserverController` | `controllers/ContentObserverController.java` |
-| Quota enforcement | `QuotaController` | `controllers/QuotaController.java` |
-| Flexibility | `FlexibilityController` | `controllers/FlexibilityController.java` |
-| Background restrictions | `BackgroundJobsController` | `controllers/BackgroundJobsController.java` |
-| Doze mode | `DeviceIdleJobsController` | `controllers/DeviceIdleJobsController.java` |
-| App component enabled | `ComponentController` | `controllers/ComponentController.java` |
-| Prefetch timing | `PrefetchController` | `controllers/PrefetchController.java` |
+| 网络类型/连接状态 | `ConnectivityController` | `controllers/ConnectivityController.java` |
+| 时间（延迟、截止时间、周期性） | `TimeController` | `controllers/TimeController.java` |
+| 设备空闲 | `IdleController` | `controllers/IdleController.java` |
+| 充电/电量不低 | `BatteryController` | `controllers/BatteryController.java` |
+| 存储空间不低 | `StorageController` | `controllers/StorageController.java` |
+| 内容 URI 变化 | `ContentObserverController` | `controllers/ContentObserverController.java` |
+| 配额强制执行 | `QuotaController` | `controllers/QuotaController.java` |
+| 灵活性 | `FlexibilityController` | `controllers/FlexibilityController.java` |
+| 后台限制 | `BackgroundJobsController` | `controllers/BackgroundJobsController.java` |
+| 低电耗模式 | `DeviceIdleJobsController` | `controllers/DeviceIdleJobsController.java` |
+| 应用组件启用 | `ComponentController` | `controllers/ComponentController.java` |
+| 预取时机 | `PrefetchController` | `controllers/PrefetchController.java` |
 
-All controller source files are at:
+所有控制器源文件位于：
 
-**Source path**: `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/controllers/`
+**源路径**：`frameworks/base/apex/jobscheduler/service/java/com/android/server/job/controllers/`
 
-Some controllers (`BatteryController`, `ConnectivityController`,
-`IdleController`) extend `RestrictingController` rather than `StateController`
-directly. `RestrictingController` adds two hooks --
-`startTrackingRestrictedJobLocked()` and `stopTrackingRestrictedJobLocked()` --
-so that those controllers can also track jobs whose owning app is in the
-`RESTRICTED` standby bucket, where the constraint must hold even more strictly.
-The idle-detection plumbing for `IdleController` lives in the
-`controllers/idle/` subpackage (`DeviceIdlenessTracker`, `CarIdlenessTracker`,
-and the `IdlenessTracker`/`IdlenessListener` interfaces), which lets the same
-controller use a different definition of "idle" on a handheld versus an
-automotive device.
+部分控制器（`BatteryController`、`ConnectivityController`、`IdleController`）并未直接扩展 `StateController`，而是扩展了 `RestrictingController`。`RestrictingController` 增加了两个钩子——`startTrackingRestrictedJobLocked()` 和 `stopTrackingRestrictedJobLocked()`——以便这些控制器同时跟踪所属应用处于「受限（RESTRICTED）」待机存储分区中的作业，此类作业对约束的要求更为严格。`IdleController` 的空闲检测管道位于 `controllers/idle/` 子包中（`DeviceIdlenessTracker`、`CarIdlenessTracker` 以及 `IdlenessTracker`/`IdlenessListener` 接口），这使得同一控制器能够在手持设备和车载设备上使用不同的「空闲」定义。
 
-### 30.2.5 StateController Architecture
+### 30.2.5 StateController 架构
 
-All controllers extend the abstract `StateController` base class:
+所有控制器都扩展了抽象的 `StateController` 基类：
 
 ```java
 // frameworks/base/apex/jobscheduler/service/java/com/android/server/job/
@@ -398,16 +342,11 @@ public abstract class StateController {
 }
 ```
 
-Each controller tracks a set of jobs and maintains satisfaction bits on the
-`JobStatus` object. When a controller's state changes (e.g., the device
-connects to Wi-Fi), it notifies `JobSchedulerService` through the
-`StateChangedListener` interface, which triggers a re-evaluation of pending
-jobs.
+每个控制器跟踪一组作业，并在 `JobStatus` 对象上维护满足状态位。当控制器的状态发生变化（例如设备连接到 Wi-Fi）时，它会通过 `StateChangedListener` 接口通知 `JobSchedulerService`，从而触发对待处理作业的重新评估。
 
-### 30.2.6 JobStatus: Internal Job Representation
+### 30.2.6 JobStatus：内部作业表示
 
-`JobStatus` is the internal representation of a scheduled job. It aggregates
-the original `JobInfo` with runtime state tracked by the controllers:
+`JobStatus` 是调度作业的内部表示。它将原始的 `JobInfo` 与控制器跟踪的运行时状态聚合在一起：
 
 ```java
 // frameworks/base/apex/jobscheduler/service/java/com/android/server/job/
@@ -448,17 +387,9 @@ public final class JobStatus {
 }
 ```
 
-The low four bits (`CONSTRAINT_CHARGING`, `CONSTRAINT_BATTERY_NOT_LOW`,
-`CONSTRAINT_IDLE`, `CONSTRAINT_STORAGE_NOT_LOW`) are shared with the
-`JobInfo.CONSTRAINT_FLAG_*` values an app sets directly; the high bits hold the
-timing, connectivity, and content-trigger constraints plus the *implicit*
-constraints (`CONSTRAINT_DEVICE_NOT_DOZING`, `CONSTRAINT_WITHIN_QUOTA`,
-`CONSTRAINT_BACKGROUND_NOT_RESTRICTED`, `CONSTRAINT_FLEXIBLE`) that the system
-layers on regardless of what the app asked for. This is why a job that only set
-a network constraint can still sit pending: doze, quota, and background
-restrictions are constraints too, evaluated by their own controllers.
+低四位（`CONSTRAINT_CHARGING`、`CONSTRAINT_BATTERY_NOT_LOW`、`CONSTRAINT_IDLE`、`CONSTRAINT_STORAGE_NOT_LOW`）与应用直接设置的 `JobInfo.CONSTRAINT_FLAG_*` 值共享；高位则包含时机、连接状态和内容触发约束，以及系统无论应用请求与否都会叠加的*隐式*约束（`CONSTRAINT_DEVICE_NOT_DOZING`、`CONSTRAINT_WITHIN_QUOTA`、`CONSTRAINT_BACKGROUND_NOT_RESTRICTED`、`CONSTRAINT_FLEXIBLE`）。这就是为什么即使一个作业只设置了网络约束，它仍可能处于待处理状态：低电耗模式、配额和后台限制也是约束，由各自的控制器评估。
 
-### 30.2.7 Job Scheduling Flow
+### 30.2.7 作业调度流程
 
 ```mermaid
 sequenceDiagram
@@ -492,11 +423,11 @@ sequenceDiagram
     JSS->>Store: Remove or reschedule
 ```
 
-### 30.2.8 JobStore: Persistence
+### 30.2.8 JobStore：持久化
 
-`JobStore` persists scheduled jobs to XML so they survive reboots:
+`JobStore` 将调度作业持久化到 XML 文件中，以便在重启后依然保留：
 
-**Source path**: `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/JobStore.java`
+**源路径**：`frameworks/base/apex/jobscheduler/service/java/com/android/server/job/JobStore.java`
 
 ```java
 // frameworks/base/apex/jobscheduler/service/java/com/android/server/job/
@@ -507,16 +438,13 @@ package com.android.server.job;
 // The format is XML with each job's constraints, timing, and metadata
 ```
 
-The file is written atomically using `AtomicFile` to prevent corruption during
-unexpected shutdowns. At boot, `JobStore` reads this file to restore all
-persisted jobs (those created with `setPersisted(true)`).
+该文件使用 `AtomicFile` 原子写入，以防止意外关机期间发生损坏。在启动时，`JobStore` 会读取此文件，恢复所有持久化作业（即使用 `setPersisted(true)` 创建的作业）。
 
-### 30.2.9 ConnectivityController: Network Constraints
+### 30.2.9 ConnectivityController：网络约束
 
-The `ConnectivityController` tracks network state and evaluates whether each
-job's network constraint is satisfied:
+`ConnectivityController` 跟踪网络状态并评估每个作业的网络约束是否满足：
 
-**Source path**: `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/controllers/ConnectivityController.java`
+**源路径**：`frameworks/base/apex/jobscheduler/service/java/com/android/server/job/controllers/ConnectivityController.java`
 
 ```java
 // frameworks/base/apex/jobscheduler/service/java/com/android/server/job/
@@ -528,14 +456,11 @@ package com.android.server.job.controllers;
 // Evaluates NetworkCapabilities for each job's requirements
 ```
 
-The controller registers a `NetworkCallback` with `ConnectivityManager` and
-re-evaluates all tracked jobs whenever the network state changes. It also
-considers the app's data saver status and metered network policy.
+控制器向 `ConnectivityManager` 注册一个 `NetworkCallback`，并在网络状态变化时重新评估所有跟踪的作业。它还会考虑应用的数据节省程序状态和计量网络策略。
 
-### 30.2.10 QuotaController: Execution Quotas
+### 30.2.10 QuotaController：执行配额
 
-The `QuotaController` enforces per-app execution time quotas based on standby
-bucket assignments:
+`QuotaController` 根据待机存储分区分配强制执行每个应用的执行时间配额：
 
 ```java
 // frameworks/base/apex/jobscheduler/service/java/com/android/server/job/
@@ -549,31 +474,19 @@ bucket assignments:
 // Restricted: 10 min / 24 hour window, max 10 jobs
 ```
 
-The quota system tracks cumulative job execution time within rolling windows.
-When an app exceeds its quota, its jobs are deferred until the window rolls
-forward enough to make quota available again.
+配额系统在滚动时间窗口内跟踪作业的累计执行时间。当应用超出其配额时，其作业将被推迟，直到窗口向前滚动到新配额可用为止。
 
-These numbers are *defaults*, not constants. `QuotaController.QcConstants` reads
-every quota value from a `DeviceConfig` namespace, so Google can tune them per
-release without a framework change. The source carries three generations of
-defaults side by side -- `DEFAULT_LEGACY_*`, `DEFAULT_CURRENT_*`, and
-`DEFAULT_LATEST_*` -- and the active set is chosen at runtime. In the Android 17
-tree the "current"/"latest" defaults relax the windows noticeably compared to
-the legacy values:
+这些数字是*默认值*，而非常量。`QuotaController.QcConstants` 从 `DeviceConfig` 命名空间读取每个配额值，因此 Google 可以在不更改框架的情况下针对每个版本进行调整。源码中并排保留了三代默认值——`DEFAULT_LEGACY_*`、`DEFAULT_CURRENT_*` 和 `DEFAULT_LATEST_*`——在运行时选择激活的那一组。在 Android 17 源码树中，“当前”/“最新”默认值相比旧版值显著放宽了时间窗口：
 
-| Bucket | Legacy allowed / window | Current/latest allowed / window |
+| 存储分区 | 旧版允许量 / 时间窗口 | 当前/最新允许量 / 时间窗口 |
 |--------|------------------------|---------------------------------|
-| Active | 10 min / 10 min | 20 min / 60 min |
-| Working | 10 min / 2 h | 10 min / 4 h |
-| Frequent | 10 min / 8 h | 10 min / 12 h |
-| Rare | 10 min / 24 h | 10 min / 24 h |
-| Restricted | 10 min / 24 h, 10 jobs | 10 min / 24 h, 10 jobs |
+| Active（活跃） | 10 分钟 / 10 分钟 | 20 分钟 / 60 分钟 |
+| Working（工作） | 10 分钟 / 2 小时 | 10 分钟 / 4 小时 |
+| Frequent（频繁） | 10 分钟 / 8 小时 | 10 分钟 / 12 小时 |
+| Rare（稀有） | 10 分钟 / 24 小时 | 10 分钟 / 24 小时 |
+| Restricted（受限） | 10 分钟 / 24 小时，10 个作业 | 10 分钟 / 24 小时，10 个作业 |
 
-Expedited jobs (EJs) get a separate budget tracked in the same controller, with
-its own per-bucket limits inside a rolling 24 hour window (for example, 30 min
-for `ACTIVE`, 15 min for `WORKING`, 10 min for `FREQUENT`/`RARE`, 5 min for
-`RESTRICTED`), so a burst of expedited work does not consume the regular job
-quota.
+快速作业（Expedited Job, EJ）在同一个控制器中拥有单独的预算，其自身按存储分区限制在滚动 24 小时窗口内（例如，`ACTIVE` 为 30 分钟，`WORKING` 为 15 分钟，`FREQUENT`/`RARE` 为 10 分钟，`RESTRICTED` 为 5 分钟），这样快速作业的爆发不会消耗常规作业的配额。
 
 ```mermaid
 graph TD
@@ -596,24 +509,13 @@ graph TD
 
 ### 30.2.11 FlexibilityController
 
-The `FlexibilityController` manages the trade-off between job freshness and
-system efficiency. It defines a set of `FLEXIBLE_CONSTRAINTS` -- the system-wide
-ones are charging, battery-not-low, and device-idle, plus the job-specific
-connectivity constraint -- and treats them as *soft* preferences early in a
-job's life. A freshly scheduled job is initially asked to satisfy all of them
-(so it runs at the most efficient moment, e.g. charging on Wi-Fi while idle),
-but as the job approaches its deadline the controller progressively drops these
-flexible constraints until, by the fallback deadline, none of them are required
-and the job can run regardless of device state. Jobs with no explicit deadline
-fall back to `FcConfig.DEFAULT_FALLBACK_FLEXIBILITY_DEADLINE_MS`. This is what
-lets JobScheduler hold low-urgency work for an opportune moment without ever
-letting it starve.
+`FlexibilityController` 管理作业时效性与系统效率之间的权衡。它定义了一组 `FLEXIBLE_CONSTRAINTS`——系统范围内的约束包括充电、电量不低和设备空闲，以及作业特定的连接约束——并在作业生命周期的早期将其视为*软性*偏好。新调度的作业最初被要求满足所有这些约束（以便在最高效的时刻执行，例如在空闲状态下充电并连接 Wi-Fi），但随着作业接近截止时间，控制器会逐步放弃这些灵活约束，直到最后备用截止时间时，任何约束都不再需要，作业可以忽略设备状态随时运行。没有显式截止时间的作业会回退到 `FcConfig.DEFAULT_FALLBACK_FLEXIBILITY_DEADLINE_MS`。这就是 JobScheduler 能够在合适时机暂缓低优先级作业，同时又不让它们永远无法执行的原因。
 
 ### 30.2.12 JobConcurrencyManager
 
-The `JobConcurrencyManager` controls how many jobs can run simultaneously:
+`JobConcurrencyManager` 控制同时运行的作业数量：
 
-**Source path**: `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/JobConcurrencyManager.java`
+**源路径**：`frameworks/base/apex/jobscheduler/service/java/com/android/server/job/JobConcurrencyManager.java`
 
 ```java
 // frameworks/base/apex/jobscheduler/service/java/com/android/server/job/
@@ -625,27 +527,23 @@ package com.android.server.job;
 // Total concurrent slots depend on device memory and CPU
 ```
 
-The manager categorizes running jobs into the `WORK_TYPE_*` bitset and reserves
-a number of concurrent execution slots for each, so that lower-priority work
-cannot starve higher-priority work:
+管理器将正在运行的作业分类到 `WORK_TYPE_*` 位集，并为每种类型预留多个并发执行槽位，确保低优先级工作不会饿死高优先级工作：
 
-| Work Type Constant | Meaning |
+| 工作类型常量 | 含义 |
 |-------------------|---------|
-| `WORK_TYPE_TOP` | Job for an app in the `TOP` process state (active user) |
-| `WORK_TYPE_FGS` | Job for an app at foreground-service state or higher |
-| `WORK_TYPE_UI` | Job allowed to run as a user-initiated job (UIJ) |
-| `WORK_TYPE_EJ` | Job allowed to run as an expedited job |
-| `WORK_TYPE_BG` | Plain background job for the active user |
-| `WORK_TYPE_BGUSER_IMPORTANT` | FGS/EJ/UIJ job for a fully backgrounded user |
-| `WORK_TYPE_BGUSER` | Plain background job for a fully backgrounded user |
+| `WORK_TYPE_TOP` | 属于处于 `TOP` 进程状态（活跃用户）的应用的作业 |
+| `WORK_TYPE_FGS` | 属于处于前台服务状态或更高状态的应用的作业 |
+| `WORK_TYPE_UI` | 允许作为用户发起作业（UIJ）运行的作业 |
+| `WORK_TYPE_EJ` | 允许作为快速作业运行的作业 |
+| `WORK_TYPE_BG` | 活跃用户的普通后台作业 |
+| `WORK_TYPE_BGUSER_IMPORTANT` | 属于完全后台用户的 FGS/EJ/UIJ 作业 |
+| `WORK_TYPE_BGUSER` | 属于完全后台用户的普通后台作业 |
 
-The two `BGUSER` types are how concurrency is split between the currently active
-user and other (background) users on a multi-user device, so jobs for a
-background user cannot crowd out the foreground user's jobs.
+两种 `BGUSER` 类型用于在多用户设备上拆分当前活跃用户与其他（后台）用户之间的并发性，从而确保后台用户的作业不会挤占前台用户的作业。
 
-### 30.2.13 JobService: Application-Side Implementation
+### 30.2.13 JobService：应用端实现
 
-Applications implement `JobService` to receive and execute scheduled jobs:
+应用通过实现 `JobService` 来接收并执行调度的作业：
 
 ```java
 public class MyJobService extends JobService {
@@ -680,8 +578,7 @@ public class MyJobService extends JobService {
 }
 ```
 
-The service must be declared in the manifest with the `BIND_JOB_SERVICE`
-permission:
+该服务必须在清单文件中使用 `BIND_JOB_SERVICE` 权限进行声明：
 
 ```xml
 <service
@@ -690,11 +587,9 @@ permission:
     android:exported="false" />
 ```
 
-### 30.2.14 Restrictions and Thermal Throttling
+### 30.2.14 限制与热节流
 
-The `JobRestriction` class allows the system to block job execution based on
-device conditions beyond normal constraints. The current restriction is thermal
-status:
+`JobRestriction` 类允许系统在常规约束之外，基于设备状况阻止作业执行。当前的限制是热状态：
 
 ```java
 // frameworks/base/apex/jobscheduler/service/java/com/android/server/job/
@@ -702,17 +597,11 @@ status:
 // Blocks jobs when device is in thermal throttling state
 ```
 
-`ThermalStatusRestriction` extends the abstract `JobRestriction`. When the
-device crosses thermal thresholds it stops affected jobs with
-`INTERNAL_STOP_REASON_DEVICE_THERMAL`. In the Android 17 tree it reports a
-*specific* pending reason -- `PENDING_JOB_REASON_DEVICE_STATE_THERMAL` -- instead
-of the older generic `PENDING_JOB_REASON_DEVICE_STATE`, so apps querying why a
-job is stuck can now tell thermal throttling apart from other device-state
-blocks (see §30.7 on the new pending-reason APIs).
+`ThermalStatusRestriction` 扩展了抽象的 `JobRestriction`。当设备越过热阈值时，它会以 `INTERNAL_STOP_REASON_DEVICE_THERMAL` 停止受影响的作业。在 Android 17 源码树中，它会报告一个*特定*的待处理原因——`PENDING_JOB_REASON_DEVICE_STATE_THERMAL`——而不是旧的通用 `PENDING_JOB_REASON_DEVICE_STATE`，这样查询作业为何卡住的应用现在可以区分热节流与其他设备状态阻塞（参见 §30.7 关于新的待处理原因 API）。
 
-**Source path**: `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/restrictions/`
+**源路径**：`frameworks/base/apex/jobscheduler/service/java/com/android/server/job/restrictions/`
 
-### 30.2.15 Debugging JobScheduler
+### 30.2.15 调试 JobScheduler
 
 ```bash
 # Dump all scheduled jobs
@@ -735,16 +624,11 @@ adb shell am set-standby-bucket com.example.myapp rare
 ```
 
 ---
+## 30.3 闹钟管理器（AlarmManager）
 
-## 30.3 AlarmManager
+`AlarmManager` 是 Android 中最古老的后台调度机制，比 `JobScheduler` 早推出数年。它能在指定时间或延迟后，向应用传递基于时间的回调。与 `JobScheduler` 不同，`AlarmManager` 针对的是*时间准确性*而非*约束满足*。
 
-`AlarmManager` is the oldest background scheduling mechanism in Android,
-predating `JobScheduler` by several years. It delivers time-based callbacks to
-applications, either at a specific time or after a delay. Unlike `JobScheduler`,
-`AlarmManager` is optimized for *time accuracy* rather than *constraint
-satisfaction*.
-
-### 30.3.1 Architecture
+### 30.3.1 架构（Architecture）
 
 ```mermaid
 graph TD
@@ -772,11 +656,9 @@ graph TD
     style BATCHING fill:#fff3e0
 ```
 
-**Source path**: `frameworks/base/apex/jobscheduler/service/java/com/android/server/alarm/AlarmManagerService.java`
+**源路径**：`frameworks/base/apex/jobscheduler/service/java/com/android/server/alarm/AlarmManagerService.java`
 
-The `AlarmManagerService` is a large, complex service (5600+ lines) that has
-evolved significantly over Android's history. Key imports reveal its
-responsibilities:
+`AlarmManagerService` 是一个庞大而复杂的服务（超过 5600 行），在 Android 的发展历程中经历过多次重大演变。关键导入（import）揭示了其职责：
 
 ```java
 // frameworks/base/apex/jobscheduler/service/java/com/android/server/alarm/
@@ -794,28 +676,24 @@ import static android.app.AlarmManager.FLAG_WAKE_FROM_IDLE;
 import static android.app.AlarmManager.FLAG_PRIORITIZE;
 ```
 
-### 30.3.2 Alarm Types
+### 30.3.2 闹钟类型（Alarm Types）
 
-Android supports four alarm types based on two dimensions: time base and wake
-behavior:
+Android 支持四种闹钟类型，基于两个维度：时间基准和唤醒行为：
 
-| Type | Time Base | Wakes Device | Use Case |
+| 类型（Type） | 时间基准（Time Base） | 唤醒设备（Wakes Device） | 用例（Use Case） |
 |------|-----------|-------------|----------|
-| `RTC_WAKEUP` | Wall clock (UTC) | Yes | Calendar events, scheduled notifications |
-| `RTC` | Wall clock (UTC) | No | Non-urgent time-based updates |
-| `ELAPSED_REALTIME_WAKEUP` | Time since boot | Yes | Periodic checks, heartbeats |
-| `ELAPSED_REALTIME` | Time since boot | No | UI timers, non-critical periodic work |
+| `RTC_WAKEUP` | 挂钟时间（UTC） | 是 | 日历事件、定时通知 |
+| `RTC` | 挂钟时间（UTC） | 否 | 非紧急的定时更新 |
+| `ELAPSED_REALTIME_WAKEUP` | 系统启动后经过的时间 | 是 | 周期性检查、心跳 |
+| `ELAPSED_REALTIME` | 系统启动后经过的时间 | 否 | 界面计时器、非关键的周期性工作 |
 
-The `_WAKEUP` variants will wake the device from sleep (Doze) to deliver the
-alarm. Non-wakeup alarms are deferred until the device is already awake.
+带有 `_WAKEUP` 后缀的变体会将设备从休眠（Doze）中唤醒以传递闹钟。非唤醒闹钟会延迟到设备已经处于唤醒状态时才传递。
 
-### 30.3.3 Exact vs. Inexact Alarms
+### 30.3.3 精确闹钟与不精确闹钟（Exact vs. Inexact Alarms）
 
-This is one of the most important distinctions in alarm scheduling:
+这是闹钟调度中最重要的一类区别：
 
-**Exact alarms** fire at precisely the requested time. They are intended for
-user-facing commitments like calendar event notifications and medication
-reminders.
+**精确闹钟（Exact alarms）** 在请求的时间精确触发。它们用于面向用户的承诺，例如日历事件通知和用药提醒。
 
 ```java
 AlarmManager am = context.getSystemService(AlarmManager.class);
@@ -836,8 +714,7 @@ am.setAlarmClock(
     pendingIntent);
 ```
 
-**Inexact alarms** allow the system to batch the alarm with nearby alarms,
-reducing the number of device wake-ups:
+**不精确闹钟（Inexact alarms）** 允许系统将闹钟与附近的闹钟分批处理，从而减少设备唤醒次数：
 
 ```java
 // Inexact alarm -- system may batch with nearby alarms
@@ -858,18 +735,15 @@ am.setWindow(AlarmManager.ELAPSED_REALTIME_WAKEUP,
     pendingIntent);
 ```
 
-### 30.3.4 Exact Alarm Restrictions (API 31+)
+### 30.3.4 精确闹钟限制（Exact Alarm Restrictions，API 31+）
 
-Starting with Android 12 (API 31), exact alarms require the
-`SCHEDULE_EXACT_ALARM` permission, which is a special permission the user can
-revoke:
+从 Android 12（API 31）开始，精确闹钟需要 `SCHEDULE_EXACT_ALARM` 权限，这是一个用户可撤销的特殊权限：
 
 ```xml
 <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 ```
 
-Starting with Android 14 (API 34), the permission is **not granted by default**
-for new installs. Apps must direct users to the special app access screen:
+从 Android 14（API 34）开始，对于新安装的应用，该权限**默认不会被授予**。应用必须引导用户进入特殊应用访问页面：
 
 ```java
 // Check if exact alarms are allowed
@@ -880,13 +754,13 @@ if (!alarmManager.canScheduleExactAlarms()) {
 }
 ```
 
-Exempt from the permission:
+豁免权限的情形：
 
-- Alarm clock apps (hold `SET_ALARM` permission + alarm clock role)
-- System apps
-- Apps using `setAlarmClock()` (always exempt, as they are user-visible)
+- 闹钟应用（持有 `SET_ALARM` 权限 + 闹钟角色）
+- 系统应用
+- 使用 `setAlarmClock()` 的应用（始终豁免，因为它们对用户可见）
 
-The AlarmManagerService tracks exact alarm permission status:
+`AlarmManagerService` 会跟踪精确闹钟权限状态：
 
 ```java
 // From AlarmManagerService.java imports
@@ -899,10 +773,9 @@ import static com.android.server.alarm.Alarm.EXACT_ALLOW_REASON_POLICY_PERMISSIO
 import static com.android.server.alarm.Alarm.EXACT_ALLOW_REASON_PRIORITIZED;
 ```
 
-### 30.3.5 Alarm Batching
+### 30.3.5 闹钟分批处理（Alarm Batching）
 
-For inexact alarms, the system batches nearby alarms together to minimize
-wake-ups:
+对于不精确闹钟，系统会将附近的闹钟分批处理，以最小化唤醒次数：
 
 ```mermaid
 gantt
@@ -922,15 +795,11 @@ gantt
     Batch 2 (D+E)    :b2, 09:22, 2m
 ```
 
-Instead of waking the device 5 times, batching reduces it to 2 wake-ups.
-The system creates time windows and aligns inexact alarms to the same window
-boundary. `setWindow()` gives the developer some control over the acceptable
-window size.
+不再需要唤醒设备 5 次，分批处理可将唤醒次数减少到 2 次。系统会创建时间窗口，并将不精确闹钟对齐到同一窗口边界。`setWindow()` 让开发者对可接受的窗口大小有一定的控制。
 
-### 30.3.6 Idle Dispatch
+### 30.3.6 空闲调度（Idle Dispatch）
 
-The `AlarmManagerService` supports idle dispatch alarms that only fire during
-Doze maintenance windows:
+`AlarmManagerService` 支持空闲调度闹钟（idle dispatch alarms），这类闹钟仅在 Doze 维护窗口期间触发：
 
 ```java
 // Flags from AlarmManagerService.java
@@ -941,18 +810,11 @@ FLAG_WAKE_FROM_IDLE            // Can wake device from Doze
 FLAG_PRIORITIZE                // Gets priority delivery
 ```
 
-Apps that need to fire alarms during Doze can use `setAndAllowWhileIdle()` or
-`setExactAndAllowWhileIdle()`, but these are rate-limited by a per-app quota
-rather than a fixed minimum interval. In the Android 17 tree the defaults in
-`AlarmManagerService.Constants` allow `DEFAULT_ALLOW_WHILE_IDLE_QUOTA = 72`
-while-idle alarm deliveries inside a `DEFAULT_ALLOW_WHILE_IDLE_WINDOW` of one
-hour for apps targeting modern API levels; apps still on the older "compat"
-behavior get only `DEFAULT_ALLOW_WHILE_IDLE_COMPAT_QUOTA = 7` per window. All of
-these are `DeviceConfig`-tunable, so the exact ceiling can change per release.
+需要在 Doze 期间触发闹钟的应用可以使用 `setAndAllowWhileIdle()` 或 `setExactAndAllowWhileIdle()`，但这些方法会受到每个应用配额的限制，而不是固定的最小间隔。在 Android 17 的代码树中，`AlarmManagerService.Constants` 的默认值为：针对目标现代 API 级别的应用，允许在 `DEFAULT_ALLOW_WHILE_IDLE_WINDOW`（一小时）内最多传递 `DEFAULT_ALLOW_WHILE_IDLE_QUOTA = 72` 个空闲闹钟；而对于仍使用旧版“兼容”行为的应用，每个窗口内仅允许 `DEFAULT_ALLOW_WHILE_IDLE_COMPAT_QUOTA = 7` 个。所有这些值都可以通过 `DeviceConfig` 调整，因此具体上限可能因版本而异。
 
-### 30.3.7 Alarm Delivery Policies
+### 30.3.7 闹钟传递策略（Alarm Delivery Policies）
 
-Multiple policy layers can defer alarm delivery:
+多层策略可能延迟闹钟传递：
 
 ```mermaid
 flowchart TD
@@ -967,10 +829,9 @@ flowchart TD
     H -->|OK| J["Deliver alarm<br/>to app"]
 ```
 
-### 30.3.8 Listener-Based Alarms
+### 30.3.8 基于监听器的闹钟（Listener-Based Alarms）
 
-Android 7.0 introduced `AlarmManager.OnAlarmListener` as an alternative to
-`PendingIntent` for alarm delivery within the same process:
+Android 7.0 引入了 `AlarmManager.OnAlarmListener`，作为在同一进程内传递闹钟时 `PendingIntent` 的替代方案：
 
 ```java
 AlarmManager am = getSystemService(AlarmManager.class);
@@ -986,26 +847,23 @@ am.set(AlarmManager.ELAPSED_REALTIME,
     handler);
 ```
 
-Listener alarms are more efficient than `PendingIntent` alarms because they
-avoid the IPC overhead of constructing and delivering a `PendingIntent`. However,
-they only work while the app's process is alive.
+基于监听器的闹钟比基于 `PendingIntent` 的闹钟更高效，因为它们避免了构造和传递 `PendingIntent` 所产生的 IPC 开销。不过，它们仅在应用的进程存活时才能正常工作。
 
-### 30.3.9 AlarmManager vs. JobScheduler
+### 30.3.9 闹钟管理器与作业调度器（AlarmManager vs. JobScheduler）
 
-| Feature | AlarmManager | JobScheduler |
+| 特性（Feature） | 闹钟管理器（AlarmManager） | 作业调度器（JobScheduler） |
 |---------|-------------|-------------|
-| Time precision | High (exact/window) | Low (deferred to optimal time) |
-| Constraint support | None (time only) | Rich (network, charging, idle, ...) |
-| Batching | System-managed for inexact | System-managed always |
-| Persistence | Not across reboots (except `setAlarmClock`) | `setPersisted(true)` |
-| Power efficiency | Lower (wake-ups) | Higher (batched, deferred) |
-| Use case | Calendar events, alarms | Sync, upload, maintenance |
-| API level | 1+ | 21+ |
+| 时间精度 | 高（精确/窗口） | 低（延迟到最佳时间） |
+| 约束支持 | 无（仅时间） | 丰富（网络、充电、空闲……） |
+| 分批处理 | 系统管理（仅针对不精确闹钟） | 系统始终管理 |
+| 持久性 | 重启后不保留（除 `setAlarmClock` 外） | `setPersisted(true)` |
+| 能效 | 较低（有唤醒） | 较高（批量、延迟） |
+| 用例 | 日历事件、闹钟 | 同步、上传、维护 |
+| API 级别 | 1+ | 21+ |
 
-**Rule of thumb**: Use `AlarmManager` only when you need to fire at a specific
-time. For all other background work, use `JobScheduler` or `WorkManager`.
+**经验法则**：仅在需要在特定时间触发时使用 `AlarmManager`。对于所有其他后台工作，请使用 `JobScheduler` 或 `WorkManager`。
 
-### 30.3.10 Debugging AlarmManager
+### 30.3.10 调试闹钟管理器（Debugging AlarmManager）
 
 ```bash
 # Dump all pending alarms
@@ -1025,29 +883,23 @@ adb shell cmd alarm set-time <epoch_millis>
 ```
 
 ---
-
 ## 30.4 WorkManager
 
-WorkManager is an AndroidX library (not part of AOSP proper) that provides a
-high-level API for deferrable, guaranteed background work. It is the
-**recommended API** for most background work in modern Android applications. It
-abstracts over `JobScheduler`, `AlarmManager`, and other mechanisms to provide
-a unified, backward-compatible solution.
+WorkManager 是一个 AndroidX 库（不属于 AOSP 核心组件），它为可延迟、有保证的后台工作提供了高级 API。在现代化 Android 应用中，它是**推荐使用的 API**，用于处理大多数后台任务。它抽象了 `JobScheduler`、`AlarmManager` 及其他机制，提供了一个统一且向后兼容的解决方案。
 
-### 30.4.1 Why WorkManager Exists
+### 30.4.1 为什么需要 WorkManager
 
-The fragmentation of background execution APIs creates a problem for app
-developers:
+后台执行 API 的碎片化给应用开发者带来了问题：
 
-| API Level | Available Mechanism | Limitation |
+| API 级别 | 可用机制 | 局限性 |
 |-----------|-------------------|------------|
-| 1-13 | `AlarmManager` only | No constraints, no batching |
-| 14-20 | `AlarmManager` + custom services | No constraint API |
-| 21-22 | `JobScheduler` introduced | Limited constraints |
-| 23+ | `JobScheduler` + Doze | Complex interaction |
-| 26+ | Background service limits | Legacy code breaks |
+| 1-13 | 仅 `AlarmManager` | 无约束条件，无批量处理 |
+| 14-20 | `AlarmManager` + 自定义服务 | 无约束 API |
+| 21-22 | 引入 `JobScheduler` | 约束条件有限 |
+| 23+ | `JobScheduler` + 低电耗模式 | 复杂的交互 |
+| 26+ | 后台服务限制 | 旧代码失效 |
 
-WorkManager abstracts all of this:
+WorkManager 抽象了所有这些内容：
 
 ```mermaid
 flowchart TD
@@ -1064,11 +916,11 @@ flowchart TD
     F -->|No, failed| I["Mark failed,<br/>notify observers"]
 ```
 
-### 30.4.2 Core Concepts
+### 30.4.2 核心概念
 
-WorkManager introduces several key abstractions:
+WorkManager 引入了几个关键抽象：
 
-**WorkRequest**: Defines a unit of work with optional constraints and scheduling:
+**WorkRequest**：定义了一个工作单元，包含可选的约束条件和调度：
 
 ```java
 // One-time work
@@ -1093,7 +945,7 @@ PeriodicWorkRequest syncWork = new PeriodicWorkRequest.Builder(
     .build();
 ```
 
-**Worker**: The actual work implementation:
+**Worker**：实际的工作实现：
 
 ```java
 public class UploadWorker extends Worker {
@@ -1114,7 +966,7 @@ public class UploadWorker extends Worker {
 }
 ```
 
-**Work chaining**: Composing complex work graphs:
+**工作链**：组合复杂的工作图：
 
 ```java
 WorkManager.getInstance(context)
@@ -1127,7 +979,7 @@ WorkManager.getInstance(context)
     .enqueue();
 ```
 
-### 30.4.3 Architecture
+### 30.4.3 架构
 
 ```mermaid
 graph TD
@@ -1158,29 +1010,21 @@ graph TD
     style DB fill:#fff3e0
 ```
 
-Key architectural decisions:
+关键的架构决策：
 
-1. **Room database for persistence**: WorkManager stores all work requests in a
-   Room (SQLite) database. This ensures work survives process death and device
-   reboots.
+1. **使用 Room 数据库实现持久化**：WorkManager 将所有工作请求存储在一个 Room（SQLite）数据库中。这确保了工作能够在进程终止或设备重启后继续存在。
 
-2. **Scheduler delegation**: On API 23+, WorkManager creates a `JobInfo` for
-   each deferred `WorkRequest` and delegates scheduling to `JobScheduler`. On
-   older APIs, it uses `AlarmManager` with `BroadcastReceiver`.
+2. **调度器委托**：在 API 23+ 上，WorkManager 会为每个延迟的 `WorkRequest` 创建一个 `JobInfo`，并将调度委托给 `JobScheduler`。在更老的 API 上，它使用 `AlarmManager` 配合 `BroadcastReceiver`。
 
-3. **Greedy scheduler**: For work with no constraints, WorkManager's
-   `GreedyScheduler` runs the work immediately without involving
-   `JobScheduler`.
+3. **贪心调度器**：对于没有约束条件的工作，WorkManager 的 `GreedyScheduler` 会立即运行工作，无需涉及 `JobScheduler`。
 
-4. **Observable work**: WorkManager returns `LiveData<WorkInfo>` or `Flow<WorkInfo>`
-   that applications can observe to track work progress and completion.
+4. **可观察的工作**：WorkManager 返回 `LiveData<WorkInfo>` 或 `Flow<WorkInfo>`，应用程序可以观察这些数据以跟踪工作进度和完成状态。
 
-### 30.4.4 WorkManager + JobScheduler Integration
+### 30.4.4 WorkManager 与 JobScheduler 的集成
 
-When WorkManager delegates to JobScheduler, it creates a JobInfo that maps
-the WorkRequest's constraints:
+当 WorkManager 委托给 JobScheduler 时，它会创建一个 `JobInfo`，将 `WorkRequest` 的约束条件映射到对应的属性：
 
-| WorkManager Constraint | JobInfo Equivalent |
+| WorkManager 约束条件 | JobInfo 等价项 |
 |----------------------|-------------------|
 | `NetworkType.CONNECTED` | `setRequiredNetworkType(NETWORK_TYPE_ANY)` |
 | `NetworkType.UNMETERED` | `setRequiredNetworkType(NETWORK_TYPE_UNMETERED)` |
@@ -1189,11 +1033,9 @@ the WorkRequest's constraints:
 | `requiresBatteryNotLow()` | `setRequiresBatteryNotLow(true)` |
 | `requiresStorageNotLow()` | `setRequiresStorageNotLow(true)` |
 
-WorkManager's `SystemJobService` (which extends `JobService`) receives the
-callback from `JobSchedulerService` and dispatches it to the appropriate
-`Worker`.
+WorkManager 的 `SystemJobService`（继承自 `JobService`）从 `JobSchedulerService` 接收回调，并将其分派给相应的 `Worker`。
 
-### 30.4.5 Work States
+### 30.4.5 工作状态
 
 ```mermaid
 stateDiagram-v2
@@ -1212,9 +1054,9 @@ stateDiagram-v2
     CANCELLED --> [*]
 ```
 
-### 30.4.6 Unique Work
+### 30.4.6 唯一工作
 
-WorkManager supports unique work to prevent duplicate scheduling:
+WorkManager 支持唯一工作，以防止重复调度：
 
 ```java
 // Unique one-time work
@@ -1230,13 +1072,11 @@ WorkManager.getInstance(context).enqueueUniquePeriodicWork(
     periodicWorkRequest);
 ```
 
-This prevents the common bug of scheduling duplicate periodic work every time
-the app launches.
+这可以防止一个常见错误：每次应用启动时重复调度周期性的工作。
 
-### 30.4.7 Expedited Work
+### 30.4.7 紧急工作
 
-For time-sensitive work on API 31+, WorkManager supports expedited work that
-maps to JobScheduler's expedited jobs:
+对于 API 31+ 上对时间敏感的工作，WorkManager 支持紧急工作，该工作映射到 JobScheduler 的紧急任务：
 
 ```java
 OneTimeWorkRequest urgentWork = new OneTimeWorkRequest.Builder(UrgentWorker.class)
@@ -1246,12 +1086,11 @@ OneTimeWorkRequest urgentWork = new OneTimeWorkRequest.Builder(UrgentWorker.clas
 WorkManager.getInstance(context).enqueue(urgentWork);
 ```
 
-On API 31+, this uses `JobInfo.Builder.setExpedited(true)`. On older APIs,
-WorkManager falls back to a foreground service.
+在 API 31+ 上，这使用 `JobInfo.Builder.setExpedited(true)`。在更老的 API 上，WorkManager 会回退到前台服务。
 
-### 30.4.8 Long-Running Work
+### 30.4.8 长时间运行的工作
 
-For work that may exceed the standard 10-minute execution limit:
+对于可能超过标准 10 分钟执行限制的工作：
 
 ```java
 public class LongUploadWorker extends CoroutineWorker {
@@ -1273,19 +1112,14 @@ public class LongUploadWorker extends CoroutineWorker {
 }
 ```
 
-By calling `setForeground()`, the worker gets promoted to a foreground service,
-which is exempt from the standard execution time limit.
+通过调用 `setForeground()`，Worker 会被提升为前台服务，从而不受标准执行时间限制的约束。
 
 ---
+## 30.5 前台服务
 
-## 30.5 Foreground Services
+前台服务（Foreground Service）是指用户能主动感知其运行的服务，通常通过通知栏中的持久通知来体现。它们不受后台执行限制，可以无限期运行，但在现代版本的 Android 中受到的约束越来越多。
 
-Foreground services are services that perform work the user is actively aware
-of, indicated by a persistent notification in the notification shade. They are
-exempt from background execution limits and can run indefinitely, but they come
-with increasing restrictions in modern Android versions.
-
-### 30.5.1 Creating a Foreground Service
+### 30.5.1 创建前台服务
 
 ```java
 public class MusicService extends Service {
@@ -1310,7 +1144,7 @@ public class MusicService extends Service {
 }
 ```
 
-Starting a foreground service:
+启动前台服务：
 
 ```java
 // From Android 8.0+, use startForegroundService()
@@ -1323,27 +1157,26 @@ if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
 }
 ```
 
-### 30.5.2 Foreground Service Types (API 29+)
+### 30.5.2 前台服务类型（API 29+）
 
-Android 10 introduced mandatory foreground service types. Android 14 (API 34)
-made the `foregroundServiceType` attribute required in the manifest.
+Android 10 引入了强制的前台服务类型。Android 14（API 34）要求在清单文件中必须声明 `foregroundServiceType` 属性。
 
-| Type | Constant | Use Case | Required Permission |
+| 类型 | 常量 | 用例 | 所需权限 |
 |------|----------|----------|-------------------|
-| Camera | `camera` | Camera preview, video recording | `FOREGROUND_SERVICE_CAMERA` |
-| Connected Device | `connectedDevice` | Bluetooth, USB, companion device | `FOREGROUND_SERVICE_CONNECTED_DEVICE` |
-| Data Sync | `dataSync` | Cloud sync, backup | `FOREGROUND_SERVICE_DATA_SYNC` |
-| Health | `health` | Fitness tracking, heart rate | `FOREGROUND_SERVICE_HEALTH` |
-| Location | `location` | Navigation, location tracking | `FOREGROUND_SERVICE_LOCATION` + `ACCESS_*_LOCATION` |
-| Media Playback | `mediaPlayback` | Music, podcast, audio book | `FOREGROUND_SERVICE_MEDIA_PLAYBACK` |
-| Media Processing | `mediaProcessing` | Video/photo editing and processing (6 hour limit) | `FOREGROUND_SERVICE_MEDIA_PROCESSING` |
-| Media Projection | `mediaProjection` | Screen capture, casting | `FOREGROUND_SERVICE_MEDIA_PROJECTION` |
-| Microphone | `microphone` | Voice recording, VoIP | `FOREGROUND_SERVICE_MICROPHONE` |
-| Phone Call | `phoneCall` | VoIP, calling apps | `FOREGROUND_SERVICE_PHONE_CALL` |
-| Remote Messaging | `remoteMessaging` | Messaging on companion device | `FOREGROUND_SERVICE_REMOTE_MESSAGING` |
-| Short Service | `shortService` | Brief user-initiated work (< 3 min) | None |
-| Special Use | `specialUse` | Cases not covered above | `FOREGROUND_SERVICE_SPECIAL_USE` |
-| System Exempted | `systemExempted` | System apps only | (System only) |
+| 相机 | `camera` | 相机预览、视频录制 | `FOREGROUND_SERVICE_CAMERA` |
+| 已连接设备 | `connectedDevice` | 蓝牙、USB、配套设备 | `FOREGROUND_SERVICE_CONNECTED_DEVICE` |
+| 数据同步 | `dataSync` | 云同步、备份 | `FOREGROUND_SERVICE_DATA_SYNC` |
+| 健康 | `health` | 健身追踪、心率监测 | `FOREGROUND_SERVICE_HEALTH` |
+| 位置 | `location` | 导航、位置追踪 | `FOREGROUND_SERVICE_LOCATION` + `ACCESS_*_LOCATION` |
+| 媒体播放 | `mediaPlayback` | 音乐、播客、有声书 | `FOREGROUND_SERVICE_MEDIA_PLAYBACK` |
+| 媒体处理 | `mediaProcessing` | 视频/照片编辑和处理（6 小时限制） | `FOREGROUND_SERVICE_MEDIA_PROCESSING` |
+| 媒体投影 | `mediaProjection` | 屏幕录制、投屏 | `FOREGROUND_SERVICE_MEDIA_PROJECTION` |
+| 麦克风 | `microphone` | 语音录制、VoIP | `FOREGROUND_SERVICE_MICROPHONE` |
+| 电话 | `phoneCall` | VoIP、通话应用 | `FOREGROUND_SERVICE_PHONE_CALL` |
+| 远程消息 | `remoteMessaging` | 配套设备上的消息传递 | `FOREGROUND_SERVICE_REMOTE_MESSAGING` |
+| 短服务 | `shortService` | 用户发起的短暂操作（< 3 分钟） | 无 |
+| 特殊用途 | `specialUse` | 上述未涵盖的情况 | `FOREGROUND_SERVICE_SPECIAL_USE` |
+| 系统豁免 | `systemExempted` | 仅系统应用 | （系统专用） |
 
 ```xml
 <!-- In AndroidManifest.xml -->
@@ -1358,7 +1191,7 @@ made the `foregroundServiceType` attribute required in the manifest.
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
 ```
 
-### 30.5.3 Foreground Service Lifecycle
+### 30.5.3 前台服务生命周期
 
 ```mermaid
 sequenceDiagram
@@ -1385,30 +1218,25 @@ sequenceDiagram
     AMS->>FGS: onDestroy()
 ```
 
-### 30.5.4 Background Start Restrictions (API 31+)
+### 30.5.4 后台启动限制（API 31+）
 
-Android 12 introduced restrictions on starting foreground services from the
-background. Apps cannot call `startForegroundService()` when they are in the
-background unless they have a valid exemption:
+Android 12 引入了从后台启动前台服务的限制。应用在后台时不能调用 `startForegroundService()`，除非具有有效的豁免条件：
 
-| Exemption | Description |
+| 豁免条件 | 描述 |
 |-----------|-------------|
-| High-priority FCM | App received a high-priority push message |
-| Alarm/AlarmClock | App's alarm just fired |
-| Geofence/Activity transition | Location-related trigger |
-| System broadcast | Certain system broadcasts (boot, locale change) |
-| `SYSTEM_ALERT_WINDOW` | App has overlay permission |
-| Companion device | App manages a companion device |
-| `START_ACTIVITIES_FROM_BACKGROUND` | Privileged permission |
+| 高优先级 FCM | 应用收到了高优先级的推送消息 |
+| Alarm/AlarmClock | 应用的闹钟刚触发 |
+| 地理围栏/活动转换 | 与位置相关的触发 |
+| 系统广播 | 某些系统广播（开机、区域设置变更） |
+| `SYSTEM_ALERT_WINDOW` | 应用有悬浮窗权限 |
+| 配套设备 | 应用管理着一个配套设备 |
+| `START_ACTIVITIES_FROM_BACKGROUND` | 特权权限 |
 
-Apps without an exemption should use `WorkManager` with `setExpedited()` or
-`setForeground()` instead.
+没有豁免条件的应用应改用 `WorkManager` 的 `setExpedited()` 或 `setForeground()`。
 
-### 30.5.5 Short Service (API 34+)
+### 30.5.5 短服务（API 34+）
 
-Android 14 introduced the `shortService` foreground service type for brief
-user-initiated operations that need to run in the foreground but only for a
-short time (under 3 minutes):
+Android 14 引入了 `shortService` 前台服务类型，用于用户发起的、需要在前台运行但时间较短（3 分钟以内）的快速操作：
 
 ```java
 // Start a short foreground service
@@ -1423,21 +1251,13 @@ public void onTimeout(int startId, int fgsType) {
 }
 ```
 
-Short services have fewer permission requirements than other types, making them
-suitable for one-off operations like sending a message or processing a payment.
+短服务相比其他类型权限要求更少，适用于一次性操作，如发送消息或处理支付。
 
-### 30.5.6 Data Sync Foreground Service Timeout (API 35+)
+### 30.5.6 数据同步前台服务超时（API 35+）
 
-Starting with Android 15, `dataSync` foreground services have a timeout of
-approximately 6 hours. After the timeout, the system calls `onTimeout()` and
-the service must stop or convert to a different type. This prevents indefinite
-data sync services that may have been abandoned by buggy code.
+从 Android 15 开始，`dataSync` 前台服务的超时时间约为 6 小时。超时后，系统会调用 `onTimeout()`，服务必须停止或转换为其他类型。这可以防止因错误代码导致的数据同步服务无限期运行。
 
-The same release added the `mediaProcessing` type (`ServiceInfo.java` value
-`1 << 13`) for video and photo editing, which also carries a 6 hour limit and
-the same `onTimeout()` contract. In `ActiveServices`, the active timeout is
-driven by `mDataSyncFgsTimeoutDuration` and the matching media-processing
-constant, so both long-running types share the same enforcement path:
+同一版本还新增了 `mediaProcessing` 类型（`ServiceInfo.java` 值为 `1 << 13`），用于视频和照片编辑，同样有 6 小时限制和 `onTimeout()` 回调。在 `ActiveServices` 中，主动超时由 `mDataSyncFgsTimeoutDuration` 和对应的媒体处理常量驱动，因此这两种长时间运行的类型共享相同的强制执行路径：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/am/ActiveServices.java
@@ -1448,18 +1268,11 @@ if ((foregroundServiceType & ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSIN
 }
 ```
 
-The `shortService` timeout is enforced through a separate
-`SERVICE_SHORT_FGS_TIMEOUT_MSG` handler message with its own
-`OOM_ADJ_REASON_SHORT_FGS_TIMEOUT` adjustment, reflecting that short services
-are meant to be measured in minutes rather than hours.
+`shortService` 的超时通过独立的 `SERVICE_SHORT_FGS_TIMEOUT_MSG` 处理程序消息强制执行，并使用自己的 `OOM_ADJ_REASON_SHORT_FGS_TIMEOUT` 调整，这反映出短服务应在分钟级别而非小时级别衡量。
 
-### 30.5.7 Foreground Service ANR
+### 30.5.7 前台服务 ANR
 
-If a foreground service does not call `startForeground()` within 5 seconds of
-`startForegroundService()`, the system generates a
-`ForegroundServiceDidNotStartInTimeException` crash. On API 31+, this is a
-`ForegroundServiceStartNotAllowedException` if the app attempts to start from
-the background without an exemption.
+如果前台服务在调用 `startForegroundService()` 后 5 秒内未调用 `startForeground()`，系统会抛出 `ForegroundServiceDidNotStartInTimeException` 导致崩溃。在 API 31+ 上，如果应用尝试从后台启动但没有豁免条件，则会抛出 `ForegroundServiceStartNotAllowedException`。
 
 ```mermaid
 flowchart TD
@@ -1469,9 +1282,9 @@ flowchart TD
     C -->|No| E["ANR / crash:<br/>ForegroundServiceDidNotStartInTimeException"]
 ```
 
-### 30.5.8 Notification Requirements
+### 30.5.8 通知要求
 
-Every foreground service must have a visible notification:
+每个前台服务都必须有一个可见的通知：
 
 ```java
 // Create notification channel (required API 26+)
@@ -1494,32 +1307,18 @@ Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
     .build();
 ```
 
-The notification serves a dual purpose: informing the user about ongoing work,
-and providing accountability -- if a user sees an unexpected notification, they
-know which app is consuming resources and can stop it.
+通知有两个目的：告知用户正在进行的操作，以及提供问责机制——如果用户看到意外的通知，他们可以知道是哪个应用在消耗资源并停止它。
 
-### 30.5.9 User-Visible Foreground Service Notifications
+### 30.5.9 用户可见的前台服务通知
 
-Starting with Android 13 (API 33), users can long-press the foreground service
-notification to stop the service directly. This gives users control over
-misbehaving apps without needing to navigate to Settings.
+从 Android 13（API 33）开始，用户可以长按前台服务通知直接停止该服务。这让用户无需进入设置即可控制行为不端的应用。
+## 30.6 广播限制
 
----
+广播是 Android 的事件系统：它们向应用通知系统事件（网络变化、电池状态、屏幕开/关），并支持应用间通信。然而，隐式广播——即发送给任意已注册接收器而非特定组件的广播——是后台唤醒的主要来源。
 
-## 30.6 Broadcast Restrictions
+### 30.6.1 隐式广播问题
 
-Broadcasts are the event system of Android: they notify apps about system
-events (network changes, battery state, screen on/off) and enable inter-app
-communication. However, implicit broadcasts -- those sent to any registered
-receiver rather than a specific component -- are a major source of background
-wake-ups.
-
-### 30.6.1 The Implicit Broadcast Problem
-
-Consider `ACTION_CONNECTIVITY_CHANGE`. Before Android 7.0, every app that
-registered a manifest receiver for this broadcast was woken up every time the
-network changed. With hundreds of apps installed, a single Wi-Fi toggle could
-launch 50+ application processes simultaneously.
+以 `ACTION_CONNECTIVITY_CHANGE` 为例。在 Android 7.0 之前，每次网络变化时，所有为这个广播注册了清单接收器的应用都会被唤醒。如果安装了几百个应用，仅一次 Wi-Fi 切换就可能同时启动 50 多个应用进程。
 
 ```mermaid
 graph TD
@@ -1535,18 +1334,18 @@ graph TD
     style SYSTEM fill:#ffcdd2
 ```
 
-### 30.6.2 Broadcast Restrictions Timeline
+### 30.6.2 广播限制时间线
 
-| Version | API | Restriction |
-|---------|-----|------------|
-| 7.0 | 24 | `CONNECTIVITY_ACTION` no longer delivered to manifest receivers |
-| 7.0 | 24 | `ACTION_NEW_PICTURE`, `ACTION_NEW_VIDEO` restricted |
-| 8.0 | 26 | Most implicit broadcasts blocked for manifest receivers |
-| 8.0 | 26 | Explicit exceptions list for essential broadcasts |
+| 版本 | API | 限制 |
+|------|-----|------|
+| 7.0 | 24 | `CONNECTIVITY_ACTION` 不再发送给清单接收器 |
+| 7.0 | 24 | 限制 `ACTION_NEW_PICTURE`、`ACTION_NEW_VIDEO` |
+| 8.0 | 26 | 大多数隐式广播对清单接收器被阻止 |
+| 8.0 | 26 | 对必要广播的显式例外列表 |
 
-### 30.6.3 Explicit vs. Implicit Broadcasts
+### 30.6.3 显式广播与隐式广播
 
-**Implicit broadcasts** target any receiver that matches the intent filter:
+**隐式广播** 指向任意匹配意图过滤器的接收器：
 
 ```xml
 <!-- This manifest receiver NO LONGER WORKS for most broadcasts (API 26+) -->
@@ -1557,7 +1356,7 @@ graph TD
 </receiver>
 ```
 
-**Explicit broadcasts** target a specific component:
+**显式广播** 指向特定组件：
 
 ```java
 // This still works -- explicit broadcast to a specific receiver
@@ -1566,39 +1365,36 @@ intent.setAction("com.example.MY_ACTION");
 context.sendBroadcast(intent);
 ```
 
-### 30.6.4 Exempt Broadcasts
+### 30.6.4 豁免广播
 
-Certain system broadcasts are exempt from the implicit broadcast restriction
-because they are essential for correct app behavior. The exempt list includes:
+某些系统广播不受隐式广播限制，因为它们对应用的正确行为至关重要。豁免列表包括：
 
-| Broadcast | Reason for Exemption |
-|-----------|---------------------|
-| `ACTION_BOOT_COMPLETED` | Apps need to restore alarms/state after boot |
-| `ACTION_LOCALE_CHANGED` | Apps need to refresh locale-dependent caches |
-| `ACTION_MY_PACKAGE_REPLACED` | App needs to know when it was updated |
-| `ACTION_PACKAGE_ADDED/REMOVED` | Package management |
-| `ACTION_TIMEZONE_CHANGED` | Time-sensitive apps need immediate notification |
-| `ACTION_TIME_SET` | Similar to timezone changes |
-| `USB_DEVICE_ATTACHED` | USB accessory apps |
-| `ACTION_HEADSET_PLUG` | Audio apps need to know about audio routing |
-| `ACTION_CONNECTION_STATE_CHANGED` (Bluetooth) | Companion device apps |
+| 广播 | 豁免原因 |
+|------|----------|
+| `ACTION_BOOT_COMPLETED` | 应用需要在启动后恢复闹钟/状态 |
+| `ACTION_LOCALE_CHANGED` | 应用需要刷新依赖语言环境的缓存 |
+| `ACTION_MY_PACKAGE_REPLACED` | 应用需要知道自身何时被更新 |
+| `ACTION_PACKAGE_ADDED/REMOVED` | 包管理 |
+| `ACTION_TIMEZONE_CHANGED` | 对时间敏感的应用需要立即通知 |
+| `ACTION_TIME_SET` | 类似于时区变化 |
+| `USB_DEVICE_ATTACHED` | USB 配件应用 |
+| `ACTION_HEADSET_PLUG` | 音频应用需要了解音频路由 |
+| `ACTION_CONNECTION_STATE_CHANGED`（蓝牙） | 配套设备应用 |
 
-### 30.6.5 Alternatives to Implicit Broadcasts
+### 30.6.5 隐式广播的替代方案
 
-For each restricted implicit broadcast, Android provides a recommended
-alternative:
+对于每个受限制的隐式广播，Android 提供了推荐的替代方案：
 
-| Restricted Broadcast | Alternative |
-|---------------------|-------------|
-| `CONNECTIVITY_CHANGE` | `JobScheduler` with `setRequiredNetworkType()` or `ConnectivityManager.registerNetworkCallback()` |
-| `ACTION_POWER_CONNECTED/DISCONNECTED` | `JobScheduler` with `setRequiresCharging()` |
-| `ACTION_NEW_PICTURE/VIDEO` | `JobScheduler` with `addTriggerContentUri()` for `MediaStore` |
-| Custom periodic wake-ups | `WorkManager` with `PeriodicWorkRequest` |
+| 受限制的广播 | 替代方案 |
+|--------------|----------|
+| `CONNECTIVITY_CHANGE` | 使用 `setRequiredNetworkType()` 的 `JobScheduler` 或 `ConnectivityManager.registerNetworkCallback()` |
+| `ACTION_POWER_CONNECTED/DISCONNECTED` | 使用 `setRequiresCharging()` 的 `JobScheduler` |
+| `ACTION_NEW_PICTURE/VIDEO` | 使用 `addTriggerContentUri()` for `MediaStore` 的 `JobScheduler` |
+| 自定义周期性唤醒 | 使用 `PeriodicWorkRequest` 的 `WorkManager` |
 
-### 30.6.6 Context-Registered Receivers
+### 30.6.6 上下文注册的接收器
 
-While manifest-registered receivers are restricted for implicit broadcasts,
-**context-registered receivers** (registered with `registerReceiver()`) are not:
+虽然清单注册的接收器受限于隐式广播，但**上下文注册的接收器**（通过 `registerReceiver()` 注册）则不受限制：
 
 ```java
 // Context-registered receivers still work for all broadcasts
@@ -1617,23 +1413,15 @@ registerReceiver(receiver, filter);
 unregisterReceiver(receiver);
 ```
 
-The key difference: context-registered receivers only work while the app is
-already running. They do not cause the app to be launched from a stopped state.
-This is the core of the restriction's effectiveness -- it prevents broadcast
-storms from launching dozens of dormant apps.
+关键区别：上下文注册的接收器仅在应用已在运行时工作。它们不会导致应用从停止状态启动。这正是限制有效性的核心——防止广播风暴启动数十个休眠应用。
 
-### 30.6.7 Ordered and Sticky Broadcasts
+### 30.6.7 有序广播和粘性广播
 
-Android also supports ordered broadcasts (where receivers process the broadcast
-in priority order and can abort it) and sticky broadcasts (deprecated). The
-restriction rules apply equally to all broadcast types -- the restriction is
-about the *receiver registration mechanism* (manifest vs. context), not the
-broadcast type.
+Android 还支持有序广播（接收器按优先级顺序处理广播并可以中止它）和粘性广播（已弃用）。限制规则同样适用于所有广播类型——限制是关于**接收器注册机制**（清单 vs 上下文），而不是广播类型。
 
-### 30.6.8 Protected Broadcasts
+### 30.6.8 受保护的广播
 
-System services can declare broadcasts as "protected", meaning only the system
-can send them:
+系统服务可以将广播声明为“受保护”，意味着只能由系统发送：
 
 ```xml
 <!-- In the framework's AndroidManifest.xml -->
@@ -1641,45 +1429,29 @@ can send them:
 <protected-broadcast android:name="android.intent.action.LOCALE_CHANGED" />
 ```
 
-If a non-system app tries to send a protected broadcast, the system logs a
-warning and may reject it.
+如果非系统应用尝试发送受保护的广播，系统会记录警告并可能拒绝该广播。
 
 ---
+## 30.7 Android 17 后台执行变更
 
-## 30.7 Android 17 Background Execution Changes
+Android 17 源码树对后台调度进行了优化而非重构：JobScheduler 控制器架构、AlarmManager 服务以及前台服务规则与前述章节描述的形状相同。主要变化在于 **诊断**、**多用户正确性** 以及一组用于微调批处理和配额的 feature flag。这些行为大多由一个 `aconfig` 标志控制，该标志是 AOSP 用于在运行时开关下推送变更的机制。部分行为不依赖此标志：例如 §30.7.8 中的「闹钟触发前启动用户」功能，它由配置资源布尔值加上多用户检查保护，而非 aconfig 标志。
 
-The Android 17 source tree refines background scheduling rather than rebuilding
-it: the JobScheduler controller architecture, the AlarmManager service, and the
-foreground-service rules are all the same shapes described above. What changed is
-mostly *diagnostics*, *multi-user correctness*, and a set of feature flags that
-fine-tune batching and quotas. Most of these behaviors are gated by an `aconfig`
-flag, the AOSP mechanism for shipping a change behind a runtime toggle. A few are
-not: the start-user-before-alarm feature in §30.7.8, for instance, is guarded by a
-config resource bool plus a multi-user check rather than an aconfig flag.
+### 30.7.1 调度器背后的 aconfig 标志
 
-### 30.7.1 The aconfig Flags Behind the Scheduler
+后台调度在 JobScheduler APEX 内的四个 `aconfig` 文件中暴露其标志。框架侧标志（位于 `backstage_power` 命名空间）控制新的公开 API；服务侧标志则控制内部行为。
 
-Background scheduling exposes its flags in four `aconfig` files inside the
-jobscheduler APEX. The framework-side flags (in the `backstage_power` namespace)
-gate new public APIs; the service-side flags gate internal behavior.
+| aconfig 文件 | 作用域 |
+|--------------|--------|
+| `framework/aconfig/job.aconfig` | 新的 `JobScheduler`/`JobInfo` API |
+| `framework/aconfig/alarm.aconfig` | `AlarmManager` 监听器/配额行为 |
+| `service/aconfig/job.aconfig` | 内部作业批处理与限制 |
+| `service/aconfig/device_idle.aconfig` | Doze（`DeviceIdleController`）调优 |
 
-| aconfig file | Scope |
-|--------------|-------|
-| `framework/aconfig/job.aconfig` | New `JobScheduler`/`JobInfo` APIs |
-| `framework/aconfig/alarm.aconfig` | `AlarmManager` listener/quota behavior |
-| `service/aconfig/job.aconfig` | Internal job batching and limits |
-| `service/aconfig/device_idle.aconfig` | Doze (`DeviceIdleController`) tuning |
+**源路径**：`frameworks/base/apex/jobscheduler/framework/aconfig/` 和 `frameworks/base/apex/jobscheduler/service/aconfig/`
 
-**Source path**: `frameworks/base/apex/jobscheduler/framework/aconfig/` and
-`frameworks/base/apex/jobscheduler/service/aconfig/`
+### 30.7.2 新的待处理原因诊断 API
 
-### 30.7.2 New Pending-Reason Diagnostics APIs
-
-Historically the only way to ask why a job had not run was
-`JobScheduler.getPendingJobReason(int jobId)`, which returns a single reason even
-when several constraints are unmet. Android 17 deprecates it and adds three
-richer APIs, declared in
-`frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobScheduler.java`:
+过去查询作业未执行原因的唯一方法是 `JobScheduler.getPendingJobReason(int jobId)`，该 API 在多个约束条件未满足时只返回单一原因。Android 17 已将其废弃，并新增三个更丰富的 API，声明于 `frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobScheduler.java`：
 
 ```java
 // Returns ALL the reasons a job is currently pending, not just one.
@@ -1697,15 +1469,7 @@ public List<PendingJobReasonsInfo> getPendingJobReasonsHistory(int jobId);
 public Map<Integer, Duration> getPendingJobReasonStats(int jobId);
 ```
 
-These map to the `get_pending_job_reasons_api`,
-`get_pending_job_reasons_history_api`, and `get_pending_job_reason_stats_api`
-flags. The companion `enhanced_pending_and_stop_reasons_api` flag adds more
-specific reason codes: for example, the thermal `JobRestriction` now reports
-`PENDING_JOB_REASON_DEVICE_STATE_THERMAL` instead of the generic
-`PENDING_JOB_REASON_DEVICE_STATE` (see §30.2.14), so an app can distinguish
-thermal throttling from doze or other device-state blocks. Because none of this
-history is persisted across reboots, it is meant for live debugging, not
-long-term telemetry.
+这些 API 对应于 `get_pending_job_reasons_api`、`get_pending_job_reasons_history_api` 和 `get_pending_job_reason_stats_api` 标志。配套的 `enhanced_pending_and_stop_reasons_api` 标志增加了更具体的原因代码：例如，热（thermal）相关的 `JobRestriction` 现在报告 `PENDING_JOB_REASON_DEVICE_STATE_THERMAL`，而非通用的 `PENDING_JOB_REASON_DEVICE_STATE`（参见 §30.2.14），因此应用可以区分热节流（thermal throttling）、Doze 或其他设备状态阻塞。由于这些历史记录不会在重启后持久化，它们仅用于实时调试，而非长期遥测。
 
 ```mermaid
 flowchart TD
@@ -1721,15 +1485,9 @@ flowchart TD
     style G fill:#e8f5e9
 ```
 
-### 30.7.3 Debug Tags and Trace Tags on Jobs
+### 30.7.3 作业的调试标签与跟踪标签
 
-The `job_debug_info_apis` flag adds developer-attached metadata to jobs.
-`JobInfo.Builder.addDebugTag(String)` attaches free-form debug tags (up to 32
-per job, 127 characters each, no PII), and `setTraceTag(String)` attaches a
-single tag that appears in system traces. These tags surface in
-`dumpsys jobscheduler` and in the Perfetto job-tracing events (§30.7.4), making
-it far easier to tell which of an app's many scheduled jobs is which when
-diagnosing scheduling problems:
+`job_debug_info_apis` 标志允许开发者向作业附加元数据。`JobInfo.Builder.addDebugTag(String)` 可附加自由格式的调试标签（每个作业最多 32 个，每个标签 127 个字符，不含 PII），`setTraceTag(String)` 可附加一个会出现在系统跟踪记录中的标签。这些标签会在 `dumpsys jobscheduler` 以及 Perfetto 作业跟踪事件（§30.7.4）中显示，从而在诊断调度问题时，更容易区分一个应用的多个已调度作业：
 
 ```java
 // frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobInfo.java
@@ -1739,25 +1497,15 @@ new JobInfo.Builder(JOB_ID, component)
     .build();
 ```
 
-### 30.7.4 Perfetto Job Tracing
+### 30.7.4 Perfetto 作业跟踪
 
-Android 17 routes JobScheduler's tracing through the external Perfetto SDK. The
-new `JobPerfettoTracer` (`JobPerfettoTracer.java`, Copyright 2025) is created in
-the `JobSchedulerService` constructor and emits an instant trace event for each
-job's lifecycle, tagged with the job's component and any trace tag. This replaces
-the older ad hoc `Trace` calls and lets job execution show up as first-class
-track events in a Perfetto capture, alongside the rest of the system trace.
+Android 17 将 JobScheduler 的跟踪功能路由到外部 Perfetto SDK。新的 `JobPerfettoTracer`（`JobPerfettoTracer.java`，2022 版权）在 `JobSchedulerService` 构造函数中创建，并为每个作业的生命周期发出即时跟踪事件，事件带有作业组件以及任何跟踪标签。这取代了旧的临时 `Trace` 调用，使得作业执行能作为一等跟踪事件出现在 Perfetto 捕获中，与系统跟踪的其他部分并列。
 
-**Source path**: `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/JobPerfettoTracer.java`
+**源路径**：`frameworks/base/apex/jobscheduler/service/java/com/android/server/job/JobPerfettoTracer.java`
 
-### 30.7.5 Abandoned-Job Detection
+### 30.7.5 已放弃作业检测
 
-A long-standing failure mode is an app that returns `true` from `onStartJob()`
-(promising async work) but never calls `jobFinished()` -- the job's execution
-context is held until it times out, wasting a concurrency slot. The
-`handle_abandoned_jobs` flag adds detection for this. When the
-`JobServiceContext` times out a job, it checks whether the job was abandoned and,
-if so, reports a distinct stop reason instead of a plain timeout:
+一个长期存在的失败模式是：应用从 `onStartJob()` 返回 `true`（承诺异步工作）却从未调用 `jobFinished()`——作业的执行上下文会一直保持直到超时，从而浪费并发槽位。`handle_abandoned_jobs` 标志增加了对此的检测。当 `JobServiceContext` 使作业超时时，它会检查作业是否已被放弃，若是，则报告一个不同的停止原因，而非简单的超时：
 
 ```java
 // frameworks/base/apex/jobscheduler/service/java/com/android/server/job/
@@ -1771,60 +1519,27 @@ if (android.app.job.Flags.handleAbandonedJobs()
 }
 ```
 
-The new `STOP_REASON_TIMEOUT_ABANDONED` lets the system count repeated abandoned
-failures (`JobStatus.getNumAbandonedFailures()`) and treat a chronically
-misbehaving job differently from one that merely ran long. A `CompatChanges`
-gate (`OVERRIDE_HANDLE_ABANDONED_JOBS`) lets the stricter behavior be opted out
-per UID during the transition.
+新的 `STOP_REASON_TIMEOUT_ABANDONED` 允许系统统计重复的放弃失败次数（`JobStatus.getNumAbandonedFailures()`），并将长期表现不当的作业与仅运行时间过长的作业区别对待。`CompatChanges` 门控（`OVERRIDE_HANDLE_ABANDONED_JOBS`）允许在过渡期内按 UID 选择退出更严格的行为。
 
-### 30.7.6 Smarter Job Batching
+### 30.7.6 更智能的作业批处理
 
-Three service-side flags tune *when* ready jobs actually start, trading a little
-latency for fewer wakeups and radio activations:
+三个服务侧标志用于调整 **就绪** 作业实际启动的时机，以少量延迟换取更少的唤醒和无线激活：
 
-- `batch_active_bucket_jobs`: jobs in the `ACTIVE` bucket are now included in the
-  batching effort instead of being allowed to run as soon as they are ready.
-- `batch_connectivity_jobs_per_network`: connectivity-constrained jobs are held
-  until several are ready (or the network is already active), so a radio wakeup
-  serves many jobs at once.
-- `do_not_force_rush_execution_at_boot`: the scheduler no longer force-rushes job
-  execution immediately after boot, smoothing the post-boot CPU and I/O spike.
+- `batch_active_bucket_jobs`：`ACTIVE` 桶中的作业现在也会被纳入批处理，而非允许在就绪后立即运行。
+- `batch_connectivity_jobs_per_network`：受网络约束的作业会一直等待，直到多个作业就绪（或网络已激活），这样一次无线唤醒就能同时处理多个作业。
+- `do_not_force_rush_execution_at_boot`：调度器不再在启动后立即强制推进作业执行，从而平滑启动后的 CPU 和 I/O 峰值。
 
-Two more flags cap how much an app can demand of the scheduler:
-`enforce_proxied_jobs_limit` bounds jobs scheduled indirectly (for example via
-`SyncManager`), and `limit_per_uid_cumulative_workitem_size` bounds the total
-memory an app's `JobWorkItem`s can pin in the system. `include_job_name_in_anr_message`
-is a small but practical debugging win: the offending job's component name now
-appears in the slow-response ANR message.
+还有两个标志限制了应用对调度器的需求：`enforce_proxied_jobs_limit` 限制了间接调度的作业（例如通过 `SyncManager`），`limit_per_uid_cumulative_workitem_size` 限制了应用 `JobWorkItem` 在系统中占用的总内存。`include_job_name_in_anr_message` 是一个虽小但实用的调试改进：现在在慢响应 ANR 消息中会显示违规作业的组件名称。
 
-### 30.7.7 User-Initiated Job Notifications
+### 30.7.7 用户发起作业通知
 
-User-initiated jobs (UIJs) must show a notification while they run, similar to a
-foreground service. This is not new in Android 17. The centralized
-`JobNotificationCoordinator` (`JobNotificationCoordinator.java`, Copyright 2022)
-shipped alongside UIJs themselves in Android 14 (API 34): it maps each running UIJ
-to the app notification it is attached to, marks the notification with a
-user-initiated-job flag through `NotificationManagerInternal`, and restricts the
-app from silently dismissing a UIJ's notification while the job runs, so the user
-always retains a visible, actionable indicator (and a way to stop the work).
-Notifications are cleaned up when the owning user is stopped. Android 17 inherits
-this coordinator unchanged; it is covered here because it underpins the UIJ
-behavior the rest of this chapter relies on.
+用户发起作业（User-Initiated Job, UIJ）在运行时必须显示一条通知，类似于前台服务。这在 Android 17 中并非新特性。集中式的 `JobNotificationCoordinator`（`JobNotificationCoordinator.java`，2022 版权）与 UIJ 本身一同在 Android 14（API 34）中引入：它将每个正在运行的 UIJ 映射到其附加的应用通知，通过 `NotificationManagerInternal` 为用户发起作业标记通知，并限制应用在作业运行时静默关闭 UIJ 的通知，从而确保用户始终能看到一个可见、可操作的指示器（以及停止工作的方式）。当所属用户停止时，通知会被清理。Android 17 继承此协调器未做更改；此处介绍是因为它支撑了本章其余部分所依赖的 UIJ 行为。
 
-**Source path**: `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/JobNotificationCoordinator.java`
+**源路径**：`frameworks/base/apex/jobscheduler/service/java/com/android/server/job/JobNotificationCoordinator.java`
 
-### 30.7.8 Starting a User Before Its Alarm Fires
+### 30.7.8 在闹钟触发前启动用户
 
-On multi-user and private-space devices, an alarm scheduled by an app belonging
-to a *stopped* user could be missed because the user (and thus the app) was not
-running when the alarm time arrived. Android 17 closes this gap with the
-`UserWakeupStore` (`UserWakeupStore.java`, Copyright 2024). The feature is not
-behind an aconfig flag: `AlarmManagerService` sets `mStartUserBeforeScheduledAlarms`
-only when `UserManager.supportsMultipleUsers()` is true *and* the config resource
-bool `config_allowAlarmsOnStoppedUsers` is set (AlarmManagerService.java:1873-1875).
-When it is enabled, `AlarmManagerService` records, per user, the earliest time that
-user has an alarm due, persisting the set of user IDs with pending alarms to an XML
-file under the system data directory:
+在多用户和私人空间设备上，由 **已停止** 用户的某个应用设置的闹钟可能会被错过，因为闹钟触发时该用户（以及该应用）并未运行。Android 17 通过 `UserWakeupStore`（`UserWakeupStore.java`，2024 版权）填补了这一缺口。此功能不在 aconfig 标志之后：`AlarmManagerService` 仅在 `UserManager.supportsMultipleUsers()` 为 true **且** 配置资源布尔值 `config_allowAlarmsOnStoppedUsers` 已设置（AlarmManagerService.java:1873-1875）时，才设置 `mStartUserBeforeScheduledAlarms`。启用后，`AlarmManagerService` 会按用户记录该用户最早闹钟到期的时间，并将带有待处理闹钟的用户 ID 集合持久化到系统数据目录下的一个 XML 文件中：
 
 ```java
 // frameworks/base/apex/jobscheduler/service/java/com/android/server/alarm/
@@ -1834,11 +1549,7 @@ mUserWakeupStore.addUserWakeup(userId, convertToElapsed(...));
 final int[] userIds = mUserWakeupStore.getUserIdsToWakeup(nowELAPSED);
 ```
 
-Because the list is persisted, a user with a scheduled alarm can be started even
-after a device reboot, and the store deliberately staggers consecutive user
-starts (a fixed delay between them) so the system does not try to start several
-stopped users at the same instant. This is primarily what makes scheduled alarms
-reliable for private-space and secondary-profile apps.
+由于该列表是持久化的，即使在设备重启后，也能启动带有已调度闹钟的用户；并且存储机制会故意错开连续的用户启动（在它们之间添加固定延迟），以防止系统同时启动多个已停止的用户。这主要使得私人空间和次要配置文件应用中的已调度闹钟变得可靠。
 
 ```mermaid
 sequenceDiagram
@@ -1858,43 +1569,30 @@ sequenceDiagram
     AMS->>App: deliver alarm
 ```
 
-### 30.7.9 AlarmManager Listener and Quota Flags
+### 30.7.9 AlarmManager 监听器与配额标志
 
-The `alarm.aconfig` flags refine while-idle behavior:
+`alarm.aconfig` 标志细化了空闲（while-idle）行为：
 
-- `allow_listeners_while_idle`: `OnAlarmListener`-based alarms (the in-process
-  variant from §30.3.8) can now be allowed to fire during doze under the
-  while-idle quota, with their own `DEFAULT_ALLOW_WHILE_IDLE_LISTENER_QUOTA`
-  (72 per window), matching what `PendingIntent` while-idle alarms already had.
-- `allow_alarms_with_relaxed_quota`: certain allow-while-idle listener alarms are
-  granted a relaxed quota path, checked in `AlarmManagerService` at delivery time
-  via `Flags.allowAlarmsWithRelaxedQuota()`.
+- `allow_listeners_while_idle`：基于 `OnAlarmListener` 的闹钟（§30.3.8 中的进程内变体）现在可以在 Doze 期间根据空闲配额被允许触发，其配额定为 `DEFAULT_ALLOW_WHILE_IDLE_LISTENER_QUOTA`（每个窗口 72 次），与 `PendingIntent` 空闲闹钟已有的配额一致。
+- `allow_alarms_with_relaxed_quota`：某些允许空闲启动的监听器闹钟会被授予宽松的配额路径，在传递时通过 `Flags.allowAlarmsWithRelaxedQuota()` 在 `AlarmManagerService` 中进行检查。
 
-### 30.7.10 Doze Tuning Flags
+### 30.7.10 Doze 调优标志
 
-The `device_idle.aconfig` flags adjust how Doze behaves without changing its
-state machine (§30.1.5):
+`device_idle.aconfig` 标志用于调整 Doze 的行为，而不改变其状态机（§30.1.5）：
 
-- `disable_wakelocks_in_light_idle`: ignore wakelocks during *light* idle, not
-  just deep idle, closing a battery-drain path.
-- `quick_doze_on_lid_close`: enter Doze quickly when a foldable or laptop-style
-  device's lid is closed, rather than waiting for the normal stationary timer.
-- `allow_non_wake_up_deep_alarms` (Wear): allow non-wakeup alarms to be evaluated
-  during deep idle on Wear devices.
-- `support_allow_while_idle_quota_zero`: support configuring the while-idle quota
-  all the way down to zero, fully blocking while-idle alarms when desired.
+- `disable_wakelocks_in_light_idle`：在 **轻** 空闲（light idle）期间也忽略唤醒锁，而不仅仅是深度空闲，从而关闭一条电量消耗路径。
+- `quick_doze_on_lid_close`：当可折叠设备或笔记本式设备的盖子关闭时，快速进入 Doze 状态，而非等待正常的静止计时器。
+- `allow_non_wake_up_deep_alarms`（Wear）：允许在 Wear 设备的深度空闲期间评估非唤醒类闹钟。
+- `support_allow_while_idle_quota_zero`：支持将空闲配额配置为零，从而在需要时完全阻止空闲闹钟。
 
-None of these change the public alarm or job APIs; they are knobs the platform
-(and OEMs, for Wear and foldables) use to tune the doze/standby battery trade-off.
+这些标志均不改变公开的闹钟或作业 API；它们是平台（以及 OEM，针对 Wear 和可折叠设备）用于调优 Doze/待机电量权衡的旋钮。
 
 ---
+## 30.8 动手实践
 
-## 30.8 Try It
+本节提供动手练习，以探索 Android 的后台任务调度基础设施。
 
-This section provides hands-on exercises to explore Android's background task
-scheduling infrastructure.
-
-### 30.8.1 Exercise: Inspect JobScheduler State
+### 30.8.1 练习：检查 JobScheduler 状态
 
 ```bash
 # Dump all scheduled jobs
@@ -1918,9 +1616,9 @@ adb shell dumpsys usagestats | grep -A 2 "bucket"
 adb shell dumpsys jobscheduler | grep "Job history"
 ```
 
-### 30.8.2 Exercise: Schedule and Monitor a Job
+### 30.8.2 练习：调度并监控一个任务
 
-Create a simple job:
+创建一个简单的任务：
 
 ```java
 public class DemoJobService extends JobService {
@@ -1954,7 +1652,7 @@ public class DemoJobService extends JobService {
 }
 ```
 
-Schedule it:
+调度它：
 
 ```java
 ComponentName service = new ComponentName(this, DemoJobService.class);
@@ -1971,7 +1669,7 @@ Log.d("Schedule", "Result: " + (result == JobScheduler.RESULT_SUCCESS
     ? "SUCCESS" : "FAILURE"));
 ```
 
-Force-run it from adb:
+通过 adb 强制运行：
 
 ```bash
 # Force run the job immediately (bypass constraints)
@@ -1984,7 +1682,7 @@ adb logcat -s DemoJob:D
 adb shell dumpsys jobscheduler | grep -A 15 "com.example.myapp"
 ```
 
-### 30.8.3 Exercise: Test Alarm Scheduling
+### 30.8.3 练习：测试闹钟调度
 
 ```java
 public class AlarmDemoActivity extends Activity {
@@ -2028,7 +1726,7 @@ public class AlarmDemoActivity extends Activity {
 }
 ```
 
-Monitor from adb:
+从 adb 监控：
 
 ```bash
 # View all pending alarms
@@ -2044,7 +1742,7 @@ adb shell dumpsys alarm | grep -A 30 "Alarm Stats"
 adb shell dumpsys alarm | grep "AlarmClock"
 ```
 
-### 30.8.4 Exercise: WorkManager Chain
+### 30.8.4 练习：WorkManager 链式任务
 
 ```java
 // Step 1: Create workers
@@ -2115,7 +1813,7 @@ WorkManager.getInstance(context)
     });
 ```
 
-### 30.8.5 Exercise: Test Doze Mode
+### 30.8.5 练习：测试低功耗模式（Doze Mode）
 
 ```bash
 # Put device into Doze mode (screen must be off)
@@ -2145,7 +1843,7 @@ adb shell dumpsys deviceidle disable
 adb shell dumpsys deviceidle whitelist
 ```
 
-### 30.8.6 Exercise: Test App Standby Buckets
+### 30.8.6 练习：测试应用待机分组（App Standby Buckets）
 
 ```bash
 # Check current bucket for an app
@@ -2165,7 +1863,7 @@ adb shell dumpsys jobscheduler | grep -A 10 "com.example.myapp"
 adb shell am reset-standby-bucket com.example.myapp
 ```
 
-### 30.8.7 Exercise: Test Background Restrictions
+### 30.8.7 练习：测试后台限制
 
 ```bash
 # Restrict background for an app (simulates Battery Saver per-app restriction)
@@ -2188,7 +1886,7 @@ adb shell dumpsys jobscheduler | grep "Ready"
 adb shell settings put global low_power 0
 ```
 
-### 30.8.8 Exercise: Foreground Service with Type
+### 30.8.8 练习：带类型的前台服务
 
 ```java
 public class LocationTrackingService extends Service {
@@ -2240,7 +1938,7 @@ public class LocationTrackingService extends Service {
 }
 ```
 
-Required manifest entries:
+必需的清单条目：
 
 ```xml
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -2253,7 +1951,7 @@ Required manifest entries:
     android:exported="false" />
 ```
 
-Monitor foreground services:
+监控前台服务：
 
 ```bash
 # List running foreground services
@@ -2266,7 +1964,7 @@ adb shell dumpsys activity services com.example.myapp
 adb shell dumpsys activity services | grep "foregroundServiceType"
 ```
 
-### 30.8.9 Exercise: Observe Broadcast Restrictions
+### 30.8.9 练习：观察广播限制
 
 ```java
 // This manifest receiver will NOT work on API 26+ for most implicit broadcasts
@@ -2318,9 +2016,9 @@ cm.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
 });
 ```
 
-### 30.8.10 Exercise: Build a Complete Background Task Solution
+### 30.8.10 练习：构建一个完整的后台任务解决方案
 
-Combine all the concepts into a robust background sync solution:
+将所有概念整合到一个健壮的后台同步解决方案中：
 
 ```java
 // 1. Define the worker
@@ -2441,7 +2139,7 @@ public class SyncStatusFragment extends Fragment {
 }
 ```
 
-### 30.8.11 Summary: Choosing the Right API
+### 30.8.11 总结：如何选择合适的 API
 
 ```mermaid
 flowchart TD
@@ -2468,15 +2166,15 @@ flowchart TD
     style K fill:#bbdefb
 ```
 
-### 30.8.12 Summary of Key Source Paths
+### 30.8.12 关键源码路径汇总
 
-| Component | Source Path |
+| 组件 | 源码路径 |
 |-----------|------------|
 | JobSchedulerService | `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/JobSchedulerService.java` |
 | JobStore | `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/JobStore.java` |
 | JobConcurrencyManager | `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/JobConcurrencyManager.java` |
 | JobServiceContext | `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/JobServiceContext.java` |
-| StateController (base) | `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/controllers/StateController.java` |
+| StateController (基类) | `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/controllers/StateController.java` |
 | JobStatus | `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/controllers/JobStatus.java` |
 | ConnectivityController | `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/controllers/ConnectivityController.java` |
 | TimeController | `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/controllers/TimeController.java` |
@@ -2494,40 +2192,24 @@ flowchart TD
 | JobPerfettoTracer | `frameworks/base/apex/jobscheduler/service/java/com/android/server/job/JobPerfettoTracer.java` |
 | AlarmManagerService | `frameworks/base/apex/jobscheduler/service/java/com/android/server/alarm/AlarmManagerService.java` |
 | UserWakeupStore | `frameworks/base/apex/jobscheduler/service/java/com/android/server/alarm/UserWakeupStore.java` |
-| JobScheduler (public API) | `frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobScheduler.java` |
-| Scheduler aconfig flags | `frameworks/base/apex/jobscheduler/framework/aconfig/`, `frameworks/base/apex/jobscheduler/service/aconfig/` |
+| JobScheduler (公开 API) | `frameworks/base/apex/jobscheduler/framework/java/android/app/job/JobScheduler.java` |
+| Scheduler aconfig 标记 | `frameworks/base/apex/jobscheduler/framework/aconfig/`, `frameworks/base/apex/jobscheduler/service/aconfig/` |
 | JobSchedulerInternal | `frameworks/base/apex/jobscheduler/framework/java/com/android/server/job/JobSchedulerInternal.java` |
 
 ---
 
-**Key takeaways from this chapter:**
+**本章要点：**
 
-1. **Background limits are pervasive**: Starting with Android 8.0, apps cannot
-   freely run background services. Every version since has added further
-   restrictions. Apps must design around these limits from the start.
+1. **后台限制无处不在**：自 Android 8.0 开始，应用不能再随意运行后台服务。此后每个版本都进一步增加了限制。应用必须从一开始就围绕这些限制进行设计。
 
-2. **JobScheduler is the platform primitive**: All constraint-based background
-   work should go through JobScheduler (directly or via WorkManager). The
-   controller architecture with its 12+ StateControllers provides a flexible,
-   extensible constraint evaluation system.
+2. **JobScheduler 是平台基础组件**：所有基于约束的后台工作都应通过 JobScheduler（直接或通过 WorkManager）进行。控制器架构包含 12 个以上的 StateController，提供了一个灵活、可扩展的约束评估系统。
 
-3. **AlarmManager is for time-specific work only**: Use it for alarm clocks,
-   calendar reminders, and other user-facing timed events. Exact alarm
-   permissions restrict access to prevent abuse.
+3. **AlarmManager 仅用于特定时间的工作**：将其用于闹钟、日历提醒等用户可见的定时事件。精确闹钟权限限制访问以防止滥用。
 
-4. **WorkManager is the recommended abstraction**: For AndroidX apps,
-   WorkManager provides persistence, chaining, observability, and backward
-   compatibility on top of JobScheduler and AlarmManager.
+4. **WorkManager 是推荐的抽象层**：对于 AndroidX 应用，WorkManager 在 JobScheduler 和 AlarmManager 之上提供了持久性、链式调度、可观察性和向后兼容性。
 
-5. **Foreground services require types and notifications**: Modern Android
-   enforces typed foreground services with corresponding permissions. The
-   notification serves as both user information and accountability.
+5. **前台服务需要类型和通知**：现代 Android 强制执行带类型的前台服务和相应权限。通知既用于告知用户，也用于问责。
 
-6. **Broadcast restrictions prevent wake-up storms**: Manifest-registered
-   receivers for implicit broadcasts are mostly blocked. Apps must use
-   context-registered receivers, JobScheduler content triggers, or
-   ConnectivityManager callbacks instead.
+6. **广播限制防止唤醒风暴**：清单注册的隐式广播接收器大多被屏蔽。应用必须使用上下文注册的接收器、JobScheduler 内容触发器或 ConnectivityManager 回调等替代方案。
 
-7. **Standby buckets tier everything**: An app's background execution budget
-   depends on its standby bucket, which reflects user engagement. Active apps
-   get more budget; rarely-used apps are heavily restricted.
+7. **待机分组对所有任务分等级**：应用的后台执行预算取决于其待机分组，该分组反映了用户参与度。活跃应用获得更多预算，不常用的应用则受到严格限制。

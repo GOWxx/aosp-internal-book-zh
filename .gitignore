@@ -31,3 +31,10 @@ Thumbs.db
 *~
 .vscode/
 .idea/
+
+# Translation artifacts
+site/
+docs/
+.mermaid-png/
+*.bak
+translate_batch*.log

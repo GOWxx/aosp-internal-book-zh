@@ -1,24 +1,13 @@
-# Chapter 39: USB, ADB, and MTP
+# 第 39 章：USB、ADB 与 MTP
 
-USB connectivity in Android serves three fundamentally different audiences
-simultaneously: the developer debugging an application over ADB, the end user
-transferring photos via MTP, and the accessory manufacturer hooking a game
-controller through USB host mode. Each audience exercises a distinct slice of a
-stack that stretches from user-space Java services deep into the Linux kernel's
-USB gadget and host controller drivers. This chapter follows every byte from the
-USB wire through the HAL, into the framework services, and out to the
-application layer, referencing real AOSP source paths throughout.
+Android 中的 USB 连接同时服务于三个截然不同的受众：通过 ADB（Android Debug Bridge）调试应用的开发者、通过 MTP（Media Transfer Protocol）传输照片的最终用户，以及通过 USB 主机模式（USB host mode）连接游戏控制器的配件制造商。每个受众使用的都是同一协议栈的不同部分，该协议栈从用户空间的 Java 服务一直深入到 Linux 内核的 USB 设备（gadget）和主机控制器驱动。本章将追踪从 USB 线缆出发、经过 HAL（硬件抽象层）、进入框架服务、最终到达应用层的每一个字节，并在全文中引用真实的 AOSP 源码路径。
 
 ---
+## 39.1 USB 框架概述
 
-## 39.1 USB Framework Overview
+### 39.1.1 总体架构
 
-### 39.1.1 The Big Picture
-
-Android's USB subsystem is organized into four vertical tiers: the public SDK
-API (`UsbManager`), the system service (`UsbService` and its sub-managers), the
-Hardware Abstraction Layer (IUsb and IUsbGadget AIDL HALs), and the Linux kernel
-USB subsystem (gadget driver, host controller driver, configfs, functionfs).
+Android 的 USB 子系统分为四个垂直层级：公开 SDK API（`UsbManager`）、系统服务（`UsbService` 及其子管理器）、硬件抽象层（IUsb 和 IUsbGadget AIDL HAL）以及 Linux 内核 USB 子系统（gadget 驱动程序、主机控制器驱动程序、configfs、functionfs）。
 
 ```mermaid
 graph TD
@@ -62,58 +51,49 @@ graph TD
     HOST -->|"/dev/bus/usb"| APP
 ```
 
-### 39.1.2 Key Components
+### 39.1.2 关键组件
 
-| Component | Type | Source Path | Role |
+| 组件 | 类型 | 源码路径 | 角色 |
 |-----------|------|-------------|------|
-| `UsbManager` | SDK API | `frameworks/base/core/java/android/hardware/usb/UsbManager.java` | Public API for apps |
-| `UsbService` | System Service | `frameworks/base/services/usb/.../UsbService.java` | Central coordinator |
-| `UsbDeviceManager` | Internal Manager | `frameworks/base/services/usb/.../UsbDeviceManager.java` | Gadget mode state machine |
-| `UsbHostManager` | Internal Manager | `frameworks/base/services/usb/.../UsbHostManager.java` | Host mode device enumeration |
-| `UsbPortManager` | Internal Manager | `frameworks/base/services/usb/.../UsbPortManager.java` | Type-C port management |
-| `UsbPermissionManager` | Internal Manager | `frameworks/base/services/usb/.../UsbPermissionManager.java` | Per-user permission tracking |
-| `IUsb` | AIDL HAL | `hardware/interfaces/usb/aidl/.../IUsb.aidl` | Port status, role switching |
-| `IUsbGadget` | AIDL HAL | `hardware/interfaces/usb/gadget/aidl/.../IUsbGadget.aidl` | Gadget function configuration |
-| `adbd` | Native Daemon | `packages/modules/adb/daemon/main.cpp` | ADB daemon |
-| MTP Native | Native Library | `frameworks/av/media/mtp/` | MTP protocol implementation |
-| MTP Service | Java Service | `packages/services/Mtp/` | MTP documents provider |
+| `UsbManager` | SDK API | `frameworks/base/core/java/android/hardware/usb/UsbManager.java` | 面向应用的公开 API |
+| `UsbService` | 系统服务 | `frameworks/base/services/usb/.../UsbService.java` | 中央协调器 |
+| `UsbDeviceManager` | 内部管理器 | `frameworks/base/services/usb/.../UsbDeviceManager.java` | Gadget 模式状态机 |
+| `UsbHostManager` | 内部管理器 | `frameworks/base/services/usb/.../UsbHostManager.java` | 主机模式设备枚举 |
+| `UsbPortManager` | 内部管理器 | `frameworks/base/services/usb/.../UsbPortManager.java` | Type-C 端口管理 |
+| `UsbPermissionManager` | 内部管理器 | `frameworks/base/services/usb/.../UsbPermissionManager.java` | 按用户跟踪权限 |
+| `IUsb` | AIDL HAL | `hardware/interfaces/usb/aidl/.../IUsb.aidl` | 端口状态、角色切换 |
+| `IUsbGadget` | AIDL HAL | `hardware/interfaces/usb/gadget/aidl/.../IUsbGadget.aidl` | Gadget 功能配置 |
+| `adbd` | 原生守护进程 | `packages/modules/adb/daemon/main.cpp` | ADB 守护进程 |
+| MTP 原生层 | 原生库 | `frameworks/av/media/mtp/` | MTP 协议实现 |
+| MTP 服务 | Java 服务 | `packages/services/Mtp/` | MTP 文档提供程序 |
 
-### 39.1.3 Dual-Mode Architecture: Gadget vs. Host
+### 39.1.3 双模式架构：Gadget 模式与主机模式
 
-A single USB Type-C port can operate in two fundamentally different modes,
-determined by the data role negotiated through the USB Power Delivery protocol:
+单个 USB Type-C 端口可运行于两种根本不同的模式，具体取决于通过 USB Power Delivery 协议协商的数据角色：
 
-1. **Device/Gadget mode (UFP)**: The Android device appears as a peripheral to a
-   host (typically a PC). This enables MTP file transfer, ADB debugging, PTP
-   photo transfer, RNDIS tethering, MIDI, and USB accessory (AOA). The kernel's
-   USB gadget framework (`configfs`) exposes composite USB functions.
+1. **设备/Gadget 模式（UFP，上行的端口）**：Android 设备作为主机（通常是 PC）的外设出现。此模式支持 MTP 文件传输、ADB 调试、PTP 照片传输、RNDIS 网络共享、MIDI 以及 USB 配件（AOA）。内核的 USB gadget 框架（`configfs`）公开复合 USB 功能。
 
-2. **Host mode (DFP)**: The Android device acts as a USB host. Connected USB
-   peripherals (keyboards, mice, storage, audio devices) are enumerated and made
-   available to applications through the `UsbManager` API.
+2. **主机模式（DFP，下行的端口）**：Android 设备作为 USB 主机。连接的 USB 外设（键盘、鼠标、存储设备、音频设备）被枚举并通过 `UsbManager` API 提供给应用使用。
 
-The `UsbPortManager` monitors port status changes via the `IUsb` HAL and
-coordinates mode transitions between these two modes.
+`UsbPortManager` 通过 `IUsb` HAL 监控端口状态变化，并协调这两种模式之间的切换。
 
-### 39.1.4 UsbManager -- The Public API
+### 39.1.4 UsbManager——公开 API
 
-`UsbManager` (source: `frameworks/base/core/java/android/hardware/usb/UsbManager.java`)
-is the `@SystemService`-annotated entry point that applications use to interact
-with USB. It provides:
+`UsbManager`（源码：`frameworks/base/core/java/android/hardware/usb/UsbManager.java`）是带有 `@SystemService` 注解的入口点，应用通过它与 USB 交互。它提供以下功能：
 
-**Device (gadget) mode operations:**
+**设备（gadget）模式操作：**
 
-- Query and set current USB functions (MTP, PTP, etc.)
-- Access USB accessory information
-- Open USB accessory connections
+- 查询和设置当前 USB 功能（MTP、PTP 等）
+- 获取 USB 配件信息
+- 打开 USB 配件连接
 
-**Host mode operations:**
+**主机模式操作：**
 
-- Enumerate connected USB devices (`getDeviceList()`)
-- Request permission to communicate with a device
-- Open device connections (`openDevice()`)
+- 枚举已连接的 USB 设备（`getDeviceList()`）
+- 请求与设备通信的权限
+- 打开设备连接（`openDevice()`）
 
-**Function constants** define the gadget configurations available:
+**功能常量**定义了可用的 gadget 配置：
 
 ```java
 // From UsbManager.java -- function bitmask values
@@ -129,14 +109,11 @@ public static final long FUNCTION_NCM = GadgetFunction.NCM;       // 1 << 10
 public static final long FUNCTION_UVC = GadgetFunction.UVC;       // 1 << 7
 ```
 
-These constants map directly to the `GadgetFunction` AIDL parcelable defined at
-`hardware/interfaces/usb/gadget/aidl/android/hardware/usb/gadget/GadgetFunction.aidl`.
+这些常量直接映射到 `hardware/interfaces/usb/gadget/aidl/android/hardware/usb/gadget/GadgetFunction.aidl` 中定义的 `GadgetFunction` AIDL 可序列化对象。
 
-### 39.1.5 UsbService -- The Central Coordinator
+### 39.1.5 UsbService——中央协调器
 
-`UsbService` (source: `frameworks/base/services/usb/java/com/android/server/usb/UsbService.java`)
-implements `IUsbManager` and runs within `system_server`. It is the Binder
-endpoint for all USB operations and delegates work to specialized sub-managers:
+`UsbService`（源码：`frameworks/base/services/usb/java/com/android/server/usb/UsbService.java`）实现了 `IUsbManager`，运行于 `system_server` 之中。它是所有 USB 操作的 Binder 端点，并将工作委托给专门的子管理器：
 
 ```mermaid
 graph LR
@@ -160,56 +137,40 @@ graph LR
     US --> UAUTH
 ```
 
-`UsbAuthManager` is constructed only when the `enableUsbHostAuthorization` flag
-is set (see `frameworks/base/services/usb/java/com/android/server/usb/UsbService.java`
-around the `mAuthManager = new UsbAuthManager(...)` call); it bridges to a new
-out-of-process Rust daemon and is covered in Section 39.10.
+`UsbAuthManager` 仅在设置了 `enableUsbHostAuthorization` 标志时才会被构造（参见 `frameworks/base/services/usb/java/com/android/server/usb/UsbService.java` 中 `mAuthManager = new UsbAuthManager(...)` 的调用位置）；它桥接到一个新的进程外 Rust 守护进程，详见第 39.10 节。
 
-The service's lifecycle follows the standard `SystemService` pattern:
+该服务的生命周期遵循标准的 `SystemService` 模式：
 
-1. **Construction**: During `system_server` boot, `UsbService` is instantiated.
-2. **`systemReady()`**: Triggers initialization of all sub-managers. The
-   `UsbHostManager` starts a native thread to monitor `/dev/bus/usb` for
-   device attach/detach events. The `UsbPortManager` queries the HAL for
-   current port status.
-3. **Runtime**: Handles Binder calls from applications, broadcasts USB state
-   changes, manages permissions and settings per user profile.
+1. **构造**：在 `system_server` 启动期间，`UsbService` 被实例化。
+2. **`systemReady()`**：触发所有子管理器的初始化。`UsbHostManager` 启动一个原生线程来监控 `/dev/bus/usb` 上的设备连接/断开事件。`UsbPortManager` 向 HAL 查询当前端口状态。
+3. **运行时**：处理来自应用的 Binder 调用，广播 USB 状态变化，管理每个用户配置文件的权限和设置。
 
-### 39.1.6 System Properties and Sysfs Paths
+### 39.1.6 系统属性与 Sysfs 路径
 
-`UsbDeviceManager` monitors and controls USB state through several kernel
-interfaces and system properties:
+`UsbDeviceManager` 通过多个内核接口和系统属性来监控和控制 USB 状态：
 
-| Interface | Path | Purpose |
+| 接口 | 路径 | 用途 |
 |-----------|------|---------|
-| USB state sysfs | `/sys/class/android_usb/android0/state` | Legacy gadget state |
-| USB functions sysfs | `/sys/class/android_usb/android0/functions` | Legacy function config |
-| UDC controller | `sys.usb.controller` (sysprop) | ConfigFS UDC name |
-| USB config | `persist.sys.usb.config` (sysprop) | Persistent USB config |
-| RNDIS address | `/sys/class/android_usb/android0/f_rndis/ethaddr` | Tethering MAC |
-| MIDI ALSA | `/sys/class/android_usb/android0/f_midi/alsa` | MIDI device info |
-| UEvent match | `DEVPATH=/devices/virtual/android_usb/android0` | Legacy state changes |
-| UEvent match | `SUBSYSTEM=udc` | Modern UDC state changes |
-| FunctionFS | `/dev/usb-ffs/adb/` | ADB FunctionFS endpoints |
+| USB 状态 sysfs | `/sys/class/android_usb/android0/state` | 旧式 gadget 状态 |
+| USB 功能 sysfs | `/sys/class/android_usb/android0/functions` | 旧式功能配置 |
+| UDC 控制器 | `sys.usb.controller` (sysprop) | ConfigFS UDC 名称 |
+| USB 配置 | `persist.sys.usb.config` (sysprop) | 持久性 USB 配置 |
+| RNDIS 地址 | `/sys/class/android_usb/android0/f_rndis/ethaddr` | 网络共享 MAC |
+| MIDI ALSA | `/sys/class/android_usb/android0/f_midi/alsa` | MIDI 设备信息 |
+| UEvent 匹配 | `DEVPATH=/devices/virtual/android_usb/android0` | 旧式状态变化 |
+| UEvent 匹配 | `SUBSYSTEM=udc` | 现代 UDC 状态变化 |
+| FunctionFS | `/dev/usb-ffs/adb/` | ADB FunctionFS 端点 |
 
 ---
+## 39.2 UsbDeviceManager：小工具模式状态机
 
-## 39.2 UsbDeviceManager: The Gadget Mode State Machine
+### 39.2.1 概述
 
-### 39.2.1 Overview
+`UsbDeviceManager`（源码路径：`frameworks/base/services/usb/java/com/android/server/usb/UsbDeviceManager.java`）是 USB 框架中最复杂的组件。它管理 Android 设备作为 USB 外设时的对外表现，处理功能切换（MTP、PTP、RNDIS、配件模式、MIDI、ADB）、由线缆事件触发的状态迁移，以及锁屏状态、用户偏好和内核级 USB 配置之间的精妙协调。
 
-`UsbDeviceManager` (source: `frameworks/base/services/usb/java/com/android/server/usb/UsbDeviceManager.java`)
-is the most complex component in the USB framework. It manages the Android
-device's appearance as a USB peripheral, handling function switching (MTP, PTP,
-RNDIS, accessory, MIDI, ADB), state transitions triggered by cable events, and
-the delicate coordination between screen lock state, user preferences, and
-kernel-level USB configuration.
+该类实现了 `ActivityTaskManagerInternal.ScreenObserver` 以响应锁屏状态变化——这是一个关键细节，因为 MTP 访问用户数据需要解锁屏幕。
 
-The class implements `ActivityTaskManagerInternal.ScreenObserver` to react to
-keyguard state changes -- a critical detail because MTP access to user data
-requires the screen to be unlocked.
-
-### 39.2.2 Architecture
+### 39.2.2 架构
 
 ```mermaid
 graph TD
@@ -237,10 +198,9 @@ graph TD
     CONFIGFS_K --> FFS_K
 ```
 
-### 39.2.3 Dual Handler Strategy
+### 39.2.3 双 Handler 策略
 
-`UsbDeviceManager` selects between two concrete handler implementations at
-construction time:
+`UsbDeviceManager` 在构造时从两个具体的 Handler 实现中选择：
 
 ```java
 // From UsbDeviceManager constructor
@@ -255,52 +215,45 @@ if (mUsbGadgetHal == null) {
 }
 ```
 
-- **`UsbHandlerHal`**: Used on modern devices where the `IUsbGadget` AIDL HAL
-  is available. Calls `setCurrentUsbFunctions()` on the HAL to request
-  configuration changes. The HAL implementation handles the kernel-level
-  ConfigFS manipulation.
+- **`UsbHandlerHal`**：用于支持 `IUsbGadget` AIDL HAL 的现代设备。通过调用 HAL 的 `setCurrentUsbFunctions()` 请求配置变更。HAL 实现负责处理内核层的 ConfigFS 操作。
 
-- **`UsbHandlerLegacy`**: Fallback for older devices without the gadget HAL.
-  Directly writes to sysfs files and system properties to switch USB functions.
+- **`UsbHandlerLegacy`**：用于没有小工具 HAL 的旧设备的后备方案。直接写入 sysfs 文件和系统属性来切换 USB 功能。
 
-### 39.2.4 Message-Based State Machine
+### 39.2.4 基于消息的状态机
 
-The `UsbHandler` processes USB state transitions through Android's `Handler`
-message queue. This serializes all state changes onto the foreground thread,
-preventing race conditions:
+`UsbHandler` 通过 Android 的 `Handler` 消息队列处理 USB 状态迁移。这种方式将所有状态变更串行化到前台线程上，防止竞态条件：
 
-| Message ID | Constant | Trigger |
+| 消息 ID | 常量 | 触发条件 |
 |------------|----------|---------|
-| 0 | `MSG_UPDATE_STATE` | Kernel reports connect/disconnect/configured |
-| 1 | `MSG_ENABLE_ADB` | ADB toggle changed in developer settings |
-| 2 | `MSG_SET_CURRENT_FUNCTIONS` | Application requests function change |
-| 3 | `MSG_SYSTEM_READY` | System server ready |
-| 4 | `MSG_BOOT_COMPLETED` | Boot completed broadcast |
-| 5 | `MSG_USER_SWITCHED` | Active user changed |
-| 6 | `MSG_UPDATE_USER_RESTRICTIONS` | User policy changed |
-| 7 | `MSG_UPDATE_PORT_STATE` | Type-C port status changed |
-| 8 | `MSG_ACCESSORY_MODE_ENTER_TIMEOUT` | 10s timeout for accessory negotiation |
-| 9 | `MSG_UPDATE_CHARGING_STATE` | Battery charging state changed |
-| 10 | `MSG_UPDATE_HOST_STATE` | Host mode device attach/detach |
-| 11 | `MSG_LOCALE_CHANGED` | Language changed (notification update) |
-| 12 | `MSG_SET_SCREEN_UNLOCKED_FUNCTIONS` | Screen-unlock function preference |
-| 13 | `MSG_UPDATE_SCREEN_LOCK` | Keyguard shown/hidden |
-| 14 | `MSG_SET_CHARGING_FUNCTIONS` | Switch to charging-only mode |
-| 15 | `MSG_SET_FUNCTIONS_TIMEOUT` | Function switch timed out |
-| 16 | `MSG_GET_CURRENT_USB_FUNCTIONS` | Query current gadget functions |
-| 17 | `MSG_FUNCTION_SWITCH_TIMEOUT` | Gadget re-enumeration timeout |
-| 18 | `MSG_GADGET_HAL_REGISTERED` | HAL service became available |
-| 19 | `MSG_RESET_USB_GADGET` | Reset gadget hardware |
-| 20 | `MSG_ACCESSORY_HANDSHAKE_TIMEOUT` | AOA handshake timeout |
-| 21 | `MSG_INCREASE_SENDSTRING_COUNT` | AOA string descriptor received |
-| 22 | `MSG_UPDATE_USB_SPEED` | USB speed negotiation complete |
-| 23 | `MSG_UPDATE_HAL_VERSION` | HAL version info updated |
-| 24 | `MSG_USER_UNLOCKED_AFTER_BOOT` | First unlock after boot |
+| 0 | `MSG_UPDATE_STATE` | 内核报告连接/断开/已配置 |
+| 1 | `MSG_ENABLE_ADB` | 开发者选项中 ADB 开关变更 |
+| 2 | `MSG_SET_CURRENT_FUNCTIONS` | 应用请求功能变更 |
+| 3 | `MSG_SYSTEM_READY` | 系统服务就绪 |
+| 4 | `MSG_BOOT_COMPLETED` | 启动完成广播 |
+| 5 | `MSG_USER_SWITCHED` | 当前用户切换 |
+| 6 | `MSG_UPDATE_USER_RESTRICTIONS` | 用户策略变更 |
+| 7 | `MSG_UPDATE_PORT_STATE` | Type-C 端口状态变更 |
+| 8 | `MSG_ACCESSORY_MODE_ENTER_TIMEOUT` | 配件协商超时 10 秒 |
+| 9 | `MSG_UPDATE_CHARGING_STATE` | 电池充电状态变更 |
+| 10 | `MSG_UPDATE_HOST_STATE` | 主机模式设备连接/断开 |
+| 11 | `MSG_LOCALE_CHANGED` | 语言变更（通知更新） |
+| 12 | `MSG_SET_SCREEN_UNLOCKED_FUNCTIONS` | 解锁屏功能偏好 |
+| 13 | `MSG_UPDATE_SCREEN_LOCK` | 锁屏显示/隐藏 |
+| 14 | `MSG_SET_CHARGING_FUNCTIONS` | 切换至仅充电模式 |
+| 15 | `MSG_SET_FUNCTIONS_TIMEOUT` | 功能切换超时 |
+| 16 | `MSG_GET_CURRENT_USB_FUNCTIONS` | 查询当前小工具功能 |
+| 17 | `MSG_FUNCTION_SWITCH_TIMEOUT` | 小工具重枚举超时 |
+| 18 | `MSG_GADGET_HAL_REGISTERED` | HAL 服务可用 |
+| 19 | `MSG_RESET_USB_GADGET` | 重置小工具硬件 |
+| 20 | `MSG_ACCESSORY_HANDSHAKE_TIMEOUT` | AOA 握手超时 |
+| 21 | `MSG_INCREASE_SENDSTRING_COUNT` | 接收到 AOA 字符串描述符 |
+| 22 | `MSG_UPDATE_USB_SPEED` | USB 速率协商完成 |
+| 23 | `MSG_UPDATE_HAL_VERSION` | HAL 版本信息更新 |
+| 24 | `MSG_USER_UNLOCKED_AFTER_BOOT` | 启动后首次解锁 |
 
-### 39.2.5 USB State Transitions
+### 39.2.5 USB 状态迁移
 
-The kernel reports USB state changes through UEvent messages. The
-`UsbUEventObserver` processes these and translates them into handler messages:
+内核通过 UEvent 消息报告 USB 状态变更。`UsbUEventObserver` 处理这些消息并将其转换为 Handler 消息：
 
 ```mermaid
 stateDiagram-v2
@@ -321,8 +274,7 @@ stateDiagram-v2
     }
 ```
 
-The `updateState()` method in `UsbHandler` maps kernel state strings to
-internal state:
+`UsbHandler` 中的 `updateState()` 方法将内核状态字符串映射为内部状态：
 
 ```java
 // From UsbHandler.updateState()
@@ -335,10 +287,9 @@ if ("DISCONNECTED".equals(state)) {
 }
 ```
 
-### 39.2.6 Function Switching
+### 39.2.6 功能切换
 
-When the user (or system) requests a USB function change, the state machine
-performs a multi-step process:
+当用户（或系统）请求更改 USB 功能时，状态机执行以下多步流程：
 
 ```mermaid
 sequenceDiagram
@@ -363,11 +314,9 @@ sequenceDiagram
     Handler->>UDM: Broadcast USB_STATE intent
 ```
 
-### 39.2.7 Debouncing and Timeouts
+### 39.2.7 消抖与超时
 
-Function switching causes a transient USB disconnect. The state machine applies
-debouncing to prevent false disconnect events from disrupting the function
-switch:
+功能切换会导致短暂的 USB 断开连接。状态机采用消抖处理，防止虚假的断开事件干扰功能切换：
 
 ```java
 // Debounce delays from UsbDeviceManager
@@ -378,26 +327,20 @@ private static final int ACCESSORY_REQUEST_TIMEOUT = 10 * 1000;  // 10 seconds
 private static final int ACCESSORY_HANDSHAKE_TIMEOUT = 10 * 1000; // 10 seconds
 ```
 
-After `resetUsbGadget()` is called, debouncing is temporarily disabled via the
-`mResetUsbGadgetDisableDebounce` flag, ensuring the first disconnect after a
-gadget reset is processed immediately.
+调用 `resetUsbGadget()` 后，通过 `mResetUsbGadgetDisableDebounce` 标志临时禁用消抖，确保小工具重置后的第一次断开连接能立即被处理。
 
-### 39.2.8 Screen Lock Interaction
+### 39.2.8 锁屏交互
 
-MTP requires access to user storage, which must be protected when the screen is
-locked. `UsbDeviceManager` coordinates with the keyguard:
+MTP 需要访问用户存储空间，这在屏幕锁定时必须受到保护。`UsbDeviceManager` 与锁屏进行协调：
 
-1. When the screen locks (`onKeyguardStateChanged(true)`), the handler receives
-   `MSG_UPDATE_SCREEN_LOCK`.
-2. If MTP or PTP is active, the handler switches to charging-only functions.
-3. The user's preferred functions are stored in `SharedPreferences` under
-   the key `usb-screen-unlocked-config-<userId>`.
-4. When the screen unlocks, the previously stored functions are restored.
+1. 当屏幕锁定（`onKeyguardStateChanged(true)`）时，Handler 收到 `MSG_UPDATE_SCREEN_LOCK`。
+2. 如果 MTP 或 PTP 处于活动状态，Handler 切换到仅充电功能。
+3. 用户偏好的功能存储在 `SharedPreferences` 中，键为 `usb-screen-unlocked-config-<userId>`。
+4. 当屏幕解锁时，恢复之前存储的功能。
 
-### 39.2.9 Interface Deny List
+### 39.2.9 接口拒绝列表
 
-For security, certain USB interface classes are always denied from application
-access when the device acts as a host:
+出于安全考虑，当设备作为主机时，某些 USB 接口类别始终被禁止应用访问：
 
 ```java
 // From UsbDeviceManager static initializer
@@ -414,9 +357,9 @@ sDenyInterfaces.add(UsbConstants.USB_CLASS_VIDEO);
 sDenyInterfaces.add(UsbConstants.USB_CLASS_WIRELESS_CONTROLLER);
 ```
 
-### 39.2.10 MTP Service Binding
+### 39.2.10 MTP 服务绑定
 
-When MTP or PTP functions become active, the handler binds to the MTP service:
+当 MTP 或 PTP 功能变为活动状态时，Handler 绑定到 MTP 服务：
 
 ```java
 // Constants from UsbHandler
@@ -424,14 +367,9 @@ protected static final String MTP_PACKAGE_NAME = "com.android.mtp";
 protected static final String MTP_SERVICE_CLASS_NAME = "com.android.mtp.MtpService";
 ```
 
-The `ServiceConnection` is maintained for the duration of the MTP session and
-unbound when functions change away from MTP/PTP. This binding serves a critical
-purpose beyond just starting the service: it prevents the Activity Manager from
-freezing the MTP process. Without the binding, the system might freeze the MTP
-service's process to reclaim resources, which would break the ongoing USB
-transfer session.
+`ServiceConnection` 在 MTP 会话期间保持，并在功能从 MTP/PTP 切换出去时解除绑定。此绑定有一个关键目的，而不仅仅是启动服务：它阻止 Activity Manager 冻结 MTP 进程。如果没有绑定，系统可能会冻结 MTP 服务的进程以回收资源，这会破坏正在进行的 USB 传输会话。
 
-The binding lifecycle follows the MTP function state:
+绑定生命周期遵循 MTP 功能状态：
 
 ```mermaid
 stateDiagram-v2
@@ -443,13 +381,11 @@ stateDiagram-v2
     Bound --> Bound: Transfer in progress
 ```
 
-### 39.2.11 MIDI Function Discovery
+### 39.2.11 MIDI 功能发现
 
-When the MIDI gadget function is activated, `UsbDeviceManager` must discover
-the ALSA card and device numbers for the synthesized MIDI device. This involves
-two approaches:
+当 MIDI 小工具功能被激活时，`UsbDeviceManager` 必须发现合成的 MIDI 设备的 ALSA 声卡和设备编号。这涉及两种方法：
 
-**Modern approach** (sysfs-based identification):
+**现代方法**（基于 sysfs 的识别）：
 ```java
 // Navigate the sysfs hierarchy under the UDC controller
 File soundDir = new File("/sys/class/udc/" + controllerName + "/gadget/sound");
@@ -467,7 +403,7 @@ if (matcher.matches()) {
 }
 ```
 
-**Legacy approach** (ALSA file):
+**传统方法**（ALSA 文件）：
 ```java
 // Read from the legacy sysfs path
 Scanner scanner = new Scanner(new File(MIDI_ALSA_PATH));
@@ -475,12 +411,11 @@ mMidiCard = scanner.nextInt();
 mMidiDevice = scanner.nextInt();
 ```
 
-The discovered card/device pair is passed to `UsbAlsaManager` to register the
-peripheral MIDI device with the Android MIDI service.
+发现的声卡/设备对会传递给 `UsbAlsaManager`，用于向 Android MIDI 服务注册外设 MIDI 设备。
 
-### 39.2.12 USB State Broadcast
+### 39.2.12 USB 状态广播
 
-The handler broadcasts USB state changes to all interested receivers:
+Handler 向所有感兴趣的接收者广播 USB 状态变更：
 
 ```java
 protected void updateUsbStateBroadcastIfNeeded(long functions) {
@@ -508,15 +443,11 @@ protected void updateUsbStateBroadcastIfNeeded(long functions) {
 }
 ```
 
-The `ACTION_USB_STATE` broadcast is sticky: late-registered receivers
-immediately receive the last broadcast state. The intent includes boolean
-extras for each active function, allowing receivers to check specific
-function states.
+`ACTION_USB_STATE` 广播是粘性的：晚注册的接收者会立即收到最后广播的状态。Intent 中包含每个活动功能的布尔附加信息，允许接收者检查特定的功能状态。
 
-### 39.2.13 User Restriction Enforcement
+### 39.2.13 用户限制实施
 
-Enterprise-managed devices can restrict USB file transfer through
-`UserManager.DISALLOW_USB_FILE_TRANSFER`:
+企业管理的设备可以通过 `UserManager.DISALLOW_USB_FILE_TRANSFER` 限制 USB 文件传输：
 
 ```java
 protected boolean isUsbTransferAllowed() {
@@ -527,16 +458,14 @@ protected boolean isUsbTransferAllowed() {
 }
 ```
 
-When this restriction is active:
+当此限制生效时：
+- MTP 和 PTP 功能被抑制
+- USB 通知显示“仅充电”
+- 应用无法切换到数据传输功能
 
-- MTP and PTP functions are suppressed
-- The USB notification shows "Charging only"
-- Applications cannot switch to data transfer functions
+### 39.2.14 配件握手追踪
 
-### 39.2.14 Accessory Handshake Tracking
-
-The handler tracks detailed timing information about the AOA handshake process
-for debugging and analytics:
+Handler 记录有关 AOA 握手过程的详细时序信息，用于调试和分析：
 
 ```java
 private long mAccessoryConnectionStartTime = 0L;  // When GET_PROTOCOL received
@@ -558,12 +487,11 @@ private void broadcastUsbAccessoryHandshake() {
 }
 ```
 
-### 39.2.15 RNDIS Tethering Integration
+### 39.2.15 RNDIS 网络共享集成
 
-When RNDIS (USB tethering) is activated:
-
-1. The handler configures the `RNDIS` gadget function.
-2. A locally-administered MAC address is generated from `ro.serialno`:
+当 RNDIS（USB 网络共享）被激活时：
+1. Handler 配置 `RNDIS` 小工具功能。
+2. 从 `ro.serialno` 生成一个本地管理的 MAC 地址：
 
     ```java
     // First byte is 0x02 to signify a locally administered address
@@ -575,18 +503,15 @@ When RNDIS (USB tethering) is activated:
     }
     ```
 
-3. The address is written to `/sys/class/android_usb/android0/f_rndis/ethaddr`.
-4. The tethering service takes over IP configuration of the resulting
-   `rndis0` network interface.
+3. 该地址被写入 `/sys/class/android_usb/android0/f_rndis/ethaddr`。
+4. 网络共享服务接管生成的 `rndis0` 网络接口的 IP 配置。
 
 ---
+## 39.3 USB HAL：IUsb 与 IUsbGadget
 
-## 39.3 USB HAL: IUsb and IUsbGadget
+### 39.3.1 HAL 架构概览
 
-### 39.3.1 HAL Architecture Overview
-
-Android's USB HAL is split into two distinct AIDL interfaces, each managing a
-different aspect of USB hardware:
+Android 的 USB HAL 分为两个独立的 AIDL 接口，分别管理 USB 硬件的不同方面：
 
 ```mermaid
 graph TD
@@ -624,12 +549,11 @@ graph TD
     IUSBG2 --> GADGET2
 ```
 
-### 39.3.2 IUsb AIDL Interface
+### 39.3.2 IUsb AIDL 接口
 
-Source: `hardware/interfaces/usb/aidl/android/hardware/usb/IUsb.aidl`
+源码：`hardware/interfaces/usb/aidl/android/hardware/usb/IUsb.aidl`
 
-The `IUsb` interface manages USB Type-C port hardware. It is marked
-`@VintfStability` (VINTF-stable) and declared `oneway` (asynchronous):
+`IUsb` 接口用于管理 USB Type-C 端口硬件。它被标记为 `@VintfStability`（VINTF 稳定）并声明为 `oneway`（异步）：
 
 ```
 @VintfStability
@@ -647,24 +571,24 @@ oneway interface IUsb {
 }
 ```
 
-Key operations:
+关键操作：
 
-| Method | Purpose |
-|--------|---------|
-| `queryPortStatus()` | Retrieve current status of all Type-C ports |
-| `queryStaticPortInformation()` | Retrieve fixed per-port capabilities that never change at runtime |
-| `switchRole()` | Trigger DR_SWAP or PR_SWAP for role switching |
-| `enableUsbData()` | Enable/disable USB data signaling |
-| `enableContaminantPresenceDetection()` | Moisture/debris detection |
-| `setCallback()` | Register for async notifications |
-| `limitPowerTransfer()` | Control power delivery |
-| `resetUsbPort()` | Reset a misbehaving port |
+| 方法 | 用途 |
+|------|------|
+| `queryPortStatus()` | 获取所有 Type-C 端口的当前状态 |
+| `queryStaticPortInformation()` | 获取运行时永不变化的每个端口固定能力 |
+| `switchRole()` | 触发 DR_SWAP 或 PR_SWAP 进行角色切换 |
+| `enableUsbData()` | 启用/禁用 USB 数据信号 |
+| `enableContaminantPresenceDetection()` | 湿气/碎屑检测 |
+| `setCallback()` | 注册异步通知 |
+| `limitPowerTransfer()` | 控制功率传输 |
+| `resetUsbPort()` | 复位行为异常的端口 |
 
-### 39.3.3 PortStatus: Comprehensive Port State
+### 39.3.3 PortStatus：全面的端口状态
 
-Source: `hardware/interfaces/usb/aidl/android/hardware/usb/PortStatus.aidl`
+源码：`hardware/interfaces/usb/aidl/android/hardware/usb/PortStatus.aidl`
 
-The `PortStatus` parcelable conveys the complete state of a USB Type-C port:
+`PortStatus` 可打包数据（parcelable）传达 USB Type-C 端口的完整状态：
 
 ```
 @VintfStability
@@ -691,11 +615,11 @@ parcelable PortStatus {
 }
 ```
 
-### 39.3.4 IUsbGadget AIDL Interface
+### 39.3.4 IUsbGadget AIDL 接口
 
-Source: `hardware/interfaces/usb/gadget/aidl/android/hardware/usb/gadget/IUsbGadget.aidl`
+源码：`hardware/interfaces/usb/gadget/aidl/android/hardware/usb/gadget/IUsbGadget.aidl`
 
-The `IUsbGadget` interface controls the USB gadget (device mode) configuration:
+`IUsbGadget` 接口用于控制 USB gadget（设备模式）的配置：
 
 ```
 @VintfStability
@@ -710,31 +634,30 @@ oneway interface IUsbGadget {
 }
 ```
 
-### 39.3.5 GadgetFunction Bitmask
+### 39.3.5 GadgetFunction 位掩码
 
-Source: `hardware/interfaces/usb/gadget/aidl/android/hardware/usb/gadget/GadgetFunction.aidl`
+源码：`hardware/interfaces/usb/gadget/aidl/android/hardware/usb/gadget/GadgetFunction.aidl`
 
-Functions are combined as a bitmask:
+功能以位掩码形式组合：
 
-| Constant | Value | Description |
-|----------|-------|-------------|
-| `NONE` | `0` | No function (pull down gadget) |
-| `ADB` | `1` | Android Debug Bridge |
-| `ACCESSORY` | `1 << 1` | Android Open Accessory |
-| `MTP` | `1 << 2` | Media Transfer Protocol |
-| `MIDI` | `1 << 3` | USB MIDI device |
-| `PTP` | `1 << 4` | Picture Transfer Protocol |
-| `RNDIS` | `1 << 5` | USB tethering (RNDIS) |
-| `AUDIO_SOURCE` | `1 << 6` | AOAv2 audio source |
-| `UVC` | `1 << 7` | USB Video Class |
-| `NCM` | `1 << 10` | Network Control Model |
+| 常量 | 值 | 描述 |
+|------|-----|------|
+| `NONE` | `0` | 无功能（关闭 gadget） |
+| `ADB` | `1` | Android 调试桥 |
+| `ACCESSORY` | `1 << 1` | Android 开放配件 |
+| `MTP` | `1 << 2` | 媒体传输协议 |
+| `MIDI` | `1 << 3` | USB MIDI 设备 |
+| `PTP` | `1 << 4` | 图片传输协议 |
+| `RNDIS` | `1 << 5` | USB 网络共享（RNDIS） |
+| `AUDIO_SOURCE` | `1 << 6` | AOAv2 音频源 |
+| `UVC` | `1 << 7` | USB 视频类 |
+| `NCM` | `1 << 10` | 网络控制模型 |
 
-Multiple functions are composited. For example, `MTP | ADB` = `5` (binary
-`0b00000101`) configures both MTP and ADB simultaneously.
+多个功能可复合。例如，`MTP | ADB` = `5`（二进制 `0b00000101`）同时配置 MTP 和 ADB。
 
-### 39.3.6 HAL Version Evolution
+### 39.3.6 HAL 版本演进
 
-The USB HAL has evolved through multiple HIDL and AIDL versions:
+USB HAL 经历了多个 HIDL 和 AIDL 版本：
 
 ```mermaid
 timeline
@@ -750,29 +673,27 @@ timeline
         AIDL v3 : Plug orientation, compliance enhancements
 ```
 
-Source directories:
+源码目录：
 
-- HIDL: `hardware/interfaces/usb/1.0/`, `1.1/`, `1.2/`, `1.3/`
-- AIDL: `hardware/interfaces/usb/aidl/`
-- Gadget HIDL: `hardware/interfaces/usb/gadget/1.0/`, `1.1/`, `1.2/`
-- Gadget AIDL: `hardware/interfaces/usb/gadget/aidl/`
+- HIDL：`hardware/interfaces/usb/1.0/`、`1.1/`、`1.2/`、`1.3/`
+- AIDL：`hardware/interfaces/usb/aidl/`
+- Gadget HIDL：`hardware/interfaces/usb/gadget/1.0/`、`1.1/`、`1.2/`
+- Gadget AIDL：`hardware/interfaces/usb/gadget/aidl/`
 
-### 39.3.7 Default HAL Implementation
+### 39.3.7 默认 HAL 实现
 
-Source: `hardware/interfaces/usb/aidl/default/`
+源码：`hardware/interfaces/usb/aidl/default/`
 
-The default HAL implementation provides a reference that vendors can use as a
-starting point. It typically interacts with the kernel through:
+默认 HAL 实现提供了一个参考实现，厂商可将其作为起点。它通常通过以下方式与内核交互：
 
-1. **Sysfs files** under `/sys/class/typec/` for port status
-2. **ConfigFS** under `/config/usb_gadget/` for gadget function configuration
-3. **Kernel UEvents** for asynchronous status notifications
-4. **Debugfs** for testing and development
+1. **Sysfs 文件**位于 `/sys/class/typec/`，用于端口状态
+2. **ConfigFS** 位于 `/config/usb_gadget/`，用于 gadget 功能配置
+3. **内核 UEvent** 用于异步状态通知
+4. **Debugfs** 用于测试和开发
 
-### 39.3.8 UsbPortManager and HAL Interaction
+### 39.3.8 UsbPortManager 与 HAL 的交互
 
-`UsbPortManager` (source: `frameworks/base/services/usb/java/com/android/server/usb/UsbPortManager.java`)
-is the framework-side consumer of the `IUsb` HAL:
+`UsbPortManager`（源码：`frameworks/base/services/usb/java/com/android/server/usb/UsbPortManager.java`）是框架侧使用 `IUsb` HAL 的消费者：
 
 ```java
 // From UsbPortManager constructor
@@ -790,7 +711,7 @@ public void systemReady() {
 }
 ```
 
-Port role combinations are tracked as bitmasks:
+端口角色组合以位掩码形式跟踪：
 
 ```java
 // Role combinations from UsbPortManager
@@ -804,31 +725,20 @@ private static final int COMBO_SINK_DEVICE =
         UsbPort.combineRolesAsBit(POWER_ROLE_SINK, DATA_ROLE_DEVICE);
 ```
 
-### 39.3.9 Command-Line USB Diagnostics: usb_info_tools
+### 39.3.9 命令行 USB 诊断工具：usb_info_tools
 
-The `system/usb_info_tools/` project ships two small Rust diagnostic binaries.
-`typec_connector_class` (`system/usb_info_tools/typec_connector_class_helper/`)
-walks the kernel's USB Type-C Connector Class under `/sys/class/typec` and
-prints per-port data/power roles and PD state, which is handy when correlating
-what `UsbPortManager` reports against the raw sysfs the HAL reads.
-`dumpsys_to_lsusb` (`system/usb_info_tools/dumpsys_to_lsusb/`) parses
-`dumpsys usb` output and renders it in `lsusb`-style verbose and tree views.
-For the broader on-device debugging workflow these tools slot into, see
-Chapter 58.
+`system/usb_info_tools/` 项目提供了两个小巧的 Rust 诊断二进制文件。
+`typec_connector_class`（`system/usb_info_tools/typec_connector_class_helper/`）遍历内核中 `/sys/class/typec` 下的 USB Type-C 连接器类，并打印每个端口的数据/电源角色及 PD 状态，这在将 `UsbPortManager` 报告的内容与 HAL 读取的原始 sysfs 进行关联时非常有用。
+`dumpsys_to_lsusb`（`system/usb_info_tools/dumpsys_to_lsusb/`）解析 `dumpsys usb` 输出，并以 `lsusb` 风格的详细视图和树视图呈现。关于这些工具在更广泛的设备端调试工作流中的位置，请参见第 58 章。
 
 ---
+## 39.4 ADB 架构
 
-## 39.4 ADB Architecture
+### 39.4.1 概述
 
-### 39.4.1 Overview
+Android 调试桥（Android Debug Bridge，ADB）是与 Android 设备通信的主要开发者工具。它支持 shell 访问、文件传输、应用安装、日志收集、端口转发以及数十种其他调试和开发操作。ADB 是一个 Mainline 模块，这意味着它可以通过 Google Play 系统更新独立于完整的平台 OTA 进行更新。
 
-The Android Debug Bridge (ADB) is the primary developer tool for communicating
-with Android devices. It enables shell access, file transfer, application
-installation, log collection, port forwarding, and dozens of other debugging
-and development operations. ADB is a Mainline module, meaning it can be updated
-independently of the full platform OTA through Google Play system updates.
-
-ADB uses a client-server architecture with three components:
+ADB 采用客户端-服务器架构，包含三个组件：
 
 ```mermaid
 graph LR
@@ -845,37 +755,33 @@ graph LR
     SERVER -->|"USB or TCP/WiFi"| ADBD
 ```
 
-Source: `packages/modules/adb/`
+源代码：`packages/modules/adb/`
 
-### 39.4.2 Three-Component Architecture
+### 39.4.2 三组件架构
 
-**1. ADB Client (`adb`)**: The command-line tool that developers invoke. It
-connects to the local ADB server over TCP (default port 5037). If no server is
-running, the client starts one.
+**1. ADB 客户端 (`adb`)**：开发者调用的命令行工具。它通过 TCP（默认端口 5037）连接到本地 ADB 服务器。如果没有服务器在运行，客户端会启动一个。
 
-Source: `packages/modules/adb/client/main.cpp`
+源代码：`packages/modules/adb/client/main.cpp`
 
-**2. ADB Server**: A background process on the developer's machine that
-manages connections to all devices. It:
+**2. ADB 服务器**：开发者机器上的后台进程，管理到所有设备的连接。它负责：
 
-- Discovers devices via USB scanning and mDNS
-- Multiplexes connections from multiple `adb` clients
-- Handles device authentication
-- Routes commands to the appropriate device
+- 通过 USB 扫描和 mDNS 发现设备
+- 复用来自多个 `adb` 客户端的连接
+- 处理设备身份验证
+- 将命令路由到相应设备
 
-**3. ADB Daemon (`adbd`)**: Runs on the Android device. It:
+**3. ADB 守护进程 (`adbd`)**：在 Android 设备上运行。它负责：
 
-- Listens for connections over USB (FunctionFS) and/or TCP
-- Authenticates connections using RSA key pairs
-- Spawns shell processes, handles file transfers, manages port forwarding
-- Runs with reduced privileges (UID `shell`) on production builds
+- 监听 USB（FunctionFS）和/或 TCP 连接
+- 使用 RSA 密钥对进行连接认证
+- 生成 shell 进程、处理文件传输、管理端口转发
+- 在正式版本中以降低的权限（UID `shell`）运行
 
-Source: `packages/modules/adb/daemon/main.cpp`
+源代码：`packages/modules/adb/daemon/main.cpp`
 
-### 39.4.3 ADB Protocol
+### 39.4.3 ADB 协议
 
-The ADB protocol is a simple message-based protocol with six core message
-types, defined in `packages/modules/adb/adb.h`:
+ADB 协议是一种基于消息的简单协议，包含六种核心消息类型，定义在 `packages/modules/adb/adb.h` 中：
 
 ```c
 #define A_SYNC 0x434e5953  // 'SYNC' - synchronization
@@ -888,7 +794,7 @@ types, defined in `packages/modules/adb/adb.h`:
 #define A_STLS 0x534C5453  // 'STLS' - start TLS
 ```
 
-Each message has a fixed 24-byte header:
+每条消息有一个固定的 24 字节头部：
 
 ```c
 // From types.h
@@ -902,7 +808,7 @@ struct amessage {
 };
 ```
 
-### 39.4.4 Connection Establishment
+### 39.4.4 连接建立
 
 ```mermaid
 sequenceDiagram
@@ -929,16 +835,16 @@ sequenceDiagram
     end
 ```
 
-The protocol version has evolved:
+协议版本经历了演进：
 ```c
 #define A_VERSION_MIN 0x01000000       // original
 #define A_VERSION_SKIP_CHECKSUM 0x01000001  // skip checksum (Dec 2017)
 #define A_VERSION 0x01000001           // current
 ```
 
-### 39.4.5 Transport Types
+### 39.4.5 传输类型
 
-ADB supports multiple transport types, defined in `packages/modules/adb/adb.h`:
+ADB 支持多种传输类型，定义在 `packages/modules/adb/adb.h` 中：
 
 ```c
 enum TransportType {
@@ -949,7 +855,7 @@ enum TransportType {
 };
 ```
 
-**Connection states** track the lifecycle of each transport:
+**连接状态** 跟踪每个传输的生命周期：
 
 ```c
 enum ConnectionState {
@@ -968,12 +874,11 @@ enum ConnectionState {
 };
 ```
 
-### 39.4.6 The `atransport` Class
+### 39.4.6 `atransport` 类
 
-Source: `packages/modules/adb/transport.h`
+源代码：`packages/modules/adb/transport.h`
 
-The `atransport` class is the central abstraction for a connection to a remote
-device:
+`atransport` 类是与远程设备连接的核心抽象：
 
 ```mermaid
 classDiagram
@@ -1028,11 +933,11 @@ classDiagram
     BlockingConnection <|-- FdConnection
 ```
 
-### 39.4.7 USB Transport (Device Side)
+### 39.4.7 USB 传输（设备端）
 
-Source: `packages/modules/adb/daemon/usb.cpp`
+源代码：`packages/modules/adb/daemon/usb.cpp`
 
-On the device, `adbd` communicates over USB using Linux FunctionFS:
+在设备上，`adbd` 通过 Linux FunctionFS 使用 USB 进行通信：
 
 ```c
 // USB FunctionFS endpoints
@@ -1042,7 +947,7 @@ On the device, `adbd` communicates over USB using Linux FunctionFS:
 #define USB_FFS_ADB_IN   USB_FFS_ADB_PATH "ep2"    // IN (device to host)
 ```
 
-The USB transport uses asynchronous I/O (Linux AIO) for performance:
+USB 传输使用异步 I/O（Linux AIO）以提升性能：
 
 ```c
 static constexpr size_t kUsbReadQueueDepth = 8;
@@ -1051,12 +956,9 @@ static constexpr size_t kUsbWriteQueueDepth = 8;
 static constexpr size_t kUsbWriteSize = 16384;    // 16KB per write
 ```
 
-The 16KB limit exists because not all USB controllers support larger operations.
-Each submitted operation allocates a kernel buffer of that size, so the queue
-depth is kept shallow (8 entries) to minimize memory usage while maintaining
-sufficient depth to keep the USB stack saturated.
+存在 16KB 的限制是因为并非所有 USB 控制器都支持更大的操作。每次提交的操作都会分配该大小的内核缓冲区，因此队列深度保持较浅（8 个条目），以在保持足够深度以饱和 USB 栈的同时最小化内存使用。
 
-FunctionFS events drive the USB transport state machine:
+FunctionFS 事件驱动 USB 传输状态机：
 
 ```c
 // FunctionFS event types handled by adbd
@@ -1069,8 +971,7 @@ FUNCTIONFS_SUSPEND   // USB suspend signaled
 FUNCTIONFS_RESUME    // USB resume signaled
 ```
 
-The I/O subsystem uses a templated `IoBlock` structure for managing asynchronous
-operations:
+I/O 子系统使用模板化的 `IoBlock` 结构来管理异步操作：
 
 ```cpp
 template <class Payload>
@@ -1085,8 +986,7 @@ using IoReadBlock = IoBlock<Block>;
 using IoWriteBlock = IoBlock<std::shared_ptr<Block>>;
 ```
 
-ADB identifies itself on the USB bus with specific class/subclass codes that
-the host-side ADB server uses to discover ADB-capable devices:
+ADB 在 USB 总线上使用特定的类/子类代码标识自己，主机端的 ADB 服务器通过这些代码发现支持 ADB 的设备：
 ```c
 #define ADB_CLASS     0xff   // Vendor-specific class
 #define ADB_SUBCLASS  0x42   // ADB subclass
@@ -1097,23 +997,16 @@ the host-side ADB server uses to discover ADB-capable devices:
 #define ADB_DBC_SUBCLASS  0x2   // Debug subclass
 ```
 
-### 39.4.7.1 USB Transport (Host Side)
+### 39.4.7.1 USB 传输（主机端）
 
-Source: `packages/modules/adb/client/usb_linux.cpp`, `packages/modules/adb/client/usb_libusb.cpp`
+源代码：`packages/modules/adb/client/usb_linux.cpp`、`packages/modules/adb/client/usb_libusb.cpp`
 
-On the host, the ADB server discovers and communicates with devices through
-either:
+在主机上，ADB 服务器通过以下两种方式之一发现并与设备通信：
 
-1. **Direct USB I/O** (`usb_linux.cpp`): Scans `/dev/bus/usb/` and uses
-   `usbdevfs` ioctls for direct device communication. This is the traditional
-   approach.
+1. **直接 USB I/O** (`usb_linux.cpp`)：扫描 `/dev/bus/usb/` 并使用 `usbdevfs` ioctl 进行直接设备通信。这是传统方法。
+2. **libusb** (`usb_libusb.cpp`)：使用 libusb 库实现可移植的 USB 访问。提供热插拔通知支持。
 
-2. **libusb** (`usb_libusb.cpp`): Uses the libusb library for portable USB
-   access. Provides hotplug notification support.
-
-The host USB transport scans for USB interfaces matching the ADB
-class/subclass/protocol identifiers, then claims the interface and opens bulk
-endpoints for data transfer.
+主机 USB 传输会扫描与 ADB 类/子类/协议标识符匹配的 USB 接口，然后声明该接口并打开批量端点进行数据传输。
 
 ```mermaid
 graph TD
@@ -1133,17 +1026,17 @@ graph TD
     OPEN --> TRANSPORT
 ```
 
-### 39.4.8 Authentication
+### 39.4.8 认证
 
-Source: `packages/modules/adb/daemon/auth.cpp`
+源代码：`packages/modules/adb/daemon/auth.cpp`
 
-ADB authentication uses RSA-2048 key pairs:
+ADB 认证使用 RSA-2048 密钥对：
 
-1. The server generates a 20-byte random token.
-2. The daemon sends the token to the server.
-3. The server signs the token with its private key.
-4. The daemon verifies the signature against known public keys.
-5. If verification fails, the daemon prompts the user to accept the key.
+1. 服务器生成一个 20 字节的随机令牌。
+2. 守护进程将令牌发送给服务器。
+3. 服务器使用其私钥对令牌进行签名。
+4. 守护进程根据已知的公钥验证签名。
+5. 如果验证失败，守护进程会提示用户接受该密钥。
 
 ```mermaid
 sequenceDiagram
@@ -1166,18 +1059,18 @@ sequenceDiagram
     end
 ```
 
-The authentication context is managed through `adbd_auth`:
+认证上下文通过 `adbd_auth` 进行管理：
 ```c
 static AdbdAuthContext* auth_ctx;
 static RSA* rsa_pkey = nullptr;
 bool auth_required = true;  // Set to false on eng builds
 ```
 
-### 39.4.9 adbd Privilege Management
+### 39.4.9 adbd 权限管理
 
-Source: `packages/modules/adb/daemon/main.cpp`
+源代码：`packages/modules/adb/daemon/main.cpp`
 
-On production builds, `adbd` drops privileges using `minijail`:
+在正式版本中，`adbd` 使用 `minijail` 降低权限：
 
 ```c
 // Groups added for various functionality
@@ -1199,7 +1092,7 @@ gid_t groups[] = {
 };
 ```
 
-The decision to drop privileges depends on build type:
+是否降低权限取决于构建类型：
 ```c
 // ro.debuggable: 1 on eng and userdebug builds
 // ro.secure: 1 on userdebug and user builds
@@ -1209,34 +1102,31 @@ if (ro_debuggable && adb_root) drop = false;
 if (adb_unroot) drop = true;
 ```
 
-### 39.4.10 Feature Negotiation
+### 39.4.10 功能协商
 
-ADB peers exchange feature sets during the connection handshake via the
-connection banner. Key features defined in `transport.h`:
+ADB 对等端在连接握手期间通过连接横幅交换功能集。`transport.h` 中定义的关键功能：
 
-| Feature | Description |
-|---------|-------------|
-| `shell_v2` | Shell protocol version 2 (multiplexed stdin/stdout/stderr) |
-| `cmd` | `cmd` command available |
-| `stat_v2` | Extended stat information |
-| `ls_v2` | Extended directory listing |
-| `push_sync` | `push --sync` support |
-| `apex` | APK/APEX installation |
-| `abb` | Android Binder Bridge (interactive) |
-| `abb_exec` | Android Binder Bridge (raw pipe) |
-| `sendrecv_v2` | File sync v2 protocol |
-| `sendrecv_v2_brotli` | Brotli compression for sync v2 |
-| `sendrecv_v2_lz4` | LZ4 compression for sync v2 |
-| `sendrecv_v2_zstd` | Zstd compression for sync v2 |
-| `sendrecv_v2_dry_run_send` | Dry-run send mode |
-| `delayed_ack` | Delayed acknowledgment for throughput |
-| `dev-raw` | Raw device access service |
+| 功能 | 描述 |
+|------|------|
+| `shell_v2` | Shell 协议版本 2（多路复用 stdin/stdout/stderr） |
+| `cmd` | `cmd` 命令可用 |
+| `stat_v2` | 扩展 stat 信息 |
+| `ls_v2` | 扩展目录列表 |
+| `push_sync` | `push --sync` 支持 |
+| `apex` | APK/APEX 安装 |
+| `abb` | Android Binder Bridge（交互式） |
+| `abb_exec` | Android Binder Bridge（原始管道） |
+| `sendrecv_v2` | 文件同步 v2 协议 |
+| `sendrecv_v2_brotli` | 同步 v2 的 Brotli 压缩 |
+| `sendrecv_v2_lz4` | 同步 v2 的 LZ4 压缩 |
+| `sendrecv_v2_zstd` | 同步 v2 的 Zstd 压缩 |
+| `sendrecv_v2_dry_run_send` | 试运行发送模式 |
+| `delayed_ack` | 延迟确认以提高吞吐量 |
+| `dev-raw` | 原始设备访问服务 |
 
 ### 39.4.11 WiFi ADB
 
-Starting with Android 11, ADB supports wireless connections via Wi-Fi. The
-`adbd` daemon listens on TCP port 5555 (or a configured port) and uses mDNS
-for service discovery:
+从 Android 11 开始，ADB 支持通过 Wi-Fi 进行无线连接。`adbd` 守护进程监听 TCP 端口 5555（或配置的端口），并使用 mDNS 进行服务发现：
 
 ```c
 // From daemon/main.cpp
@@ -1254,18 +1144,14 @@ if (sscanf(prop_port.c_str(), "%d", &port) == 1 && port > 0) {
 }
 ```
 
-WiFi ADB uses TLS for encrypted communication, with pairing handled through
-QR codes or 6-digit pairing codes.
+WiFi ADB 使用 TLS 进行加密通信，配对通过二维码或 6 位配对码处理。
 
 ---
+## 39.5 ADB 命令深度解析
 
-## 39.5 ADB Commands Deep Dive
+### 39.5.1 命令架构
 
-### 39.5.1 Command Architecture
-
-ADB commands follow a consistent pattern: the client sends a service request
-string to the server, which either handles it locally or forwards it to the
-device daemon. The daemon maps service strings to handlers.
+ADB 命令遵循一致的模式：客户端向服务器发送一条服务请求字符串，服务器要么在本地处理该请求，要么将其转发给设备守护进程。守护进程将服务字符串映射到对应的处理程序。
 
 ```mermaid
 graph TD
@@ -1297,12 +1183,11 @@ graph TD
     SVC --> FWD
 ```
 
-### 39.5.2 Shell Commands (`adb shell`)
+### 39.5.2 Shell 命令（`adb shell`）
 
-Source: `packages/modules/adb/daemon/shell_service.cpp`
+来源：`packages/modules/adb/daemon/shell_service.cpp`
 
-The shell service uses the Shell Protocol v2, which multiplexes stdin, stdout,
-stderr, and exit status over a single stream:
+Shell 服务采用 Shell 协议 v2，该协议将标准输入（stdin）、标准输出（stdout）、标准错误（stderr）以及退出状态复用在单一数据流上：
 
 ```c
 // From shell_protocol.h
@@ -1317,7 +1202,7 @@ enum Id : uint8_t {
 };
 ```
 
-Each shell protocol packet has a 5-byte header (1 byte ID + 4 bytes length):
+每个 Shell 协议数据包都有一个 5 字节的头部（1 字节 ID + 4 字节长度）：
 
 ```
 +--------+--------+--------+--------+--------+--------...--------+
@@ -1325,22 +1210,18 @@ Each shell protocol packet has a 5-byte header (1 byte ID + 4 bytes length):
 +--------+--------+--------+--------+--------+--------...--------+
 ```
 
-Shell v2 supports:
+Shell v2 支持：
 
-- Separate stdout/stderr streams
-- Proper exit code propagation
-- PTY allocation for interactive shells
-- Window size change notifications
+- 独立的 stdout/stderr 流
+- 正确的退出码传播
+- 用于交互式 shell 的 PTY 分配
+- 窗口大小变化通知
 
-**Interactive shell vs. command execution:**
+**交互式 Shell 与命令执行：**
 
-When running `adb shell` (no arguments), an interactive PTY-based shell is
-spawned. The shell process runs as the `shell` user (UID 2000) on production
-builds, or as `root` if `adb root` has been executed on a debuggable build.
+运行 `adb shell`（不带参数）时，会生成一个基于 PTY 的交互式 shell。在生产构建中，shell 进程以 `shell` 用户（UID 2000）身份运行；在可调试构建中，如果已执行 `adb root`，则以 `root` 身份运行。
 
-When running `adb shell <command>`, the command is executed in a subprocess with
-stdin/stdout/stderr captured. The shell protocol ensures clean separation of
-output streams:
+运行 `adb shell <command>` 时，命令在子进程中执行，并捕获其 stdin/stdout/stderr。Shell 协议确保输出流的干净分离：
 
 ```mermaid
 graph LR
@@ -1372,19 +1253,15 @@ graph LR
     MUX <--> EXIT
 ```
 
-**Window size propagation:**
+**窗口大小传播：**
 
-When the terminal window is resized during an interactive shell session, the
-client sends a `kIdWindowSizeChange` packet containing the new dimensions as
-an ASCII string. The daemon updates the PTY's `winsize` structure, causing the
-shell process to receive a `SIGWINCH` signal.
+在交互式 shell 会话期间，当终端窗口大小发生变化时，客户端会发送一个 `kIdWindowSizeChange` 数据包，其中包含以 ASCII 字符串表示的新尺寸。守护进程会更新 PTY 的 `winsize` 结构，导致 shell 进程收到 `SIGWINCH` 信号。
 
-### 39.5.3 File Transfer (`adb push` / `adb pull`)
+### 39.5.3 文件传输（`adb push` / `adb pull`）
 
-Source: `packages/modules/adb/client/file_sync_client.cpp`, `packages/modules/adb/daemon/file_sync_service.cpp`
+来源：`packages/modules/adb/client/file_sync_client.cpp`、`packages/modules/adb/daemon/file_sync_service.cpp`
 
-File transfer uses the sync protocol, defined in
-`packages/modules/adb/file_sync_protocol.h`:
+文件传输使用同步协议，该协议定义在 `packages/modules/adb/file_sync_protocol.h` 中：
 
 ```c
 // Sync protocol message IDs
@@ -1403,7 +1280,7 @@ File transfer uses the sync protocol, defined in
 #define ID_QUIT     MKID('Q', 'U', 'I', 'T')
 ```
 
-**Push operation flow:**
+**推送操作流程：**
 
 ```mermaid
 sequenceDiagram
@@ -1421,14 +1298,13 @@ sequenceDiagram
     Client->>Daemon: QUIT
 ```
 
-**Sync v2 features:**
+**Sync v2 特性：**
 
-- **Compression**: Brotli, LZ4, and Zstd compression are supported
-- **Dry-run mode**: Test a push without actually writing files
-- **Extended stat**: Full `struct stat` information (device, inode, uid, gid,
-  atime, mtime, ctime)
+- **压缩**：支持 Brotli、LZ4 和 Zstd 压缩
+- **试运行模式**：测试推送而不实际写入文件
+- **扩展 stat**：完整的 `struct stat` 信息（设备、inode、uid、gid、atime、mtime、ctime）
 
-The `sync_data` structure limits chunks to 64KB:
+`sync_data` 结构将数据块限制在 64KB：
 ```c
 #define SYNC_DATA_MAX (64 * 1024)
 
@@ -1438,41 +1314,35 @@ struct __attribute__((packed)) sync_data {
 };  // followed by `size` bytes of data.
 ```
 
-### 39.5.4 Package Installation (`adb install`)
+### 39.5.4 包安装（`adb install`）
 
-Source: `packages/modules/adb/client/adb_install.cpp`
+来源：`packages/modules/adb/client/adb_install.cpp`
 
-`adb install` performs these steps:
+`adb install` 执行以下步骤：
 
-1. Push the APK to a temporary location on the device
-2. Invoke `pm install` or use the streaming install protocol
-3. Clean up the temporary file
+1. 将 APK 推送到设备上的临时位置
+2. 调用 `pm install` 或使用流式安装协议
+3. 清理临时文件
 
-For **streaming installs** (default on modern devices):
+对于**流式安装**（现代设备默认）：
 
-1. Open a `exec:cmd package` service
-2. Stream the APK directly to the Package Manager
-3. No intermediate file on device storage is needed
+1. 打开一个 `exec:cmd package` 服务
+2. 将 APK 直接流式传输到包管理器
+3. 设备存储上不需要中间文件
 
-**Incremental installation** (`adb install --incremental`) uses an even more
-sophisticated approach where only required blocks of the APK are transferred
-on demand, dramatically reducing install times for large apps.
+**增量安装**（`adb install --incremental`）采用更为复杂的方法，仅按需传输 APK 的所需块，大幅减少大型应用的安装时间。
 
-### 39.5.5 Log Collection (`adb logcat`)
+### 39.5.5 日志收集（`adb logcat`）
 
-`adb logcat` opens a `shell:logcat` service on the device. The output is
-streamed back in real time using the shell protocol. The logcat binary on the
-device reads from the kernel's log buffers via `/dev/log/` or the logd socket.
+`adb logcat` 在设备上打开一个 `shell:logcat` 服务。输出通过 Shell 协议实时流式传回。设备上的 logcat 二进制程序通过 `/dev/log/` 或 logd 套接字从内核日志缓冲区读取数据。
 
-### 39.5.6 Port Forwarding (`adb forward` / `adb reverse`)
+### 39.5.6 端口转发（`adb forward` / `adb reverse`）
 
-Source: `packages/modules/adb/adb.h`, `packages/modules/adb/adb_listeners.cpp`
+来源：`packages/modules/adb/adb.h`、`packages/modules/adb/adb_listeners.cpp`
 
-**Forward** (`adb forward tcp:8080 tcp:8080`): Creates a listener on the host
-that tunnels connections to the device.
+**正向转发**（`adb forward tcp:8080 tcp:8080`）：在主机上创建一个监听器，将连接隧道到设备。
 
-**Reverse** (`adb reverse tcp:8080 tcp:8080`): Creates a listener on the device
-that tunnels connections to the host.
+**反向转发**（`adb reverse tcp:8080 tcp:8080`）：在设备上创建一个监听器，将连接隧道到主机。
 
 ```mermaid
 graph LR
@@ -1495,20 +1365,17 @@ graph LR
     HS --> HA
 ```
 
-Forward and reverse configurations are tracked per-transport in the
-`reverse_forwards_` map within `atransport`:
+正向和反向转发配置在每个传输（transport）的 `atransport` 结构中的 `reverse_forwards_` 映射中跟踪：
 ```cpp
 // Track remote addresses against local addresses
 std::unordered_map<std::string, std::string> reverse_forwards_;
 ```
 
-### 39.5.7 ABB: Android Binder Bridge
+### 39.5.7 ABB：Android Binder 桥
 
-Source: `packages/modules/adb/daemon/abb.cpp`, `packages/modules/adb/daemon/abb_service.cpp`
+来源：`packages/modules/adb/daemon/abb.cpp`、`packages/modules/adb/daemon/abb_service.cpp`
 
-ABB provides a direct Binder IPC path from `adb` commands to system services,
-bypassing the shell. Commands like `adb shell cmd package list packages`
-internally use ABB when the feature is supported:
+ABB 提供了一条从 `adb` 命令到系统服务的直接 Binder IPC 路径，绕过了 Shell。当该功能受支持时，像 `adb shell cmd package list packages` 这样的命令内部会使用 ABB：
 
 ```
 adb shell cmd <service> <arguments>
@@ -1523,29 +1390,20 @@ adb shell cmd <service> <arguments>
   Direct Binder call
 ```
 
-This is significantly faster than spawning a shell process and invoking the
-`cmd` binary.
+这比启动一个 shell 进程并调用 `cmd` 二进制程序快得多。
 
-### 39.5.8 JDWP Service
+### 39.5.8 JDWP 服务
 
-Source: `packages/modules/adb/daemon/jdwp_service.cpp`
+来源：`packages/modules/adb/daemon/jdwp_service.cpp`
 
-The JDWP (Java Debug Wire Protocol) service enables Java debugger attachment.
-When a debuggable app starts, its runtime registers with `adbd`'s JDWP service.
-The `adb jdwp` command lists all PIDs with active JDWP connections, and
-`adb forward tcp:PORT jdwp:PID` creates a tunnel for debugger attachment.
+JDWP（Java 调试线协议）服务支持 Java 调试器的连接。当一个可调试的应用启动时，其运行时会在 `adbd` 的 JDWP 服务中注册。`adb jdwp` 命令列出所有具有活跃 JDWP 连接的 PID，而 `adb forward tcp:PORT jdwp:PID` 则为调试器连接创建一个隧道。
 
 ---
+## 39.6 MTP：媒体传输协议（Media Transfer Protocol）
 
-## 39.6 MTP: Media Transfer Protocol
+### 39.6.1 概述
 
-### 39.6.1 Overview
-
-MTP (Media Transfer Protocol) is the standard protocol for transferring media
-files between Android devices and computers. Unlike USB Mass Storage (which
-exposes a raw block device), MTP provides object-level file access, allowing
-the device to maintain filesystem control and serve files to both the host
-computer and local applications simultaneously.
+MTP（Media Transfer Protocol，媒体传输协议）是在 Android 设备和计算机之间传输媒体文件的标准协议。与 USB 大容量存储（USB Mass Storage，它暴露原始块设备）不同，MTP 提供对象级文件访问，使设备能够保持文件系统控制权，并同时向主机和本地应用程序提供文件服务。
 
 ```mermaid
 graph TD
@@ -1578,43 +1436,42 @@ graph TD
     MTP_DB <--> MTP_SVC
 ```
 
-### 39.6.2 MTP Architecture
+### 39.6.2 MTP 架构
 
-The MTP implementation spans three layers:
+MTP 的实现跨越三层：
 
-**Native MTP Library** (`frameworks/av/media/mtp/`):
+**原生 MTP 库**（`frameworks/av/media/mtp/`）：
 
-- `MtpServer.cpp/h`: Main MTP protocol engine
-- `MtpFfsHandle.cpp/h`: FunctionFS transport (modern)
-- `MtpFfsCompatHandle.cpp/h`: Compatibility FunctionFS transport
-- `MtpDevHandle.cpp/h`: Legacy `/dev/mtp_usb` transport
-- `MtpDataPacket.cpp/h`: Data container serialization
-- `MtpRequestPacket.cpp/h`: Command container parsing
-- `MtpResponsePacket.cpp/h`: Response container construction
-- `MtpEventPacket.cpp/h`: Event notification packets
-- `MtpStorage.cpp/h`: Storage abstraction (maps to filesystem paths)
-- `MtpObjectInfo.cpp/h`: Object metadata
-- `MtpProperty.cpp/h`: MTP property descriptors
+- `MtpServer.cpp/h`：MTP 协议主引擎
+- `MtpFfsHandle.cpp/h`：FunctionFS 传输（现代）
+- `MtpFfsCompatHandle.cpp/h`：兼容性 FunctionFS 传输
+- `MtpDevHandle.cpp/h`：遗留的 `/dev/mtp_usb` 传输
+- `MtpDataPacket.cpp/h`：数据容器序列化
+- `MtpRequestPacket.cpp/h`：命令容器解析
+- `MtpResponsePacket.cpp/h`：响应容器构建
+- `MtpEventPacket.cpp/h`：事件通知数据包
+- `MtpStorage.cpp/h`：存储抽象（映射到文件系统路径）
+- `MtpObjectInfo.cpp/h`：对象元数据
+- `MtpProperty.cpp/h`：MTP 属性描述符
 
-**MTP Service** (`packages/services/Mtp/`):
+**MTP 服务**（`packages/services/Mtp/`）：
 
-- `MtpService.java`: Android Service that manages the MTP server lifecycle
-- `MtpDatabase.java`: Bridge between MTP operations and MediaStore
-- `MtpDocumentsProvider.java`: Storage Access Framework integration
-- `MtpReceiver.java`: Broadcast receiver for USB state changes
-- `MtpManager.java`: Host-side MTP device management
+- `MtpService.java`：管理 MTP 服务器生命周期的 Android 服务
+- `MtpDatabase.java`：连接 MTP 操作和 MediaStore 的桥梁
+- `MtpDocumentsProvider.java`：存储访问框架（Storage Access Framework）集成
+- `MtpReceiver.java`：用于 USB 状态变化的广播接收器
+- `MtpManager.java`：主机端 MTP 设备管理
 
-**Framework Integration** (`frameworks/base/`):
+**框架集成**（`frameworks/base/`）：
 
-- `UsbDeviceManager` binds to `MtpService` when MTP function is active
-- `MediaProvider` supplies file metadata to `MtpDatabase`
+- `UsbDeviceManager` 在 MTP 功能激活时绑定到 `MtpService`
+- `MediaProvider` 向 `MtpDatabase` 提供文件元数据
 
-### 39.6.3 MTP Server Initialization and Run Loop
+### 39.6.3 MTP 服务器初始化与运行循环
 
-Source: `frameworks/av/media/mtp/MtpServer.cpp`
+来源：`frameworks/av/media/mtp/MtpServer.cpp`
 
-The `MtpServer` constructor selects the appropriate USB transport based on
-FunctionFS availability:
+`MtpServer` 构造函数根据 FunctionFS 的可用性选择合适的 USB 传输：
 
 ```cpp
 // Transport selection in MtpServer constructor
@@ -1630,14 +1487,13 @@ if (ffs_ok) {
 }
 ```
 
-Three transport implementations exist:
+存在三种传输实现：
 
-1. **`MtpFfsHandle`**: Modern FunctionFS with async I/O -- highest performance
-2. **`MtpFfsCompatHandle`**: FunctionFS with compatibility mode for devices
-   where native AIO has issues
-3. **`MtpDevHandle`**: Legacy kernel MTP device node (`/dev/mtp_usb`)
+1. **`MtpFfsHandle`**：现代 FunctionFS，采用异步 I/O——性能最高
+2. **`MtpFfsCompatHandle`**：FunctionFS 的兼容模式，适用于原生 AIO 有问题的设备
+3. **`MtpDevHandle`**：遗留的内核 MTP 设备节点（`/dev/mtp_usb`）
 
-The main server loop (`MtpServer::run()`) processes MTP transactions:
+主服务器循环（`MtpServer::run()`）处理 MTP 事务：
 
 ```mermaid
 graph TD
@@ -1657,7 +1513,7 @@ graph TD
     CLEANUP["Commit open edits<br/>Close handle"]
 ```
 
-The run loop identifies data-in operations (host sending data to device):
+运行循环识别数据输入操作（主机向设备发送数据）：
 ```cpp
 bool dataIn = (operation == MTP_OPERATION_SEND_OBJECT_INFO
             || operation == MTP_OPERATION_SET_OBJECT_REFERENCES
@@ -1665,8 +1521,7 @@ bool dataIn = (operation == MTP_OPERATION_SEND_OBJECT_INFO
             || operation == MTP_OPERATION_SET_DEVICE_PROP_VALUE);
 ```
 
-When the server exits (due to USB disconnect or function change), it commits
-all pending edits to prevent data loss:
+当服务器退出时（由于 USB 断开或功能变化），它会提交所有未决的编辑以防止数据丢失：
 ```cpp
 int count = mObjectEditList.size();
 for (int i = 0; i < count; i++) {
@@ -1678,14 +1533,14 @@ mObjectEditList.clear();
 mHandle->close();
 ```
 
-### 39.6.4 Storage Management
+### 39.6.4 存储管理
 
-The `MtpServer` manages multiple storage locations. On a typical Android device:
+`MtpServer` 管理多个存储位置。在典型的 Android 设备上：
 
-- **Internal Storage** (storage ID `0x00010001`): `/storage/emulated/<user>/`
-- **SD Card** (storage ID `0x00020001`): `/storage/<sdcard-uuid>/`
+- **内部存储**（存储 ID `0x00010001`）：`/storage/emulated/<user>/`
+- **SD 卡**（存储 ID `0x00020001`）：`/storage/<sdcard-uuid>/`
 
-Storage add/remove operations trigger MTP events to the host:
+存储的添加/移除操作会触发 MTP 事件通知主机：
 
 ```cpp
 void MtpServer::addStorage(MtpStorage* storage) {
@@ -1704,21 +1559,17 @@ void MtpServer::removeStorage(MtpStorage* storage) {
 }
 ```
 
-When a storage is queried with ID `0` (wildcard), the first storage is
-returned. When queried with `0xFFFFFFFF`, any storage matches. This follows
-the MTP specification for aggregate operations across all storages.
+当使用 ID `0`（通配符）查询存储时，返回第一个存储。使用 `0xFFFFFFFF` 查询时，可匹配任意存储。这遵循 MTP 规范中跨所有存储的聚合操作要求。
 
-### 39.6.5 MTP Protocol Details
+### 39.6.5 MTP 协议细节
 
-MTP (Media Transfer Protocol) is a session-oriented protocol originally
-developed by Microsoft as an extension of PTP (Picture Transfer Protocol, also
-known as ISO 15740). Communication happens through three USB endpoints:
+MTP 是一种基于会话的协议，最初由微软作为 PTP（Picture Transfer Protocol，图片传输协议，也称 ISO 15740）的扩展而开发。通信通过三个 USB 端点进行：
 
-1. **Bulk OUT** (host to device): Commands and data from initiator
-2. **Bulk IN** (device to host): Responses and data to initiator
-3. **Interrupt IN** (device to host): Asynchronous event notifications
+1. **Bulk OUT（主机到设备）**：来自发起者的命令和数据
+2. **Bulk IN（设备到主机）**：返回给发起者的响应和数据
+3. **Interrupt IN（设备到主机）**：异步事件通知
 
-Each MTP transaction uses container packets:
+每个 MTP 事务都使用容器数据包：
 
 ```
 Container Format (12-byte header):
@@ -1734,7 +1585,7 @@ Container Format (12-byte header):
 +--------+--------+--------+--------+
 ```
 
-Container types from `frameworks/av/media/mtp/mtp.h`:
+来自 `frameworks/av/media/mtp/mtp.h` 的容器类型：
 ```c
 #define MTP_CONTAINER_TYPE_COMMAND      1
 #define MTP_CONTAINER_TYPE_DATA         2
@@ -1742,43 +1593,41 @@ Container types from `frameworks/av/media/mtp/mtp.h`:
 #define MTP_CONTAINER_TYPE_EVENT        4
 ```
 
-### 39.6.6 Supported MTP Operations
+### 39.6.6 支持的 MTP 操作
 
-The `MtpServer` in AOSP supports the following operation codes (from
-`frameworks/av/media/mtp/MtpServer.cpp`):
+AOSP 中的 `MtpServer` 支持以下操作码（来自 `frameworks/av/media/mtp/MtpServer.cpp`）：
 
-| Operation Code | Name | Description |
-|---------------|------|-------------|
-| `0x1001` | `GET_DEVICE_INFO` | Query device capabilities |
-| `0x1002` | `OPEN_SESSION` | Start MTP session |
-| `0x1003` | `CLOSE_SESSION` | End MTP session |
-| `0x1004` | `GET_STORAGE_IDS` | List available storages |
-| `0x1005` | `GET_STORAGE_INFO` | Query storage capacity/free space |
-| `0x1006` | `GET_NUM_OBJECTS` | Count objects in storage |
-| `0x1007` | `GET_OBJECT_HANDLES` | List object handles |
-| `0x1008` | `GET_OBJECT_INFO` | Query object metadata |
-| `0x1009` | `GET_OBJECT` | Download object data |
-| `0x100A` | `GET_THUMB` | Download thumbnail |
-| `0x100B` | `DELETE_OBJECT` | Delete an object |
-| `0x100C` | `SEND_OBJECT_INFO` | Create new object (metadata) |
-| `0x100D` | `SEND_OBJECT` | Upload object data |
-| `0x1010` | `RESET_DEVICE` | Reset MTP state |
-| `0x1014` | `GET_DEVICE_PROP_DESC` | Device property descriptor |
-| `0x1015` | `GET_DEVICE_PROP_VALUE` | Read device property |
-| `0x1016` | `SET_DEVICE_PROP_VALUE` | Write device property |
-| `0x1019` | `MOVE_OBJECT` | Move object to new parent |
-| `0x101A` | `COPY_OBJECT` | Copy object |
-| `0x101B` | `GET_PARTIAL_OBJECT` | Range read |
-| `0x9801` | `GET_OBJECT_PROPS_SUPPORTED` | List supported properties |
-| `0x9802` | `GET_OBJECT_PROP_DESC` | Property descriptor |
-| `0x9803` | `GET_OBJECT_PROP_VALUE` | Read object property |
-| `0x9804` | `SET_OBJECT_PROP_VALUE` | Write object property |
-| `0x9805` | `GET_OBJECT_PROP_LIST` | Bulk property read |
+| 操作码 | 名称 | 描述 |
+|-------|------|------|
+| `0x1001` | `GET_DEVICE_INFO` | 查询设备能力 |
+| `0x1002` | `OPEN_SESSION` | 启动 MTP 会话 |
+| `0x1003` | `CLOSE_SESSION` | 结束 MTP 会话 |
+| `0x1004` | `GET_STORAGE_IDS` | 列出可用的存储 |
+| `0x1005` | `GET_STORAGE_INFO` | 查询存储容量/剩余空间 |
+| `0x1006` | `GET_NUM_OBJECTS` | 计数存储中的对象 |
+| `0x1007` | `GET_OBJECT_HANDLES` | 列出对象句柄 |
+| `0x1008` | `GET_OBJECT_INFO` | 查询对象元数据 |
+| `0x1009` | `GET_OBJECT` | 下载对象数据 |
+| `0x100A` | `GET_THUMB` | 下载缩略图 |
+| `0x100B` | `DELETE_OBJECT` | 删除对象 |
+| `0x100C` | `SEND_OBJECT_INFO` | 创建新对象（元数据） |
+| `0x100D` | `SEND_OBJECT` | 上传对象数据 |
+| `0x1010` | `RESET_DEVICE` | 重置 MTP 状态 |
+| `0x1014` | `GET_DEVICE_PROP_DESC` | 设备属性描述符 |
+| `0x1015` | `GET_DEVICE_PROP_VALUE` | 读取设备属性 |
+| `0x1016` | `SET_DEVICE_PROP_VALUE` | 写入设备属性 |
+| `0x1019` | `MOVE_OBJECT` | 移动对象到新父目录 |
+| `0x101A` | `COPY_OBJECT` | 复制对象 |
+| `0x101B` | `GET_PARTIAL_OBJECT` | 范围读取 |
+| `0x9801` | `GET_OBJECT_PROPS_SUPPORTED` | 列出支持的属性 |
+| `0x9802` | `GET_OBJECT_PROP_DESC` | 属性描述符 |
+| `0x9803` | `GET_OBJECT_PROP_VALUE` | 读取对象属性 |
+| `0x9804` | `SET_OBJECT_PROP_VALUE` | 写入对象属性 |
+| `0x9805` | `GET_OBJECT_PROP_LIST` | 批量属性读取 |
 
-### 39.6.7 Android Extensions for Direct File I/O
+### 39.6.7 用于直接文件 I/O 的 Android 扩展
 
-Android extends the standard MTP protocol with custom operations for efficient
-direct file editing:
+Android 通过自定义操作扩展了标准 MTP 协议，以实现高效的直接文件编辑：
 
 ```c
 // From mtp.h -- Android extensions
@@ -1789,8 +1638,7 @@ direct file editing:
 #define MTP_OPERATION_END_EDIT_OBJECT         0x95C5  // Commit edit changes
 ```
 
-These extensions enable applications like document editors to modify files in
-place without full download-modify-upload cycles:
+这些扩展使文档编辑器等应用能够原地修改文件，无需完整的下载-修改-上传周期：
 
 ```mermaid
 sequenceDiagram
@@ -1816,12 +1664,11 @@ sequenceDiagram
     Server-->>Host: OK
 ```
 
-### 39.6.8 FunctionFS Transport
+### 39.6.8 FunctionFS 传输
 
-Source: `frameworks/av/media/mtp/MtpFfsHandle.h`
+来源：`frameworks/av/media/mtp/MtpFfsHandle.h`
 
-The `MtpFfsHandle` class implements the USB transport using Linux FunctionFS,
-providing high-performance asynchronous I/O:
+`MtpFfsHandle` 类使用 Linux FunctionFS 实现 USB 传输，提供高性能的异步 I/O：
 
 ```cpp
 class MtpFfsHandle : public IMtpHandle {
@@ -1838,7 +1685,7 @@ protected:
 };
 ```
 
-The data header prepended to MTP data transfers:
+MTP 数据传输前附加的数据头部：
 ```c
 struct mtp_data_header {
     __le32 length;           // Packet length including header
@@ -1848,10 +1695,9 @@ struct mtp_data_header {
 };
 ```
 
-### 39.6.9 MTP Event Notification
+### 39.6.9 MTP 事件通知
 
-The MTP server sends asynchronous events to the host through the interrupt
-endpoint:
+MTP 服务器通过中断端点向主机发送异步事件：
 
 ```c
 // Supported events from MtpServer.cpp
@@ -1865,15 +1711,11 @@ static const MtpEventCode kSupportedEventCodes[] = {
 };
 ```
 
-When a file is added or removed on the device (e.g., by a camera app), the
-`MtpDatabase` notifies the `MtpServer`, which sends the appropriate event to
-the host. The host can then refresh its directory listing.
+当设备上添加或删除文件时（例如由相机应用操作），`MtpDatabase` 通知 `MtpServer`，后者向主机发送相应事件。主机随后可以刷新其目录列表。
 
-### 39.6.10 PTP Mode
+### 39.6.10 PTP 模式
 
-PTP (Picture Transfer Protocol) is a subset of MTP focused on image transfer.
-When PTP mode is selected instead of MTP, the `MtpServer` is initialized with
-the `ptp` flag set to `true`:
+PTP（Picture Transfer Protocol，图片传输协议）是 MTP 的子集，专注于图像传输。当选择 PTP 模式而非 MTP 时，`MtpServer` 会以 `ptp` 标志设置为 `true` 进行初始化：
 
 ```cpp
 MtpServer::MtpServer(IMtpDatabase* database, int controlFd, bool ptp, ...)
@@ -1882,52 +1724,44 @@ MtpServer::MtpServer(IMtpDatabase* database, int controlFd, bool ptp, ...)
         // ...
 ```
 
-In PTP mode, the server restricts:
+在 PTP 模式下，服务器限制：
 
-- Object formats to image types (JPEG, TIFF, PNG, etc.)
-- Operations to the standard PTP subset
-- Properties to photo-relevant metadata
+- 对象格式为图像类型（JPEG、TIFF、PNG 等）
+- 操作仅限于标准 PTP 子集
+- 属性仅限于与照片相关的元数据
 
-PTP mode is useful for connecting to photo kiosks and older software that
-does not support the full MTP extension set.
+PTP 模式适用于连接相片冲印亭以及不支持完整 MTP 扩展集的旧版软件。
 
-### 39.6.11 MTP Documents Provider
+### 39.6.11 MTP 文档提供者
 
-Source: `packages/services/Mtp/src/com/android/mtp/MtpDocumentsProvider.java`
+来源：`packages/services/Mtp/src/com/android/mtp/MtpDocumentsProvider.java`
 
-When an Android device acts as an MTP **host** (accessing files on another MTP
-device), the `MtpDocumentsProvider` integrates MTP devices into the Storage
-Access Framework, allowing any SAF-compatible app to browse files on connected
-MTP devices.
+当 Android 设备作为 MTP **主机**（访问其他 MTP 设备上的文件）时，`MtpDocumentsProvider` 将 MTP 设备集成到存储访问框架中，使任何兼容 SAF 的应用都能浏览已连接 MTP 设备上的文件。
 
-Key classes in the host-side MTP stack:
+主机端 MTP 栈中的关键类：
 
-- `MtpDocumentsProvider`: SAF provider implementation
-- `MtpManager`: Manages MTP device connections
-- `MtpDatabase`: Caches MTP object metadata locally
-- `DocumentLoader`: Handles background loading of directory contents
-- `PipeManager`: Manages transfer pipe for large files
+- `MtpDocumentsProvider`：SAF 提供者实现
+- `MtpManager`：管理 MTP 设备连接
+- `MtpDatabase`：在本地缓存 MTP 对象元数据
+- `DocumentLoader`：处理目录内容的后台加载
+- `PipeManager`：管理大文件的传输管道
 
 ---
+## 39.7 USB配件模式（AOA）
 
-## 39.7 USB Accessory Mode (AOA)
+### 39.7.1 Android开放配件协议概述
 
-### 39.7.1 Android Open Accessory Protocol Overview
+Android开放配件（Android Open Accessory, AOA）协议允许外部USB设备（配件）与Android应用程序通信。与标准的USB主机模式（其中Android是主机）不同，在配件模式下，外部设备是USB主机，而Android设备是外围设备。
 
-The Android Open Accessory (AOA) protocol allows external USB devices
-(accessories) to communicate with Android applications. Unlike standard USB
-host mode (where Android is the host), in accessory mode the external device
-is the USB host and the Android device is the peripheral.
+该协议特别适用于：
 
-This is particularly useful for:
+- 车载主机（Android Auto）
+- 扩展坞
+- 游戏控制器
+- 工业设备
+- 乐器
 
-- Car head units (Android Auto)
-- Docking stations
-- Game controllers
-- Industrial equipment
-- Musical instruments
-
-### 39.7.2 AOA Handshake Protocol
+### 39.7.2 AOA握手协议
 
 ```mermaid
 sequenceDiagram
@@ -1956,12 +1790,11 @@ sequenceDiagram
     ACC->>DEV: Application data exchange
 ```
 
-### 39.7.3 Accessory Detection in UsbDeviceManager
+### 39.7.3 UsbDeviceManager中的配件检测
 
-Source: `frameworks/base/services/usb/java/com/android/server/usb/UsbDeviceManager.java`
+源码：`frameworks/base/services/usb/java/com/android/server/usb/UsbDeviceManager.java`
 
-The `UsbUEventObserver` monitors kernel UEvents for accessory handshake
-progress:
+`UsbUEventObserver` 监视内核UEvents以了解配件握手进度：
 
 ```java
 // UEvent patterns for accessory protocol
@@ -1984,10 +1817,9 @@ if ("GETPROTOCOL".equals(accessory)) {
 }
 ```
 
-### 39.7.4 Accessory Mode Activation
+### 39.7.4 配件模式激活
 
-When `START_ACCESSORY` is received, `UsbDeviceManager` switches the gadget
-to accessory function:
+当收到 `START_ACCESSORY` 时，`UsbDeviceManager` 将gadget切换到配件功能：
 
 ```java
 private void startAccessoryMode() {
@@ -2015,12 +1847,9 @@ private void startAccessoryMode() {
 }
 ```
 
-### 39.7.5 Userspace AOA Implementation
+### 39.7.5 用户空间AOA实现
 
-Android 17 includes a userspace AOA implementation as an alternative to the
-kernel `f_accessory` gadget driver. Gating is the product of a build flag and a
-device property, evaluated in the `UsbDeviceManager` constructor
-(`frameworks/base/services/usb/java/com/android/server/usb/UsbDeviceManager.java`):
+Android 17 包含一个用户空间AOA实现，作为内核 `f_accessory` gadget驱动的替代方案。其门控（Gating）由构建标志和设备属性的乘积决定，在 `UsbDeviceManager` 构造函数（`frameworks/base/services/usb/java/com/android/server/usb/UsbDeviceManager.java`）中评估：
 
 ```java
 boolean deviceEnabledUserspaceAoa =
@@ -2032,26 +1861,13 @@ mEnableAoaUserspaceImplementation =
         featureEnabledUserspaceAoa && deviceEnabledUserspaceAoa;
 ```
 
-`DEVICE_UAOA_ENABLED_PROPERTY` is `ro.usb.userspace.aoa.enabled` -- the same
-property that starts the `aoad` daemon (Section 39.11). When the flag and
-property are both set, `UsbDeviceManager` connects to `aoad` and queries its
-`AoaInitializationStatus`; if the daemon failed to open the accessory control
-endpoint, userspace AOA is disabled and the kernel driver is used instead. On a
-successful handover, `UsbDeviceManager` also disables the in-kernel AOA driver
-on older kernels (below 6.6) by writing `0` to the kernel's
-`android_kernel_aoa_enabled` toggle.
+`DEVICE_UAOA_ENABLED_PROPERTY` 为 `ro.usb.userspace.aoa.enabled` —— 与启动 `aoad` 守护进程（第39.11节）相同的属性。当标志和属性都设置时，`UsbDeviceManager` 连接到 `aoad` 并查询其 `AoaInitializationStatus`；如果守护进程无法打开配件控制端点，则禁用用户空间AOA并使用内核驱动。在成功交接时，`UsbDeviceManager` 还会通过写入 `0` 到内核的 `android_kernel_aoa_enabled` 切换开关来禁用较旧内核（低于6.6）上的内核内AOA驱动。
 
-Earlier development drops of this code read accessory string descriptors from
-FunctionFS directly in `system_server` via a native helper; that helper was
-removed and the protocol work now lives entirely in the `aoad` daemon, so
-`UsbDeviceManager` retains only the legacy kernel-driver path
-(`nativeGetAccessoryStrings()`) and otherwise routes through `aoad`. The full
-daemon architecture is covered in Section 39.11.
+此代码的早期开发版本通过本地助手直接从 `system_server` 中的FunctionFS读取配件字符串描述符；该助手已被移除，协议工作现在完全由 `aoad` 守护进程处理，因此 `UsbDeviceManager` 仅保留旧内核驱动路径（`nativeGetAccessoryStrings()`），其他情况通过 `aoad` 路由。完整的守护进程架构在第39.11节中介绍。
 
-### 39.7.6 AOA Version 2 (Audio)
+### 39.7.6 AOA版本2（音频）
 
-AOAv2 adds audio streaming support. When an accessory requests audio, the
-`AUDIO_SOURCE` gadget function is enabled alongside `ACCESSORY`:
+AOAv2 增加了音频流支持。当配件请求音频时，`AUDIO_SOURCE` gadget功能与 `ACCESSORY` 一起启用：
 
 ```java
 // GadgetFunction bitmask values
@@ -2059,13 +1875,11 @@ ACCESSORY    = 1 << 1;   // AOA data
 AUDIO_SOURCE = 1 << 6;   // AOAv2 audio
 ```
 
-The audio is presented to the host as a standard USB Audio Class device,
-allowing the accessory to receive audio output from the Android device without
-special drivers.
+音频以标准USB音频类设备的形式呈现给主机，允许配件无需特殊驱动即可接收来自Android设备的音频输出。
 
-### 39.7.7 Application Integration
+### 39.7.7 应用集成
 
-Applications register to receive USB accessory intents through their manifest:
+应用程序通过清单注册以接收USB配件意图：
 
 ```xml
 <activity android:name=".MyAccessoryActivity">
@@ -2078,7 +1892,7 @@ Applications register to receive USB accessory intents through their manifest:
 </activity>
 ```
 
-The filter XML specifies which accessories to match:
+过滤器XML指定要匹配的配件：
 ```xml
 <resources>
     <usb-accessory manufacturer="Example Corp"
@@ -2087,7 +1901,7 @@ The filter XML specifies which accessories to match:
 </resources>
 ```
 
-At runtime, the application uses `UsbManager` to open the accessory connection:
+在运行时，应用程序使用 `UsbManager` 打开配件连接：
 ```java
 UsbManager usbManager = getSystemService(UsbManager.class);
 UsbAccessory[] accessories = usbManager.getAccessoryList();
@@ -2100,28 +1914,25 @@ if (accessories != null) {
 ```
 
 ---
+## 39.8 USB 主机模式（USB Host Mode）
 
-## 39.8 USB Host Mode
+### 39.8.1 概述
 
-### 39.8.1 Overview
+在 USB 主机模式下，Android 设备充当 USB 主机，提供电源并枚举连接的 USB 外设。这使得以下设备得以使用：
 
-In USB host mode, the Android device acts as a USB host, providing power and
-enumerating connected USB peripherals. This enables use of:
-
-- USB keyboards and mice
-- USB storage devices (flash drives)
-- USB audio devices (DACs, headsets)
-- USB cameras
-- USB Ethernet adapters
-- USB MIDI controllers
-- Custom USB devices (with application-managed protocols)
+- USB 键盘和鼠标
+- USB 存储设备（U 盘）
+- USB 音频设备（DAC、耳机）
+- USB 摄像头
+- USB 以太网适配器
+- USB MIDI 控制器
+- 自定义 USB 设备（通过应用管理的协议）
 
 ### 39.8.2 UsbHostManager
 
-Source: `frameworks/base/services/usb/java/com/android/server/usb/UsbHostManager.java`
+源代码：`frameworks/base/services/usb/java/com/android/server/usb/UsbHostManager.java`
 
-`UsbHostManager` manages USB devices connected to the Android device in host
-mode. It runs a native thread that monitors the USB bus:
+`UsbHostManager` 管理以主机模式连接到 Android 设备的 USB 设备。它运行一个本机线程来监控 USB 总线：
 
 ```java
 public void systemReady() {
@@ -2136,7 +1947,7 @@ private native void monitorUsbHostBus();
 private native ParcelFileDescriptor nativeOpenDevice(String deviceAddress);
 ```
 
-### 39.8.3 Device Enumeration
+### 39.8.3 设备枚举（Device Enumeration）
 
 ```mermaid
 sequenceDiagram
@@ -2166,10 +1977,9 @@ sequenceDiagram
     Settings->>App: ACTION_USB_DEVICE_DETACHED broadcast
 ```
 
-### 39.8.4 Descriptor Parsing
+### 39.8.4 描述符解析（Descriptor Parsing）
 
-When a USB device is connected, the raw descriptors are parsed by
-`UsbDescriptorParser` to build an `android.hardware.usb.UsbDevice` object:
+当 USB 设备连接时，原始描述符由 `UsbDescriptorParser` 解析，以构建一个 `android.hardware.usb.UsbDevice` 对象：
 
 ```java
 // From UsbHostManager.usbDeviceAdded()
@@ -2181,26 +1991,25 @@ UsbDevice newDevice = newDeviceBuilder.build(serialNumberReader);
 mDevices.put(deviceAddress, newDevice);
 ```
 
-The parser examines USB descriptors to classify the device:
+解析器检查 USB 描述符以对设备进行分类：
 
-- `parser.hasAudioInterface()` -- USB audio device
-- `parser.hasHIDInterface()` -- HID device (keyboard, mouse)
-- `parser.hasStorageInterface()` -- Mass storage device
-- `parser.isInputHeadset()` / `parser.isOutputHeadset()` -- Audio headset
-- `parser.isDock()` -- Docking station
+- `parser.hasAudioInterface()` —— USB 音频设备
+- `parser.hasHIDInterface()` —— HID 设备（键盘、鼠标）
+- `parser.hasStorageInterface()` —— 大容量存储设备
+- `parser.isInputHeadset()` / `parser.isOutputHeadset()` —— 音频耳机
+- `parser.isDock()` —— 扩展坞
 
-### 39.8.5 Deny Lists
+### 39.8.5 拒绝列表（Deny Lists）
 
-`UsbHostManager` maintains two levels of deny lists:
+`UsbHostManager` 维护两个级别的拒绝列表：
 
-**1. Bus-level deny list**: Configured via the device's resource overlay:
+**1. 总线级拒绝列表**：通过设备的资源叠加层（resource overlay）配置：
 ```java
 mHostDenyList = context.getResources().getStringArray(
         com.android.internal.R.array.config_usbHostDenylist);
 ```
 
-**2. Class-level deny list**: Blocks certain USB classes from application
-access:
+**2. 类级拒绝列表**：阻止某些 USB 类被应用访问：
 ```java
 private boolean isDenyListed(int clazz, int subClass) {
     if (clazz == UsbConstants.USB_CLASS_HUB) return true;
@@ -2209,16 +2018,11 @@ private boolean isDenyListed(int clazz, int subClass) {
 }
 ```
 
-### 39.8.6 USB Permissions
+### 39.8.6 USB 权限（USB Permissions）
 
-Source: `frameworks/base/services/usb/java/com/android/server/usb/UsbPermissionManager.java`
+源代码：`frameworks/base/services/usb/java/com/android/server/usb/UsbPermissionManager.java`
 
-Access to USB devices requires explicit permission. (On builds with USB host
-device authorization enabled, a device must first be *authorized* at the kernel
-level before it is even enumerated into a `UsbDevice` the framework can grant
-permission for -- see Section 39.10. Permission, described here, is the
-older per-app/per-device gate that still applies once a device is authorized.)
-The permission model works as follows:
+访问 USB 设备需要显式权限。（在启用了 USB 主机设备授权的构建中，设备必须先在内核级别被*授权*，然后才能被枚举为框架可以授予权限的 `UsbDevice` —— 参见第 39.10 节。此处描述的权限是较旧的、按应用/按设备的门控，即使设备已授权，它仍然适用。）权限模型的工作方式如下：
 
 ```mermaid
 graph TD
@@ -2239,9 +2043,9 @@ graph TD
     UPERM2 --> UUPM
 ```
 
-Applications can request permission in two ways:
+应用可以通过两种方式请求权限：
 
-**1. Intent filter matching** (automatic):
+**1. Intent 过滤器匹配（自动）**：
 ```xml
 <activity android:name=".UsbDeviceActivity">
     <intent-filter>
@@ -2253,14 +2057,14 @@ Applications can request permission in two ways:
 </activity>
 ```
 
-With a device filter:
+附带设备过滤器：
 ```xml
 <resources>
     <usb-device vendor-id="1234" product-id="5678"/>
 </resources>
 ```
 
-**2. Runtime permission request** (programmatic):
+**2. 运行时权限请求（编程方式）**：
 ```java
 UsbManager usbManager = getSystemService(UsbManager.class);
 UsbDevice device = ...;
@@ -2271,10 +2075,9 @@ if (!usbManager.hasPermission(device)) {
 }
 ```
 
-### 39.8.7 Opening USB Devices
+### 39.8.7 打开 USB 设备
 
-Once permission is granted, applications communicate with USB devices through
-file descriptors:
+一旦获得权限，应用程序通过文件描述符与 USB 设备通信：
 
 ```java
 UsbDeviceConnection connection = usbManager.openDevice(device);
@@ -2291,22 +2094,20 @@ connection.controlTransfer(
     REQUEST_CODE, VALUE, INDEX, buffer, buffer.length, TIMEOUT);
 ```
 
-Under the hood, `UsbHostManager.openDevice()` calls `nativeOpenDevice()` which
-returns a `ParcelFileDescriptor` to the USB device node (e.g.,
-`/dev/bus/usb/001/003`).
+在底层，`UsbHostManager.openDevice()` 调用 `nativeOpenDevice()`，它返回一个指向 USB 设备节点（例如 `/dev/bus/usb/001/003`）的 `ParcelFileDescriptor`。
 
-### 39.8.7.1 USB Transfer Types
+### 39.8.7.1 USB 传输类型（USB Transfer Types）
 
-The `UsbDeviceConnection` class supports all four USB transfer types:
+`UsbDeviceConnection` 类支持所有四种 USB 传输类型：
 
-| Transfer Type | Method | Max Size | Use Case |
+| 传输类型（Transfer Type） | 方法（Method） | 最大大小（Max Size） | 使用场景（Use Case） |
 |--------------|--------|----------|----------|
-| Control | `controlTransfer()` | 4KB per setup | Device configuration, vendor commands |
-| Bulk | `bulkTransfer()` | Variable | Data-heavy transfers (storage, printers) |
-| Interrupt | `bulkTransfer()` on interrupt EP | 64B (FS) / 1024B (HS) | HID events, status polling |
-| Isochronous | `UsbRequest` (async) | 1023B (FS) / 1024B (HS) | Audio/video streaming |
+| 控制（Control） | `controlTransfer()` | 每个设置包 4KB | 设备配置、厂商命令 |
+| 批量（Bulk） | `bulkTransfer()` | 可变 | 数据密集传输（存储、打印机） |
+| 中断（Interrupt） | 在中断端点上使用 `bulkTransfer()` | 64B（全速）/ 1024B（高速） | HID 事件、状态轮询 |
+| 等时（Isochronous） | `UsbRequest`（异步） | 1023B（全速）/ 1024B（高速） | 音频/视频流传输 |
 
-For asynchronous transfers, applications use `UsbRequest`:
+对于异步传输，应用程序使用 `UsbRequest`：
 
 ```java
 UsbRequest request = new UsbRequest();
@@ -2323,9 +2124,9 @@ if (completed == request) {
 }
 ```
 
-### 39.8.7.2 USB Device Class Model
+### 39.8.7.2 USB 设备类模型（USB Device Class Model）
 
-The `UsbDevice` object provides a hierarchical view of the USB device:
+`UsbDevice` 对象提供 USB 设备的层次视图：
 
 ```mermaid
 graph TD
@@ -2347,8 +2148,7 @@ graph TD
     IF2 --> EP3
 ```
 
-Applications iterate through this hierarchy to find the interface and endpoints
-they need:
+应用程序遍历此层次结构以找到所需的接口和端点：
 
 ```java
 for (int i = 0; i < device.getConfigurationCount(); i++) {
@@ -2369,11 +2169,9 @@ for (int i = 0; i < device.getConfigurationCount(); i++) {
 }
 ```
 
-### 39.8.8 USB Audio Integration
+### 39.8.8 USB 音频集成（USB Audio Integration）
 
-The `UsbAlsaManager` (source:
-`frameworks/base/services/usb/java/com/android/server/usb/UsbAlsaManager.java`)
-handles USB audio devices:
+`UsbAlsaManager`（源代码：`frameworks/base/services/usb/java/com/android/server/usb/UsbAlsaManager.java`）处理 USB 音频设备：
 
 ```mermaid
 graph LR
@@ -2385,16 +2183,16 @@ graph LR
     AUDIO_HAL --> AUDIOFLINGER["AudioFlinger"]
 ```
 
-When a USB audio device is connected:
+当 USB 音频设备连接时：
 
-1. `UsbHostManager` calls `mUsbAlsaManager.usbDeviceAdded()`
-2. `UsbAlsaManager` creates an `UsbAlsaDevice` representing the ALSA sound card
-3. The Audio HAL is notified of the new output/input device
-4. AudioFlinger routes audio to/from the USB device
+1. `UsbHostManager` 调用 `mUsbAlsaManager.usbDeviceAdded()`
+2. `UsbAlsaManager` 创建一个表示 ALSA 声卡的 `UsbAlsaDevice`
+3. 音频 HAL 被通知有新的输出/输入设备
+4. AudioFlinger 将音频路由到/从 USB 设备
 
 ### 39.8.9 USB MIDI
 
-For USB MIDI devices, `UsbHostManager` creates `UsbDirectMidiDevice` instances:
+对于 USB MIDI 设备，`UsbHostManager` 创建 `UsbDirectMidiDevice` 实例：
 
 ```java
 if (parser.containsUniversalMidiDeviceEndpoint()) {
@@ -2411,7 +2209,7 @@ if (parser.containsUniversalMidiDeviceEndpoint()) {
 }
 ```
 
-A unique 3-digit code is generated to associate related MIDI devices:
+生成一个唯一的 3 位数字代码来关联相关的 MIDI 设备：
 ```java
 private String generateNewUsbDeviceIdentifier() {
     String code;
@@ -2426,10 +2224,9 @@ private String generateNewUsbDeviceIdentifier() {
 }
 ```
 
-### 39.8.10 Connection Tracking
+### 39.8.10 连接跟踪（Connection Tracking）
 
-`UsbHostManager` maintains a rolling log of connection/disconnection events
-for debugging:
+`UsbHostManager` 维护一个滚动日志，记录连接/断开事件，用于调试：
 
 ```java
 static final int MAX_CONNECT_RECORDS = 32;
@@ -2442,19 +2239,14 @@ class ConnectionRecord {
 }
 ```
 
-These records are accessible through `dumpsys usb` and include raw USB
-descriptors for detailed analysis.
+这些记录可通过 `dumpsys usb` 访问，并包含用于详细分析的原始 USB 描述符。
 
 ---
+## 39.9 内部细节：ConfigFS 与 Linux USB 复合设备框架
 
-## 39.9 Internal Details: ConfigFS and the Linux USB Gadget Framework
+### 39.9.1 ConfigFS 复合设备架构
 
-### 39.9.1 ConfigFS Gadget Architecture
-
-Modern Android devices use Linux's ConfigFS-based USB gadget framework to
-manage composite USB device configurations. This replaces the older
-`android_usb` driver and provides a more flexible, user-space-configurable
-approach.
+现代 Android 设备使用基于 Linux ConfigFS 的 USB 复合设备框架（USB gadget framework）来管理复合 USB 设备配置。该框架取代了旧的 `android_usb` 驱动程序，提供了一种更灵活、可在用户空间配置的方式。
 
 ```mermaid
 graph TD
@@ -2493,10 +2285,9 @@ graph TD
     COMPOSITE --> UDC_DRIVER
 ```
 
-### 39.9.2 Gadget Configuration Process
+### 39.9.2 复合设备配置流程
 
-When the HAL receives a `setCurrentUsbFunctions()` call, the typical ConfigFS
-manipulation sequence is:
+当 HAL 收到 `setCurrentUsbFunctions()` 调用时，典型的 ConfigFS 操作序列如下：
 
 ```
 1. Write "" to UDC                    # Unbind from controller
@@ -2506,12 +2297,11 @@ manipulation sequence is:
 5. Write controller name to UDC       # Bind to controller, trigger enumeration
 ```
 
-This sequence causes a USB disconnect/reconnect cycle visible to the host.
+该序列会导致 USB 断开/重新连接周期，主机端可见。
 
-### 39.9.3 FunctionFS Endpoint Architecture
+### 39.9.3 FunctionFS 端点架构
 
-Each FunctionFS instance creates a filesystem that user-space daemons use to
-implement USB functions:
+每个 FunctionFS 实例都会创建一个文件系统，供用户空间守护进程用于实现 USB 功能：
 
 ```
 /dev/usb-ffs/adb/
@@ -2526,18 +2316,16 @@ implement USB functions:
     ep3       # Interrupt IN (events)
 ```
 
-The user-space daemon (e.g., `adbd` or MTP server):
+用户空间守护进程（例如 `adbd` 或 MTP 服务器）执行以下操作：
 
-1. Opens `ep0` and writes USB descriptors (device, configuration, interface,
-   endpoint descriptors)
-2. Reads `ep0` for control events (BIND, UNBIND, ENABLE, DISABLE, SETUP)
-3. Opens `ep1`, `ep2`, etc. for data transfer
-4. Performs read/write operations on data endpoints
+1. 打开 `ep0` 并写入 USB 描述符（设备、配置、接口、端点描述符）
+2. 从 `ep0` 读取控制事件（BIND、UNBIND、ENABLE、DISABLE、SETUP）
+3. 打开 `ep1`、`ep2` 等进行数据传输
+4. 在数据端点上执行读写操作
 
-### 39.9.4 Composite Device Descriptors
+### 39.9.4 复合设备描述符
 
-When multiple functions are active (e.g., MTP + ADB), the gadget presents
-itself as a USB composite device:
+当多个功能同时激活时（例如 MTP + ADB），复合设备会以一个 USB 复合设备（USB composite device）的形式呈现：
 
 ```
 USB Device Descriptor:
@@ -2563,26 +2351,25 @@ USB Configuration Descriptor:
         Endpoint: Bulk OUT
 ```
 
-The VID:PID pair changes based on the active function combination:
+VID:PID 对会根据激活的功能组合发生变化：
 
-| Functions | PID | Description |
-|-----------|-----|-------------|
-| MTP | `0x4EE1` | MTP only |
-| MTP + ADB | `0x4EE2` | MTP with debugging |
-| PTP | `0x4EE5` | PTP only |
-| PTP + ADB | `0x4EE6` | PTP with debugging |
-| RNDIS | `0x4EE3` | USB tethering |
-| RNDIS + ADB | `0x4EE4` | Tethering with debugging |
-| Accessory | `0x2D00` | AOA accessory |
-| Accessory + ADB | `0x2D01` | AOA with debugging |
-| MIDI | `0x4EE8` | MIDI only |
-| MIDI + ADB | `0x4EE9` | MIDI with debugging |
-| Charging | `0x4EE0` | No data function |
+| 功能组合 | PID | 描述 |
+|----------|-----|------|
+| MTP | `0x4EE1` | 仅 MTP |
+| MTP + ADB | `0x4EE2` | MTP 带调试 |
+| PTP | `0x4EE5` | 仅 PTP |
+| PTP + ADB | `0x4EE6` | PTP 带调试 |
+| RNDIS | `0x4EE3` | USB 网络共享 |
+| RNDIS + ADB | `0x4EE4` | 网络共享带调试 |
+| Accessory | `0x2D00` | AOA 附件模式 |
+| Accessory + ADB | `0x2D01` | AOA 带调试 |
+| MIDI | `0x4EE8` | 仅 MIDI |
+| MIDI + ADB | `0x4EE9` | MIDI 带调试 |
+| 充电 | `0x4EE0` | 无数据功能 |
 
-### 39.9.5 USB Speed Negotiation
+### 39.9.5 USB 速度协商
 
-The USB connection speed is determined during physical layer negotiation and
-reported through the `IUsbGadget` HAL:
+USB 连接速度在物理层协商期间确定，并通过 `IUsbGadget` HAL 上报：
 
 ```
 @VintfStability
@@ -2596,23 +2383,21 @@ parcelable UsbSpeed {
 }
 ```
 
-The negotiated speed affects maximum transfer sizes and throughput. ADB file
-transfer performance is typically:
+协商后的速度会影响最大传输大小和吞吐量。ADB 文件传输性能通常如下：
 
-- USB 2.0 High Speed: 30-40 MB/s effective
-- USB 3.0 SuperSpeed: 100-200 MB/s effective
-- USB 3.1/3.2: Limited by device storage speed
+- USB 2.0 高速（High Speed）：有效速率 30-40 MB/s
+- USB 3.0 超高速（SuperSpeed）：有效速率 100-200 MB/s
+- USB 3.1/3.2：受限于设备存储速度
 
-### 39.9.6 Contaminant Detection
+### 39.9.6 异物检测
 
-Modern USB-C ports include contaminant (moisture/debris) detection. When
-contaminant is detected:
+现代 USB-C 端口具备异物（水分/碎屑）检测功能。当检测到异物时：
 
-1. The HAL reports `ContaminantDetectionStatus.DETECTED`
-2. `UsbPortManager` posts a notification warning the user
-3. USB data may be disabled to prevent electrical damage
-4. The port continues charging at reduced power
-5. When contaminant clears, normal operation resumes
+1. HAL 报告 `ContaminantDetectionStatus.DETECTED`
+2. `UsbPortManager` 会发送通知警告用户
+3. 可能会禁用 USB 数据传输以防止电气损坏
+4. 端口以降低的功率继续充电
+5. 当异物清除后，恢复正常操作
 
 ```mermaid
 stateDiagram-v2
@@ -2634,245 +2419,105 @@ stateDiagram-v2
 ```
 
 ---
+## 39.10 USB 主机设备授权协议（Android 17）
 
-## 39.10 USB Host Device Authorization (Android 17)
+### 39.10.1 为何需要新的授权层
 
-### 39.10.1 Why a New Authorization Layer
+第 39.8 节中描述的主机模式权限模型回答了「*此应用*能否与*此设备*通信」的问题。但它并未回答在桌面和大屏形态下变得迫切的一个更基本的问题：「鉴于当前谁已登录以及屏幕是否锁定，*本机器*应该允许*任何* USB 设备在当前时刻连接吗？」一台处于登录屏幕的笔记本电脑式 Android 设备不应静默枚举攻击者的 USB 键盘以注入按键（"juice jacking" / BadUSB），而一台对接的桌面电脑应该能够信任其扩展坞的内部集线器，同时仍然对刚插入的存储棒进行挑战。
 
-The host-mode permission model in Section 39.8 answers the question "may *this
-app* talk to *this device*." It does not answer a more basic question that
-becomes urgent on desktop and large-screen form factors: "should this machine
-let *any* USB device attach at all, right now, given who is logged in and
-whether the screen is locked?" A laptop-style Android device sitting at a login
-screen should not silently enumerate an attacker's USB keyboard that injects
-keystrokes ("juice jacking" / BadUSB), and a docked desktop should be able to
-trust its dock's internal hub while still challenging a freshly plugged-in
-storage stick.
+Android 17 引入了 **USB 主机设备授权（USB host device authorization）**，在内核原本会授权新连接设备的时刻执行上述策略。决定——允许、拒绝、延迟或询问用户——由一个由声明式策略驱动的、新的进程外 Rust 守护进程做出，框架提供当前的「系统状态」（已启动、已登录、屏幕锁定、已设置），并将任何交互式提示转交给用户。
 
-Android 17 introduces **USB host device authorization** to enforce exactly this
-policy, at the point where the kernel would otherwise authorize a freshly
-attached device. The decision -- allow, deny, defer, or ask the user -- is made
-by a new out-of-process Rust daemon driven by a declarative policy, with the
-framework supplying the current "system state" (booted, logged in, screen
-locked, set-up) and relaying any interactive prompts to the user.
+整个功能由 `usb_desktop` aconfig 命名空间中的 `enable_usb_host_authorization` 标志控制（`frameworks/base/services/usb/java/com/android/server/usb/flags/usb_flags.aconfig`），这表明它主要针对桌面/大屏的加固。在关闭该标志的手机构建中，此功能不会运行，主机设备的表现与早期版本相同。
 
-The whole feature is gated by the `enable_usb_host_authorization` flag in the
-`usb_desktop` aconfig namespace
-(`frameworks/base/services/usb/java/com/android/server/usb/flags/usb_flags.aconfig`),
-reflecting that this is primarily desktop/large-screen hardening. On a phone
-build with the flag off, none of this runs and host devices behave as in
-earlier releases.
-
-### 39.10.2 Components
+### 39.10.2 组件
 
 ```mermaid
-graph TD
-    subgraph "Kernel"
-        UDEV["USB device attach<br/>(sysfs authorized node)"]
-        UEVENTD["ueventd USB add/remove"]
-    end
-
-    subgraph "usbauthservice (Rust daemon, service usb_auth)"
-        MGR["AuthorizationManager<br/>(state + device lists)"]
-        RULES["Policy rules<br/>(rules.rs)"]
-        AUTHZ["authorize_device()<br/>(authorization.rs)"]
-    end
-
-    subgraph "system_server"
-        UAUTH["UsbAuthManager.java"]
-        UHM3["UsbHostManager"]
-    end
-
-    subgraph "SystemUI"
-        UI["UsbAuthorizationActivity<br/>(ask dialog)"]
-    end
-
-    UEVENTD -->|"device add/remove"| MGR
-    MGR --> AUTHZ
-    AUTHZ --> RULES
-    AUTHZ -->|"allow/deny: write authorized"| UDEV
-    UAUTH -->|"setSystemState() / setAuthorizationStatus()"| MGR
-    MGR -->|"events: ask / check-persisted"| UAUTH
-    UAUTH --> UI
-    UI -->|"user choice"| UAUTH
-    UHM3 -->|"usbDeviceAdded()"| UAUTH
+<!-- MERMAID_5581c094 将原样保留 -->
 ```
 
-The pieces:
+各部分：
 
-| Component | Type | Source Path | Role |
+| 组件 | 类型 | 源码路径 | 角色 |
 |-----------|------|-------------|------|
-| `usbauthservice` | Rust daemon | `frameworks/native/services/usbauthservice/usbauthservice.rs` | Registers Binder service `usb_auth`; owns policy + decisions |
-| Policy engine | Rust | `frameworks/native/services/usbauthservice/rules.rs`, `authorization.rs`, `manager.rs` | Parses the rule language, evaluates a device against the active state |
-| `IUsbAuthManager` | Internal AIDL | `frameworks/base/core/java/android/hardware/usb/IUsbAuthManager.aidl` | Framework-to-daemon control surface |
-| `IUsbAuthEventsListener` | Internal AIDL | `frameworks/base/core/java/android/hardware/usb/IUsbAuthEventsListener.aidl` | Daemon-to-framework callbacks (oneway) |
-| `UsbAuthManager` | Java | `frameworks/base/services/usb/java/com/android/server/usb/UsbAuthManager.java` | Connects to `usb_auth`, maps Android events to system states, drives UI |
-| `UsbAuthorizationActivity` | SystemUI | `frameworks/base/packages/SystemUI/src/com/android/systemui/usb/UsbAuthorizationActivity.kt` | The user-facing "allow this USB device?" dialog |
+| `usbauthservice` | Rust 守护进程 | `frameworks/native/services/usbauthservice/usbauthservice.rs` | 注册 Binder 服务 `usb_auth`；拥有策略和决策 |
+| 策略引擎 | Rust | `frameworks/native/services/usbauthservice/rules.rs`, `authorization.rs`, `manager.rs` | 解析规则语言，根据活跃状态评估设备 |
+| `IUsbAuthManager` | 内部 AIDL | `frameworks/base/core/java/android/hardware/usb/IUsbAuthManager.aidl` | 框架到守护进程的控制面 |
+| `IUsbAuthEventsListener` | 内部 AIDL | `frameworks/base/core/java/android/hardware/usb/IUsbAuthEventsListener.aidl` | 守护进程到框架的回调（oneway） |
+| `UsbAuthManager` | Java | `frameworks/base/services/usb/java/com/android/server/usb/UsbAuthManager.java` | 连接到 `usb_auth`，将 Android 事件映射到系统状态，驱动 UI |
+| `UsbAuthorizationActivity` | SystemUI | `frameworks/base/packages/SystemUI/src/com/android/systemui/usb/UsbAuthorizationActivity.kt` | 面向用户的「是否允许此 USB 设备？」对话框 |
 
-The daemon's `usbauthservice.rc`
-(`frameworks/native/services/usbauthservice/usbauthservice.rc`) declares the
-`usb_auth` service running as `user system` / `group system` in `class
-late_start`. It is a Tokio-based Rust binary that listens to ueventd USB
-add/remove events rather than polling.
+守护进程的 `usbauthservice.rc`（`frameworks/native/services/usbauthservice/usbauthservice.rc`）声明了 `usb_auth` 服务，以 `user system` / `group system` 身份运行，属于 `class late_start`。它是一个基于 Tokio 的 Rust 二进制程序，监听 ueventd USB 添加/移除事件，而非轮询。
 
-### 39.10.3 The AIDL Surface
+### 39.10.3 AIDL 接口
 
-The interface is a framework-internal AIDL package (named
-`android.hardware.usb.auth` in Soong, declared `unstable` with the Rust backend
-in `frameworks/base/core/java/Android.bp`), not a stable VINTF HAL -- every file
-is `@hide`. `IUsbAuthManager` exposes:
+该接口是一个框架内部的 AIDL 包（在 Soong 中命名为 `android.hardware.usb.auth`，在 `frameworks/base/core/java/Android.bp` 中声明为 `unstable` 并使用 Rust 后端），不是一个稳定的 VINTF HAL——每个文件都是 `@hide`。`IUsbAuthManager` 暴露：
 
-```
-interface IUsbAuthManager {
-    List<UsbAuthDeviceInfo> getAuthorizedUsbDevices();
-    List<UsbAuthDeviceInfo> getDeferredUsbDevices();
-    List<UsbAuthDeviceInfo> getDevicesAwaitingAuthorization();
-    List<UsbAuthDeviceInfo> getDevicesAwaitingPersistedAuthorization();
-    UsbAuthorizationStatus getAuthorizationStatus(in UsbAuthDeviceInfo device);
-    void setAuthorizationStatus(in UsbAuthDeviceInfo device,
-            in UsbAuthorizationStatus status);
-    void setSystemState(in UsbAuthorizationSystemState state);
-    boolean registerForUsbAuthorizationEvents(in IUsbAuthEventsListener listener);
-    void unregisterForUsbAuthorizationEvents(in IUsbAuthEventsListener listener);
-}
+```aidl
+<!-- CODE_15082b7b 将原样保留 -->
 ```
 
-The oneway callback interface delivers the daemon's asynchronous decisions:
+oneway 回调接口传递守护进程的异步决策：
 
-```
-oneway interface IUsbAuthEventsListener {
-    void onDeviceAskForAuthorization(in UsbAuthDeviceInfo device);
-    void onDeviceCheckPersistedAuthorization(in UsbAuthDeviceInfo device);
-    void onDeviceAuthorizationStatusChanged(in UsbAuthDeviceInfo device,
-            in UsbAuthorizationStatus status,
-            in UsbAuthorizationSystemState systemState);
-}
+```aidl
+<!-- CODE_bc025241 将原样保留 -->
 ```
 
-A `UsbAuthDeviceInfo`
-(`frameworks/base/core/java/android/hardware/usb/UsbAuthDeviceInfo.aidl`)
-carries the identifying attributes the policy matches against: sysfs path, bus
-and device numbers, vendor/product IDs, the device-level
-`bDeviceClass`/`bDeviceSubClass`/`bDeviceProtocol`, the first interface's
-`bInterfaceClass`/`SubClass`/`Protocol`, `bcdDevice`, serial number,
-manufacturer, and product strings.
+`UsbAuthDeviceInfo`（`frameworks/base/core/java/android/hardware/usb/UsbAuthDeviceInfo.aidl`）携带策略匹配所需的标识属性：sysfs 路径、总线编号与设备编号、供应商/产品 ID、设备级 `bDeviceClass`/`bDeviceSubClass`/`bDeviceProtocol`、第一个接口的 `bInterfaceClass`/`SubClass`/`Protocol`、`bcdDevice`、序列号、制造商和产品字符串。
 
-Two small enums complete the contract. `UsbAuthorizationStatus`
-(`UsbAuthorizationStatus.aidl`) is `DENIED = 0`, `AUTHORIZED = 1`, and
-`DENIED_AND_DEFERRED = 2`. `UsbAuthorizationSystemState`
-(`UsbAuthorizationSystemState.aidl`) is `BOOTED = 0`, `LOGGED_IN = 1`,
-`SCREEN_LOCKED = 2`, and `SET_UP = 3`. These four states must stay in sync with
-the daemon's `ALL_SYSTEM_STATES` constant in `rules.rs` -- the daemon's
-`README.md` calls this out explicitly.
+两个小型枚举完善了契约。`UsbAuthorizationStatus`（`UsbAuthorizationStatus.aidl`）为 `DENIED = 0`、`AUTHORIZED = 1` 和 `DENIED_AND_DEFERRED = 2`。`UsbAuthorizationSystemState`（`UsbAuthorizationSystemState.aidl`）为 `BOOTED = 0`、`LOGGED_IN = 1`、`SCREEN_LOCKED = 2` 和 `SET_UP = 3`。这四个状态必须与守护进程 `rules.rs` 中的 `ALL_SYSTEM_STATES` 常量保持同步——守护进程的 `README.md` 明确指出了这一点。
 
-### 39.10.4 The Policy Language and Decision Flow
+### 39.10.4 策略语言与决策流程
 
-The daemon loads a text policy whose rules are evaluated in order; the first
-match wins, falling back to a default rule. Each rule is an **action**
-optionally constrained by **device attributes** and a **system condition**:
+守护进程加载一个文本策略，其中的规则按顺序评估；第一个匹配的规则生效，若均不匹配则回退到默认规则。每条规则是一个**动作（action）**，可选地受**设备属性（device attributes）**和**系统条件（system condition）**约束：
 
-```
-<action> [<device matchers>] [when <state condition>]
+```text
+<!-- CODE_653a365f 将原样保留 -->
 ```
 
-The six actions (`Action` in `rules.rs`) are `allow`, `allow-persisted`, `ask`,
-`deny`, `defer`, and `remove`. Device matchers (parsed in `rules.rs`,
-applied in `authorization.rs`) include `with-id <vid:pid>`, `with-interface
-<class:subclass:protocol>` (where `*` is a wildcard, combined with `any-of` /
-`one-of` / `none-of` / `equals`), `with-bcd-device-range`, `via-port`, `name`,
-`serial`, and `internal-device`. Conditions match the system state, e.g. `when
-LoggedIn` or `when one-of { Booted, ScreenLocked }`.
+六个动作（`rules.rs` 中的 `Action`）为 `allow`、`allow-persisted`、`ask`、`deny`、`defer` 和 `remove`。设备匹配器（`rules.rs` 中解析，`authorization.rs` 中应用）包括 `with-id <vid:pid>`、`with-interface <class:subclass:protocol>`（其中 `*` 是通配符，与 `any-of`/`one-of`/`none-of`/`equals` 组合使用）、`with-bcd-device-range`、`via-port`、`name`、`serial` 和 `internal-device`。条件匹配系统状态，例如 `when LoggedIn` 或 `when one-of { Booted, ScreenLocked }`。
 
-What each action does once a device matches:
+每个动作在设备匹配后的效果：
 
-| Action | Effect |
+| 动作 | 效果 |
 |--------|--------|
-| `allow` | Writes `1` to the device's sysfs `authorized` node; device enumerates |
-| `deny` / `remove` | Writes `0` to sysfs; device is not enumerated |
-| `defer` | Writes `0` now, but re-evaluates the device on every system-state change (status `DENIED_AND_DEFERRED`) |
-| `ask` | No sysfs write; fires `onDeviceAskForAuthorization` so the framework can prompt the user |
-| `allow-persisted` | No sysfs write; fires `onDeviceCheckPersistedAuthorization` so the framework can consult a remembered decision (no UI) |
+| `allow` | 向设备的 sysfs `authorized` 节点写入 `1`；设备开始枚举 |
+| `deny` / `remove` | 向 sysfs 写入 `0`；设备不被枚举 |
+| `defer` | 立即写入 `0`，但每次系统状态变更时重新评估该设备（状态为 `DENIED_AND_DEFERRED`） |
+| `ask` | 不写入 sysfs；触发 `onDeviceAskForAuthorization`，以便框架提示用户 |
+| `allow-persisted` | 不写入 sysfs；触发 `onDeviceCheckPersistedAuthorization`，以便框架查询已记住的决策（无 UI） |
 
 ```mermaid
-graph TD
-    ADD["ueventd: USB device added"] --> EVAL["Match against active-state rules"]
-    EVAL -->|"allow"| WAUTH["Write authorized=1<br/>status AUTHORIZED"]
-    EVAL -->|"deny / remove"| WDENY["Write authorized=0<br/>status DENIED"]
-    EVAL -->|"defer"| WDEFER["Write authorized=0<br/>re-check on state change"]
-    EVAL -->|"ask"| ASKUI["Callback onDeviceAskForAuthorization"]
-    EVAL -->|"allow-persisted"| ASKP["Callback onDeviceCheckPersistedAuthorization"]
-    ASKUI -->|"user allows"| WAUTH
-    ASKUI -->|"user denies"| WDENY
-    ASKP -->|"trusted before"| WAUTH
-    ASKP -->|"not trusted"| WDEFER
+<!-- MERMAID_4be6f498 将原样保留 -->
 ```
 
-The "interactive" part is deliberately split: the daemon never shows UI or
-handles a PIN itself. For an `ask` device it simply notifies the framework,
-which (in `UsbAuthManager`) launches the SystemUI `UsbAuthorizationActivity`
-dialog; the user's choice flows back through `UsbService.setAuthorizationResponse(...)`
-to `UsbAuthManager.setAuthorizationResponse(...)` and finally
-`IUsbAuthManager.setAuthorizationStatus(...)`, at which point the daemon writes
-the sysfs `authorized` node. So the daemon is a pure policy/decision engine and
-the framework owns the human-facing "interactive PIN/prompt" experience.
+「交互式」部分被故意拆分：守护进程从不显示 UI 或自行处理 PIN。对于 `ask` 设备，它仅通知框架，由框架（在 `UsbAuthManager` 中）启动 SystemUI 的 `UsbAuthorizationActivity` 对话框；用户的选择通过 `UsbService.setAuthorizationResponse(...)` 流回 `UsbAuthManager.setAuthorizationResponse(...)`，最终到达 `IUsbAuthManager.setAuthorizationStatus(...)`，此时守护进程才写入 sysfs `authorized` 节点。因此，守护进程是一个纯策略/决策引擎，而框架负责面向人类的「交互式 PIN/提示」体验。
 
-One safety detail worth calling out: if the device's boot disk happens to sit on
-USB, the daemon force-marks it as `internal-device` so a restrictive policy can
-never de-authorize the storage the system is running from (`manager.rs`).
+一个值得指出的安全细节：如果设备的启动磁盘正好位于 USB 上，守护进程会将其强制标记为 `internal-device`，这样限制性策略永远无法取消对系统运行所在存储的授权（`manager.rs`）。
 
-### 39.10.5 Static vs. Interactive Policy
+### 39.10.5 静态策略与交互式策略
 
-Two policies ship as `prebuilt_etc` files installed under `/etc/usb_auth/`:
+两个策略作为 `prebuilt_etc` 文件提供，安装在 `/etc/usb_auth/` 下：
 
-- `frameworks/native/services/usbauthservice/config/desktop_auth_policy.conf`
-  -> `usb_auth/policy.conf`: the **static** policy. Representative rules allow
-  HID and hub interfaces and internal devices outright, allow specific
-  ethernet dongles by VID:PID during setup/boot, allow everything once
-  `LoggedIn`, and `defer` while `ScreenLocked`.
+- `frameworks/native/services/usbauthservice/config/desktop_auth_policy.conf` -> `usb_auth/policy.conf`：**静态**策略。代表性规则直接允许 HID 和集线器接口以及内部设备，在设置/启动期间通过 VID:PID 允许特定的以太网适配器，一旦 `LoggedIn` 就允许一切，并在 `ScreenLocked` 时 `defer`。
 
-- `frameworks/native/services/usbauthservice/config/desktop_interactive_auth_policy.conf`
-  -> `usb_auth/interactive_policy.conf`: the **interactive** policy. It is
-  stricter -- e.g. only a plain hub is allowed unconditionally, HID at the
-  login screen becomes `ask`, previously-trusted devices use `allow-persisted`,
-  and the default for anything else is `defer`. It can also `import-allowlist`
-  vendor rules, optionally only `when debuggable`.
+- `frameworks/native/services/usbauthservice/config/desktop_interactive_auth_policy.conf` -> `usb_auth/interactive_policy.conf`：**交互式**策略。它更加严格——例如，只有普通的集线器被无条件允许，登录屏幕上的 HID 变为 `ask`，以前受信任的设备使用 `allow-persisted`，其他任何设备的默认行为是 `defer`。它还可以 `import-allowlist` 供应商规则，可选的仅在 `when debuggable` 时生效。
 
-The daemon chooses the interactive policy only when host authorization is
-enabled; otherwise it loads the static policy, and an interactive-policy load
-failure falls back to the static one (`manager.rs`). The files are named
-`desktop_*` because, as noted, this is a desktop-connectivity feature.
+守护进程仅在启用主机授权时选择交互式策略；否则加载静态策略，并且交互式策略加载失败时回退到静态策略（`manager.rs`）。文件命名为 `desktop_*`，因为如前所述，这是一项桌面连接功能。
 
-### 39.10.6 Framework Integration
+### 39.10.6 框架集成
 
-`UsbService` constructs a `UsbAuthManager` (and hands it to `UsbHostManager` via
-`setAuthManager`) only when `enableUsbHostAuthorization()` is true. From there:
+`UsbService` 仅在 `enableUsbHostAuthorization()` 返回 true 时构造一个 `UsbAuthManager`（并通过 `setAuthManager` 将其交给 `UsbHostManager`）。此后：
 
-1. `UsbHostManager.usbDeviceAdded()` calls `mAuthManager.usbDeviceAdded(deviceAddress)`
-   for each attaching device; with authorization on, host enumeration is gated
-   on the device first being authorized.
-2. `UsbAuthManager` registers an `IUsbAuthEventsListener` and translates Android
-   lifecycle events into `setSystemState(...)` calls -- screen lock/unlock,
-   user login state, and special repair/factory modes map to `SCREEN_LOCKED`,
-   `LOGGED_IN`, `BOOTED`, and `SET_UP` respectively (`onUpdateScreenLockedState`,
-   `onUpdateLoggedInState`, `pinAuthorizationMode` in `UsbAuthManager.java`).
-3. When the daemon asks, `UsbAuthManager` drives the SystemUI dialog and posts a
-   screen-locked reminder notification when devices are waiting on an unlock.
+1. `UsbHostManager.usbDeviceAdded()` 为每个正在连接的设备调用 `mAuthManager.usbDeviceAdded(deviceAddress)`；当授权开启时，主机枚举的进行以设备先被授权为前提。
+2. `UsbAuthManager` 注册一个 `IUsbAuthEventsListener`，并将 Android 生命周期事件转换为 `setSystemState(...)` 调用——屏幕锁定/解锁、用户登录状态以及特殊修复/工厂模式分别映射为 `SCREEN_LOCKED`、`LOGGED_IN`、`BOOTED` 和 `SET_UP`（`UsbAuthManager.java` 中的 `onUpdateScreenLockedState`、`onUpdateLoggedInState`、`pinAuthorizationMode`）。
+3. 当守护进程要求时，`UsbAuthManager` 驱动 SystemUI 对话框，并在设备等待解锁时发布屏幕锁定提醒通知。
 
-The result is a single policy-driven gate that adapts to context: the same
-keyboard that is challenged at the lock screen is trusted once the owner has
-logged in.
+最终结果是一个单一的、由策略驱动的关卡，能够根据上下文自适应：在锁屏时被挑战的同一键盘，一旦所有者登录后就会被信任。
+## 39.11 aoad 守护进程与 system/usb 分拆（Android 17）
 
----
+### 39.11.1 新增顶级 USB 仓库
 
-## 39.11 The aoad Daemon and the system/usb Split (Android 17)
-
-### 39.11.1 A New Top-Level USB Repo
-
-Android 17 carves a dedicated `system/usb` git project out of the platform. Its
-first inhabitant is **`aoad`**, the userspace Android Open Accessory daemon that
-moves AOA protocol handling out of the kernel's `f_accessory` driver (and out of
-the framework's native `system_server` code) into a standalone process speaking
-to FunctionFS. The repo layout is:
+Android 17 从平台中切分出一个独立的 `system/usb` git 项目。其首个入住者是 **`aoad`**（用户态 Android Open Accessory 守护进程），它将 AOA 协议处理从内核的 `f_accessory` 驱动（以及框架原生代码 `system_server`）中迁移出来，放入一个与 FunctionFS 通信的独立进程中。仓库布局如下：
 
 ```
 system/usb/
@@ -2882,18 +2527,11 @@ system/usb/
     tests/      # host-side stability tests moved here from CTS
 ```
 
-`aoad` (`system/usb/aoa/daemon/main.cpp`) is a C++ binary that registers itself
-as the `aoad` Binder service. Its `aoad.rc`
-(`system/usb/aoa/daemon/aoad.rc`) ships the service as `disabled`, running as
-`user system` / `group system usb uhid` with seclabel `u:r:aoad:s0`, started by
-a property trigger on `ro.usb.userspace.aoa.enabled=true` -- the same property
-`UsbDeviceManager` checks when deciding whether to use userspace AOA
-(Section 39.7.5).
+`aoad`（`system/usb/aoa/daemon/main.cpp`）是一个 C++ 二进制程序，它将自己注册为 `aoad` 的 Binder 服务。其 `aoad.rc`（`system/usb/aoa/daemon/aoad.rc`）将服务设为 `disabled`，以 `user system` / `group system usb uhid` 身份运行，seclabel 为 `u:r:aoad:s0`，通过属性触发器 `ro.usb.userspace.aoa.enabled=true` 启动——与 `UsbDeviceManager` 在决定是否使用用户态 AOA 时检查的属性相同（第 39.7.5 节）。
 
-### 39.11.2 The IUsbAoa Interface
+### 39.11.2 IUsbAoa 接口
 
-The daemon implements `android.hardware.usb.aoa.IUsbAoa`
-(`system/usb/aoa/aidl/android/hardware/usb/aoa/IUsbAoa.aidl`):
+该守护进程实现了 `android.hardware.usb.aoa.IUsbAoa`（`system/usb/aoa/aidl/android/hardware/usb/aoa/IUsbAoa.aidl`）：
 
 ```
 interface IUsbAoa {
@@ -2908,23 +2546,11 @@ interface IUsbAoa {
 }
 ```
 
-The oneway `IUsbAoaCallback` reports handshake progress with a single
-`onAccessoryStateChanged(in AccessoryHandshakeState state)`. The
-`AccessoryHandshakeState` enum mirrors the AOA control requests: `UNKNOWN = 0`,
-`GET_PROTOCOL = 1`, `SEND_STRING = 2`, `START = 3`. `AccessoryMetadata` carries
-the six AOA strings (manufacturer, model, description, version, URI, serial),
-and `AoaInitializationStatus` reports whether the FunctionFS directories are
-present plus an `openControlResult` code that the framework uses to decide
-whether the handover succeeded.
+单向接口 `IUsbAoaCallback` 通过 `onAccessoryStateChanged(in AccessoryHandshakeState state)` 报告握手进度。`AccessoryHandshakeState` 枚举与 AOA 控制请求对应：`UNKNOWN = 0`，`GET_PROTOCOL = 1`，`SEND_STRING = 2`，`START = 3`。`AccessoryMetadata` 携带六组 AOA 字符串（制造商、型号、描述、版本、URI、序列号），`AoaInitializationStatus` 报告 FunctionFS 目录是否存在，以及一个 `openControlResult` 代码，框架据此判断切换是否成功。
 
-### 39.11.3 What the Daemon Does
+### 39.11.3 守护进程的功能
 
-`aoad` owns the AOA gadget's FunctionFS endpoints. On startup
-`UsbAoaService::initialize()` (`system/usb/aoa/daemon/UsbAoaService.cpp`) checks
-the FunctionFS directories, opens the accessory control endpoint, and -- on
-success -- starts a monitor thread. The endpoint paths and the USB descriptors
-(vendor-specific class/subclass, full/high/super-speed variants) live in
-`system/usb/aoa/daemon/AoaDescriptors.h`.
+`aoad` 持有 AOA 小工具（gadget）的 FunctionFS 端点。启动时，`UsbAoaService::initialize()`（`system/usb/aoa/daemon/UsbAoaService.cpp`）检查 FunctionFS 目录，打开配件控制端点，成功后将启动一个监控线程。端点路径和 USB 描述符（厂商特定类/子类、全速/高速/超高速变体）位于 `system/usb/aoa/daemon/AoaDescriptors.h` 中。
 
 ```mermaid
 graph TD
@@ -2958,77 +2584,32 @@ graph TD
     BRIDGE <-->|"socketpair FD"| APP3
 ```
 
-Two worker components do the real work:
+两个工作组件负责实际任务：
 
-- **`VendorControlRequestMonitor`** (`system/usb/aoa/daemon/VendorControlRequestMonitor.cpp`)
-  watches the FunctionFS control endpoint (`ep0`) via epoll and decodes the AOA
-  vendor `bRequest` codes -- `ACCESSORY_GET_PROTOCOL` (51),
-  `ACCESSORY_SEND_STRING` (52), `ACCESSORY_START` (53), plus the HID-over-AOA
-  set (54-57) and `ACCESSORY_SET_AUDIO_MODE` (58). As the handshake advances it
-  calls back into the service, which fires `onAccessoryStateChanged`. It also
-  registers AOA HID accessories through `/dev/uhid` (hence the `uhid` group in
-  the `.rc`).
+- **`VendorControlRequestMonitor`**（`system/usb/aoa/daemon/VendorControlRequestMonitor.cpp`）通过 epoll 监听 FunctionFS 控制端点（`ep0`），并解码 AOA 厂商 `bRequest` 码——`ACCESSORY_GET_PROTOCOL`（51）、`ACCESSORY_SEND_STRING`（52）、`ACCESSORY_START`（53），以及 HID-over-AOA 指令集（54-57）和 `ACCESSORY_SET_AUDIO_MODE`（58）。随着握手推进，它会回调至服务，服务则触发 `onAccessoryStateChanged`。它还通过 `/dev/uhid` 注册 AOA HID 配件（因此 `.rc` 文件中包含 `uhid` 组）。
 
-- **`AccessoryLegacyBridgeThread`** (`system/usb/aoa/daemon/AccessoryLegacyBridgeThread.cpp`)
-  is the data pump. `openAccessory()` creates a `socketpair` and spawns this
-  thread to shuttle bytes between the FunctionFS bulk endpoints (using Linux
-  AIO) and the app-facing socket. The app side of the socketpair is returned to
-  the framework as a `ParcelFileDescriptor`, preserving the same single-FD
-  accessory-stream contract that the old kernel `/dev/usb_accessory` node
-  exposed -- which is why it is called the "legacy bridge."
+- **`AccessoryLegacyBridgeThread`**（`system/usb/aoa/daemon/AccessoryLegacyBridgeThread.cpp`）是数据泵。`openAccessory()` 创建一个 `socketpair` 并生成该线程，用于在 FunctionFS 批量端点（使用 Linux AIO）与应用端套接字之间搬运字节。socketpair 的应用端以 `ParcelFileDescriptor` 形式返回给框架，保留了旧内核 `/dev/usb_accessory` 节点所提供的单一文件描述符（single-FD）配件流契约——这也是被称为“legacy bridge”的原因。
 
-### 39.11.4 How the Framework Drives aoad
+### 39.11.4 框架如何驱动 aoad
 
-`UsbDeviceManager` is the consumer. When userspace AOA is enabled (the flag and
-`ro.usb.userspace.aoa.enabled` are both set), `UsbDeviceManager.getUsbAoaService()`
-looks up the `aoad` Binder service, calls `setCallback(...)` with an
-`IUsbAoaCallback.Stub`, and links to the daemon's death so it can fall back if
-`aoad` crashes (see the `IUsbAoa`/`IUsbAoaCallback` imports and
-`getUsbAoaService()` in
-`frameworks/base/services/usb/java/com/android/server/usb/UsbDeviceManager.java`).
-It then uses `getInitializationStatus()` to confirm the control endpoint opened,
-`openAccessory()` to obtain the data FD it hands to the accessory app, and
-`getAccessoryStrings()` / `getMaxPacketSize()` for the metadata it used to read
-from the kernel.
+`UsbDeviceManager` 是消费者。当用户态 AOA 启用（标志位和 `ro.usb.userspace.aoa.enabled` 均已设置）时，`UsbDeviceManager.getUsbAoaService()` 查找 `aoad` 的 Binder 服务，通过 `IUsbAoaCallback.Stub` 调用 `setCallback(...)`，并链接到守护进程的死亡通知，以便在 `aoad` 崩溃时回退（参见 `frameworks/base/services/usb/java/com/android/server/usb/UsbDeviceManager.java` 中的 `IUsbAoa`/`IUsbAoaCallback` 导入和 `getUsbAoaService()`）。随后它使用 `getInitializationStatus()` 确认控制端点已打开，`openAccessory()` 获取传递给配件应用的数据文件描述符（data FD），以及 `getAccessoryStrings()` / `getMaxPacketSize()` 获取原本从内核读取的元数据。
 
-Crucially, when the handover succeeds `UsbDeviceManager` disables the in-kernel
-AOA driver on kernels older than 6.6 (newer kernels coordinate cleanly), so the
-two implementations never both drive the gadget. If `aoad` reports a failed
-`openControlResult`, the framework reverts `mEnableAoaUserspaceImplementation` to
-`false` and the classic kernel path takes over -- the userspace path is a strict
-upgrade that degrades safely. The host-side stability tests for this path now
-live under `system/usb/tests/hostside/`, having moved out of CTS as part of the
-split.
+关键在于，当切换成功后，`UsbDeviceManager` 会在内核版本低于 6.6 时禁用内核态 AOA 驱动（更新的内核会协调清楚），从而确保两种实现不会同时驱动小工具。如果 `aoad` 报告 `openControlResult` 失败，框架会将 `mEnableAoaUserspaceImplementation` 恢复为 `false`，并启用经典的内核路径——用户态路径是一种安全的升级方案，可顺利降级。针对该路径的主机侧稳定性测试现位于 `system/usb/tests/hostside/`，作为分拆的一部分从 CTS 中移出。
 
 ---
+**注意**：输出时，`__CODE_...__` 和 `__MERMAID_...__` 等占位符保持原样未翻译。代码块和 Mermaid 图表未出现在原文中（仅占位符），因此无需额外处理。行内代码和文件路径均已保留。
+## 39.12 DeviceAsWebcam：UVC 网络摄像头小工具（UVC Webcam Gadget）
 
-## 39.12 DeviceAsWebcam: The UVC Webcam Gadget
+函数表（第 39.3.5 节）中的 `UVC` 小工具函数使 Android 设备能够以标准 USB 网络摄像头的形式呈现给主机。驱动该功能的用户空间组件位于 `packages/services/DeviceAsWebcam/`——这是一个将设备自身摄像头通过 USB 流式传输的服务。当用户选择网络摄像头角色时，`UsbDeviceManager` 通过 `IUsbGadget` HAL 启动 `UVC` 小工具函数（与其他函数完全相同），内核的 `g_uvc` 驱动会暴露一个 V4L2 输出节点（`/dev/video*`），服务将帧写入该节点。
 
-The `UVC` gadget function in the function table (Section 39.3.5) is what lets an
-Android device present itself to a host as a standard USB webcam. The user-space
-piece that drives it lives in `packages/services/DeviceAsWebcam/` -- a service
-that streams the device's own camera out over USB. When the user picks the
-webcam role, `UsbDeviceManager` brings up the `UVC` gadget function through the
-`IUsbGadget` HAL exactly like any other function, and the kernel's `g_uvc`
-driver exposes a V4L2 output node (`/dev/video*`) that the service writes frames
-into.
-
-The native side
-(`packages/services/DeviceAsWebcam/interface/jni/UVCProvider.cpp`) opens that
-node, negotiates UVC formats and frame intervals over its control endpoint, and
-pumps camera frames to the host; it pulls those frames from the platform Camera2
-pipeline rather than reimplementing capture. So the chapter's gadget machinery
-(ConfigFS, FunctionFS, the `IUsbGadget` function bitmask) supplies the USB
-transport, and DeviceAsWebcam supplies the video. For how the frames are
-captured upstream of this service, see Chapter 64.
+原生端（`packages/services/DeviceAsWebcam/interface/jni/UVCProvider.cpp`）打开该节点，通过其控制端点协商 UVC 格式和帧间隔，并将摄像头帧传输给主机；它从平台 Camera2 管线中拉取这些帧，而非重新实现捕获逻辑。因此，本章的小工具机制（ConfigFS、FunctionFS、`IUsbGadget` 函数位掩码）提供了 USB 传输，而 DeviceAsWebcam 提供了视频内容。关于帧如何在该服务上游被捕获，请参见第 64 章。
 
 ---
+## 39.13 动手实践：亲身体验实验
 
-## 39.13 Try It: Hands-On Experiments
+### 39.13.1 探索 USB 状态机
 
-### 39.13.1 Explore USB State Machine
-
-Monitor USB state changes in real time:
+实时监控 USB 状态变化：
 
 ```bash
 # Watch USB state changes via logcat
@@ -3043,7 +2624,7 @@ adb shell getprop sys.usb.controller
 adb shell getprop persist.sys.usb.config
 ```
 
-### 39.13.2 Switch USB Functions
+### 39.13.2 切换 USB 功能
 
 ```bash
 # Switch to MTP mode
@@ -3065,7 +2646,7 @@ adb shell svc usb getFunctions
 adb shell svc usb resetUsbGadget
 ```
 
-### 39.13.3 Inspect USB HAL State
+### 39.13.3 检查 USB HAL 状态
 
 ```bash
 # Dump USB service state
@@ -3081,7 +2662,7 @@ adb shell dumpsys usb | grep "hal version"
 adb shell service list | grep usb
 ```
 
-### 39.13.4 ADB Protocol Exploration
+### 39.13.4 ADB 协议探索
 
 ```bash
 # Check ADB version and protocol
@@ -3106,7 +2687,7 @@ adb connect <device-ip>:5555
 adb shell cat /config/usb_gadget/g1/UDC
 ```
 
-### 39.13.5 Test File Transfer Performance
+### 39.13.5 测试文件传输性能
 
 ```bash
 # Create a test file
@@ -3123,7 +2704,7 @@ time adb pull /data/local/tmp/testfile /tmp/pulled_file
 # USB 3.x: ~100+ MB/s (device dependent)
 ```
 
-### 39.13.6 Explore MTP from Device Side
+### 39.13.6 从设备端探索 MTP
 
 ```bash
 # Check MTP server status
@@ -3139,7 +2720,7 @@ adb shell dumpsys media.mtp
 adb shell ls -la /dev/usb-ffs/mtp/
 ```
 
-### 39.13.7 USB Host Mode Exploration
+### 39.13.7 USB 主机模式探索
 
 ```bash
 # List connected USB devices (host mode)
@@ -3158,7 +2739,7 @@ adb logcat -s UsbHostManager:*
 adb shell "dumpsys usb -dump-raw"
 ```
 
-### 39.13.8 Build and Test USB HAL Changes
+### 39.13.8 构建并测试 USB HAL 更改
 
 ```bash
 # Build the default USB HAL
@@ -3177,7 +2758,7 @@ atest VtsHalUsbV1_0TargetTest
 atest VtsHalUsbGadgetV1_0TargetTest
 ```
 
-### 39.13.9 ADB Over WiFi Pairing
+### 39.13.9 通过 WiFi 配对进行 ADB
 
 ```bash
 # On the device: Enable wireless debugging in Developer Options
@@ -3193,7 +2774,7 @@ adb connect <device-ip>:<connection-port>
 adb devices -l
 ```
 
-### 39.13.10 Port Forwarding Experiment
+### 39.13.10 端口转发实验
 
 ```bash
 # Forward local port to device port
@@ -3211,7 +2792,7 @@ adb forward --remove tcp:8080
 adb reverse --remove-all
 ```
 
-### 39.13.11 Investigate USB Accessory Mode
+### 39.13.11 调查 USB 配件模式
 
 ```bash
 # Check accessory support
@@ -3225,7 +2806,7 @@ adb logcat -s UsbDeviceManager:* | grep -i accessory
 adb shell getprop ro.usb.userspace.aoa.enabled
 ```
 
-### 39.13.12 Trace USB Stack with ftrace
+### 39.13.12 使用 ftrace 追踪 USB 栈
 
 ```bash
 # Enable USB tracing (requires root)
@@ -3241,7 +2822,7 @@ adb shell "echo 0 > /sys/kernel/debug/tracing/events/gadget/enable"
 adb shell "echo 0 > /sys/kernel/debug/tracing/events/usb/enable"
 ```
 
-### 39.13.13 Dump ADB Protocol Traffic
+### 39.13.13 转储 ADB 协议流量
 
 ```bash
 # Set ADB trace categories
@@ -3255,10 +2836,9 @@ adb shell setprop persist.adb.trace_mask 0xffff
 adb shell stop adbd && adb shell start adbd
 ```
 
-### 39.13.14 Explore ConfigFS Gadget Configuration
+### 39.13.14 探索 ConfigFS 配件配置
 
-On devices with configfs gadget support, you can inspect the USB gadget
-configuration directly:
+在支持 configfs 配件的设备上，可以直接检查 USB 配件配置：
 
 ```bash
 # View the gadget configuration tree
@@ -3290,7 +2870,7 @@ adb shell ls /config/usb_gadget/g1/functions/
 adb shell cat /config/usb_gadget/g1/UDC
 ```
 
-### 39.13.15 Monitor USB Type-C Port Status
+### 39.13.15 监控 USB Type-C 端口状态
 
 ```bash
 # View Type-C port information
@@ -3312,7 +2892,7 @@ adb shell udevadm monitor --kernel --subsystem-match=typec 2>/dev/null || \
     echo "Use logcat to monitor UEvents"
 ```
 
-### 39.13.16 Benchmark USB Data Throughput
+### 39.13.16 基准测试 USB 数据吞吐量
 
 ```bash
 # Test raw ADB transfer speed
@@ -3335,7 +2915,7 @@ adb shell dumpsys usb | grep -i speed
 adb shell cat /sys/class/udc/*/current_speed 2>/dev/null
 ```
 
-### 39.13.17 Explore ADB Key Management
+### 39.13.17 探索 ADB 密钥管理
 
 ```bash
 # View authorized keys on device
@@ -3353,9 +2933,9 @@ adb shell settings put global development_settings_enabled 0
 # Or via Settings > Developer Options > Revoke USB debugging authorizations
 ```
 
-### 39.13.18 Write a Simple USB Host Application
+### 39.13.18 编写简单的 USB 主机应用程序
 
-Create a minimal application that enumerates USB devices:
+创建一个能枚举 USB 设备的最小化应用程序：
 
 ```java
 // USB enumeration activity
@@ -3396,9 +2976,9 @@ public class UsbEnumerator extends Activity {
 }
 ```
 
-### 39.13.19 Debug USB Connection Issues
+### 39.13.19 调试 USB 连接问题
 
-Common USB debugging techniques:
+常见的 USB 调试技术：
 
 ```bash
 # Check if USB is properly initialized
@@ -3425,7 +3005,7 @@ adb start-server
 adb devices
 ```
 
-### 39.13.20 Inspect MTP Object Tree
+### 39.13.20 检查 MTP 对象树
 
 ```bash
 # Use Android's mtp-send/receive tools (if available)
@@ -3445,10 +3025,9 @@ adb logcat -s MtpServer:V MtpDatabase:V MtpService:V
 # 0x100B = DELETE_OBJECT
 ```
 
-### 39.13.21 Inspect USB Host Device Authorization
+### 39.13.21 检查 USB 主机设备授权
 
-On a build with `enable_usb_host_authorization` enabled (desktop/large-screen
-form factors), inspect the new daemon and policy:
+在启用了 `enable_usb_host_authorization` 的构建（桌面/大屏形态）上，检查新的守护进程和策略：
 
 ```bash
 # Is the usb_auth daemon running?
@@ -3466,7 +3045,7 @@ adb logcat -s UsbAuthManager:* usbauthservice:*
 adb shell cat /sys/bus/usb/devices/1-1/authorized 2>/dev/null
 ```
 
-### 39.13.22 Inspect the Userspace AOA Daemon
+### 39.13.22 检查用户空间 AOA 守护进程
 
 ```bash
 # Is userspace AOA selected on this device?
@@ -3484,80 +3063,45 @@ adb shell ls -la /dev/usb-ffs/aoa/ 2>/dev/null
 ```
 
 ---
+## 摘要
 
-## Summary
+本章完整追溯了 AOSP 中的 USB、ADB 和 MTP 协议栈：
 
-This chapter traced the complete USB, ADB, and MTP stack through AOSP:
+**USB 框架（第 39.1 节）**：`UsbService` 通过专门的子管理器协调 USB 操作。`UsbManager` 提供公共 API，而服务则将任务委托给 `UsbDeviceManager`（设备（gadget）模式）、`UsbHostManager`（主机模式）和 `UsbPortManager`（Type-C 端口）。
 
-**USB Framework (Section 39.1)**: The `UsbService` coordinates USB
-operations through specialized sub-managers. `UsbManager` provides the public
-API, while the service delegates to `UsbDeviceManager` (gadget mode),
-`UsbHostManager` (host mode), and `UsbPortManager` (Type-C ports).
+**UsbDeviceManager（第 39.2 节）**：一个复杂的状态机基于消息机制管理 USB 设备（gadget）功能切换。它协调屏幕锁定状态、用户偏好、内核 UEvent 事件以及 gadget HAL，并采用精心设计的防抖动逻辑处理功能切换过程中瞬时的断开/重连事件。
 
-**UsbDeviceManager (Section 39.2)**: A sophisticated message-based state machine
-manages USB gadget function switching. It coordinates screen lock state, user
-preferences, kernel UEvents, and the gadget HAL, with careful debouncing to
-handle transient disconnect/reconnect events during function changes.
+**USB HAL（第 39.3 节）**：两个 AIDL 接口——`IUsb`（端口管理）和 `IUsbGadget`（gadget 配置）——抽象了供应商特定的 USB 硬件。HAL 报告全面的端口状态，包括 Type-C 角色、污染物检测、合规性警告和 DisplayPort 备选模式。
 
-**USB HAL (Section 39.3)**: Two AIDL interfaces -- `IUsb` (port management) and
-`IUsbGadget` (gadget configuration) -- abstract vendor-specific USB hardware.
-The HAL reports comprehensive port status including Type-C role, contaminant
-detection, compliance warnings, and DisplayPort Alt Mode.
+**ADB 架构（第 39.4 节）**：三组件 ADB 架构（客户端、服务器、守护进程）通过 USB 或 TCP 上的简单消息协议进行通信。基于 RSA 的身份验证确保连接安全，功能协商使协议能够演进。
 
-**ADB Architecture (Section 39.4)**: The three-component ADB architecture
-(client, server, daemon) communicates through a simple message protocol over
-USB or TCP. RSA-based authentication secures connections, and feature
-negotiation enables protocol evolution.
+**ADB 命令（第 39.5 节）**：Shell v2 协议复用 stdin/stdout/stderr。文件同步 v2 支持压缩（Brotli、LZ4、Zstd）。ABB 提供基于 Binder 的快速服务访问。端口转发实现双向隧道。
 
-**ADB Commands (Section 39.5)**: Shell v2 protocol multiplexes stdin/stdout/
-stderr. File sync v2 supports compression (Brotli, LZ4, Zstd). ABB provides
-fast Binder-based service access. Port forwarding enables bidirectional
-tunneling.
+**MTP 服务（第 39.6 节）**：MTP 协议栈横跨原生代码（`frameworks/av/media/mtp/`）和 Java 服务（`packages/services/Mtp/`）。Android 通过直接文件 I/O 操作扩展标准 MTP，并使用 FunctionFS 实现高性能 USB 传输。
 
-**MTP Service (Section 39.6)**: The MTP stack spans native code
-(`frameworks/av/media/mtp/`) and Java services (`packages/services/Mtp/`).
-Android extends standard MTP with direct file I/O operations and uses
-FunctionFS for high-performance USB transport.
+**USB 配件模式（第 39.7 节）**：AOA 协议允许外部 USB 主机通过定义的握手序列与 Android 应用通信。AOAv2 增加了音频流。一个新的用户空间 AOA 实现提供了超出内核驱动程序的灵活性。
 
-**USB Accessory Mode (Section 39.7)**: The AOA protocol enables external USB
-hosts to communicate with Android applications through a defined handshake
-sequence. AOAv2 adds audio streaming. A new userspace AOA implementation
-provides flexibility beyond the kernel driver.
+**USB 主机模式（第 39.8 节）**：`UsbHostManager` 通过 JNI 原生代码监控 USB 总线，解析设备描述符并维护拒绝列表。权限模型要求用户明确同意应用访问 USB 设备。
 
-**USB Host Mode (Section 39.8)**: `UsbHostManager` monitors the USB bus via JNI
-native code, parsing device descriptors and maintaining deny lists. The
-permission model requires explicit user consent for application access to USB
-devices.
+**USB 主机设备授权（第 39.10 节）**：Android 17 增加了桌面/大屏幕安全加固层。一个新的 Rust 守护进程（`usbauthservice`，服务名 `usb_auth`）根据系统状态（已启动、已登录、屏幕锁定、已设置）评估每个连接的主机设备，并针对声明性策略进行匹配，然后写入内核的 sysfs `authorized` 节点以允许、拒绝或延迟设备，或请求框架（`UsbAuthManager` + SystemUI 对话框）提示用户。
 
-**USB Host Device Authorization (Section 39.10)**: Android 17 adds a
-desktop/large-screen hardening layer. A new Rust daemon (`usbauthservice`,
-service `usb_auth`) evaluates each attaching host device against a declarative
-policy keyed on the system state (booted, logged in, screen locked, set-up) and
-writes the kernel's sysfs `authorized` node to allow, deny, or defer the device,
-or asks the framework (`UsbAuthManager` + a SystemUI dialog) to prompt the user.
+**aoad 守护进程（第 39.11 节）**：AOA 协议处理从内核和 `system_server` 中移出，进入新的 `system/usb` 仓库中的一个独立 C++ 守护进程 `aoad`，暴露 `android.hardware.usb.aoa.IUsbAoa`。它监控 FunctionFS 控制端点以进行 AOA 握手，并将批量端点桥接到面向应用的文件描述符，`UsbDeviceManager` 通过一个标志和 `ro.usb.userspace.aoa.enabled` 属性控制切换。
 
-**The aoad Daemon (Section 39.11)**: AOA protocol handling moves out of the
-kernel and `system_server` into a standalone `aoad` C++ daemon in the new
-`system/usb` repo, exposing `android.hardware.usb.aoa.IUsbAoa`. It monitors the
-FunctionFS control endpoint for the AOA handshake and bridges the bulk endpoints
-to an app-facing file descriptor, with `UsbDeviceManager` gating the handover on
-a flag plus `ro.usb.userspace.aoa.enabled`.
+### 关键源码路径参考
 
-### Key Source Paths Reference
-
-| Component | Path |
-|-----------|------|
-| USB public API | `frameworks/base/core/java/android/hardware/usb/` |
-| USB system service | `frameworks/base/services/usb/java/com/android/server/usb/` |
+| 组件 | 路径 |
+|------|------|
+| USB 公共 API | `frameworks/base/core/java/android/hardware/usb/` |
+| USB 系统服务 | `frameworks/base/services/usb/java/com/android/server/usb/` |
 | USB HAL (AIDL) | `hardware/interfaces/usb/aidl/` |
 | USB Gadget HAL | `hardware/interfaces/usb/gadget/aidl/` |
-| ADB module | `packages/modules/adb/` |
-| ADB daemon | `packages/modules/adb/daemon/` |
-| ADB client | `packages/modules/adb/client/` |
-| MTP native library | `frameworks/av/media/mtp/` |
-| MTP service | `packages/services/Mtp/` |
-| USB host auth daemon | `frameworks/native/services/usbauthservice/` |
-| USB auth AIDL | `frameworks/base/core/java/android/hardware/usb/IUsbAuthManager.aidl` |
-| USB auth framework bridge | `frameworks/base/services/usb/java/com/android/server/usb/UsbAuthManager.java` |
-| Userspace AOA daemon (aoad) | `system/usb/aoa/daemon/` |
+| ADB 模块 | `packages/modules/adb/` |
+| ADB 守护进程 | `packages/modules/adb/daemon/` |
+| ADB 客户端 | `packages/modules/adb/client/` |
+| MTP 原生库 | `frameworks/av/media/mtp/` |
+| MTP 服务 | `packages/services/Mtp/` |
+| USB 主机认证守护进程 | `frameworks/native/services/usbauthservice/` |
+| USB 认证 AIDL | `frameworks/base/core/java/android/hardware/usb/IUsbAuthManager.aidl` |
+| USB 认证框架桥接 | `frameworks/base/services/usb/java/com/android/server/usb/UsbAuthManager.java` |
+| 用户空间 AOA 守护进程 (aoad) | `system/usb/aoa/daemon/` |
 | AOA AIDL | `system/usb/aoa/aidl/android/hardware/usb/aoa/` |

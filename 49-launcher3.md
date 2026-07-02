@@ -1,25 +1,15 @@
-# Chapter 49: Launcher3 - The Android Home Screen
+# 第49章：Launcher3（启动器3）——Android主屏幕
 
-Launcher3 is the default home screen application in AOSP, responsible for the experience
-users see first after unlocking their device. It manages app icons on the workspace,
-the all-apps drawer, widgets, folders, drag-and-drop, the taskbar on large screens, and,
-through its Quickstep integration, the recent-apps overview. The codebase lives in
-`packages/apps/Launcher3/` and is split across roughly fifteen top-level directories of
-Java and Kotlin source, plus a `quickstep/` module for gesture-navigation and recents
-features.
+Launcher3是AOSP中的默认主屏幕应用，负责用户在解锁设备后首先看到的体验。它管理工作空间上的应用图标、应用抽屉（all-apps drawer）、小部件（widgets）、文件夹（folders）、拖放（drag-and-drop）、大屏幕上的任务栏（taskbar），以及通过Quickstep集成实现最近应用概览（recent-apps overview）。该代码库位于`packages/apps/Launcher3/`，分布在约十五个顶层的Java和Kotlin源代码目录中，外加一个用于手势导航和最近功能（recents features）的`quickstep/`模块。
 
-This chapter walks through the full architecture of Launcher3, from the model layer that
-loads workspace data off a background thread, through the view hierarchy that renders
-icons and widgets, to the drag-and-drop engine that ties it all together. Every section
-references real AOSP source files and quotes key code constructs.
+本章将全面介绍Launcher3的架构，从在后台线程加载工作空间数据的模型层（model layer），到渲染图标和小部件的视图层级（view hierarchy），再到将这些组件整合在一起的拖放引擎（drag-and-drop engine）。每节都会引用真实的AOSP源文件并摘录关键代码结构。
 
 ---
+## 49.1 Launcher3 架构
 
-## 49.1 Launcher3 Architecture
+### 49.1.1 项目布局
 
-### 49.1.1 Project Layout
-
-The top-level directory of Launcher3 is organized as follows:
+Launcher3 的顶级目录结构如下：
 
 ```
 packages/apps/Launcher3/
@@ -42,37 +32,35 @@ packages/apps/Launcher3/
   Android.bp               # Soong build file
 ```
 
-There is no longer a separate `compose/` directory; the Compose-based code now
-lives under `modules/` (notably `modules/widgetpicker/`).
+不再有独立的 `compose/` 目录；基于 Compose 的代码现在位于 `modules/` 下（主要是 `modules/widgetpicker/`）。
 
-The primary source tree at `src/com/android/launcher3/` contains the following
-key subdirectories:
+主源码树位于 `src/com/android/launcher3/`，包含以下关键子目录：
 
-| Subdirectory | Purpose |
+| 子目录 | 用途 |
 |---|---|
-| `allapps/` | All-apps drawer, alphabetical list, tabs |
-| `dragndrop/` | Drag controller, drag layer, drag views |
-| `folder/` | Folder icon, folder paged view, grid organizer |
-| `widget/` | Widget host views, widget picker |
-| `model/` | Data model, loader task, database |
-| `icons/` | Icon cache, icon provider |
-| `graphics/` | Theme manager, scrim, shape delegate |
-| `statemanager/` | State machine for launcher states |
-| `celllayout/` | Cell layout parameters, reorder algorithms |
-| `search/` | Search algorithm interfaces |
-| `responsive/` | Responsive grid specifications |
-| `touch/` | Touch controllers, click handlers |
-| `anim/` | Animation utilities |
-| `config/` | Feature flags |
-| `deviceprofile/` | Device-specific layout profiles |
-| `views/` | Common view utilities |
-| `popup/` | Long-press popup menus |
-| `shortcuts/` | Deep shortcuts |
-| `logging/` | Stats and event logging |
+| `allapps/` | 所有应用抽屉、字母排序列表、标签页 |
+| `dragndrop/` | 拖拽控制器、拖拽层、拖拽视图 |
+| `folder/` | 文件夹图标、文件夹分页视图、网格整理器 |
+| `widget/` | 小组件宿主视图、小组件选择器 |
+| `model/` | 数据模型、加载任务、数据库 |
+| `icons/` | 图标缓存、图标提供器 |
+| `graphics/` | 主题管理器、遮罩层、形状委托 |
+| `statemanager/` | 启动器状态的状态机 |
+| `celllayout/` | 单元格布局参数、重排算法 |
+| `search/` | 搜索算法接口 |
+| `responsive/` | 响应式网格规范 |
+| `touch/` | 触摸控制器、点击处理器 |
+| `anim/` | 动画工具 |
+| `config/` | 功能开关 |
+| `deviceprofile/` | 设备特定布局配置 |
+| `views/` | 通用视图工具 |
+| `popup/` | 长按弹出菜单 |
+| `shortcuts/` | 深度快捷方式 |
+| `logging/` | 统计与事件日志 |
 
-### 49.1.2 The Main Activity: Launcher
+### 49.1.2 主 Activity：Launcher
 
-The entry point is `Launcher.java`, a roughly 2900-line class that extends `StatefulActivity<LauncherState>`:
+入口是 `Launcher.java`，一个约 2900 行的类，继承自 `StatefulActivity<LauncherState>`：
 
 ```java
 // src/com/android/launcher3/Launcher.java
@@ -81,12 +69,9 @@ public class Launcher extends StatefulActivity<LauncherState>
         PluginListener<LauncherOverlayPlugin> {
 ```
 
-`StatefulActivity` is a generic base class that integrates with the `StateManager`
-to handle transitions between launcher states (NORMAL, ALL_APPS, SPRING_LOADED,
-EDIT_MODE, and others). The `Callbacks` interface is defined in `BgDataModel` and
-provides the contract through which the model layer delivers loaded data to the UI.
+`StatefulActivity` 是一个通用基类，与 `StateManager` 集成以处理启动器状态之间的过渡（NORMAL、ALL_APPS、SPRING_LOADED、EDIT_MODE 等）。`Callbacks` 接口定义在 `BgDataModel` 中，提供模型层将加载的数据传递给 UI 的契约。
 
-The key member variables of `Launcher` establish the view hierarchy:
+`Launcher` 的关键成员变量建立了视图层级：
 
 ```java
 // src/com/android/launcher3/Launcher.java
@@ -99,9 +84,9 @@ ScrimView mScrimView;
 LauncherDragController mDragController;
 ```
 
-### 49.1.3 Launcher Lifecycle: onCreate
+### 49.1.3 Launcher 生命周期：onCreate
 
-The `onCreate` method is the central initialization path. Here is the sequence:
+`onCreate` 方法是核心初始化路径。以下是执行序列：
 
 ```java
 // src/com/android/launcher3/Launcher.java, onCreate()
@@ -141,7 +126,7 @@ protected void onCreate(Bundle savedInstanceState) {
 }
 ```
 
-The flow can be visualized:
+流程可可视化如下：
 
 ```mermaid
 sequenceDiagram
@@ -167,9 +152,9 @@ sequenceDiagram
     LauncherModel-->>Launcher: bindWidgets()
 ```
 
-### 49.1.4 LauncherAppState: The Singleton Hub
+### 49.1.4 LauncherAppState：单例中心
 
-`LauncherAppState` (now a Kotlin `data class`) aggregates the core singletons:
+`LauncherAppState`（现在是一个 Kotlin `data class`）聚合了核心单例：
 
 ```kotlin
 // src/com/android/launcher3/LauncherAppState.kt
@@ -186,14 +171,11 @@ constructor(
 )
 ```
 
-Note the `@Deprecated` annotation -- the codebase is migrating toward Dagger injection
-of individual components rather than going through this singleton. The `companion object`
-still exposes the legacy `INSTANCE` and `getInstance()` accessor for compatibility.
+注意 `@Deprecated` 注解——代码库正迁移到使用 Dagger 注入独立组件，而不再通过这个单例。`companion object` 仍为了兼容性暴露了遗留的 `INSTANCE` 和 `getInstance()` 访问器。
 
-### 49.1.5 LauncherModel: The Data Backbone
+### 49.1.5 LauncherModel：数据骨干
 
-`LauncherModel` is annotated `@LauncherAppSingleton` and manages all in-memory
-launcher data. It is constructed via Dagger injection:
+`LauncherModel` 被注解为 `@LauncherAppSingleton`，管理所有内存中的启动器数据。它通过 Dagger 注入构建：
 
 ```kotlin
 // src/com/android/launcher3/LauncherModel.kt
@@ -219,13 +201,12 @@ constructor(
 ) : LauncherDumpable {
 ```
 
-The model maintains two critical data structures:
+该模型维护两个关键数据结构：
 
-- **`BgDataModel`** -- holds workspace items, folders, app widgets, and screen order
-- **`AllAppsList`** -- holds the complete list of launchable activities
+- **`BgDataModel`** — 保存工作区项、文件夹、应用小组件和屏幕顺序
+- **`AllAppsList`** — 保存所有可启动活动的完整列表
 
-Loading runs on `MODEL_EXECUTOR` (a dedicated background thread). The model tracks load
-state with `mModelLoaded`, `mLoaderTask`, and `lastLoadId`:
+加载在 `MODEL_EXECUTOR`（专用后台线程）上运行。模型通过 `mModelLoaded`、`mLoaderTask` 和 `lastLoadId` 跟踪加载状态：
 
 ```kotlin
 // src/com/android/launcher3/LauncherModel.kt
@@ -233,9 +214,9 @@ fun isModelLoaded() =
     synchronized(mLock) { mModelLoaded && mLoaderTask == null && !mModelDestroyed }
 ```
 
-### 49.1.6 Model-View Separation
+### 49.1.6 模型-视图分离
 
-The architecture follows a strict model-view separation:
+架构遵循严格的模型-视图分离：
 
 ```mermaid
 graph TD
@@ -265,20 +246,18 @@ graph TD
     L -->|displays| WP
 ```
 
-The `Callbacks` interface (implemented by `Launcher`) defines the binding contract:
+`Callbacks` 接口（由 `Launcher` 实现）定义了绑定契约：
 
-- `bindItems()` -- delivers workspace items (icons, shortcuts)
-- `bindAppWidgets()` -- delivers widget instances
-- `bindAllApplications()` -- delivers the full app list
-- `bindWidgetsModel()` -- delivers widget catalog for the picker
+- `bindItems()` — 传递工作区项（图标、快捷方式）
+- `bindAppWidgets()` — 传递小组件实例
+- `bindAllApplications()` — 传递完整应用列表
+- `bindWidgetsModel()` — 传递用于选择器的小组件目录
 
-Model writes go through `ModelWriter`, obtained via `LauncherModel.getWriter()`.
-All database mutations happen on the model thread, ensuring consistency.
+模型写入通过 `ModelWriter` 进行，通过 `LauncherModel.getWriter()` 获取。所有数据库变更都在模型线程上执行，确保一致性。
 
-### 49.1.7 State Machine
+### 49.1.7 状态机
 
-`StateManager` is a generic state machine that drives animated transitions between
-launcher states. Each state is a subclass of `LauncherState`:
+`StateManager` 是一个通用状态机，驱动启动器状态之间的动画过渡。每个状态是 `LauncherState` 的子类：
 
 ```java
 // src/com/android/launcher3/LauncherState.java
@@ -293,28 +272,24 @@ public abstract class LauncherState implements BaseState<LauncherState> {
     public static final int FLAG_RECENTS_VIEW_VISIBLE = BaseState.getFlag(6);
 ```
 
-Each state carries an `ordinal` field, set from the matching `*_STATE_ORDINAL`
-constant in `TestProtocol` (`shared/src/com/android/launcher3/testing/shared/TestProtocol.java`)
-that the state's definition in `LauncherState.java` passes to its constructor. The
-values are not a contiguous "UI layer" order; they are the stable identifiers shared
-with the test harness:
+每个状态携带一个 `ordinal` 字段，该字段从 `TestProtocol`（`shared/src/com/android/launcher3/testing/shared/TestProtocol.java`）中对应的 `*_STATE_ORDINAL` 常量设置，并在 `LauncherState.java` 的状态定义中传递给其构造函数。这些值不是连续的“UI 层”顺序；它们是用于与测试框架共享的稳定标识符：
 
-| State | Ordinal | Description |
+| 状态 | 序数 | 描述 |
 |---|---|---|
-| `NORMAL` | 0 | Default workspace view |
-| `SPRING_LOADED` | 1 | Workspace shrunk during drag |
-| `OVERVIEW` | 2 | Recents view (Quickstep) |
-| `OVERVIEW_MODAL_TASK` | 3 | Task menu open |
-| `QUICK_SWITCH` | 4 | Quick switch gesture |
-| `ALL_APPS` | 5 | All-apps drawer open |
-| `BACKGROUND_APP` | 6 | App is in foreground |
-| `HINT_STATE` | 7 | Swipe-up hint indicator |
-| `HINT_STATE_TWO_BUTTON` | 8 | Two-button-nav hint indicator |
-| `OVERVIEW_SPLIT_SELECT` | 9 | Split-screen selection |
-| `EDIT_MODE` | 10 | Workspace customization mode |
-| `DESKTOP_DRAG_MODE` | 11 | Drag into a desktop window |
+| `NORMAL` | 0 | 默认工作区视图 |
+| `SPRING_LOADED` | 1 | 拖拽时工作区缩小 |
+| `OVERVIEW` | 2 | 最近任务视图（Quickstep） |
+| `OVERVIEW_MODAL_TASK` | 3 | 任务菜单打开 |
+| `QUICK_SWITCH` | 4 | 快速切换手势 |
+| `ALL_APPS` | 5 | 所有应用抽屉打开 |
+| `BACKGROUND_APP` | 6 | 应用在前台 |
+| `HINT_STATE` | 7 | 上滑提示指示器 |
+| `HINT_STATE_TWO_BUTTON` | 8 | 双按钮导航提示指示器 |
+| `OVERVIEW_SPLIT_SELECT` | 9 | 分屏选择 |
+| `EDIT_MODE` | 10 | 工作区定制模式 |
+| `DESKTOP_DRAG_MODE` | 11 | 拖入桌面窗口 |
 
-The `StateManager` drives transitions with animations:
+`StateManager` 使用动画驱动过渡：
 
 ```java
 // src/com/android/launcher3/statemanager/StateManager.java
@@ -327,21 +302,18 @@ public class StateManager<S extends BaseState<S>, T extends StatefulContainer<S>
     private S mCurrentStableState;
 ```
 
-State handlers (`StateHandler<S>[]`) are responsible for applying state-specific
-property changes. For example, `AllAppsTransitionController` adjusts the vertical
-position and alpha of the all-apps panel during transitions.
+状态处理器（`StateHandler<S>[]`）负责应用特定状态的属性更改。例如，`AllAppsTransitionController` 在过渡期间调整所有应用面板的垂直位置和透明度。
 
-### 49.1.8 Dependency Injection with Dagger
+### 49.1.8 使用 Dagger 进行依赖注入
 
-The Launcher3 codebase uses Dagger for dependency injection, with key annotations:
+Launcher3 代码库使用 Dagger 进行依赖注入，关键注解包括：
 
-- `@LauncherAppSingleton` -- scoped to the application lifecycle
-- `@ApplicationContext` -- the application `Context`
-- `@Inject` -- constructor injection
-- `@Named` -- qualifier for specific instances (e.g., `"ICONS_DB"`)
+- `@LauncherAppSingleton` — 作用域为应用生命周期
+- `@ApplicationContext` — 应用 `Context`
+- `@Inject` — 构造函数注入
+- `@Named` — 用于特定实例的限定符（例如 `"ICONS_DB"`）
 
-The DI graph is rooted at `LauncherAppComponent`, which provides singletons like
-`InvariantDeviceProfile`, `LauncherModel`, `IconCache`, and `ThemeManager`.
+DI 图根植于 `LauncherAppComponent`，它提供诸如 `InvariantDeviceProfile`、`LauncherModel`、`IconCache` 和 `ThemeManager` 等单例。
 
 ```mermaid
 graph TD
@@ -357,13 +329,11 @@ graph TD
 ```
 
 ---
+## 49.2 应用图标与网格
 
-## 49.2 App Icons and Grid
+### 49.2.1 ItemInfo 层级结构
 
-### 49.2.1 ItemInfo Hierarchy
-
-Every element on the launcher home screen -- app icons, shortcuts, widgets, folders --
-is represented by a subclass of `ItemInfo`:
+启动器主屏幕上的每个元素——应用图标、快捷方式、微件、文件夹——都由 `ItemInfo` 的子类表示：
 
 ```java
 // src/com/android/launcher3/model/data/ItemInfo.java
@@ -382,20 +352,20 @@ public class ItemInfo {
     public CharSequence title;
 ```
 
-The `itemType` field determines the concrete type:
+`itemType` 字段决定了具体类型：
 
-| Constant | Value | Meaning |
+| 常量 | 值 | 含义 |
 |---|---|---|
-| `ITEM_TYPE_APPLICATION` | 0 | App shortcut |
-| `ITEM_TYPE_FOLDER` | 2 | Folder container |
-| `ITEM_TYPE_APPWIDGET` | 4 | App widget |
-| `ITEM_TYPE_DEEP_SHORTCUT` | 6 | Pinned deep shortcut |
-| `ITEM_TYPE_TASK` | 7 | Task (recents) |
-| `ITEM_TYPE_QSB` | 8 | Quick search bar slot |
-| `ITEM_TYPE_APP_GROUP` | 10 | App pair for split screen (its `toString` label is still `"APP_PAIR"`) |
-| `ITEM_TYPE_FILE_SYSTEM_FILE` | 12 | Home screen file |
+| `ITEM_TYPE_APPLICATION` | 0 | 应用快捷方式 |
+| `ITEM_TYPE_FOLDER` | 2 | 文件夹容器 |
+| `ITEM_TYPE_APPWIDGET` | 4 | 应用微件 |
+| `ITEM_TYPE_DEEP_SHORTCUT` | 6 | 固定的深层快捷方式 |
+| `ITEM_TYPE_TASK` | 7 | 任务（最近应用） |
+| `ITEM_TYPE_QSB` | 8 | 快速搜索栏槽位 |
+| `ITEM_TYPE_APP_GROUP` | 10 | 用于分屏的应用对（其 `toString` 标签仍为 `"APP_PAIR"`） |
+| `ITEM_TYPE_FILE_SYSTEM_FILE` | 12 | 主屏幕文件 |
 
-The inheritance tree:
+继承树：
 
 ```mermaid
 classDiagram
@@ -459,7 +429,7 @@ classDiagram
     ItemInfoWithIcon <|-- PackageItemInfo
 ```
 
-The `container` field specifies where the item lives:
+`container` 字段指定了元素所在的位置：
 
 ```java
 // src/com/android/launcher3/LauncherSettings.java
@@ -468,10 +438,9 @@ public static final int CONTAINER_HOTSEAT = -101;
 public static final int CONTAINER_ALL_APPS = -104;
 ```
 
-### 49.2.2 CellLayout: The Grid Container
+### 49.2.2 CellLayout：网格容器
 
-`CellLayout` is the fundamental grid container. Every workspace page and the hotseat
-are `CellLayout` instances. It manages a grid of cells where items can be placed:
+`CellLayout` 是基本的网格容器。每个工作区页面和热座（hotseat）都是 `CellLayout` 实例。它管理着一个可放置元素的单元格网格：
 
 ```java
 // src/com/android/launcher3/CellLayout.java
@@ -483,7 +452,7 @@ public class CellLayout extends ViewGroup {
     protected int mCountY;
 ```
 
-Each `CellLayout` maintains a `GridOccupancy` that tracks which cells are occupied:
+每个 `CellLayout` 维护一个 `GridOccupancy`，用于跟踪哪些单元格已被占用：
 
 ```java
 // src/com/android/launcher3/util/GridOccupancy.java
@@ -493,7 +462,7 @@ public class GridOccupancy {
     int countY;
 ```
 
-Items are positioned using `CellLayoutLayoutParams`:
+元素通过 `CellLayoutLayoutParams` 进行定位：
 
 ```java
 // src/com/android/launcher3/celllayout/CellLayoutLayoutParams.java
@@ -506,13 +475,11 @@ public class CellLayoutLayoutParams extends MarginLayoutParams {
     public int tmpCellY;
 ```
 
-The `CellLayout` uses a child container called `ShortcutAndWidgetContainer` that
-performs the actual layout of children. This separation allows `CellLayout` to
-manage the grid logic while the container handles `ViewGroup` layout mechanics.
+`CellLayout` 使用一个名为 `ShortcutAndWidgetContainer` 的子容器来实际执行子元素的布局。这种分离使得 `CellLayout` 能够管理网格逻辑，而容器则负责处理 `ViewGroup` 的布局机制。
 
-### 49.2.3 Workspace: The Paging Container
+### 49.2.3 工作区（Workspace）：分页容器
 
-`Workspace` extends `PagedView` and holds multiple `CellLayout` pages:
+`Workspace` 继承自 `PagedView`，包含多个 `CellLayout` 页面：
 
 ```java
 // src/com/android/launcher3/Workspace.java
@@ -521,17 +488,16 @@ public class Workspace<T extends View & PageIndicator> extends PagedView<T>
         LauncherOverlayCallbacks, Insettable {
 ```
 
-The workspace supports:
+工作区支持：
+- 主屏幕页面之间的**水平翻页**
+- 页面间元素的**拖放**
+- 基于内容的**页面创建与删除**
+- 通过 `WallpaperOffsetInterpolator` 实现的**壁纸滚动**
+- **弹簧加载模式**（拖拽操作时页面缩小）
 
-- **Horizontal paging** between home screen pages
-- **Drag-and-drop** of items between pages
-- **Page creation and deletion** based on content
-- **Wallpaper scrolling** via `WallpaperOffsetInterpolator`
-- **Spring-loaded mode** where pages shrink during drag operations
+### 49.2.4 BubbleTextView：图标视图
 
-### 49.2.4 BubbleTextView: The Icon View
-
-`BubbleTextView` is the custom `TextView` subclass that renders app icons:
+`BubbleTextView` 是用于渲染应用图标的自定义 `TextView` 子类：
 
 ```java
 // src/com/android/launcher3/BubbleTextView.java
@@ -539,15 +505,13 @@ public class BubbleTextView extends TextView
         implements ItemInfoUpdateReceiver, DraggableView, Poppable {
 ```
 
-It renders both the icon (as a compound drawable on top) and the label text below.
-Key features include:
+它同时渲染上方的图标（作为复合可绘制对象）和下方的标签文本。主要特性包括：
+- **通知圆点**——当应用有通知时通过 `DotRenderer` 渲染
+- **下载进度**——安装期间显示的覆盖进度环
+- **主题化图标**——当 Material You 主题激活时渲染单色图标
+- **正在运行的应用状态**——任务栏图标上显示正在运行的应用的视觉指示
 
-- **Notification dots** -- rendered via `DotRenderer` when the app has notifications
-- **Download progress** -- overlay progress ring during installation
-- **Themed icons** -- monochrome icon rendering when Material You theming is active
-- **Running app state** -- visual indicator on taskbar icons for running apps
-
-The view supports multiple display contexts via constants:
+视图通过常量支持多种显示上下文：
 
 ```java
 // src/com/android/launcher3/BubbleTextView.java
@@ -559,27 +523,25 @@ public static final int DISPLAY_SEARCH_RESULT = 6;
 public static final int DISPLAY_SEARCH_RESULT_SMALL = 7;
 ```
 
-### 49.2.5 Hotseat: The Bottom Row
+### 49.2.5 热座（Hotseat）：底部行
 
-The `Hotseat` is a specialized `CellLayout` that represents the persistent bottom row:
+`Hotseat` 是一个专用的 `CellLayout`，表示持久性的底部行：
 
 ```java
 // src/com/android/launcher3/Hotseat.java
 public class Hotseat extends CellLayout implements Insettable {
 ```
 
-It differs from workspace `CellLayout` instances in that:
+它与工作区的 `CellLayout` 实例不同之处在于：
+- 使用单行网格（`mCountY = 1`）
+- 元素不与特定屏幕 ID 关联
+- 参与预测（建议的应用会出现在此处）
 
-- It uses a single-row grid (`mCountY = 1`)
-- Items are not associated with a specific screen ID
-- It participates in predictions (suggested apps appear here)
+### 49.2.6 DeviceProfile 与网格配置
 
-### 49.2.6 DeviceProfile and Grid Configuration
+Launcher3 通过两层系统来适应不同的屏幕尺寸：
 
-Launcher3 adapts its grid to different screen sizes through a two-tier system:
-
-**InvariantDeviceProfile (IDP)** is the device-independent specification loaded from
-`res/xml/device_profiles.xml`:
+**InvariantDeviceProfile（IDP）** 是从 `res/xml/device_profiles.xml` 加载的设备无关规格：
 
 ```xml
 <!-- res/xml/device_profiles.xml -->
@@ -596,13 +558,9 @@ Launcher3 adapts its grid to different screen sizes through a two-tier system:
     launcher:deviceCategory="phone" >
 ```
 
-The IDP supports multiple grid sizes (`3_by_3`, `4_by_4`, `5_by_5`, `6_by_5`)
-plus a `fixed_landscape_mode` profile. Each grid definition includes display
-options that specify icon sizes, text sizes, and border spacing for different
-screen dimensions.
+IDP 支持多种网格尺寸（`3_by_3`、`4_by_4`、`5_by_5`、`6_by_5`），外加一个 `fixed_landscape_mode` 配置文件。每个网格定义包含显示选项，这些选项针对不同屏幕尺寸指定了图标大小、文本大小和边框间距。
 
-**DeviceProfile** is the runtime profile computed for the current display
-configuration. It incorporates responsive specifications:
+**DeviceProfile** 是针对当前显示配置计算出的运行时配置文件。它整合了响应式规格：
 
 ```java
 // src/com/android/launcher3/DeviceProfile.java
@@ -614,7 +572,7 @@ public class DeviceProfile {
     private final boolean mIsResponsiveGrid;
 ```
 
-The device profile delegates layout calculations to sub-profiles:
+设备配置文件将布局计算委托给子配置文件：
 
 ```mermaid
 graph TD
@@ -628,7 +586,7 @@ graph TD
     DP --> BSP[BottomSheetProfile]
 ```
 
-The device type classification determines layout behavior:
+设备类型分类决定了布局行为：
 
 ```java
 // src/com/android/launcher3/InvariantDeviceProfile.java
@@ -638,13 +596,11 @@ public static final int TYPE_TABLET = 2;
 public static final int TYPE_DESKTOP = 3;
 ```
 
-### 49.2.7 Icon Loading and Caching
+### 49.2.7 图标加载与缓存
 
-The `IconCache` is responsible for loading and caching app icons. Icons are loaded
-asynchronously on a background thread and cached in a SQLite database
-(`app_icons.db` by default).
+`IconCache` 负责加载和缓存应用图标。图标在后台线程异步加载，并默认缓存在 SQLite 数据库（`app_icons.db`）中。
 
-The icon loading pipeline:
+图标加载管线：
 
 ```mermaid
 sequenceDiagram
@@ -667,14 +623,11 @@ sequenceDiagram
     end
 ```
 
-The `LauncherIconProvider` handles icon loading with theme support. When themed
-icons are enabled, it attempts to load a monochrome icon variant and applies
-the user's wallpaper-based color palette.
+`LauncherIconProvider` 负责处理带主题支持的图标加载。当主题化图标启用时，它会尝试加载单色图标变体，并应用基于用户壁纸的调色板。
 
-### 49.2.8 Responsive Grid System
+### 49.2.8 响应式网格系统
 
-The responsive grid system in `src/com/android/launcher3/responsive/` dynamically
-adjusts cell sizes and spacing based on available screen space:
+`src/com/android/launcher3/responsive/` 中的响应式网格系统会根据可用屏幕空间动态调整单元格大小和间距：
 
 ```
 responsive/
@@ -687,18 +640,12 @@ responsive/
   ResponsiveSpecsParser.kt       # XML parser for spec files
 ```
 
-Responsive specs are defined in XML resource files (e.g., `spec_col_count_3_row.xml`,
-`spec_handheld_all_apps_3_row.xml`) and the system selects the appropriate spec
-based on available dimensions at runtime.
+响应式规格定义在 XML 资源文件中（例如 `spec_col_count_3_row.xml`、`spec_handheld_all_apps_3_row.xml`），系统会根据运行时可用维度选择合适的规格。
+## 49.3 小部件系统
 
----
+### 49.3.1 小部件架构概述
 
-## 49.3 Widget System
-
-### 49.3.1 Widget Architecture Overview
-
-Launcher3's widget system bridges the Android `AppWidgetManager` framework with the
-launcher's own view hierarchy. The key classes form a layered architecture:
+Launcher3 的小部件系统将 Android 的 `AppWidgetManager` 框架与启动器自身的视图层次结构（view hierarchy）桥接起来。关键类形成了分层架构：
 
 ```mermaid
 graph TD
@@ -737,8 +684,7 @@ graph TD
 
 ### 49.3.2 LauncherWidgetHolder
 
-`LauncherWidgetHolder` wraps `AppWidgetHost` to allow widget operations from
-background threads:
+`LauncherWidgetHolder` 封装了 `AppWidgetHost`，以便从后台线程执行小部件操作：
 
 ```java
 // src/com/android/launcher3/widget/LauncherWidgetHolder.java
@@ -755,14 +701,11 @@ public class LauncherWidgetHolder {
     @NonNull protected final SparseArray<LauncherAppWidgetHostView> mViews;
 ```
 
-The holder tracks activity lifecycle flags to determine when to listen for updates.
-Widget views only receive remote view updates when all `FLAGS_SHOULD_LISTEN` are set
-(the activity is in NORMAL state, started, and resumed).
+该 holder 跟踪 Activity 生命周期标志，以决定何时监听更新。仅当所有 `FLAGS_SHOULD_LISTEN` 都被设置（即 Activity 处于 NORMAL 状态、已启动且已恢复）时，小部件视图才会接收远程视图更新。
 
 ### 49.3.3 LauncherAppWidgetHost
 
-`LauncherAppWidgetHost` extends `ListenableAppWidgetHost` and creates
-`LauncherAppWidgetHostView` instances:
+`LauncherAppWidgetHost` 继承自 `ListenableAppWidgetHost`，并创建 `LauncherAppWidgetHostView` 实例：
 
 ```java
 // src/com/android/launcher3/widget/LauncherAppWidgetHost.java
@@ -778,12 +721,11 @@ class LauncherAppWidgetHost extends ListenableAppWidgetHost {
     }
 ```
 
-Note the view recycling mechanism: when a widget is reconfigured, the existing view
-is passed to `recycleViewForNextCreation()` to avoid recreating the host view.
+注意视图复用机制：当小部件被重新配置时，现有视图被传递给 `recycleViewForNextCreation()`，以避免重新创建宿主视图。
 
-### 49.3.4 Widget Data: LauncherAppWidgetInfo
+### 49.3.4 小部件数据：LauncherAppWidgetInfo
 
-Widgets are represented in the model by `LauncherAppWidgetInfo`:
+小部件在模型中由 `LauncherAppWidgetInfo` 表示：
 
 ```java
 // src/com/android/launcher3/model/data/LauncherAppWidgetInfo.java
@@ -794,16 +736,16 @@ public class LauncherAppWidgetInfo extends ItemInfo {
     public int installProgress;
 ```
 
-The `restoreStatus` field tracks the restore lifecycle:
+`restoreStatus` 字段跟踪恢复生命周期：
 
-- `FLAG_ID_NOT_VALID` -- widget ID needs allocation
-- `FLAG_PROVIDER_NOT_READY` -- provider not yet installed
-- `FLAG_UI_NOT_READY` -- view not yet inflated
-- `RESTORE_COMPLETED` -- fully restored
+- `FLAG_ID_NOT_VALID` —— 需要分配小部件 ID
+- `FLAG_PROVIDER_NOT_READY` —— 提供程序尚未安装
+- `FLAG_UI_NOT_READY` —— 视图尚未膨胀
+- `RESTORE_COMPLETED` —— 完全恢复
 
-### 49.3.5 Widget Pinning Flow
+### 49.3.5 小部件固定流程
 
-When a user adds a widget from the widget picker, this flow executes:
+当用户从小部件选择器中添加小部件时，会执行以下流程：
 
 ```mermaid
 sequenceDiagram
@@ -835,12 +777,9 @@ sequenceDiagram
     L->>WS: Add LauncherAppWidgetHostView
 ```
 
-### 49.3.6 Widget Picker: WidgetPickerActivity (Compose)
+### 49.3.6 小部件选择器：WidgetPickerActivity（Compose）
 
-The widget picker is no longer a `RecyclerView`-backed bottom sheet. The
-`WidgetsFullSheet` / `WidgetsListAdapter` / `WidgetCell` trio was removed and
-replaced by a standalone, Jetpack Compose activity. The host is
-`WidgetPickerActivity`:
+小部件选择器不再是基于 `RecyclerView` 的底部弹窗。`WidgetsFullSheet` / `WidgetsListAdapter` / `WidgetCell` 这三位一体的组合已被移除，取而代之的是一个独立的 Jetpack Compose Activity。其宿主是 `WidgetPickerActivity`：
 
 ```kotlin
 // src/com/android/launcher3/widgetpicker/WidgetPickerActivity.kt
@@ -848,9 +787,7 @@ open class WidgetPickerActivity :
     BaseActivity(), OnBackPressedDispatcherOwner, OnBackAnimationCallback, LifecycleOwner {
 ```
 
-`WidgetPickerActivity` inflates a `SimpleDragLayer` to host drags, then hands the
-actual content to `WidgetPickerComposeWrapper`. The wrapper is an interface with
-implementation `WidgetPickerComposeWrapperImpl`:
+`WidgetPickerActivity` 膨胀一个 `SimpleDragLayer` 来承载拖拽，然后将实际内容交给 `WidgetPickerComposeWrapper`。该包装器是一个接口，其实现为 `WidgetPickerComposeWrapperImpl`：
 
 ```kotlin
 // src/com/android/launcher3/widgetpicker/WidgetPickerComposeWrapper.kt
@@ -861,72 +798,42 @@ interface WidgetPickerComposeWrapper {
 }
 ```
 
-The implementation adds a `ComposeView`, calls `setContent { }`, builds a
-`WidgetPickerComponent` Dagger subgraph, and wires up the repositories that feed
-the catalog (`WidgetsRepository`, `WidgetUsersRepository`,
-`WidgetAppIconsRepository`). On the Quickstep side,
-`QuickstepWidgetPickerActivity`
-(`quickstep/src/com/android/launcher3/QuickstepWidgetPickerActivity.kt`) extends
-`WidgetPickerActivity` to host the picker on additional surfaces (for example a
-lock-screen widget picker), adding wallpaper blur, zoom, and gesture-blocking on
-top of the same Compose content.
+该实现添加了一个 `ComposeView`，调用 `setContent { }`，构建一个 `WidgetPickerComponent` Dagger 子图，并连接提供目录数据的仓库（`WidgetsRepository`、`WidgetUsersRepository`、`WidgetAppIconsRepository`）。在 Quickstep 侧，`QuickstepWidgetPickerActivity`（`quickstep/src/com/android/launcher3/QuickstepWidgetPickerActivity.kt`）继承自 `WidgetPickerActivity`，用于在其他界面（例如锁屏小部件选择器）上托管选择器，并在相同的 Compose 内容之上添加壁纸模糊、缩放和手势拦截功能。
 
-The composable catalogs live in the `modules/widgetpicker/` module, each driven by
-a ViewModel:
+可组合的目录位于 `modules/widgetpicker/` 模块中，每个目录由一个 ViewModel 驱动：
 
-| Surface | Composable | ViewModel |
+| 界面 | Composable | ViewModel |
 |---|---|---|
-| All widgets (landing + search) | `FullWidgetsCatalog` | `FullWidgetsCatalogViewModel` |
-| Single-app widgets | `SingleAppWidgetsCatalog` | `SingleAppWidgetsCatalogViewModel` |
-| Pin-widget request | `PinAppWidgetCatalog` | `PinAppWidgetCatalogViewModel` |
+| 所有小部件（首页 + 搜索） | `FullWidgetsCatalog` | `FullWidgetsCatalogViewModel` |
+| 单个应用的小部件 | `SingleAppWidgetsCatalog` | `SingleAppWidgetsCatalogViewModel` |
+| 固定小部件请求 | `PinAppWidgetCatalog` | `PinAppWidgetCatalogViewModel` |
 
-The full catalog further splits into a `LandingScreen` (featured widgets, with
-single- and two-pane variants for large screens) and a `SearchScreen`, each with
-its own ViewModel under
-`modules/widgetpicker/src/com/android/launcher3/widgetpicker/ui/fullcatalog/screens/`.
+完整目录进一步划分为 `LandingScreen`（推荐小部件，针对大屏幕有单窗格和双窗格变体）和 `SearchScreen`，每个屏幕都有自己的 ViewModel，位于 `modules/widgetpicker/src/com/android/launcher3/widgetpicker/ui/fullcatalog/screens/` 下。
 
-### 49.3.7 Widget Preview Rendering and Drag-Out
+### 49.3.7 小部件预览渲染与拖出
 
-There is no `WidgetCell` view and no `DatabaseWidgetPreviewLoader` in the picker
-UI anymore. A widget tile is now the `WidgetPreview` composable
-(`modules/widgetpicker/src/com/android/launcher3/widgetpicker/ui/components/WidgetPreview.kt`),
-laid out by `WidgetsGrid.kt`; the preview bitmap is supplied through the
-repositories rather than fetched by a dedicated loader class. The data the grid
-renders comes from `WidgetPickerData`, exposed by `WidgetPickerDataProvider`:
+选择器 UI 中不再有 `WidgetCell` 视图和 `DatabaseWidgetPreviewLoader`。小部件图块现在是 `WidgetPreview` 可组合项（`modules/widgetpicker/src/com/android/launcher3/widgetpicker/ui/components/WidgetPreview.kt`），由 `WidgetsGrid.kt` 布局；预览位图通过仓库提供，而非由专门的加载器类获取。网格渲染的数据来自 `WidgetPickerData`，由 `WidgetPickerDataProvider` 暴露：
 
 ```kotlin
 // src/com/android/launcher3/widget/picker/model/WidgetPickerDataProvider.kt
 // holds a WidgetPickerData, whose allWidgets is a List<WidgetsListBaseEntry>
 ```
 
-Drag-out still ends in the same model-side machinery as before. In the composable,
-a long-press is detected by `detectDragGesturesAfterLongPress`, whose `onDragStart`
-reports a `WidgetInteractionInfo.WidgetDragInfo` through the
-`WidgetPickerEventListeners` interface
-(`modules/widgetpicker/src/com/android/launcher3/widgetpicker/ui/WidgetPickerEventListeners.kt`).
-`WidgetPickerComposeWrapperImpl` turns that into a `WidgetPickerDragItemListener`
-(`src/com/android/launcher3/widgetpicker/listeners/WidgetPickerDragItemListener.kt`),
-a `BaseItemDragListener` that converts the picked widget into a
-`PendingAddWidgetInfo` and, once the launcher resumes, starts the drag through the
-unchanged `PendingItemDragHelper`.
+拖出操作最终仍然使用与之前相同的模型侧机制。在 Compose 中，长按由 `detectDragGesturesAfterLongPress` 检测，其 `onDragStart` 通过 `WidgetPickerEventListeners` 接口（`modules/widgetpicker/src/com/android/launcher3/widgetpicker/ui/WidgetPickerEventListeners.kt`）报告一个 `WidgetInteractionInfo.WidgetDragInfo`。`WidgetPickerComposeWrapperImpl` 将该信息转换为 `WidgetPickerDragItemListener`（`src/com/android/launcher3/widgetpicker/listeners/WidgetPickerDragItemListener.kt`），这是一个 `BaseItemDragListener`，它将选中的小部件转换为 `PendingAddWidgetInfo`，并在启动器恢复后通过未更改的 `PendingItemDragHelper` 启动拖拽。
 
-### 49.3.8 Widget Resize
+### 49.3.8 小部件调整大小
 
-Placed widgets can be resized via `AppWidgetResizeFrame` (now a Kotlin file):
+放置后的小部件可以通过 `AppWidgetResizeFrame`（现在是 Kotlin 文件）调整大小：
 
 ```
 src/com/android/launcher3/AppWidgetResizeFrame.kt
 ```
 
-The resize frame draws handles on the widget edges and updates the cell span
-as the user drags. Minimum span constraints (`minSpanX`, `minSpanY`) and maximum
-span constraints (from `AppWidgetProviderInfo.minResizeWidth/Height`) are enforced.
+调整大小的框架会在小部件边缘绘制手柄，并在用户拖拽时更新单元格跨度。强制实施最小跨度约束（`minSpanX`、`minSpanY`）和最大跨度约束（来自 `AppWidgetProviderInfo.minResizeWidth/Height`）。
 
-### 49.3.9 Widget Visibility Tracking
+### 49.3.9 小部件可见性跟踪
 
-`WidgetVisibilityTracker` monitors which widgets are currently visible on screen
-and notifies the `AppWidgetHost` accordingly, allowing the system to optimize
-resource usage for off-screen widgets:
+`WidgetVisibilityTracker` 监控当前屏幕上可见的小部件，并相应通知 `AppWidgetHost`，从而使系统能够优化屏幕外小部件的资源使用：
 
 ```java
 // src/com/android/launcher3/widget/WidgetVisibilityTracker.kt
@@ -934,15 +841,11 @@ resource usage for off-screen widgets:
 mWidgetVisibilityTracker = new WidgetVisibilityTracker(
     this, mAppWidgetHolder, mWorkspace, mStateManager);
 ```
+## 49.4 拖放（Drag and Drop）
 
----
+### 49.4.1 拖放架构（Drag-and-Drop Architecture）
 
-## 49.4 Drag and Drop
-
-### 49.4.1 Drag-and-Drop Architecture
-
-The drag-and-drop system is one of the most complex subsystems in Launcher3, involving
-multiple coordinating classes:
+拖放系统是 Launcher3 中最复杂的子系统之一，涉及多个协调类：
 
 ```mermaid
 graph TD
@@ -989,9 +892,9 @@ graph TD
     SLDC -->|timer| WS
 ```
 
-### 49.4.2 DragController
+### 49.4.2 拖放控制器（DragController）
 
-`DragController` is the abstract base that manages the drag lifecycle:
+`DragController` 是管理拖放生命周期的抽象基类：
 
 ```java
 // src/com/android/launcher3/dragndrop/DragController.java
@@ -1013,17 +916,16 @@ public abstract class DragController<T extends ActivityContext>
     protected DropTarget mLastDropTarget;
 ```
 
-The drag lifecycle:
+拖放生命周期：
 
-1. **Pre-drag** -- A long press is detected; the controller enters pre-drag mode
-2. **Drag start** -- If the user moves beyond the threshold, `DragView` is created
-3. **Drag move** -- Touch events update `DragView` position and find drop targets
-4. **Drop** -- The item is released; the appropriate `DropTarget` receives it
+1. **预拖放（Pre-drag）** —— 检测到长按；控制器进入预拖放模式
+2. **拖放开始（Drag start）** —— 如果用户移动超过阈值，则创建 `DragView`
+3. **拖放移动（Drag move）** —— 触摸事件更新 `DragView` 位置并查找放置目标（drop targets）
+4. **释放（Drop）** —— 项目被释放；由相应的 `DropTarget` 接收
 
-### 49.4.3 DragLayer
+### 49.4.3 拖放层（DragLayer）
 
-`DragLayer` is a custom `ViewGroup` that sits at the root of the launcher's
-view hierarchy and intercepts all touch events during a drag:
+`DragLayer` 是一个自定义的 `ViewGroup`，位于启动器（launcher）视图层次结构的根节点，在拖放期间拦截所有触摸事件：
 
 ```java
 // src/com/android/launcher3/dragndrop/DragLayer.java
@@ -1034,16 +936,16 @@ public class DragLayer extends BaseDragLayer<Launcher>
     public static final int ALPHA_INDEX_LOADER = 1;
 ```
 
-It coordinates:
+它协调以下功能：
 
-- Rendering the `DragView` above all other content
-- Forwarding touch events to the `DragController`
-- Playing drop animations
-- Managing folder open/close overlay animations
+- 在所有其他内容之上渲染 `DragView`
+- 将触摸事件转发给 `DragController`
+- 播放释放动画（drop animations）
+- 管理文件夹打开/关闭覆盖动画
 
-### 49.4.4 DragView
+### 49.4.4 拖放视图（DragView）
 
-`DragView` is the floating view that follows the user's finger during a drag:
+`DragView` 是在拖放期间跟随用户手指的浮动视图：
 
 ```java
 // src/com/android/launcher3/dragndrop/DragView.java
@@ -1063,19 +965,18 @@ public abstract class DragView<T extends Context & ActivityContext>
     protected final float mScaleOnDrop;
 ```
 
-The `DragView` uses spring animations for a natural feel:
+`DragView` 使用弹簧动画（spring animations）实现自然手感：
 
 ```java
 // Uses SpringAnimation from AndroidX dynamic animation
 private SpringAnimation mSpring;
 ```
 
-The `mRegistrationX/Y` values represent the offset from the touch point to the
-drag view's origin, ensuring the view follows the finger naturally.
+`mRegistrationX/Y` 值表示触摸点到拖放视图原点的偏移量，确保视图自然地跟随手指。
 
-### 49.4.5 Drop Targets
+### 49.4.5 放置目标（Drop Targets）
 
-The `DropTarget` interface defines how views accept drops:
+`DropTarget` 接口定义了视图如何接收释放（drop）操作：
 
 ```java
 // src/com/android/launcher3/DropTarget.java
@@ -1087,18 +988,17 @@ public interface DropTarget {
     void onDragExit(DragObject dragObject);
 ```
 
-The main drop targets are:
+主要的放置目标包括：
 
-- **`Workspace`** -- accepts icons, shortcuts, widgets on workspace pages
-- **`Hotseat`** -- accepts icons in the bottom dock
-- **`Folder`** -- accepts icons when dragged over a folder
-- **`DeleteDropTarget`** -- removes items from the home screen
-- **`SecondaryDropTarget`** -- provides "Uninstall" or "App info" actions
+- **`Workspace`** —— 接受工作区页面上的图标、快捷方式、小部件
+- **`Hotseat`** —— 接受底部 dock 中的图标
+- **`Folder`** —— 当图标拖放至文件夹上时接受
+- **`DeleteDropTarget`** —— 从主屏幕移除项目
+- **`SecondaryDropTarget`** —— 提供「卸载」或「应用信息」操作
 
-### 49.4.6 SpringLoadedDragController
+### 49.4.6 弹簧加载拖放控制器（SpringLoadedDragController）
 
-When the user drags an item and hovers over a workspace page, the
-`SpringLoadedDragController` manages page switching with a delay:
+当用户拖放一个项目并悬停在工作区页面上时，`SpringLoadedDragController` 通过延迟管理页面切换：
 
 ```kotlin
 // src/com/android/launcher3/dragndrop/SpringLoadedDragController.kt
@@ -1138,23 +1038,19 @@ class SpringLoadedDragController(private val launcher: Launcher) : OnAlarmListen
 }
 ```
 
-The 500ms hover delay before page switching is a deliberate UX choice to prevent
-accidental page navigation during drag operations.
+页面切换前 500ms 的悬停延迟是经过精心设计的用户体验（UX）决策，目的是防止在拖放操作期间意外切换页面。
 
-### 49.4.7 System Drag Support
+### 49.4.7 系统拖放支持（System Drag Support）
 
-Launcher3 also supports Android's system drag-and-drop API for cross-app drag:
+Launcher3 还支持 Android 的系统拖放 API，用于跨应用拖放：
 
 ```kotlin
 // src/com/android/launcher3/dragndrop/SystemDragController.kt
 ```
 
-`SystemDragController` handles drag events that originate from outside the launcher
-(e.g., dragging a file from another app onto the home screen). It creates
-`SystemDragItemInfo` to represent the dragged content and routes it through
-the standard drop target mechanism.
+`SystemDragController` 处理从启动器外部发起的拖放事件（例如，将另一个应用中的文件拖放到主屏幕）。它会创建 `SystemDragItemInfo` 来表示拖放的内容，并将其路由到标准的放置目标机制。
 
-### 49.4.8 The Complete Drag Flow
+### 49.4.8 完整的拖放流程
 
 ```mermaid
 sequenceDiagram
@@ -1190,41 +1086,32 @@ sequenceDiagram
     LDC->>DV: animateDrop()
 ```
 
-### 49.4.9 Reorder Preview Animation
+### 49.4.9 重排预览动画（Reorder Preview Animation）
 
-During drag, when items need to shift to make room, `CellLayout` shows reorder
-preview animations:
+在拖放过程中，当需要移动项目腾出空间时，`CellLayout` 会显示重排预览动画：
 
 ```java
 // src/com/android/launcher3/celllayout/ReorderPreviewAnimation.java
 // src/com/android/launcher3/celllayout/ReorderAlgorithm.java
 ```
 
-The reorder algorithm computes item configurations that minimize displacement
-while fitting the dragged item, and `ReorderPreviewAnimation` smoothly
-translates items to their new positions.
+重排算法计算项目配置，在容纳拖放项目的同时最小化位移，而 `ReorderPreviewAnimation` 则平滑地将项目移动到新位置。
 
 ---
+## 49.5 最近任务（Recents）集成
 
-## 49.5 Recents Integration
+### 49.5.1 启动器作为最近任务提供者（Launcher as Recents Provider）
 
-### 49.5.1 Launcher as Recents Provider
-
-In modern Android (since Android 10), Launcher3 serves as both the home screen
-and the recent-apps provider when the Quickstep module is included. The class
-`QuickstepLauncher` extends `Launcher` to add recents functionality:
+在现代化 Android（自 Android 10 起），当包含 Quickstep 模块时，Launcher3 既充当主屏幕，也充当最近应用提供者（Recents Provider）。类 `QuickstepLauncher` 扩展了 `Launcher` 以添加最近任务功能：
 
 ```java
 // quickstep/src/com/android/launcher3/uioverrides/QuickstepLauncher.java
 public class QuickstepLauncher extends Launcher {
 ```
 
-This integration is controlled by the system property and Quickstep's
-`TouchInteractionService`, which intercepts gesture-navigation events and
-routes them to either the launcher (for going home or showing recents) or
-the foreground app.
+此集成由系统属性和 Quickstep 的 `TouchInteractionService` 控制，该服务拦截手势导航事件，并将其路由到启动器（用于返回主页或显示最近任务）或前台应用。
 
-### 49.5.2 Architecture Overview
+### 49.5.2 架构概览（Architecture Overview）
 
 ```mermaid
 graph TD
@@ -1261,7 +1148,7 @@ graph TD
 
 ### 49.5.3 OverviewCommandHelper
 
-`OverviewCommandHelper` manages atomic commands for showing/hiding the recents view:
+`OverviewCommandHelper` 管理用于显示/隐藏最近任务视图的原子命令：
 
 ```kotlin
 // quickstep/src/com/android/quickstep/OverviewCommandHelper.kt
@@ -1283,13 +1170,7 @@ constructor(
     private val commandQueue = ConcurrentLinkedDeque<CommandInfo>()
 ```
 
-In Android 17 the helper is a plain `@Inject` Dagger type rather than the
-assisted-injected one of earlier releases: instead of receiving a
-`TouchInteractionService` and `SystemUiProxy` directly it pulls a
-`Provider<TouchInteractionHandler>`, a `PerDisplayRepository<TaskAnimationManager>`,
-and a `DisplayRepository`, all of which are display-aware so a single helper
-can drive overview on whichever display the gesture happened. The command
-types are:
+在 Android 17 中，该助手是一个普通的 `@Inject` Dagger 类型，而不是早期版本中的辅助注入类型：它不再直接接收 `TouchInteractionService` 和 `SystemUiProxy`，而是获取一个 `Provider<TouchInteractionHandler>`、一个 `PerDisplayRepository<TaskAnimationManager>` 和一个 `DisplayRepository`，所有这些都支持按显示区分，因此单个助手可以驱动手势发生的任意显示器上的概览。命令类型包括：
 
 ```kotlin
 enum class CommandType {
@@ -1308,12 +1189,11 @@ enum class CommandType {
 }
 ```
 
-The standalone `SHOW_WITH_FOCUS` command was removed in 17; keyboard-focused
-overview is now reached through `TOGGLE_WITH_FOCUS`.
+独立的 `SHOW_WITH_FOCUS` 命令在 17 中被移除；现在通过 `TOGGLE_WITH_FOCUS` 进入键盘聚焦概览。
 
 ### 49.5.4 RecentsView
 
-`RecentsView` is a horizontally-scrolling container for recent task thumbnails:
+`RecentsView` 是一个用于显示最近任务缩略图的水平滚动容器：
 
 ```java
 // quickstep/src/com/android/quickstep/views/RecentsView.java
@@ -1322,25 +1202,19 @@ public abstract class RecentsView<ACTIVITY_TYPE extends StatefulActivity<STATE_T
         extends PagedView<PageIndicator> {
 ```
 
-Key features of `RecentsView`:
+`RecentsView` 的主要特性：
 
-- **Task cards** are `TaskView` instances showing app thumbnails
-- **Clear All** button to dismiss all recent tasks
-- **Split screen** initiation by dragging a task to the split placeholder
-- **Desktop task views** for windowed/desktop mode tasks
-- **Grid-only overview** mode where tasks are shown in a grid layout
+- **任务卡片**是 `TaskView` 实例，显示应用缩略图
+- **清除所有**按钮，用于关闭所有最近任务
+- **分屏**功能，通过将任务拖到分屏占位区域启动
+- **桌面任务视图**，用于窗口化/桌面模式的任务
+- **仅网格概览**模式，任务以网格布局显示
 
-In Android 17 `RecentsView` also holds a `DesktopRecentsTransitionController`
-(`quickstep/src/com/android/launcher3/desktop/DesktopRecentsTransitionController.kt`),
-injected through its `init` path. When a task card is moved into desktop windowing,
-`RecentsView` delegates to that controller's `moveToDesktop`, and when the
-display is an external connected display it calls `moveToExternalDisplay`; both
-run a `RemoteTransition` named `"RecentsToDesktop"` so the task animates from the
-overview grid into a freeform desktop window.
+在 Android 17 中，`RecentsView` 还持有一个 `DesktopRecentsTransitionController`（`quickstep/src/com/android/launcher3/desktop/DesktopRecentsTransitionController.kt`），通过其 `init` 路径注入。当任务卡片被移动到桌面窗口时，`RecentsView` 委托给该控制器的 `moveToDesktop`，当显示器是外部连接显示器时，它调用 `moveToExternalDisplay`；两者都运行一个名为 `"RecentsToDesktop"` 的 `RemoteTransition`，以便任务从概览网格动画化为自由形式的桌面窗口。
 
 ### 49.5.5 TaskView
 
-`TaskView` represents a single recent task:
+`TaskView` 表示单个最近任务：
 
 ```kotlin
 // quickstep/src/com/android/quickstep/views/TaskView.kt
@@ -1355,39 +1229,38 @@ constructor(
 ) : FrameLayout(context, attrs), ViewPool.Reusable {
 ```
 
-Each `TaskView` contains:
+每个 `TaskView` 包含：
 
-- A task thumbnail (rendered from a recent screenshot)
-- An icon chip showing the app icon
-- An overlay for running state indicators
-- Touch handling for launching, dismissing, and split-screen gestures
+- 任务缩略图（从最近的屏幕截图渲染）
+- 显示应用图标的图标芯片
+- 用于运行状态指示器的叠加层
+- 用于启动、关闭和分屏手势的触摸处理
 
-`GroupedTaskView` extends `TaskView` for split-screen task pairs, showing
-two thumbnails side by side.
+`GroupedTaskView` 扩展了 `TaskView`，用于分屏任务对，并排显示两个缩略图。
 
-### 49.5.6 Launcher State Transitions for Recents
+### 49.5.6 用于最近任务的启动器状态转换
 
-The `OVERVIEW` state is added by the Quickstep module:
+Quickstep 模块添加了 `OVERVIEW` 状态：
 
 ```java
 // quickstep/src/com/android/launcher3/uioverrides/states/OverviewState.java
 public class OverviewState extends LauncherState {
 ```
 
-The `RecentsViewStateController` handles animation between states:
+`RecentsViewStateController` 处理状态之间的动画：
 
 ```kotlin
 // quickstep/src/com/android/launcher3/uioverrides/RecentsViewStateController.kt
 ```
 
-Transitions between `NORMAL` and `OVERVIEW` involve:
+`NORMAL` 和 `OVERVIEW` 之间的转换包括：
 
-1. Scaling the workspace down
-2. Fading in the recents view
-3. Showing/hiding overview action buttons
-4. Adjusting the taskbar state
+1. 缩放工作区
+2. 淡入最近任务视图
+3. 显示/隐藏概览操作按钮
+4. 调整任务栏状态
 
-### 49.5.7 Gesture Navigation Flow
+### 49.5.7 手势导航流程（Gesture Navigation Flow）
 
 ```mermaid
 sequenceDiagram
@@ -1416,14 +1289,9 @@ sequenceDiagram
     end
 ```
 
-### 49.5.8 Windowed Recents: RecentsWindowManager
+### 49.5.8 窗口化最近任务：RecentsWindowManager
 
-Historically overview was hosted by an `Activity` (`RecentsActivity` in the
-fallback case, or the `QuickstepLauncher` itself in the launcher case). With
-desktop windowing and connected displays, Android 17 introduces a way to host
-overview in a standalone *window* rather than an activity, so recents can live
-on a secondary display or float over a desktop without owning a task. The host
-is `RecentsWindowManager`:
+历史上，概览由一个 `Activity` 承载（回退情况下为 `RecentsActivity`，启动器情况下为 `QuickstepLauncher` 本身）。随着桌面窗口化和连接显示器的发展，Android 17 引入了一种在独立*窗口*中托管概览的方法，而不是在 Activity 中，因此最近任务可以位于辅助显示器上或浮动在桌面上方，而无需拥有自己的任务。宿主是 `RecentsWindowManager`：
 
 ```kotlin
 // quickstep/src/com/android/quickstep/window/RecentsWindowManager.kt
@@ -1450,13 +1318,7 @@ constructor(
     ComponentCallbacks {
 ```
 
-Instead of an `Activity`, `RecentsWindowManager` builds its own view tree with a
-`SurfaceControlViewHost` driven by a `WindowlessWindowManager`, owns a
-`StateManager<RecentsState, RecentsWindowManager>` (its own `HIDDEN`/visible
-state machine independent of `LauncherState`), and implements
-`RecentsViewContainer` so the very same `RecentsView`/`TaskView` machinery from
-section 49.5.4 renders inside it. Because it is a `ComponentCallbacks`, it reacts
-to its own configuration changes (orientation, screen size) per display.
+`RecentsWindowManager` 不是使用 `Activity`，而是使用由 `WindowlessWindowManager` 驱动的 `SurfaceControlViewHost` 构建自己的视图树，拥有自己的 `StateManager<RecentsState, RecentsWindowManager>`（独立的 `HIDDEN`/可见状态机，与 `LauncherState` 无关），并实现了 `RecentsViewContainer`，以便第 49.5.4 节中相同的 `RecentsView`/`TaskView` 机制在其中渲染。由于它是一个 `ComponentCallbacks`，它可以针对每个显示器响应自己的配置更改（方向、屏幕尺寸）。
 
 ```mermaid
 graph TD
@@ -1479,29 +1341,11 @@ graph TD
     RVC --> RV3
 ```
 
-Which host is used is gated by `RecentsWindowFlags`
-(`quickstep/src/com/android/quickstep/window/RecentsWindowFlags.kt`), whose
-`enableLauncherOverviewInWindow` and `enableFallbackOverviewInWindow`
-`DesktopExperienceFlag`s wrap the `enable_launcher_overview_in_window` and
-`enable_fallback_overview_in_window` aconfig flags. A per-display
-`RecentsWindowManager` is created and torn down by `RecentsWindowTracker`
-(`quickstep/src/com/android/quickstep/window/RecentsWindowTracker.kt`, a
-`ContextTracker`) in concert with the `DisplayModel`/`PerDisplayComponent`
-machinery described in section 49.6, so each display with system decorations can
-get its own overview window. The matching gesture handler is
-`RecentsWindowSwipeHandler`
-(`quickstep/src/com/android/quickstep/window/RecentsWindowSwipeHandler.java`),
-the window-hosted counterpart to `AbsSwipeUpHandler`.
+使用哪个宿主由 `RecentsWindowFlags`（`quickstep/src/com/android/quickstep/window/RecentsWindowFlags.kt`）控制，其 `enableLauncherOverviewInWindow` 和 `enableFallbackOverviewInWindow` `DesktopExperienceFlag` 包装了 `enable_launcher_overview_in_window` 和 `enable_fallback_overview_in_window` aconfig 标志。每个显示器的 `RecentsWindowManager` 由 `RecentsWindowTracker`（`quickstep/src/com/android/quickstep/window/RecentsWindowTracker.kt`，一个 `ContextTracker`）与第 49.6 节中描述的 `DisplayModel`/`PerDisplayComponent` 机制协同创建和销毁，因此每个具有系统装饰的显示器都可以获得自己的概览窗口。匹配的手势处理程序是 `RecentsWindowSwipeHandler`（`quickstep/src/com/android/quickstep/window/RecentsWindowSwipeHandler.java`），它是 `AbsSwipeUpHandler` 的窗口托管对应项。
 
-### 49.5.9 Desktop App-Launch Transitions
+### 49.5.9 桌面应用启动转换（Desktop App-Launch Transitions）
 
-When desktop windowing is active, launching an app from the home screen or
-taskbar should animate the new window into a freeform desktop position rather
-than full screen. Android 17 adds a dedicated transition package,
-`com.android.launcher3.desktop`. `DesktopAppLaunchTransitionManager`
-(`quickstep/src/com/android/launcher3/desktop/DesktopAppLaunchTransitionManager.kt`)
-registers a `RemoteTransition` with SystemUI for freeform task opens and for the
-window-limit "unminimize" case:
+当桌面窗口化处于活动状态时，从主屏幕或任务栏启动应用应动画化新窗口进入自由形式桌面位置，而不是全屏。Android 17 添加了一个专用的转换包 `com.android.launcher3.desktop`。`DesktopAppLaunchTransitionManager`（`quickstep/src/com/android/launcher3/desktop/DesktopAppLaunchTransitionManager.kt`）向 SystemUI 注册了一个 `RemoteTransition`，用于自由形式任务打开和窗口限制的"取消最小化"情况：
 
 ```kotlin
 // quickstep/src/com/android/launcher3/desktop/DesktopAppLaunchTransitionManager.kt
@@ -1516,49 +1360,25 @@ private fun shouldRegisterTransitions(): Boolean =
     DesktopModeStatus.canEnterDesktopMode(context)
 ```
 
-The actual animation is described by `DesktopAppLaunchTransition`
-(`quickstep/src/com/android/launcher3/desktop/DesktopAppLaunchTransition.kt`),
-whose `AppLaunchType` enum distinguishes a fresh `LAUNCH` from an `UNMINIMIZE`,
-and `DesktopAppLaunchAnimatorHelper`
-(`quickstep/src/com/android/launcher3/desktop/DesktopAppLaunchAnimatorHelper.kt`)
-builds the per-window animators. `QuickstepTransitionManager` wires this in: in
-its remote-transition path it checks `isDesktopAppLaunch(...)` and, when true,
-returns `createDesktopAppLaunchRemoteTransition(...)` so a home-screen icon tap
-in desktop mode plays the desktop launch animation. The whole path is gated by
-`DesktopModeStatus.canEnterDesktopMode()` and the
-`desktop_homescreen_icons_applaunch_transitions` flag, so on phones the classic
-full-screen launch animation is unchanged.
+实际动画由 `DesktopAppLaunchTransition`（`quickstep/src/com/android/launcher3/desktop/DesktopAppLaunchTransition.kt`）描述，其 `AppLaunchType` 枚举区分了新的 `LAUNCH` 和 `UNMINIMIZE`，而 `DesktopAppLaunchAnimatorHelper`（`quickstep/src/com/android/launcher3/desktop/DesktopAppLaunchAnimatorHelper.kt`）构建每个窗口的动画器。`QuickstepTransitionManager` 将其接入：在其远程转换路径中，它检查 `isDesktopAppLaunch(...)`，如果为真，则返回 `createDesktopAppLaunchRemoteTransition(...)`，以便在桌面模式下点击主屏幕图标时播放桌面启动动画。整个路径由 `DesktopModeStatus.canEnterDesktopMode()` 和 `desktop_homescreen_icons_applaunch_transitions` 标志控制，因此在手机上，经典的全屏启动动画保持不变。
+## 49.6 任务栏（Taskbar）
 
----
+### 49.6.1 任务栏架构
 
-## 49.6 Taskbar
-
-### 49.6.1 Taskbar Architecture
-
-The taskbar is a persistent navigation element on large screens (tablets,
-foldables, desktop mode). It exists as a separate window managed by
-`TaskbarActivityContext`:
+任务栏（Taskbar）是大屏幕设备（平板电脑、折叠屏设备、桌面模式）上的持久化导航元素。它作为由 `TaskbarActivityContext` 管理的独立窗口存在：
 
 ```java
 // quickstep/src/com/android/launcher3/taskbar/TaskbarActivityContext.java
 public class TaskbarActivityContext extends BaseTaskbarContext {
 ```
 
-On the primary display the taskbar window is of type `TYPE_NAVIGATION_BAR`,
-placing it at the same system UI level as the navigation bar; on a secondary
-(connected) display it uses `TYPE_NAVIGATION_BAR_PANEL` instead
-(`createAllWindowParams()` picks the type via `isPrimaryDisplay()`). It uses
-`FLAG_NOT_FOCUSABLE` to avoid stealing input focus from foreground apps.
+在主显示屏上，任务栏窗口类型为 `TYPE_NAVIGATION_BAR`，使其与导航栏处于同一系统UI层级；在副显示屏（已连接的显示屏）上则使用 `TYPE_NAVIGATION_BAR_PANEL`（`createAllWindowParams()` 通过 `isPrimaryDisplay()` 选择类型）。窗口使用 `FLAG_NOT_FOCUSABLE` 避免从前台应用抢夺输入焦点。
 
-There is one `TaskbarActivityContext` per display. In Android 17 the higher-level
-lifecycle (creating and destroying taskbars as displays come and go) is owned by
-the `TaskbarManager` interface and its `DisplayModel`-backed implementation;
-section 49.6.7 covers that per-display architecture.
+每个显示屏对应一个 `TaskbarActivityContext`。在 Android 17 中，更高级的生命周期（随着显示屏的添加和移除而创建和销毁任务栏）由 `TaskbarManager` 接口及其基于 `DisplayModel` 的实现所拥有；第 49.6.7 节将介绍这种按显示屏管理的架构。
 
-### 49.6.2 Taskbar Controller Architecture
+### 49.6.2 任务栏控制器架构
 
-The taskbar uses a complex controller architecture where each aspect is managed
-by a dedicated controller:
+任务栏采用复杂的控制器架构，每个方面由专门的控制器管理：
 
 ```mermaid
 graph TD
@@ -1575,18 +1395,17 @@ graph TD
     TC --> THTTC[TaskbarHoverToolTipController]
 ```
 
-Key controllers:
+关键控制器：
 
-- **`TaskbarStashController`** -- manages stashing/unstashing the taskbar
-- **`StashedHandleViewController`** -- manages the small handle shown when stashed
-- **`NavbarButtonsViewController`** -- manages the back/home/recents buttons
-- **`TaskbarDragController`** -- handles drag from taskbar to workspace
-- **`TaskbarInsetsController`** -- reports insets to the system
+- **`TaskbarStashController`** —— 管理任务栏的隐藏/显示
+- **`StashedHandleViewController`** —— 管理隐藏时显示的小把手
+- **`NavbarButtonsViewController`** —— 管理返回/主页/最近应用按钮
+- **`TaskbarDragController`** —— 处理从任务栏到工作区的拖拽操作
+- **`TaskbarInsetsController`** —— 向系统报告边距（Insets）
 
 ### 49.6.3 StashedHandleViewController
 
-When the taskbar is stashed (hidden), a small handle is displayed that can be
-swiped to reveal it:
+当任务栏被隐藏（stashed）时，会显示一个小把手（handle），可以通过滑动它来显示任务栏：
 
 ```java
 // quickstep/src/com/android/launcher3/taskbar/StashedHandleViewController.java
@@ -1602,68 +1421,57 @@ public class StashedHandleViewController
     private static final int NUM_ALPHA_CHANNELS = 6;
 ```
 
-The stashed handle has multiple alpha channels that control its visibility
-in different scenarios. The handle uses region sampling to adapt its color
-to the underlying content.
+隐藏状态下的把手具有多个透明度通道，在不同场景下控制其可见性。把手使用区域采样（region sampling）来使其颜色适应底层内容。
 
-### 49.6.4 Taskbar on Different Form Factors
+### 49.6.4 不同形态设备上的任务栏
 
-The taskbar adapts to different device types:
+任务栏会根据设备类型进行调整：
 
-| Form Factor | Behavior |
+| 形态 | 行为 |
 |---|---|
-| **Phone** | No taskbar; uses gesture nav bar |
-| **Tablet** | Persistent taskbar with app icons |
-| **Foldable** | Taskbar appears in unfolded state |
-| **Desktop mode** | Full-featured taskbar with overflow |
-| **Connected display** | Separate taskbar per display |
+| **手机** | 无任务栏；使用手势导航栏 |
+| **平板电脑** | 带有应用图标的持久化任务栏 |
+| **折叠屏设备** | 展开状态下显示任务栏 |
+| **桌面模式** | 功能完整的任务栏，支持溢出（overflow） |
+| **已连接显示屏** | 每个显示屏独立的任务栏 |
 
 `TaskbarDesktopModeController`
-(`quickstep/src/com/android/launcher3/taskbar/TaskbarDesktopModeController.kt`)
-handles desktop-specific behavior. It registers itself as a
-`DesktopVisibilityController.DesktopVisibilityListener` and exposes per-display
-queries that the rest of the taskbar reads:
+（`quickstep/src/com/android/launcher3/taskbar/TaskbarDesktopModeController.kt`）
+处理桌面特有的行为。它将自己注册为 `DesktopVisibilityController.DesktopVisibilityListener`，并暴露任务栏其他部分读取的按显示屏查询方法：
 
-- `isInDesktopMode(displayId)` and `isInDesktopModeAndNotInOverview(displayId)`,
-  delegating to the app-singleton `DesktopVisibilityController`
-  (`quickstep/src/com/android/launcher3/statehandlers/DesktopVisibilityController.kt`)
-- `shouldShowDesktopTasksInTaskbar(displayId)`, which decides whether running
-  desktop tasks appear in the taskbar (true in desktop mode or on a freeform
-  display)
-- `onTaskbarCornerRoundingUpdate(...)`, which animates the taskbar's corner
-  radius when an adjacent desktop window needs rounding
-- a `DisplayController` listener so it re-evaluates state when the display
-  configuration changes
+- `isInDesktopMode(displayId)` 和 `isInDesktopModeAndNotInOverview(displayId)`，
+  委托给应用单例 `DesktopVisibilityController`
+  （`quickstep/src/com/android/launcher3/statehandlers/DesktopVisibilityController.kt`）
+- `shouldShowDesktopTasksInTaskbar(displayId)`，决定是否在任务栏中显示正在运行的桌面任务（在桌面模式或自由形态显示屏上返回 true）
+- `onTaskbarCornerRoundingUpdate(...)`，当相邻桌面窗口需要圆角时，对任务栏的圆角半径进行动画处理
+- 作为一个 `DisplayController` 监听器，以便在显示配置发生变化时重新评估状态
 
-Note that the controller is constructed per `TaskbarActivityContext`, so each
-display's taskbar gets its own desktop-mode controller scoped to that display.
+注意，该控制器是每个 `TaskbarActivityContext` 构造的，因此每个显示屏的任务栏都拥有自己的、作用域限定于该显示屏的桌面模式控制器。
 
-### 49.6.5 Taskbar-Launcher Communication
+### 49.6.5 任务栏与启动器（Launcher）通信
 
-The taskbar communicates with the launcher through `LauncherTaskbarUIController`:
+任务栏通过 `LauncherTaskbarUIController` 与启动器通信：
 
 ```java
 // quickstep/src/com/android/launcher3/taskbar/LauncherTaskbarUIController.java
 ```
 
-This controller synchronizes:
+该控制器同步以下内容：
 
-- Icon state between taskbar and launcher
-- Stash state based on launcher state changes
-- Drag operations between taskbar and workspace
-- All-apps page progress for smooth transitions
+- 任务栏与启动器之间的图标状态
+- 基于启动器状态变化的隐藏/显示状态
+- 任务栏与工作区之间的拖拽操作
+- 所有应用（All-apps）页面的进度，以实现平滑过渡
 
-### 49.6.6 Taskbar Icon Population
+### 49.6.6 任务栏图标填充
 
-Taskbar icons are loaded from the same model as the hotseat. The
-`TaskbarInteractor` manages the data flow:
+任务栏图标从与热键（Hotseat）相同的模型中加载。`TaskbarInteractor` 管理数据流：
 
 ```kotlin
 // quickstep/src/com/android/launcher3/taskbar/TaskbarInteractor.kt
 ```
 
-Running app state is tracked and displayed as a dot indicator under running
-app icons, using `BubbleTextView.RunningAppState`:
+正在运行的应用状态会被追踪，并在运行中的应用图标下方以圆点指示器显示，使用 `BubbleTextView.RunningAppState`：
 
 ```java
 // src/com/android/launcher3/BubbleTextView.java
@@ -1674,15 +1482,10 @@ public enum RunningAppState {
 }
 ```
 
-### 49.6.7 Per-Display Taskbar
+### 49.6.7 按显示屏管理的任务栏
 
-On phones there is one taskbar (or none), but desktop windowing and connected
-displays mean a device can show several displays with system decorations at once,
-each needing its own taskbar. Android 17 makes the taskbar per-display by
-splitting the manager into an interface plus an implementation and giving the
-implementation a `DisplayModel`. `TaskbarManager`
-(`quickstep/src/com/android/launcher3/taskbar/TaskbarManager.kt`) is now an
-interface whose methods take a `displayId`, for example:
+在手机上，只有一个任务栏（或没有），但桌面窗口化和已连接显示屏意味着设备可以同时显示多个带有系统装饰的显示屏，每个都需要自己的任务栏。Android 17 将任务栏改为按显示屏管理，方法是将管理器拆分为一个接口加一个实现，并赋予实现一个 `DisplayModel`。`TaskbarManager`
+（`quickstep/src/com/android/launcher3/taskbar/TaskbarManager.kt`）现在是一个接口，其方法接受一个 `displayId`，例如：
 
 ```kotlin
 // quickstep/src/com/android/launcher3/taskbar/TaskbarManager.kt
@@ -1695,25 +1498,18 @@ interface TaskbarManager {
 }
 ```
 
-The concrete logic lives in `TaskbarManagerImpl`
-(`quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java`, reached
-through the `TaskbarManagerImplWrapper`), which owns a
-`DisplayModel<PerDisplayTaskbarResource>`:
+具体逻辑位于 `TaskbarManagerImpl`
+（`quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java`，通过 `TaskbarManagerImplWrapper` 访问），它持有一个 `DisplayModel<PerDisplayTaskbarResource>`：
 
 ```java
 // quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java
 private final DisplayModel<PerDisplayTaskbarResource> mResources;
 ```
 
-Each `PerDisplayTaskbarResource`
-(`quickstep/src/com/android/launcher3/taskbar/PerDisplayTaskbarResource.kt`)
-implements `DisplayModel.DisplayResource` and owns one display's
-`TaskbarActivityContext`, its root layout, window-manager view, and an
-`isExternalDisplay` flag. The `DisplayModel`
-(`quickstep/src/com/android/quickstep/DisplayModel.kt`) is the generic registry
-that creates a resource when a display gains system decorations
-(`onDisplayAddSystemDecorations`) and tears it down on
-`onDisplayRemoved`/`onDisplayRemoveSystemDecorations`:
+每个 `PerDisplayTaskbarResource`
+（`quickstep/src/com/android/launcher3/taskbar/PerDisplayTaskbarResource.kt`）
+实现 `DisplayModel.DisplayResource`，并拥有一个显示屏的 `TaskbarActivityContext`、其根布局、窗口管理器视图以及一个 `isExternalDisplay` 标志。`DisplayModel`
+（`quickstep/src/com/android/quickstep/DisplayModel.kt`）是通用注册表，在显示屏获得系统装饰时创建资源（`onDisplayAddSystemDecorations`），并在 `onDisplayRemoved`/`onDisplayRemoveSystemDecorations` 时销毁资源：
 
 ```kotlin
 // quickstep/src/com/android/quickstep/DisplayModel.kt
@@ -1728,13 +1524,8 @@ constructor(/* ... */) : DisplayDecorationListener, SafeCloseable {
 }
 ```
 
-This per-display model is shared infrastructure. The taskbar uses it for its
-`PerDisplayTaskbarResource`s, and as shown in section 49.5.8 the same kind of
-display tracking governs the per-display `RecentsWindowManager`. Dagger backs it
-with a `PerDisplayComponent`/`PerDisplaySingleton` scope
-(`quickstep/src/com/android/launcher3/dagger/PerDisplayComponent.kt`) so each
-display's controllers are injected into a subgraph scoped to that display and
-cleaned up via `PerDisplayCleanupTask` when the display goes away.
+这种按显示屏管理的模型是共享基础设施。任务栏用它来管理 `PerDisplayTaskbarResource`，正如第 49.5.8 节所示，相同类型的显示屏追踪也支配了按显示屏管理的 `RecentsWindowManager`。Dagger 通过 `PerDisplayComponent`/`PerDisplaySingleton` 作用域
+（`quickstep/src/com/android/launcher3/dagger/PerDisplayComponent.kt`）支持它，使得每个显示屏的控制器被注入到作用域于该显示屏的子图中，并在显示屏消失时通过 `PerDisplayCleanupTask` 清理。
 
 ```mermaid
 graph TD
@@ -1749,31 +1540,17 @@ graph TD
     TAC1 --> C1[TaskbarControllers]
 ```
 
-Whether a connected display gets its own taskbar at all is gated by
-`enable_taskbar_connected_displays`
-(`frameworks/base/core/java/android/window/flags/lse_desktop_experience.aconfig`,
-namespace `lse_desktop_experience`); when the flag is off, the per-display path
-above still runs but only the primary display's taskbar is created.
+已连接显示屏是否获得自己的任务栏，由 `enable_taskbar_connected_displays`
+（`frameworks/base/core/java/android/window/flags/lse_desktop_experience.aconfig`，命名空间 `lse_desktop_experience`）控制；当该标志关闭时，上述按显示屏的路径仍会运行，但只会创建主显示屏的任务栏。
 
-Two desktop-class taskbar features round this out. When more recent apps are
-open than fit on the taskbar, `TaskbarOverflowView`
-(`quickstep/src/com/android/launcher3/taskbar/TaskbarOverflowView.java`) draws an
-overflow item that collapses the surplus icons into one chip and expands them on
-tap, gated by `enable_taskbar_overflow` (same `lse_desktop_experience`
-namespace). The keyboard task switcher is `KeyboardQuickSwitchController`
-(`quickstep/src/com/android/launcher3/taskbar/KeyboardQuickSwitchController.java`,
-with its `KeyboardQuickSwitchView` and `KeyboardQuickSwitchViewController`), the
-Alt+Tab switcher that cycles through recent tasks. Its
-`enable_alt_tab_kqs_flatenning` flag (read through `TaskbarDesktopExperienceFlags`)
-flattens the switcher so the apps are shown in a single non-grouped list.
+另外两个桌面级任务栏功能完善了整体。当打开的最近应用数量超过任务栏显示容量时，`TaskbarOverflowView`
+（`quickstep/src/com/android/launcher3/taskbar/TaskbarOverflowView.java`）会绘制一个溢出项，将多余的图标折叠为一个“芯片”（chip），点击后展开显示。此功能由 `enable_taskbar_overflow`（同一 `lse_desktop_experience` 命名空间）控制。键盘任务切换器是 `KeyboardQuickSwitchController`
+（`quickstep/src/com/android/launcher3/taskbar/KeyboardQuickSwitchController.java`，含其 `KeyboardQuickSwitchView` 和 `KeyboardQuickSwitchViewController`），即 Alt+Tab 切换器，用于在最近任务之间循环。其标志 `enable_alt_tab_kqs_flatenning`（通过 `TaskbarDesktopExperienceFlags` 读取）会将切换器扁平化，使应用显示在单个非分组列表中。
+## 49.7 搜索集成
 
----
+### 49.7.1 搜索架构
 
-## 49.7 Search Integration
-
-### 49.7.1 Search Architecture
-
-The All Apps drawer includes an integrated search system with a pluggable architecture:
+All Apps 抽屉包含一个具有可插拔架构的集成搜索系统：
 
 ```mermaid
 graph TD
@@ -1808,7 +1585,7 @@ graph TD
 
 ### 49.7.2 AllAppsSearchBarController
 
-The search bar controller manages text input and search dispatching:
+搜索栏控制器管理文本输入和搜索分发：
 
 ```java
 // src/com/android/launcher3/allapps/search/AllAppsSearchBarController.java
@@ -1822,7 +1599,7 @@ public class AllAppsSearchBarController
     protected String mQuery;
 ```
 
-Initialization connects the controller to the search algorithm and UI:
+初始化将控制器连接到搜索算法和用户界面：
 
 ```java
 public final void initialize(
@@ -1840,9 +1617,9 @@ public final void initialize(
 }
 ```
 
-### 49.7.3 SearchAlgorithm Interface
+### 49.7.3 SearchAlgorithm 接口
 
-The `SearchAlgorithm` interface allows different search implementations:
+`SearchAlgorithm` 接口允许不同的搜索实现：
 
 ```java
 // src/com/android/launcher3/search/SearchAlgorithm.java
@@ -1854,7 +1631,7 @@ public interface SearchAlgorithm<T> {
 
 ### 49.7.4 DefaultAppSearchAlgorithm
 
-The built-in search performs case-insensitive title matching:
+内置搜索执行不区分大小写的标题匹配：
 
 ```java
 // src/com/android/launcher3/allapps/search/DefaultAppSearchAlgorithm.java
@@ -1875,54 +1652,46 @@ public class DefaultAppSearchAlgorithm implements SearchAlgorithm<AdapterItem> {
     }
 ```
 
-The search runs on the model thread to safely access `AllAppsList.data`, then
-delivers results back on the main thread. `StringMatcherUtility` provides the
-matching logic, supporting substring matching with word boundary awareness.
+搜索在模型线程上运行，以安全地访问 `AllAppsList.data`，然后将结果传回主线程。`StringMatcherUtility` 提供匹配逻辑，支持具有词边界感知的子字符串匹配。
 
-### 49.7.5 Search Transition
+### 49.7.5 搜索过渡
 
-When the user types a search query, `SearchTransitionController` animates
-the All Apps view from the alphabetical list to search results:
+当用户输入搜索查询时，`SearchTransitionController` 将 All Apps 视图从字母列表动画过渡到搜索结果：
 
 ```java
 // src/com/android/launcher3/allapps/SearchTransitionController.java
 ```
 
-The transition involves:
+该过渡涉及：
 
-1. Hiding the alphabetical fast scroller
-2. Switching the RecyclerView adapter to the search adapter
-3. Animating the tab indicator off-screen
-4. Adjusting the header height
+1. 隐藏字母快速滚动条
+2. 将 RecyclerView 适配器切换到搜索适配器
+3. 将标签指示器动画移出屏幕
+4. 调整标题高度
 
-### 49.7.6 External Search Providers
+### 49.7.6 外部搜索提供程序
 
-Launcher3 supports external search via `SearchUiManager`:
+Launcher3 通过 `SearchUiManager` 支持外部搜索：
 
 ```java
 // src/com/android/launcher3/allapps/SearchUiManager.java
 ```
 
-OEMs and Google Search can provide custom search experiences by implementing
-the `AllAppsSearchUiDelegate` interface, which controls:
+OEM 和 Google 搜索可以通过实现 `AllAppsSearchUiDelegate` 接口来提供自定义搜索体验，该接口控制：
 
-- The search input layout
-- The search result adapter
-- The search algorithm implementation
+- 搜索输入布局
+- 搜索结果适配器
+- 搜索算法实现
 
-The `qsb/` package provides the Quick Search Bar integration on the workspace,
-which is a separate search entry point that typically launches Google Search.
+`qsb/` 包提供了工作区上的快速搜索栏集成，这是一个独立的搜索入口点，通常会启动 Google 搜索。
 
-### 49.7.7 App Prediction and the AppPredictionService
+### 49.7.7 应用预测与 AppPredictionService
 
-The suggested apps that fill the prediction row at the top of All Apps and the
-predicted slots in the Hotseat do not come from Launcher3. Launcher3 is the client
-of a system `AppPredictionService`; a separate app supplies the predictions.
+填充 All Apps 顶部预测行的推荐应用以及 Hotseat 中的预测槽位并非来自 Launcher3。Launcher3 是系统 `AppPredictionService` 的客户端；由单独的应用程序提供预测。
 
-On the Launcher side, `QuickstepModelDelegate` opens prediction sessions through
-the framework `AppPredictor` API, one per surface, tagged with a UI surface string:
+在 Launcher 端，`QuickstepModelDelegate` 通过框架 `AppPredictor` API 为每个界面打开预测会话，并使用 UI 界面字符串进行标记：
 
-**Source file**: `quickstep/src/com/android/launcher3/model/QuickstepModelDelegate.java`
+**源文件**：`quickstep/src/com/android/launcher3/model/QuickstepModelDelegate.java`
 
 ```java
 // QuickstepModelDelegate.recreatePredictors()
@@ -1935,17 +1704,11 @@ mAllPredictionAppsState.registerPredictor(mContext,
 // ... and a second session with setUiSurface("hotseat")
 ```
 
-Each launch is reported back to the service as an `AppTargetEvent`, and the service
-pushes a fresh list of `AppTarget`s that Launcher3 renders through
-`appprediction/PredictionRowView.java` (All Apps) and the hotseat predictor.
+每次启动都会作为 `AppTargetEvent` 报告回服务，服务推送最新的 `AppTarget` 列表，Launcher3 通过 `appprediction/PredictionRowView.java`（All Apps）和 hotseat 预测器进行渲染。
 
-The service behind these sessions is selectable by the device. AOSP ships a minimal
-reference implementation in `packages/apps/OnDeviceAppPrediction`, package
-`com.android.apppredictionservice`. Its single class, `PredictionService`, extends
-`android.service.appprediction.AppPredictionService` and is registered for the
-`android.service.appprediction.AppPredictionService` action:
+这些会话背后的服务可由设备选择。AOSP 在 `packages/apps/OnDeviceAppPrediction` 中附带了一个最小的参考实现，包名为 `com.android.apppredictionservice`。其单个类 `PredictionService` 扩展了 `android.service.appprediction.AppPredictionService`，并注册了 `android.service.appprediction.AppPredictionService` 动作：
 
-**Source file**: `packages/apps/OnDeviceAppPrediction/src/com/android/apppredictionservice/PredictionService.java`
+**源文件**：`packages/apps/OnDeviceAppPrediction/src/com/android/apppredictionservice/PredictionService.java`
 
 ```java
 public class PredictionService extends AppPredictionService {
@@ -1961,21 +1724,14 @@ public class PredictionService extends AppPredictionService {
 }
 ```
 
-Its logic is deliberately simple: it keeps the five most recently launched apps,
-seeded on first boot from the default calendar, gallery, maps, email, and browser
-handlers, and moves an app to the front of the list on each `onAppTargetEvent`.
-There is no on-device model. A production build replaces this with a Google or OEM
-predictor that ranks by usage history and context. The reference app exists so the
-prediction row has something to show on a stock AOSP image; its `README` notes that
-the project is unsupported and slated for removal from the manifest.
+其逻辑故意简单：它保留最近启动的五个应用，首次启动时从默认的日历、图库、地图、电子邮件和浏览器处理程序填充，并在每次 `onAppTargetEvent` 时将应用移至列表顶部。没有设备端模型。生产版本会用 Google 或 OEM 的预测器替换它，该预测器根据使用历史和上下文进行排名。参考应用的存在是为了让预测行在纯 AOSP 镜像中有内容显示；其 `README` 指出该项目不受支持，并计划从清单中移除。
 
 ---
+## 49.8 文件夹系统（Folder System）
 
-## 49.8 Folder System
+### 49.8.1 文件夹架构（Folder Architecture）
 
-### 49.8.1 Folder Architecture
-
-Folders allow grouping multiple app icons. The system involves three key components:
+文件夹允许将多个应用图标分组管理。系统涉及三个关键组件：
 
 ```mermaid
 graph TD
@@ -2009,7 +1765,7 @@ graph TD
 
 ### 49.8.2 FolderIcon
 
-`FolderIcon` is the view displayed on the workspace representing a folder:
+`FolderIcon` 是工作区（Workspace）上代表文件夹的视图：
 
 ```java
 // src/com/android/launcher3/folder/FolderIcon.java
@@ -2024,9 +1780,7 @@ public class FolderIcon extends FrameLayout implements FloatingIconViewCompanion
     private static final int ON_OPEN_DELAY = 800;
 ```
 
-The icon displays a preview of up to 4 items (controlled by
-`MAX_NUM_ITEMS_IN_PREVIEW`) in a clipped layout managed by
-`ClippedFolderIconLayoutRule`:
+该图标最多显示 4 个项目的预览（由 `MAX_NUM_ITEMS_IN_PREVIEW` 控制），布局通过 `ClippedFolderIconLayoutRule` 进行裁剪管理：
 
 ```java
 // src/com/android/launcher3/folder/ClippedFolderIconLayoutRule.java
@@ -2035,12 +1789,11 @@ private static final float MAX_RADIUS_DILATION = 0.25f;
 public static final float ICON_OVERLAP_FACTOR = 1 + (MAX_RADIUS_DILATION / 2f); // 1.125
 ```
 
-When an item is dragged over a `FolderIcon`, spring loading causes the folder
-to open after an 800ms delay (`ON_OPEN_DELAY`).
+当某个项目被拖拽到 `FolderIcon` 上时，弹簧加载（spring loading）会使文件夹在 800ms 延迟（`ON_OPEN_DELAY`）后打开。
 
-### 49.8.3 FolderInfo: The Data Model
+### 49.8.3 FolderInfo：数据模型（Data Model）
 
-`FolderInfo` holds the folder's contents:
+`FolderInfo` 保存文件夹的内容：
 
 ```java
 // src/com/android/launcher3/model/data/FolderInfo.java
@@ -2050,10 +1803,7 @@ public class FolderInfo extends CollectionInfo {
     // ... accessed through getContents()
 ```
 
-The `contents` list is private and reached through `getContents()`;
-`suggestedFolderNames` is a `FolderNameInfos` (which can hold several ranked label
-candidates), not a plain `CharSequence`. The `willAcceptItemType` static method
-determines which item types can be placed in a folder:
+`contents` 列表是私有的，通过 `getContents()` 访问；`suggestedFolderNames` 是一个 `FolderNameInfos`（可包含多个排序后的标签候选项），而非单纯的 `CharSequence`。`willAcceptItemType` 静态方法决定哪些项目类型可以放入文件夹：
 
 ```java
 public static boolean willAcceptItemType(int itemType) {
@@ -2063,9 +1813,9 @@ public static boolean willAcceptItemType(int itemType) {
 }
 ```
 
-### 49.8.4 Folder: The Open View
+### 49.8.4 Folder：打开的视图（Open View）
 
-`Folder` is an `AbstractFloatingView` that appears when a folder icon is tapped:
+`Folder` 是一个 `AbstractFloatingView`，当点击文件夹图标时显示：
 
 ```java
 // src/com/android/launcher3/folder/Folder.java
@@ -2073,8 +1823,7 @@ public class Folder extends AbstractFloatingView implements
         ClipPathView, DragSource, DragListener {
 ```
 
-The `Folder` view tracks its own open/close lifecycle with an `@IntDef` over three
-states (there is no notion of distinct "folder types" here):
+`Folder` 视图通过 `@IntDef` 跟踪自身的打开/关闭生命周期，共有三种状态（此处没有区分“文件夹类型”的概念）：
 
 ```java
 // src/com/android/launcher3/folder/Folder.java
@@ -2086,16 +1835,15 @@ public static final int STATE_OPEN = 2;
 public @interface FolderState {}
 ```
 
-The folder view includes:
-
-- A `FolderPagedView` for paging through items
-- A `FolderNameEditText` for editing the folder name
-- Page indicators for multi-page folders
-- Drag-and-drop support for reordering items within the folder
+文件夹视图包含：
+- `FolderPagedView`：用于翻页显示项目
+- `FolderNameEditText`：用于编辑文件夹名称
+- 多页文件夹的页码指示器
+- 支持拖拽在文件夹内重新排序项目
 
 ### 49.8.5 FolderPagedView
 
-`FolderPagedView` extends `PagedView` to display folder contents in a grid:
+`FolderPagedView` 继承自 `PagedView`，以网格形式显示文件夹内容：
 
 ```java
 // src/com/android/launcher3/folder/FolderPagedView.java
@@ -2111,12 +1859,11 @@ public class FolderPagedView extends PagedView<PageIndicatorDots>
     private int mGridCountY;
 ```
 
-Each page in the folder is a `CellLayout` with the folder's grid dimensions
-(typically 3x4 or 4x4 depending on the device profile).
+文件夹中的每一页都是一个 `CellLayout`，其网格尺寸由文件夹决定（通常为 3x4 或 4x4，取决于设备配置）。
 
 ### 49.8.6 FolderGridOrganizer
 
-`FolderGridOrganizer` manages item positions based on rank:
+`FolderGridOrganizer` 根据排名（rank）管理项目位置：
 
 ```java
 // src/com/android/launcher3/folder/FolderGridOrganizer.java
@@ -2136,16 +1883,14 @@ public class FolderGridOrganizer {
     }
 ```
 
-The organizer dynamically adjusts the grid size based on content count:
+该管理器根据内容数量动态调整网格大小：
+- 1 个项目：1×1 网格
+- 2-3 个项目：2×2 网格
+- 4 个及以上项目：完整网格尺寸
 
-- 1 item: 1x1 grid
-- 2-3 items: 2x2 grid
-- 4+ items: full grid dimensions
+### 49.8.7 自动整理与文件夹命名（Auto-Organize and Folder Naming）
 
-### 49.8.7 Auto-Organize and Folder Naming
-
-When items are dragged together to create a folder, the system automatically
-suggests a folder name using `FolderNameProvider`:
+当项目被拖拽到一起创建文件夹时，系统会使用 `FolderNameProvider` 自动建议文件夹名称：
 
 ```java
 // src/com/android/launcher3/folder/FolderNameProvider.java
@@ -2158,42 +1903,37 @@ public class FolderNameProvider {
     }
 ```
 
-The naming algorithm examines the apps in the folder and attempts to find a
-common category. It uses information from the model and can provide up to 4
-name suggestions. The `FolderNameSuggestionLoader` coordinates loading suggestions
-asynchronously:
+命名算法检查文件夹中的应用，尝试找到共同类别。它使用模型中的信息，最多可提供 4 个名称建议。`FolderNameSuggestionLoader` 负责异步协调加载建议：
 
 ```kotlin
 // src/com/android/launcher3/folder/FolderNameSuggestionLoader.kt
 ```
 
-### 49.8.8 Folder Open/Close Animation
+### 49.8.8 文件夹打开/关闭动画
 
-The folder open animation is managed by `FolderAnimationManager`:
+文件夹打开动画由 `FolderAnimationManager` 管理：
 
 ```java
 // src/com/android/launcher3/folder/FolderAnimationManager.java
 ```
 
-The animation includes:
+动画包括：
+1. **预览到文件夹（Preview-to-folder）**——小型预览图标放大至完整文件夹
+2. **背景展开（Background reveal）**——文件夹背景圆形逐渐扩大
+3. **内容淡入（Content fade-in）**——文件夹项目以错开方式淡入
+4. **遮罩变暗（Scrim darkening）**——文件夹背后的背景变暗
 
-1. **Preview-to-folder** -- the small preview icons scale up to the full folder
-2. **Background reveal** -- the folder background circle expands
-3. **Content fade-in** -- folder items fade in with a stagger
-4. **Scrim darkening** -- the background dims behind the folder
-
-Spring animations (`FolderSpringAnimatorSet`) provide a bouncy, natural feel:
+弹簧动画（`FolderSpringAnimatorSet`）提供弹力、自然的感受：
 
 ```kotlin
 // src/com/android/launcher3/folder/FolderSpringAnimatorSet.kt
 ```
 
-The close animation reverses these steps. `FolderOpenCloseAnimationListener`
-handles callbacks for animation lifecycle events.
+关闭动画逆向执行这些步骤。`FolderOpenCloseAnimationListener` 处理动画生命周期事件的回调。
 
-### 49.8.9 Folder Creation via Drag
+### 49.8.9 通过拖拽创建文件夹
 
-When the user drags one icon over another on the workspace, a folder is created:
+当用户将某个图标拖拽到工作区上的另一个图标上时，即创建文件夹：
 
 ```mermaid
 sequenceDiagram
@@ -2216,12 +1956,11 @@ sequenceDiagram
 ```
 
 ---
-
-## 49.9 Theming
+## 49.9 主题化（Theming）
 
 ### 49.9.1 ThemeManager
 
-The `ThemeManager` is a Dagger singleton that centralizes icon theming:
+`ThemeManager` 是一个 Dagger 单例，负责集中管理图标主题化：
 
 ```kotlin
 // src/com/android/launcher3/graphics/ThemeManager.kt
@@ -2243,26 +1982,25 @@ constructor(
     var iconState = parseIconState(null)
 ```
 
-The `ThemeManager` manages:
+`ThemeManager` 管理以下内容：
 
-- **Icon shape** -- the adaptive icon mask shape (circle, squircle, etc.)
-- **Icon theme** -- monochrome/themed icon rendering
-- **Folder shape** -- the shape used for folder backgrounds
-- **Theme controller** -- coordinates icon recoloring
+- **图标形状（Icon shape）**——自适应图标遮罩形状（圆形、圆角方形等）
+- **图标主题（Icon theme）**——单色/主题化图标渲染
+- **文件夹形状（Folder shape）**——文件夹背景使用的形状
+- **主题控制器（Theme controller）**——协调图标重新着色
 
-### 49.9.2 Dynamic Color (Material You)
+### 49.9.2 动态颜色（Material You）
 
-Launcher3 integrates with Android's Material You dynamic color system. The color
-pipeline extracts colors from the wallpaper and applies them throughout the UI.
+Launcher3 集成了 Android 的 Material You 动态颜色系统。颜色流水线从壁纸中提取颜色，并将其应用于整个界面。
 
-`WallpaperThemeManager` is initialized in `Launcher.onCreate()`:
+`WallpaperThemeManager` 在 `Launcher.onCreate()` 中初始化：
 
 ```java
 // src/com/android/launcher3/Launcher.java
 mWallpaperThemeManager = new WallpaperThemeManager(this);
 ```
 
-The wallpaper colors flow through the system:
+壁纸颜色在系统中流动：
 
 ```mermaid
 graph LR
@@ -2276,10 +2014,9 @@ graph LR
     IC -->|mono icons| BTV[BubbleTextView]
 ```
 
-### 49.9.3 Themed Icons
+### 49.9.3 主题化图标
 
-When themed icons are enabled, the `ThemeManager` applies monochrome icon
-rendering:
+当启用主题化图标时，`ThemeManager` 应用单色图标渲染：
 
 ```kotlin
 // src/com/android/launcher3/graphics/ThemeManager.kt
@@ -2289,107 +2026,100 @@ var isMonoThemeEnabled
     get() = MONO_THEME_VALUE == themePreference.value
 ```
 
-The themed icon pipeline:
+主题化图标流水线：
 
-1. Check if the app provides a monochrome icon in its `AdaptiveIconDrawable`
-2. If available, extract the monochrome layer
-3. Tint it with the wallpaper-derived palette color
-4. Cache the themed version in the icon database
+1. 检查应用是否在其 `AdaptiveIconDrawable` 中提供了单色图标
+2. 如果存在，提取单色层
+3. 使用壁纸派生的调色板颜色进行着色
+4. 将主题化版本缓存到图标数据库中
 
-Apps that do not provide a monochrome layer receive a fallback treatment
-(the full-color icon may be desaturated or overlaid).
+未提供单色层的应用将获得回退处理（全彩图标可能会被去饱和度或叠加处理）。
 
-### 49.9.4 Icon Shapes
+### 49.9.4 图标形状
 
-Icon shapes are defined via `ShapeDelegate` and loaded from the system overlay:
+图标形状通过 `ShapeDelegate` 定义，并从系统叠加层加载：
 
 ```kotlin
 // src/com/android/launcher3/graphics/ShapeDelegate.kt
 ```
 
-The `ShapesProvider` loads available shapes:
+`ShapesProvider` 加载可用的形状：
 
 ```kotlin
 // src/com/android/launcher3/shapes/ShapesProvider.kt
 ```
 
-Supported shapes include circles, rounded squares, squircles, teardrops, and
-custom SVG-based paths. The icon shape affects:
+支持的形状包括圆形、圆角方形、圆角矩形、水滴形以及基于 SVG 的自定义路径。图标形状影响：
 
-- App icon clipping
-- Folder icon background
-- Widget corner radius
-- Notification dot positioning
+- 应用图标裁剪
+- 文件夹图标背景
+- 小组件圆角半径
+- 通知点定位
 
-### 49.9.5 Scrim and Background Treatment
+### 49.9.5 遮罩与背景处理
 
-Scrim views provide the visual background treatment:
+遮罩视图（Scrim views）提供视觉背景处理：
 
 ```java
 // src/com/android/launcher3/graphics/Scrim.java
 // src/com/android/launcher3/graphics/SysUiScrim.java
 ```
 
-`SysUiScrim` manages the gradient scrim over the system bars, while
-the all-apps scrim provides the dark overlay when the drawer opens.
+`SysUiScrim` 管理系统栏上的渐变遮罩，而全应用遮罩则在抽屉打开时提供深色覆盖层。
 
-The `PillColorProvider` generates colors for rounded-pill UI elements:
+`PillColorProvider` 为胶囊形 UI 元素生成颜色：
 
 ```kotlin
 // src/com/android/launcher3/PillColorProvider.kt
 ```
 
-### 49.9.6 Wallpaper-Based Colors
+### 49.9.6 基于壁纸的颜色
 
-The `LocalColorExtractor` extracts colors from the wallpaper behind each widget:
+`LocalColorExtractor` 从每个小组件背后的壁纸中提取颜色：
 
 ```java
 // src/com/android/launcher3/widget/LocalColorExtractor.java
 ```
 
-This allows widgets to adapt their appearance to the wallpaper region they
-cover, providing a cohesive visual experience across the home screen.
+这使得小组件能够根据其覆盖的壁纸区域调整外观，在主屏幕上提供一致的视觉体验。
 
-### 49.9.7 Dark Mode Support
+### 49.9.7 暗模式支持
 
-Launcher3 responds to system dark mode changes via `CONFIG_UI_MODE`:
+Launcher3 通过 `CONFIG_UI_MODE` 响应系统暗模式变化：
 
 ```java
 // src/com/android/launcher3/Launcher.java (imports)
 import static android.content.pm.ActivityInfo.CONFIG_UI_MODE;
 ```
 
-Dark mode affects:
+暗模式影响：
 
-- Workspace page indicators
-- All-apps drawer background and text colors
-- Folder backgrounds
-- Widget background tinting
-- Scrim colors and opacity
-- Taskbar appearance
+- 工作区页面指示器
+- 全应用抽屉背景和文字颜色
+- 文件夹背景
+- 小组件背景色调
+- 遮罩颜色和透明度
+- 任务栏外观
 
-The `Themes` utility class provides helpers for reading themed attributes:
+`Themes` 工具类提供了读取主题化属性的辅助方法：
 
 ```java
 // src/com/android/launcher3/util/Themes.java
 ```
 
 ---
+## 49.10 动手实践：自定义启动器网格
 
-## 49.10 Try It: Customize the Launcher Grid
+本节将引导您修改 Launcher3 的网格配置，以创建自定义布局。我们将把默认的手机网格从 4x5 改为 6x5，并相应调整图标尺寸。
 
-This section walks through modifying the Launcher3 grid configuration to create
-a custom layout. We will change the default phone grid from 4x5 to 6x5 and adjust
-icon sizes accordingly.
+### 49.10.1 理解网格系统
 
-### 49.10.1 Understanding the Grid System
+网格在两个文件中定义：
 
-The grid is defined in two files:
+1. **`res/xml/device_profiles.xml`** —— 声明包含行/列数的网格选项
+2. **`InvariantDeviceProfile.java`** —— 解析并选择合适的网格
 
-1. **`res/xml/device_profiles.xml`** -- declares grid options with row/column counts
-2. **`InvariantDeviceProfile.java`** -- parses and selects the appropriate grid
-
-The XML defines grid options like this:
+XML 定义的网格选项如下所示：
 
 ```xml
 <!-- res/xml/device_profiles.xml -->
@@ -2415,9 +2145,9 @@ The XML defines grid options like this:
         launcher:canBeDefault="true" />
 ```
 
-### 49.10.2 Step 1: Add a New Grid Option
+### 49.10.2 第 1 步：添加新的网格选项
 
-Add a new `grid-option` entry in `res/xml/device_profiles.xml`:
+在 `res/xml/device_profiles.xml` 中添加一个新的 `grid-option` 条目：
 
 ```xml
 <grid-option
@@ -2443,17 +2173,17 @@ Add a new `grid-option` entry in `res/xml/device_profiles.xml`:
 </grid-option>
 ```
 
-Key parameters:
+关键参数：
 
-- `numRows="5"` and `numColumns="6"` -- defines the 6x5 grid
-- `iconImageSize="40"` -- smaller icons (48dp is the default)
-- `iconTextSize="11.0"` -- smaller text to fit more columns
-- `numHotseatIcons="6"` -- matches the column count
-- `allAppsCellHeight="88"` -- compact cells for the all-apps drawer
+- `numRows="5"` 和 `numColumns="6"` —— 定义 6x5 网格
+- `iconImageSize="40"` —— 更小的图标（默认是 48dp）
+- `iconTextSize="11.0"` —— 更小的文字以容纳更多列
+- `numHotseatIcons="6"` —— 与列数一致
+- `allAppsCellHeight="88"` —— 紧凑的应用抽屉单元格
 
-### 49.10.3 Step 2: Create a Default Layout
+### 49.10.3 第 2 步：创建默认布局
 
-Create `res/xml/default_workspace_6x5.xml` with the initial home screen content:
+创建 `res/xml/default_workspace_6x5.xml`，包含主屏幕的初始内容：
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -2489,17 +2219,16 @@ Create `res/xml/default_workspace_6x5.xml` with the initial home screen content:
 </favorites>
 ```
 
-### 49.10.4 Step 3: Update Grid Selection Logic
+### 49.10.4 第 3 步：更新网格选择逻辑
 
-In `InvariantDeviceProfile.java`, the grid selection uses the `GRID_NAME` preference.
-To force your custom grid during development, temporarily modify the initialization:
+在 `InvariantDeviceProfile.java` 中，网格选择使用了 `GRID_NAME` 偏好设置。要在开发过程中强制使用自定义网格，可临时修改初始化代码：
 
-The relevant file is:
+相关文件为：
 ```
 src/com/android/launcher3/InvariantDeviceProfile.java
 ```
 
-The IDP reads the grid preference with:
+IDP 通过以下代码读取网格偏好：
 
 ```java
 // InvariantDeviceProfile initialization
@@ -2507,8 +2236,7 @@ LauncherPrefs prefs = ...;
 String gridName = prefs.get(GRID_NAME);
 ```
 
-You can set the grid name to `"6_by_5_custom"` via the launcher settings UI
-or by writing the preference directly in a debug build:
+您可以通过启动器设置 UI 将网格名称设置为 `"6_by_5_custom"`，或在调试版本中直接写入偏好：
 
 ```java
 // In a test or debug setup:
@@ -2518,12 +2246,11 @@ LauncherPrefs.getPrefs(context)
     .apply();
 ```
 
-### 49.10.5 Step 4: Adjust Responsive Specs
+### 49.10.5 第 4 步：调整响应式规格
 
-For the denser grid, create or modify responsive spec XML files. The workspace
-cell spec controls how much space each cell gets:
+对于更密集的网格，创建或修改响应式规格 XML 文件。工作区单元格规格控制每个单元格占用的空间：
 
-Create `res/xml/spec_workspace_6_by_5_custom.xml`:
+创建 `res/xml/spec_workspace_6_by_5_custom.xml`：
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -2543,9 +2270,9 @@ Create `res/xml/spec_workspace_6_by_5_custom.xml`:
 </responsive-specs>
 ```
 
-### 49.10.6 Step 5: Build and Test
+### 49.10.6 第 5 步：构建并测试
 
-Build the modified launcher:
+构建修改后的启动器：
 
 ```bash
 # From AOSP root
@@ -2554,28 +2281,26 @@ lunch <target>
 m Launcher3
 ```
 
-To test on an emulator, push the APK:
+要在模拟器上测试，推送 APK：
 
 ```bash
 adb install -r out/target/product/<device>/system/priv-app/Launcher3/Launcher3.apk
 adb shell am force-stop com.android.launcher3
 ```
 
-### 49.10.7 Step 6: Verify Grid Metrics
+### 49.10.7 第 6 步：验证网格指标
 
-Launch the Settings app on the device, navigate to the Launcher settings, and
-select the custom grid. Alternatively, use the customization surface:
+在设备上启动设置应用，导航到启动器设置，然后选择自定义网格。或者使用自定义界面：
 
-1. Long-press on the home screen to enter Edit Mode
-2. The workspace should show the 6-column grid
-3. Verify that icons are smaller but still readable
-4. Check that the hotseat shows 6 slots
-5. Open a folder and verify the 4x3 folder grid
+1. 长按主屏幕进入编辑模式
+2. 工作区应显示 6 列网格
+3. 确认图标变小但仍可读
+4. 检查热座是否显示 6 个插槽
+5. 打开文件夹并验证 4x3 的文件夹网格
 
-### 49.10.8 Understanding the Grid Calculation
+### 49.10.8 理解网格计算
 
-When a grid option is selected, `InvariantDeviceProfile` computes the device
-profile through interpolation between defined display options:
+当选择某个网格选项时，`InvariantDeviceProfile` 通过在定义的显示选项之间进行插值来计算设备配置文件：
 
 ```java
 // InvariantDeviceProfile.java
@@ -2584,19 +2309,17 @@ private static final float WEIGHT_POWER = 5;
 private static final float WEIGHT_EFFICIENT = 100000f;
 ```
 
-The algorithm:
+算法：
 
-1. Find the `K` nearest display options (by screen dimension distance)
-2. Weight each option inversely proportional to distance raised to `WEIGHT_POWER`
-3. Interpolate icon size, text size, and spacing between the options
+1. 找到 `K` 个最近的显示选项（按屏幕尺寸距离）
+2. 对每个选项赋予权重，与距离的 `WEIGHT_POWER` 次方成反比
+3. 在选项之间插值图标大小、文字大小和间距
 
-This ensures smooth scaling across different screen sizes within a grid option.
+这确保了同一个网格选项在不同屏幕尺寸之间平滑缩放。
 
-### 49.10.9 Advanced: Adding a Two-Panel Grid
+### 49.10.9 进阶：添加双面板网格
 
-For foldable devices, you can define a two-panel grid option with separate
-portrait and landscape configurations. There are four size indices, defined in
-`DeviceTypedMap` (`InvariantDeviceProfile.java` only imports them):
+对于可折叠设备，您可以定义一个双面板网格选项，分别为竖屏和横屏配置。有四个尺寸索引，定义在 `DeviceTypedMap` 中（`InvariantDeviceProfile.java` 仅导入它们）：
 
 ```kotlin
 // src/com/android/launcher3/deviceprofile/parser/DeviceTypedMap.kt
@@ -2606,91 +2329,53 @@ const val INDEX_TWO_PANEL_PORTRAIT: Int = 2  // Two-panel portrait
 const val INDEX_TWO_PANEL_LANDSCAPE: Int = 3 // Two-panel landscape
 ```
 
-Border spaces, cell heights, and other dimensions can be specified independently
-for each index, allowing fine-grained control over the layout in each
-configuration.
+边界间距、单元格高度和其他维度可以针对每个索引独立指定，从而对每种配置下的布局进行精细控制。
 
-### 49.10.10 Key Files Reference
+### 49.10.10 关键文件参考
 
-For the grid customization exercise, these are the essential files:
+对于网格自定义练习，以下是关键文件：
 
-| File | Purpose |
+| 文件 | 用途 |
 |---|---|
-| `res/xml/device_profiles.xml` | Grid option definitions |
-| `src/.../InvariantDeviceProfile.java` | Grid selection and interpolation |
-| `src/.../DeviceProfile.java` | Runtime layout computation |
-| `src/.../CellLayout.java` | Grid cell rendering |
-| `src/.../Workspace.java` | Page-level grid management |
-| `src/.../Hotseat.java` | Bottom row grid |
-| `res/xml/default_workspace_*.xml` | Default workspace layouts |
-| `src/.../responsive/*.kt` | Responsive spec system |
+| `res/xml/device_profiles.xml` | 网格选项定义 |
+| `src/.../InvariantDeviceProfile.java` | 网格选择与插值 |
+| `src/.../DeviceProfile.java` | 运行时布局计算 |
+| `src/.../CellLayout.java` | 网格单元格渲染 |
+| `src/.../Workspace.java` | 页面级网格管理 |
+| `src/.../Hotseat.java` | 底部行网格 |
+| `res/xml/default_workspace_*.xml` | 默认工作区布局 |
+| `src/.../responsive/*.kt` | 响应式规格系统 |
 
 ---
+## 总结
 
-## Summary
+本章探讨了 AOSP 中的 Launcher3 代码库，涵盖以下内容：
 
-This chapter has explored the Launcher3 codebase in AOSP, covering:
+- **架构**（第 49.1 节）：`LauncherModel`（在 `MODEL_EXECUTOR` 上加载数据）与以 `Launcher` 为根节点的视图层级之间的模型-视图分离。`StateManager` 驱动 NORMAL、ALL_APPS、SPRING_LOADED 和 OVERVIEW 等状态之间的动画切换。Dagger 依赖注入管理单例图。
 
-- **Architecture** (Section 49.1): The model-view separation between `LauncherModel`
-  (data loading on `MODEL_EXECUTOR`) and the view hierarchy rooted at `Launcher`.
-  The `StateManager` drives animated transitions between states like NORMAL,
-  ALL_APPS, SPRING_LOADED, and OVERVIEW. Dagger dependency injection manages the
-  singleton graph.
+- **应用图标与网格**（第 49.2 节）：`ItemInfo` 层级结构表示所有启动器项目。`CellLayout` 提供网格容器，`BubbleTextView` 渲染图标，`DeviceProfile`/`InvariantDeviceProfile` 系统通过 XML 定义的网格选项和响应式规格适应不同屏幕尺寸。
 
-- **App Icons and Grid** (Section 49.2): The `ItemInfo` hierarchy represents all
-  launcher items. `CellLayout` provides the grid container, `BubbleTextView`
-  renders icons, and the `DeviceProfile`/`InvariantDeviceProfile` system adapts
-  the layout to different screen sizes via XML-defined grid options and responsive
-  specifications.
+- **小组件系统**（第 49.3 节）：`LauncherWidgetHolder` 封装 `AppWidgetHost` 以实现生命周期感知的小组件管理。小组件选择器现在是一个独立的 Jetpack Compose Activity（`WidgetPickerActivity` + `modules/widgetpicker/` 目录），由 `WidgetPickerDataProvider`/`WidgetPickerData` 支持，取代了旧的 `WidgetsFullSheet`/`WidgetsListAdapter`/`WidgetCell` 视图。固定流程仍通过 `PendingItemDragHelper`、绑定、配置和调整大小来运行选取的小组件。
 
-- **Widget System** (Section 49.3): `LauncherWidgetHolder` wraps `AppWidgetHost`
-  for lifecycle-aware widget management. The widget picker is now a standalone
-  Jetpack Compose activity (`WidgetPickerActivity` + the `modules/widgetpicker/`
-  catalogs), backed by `WidgetPickerDataProvider`/`WidgetPickerData`, having
-  replaced the old `WidgetsFullSheet`/`WidgetsListAdapter`/`WidgetCell` views.
-  The pinning flow still runs the picked widget through `PendingItemDragHelper`,
-  binding, configuration, and resize.
+- **拖放**（第 49.4 节）：`DragController` 管理拖放生命周期，`DragView` 提供视觉反馈，`DragLayer` 作为拦截层。`SpringLoadedDragController` 处理延迟页面切换。拖放目标包括 `Workspace`、`Folder`、`Hotseat` 和 `DeleteDropTarget`。
 
-- **Drag and Drop** (Section 49.4): `DragController` manages the drag lifecycle
-  with `DragView` as the visual feedback and `DragLayer` as the intercept layer.
-  `SpringLoadedDragController` handles delayed page switching. Drop targets
-  include `Workspace`, `Folder`, `Hotseat`, and `DeleteDropTarget`.
+- **最近任务集成**（第 49.5 节）：`QuickstepLauncher` 扩展 `Launcher` 作为最近任务提供者。`OverviewCommandHelper` 处理命令，`RecentsView` 显示任务卡片，`TaskView` 渲染单个任务。手势导航通过 `TouchInteractionService` 流转。
 
-- **Recents Integration** (Section 49.5): `QuickstepLauncher` extends `Launcher`
-  to serve as the recents provider. `OverviewCommandHelper` processes commands,
-  `RecentsView` displays task cards, and `TaskView` renders individual tasks.
-  Gesture navigation flows through `TouchInteractionService`.
+- **任务栏**（第 49.6 节）：`TaskbarActivityContext` 管理大屏上任务栏的独立窗口。多个控制器处理收起、拖放、桌面模式和外观。`StashedHandleViewController` 在任务栏隐藏时显示手柄。
 
-- **Taskbar** (Section 49.6): `TaskbarActivityContext` manages a separate window
-  for the taskbar on large screens. Multiple controllers handle stashing,
-  drag-and-drop, desktop mode, and appearance. `StashedHandleViewController`
-  shows the handle when the taskbar is hidden.
+- **搜索集成**（第 49.7 节）：`AllAppsSearchBarController` 将查询分发到 `SearchAlgorithm` 实现。`DefaultAppSearchAlgorithm` 在模型线程上执行标题匹配。外部提供者可以替换搜索实现。
 
-- **Search Integration** (Section 49.7): `AllAppsSearchBarController` dispatches
-  queries to `SearchAlgorithm` implementations. `DefaultAppSearchAlgorithm`
-  performs title matching on the model thread. External providers can replace
-  the search implementation.
+- **文件夹系统**（第 49.8 节）：`FolderIcon` 以 4 项预览形式表示工作区上的文件夹。`Folder` 是展开视图，包含 `FolderPagedView` 以支持分页内容。`FolderNameProvider` 根据应用类别建议名称。弹簧动画提供自然的文件夹打开/关闭过渡。
 
-- **Folder System** (Section 49.8): `FolderIcon` represents folders on the
-  workspace with a 4-item preview. `Folder` is the expanded view containing
-  `FolderPagedView` for paged content. `FolderNameProvider` suggests names
-  based on app categories. Spring animations provide natural folder open/close
-  transitions.
+- **主题**（第 49.9 节）：`ThemeManager` 集中管理图标形状和主题。Material You 集成提取壁纸颜色以实现动态主题。主题图标使用调色板着色的单色图层。`LocalColorExtractor` 使小组件背景适应壁纸。
 
-- **Theming** (Section 49.9): `ThemeManager` centralizes icon shape and theme
-  management. Material You integration extracts wallpaper colors for dynamic
-  theming. Themed icons use monochrome layers tinted with the palette.
-  `LocalColorExtractor` adapts widget backgrounds to the wallpaper.
+- **网格自定义**（第 49.10 节）：一个动手练习，通过修改 `device_profiles.xml`、创建默认布局以及调整响应式规格来添加自定义 6x5 网格。
 
-- **Grid Customization** (Section 49.10): A hands-on exercise for adding a custom
-  6x5 grid by modifying `device_profiles.xml`, creating default layouts, and
-  adjusting responsive specs.
+### 关键源路径
 
-### Key Source Paths
+所有路径均相对于 `packages/apps/Launcher3/`：
 
-All paths relative to `packages/apps/Launcher3/`:
-
-| Component | Path |
+| 组件 | 路径 |
 |---|---|
 | Launcher activity | `src/com/android/launcher3/Launcher.java` |
 | Workspace | `src/com/android/launcher3/Workspace.java` |

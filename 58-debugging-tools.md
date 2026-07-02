@@ -1,24 +1,13 @@
-# Chapter 58: Debugging and Profiling Tools
+# 第 58 章：调试与分析工具
 
-Android ships a rich arsenal of debugging and profiling tools, most of them
-built directly into AOSP.  Unlike aftermarket solutions that attach from
-outside, these tools are woven into the platform: logd is an init service,
-debuggerd is a signal handler compiled into every native process, Perfetto
-data-sources live inside SurfaceFlinger, ART, and the kernel, and dumpsys
-talks to every registered Binder service.  This chapter walks through each
-tool layer by layer -- from the source code that implements them in the tree
-to the command-line invocations and analysis workflows that platform engineers
-use every day.
+Android 配备了丰富的调试和分析工具，其中大部分直接内建于 AOSP 中。与从外部附加的后市场解决方案不同，这些工具已融入平台：logd 是一个 init 服务，debuggerd 是编译到每个原生进程中的信号处理程序，Perfetto 数据源位于 SurfaceFlinger、ART 和内核内部，而 dumpsys 则与每个已注册的 Binder 服务通信。本章将逐层讲解每种工具——从实现它们的源码树，到平台工程师每天使用的命令行调用和分析工作流程。  
 
 ---
+## 58.1 调试架构概述
 
-## 58.1 Debugging Architecture Overview
+### 58.1.1 完整调试栈
 
-### 58.1.1 The Full Debugging Stack
-
-Android's debugging infrastructure spans every layer of the system -- from
-kernel tracepoints at the bottom to Android Studio's GUI at the top.  The
-following diagram provides the 30,000-foot view.
+Android 的调试基础设施涵盖系统的每一层——从底层的内核跟踪点到顶层的 Android Studio GUI。下图提供了宏观视角。
 
 ```mermaid
 graph TB
@@ -89,33 +78,21 @@ graph TB
     TP --> TRACED
 ```
 
-### 58.1.2 Design Principles
+### 58.1.2 设计原则
 
-Several recurring themes run through AOSP's debugging tools:
+AOSP 的调试工具中反复出现几个主题：
 
-1. **Always-on low-overhead instrumentation.** logd runs on every device;
-   atrace markers are compiled into framework code; debuggerd signal handlers
-   are registered in every native process.  The overhead is zero or near-zero
-   until someone starts listening.
+1. **始终开启的低开销插桩（Instrumentation）。** 日志守护进程（logd）在每台设备上运行；跟踪器（atrace）标记编译到框架代码中；调试守护进程（debuggerd）信号处理程序在每个原生进程中注册。直到有监听者之前，开销为零或接近零。
 
-2. **Separation of collection and analysis.** Perfetto separates `traced`
-   (collection) from `trace_processor` (analysis).  simpleperf separates
-   `record` from `report`.  This allows collection on resource-constrained
-   devices and analysis on powerful workstations.
+2. **收集与分析分离。** Perfetto 将 `traced`（收集）与 `trace_processor`（分析）分离。simpleperf 将 `record` 与 `report` 分离。这使得可以在资源受限的设备上收集，在强大的工作站上分析。
 
-3. **Protobuf-first wire formats.** Tombstones, Perfetto traces, and
-   bugreports all use protobuf for structured data, with text rendering as a
-   presentation layer.
+3. **优先使用协议缓冲区（protobuf）的线格式。** 墓碑文件（Tombstones）、Perfetto 追踪数据和错误报告（bugreport）都使用 protobuf 作为结构化数据格式，文本渲染作为展示层。
 
-4. **Privilege minimization.** crash_dump drops capabilities after reading
-   registers; logd checks credentials before serving log data; heapprofd uses
-   SELinux to constrain which processes it can profile.
+4. **最小化特权。** 崩溃转储守护进程（crash_dump）在读取寄存器后丢弃能力；日志守护进程（logd）在提供日志数据前检查凭据；堆分析守护进程（heapprofd）使用安全增强型 Linux（SELinux）限制它可以分析的进程。
 
-5. **Service-manager integration.** dumpsys enumerates services through
-   `IServiceManager`, and each service implements its own `dump()` method --
-   providing a uniform diagnostic interface across hundreds of subsystems.
+5. **服务管理器集成。** 服务诊断工具（dumpsys）通过 `IServiceManager` 枚举服务，每个服务实现自己的 `dump()` 方法——为数百个子系统提供统一的诊断接口。
 
-### 58.1.3 Tool Selection Guide
+### 58.1.3 工具选择指南
 
 ```mermaid
 flowchart TD
@@ -143,29 +120,25 @@ flowchart TD
     Q4 -- "Driver" --> FTRACE["ftrace directly"]
 ```
 
-### 58.1.4 Common Transport Mechanisms
+### 58.1.4 常见传输机制
 
-All debugging data must get off the device.  The primary transports are:
+所有调试数据都必须从设备中取出。主要传输方式有：
 
-| Transport | Used by | Mechanism |
-|-----------|---------|-----------|
+| 传输方式 | 使用方 | 机制 |
+|----------|--------|------|
 | `adb logcat` | logd | Socket `/dev/socket/logdr` |
-| `adb shell perfetto` | Perfetto | Writes to `/data/misc/perfetto-traces/` |
-| `adb pull` | Tombstones | Files in `/data/tombstones/` |
-| `adb bugreport` | dumpstate | Zip streamed over adb |
-| `adb jdwp` | Java debugger | JDWP protocol over adb |
-| `adb forward` | Various profilers | TCP port forwarding |
+| `adb shell perfetto` | Perfetto | 写入 `/data/misc/perfetto-traces/` |
+| `adb pull` | Tombstones | 文件位于 `/data/tombstones/` |
+| `adb bugreport` | 转储状态工具（dumpstate） | 通过 adb 传输的 Zip 流 |
+| `adb jdwp` | Java 调试器 | 通过 adb 的 JDWP 协议 |
+| `adb forward` | 各种分析器 | TCP 端口转发 |
 
 ---
+## 58.2 日志工具与日志子系统
 
-## 58.2 Logcat and the Logging Subsystem
+### 58.2.1 架构概览
 
-### 58.2.1 Architecture Overview
-
-Android's logging system is one of the oldest and most heavily used
-debugging facilities in the platform.  Every `Log.d()` call from Java, every
-`ALOGD()` macro from C++, and every `printk()` from the kernel ultimately
-flows through the `logd` daemon.
+Android 的日志系统是平台中最古老且使用最频繁的调试工具之一。来自 Java 的每一个 `Log.d()` 调用、来自 C++ 的每个 `ALOGD()` 宏、以及来自内核的每个 `printk()`，最终都通过 `logd` 守护进程进行。
 
 ```mermaid
 graph LR
@@ -220,22 +193,21 @@ graph LR
     LR --> APP2
 ```
 
-### 58.2.2 Log Buffers and Log IDs
+### 58.2.2 日志缓冲区与日志 ID
 
-logd maintains several independent ring buffers, each identified by a
-`log_id_t` enumeration value:
+logd 维护了多个独立的环形缓冲区，每个缓冲区通过一个 `log_id_t` 枚举值来标识：
 
-| Buffer | log_id_t | Default size | Purpose |
-|--------|----------|-------------|---------|
-| **main** | `LOG_ID_MAIN` | 256 KB | General application logging |
-| **system** | `LOG_ID_SYSTEM` | 256 KB | Framework/system logging |
-| **radio** | `LOG_ID_RADIO` | 256 KB | Telephony stack |
-| **events** | `LOG_ID_EVENTS` | 256 KB | Binary event logging |
-| **crash** | `LOG_ID_CRASH` | 256 KB | Crash/ANR traces |
-| **kernel** | `LOG_ID_KERNEL` | 256 KB | Kernel messages (via kmsg) |
-| **security** | `LOG_ID_SECURITY` | 256 KB | Security audit events |
+| 缓冲区 | log_id_t | 默认大小 | 用途 |
+|--------|----------|---------|------|
+| **main** | `LOG_ID_MAIN` | 256 KB | 通用应用日志 |
+| **system** | `LOG_ID_SYSTEM` | 256 KB | 框架/系统日志 |
+| **radio** | `LOG_ID_RADIO` | 256 KB | 电话栈 |
+| **events** | `LOG_ID_EVENTS` | 256 KB | 二进制事件日志 |
+| **crash** | `LOG_ID_CRASH` | 256 KB | 崩溃/ANR 跟踪 |
+| **kernel** | `LOG_ID_KERNEL` | 256 KB | 内核消息（通过 kmsg） |
+| **security** | `LOG_ID_SECURITY` | 256 KB | 安全审计事件 |
 
-The size constants are defined in `system/logging/logd/LogSize.h`:
+大小常量定义在 `system/logging/logd/LogSize.h` 中：
 
 ```cpp
 // system/logging/logd/LogSize.h
@@ -244,14 +216,11 @@ static constexpr size_t kLogBufferMinSize = 64 * 1024;
 static constexpr size_t kLogBufferMaxSize = 256 * 1024 * 1024;
 ```
 
-Buffer sizes can be adjusted at runtime with `logcat -G <size>` or by
-setting system properties like `persist.logd.size.main`.  The function
-`GetBufferSizeFromProperties()` reads these properties during `LogBuffer::Init()`.
+缓冲区大小可以在运行时通过 `logcat -G <大小>` 调整，或者通过设置系统属性如 `persist.logd.size.main` 来调整。函数 `GetBufferSizeFromProperties()` 在 `LogBuffer::Init()` 期间读取这些属性。
 
-### 58.2.3 The LogBuffer Interface
+### 58.2.3 LogBuffer 接口
 
-The `LogBuffer` class in `system/logging/logd/LogBuffer.h` defines the
-abstract interface that all buffer implementations must satisfy:
+`system/logging/logd/LogBuffer.h` 中的 `LogBuffer` 类定义了所有缓冲区实现必须满足的抽象接口：
 
 ```cpp
 // system/logging/logd/LogBuffer.h
@@ -277,22 +246,15 @@ class LogBuffer {
 };
 ```
 
-Key design points:
+关键设计要点：
 
-- **`Log()`** is the write path.  It receives a pre-validated message with
-  identity information (uid, pid, tid) from the kernel socket credentials.
+- **`Log()`** 是写入路径。它接收一条经过预验证的消息，该消息携带来自内核套接字凭证的标识信息（uid、pid、tid）。
+- **`FlushTo()`** 是读取路径。它使用 `FlushToState` 遍历缓冲区以维护跨调用的位置，并应用一个过滤器回调，该回调返回 `FilterResult::kSkip`、`kStop` 或 `kWrite`。
+- **`LogMask`** 是一个位掩码（`uint32_t`），用于选择读取器希望读取哪些缓冲区。常量 `kLogMaskAll = 0xFFFFFFFF` 表示选择所有缓冲区。
 
-- **`FlushTo()`** is the read path.  It iterates the buffer using
-  `FlushToState` to maintain position across calls, and applies a filter
-  callback that returns `FilterResult::kSkip`, `kStop`, or `kWrite`.
+### 58.2.4 LogBufferElement：存储单元
 
-- **`LogMask`** is a bitmask (`uint32_t`) selecting which buffers a reader
-  wants.  The constant `kLogMaskAll = 0xFFFFFFFF` selects everything.
-
-### 58.2.4 LogBufferElement: The Unit of Storage
-
-Each log message is stored as a `LogBufferElement`, defined in
-`system/logging/logd/LogBufferElement.h`:
+每条日志消息都存储为一个 `LogBufferElement`，定义在 `system/logging/logd/LogBufferElement.h` 中：
 
 ```cpp
 // system/logging/logd/LogBufferElement.h
@@ -327,11 +289,9 @@ class __attribute__((packed)) LogBufferElement {
 };
 ```
 
-The `__attribute__((packed))` ensures minimal memory overhead -- every byte
-counts when you are storing hundreds of thousands of messages.  The element
-is designed to match the incoming packet layout on the socket.
+`__attribute__((packed))` 确保了最小的内存开销——当你要存储数十万条消息时，每一个字节都很重要。该元素被设计为与套接字上传入的数据包布局相匹配。
 
-When flushing to a reader, `FlushTo()` constructs a `logger_entry` header:
+当向读取器输出时，`FlushTo()` 会构造一个 `logger_entry` 头部：
 
 ```cpp
 // system/logging/logd/LogBufferElement.cpp
@@ -349,13 +309,11 @@ bool LogBufferElement::FlushTo(LogWriter* writer) {
 }
 ```
 
-### 58.2.5 Log Ingestion: LogListener and LogKlog
+### 58.2.5 日志摄入：LogListener 与 LogKlog
 
-Two distinct pathways bring log messages into logd:
+有两条不同的路径将日志消息带入 logd：
 
-**LogListener** (`system/logging/logd/LogListener.h`) receives messages from
-user-space processes via the Unix domain socket `/dev/socket/logdw`.  It
-supports both synchronous reads and io_uring for higher throughput:
+**LogListener**（`system/logging/logd/LogListener.h`）通过 Unix 域套接字 `/dev/socket/logdw` 接收来自用户空间进程的消息。它同时支持同步读取和 io_uring 以获得更高的吞吐量：
 
 ```cpp
 // system/logging/logd/LogListener.h
@@ -374,13 +332,9 @@ class LogListener {
 };
 ```
 
-The `ProcessBuffer()` method extracts the sender's credentials (`uid`, `gid`,
-`pid`) from the socket ancillary data (`SCM_CREDENTIALS`), ensuring that
-log messages cannot be spoofed.
+`ProcessBuffer()` 方法从套接字的辅助数据（`SCM_CREDENTIALS`）中提取发送者的凭证（`uid`、`gid`、`pid`），确保日志消息无法被伪造。
 
-**LogKlog** (`system/logging/logd/LogKlog.h`) reads kernel messages from
-`/dev/kmsg` and injects them into the `LOG_ID_KERNEL` buffer.  It also
-handles monotonic-to-realtime clock conversion:
+**LogKlog**（`system/logging/logd/LogKlog.h`）从 `/dev/kmsg` 读取内核消息并将其注入到 `LOG_ID_KERNEL` 缓冲区中。它还处理单调时间到实时时间的转换：
 
 ```cpp
 // system/logging/logd/LogKlog.h
@@ -396,11 +350,9 @@ class LogKlog : public SocketListener {
 };
 ```
 
-### 58.2.6 Log Reading: LogReader and LogReaderThread
+### 58.2.6 日志读取：LogReader 与 LogReaderThread
 
-The read side of logd serves clients that connect to `/dev/socket/logdr`.
-`LogReader` (`system/logging/logd/LogReader.h`) extends `SocketListener`
-and creates a `LogReaderThread` for each connected client:
+logd 的读取端服务于连接到 `/dev/socket/logdr` 的客户端。`LogReader`（`system/logging/logd/LogReader.h`）扩展了 `SocketListener`，并为每个连接的客户端创建一个 `LogReaderThread`：
 
 ```cpp
 // system/logging/logd/LogReader.h
@@ -415,7 +367,7 @@ class LogReader : public SocketListener {
 };
 ```
 
-Each `LogReaderThread` maintains its own read position and filter criteria:
+每个 `LogReaderThread` 维护自己的读取位置和过滤条件：
 
 ```mermaid
 sequenceDiagram
@@ -435,21 +387,17 @@ sequenceDiagram
     LB->>LRT: TriggerReader() via NotifyNewLog()
 ```
 
-Key fields in `LogReaderThread` (from `system/logging/logd/LogReaderThread.h`):
+`LogReaderThread` 中的关键字段（来自 `system/logging/logd/LogReaderThread.h`）：
 
-- **`tail_`**: For `-t N` / `-T N` mode, the number of recent lines to show.
-- **`pid_`**: Optional PID filter (for `logcat --pid=<pid>`).
-- **`non_block_`**: When true, disconnect after dumping (for `logcat -d`).
-- **`skip_ahead_[]`**: Per-buffer skip counts used when the buffer overflows
-  and old entries are pruned while a reader is still referencing them.
+- **`tail_`**：用于 `-t N` / `-T N` 模式，表示要显示的最近行数。
+- **`pid_`**：可选的 PID 过滤器（用于 `logcat --pid=<pid>`）。
+- **`non_block_`**：如果为 true，则在转储后断开连接（用于 `logcat -d`）。
+- **`skip_ahead_[]`**：每个缓冲区的跳过计数，用于当缓冲区溢出且旧条目被修剪，但读取器仍在引用它们时。
+- **`deadline_`**：用于日志包装操作的 CLOCK_MONOTONIC 截止时间。
 
-- **`deadline_`**: CLOCK_MONOTONIC deadline for log wrapping operations.
+### 58.2.7 CommandListener：控制接口
 
-### 58.2.7 The CommandListener: Control Interface
-
-The `CommandListener` (`system/logging/logd/CommandListener.h`) provides a
-control socket at `/dev/socket/logd` for administrative commands.  It uses a
-macro-based pattern to register command handlers:
+`CommandListener`（`system/logging/logd/CommandListener.h`）在 `/dev/socket/logd` 提供了一个控制套接字，用于管理命令。它使用基于宏的模式来注册命令处理器：
 
 ```cpp
 // system/logging/logd/CommandListener.h
@@ -473,22 +421,20 @@ macro-based pattern to register command handlers:
     LogCmd(Reinit, reinit);
 ```
 
-These commands back the `logcat` administrative operations:
+这些命令支撑了 `logcat` 的管理操作：
 
-| Command | logcat equivalent | Purpose |
-|---------|------------------|---------|
-| `clear` | `logcat -c` | Clear a buffer |
-| `getLogSize` | `logcat -g` | Query buffer size |
-| `setLogSize` | `logcat -G <size>` | Resize a buffer |
-| `getStatistics` | `logcat -S` | Per-UID/PID statistics |
-| `getPruneList` | `logcat -p` | List prune rules |
-| `setPruneList` | `logcat -P '<rules>'` | Set prune rules |
+| 命令 | logcat 等价命令 | 用途 |
+|------|----------------|------|
+| `clear` | `logcat -c` | 清空缓冲区 |
+| `getLogSize` | `logcat -g` | 查询缓冲区大小 |
+| `setLogSize` | `logcat -G <大小>` | 调整缓冲区大小 |
+| `getStatistics` | `logcat -S` | 按 UID/PID 统计 |
+| `getPruneList` | `logcat -p` | 列出修剪规则 |
+| `setPruneList` | `logcat -P '<规则>'` | 设置修剪规则 |
 
-### 58.2.8 Log Statistics and Pruning
+### 58.2.8 日志统计与修剪
 
-When a buffer fills up, logd must decide what to drop.  The `LogStatistics`
-class (`system/logging/logd/LogStatistics.h`) maintains per-UID, per-PID,
-per-TID, and per-tag counters:
+当缓冲区填满时，logd 必须决定丢弃哪些内容。`LogStatistics` 类（`system/logging/logd/LogStatistics.h`）维护了按 UID、PID、TID 和标签的计数器：
 
 ```cpp
 // system/logging/logd/LogStatistics.h  (simplified)
@@ -517,7 +463,7 @@ class LogStatistics {
 };
 ```
 
-The `PruneList` class works alongside statistics to implement smart pruning:
+`PruneList` 类与统计数据协同工作，实现智能修剪：
 
 ```mermaid
 flowchart TD
@@ -534,10 +480,9 @@ flowchart TD
     H -- No --> I["Done"]
 ```
 
-### 58.2.9 Buffer Size Configuration in Detail
+### 58.2.9 缓冲区大小配置详解
 
-The buffer size initialization logic in `system/logging/logd/LogSize.cpp`
-reveals important platform-specific behavior:
+`system/logging/logd/LogSize.cpp` 中的缓冲区大小初始化逻辑揭示了平台相关的行为：
 
 ```cpp
 // system/logging/logd/LogSize.cpp
@@ -562,7 +507,7 @@ size_t GetBufferSizeFromProperties(log_id_t log_id) {
 }
 ```
 
-The property lookup follows a priority chain:
+属性查找遵循优先级链：
 
 ```mermaid
 flowchart TD
@@ -585,14 +530,11 @@ flowchart TD
     J -- No --> I
 ```
 
-This design addresses a real problem documented in the source: overly large
-custom log sizes combined with compressed logging can cause logcat to time
-out during bugreport collection (see comment referencing b/196856709).
+该设计解决了源代码中记录的一个实际问题：过大的自定义日志大小与压缩日志结合，可能导致 bugreport 收集期间 logcat 超时（参见注释中引用的 b/196856709）。
 
-### 58.2.10 Compression
+### 58.2.10 压缩
 
-logd supports compressed storage via the `CompressionEngine` hierarchy
-(`system/logging/logd/CompressionEngine.h`):
+logd 通过 `CompressionEngine` 层次结构（`system/logging/logd/CompressionEngine.h`）支持压缩存储：
 
 ```cpp
 // system/logging/logd/CompressionEngine.h
@@ -608,13 +550,9 @@ class ZstdCompressionEngine : public CompressionEngine { ... };
 class ZlibCompressionEngine : public CompressionEngine { ... };
 ```
 
-Zstd compression is the default on modern devices, providing roughly 3-5x
-compression ratios on typical log streams while adding minimal CPU overhead.
+Zstd 压缩是现代设备上的默认选项，对于典型的日志流可提供大约 3-5 倍的压缩比，同时增加极少的 CPU 开销。
 
-The `LogStatistics` class tracks both compressed and uncompressed sizes
-independently.  The `Sizes()` method returns the compressed size (actual
-memory consumed), while `SizeReadable()` returns the uncompressed size (what
-users expect):
+`LogStatistics` 类独立跟踪压缩和未压缩的大小。`Sizes()` 方法返回压缩大小（实际消耗的内存），而 `SizeReadable()` 返回未压缩大小（用户期望的值）：
 
 ```cpp
 // system/logging/logd/LogStatistics.h
@@ -632,10 +570,9 @@ size_t SizeReadable(log_id_t id) const {
 }
 ```
 
-### 58.2.11 Audit Logging: LogAudit
+### 58.2.11 审计日志：LogAudit
 
-The `LogAudit` class (`system/logging/logd/LogAudit.h`) handles SELinux
-audit messages from the kernel's audit subsystem:
+`LogAudit` 类（`system/logging/logd/LogAudit.h`）处理来自内核审计子系统的 SELinux 审计消息：
 
 ```cpp
 // system/logging/logd/LogAudit.h
@@ -655,15 +592,11 @@ class LogAudit : public SocketListener {
 };
 ```
 
-LogAudit parses kernel audit messages (SELinux denials, capability checks)
-and routes them into the appropriate log buffers.  The `denialParse()` method
-extracts structured fields from raw denial strings, making them searchable
-through logcat.
+LogAudit 解析内核审计消息（SELinux 拒绝、能力检查）并将其路由到适当的日志缓冲区。`denialParse()` 方法从原始拒绝字符串中提取结构化字段，使其可以通过 logcat 搜索。
 
-### 58.2.12 Event Log Tags: LogTags
+### 58.2.12 事件日志标签：LogTags
 
-The `LogTags` class (`system/logging/logd/LogTags.h`) manages the mapping
-between numeric event tag IDs and their human-readable names/formats:
+`LogTags` 类（`system/logging/logd/LogTags.h`）管理数值事件标签 ID 与其可读名称/格式之间的映射：
 
 ```cpp
 // system/logging/logd/LogTags.h
@@ -694,33 +627,30 @@ class LogTags {
 };
 ```
 
-Tag sources include:
+标签来源包括：
 
-- **System tags**: `/system/etc/event-log-tags` (built from source)
-- **Dynamic tags**: `/data/misc/logd/event-log-tags` (runtime-registered)
-- **Debug tags**: `/data/misc/logd/debug-event-log-tags` (userdebug/eng only)
+- **系统标签**：`/system/etc/event-log-tags`（从源码构建）
+- **动态标签**：`/data/misc/logd/event-log-tags`（运行时注册）
+- **调试标签**：`/data/misc/logd/debug-event-log-tags`（仅 userdebug/eng 版本）
 
-The per-UID cap of 256 tags prevents any single application from exhausting
-the tag namespace.
+每个 UID 最多 256 个标签的限制防止了单个应用程序耗尽标签命名空间。
 
-### 58.2.13 Log Levels and Filtering
+### 58.2.13 日志级别与过滤
 
-Android defines the following log levels, in order of increasing severity:
+Android 定义以下日志级别，按严重性递增顺序排列：
 
-| Level | Integer | Macro | Java constant |
-|-------|---------|-------|--------------|
+| 级别 | 整数 | 宏 | Java 常量 |
+|------|------|-----|-----------|
 | Verbose | 2 | `ALOGV` | `Log.VERBOSE` |
 | Debug | 3 | `ALOGD` | `Log.DEBUG` |
 | Info | 4 | `ALOGI` | `Log.INFO` |
 | Warn | 5 | `ALOGW` | `Log.WARN` |
 | Error | 6 | `ALOGE` | `Log.ERROR` |
-| Fatal | 7 | `ALOGF` (assert) | `Log.ASSERT` |
+| Fatal | 7 | `ALOGF` (断言) | `Log.ASSERT` |
 
-In production builds, `ALOGV` calls are compiled out entirely (they expand
-to `if (false)` blocks), so there is zero cost for verbose logging in release
-builds.
+在发布版本中，`ALOGV` 调用会被完全编译掉（它们展开为 `if (false)` 块），因此发布版本中详细日志没有开销。
 
-**Filtering with logcat:**
+**使用 logcat 进行过滤：**
 
 ```bash
 # Show only error and above from tag "MyApp"
@@ -748,11 +678,9 @@ adb logcat -t 100
 adb logcat -d
 ```
 
-### 58.2.14 Structured Logging with EventLog
+### 58.2.14 使用 EventLog 进行结构化日志记录
 
-For machine-parseable logging, Android provides the EventLog system.
-Events are defined in `system/logging/logd/event.logtags` and logged
-as binary data rather than text strings:
+对于机器可解析的日志记录，Android 提供了 EventLog 系统。事件定义在 `system/logging/logd/event.logtags` 中，并以二进制数据而非文本字符串记录：
 
 ```
 # Tag number, tag name, format
@@ -766,24 +694,20 @@ as binary data rather than text strings:
 2747  contacts   (contact_count|1|1),(lookup_count|1|1)
 ```
 
-Advantages of structured logging:
+结构化日志的优势：
 
-- Smaller on-wire size (no string formatting overhead)
-- Machine-parseable without regex
-- Tag-based aggregation in logcat statistics
-- Integration with metrics collection
+- 更小的线缆大小（没有字符串格式化开销）
+- 无需正则表达式即可被机器解析
+- 在 logcat 统计中进行基于标签的聚合
+- 与指标收集集成
 
-### 58.2.15 Permissions and Security
+### 58.2.15 权限与安全性
 
-Log access is controlled at multiple layers:
+日志访问在多个层级进行控制：
 
-1. **Write-side**: Any process can write to the main and system buffers.
-   Writing to the security buffer requires `LOG_ID_SECURITY` permission,
-   checked in `clientCanWriteSecurityLog()`.
+1. **写入端**：任何进程都可以写入 main 和 system 缓冲区。写入 security 缓冲区需要 `LOG_ID_SECURITY` 权限，在 `clientCanWriteSecurityLog()` 中检查。
 
-2. **Read-side**: The function `clientHasLogCredentials()` in
-   `system/logging/logd/LogPermissions.h` checks whether a connecting
-   client is authorized:
+2. **读取端**：`system/logging/logd/LogPermissions.h` 中的函数 `clientHasLogCredentials()` 检查连接的客户端是否被授权：
 
 ```cpp
 // system/logging/logd/LogPermissions.h
@@ -793,9 +717,7 @@ bool clientCanWriteSecurityLog(uid_t uid, gid_t gid, pid_t pid);
 bool clientIsExemptedFromUserConsent(SocketClient* cli);
 ```
 
-3. **Binder approval**: The `LogdNativeService` provides a Binder interface
-   for `approve`/`decline` decisions on pending reader threads, allowing the
-   system to gate log access through AppOps:
+3. **Binder 批准**：`LogdNativeService` 提供了一个 Binder 接口用于对挂起的读取器线程做出批准/拒绝决策，允许系统通过 AppOps 对日志访问进行门控：
 
 ```cpp
 // system/logging/logd/LogdNativeService.cpp
@@ -806,39 +728,36 @@ android::binder::Status LogdNativeService::approve(
 }
 ```
 
-### 58.2.16 Logcat Command Reference
+### 58.2.16 Logcat 命令参考
 
-| Command | Description |
-|---------|-------------|
-| `logcat` | Stream all log buffers |
-| `logcat -b <buffer>` | Select buffer (main, system, radio, events, crash) |
-| `logcat -c` | Clear selected buffers |
-| `logcat -g` | Display buffer sizes |
-| `logcat -G <size>` | Set buffer size (e.g., `16M`) |
-| `logcat -S` | Show per-UID/PID statistics |
-| `logcat -p` | Show prune rules |
-| `logcat -P '<rules>'` | Set prune rules |
-| `logcat -v <format>` | Set output format (brief, process, tag, thread, threadtime, time, color, epoch, monotonic, uid, long, raw) |
-| `logcat -d` | Dump and exit (non-blocking) |
-| `logcat -t <count>` | Show last N lines and exit |
-| `logcat -T '<time>'` | Show lines since timestamp |
-| `logcat --pid=<pid>` | Filter by process ID |
-| `logcat --uid=<uid>` | Filter by user ID |
-| `logcat -e '<regex>'` | Filter by regular expression |
-| `logcat -f <file>` | Log to file |
-| `logcat -r <kbytes>` | Rotate log every N KB |
-| `logcat -n <count>` | Number of rotated logs to keep |
-| `logcat --wrap` | Sleep and print when wrapping |
+| 命令 | 描述 |
+|------|------|
+| `logcat` | 流式输出所有日志缓冲区 |
+| `logcat -b <缓冲区>` | 选择缓冲区（main、system、radio、events、crash） |
+| `logcat -c` | 清空所选缓冲区 |
+| `logcat -g` | 显示缓冲区大小 |
+| `logcat -G <大小>` | 设置缓冲区大小（例如 `16M`） |
+| `logcat -S` | 显示按 UID/PID 的统计 |
+| `logcat -p` | 显示修剪规则 |
+| `logcat -P '<规则>'` | 设置修剪规则 |
+| `logcat -v <格式>` | 设置输出格式（brief、process、tag、thread、threadtime、time、color、epoch、monotonic、uid、long、raw） |
+| `logcat -d` | 转储并退出（非阻塞） |
+| `logcat -t <行数>` | 显示最近 N 行并退出 |
+| `logcat -T '<时间>'` | 显示自时间戳以来的行 |
+| `logcat --pid=<pid>` | 按进程 ID 过滤 |
+| `logcat --uid=<uid>` | 按用户 ID 过滤 |
+| `logcat -e '<正则>'` | 按正则表达式过滤 |
+| `logcat -f <文件>` | 将日志写入文件 |
+| `logcat -r <千字节>` | 每 N KB 轮转日志 |
+| `logcat -n <数量>` | 保留的轮转日志数量 |
+| `logcat --wrap` | 包装时休眠并打印 |
 
 ---
+## 58.3 Perfetto：系统级追踪
 
-## 58.3 Perfetto: System-Wide Tracing
+### 58.3.1 架构
 
-### 58.3.1 Architecture
-
-Perfetto is Android's system-wide tracing framework, replacing the legacy
-`systrace` tool.  Its architecture follows a producer-consumer model where
-multiple data sources write trace packets to a centralized tracing service.
+Perfetto 是 Android 的系统级追踪框架，取代了传统的 `systrace` 工具。其架构遵循生产者-消费者模型，多个数据源将追踪数据包写入集中式追踪服务。
 
 ```mermaid
 graph TB
@@ -889,32 +808,31 @@ graph TB
     FT --> FTRACE_K
 ```
 
-The source code lives in `external/perfetto/` with the following structure:
+源代码位于 `external/perfetto/`，结构如下：
 
-| Directory | Contents |
+| 目录 | 内容 |
 |-----------|----------|
-| `src/traced/` | The tracing daemon (`traced`) |
-| `src/traced/service/` | Core service implementation |
-| `src/traced/probes/` | Built-in data source producers |
-| `src/tracing/` | Tracing SDK and client library |
-| `src/trace_processor/` | SQL-based trace analysis engine |
-| `src/perfetto_cmd/` | The `perfetto` command-line tool |
-| `src/profiling/` | heapprofd and perf profiling |
-| `protos/perfetto/trace/` | Protobuf definitions for trace packets |
-| `include/perfetto/tracing/` | Public C++ tracing API |
+| `src/traced/` | 追踪守护进程（`traced`） |
+| `src/traced/service/` | 核心服务实现 |
+| `src/traced/probes/` | 内置数据源生产者 |
+| `src/tracing/` | 追踪 SDK 和客户端库 |
+| `src/trace_processor/` | 基于 SQL 的追踪分析引擎 |
+| `src/perfetto_cmd/` | `perfetto` 命令行工具 |
+| `src/profiling/` | heapprofd 和性能剖析 |
+| `protos/perfetto/trace/` | 追踪数据包的 Protobuf 定义 |
+| `include/perfetto/tracing/` | 公开的 C++ 追踪 API |
 
-### 58.3.2 The Tracing Service: traced
+### 58.3.2 追踪服务：traced
 
-The tracing service (`traced`) is the central coordinator.  It:
+追踪服务（`traced`）是中央协调器。它：
 
-1. Accepts connections from producers (data sources) and consumers (trace
-   sessions).
+1. 接受来自生产者（数据源）和消费者（追踪会话）的连接。
 
-2. Manages shared-memory buffers between producers and the service.
-3. Applies the `TraceConfig` to select which data sources to enable.
-4. Handles trace output (file, streaming, or in-memory).
+2. 管理生产者和服务之间的共享内存缓冲区。
+3. 应用 `TraceConfig` 来选择要启用的数据源。
+4. 处理追踪输出（文件、流式或内存中）。
 
-The service runs as a persistent daemon, started by init:
+该服务作为持久化守护进程运行，由 init 启动：
 
 ```
 # external/perfetto/perfetto.rc (simplified)
@@ -926,47 +844,45 @@ service traced /system/bin/traced
     writepid /dev/cpuset/system-background/tasks
 ```
 
-### 58.3.3 Data Sources
+### 58.3.3 数据源
 
-Perfetto's power comes from its extensible data source model.  Each data
-source is a plugin that produces trace packets in protobuf format.
+Perfetto 的强大之处在于其可扩展的数据源模型。每个数据源都是一个插件，以 protobuf 格式生成追踪数据包。
 
-**Built-in data sources** (from `traced_probes`):
+**内置数据源**（来自 `traced_probes`）：
 
-| Data Source | Category | What it captures |
+| 数据源 | 类别 | 捕获内容 |
 |-------------|----------|-----------------|
-| `linux.ftrace` | Kernel | Scheduling, I/O, memory, custom tracepoints |
-| `linux.process_stats` | Process | /proc-based process/thread stats |
-| `linux.sys_stats` | System | /proc/stat, /proc/meminfo, /proc/vmstat |
-| `linux.system_info` | System | CPU info, kernel version |
-| `android.packages_list` | Android | Installed packages mapping |
-| `android.log` | Android | Logcat integration |
-| `android.gpu.memory` | GPU | GPU memory tracking |
+| `linux.ftrace` | 内核 | 调度、I/O、内存、自定义追踪点 |
+| `linux.process_stats` | 进程 | 基于 /proc 的进程/线程统计信息 |
+| `linux.sys_stats` | 系统 | /proc/stat、/proc/meminfo、/proc/vmstat |
+| `linux.system_info` | 系统 | CPU 信息、内核版本 |
+| `android.packages_list` | Android | 已安装应用包映射 |
+| `android.log` | Android | Logcat 集成 |
+| `android.gpu.memory` | GPU | GPU 内存追踪 |
 
-**Framework data sources** (atrace-integrated):
+**框架数据源**（atrace 集成）：
 
-| Category tag | Framework component |
+| 类别标签 | 框架组件 |
 |-------------|-------------------|
-| `gfx` | SurfaceFlinger, HWUI |
-| `view` | View system |
+| `gfx` | SurfaceFlinger、HWUI |
+| `view` | 视图系统 |
 | `wm` | WindowManager |
 | `am` | ActivityManager |
 | `audio` | AudioFlinger |
 | `video` | MediaCodec |
 | `camera` | CameraService |
 | `input` | InputDispatcher |
-| `res` | Resource loading |
-| `dalvik` | ART VM |
-| `binder_driver` | Binder kernel driver |
-| `sched` | CPU scheduler |
-| `freq` | CPU frequency |
-| `idle` | CPU idle states |
-| `disk` | Disk I/O |
+| `res` | 资源加载 |
+| `dalvik` | ART 虚拟机 |
+| `binder_driver` | Binder 内核驱动 |
+| `sched` | CPU 调度器 |
+| `freq` | CPU 频率 |
+| `idle` | CPU 空闲状态 |
+| `disk` | 磁盘 I/O |
 
-### 58.3.4 Trace Configuration
+### 58.3.4 追踪配置
 
-A Perfetto trace session is configured with a `TraceConfig` protobuf.
-Here is a representative configuration for debugging frame drops:
+Perfetto 追踪会话通过 `TraceConfig` protobuf 进行配置。以下是用于调试帧丢失的代表性配置：
 
 ```protobuf
 # jank_trace.pbtxt
@@ -1004,7 +920,7 @@ data_sources {
 duration_ms: 10000
 ```
 
-Running the trace:
+运行追踪：
 
 ```bash
 # Record a 10-second trace
@@ -1015,14 +931,11 @@ adb shell perfetto -c /data/local/tmp/jank_trace.pbtxt \
 adb pull /data/misc/perfetto-traces/trace.perfetto-trace .
 ```
 
-### 58.3.5 atrace Integration
+### 58.3.5 atrace 集成
 
-Perfetto integrates with the legacy `atrace` system through the ftrace
-data source.  When `atrace_categories` are specified in the config,
-`traced_probes` enables the corresponding atrace categories, which in turn
-enable `ATRACE_BEGIN()`/`ATRACE_END()` markers in framework code.
+Perfetto 通过 ftrace 数据源与传统的 `atrace` 系统集成。当配置中指定了 `atrace_categories` 时，`traced_probes` 会启用相应的 atrace 类别，进而启用框架代码中的 `ATRACE_BEGIN()`/`ATRACE_END()` 标记。
 
-The flow is:
+流程如下：
 
 ```mermaid
 sequenceDiagram
@@ -1048,28 +961,26 @@ sequenceDiagram
     Probes->>Atrace: Disable categories
 ```
 
-### 58.3.6 The Trace Processor and SQL Queries
+### 58.3.6 追踪处理器和 SQL 查询
 
-Perfetto's `trace_processor` is a powerful analysis engine that imports trace
-files and exposes them as a SQL database.  It lives in
-`external/perfetto/src/trace_processor/`.
+Perfetto 的 `trace_processor` 是一个强大的分析引擎，它导入追踪文件并将其暴露为 SQL 数据库。它位于 `external/perfetto/src/trace_processor/`。
 
-Key tables and views:
+关键表与视图：
 
-| Table/View | Contents |
+| 表/视图 | 内容 |
 |------------|----------|
-| `slice` | All trace events (begin/end pairs) |
-| `thread_slice` | Slices associated with threads |
-| `process` | Process metadata (pid, name, uid) |
-| `thread` | Thread metadata (tid, name, process) |
-| `sched_slice` | CPU scheduler events |
-| `counter` | Counter values (CPU freq, memory, etc.) |
-| `android_logs` | Logcat entries |
-| `ftrace_event` | Raw ftrace events |
-| `args` | Key-value arguments on slices |
-| `metadata` | Trace-level metadata |
+| `slice` | 所有追踪事件（开始/结束对） |
+| `thread_slice` | 与线程关联的片断 |
+| `process` | 进程元数据（pid、名称、uid） |
+| `thread` | 线程元数据（tid、名称、进程） |
+| `sched_slice` | CPU 调度事件 |
+| `counter` | 计数器值（CPU 频率、内存等） |
+| `android_logs` | Logcat 条目 |
+| `ftrace_event` | 原始 ftrace 事件 |
+| `args` | 片断上的键值参数 |
+| `metadata` | 追踪级元数据 |
 
-**Example SQL queries:**
+**示例 SQL 查询：**
 
 ```sql
 -- Find the longest main-thread slices (potential jank sources)
@@ -1125,7 +1036,7 @@ ORDER BY client_dur DESC
 LIMIT 20;
 ```
 
-Using `trace_processor_shell` interactively:
+交互式使用 `trace_processor_shell`：
 
 ```bash
 # Launch interactive SQL shell
@@ -1137,7 +1048,7 @@ trace_processor_shell --query-file=analysis.sql trace.perfetto-trace
 
 ### 58.3.7 Perfetto UI
 
-The Perfetto UI (at `ui.perfetto.dev`) provides a web-based visualization:
+Perfetto UI（位于 `ui.perfetto.dev`）提供基于 Web 的可视化：
 
 ```mermaid
 graph LR
@@ -1163,24 +1074,19 @@ graph LR
     WASM --> SQL
 ```
 
-Key UI features:
+关键 UI 功能：
 
-- **Timeline view**: Scroll/zoom through trace events organized by process
-  and thread.
+- **时间线视图**：按进程和线程组织，可滚动/缩放查看追踪事件。
 
-- **SQL console**: Run ad-hoc queries against the trace.
-- **Metrics**: Pre-built metric queries for common analyses (startup time,
-  jank, memory, etc.).
+- **SQL 控制台**：对追踪执行即席查询。
+- **指标**：用于常见分析（启动时间、卡顿、内存等）的预构建指标查询。
 
-- **Flamegraph**: For CPU profiling and heap profiling data.
-- **Flow events**: Visualize causal relationships (e.g., binder
-  request->response).
+- **火焰图**：用于 CPU 分析和堆分析数据。
+- **流程事件**：可视化因果关系（例如 binder 请求->响应）。
 
-### 58.3.8 Perfetto Trace Format
+### 58.3.8 Perfetto 追踪格式
 
-Perfetto traces use a protobuf-based format defined in
-`external/perfetto/protos/perfetto/trace/trace.proto`.  The trace is a
-sequence of `TracePacket` messages:
+Perfetto 追踪使用基于 protobuf 的格式，定义在 `external/perfetto/protos/perfetto/trace/trace.proto` 中。追踪是一系列 `TracePacket` 消息：
 
 ```mermaid
 graph TD
@@ -1200,27 +1106,25 @@ graph TD
     TRACE --> TPN
 ```
 
-Key protobuf types in the trace format:
+追踪格式中的关键 protobuf 类型：
 
-| Proto file | Contents |
+| Proto 文件 | 内容 |
 |------------|----------|
-| `trace.proto` | Top-level Trace message |
-| `trace_packet.proto` | TracePacket with all possible data source payloads |
-| `ftrace/ftrace_event_bundle.proto` | Ftrace event data |
-| `track_event/track_event.proto` | User-space trace events |
-| `ps/process_tree.proto` | Process/thread metadata |
-| `clock_snapshot.proto` | Clock synchronization data |
-| `profiling/profile_packet.proto` | CPU/heap profile data |
-| `android/packages_list.proto` | Android package metadata |
-| `power/battery_counters.proto` | Battery counter data |
+| `trace.proto` | 顶级 Trace 消息 |
+| `trace_packet.proto` | TracePacket，包含所有可能的数据源负载 |
+| `ftrace/ftrace_event_bundle.proto` | Ftrace 事件数据 |
+| `track_event/track_event.proto` | 用户空间追踪事件 |
+| `ps/process_tree.proto` | 进程/线程元数据 |
+| `clock_snapshot.proto` | 时钟同步数据 |
+| `profiling/profile_packet.proto` | CPU/堆分析数据 |
+| `android/packages_list.proto` | Android 包元数据 |
+| `power/battery_counters.proto` | 电池计数器数据 |
 
-The trace processor imports all these packet types and builds a relational
-database from them, which is then queryable via SQL.
+追踪处理器导入所有这些数据包类型，并从中构建关系数据库，随后可通过 SQL 进行查询。
 
-### 58.3.9 Perfetto Metrics
+### 58.3.9 Perfetto 指标
 
-Perfetto ships with pre-built metrics that can be computed on a trace
-without writing SQL:
+Perfetto 附带预构建指标，无需编写 SQL 即可对追踪进行计算：
 
 ```bash
 # List available metrics
@@ -1235,24 +1139,24 @@ trace_processor_shell --run-metrics android_mem,android_startup,\
 android_binder,android_blocking_calls trace.perfetto-trace
 ```
 
-Available Android-specific metrics:
+可用的 Android 专用指标：
 
-| Metric | Description |
+| 指标 | 描述 |
 |--------|-------------|
-| `android_startup` | App cold/warm/hot startup time breakdown |
-| `android_binder` | Binder transaction latency statistics |
-| `android_mem` | Memory usage over time |
-| `android_blocking_calls` | Calls that block the main thread |
-| `android_camera` | Camera pipeline latency |
-| `android_cpu` | CPU usage and scheduling metrics |
-| `android_gpu` | GPU utilization metrics |
-| `android_jank` | Frame jank detection and classification |
-| `android_lmk` | Low memory killer events |
-| `android_ion` | ION/DMA-BUF memory allocation |
+| `android_startup` | 应用冷/温/热启动时间分解 |
+| `android_binder` | Binder 事务延迟统计信息 |
+| `android_mem` | 随时间推移的内存使用情况 |
+| `android_blocking_calls` | 阻塞主线程的调用 |
+| `android_camera` | 相机管线延迟 |
+| `android_cpu` | CPU 使用率和调度指标 |
+| `android_gpu` | GPU 利用率指标 |
+| `android_jank` | 帧卡顿检测与分类 |
+| `android_lmk` | 低内存杀手事件 |
+| `android_ion` | ION/DMA-BUF 内存分配 |
 
-### 58.3.10 Common Perfetto Recipes
+### 58.3.10 常用 Perfetto 方式
 
-**Record a system trace from the command line:**
+**从命令行记录系统追踪：**
 
 ```bash
 # Quick 10-second trace with common categories
@@ -1265,7 +1169,7 @@ adb shell perfetto -c - --txt < config.pbtxt \
     -o /data/misc/perfetto-traces/trace
 ```
 
-**Record a long trace to file with circular buffer:**
+**使用环形缓冲区将长追踪记录到文件：**
 
 ```bash
 adb shell perfetto \
@@ -1287,7 +1191,7 @@ duration_ms: 60000
 EOF
 ```
 
-**Record app startup:**
+**记录应用启动：**
 
 ```bash
 # Start trace, launch app, stop trace
@@ -1301,13 +1205,11 @@ adb pull /data/misc/perfetto-traces/startup_trace .
 ```
 
 ---
+## 58.4 simpleperf：CPU 性能分析
 
-## 58.4 simpleperf: CPU Profiling
+### 58.4.1 架构
 
-### 58.4.1 Architecture
-
-simpleperf is Android's native CPU profiler, built on top of the Linux
-`perf_events` subsystem.  Its source lives in `system/extras/simpleperf/`.
+simpleperf 是 Android 原生的 CPU 分析器，构建在 Linux 的 `perf_events` 子系统之上。其源代码位于 `system/extras/simpleperf/`。
 
 ```mermaid
 graph TB
@@ -1354,10 +1256,9 @@ graph TB
     CALLCHAIN --> FLAME
 ```
 
-### 58.4.2 The Command Framework
+### 58.4.2 命令框架
 
-simpleperf uses a modular command framework defined in
-`system/extras/simpleperf/command.h`:
+simpleperf 使用在 `system/extras/simpleperf/command.h` 中定义的模块化命令框架：
 
 ```cpp
 // system/extras/simpleperf/command.h
@@ -1380,24 +1281,23 @@ void RegisterMonitorCommand();
 // ... and more
 ```
 
-The main commands:
+主要命令：
 
-| Command | Source | Purpose |
+| 命令 | 源文件 | 用途 |
 |---------|--------|---------|
-| `record` | `cmd_record.cpp` | Collect profiling samples |
-| `report` | `cmd_report.cpp` | Analyze recorded data |
-| `stat` | `cmd_stat.cpp` | Count hardware events |
-| `list` | `cmd_list.cpp` | List available events |
-| `dumprecord` | `cmd_dumprecord.cpp` | Dump raw record content |
-| `inject` | `cmd_inject.cpp` | Process ETM data |
-| `kmem` | `cmd_kmem.cpp` | Kernel memory profiling |
-| `trace-sched` | `cmd_trace_sched.cpp` | Scheduling trace analysis |
-| `monitor` | `cmd_monitor.cpp` | Real-time event monitoring |
+| `record` | `cmd_record.cpp` | 收集性能分析样本 |
+| `report` | `cmd_report.cpp` | 分析记录的数据 |
+| `stat` | `cmd_stat.cpp` | 统计硬件事件 |
+| `list` | `cmd_list.cpp` | 列出可用事件 |
+| `dumprecord` | `cmd_dumprecord.cpp` | 转储原始记录内容 |
+| `inject` | `cmd_inject.cpp` | 处理 ETM 数据 |
+| `kmem` | `cmd_kmem.cpp` | 内核内存性能分析 |
+| `trace-sched` | `cmd_trace_sched.cpp` | 调度跟踪分析 |
+| `monitor` | `cmd_monitor.cpp` | 实时事件监控 |
 
-### 58.4.3 EventFd: The perf_event Interface
+### 58.4.3 EventFd：perf_event 接口
 
-The `EventFd` class (`system/extras/simpleperf/event_fd.h`) wraps the
-kernel's `perf_event_open()` system call:
+`EventFd` 类（`system/extras/simpleperf/event_fd.h`）封装了内核的 `perf_event_open()` 系统调用：
 
 ```cpp
 // system/extras/simpleperf/event_fd.h
@@ -1425,8 +1325,7 @@ class EventFd {
 };
 ```
 
-The `PerfCounter` structure captures counter values with time-enabled and
-time-running fields for multiplexing:
+`PerfCounter` 结构体捕获计数器值，包含 `time-enabled` 和 `time-running` 字段以支持多路复用：
 
 ```cpp
 struct PerfCounter {
@@ -1437,9 +1336,9 @@ struct PerfCounter {
 };
 ```
 
-### 58.4.4 Recording CPU Profiles
+### 58.4.4 录制 CPU 性能分析
 
-**Basic CPU profiling:**
+**基本 CPU 性能分析：**
 
 ```bash
 # Profile a running process
@@ -1460,7 +1359,7 @@ adb shell simpleperf record -p <pid> --call-graph fp \
 adb shell simpleperf record -a --duration 10 -o /data/local/tmp/perf.data
 ```
 
-**Profiling a specific app:**
+**分析特定应用：**
 
 ```bash
 # Profile a debuggable/profileable app
@@ -1469,9 +1368,9 @@ adb shell simpleperf record --app com.example.myapp \
     -o /data/local/tmp/perf.data
 ```
 
-### 58.4.5 Analyzing Results
+### 58.4.5 分析结果
 
-**Text-based report:**
+**基于文本的报告：**
 
 ```bash
 # Pull the data
@@ -1490,7 +1389,7 @@ simpleperf report -i perf.data -g
 simpleperf report -i perf.data --dsos /system/lib64/libc.so
 ```
 
-**Sample report output:**
+**示例报告输出：**
 
 ```
 Overhead  Shared Object            Symbol
@@ -1503,9 +1402,9 @@ Overhead  Shared Object            Symbol
   ...
 ```
 
-### 58.4.6 Flame Graphs
+### 58.4.6 火焰图
 
-simpleperf includes scripts to generate flame graphs:
+simpleperf 包含用于生成火焰图的脚本：
 
 ```bash
 # Generate flame graph HTML
@@ -1544,9 +1443,9 @@ graph TB
     PROC --> MEMCPY
 ```
 
-### 58.4.7 Hardware Performance Counters
+### 58.4.7 硬件性能计数器
 
-simpleperf can count specific hardware events:
+simpleperf 可以统计特定的硬件事件：
 
 ```bash
 # Count cache misses
@@ -1567,7 +1466,7 @@ adb shell simpleperf stat \
 adb shell simpleperf list
 ```
 
-**Sample stat output:**
+**示例 stat 输出：**
 
 ```
 Performance counter statistics:
@@ -1581,10 +1480,9 @@ Performance counter statistics:
        0.344123  seconds time elapsed
 ```
 
-### 58.4.8 ETM (Embedded Trace Macrocell) Support
+### 58.4.8 ETM（嵌入式跟踪宏单元）支持
 
-simpleperf supports ARM's ETM for instruction-level tracing, exposed through
-files like `ETMDecoder.h`, `ETMRecorder.h`, and `ETMConstants.h`:
+simpleperf 支持 ARM 的 ETM 以实现指令级跟踪，通过 `ETMDecoder.h`、`ETMRecorder.h` 和 `ETMConstants.h` 等文件暴露：
 
 ```bash
 # Record ETM trace
@@ -1599,24 +1497,23 @@ simpleperf inject -i etm.data --output branch-list \
     -o branch_list.txt
 ```
 
-### 58.4.9 simpleperf Scripts
+### 58.4.9 simpleperf 脚本
 
-simpleperf includes a rich set of Python scripts in
-`system/extras/simpleperf/scripts/` for common workflows:
+simpleperf 在 `system/extras/simpleperf/scripts/` 中包含一套丰富的 Python 脚本，用于常见工作流：
 
-| Script | Purpose |
+| 脚本 | 用途 |
 |--------|---------|
-| `app_profiler.py` | Automated app profiling with symbol resolution |
-| `report_html.py` | Generate interactive HTML report with flame chart |
-| `inferno.sh` / `inferno/inferno.py` | Generate standalone flame graph HTML |
-| `report_sample.py` | Convert perf.data to protocol buffer format |
-| `annotate.py` | Source-level annotation of hot functions |
-| `pprof_proto_generator.py` | Generate pprof format for Go ecosystem |
-| `simpleperf_report_lib.py` | Python library for custom analysis scripts |
-| `binary_cache_builder.py` | Build a cache of binaries for symbolization |
-| `debug_unwind_reporter.py` | Debug unwinding issues |
+| `app_profiler.py` | 带符号解析的自动应用性能分析 |
+| `report_html.py` | 生成带火焰图的交互式 HTML 报告 |
+| `inferno.sh` / `inferno/inferno.py` | 生成独立的火焰图 HTML |
+| `report_sample.py` | 将 perf.data 转换为协议缓冲区格式 |
+| `annotate.py` | 热点函数的源代码级注释 |
+| `pprof_proto_generator.py` | 生成适用于 Go 生态系统的 pprof 格式 |
+| `simpleperf_report_lib.py` | 用于自定义分析脚本的 Python 库 |
+| `binary_cache_builder.py` | 构建用于符号化的二进制缓存 |
+| `debug_unwind_reporter.py` | 调试展开问题 |
 
-Example workflow using `app_profiler.py`:
+使用 `app_profiler.py` 的示例工作流：
 
 ```bash
 # This script handles the entire record-pull-symbolize workflow
@@ -1629,9 +1526,9 @@ python3 app_profiler.py \
 python3 report_html.py -i perf.data -o report.html
 ```
 
-### 58.4.10 Call Graph Methods Comparison
+### 58.4.10 调用图方法对比
 
-simpleperf supports multiple methods for capturing call stacks:
+simpleperf 支持多种捕获调用栈的方法：
 
 ```mermaid
 graph TD
@@ -1657,19 +1554,16 @@ graph TD
     end
 ```
 
-| Method | Flag | Accuracy | Overhead | Stack Depth |
+| 方法 | 标志 | 准确性 | 开销 | 栈深度 |
 |--------|------|----------|----------|-------------|
-| DWARF | `--call-graph dwarf` | Excellent | Medium-High | Unlimited |
-| Frame Pointer | `--call-graph fp` | Good | Low | Unlimited (if FP set) |
-| LBR | (automatic on supported HW) | Good | Very Low | 8-32 entries |
-| None | (default) | Flat only | Minimal | 0 |
+| DWARF | `--call-graph dwarf` | 优秀 | 中-高 | 无限制 |
+| 帧指针（Frame Pointer） | `--call-graph fp` | 良好 | 低 | 无限制（如果 FP 已设置） |
+| LBR | （在支持的硬件上自动启用） | 良好 | 极低 | 8-32 项 |
+| 无 | （默认） | 仅平坦 | 最小 | 0 |
 
-### 58.4.11 JIT Debug Support
+### 58.4.11 JIT 调试支持
 
-simpleperf handles JIT-compiled code (from ART) through the
-`JITDebugReader` class (`system/extras/simpleperf/JITDebugReader.h`), which
-reads the JIT debug descriptor from the ART runtime to resolve symbols in
-JIT-compiled methods.
+simpleperf 通过 `JITDebugReader` 类（`system/extras/simpleperf/JITDebugReader.h`）处理 JIT 编译代码（来自 ART），该类从 ART 运行时读取 JIT 调试描述符，以解析 JIT 编译方法中的符号。
 
 ```mermaid
 sequenceDiagram
@@ -1691,14 +1585,11 @@ sequenceDiagram
 ```
 
 ---
+## 58.5 heapprofd：通过 Perfetto 进行堆分析
 
-## 58.5 heapprofd: Heap Profiling via Perfetto
+### 58.5.1 架构
 
-### 58.5.1 Architecture
-
-heapprofd is a native heap profiler that integrates with Perfetto for
-collection and visualization.  Its source is in
-`external/perfetto/src/profiling/memory/`.
+heapprofd 是一个原生堆分析器，与 Perfetto 集成用于收集和可视化。其源代码位于 `external/perfetto/src/profiling/memory/`。
 
 ```mermaid
 graph TB
@@ -1735,41 +1626,32 @@ graph TB
     TP_H --> FLAMEGRAPH
 ```
 
-### 58.5.2 Key Source Files
+### 58.5.2 关键源文件
 
-| File | Purpose |
+| 文件 | 用途 |
 |------|---------|
-| `heapprofd.cc` | Daemon entry point |
-| `heapprofd_producer.cc` | Perfetto producer integration |
-| `client.cc` | In-process client library |
-| `client_api.cc` | Public API for custom allocators |
-| `bookkeeping.cc` | Call-stack deduplication and size tracking |
-| `bookkeeping_dump.cc` | Serialization of profile data |
+| `heapprofd.cc` | 守护进程入口 |
+| `heapprofd_producer.cc` | Perfetto 生产者集成 |
+| `client.cc` | 进程内客户端库 |
+| `client_api.cc` | 自定义分配器的公共 API |
+| `bookkeeping.cc` | 调用堆栈去重和大小追踪 |
+| `bookkeeping_dump.cc` | 分析数据的序列化 |
 
-### 58.5.3 How It Works
+### 58.5.3 工作原理
 
-1. **Interception**: heapprofd intercepts `malloc`/`free` calls either via
-   `LD_PRELOAD` (for debuggable apps) or via a signal-based mechanism that
-   patches the malloc dispatch table at runtime.
+1. **拦截（Interception）**：heapprofd 通过 `LD_PRELOAD`（适用于可调试应用）或基于信号的机制（在运行时修补 malloc 调度表）来拦截 `malloc`/`free` 调用。
 
-2. **Sampling**: Not every allocation is recorded.  heapprofd uses Poisson
-   sampling: each allocation has a probability proportional to its size of
-   being sampled.  The sampling interval is configurable (default: 4096
-   bytes).
+2. **采样（Sampling）**：并非每次分配都会被记录。heapprofd 使用泊松采样：每次分配都有与其大小成比例的概率被采样。采样间隔是可配置的（默认：4096 字节）。
 
-3. **Stack unwinding**: When an allocation is sampled, the client captures
-   the stack (using frame pointers or DWARF) and sends it to the daemon
-   via shared memory.
+3. **栈展开（Stack unwinding）**：当采样到一次分配时，客户端捕获调用栈（使用帧指针或 DWARF），并通过共享内存发送给守护进程。
 
-4. **Bookkeeping**: The daemon deduplicates call stacks and tracks cumulative
-   allocation sizes, producing a compact representation.
+4. **记账（Bookkeeping）**：守护进程对调用栈进行去重，并跟踪累积分配大小，生成紧凑的表示形式。
 
-5. **Output**: Profile data flows into Perfetto's trace format, viewable in
-   the Perfetto UI as a flamegraph.
+5. **输出（Output）**：分析数据流入 Perfetto 的跟踪格式，可在 Perfetto UI 中以火焰图形式查看。
 
-### 58.5.4 Using heapprofd
+### 58.5.4 使用 heapprofd
 
-**Via Perfetto config:**
+**通过 Perfetto 配置：**
 
 ```protobuf
 # heap_profile.pbtxt
@@ -1804,10 +1686,9 @@ python3 external/perfetto/tools/heap_profile \
     --sampling-interval 4096
 ```
 
-**Via Android Studio**: The Memory Profiler in Android Studio can trigger
-native heap dumps that use heapprofd under the hood.
+**通过 Android Studio**：Android Studio 中的内存分析器可以触发原生堆转储，底层使用 heapprofd。
 
-### 58.5.5 Analysis with trace_processor
+### 58.5.5 使用 trace_processor 进行分析
 
 ```sql
 -- Find the largest allocation call stacks
@@ -1831,9 +1712,9 @@ GROUP BY CAST(ts / 1e9 AS INT)
 ORDER BY time_s;
 ```
 
-### 58.5.6 Java Heap Profiling
+### 58.5.6 Java 堆分析
 
-For Java heap analysis, use `am dumpheap`:
+对于 Java 堆分析，请使用 `am dumpheap`：
 
 ```bash
 # Dump Java heap for analysis
@@ -1843,23 +1724,21 @@ adb shell am dumpheap <pid> /data/local/tmp/heap.hprof
 adb pull /data/local/tmp/heap.hprof .
 ```
 
-Java heap dumps capture:
+Java 堆转储捕获：
 
-- All live objects with their fields
-- GC roots and reference chains
-- Class metadata and instance counts
-- Retained size calculations
+- 所有存活对象及其字段
+- GC 根和引用链
+- 类元数据和实例计数
+- 保留大小计算
 
 ---
+## 58.6 dumpsys：服务检查
 
-## 58.6 dumpsys: Service Inspection
+### 58.6.1 架构
 
-### 58.6.1 Architecture
+`dumpsys` 是 Android 的通用服务诊断工具。它连接到每个已注册的 Binder 服务并调用其 `dump()` 方法。
 
-`dumpsys` is Android's universal service diagnostic tool.  It connects to
-every registered Binder service and invokes their `dump()` method.
-
-The implementation is in `frameworks/native/cmds/dumpsys/`:
+实现位于 `frameworks/native/cmds/dumpsys/`：
 
 ```mermaid
 graph TB
@@ -1898,10 +1777,9 @@ graph TB
     BINDER --> OTHER
 ```
 
-### 58.6.2 The Dumpsys Class
+### 58.6.2 Dumpsys 类
 
-The `Dumpsys` class (`frameworks/native/cmds/dumpsys/dumpsys.h`) orchestrates
-service enumeration and dump collection:
+`Dumpsys` 类（`frameworks/native/cmds/dumpsys/dumpsys.h`）负责协调服务枚举和转储收集：
 
 ```cpp
 // frameworks/native/cmds/dumpsys/dumpsys.h
@@ -1935,9 +1813,9 @@ class Dumpsys {
 };
 ```
 
-### 58.6.3 Dump Execution Flow
+### 58.6.3 转储执行流程
 
-When you run `dumpsys <service>`, the following sequence occurs:
+当你运行 `dumpsys <service>` 时，会发生以下序列：
 
 ```mermaid
 sequenceDiagram
@@ -1967,19 +1845,16 @@ sequenceDiagram
     end
 ```
 
-The thread-based execution with timeout protection is critical -- a hung
-service cannot block the entire dumpsys process.  The default timeout is
-10 seconds, configurable with `-t`:
+基于线程的执行并带超时保护至关重要——挂起的服务不能阻塞整个 dumpsys 进程。默认超时时间为 10 秒，可通过 `-t` 选项配置：
 
 ```cpp
 // frameworks/native/cmds/dumpsys/dumpsys.cpp
 int timeoutArgMs = 10000;  // default 10 seconds
 ```
 
-### 58.6.4 Priority-Based Dumping
+### 58.6.4 基于优先级的转储
 
-Services register with dump priority levels, and dumpsys can filter by
-priority:
+服务注册时携带转储优先级级别，dumpsys 可以按优先级过滤：
 
 ```cpp
 // From dumpsys.cpp
@@ -2001,7 +1876,7 @@ static bool ConvertPriorityTypeToBitmask(const String16& type,
 }
 ```
 
-Usage:
+用法：
 
 ```bash
 # Dump only critical-priority services
@@ -2014,10 +1889,9 @@ adb shell dumpsys --priority HIGH
 adb shell dumpsys --priority NORMAL
 ```
 
-### 58.6.5 Additional Dump Types
+### 58.6.5 其他转储类型
 
-Beyond the standard `dump()` call, dumpsys supports several alternative
-information queries:
+除了标准的 `dump()` 调用，dumpsys 还支持多种备选信息查询：
 
 ```bash
 # Show PID of the service host process
@@ -2033,7 +1907,7 @@ adb shell dumpsys --thread activity
 adb shell dumpsys --clients activity
 ```
 
-These are implemented as separate dump type flags:
+这些以独立的转储类型标志实现：
 
 ```cpp
 // From dumpsys.cpp - startDumpThread()
@@ -2054,12 +1928,11 @@ if (dumpTypeFlags & TYPE_DUMP) {
 }
 ```
 
-### 58.6.6 Essential dumpsys Commands Reference
+### 58.6.6 必备 dumpsys 命令参考
 
-This is a comprehensive reference of the most useful dumpsys commands for
-each major subsystem:
+以下是最有用的 dumpsys 命令的全面参考，涵盖每个主要子系统：
 
-**Activity Manager:**
+**Activity Manager（活动管理器）：**
 
 ```bash
 # Full activity manager state
@@ -2096,7 +1969,7 @@ adb shell dumpsys activity package com.example.myapp
 adb shell dumpsys meminfo <pid_or_package>
 ```
 
-**Window Manager:**
+**Window Manager（窗口管理器）：**
 
 ```bash
 # Full window manager state
@@ -2124,7 +1997,7 @@ adb shell dumpsys window tokens
 adb shell dumpsys window visible-apps
 ```
 
-**Package Manager:**
+**Package Manager（包管理器）：**
 
 ```bash
 # Full package manager dump
@@ -2149,7 +2022,7 @@ adb shell dumpsys package shared-users
 adb shell dumpsys package features
 ```
 
-**SurfaceFlinger (Graphics):**
+**SurfaceFlinger（图形系统）：**
 
 ```bash
 # Full SurfaceFlinger state
@@ -2168,7 +2041,7 @@ adb shell dumpsys SurfaceFlinger --latency <window_name>
 adb shell dumpsys SurfaceFlinger --timestats
 ```
 
-**Battery and Power:**
+**Battery and Power（电池与电源）：**
 
 ```bash
 # Battery statistics
@@ -2190,7 +2063,7 @@ adb shell dumpsys deviceidle
 adb shell dumpsys cpuinfo
 ```
 
-**Networking:**
+**Networking（网络）：**
 
 ```bash
 # Network stats
@@ -2206,7 +2079,7 @@ adb shell dumpsys wifi
 adb shell dumpsys telephony.registry
 ```
 
-**Media:**
+**Media（媒体）：**
 
 ```bash
 # Audio state
@@ -2219,7 +2092,7 @@ adb shell dumpsys media_session
 adb shell dumpsys media.camera
 ```
 
-**Miscellaneous:**
+**Miscellaneous（其他）：**
 
 ```bash
 # Input system state
@@ -2250,7 +2123,7 @@ adb shell dumpsys -l
 adb shell dumpsys --proto <service>
 ```
 
-### 58.6.7 dumpsys Command-Line Reference
+### 58.6.7 dumpsys 命令行参考
 
 ```
 Usage: dumpsys
@@ -2276,16 +2149,13 @@ Options:
 ```
 
 ---
+## 58.7 Winscope：窗口和表面追踪（Window and Surface Tracing）
 
-## 58.7 Winscope: Window and Surface Tracing
+### 58.7.1 概览（Overview）
 
-### 58.7.1 Overview
+Winscope 是一个基于 Web 的工具，用于检查窗口和表面状态（window and surface state）。它从 WindowManagerService 和 SurfaceFlinger 捕获快照，以可视化任意时间点的完整窗口层次结构。
 
-Winscope is a web-based tool for inspecting window and surface state.  It
-captures snapshots from WindowManagerService and SurfaceFlinger to visualize
-the entire window hierarchy at any point in time.
-
-The source lives in `development/tools/winscope/`.
+其源代码位于 `development/tools/winscope/`。
 
 ```mermaid
 graph TB
@@ -2333,9 +2203,9 @@ graph TB
     UPLOAD --> PROPERTIES
 ```
 
-### 58.7.2 Capturing Traces
+### 58.7.2 捕获追踪（Capturing Traces）
 
-**SurfaceFlinger traces:**
+**SurfaceFlinger 追踪：**
 
 ```bash
 # Start SurfaceFlinger layer trace
@@ -2355,7 +2225,7 @@ adb shell su root service call SurfaceFlinger 1041 i32 0
 adb pull /data/misc/wmtrace/transactions_trace.winscope .
 ```
 
-**WindowManager traces:**
+**WindowManager 追踪：**
 
 ```bash
 # Start WM trace
@@ -2368,7 +2238,7 @@ adb shell wm tracing stop
 adb pull /data/misc/wmtrace/wm_trace.winscope .
 ```
 
-**Using the Winscope proxy (recommended):**
+**使用 Winscope 代理（推荐）：**
 
 ```bash
 # Start the proxy
@@ -2379,68 +2249,63 @@ python3 development/tools/winscope/src/adb/winscope_proxy.py
 # Connect to the proxy for direct device interaction
 ```
 
-### 58.7.3 Winscope Features
+### 58.7.3 Winscope 功能（Winscope Features）
 
-Winscope provides several analysis views:
+Winscope 提供多种分析视图：
 
-| View | Purpose |
+| 视图 | 用途 |
 |------|---------|
-| **Timeline** | Scrub through time, see state changes |
-| **Window hierarchy** | Tree view of all windows, tasks, activities |
-| **Layer hierarchy** | SurfaceFlinger layer tree with properties |
-| **Surface visualization** | 2D/3D rendering of visible surfaces |
-| **Transitions** | Shell transition animations |
-| **Properties** | Detailed properties for selected item |
-| **Input** | Input event dispatch visualization |
+| **时间线（Timeline）** | 按时间拖动，查看状态变化 |
+| **窗口层次结构（Window hierarchy）** | 所有窗口、任务、活动的树状视图 |
+| **层级层次结构（Layer hierarchy）** | SurfaceFlinger 层级树及其属性 |
+| **表面可视化（Surface visualization）** | 可见表面 2D/3D 渲染 |
+| **过渡（Transitions）** | Shell 过渡动画 |
+| **属性（Properties）** | 所选项目的详细属性 |
+| **输入（Input）** | 输入事件分发的可视化 |
 
-### 58.7.4 Common Winscope Use Cases
+### 58.7.4 常见 Winscope 用例（Common Winscope Use Cases）
 
-1. **Window overlap debugging**: Identify unexpected windows in the Z-order
-   that may be obscuring content.
+1. **窗口重叠调试（Window overlap debugging）**：识别 Z 顺序中可能遮挡内容的意外窗口。
 
-2. **Transition animation issues**: Step through shell transitions
-   frame-by-frame to find animation glitches.
+2. **过渡动画问题（Transition animation issues）**：逐帧遍历 Shell 过渡，查找动画卡顿。
 
-3. **Surface leak detection**: Look for surfaces that remain allocated after
-   their owning activity is destroyed.
+3. **表面泄漏检测（Surface leak detection）**：查找在其所属 Activity 被销毁后仍然保持分配的 Surface。
 
-4. **IME (keyboard) layout issues**: Inspect the window stack when the soft
-   keyboard is visible to debug resize/pan behavior.
+4. **输入法（键盘）布局问题（IME (keyboard) layout issues）**：在软键盘可见时检查窗口堆栈，调试调整大小/平移行为。
 
-5. **Multi-display debugging**: Examine window placement across multiple
-   logical displays.
+5. **多屏调试（Multi-display debugging）**：检查窗口在多个逻辑显示上的放置情况。
 
-### 58.7.5 Interpreting Winscope Data
+### 58.7.5 解读 Winscope 数据（Interpreting Winscope Data）
 
-When analyzing Winscope traces, focus on these key properties:
+分析 Winscope 追踪时，重点关注以下关键属性：
 
-**Window properties to inspect:**
+**需要检查的窗口属性：**
 
-| Property | What to check |
+| 属性 | 检查内容 |
 |----------|--------------|
-| `mIsVisible` | Is the window actually visible? |
-| `mSurfaceControl` | Does it have a valid surface? |
-| `mFrame` | Position and size on screen |
-| `mFlags` | Window flags (FLAG_NOT_TOUCHABLE, FLAG_SECURE, etc.) |
-| `mInputChannel` | Is input dispatched to this window? |
-| `mAnimating` | Is the window mid-animation? |
-| `mTaskId` | Which task owns this window? |
+| `mIsVisible` | 窗口是否实际可见？ |
+| `mSurfaceControl` | 是否拥有有效的 Surface？ |
+| `mFrame` | 在屏幕上的位置和大小 |
+| `mFlags` | 窗口标志（FLAG_NOT_TOUCHABLE、FLAG_SECURE 等） |
+| `mInputChannel` | 输入是否分发到此窗口？ |
+| `mAnimating` | 窗口是否正在动画中？ |
+| `mTaskId` | 哪个任务拥有此窗口？ |
 
-**SurfaceFlinger layer properties to inspect:**
+**需要检查的 SurfaceFlinger 层级属性：**
 
-| Property | What to check |
+| 属性 | 检查内容 |
 |----------|--------------|
-| `z` | Z-order in the layer tree |
-| `bounds` | Visible bounds |
-| `color.alpha` | Transparency |
-| `bufferTransform` | Rotation/flip applied |
-| `compositionType` | Client vs. device composition |
-| `isOpaque` | Can layers behind be skipped? |
-| `damage` | Dirty region for this frame |
+| `z` | 层级树中的 Z 顺序 |
+| `bounds` | 可见边界 |
+| `color.alpha` | 透明度 |
+| `bufferTransform` | 应用的旋转/翻转 |
+| `compositionType` | 客户端与设备合成 |
+| `isOpaque` | 是否可以跳过后面的层级？ |
+| `damage` | 该帧的脏区域 |
 
-### 58.7.6 Debugging Window Focus Issues
+### 58.7.6 调试窗口焦点问题（Debugging Window Focus Issues）
 
-A common Winscope use case is debugging focus-related problems:
+Winscope 的一个常见用例是调试与焦点相关的问题：
 
 ```mermaid
 flowchart TD
@@ -2456,15 +2321,11 @@ flowchart TD
 ```
 
 ---
+## 58.8 bugreport 和 bugreportz
 
-## 58.8 bugreport and bugreportz
+### 58.8.1 架构
 
-### 58.8.1 Architecture
-
-A bugreport is a comprehensive snapshot of device state, implemented by the
-`dumpstate` service (`frameworks/native/cmds/dumpstate/`).  It aggregates
-logs, system properties, service dumps, and diagnostic commands into a single
-ZIP file.
+bugreport 是设备状态的全量快照，由 `dumpstate` 服务（`frameworks/native/cmds/dumpstate/`）实现。它将日志、系统属性、服务转储和诊断命令聚合到一个 ZIP 文件中。
 
 ```mermaid
 graph TB
@@ -2525,15 +2386,15 @@ graph TB
     ZIP --> SCREENSHOTS
 ```
 
-### 58.8.2 bugreport vs bugreportz
+### 58.8.2 bugreport 与 bugreportz
 
-| Tool | Source | Output | Use case |
+| 工具 | 来源 | 输出 | 使用场景 |
 |------|--------|--------|----------|
-| `bugreport` | `frameworks/native/cmds/bugreport/bugreport.cpp` | Text to stdout | Legacy, simple |
-| `bugreportz` | `frameworks/native/cmds/bugreportz/bugreportz.cpp` | Zip file path | Modern, comprehensive |
-| `adb bugreport` | adb client | Downloads zip | Recommended method |
+| `bugreport` | `frameworks/native/cmds/bugreport/bugreport.cpp` | 文本到标准输出 | 遗留、简单 |
+| `bugreportz` | `frameworks/native/cmds/bugreportz/bugreportz.cpp` | ZIP 文件路径 | 现代、全面 |
+| `adb bugreport` | adb 客户端 | 下载 ZIP | 推荐方法 |
 
-The modern workflow:
+现代工作流：
 
 ```bash
 # Recommended: adb bugreport automatically uses bugreportz
@@ -2542,9 +2403,9 @@ adb bugreport ./bugreport.zip
 # Generates: bugreport-<device>-<date>.zip
 ```
 
-### 58.8.3 Bugreport Contents
+### 58.8.3 Bugreport 内容
 
-A typical bugreport ZIP contains:
+一个典型的 bugreport ZIP 包含：
 
 ```
 bugreport-device-2024-01-15-14-30-00.zip
@@ -2561,27 +2422,26 @@ bugreport-device-2024-01-15-14-30-00.zip
   |-- screenshot.png
 ```
 
-The main text dump includes (in order):
+主要文本转储包括（按顺序）：
 
-1. System build information
-2. Uptime and date
-3. System properties
-4. Process and thread listings
-5. **logcat** output (main, system, crash, events, radio buffers)
-6. **dumpsys** output for every service
-7. Kernel log (dmesg)
-8. Recent tombstones
-9. ANR traces
-10. File system state
-11. Network diagnostics
-12. Battery statistics
-13. Memory information
-14. Disk usage
+1. 系统构建信息
+2. 运行时间和日期
+3. 系统属性
+4. 进程和线程列表
+5. **logcat** 输出（main、system、crash、events、radio 缓冲区）
+6. 每个服务的 **dumpsys** 输出
+7. 内核日志（dmesg）
+8. 最近的 tombstone
+9. ANR 跟踪信息
+10. 文件系统状态
+11. 网络诊断
+12. 电池统计信息
+13. 内存信息
+14. 磁盘使用情况
 
-### 58.8.4 Progress Tracking
+### 58.8.4 进度跟踪
 
-The `Progress` class in `dumpstate.h` provides real-time progress reporting
-to the UI or adb:
+`dumpstate.h` 中的 `Progress` 类提供向 UI 或 adb 的实时进度报告：
 
 ```cpp
 // frameworks/native/cmds/dumpstate/dumpstate.h
@@ -2605,14 +2465,11 @@ class DurationReporter {
 };
 ```
 
-### 58.8.5 dumpstate Internals
+### 58.8.5 dumpstate 内部机制
 
-The `Dumpstate` class in `frameworks/native/cmds/dumpstate/dumpstate.h`
-orchestrates the entire bugreport collection.  Key architectural features:
+`frameworks/native/cmds/dumpstate/dumpstate.h` 中的 `Dumpstate` 类负责编排整个 bugreport 收集过程。关键架构特性：
 
-**Parallel collection with DumpPool**: Modern dumpstate uses a thread pool
-(`DumpPool`) to collect independent sections in parallel, significantly
-reducing total bugreport generation time:
+**使用 DumpPool 并行收集**：现代 dumpstate 使用线程池（`DumpPool`）并行收集独立的部分，显著缩短了 bugreport 生成的总时间：
 
 ```mermaid
 graph TB
@@ -2651,8 +2508,7 @@ graph TB
     QN --> ZIP_O
 ```
 
-**HAL integration**: dumpstate calls into the vendor HAL
-(`IDumpstateDevice`) to include hardware-specific diagnostic data:
+**HAL 集成**：dumpstate 调用供应商 HAL（`IDumpstateDevice`）以包含硬件特定的诊断数据：
 
 ```cpp
 // Simplified from dumpstate.cpp
@@ -2664,8 +2520,7 @@ void Dumpstate::DumpstateBoard() {
 }
 ```
 
-**Duration tracking**: Every section is timed with `DurationReporter`,
-providing insight into which sections are slow and may need optimization:
+**持续时间跟踪**：每个部分都使用 `DurationReporter` 计时，从而了解哪些部分较慢并可能需要优化：
 
 ```cpp
 class DurationReporter {
@@ -2678,9 +2533,9 @@ class DurationReporter {
 };
 ```
 
-### 58.8.6 Analyzing Bugreports
+### 58.8.6 分析 Bugreport
 
-**Manual analysis:**
+**手动分析：**
 
 ```bash
 # Unzip
@@ -2699,7 +2554,7 @@ grep -n "Tombstone" bugreport-*.txt
 grep -n "Battery Stats" bugreport-*.txt
 ```
 
-**Using Battery Historian:**
+**使用 Battery Historian：**
 
 ```bash
 # Upload bugreport to Battery Historian web interface
@@ -2711,14 +2566,11 @@ docker run -p 9999:9999 gcr.io/battery-historian/stable
 ```
 
 ---
+## 58.9 墓碑文件（Tombstones）与 debuggerd
 
-## 58.9 Tombstones and debuggerd
+### 58.9.1 架构概述
 
-### 58.9.1 Architecture Overview
-
-When a native process crashes, Android's `debuggerd` infrastructure captures
-a tombstone -- a detailed crash dump including registers, backtrace, memory
-maps, and open files.  This is implemented in `system/core/debuggerd/`.
+当原生进程崩溃时，Android 的 `debuggerd` 基础设施会捕获一个墓碑文件（tombstone）——一份包含寄存器、回溯、内存映射和打开文件等信息的详细崩溃转储。该功能在 `system/core/debuggerd/` 中实现。
 
 ```mermaid
 graph TB
@@ -2741,11 +2593,9 @@ graph TB
     CRASH_DUMP --> AM_NOTIFY
 ```
 
-### 58.9.2 The Signal Handler: debuggerd_handler
+### 58.9.2 信号处理器：debuggerd_handler
 
-Every native process has a signal handler registered by
-`system/core/debuggerd/handler/debuggerd_handler.cpp`.  This handler
-catches fatal signals and spawns the `crash_dump` process:
+每个原生进程都通过 `system/core/debuggerd/handler/debuggerd_handler.cpp` 注册了一个信号处理器。该处理器捕获致命信号并产生 `crash_dump` 进程：
 
 ```cpp
 // system/core/debuggerd/handler/debuggerd_handler.cpp
@@ -2753,20 +2603,15 @@ catches fatal signals and spawns the `crash_dump` process:
 #define CRASH_DUMP_PATH "/apex/com.android.runtime/bin/" CRASH_DUMP_NAME
 ```
 
-The handler follows strict safety rules:
+该处理器遵循严格的安全规则：
 
-- It runs in signal context, so it cannot use malloc, locks, or most libc
-  functions.
+- 它在信号上下文中运行，因此不能使用 `malloc`、锁或大多数 libc 函数。
+- 它使用 `clone()` 创建一个「伪线程」，使其能够安全地调用 `execle()` 来产生 `crash_dump`。
+- 它通过管道（pipe）传递崩溃信息（寄存器、siginfo、ucontext）。
 
-- It uses `clone()` to create a "pseudothread" that can safely call
-  `execle()` to spawn `crash_dump`.
+### 58.9.3 CrashInfo 协议
 
-- It communicates crash info (registers, siginfo, ucontext) via a pipe.
-
-### 58.9.3 The CrashInfo Protocol
-
-The handler sends crash information to `crash_dump` through a pipe, using
-the `CrashInfo` structure from `system/core/debuggerd/protocol.h`:
+处理器通过管道向 `crash_dump` 发送崩溃信息，使用 `system/core/debuggerd/protocol.h` 中的 `CrashInfo` 结构体：
 
 ```cpp
 // system/core/debuggerd/protocol.h
@@ -2796,17 +2641,15 @@ struct CrashInfo {
 };
 ```
 
-The dynamic section includes addresses for:
+动态部分包含以下地址：
 
-- **fdsan table**: File descriptor sanitizer state
-- **GWP-ASan**: Sampling-based memory error detection state
-- **Scudo**: Heap allocator metadata for detecting use-after-free and buffer
-  overflows
+- **fdsan 表**：文件描述符净化器（sanitizer）状态
+- **GWP-ASan**：基于采样的内存错误检测状态
+- **Scudo**：堆分配器元数据，用于检测释放后使用（use-after-free）和缓冲区溢出
 
-### 58.9.4 crash_dump: The Data Collector
+### 58.9.4 crash_dump：数据收集器
 
-`crash_dump` (`system/core/debuggerd/crash_dump.cpp`) is the main workhorse.
-Its operation follows this sequence:
+`crash_dump`（`system/core/debuggerd/crash_dump.cpp`）是主要工作单元。其操作遵循以下序列：
 
 ```mermaid
 sequenceDiagram
@@ -2850,29 +2693,17 @@ sequenceDiagram
     CD->>TS: notify_completion()
 ```
 
-Key code points from `crash_dump.cpp`:
+`crash_dump.cpp` 中的关键代码点：
 
-1. **Thread enumeration**: Uses `GetProcessTids()` from procinfo to find all
-   threads.
+1. **线程枚举**：使用 procinfo 中的 `GetProcessTids()` 查找所有线程。
+2. **寄存器读取**：使用 `ptrace(PTRACE_SEIZE)` 和 `PTRACE_INTERRUPT` 停止线程并读取寄存器，尽量避免干扰进程。
+3. **VM 进程快照**：复制目标进程地址空间的一个副本，使 `crash_dump` 能够在线程恢复后仍能读取内存。
+4. **客户架构支持**：对于在 NativeBridge（例如 x86 上的 ARM）下运行的进程，`ReadGuestRegisters()` 从 TLS 提取转换后的架构的寄存器状态。
+5. **栈展开**：使用 `unwindstack::AndroidRemoteUnwinder` 从 VM 进程快照生成回溯（backtraces）。
 
-2. **Register reading**: Uses `ptrace(PTRACE_SEIZE)` and
-   `PTRACE_INTERRUPT` to stop threads and read registers without disturbing
-   the process more than necessary.
+### 58.9.5 tombstoned：存储管理器
 
-3. **VM process snapshot**: Forks a copy of the target process's address
-   space, allowing crash_dump to read memory even after threads resume.
-
-4. **Guest architecture support**: For processes running under NativeBridge
-   (e.g., ARM on x86), `ReadGuestRegisters()` extracts the translated
-   architecture's register state from TLS.
-
-5. **Stack unwinding**: Uses `unwindstack::AndroidRemoteUnwinder` to produce
-   backtraces from the VM process snapshot.
-
-### 58.9.5 tombstoned: The Storage Manager
-
-`tombstoned` (`system/core/debuggerd/tombstoned/tombstoned.cpp`) manages
-tombstone file storage and intercept registration:
+`tombstoned`（`system/core/debuggerd/tombstoned/tombstoned.cpp`）管理墓碑文件的存储和拦截注册：
 
 ```cpp
 // tombstoned.cpp (simplified)
@@ -2888,14 +2719,13 @@ class CrashQueue {
 };
 ```
 
-tombstoned maintains separate queues for:
+tombstoned 维护三个独立的队列：
 
-- **Native crashes**: Stored as `tombstone_XX` in `/data/tombstones/`
-- **Java traces**: Stored for ANR analysis
-- **Intercepts**: Registered by debuggers that want to receive crash data
-  instead of writing to disk
+- **原生崩溃**：存储为 `/data/tombstones/` 下的 `tombstone_XX`
+- **Java 跟踪**：用于 ANR 分析
+- **拦截**：由希望接收崩溃数据而不是写入磁盘的调试器注册
 
-The communication uses three named sockets:
+通信使用三个具名套接字（named sockets）：
 
 ```cpp
 // system/core/debuggerd/protocol.h
@@ -2904,9 +2734,9 @@ constexpr char kTombstonedJavaTraceSocketName[] = "tombstoned_java_trace";
 constexpr char kTombstonedInterceptSocketName[] = "tombstoned_intercept";
 ```
 
-### 58.9.6 Tombstone Format
+### 58.9.6 墓碑文件格式
 
-A tombstone file contains multiple sections:
+一个墓碑文件包含多个部分：
 
 ```
 *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
@@ -2956,16 +2786,9 @@ memory map (165 entries):
     ...
 ```
 
-### 58.9.7 Protobuf Tombstones
+### 58.9.7 Protobuf 格式的墓碑文件
 
-Modern tombstones are also written in protobuf format, defined in
-`system/core/debuggerd/proto/tombstone.proto`.  The protobuf format is
-machine-parseable and can be converted to text.  The top-level `Tombstone`
-message carries the crashing process identity (`pid`, `tid`, `uid`), the
-parent process id (`ppid`, field 29 -- added so triage tooling can attribute a
-crash to its launcher or zygote without re-reading `/proc`), the signal info,
-register sets, threads, memory mappings, and the GWP-ASan/Scudo "cause"
-records.  It can be rendered to the classic text layout shown above:
+现代墓碑文件也以 protobuf 格式写入，定义在 `system/core/debuggerd/proto/tombstone.proto` 中。protobuf 格式可被机器解析，并可转换为文本。顶层 `Tombstone` 消息携带崩溃进程的身份（`pid`、`tid`、`uid`）、父进程 ID（`ppid`，字段 29——添加该字段是为了让分类工具无需重新读取 `/proc` 就能将崩溃归因于其启动器或 zygote）、信号信息、寄存器集合、线程、内存映射以及 GWP-ASan/Scudo 的「原因」记录。它可以渲染为上面所示的经典文本布局：
 
 ```bash
 # View proto tombstone as text
@@ -2975,9 +2798,9 @@ adb shell tombstone_symbolize /data/tombstones/tombstone_00.pb
 adb pull /data/tombstones/tombstone_00.pb
 ```
 
-### 58.9.8 Reading and Analyzing Tombstones
+### 58.9.8 读取和分析墓碑文件
 
-**Finding tombstones:**
+**查找墓碑文件：**
 
 ```bash
 # List recent tombstones
@@ -2990,7 +2813,7 @@ adb shell cat /data/tombstones/tombstone_00
 adb pull /data/tombstones/ ./tombstones/
 ```
 
-**Analysis workflow:**
+**分析工作流：**
 
 ```mermaid
 flowchart TD
@@ -3019,7 +2842,7 @@ flowchart TD
     L --> M["Memory error details<br/>(use-after-free, overflow)"]
 ```
 
-**Symbolizing tombstones:**
+**符号化墓碑文件：**
 
 ```bash
 # Use ndk-stack for symbolization
@@ -3029,9 +2852,9 @@ adb logcat | ndk-stack -sym path/to/symbols/
 aarch64-linux-android-addr2line -f -e libmyservice.so 0x5678
 ```
 
-### 58.9.9 Using debuggerd Manually
+### 58.9.9 手动使用 debuggerd
 
-The `debuggerd` command can be used to trigger dumps of running processes:
+`debuggerd` 命令可用于触发运行中进程的转储：
 
 ```bash
 # Generate a tombstone for a running process
@@ -3044,10 +2867,9 @@ adb shell debuggerd -b <pid>
 adb shell debuggerd -j <pid>
 ```
 
-### 58.9.10 ActivityManager Notification
+### 58.9.10 ActivityManager 通知
 
-When a fatal crash occurs, `crash_dump` notifies ActivityManager through a
-local socket:
+当发生致命崩溃时，`crash_dump` 通过本地套接字通知 ActivityManager：
 
 ```cpp
 // crash_dump.cpp
@@ -3069,27 +2891,24 @@ static bool activity_manager_notify(pid_t pid, int signal,
 }
 ```
 
-This notification triggers the familiar "app has stopped" dialog and allows
-ActivityManager to decide whether to restart the process.
+该通知触发熟悉的「应用已停止」对话框，并允许 ActivityManager 决定是否重新启动该进程。
 
-### 58.9.11 libdebuggerd: Tombstone Generation
+### 58.9.11 libdebuggerd：墓碑文件生成
 
-The actual tombstone content is generated by `libdebuggerd`
-(`system/core/debuggerd/libdebuggerd/`), which contains the logic for
-formatting crash dumps:
+实际的墓碑文件内容由 `libdebuggerd`（`system/core/debuggerd/libdebuggerd/`）生成，其中包含格式化崩溃转储的逻辑：
 
-| File | Purpose |
-|------|---------|
-| `tombstone.cpp` | Text-format tombstone generation |
-| `tombstone_proto.cpp` | Protobuf-format tombstone generation |
-| `tombstone_proto_to_text.cpp` | Proto-to-text conversion |
-| `backtrace.cpp` | Backtrace-only dumps (for `debuggerd -b`) |
-| `utility.cpp` | Shared utilities (memory dumps, register formatting) |
-| `gwp_asan.cpp` | GWP-ASan crash analysis |
-| `scudo.cpp` | Scudo allocator crash analysis |
-| `open_files_list.cpp` | Open file descriptor enumeration |
+| 文件 | 用途 |
+|------|------|
+| `tombstone.cpp` | 文本格式墓碑文件生成 |
+| `tombstone_proto.cpp` | Protobuf 格式墓碑文件生成 |
+| `tombstone_proto_to_text.cpp` | 从 protobuf 转换为文本 |
+| `backtrace.cpp` | 仅包含回溯的转储（用于 `debuggerd -b`） |
+| `utility.cpp` | 共享工具（内存转储、寄存器格式化） |
+| `gwp_asan.cpp` | GWP-ASan 崩溃分析 |
+| `scudo.cpp` | Scudo 分配器崩溃分析 |
+| `open_files_list.cpp` | 打开文件描述符枚举 |
 
-The tombstone generation flow:
+墓碑文件生成流程：
 
 ```mermaid
 flowchart TD
@@ -3111,18 +2930,14 @@ flowchart TD
     N --> O["Write log tail"]
 ```
 
-### 58.9.12 GWP-ASan Integration
+### 58.9.12 GWP-ASan 集成
 
-GWP-ASan (a sampling-based memory error detector) integrates with debuggerd
-to provide detailed crash information for memory errors.  When GWP-ASan
-detects an error, the tombstone includes:
+GWP-ASan（一种基于采样的内存错误检测器）与 debuggerd 集成，为内存错误提供详细的崩溃信息。当 GWP-ASan 检测到错误时，墓碑文件包含：
 
-- The allocation backtrace (where the memory was allocated)
-- The deallocation backtrace (where it was freed, for use-after-free)
-- The error type (use-after-free, buffer-overflow, buffer-underflow,
-  double-free)
-
-- The exact offset of the access relative to the allocation
+- 分配回溯（内存分配的位置）
+- 释放回溯（释放的位置，用于释放后使用）
+- 错误类型（释放后使用、缓冲区溢出、缓冲区下溢、双重释放）
+- 访问相对于分配的确切偏移量
 
 ```
 Cause: [GWP-ASan]: Use After Free, 0 bytes into a 64-byte
@@ -3139,28 +2954,22 @@ Deallocated by thread 12345:
       #02 pc 0x9b00  /system/lib64/libmyservice.so (cleanup+64)
 ```
 
-### 58.9.13 Scudo Allocator Integration
+### 58.9.13 Scudo 分配器集成
 
-Scudo (Android's hardened memory allocator) also reports detailed information
-in tombstones when it detects heap corruption:
+Scudo（Android 的强化内存分配器）在检测到堆损坏时，也会在墓碑文件中报告详细信息：
 
-- Chunk header corruption
-- Invalid free (freeing non-allocated memory)
-- Double free
-- Buffer overflow detected via quarantine
+- 块头损坏
+- 无效释放（释放未分配的内存）
+- 双重释放
+- 通过隔离区检测到的缓冲区溢出
 
-### 58.9.14 Crash Detail Pages
+### 58.9.14 崩溃详情页面
 
-The `crash_detail_page` field in `CrashInfoDataDynamic` allows processes to
-register custom crash detail strings that will be included in the tombstone.
-This is useful for applications to provide context about what they were doing
-when the crash occurred.
+`CrashInfoDataDynamic` 中的 `crash_detail_page` 字段允许进程注册自定义的崩溃详情字符串，这些字符串将包含在墓碑文件中。这对于应用程序提供发生崩溃时正在做的工作的上下文很有用。
 
 ### 58.9.15 wait_for_debugger
 
-For interactive debugging of native crashes, set the system property
-`debug.debuggerd.wait_for_debugger` to `true`.  When a crash occurs,
-crash_dump will send SIGSTOP to the crashing process and print a message:
+要交互式调试原生崩溃，请将系统属性 `debug.debuggerd.wait_for_debugger` 设置为 `true`。当崩溃发生时，`crash_dump` 会向崩溃进程发送 SIGSTOP 并打印一条消息：
 
 ```
 ***********************************************************
@@ -3175,13 +2984,11 @@ crash_dump will send SIGSTOP to the crashing process and print a message:
 ```
 
 ---
+## 58.10 Android Studio Profiler 集成
 
-## 58.10 Android Studio Profiler Integration
+### 58.10.1 架构
 
-### 58.10.1 Architecture
-
-Android Studio's Profiler provides a GUI for the same underlying tools
-discussed above.  It communicates with on-device agents through `adb forward`.
+Android Studio 的 Profiler 为上述相同的基础工具提供了图形用户界面（GUI）。它通过 `adb forward` 与设备端代理通信。
 
 ```mermaid
 graph TB
@@ -3227,49 +3034,44 @@ graph TB
     DB_INSP --> ADB_PROF
 ```
 
-### 58.10.2 CPU Profiler Modes
+### 58.10.2 CPU 分析器模式
 
-| Mode | Implementation | Output |
-|------|---------------|--------|
-| **Sample Java Methods** | ART sampling profiler | Method trace |
-| **Trace Java Methods** | ART method tracing (full instrumentation) | Method trace |
-| **Sample C/C++ Functions** | simpleperf | Flame chart |
-| **Trace System Calls** | Perfetto (atrace) | System trace |
+| 模式 | 实现 | 输出 |
+|------|------|------|
+| **对 Java 方法采样** | ART 采样分析器 | 方法轨迹 |
+| **对 Java 方法追踪** | ART 方法追踪（完整插桩） | 方法轨迹 |
+| **对 C/C++ 函数采样** | simpleperf | 火焰图 |
+| **对系统调用追踪** | Perfetto（atrace） | 系统轨迹 |
 
-### 58.10.3 How CPU Profiling Works
+### 58.10.3 CPU 分析的工作原理
 
-**Java method sampling** uses the ART runtime's built-in sampling profiler,
-which periodically records the Java call stack without instrumenting every
-method entry/exit.
+**Java 方法采样**使用 ART 运行时内置的采样分析器，该分析器会周期性地记录 Java 调用栈，而无需对每个方法进入/退出进行插桩。
 
-**Native sampling** uses simpleperf under the hood:
+**原生采样**底层使用 simpleperf：
 
-1. Android Studio configures simpleperf with the appropriate PID and
-   sampling rate.
+1. Android Studio 通过适当的 PID 和采样率配置 simpleperf。
+2. simpleperf 使用 `perf_event_open()` 收集样本。
+3. 样本通过传输代理流式传输回主机。
+4. Android Studio 在 UI 中渲染火焰图。
 
-2. simpleperf collects samples using `perf_event_open()`.
-3. Samples are streamed back to the host via the transport agent.
-4. Android Studio renders the flame chart in the UI.
+**系统轨迹**使用 Perfetto：
 
-**System trace** uses Perfetto:
+1. 根据用户选择生成 `TraceConfig`。
+2. `perfetto` 记录系统级事件。
+3. 拉取轨迹文件并加载到 Android Studio 的轨迹查看器中，该查看器与 Perfetto UI 共享代码。
 
-1. A `TraceConfig` is generated based on the user's selections.
-2. `perfetto` records system-wide events.
-3. The trace file is pulled and loaded into Android Studio's trace viewer,
-   which shares code with the Perfetto UI.
+### 58.10.4 内存分析器模式
 
-### 58.10.4 Memory Profiler Modes
+| 模式 | 实现 | 显示内容 |
+|------|------|----------|
+| **Java 堆转储** | `Debug.dumpHprofData()` | 所有存活的 Java 对象 |
+| **原生堆转储** | heapprofd | 带调用栈的原生分配 |
+| **分配追踪** | ART 分配回调 | 每个对象的分配位置 |
+| **泄漏检测** | hprof + leak canary 逻辑 | 疑似泄漏的 Activity/Fragment |
 
-| Mode | Implementation | What it shows |
-|------|---------------|--------------|
-| **Java heap dump** | `Debug.dumpHprofData()` | All live Java objects |
-| **Native heap dump** | heapprofd | Native allocations with stacks |
-| **Allocation tracking** | ART allocation callbacks | Per-object allocation site |
-| **Leak detection** | hprof + leak canary logic | Likely leaked activities/fragments |
+### 58.10.5 Profileable 与 Debuggable
 
-### 58.10.5 Profileable vs Debuggable
-
-For profiling release builds:
+对于分析发布版本：
 
 ```xml
 <!-- AndroidManifest.xml -->
@@ -3278,24 +3080,18 @@ For profiling release builds:
     ...>
 ```
 
-This allows simpleperf and heapprofd to attach without requiring
-`debuggable=true`, which would disable compiler optimizations and give
-misleading performance data.
+这允许 simpleperf 和 heapprofd 在不要求 `debuggable=true` 的情况下附加，因为 `debuggable=true` 会禁用编译器优化并给出误导性的性能数据。
 
-| Attribute | CPU Profile | Heap Profile | Java Debug | Perf Impact |
-|-----------|-------------|-------------|------------|-------------|
-| `debuggable=true` | Yes | Yes | Yes | Significant |
-| `profileable=true` | Yes | Yes | No | Minimal |
-| Neither | No | No | No | None |
+| 属性 | CPU 分析 | 堆分析 | Java 调试 | 性能影响 |
+|------|----------|--------|-----------|----------|
+| `debuggable=true` | 是 | 是 | 是 | 显著 |
+| `profileable=true` | 是 | 是 | 否 | 轻微 |
+| 两者都不是 | 否 | 否 | 否 | 无 |
+## 58.11 GPU 调试（GPU Debugging）
 
----
+### 58.11.1 概述
 
-## 58.11 GPU Debugging
-
-### 58.11.1 Overview
-
-GPU debugging on Android requires specialized tools because GPU operations
-are asynchronous and occur on separate hardware.
+在 Android 上进行 GPU 调试需要专门的工具，因为 GPU 操作是异步的且在独立硬件上执行。
 
 ```mermaid
 graph TB
@@ -3337,10 +3133,9 @@ graph TB
     DRIVER --> GPU
 ```
 
-### 58.11.2 Vulkan Validation Layers
+### 58.11.2 Vulkan 验证层（Vulkan Validation Layers）
 
-Vulkan validation layers catch API misuse at runtime.  They can be enabled
-on Android without recompiling:
+Vulkan 验证层可在运行时捕获 API 误用。在 Android 上无需重新编译即可启用：
 
 ```bash
 # Push validation layers to device
@@ -3356,22 +3151,22 @@ adb shell settings put global gpu_debug_layer_app com.example.myapp
 adb logcat -s vulkan
 ```
 
-Common validation errors:
+常见验证错误：
 
-- **Missing synchronization**: Reading a resource before a write is complete.
-- **Invalid usage flags**: Using a buffer without the appropriate usage bit.
-- **Descriptor set errors**: Binding incompatible or expired descriptors.
-- **Render pass errors**: Incorrect attachment usage or subpass dependencies.
+- **缺少同步**：在写入完成前读取资源。
+- **无效使用标志**：使用未设置相应使用位的缓冲区。
+- **描述符集错误**：绑定不兼容或已过期的描述符。
+- **渲染通道错误**：附着使用不正确或子通道依赖关系错误。
 
-### 58.11.3 Android GPU Inspector (AGI)
+### 58.11.3 Android GPU 检查器（Android GPU Inspector，AGI）
 
-AGI (formerly GAPID) provides frame-level GPU debugging:
+AGI（原名 GAPID）提供帧级 GPU 调试功能：
 
-1. **Frame capture**: Intercept a single frame of Vulkan/GLES commands.
-2. **State inspection**: Examine the full GPU state at any draw call.
-3. **Texture/buffer viewing**: Inspect resource contents.
-4. **Shader debugging**: Step through shader execution.
-5. **Performance counters**: Read GPU hardware counters.
+1. **帧捕获**：拦截 Vulkan/GLES 命令的单个帧。
+2. **状态检查**：在任何绘制调用处检查完整的 GPU 状态。
+3. **纹理/缓冲区查看**：检查资源内容。
+4. **着色器调试**：逐步执行着色器。
+5. **性能计数器**：读取 GPU 硬件计数器。
 
 ```bash
 # AGI uses a layered approach - push the AGI layer
@@ -3384,7 +3179,7 @@ adb shell am start -n com.example.myapp/.MainActivity \
 
 ### 58.11.4 RenderDoc
 
-RenderDoc is an open-source frame debugger that supports Android Vulkan:
+RenderDoc 是一款支持 Android Vulkan 的开源帧调试器：
 
 ```bash
 # Push RenderDoc layer
@@ -3396,9 +3191,9 @@ adb shell settings put global gpu_debug_layers \
 adb shell settings put global gpu_debug_app com.example.myapp
 ```
 
-### 58.11.5 GPU Profiling with Perfetto
+### 58.11.5 使用 Perfetto 进行 GPU 性能分析（GPU Profiling with Perfetto）
 
-Perfetto integrates with GPU counters on supported hardware:
+Perfetto 在支持的硬件上与 GPU 计数器集成：
 
 ```protobuf
 # gpu_trace.pbtxt
@@ -3420,20 +3215,20 @@ data_sources {
 }
 ```
 
-Key GPU metrics available through Perfetto:
+通过 Perfetto 可获取的关键 GPU 指标：
 
-| Metric | Description |
-|--------|-------------|
-| GPU Busy | Percentage of time GPU is actively processing |
-| Fragment Active | Fragment shader activity |
-| Vertex Active | Vertex shader activity |
-| GPU Frequency | Current GPU clock speed |
-| GPU Memory | VRAM usage |
-| Render stages | Per-render-pass timing |
+| 指标 | 描述 |
+|------|------|
+| GPU 繁忙率（GPU Busy） | GPU 主动处理的时间百分比 |
+| 片段着色器活跃度（Fragment Active） | 片段着色器活动情况 |
+| 顶点着色器活跃度（Vertex Active） | 顶点着色器活动情况 |
+| GPU 频率（GPU Frequency） | 当前 GPU 时钟速度 |
+| GPU 内存（GPU Memory） | VRAM 使用量 |
+| 渲染阶段（Render stages） | 每次渲染通道的耗时 |
 
-### 58.11.6 overdraw Visualization
+### 58.11.6 Overdraw 可视化（overdraw Visualization）
 
-Android provides built-in overdraw visualization:
+Android 提供内置的 Overdraw 可视化功能：
 
 ```bash
 # Enable GPU overdraw debugging
@@ -3449,22 +3244,20 @@ adb shell setprop debug.hwui.profile true
 adb shell setprop debug.hwui.profile visual_bars
 ```
 
-Overdraw color coding:
+Overdraw 颜色编码：
 
-- **No color**: Drawn once (ideal)
-- **Blue**: Overdrawn 1x
-- **Green**: Overdrawn 2x
-- **Pink**: Overdrawn 3x
-- **Red**: Overdrawn 4x+ (problem area)
+- **无色**：绘制一次（理想情况）
+- **蓝色**：过度绘制 1 次
+- **绿色**：过度绘制 2 次
+- **粉色**：过度绘制 3 次
+- **红色**：过度绘制 4 次以上（问题区域）
 
 ---
+## 58.12 内存调试工具
 
-## 58.12 Memory Debugging Tools
+### 58.12.1 内存分析概览
 
-### 58.12.1 Memory Analysis Overview
-
-Android provides several layers of memory debugging tools, each targeting
-different types of memory issues:
+Android 提供了多层内存调试工具，每种工具针对不同类型的内存问题：
 
 ```mermaid
 graph TB
@@ -3499,10 +3292,9 @@ graph TB
     end
 ```
 
-### 58.12.2 malloc debug
+### 58.12.2 malloc 调试
 
-Android's bionic libc includes a debug malloc implementation that can be
-enabled at runtime:
+Android 的 bionic libc 包含一个调试 malloc 实现，可在运行时启用：
 
 ```bash
 # Enable malloc debug for a specific app
@@ -3522,21 +3314,21 @@ adb shell am restart com.example.myapp
 adb shell am dumpheap -n <pid> /data/local/tmp/native_heap.txt
 ```
 
-### 58.12.3 AddressSanitizer (ASan) and HWASan
+### 58.12.3 AddressSanitizer（ASan）和 HWASan
 
-ASan and HWASan detect memory errors at runtime with different trade-offs:
+ASan 和 HWASan 在运行时检测内存错误，各有不同的权衡：
 
-| Feature | ASan | HWASan | MTE |
-|---------|------|--------|-----|
-| Overhead (CPU) | 2x | 1.5-2x | ~3-5% |
-| Overhead (Memory) | 2-3x | ~15% | ~3% |
-| Detects use-after-free | Yes | Yes | Yes |
-| Detects buffer overflow | Yes | Yes | Yes |
-| Detects stack corruption | Yes | Yes | No |
-| Available builds | Eng only | Eng/userdebug | Arm v8.5+ |
-| Sampling | No | No | Can be per-allocation |
+| 特性 | ASan | HWASan | MTE |
+|------|------|--------|-----|
+| 开销（CPU） | 2倍 | 1.5-2倍 | ~3-5% |
+| 开销（内存） | 2-3倍 | ~15% | ~3% |
+| 检测释放后使用（use-after-free） | 是 | 是 | 是 |
+| 检测缓冲区溢出（buffer overflow） | 是 | 是 | 是 |
+| 检测栈损坏（stack corruption） | 是 | 是 | 否 |
+| 可用版本 | 仅 Eng | Eng/userdebug | Arm v8.5+ |
+| 采样 | 否 | 否 | 可按分配（per-allocation） |
 
-### 58.12.4 showmap and procrank
+### 58.12.4 showmap 和 procrank
 
 ```bash
 # Show detailed memory map for a process
@@ -3559,8 +3351,7 @@ adb shell dumpsys meminfo <pid>
 
 ### 58.12.5 libmemunreachable
 
-Android includes a built-in leak detector that can scan the heap for
-unreachable allocations:
+Android 包含一个内置的内存泄漏检测器，可扫描堆中无法访问的分配：
 
 ```bash
 # Trigger leak detection for a process
@@ -3571,15 +3362,11 @@ adb logcat -s memunreachable
 ```
 
 ---
+## 58.13 应用无响应（ANR）分析
 
-## 58.13 ANR Analysis
+### 58.13.1 ANR 的成因
 
-### 58.13.1 What Causes ANRs
-
-An Application Not Responding (ANR) event occurs when the main thread of an
-application does not respond to an input event within 5 seconds or a
-BroadcastReceiver does not complete within the timeout period (10 seconds
-for foreground, 60 seconds for background).
+当应用的主线程在 5 秒内未响应输入事件，或广播接收器（BroadcastReceiver）未在超时期限内（前台 10 秒，后台 60 秒）完成时，就会发生应用无响应（ANR）事件。
 
 ```mermaid
 flowchart TD
@@ -3593,9 +3380,9 @@ flowchart TD
     F --> I["Show 'App not responding' dialog"]
 ```
 
-### 58.13.2 Finding ANR Information
+### 58.13.2 查找 ANR 信息
 
-ANR traces are stored in multiple locations:
+ANR 跟踪信息存储在多个位置：
 
 ```bash
 # Current ANR traces
@@ -3612,9 +3399,9 @@ grep -n "Cmd line:" bugreport-*.txt
 grep -A 20 "CPU usage from" bugreport-*.txt
 ```
 
-### 58.13.3 Reading ANR Traces
+### 58.13.3 阅读 ANR 跟踪信息
 
-A typical ANR trace dump includes:
+典型的 ANR 跟踪转储包含以下内容：
 
 ```
 ----- pid 12345 at 2024-01-15 14:30:00.123 -----
@@ -3639,29 +3426,26 @@ Build fingerprint: 'google/crosshatch/crosshatch:14/...'
   ...
 ```
 
-**Analysis steps:**
+**分析步骤：**
 
-1. **Identify the blocked thread**: The main thread shows state "Blocked"
-   and is waiting to lock an object held by another thread.
+1. **识别被阻塞的线程**：主线程状态显示为 "Blocked"，并且正在等待锁定另一个线程持有的对象。
 
-2. **Find the holder**: Thread 15 ("DatabaseThread") holds the lock and is
-   performing a bulk insert operation.
+2. **查找锁持有者**：线程 15（"DatabaseThread"）持有该锁，正在执行批量插入操作。
 
-3. **Root cause**: A long-running database operation on a background thread
-   holds a lock that the main thread needs during `onResume()`.
+3. **根本原因**：后台线程上执行的长时间数据库操作持有一个锁，而主线程在 `onResume()` 期间需要该锁。
 
-### 58.13.4 Common ANR Patterns
+### 58.13.4 常见的 ANR 模式
 
-| Pattern | Main Thread State | Root Cause |
-|---------|-------------------|------------|
-| Lock contention | Blocked (waiting to lock) | Background thread holds lock |
-| I/O on main thread | Native (in read/write) | Disk/network access on main |
-| Binder stall | Native (in binder transaction) | Remote service is slow |
-| Deadlock | Blocked (circular wait) | Two threads waiting on each other |
-| GC pause | WaitingForGcToComplete | Heavy allocation pressure |
-| CPU starvation | Runnable (but not running) | Other processes consuming CPU |
+| 模式 | 主线程状态 | 根本原因 |
+|------|------------|----------|
+| 锁竞争 | Blocked（等待锁定） | 后台线程持有锁 |
+| 主线程 I/O | Native（在读/写中） | 主线程上的磁盘/网络访问 |
+| Binder 停滞 | Native（在 Binder 事务中） | 远程服务响应慢 |
+| 死锁 | Blocked（循环等待） | 两个线程互相等待 |
+| GC 暂停 | WaitingForGcToComplete | 内存分配压力过大 |
+| CPU 饥饿 | Runnable（但未运行） | 其他进程占用 CPU |
 
-### 58.13.5 Preventing ANRs
+### 58.13.5 预防 ANR
 
 ```bash
 # Enable strict mode to catch I/O on main thread during development
@@ -3675,13 +3459,11 @@ adb shell dumpsys activity anr-history
 ```
 
 ---
+## 58.14 跨工具集成
 
-## 58.14 Cross-Tool Integration
+### 58.14.1 各工具如何相互补充
 
-### 58.14.1 How the Tools Complement Each Other
-
-No single tool tells the complete story.  The following table shows which
-tool to reach for based on the layer you need to investigate:
+没有任何单一工具能完整呈现所有信息。下表展示了根据你需要调查的层级应选择哪个工具：
 
 ```mermaid
 graph LR
@@ -3719,25 +3501,19 @@ graph LR
     BUGREPORT_ID --> DUMPSYS_SI
 ```
 
-### 58.14.2 Combining Perfetto with simpleperf
+### 58.14.2 结合使用 Perfetto 和 simpleperf
 
-A common workflow is to use Perfetto to identify _when_ performance issues
-occur, then use simpleperf to identify _why_ at the CPU level:
+一种常见的工作流程是：先用 Perfetto 确定性能问题发生在**何时**，再用 simpleperf 在 CPU 层面找出**为何**发生：
 
-1. **Perfetto trace**: Reveals that the main thread's `doFrame` takes 35ms
-   during a scroll, and most of the time is in `draw()`.
+1. **Perfetto 跟踪**：揭示主线程在滚动过程中的 `doFrame` 耗时 35ms，并且大部分时间花在 `draw()` 上。
 
-2. **simpleperf record**: Targeted at the time window and thread identified
-   by Perfetto, reveals that `SkImage::makeTextureImage()` is the CPU
-   bottleneck.
+2. **simpleperf record**：针对 Perfetto 识别出的时间窗口和线程进行采样，揭示 `SkImage::makeTextureImage()` 是 CPU 瓶颈。
 
-3. **heapprofd**: Confirms that each frame allocates new bitmaps rather than
-   reusing cached ones.
+3. **heapprofd**：确认每一帧都在分配新的位图，而不是复用缓存的位图。
 
-### 58.14.3 bugreport as a Starting Point
+### 58.14.3 以 bugreport 作为起点
 
-For issues reported by users (where you cannot interactively collect traces),
-the bugreport serves as the entry point:
+对于用户反馈的问题（无法交互式收集跟踪数据时），bugreport 可作为切入点：
 
 ```mermaid
 flowchart TD
@@ -3762,12 +3538,11 @@ flowchart TD
 ```
 
 ---
+## 58.15 高级主题
 
-## 58.15 Advanced Topics
+### 58.15.1 自定义 Perfetto 数据源
 
-### 58.15.1 Custom Perfetto Data Sources
-
-You can create custom Perfetto data sources in framework or app code:
+您可以在框架或应用代码中创建自定义 Perfetto 数据源：
 
 ```cpp
 #include <perfetto/tracing.h>
@@ -3796,9 +3571,9 @@ MyDataSource::Trace([](MyDataSource::TraceContext ctx) {
 });
 ```
 
-### 58.15.2 Custom atrace Categories
+### 58.15.2 自定义 atrace 类别
 
-Framework services can register custom atrace categories:
+框架服务可以注册自定义 atrace 类别：
 
 ```cpp
 #define ATRACE_TAG ATRACE_TAG_APP
@@ -3820,10 +3595,9 @@ void MyService::processRequest() {
 }
 ```
 
-### 58.15.3 Kernel ftrace Direct Access
+### 58.15.3 直接访问内核 ftrace
 
-For kernel-level debugging beyond what Perfetto exposes, you can access
-ftrace directly:
+如需进行超出 Perfetto 所提供范围的内核级调试，您可以直接访问 ftrace：
 
 ```bash
 # Mount tracefs if needed
@@ -3849,9 +3623,9 @@ adb shell "echo 0 > /sys/kernel/tracing/tracing_on"
 adb shell cat /sys/kernel/tracing/trace > ftrace_output.txt
 ```
 
-### 58.15.4 Remote Debugging with lldb
+### 58.15.4 使用 lldb 进行远程调试
 
-For interactive native debugging:
+用于交互式原生调试：
 
 ```bash
 # Start lldb-server on device
@@ -3869,10 +3643,9 @@ lldb
 python3 development/scripts/lldbclient.py -p <pid>
 ```
 
-### 58.15.5 strace and seccomp Considerations
+### 58.15.5 strace 与 seccomp 注意事项
 
-`strace` can be useful for system call tracing, but note that Android's
-seccomp filters may interfere:
+`strace` 可用于系统调用跟踪，但请注意 Android 的 seccomp 过滤器可能会产生干扰：
 
 ```bash
 # Trace system calls for a process
@@ -3885,21 +3658,21 @@ adb shell strace -f -e trace=open,read,write ls /data/
 # for performance-sensitive measurements
 ```
 
-### 58.15.6 GDB vs LLDB
+### 58.15.6 GDB 与 LLDB
 
-Android has migrated from GDB to LLDB for native debugging:
+Android 已从 GDB 迁移至 LLDB 用于原生调试：
 
-| Feature | GDB (legacy) | LLDB (current) |
-|---------|-------------|----------------|
-| Primary tool | `gdbclient.py` | `lldbclient.py` |
-| Server | `gdbserver` | `lldb-server` |
-| Script language | Python (GDB API) | Python (LLDB API) |
-| Integration | NDK r24 and earlier | NDK r25+ |
-| Platform support | Deprecated | Active development |
+| 特性 | GDB（旧版） | LLDB（当前） |
+|------|-------------|--------------|
+| 主要工具 | `gdbclient.py` | `lldbclient.py` |
+| 服务端 | `gdbserver` | `lldb-server` |
+| 脚本语言 | Python（GDB API） | Python（LLDB API） |
+| 集成 | NDK r24 及更早版本 | NDK r25+ |
+| 平台支持 | 已弃用 | 活跃开发中 |
 
-### 58.15.7 Debugging SELinux Denials
+### 58.15.7 调试 SELinux 拒绝问题
 
-SELinux audit messages appear in logcat and can block debugging tools:
+SELinux 审计消息会出现在 logcat 中，并可能阻止调试工具运行：
 
 ```bash
 # Find SELinux denials
@@ -3916,30 +3689,28 @@ adb logcat -d | grep "avc:" | audit2allow -p policy
 ```
 
 ---
+## 58.16 性能调试系统属性参考
 
-## 58.16 Performance Debugging Properties Reference
+Android 提供了大量控制调试行为的系统属性：
 
-Android provides numerous system properties that control debugging behavior:
-
-| Property | Values | Effect |
+| 属性 | 值 | 作用 |
 |----------|--------|--------|
-| `debug.debuggerd.wait_for_debugger` | `true`/`false` | Pause on crash for debugger attachment |
-| `debug.hwui.overdraw` | `show`/`false` | GPU overdraw visualization |
-| `debug.hwui.profile` | `true`/`visual_bars` | GPU rendering profiling |
-| `debug.hwui.show_dirty_regions` | `true`/`false` | Highlight invalidated regions |
-| `debug.layout` | `true`/`false` | Show layout bounds |
-| `persist.logd.size` | Size (e.g., `16M`) | Default log buffer size |
-| `persist.logd.size.<buffer>` | Size | Per-buffer log size |
-| `debug.atrace.tags.enableflags` | Bitmask | Force-enable atrace categories |
-| `persist.traced.enable` | `1`/`0` | Enable/disable Perfetto daemon |
-| `dalvik.vm.dex2oat-threads` | Integer | DEX compilation thread count |
-| `debug.stagefright.omx_default_rank` | Integer | Media codec selection |
+| `debug.debuggerd.wait_for_debugger` | `true`/`false` | 在崩溃时暂停以等待调试器附加 |
+| `debug.hwui.overdraw` | `show`/`false` | GPU 过度绘制可视化 |
+| `debug.hwui.profile` | `true`/`visual_bars` | GPU 渲染性能分析 |
+| `debug.hwui.show_dirty_regions` | `true`/`false` | 高亮标记失效区域 |
+| `debug.layout` | `true`/`false` | 显示布局边界 |
+| `persist.logd.size` | 大小（例如 `16M`） | 默认日志缓冲区大小 |
+| `persist.logd.size.<buffer>` | 大小 | 每个缓冲区的日志大小 |
+| `debug.atrace.tags.enableflags` | 位掩码 | 强制启用 atrace 类别 |
+| `persist.traced.enable` | `1`/`0` | 启用/禁用 Perfetto 守护进程 |
+| `dalvik.vm.dex2oat-threads` | 整数 | DEX 编译线程数 |
+| `debug.stagefright.omx_default_rank` | 整数 | 媒体编解码器选择 |
 
 ---
+## 58.17 快速参考卡
 
-## 58.17 Quick Reference Card
-
-### Starting Data Collection
+### 开始数据收集
 
 ```bash
 # Logcat (continuous)
@@ -3967,7 +3738,7 @@ adb shell dumpsys <service>
 adb shell ls /data/tombstones/
 ```
 
-### Analyzing Results
+### 分析结果
 
 ```bash
 # Perfetto trace -> Perfetto UI
@@ -3989,7 +3760,7 @@ ndk-stack -sym path/to/symbols/ < tombstone_00
 trace_processor_shell trace.perfetto-trace
 ```
 
-### Emergency Commands
+### 紧急命令
 
 ```bash
 # Process is hung - get Java traces
@@ -4016,38 +3787,23 @@ adb pull /data/anr/ .
 ```
 
 ---
+## 58.18 性能分析模块：通过主线模块为应用提供性能分析
 
-## 58.18  Profiling Module: Mainline-Delivered Profiling for Apps
+Android 15 引入了「性能分析主线模块（Profiling Mainline Module）」（`com.android.profiling`），该模块将 Perfetto、heapprofd 和 simpleperf 封装在一个安全的、有速率限制的 API 背后，任何应用都可以在不具备 root 权限或特殊权限的情况下调用。本节将探讨该模块如何与本章前面介绍的调试工具集成。
 
-Android 15 introduced the **Profiling Mainline Module**
-(`com.android.profiling`), which wraps Perfetto, heapprofd, and simpleperf
-behind a safe, rate-limited API that any app can call without root access
-or special permissions.  This section examines how the module integrates with
-the debugging tools covered earlier in this chapter.
+由于该模块作为主线模块发布，性能分析子系统沿着自己的发布轨道演进，而非随平台版本更新。Android 17（`CINNAMON_BUN`，SDK 37）是一个重大版本：它添加了系统侧的「异常检测器（anomaly detector）」（第 58.19 节），将触发器类型从两种扩展到十二种（第 58.18.5 节），并增加了结果交付确认以及有效期已过结果文件的自动清理功能。所有这些新行为都通过 `packages/modules/Profiling/flags/flags.aconfig` 中的 aconfig 标志进行控制，因此模块的 OTA 更新无需平台发布即可启用功能。
 
-Because it ships as a Mainline module, the Profiling subsystem evolves on its
-own train rather than with the platform dessert.  Android 17 (`CINNAMON_BUN`,
-SDK 37) is a substantial step: it adds the system-side **anomaly detector**
-(Section 58.19), grows the trigger catalogue from two types to twelve
-(Section 58.18.5), and adds result-delivery acknowledgement plus automatic
-cleanup of stale result files.  All of the new behaviour is guarded by aconfig
-flags in `packages/modules/Profiling/flags/flags.aconfig`, so an OTA of the
-module turns features on without a platform release.
+### 58.18.1 动机
 
-### 58.18.1  Motivation
+在性能分析模块出现之前，从生产设备收集系统跟踪或堆分析需要满足以下条件之一：
 
-Before the Profiling module, collecting system traces or heap profiles from
-production devices required either:
+1. **Root 权限**（直接运行 `perfetto` 或 `heapprofd`），或
+2. **在设备上启用开发者选项**，或
+3. **通过 USB 连接 Android Studio**。
 
-1. **Root access** (to run `perfetto` or `heapprofd` directly), or
-2. **Developer options** enabled on-device, or
-3. **Android Studio** attached via USB.
+这些方法均不适用于生产环境中的崩溃调查。性能分析模块通过允许应用以编程方式请求性能分析来解决此问题，其结果会经过编辑，仅包含请求应用自身的数据。
 
-None of these work for production crash investigation.  The Profiling module
-solves this by allowing apps to request profiling programmatically, with
-results redacted to contain only the requesting app's own data.
-
-### 58.18.2  Integration Architecture
+### 58.18.2 集成架构
 
 ```mermaid
 graph TB
@@ -4095,32 +3851,24 @@ graph TB
     RESULT --> APP
 ```
 
-### 58.18.3  How ProfilingService Drives Perfetto
+### 58.18.3 ProfilingService 如何驱动 Perfetto
 
-When `ProfilingService` receives a `requestProfiling()` call, the flow is:
+当 `ProfilingService` 收到 `requestProfiling()` 调用时，流程如下：
 
-1. **Rate limit check** -- The `RateLimiter` uses a cost-based sliding window
-   (per-hour, per-day, per-week) at both system and per-process levels.  If
-   the request exceeds the budget, the callback receives
-   `ERROR_FAILED_RATE_LIMIT_SYSTEM` or `ERROR_FAILED_RATE_LIMIT_PROCESS`.
+1. **速率限制检查** - `RateLimiter` 在系统和每个进程级别均使用基于成本的滑动窗口（按小时、按天、按周）。如果请求超出预算，回调将收到 `ERROR_FAILED_RATE_LIMIT_SYSTEM` 或 `ERROR_FAILED_RATE_LIMIT_PROCESS`。
 
-2. **Config generation** -- The `Configs` class builds a Perfetto
-   `TraceConfig` protobuf tailored to the request type.  The mapping from
-   `ProfilingManager` types to Perfetto data sources:
+2. **配置生成** - `Configs` 类构建一个针对请求类型定制的 Perfetto `TraceConfig` 协议缓冲区。从 `ProfilingManager` 类型到 Perfetto 数据源的映射关系如下：
 
-   | ProfilingManager Type | Perfetto DataSourceConfig | Underlying tool |
+   | ProfilingManager 类型 | Perfetto DataSourceConfig | 底层工具 |
    |-----------------------|--------------------------|-----------------|
    | `PROFILING_TYPE_SYSTEM_TRACE` | `FtraceConfig` + `ProcessStatsConfig` | `traced_probes` (ftrace) |
    | `PROFILING_TYPE_HEAP_PROFILE` | `HeapprofdConfig` | `heapprofd` |
-   | `PROFILING_TYPE_STACK_SAMPLING` | `PerfEventConfig` | `traced_perf` (simpleperf backend) |
-   | `PROFILING_TYPE_JAVA_HEAP_DUMP` | `JavaHprofConfig` | ART hprof producer |
+   | `PROFILING_TYPE_STACK_SAMPLING` | `PerfEventConfig` | `traced_perf` (simpleperf 后端) |
+   | `PROFILING_TYPE_JAVA_HEAP_DUMP` | `JavaHprofConfig` | ART hprof 生产者 |
 
-3. **Perfetto invocation** -- `ProfilingService` launches the `perfetto` CLI
-   as a child process with the generated config.  The output goes to
-   `/data/misc/perfetto-traces/profiling/`.
+3. **Perfetto 调用** - `ProfilingService` 将 `perfetto` 命令行工具作为子进程启动，并使用生成的配置。输出内容放置到 `/data/misc/perfetto-traces/profiling/`。
 
-4. **Session monitoring** -- A `TracingSession` object tracks the state
-   machine:
+4. **会话监控** - `TracingSession` 对象跟踪状态机：
 
    ```
    REQUESTED -> PROFILING_STARTED -> PROFILING_FINISHED ->
@@ -4128,25 +3876,17 @@ When `ProfilingService` receives a `requestProfiling()` call, the flow is:
    NOTIFIED_REQUESTER -> CLEANUP_COMPLETE
    ```
 
-   The service periodically checks if the Perfetto process has finished
-   (every `PROFILING_DEFAULT_RECHECK_DELAY_MS` = 5 seconds).
+   服务会定期检查 Perfetto 进程是否已完成（每 `PROFILING_DEFAULT_RECHECK_DELAY_MS` = 5 秒）。
 
-5. **Trace redaction** -- For system traces, the `trace_redactor` binary
-   (bundled in the APEX) filters the raw trace to include only data from the
-   requesting UID.  This strips scheduling events, memory maps, and other
-   data belonging to other processes.
+5. **跟踪数据编辑** - 对于系统跟踪，`trace_redactor` 二进制文件（捆绑在 APEX 中）会过滤原始跟踪，仅包含请求 UID 的数据。这会剥离属于其他进程的调度事件、内存映射等数据。
 
-6. **File transfer** -- The redacted file is transferred to the app's private
-   storage (`/data/data/<pkg>/files/profiling/`) via a `ParcelFileDescriptor`
-   passed over Binder.  The app receives a `ProfilingResult` with the file
-   path.
+6. **文件传输** - 编辑后的文件通过 Binder 传递的 `ParcelFileDescriptor` 传输到应用的私有存储空间（`/data/data/<pkg>/files/profiling/`）。应用会收到一个包含文件路径的 `ProfilingResult`。
 
-### 58.18.4  Perfetto Config Construction
+### 58.18.4 Perfetto 配置构建
 
-The `Configs` class translates high-level parameters to Perfetto protobufs.
-Each profiling type has DeviceConfig-controlled bounds:
+`Configs` 类将高级参数转换为 Perfetto 协议缓冲区。每种性能分析类型都有通过 DeviceConfig 控制的边界：
 
-**System Trace** (wraps ftrace + process stats):
+**系统跟踪**（封装 ftrace + 进程统计）：
 
 ```java
 // Source: packages/modules/Profiling/service/java/.../Configs.java
@@ -4171,7 +3911,7 @@ DataSourceConfig.Builder procDs = DataSourceConfig.newBuilder();
 procDs.setName("linux.process_stats");
 ```
 
-**Heap Profile** (wraps heapprofd):
+**堆分析**（封装 heapprofd）：
 
 ```java
 DataSourceConfig.Builder heapDs = DataSourceConfig.newBuilder();
@@ -4182,7 +3922,7 @@ heapprofd.setSamplingIntervalBytes(samplingInterval);  // Poisson sampling
 heapprofd.setBlockClient(false);
 ```
 
-**Stack Sampling** (wraps perf_events / simpleperf backend):
+**栈采样**（封装 perf_events / simpleperf 后端）：
 
 ```java
 DataSourceConfig.Builder perfDs = DataSourceConfig.newBuilder();
@@ -4196,7 +3936,7 @@ perf.setCallstackTimed(
         .build());
 ```
 
-**Java Heap Dump** (wraps ART hprof):
+**Java 堆转储**（封装 ART hprof）：
 
 ```java
 DataSourceConfig.Builder hprofDs = DataSourceConfig.newBuilder();
@@ -4205,11 +3945,9 @@ JavaHprofConfig.Builder hprof = JavaHprofConfig.newBuilder();
 hprof.addProcessCmdline(packageName);
 ```
 
-### 58.18.5  System-Triggered Profiling
+### 58.18.5 系统触发的性能分析
 
-Beyond on-demand requests, the Profiling module supports **triggers** --
-system events that automatically produce profiling data without any app
-action at the time of the event.
+除了按需请求外，性能分析模块还支持「触发器（triggers）」——系统事件，这些事件会自动产生性能分析数据，而无需在事件发生时执行任何应用操作。
 
 ```mermaid
 sequenceDiagram
@@ -4233,41 +3971,30 @@ sequenceDiagram
     PM->>App: Consumer<ProfilingResult> callback
 ```
 
-The background trace runs periodically (default ~24 hours, jittered between
-18--30 hours).  When a trigger fires, `ProfilingService` calls
-`processTrigger()` which snapshots the ring buffer.
+后台跟踪会定期运行（默认约 24 小时，抖动范围在 18 至 30 小时之间）。当触发器触发时，`ProfilingService` 会调用 `processTrigger()`，后者会对环形缓冲区进行快照。
 
-The trigger type constants are defined in
-`packages/modules/Profiling/framework/java/android/os/ProfilingTrigger.java`.
-Android 15 shipped two triggers (`APP_FULLY_DRAWN` and `ANR`); Android 17
-expands the set to twelve, with the newer triggers gated behind aconfig flags
-in `packages/modules/Profiling/flags/flags.aconfig` (for example
-`profiling_trigger_oom`, `profiling_trigger_cold_start`, and
-`profiling_trigger_kill_excessive_cpu_usage`):
+触发器类型常量定义在 `packages/modules/Profiling/framework/java/android/os/ProfilingTrigger.java` 中。Android 15 提供了两个触发器（`APP_FULLY_DRAWN` 和 `ANR`）；Android 17 将集合扩展到十二个，其中较新的触发器通过 `packages/modules/Profiling/flags/flags.aconfig` 中的 aconfig 标志进行门控（例如 `profiling_trigger_oom`、`profiling_trigger_cold_start` 和 `profiling_trigger_kill_excessive_cpu_usage`）：
 
-| Trigger (`TRIGGER_TYPE_*`) | Value | When it fires | Since |
+| 触发器 (`TRIGGER_TYPE_*`) | 值 | 触发时机 | 起始版本 |
 |----------------------------|-------|---------------|-------|
-| `APP_FULLY_DRAWN` | 1 | After `reportFullyDrawn()` on cold start | 15 |
-| `ANR` | 2 | ANR detected for the app | 15 |
-| `APP_REQUEST_RUNNING_TRACE` | 3 | App calls `requestRunningSystemTrace()` | 17 |
-| `KILL_FORCE_STOP` | 4 | User force-stops the app | 17 |
-| `KILL_RECENTS` | 5 | User swipes app from Recents | 17 |
-| `KILL_TASK_MANAGER` | 6 | User kills app from the Task Manager | 17 |
-| `OOM` | 7 | App killed by the low-memory killer / OOM | 17 |
-| `ANOMALY` | 8 | Anomaly detector fires (see Section 58.19) | 17 |
-| `KILL_EXCESSIVE_CPU_USAGE` | 9 | App killed for excessive CPU use | 17 |
-| `COLD_START` | 10 | Cold-start launch detected | 17 |
-| `APP_COMPAT` | 11 | App-compat change applied to the app | 17 |
+| `APP_FULLY_DRAWN` | 1 | 冷启动后 `reportFullyDrawn()` 调用 | 15 |
+| `ANR` | 2 | 检测到应用 ANR | 15 |
+| `APP_REQUEST_RUNNING_TRACE` | 3 | 应用调用 `requestRunningSystemTrace()` | 17 |
+| `KILL_FORCE_STOP` | 4 | 用户强制停止应用 | 17 |
+| `KILL_RECENTS` | 5 | 用户从最近任务中滑动移除应用 | 17 |
+| `KILL_TASK_MANAGER` | 6 | 用户从任务管理器中终止应用 | 17 |
+| `OOM` | 7 | 应用被低内存杀手/OOM 终止 | 17 |
+| `ANOMALY` | 8 | 异常检测器触发（见第 58.19 节） | 17 |
+| `KILL_EXCESSIVE_CPU_USAGE` | 9 | 应用因过度使用 CPU 被终止 | 17 |
+| `COLD_START` | 10 | 检测到冷启动 | 17 |
+| `APP_COMPAT` | 11 | 应用兼容性变更应用于应用 | 17 |
 
-(`TRIGGER_TYPE_NONE = 0` is the sentinel for "not trigger-initiated".)
-`ProfilingTrigger.isAppAddableTriggerType()` decides which of these an app may
-register for itself versus which the system raises on its behalf, and that
-gating is itself flag-controlled.  The `ANOMALY` trigger is the bridge to the
-anomaly-detector subsystem added in Android 17, covered in Section 58.19.
+（`TRIGGER_TYPE_NONE = 0` 是“非触发器发起”的标记。）
+`ProfilingTrigger.isAppAddableTriggerType()` 决定应用可以自行注册哪些触发器，以及系统可以代表应用触发哪些触发器，并且该门控本身受标志控制。`ANOMALY` 触发器是连接 Android 17 中新增的异常检测器子系统的桥梁，详见第 58.19 节。
 
-### 58.18.6  Rate Limiting Details
+### 58.18.6 速率限制细节
 
-The `RateLimiter` prevents abuse through a multi-tier cost model:
+`RateLimiter` 通过多层成本模型防止滥用：
 
 ```
 // Source: packages/modules/Profiling/service/java/.../RateLimiter.java
@@ -4281,8 +4008,7 @@ App-initiated:       10 units
 System-triggered:     5 units
 ```
 
-Rate limiter state is persisted to disk (every 30 minutes) and survives
-reboots.  For local testing, disable with:
+速率限制器状态会持久化到磁盘（每 30 分钟一次），并在重启后保持。对于本地测试，可通过以下方式禁用：
 
 ```bash
 # Disable rate limiting
@@ -4297,37 +4023,25 @@ adb shell device_config put profiling_testing \
     delete_temporary_results.disabled true
 ```
 
-### 58.18.7  Result Delivery and Queued Results
+### 58.18.7 结果交付与排队结果
 
-Results are delivered through Binder callbacks.  If the app is not running
-when a result is ready (common for system-triggered profiling), the service
-**queues** the result and retries delivery:
+结果通过 Binder 回调交付。如果结果就绪时应用未运行（系统触发的性能分析常见情况），服务会**排队**该结果并重试交付：
 
-- Maximum retry count: 3 (configurable via `DEFAULT_MAX_RESULT_REDELIVERY_COUNT`)
-- Maximum retention: 7 days (`QUEUED_RESULT_MAX_RETAINED_DURATION_MS`)
-- Queued results are persisted to disk as protobuf
+- 最大重试次数：3（可通过 `DEFAULT_MAX_RESULT_REDELIVERY_COUNT` 配置）
+- 最长保留时间：7 天（`QUEUED_RESULT_MAX_RETAINED_DURATION_MS`）
+- 排队结果会持久化到磁盘作为协议缓冲区
 
-When the app next registers a global listener via
-`registerForAllProfilingResults()`, queued callbacks are delivered.
+当应用下次通过 `registerForAllProfilingResults()` 注册全局监听器时，会交付排队回调。
 
-Android 17 tightens this loop with two refinements, both flag-guarded:
+Android 17 通过两项改进收紧了此循环，两者均受标志保护：
 
-- **Delivery acknowledgement** (`notify_result_delivered`).  After the app's
-  callback has consumed a queued result, `ProfilingManager` calls back into the
-  service (`mProfilingService.notifyResultDelivered(...)`, see
-  `packages/modules/Profiling/framework/java/android/os/ProfilingManager.java`)
-  so the service knows the result was actually received and can stop retrying
-  and drop it from the queue, rather than relying solely on the retry/retention
-  ceiling.
+- **交付确认**（`notify_result_delivered`）。在应用的回调消费了排队结果后，`ProfilingManager` 会回调服务（`mProfilingService.notifyResultDelivered(...)`，参见 `packages/modules/Profiling/framework/java/android/os/ProfilingManager.java`），以便服务知道结果确实已收到，从而停止重试并将其从队列中移除，而非仅依赖重试/保留上限。
 
-- **Old-file cleanup** (`old_files_cleanup`).  Result files that have already
-  been delivered are garbage-collected on both the service side and the app
-  side, so trigger-driven traces that pile up over days do not leak disk in the
-  app's private storage.
+- **旧文件清理**（`old_files_cleanup`）。已经交付的结果文件会在服务侧和应用侧进行垃圾回收，从而防止因触发器驱动的跟踪随日积月累而在应用的私有存储空间中泄漏磁盘空间。
 
-### 58.18.8  Practical Usage Patterns
+### 58.18.8 实际使用模式
 
-**Pattern 1: One-shot system trace**
+**模式 1：一次性系统跟踪**
 
 ```java
 ProfilingManager pm = context.getSystemService(ProfilingManager.class);
@@ -4349,7 +4063,7 @@ pm.requestProfiling(
     });
 ```
 
-**Pattern 2: Register for ANR and cold-start triggers**
+**模式 2：注册 ANR 和冷启动触发器**
 
 ```java
 ProfilingManager pm = context.getSystemService(ProfilingManager.class);
@@ -4370,7 +4084,7 @@ List<ProfilingTrigger> triggers = List.of(
 pm.addProfilingTriggers(triggers);
 ```
 
-**Pattern 3: Quick heap profile for memory investigation**
+**模式 3：针对内存调查的快速堆分析**
 
 ```java
 pm.requestProfiling(
@@ -4385,77 +4099,52 @@ pm.requestProfiling(
     });
 ```
 
-### 58.18.9  Integration with Other Debugging Tools
+### 58.18.9 与其他调试工具的集成
 
-The Profiling module complements the tools covered earlier in this chapter:
+性能分析模块对本章前面介绍的工具进行了补充：
 
-| Scenario | Tool(s) | Profiling Module role |
+| 场景 | 工具 | 性能分析模块角色 |
 |----------|---------|---------------------|
-| Production ANR investigation | Perfetto + trace_processor | Auto-captures system trace at ANR via trigger |
-| Startup performance regression | Perfetto | Auto-captures trace at `reportFullyDrawn()` |
-| Memory leak triage | heapprofd | Provides safe, rate-limited heap profiling API |
-| CPU hotspot identification | simpleperf | Exposes stack sampling via `PROFILING_TYPE_STACK_SAMPLING` |
-| Java memory analysis | ART hprof | Exposes heap dumps via `PROFILING_TYPE_JAVA_HEAP_DUMP` |
+| 生产环境的 ANR 调查 | Perfetto + trace_processor | 通过触发器在 ANR 时自动捕获系统跟踪 |
+| 启动性能回归 | Perfetto | 在 `reportFullyDrawn()` 时自动捕获跟踪 |
+| 内存泄漏分类 | heapprofd | 提供安全、有速率限制的堆分析 API |
+| CPU 热点识别 | simpleperf | 通过 `PROFILING_TYPE_STACK_SAMPLING` 暴露栈采样 |
+| Java 内存分析 | ART hprof | 通过 `PROFILING_TYPE_JAVA_HEAP_DUMP` 暴露堆转储 |
 
-The key advantage over using the underlying tools directly is that the
-Profiling module handles:
+与直接使用底层工具相比，关键优势在于性能分析模块处理了以下方面：
 
-- **Privacy**: Trace redaction ensures apps see only their own data.
-- **Rate limiting**: Prevents runaway profiling from impacting device
-  performance.
+- **隐私**：跟踪数据编辑确保应用只能看到自己的数据。
+- **速率限制**：防止失控的性能分析影响设备性能。
+- **交付**：结果通过 Binder 回调放置到应用的私有存储空间中。
+- **持久性**：系统触发的结果会被排队并稍后交付。
 
-- **Delivery**: Results are placed in the app's private storage with Binder
-  callbacks.
+### 58.18.10 关键源码路径
 
-- **Persistence**: System-triggered results are queued and delivered later.
-
-### 58.18.10  Key Source Paths
-
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
 | ProfilingManager | `packages/modules/Profiling/framework/java/android/os/ProfilingManager.java` |
 | ProfilingResult | `packages/modules/Profiling/framework/java/android/os/ProfilingResult.java` |
 | ProfilingTrigger | `packages/modules/Profiling/framework/java/android/os/ProfilingTrigger.java` |
 | ProfilingService | `packages/modules/Profiling/service/java/com/android/os/profiling/ProfilingService.java` |
-| Configs (Perfetto config gen) | `packages/modules/Profiling/service/java/com/android/os/profiling/Configs.java` |
+| Configs (Perfetto 配置生成) | `packages/modules/Profiling/service/java/com/android/os/profiling/Configs.java` |
 | RateLimiter | `packages/modules/Profiling/service/java/com/android/os/profiling/RateLimiter.java` |
 | TracingSession | `packages/modules/Profiling/service/java/com/android/os/profiling/TracingSession.java` |
 | IProfilingService.aidl | `packages/modules/Profiling/aidl/android/os/IProfilingService.aidl` |
-| APEX config | `packages/modules/Profiling/apex/Android.bp` |
+| APEX 配置 | `packages/modules/Profiling/apex/Android.bp` |
 | AnomalyDetectorService | `packages/modules/Profiling/anomaly-detector/service/java/.../AnomalyDetectorService.java` |
 
 ---
+## 58.19 异常检测器（Anomaly Detector）
 
-## 58.19 The Anomaly Detector
+Android 17 为性能分析（Profiling）模块增加了第二个支柱：设备端**异常检测器**。`ProfilingManager` 基于拉取（pull-based，应用请求跟踪），而异常检测器基于推送（push-based）：特权控制器（privileged controller）安装描述异常行为的*规则*（rules），系统持续监控信号是否符合这些条件，当规则匹配时，会触发一个 `AnomalyReport`，该报告可通过性能分析（Profiling）管道自动捕获 Perfetto 跟踪。代码位于自己的目录 `packages/modules/Profiling/anomaly-detector/`，并随同一个 `com.android.profiling` APEX 发布。
 
-Android 17 adds a second pillar to the Profiling module: an on-device
-**anomaly detector**.  Where `ProfilingManager` is pull-based (an app asks for
-a trace), the anomaly detector is push-based: a privileged controller installs
-*rules* describing misbehaviour, the system watches continuous signals for
-those conditions, and when a rule matches it raises an `AnomalyReport` that can
-automatically capture a Perfetto trace through the Profiling pipeline.  The code
-lives in its own directory, `packages/modules/Profiling/anomaly-detector/`, and
-ships in the same `com.android.profiling` APEX.
+### 58.19.1 平台中的检测器（Detector）为何存在
 
-### 58.19.1 Why a Detector in the Platform
+其核心问题是“静默损害设备的应用”：一个后台进程频繁调用 `system_server` 的 binder 接口，泄漏内存直至触发运行时限制，或以其他方式降低系统性能但从不崩溃。事后从 bugreport 中捕获这些问题速度缓慢，而要求每个应用自行检测则不具可扩展性。异常检测器让平台（或 OEM 的特权系统应用）一次性声明条件，然后系统既*检测*它又*响应*它——标准的响应是“在异常发生时刻捕获跟踪”，使用与第 58.18 节相同的经过脱敏和限速的性能分析管道。
 
-The motivating problem is "the app that quietly hurts the device": a
-background process hammering a `system_server` binder interface, leaking
-memory until it trips the runtime limit, or otherwise degrading the system
-without ever crashing.  Catching these after the fact from a bugreport is
-slow, and asking every app to instrument itself does not scale.  The anomaly
-detector lets the platform (or an OEM's privileged system app) declare the
-condition once and have the system both *detect* it and *react* to it -- where
-the canonical reaction is "grab a trace at the moment it happens", using the
-same redacted, rate-limited Profiling plumbing from Section 58.18.
+### 58.19.2 规则（Rule）API
 
-### 58.19.2 The Rule API
-
-The public surface is `AnomalyDetectorManager`
-(`packages/modules/Profiling/anomaly-detector/framework/java/android/os/profiling/anomaly/AnomalyDetectorManager.java`),
-a `@SystemApi` system service registered under
-`Context.ANOMALY_DETECTOR_SERVICE` ("`anomaly_detector`") and gated by the
-`anomaly_detector_core_c` aconfig flag.  It exposes a single primary call:
+公开接口是 `AnomalyDetectorManager`（`packages/modules/Profiling/anomaly-detector/framework/java/android/os/profiling/anomaly/AnomalyDetectorManager.java`），一个通过 `Context.ANOMALY_DETECTOR_SERVICE`（`"anomaly_detector"`）注册的 `@SystemApi` 系统服务，并由 `anomaly_detector_core_c` aconfig 标志控制。它暴露一个主要调用：
 
 ```java
 // AnomalyDetectorManager (SystemApi, PRIVILEGED_APPS, requires
@@ -4463,34 +4152,19 @@ a `@SystemApi` system service registered under
 public void setAnomalyDetectorRules(@NonNull Set<Rule> rules);
 ```
 
-Important properties baked into the API contract:
+API 合同中内置的重要属性：
 
-- **One controller per device.** Only a single privileged application may set
-  rules; a second caller is rejected.  This keeps the detector from becoming a
-  free-for-all of competing policies.
+- **每个设备一个控制器。** 仅允许一个特权应用设置规则；第二个调用者会被拒绝。这保证了检测器不会成为竞争策略的混战。
 
-- **Replace, not merge.** Each call replaces the full rule set, and an empty
-  set disables detection entirely.
+- **替换，而非合并。** 每次调用替换完整的规则集，空集则完全禁用检测。
 
-- **Permission-guarded.** The caller needs the signature/privileged
-  `CONFIGURE_ANOMALY_DETECTOR` permission.
+- **权限保护。** 调用者需要签名/特权级 `CONFIGURE_ANOMALY_DETECTOR` 权限。
 
-A `Rule`
-(`packages/modules/Profiling/anomaly-detector/framework/java/android/os/profiling/anomaly/Rule.java`)
-is built with a name and a *condition*.  Android 17 ships one condition type,
-`CONDITION_TYPE_BINDER_SPAM`, parameterised through a bundle with keys such as
-`BUNDLE_KEY_CONDITION_BINDER_SPAM_INTERFACE_NAME`,
-`..._METHOD_NAME`, `..._CALL_LIMIT`, and
-`..._BINDER_CALL_INTERVAL_MILLIS` -- in other words "more than N calls to this
-interface/method within this interval is an anomaly".  Rules cross the binder
-boundary to the service as `RuleParcel` objects via
-`IAnomalyDetectorService.setRules()`.
+一个 `Rule`（`packages/modules/Profiling/anomaly-detector/framework/java/android/os/profiling/anomaly/Rule.java`）由一个名称和一个*条件*（condition）构成。Android 17 提供一种条件类型：`CONDITION_TYPE_BINDER_SPAM`，通过一个 bundle 参数化，键包括 `BUNDLE_KEY_CONDITION_BINDER_SPAM_INTERFACE_NAME`、`..._METHOD_NAME`、`..._CALL_LIMIT` 和 `..._BINDER_CALL_INTERVAL_MILLIS`——换言之，“在此时间间隔内对该接口/方法的调用超过 N 次即为异常”。规则通过 `IAnomalyDetectorService.setRules()` 以 `RuleParcel` 对象跨 binder 边界传递给服务。
 
-### 58.19.3 Detector Architecture
+### 58.19.3 检测器架构
 
-Internally the detector is a small pipeline of three pluggable roles, each
-with its own registry so new signal sources, detectors, and reactions can be
-added without touching the core:
+内部检测器是一个由三个可插拔角色组成的小型管道，每个角色都有各自的注册表，以便在不触及核心的情况下添加新的信号源、检测器和响应方式：
 
 ```mermaid
 graph LR
@@ -4524,52 +4198,32 @@ graph LR
     LH -->|"record"| LOGCAT
 ```
 
-The three roles, all under
-`packages/modules/Profiling/anomaly-detector/service/java/com/android/os/profiling/anomaly/`:
+三个角色，均位于 `packages/modules/Profiling/anomaly-detector/service/java/com/android/os/profiling/anomaly/`：
 
-| Role | Type | Example | What it does |
+| 角色 | 类型 | 示例 | 功能 |
 |------|------|---------|--------------|
-| Signal collector | `collector/SignalCollector.java` | `collector/binder/BinderSpamConfig.java` + `BinderSpamData.java` | Subscribes to a raw signal (here, per-interface binder call counts) and feeds `SignalCollectorData` to detectors |
-| Detector | `core/AnomalyDetector.java` | `detector/BinderSpamAnomalyDetector.java` | Evaluates collected data against the active rules and emits an `AnomalyReport` when a condition fires |
-| Handler | `core/AnomalyHandler.java` | `handler/ProfileAnomalyHandler.java`, `handler/LogAnomalyHandler.java` | Reacts to a report -- captures a profiling trace, or writes a structured log entry |
+| 信号收集器（Signal collector） | `collector/SignalCollector.java` | `collector/binder/BinderSpamConfig.java` + `BinderSpamData.java` | 订阅原始信号（此处为每个接口的 binder 调用计数），并将 `SignalCollectorData` 提供给检测器 |
+| 检测器（Detector） | `core/AnomalyDetector.java` | `detector/BinderSpamAnomalyDetector.java` | 针对活动规则评估收集的数据，当条件触发时发出 `AnomalyReport` |
+| 处理器（Handler） | `core/AnomalyHandler.java` | `handler/ProfileAnomalyHandler.java`、`handler/LogAnomalyHandler.java` | 响应报告——捕获性能分析（Profiling）跟踪，或写入结构化日志条目 |
 
-The `BinderSpamAnomalyDetector` supports multiple rules and aggregates call
-data across binder transactions before deciding a process is spamming, so a
-single noisy method does not produce a storm of reports.
+`BinderSpamAnomalyDetector` 支持多条规则，并在决定某个进程滥用之前汇总跨 binder 事务的调用数据，这样单个嘈杂的方法不会产生报告风暴。
 
-### 58.19.4 From Report to Trace
+### 58.19.4 从报告到跟踪
 
-The link back into the rest of this chapter is `ProfileAnomalyHandler`.  When a
-detector raises an `AnomalyReport`, the handler asks the Profiling pipeline to
-capture a trace tagged with `TRIGGER_TYPE_ANOMALY` (value 8 in
-`ProfilingTrigger`, Section 58.18.5).  That trace flows through the same
-machinery as any other system-triggered profiling: it is collected by
-`traced`, redacted by `trace_redactor` so only the offending process's data
-survives, rate-limited, and delivered to the registered listener.  A
-`ProfilingSessionHelper`
-(`.../anomaly/handler/ProfilingSessionHelper.java`) bridges the detector's
-report to a Profiling session and bundles anomaly-highlighting metadata
-(via the `PerfettoMetadata` utility) into the result so the consuming tool can
-jump straight to the anomalous window.
+回到本章的其余部分的连接点是 `ProfileAnomalyHandler`。当检测器引发一个 `AnomalyReport` 时，处理器请求性能分析（Profiling）管道捕获一个标记为 `TRIGGER_TYPE_ANOMALY`（`ProfilingTrigger` 中的值 8，第 58.18.5 节）的跟踪。该跟踪通过与其他系统触发的性能分析相同的机制：由 `traced` 收集，由 `trace_redactor` 脱敏（只保留违规进程的数据），经过限速，并传递给注册的监听器。`ProfilingSessionHelper`（`.../anomaly/handler/ProfilingSessionHelper.java`）将检测器的报告桥接至 Profiling 会话，并将突出异常元数据（通过 `PerfettoMetadata` 工具）打包到结果中，以便消费工具可以直接跳转到异常窗口。
 
-The practical payoff: a privileged monitoring app can install a binder-spam
-rule once, and from then on every offending background app produces a redacted
-Perfetto trace, captured at the moment of misbehaviour, without the monitoring
-app polling, attaching a profiler, or knowing which app would misbehave.
+实际效果：特权监控应用可以一次性安装一个 binder 滥用规则，此后每个违规的后台应用都会在行为异常的时刻产生一个经过脱敏的 Perfetto 跟踪，监控应用无需轮询、附加分析器或预知哪个应用会异常。
 
-### 58.19.5 Inspecting the Detector
+### 58.19.5 检查检测器
 
-The service ships a shell command handler
-(`.../anomaly/service/java/.../AnomalyDetectorShellCommandHandler.java`) and a
-dumpsys hook for inspecting the currently active rules, which is the fastest
-way to confirm a controller's rules took effect:
+该服务附带一个 shell 命令处理器（`.../anomaly/service/java/.../AnomalyDetectorShellCommandHandler.java`）和一个用于检查当前活动规则的 dumpsys 钩子，这是确认控制器规则生效的最快方式：
 
 ```bash
 # Show the active anomaly-detection rules
 adb shell dumpsys anomaly_detector
 ```
 
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
 | AnomalyDetectorManager (SystemApi) | `packages/modules/Profiling/anomaly-detector/framework/java/android/os/profiling/anomaly/AnomalyDetectorManager.java` |
 | Rule | `packages/modules/Profiling/anomaly-detector/framework/java/android/os/profiling/anomaly/Rule.java` |
@@ -4578,27 +4232,13 @@ adb shell dumpsys anomaly_detector
 | BinderSpamAnomalyDetector | `packages/modules/Profiling/anomaly-detector/service/java/com/android/os/profiling/anomaly/detector/BinderSpamAnomalyDetector.java` |
 | ProfileAnomalyHandler | `packages/modules/Profiling/anomaly-detector/service/java/com/android/os/profiling/anomaly/handler/ProfileAnomalyHandler.java` |
 | AnomalyRules.proto | `packages/modules/Profiling/anomaly-detector/proto/com/android/server/anomaly/AnomalyRules.proto` |
+## 58.20 UprobeStats：动态插桩（Dynamic Instrumentation）
 
-## 58.20 UprobeStats: Dynamic Instrumentation
+在 Android 17 中成熟的另一个与性能分析（Profiling）相关的主线（Mainline）模块是 **UprobeStats**（`com.android.uprobestats`），位于 `packages/modules/UprobeStats/`。它提供了*动态插桩（dynamic instrumentation）*：通过内核的 **uprobes** 与 **eBPF**，对用户空间进程（特别是 `system_server`）进行服务端可配置的探测，无需修改或重新编译目标二进制文件即可观察函数调用。平台正是利用此机制收集罕见或难以插桩的代码路径上的全舰队（fleet-wide）统计数据；在 17 版本中，它新增了一个 Binder 事务探针（binder-transaction probe）和一个面向应用的事件投递 API（app-facing event-delivery API）。
 
-The other profiling-adjacent Mainline module that matured in Android 17 is
-**UprobeStats** (`com.android.uprobestats`), in
-`packages/modules/UprobeStats/`.  It provides *dynamic instrumentation*:
-server-configurable probing of userspace processes (notably `system_server`)
-using kernel **uprobes** plus **eBPF**, observing function invocations without
-modifying or recompiling the target binary.  This is how the platform gathers
-fleet-wide statistics on rare or hard-to-instrument code paths, and in 17 it
-grows a binder-transaction probe and an app-facing event-delivery API.
+### 58.20.1 Uprobe 如何变成统计数据
 
-### 58.20.1 How a Uprobe Becomes a Statistic
-
-A UprobeStats *task* names a target process, one or more **probes** (a BPF
-program plus the function offsets to attach to), and an output sink.  The
-daemon resolves the function offsets in the target binary, attaches the BPF
-program at those addresses via a uprobe, and the BPF program writes a record to
-a ring buffer each time the function is hit.  The daemon drains the ring buffer
-and forwards each record either to **statsd** as an atom, or to a registered
-listener.
+一个 UprobeStats *任务（task）* 指定了目标进程、一个或多个 **探针（probes）**（一个 BPF 程序及要附加的函数偏移量）以及输出目标。守护进程解析目标二进制文件中的函数偏移量，通过 uprobe 在这些地址上附加 BPF 程序；每次命中函数时，BPF 程序会向环形缓冲区（ring buffer）写入一条记录。守护进程排出环形缓冲区，并将每条记录以原子（atom）形式转发给 **statsd**，或发送给已注册的监听器（listener）。
 
 ```mermaid
 graph TB
@@ -4638,157 +4278,66 @@ graph TB
     DAEMON --> BRIDGE
 ```
 
-The module is split across directories that mirror this flow:
-`config/` defines `UprobestatsConfig` (`config.proto`); `bpf_progs/` holds the
-BPF program sources; `bpfloader/` is `uprobestatsbpfload`, the module's own BPF
-loader (an APEX must ship its own loader); and `daemon/` is the Rust userspace
-daemon (`daemon/uprobestats.rs` and the `daemon/android/` helpers) that holds
-"the majority of the logic for the module" per its README.
+模块的目录结构反映了这一流程：`config/` 定义了 `UprobestatsConfig`（`config.proto`）；`bpf_progs/` 存放 BPF 程序源文件；`bpfloader/` 是 `uprobestatsbpfload`，即模块自有的 BPF 加载器（APEX 必须附带自己的加载器）；`daemon/` 是 Rust 编写的用户空间守护进程（`daemon/uprobestats.rs` 和 `daemon/android/` 辅助代码），按照其 README 的说法，它承担了“模块的大部分逻辑”。
 
-### 58.20.2 Android 17 Additions
+### 58.20.2 Android 17 的新增内容
 
-Three things changed in 17, all visible in the module's commit history and
-its current API surface:
+在 17 版本中有三处变更，所有这些都体现在模块的提交历史及其当前的 API 面（API surface）中：
 
-- **A binder-transaction probe.** `config.proto` gained a
-  `BinderTransactionFilter` and the BPF/handler side learned to capture binder
-  interface/method invocations, writing binder-transaction events to statsd.
-  This is the same raw signal the anomaly detector's binder-spam rule consumes
-  conceptually, but here it is a configurable, fleet-wide statistic.
+- **Binder 事务探针**。`config.proto` 新增了 `BinderTransactionFilter`，BPF/处理端学会了捕获 Binder 接口/方法调用，并将 Binder 事务事件写入 statsd。这与异常检测器（anomaly detector）的 Binder 垃圾规则（binder-spam rule）所消费的原始信号概念相同，但此处它是一个可配置的全舰队统计数据。
 
-- **An app-facing event API.** Android 17 (`CINNAMON_BUN`, SDK 37) adds the
-  `dynamic_instrumentation` system service and a `@SystemApi`
-  `DynamicInstrumentationEventService`
-  (`packages/modules/UprobeStats/framework/java/android/service/uprobestats/DynamicInstrumentationEventService.java`)
-  that privileged apps extend to receive `DynamicInstrumentationEvent`s,
-  guarded by the `DYNAMIC_INSTRUMENTATION` permission.  Events are delivered
-  through a renamed bridge service,
-  `UprobeStatsBridgeService`/`UprobeStatsBridgeServiceImpl`
-  (formerly "uprobestats_service"), which batches events and only operates at
-  SDK level 37 and above (`@RequiresApi(Build.VERSION_CODES.CINNAMON_BUN)`).
+- **面向应用的事件 API**。Android 17（`CINNAMON_BUN`，SDK 37）新增了 `dynamic_instrumentation` 系统服务和一个 `@SystemApi` 的 `DynamicInstrumentationEventService`（`packages/modules/UprobeStats/framework/java/android/service/uprobestats/DynamicInstrumentationEventService.java`），受 `DYNAMIC_INSTRUMENTATION` 权限保护，特权应用可以扩展它以接收 `DynamicInstrumentationEvent`。事件通过一个重命名的桥接服务 `UprobeStatsBridgeService`/`UprobeStatsBridgeServiceImpl`（原 "uprobestats_service"）进行传递，该服务会批量处理事件，并且仅在 SDK 级别为 37 及以上时运行（`@RequiresApi(Build.VERSION_CODES.CINNAMON_BUN)`）。
 
-- **Hardened error reporting.** The BPF attach/load path now returns granular
-  error codes (a `UprobeStatsError` type), drains ring buffers before
-  attachment, and persists ring-buffer handles to avoid duplicate events --
-  reliability work that matters once the data feeds production statistics.
+- **加固的错误报告**。BPF 附加/加载路径现在返回细粒度的错误代码（`UprobeStatsError` 类型），在附加前先排空环形缓冲区，并持久化环形缓冲区的句柄以避免重复事件——这些可靠性工作对于将数据输入生产统计至关重要。
 
-### 58.20.3 Relationship to the Other Tools
+### 58.20.3 与其他工具的关系
 
-UprobeStats is not a tool a developer points at their own app the way they use
-simpleperf or Perfetto -- it is platform instrumentation, configured by the
-system, feeding statsd (and now privileged event listeners).  It complements
-this chapter's tools at a different altitude:
+UprobeStats 并非开发者像使用 simpleperf 或 Perfetto 那样指向自己应用的调试工具——它是一种平台插桩工具，由系统配置，向 statsd（以及现在的特权事件监听器）提供数据。它与本章介绍的其他工具有着不同层级上的互补关系：
 
-| Tool | Granularity | Who drives it | Typical output |
-|------|-------------|---------------|----------------|
-| simpleperf / Perfetto | Sampling / tracing of a session | Developer or Profiling module | perf.data / trace file |
-| UprobeStats | Exact per-call counts on chosen functions | Platform (server config) | statsd atoms / dynamic-instrumentation events |
-| Anomaly detector | Continuous rule evaluation | Privileged controller | AnomalyReport -> redacted trace |
+| 工具 | 粒度 | 驱动者 | 典型输出 |
+|------|------|--------|----------|
+| simpleperf / Perfetto | 会话的采样/追踪（Sampling / tracing） | 开发者或性能分析模块（Profiling module） | perf.data / trace 文件 |
+| UprobeStats | 选定函数上的精确每次调用计数（Exact per-call counts） | 平台（服务器配置） | statsd 原子 / 动态插桩事件 |
+| 异常检测器（Anomaly detector） | 连续规则评估 | 特权控制器 | AnomalyReport -> 脱敏 trace |
 
-| Component | Path |
-|-----------|------|
-| Module README | `packages/modules/UprobeStats/README.md` |
-| Config schema | `packages/modules/UprobeStats/config/config.proto` |
-| Daemon (Rust) | `packages/modules/UprobeStats/daemon/uprobestats.rs` |
-| BPF loader | `packages/modules/UprobeStats/bpfloader/` |
-| DynamicInstrumentationEventService (SystemApi) | `packages/modules/UprobeStats/framework/java/android/service/uprobestats/DynamicInstrumentationEventService.java` |
-| Bridge service | `packages/modules/UprobeStats/service/java/com/android/uprobestats/UprobeStatsBridgeServiceImpl.java` |
-| Bridge AIDL | `packages/modules/UprobeStats/service/aidl/com/android/uprobestats/IUprobeStatsBridgeService.aidl` |
+| 组件 | 路径 |
+|------|------|
+| 模块 README | `packages/modules/UprobeStats/README.md` |
+| 配置模式 | `packages/modules/UprobeStats/config/config.proto` |
+| 守护进程（Rust） | `packages/modules/UprobeStats/daemon/uprobestats.rs` |
+| BPF 加载器 | `packages/modules/UprobeStats/bpfloader/` |
+| DynamicInstrumentationEventService（SystemApi） | `packages/modules/UprobeStats/framework/java/android/service/uprobestats/DynamicInstrumentationEventService.java` |
+| 桥接服务 | `packages/modules/UprobeStats/service/java/com/android/uprobestats/UprobeStatsBridgeServiceImpl.java` |
+| 桥接 AIDL | `packages/modules/UprobeStats/service/aidl/com/android/uprobestats/IUprobeStatsBridgeService.aidl` |
 
 ---
+## 58.21 dmesgd：内核日志到 DropBox 的桥接
 
-## 58.21 dmesgd: Kernel-Log to DropBox Bridge
+`dmesgd`（路径 `system/dmesgd/`）是一个小型原生守护进程（几百行 C++ 代码），它将内核环形缓冲区桥接到与墓碑文件（tombstones）和应用无响应（ANR）相同的崩溃报告管道中。启动时，它运行 `popen("dmesg", "r")` 并将每一行输入到 `DmesgParser`（`system/dmesgd/dmesg_parser.h`）中，该解析器识别内核的 `WARNING`/`ERROR` 节，剥离敏感数据（如 64 位地址），并组装一个带标题和报告类型的逐故障报告。报告就绪后，`dmesgd` 将其发布到 `DropBoxManager`（`system/dmesgd/dmesgd.cpp` 包含 `<android/os/DropBoxManager.h>` 并调用 `addText()`），标签为 `SYSTEM_<type>_ERROR_REPORT` 之类，这正是 `dumpstate` 构建 bug 报告时抓取的标签空间（见第 58.8 节）。为避免跨启动的重复垃圾信息，它会将报告标题记录在 `/data/misc/dmesgd/sent_reports.txt` 中，并限制每次运行的报告数量。该路径的内核端——消息如何到达 `dmesg` 环形缓冲区以及如何通过 `pstore` 在重启后持久化——在第 5 章中介绍。
+## 58.22 liburingutils：io_uring 套接字辅助工具
 
-`dmesgd` (`system/dmesgd/`) is a small native daemon (a few hundred lines of
-C++) that bridges the kernel ring buffer into the same crash-report pipeline as
-tombstones and ANRs.  On startup it runs `popen("dmesg", "r")` and feeds each
-line into a `DmesgParser` (`system/dmesgd/dmesg_parser.h`), which recognizes
-kernel `WARNING`/`ERROR` stanzas, strips sensitive data such as 64-bit
-addresses, and assembles a per-fault report with a title and a report type.
-When a report is ready, `dmesgd` posts it to `DropBoxManager`
-(`system/dmesgd/dmesgd.cpp` includes `<android/os/DropBoxManager.h>` and calls
-`addText()`) under a tag such as `SYSTEM_<type>_ERROR_REPORT`, which is exactly
-the tag space `dumpstate` scrapes when building a bugreport
-(section 58.8).  To avoid spamming duplicates across boots it remembers report
-titles in `/data/misc/dmesgd/sent_reports.txt` and caps the number of reports
-per run.  The kernel side of this path -- how messages reach the `dmesg` ring
-buffer and persist across reboots via `pstore` -- is covered in Chapter 5.
+`liburingutils`（`system/liburingutils/`）是对外部 `liburing` 库的一个轻量封装，对外暴露一个辅助类 `IOUringSocketHandler`（`system/liburingutils/include/IOUringSocketHandler/IOUringSocketHandler.h`），用于通过 io_uring 的多触发（multishot）`recvmsg` 从套接字接收数据报。`logd` 的 `LogListener` 在其 `uring_listener_` 成员（第 58.2.5 节）中持有该类，以实现高吞吐量的日志记录读取；该库也被打包到 statsd APEX（`system/liburingutils/Android.bp`）中，以支持同样的异步、批量套接字接收模式。
+## 58.23 新的 Traceur Trace 类别
 
-## 58.22 liburingutils: io_uring Socket Helper
-
-`liburingutils` (`system/liburingutils/`) is a thin wrapper around the external
-`liburing` library that exposes a single helper class, `IOUringSocketHandler`
-(`system/liburingutils/include/IOUringSocketHandler/IOUringSocketHandler.h`),
-for receiving datagrams from a socket through io_uring's multishot `recvmsg`.
-This is the class `logd`'s `LogListener` holds in its `uring_listener_` member
-(section 58.2.5) to ingest log records at high throughput; the library is also
-packaged into the statsd APEX (`system/liburingutils/Android.bp`) for the same
-asynchronous, batched socket-receive pattern.
+Traceur（`packages/apps/Traceur/`）是系统跟踪界面，在 Android 17 中添加了两个可切换的 Perfetto 类别，两者都在 `packages/apps/Traceur/src_common/com/android/traceur/PerfettoUtils.java` 中定义，其用户可见标签在 `TraceUtils.java` 中。`wattson` 类别（“Wattson 功率估算”）为设备上的功耗模型提供数据：它启用 `linux.sys_stats` 数据源以定期采集 cpufreq 和 cpuidle 样本，以及一组 `linux.ftrace` 事件，包括 `power/cpu_frequency`、`power/cpu_idle`、`power/suspend_resume`、`sched/sched_switch` 和 `cpuhp/*` 热插拔跟踪点。`mq` 类别（“消息队列跟踪”）打开一个作用域为 `mq` 类别的 `track_event` 数据源，捕获 Looper 和 `MessageQueue` 分发。
 
 ---
+## 58.24 设备诊断（DeviceDiagnostics）：设备端硬件健康检测
 
-## 58.23 New Traceur Trace Categories
+本章此前介绍的工具均用于检查软件状态。设备诊断（DeviceDiagnostics，位于 `packages/apps/DeviceDiagnostics/`，包名 `com.android.devicediagnostics`）则用于检查硬件本身。它是「**系统 > 重置选项 > 设备诊断**」背后的应用：设置（Settings）偏好设置会启动其 `MainActivity`，用户可在此运行组件检查并生成设备物理状况的签名报告。该应用面向翻新和以旧换新场景：它回答的是「这块屏幕、电池和存储是否仍正常，以及设备真伪」而非「这个应用为什么慢」。
 
-Traceur (`packages/apps/Traceur/`), the system tracing UI, adds two
-toggleable Perfetto categories in Android 17, both defined in
-`packages/apps/Traceur/src_common/com/android/traceur/PerfettoUtils.java` with
-their user-visible labels in `TraceUtils.java`. The `wattson` category
-("Wattson power estimation") feeds the on-device power model: it enables the
-`linux.sys_stats` data source for periodic cpufreq and cpuidle samples plus a
-set of `linux.ftrace` events including `power/cpu_frequency`,
-`power/cpu_idle`, `power/suspend_resume`, `sched/sched_switch`, and the
-`cpuhp/*` hotplug tracepoints. The `mq` category ("messagequeue tracing")
-turns on a `track_event` data source scoped to the `mq` category, capturing
-Looper and `MessageQueue` dispatch.
+### 58.24.1 两个入口路径
 
----
+`MainActivity`（一个 `CollapsingToolbarBaseActivity`，渲染 `res/xml/preferences_main.xml`）提供两个顶级路径：
 
-## 58.24 DeviceDiagnostics: On-Device Hardware Health
+- **组件健康**（`DiagnosticsActivity`，`diagnostics_landing.xml`）运行设备端检查：手动**屏幕测试**和**触控测试**（`evaluated/ScreenTest*` 和 `TouchTest*` 活动引导用户完成全屏图案和触控网格），以及只读的**电池**和**存储**详情界面（`BatteryActivity`、`StorageActivity`）。
+- **评估模式**（`EvaluationModeActivity`）是用于设备以旧换新评级时经认证的双设备流程。它通过蓝牙配对并在被测设备与可信验证设备（`trusted/` 活动）之间交换二维码，且仅在蓝牙启用时提供。
 
-The tools so far in this chapter inspect software state. DeviceDiagnostics
-(`packages/apps/DeviceDiagnostics/`, package `com.android.devicediagnostics`)
-inspects the hardware itself. It is the app behind **System > Reset options >
-Device Diagnostics**: a Settings preference launches its `MainActivity`, and
-from there the user runs component checks and produces a signed report of the
-device's physical condition. The app is aimed at refurbishment and trade-in:
-it answers "is this screen, battery, and storage still good, and is this the
-device it claims to be" rather than "why is this app slow."
+### 58.24.2 设备报告（DeviceReport）与密钥认证（Key Attestation）
 
-### 58.24.1 Two Entry Paths
+应用收集的硬件信息由 `DeviceDiagnosticsLib/src/main/java/com/android/devicediagnostics/evaluated/` 中的辅助类（电池、存储、摄像头、铰链、传感器、屏幕、锁、产品）汇总为单个 `DeviceReport` protobuf，定义在 `DeviceDiagnosticsLib/src/main/proto/diagnostics.proto` 中。该报告包含买家关心的字段：电池 `cycle_count` 和 `state_of_health`、存储 `useful_lifetime_remaining`、铰链折叠次数、湿度入侵传感器状态、恢复出厂设置保护状态，以及屏幕/触控测试结果。
 
-`MainActivity` (a `CollapsingToolbarBaseActivity` rendering
-`res/xml/preferences_main.xml`) offers two top-level paths:
-
-- **Component health** (`DiagnosticsActivity`, `diagnostics_landing.xml`) runs
-  on-device checks: a manual **screen test** and **touch test** (the
-  `evaluated/ScreenTest*` and `TouchTest*` activities walk the user through
-  full-screen patterns and a touch grid), plus read-only **Battery** and
-  **Storage** detail screens (`BatteryActivity`, `StorageActivity`).
-- **Evaluation mode** (`EvaluationModeActivity`) is the attested, two-device
-  flow used when grading a device for trade-in. It pairs over Bluetooth and
-  exchanges QR codes between the device under test and a trusted verifier
-  device (the `trusted/` activities), and it is only offered when Bluetooth is
-  enabled.
-
-### 58.24.2 The DeviceReport and Key Attestation
-
-The hardware facts the app collects are gathered by the helpers in
-`DeviceDiagnosticsLib/src/main/java/com/android/devicediagnostics/evaluated/`
-(battery, storage, camera, hinge, sensor, screen, lock, product) into a single
-`DeviceReport` protobuf defined in
-`DeviceDiagnosticsLib/src/main/proto/diagnostics.proto`. The report carries
-fields a buyer cares about: battery `cycle_count` and `state_of_health`,
-storage `useful_lifetime_remaining`, hinge fold counts, moisture-intrusion
-sensor state, factory-reset-protection status, and the screen/touch test
-results.
-
-To make the report trustworthy, it embeds a **key attestation** certificate
-chain from the device's keystore. `AttestationController` sends the attestation
-record (with a caller-supplied challenge) to a verifier that parses it as a
-`ParsedAttestationRecord` and validates the chain over the network; a
-self-check may soft-fail the network step, but a graded device must verify.
-This is what lets a remote party trust that the report came from genuine,
-non-rooted hardware rather than a spoofing app.
+为使报告可信，其中嵌入了来自设备密钥库（keystore）的**密钥认证**证书链。`AttestationController` 将认证记录（带有调用者提供的挑战码）发送给验证器，验证器将其解析为 `ParsedAttestationRecord` 并通过网络验证链；自检时网络步骤可软失败（软失败），但评级设备必须通过验证。这使得远程方能够信任该报告来自真实、未 root 的硬件，而非伪造的应用。
 
 ```mermaid
 graph TB
@@ -4809,52 +4358,32 @@ graph TB
     REPORT --> CP
 ```
 
-### 58.24.3 Trade-In Mode and Privileged Surfaces
+### 58.24.3 以旧换新模式与特权接口
 
-Three exported content providers expose the report and the trade-in workflow to
-privileged callers rather than to ordinary apps. `GetStatusContentProvider`
-returns the assembled `DeviceReport` as a single-row cursor, rendered to JSON by
-`DeviceReportJsonFormatter`, and is guarded by `READ_PRIVILEGED_PHONE_STATE`.
-`EvaluateContentProvider` and `TradeInModeTestingContentProvider` drive the
-evaluation flow and are guarded by the `ENTER_TRADE_IN_MODE` permission.
+三个导出的内容提供者（Content Provider）将报告和以旧换新工作流暴露给特权调用者而非普通应用。`GetStatusContentProvider` 以单行游标形式返回组装好的 `DeviceReport`，由 `DeviceReportJsonFormatter` 转为 JSON，并通过 `READ_PRIVILEGED_PHONE_STATE` 权限保护。`EvaluateContentProvider` 和 `TradeInModeTestingContentProvider` 驱动评估流程，并通过 `ENTER_TRADE_IN_MODE` 权限保护。
 
-Trade-in mode itself lives in the separate `tradeinmode/` component: a
-`tradeinmode` Java command-line tool (a `java_binary` whose `main_class` is
-`com.android.devicediagnostics.commands.Commands`) plus an `AttestationCli`,
-keyed off the `persist.adb.tradeinmode` system property. The shipped
-`tradeinmode.rc` does not launch that command; it gates `adbd` on the
-property, stopping `adbd` when `persist.adb.tradeinmode` is `-1` on a
-non-debuggable build so the device cannot fall back to a normal shell. It lets a device be
-placed into a restricted state where a kiosk or partner can read the
-attested diagnostic report over adb without unlocking the device. The bulk of
-the UI and collection logic is built as a reusable `DeviceDiagnosticsLib`
-Android library, with `app/` and `tradeinmode/` as the shipping artifacts.
+以旧换新模式本身位于独立的 `tradeinmode/` 组件中：一个 `tradeinmode` Java 命令行工具（一个 `java_binary`，其 `main_class` 为 `com.android.devicediagnostics.commands.Commands`）加上一个 `AttestationCli`，通过系统属性 `persist.adb.tradeinmode` 控制。附带的 `tradeinmode.rc` 并不会启动该命令；它根据该属性控制 `adbd`，在非可调试构建中当 `persist.adb.tradeinmode` 为 `-1` 时停止 `adbd`，使设备无法回退到普通 shell。它允许设备进入受限状态，在这种状态下自助服务终端（kiosk）或合作伙伴可以通过 adb 读取经过认证的诊断报告，而无需解锁设备。大部分 UI 和收集逻辑被构建为可复用的 `DeviceDiagnosticsLib` Android 库，`app/` 和 `tradeinmode/` 是最终的发布产物。
 
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
-| App entry / landing | `packages/apps/DeviceDiagnostics/DeviceDiagnosticsLib/src/main/java/com/android/devicediagnostics/MainActivity.kt` |
-| Component-health landing | `.../DiagnosticsActivity.kt`, `res/xml/diagnostics_landing.xml` |
-| Hardware collectors | `.../evaluated/` (BatteryUtilities, StorageUtilities, CameraUtilities, HingeUtilities, SensorUtilities, ScreenUtilities, LockUtilities) |
-| Report schema | `.../proto/diagnostics.proto` |
-| Attestation | `.../AttestationController.kt`, `.../trusted/` |
-| Privileged providers | `.../GetStatusContentProvider.kt`, `.../EvaluateContentProvider.kt`, `.../TradeInModeTestingContentProvider.kt` |
-| Trade-in command | `packages/apps/DeviceDiagnostics/tradeinmode/` |
+| 应用入口/着陆页 | `packages/apps/DeviceDiagnostics/DeviceDiagnosticsLib/src/main/java/com/android/devicediagnostics/MainActivity.kt` |
+| 组件健康着陆页 | `.../DiagnosticsActivity.kt`、`res/xml/diagnostics_landing.xml` |
+| 硬件收集器 | `.../evaluated/`（BatteryUtilities、StorageUtilities、CameraUtilities、HingeUtilities、SensorUtilities、ScreenUtilities、LockUtilities） |
+| 报告模式 | `.../proto/diagnostics.proto` |
+| 认证 | `.../AttestationController.kt`、`.../trusted/` |
+| 特权提供者 | `.../GetStatusContentProvider.kt`、`.../EvaluateContentProvider.kt`、`.../TradeInModeTestingContentProvider.kt` |
+| 以旧换新命令 | `packages/apps/DeviceDiagnostics/tradeinmode/` |
 
 ---
+## 58.25 动手实践：调试真实性能问题
 
-## 58.25 Try It: Debug a Real Performance Issue
+本节将针对一个实际性能问题——列表滚动时出现卡顿（jank，即掉帧）的应用程序，逐步展示完整的调试工作流程。
 
-This section walks through a complete debugging workflow for a realistic
-performance problem: an application that exhibits jank (dropped frames)
-during list scrolling.
+### 58.25.1 问题陈述
 
-### 58.25.1 Problem Statement
+用户反馈，基于 RecyclerView 的应用在快速滚动时出现卡顿。该应用展示一个包含图片和文本的列表。卡顿可在 Pixel 设备上复现。
 
-A user reports that a RecyclerView-based application stutters when scrolling
-quickly.  The app displays a list of items with images and text.  The
-stutter is reproducible on a Pixel device.
-
-### 58.25.2 Step 1: Confirm the Problem with gfxinfo
+### 58.25.2 步骤 1：使用 gfxinfo 确认问题
 
 ```bash
 # Reset frame stats
@@ -4866,7 +4395,7 @@ adb shell dumpsys gfxinfo com.example.myapp reset
 adb shell dumpsys gfxinfo com.example.myapp
 ```
 
-**Expected output (excerpt):**
+**预期输出（摘要）：**
 
 ```
 Total frames rendered: 523
@@ -4880,10 +4409,9 @@ HISTOGRAM:
   5ms=234  6ms=89  7ms=45  8ms=32  ...  32ms=15  64ms=5
 ```
 
-The 16.63% jank rate confirms the problem.  For smooth 60fps scrolling,
-frame rendering must complete within 16.67ms.
+16.63% 的卡顿率确认了问题。要实现流畅的 60fps 滚动，帧渲染必须控制在 16.67ms 内完成。
 
-### 58.25.3 Step 2: Capture a Perfetto System Trace
+### 58.25.3 步骤 2：抓取 Perfetto 系统跟踪
 
 ```bash
 # Create trace config
@@ -4936,11 +4464,11 @@ adb shell perfetto -c /data/local/tmp/scroll_trace.pbtxt \
 adb pull /data/misc/perfetto-traces/scroll_trace.perfetto-trace .
 ```
 
-### 58.25.4 Step 3: Analyze in Perfetto UI
+### 58.25.4 步骤 3：在 Perfetto UI 中分析
 
-Open the trace in `ui.perfetto.dev` or Perfetto embedded in Android Studio.
+在 `ui.perfetto.dev` 或 Android Studio 内嵌的 Perfetto 中打开跟踪文件。
 
-**What to look for:**
+**需要关注的内容：**
 
 ```mermaid
 flowchart TD
@@ -4966,10 +4494,9 @@ flowchart TD
     O -- "Complex layout" --> R["Simplify layout hierarchy"]
 ```
 
-### 58.25.5 Step 4: CPU Profile the Hot Path
+### 58.25.5 步骤 4：对热路径进行 CPU 剖析
 
-The Perfetto trace shows that `onBindViewHolder` is taking 25ms on some
-frames.  Let us use simpleperf to understand why:
+Perfetto 跟踪显示，某些帧的 `onBindViewHolder` 耗时 25ms。我们使用 simpleperf 来理解原因：
 
 ```bash
 # Record with call graph while scrolling
@@ -4984,7 +4511,7 @@ adb pull /data/local/tmp/perf.data .
 simpleperf report -i perf.data -g --sort comm,dso,symbol
 ```
 
-**Sample output:**
+**示例输出：**
 
 ```
 Overhead  Command     Shared Object       Symbol
@@ -4995,13 +4522,11 @@ Overhead  Command     Shared Object       Symbol
  5.2%     main        libc.so            memcpy
 ```
 
-The CPU profile reveals that JPEG decompression (`jpeg_decompress()`) is
-happening synchronously on the main thread during view binding.
+CPU 剖析结果显示，在视图绑定期间，主线程发生了同步的 JPEG 解压缩（`jpeg_decompress()`）。
 
-### 58.25.6 Step 5: Check for Memory Issues
+### 58.25.6 步骤 5：检查内存问题
 
-The GC activity in the trace suggests memory pressure.  Let us profile
-allocations:
+跟踪中的 GC 活动暗示存在内存压力。我们来剖析内存分配情况：
 
 ```bash
 # Use heapprofd to track allocations during scrolling
@@ -5029,7 +4554,7 @@ adb shell perfetto -c /data/local/tmp/heap_config.pbtxt \
 adb pull /data/misc/perfetto-traces/heap.perfetto-trace .
 ```
 
-Analyze with trace_processor:
+使用 trace_processor 进行分析：
 
 ```sql
 SELECT
@@ -5044,10 +4569,9 @@ ORDER BY total_bytes DESC
 LIMIT 10;
 ```
 
-**Expected finding**: Large allocations from bitmap decoding during each
-scroll event.
+**预期发现**：每次滚动事件中，位图解码都会产生巨大的内存分配。
 
-### 58.25.7 Step 6: Verify with dumpsys meminfo
+### 58.25.7 步骤 6：通过 dumpsys meminfo 验证
 
 ```bash
 # Before scrolling
@@ -5062,7 +4586,7 @@ adb shell dumpsys meminfo com.example.myapp > meminfo_after.txt
 diff meminfo_before.txt meminfo_after.txt
 ```
 
-**Key metrics to compare:**
+**需要对比的关键指标：**
 
 ```
                    Before    After     Delta
@@ -5072,22 +4596,20 @@ Graphics:           4,567     4,567         0 KB
 Total PSS:         35,678    48,321   +12,643 KB
 ```
 
-The significant growth in both Java and Native heap during scrolling
-confirms that images are being decoded and not properly cached.
+滚动期间，Java 堆和 Native 堆都显著增长，证实了图片被解码但未被正确缓存。
 
-### 58.25.8 Step 7: Root Cause and Fix
+### 58.25.8 步骤 7：根本原因与修复
 
-The debugging workflow reveals:
+调试工作流程揭示了以下信息：
 
-1. **Root cause**: Images are being decoded from JPEG on the main thread
-   during `onBindViewHolder`, and no image cache is being used.
+1. **根本原因**：在 `onBindViewHolder` 期间，主线程对 JPEG 图片进行解码，且未使用任何图片缓存。
 
-2. **Contributing factors**:
-   - Each scroll event triggers new decode operations.
-   - Decoded bitmaps are not cached, causing repeated allocation/GC cycles.
-   - The GC pauses compound the rendering latency.
+2. **促成因素**：
+   - 每次滚动事件都会触发新的解码操作。
+   - 解码后的位图未被缓存，导致重复的内存分配/GC 周期。
+   - GC 停顿加剧了渲染延迟。
 
-**Fix strategy:**
+**修复策略：**
 
 ```mermaid
 flowchart LR
@@ -5103,9 +4625,9 @@ flowchart LR
     D --> E
 ```
 
-### 58.25.9 Step 8: Verify the Fix
+### 58.25.9 步骤 8：验证修复
 
-After implementing the fix, re-run the same measurements:
+实施修复后，重新运行相同的测量：
 
 ```bash
 # Re-collect gfxinfo
@@ -5125,15 +4647,14 @@ adb shell perfetto -c /data/local/tmp/scroll_trace.pbtxt \
     -o /data/misc/perfetto-traces/scroll_fixed.perfetto-trace
 ```
 
-The Perfetto trace should show:
+Perfetto 跟踪应显示：
+- `onBindViewHolder` 在 < 2ms 内完成
+- 滚动期间无 GC 停顿
+- 流畅的 Choreographer 帧节奏
 
-- `onBindViewHolder` completing in < 2ms
-- No GC pauses during scroll
-- Smooth Choreographer frame cadence
+### 58.25.10 调试检查清单
 
-### 58.25.10 Debugging Checklist
-
-Use this checklist when debugging performance issues:
+调试性能问题时请使用此清单：
 
 ```
 [ ] Identify symptom (jank, ANR, slow startup, memory growth)
@@ -5149,66 +4670,26 @@ Use this checklist when debugging performance issues:
 ```
 
 ---
+## 总结
 
-## Summary
+Android 的调试和性能分析工具集非常全面，且与平台深度集成。本章的关键要点如下：
 
-Android's debugging and profiling toolkit is comprehensive and deeply
-integrated with the platform.  The key takeaways from this chapter:
+1. **logd**（`system/logging/logd/`）提供了基础日志基础设施。其 `LogBuffer` 抽象、每 UID 统计（per-UID statistics）和修剪算法（pruning algorithms）确保日志数据既可获取又有边界。`LogListener` 类使用 io_uring 实现高吞吐量摄入，而 `LogReaderThread` 提供每客户端过滤和尾部支持。
 
-1. **logd** (`system/logging/logd/`) provides the foundational logging
-   infrastructure.  Its `LogBuffer` abstraction, per-UID statistics, and
-   pruning algorithms ensure that log data is both available and bounded.
-   The `LogListener` class uses io_uring for high-throughput ingestion, while
-   `LogReaderThread` provides per-client filtering and tail support.
+2. **Perfetto**（`external/perfetto/`）是系统级的跟踪平台。其采用共享内存缓冲区的生产者-消费者架构（producer-consumer architecture）能够以低开销从数十个数据源收集数据。基于 SQL 的 `trace_processor` 提供了强大的分析能力，而 Web UI 使跟踪结果可视化。
 
-2. **Perfetto** (`external/perfetto/`) is the system-wide tracing platform.
-   Its producer-consumer architecture with shared memory buffers enables
-   low-overhead collection from dozens of data sources.  The SQL-based
-   `trace_processor` provides powerful analysis capabilities, and the web UI
-   makes traces visually accessible.
+3. **simpleperf**（`system/extras/simpleperf/`）利用内核的 `perf_events` 子系统进行 CPU 性能分析，支持硬件计数器、通过 DWARF 展开（DWARF unwinding）生成调用图，以及具有 JIT 感知（JIT-aware）的符号解析。
 
-3. **simpleperf** (`system/extras/simpleperf/`) leverages the kernel's
-   `perf_events` subsystem for CPU profiling with hardware counter support,
-   call graphs via DWARF unwinding, and JIT-aware symbol resolution.
+4. **heapprofd**（`external/perfetto/src/profiling/memory/`）通过对 malloc/free 调用进行泊松采样（Poisson sampling），并使用共享内存传输到 Perfetto，实现低开销的原生堆性能分析。
 
-4. **heapprofd** (`external/perfetto/src/profiling/memory/`) uses Poisson
-   sampling of malloc/free calls with shared-memory transport to Perfetto for
-   low-overhead native heap profiling.
+5. **dumpsys**（`frameworks/native/cmds/dumpsys/`）提供对每个已注册 Binder 服务诊断状态的统一访问，支持优先级过滤、超时保护和 Proto 输出。
 
-5. **dumpsys** (`frameworks/native/cmds/dumpsys/`) provides uniform access
-   to every registered Binder service's diagnostic state, with priority
-   filtering, timeout protection, and proto output support.
+6. **Winscope**（`development/tools/winscope/`）捕获 WindowManager 和 SurfaceFlinger 状态的时间序列快照，用于调试窗口层次结构和过渡问题。
 
-6. **Winscope** (`development/tools/winscope/`) captures time-series
-   snapshots of WindowManager and SurfaceFlinger state for debugging
-   window hierarchy and transition issues.
+7. **bugreport/dumpstate**（`frameworks/native/cmds/dumpstate/`）将以上所有内容聚合到一个 ZIP 文件中，用于离线分析，采用并行转储收集和进度跟踪。
 
-7. **bugreport/dumpstate** (`frameworks/native/cmds/dumpstate/`) aggregates
-   all the above into a single ZIP file for offline analysis, using parallel
-   dump collection and progress tracking.
+8. **debuggerd/tombstoned**（`system/core/debuggerd/`）提供自动的崩溃转储生成，通过 ptrace 捕获寄存器、栈展开、通过 VM 进程 fork 的内存快照，并与 GWP-ASan 和 Scudo 集成以诊断内存错误。墓碑文件（Tombstones）现在还会记录崩溃进程的父 PID（`ppid`，参见 `system/core/debuggerd/proto/tombstone.proto`）。
 
-8. **debuggerd/tombstoned** (`system/core/debuggerd/`) provides automatic
-   crash dump generation with register capture via ptrace, stack unwinding,
-   memory snapshots via VM process forking, and integration with GWP-ASan
-   and Scudo for memory error diagnosis.  Tombstones now also record the
-   crashing process's parent pid (`ppid`, `system/core/debuggerd/proto/tombstone.proto`).
+9. **Profiling Mainline 模块**（`packages/modules/Profiling/`）将 Perfetto、heapprofd 和 simpleperf 封装在安全、限速的应用 API 后面，并提供经过脱敏的结果。Android 17 将其触发器目录扩展为十二种类型，增加了结果传递确认和旧文件清理功能，并引入了 **异常检测器**（`anomaly-detector/`）：一个规则驱动的子系统，监视诸如 binder 垃圾消息（binder spam）等信号，并通过 `TRIGGER_TYPE_ANOMALY` 路径自动捕获脱敏的跟踪结果。**UprobeStats**（`packages/modules/UprobeStats/`）与它并列，提供由服务器配置的系统进程 uprobe + eBPF 插桩，在 17 中增加了 binder 事务探针和 `dynamic_instrumentation` 事件 API。
 
-9. **The Profiling Mainline module** (`packages/modules/Profiling/`) wraps
-   Perfetto, heapprofd, and simpleperf behind a safe, rate-limited app API and
-   delivers redacted results.  Android 17 grows its trigger catalogue to twelve
-   types, adds result-delivery acknowledgement and old-file cleanup, and
-   introduces the **anomaly detector** (`anomaly-detector/`): a rule-driven
-   subsystem that watches signals such as binder spam and automatically
-   captures a redacted trace through the `TRIGGER_TYPE_ANOMALY` path.
-   **UprobeStats** (`packages/modules/UprobeStats/`) sits alongside it,
-   providing server-configured uprobe + eBPF instrumentation of system
-   processes that in 17 adds a binder-transaction probe and the
-   `dynamic_instrumentation` event API.
-
-The tools are designed to work together: use logcat and bugreport for triage,
-Perfetto for temporal analysis, simpleperf for CPU profiling, heapprofd for
-memory profiling, dumpsys for service state inspection, tombstones for
-crash investigation, and the Profiling module (with its anomaly detector) for
-safe, automatic, production-grade capture.  Mastering this toolkit is essential
-for any Android platform engineer.
-
+这些工具设计为协同工作：使用 logcat 和 bugreport 进行初步诊断，Perfetto 进行时间分析，simpleperf 进行 CPU 性能分析，heapprofd 进行内存性能分析，dumpsys 进行服务状态检查，tombstones 进行崩溃调查，以及 Profiling 模块（及其异常检测器）进行安全、自动、生产级的捕获。掌握这套工具集对于任何 Android 平台工程师来说都是必不可少的。

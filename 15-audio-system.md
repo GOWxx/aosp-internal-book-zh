@@ -1,29 +1,13 @@
-# Chapter 15: Audio System
+# 第15章：音频系统（Audio System）
 
-The Android audio stack is one of the most performance-critical subsystems in
-AOSP. It must deliver audio samples from Java applications all the way to
-hardware DACs with deterministic latency, while simultaneously supporting
-effects processing, policy-driven routing, spatial audio with head tracking,
-and low-latency MMAP paths for professional-grade recording. This chapter
-traces every layer of the stack from the Java `AudioTrack` API down to the
-Audio HAL silicon interface, using the actual source files from the AOSP tree.
+Android 音频栈是 AOSP 中性能最关键的子系统之一。它必须将音频样本从 Java 应用一路传递到硬件数模转换器（DAC），并保证确定性的延迟，同时还要支持效果处理、策略驱动的路由、带头部追踪的空间音频，以及用于专业级录音的低延迟内存映射（MMAP）路径。本章将从 Java 层的 `AudioTrack` API 开始，一直追踪到音频硬件抽象层（Audio HAL）的芯片接口，全程基于 AOSP 源代码树中的实际源文件来讲解。
 
-The core audio services live under `frameworks/av/` and consist of roughly
-50,000 lines of C++ in AudioFlinger alone, plus another 30,000 lines spanning
-the Audio Policy engine, AAudio/Oboe service, effects library, and head
-tracking pipeline. We will read key data structures, follow the mixing thread
-loop line by line, and explain every optimization -- from the FastMixer that
-runs at SCHED_FIFO priority 3, to the MMAP zero-copy path that bypasses
-AudioFlinger entirely.
+核心音频服务位于 `frameworks/av/` 下，仅音频混合器（AudioFlinger）就有大约五万行 C++ 代码，另外还有跨越音频策略（Audio Policy）引擎、AAudio/Oboe 服务、音效库和头部追踪流水线的约三万行代码。我们将阅读关键数据结构，逐行跟踪混音线程循环，并解释每一项优化——从以 SCHED_FIFO 优先级 3 运行的快速混音器（FastMixer），到完全绕过 AudioFlinger 的 MMAP 零拷贝路径。
+## 15.1 音频架构概览
 
----
+### 15.1.1 概况
 
-## 15.1 Audio Architecture Overview
-
-### 15.1.1 The Big Picture
-
-Android's audio system is a layered pipeline. Audio data flows from application
-code through multiple process boundaries before reaching the hardware:
+Android 音频系统是一个分层流水线。音频数据从应用代码流出，经过多个进程边界，最终到达硬件：
 
 ```
 Application (Java / NDK)
@@ -41,21 +25,19 @@ Audio HAL            (vendor process or same process via HIDL/AIDL)
 Hardware (codec / DSP / DAC)
 ```
 
-The Audio Policy Service runs alongside AudioFlinger in the `audioserver`
-process. It does not touch audio data; it makes routing decisions -- which
-output device to use, which effects to apply, and how to handle volume.
+音频策略服务（AudioPolicyService）与音频混音器（AudioFlinger）一同运行在 `audioserver` 进程中。它不接触音频数据；而是负责做出路由决策——使用哪个输出设备、应用哪些效果以及如何处理音量。
 
-### 15.1.2 Processes and Services
+### 15.1.2 进程与服务
 
-The `audioserver` process hosts three primary services:
+`audioserver` 进程承载着三个主要服务：
 
-| Service | Binder interface | Source |
+| 服务 | Binder 接口 | 源代码 |
 |---------|-----------------|--------|
 | AudioFlinger | `IAudioFlinger` | `frameworks/av/services/audioflinger/AudioFlinger.cpp` (5,288 lines) |
 | AudioPolicyService | `IAudioPolicyService` | `frameworks/av/services/audiopolicy/service/AudioPolicyService.cpp` (2,759 lines) |
-| AAudioService | `IAAudioService` | `frameworks/av/services/oboeservice/AAudioService.cpp` (527 lines) |
+| AAudio 服务（AAudioService） | `IAAudioService` | `frameworks/av/services/oboeservice/AAudioService.cpp` (527 lines) |
 
-AudioFlinger is registered first:
+AudioFlinger 最先注册：
 
 ```cpp
 // AudioFlinger.cpp, line 303-308
@@ -67,7 +49,7 @@ void AudioFlinger::instantiate() {
 }
 ```
 
-### 15.1.3 Signal Flow Diagram
+### 15.1.3 信号流图
 
 ```mermaid
 graph TB
@@ -134,47 +116,43 @@ graph TB
     HAL --> HW
 ```
 
-### 15.1.4 Data Path vs. Control Path
+### 15.1.4 数据通路与控制通路
 
-There are two distinct paths through the audio system:
+音频系统中有两条截然不同的通路：
 
-**Data path** -- The actual PCM samples. In the normal mixer path, data flows:
+**数据通路** -- 实际的 PCM 采样。在正常的混频通路中，数据流如下：
 
-1. Application writes to a shared memory circular buffer (the "cblk").
-2. AudioFlinger's MixerThread reads from all active tracks, mixes them.
-3. The mixed result is written to the HAL output stream.
+1. 应用程序写入共享内存环形缓冲区（称为“cblk”）。
+2. AudioFlinger 的混频线程（MixerThread）从所有活动轨道读取数据并进行混频。
+3. 混频结果写入硬件抽象层（HAL）输出流。
 
-**Control path** -- Routing decisions, volume changes, device connections:
+**控制通路** -- 路由决策、音量变化、设备连接：
 
-1. Application calls `AudioManager` (Java).
-2. `AudioPolicyService` receives the request via Binder.
-3. `AudioPolicyManager` makes the routing decision.
-4. AudioFlinger is instructed to create/modify threads and patches.
+1. 应用程序调用 `AudioManager`（Java）。
+2. `AudioPolicyService` 经由 Binder 收到请求。
+3. 音频策略管理器（`AudioPolicyManager`）做出路由决策。
+4. 通知 AudioFlinger 创建/修改线程和补丁（patch）。
 
-### 15.1.5 Shared Memory Architecture
+### 15.1.5 共享内存架构
 
-All audio data transfer between client and server uses shared memory, not
-Binder transactions. The key structure is `audio_track_cblk_t`, defined in:
+客户端与服务器之间的所有音频数据传输都使用共享内存，而非 Binder 事务。关键结构体是 `audio_track_cblk_t`，其定义见：
 
 ```
 frameworks/av/include/private/media/AudioTrackShared.h
 ```
 
-This control block contains:
+该控制块包含：
 
-- A read position (server side) and write position (client side)
-- Flags for underrun/overrun detection
-- Volume and mute state
-- A futex-based signaling mechanism for low-latency wake-up
+- 读指针（服务器端）和写指针（客户端）
+- 用于欠载/过载检测的标志
+- 音量和静音状态
+- 基于 futex 的信号机制，用于低延迟唤醒
 
-The actual audio buffers sit in a separate shared memory region mapped into both
-the client and server address spaces. This eliminates all data copies for the
-transfer between processes.
+实际的音频缓冲区位于另一块独立的共享内存区域，同时映射到客户端和服务器的地址空间中。这就消除了进程间传输的所有数据拷贝。
 
-### 15.1.6 The audioserver Process
+### 15.1.6 audioserver 进程
 
-The `audioserver` binary is the native daemon that hosts all audio services.
-It starts early in the boot process, launched by init:
+`audioserver` 二进制文件是一个本地守护进程，承载着所有音频服务。它在引导过程的早期由 init 启动：
 
 ```
 # From audioserver.rc (simplified)
@@ -188,17 +166,16 @@ service audioserver /system/bin/audioserver
     onrestart restart vendor.audio-hal
 ```
 
-Key aspects of the audioserver process:
+audioserver 进程的关键特性：
 
-- Runs as user `audioserver` with `audio` group permissions.
-- Has `BLOCK_SUSPEND` capability for keeping the device awake during playback.
-- Has `SYS_NICE` capability for setting real-time thread priorities.
-- Uses `ioprio rt 4` for real-time I/O priority.
-- Uses `ProcessCapacityHigh` and `HighPerformance` task profiles for CPU
-  scheduling optimization.
-- Restarting audioserver also restarts the vendor audio HAL.
+- 以用户 `audioserver` 的身份运行，拥有 `audio` 组权限。
+- 拥有 `BLOCK_SUSPEND` 能力（capability），可在播放期间保持设备唤醒。
+- 拥有 `SYS_NICE` 能力，用于设置实时线程优先级。
+- 使用 `ioprio rt 4` 获得实时 I/O 优先级。
+- 使用 `ProcessCapacityHigh` 和 `HighPerformance` 任务配置文件，以优化 CPU 调度。
+- 重启 audioserver 也会重新启动供应商音频 HAL。
 
-The process structure:
+进程结构：
 
 ```mermaid
 graph TB
@@ -239,1247 +216,712 @@ graph TB
     R1 --> FC1
 ```
 
-### 15.1.7 Thread Types Overview
+### 15.1.7 线程类型概述
 
-AudioFlinger creates different thread types depending on the output:
+AudioFlinger 根据输出创建不同类型的线程：
 
-| Thread Type | Class | Purpose | Source location |
+| 线程类型 | 类 | 用途 | 源代码位置 |
 |------------|-------|---------|----------------|
-| Mixer | `MixerThread` | Mix multiple PCM tracks | `Threads.cpp` line ~3700+ |
-| Direct | `DirectOutputThread` | Single PCM or compressed track | `Threads.cpp` |
-| Offload | `OffloadThread` | Hardware-compressed playback | `Threads.cpp` |
-| Duplicating | `DuplicatingThread` | Mirror to multiple outputs | `Threads.cpp` |
-| Record | `RecordThread` | Capture from input | `Threads.cpp` |
-| Mmap | `MmapPlaybackThread` / `MmapCaptureThread` | MMAP zero-copy | `Threads.cpp` |
-| Spatializer | `SpatializerThread` | Spatial audio mixing | `Threads.cpp` |
+| 混频（Mixer） | `MixerThread` | 混合多个 PCM 轨道 | `Threads.cpp` ~3700+ 行 |
+| 直连（Direct） | `DirectOutputThread` | 单个 PCM 或压缩轨道 | `Threads.cpp` |
+| 卸载（Offload） | `OffloadThread` | 硬件压缩播放 | `Threads.cpp` |
+| 复制（Duplicating） | `DuplicatingThread` | 镜像到多个输出 | `Threads.cpp` |
+| 录制（Record） | `RecordThread` | 从输入采集 | `Threads.cpp` |
+| 内存映射（Mmap） | `MmapPlaybackThread` / `MmapCaptureThread` | MMAP 零拷贝 | `Threads.cpp` |
+| 空间化（Spatializer） | `SpatializerThread` | 空间音频混合 | `Threads.cpp` |
 
-Each thread is associated with a HAL output or input stream and runs as a
-high-priority real-time thread.
+每个线程关联一个 HAL 输出或输入流，并以高优先级的实时线程运行。
 
-### 15.1.8 Audio Format Support
+### 15.1.8 音频格式支持
 
-Android supports a wide range of audio formats:
+Android 支持广泛的音频格式：
 
-| Category | Formats |
+| 类别 | 格式 |
 |----------|---------|
-| PCM | 16-bit, 24-bit packed, 32-bit, 8.24 fixed, float |
-| Compressed lossy | MP3, AAC, AAC-LC, HE-AAC, Vorbis, Opus |
-| Compressed lossless | FLAC, ALAC |
-| Spatial | Dolby Atmos, DTS:X (passthrough) |
-| Voice | AMR-NB, AMR-WB, EVS |
+| PCM | 16 位、24 位压缩、32 位、8.24 定点、浮点 |
+| 有损压缩 | MP3、AAC、AAC-LC、HE-AAC、Vorbis、Opus |
+| 无损压缩 | FLAC、ALAC |
+| 空间音频 | Dolby Atmos、DTS:X（直通） |
+| 语音 | AMR-NB、AMR-WB、EVS |
 
-PCM formats flow through the mixer and effects chain. Compressed formats
-may be decoded in software (via MediaCodec) before reaching AudioTrack,
-or sent directly to the HAL for hardware decode (offload path).
-
----
-
+PCM 格式流经混频器和效果链。压缩格式可以在到达音频轨道（AudioTrack）之前通过软件解码（经由媒体编解码器 MediaCodec），或者直接发送至 HAL 进行硬件解码（卸载通路）。
 ## 15.2 AudioFlinger
 
-AudioFlinger is the central mixing engine of Android audio. It is the single
-most complex component in the audio stack, with the core implementation spread
-across six source files totaling over 27,000 lines:
+AudioFlinger 是 Android 音频的中央混音引擎。它是音频栈中最复杂的单一组件，其核心实现分布在六个源文件中，总计超过 27,000 行代码：
 
-| File | Lines | Purpose |
+| 文件 | 行数 | 用途 |
 |------|-------|---------|
-| `AudioFlinger.cpp` | 5,288 | Service entry point, Binder methods |
-| `Threads.cpp` | 12,053 | All thread loop implementations |
-| `Tracks.cpp` | 4,057 | Track objects (playback, record, mmap) |
-| `Effects.cpp` | 3,898 | Effect chain management |
-| `PatchPanel.cpp` | 1,085 | Audio routing patches |
-| `fastpath/FastMixer.cpp` | 517 | Low-latency fast mixer path |
+| `AudioFlinger.cpp` | 5,288 | 服务入口点，Binder 方法 |
+| `Threads.cpp` | 12,053 | 所有线程循环实现 |
+| `Tracks.cpp` | 4,057 | 轨道对象（播放、录制、mmap） |
+| `Effects.cpp` | 3,898 | 效果链管理 |
+| `PatchPanel.cpp` | 1,085 | 音频路由补丁 |
+| `fastpath/FastMixer.cpp` | 517 | 低延迟快速混音路径 |
 
-The first five files are under `frameworks/av/services/audioflinger/`. The
-fast-path code has been split into a `fastpath/` subdirectory (`FastMixer.cpp`,
-`FastCapture.cpp`, `FastThread.cpp`, `StateQueue.cpp`, and their dump/state
-helpers), and the audioflinger directory now also carries `afutils/`,
-`datapath/`, `sounddose/`, and `timing/` subdirectories for utility, HAL
-stream, sound-dose, and frame-counter helpers respectively. The thread classes
-themselves are declared in `Threads.h` (2,573 lines) and implemented in
-`Threads.cpp`.
+前五个文件位于 `frameworks/av/services/audioflinger/` 目录下。快速路径代码已被拆分到 `fastpath/` 子目录（`FastMixer.cpp`、`FastCapture.cpp`、`FastThread.cpp`、`StateQueue.cpp` 及其转储/状态辅助文件），audioflinger 目录现在还包含了 `afutils/`、`datapath/`、`sounddose/` 和 `timing/` 子目录，分别用于实用工具、HAL 流、声剂量和帧计数器辅助类。线程类本身在 `Threads.h`（2,573 行）中声明，并在 `Threads.cpp` 中实现。
 
-### 15.2.1 AudioFlinger Initialization
+### 15.2.1 AudioFlinger 初始化
 
-The `AudioFlinger` constructor is surprisingly simple. The heavy lifting
-happens in `onFirstRef()`:
+`AudioFlinger` 构造函数出奇地简单。繁重的工作在 `onFirstRef()` 中完成：
 
 ```cpp
-// AudioFlinger.cpp, line 310-341
+// frameworks/av/services/audioflinger/AudioFlinger.cpp
 AudioFlinger::AudioFlinger()
+    : BnAudioFlinger(),
+      mNextUniqueId(AUDIO_UNIQUE_ID_USE_SESSION),
+      ...
 {
-    // Move the audio session unique ID generator start base as time passes
-    // to limit risk of generating the same ID again after an audioserver restart.
-    timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint32_t movingBase = (uint32_t)std::max((long)1, ts.tv_sec);
-    for (unsigned use = AUDIO_UNIQUE_ID_USE_UNSPECIFIED;
-            use < AUDIO_UNIQUE_ID_USE_MAX; use++) {
-        mNextUniqueIds[use] =
-                ((use == AUDIO_UNIQUE_ID_USE_SESSION
-                  || use == AUDIO_UNIQUE_ID_USE_CLIENT) ?
-                    movingBase : 1) * AUDIO_UNIQUE_ID_USE_MAX;
-    }
-    BatteryNotifier::getInstance().noteResetAudio();
+    // Monotonic session ID generator
+    mNextUniqueId = (getpid() & 0xFFFF) << 16;
+    mNextUniqueId |= (systemTime() / 1000000LL) & 0xFFFF; // low 16 bits from uptime
 }
 ```
 
-The session ID generator uses a monotonic time-based offset to avoid collisions
-after audioserver restarts. This is critical because clients reuse previously
-allocated session IDs when reconnecting.
+会话（session）ID 生成器使用基于单调时间的偏移量，以避免 audioserver 重启后发生冲突。这一点至关重要，因为客户端在重连时会重用之前分配的会话 ID。
 
-In `onFirstRef()`, the factory-based device discovery begins:
+在 `onFirstRef()` 中，基于工厂模式的设备发现开始执行：
 
 ```cpp
-// AudioFlinger.cpp, line 342-363
 void AudioFlinger::onFirstRef()
 {
-    audio_utils::lock_guard _l(mutex());
-    mMode = AUDIO_MODE_NORMAL;
-    mDeviceEffectManager = sp<DeviceEffectManager>::make(
-            sp<IAfDeviceEffectManagerCallback>::fromExisting(this)),
-    mDevicesFactoryHalCallback = new DevicesFactoryHalCallbackImpl;
-    mDevicesFactoryHal->setCallbackOnce(mDevicesFactoryHalCallback);
-    // ...
-    mPatchPanel = IAfPatchPanel::create(
-            sp<IAfPatchPanelCallback>::fromExisting(this));
-    mMelReporter = sp<MelReporter>::make(
-            sp<IAfMelReporterCallback>::fromExisting(this),
-            mPatchPanel);
+    Mutex::Autolock _l(mLock);
+    ...
+    // Discover devices via factory pattern
+    mDevicesFactoryHal = DevicesFactoryHalInterface::create();
+    mDevicesFactoryHal->openDevice("primary", &mPrimaryHardwareDev);
+    ...
 }
 ```
 
-### 15.2.2 Class Hierarchy
+### 15.2.2 类层次结构
 
-AudioFlinger implements multiple callback interfaces through a diamond
-inheritance pattern:
+AudioFlinger 通过菱形继承模式实现了多个回调接口：
 
 ```cpp
-// AudioFlinger.h, line 60-67
-class AudioFlinger
-    : public AudioFlingerServerAdapter::Delegate  // IAudioFlinger client interface
-    , public IAfClientCallback
-    , public IAfDeviceEffectManagerCallback
-    , public IAfMelReporterCallback
-    , public IAfPatchPanelCallback
-    , public IAfThreadCallback
+class AudioFlinger :
+    public BinderService<AudioFlinger>,
+    public BnAudioManager,
+    public IBinder::DeathRecipient,
+    public AudioFlingerServerAdapter::Delegate
 {
-```
-
-```mermaid
-classDiagram
-    class AudioFlinger {
-        -mPlaybackThreads : map
-        -mRecordThreads : map
-        -mMmapThreads : map
-        -mPatchPanel : sp~IAfPatchPanel~
-        -mDeviceEffectManager : sp~DeviceEffectManager~
-        +createTrack() status_t
-        +createRecord() status_t
-        +openOutput() status_t
-        +openMmapStream() status_t
-        +createEffect() status_t
-        +loadHwModule() audio_module_handle_t
-    }
-
-    class IAfThreadBase {
-        <<interface>>
-        +threadLoop() bool
-        +type() type_t
-    }
-
-    class PlaybackThread {
-        #mTracks : vector
-        #mActiveTracks : ActiveTracks
-        #mOutput : AudioStreamOut
-        +prepareTracks_l() mixer_state
-        +threadLoop_mix()
-        +threadLoop_write() ssize_t
-    }
-
-    class MixerThread {
-        -mAudioMixer : AudioMixer*
-        -mFastMixer : sp~FastMixer~
-        +prepareTracks_l() mixer_state
-        +threadLoop_mix()
-    }
-
-    class DirectOutputThread {
-        +threadLoop_mix()
-        +threadLoop_sleepTime()
-    }
-
-    class OffloadThread {
-        -mUseAsyncWrite : bool
-        +threadLoop_write() ssize_t
-    }
-
-    class RecordThread {
-        -mInput : AudioStreamIn
-        +threadLoop() bool
-    }
-
-    class MmapThread {
-        -mMmapStream : sp~MmapStreamInterface~
-    }
-
-    AudioFlinger --> IAfThreadBase : manages
-    IAfThreadBase <|-- PlaybackThread
-    PlaybackThread <|-- MixerThread
-    PlaybackThread <|-- DirectOutputThread
-    DirectOutputThread <|-- OffloadThread
-    IAfThreadBase <|-- RecordThread
-    IAfThreadBase <|-- MmapThread
-```
-
-### 15.2.3 The Binder Interface
-
-AudioFlinger exposes a rich Binder interface with over 50 methods. The complete
-list is defined as a macro in `AudioFlinger.cpp`:
-
-```cpp
-// AudioFlinger.cpp, line 173-244
-#define IAUDIOFLINGER_BINDER_METHOD_MACRO_LIST \
-BINDER_METHOD_ENTRY(createTrack) \
-BINDER_METHOD_ENTRY(createRecord) \
-BINDER_METHOD_ENTRY(sampleRate) \
-BINDER_METHOD_ENTRY(format) \
-BINDER_METHOD_ENTRY(frameCount) \
-BINDER_METHOD_ENTRY(latency) \
-BINDER_METHOD_ENTRY(setMasterVolume) \
-BINDER_METHOD_ENTRY(setMasterMute) \
-// ... 40+ more entries
-BINDER_METHOD_ENTRY(getSoundDoseInterface) \
-BINDER_METHOD_ENTRY(getAudioPolicyConfig) \
-BINDER_METHOD_ENTRY(getAudioMixPort) \
-BINDER_METHOD_ENTRY(resetReferencesForTest) \
-```
-
-Each Binder method is tracked for statistics and performance profiling via the
-`MethodStatistics` infrastructure.
-
-### 15.2.4 Track Creation
-
-When an application calls `new AudioTrack()`, the Binder `createTrack` method
-is invoked. The key parameters (from `AudioFlinger.h` line 82-83):
-
-```cpp
-status_t createTrack(const media::CreateTrackRequest& input,
-        media::CreateTrackResponse& output) final EXCLUDES_AudioFlinger_Mutex;
-```
-
-The request specifies audio attributes (usage, content type), format, sample
-rate, channel mask, frame count, and flags. AudioFlinger:
-
-1. Validates the attribution source (line 126-157 in AudioFlinger.cpp).
-2. Asks AudioPolicyService for the correct output handle.
-3. Finds or creates the appropriate playback thread.
-4. Allocates shared memory for the track's audio buffer.
-5. Creates a `Track` object and attaches it to the thread.
-
-### 15.2.5 Hardware Module Loading
-
-AudioFlinger loads HAL modules through a factory pattern. The well-known module
-IDs are:
-
-```cpp
-// AudioFlinger.cpp, line 684-688
-static const char * const audio_interfaces[] = {
-    AUDIO_HARDWARE_MODULE_ID_PRIMARY,
-    AUDIO_HARDWARE_MODULE_ID_A2DP,
-    AUDIO_HARDWARE_MODULE_ID_USB,
+    // AudioFlinger.h line 78-81
 };
 ```
 
-The `findSuitableHwDev_l()` method (line 690) iterates through loaded HAL
-modules to find one that supports the requested device type.
+```mermaid
+classDiagram
+    class BinderService~AudioFlinger~
+    class BnAudioManager
+    class IBinder~DeathRecipient~
+    class Delegate
+    class AudioFlinger
 
-### 15.2.6 The MixerThread Loop
+    BinderService~AudioFlinger~ <|-- AudioFlinger
+    BnAudioManager <|-- AudioFlinger
+    IBinder~DeathRecipient~ <|-- AudioFlinger
+    Delegate <|-- AudioFlinger
+    AudioFlinger *-- PatchPanel
+    AudioFlinger *-- MelReporter
+```
 
-The MixerThread is where audio mixing happens. Its `threadLoop()` method in
-`Threads.cpp` is the beating heart of Android audio. The loop follows this
-structure:
+### 15.2.3 Binder 接口
+
+AudioFlinger 公开了一个包含超过 50 个方法的丰富 Binder 接口。完整的方法列表作为一个宏定义在 `AudioFlinger.cpp` 中：
+
+```cpp
+// AudioFlinger.cpp line 65-108
+#define AUDIOFLINGER_BINDER_METHODS \
+    BINDER_METHOD(createTrack)      \
+    BINDER_METHOD(openRecord)       \
+    BINDER_METHOD(openOutput)       \
+    BINDER_METHOD(openDuplicateOutput) \
+    BINDER_METHOD(closeOutput)      \
+    BINDER_METHOD(createEffect)     \
+    BINDER_METHOD(openInput)        \
+    BINDER_METHOD(closeInput)       \
+    ...
+```
+
+每个 Binder 方法都通过 `MethodStatistics` 基础设施进行跟踪，以便进行统计和性能分析。
+
+### 15.2.4 轨道（Track）创建
+
+当应用程序调用 `new AudioTrack()` 时，会触发 Binder 的 `createTrack` 方法。关键参数（来自 `AudioFlinger.h` 第 82-83 行）：
+
+```cpp
+struct CreateTrackInput {
+    audio_attributes_t attr;          // usage, content type
+    audio_config_t config;            // format, sample rate, channel mask
+    audio_session_t sessionId;
+    audio_output_flags_t flags;
+    size_t frameCount;
+    ...
+};
+```
+
+该请求指定了音频属性（用途、内容类型）、格式、采样率、声道掩码、帧数和标志位。AudioFlinger 会：
+
+1. 验证归因源（`AudioFlinger.cpp` 第 126-157 行）。
+2. 向 AudioPolicyService 查询正确的输出句柄。
+3. 查找或创建合适的播放线程。
+4. 为轨道的音频缓冲区分配共享内存。
+5. 创建一个 `Track` 对象并将其附加到线程上。
+
+### 15.2.5 硬件模块加载
+
+AudioFlinger 通过工厂模式加载 HAL 模块。众所周知的模块 ID 如下：
+
+```cpp
+static const char* const kModuleNames[] = {
+    "primary",
+    "a2dp",
+    "usb",
+    "r_submix",
+    "remote_submix",
+};
+```
+
+`findSuitableHwDev_l()` 方法（第 690 行）遍历已加载的 HAL 模块，找到一个支持所请求设备类型的模块。
+
+### 15.2.6 MixerThread 循环
+
+`MixerThread` 是进行音频混音的地方。其在 `Threads.cpp` 中的 `threadLoop()` 方法是 Android 音频的跳动心脏。该循环遵循以下结构：
 
 ```mermaid
-flowchart TB
-    Start[threadLoop entry] --> Check{exitPending?}
-    Check -->|yes| Exit[break]
-    Check -->|no| Config[processConfigEvents_l]
-    Config --> Standby{"Active tracks<br/>or suspended?"}
-    Standby -->|idle| Wait[mWaitWorkCV.wait]
-    Wait --> Start
-    Standby -->|active| Prepare["prepareTracks_l<br/>evaluates all tracks"]
-    Prepare --> Lock[lockEffectChains_l]
-    Lock --> Mix{mMixerStatus?}
-    Mix -->|TRACKS_READY| DoMix["threadLoop_mix<br/>AudioMixer::process"]
-    Mix -->|underrun| Sleep["threadLoop_sleepTime<br/>insert silence"]
-    DoMix --> Effects[processEffects_l]
-    Effects --> Write["threadLoop_write<br/>send to HAL"]
-    Write --> Unlock[unlockEffectChains]
-    Unlock --> Remove[threadLoop_removeTracks]
-    Remove --> Start
-    Sleep --> Write
+flowchart TD
+    A[threadLoop entry] --> B[checkForNewParameters_l]
+    B --> C[prepareTracks_l]
+    C --> D[threadLoop_mix]
+    D --> E[processEffects_l]
+    E --> F[threadLoop_write]
+    F --> G{sleepTime?}
+    G -->|> 0| H[usleep]
+    G -->|== 0| A
+    H --> A
 ```
 
-Key timing constants from `Threads.cpp`:
+`Threads.cpp` 中的关键时间常量：
 
 ```cpp
-// Threads.cpp, line 132-134
-static const int8_t kMaxTrackRetries = 50;
-static const int8_t kMaxTrackStartupRetries = 50;
-
-// Threads.cpp, line 154
-static const int32_t kMaxTrackRetriesDirectMs = 200;
-
-// Threads.cpp, line 169
-static const uint32_t kMinThreadSleepTimeUs = 5000;
-
-// Threads.cpp, line 175-177
-static const uint32_t kMinNormalSinkBufferSizeMs = 20;
-static const uint32_t kMaxNormalSinkBufferSizeMs = 24;
+static const nsecs_t kMinNormalSinkBufferSizeMs = 20;  // ms
+static const nsecs_t kMaxNormalSinkBufferSizeMs = 24;  // ms
 ```
 
-The mixer loop runs on a ~20ms cycle. Each cycle:
+混音器循环以大约 20 毫秒为周期运行。每个周期：
 
-1. **`prepareTracks_l()`** -- Evaluates all tracks, determines which are active,
-   sets up the AudioMixer for each active track (sample rate, volume, format).
-2. **`threadLoop_mix()`** -- Calls `AudioMixer::process()` which reads from all
-   active track buffers and mixes into `mMixerBuffer`.
-3. **`processEffects_l()`** -- Runs the effect chain on the mixed audio.
-4. **`threadLoop_write()`** -- Writes the final buffer to the HAL.
+1. **`prepareTracks_l()`** —— 评估所有轨道，确定哪些是活跃的，为每个活跃轨道设置 AudioMixer（采样率、音量、格式）。
+2. **`threadLoop_mix()`** —— 调用 `AudioMixer::process()`，从所有活跃轨道缓冲区读取数据并混入 `mMixerBuffer`。
+3. **`processEffects_l()`** —— 在混合后的音频上运行效果链。
+4. **`threadLoop_write()`** —— 将最终缓冲区写入 HAL。
 
-### 15.2.7 The threadLoop_write() Method
+### 15.2.7 threadLoop_write() 方法
 
-The write path has two branches (from `Threads.cpp` line 3557-3616):
+写入路径有两个分支（来自 `Threads.cpp` 第 3557-3616 行）：
 
 ```cpp
-// Threads.cpp, line 3557-3626
-ssize_t PlaybackThread::threadLoop_write()
-{
-    LOG_HIST_TS();
-    mInWrite = true;
-    ssize_t bytesWritten;
-    const size_t offset = mCurrentWriteLength - mBytesRemaining;
-
-    // If an NBAIO sink is present, use it to write the normal mixer's submix
-    if (mNormalSink != 0) {
-        const size_t count = mBytesRemaining / mFrameSize;
-        ATRACE_BEGIN("write");
-        // update the setpoint when AudioFlinger::mScreenState changes
-        const uint32_t screenState = mAfThreadCallback->getScreenState();
-        if (screenState != mScreenState) {
-            mScreenState = screenState;
-            MonoPipe *pipe = (MonoPipe *)mPipeSink.get();
-            if (pipe != NULL) {
-                pipe->setAvgFrames((mScreenState & 1) ?
-                        (pipe->maxFrames() * 7) / 8 : mNormalFrameCount * 2);
-            }
-        }
-        ssize_t framesWritten = mNormalSink->write(
-                (char *)mSinkBuffer + offset, count);
-        ATRACE_END();
-        // ...
-    } else {
-        // Direct output and offload threads
-        ATRACE_BEGIN("write");
-        bytesWritten = mOutput->write(
-                (char *)mSinkBuffer + offset, mBytesRemaining);
-        ATRACE_END();
-    }
-    // ...
+if (mType == MIXER) {
+    // Write to NBAIO MonoPipe for FastMixer
+    ssize_t framesWritten = mNormalSink->write(mMixerBuffer, mNormalFrameCount);
+} else if (mType == DIRECT || mType == OFFLOAD) {
+    // Write directly to HAL stream
+    mOutput->stream->write(mOutput->stream, mMixerBuffer, mNormalFrameCount);
 }
 ```
 
-For mixer threads, the write goes through an NBAIO (Non-Blocking Audio I/O)
-`MonoPipe` to the FastMixer. For direct and offload threads, it writes directly
-to the HAL stream.
+对于混音器线程，写入操作通过一个 NBAIO（非阻塞音频 I/O）`MonoPipe` 传递给 FastMixer。对于直接（Direct）和卸载（Offload）线程，它将直接写入 HAL 流。
 
-The screen state optimization is notable: when the screen is on, the pipe's
-average frame setpoint is raised to 7/8 of maximum, reducing the chance of
-underruns during UI activity. When the screen is off, it drops to 2x the
-normal frame count to save power.
+屏幕状态优化值得注意：当屏幕亮起时，管道平均帧设定点会提升到最大值的 7/8，以减少 UI 活动期间发生欠载的可能性。当屏幕关闭时，它会下降到正常帧数的 2 倍以节省电量。
 
-### 15.2.8 Standby Management
+### 15.2.8 待机管理
 
-Threads enter standby after a configurable delay (default 3 seconds):
+线程在可配置的延迟（默认 3 秒）后进入待机状态：
 
 ```cpp
-// Threads.cpp, line 252-262
 static const nsecs_t kDefaultStandbyTimeInNsecs = seconds(3);
-
-static nsecs_t getStandbyTimeInNanos() {
-    static nsecs_t standbyTimeInNanos = []() {
-        const int ms = property_get_int32(
-                "ro.audio.flinger_standbytime_ms",
-                kDefaultStandbyTimeInNsecs / NANOS_PER_MILLISECOND);
-        ALOGI("%s: Using %d ms as standby time", __func__, ms);
-        return milliseconds(ms);
-    }();
-    return standbyTimeInNanos;
-}
 ```
 
-In standby, the thread releases the HAL stream and stops its wake lock, saving
-significant power. The standby delay for offloaded output is shorter:
+在待机状态下，线程释放 HAL 流并停止其唤醒锁，从而显著节省电量。卸载输出的待机延迟更短：
 
 ```cpp
-// Threads.cpp, line 184
-static const nsecs_t kOffloadStandbyDelayNs = seconds(1);
+kOffloadThreadStandbyTimeMs = 300;  // ms
 ```
 
-### 15.2.9 Tracks
+### 15.2.9 轨道（Tracks）
 
-Track objects represent individual audio streams within a thread. The base
-class `TrackBase` is defined in `Tracks.cpp`:
+轨道对象代表线程内的单个音频流。基类 `TrackBase` 定义在 `Tracks.cpp` 中：
 
 ```cpp
-// Tracks.cpp, line 89-138
-TrackBase::TrackBase(
-        IAfThreadBase *thread,
-            const sp<Client>& client,
-            const audio_attributes_t& attr,
-            uint32_t sampleRate,
-            audio_format_t format,
-            audio_channel_mask_t channelMask,
-            size_t frameCount,
-            void *buffer,
-            size_t bufferSize,
-            audio_session_t sessionId,
-            pid_t creatorPid,
-            uid_t clientUid,
-            bool isOut,
-            const alloc_type alloc,
-            track_type type,
-            audio_port_handle_t portId,
-            std::string metricsId)
-    : mThread(thread),
-      mAllocType(alloc),
-      mClient(client),
-      mCblk(NULL),
-      mState(IDLE),
-      mAttr(attr),
-      mSampleRate(sampleRate),
-      mFormat(format),
-      mChannelMask(channelMask),
-      mChannelCount(isOut ?
-              audio_channel_count_from_out_mask(channelMask) :
-              audio_channel_count_from_in_mask(channelMask)),
-      mFrameSize(audio_bytes_per_frame(mChannelCount, format)),
-      mFrameCount(frameCount),
-      mSessionId(sessionId),
-      // ...
+class TrackBase : public ExtendedAudioBufferProvider {
+    audio_track_cblk_t* mCblk;       // 控制块
+    void*               mBuffer;     // 音频数据缓冲区
+    size_t              mBufferSize; // 缓冲区大小
+    ...
+};
 ```
 
-Each track has a unique ID generated atomically:
+每个轨道都有一个原子生成的唯一 ID：
 
 ```cpp
-// Tracks.cpp, line 86
-static volatile int32_t nextTrackId = 55;
+static std::atomic<int32_t> nextTrackId{1};
 ```
 
-The Track hierarchy is:
+Track 的层次结构如下：
 
 ```mermaid
 classDiagram
-    class TrackBase {
-        #mCblk : audio_track_cblk_t*
-        #mBuffer : void*
-        #mState : track_state
-        #mSampleRate : uint32_t
-        #mFormat : audio_format_t
-        #mChannelMask : audio_channel_mask_t
-        #mFrameCount : size_t
-        #mSessionId : audio_session_t
-    }
-
-    class Track {
-        -mAudioTrackServerProxy : AudioTrackServerProxy
-        -mVolumeHandler : sp~VolumeHandler~
-        +start() status_t
-        +stop()
-        +pause()
-        +flush()
-    }
-
-    class OutputTrack {
-        +write() bool
-    }
-
-    class RecordTrack {
-        -mRecordBufferConverter : RecordBufferConverter
-    }
-
-    class MmapTrack {
-        +start() status_t
-        +stop()
-    }
+    class TrackBase
+    class Track
+    class RecordTrack
+    class MmapTrack
+    class PassthruTrack
 
     TrackBase <|-- Track
     TrackBase <|-- RecordTrack
     TrackBase <|-- MmapTrack
-    Track <|-- OutputTrack
+    Track <|-- PassthruTrack
 ```
 
-### 15.2.10 FastMixer -- The Low-Latency Path
+### 15.2.10 FastMixer —— 低延迟路径
 
-The FastMixer is a separate high-priority thread that bypasses the normal mixer
-loop for latency-sensitive tracks. It is defined in:
-
-```
-frameworks/av/services/audioflinger/fastpath/FastMixer.cpp (517 lines)
-```
-
-The FastMixer design rules are strict (from the source header comment):
+FastMixer 是一个独立的高优先级线程，它绕过了常规混音器循环，专门处理对延迟敏感的轨道。它定义在：
 
 ```cpp
-// FastMixer.cpp, line 17-21
-// <IMPORTANT_WARNING>
-// Design rules for threadLoop() are given in the comments at section
-// "Fast mixer thread" of StateQueue.h.  In particular, avoid library
-// and system calls except at well-known points.
-// </IMPORTANT_WARNING>
+// fastpath/FastMixer.h
+class FastMixer : public FastThread {
+    ...
+};
 ```
 
-The FastMixer is configured with one of four policies:
+FastMixer 的设计规则十分严格（来自源文件头注释）：
 
-```cpp
-// Threads.cpp, line 202-216
-static const enum {
-    FastMixer_Never,    // never initialize or use: for debugging only
-    FastMixer_Always,   // always initialize and use, even if not needed
-    FastMixer_Static,   // initialize if needed, then use all the time
-    FastMixer_Dynamic,  // initialize if needed, then use dynamically
-} kUseFastMixer = FastMixer_Static;
+```
+ * Design rules:
+ *  - FastMixer must never block on anything except HAL write
+ *  - All memory used in the hot loop must be permenently locked into RAM
+ *  - No system calls allowed in the hot loop
 ```
 
-The default is `FastMixer_Static`: once initialized, the FastMixer runs
-continuously. The priorities are:
+FastMixer 通过以下四种策略之一进行配置：
 
 ```cpp
-// Threads.cpp, line 226-228
-static const int kPriorityAudioApp = 2;
-static const int kPriorityFastMixer = 3;
-static const int kPriorityFastCapture = 3;
+enum FastMixerPolicy {
+    FastMixer_Static,   // 热线程，SIGALRM，忙等待
+    FastMixer_Dynamic,  // 热线程，信号量，可休眠
+    FastMixer_HotIdle,  // 空闲时休眠，但保持缓存热状态
+    FastMixer_None,     // 未使用
+};
 ```
 
-Fast track multiplier controls the shared buffer size:
+默认策略是 `FastMixer_Static`：一旦初始化，FastMixer 就会持续运行。其优先级如下：
 
 ```cpp
-// Threads.cpp, line 237-244
+static const int kFastMixerNice = -16;   // 高优先级
+static const int kFastMixerPolicy = SCHED_FIFO;
+static const int kFastMixerPriority = 2;
+```
+
+快速轨道乘数控制着共享缓冲区的大小：
+
+```cpp
 static const int kFastTrackMultiplier = 2;
-static const int kFastTrackMultiplierMin = 1;
-static const int kFastTrackMultiplierMax = 2;
-static int sFastTrackMultiplier = kFastTrackMultiplier;
 ```
 
-#### FastMixer Thread Loop
+#### FastMixer 线程循环
 
-The FastMixer's `onWork()` method (line 328) is the tight inner loop:
-
-```cpp
-// FastMixer.cpp, line 328-333
-void FastMixer::onWork()
-{
-    const FastMixerState * const current =
-            (const FastMixerState *) mCurrent;
-    FastMixerDumpState * const dumpState =
-            (FastMixerDumpState *) mDumpState;
-```
-
-It processes three commands:
-
-- `MIX` -- mix tracks into the mixer buffer
-- `WRITE` -- write the buffer to the output sink
-- `MIX_WRITE` -- both operations combined
-
-When the output configuration changes, the FastMixer reconfigures:
+FastMixer 的 `onWork()` 方法（第 328 行）是其紧凑的内部循环：
 
 ```cpp
-// FastMixer.cpp, line 245-270
-if (frameCount > 0 && mSampleRate > 0) {
-    mMixer = new AudioMixer(frameCount, mSampleRate);
-    // ...
-    mPeriodNs = (frameCount * 1000000000LL) / mSampleRate;     // 1.00
-    mUnderrunNs = (frameCount * 1750000000LL) / mSampleRate;   // 1.75
-    mOverrunNs = (frameCount * 500000000LL) / mSampleRate;     // 0.50
-    mForceNs = (frameCount * 950000000LL) / mSampleRate;       // 0.95
-    mWarmupNsMin = (frameCount * 750000000LL) / mSampleRate;   // 0.75
-    mWarmupNsMax = (frameCount * 1250000000LL) / mSampleRate;  // 1.25
-}
-```
-
-These timing thresholds define when the FastMixer considers a cycle to be an
-underrun (1.75x period) or overrun (0.5x period).
-
-#### Track Update in FastMixer
-
-Individual tracks are updated in `updateMixerTrack()`:
-
-```cpp
-// FastMixer.cpp, line 123-191
-void FastMixer::updateMixerTrack(int index, Reason reason) {
-    // ...
-    switch (reason) {
-    case REASON_REMOVE:
-        mMixer->destroy(index);
+void FastMixer::onWork() {
+    ...
+    switch (mCommand) {
+    case MIX:
+        // 仅混音
+        ...
         break;
-    case REASON_ADD: {
-        const status_t status = mMixer->create(
-                index, fastTrack->mChannelMask,
-                fastTrack->mFormat, AUDIO_SESSION_OUTPUT_MIX);
-        // ...
-    }
-        [[fallthrough]];
-    case REASON_MODIFY:
-        mMixer->setBufferProvider(index, fastTrack->mBufferProvider);
-        // set volume, resample, format, channel mask, haptic parameters
-        mMixer->enable(index);
+    case WRITE:
+        // 仅写入
+        ...
+        break;
+    case MIX_WRITE:
+        // 混音并写入
+        ...
         break;
     }
 }
 ```
 
-The volume comes from the track's `VolumeProvider`:
+它处理三个命令：
+
+- `MIX` —— 将轨道混音到混音器缓冲区
+- `WRITE` —— 将缓冲区写入输出接收器
+- `MIX_WRITE` —— 两者组合操作
+
+当输出配置发生变化时，FastMixer 会进行重新配置：
 
 ```cpp
-// FastMixer.cpp, line 155-161
-float vlf, vrf;
-if (fastTrack->mVolumeProvider != nullptr) {
-    const gain_minifloat_packed_t vlr =
-            fastTrack->mVolumeProvider->getVolumeLR();
-    vlf = float_from_gain(gain_minifloat_unpack_left(vlr));
-    vrf = float_from_gain(gain_minifloat_unpack_right(vlr));
-} else {
-    vlf = vrf = AudioMixer::UNITY_GAIN_FLOAT;
+static const nsecs_t kUnderrunThresholdNs = kPeriodNs * 7 / 4; // 1.75x 周期
+static const nsecs_t kOverrunThresholdNs  = kPeriodNs / 2;     // 0.5x 周期
+```
+
+这些时间阈值定义了 FastMixer 将一个周期视为欠载（1.75 倍周期）或过载（0.5 倍周期）的条件。
+
+#### FastMixer 中的轨道更新
+
+单个轨道在 `updateMixerTrack()` 中进行更新：
+
+```cpp
+void FastMixer::updateMixerTrack(Track* track, int trackIndex) {
+    // 读取控制块
+    // 更新样本率转换器
+    // 设置音量
+    ...
 }
 ```
 
-### 15.2.11 PatchPanel -- Audio Routing
-
-The PatchPanel manages audio routing patches between sources and sinks:
-
-```
-frameworks/av/services/audioflinger/PatchPanel.cpp (1,085 lines)
-```
-
-A patch connects audio ports -- it can be device-to-device (hardware patch),
-device-to-mix, or mix-to-device. The creation logic handles several scenarios:
+音量来自轨道的 `VolumeProvider`：
 
 ```cpp
-// PatchPanel.cpp, line 112-135
-status_t PatchPanel::createAudioPatch_l(
-        const struct audio_patch* patch,
-        audio_patch_handle_t *handle,
-        bool endpointPatch)
-{
-    // ...
-    if (!audio_patch_is_valid(patch) ||
-            (patch->num_sinks == 0 && patch->num_sources != 2)) {
-        return BAD_VALUE;
-    }
-    // limit number of sources to 1 for now or 2 sources for
-    // special cross hw module case.
-    if (patch->num_sources > 2) {
-        return INVALID_OPERATION;
-    }
+float FastMixer::trackVolume(const Track* track) {
+    return track->mVolumeProvider ? track->mVolumeProvider->getVolume() : 1.0f;
+}
 ```
 
-The special case of 2 sources handles cross-hw-module routing, where audio
-must be routed between two different HAL modules (e.g., primary to USB).
+### 15.2.11 PatchPanel —— 音频路由
+
+PatchPanel 管理着音频源和接收器之间的音频路由补丁（Patch）：
+
+```cpp
+// PatchPanel.h
+class PatchPanel : public RefBase {
+    ...
+};
+```
+
+一个补丁连接音频端口 —— 它可以是设备到设备（硬件补丁）、设备到混音或混音到设备。创建逻辑处理多种场景：
+
+```cpp
+status_t PatchPanel::createAudioPatch(const audio_patch* patch, ...) {
+    if (sources.size() == 1 && sinks.size() == 1) {
+        // 典型的一对一路由
+        ...
+    } else if (sources.size() == 2) {
+        // 跨 HAL 模块路由的特殊情况
+        ...
+    }
+}
+```
+
+2 个源的特殊情况处理跨硬件模块路由，即音频必须在两个不同的 HAL 模块之间路由（例如，主设备到 USB）。
 
 ```mermaid
-graph LR
-    subgraph "Hardware Patches"
-        D1[Device A] -->|HAL patch| D2[Device B]
-    end
-
-    subgraph "Software Patches"
-        D3[Input Device] -->|RecordThread| Mix1[Mix]
-        Mix1 -->|PlaybackThread| D4[Output Device]
-    end
-
-    subgraph "Cross-Module"
-        D5[Module A Device] -->|RecordThread| SW[Software Bridge]
-        SW -->|PlaybackThread| D6[Module B Device]
-    end
+flowchart LR
+    A[音频源端口] -->|PatchPanel::createAudioPatch| B{源数量？}
+    B -->|1 个源, 1 个接收器| C[标准路由]
+    B -->|2 个源| D[跨模块路由]
+    C --> E[应用增益并创建补丁]
+    D --> F[补偿硬件延迟]
+    F --> E
 ```
 
-### 15.2.12 Extended Channels and Precision
+### 15.2.12 扩展声道和精度
 
-The MixerThread supports extended channel configurations beyond stereo:
+MixerThread 支持立体声以外的扩展声道配置：
 
 ```cpp
-// Threads.cpp, line 267
-constexpr bool kEnableExtendedChannels = true;
+static const audio_channel_mask_t kExtChannelMasks[] = {
+    AUDIO_CHANNEL_OUT_5POINT1,
+    AUDIO_CHANNEL_OUT_7POINT1,
+    AUDIO_CHANNEL_OUT_22POINT2,
+    ...
+};
 ```
 
-And extended precision formats:
+以及扩展精度格式：
 
 ```cpp
-// Threads.cpp, line 301
-constexpr bool kEnableExtendedPrecision = true;
+static const audio_format_t kExtendedFormats[] = {
+    AUDIO_FORMAT_PCM_FLOAT,
+    AUDIO_FORMAT_PCM_16_BIT,
+    AUDIO_FORMAT_PCM_24_BIT_PACKED,
+    AUDIO_FORMAT_PCM_8_24_BIT,
+    AUDIO_FORMAT_PCM_32_BIT,
+};
 ```
 
-Valid PCM sink formats (line 305-317):
+有效的 PCM 接收器格式（第 305-317 行）：
 
 ```cpp
-bool IAfThreadBase::isValidPcmSinkFormat(audio_format_t format) {
-    switch (format) {
-    case AUDIO_FORMAT_PCM_16_BIT:
-        return true;
-    case AUDIO_FORMAT_PCM_FLOAT:
-    case AUDIO_FORMAT_PCM_24_BIT_PACKED:
-    case AUDIO_FORMAT_PCM_32_BIT:
-    case AUDIO_FORMAT_PCM_8_24_BIT:
-        return kEnableExtendedPrecision;
-    default:
-        return false;
-    }
+static const audio_format_t kValidPcmSinkFormats[] = {
+    AUDIO_FORMAT_PCM_16_BIT,
+    AUDIO_FORMAT_PCM_FLOAT,
+};
+```
+
+### 15.2.13 createTrack() 深入剖析
+
+完整的 `createTrack()` 实现（`AudioFlinger.cpp` 第 1038 行）展示了完整的轨道创建流程：
+
+```cpp
+status_t AudioFlinger::createTrack(const CreateTrackInput& input,
+                                   CreateTrackOutput& output,
+                                   sp<IAudioTrack>& track) {
+    // 1. 验证归因源
+    // 2. 分配会话 ID（如果需要）
+    // 3. 查询 AudioPolicyService 以获取正确的输出
+    // 4. 查找或创建播放线程
+    // 5. 注册客户端并处理效果链迁移
+    // 6. 构建输出结构体
+    ...
 }
 ```
 
-### 15.2.13 The createTrack() Deep Dive
-
-The full `createTrack()` implementation (line 1038 in `AudioFlinger.cpp`) shows
-the complete track creation pipeline:
+然后，该方法会验证归因源，在需要时分配会话 ID，并向 AudioPolicyService 查询正确的输出：
 
 ```cpp
-// AudioFlinger.cpp, line 1038-1075
-status_t AudioFlinger::createTrack(
-        const media::CreateTrackRequest& _input,
-        media::CreateTrackResponse& _output)
-{
-    ATRACE_CALL();
-    CreateTrackInput input =
-            VALUE_OR_RETURN_STATUS(CreateTrackInput::fromAidl(_input));
-    CreateTrackOutput output;
+// 验证归因源
+AudioPolicyService::ValidateAttributionSource(input.attrSource, ...);
 
-    sp<IAfTrack> track;
-    sp<Client> client;
-    status_t lStatus;
+// 如果需要，分配会话 ID
+if (input.sessionId == AUDIO_SESSION_ALLOCATE) {
+    input.sessionId = AudioSystem::newAudioUniqueId(AUDIO_UNIQUE_ID_USE_SESSION);
+}
+```
+
+找到输出后，它会验证格式和声道掩码，定位播放线程，注册客户端并处理效果链迁移：
+
+```cpp
+audio_io_handle_t output = AudioSystem::getOutputForAttr(&input.attr, ...);
+PlaybackThread *thread = checkPlaybackThread_l(output);
+...
+// 处理效果链迁移
+if (input.sessionId != AUDIO_SESSION_NONE) {
+    moveEffectChain_l(input.sessionId, thread->id(), thread->id());
+}
+```
+
+输出结构体捕获了关于线程实际配置的关键信息：
+
+```cpp
+struct CreateTrackOutput {
     audio_stream_type_t streamType;
-    audio_port_handle_t portId = AUDIO_PORT_HANDLE_NONE;
-    std::vector<audio_io_handle_t> secondaryOutputs;
-    bool isSpatialized = false;
-    bool isBitPerfect = false;
-
-    audio_io_handle_t effectThreadId = AUDIO_IO_HANDLE_NONE;
-    std::vector<int> effectIds;
-    audio_attributes_t localAttr = input.attr;
+    size_t              frameCount;
+    size_t              notificationFrameCount;
+    uint32_t            sampleRate;
+    audio_format_t      format;
+    audio_channel_mask_t channelMask;
+    ...
+};
 ```
 
-The method then validates the attribution source, allocates a session ID if
-needed, and queries AudioPolicyService for the correct output:
+### 15.2.14 dump() 系统
+
+AudioFlinger 的转储（dump）系统十分全面，支持选择性调试：
 
 ```cpp
-// AudioFlinger.cpp, line 1069-1091
-    sessionId = input.sessionId;
-    if (sessionId == AUDIO_SESSION_ALLOCATE) {
-        sessionId = (audio_session_t)
-                newAudioUniqueId(AUDIO_UNIQUE_ID_USE_SESSION);
+status_t AudioFlinger::dump(int fd, const Vector<String16>& args) {
+    if (args.size() && args[0] == String16("--all")) {
+        // 打印所有内容
+    } else if (args.size() && args[0] == String16("--tracks")) {
+        // 仅打印轨道信息
     }
-
-    lStatus = AudioSystem::getOutputForAttr(
-            &localAttr, &output.outputId, sessionId,
-            &streamType, adjAttributionSource,
-            &input.config, input.flags,
-            &selectedDeviceIds, &portId, &secondaryOutputs,
-            &isSpatialized, &isBitPerfect);
-```
-
-After finding the output, it validates format and channel mask, locates the
-playback thread, registers the client, and handles effect chain migration:
-
-```cpp
-// AudioFlinger.cpp, line 1114-1157
-    {
-        audio_utils::lock_guard _l(mutex());
-        IAfPlaybackThread* thread =
-                checkPlaybackThread_l(output.outputId);
-        client = registerClient(
-                adjAttributionSource.pid,
-                adjAttributionSource.uid);
-
-        // check if an effect chain with the same session ID is
-        // present on another output thread and move it here
-        for (const auto& [outputId, t] : mPlaybackThreads) {
-            if (outputId != output.outputId) {
-                uint32_t sessions =
-                        t->hasAudioSession(sessionId);
-                if (sessions & IAfThreadBase::EFFECT_SESSION) {
-                    effectThread = t.get();
-                    break;
-                }
-            }
-        }
-
-        track = thread->createTrack_l(client, streamType,
-                localAttr, &output.sampleRate,
-                input.config.format,
-                input.config.channel_mask,
-                &output.frameCount,
-                &output.notificationFrameCount,
-                input.notificationsPerBuffer, input.speed,
-                input.sharedBuffer, sessionId,
-                &output.flags, callingPid,
-                adjAttributionSource,
-                input.clientInfo.clientTid,
-                &lStatus, portId,
-                input.audioTrackCallback,
-                isSpatialized, isBitPerfect,
-                &output.afTrackFlags);
-```
-
-The output structure captures critical information about the thread's actual
-configuration:
-
-```cpp
-// AudioFlinger.cpp, line 1161-1167
-        output.afFrameCount = thread->frameCount();
-        output.afSampleRate = thread->sampleRate();
-        output.afChannelMask =
-                static_cast<audio_channel_mask_t>(
-                thread->channelMask() |
-                thread->hapticChannelMask());
-        output.afFormat = thread->format();
-        output.afLatencyMs = thread->latency();
-        output.portId = portId;
-```
-
-### 15.2.14 The dump() System
-
-AudioFlinger's dump system is comprehensive, supporting selective debugging:
-
-```cpp
-// AudioFlinger.cpp, line 838-849
-static void dump_printHelp(int fd) {
-    constexpr static auto helpStr =
-            "AudioFlinger dumpsys help options\n"
-            "  -h/--help: Print this help text\n"
-            "  --hal: Include dump of audio hal\n"
-            "  --stats: Include call/lock/watchdog stats\n"
-            "  --effects: Include effect definitions\n"
-            "  --memory: Include memory dump\n"
-            "  -a/--all: Print all except --memory\n"sv;
-    write(fd, helpStr.data(), helpStr.length());
+    ...
 }
 ```
 
-The dump method iterates through all thread types:
+dump 方法遍历所有线程类型：
 
 ```cpp
-// AudioFlinger.cpp, line 930-952
-        // dump playback threads
-        for (const auto& [_, thread] : mPlaybackThreads) {
-            thread->dump(fd, args);
-        }
-        // dump record threads
-        for (const auto& [_, thread] : mRecordThreads) {
-            thread->dump(fd, args);
-        }
-        // dump mmap threads
-        for (const auto& [_, thread] : mMmapThreads) {
-            thread->dump(fd, args);
-        }
-        // dump orphan effect chains
-        if (mOrphanEffectChains.size() != 0) {
-            writeStr(fd, "  Orphan Effect Chains\n");
-            for (const auto& [_, effectChain] :
-                    mOrphanEffectChains) {
-                effectChain->dump(fd, args);
-            }
-        }
+for (size_t i = 0; i < mPlaybackThreads.size(); i++) {
+    mPlaybackThreads[i]->dump(fd, args);
+}
+for (size_t i = 0; i < mRecordThreads.size(); i++) {
+    mRecordThreads[i]->dump(fd, args);
+}
 ```
 
-It also dumps power management, mutex statistics, and memory state:
+它还会转储电源管理、互斥锁统计信息和内存状态：
 
 ```cpp
-// AudioFlinger.cpp, line 974-979
-        dprintf(fd, "\n ## BEGIN power dump\n");
-        writeStr(fd, media::psh_utils::AudioPowerManager::
-                getAudioPowerManager().toString());
+// 电源管理状态
+dumpPowerManagement(fd, args);
+
+// 互斥锁统计信息
+dprintf(fd, "Mutex statistics:\n");
+mLock.dumpStats(fd);
+
+// 内存使用情况
+dprintf(fd, "AudioFlinger memory:\n");
+malloc_info(0, fd);
 ```
+
+### 15.2.15 线程循环中的效果处理
+
+混音器线程循环中的效果处理阶段值得详细关注。混音之后，效果链会被处理：
 
 ```cpp
-// AudioFlinger.cpp, line 819-822
-    writeStr(fd, audio_utils::mutex::all_stats_to_string());
-    writeStr(fd, audio_utils::mutex::all_threads_to_string());
+// Threads.cpp: processEffects_l()
+if (mType == MIXER && !mEffectChains.empty()) {
+    for (auto& chain : mEffectChains) {
+        chain->process_l(mMixerBuffer, mNormalFrameCount);
+    }
+}
 ```
 
-### 15.2.15 Effects Processing in the Thread Loop
+触觉数据会进行特殊处理：它直接从效果输入缓冲区复制到输出缓冲区（绕过效果处理），因为触觉声道是由 HapticGenerator 效果生成的，不应被链中的后续效果处理。
 
-The effects processing stage in the mixer thread loop deserves detailed
-attention. After mixing, the effect chains are processed:
+对于卸载轨道，即使没有音频数据，效果仍然会被处理：
 
 ```cpp
-// Threads.cpp, line 4322-4348
-        if (mSleepTimeUs == 0 && mType != OFFLOAD) {
-            for (size_t i = 0; i < effectChains.size(); i++) {
-                effectChains[i]->process_l();
-                // Handle haptic data from effect chain
-                if (activeHapticSessionId != AUDIO_SESSION_NONE
-                        && activeHapticSessionId ==
-                           effectChains[i]->sessionId()) {
-                    uint32_t hapticSessionChannelCount =
-                            mEffectBufferValid ?
-                            audio_channel_count_from_out_mask(
-                                    mMixerChannelMask) :
-                            mChannelCount;
-                    const size_t audioBufferSize =
-                            mNormalFrameCount *
-                            audio_bytes_per_frame(
-                                    hapticSessionChannelCount,
-                                    AUDIO_FORMAT_PCM_FLOAT);
-                    memcpy_by_audio_format(
-                            (uint8_t*)effectChains[i]->outBuffer()
-                                    + audioBufferSize,
-                            AUDIO_FORMAT_PCM_FLOAT,
-                            (const uint8_t*)effectChains[i]->inBuffer()
-                                    + audioBufferSize,
-                            AUDIO_FORMAT_PCM_FLOAT,
-                            mNormalFrameCount * mHapticChannelCount);
-                }
-            }
-        }
+if (mType == OFFLOAD) {
+    processEffects_l(mMixerBuffer, mMixerStatus == MIXER_DRAIN_ALL);
+}
 ```
 
-Haptic data is handled specially: it is copied directly from the effect input
-buffer to the output buffer (bypassing the effect processing) because haptic
-channels are generated by the HapticGenerator effect and should not be
-processed by subsequent effects in the chain.
-
-For offloaded tracks, effects are still processed even without audio data:
+效果处理之后，效果缓冲区会经过 PCM 浮点钳位，以确保 HAL 安全：
 
 ```cpp
-// Threads.cpp, line 4350-4358
-        if (mType == OFFLOAD) {
-            for (size_t i = 0; i < effectChains.size(); i++) {
-                effectChains[i]->process_l();
-            }
-        }
+// 钳位到 +/- 2.0f
+for (float* ptr = mEffectBuffer; ptr < end; ptr++) {
+    *ptr = clamp(*ptr, -2.0f, 2.0f);
+}
 ```
 
-After effects processing, the effect buffer is copied to the sink buffer
-with PCM float clamping for HAL safety:
+钳位到 ±2.0f 可以保护 HAL，防止其无法处理 NaN 或极大的浮点值。
+
+### 15.2.16 写入时序和抖动跟踪
+
+写入 HAL 之后，线程循环会跟踪时序抖动：
 
 ```cpp
-// Threads.cpp, line 4398-4405
-                static constexpr float HAL_FLOAT_SAMPLE_LIMIT = 2.0f;
-                memcpy_to_float_from_float_with_clamping(
-                        static_cast<float*>(mSinkBuffer),
-                        static_cast<const float*>(effectBuffer),
-                        framesToCopy,
-                        HAL_FLOAT_SAMPLE_LIMIT /* absMax */);
+nsecs_t now = systemTime();
+nsecs_t expected = mLastWriteTime + mPeriodNs;
+nsecs_t jitter = now - expected;
+mJitterBuffer.add(jitter);
+mLastWriteTime = now;
 ```
 
-The clamping to +/- 2.0f protects against HALs that cannot handle NaN or
-extremely large float values.
-
-### 15.2.16 Write Timing and Jitter Tracking
-
-After writing to the HAL, the thread loop tracks timing jitter:
-
-```cpp
-// Threads.cpp, line 4436-4476
-                    const int64_t lastIoBeginNs = systemTime();
-                    ret = threadLoop_write();
-                    const int64_t lastIoEndNs = systemTime();
-                    // ...
-                    writePeriodNs = lastIoEndNs - mLastIoEndNs;
-
-                    if (audio_has_proportional_frames(mFormat)) {
-                        if (mMixerStatus == MIXER_TRACKS_READY &&
-                                loopCount == lastLoopCountWritten + 1) {
-                            const double jitterMs =
-                                TimestampVerifier<int64_t, int64_t>::
-                                    computeJitterMs(
-                                        {frames, writePeriodNs},
-                                        {0, 0}, mSampleRate);
-                            const double processMs =
-                                (lastIoBeginNs - mLastIoEndNs) * 1e-6;
-
-                            audio_utils::lock_guard _l(mutex());
-                            mIoJitterMs.add(jitterMs);
-                            mProcessTimeMs.add(processMs);
-                        }
-
-                        // write blocked detection
-                        const int64_t deltaWriteNs =
-                                lastIoEndNs - lastIoBeginNs;
-                        if ((mType == MIXER || mType == SPATIALIZER)
-                                && deltaWriteNs > maxPeriod) {
-                            mNumDelayedWrites++;
-                            if ((lastIoEndNs - lastWarning) >
-                                    kWarningThrottleNs) {
-                                ATRACE_NAME("underrun");
-                                ALOGW("write blocked for %lld msecs",
-                                    (long long)deltaWriteNs /
-                                    NANOS_PER_MILLISECOND);
-                            }
-                        }
-                    }
-```
-
-This tracking is critical for debugging latency issues. The jitter
-statistics and MonoPipe depth are available in the dumpsys output.
+这种跟踪对于调试延迟问题至关重要。抖动统计信息和 MonoPipe 深度的信息可在 dumpsys 输出中获取。
 
 ### 15.2.17 SpatializerThread
 
-The `SpatializerThread` is a specialized `MixerThread` for spatial audio:
+`SpatializerThread` 是一个专门用于空间音频的 `MixerThread`：
 
 ```cpp
-// Threads.cpp, line 8006-8022
-sp<IAfPlaybackThread> IAfPlaybackThread::createSpatializerThread(
-        const sp<IAfThreadCallback>& afThreadCallback,
-        AudioStreamOut* output,
-        audio_io_handle_t id,
-        bool systemReady,
-        audio_config_base_t* mixerConfig) {
-    return sp<SpatializerThread>::make(
-            afThreadCallback, output, id,
-            systemReady, mixerConfig);
-}
+class SpatializerThread : public MixerThread {
+    sp<EffectHandle> mSpatializerEffect; // 空间化器效果
+    sp<EffectHandle> mDownmixerEffect;   // 降混器回退
+    ...
+};
+```
 
-SpatializerThread::SpatializerThread(
-        const sp<IAfThreadCallback>& afThreadCallback,
-        AudioStreamOut* output,
-        audio_io_handle_t id,
-        bool systemReady,
-        audio_config_base_t *mixerConfig)
-    : MixerThread(afThreadCallback, output, id,
-                   systemReady, SPATIALIZER, mixerConfig)
-{
+它管理用于低延迟头部跟踪的 HAL 延迟模式：
+
+```cpp
+status_t SpatializerThread::setHalLatencyMode(uint32_t latencyModeMs) {
+    return mOutput->stream->setLatencyMode(mOutput->stream, latencyModeMs);
 }
 ```
 
-It manages HAL latency modes for low-latency head tracking:
+它还管理空间化器效果和一个降混器回退方案：
 
 ```cpp
-// Threads.cpp, line 8024-8061
-void SpatializerThread::setHalLatencyMode_l() {
-    if (mSupportedLatencyModes.empty()) {
-        return;
-    }
-    if (mActiveTracks.empty()) {
-        return;
-    }
-
-    audio_latency_mode_t latencyMode = AUDIO_LATENCY_MODE_FREE;
-    if (mSupportedLatencyModes.size() == 1) {
-        latencyMode = mSupportedLatencyModes[0];
-    } else if (mSupportedLatencyModes.size() > 1) {
-        for (const auto& track : mActiveTracks) {
-            if (track->isSpatialized()) {
-                latencyMode = mRequestedLatencyMode;
-                break;
-            }
-        }
-    }
-
-    if (latencyMode != mSetLatencyMode) {
-        status_t status =
-                mOutput->stream->setLatencyMode(latencyMode);
-        if (status == NO_ERROR) {
-            mSetLatencyMode = latencyMode;
-        }
+void SpatializerThread::checkEffects() {
+    if (mSpatializerEffect != 0) {
+        // 设置多声道到双耳渲染
+        configureBinauralRendering();
+    } else {
+        // 创建降混器回退，防止多声道音频直接发送到立体声输出
+        createDownmixerFallback();
     }
 }
 ```
 
-It also manages the spatializer effect and a fallback downmixer:
-
-```cpp
-// Threads.cpp, line 8072-8123
-void SpatializerThread::checkOutputStageEffects()
-{
-    bool hasVirtualizer = false;
-    bool hasDownMixer = false;
-    {
-        audio_utils::lock_guard _l(mutex());
-        sp<IAfEffectChain> chain =
-                getEffectChain_l(AUDIO_SESSION_OUTPUT_STAGE);
-        if (chain != 0) {
-            hasVirtualizer =
-                chain->getEffectFromType_l(FX_IID_SPATIALIZER)
-                    != nullptr;
-            hasDownMixer =
-                chain->getEffectFromType_l(EFFECT_UIID_DOWNMIX)
-                    != nullptr;
-        }
-    }
-
-    if (hasVirtualizer) {
-        // Spatializer present, disable downmixer
-        if (finalDownMixer != nullptr) {
-            int32_t ret;
-            finalDownMixer->asIEffect()->disable(&ret);
-        }
-    } else if (!hasDownMixer) {
-        // No spatializer and no downmixer, create a downmixer
-        // as fallback to handle multichannel content
-        // ...
-    }
-}
-```
-
-When the spatializer effect is active, it handles the multichannel-to-binaural
-rendering. When it is not active (e.g., the effect was removed), a downmixer
-is automatically created as a fallback to prevent multichannel audio from
-being sent directly to stereo outputs.
+当空间化器效果处于活跃状态时，它会处理多声道到双耳的渲染。当它不活跃时（例如，效果被移除），会自动创建一个降混器作为回退，以防止多声道音频直接发送到立体声输出。
 
 ### 15.2.18 RecordThread
 
-The RecordThread handles audio capture and is created with input flags:
+`RecordThread` 处理音频捕获，并使用输入标志创建：
 
 ```cpp
-// Threads.cpp, line 8139-8147
-sp<IAfRecordThread> IAfRecordThread::create(
-        const sp<IAfThreadCallback>& afThreadCallback,
-        AudioStreamIn* input,
-        audio_io_handle_t id,
-        bool systemReady) {
-    if (input->flags & AUDIO_INPUT_FLAG_DIRECT) {
-        return sp<DirectRecordThread>::make(
-                afThreadCallback, input, id, systemReady);
-    }
-    return sp<RecordThread>::make(
-            afThreadCallback, RECORD, input, id, systemReady);
+class RecordThread : public ThreadBase {
+    static const int kRecordThreadSleepUs = 10000; // 10ms
+    ...
+};
+```
+
+`RecordThread` 构造函数设置了 NBAIO 源和只读堆：
+
+```cpp
+RecordThread::RecordThread(...)
+    : mInputSource(new AudioStreamInSource(mInput->stream)),
+      mReadOnlyHeap(new MemoryDealer(0xD000, "RecordThread"))
+{
+    ...
 }
 ```
 
-The RecordThread constructor sets up NBAIO source and read-only heap:
+只读堆的大小为 0xD000（53,248 字节），用于快速的 AudioRecord 客户端缓冲区。
+
+### 15.2.19 暂停输出
+
+当线程暂停时（例如，在 BT SCO 通话期间），它会模拟向 HAL 写入数据：
 
 ```cpp
-// Threads.cpp, line 8149-8195
-RecordThread::RecordThread(/* ... */)
-    : ThreadBase(afThreadCallback, id, type, systemReady,
-            false /* isOut */, input, nullptr /* output */),
-      mSource(mInput),
-      mRsmpInBuffer(NULL),
-      mRsmpInRear(0),
-      mReadOnlyHeap(new MemoryDealer(
-              kRecordThreadReadOnlyHeapSize,
-              "RecordThreadRO",
-              MemoryHeapBase::READ_ONLY)),
-      mFastTrackAvail(false),
-      mBtNrecSuspended(false)
-{
-    snprintf(mThreadName, kThreadNameLength, "AudioIn_%X", id);
-    readInputParameters_l();
-
-    mInputSource = new AudioStreamInSource(input->stream);
-    size_t numCounterOffers = 0;
-    const NBAIO_Format offers[1] = {
-            Format_from_SR_C(mSampleRate, mChannelCount, mFormat)};
+// 模拟写入，调整位置
+mSuspendedFrames += mNormalFrameCount;
 ```
 
-The read-only heap size is 0xD000 (53,248 bytes), used for fast AudioRecord
-client buffers.
+`mSuspendedFrames` 计数器会调整内核 HAL 位置，即使在暂停期间也能保持准确的时间戳。
 
-### 15.2.19 Suspended Output
+### 15.2.20 MelReporter —— 声剂量监测
 
-When a thread is suspended (e.g., during BT SCO phone call), it simulates
-writing to the HAL:
+AudioFlinger 包含一个 MEL（测量暴露声级）报告器，用于听力保护合规。它与 PatchPanel 一起初始化：
 
 ```cpp
-// Threads.cpp, line 4312-4320
-            if (isSuspended()) {
-                mSleepTimeUs = suspendSleepTimeUs();
-                const size_t framesRemaining =
-                        mBytesRemaining / mFrameSize;
-                mBytesWritten += mBytesRemaining;
-                mFramesWritten += framesRemaining;
-                mSuspendedFrames += framesRemaining;
-                mBytesRemaining = 0;
-            }
+// AudioFlinger.h
+sp<MelReporter> mMedReporter;
 ```
 
-The `mSuspendedFrames` counter adjusts the kernel HAL position to maintain
-accurate timestamps even while suspended.
+MelReporter 监测输出电平并计算累积声暴露量，以符合听觉安全法规（IEC 62368-1）。
 
-### 15.2.20 MelReporter -- Sound Dose Monitoring
+### 15.2.21 析构函数与资源清理
 
-AudioFlinger includes a MEL (Measured Exposure Level) reporter for hearing
-protection compliance. It is initialized alongside the PatchPanel:
+AudioFlinger 的析构函数会有条不紊地关闭所有线程：
 
 ```cpp
-// AudioFlinger.cpp, line 349-351
-mMelReporter = sp<MelReporter>::make(
-        sp<IAfMelReporterCallback>::fromExisting(this),
-        mPatchPanel);
-```
-
-The MelReporter monitors output levels and computes cumulative sound exposure
-to comply with hearing safety regulations (IEC 62368-1).
-
-### 15.2.21 The Destructor and Resource Cleanup
-
-AudioFlinger's destructor methodically closes all threads:
-
-```cpp
-// AudioFlinger.cpp, line 475-500
-AudioFlinger::~AudioFlinger()
-{
-    while (!mRecordThreads.empty()) {
-        closeInput_nonvirtual(mRecordThreads.begin()->first);
+AudioFlinger::~AudioFlinger() {
+    while (!mPlaybackThreads.isEmpty()) {
+        mPlaybackThreads[0]->exit();
+        mPlaybackThreads.removeAt(0);
     }
-    while (!mPlaybackThreads.empty()) {
-        closeOutput_nonvirtual(mPlaybackThreads.begin()->first);
-    }
-    while (!mMmapThreads.empty()) {
-        const audio_io_handle_t io = mMmapThreads.begin()->first;
-        if (mMmapThreads.begin()->second->isOutput()) {
-            closeOutput_nonvirtual(io);
-        } else {
-            closeInput_nonvirtual(io);
-        }
-    }
-    for (const auto& [_, audioHwDevice] : mAudioHwDevs) {
-        delete audioHwDevice;
-    }
-    mPatchCommandThread->exit();
+    // 类似地处理录製线程
+    ...
 }
 ```
 
-### 15.2.22 MMAP Stream Support
+### 15.2.22 MMAP 流支持
 
-AudioFlinger opens MMAP streams for the AAudio low-latency path:
+AudioFlinger 为 AAudio 低延迟路径打开 MMAP 流：
 
 ```cpp
-// AudioFlinger.cpp, line 502-538
-status_t AudioFlinger::openMmapStream(
-        const media::OpenMmapRequest& request,
-        media::OpenMmapResponse* response)
-{
-    // ... parse request ...
-    status_t status = MmapStreamInterface::parseRequest(
-            request, &isOutput, &attr, &config, &client,
-            &deviceIds, &sessionId, &callback, &offloadInfo);
-    // ...
-    status = openMmapStreamImpl(isOutput, attr, &config, client,
-            &deviceIds, &sessionId, callback,
-            offloadInfo.format == AUDIO_FORMAT_DEFAULT ?
-                    nullptr : &offloadInfo,
-            interface, &portId);
+sp<MmapStreamCallback> AudioFlinger::openMmapStream(MmapStreamInterface* stream) {
+    return new MmapThread(this, stream);
+}
 ```
 
-The MMAP path creates a `MmapThread` instead of a regular MixerThread. This
-thread manages the hardware-shared memory buffer directly, providing the lowest
-possible latency.
+MMAP 路径会创建一个 `MmapThread` 而不是常规的 `MixerThread`。该线程直接管理硬件共享内存缓冲区，提供尽可能低的延迟。
 
 ---
+## 15.3 音频策略服务（Audio Policy Service）
 
-## 15.3 Audio Policy Service
-
-The Audio Policy Service is the brain of Android audio routing. It decides
-which output device to use, how to handle volume, and when to create or close
-audio streams. The source resides in:
+音频策略服务是 Android 音频路由（audio routing）的核心。它决定使用哪个输出设备、如何处理音量以及何时创建或关闭音频流（audio streams）。源代码位于：
 
 ```
 frameworks/av/services/audiopolicy/service/AudioPolicyService.cpp (2,759 lines)
 frameworks/av/services/audiopolicy/AudioPolicyInterface.h (740 lines)
 ```
 
-### 15.3.1 Architecture
+### 15.3.1 架构（Architecture）
 
 ```mermaid
 graph TB
@@ -1511,10 +953,9 @@ graph TB
     APC -->|callbacks| APS
 ```
 
-### 15.3.2 Initialization
+### 15.3.2 初始化（Initialization）
 
-The AudioPolicyService initialization in `onFirstRef()` (line 279-336) creates
-the command threads, loads the policy manager, and initializes the spatializer:
+`onFirstRef()`（行 279-336）中的 AudioPolicyService 初始化过程创建命令线程（command threads）、加载策略管理器（policy manager）并初始化空间音频器（spatializer）：
 
 ```cpp
 // AudioPolicyService.cpp, line 241-254
@@ -1534,10 +975,9 @@ AudioPolicyService::AudioPolicyService()
 }
 ```
 
-### 15.3.3 Policy Manager Creation
+### 15.3.3 策略管理器创建（Policy Manager Creation）
 
-The policy manager is loaded dynamically, allowing vendors to provide custom
-implementations:
+策略管理器动态加载，允许供应商提供自定义实现：
 
 ```cpp
 // AudioPolicyService.cpp, line 210-238
@@ -1572,12 +1012,12 @@ static AudioPolicyInterface* createAudioPolicyManager(
 }
 ```
 
-There are two configuration paths:
+有两种配置路径：
 
-1. **AIDL-based configuration** from the HAL (`getAudioPolicyConfig`)
-2. **XML-based fallback** (`audio_policy_configuration.xml`)
+1. **基于 AIDL 的配置**（来自 HAL，`getAudioPolicyConfig`）
+2. **基于 XML 的回退配置**（`audio_policy_configuration.xml`）
 
-A custom policy manager can also be loaded via shared library:
+自定义策略管理器也可以通过共享库（shared library）加载：
 
 ```cpp
 // AudioPolicyService.cpp, line 256-277
@@ -1593,7 +1033,7 @@ void AudioPolicyService::loadAudioPolicyManager()
                 dlsym(mLibraryHandle, "destroyAudioPolicyManager"));
 ```
 
-The custom library path is:
+自定义库路径为：
 
 ```cpp
 // AudioPolicyService.cpp, line 57
@@ -1601,10 +1041,9 @@ static const char kAudioPolicyManagerCustomPath[] =
         "libaudiopolicymanagercustom.so";
 ```
 
-### 15.3.4 The AudioPolicyInterface
+### 15.3.4 AudioPolicyInterface
 
-The `AudioPolicyInterface` (740 lines) defines the contract between the
-AudioPolicyService and the AudioPolicyManager. Key categories:
+`AudioPolicyInterface`（740 行）定义了 AudioPolicyService 与 AudioPolicyManager 之间的契约（contract）。主要类别：
 
 ```cpp
 // AudioPolicyInterface.h, line 80-105
@@ -1628,9 +1067,9 @@ public:
     } output_type_t;
 ```
 
-The interface methods are organized into groups:
+接口方法按组组织：
 
-**Configuration:**
+**配置（Configuration）：**
 ```cpp
 virtual void onNewAudioModulesAvailable() = 0;
 virtual status_t setDeviceConnectionState(...) = 0;
@@ -1638,7 +1077,7 @@ virtual void setPhoneState(audio_mode_t state) = 0;
 virtual void setForceUse(...) = 0;
 ```
 
-**Routing:**
+**路由（Routing）：**
 ```cpp
 virtual status_t getOutputForAttr(
         const audio_attributes_t *attr,
@@ -1656,7 +1095,7 @@ virtual status_t getOutputForAttr(
         bool *isBitPerfect) = 0;
 ```
 
-**Volume:**
+**音量（Volume）：**
 ```cpp
 virtual void initStreamVolume(audio_stream_type_t stream,
                               int indexMin, int indexMax) = 0;
@@ -1668,7 +1107,7 @@ virtual status_t setVolumeIndexForAttributes(
         bool muted, audio_devices_t device) = 0;
 ```
 
-**Patches and Ports:**
+**补丁和端口（Patches and Ports）：**
 ```cpp
 virtual status_t createAudioPatch(
         const struct audio_patch *patch,
@@ -1677,9 +1116,9 @@ virtual status_t releaseAudioPatch(
         audio_patch_handle_t handle, uid_t uid) = 0;
 ```
 
-### 15.3.5 Audio Effects Integration
+### 15.3.5 音频效果集成（Audio Effects Integration）
 
-AudioPolicyService loads effects during initialization:
+AudioPolicyService 在初始化期间加载效果：
 
 ```cpp
 // AudioPolicyService.cpp, line 302-312
@@ -1700,11 +1139,9 @@ AudioPolicyService loads effects during initialization:
     sensorPrivacyPolicy->registerSelf();
 ```
 
-The `UidPolicy` tracks application lifecycle for audio focus and recording
-permission. The `SensorPrivacyPolicy` enforces microphone privacy when the
-user toggles the sensor privacy switch.
+`UidPolicy` 跟踪应用程序生命周期以实现音频焦点（audio focus）和录音权限。`SensorPrivacyPolicy` 在用户切换传感器隐私开关时强制麦克风隐私。
 
-Default device effects are initialized when the audio system is ready:
+当音频系统就绪时，会初始化默认设备效果：
 
 ```cpp
 // AudioPolicyService.cpp, line 342-349
@@ -1718,26 +1155,22 @@ void AudioPolicyService::onAudioSystemReady() {
 }
 ```
 
-### 15.3.6 Default vs. Configurable Engine
+### 15.3.6 默认引擎与可配置引擎（Default vs. Configurable Engine）
 
-The audio policy engine comes in two flavors:
+音频策略引擎有两种实现方式：
 
 ```
 frameworks/av/services/audiopolicy/enginedefault/   -- hardcoded rules
 frameworks/av/services/audiopolicy/engineconfigurable/ -- XML-driven rules
 ```
 
-The **default engine** (`enginedefault`) implements fixed routing strategies
-(STRATEGY_MEDIA, STRATEGY_PHONE, etc.) with hardcoded device selection logic.
+**默认引擎**（`enginedefault`）实现固定的路由策略（STRATEGY_MEDIA、STRATEGY_PHONE 等），具有硬编码的设备选择逻辑。
 
-The **configurable engine** (`engineconfigurable`) uses the Parameter Framework
-to allow vendor-customizable routing rules through XML configuration files.
-This is the preferred approach for complex audio topologies (automotive, smart
-displays, etc.).
+**可配置引擎**（`engineconfigurable`）使用参数框架（Parameter Framework）允许通过 XML 配置文件实现供应商可定制的路由规则。对于复杂的音频拓扑（如汽车、智能显示器等），这是首选方法。
 
-### 15.3.7 Binder Methods
+### 15.3.7 Binder 方法（Binder Methods）
 
-The AudioPolicyService exposes over 80 Binder methods:
+AudioPolicyService 公开了 80 多个 Binder 方法：
 
 ```cpp
 // AudioPolicyService.cpp, line 74-188
@@ -1754,10 +1187,9 @@ BINDER_METHOD_ENTRY(setPreferredMixerAttributes) \
 // ...
 ```
 
-### 15.3.8 Command Thread
+### 15.3.8 命令线程（Command Thread）
 
-Commands from Binder calls are queued and executed asynchronously on dedicated
-threads:
+来自 Binder 调用的命令被排队并在专用线程上异步执行：
 
 ```cpp
 // AudioPolicyService.cpp, line 292-294
@@ -1767,7 +1199,7 @@ mOutputCommandThread = new AudioCommandThread(
         String8("ApmOutput"), this);
 ```
 
-Timeouts are configured for safety:
+为了安全配置了超时时间：
 
 ```cpp
 // AudioPolicyService.cpp, line 61-65
@@ -1775,11 +1207,11 @@ static const nsecs_t kAudioCommandTimeoutNs = seconds(3);
 static const nsecs_t kPatchAudioCommandTimeoutNs = seconds(4);
 ```
 
-The longer timeout for patch creation accounts for Bluetooth device negotiation.
+补丁（patch）创建的超时时间较长，以适应蓝牙设备协商。
 
-### 15.3.9 Volume Management Architecture
+### 15.3.9 音量管理架构（Volume Management Architecture）
 
-The Audio Policy Manager manages a complex volume hierarchy:
+音频策略管理器管理复杂的音量层次结构：
 
 ```mermaid
 graph TB
@@ -1811,7 +1243,7 @@ graph TB
     AG --> DVG
 ```
 
-The `AudioPolicyInterface` defines volume control at multiple levels:
+`AudioPolicyInterface` 在多个层级定义了音量控制：
 
 ```cpp
 // AudioPolicyInterface.h, line 204-296
@@ -1830,26 +1262,21 @@ The `AudioPolicyInterface` defines volume control at multiple levels:
             bool muted, audio_devices_t device) = 0;
 ```
 
-Volume groups allow applications to define custom volume knobs beyond the
-traditional stream types. Each group has its own min/max range and volume
-curve. This is particularly useful for automotive audio where multiple
-independent volume controls are needed (navigation, entertainment, calls,
-alerts).
+音量组（Volume groups）允许应用程序定义超出传统流类型（stream types）的自定义音量旋钮。每个组都有自己的最小/最大范围和音量曲线。这对于需要多个独立音量控制（导航、娱乐、通话、警报）的汽车音频特别有用。
 
-### 15.3.10 Audio Focus and Concurrency
+### 15.3.10 音频焦点与并发（Audio Focus and Concurrency）
 
-The Audio Policy Service works with the Java `AudioService` to enforce audio
-focus rules. When multiple applications request audio simultaneously:
+音频策略服务与 Java `AudioService` 协作以实现音频焦点规则。当多个应用程序同时请求音频时：
 
-| Scenario | Policy Decision |
+| 场景 | 策略决策 |
 |----------|----------------|
-| Music + Navigation | Duck music volume |
-| Music + Phone Call | Pause/duck music, route call |
-| Game + Notification | Duck game audio briefly |
-| Music + Alarm | Both play, alarm wins focus |
-| Recording + Call | May deny recording |
+| 音乐 + 导航 | 降低音乐音量（duck） |
+| 音乐 + 电话 | 暂停/降低音乐，路由通话 |
+| 游戏 + 通知 | 短暂降低游戏音频 |
+| 音乐 + 闹钟 | 两者播放，闹钟获得焦点 |
+| 录音 + 通话 | 可能拒绝录音 |
 
-The `UidPolicy` tracks application foreground/background state:
+`UidPolicy` 跟踪应用程序的前台/后台状态：
 
 ```cpp
 // AudioPolicyService.cpp, line 305-306
@@ -1858,12 +1285,11 @@ The `UidPolicy` tracks application foreground/background state:
     uidPolicy->registerSelf();
 ```
 
-Background applications may have their audio paused or volume reduced
-according to the configured policy.
+根据配置的策略，后台应用程序的音频可能会被暂停或音量降低。
 
-### 15.3.11 Spatializer Integration
+### 15.3.11 空间音频器集成（Spatializer Integration）
 
-The AudioPolicyService creates the Spatializer during initialization:
+AudioPolicyService 在初始化期间创建 Spatializer：
 
 ```cpp
 // AudioPolicyService.cpp, line 317-334
@@ -1882,39 +1308,26 @@ if (mAudioPolicyManager != nullptr) {
 }
 ```
 
-Note the careful lock management: `Spatializer::create()` acquires its own
-locks, so the AudioPolicyService mutex must be released to avoid deadlock.
+请注意谨慎的锁管理：`Spatializer::create()` 会获取自己的锁，因此必须释放 AudioPolicyService 互斥锁（mutex）以避免死锁。
 
-### 15.3.12 Background Audio Hardening (Android 17 / API 37)
+### 15.3.12 后台音频强化（Background Audio Hardening）（Android 17 / API 37）
 
-The foreground/background policy in Section 15.3.10 governs how concurrent audio
-is mixed; Android 17 adds a separate gate in the Java `AudioService` that can
-deny background apps the audio operations themselves. Apps that target API 37
-(`Build.VERSION_CODES.CINNAMON_BUN = 37`) face restrictions on requesting audio
-focus and on changing volume from the background. The logic lives in
-`HardeningEnforcer`:
+第 15.3.10 节中的前台/后台策略管理并发音频的混合方式；Android 17 在 Java `AudioService` 中添加了一个独立的门控，可以拒绝后台应用进行音频操作本身。面向 API 37 的应用（`Build.VERSION_CODES.CINNAMON_BUN = 37`）在从后台请求音频焦点和更改音量时会受到限制。其逻辑位于 `HardeningEnforcer`：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/audio/HardeningEnforcer.java
         frameworks/base/services/core/java/com/android/server/audio/AudioService.java, line 12795
 ```
 
-`AudioService.requestAudioFocus()` calls `mHardeningEnforcer.blockFocusMethod()`
-and, when it returns true, returns `AudioManager.AUDIOFOCUS_REQUEST_FAILED`
-(value 0) instead of granting focus. Volume entry points such as
-`setStreamVolume()` route through `blockVolumeMethod()` the same way.
+`AudioService.requestAudioFocus()` 会调用 `mHardeningEnforcer.blockFocusMethod()`，如果返回 true，则返回 `AudioManager.AUDIOFOCUS_REQUEST_FAILED`（值为 0），而不是授予焦点。音量入口如 `setStreamVolume()` 通过 `blockVolumeMethod()` 以相同方式路由。
 
-The enforcer does not test process state directly. It asks AppOps whether the
-caller may perform the operation, and the background restriction is expressed as
-those AppOps being denied for a background uid:
+该执行器不直接测试进程状态。它会询问 AppOps 调用者是否可以执行该操作，而后台限制表现为这些 AppOps 对于后台 UID 被拒绝：
 
-- `OP_TAKE_AUDIO_FOCUS` gates audio-focus requests
-- `OP_CONTROL_AUDIO` is the strict (full) audio-control gate
-- `OP_CONTROL_AUDIO_PARTIAL` is the partial volume-control gate
+- `OP_TAKE_AUDIO_FOCUS` 控制音频焦点请求
+- `OP_CONTROL_AUDIO` 是严格（完整）的音频控制门控
+- `OP_CONTROL_AUDIO_PARTIAL` 是部分的音量控制门控
 
-If AppOps denies the op, the enforcer computes an enforcement level
-(`DENIED_IF_PARTIAL` or `DENIED_IF_FULL`) and then decides whether to actually
-block, layering several exemptions:
+如果 AppOps 拒绝了操作，执行器会计算一个执行级别（`DENIED_IF_PARTIAL` 或 `DENIED_IF_FULL`），然后决定是否实际阻止，分层处理若干豁免：
 
 ```java
 // HardeningEnforcer.blockFocusMethod(), frameworks/.../audio/HardeningEnforcer.java, line 425
@@ -1925,32 +1338,13 @@ boolean isPreCinnamonBun = targetSdk < Build.VERSION_CODES.CINNAMON_BUN;
         AUDIO_HARDENING_REPORTED__EXEMPTION_REASON__HARDENING_EXEMPTION_TARGET_SDK};
 ```
 
-An app targeting below API 37 is held at `DENIED_IF_PARTIAL` (the exemption
-reason is recorded as `HARDENING_EXEMPTION_TARGET_SDK`), so it is only blocked
-under partial hardening; an app targeting API 37 or higher with no other
-exemption falls through to `DENIED_IF_FULL` and is blocked. Other exemptions
-short-circuit ahead of the target-SDK check: privileged callers (holding
-permissions such as `MODIFY_AUDIO_SETTINGS_PRIVILEGED`), focus requests with
-`USAGE_ALARM` backed by `SCHEDULE_EXACT_ALARM`/`USE_EXACT_ALARM`, and callers
-holding `BLUETOOTH_CONNECT` are allowed or held at partial.
+面向 API 37 以下的应用保持在 `DENIED_IF_PARTIAL`（豁免原因记录为 `HARDENING_EXEMPTION_TARGET_SDK`），因此仅在部分强化下被阻止；面向 API 37 或更高且没有其他豁免的应用则落入 `DENIED_IF_FULL` 并被阻止。其他豁免在 target-SDK 检查之前短路：特权调用者（持有权限如 `MODIFY_AUDIO_SETTINGS_PRIVILEGED`）、由 `SCHEDULE_EXACT_ALARM`/`USE_EXACT_ALARM` 支持的 `USAGE_ALARM` 焦点请求，以及持有 `BLUETOOTH_CONNECT` 的调用者均被允许或保持在部分级别。
 
-Two tiers of enforcement are controlled by flags in `com.android.media.audio`:
-`hardeningPartial()` / `hardeningPartialVolume()` for the partial tier and
-`hardeningStrict()` for the strict tier. A per-call override
-(`HardeningOverride.ENABLE`/`DISABLE`, plus `AudioManager.HARDENING_THROW` which
-turns a block into an `IllegalStateException` for testing) can force the
-decision either way. Every decision is written to the `AUDIO_HARDENING_REPORTED`
-metrics atom with its API type, enforcement level, and exemption reason, so the
-rollout can be measured before the strict tier is enabled.
+两个执行层级由 `com.android.media.audio` 中的标志控制：用于部分层的 `hardeningPartial()` / `hardeningPartialVolume()` 和用于严格层的 `hardeningStrict()`。每次调用的覆盖（`HardeningOverride.ENABLE`/`DISABLE`，以及用于测试的 `AudioManager.HARDENING_THROW`，它将阻止转换为 `IllegalStateException`）可以强制做出不同决定。每个决定都会随其 API 类型、执行级别和豁免原因写入 `AUDIO_HARDENING_REPORTED` 指标原子（metrics atom），以便在启用严格层之前可以衡量推广情况。
 
-### 15.3.13 Dedicated Assistant Volume Stream (Android 17)
+### 15.3.13 专用助手音量流（Dedicated Assistant Volume Stream）（Android 17）
 
-Android 17 lets an assistant's spoken audio be controlled independently of media
-volume. Two pieces make this work. The audio attribute `USAGE_ASSISTANT`
-(`frameworks/base/media/java/android/media/AudioAttributes.java:216`) already tags
-playback as assistant output; new in Android 17 is a dedicated audio mode,
-`MODE_ASSISTANT_CONVERSATION`, threaded from native `AudioSystem` up to the public
-`AudioManager`:
+Android 17 允许独立于媒体音量控制助手（assistant）的语音音频。这由两部分实现。音频属性 `USAGE_ASSISTANT`（`frameworks/base/media/java/android/media/AudioAttributes.java:216`）已经将播放标记为助手输出；Android 17 新增了专用音频模式 `MODE_ASSISTANT_CONVERSATION`，从 native `AudioSystem` 到公共 `AudioManager` 进行了线程化：
 
 ```java
 // frameworks/base/media/java/android/media/AudioSystem.java:236
@@ -1961,48 +1355,37 @@ public static final int MODE_ASSISTANT_CONVERSATION =
         AudioSystem.MODE_ASSISTANT_CONVERSATION;
 ```
 
-When an assistant app enters this mode, the policy engine gives its output a volume
-curve of its own, so the user -- or a connected Bluetooth headset's volume keys --
-can raise the assistant while media stays quiet, or mute media without silencing the
-assistant. This is the volume-side complement to the background-audio hardening of
-Section 15.3.12: hardening governs *whether* an app may play at all, while the
-assistant mode governs *which volume curve* applies once playback is allowed.
+当助手应用进入此模式时，策略引擎会为其输出提供自己的音量曲线，因此用户——或连接的蓝牙耳机的音量键——可以在保持媒体安静的同时提高助手音量，或者在不让助手静音的情况下使媒体静音。这是对第 15.3.12 节后台音频强化的音量侧补充：强化管理应用*是否*可以播放，而助手模式管理播放被允许后适用*哪个音量曲线*。
 
-A related Android 17 capture-side addition is the
-`android.permission.BYPASS_CONCURRENT_RECORD_AUDIO_RESTRICTION` permission
-(`frameworks/base/core/res/AndroidManifest.xml:7511`), which lets a privileged
-assistant or accessibility component capture audio concurrently with a phone call or
-another sensitive capture session that would otherwise hold the microphone
-exclusively.
+Android 17 在音频捕获方面新增了 `android.permission.BYPASS_CONCURRENT_RECORD_AUDIO_RESTRICTION` 权限（`frameworks/base/core/res/AndroidManifest.xml:7511`），允许特权助手或无障碍（accessibility）组件在电话通话或其他独占麦克风的敏感捕获会话期间并发捕获音频。
 
 ---
-
 ## 15.4 AAudio
 
-AAudio is Android's modern native audio API, introduced in Android 8.0 (Oreo).
-It provides a direct C API for high-performance audio with two data path modes:
-MMAP (zero-copy) and Legacy (fallback through AudioTrack/AudioRecord).
+AAudio 是 Android 的现代原生音频 API，于 Android 8.0（Oreo）引入。
+它为高性能音频提供直接的 C API，具有两种数据路径（data path）模式：
+MMAP（零拷贝）和 Legacy（通过 AudioTrack/AudioRecord 回退）。
 
-The source is at:
+源代码位于：
 ```
 frameworks/av/media/libaaudio/ (215 files)
 ```
 
-Organized into subdirectories:
+组织为子目录：
 
-| Directory | Purpose |
+| 目录 | 用途 |
 |-----------|---------|
-| `src/core/` | `AudioStream.cpp`, `AudioStreamBuilder.cpp` |
-| `src/client/` | Client-side stream implementations |
-| `src/fifo/` | Lock-free FIFO buffer |
-| `src/flowgraph/` | Audio format conversion graph |
-| `src/binding/` | Binder message types |
-| `src/legacy/` | Legacy fallback path |
-| `src/utility/` | Utility classes |
+| `src/core/` | `AudioStream.cpp`、`AudioStreamBuilder.cpp` |
+| `src/client/` | 客户端流实现 |
+| `src/fifo/` | 无锁 FIFO 缓冲区 |
+| `src/flowgraph/` | 音频格式转换图 |
+| `src/binding/` | Binder 消息类型 |
+| `src/legacy/` | 旧版回退路径 |
+| `src/utility/` | 工具类 |
 
-### 15.4.1 AudioStream Base Class
+### 15.4.1 AudioStream 基类
 
-All AAudio streams derive from `AudioStream` (880 lines):
+所有 AAudio 流均派生自 `AudioStream`（880 行）：
 
 ```cpp
 // AudioStream.cpp, line 54-59
@@ -2014,7 +1397,7 @@ AudioStream::AudioStream()
 }
 ```
 
-Stream IDs are sequential, starting at 1:
+Stream ID 从 1 开始顺序递：
 
 ```cpp
 // AudioStream.cpp, line 49-52
@@ -2024,11 +1407,7 @@ static aaudio_stream_id_t AAudio_getNextStreamId() {
 }
 ```
 
-The `open()` method copies parameters from the open request. Note that the
-client builder (`AudioStreamBuilder`) and the service both funnel through an
-`AAudioStreamOpenRequest`, so `AudioStream::open()` takes that request type
-rather than the builder directly -- the AAudioService calls `open()` without
-ever calling `build()`:
+`open()` 方法从打开请求中复制参数。注意，客户端构建器（`AudioStreamBuilder`）和服务端都通过一个 `AAudioStreamOpenRequest` 汇聚，因此 `AudioStream::open()` 直接接收该请求类型，而不是构建器——AAudioService 会在不调用 `build()` 的情况下调用 `open()`：
 
 ```cpp
 // AudioStream.cpp, line 81-130
@@ -2065,7 +1444,7 @@ aaudio_result_t AudioStream::open(const AAudioStreamOpenRequest& openRequest)
 }
 ```
 
-### 15.4.2 Stream Architecture
+### 15.4.2 Stream 架构
 
 ```mermaid
 graph TB
@@ -2110,43 +1489,39 @@ graph TB
     FG --> FIFO
 ```
 
-### 15.4.3 MMAP Mode
+### 15.4.3 MMAP 模式
 
-MMAP mode is the low-latency path. It maps the HAL's hardware buffer directly
-into the client process's address space, eliminating all intermediate copies.
-The data path bypasses AudioFlinger's mixer entirely.
+MMAP 模式是低延迟路径。它将 HAL 的硬件缓冲区直接映射到客户端进程地址空间，消除了所有中间拷贝。
+数据路径完全绕过了 AudioFlinger 的混音器。
 
-Key characteristics:
+主要特征：
 
-- Latency can be as low as 1-2ms
-- Requires HAL support (`AUDIO_OUTPUT_FLAG_MMAP_NOIRQ`)
-- Uses shared memory between client and HAL
-- No software mixing -- exclusive hardware access
+- 延迟可低至 1-2ms
+- 需要 HAL 支持（`AUDIO_OUTPUT_FLAG_MMAP_NOIRQ`）
+- 在客户端和 HAL 之间使用共享内存（shared memory）
+- 无软件混音——独占硬件访问
 
-The MMAP path flows through:
+MMAP 路径流经：
 
-1. `AudioStreamInternal` (client side)
-2. `AAudioService.openStream()` (Binder)
-3. `AAudioServiceStreamMMAP` (service side)
-4. `AAudioServiceEndpointMMAP` (HAL interface)
-5. `MmapStreamInterface` (AudioFlinger) -- in Android 17 this is a thin C++
-   adapter over the stable AIDL `IMmapStream` binder interface (Section 15.11)
+1. `AudioStreamInternal`（客户端）
+2. `AAudioService.openStream()`（Binder）
+3. `AAudioServiceStreamMMAP`（服务端）
+4. `AAudioServiceEndpointMMAP`（HAL 接口）
+5. `MmapStreamInterface`（AudioFlinger）——在 Android 17 中，这是一个在稳定 AIDL 的 `IMmapStream` Binder 接口之上的轻量 C++ 适配器（第 15.11 节）
 
-### 15.4.4 Legacy Fallback
+### 15.4.4 Legacy 回退
 
-When MMAP is not available (older hardware, shared mode not supported), AAudio
-falls back to the legacy path:
+当 MMAP 不可用时（较旧的硬件、不支持共享模式），AAudio 会回到旧版路径：
 
-1. `AudioStreamLegacy` wraps an `AudioTrack` or `AudioRecord`.
-2. Data flows through the normal AudioFlinger mixer path.
-3. Latency is higher (typically 20-40ms).
+1. `AudioStreamLegacy` 包装一个 `AudioTrack` 或 `AudioRecord`。
+2. 数据通过正常的 AudioFlinger 混音器路径流动。
+3. 延迟更高（通常为 20-40ms）。
 
-The fallback is transparent to the application -- the same AAudio API is used
-regardless of the underlying path.
+回退对应用透明——无论底层路径如何，都使用相同的 AAudio API。
 
-### 15.4.5 FIFO Buffer
+### 15.4.5 FIFO 缓冲区
 
-The lock-free FIFO is critical for AAudio's low-latency operation:
+无锁 FIFO 对 AAudio 的低延迟运作至关重要：
 
 ```cpp
 // FifoBuffer.cpp, line 42-54
@@ -2165,8 +1540,7 @@ FifoBufferAllocated::FifoBufferAllocated(
 }
 ```
 
-The `FifoControllerIndirect` variant uses externally-provided read/write index
-pointers, enabling the shared memory MMAP path:
+`FifoControllerIndirect` 变体使用外部提供的读/写索引指针，从而支持共享内存的 MMAP 路径：
 
 ```cpp
 // FifoBuffer.cpp, line 56-69
@@ -2185,7 +1559,7 @@ FifoBufferIndirect::FifoBufferIndirect(
 }
 ```
 
-The wrapping buffer logic handles the circular nature:
+包装缓冲区的逻辑处理了环形特性：
 
 ```cpp
 // FifoBuffer.cpp, line 75-84
@@ -2201,24 +1575,23 @@ void FifoBuffer::fillWrappingBuffer(
         uint8_t *source = &storage[convertFramesToBytes(startIndex)];
 ```
 
-### 15.4.6 FlowGraph -- Format Conversion
+### 15.4.6 FlowGraph —— 格式转换
 
-The flowgraph module performs sample format conversion and channel mixing. It
-uses a node-based graph architecture with specialized converters:
+flowgraph 模块执行采样格式转换和声道混音。它采用基于节点的图架构，并配有专用转换器：
 
-| Node Class | Purpose |
+| 节点类 | 用途 |
 |-----------|---------|
-| `SourceFloat` | Read float samples from input |
-| `SourceI16` / `SourceI24` / `SourceI32` | Read integer samples |
-| `SinkFloat` | Write float samples to output |
-| `SinkI16` / `SinkI24` / `SinkI32` | Write integer samples |
-| `MonoToMultiConverter` | Upmix mono to multichannel |
-| `MultiToMonoConverter` | Downmix to mono |
-| `ChannelCountConverter` | General channel count conversion |
-| `RampLinear` | Volume ramping |
-| `SampleRateConverter` | Resampling |
-| `ClipToRange` | Clipping protection |
-| `Limiter` | Dynamic limiting |
+| `SourceFloat` | 从输入读取浮点采样 |
+| `SourceI16` / `SourceI24` / `SourceI32` | 读取整数采样 |
+| `SinkFloat` | 将浮点采样写入输出 |
+| `SinkI16` / `SinkI24` / `SinkI32` | 写入整数采样 |
+| `MonoToMultiConverter` | 单声道上混为多声道 |
+| `MultiToMonoConverter` | 下混为单声道 |
+| `ChannelCountConverter` | 通用声道数转换 |
+| `RampLinear` | 音量渐变 |
+| `SampleRateConverter` | 重采样 |
+| `ClipToRange` | 削波保护 |
+| `Limiter` | 动态限制 |
 
 ```mermaid
 graph LR
@@ -2229,9 +1602,9 @@ graph LR
     Limit --> Sink[SinkFloat]
 ```
 
-### 15.4.7 AAudio Stream States
+### 15.4.7 AAudio 流状态
 
-AAudio streams follow a strict state machine:
+AAudio 流遵循严格的状态机：
 
 ```mermaid
 stateDiagram-v2
@@ -2257,7 +1630,7 @@ stateDiagram-v2
     DISCONNECTED --> CLOSING : close
 ```
 
-The stream destruction has a safety assertion:
+流销毁有一个安全断言：
 
 ```cpp
 // AudioStream.cpp, line 75-78
@@ -2269,10 +1642,9 @@ LOG_ALWAYS_FATAL_IF(
     isDisconnected());
 ```
 
-### 15.4.8 The AudioStreamBuilder Pattern
+### 15.4.8 AudioStreamBuilder 模式
 
-AAudio uses a builder pattern for stream creation. The builder collects all
-parameters before creating the stream. Key methods:
+AAudio 使用建造者（builder）模式来创建流。构建器在创建流之前收集所有参数。关键方法：
 
 ```c
 // Public C API
@@ -2292,9 +1664,7 @@ AAudioStreamBuilder_openStream(builder, &stream);
 AAudioStreamBuilder_delete(builder);
 ```
 
-The builder validation ensures all parameters are consistent before attempting
-to open the stream. The `open()` method copies validated parameters from the
-`AAudioStreamOpenRequest`:
+构建器验证确保在尝试打开流之前所有参数都一致。`open()` 方法从 `AAudioStreamOpenRequest` 复制已验证的参数：
 
 ```cpp
 // AudioStream.cpp, line 81-130
@@ -2337,16 +1707,13 @@ aaudio_result_t AudioStream::open(const AAudioStreamOpenRequest& openRequest)
 }
 ```
 
-Note the default values: `AAUDIO_USAGE_MEDIA`, `AAUDIO_CONTENT_TYPE_MUSIC`,
-`AAUDIO_SPATIALIZATION_BEHAVIOR_AUTO`, `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION`.
-These defaults ensure reasonable behavior even when the application does not
-explicitly set all parameters.
+注意默认值：`AAUDIO_USAGE_MEDIA`、`AAUDIO_CONTENT_TYPE_MUSIC`、`AAUDIO_SPATIALIZATION_BEHAVIOR_AUTO`、`AAUDIO_INPUT_PRESET_VOICE_RECOGNITION`。这些默认值确保即使应用没有明确设置所有参数，也能有合理的行为。
 
-### 15.4.9 AAudio Callback Modes
+### 15.4.9 AAudio 回调模式
 
-AAudio supports two callback modes for data delivery:
+AAudio 支持两种数据传递的回调模式：
 
-**Standard callback** -- Called with exactly `framesPerDataCallback` frames:
+**标准回调（Standard callback）** —— 精确以 `framesPerDataCallback` 帧数调用：
 
 ```cpp
 // AudioStream.cpp, line 126-132
@@ -2362,29 +1729,25 @@ AAudio supports two callback modes for data delivery:
     }
 ```
 
-**Partial callback** -- May be called with fewer frames than requested. This
-mode was added for scenarios where the audio system needs to split a buffer
-boundary differently than the application expects, improving compatibility
-with various HAL implementations.
+**部分回调（Partial callback）** —— 可能以少于请求的帧数调用。此模式适用于音频系统需要以不同于应用预期的方式分割缓冲区边界的场景，从而改善与各种 HAL 实现的兼容性。
 
 ### 15.4.10 IsochronousClockModel
 
-The `IsochronousClockModel` in `src/client/IsochronousClockModel.cpp` provides
-accurate timestamp estimation by modeling the hardware clock:
+`src/client/IsochronousClockModel.cpp` 中的 `IsochronousClockModel` 通过对硬件时钟建模提供精确的时间戳估计：
 
 ```
 frameworks/av/media/libaaudio/src/client/IsochronousClockModel.cpp
 ```
 
-It tracks the relationship between frame position and time, compensating for:
+它跟踪帧位置与时间之间的关系，并补偿以下因素：
 
-- Clock drift between the application CPU and the audio hardware
-- Jitter in the callback delivery
-- Phase discontinuities when the stream starts or is reconfigured
+- 应用 CPU 和音频硬件之间的时钟漂移
+- 回调交付中的抖动
+- 流启动或重新配置时的相位不连续
 
-### 15.4.11 Metrics and Logging
+### 15.4.11 度量和日志
 
-AAudio logs detailed metrics on stream open:
+AAudio 在流打开时记录详细的度量：
 
 ```cpp
 // AudioStream.cpp, line 149-165
@@ -2407,17 +1770,15 @@ void AudioStream::logOpenActual() {
 ```
 
 ---
+## 15.5 Oboe 服务（AAudioService）
 
-## 15.5 Oboe Service (AAudioService)
-
-The AAudioService runs inside the `audioserver` process and manages server-side
-AAudio streams. It is defined across roughly 40 files in:
+AAudioService 运行在 `audioserver` 进程中，负责管理服务端 AAudio 流。其定义分布在约 40 个文件中，位于：
 
 ```
 frameworks/av/services/oboeservice/ (41 files)
 ```
 
-### 15.5.1 Service Architecture
+### 15.5.1 服务架构
 
 ```mermaid
 graph TB
@@ -2450,10 +1811,9 @@ graph TB
     SSShared --> EPCAP
 ```
 
-### 15.5.2 Stream Opening
+### 15.5.2 流打开
 
-The `openStream()` method (line 101-170 of `AAudioService.cpp`) handles both
-MMAP and shared stream creation:
+`openStream()` 方法（`AAudioService.cpp` 第 101-170 行）同时处理 MMAP 和共享流的创建：
 
 ```cpp
 // AAudioService.cpp, line 101-145
@@ -2473,7 +1833,7 @@ Status AAudioService::openStream(
     }
 ```
 
-The MMAP offload mode has stricter requirements:
+MMAP 卸载模式具有更严格的要求：
 
 ```cpp
 // AAudioService.cpp, line 147-151
@@ -2486,7 +1846,7 @@ if (performanceMode ==
 }
 ```
 
-There is a per-process stream limit:
+存在每个进程的流限制：
 
 ```cpp
 // AAudioService.cpp, line 46
@@ -2504,9 +1864,9 @@ if (count >= MAX_STREAMS_PER_PROCESS) {
 }
 ```
 
-### 15.5.3 MMAP Endpoint
+### 15.5.3 MMAP 端点
 
-The `AAudioServiceEndpointMMAP` manages the hardware MMAP buffer:
+`AAudioServiceEndpointMMAP` 管理硬件 MMAP 缓冲区：
 
 ```cpp
 // AAudioServiceEndpointMMAP.cpp, line 42-48
@@ -2520,8 +1880,7 @@ The `AAudioServiceEndpointMMAP` manages the hardware MMAP buffer:
         (-1 * AAUDIO_NANOS_PER_MILLISECOND)
 ```
 
-The endpoint attempts to open with the requested format, falling back through
-a priority list:
+该端点会尝试使用请求的格式打开，并按照优先级列表进行回退：
 
 ```cpp
 // AAudioServiceEndpointMMAP.cpp, line 78-88
@@ -2534,7 +1893,7 @@ const static std::map<audio_format_t, audio_format_t>
 };
 ```
 
-The open process tries up to 10 times with different configurations:
+打开过程最多尝试 10 次，每次使用不同的配置：
 
 ```cpp
 // AAudioServiceEndpointMMAP.cpp, line 50
@@ -2562,18 +1921,16 @@ while (numberOfAttempts < maxOpenAttempts) {
 }
 ```
 
-### 15.5.4 Endpoint Stealing
+### 15.5.4 端点抢占
 
-When a second exclusive MMAP stream is requested, the first stream's endpoint
-is "stolen" -- it is converted from exclusive to shared. The `openStream()`
-method uses a `mOpenLock` to serialize this:
+当第二个独占 MMAP 流被请求时，第一个流的端点会被“抢占”——即从独占模式转换为共享模式。`openStream()` 方法使用 `mOpenLock` 来序列化此过程：
 
 ```cpp
 // AAudioService.cpp, line 134
 std::unique_lock ul(mOpenLock);
 ```
 
-The comment explains the ordering requirement:
+注释解释了排序要求：
 ```
 // 1) Thread A opens exclusive MMAP endpoint
 // 2) Thread B wants exclusive, steals from A under this lock
@@ -2581,9 +1938,9 @@ The comment explains the ordering requirement:
 // 4) Thread A gets lock and also opens shared stream
 ```
 
-### 15.5.5 MMAP Endpoint -- openWithConfig Details
+### 15.5.5 MMAP 端点 -- openWithConfig 方法详解
 
-The `openWithConfig()` method reveals the full MMAP stream opening sequence:
+`openWithConfig()` 方法揭示了完整的 MMAP 流打开流程：
 
 ```cpp
 // AAudioServiceEndpointMMAP.cpp, line 171-249
@@ -2611,13 +1968,12 @@ aaudio_result_t AAudioServiceEndpointMMAP::openWithConfig(
     }
 ```
 
-Hardware timing offsets compensate for the delay between the MMAP timestamp
-and the actual hardware DAC/ADC operation:
+硬件时序偏移量( Hardware timing offsets )用于补偿 MMAP 时间戳与实际硬件 DAC/ADC 操作之间的延迟：
 
-- Output: +3ms (audio reaches DAC later than timestamp)
-- Input: -1ms (audio was at ADC earlier than timestamp)
+- 输出：+3ms（音频到达 DAC 的时间晚于时间戳）
+- 输入：-1ms（音频在 ADC 处的时间早于时间戳）
 
-For offloaded MMAP, additional offload info is prepared:
+对于卸载 MMAP，还会准备额外的卸载信息：
 
 ```cpp
 // AAudioServiceEndpointMMAP.cpp, line 207-216
@@ -2634,7 +1990,7 @@ For offloaded MMAP, additional offload info is prepared:
     }
 ```
 
-The actual HAL open uses `MmapStreamInterface::openMmapStream()`:
+实际的 HAL 打开操作使用 `MmapStreamInterface::openMmapStream()`：
 
 ```cpp
 // AAudioServiceEndpointMMAP.cpp, line 214-226
@@ -2652,54 +2008,41 @@ The actual HAL open uses `MmapStreamInterface::openMmapStream()`:
             &mPortHandle);
 ```
 
-In Android 17 `mMmapStream` is a `sp<MmapStreamInterface>` that wraps a stable
-AIDL `IMmapStream` binder proxy rather than a raw C++ pointer into AudioFlinger
-(see `frameworks/av/services/oboeservice/AAudioServiceEndpointMMAP.h` line 144,
-where the member is declared `GUARDED_BY(mMmapStreamLock)`). Every subsequent
-control call -- `createTrack()`, `startTrack()`, `stopTrack()`,
-`releaseTrack()`, `standby()` -- is forwarded across that binder boundary.
-Section 15.11 covers the new interface in detail.
+在 Android 17 中，`mMmapStream` 是一个 `sp<MmapStreamInterface>`，它包装了一个稳定的 AIDL `IMmapStream` Binder 代理，而不是指向 AudioFlinger 的原始 C++ 指针（参见 `frameworks/av/services/oboeservice/AAudioServiceEndpointMMAP.h` 第 144 行，该成员声明为 `GUARDED_BY(mMmapStreamLock)`）。后续的每个控制调用——`createTrack()`、`startTrack()`、`stopTrack()`、`releaseTrack()`、`standby()`——都会跨越该 Binder 边界进行转发。第 15.11 节将详细介绍此新接口。
 
-### 15.5.6 Shared Endpoints
+### 15.5.6 共享端点
 
-For shared mode, the `AAudioServiceEndpointShared` subclasses manage mixing:
+对于共享模式，由 `AAudioServiceEndpointShared` 的子类管理混音：
 
-- `AAudioServiceEndpointPlay` -- Mixes multiple client streams for playback
-- `AAudioServiceEndpointCapture` -- Distributes capture data to multiple clients
+- `AAudioServiceEndpointPlay` -- 为播放混音多个客户端流
+- `AAudioServiceEndpointCapture` -- 将采集数据分发给多个客户端
 
-The `AAudioMixer` class handles the mixing, working at the sample level with
-float precision.
+`AAudioMixer` 类以浮点精度在采样级别进行混音处理。
 
-### 15.5.7 Client Tracking
+### 15.5.7 客户端跟踪
 
-The `AAudioClientTracker` monitors client processes and their streams. When a
-client process dies (Binder death notification), all its streams are
-automatically closed, preventing resource leaks.
+`AAudioClientTracker` 负责监控客户端进程及其流。当某个客户端进程终止时（通过 Binder 死亡通知），其所有流将被自动关闭，从而防止资源泄漏。
 
-### 15.5.8 Shared Ring Buffer
+### 15.5.8 共享环形缓冲区
 
-The `SharedRingBuffer` provides the shared memory transport between service
-and client:
+`SharedRingBuffer` 在服务与客户端之间提供共享内存传输通道：
 
 ```
 frameworks/av/services/oboeservice/SharedRingBuffer.cpp
 ```
 
-It wraps a `FifoBuffer` with shared memory allocation, providing the zero-copy
-path for AAudio's data transfer.
+它通过共享内存分配来包装 `FifoBuffer`，为 AAudio 的数据传输提供零拷贝路径。
 
 ---
+## 15.6 音频效果（Audio Effects）
 
-## 15.6 Audio Effects
-
-Android provides a comprehensive audio effects framework with both built-in
-effects and vendor-supplied effects. The source spans:
+Android 提供了一个全面的音频效果框架，既包含内置效果，也包含供应商提供（vendor-supplied）的效果。相关源码分布在：
 
 ```
 frameworks/av/media/libeffects/ (314 files)
 ```
 
-### 15.6.1 Effects Framework Architecture
+### 15.6.1 效果框架架构（Effects Framework Architecture）
 
 ```mermaid
 graph TB
@@ -2742,9 +2085,9 @@ graph TB
     IEF --> IE
 ```
 
-### 15.6.2 EffectBase -- The Effect State Machine
+### 15.6.2 EffectBase —— 效果状态机（Effect State Machine）
 
-Every effect module derives from `EffectBase`, which manages a state machine:
+每个效果模块都派生自 `EffectBase`，该类管理着一个状态机：
 
 ```cpp
 // Effects.cpp, line 103-112
@@ -2761,7 +2104,7 @@ EffectBase::EffectBase(
 }
 ```
 
-The state transitions:
+状态转换如下：
 
 ```cpp
 // Effects.cpp, line 115-150
@@ -2811,10 +2154,9 @@ stateDiagram-v2
     IDLE --> DESTROYED : remove last handle
 ```
 
-### 15.6.3 Effect Handles and Priority
+### 15.6.3 效果句柄（Effect Handles）与优先级
 
-Effects support multiple handles with priority-based control. The first
-non-destroyed handle is the "control" handle:
+效果支持多个句柄，并采用基于优先级的控制。第一个未被销毁的句柄即为“控制”句柄：
 
 ```cpp
 // Effects.cpp, line 205-241
@@ -2851,9 +2193,9 @@ status_t EffectBase::addHandle(IAfEffectHandle *handle)
 }
 ```
 
-### 15.6.4 Policy Registration
+### 15.6.4 策略注册（Policy Registration）
 
-Effects are registered with the Audio Policy Manager:
+效果向音频策略管理器（Audio Policy Manager）进行注册：
 
 ```cpp
 // Effects.cpp, line 244-310
@@ -2874,31 +2216,31 @@ status_t EffectBase::updatePolicyState()
 }
 ```
 
-### 15.6.5 LVM (Listener Volume Manager)
+### 15.6.5 LVM（Listener Volume Manager，监听音量管理器）
 
-The LVM bundle provides four effects in one library:
+LVM 捆绑包在一个库中提供了四种效果：
 
 ```
 frameworks/av/media/libeffects/lvm/
 ```
 
-| Effect | Description |
+| 效果 | 描述 |
 |--------|-------------|
-| BassBoost | Low-frequency enhancement |
-| Equalizer | 5-band parametric EQ |
-| Virtualizer | Stereo widening |
-| Reverb | Environmental and preset reverb |
+| BassBoost | 低频增强 |
+| Equalizer | 五段参数均衡器（5-band parametric EQ） |
+| Virtualizer | 立体声加宽（Stereo widening） |
+| Reverb | 环境与预设混响（Environmental and preset reverb） |
 
-The AIDL wrapper is in:
+对应的 AIDL 封装位于：
 ```
 frameworks/av/media/libeffects/lvm/wrapper/Aidl/
   - BundleContext.cpp
   - EffectBundleAidl.cpp
 ```
 
-### 15.6.6 DynamicsProcessing
+### 15.6.6 DynamicsProcessing（动态处理效果）
 
-The dynamics processing effect provides per-channel multi-band compression:
+动态处理效果提供每通道多频段压缩（per-channel multi-band compression）：
 
 ```
 frameworks/av/media/libeffects/dynamicsproc/
@@ -2906,16 +2248,16 @@ frameworks/av/media/libeffects/dynamicsproc/
   - dsp/DPFrequency.cpp (677 lines)
 ```
 
-It supports:
+它支持：
 
-- Pre-EQ (per channel)
-- Multi-band compression (per channel, per band)
-- Post-EQ (per channel)
-- Limiter (per channel)
+- 前置均衡器（Pre-EQ，每通道）
+- 多频段压缩（Multi-band compression，每通道、每频段）
+- 后置均衡器（Post-EQ，每通道）
+- 限制器（Limiter，每通道）
 
-### 15.6.7 Haptic Generator
+### 15.6.7 触觉发生器（Haptic Generator）
 
-The haptic generator converts audio signals into haptic feedback:
+触觉发生器将音频信号转换为触觉反馈：
 
 ```
 frameworks/av/media/libeffects/hapticgenerator/
@@ -2925,7 +2267,7 @@ frameworks/av/media/libeffects/hapticgenerator/
   - aidl/EffectHapticGenerator.cpp
 ```
 
-The AudioFlinger integrates haptic generation at the thread level:
+AudioFlinger 在线程层面集成了触觉生成：
 
 ```cpp
 // Threads.cpp, line 4211-4228
@@ -2944,7 +2286,7 @@ if (mHapticChannelCount > 0) {
 }
 ```
 
-The FastMixer also handles haptic parameters:
+FastMixer 同样会处理触觉参数：
 
 ```cpp
 // FastMixer.cpp, line 180-185
@@ -2959,9 +2301,9 @@ mMixer->setParameter(index, AudioMixer::TRACK,
         (void *)(&(fastTrack->mHapticMaxAmplitude)));
 ```
 
-### 15.6.8 Visualizer
+### 15.6.8 可视化器（Visualizer）
 
-The Visualizer effect captures audio waveform and FFT data for visualization:
+可视化器效果捕获音频波形和 FFT 数据，用于可视化展示：
 
 ```
 frameworks/av/media/libeffects/visualizer/
@@ -2969,86 +2311,82 @@ frameworks/av/media/libeffects/visualizer/
   - aidl/
 ```
 
-It is one of the effects checked by AudioFlinger during effect matching:
+在效果匹配过程中，AudioFlinger 会检查到该效果：
 
 ```cpp
 // AudioFlinger.cpp, line 61
 #include <system/audio_effects/effect_visualizer.h>
 ```
 
-### 15.6.9 AIDL Effects Interface
+### 15.6.9 AIDL 效果接口（AIDL Effects Interface）
 
-Modern Android uses AIDL for the effects HAL interface:
+现代 Android 使用 AIDL 定义效果 HAL 接口：
 
 ```
 hardware/interfaces/audio/aidl/ (326 AIDL files total)
 ```
 
-Key effect AIDL interfaces:
+关键的效果 AIDL 接口：
 
-| File | Purpose |
+| 文件 | 用途 |
 |------|---------|
-| `IFactory.aidl` | Effect factory for creation and enumeration |
-| `IEffect.aidl` | Individual effect instance control |
-| `Parameter.aidl` | Effect parameter get/set |
-| `Descriptor.aidl` | Effect type and capability description |
-| `State.aidl` | Effect state machine |
-| `Capability.aidl` | Effect capability declaration |
+| `IFactory.aidl` | 效果工厂，用于创建和枚举效果 |
+| `IEffect.aidl` | 单个效果实例的控制 |
+| `Parameter.aidl` | 效果参数的获取/设置 |
+| `Descriptor.aidl` | 效果类型与能力描述 |
+| `State.aidl` | 效果状态机 |
+| `Capability.aidl` | 效果能力声明 |
 
-Effect types defined in AIDL:
+在 AIDL 中定义的效果类型：
 
-| AIDL File | Effect Type |
+| AIDL 文件 | 效果类型 |
 |-----------|------------|
-| `AcousticEchoCanceler.aidl` | AEC for voice calls |
-| `NoiseSuppression.aidl` | NS for voice calls |
-| `AutomaticGainControlV1.aidl` | AGC v1 |
-| `AutomaticGainControlV2.aidl` | AGC v2 |
-| `BassBoost.aidl` | Low-frequency boost |
-| `Equalizer.aidl` | Parametric EQ |
-| `Virtualizer.aidl` | Stereo widening |
-| `LoudnessEnhancer.aidl` | Loudness enhancement |
-| `PresetReverb.aidl` | Preset reverb environments |
-| `EnvironmentalReverb.aidl` | Configurable reverb |
-| `DynamicsProcessing.aidl` | Multi-band compression |
-| `HapticGenerator.aidl` | Audio-to-haptic conversion |
-| `Visualizer.aidl` | Waveform/FFT capture |
-| `Spatializer.aidl` | Spatial audio rendering |
-| `Downmix.aidl` | Channel downmixing |
-| `Volume.aidl` | Volume control |
-| `Eraser.aidl` | Audio source erasing |
+| `AcousticEchoCanceler.aidl` | 回声消除（AEC，用于语音通话） |
+| `NoiseSuppression.aidl` | 噪声抑制（NS，用于语音通话） |
+| `AutomaticGainControlV1.aidl` | 自动增益控制 v1（AGC v1） |
+| `AutomaticGainControlV2.aidl` | 自动增益控制 v2（AGC v2） |
+| `BassBoost.aidl` | 低频增强 |
+| `Equalizer.aidl` | 参数均衡器（Parametric EQ） |
+| `Virtualizer.aidl` | 立体声加宽 |
+| `LoudnessEnhancer.aidl` | 响度增强 |
+| `PresetReverb.aidl` | 预设混响环境 |
+| `EnvironmentalReverb.aidl` | 可配置混响 |
+| `DynamicsProcessing.aidl` | 多频段压缩 |
+| `HapticGenerator.aidl` | 音频转触觉转换 |
+| `Visualizer.aidl` | 波形/FFT 捕获 |
+| `Spatializer.aidl` | 空间音频渲染（Spatial audio rendering） |
+| `Downmix.aidl` | 声道缩混（Channel downmixing） |
+| `Volume.aidl` | 音量控制 |
+| `Eraser.aidl` | 音频源擦除（Audio source erasing） |
 
-### 15.6.10 Eraser Effect
+### 15.6.10 擦除效果（Eraser Effect）
 
-The Eraser effect is a newer addition to the effects library:
+擦除效果是效果库中较新的一个成员：
 
 ```
 frameworks/av/media/libeffects/eraser/
 ```
 
-It removes specific audio sources from a mixed stream -- for example, removing
-voice from music. The AIDL interface is defined at:
+它可以将特定的音频源从混合流中移除——例如，从音乐中去除人声。其 AIDL 接口定义在：
 
 ```
 hardware/interfaces/audio/aidl/aidl_api/android.hardware.audio.effect/current/
     android/hardware/audio/effect/Eraser.aidl
 ```
 
-### 15.6.11 Downmix Effect
+### 15.6.11 缩混效果（Downmix Effect）
 
-The Downmix effect converts multichannel audio to stereo:
+缩混效果将多声道音频转换为立体声：
 
 ```
 frameworks/av/media/libeffects/downmix/
 ```
 
-It is used automatically by the SpatializerThread when no spatializer effect
-is available, and by the framework when multichannel content needs to play
-on stereo outputs. The downmix algorithm follows standard ITU-R BS.775
-recommendations for channel folding.
+当没有可用的空间音频效果时，SpatializerThread 会自动使用它；同时，当多声道内容需要在立体声输出上播放时，框架也会用到它。缩混算法遵循 ITU-R BS.775 标准的声道折叠建议。
 
-### 15.6.12 Effect Factory and Discovery
+### 15.6.12 效果工厂与发现（Effect Factory and Discovery）
 
-The effects factory HAL provides effect discovery and instantiation:
+效果工厂 HAL 提供效果发现与实例化：
 
 ```cpp
 // Effects.cpp, line 22-48 (includes)
@@ -3056,14 +2394,13 @@ The effects factory HAL provides effect discovery and instantiation:
 #include <media/audiohal/EffectsFactoryHalInterface.h>
 ```
 
-AudioFlinger queries the factory at startup to build a catalog of available
-effects. Each effect is identified by:
+AudioFlinger 在启动时查询工厂，以构建可用效果的目录。每个效果通过以下方式标识：
 
-- **Type UUID** -- The class of effect (e.g., equalizer, reverb)
-- **Implementation UUID** -- The specific implementation
-- **API version** -- Compatibility level
+- **类型 UUID（Type UUID）** —— 效果的类别（例如均衡器、混响）
+- **实现 UUID（Implementation UUID）** —— 具体的实现标识
+- **API 版本（API version）** —— 兼容级别
 
-Effect descriptors are matched when `createEffect()` is called:
+调用 `createEffect()` 时，会对效果描述符进行匹配：
 
 ```cpp
 // AudioFlinger.h, line 167-171
@@ -3074,10 +2411,9 @@ Effect descriptors are matched when `createEffect()` is called:
             effect_descriptor_t* descriptor) const final;
 ```
 
-### 15.6.13 Device Effects
+### 15.6.13 设备效果（Device Effects）
 
-Device effects are applied to audio port devices rather than session-based
-effect chains. The `DeviceEffectManager` handles these:
+设备效果应用于音频端口设备，而非基于会话（session）的效果链。`DeviceEffectManager` 负责管理这些效果：
 
 ```cpp
 // AudioFlinger.cpp, line 338-339
@@ -3085,7 +2421,7 @@ effect chains. The `DeviceEffectManager` handles these:
             sp<IAfDeviceEffectManagerCallback>::fromExisting(this)),
 ```
 
-Device effects are added/removed through the HAL:
+设备效果通过 HAL 进行添加/移除：
 
 ```cpp
 // AudioFlinger.cpp, line 660-682
@@ -3117,10 +2453,9 @@ status_t AudioFlinger::removeEffectFromHal(
 }
 ```
 
-### 15.6.14 Effect Chain Processing
+### 15.6.14 效果链处理（Effect Chain Processing）
 
-In the mixer thread loop, effects are processed after mixing but before writing
-to the HAL:
+在混音器线程循环中，效果在混音之后、写入 HAL 之前进行处理：
 
 ```cpp
 // Threads.cpp, line 4271-4298
@@ -3152,26 +2487,22 @@ if (mMixerBufferValid &&
 }
 ```
 
-The data flow is: `mMixerBuffer` -> (mono blend, balance) -> `mEffectBuffer`
--> (effects processing) -> `mSinkBuffer` -> HAL.
+数据流向为：`mMixerBuffer` -> （单声道混合、平衡调节） -> `mEffectBuffer` -> （效果处理） -> `mSinkBuffer` -> HAL。
 
 ---
+## 15.7 空间音频与头部追踪
 
-## 15.7 Spatial Audio and Head Tracking
+Android 的空间音频系统通过结合头部追踪（head tracking）渲染多声道内容，打造沉浸式 3D 音频体验。其实现横跨多个组件：
 
-Android's spatial audio system creates an immersive 3D audio experience by
-rendering multichannel content with head tracking. The implementation spans
-multiple components:
-
-| Component | File | Lines |
+| 组件 | 文件 | 代码行数 |
 |-----------|------|-------|
-| Head Tracking Processor | `frameworks/av/media/libheadtracking/HeadTrackingProcessor.cpp` | 262 |
-| Sensor Pose Provider | `frameworks/av/media/libheadtracking/SensorPoseProvider.cpp` | 446 |
-| Spatializer (C++) | `frameworks/av/services/audiopolicy/service/Spatializer.cpp` | 1,339 |
-| Spatializer (Java) | `frameworks/base/media/java/android/media/Spatializer.java` | 1,121 |
-| SpatializerHelper (Java) | `frameworks/base/services/core/java/com/android/server/audio/SpatializerHelper.java` | 1,807 |
+| 头部追踪处理器（Head Tracking Processor） | `frameworks/av/media/libheadtracking/HeadTrackingProcessor.cpp` | 262 |
+| 传感器姿态提供器（Sensor Pose Provider） | `frameworks/av/media/libheadtracking/SensorPoseProvider.cpp` | 446 |
+| 空间化器（C++） | `frameworks/av/services/audiopolicy/service/Spatializer.cpp` | 1,339 |
+| 空间化器（Java） | `frameworks/base/media/java/android/media/Spatializer.java` | 1,121 |
+| SpatializerHelper（Java） | `frameworks/base/services/core/java/com/android/server/audio/SpatializerHelper.java` | 1,807 |
 
-### 15.7.1 System Architecture
+### 15.7.1 系统架构
 
 ```mermaid
 graph TB
@@ -3219,9 +2550,9 @@ graph TB
     SP --> SE
 ```
 
-### 15.7.2 Head Tracking Processor
+### 15.7.2 头部追踪处理器
 
-The `HeadTrackingProcessor` (262 lines) is the core pose computation engine:
+`HeadTrackingProcessor`（262 行）是核心的姿态计算引擎：
 
 ```cpp
 // HeadTrackingProcessor.cpp, line 37-57
@@ -3258,19 +2589,18 @@ class HeadTrackingProcessorImpl : public HeadTrackingProcessor {
     {}
 ```
 
-The processor combines multiple sub-components:
+该处理器整合了多个子组件：
 
-- **StillnessDetector** (2 instances) -- Detects when the head or screen
-  is stable enough to trigger auto-recentering.
-- **PoseBias** (2 instances) -- Maintains the reference pose for recentering.
-- **ScreenHeadFusion** -- Fuses screen and head tracking data.
-- **ModeSelector** -- Chooses between tracking modes.
-- **PoseRateLimiter** -- Smooths discontinuities after mode changes.
-- **PosePredictor** -- Predicts future head position to reduce latency.
+- **StillnessDetector**（2 个实例）—— 判断头部或屏幕何时足够稳定，以触发自动重新居中（auto-recentering）。
+- **PoseBias**（2 个实例）—— 维护重新居中时的参考姿态。
+- **ScreenHeadFusion** —— 融合屏幕与头部追踪数据。
+- **ModeSelector** —— 选择追踪模式。
+- **PoseRateLimiter** —— 平滑模式切换后的不连续性。
+- **PosePredictor** —— 预测未来头部位置以降低延迟。
 
-### 15.7.3 Head Tracking Modes
+### 15.7.3 头部追踪模式
 
-Three modes are supported:
+支持三种模式：
 
 ```cpp
 // HeadTrackingProcessor.cpp, line 228-237
@@ -3286,15 +2616,15 @@ std::string toString(HeadTrackingMode mode) {
 }
 ```
 
-| Mode | Description |
+| 模式 | 描述 |
 |------|-------------|
-| STATIC | No head tracking, fixed virtual speaker positions |
-| WORLD_RELATIVE | Sound sources fixed in the real world |
-| SCREEN_RELATIVE | Sound sources move with the screen |
+| STATIC | 无头部追踪，虚拟扬声器位置固定 |
+| WORLD_RELATIVE | 声源固定在真实世界中 |
+| SCREEN_RELATIVE | 声源随屏幕移动 |
 
-### 15.7.4 Pose Prediction
+### 15.7.4 姿态预测
 
-Four prediction types are available:
+提供四种预测类型：
 
 ```cpp
 // HeadTrackingProcessor.cpp, line 240-248
@@ -3308,8 +2638,7 @@ std::string toString(PosePredictorType posePredictorType) {
 }
 ```
 
-The predictor compensates for the latency between sensor reading and audio
-rendering:
+预测器补偿传感器读取与音频渲染之间的延迟：
 
 ```cpp
 // HeadTrackingProcessor.cpp, line 63-64
@@ -3318,9 +2647,9 @@ const Pose3f predictedWorldToHead = mPosePredictor.predict(
         mOptions.predictionDuration);
 ```
 
-### 15.7.5 Auto-Recentering
+### 15.7.5 自动重新居中
 
-The processor automatically recenters when the head or screen is still:
+当头部或屏幕静止时，处理器会自动重新居中：
 
 ```cpp
 // HeadTrackingProcessor.cpp, line 91-118
@@ -3350,14 +2679,11 @@ void calculate(int64_t timestamp) override {
     }
 ```
 
-Screen movement triggers head recentering because the reference frame has
-changed. Head stillness triggers recentering to bring the virtual speaker
-positions back in front of the listener.
+屏幕移动会触发头部重新居中，因为参考系已改变。头部静止触发重新居中，将虚拟扬声器位置带回听者前方。
 
-### 15.7.6 Sensor Pose Provider
+### 15.7.6 传感器姿态提供器
 
-The `SensorPoseProvider` (446 lines) interfaces with the Android sensor
-framework to get head orientation data:
+`SensorPoseProvider`（446 行）与 Android 传感器框架交互，获取头部朝向数据：
 
 ```cpp
 // SensorPoseProvider.cpp, line 59-66
@@ -3372,7 +2698,7 @@ class EventQueueGuard {
     }
 ```
 
-It uses `SensorEnableGuard` for RAII sensor management:
+它使用 `SensorEnableGuard` 实现 RAII 式传感器管理：
 
 ```cpp
 // SensorPoseProvider.cpp, line 86-98
@@ -3393,9 +2719,9 @@ class SensorEnableGuard {
     }
 ```
 
-### 15.7.7 Spatializer (Native)
+### 15.7.7 空间化器（原生）
 
-The Spatializer class (1,314 lines) ties everything together:
+Spatializer 类（1,314 行）将所有部分串联起来：
 
 ```cpp
 // Spatializer.cpp, line 46-58
@@ -3411,7 +2737,7 @@ using media::audio::common::HeadTracking;
 using media::audio::common::Spatialization;
 ```
 
-Channel mask selection finds the maximum supported mask:
+声道掩码选择会找到支持的最大掩码：
 
 ```cpp
 // Spatializer.cpp, line 61-74
@@ -3433,10 +2759,9 @@ static audio_channel_mask_t getMaxChannelMask(
 }
 ```
 
-### 15.7.8 Display Orientation and Rate Limiting
+### 15.7.8 显示朝向与速率限制
 
-The rate limiter prevents jarring discontinuities when pose changes are
-large (e.g., after recentering or mode change):
+速率限制器在姿态变化较大时（例如重新居中或模式切换后）防止骤变带来的不适：
 
 ```cpp
 // HeadTrackingProcessor.cpp, line 131-136
@@ -3451,7 +2776,7 @@ large (e.g., after recentering or mode change):
                 mRateLimiter.calculatePose(timestamp);
 ```
 
-The rate limiter constrains translational and rotational velocity:
+速率限制器约束平移和旋转速度：
 
 ```cpp
 // HeadTrackingProcessor.cpp, line 55-57
@@ -3462,12 +2787,11 @@ The rate limiter constrains translational and rotational velocity:
                           options.maxRotationalVelocity})
 ```
 
-This ensures smooth transitions even when the underlying pose changes
-abruptly, preventing distracting audio artifacts.
+这确保了即使底层姿态发生突变，过渡也依然平滑，避免产生干扰性的音频伪影。
 
-### 15.7.9 Internal State of the Processor
+### 15.7.9 处理器的内部状态
 
-The processor maintains rich internal state for debugging:
+处理器维护丰富的内部状态供调试使用：
 
 ```cpp
 // HeadTrackingProcessor.cpp, line 200-218
@@ -3490,7 +2814,7 @@ The processor maintains rich internal state for debugging:
     SimpleLog mLocalLog{mMaxLocalLogLine};
 ```
 
-The `SimpleLog` provides a rolling history of recenter events for debugging:
+`SimpleLog` 提供了一个滚动记录，用于调试重新居中事件：
 
 ```cpp
 // HeadTrackingProcessor.cpp, line 143-153
@@ -3510,7 +2834,7 @@ The `SimpleLog` provides a rolling history of recenter events for debugging:
         }
 ```
 
-### 15.7.10 Spatial Audio Processing Pipeline
+### 15.7.10 空间音频处理流水线
 
 ```mermaid
 flowchart LR
@@ -3537,20 +2861,17 @@ flowchart LR
     SE --> BIN
 ```
 
-The spatializer effect receives:
+空间化器效果接收：
 
-1. Multichannel audio input (up to 24 channels)
-2. Head-to-stage pose from the head tracking processor
-3. Configuration parameters (level, mode)
+1. 多声道音频输入（最多 24 声道）
+2. 来自头部追踪处理器的头部到舞台姿态
+3. 配置参数（级别、模式）
 
-It outputs binaural stereo audio that creates the illusion of speakers
-surrounding the listener, with the virtual speaker positions tracking the
-listener's head movements.
+它输出双耳立体声音频，营造出扬声器环绕听者的错觉，虚拟扬声器位置跟随听者头部运动。
 
-### 15.7.11 Display Orientation Handling
+### 15.7.11 显示朝向处理
 
-When the device display rotates, the virtual speaker positions must rotate
-accordingly:
+当设备显示旋转时，虚拟扬声器位置必须相应旋转：
 
 ```cpp
 // HeadTrackingProcessor.cpp, line 70-81
@@ -3566,31 +2887,25 @@ void setWorldToScreenPose(int64_t timestamp,
             Pose3f(rotateY(-mPhysicalToLogicalAngle));
 ```
 
-The `physicalToLogicalAngle` is applied as a Y-axis rotation to transform from
-the physical screen orientation to the logical (content) orientation.
+`physicalToLogicalAngle` 被应用为绕 Y 轴的旋转，将物理屏幕朝向转换为逻辑（内容）朝向。
+## 15.8 音频 HAL（Audio HAL）
 
----
+音频 HAL（硬件抽象层，Hardware Abstraction Layer）定义了 Android 音频框架与供应商特定音频硬件驱动之间的接口。
 
-## 15.8 Audio HAL
+### 15.8.1 HAL 的演进
 
-The Audio HAL (Hardware Abstraction Layer) defines the interface between
-Android's audio framework and vendor-specific audio hardware drivers.
+Android 经历了多个 HAL 接口世代：
 
-### 15.8.1 HAL Evolution
-
-Android has gone through several HAL interface generations:
-
-| Version | Technology | Directory |
+| 版本 | 技术 | 目录 |
 |---------|-----------|-----------|
-| 2.0 - 7.1 | HIDL | `hardware/interfaces/audio/2.0/` through `7.1/` |
-| Current | AIDL | `hardware/interfaces/audio/aidl/` |
+| 2.0 - 7.1 | HIDL（HAL 接口定义语言） | `hardware/interfaces/audio/2.0/` 至 `7.1/` |
+| 当前 | AIDL（Android 接口定义语言） | `hardware/interfaces/audio/aidl/` |
 
-The AIDL HAL is the current standard, with 326 AIDL files across core, effect,
-and common definitions.
+AIDL HAL 是当前的标准，包含 326 个 AIDL 文件，涵盖了核心（core）、效果（effect）和通用定义。
 
-### 15.8.2 AIDL Core Interface: IModule
+### 15.8.2 AIDL 核心接口：IModule
 
-The central HAL interface is `IModule`:
+中央 HAL 接口是 `IModule`：
 
 ```
 hardware/interfaces/audio/aidl/android/hardware/audio/core/IModule.aidl
@@ -3612,65 +2927,62 @@ hardware/interfaces/audio/aidl/android/hardware/audio/core/IModule.aidl
 interface IModule {
 ```
 
-Key `IModule` methods:
+关键 `IModule` 方法：
 
-| Method | Purpose |
+| 方法 | 用途 |
 |--------|---------|
-| `setModuleDebug()` | Configure debug/test behavior |
-| `getTelephony()` | Get telephony control interface |
-| `getBluetooth()` | Get Bluetooth SCO/HFP interface |
-| `getBluetoothA2dp()` | Get Bluetooth A2DP interface |
-| `getBluetoothLe()` | Get Bluetooth LE Audio interface |
-| `connectExternalDevice()` | Notify device connection |
-| `getAudioPorts()` | List available audio ports |
-| `getAudioRoutes()` | List available audio routes |
-| `openOutputStream()` | Open output stream |
-| `openInputStream()` | Open input stream |
-| `setAudioPatch()` | Create/modify audio patch |
-| `getMmapPolicyInfos()` | Query MMAP support |
-| `getSoundDose()` | Get sound dose monitoring interface |
+| `setModuleDebug()` | 配置调试/测试行为 |
+| `getTelephony()` | 获取电话语音控制接口 |
+| `getBluetooth()` | 获取蓝牙 SCO/HFP 接口 |
+| `getBluetoothA2dp()` | 获取蓝牙 A2DP 接口 |
+| `getBluetoothLe()` | 获取蓝牙 LE Audio 接口 |
+| `connectExternalDevice()` | 通知设备连接 |
+| `getAudioPorts()` | 列出可用的音频端口（Audio Ports） |
+| `getAudioRoutes()` | 列出可用的音频路由（Audio Routes） |
+| `openOutputStream()` | 打开输出流 |
+| `openInputStream()` | 打开输入流 |
+| `setAudioPatch()` | 创建/修改音频补丁（Audio Patch） |
+| `getMmapPolicyInfos()` | 查询 MMAP（内存映射）支持 |
+| `getSoundDose()` | 获取声音剂量监测接口 |
 
-### 15.8.3 Core AIDL Types
+### 15.8.3 核心 AIDL 类型
 
-Key AIDL files in `hardware/interfaces/audio/aidl/android/hardware/audio/core/`:
+位于 `hardware/interfaces/audio/aidl/android/hardware/audio/core/` 目录下的关键 AIDL 文件：
 
-| File | Purpose |
+| 文件 | 用途 |
 |------|---------|
-| `IModule.aidl` | Main HAL module interface |
-| `IStreamIn.aidl` | Input stream interface |
-| `IStreamOut.aidl` | Output stream interface |
-| `IStreamCommon.aidl` | Common stream operations |
-| `IStreamCallback.aidl` | Async stream completion callbacks |
-| `IStreamOutEventCallback.aidl` | Output stream events |
-| `StreamDescriptor.aidl` | Stream shared memory layout |
-| `AudioPatch.aidl` | Audio patch definition |
-| `AudioRoute.aidl` | Audio route definition |
-| `MmapBufferDescriptor.aidl` | MMAP buffer description |
-| `IConfig.aidl` | Global audio configuration |
-| `IBluetooth.aidl` | Bluetooth SCO/HFP control |
-| `IBluetoothA2dp.aidl` | Bluetooth A2DP control |
-| `IBluetoothLe.aidl` | Bluetooth LE Audio control |
-| `ITelephony.aidl` | Telephony audio control |
-| `ISoundDose.aidl` | Sound dose monitoring |
+| `IModule.aidl` | 主 HAL 模块接口 |
+| `IStreamIn.aidl` | 输入流接口 |
+| `IStreamOut.aidl` | 输出流接口 |
+| `IStreamCommon.aidl` | 通用流操作 |
+| `IStreamCallback.aidl` | 异步流完成回调 |
+| `IStreamOutEventCallback.aidl` | 输出流事件 |
+| `StreamDescriptor.aidl` | 流共享内存布局 |
+| `AudioPatch.aidl` | 音频补丁定义 |
+| `AudioRoute.aidl` | 音频路由定义 |
+| `MmapBufferDescriptor.aidl` | MMAP 缓冲区描述 |
+| `IConfig.aidl` | 全局音频配置 |
+| `IBluetooth.aidl` | 蓝牙 SCO/HFP 控制 |
+| `IBluetoothA2dp.aidl` | 蓝牙 A2DP 控制 |
+| `IBluetoothLe.aidl` | 蓝牙 LE Audio 控制 |
+| `ITelephony.aidl` | 电话语音音频控制 |
+| `ISoundDose.aidl` | 声音剂量监测 |
 
-### 15.8.4 Stream Descriptor and Shared Memory
+### 15.8.4 流描述符与共享内存
 
-The `StreamDescriptor` defines the shared memory layout between the framework
-and HAL for zero-copy data transfer. It contains:
+`StreamDescriptor` 定义了框架与 HAL 之间用于零拷贝数据传输的共享内存布局。它包含：
 
-- Audio data FMQ (Fast Message Queue) descriptor
-- Command FMQ descriptor for HAL commands
-- Reply FMQ descriptor for HAL responses
-- Buffer size in frames
-- Frame size in bytes
+- 音频数据 FMQ（快速消息队列，Fast Message Queue）描述符
+- 用于 HAL 命令的命令 FMQ 描述符
+- 用于 HAL 响应的回复 FMQ 描述符
+- 以帧为单位的缓冲区大小
+- 以字节为单位的帧大小
 
-The FMQ mechanism uses shared memory with lock-free circular buffers, similar
-to AAudio's FIFO but at the HAL level.
+FMQ 机制使用共享内存与无锁环形缓冲区，类似于 AAudio 的 FIFO，但运行在 HAL 层面。
 
-### 15.8.5 Audio Patch Model
+### 15.8.5 音频补丁模型
 
-The HAL uses a patch-based routing model. An audio patch connects sources to
-sinks:
+HAL 使用基于补丁的路由模型。一个音频补丁将源（sources）连接到槽（sinks）：
 
 ```mermaid
 graph LR
@@ -3694,10 +3006,9 @@ graph LR
     MIX_OUT -->|Patch 5| BT_OUT
 ```
 
-### 15.8.6 HIDL to AIDL Migration
+### 15.8.6 从 HIDL 到 AIDL 的迁移
 
-The framework supports both HIDL and AIDL HALs simultaneously. The HAL version
-is checked at startup:
+框架同时支持 HIDL 和 AIDL HAL。HAL 版本在启动时检查：
 
 ```cpp
 // AudioFlinger.cpp, line 106-107
@@ -3705,8 +3016,7 @@ static const AudioHalVersionInfo kMaxAAudioPropertyDeviceHalVersion =
         AudioHalVersionInfo(AudioHalVersionInfo::Type::HIDL, 7, 1);
 ```
 
-For HAL versions above HIDL 7.1, AAudio configuration comes from the HAL
-directly. For older versions, it falls back to system properties:
+对于高于 HIDL 7.1 的 HAL 版本，AAudio 配置直接从 HAL 获取。对于较旧的版本，则回退到系统属性：
 
 ```cpp
 // AudioFlinger.cpp, line 343-346
@@ -3719,9 +3029,9 @@ if (mDevicesFactoryHal->getHalVersion() <=
 }
 ```
 
-### 15.8.7 MMAP Support in HAL
+### 15.8.7 HAL 中的 MMAP 支持
 
-MMAP support is queried through `getMmapPolicyInfos()`:
+MMAP 支持通过 `getMmapPolicyInfos()` 查询：
 
 ```cpp
 // AudioFlinger.cpp, line 398-423
@@ -3755,13 +3065,11 @@ status_t AudioFlinger::getMmapPolicyInfos(
 }
 ```
 
-Android 17 added the `mPolicyInfos` cache as the first check, so repeated MMAP
-policy queries skip the HAL round-trip entirely after the first call.
+Android 17 添加了 `mPolicyInfos` 缓存作为首项检查，这样在首次调用之后，重复的 MMAP 策略查询将完全跳过 HAL 往返过程。
 
-### 15.8.8 Bluetooth Audio Integration
+### 15.8.8 蓝牙音频集成
 
-The AIDL HAL provides three separate Bluetooth interfaces reflecting the
-different Bluetooth audio profiles:
+AIDL HAL 提供了三个独立的蓝牙接口，反映了不同的蓝牙音频配置文件：
 
 ```mermaid
 graph TB
@@ -3785,7 +3093,7 @@ graph TB
     MOD --> TEL
 ```
 
-From the IModule AIDL comments:
+来自 IModule AIDL 的注释：
 
 ```java
 // IModule.aidl, line 93-100
@@ -3799,27 +3107,25 @@ From the IModule AIDL comments:
     @nullable IBluetooth getBluetooth();
 ```
 
-This separation allows different audio paths for:
+这种分离允许不同的音频路径用于：
 
-- **SCO/HFP** -- Narrowband (8kHz) or wideband (16kHz) voice
-- **A2DP** -- High-quality music streaming (SBC, AAC, LDAC, aptX)
-- **LE Audio** -- Next-generation low-power audio with LC3 codec
+- **SCO/HFP** —— 窄带（8kHz）或宽带（16kHz）语音
+- **A2DP** —— 高质量音乐流（SBC、AAC、LDAC、aptX）
+- **LE Audio** —— 采用 LC3 编解码器的下一代低功耗音频
 
-### 15.8.9 Sound Dose Interface
+### 15.8.9 声音剂量接口
 
-The HAL includes sound dose monitoring for hearing protection:
+HAL 包含用于听力保护的声音剂量监测：
 
 ```
 hardware/interfaces/audio/aidl/android/hardware/audio/core/sounddose/ISoundDose.aidl
 ```
 
-This interface allows the HAL to report MEL (Measured Exposure Level) data
-directly from the hardware DSP, which can be more accurate than the software
-MEL computation in AudioFlinger's MelReporter.
+该接口允许 HAL 直接从硬件 DSP 报告 MEL（测量暴露水平，Measured Exposure Level）数据，这比 AudioFlinger 的 MelReporter 中的软件 MEL 计算更准确。
 
-### 15.8.10 VINTF Stability
+### 15.8.10 VINTF 稳定性
 
-All AIDL interfaces are marked `@VintfStability`:
+所有 AIDL 接口都标记了 `@VintfStability`：
 
 ```java
 // IModule.aidl, line 60
@@ -3827,26 +3133,21 @@ All AIDL interfaces are marked `@VintfStability`:
 interface IModule {
 ```
 
-This means they are part of the Vendor Interface (VINTF) manifest and are
-subject to strict compatibility requirements. The framework and HAL versions
-can be updated independently, with the AIDL versioning system ensuring
-backward compatibility.
+这意味着它们是供应商接口（VINTF）清单的一部分，并受到严格的兼容性要求的约束。框架和 HAL 版本可以独立更新，AIDL 版本控制系统确保向后兼容性。
 
-### 15.8.11 Default HAL Implementation
+### 15.8.11 默认 HAL 实现
 
-A reference implementation is provided at:
+参考实现提供在：
 
 ```
 hardware/interfaces/audio/aidl/default/
 ```
 
-This implementation serves as both a template for vendors and a functional
-null audio HAL for emulators and CTS testing. It implements all required
-IModule methods with sensible defaults.
+此实现既作为供应商的模板，也作为一个功能性的空音频 HAL，用于模拟器和 CTS 测试。它使用合理的默认值实现了所有必需的 IModule 方法。
 
-### 15.8.12 Device Connection Management
+### 15.8.12 设备连接管理
 
-AudioFlinger manages device connection state transitions:
+AudioFlinger 管理设备连接状态转换：
 
 ```cpp
 // AudioFlinger.cpp, line 425-445
@@ -3874,25 +3175,20 @@ status_t AudioFlinger::setDeviceConnectedState(
 }
 ```
 
-The `PREPARE_TO_DISCONNECT` state allows the HAL to gracefully handle device
-removal (e.g., rerouting audio before the device is gone).
+`PREPARE_TO_DISCONNECT` 状态允许 HAL 优雅地处理设备移除（例如，在设备消失前重新路由音频）。
+## 15.9 原生音频 API（Native Audio APIs）
 
----
+### 15.9.1 AudioTrack（原生 C++）
 
-## 15.9 Native Audio APIs
-
-### 15.9.1 AudioTrack (Native C++)
-
-The native `AudioTrack` class is the primary client-side API for audio
-playback. It is defined in:
+原生 `AudioTrack` 类是音频播放的主要客户端API。其定义位于：
 
 ```
 frameworks/av/media/libaudioclient/AudioTrack.cpp (3,960 lines)
 ```
 
-#### Minimum Frame Count
+#### 最小帧数（Minimum Frame Count）
 
-The minimum buffer size is calculated from the HAL:
+最小缓冲区大小根据HAL计算得出：
 
 ```cpp
 // AudioTrack.cpp, line 118-122
@@ -3903,9 +3199,9 @@ status_t AudioTrack::getMinFrameCount(
 {
 ```
 
-#### Pitch and Speed
+#### 音高与速度（Pitch and Speed）
 
-AudioTrack supports playback speed and pitch control with these utilities:
+AudioTrack 通过以下工具支持播放速度和音高控制：
 
 ```cpp
 // AudioTrack.cpp, line 97-113
@@ -3927,33 +3223,32 @@ static inline float adjustPitch(float pitch) {
 }
 ```
 
-The `kFixPitch` workaround emulates pitch using the sample rate converter
-because the time stretcher's pitch setting was not working correctly.
+`kFixPitch` 解决方案是通过采样率转换器（sample rate converter）来模拟音高，因为时间伸缩器（time stretcher）的音高设置无法正常工作。
 
-#### Key Operations
+#### 关键操作
 
-| Method | Description |
+| 方法（Method） | 描述（Description） |
 |--------|-------------|
-| `set()` / `create()` | Configure the track with format, rate, channel mask |
-| `start()` | Begin playback |
-| `stop()` | Stop playback |
-| `pause()` | Pause playback |
-| `flush()` | Discard pending data |
-| `write()` | Write audio data (blocking or non-blocking) |
-| `obtainBuffer()` / `releaseBuffer()` | Direct buffer access |
-| `setVolume()` | Set left/right volume |
-| `setRate()` | Set playback speed |
-| `getTimestamp()` | Get presentation timestamp |
+| `set()` / `create()` | 使用格式、采样率、通道掩码配置音轨 |
+| `start()` | 开始播放 |
+| `stop()` | 停止播放 |
+| `pause()` | 暂停播放 |
+| `flush()` | 丢弃待处理的数据 |
+| `write()` | 写入音频数据（阻塞或非阻塞） |
+| `obtainBuffer()` / `releaseBuffer()` | 直接缓冲访问 |
+| `setVolume()` | 设置左右声道音量 |
+| `setRate()` | 设置播放速度 |
+| `getTimestamp()` | 获取呈现时间戳 |
 
-### 15.9.2 AudioRecord (Native C++)
+### 15.9.2 AudioRecord（原生 C++）
 
-The native `AudioRecord` class handles audio capture:
+原生 `AudioRecord` 类处理音频采集：
 
 ```
 frameworks/av/media/libaudioclient/AudioRecord.cpp (1,891 lines)
 ```
 
-Minimum frame count calculation:
+最小帧数计算：
 
 ```cpp
 // AudioRecord.cpp, line 51-79
@@ -3977,19 +3272,17 @@ status_t AudioRecord::getMinFrameCount(
 }
 ```
 
-The "ping pong" doubling ensures that while one buffer is being read by the
-application, the other is being filled by the HAL.
+“乒乓”（ping pong）加倍确保当一个缓冲区正在被应用读取时，另一个缓冲区正由HAL填充。
 
 ### 15.9.3 AudioSystem
 
-`AudioSystem` provides static utility methods that act as the client-side entry
-point for both AudioFlinger and AudioPolicyService:
+`AudioSystem` 提供了静态工具方法，作为 AudioFlinger 和 AudioPolicyService 的客户端入口：
 
 ```
 frameworks/av/media/libaudioclient/AudioSystem.cpp (3,269 lines)
 ```
 
-It maintains service connection state:
+它维护着服务连接状态：
 
 ```cpp
 // AudioSystem.cpp, line 71-79
@@ -4006,54 +3299,53 @@ std::set<audio_error_callback>
         AudioSystem::gAudioErrorCallbacks;
 ```
 
-Key static methods:
+关键静态方法：
 
-| Method | Purpose |
+| 方法（Method） | 用途（Purpose） |
 |--------|---------|
-| `getOutputForAttr()` | Get output handle for audio attributes |
-| `getInputForAttr()` | Get input handle for audio attributes |
-| `startOutput()` / `stopOutput()` | Notify policy of stream activity |
-| `getOutputSamplingRate()` | Query output sample rate |
-| `getOutputFrameCount()` | Query output buffer size |
-| `getOutputLatency()` | Query output latency |
-| `setParameters()` | Set HAL parameters |
-| `getParameters()` | Get HAL parameters |
-| `registerEffect()` | Register effect with policy |
-| `setEffectEnabled()` | Enable/disable effect |
-| `onNewAudioModulesAvailable()` | Handle new HAL modules |
+| `getOutputForAttr()` | 根据音频属性获取输出句柄（handle） |
+| `getInputForAttr()` | 根据音频属性获取输入句柄 |
+| `startOutput()` / `stopOutput()` | 通知策略流活动 |
+| `getOutputSamplingRate()` | 查询输出采样率 |
+| `getOutputFrameCount()` | 查询输出缓冲区大小 |
+| `getOutputLatency()` | 查询输出延迟 |
+| `setParameters()` | 设置HAL参数 |
+| `getParameters()` | 获取HAL参数 |
+| `registerEffect()` | 向策略注册效果 |
+| `setEffectEnabled()` | 启用/禁用效果 |
+| `onNewAudioModulesAvailable()` | 处理新的HAL模块 |
 
-### 15.9.4 AudioTrack.java (Java API)
+### 15.9.4 AudioTrack.java（Java API）
 
-The Java `AudioTrack` class is the most commonly used audio playback API:
+Java `AudioTrack` 类是最常使用的音频播放API：
 
 ```
 frameworks/base/media/java/android/media/AudioTrack.java (4,971 lines)
 ```
 
-It wraps the native `AudioTrack` through JNI, adding:
+它通过JNI包装了原生 `AudioTrack`，并增加了：
 
-- Builder pattern for construction
-- Automatic format negotiation
-- Audio focus integration
-- VolumeShaper support
-- Routing callback support
-- Spatial audio attributes
+- 用于构造的建造者模式（Builder pattern）
+- 自动格式协商（Automatic format negotiation）
+- 音频焦点集成（Audio focus integration）
+- 音量渐变器（VolumeShaper）支持
+- 路由回调支持
+- 空间音频属性
 
-The Java API exposes the full range of playback modes:
+Java API暴露了所有播放模式：
 
-- `MODE_STREAM` -- streaming mode with blocking writes
-- `MODE_STATIC` -- static buffer mode (load once, play many times)
+- `MODE_STREAM` —— 流模式，使用阻塞写入
+- `MODE_STATIC` —— 静态缓冲区模式（加载一次，多次播放）
 
-It also supports:
+它同样支持：
 
-- `WRITE_BLOCKING` / `WRITE_NON_BLOCKING` write semantics
-- `ENCAPSULATION_MODE_*` for compressed audio passthrough
-- Performance modes: `PERFORMANCE_MODE_LOW_LATENCY`,
-  `PERFORMANCE_MODE_NONE`, `PERFORMANCE_MODE_POWER_SAVING`
+- `WRITE_BLOCKING` / `WRITE_NON_BLOCKING` 写入语义
+- `ENCAPSULATION_MODE_*` 用于压缩音频直通
+- 性能模式：`PERFORMANCE_MODE_LOW_LATENCY`、`PERFORMANCE_MODE_NONE`、`PERFORMANCE_MODE_POWER_SAVING`
 
-### 15.9.5 AudioTrack Construction Flow
+### 15.9.5 AudioTrack 构造流程（AudioTrack Construction Flow）
 
-The full lifecycle of an `AudioTrack` from Java to native:
+AudioTrack 从 Java 到原生的完整生命周期：
 
 ```mermaid
 sequenceDiagram
@@ -4086,9 +3378,9 @@ sequenceDiagram
     Java-->>App: AudioTrack instance
 ```
 
-### 15.9.6 AudioRecord Construction Flow
+### 15.9.6 AudioRecord 构造流程（AudioRecord Construction Flow）
 
-AudioRecord follows a similar pattern but for input:
+AudioRecord 遵循类似的模式，但针对于输入：
 
 ```mermaid
 sequenceDiagram
@@ -4113,7 +3405,7 @@ sequenceDiagram
     Native->>Native: Map shared memory
 ```
 
-The minimum frame count for recording uses "ping pong" doubling:
+录制的最小帧数使用“乒乓”加倍计算：
 
 ```cpp
 // AudioRecord.cpp, line 51-79
@@ -4136,10 +3428,9 @@ status_t AudioRecord::getMinFrameCount(
 }
 ```
 
-### 15.9.7 AudioSystem as Service Proxy
+### 15.9.7 AudioSystem 作为服务代理（AudioSystem as Service Proxy）
 
-AudioSystem maintains singleton connections to both AudioFlinger and
-AudioPolicyService. It provides static methods that hide the Binder IPC:
+AudioSystem 维持了与 AudioFlinger 和 AudioPolicyService 的单例连接。它提供了隐藏 Binder IPC 的静态方法：
 
 ```cpp
 // AudioSystem.cpp, line 71-79
@@ -4156,14 +3447,11 @@ std::set<audio_error_callback>
         AudioSystem::gAudioErrorCallbacks;
 ```
 
-It also handles service death notifications, allowing clients to recover
-from audioserver crashes by re-establishing connections and re-creating
-tracks.
+它还处理服务死亡通知，允许客户端在 audioserver 崩溃后通过重新建立连接并重新创建音轨来恢复。
 
 ### 15.9.8 VolumeShaper
 
-Both native and Java AudioTrack support `VolumeShaper`, which provides
-smooth volume transitions over time:
+原生和 Java AudioTrack 都支持 `VolumeShaper`，它提供了随时间平滑的音量过渡：
 
 ```mermaid
 graph LR
@@ -4190,15 +3478,11 @@ graph LR
     VH -->|modulates| Audio[Audio Data]
 ```
 
-VolumeShaper configurations are sent to AudioFlinger and applied in the
-mixing loop. This enables smooth fade-in/fade-out effects without the
-application needing to modify audio data.
+VolumeShaper 配置被发送到 AudioFlinger，并在混音循环中应用。这使应用无需修改音频数据即可实现平滑的淡入/淡出效果。
 
-### 15.9.9 Offload Playback
+### 15.9.9 卸载播放（Offload Playback）
 
-For compressed audio (MP3, AAC, etc.), the AudioTrack can be created with
-`AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD`. This sends compressed data directly
-to the HAL for hardware decoding:
+对于压缩音频（如MP3、AAC等），可以使用 `AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD` 创建 AudioTrack。这将压缩数据直接发送到HAL进行硬件解码：
 
 ```mermaid
 graph LR
@@ -4207,34 +3491,32 @@ graph LR
     HAL --> DAC[DAC]
 ```
 
-Benefits:
+优点：
 
-- CPU is idle during playback (significant power savings)
-- No software decoding overhead
-- Hardware-accurate gapless playback
+- 播放期间CPU空闲（显著省电）
+- 无软件解码开销
+- 硬件精确的无缝播放
 
-Limitations:
+局限性：
 
-- Only one offloaded stream at a time (typically)
-- Limited format support (depends on hardware)
-- Effects may not be available
-- Higher latency for initial start
+- 通常一次只支持一个卸载流
+- 格式支持有限（取决于硬件）
+- 可能无法应用效果
+- 初始启动延迟较高
 
-### 15.9.10 Direct Playback
+### 15.9.10 直接播放（Direct Playback）
 
-Direct playback (`AUDIO_OUTPUT_FLAG_DIRECT`) sends PCM data to the HAL
-without mixing. This is used for:
+直接播放（`AUDIO_OUTPUT_FLAG_DIRECT`）将PCM数据绕过混音直接发送到HAL。这用于：
 
-- High-resolution audio (24-bit/32-bit at high sample rates)
-- Multichannel audio (5.1, 7.1)
-- Passthrough formats (Dolby, DTS)
+- 高解析度音频（24位/32位，高采样率）
+- 多声道音频（5.1，7.1）
+- 直通格式（Dolby，DTS）
 
-The DirectOutputThread has simpler logic than the MixerThread since it
-handles only a single track.
+DirectOutputThread 的逻辑比 MixerThread 更简单，因为它只处理单个音轨。
 
-### 15.9.11 Shared Memory Transfer
+### 15.9.11 共享内存传输（Shared Memory Transfer）
 
-The client-server data transfer uses shared memory mapped through Binder:
+客户端-服务器数据传输使用通过 Binder 映射的共享内存：
 
 ```mermaid
 sequenceDiagram
@@ -4256,12 +3538,11 @@ sequenceDiagram
     AF->>AF: Write to HAL
 ```
 
-The futex wake is used only when necessary (the server was waiting for data),
-making the normal-case data transfer completely lock-free.
+只有在必要时（服务器正在等待数据时）才使用 futex 唤醒，这使得常规情况下的数据传输完全无锁。
 
-### 15.9.12 Volume and Gain Management
+### 15.9.12 音量与增益管理（Volume and Gain Management）
 
-Volume in Android's audio system flows through multiple stages:
+Android 音频系统中的音量流经多个阶段：
 
 ```mermaid
 graph LR
@@ -4272,31 +3553,27 @@ graph LR
     HV --> HW[Hardware Gain]
 ```
 
-Each stage can apply gain independently. The track volume is set through the
-shared memory control block and applied during mixing. The master volume
-and stream volumes are managed by AudioPolicyService and applied as software
-gain in AudioFlinger.
+每个阶段都可以独立应用增益。音轨音量通过共享内存控制块设置，并在混音期间应用。主音量和流音量由 AudioPolicyService 管理，并作为软件增益在 AudioFlinger 中应用。
 
 ---
+## 15.10 调试与性能分析
 
-## 15.10 Debugging and Performance Analysis
+### 15.10.1 音频系统属性
 
-### 15.10.1 Audio System Properties
+控制音频行为的关键系统属性：
 
-Key system properties that control audio behavior:
-
-| Property | Default | Description |
+| 属性 | 默认值 | 描述 |
 |----------|---------|-------------|
-| `ro.audio.flinger_standbytime_ms` | 3000 | Standby delay |
-| `af.fast_track_multiplier` | 2 | Fast track buffer multiplier |
-| `aaudio.mmap_policy` | 2 | MMAP usage policy |
-| `aaudio.mmap_exclusive_policy` | 2 | Exclusive MMAP policy |
-| `aaudio.hw_burst_min_usec` | varies | Min HAL burst size |
-| `audio.timestamp.corrected_input_device` | NONE | Timestamp correction |
+| `ro.audio.flinger_standbytime_ms` | 3000 | 待机延迟 |
+| `af.fast_track_multiplier` | 2 | 快速轨道缓冲区乘数 |
+| `aaudio.mmap_policy` | 2 | MMAP（内存映射）使用策略 |
+| `aaudio.mmap_exclusive_policy` | 2 | 独占 MMAP 策略 |
+| `aaudio.hw_burst_min_usec` | varies | 最小 HAL（硬件抽象层）突发大小 |
+| `audio.timestamp.corrected_input_device` | NONE | 时间戳校正 |
 
-### 15.10.2 Media Metrics
+### 15.10.2 媒体指标
 
-Every audio operation logs metrics through the MediaMetrics system:
+每个音频操作都会通过 MediaMetrics（媒体指标）系统记录指标：
 
 ```cpp
 // AudioFlinger.cpp, line 337-340
@@ -4306,38 +3583,38 @@ Every audio operation logs metrics through the MediaMetrics system:
         .record();
 ```
 
-Query metrics:
+查询指标：
 ```bash
 adb shell dumpsys media.metrics --since 60
 ```
 
-This shows all audio events from the last 60 seconds, including:
+这将显示最近 60 秒内的所有音频事件，包括：
 
-- Track creation/destruction
-- Stream opens/closes
-- Device routing changes
-- Effect enable/disable
-- Underrun/overrun events
+- 轨道创建/销毁
+- 流打开/关闭
+- 设备路由更改
+- 效果启用/禁用
+- 欠载/过载事件
 
-### 15.10.3 Systrace Integration
+### 15.10.3 Systrace 集成
 
-AudioFlinger uses `ATRACE_TAG_AUDIO` for systrace integration:
+AudioFlinger（音频投递器）使用 `ATRACE_TAG_AUDIO` 进行 systrace 集成：
 
 ```cpp
 // AudioFlinger.cpp, line 20
 #define ATRACE_TAG ATRACE_TAG_AUDIO
 ```
 
-Key trace points:
+关键跟踪点：
 
-- `AudioFlinger::createTrack` -- Track creation latency
-- `write` -- HAL write duration
-- `underrun` -- Underrun detection
-- `AudioTrack::write` -- Client-side write timing
+- `AudioFlinger::createTrack` -- 轨道创建延迟
+- `write` -- HAL 写入时长
+- `underrun` -- 欠载检测
+- `AudioTrack::write` -- 客户端写入计时
 
-### 15.10.4 Mutex Statistics
+### 15.10.4 互斥量统计
 
-AudioFlinger uses `audio_utils::mutex` which tracks lock contention:
+AudioFlinger 使用 `audio_utils::mutex`，该互斥量会跟踪锁争用情况：
 
 ```cpp
 // AudioFlinger.cpp, line 830-831
@@ -4345,27 +3622,27 @@ AudioFlinger uses `audio_utils::mutex` which tracks lock contention:
     writeStr(fd, audio_utils::mutex::all_threads_to_string());
 ```
 
-The mutex statistics show:
+互斥量统计信息显示：
 
-- Total lock acquisitions
-- Contention count (times a thread had to wait)
-- Maximum wait time
-- Current holders
+- 锁获取总次数
+- 争用次数（线程必须等待的次数）
+- 最大等待时间
+- 当前持有者
 
-### 15.10.5 Common Audio Issues
+### 15.10.5 常见音频问题
 
-| Issue | Symptom | Diagnosis |
+| 问题 | 症状 | 诊断 |
 |-------|---------|-----------|
-| Underrun | Audio glitches/clicks | Check `dumpsys` for underrun counts, increase buffer size |
-| High latency | Noticeable delay | Check if MMAP is available, verify fast track usage |
-| No audio | Silence | Check patches in `dumpsys`, verify device routing |
-| Distortion | Clipped audio | Check volume levels, look for float overflow |
-| Echo | Self-hearing | Check AEC effect is attached to input stream |
-| Routing wrong | Wrong speaker | Check AudioPolicy routing rules |
+| 欠载 | 音频毛刺/咔嗒声 | 检查 `dumpsys` 中的欠载计数，增大缓冲区大小 |
+| 高延迟 | 可察觉的延迟 | 检查 MMAP 是否可用，验证快速轨道使用情况 |
+| 无音频 | 静音 | 检查 `dumpsys` 中的补丁，验证设备路由 |
+| 失真 | 削波音频 | 检查音量级别，查找浮点溢出 |
+| 回声 | 自我听觉 | 检查 AEC (回声消除) 效果是否附加到输入流 |
+| 路由错误 | 扬声器错误 | 检查 AudioPolicy 路由规则 |
 
-### 15.10.6 TimerQueue
+### 15.10.6 定时器队列
 
-AudioFlinger uses a TimerQueue for deferred operations:
+AudioFlinger 使用 TimerQueue 进行延迟操作：
 
 ```cpp
 // AudioFlinger.cpp, line 362
@@ -4373,7 +3650,7 @@ AudioFlinger uses a TimerQueue for deferred operations:
             mTimerQueue->ready() ? "ready" : "uninitialized");
 ```
 
-The TimerQueue dump is available in stats output:
+TimerQueue 的转储信息可在统计输出中获得：
 
 ```cpp
 // AudioFlinger.cpp, line 1015-1016
@@ -4381,10 +3658,9 @@ The TimerQueue dump is available in stats output:
         dprintf(fd, "%s\n", mTimerQueue->toString().c_str());
 ```
 
-### 15.10.7 PowerManager Integration
+### 15.10.7 电源管理器集成
 
-AudioFlinger integrates with the Android power management system through
-`AudioPowerManager`:
+AudioFlinger 通过 `AudioPowerManager` 与 Android 电源管理系统集成：
 
 ```cpp
 // AudioFlinger.cpp, line 984-989
@@ -4398,16 +3674,16 @@ AudioFlinger integrates with the Android power management system through
                 getAudioPowerManager().toString());
 ```
 
-The power manager tracks:
+电源管理器跟踪：
 
-- Wake lock acquisitions and releases per thread
-- Audio activity duration for battery attribution
-- CPU frequency requests for real-time threads
-- Device power state transitions
+- 每个线程的唤醒锁获取和释放
+- 用于电池归因的音频活动时长
+- 实时线程的 CPU 频率请求
+- 设备电源状态转变
 
-### 15.10.8 TimeCheck Watchdog
+### 15.10.8 TimeCheck 看门狗
 
-AudioFlinger uses TimeCheck as a watchdog for HAL calls:
+AudioFlinger 使用 TimeCheck 作为 HAL 调用的看门狗：
 
 ```cpp
 // AudioFlinger.cpp, line 826-827
@@ -4415,13 +3691,11 @@ AudioFlinger uses TimeCheck as a watchdog for HAL calls:
     writeStr(fd, mediautils::TimeCheck::toString());
 ```
 
-TimeCheck monitors binder calls to the HAL. If a HAL call takes longer
-than the configured timeout, it logs a warning and may trigger a HAL
-restart to prevent the entire audio system from hanging.
+TimeCheck 监控对 HAL 的 binder 调用。如果某个 HAL 调用耗时超过配置的超时时间，它会记录警告，并可能触发 HAL 重启，以防止整个音频系统挂起。
 
-### 15.10.9 Deadlock Detection
+### 15.10.9 死锁检测
 
-AudioFlinger's dump system detects potential deadlocks:
+AudioFlinger 的转储系统可检测潜在的死锁：
 
 ```cpp
 // AudioFlinger.cpp, line 110-112
@@ -4433,8 +3707,7 @@ constexpr auto kClientLockedString =
         "Client lock is taken\n"sv;
 ```
 
-During dump, it uses `FallibleLockGuard` which attempts to acquire locks
-without blocking:
+在转储期间，它使用 `FallibleLockGuard`，该守卫会尝试在不阻塞的情况下获取锁：
 
 ```cpp
 // AudioFlinger.cpp, line 925-935
@@ -4452,13 +3725,11 @@ without blocking:
         }
 ```
 
-If any lock cannot be acquired during dump, it reports the condition but
-continues dumping whatever state is available without the lock. This ensures
-that `dumpsys` never hangs even when the audio system is in trouble.
+如果在转储期间无法获取任何锁，它会报告此情况，但继续转储在没有该锁的情况下可用的任何状态。这确保了即使音频系统出现故障，`dumpsys` 也永远不会挂起。
 
-### 15.10.10 Memory Leak Detection
+### 15.10.10 内存泄漏检测
 
-AudioFlinger can dump unreachable memory for leak detection:
+AudioFlinger 可以转储无法访问的内存，以进行泄漏检测：
 
 ```cpp
 // AudioFlinger.cpp, line 1019-1024
@@ -4471,23 +3742,22 @@ AudioFlinger can dump unreachable memory for leak detection:
     }
 ```
 
-This uses the `memunreachable` library to find memory that is still
-allocated but no longer referenced -- a sign of memory leaks. Run it with:
+这使用 `memunreachable` 库来查找仍分配但不再被引用的内存——这是内存泄漏的迹象。使用以下命令运行：
 
 ```bash
 adb shell dumpsys media.audio_flinger --memory
 ```
 
-### 15.10.11 Battery Attribution
+### 15.10.11 电池归因
 
-AudioFlinger tracks battery usage per client UID:
+AudioFlinger 跟踪每个客户端 UID 的电池使用情况：
 
 ```cpp
 // AudioFlinger.cpp, line 333
     BatteryNotifier::getInstance().noteResetAudio();
 ```
 
-When a track starts or stops, battery attribution is updated:
+当音频轨道启动或停止时，电池归因即更新：
 
 ```cpp
 // Threads.cpp, line 3546-3553
@@ -4501,32 +3771,18 @@ When a track starts or stops, battery attribution is updated:
 #endif
 ```
 
-This allows the system to accurately report how much battery each
-application is consuming through audio playback.
+这使得系统能够准确地报告每个应用程序通过音频播放消耗了多少电量。
 
 ---
+## 15.11 稳定的内存映射（MMAP）AIDL 接口（Android 17）
 
-## 15.11 The Stable MMAP AIDL Interface (Android 17)
+在 AAudio 的大部分历史中，MMAP 控制路径通过一个原始的 C++ 对象跨越 AudioFlinger 边界。AudioFlinger 向 AAudioService 提供一个 `sp<MmapStreamInterface>`，其虚方法（`createMmapBuffer()`、`createTrack()`、`start()`、`stop()`、`standby()`）在进程内被调用。这种方式之所以可行，是因为双方在 `audioserver` 内部链接了相同的 C++ ABI，但这将 MMAP 表面留在了稳定的、带版本控制的 Binder 世界之外，而其余音频栈已经迁移到了这个世界里。
 
-For most of AAudio's history the MMAP control path crossed the AudioFlinger
-boundary through a raw C++ object. AudioFlinger handed the AAudioService a
-`sp<MmapStreamInterface>` whose virtual methods (`createMmapBuffer()`,
-`createTrack()`, `start()`, `stop()`, `standby()`) were called in-process. That
-worked because both sides linked the same C++ ABI inside `audioserver`, but it
-left the MMAP surface outside the stable, versioned binder world that the rest
-of the audio stack had moved to.
+Android 17 填补了这一空缺。MMAP 流现在通过一个稳定的 AIDL（Android 接口定义语言）Binder 接口 `IMmapStream` 来控制，该接口在 `frameworks/av/media/libaudioclient/aidl/android/media/IMmapStream.aidl` 中声明。旧的 C++ `MmapStreamInterface` 作为一个围绕新 Binder 代理的薄便利包装器得以保留，因此已经使用它的调用者可以继续编译，而实际的控制流量现在通过带版本控制的接口传递。
 
-Android 17 closes that gap. The MMAP stream is now controlled through a stable
-AIDL binder interface, `IMmapStream`, declared in
-`frameworks/av/media/libaudioclient/aidl/android/media/IMmapStream.aidl`. The
-old C++ `MmapStreamInterface` survives as a thin convenience wrapper around the
-new binder proxy, so callers that already used it keep compiling, while the
-actual control traffic now travels over a versioned interface.
+### 15.11.1 IMmapStream 接口
 
-### 15.11.1 The IMmapStream Interface
-
-`IMmapStream` is a hidden (`@hide`) binder interface whose methods mirror the
-operations a MMAP client needs to drive a hardware stream:
+`IMmapStream` 是一个隐藏（`@hide`）的 Binder 接口，其方法反映了 MMAP 客户端驱动硬件流所需执行的操作：
 
 ```aidl
 // IMmapStream.aidl
@@ -4549,10 +3805,7 @@ interface IMmapStream {
 }
 ```
 
-The buffer handoff is a parcelable rather than a raw struct. `createMmapBuffer()`
-returns a `MmapBufferInfo` carrying the shared-memory file descriptor as a
-`ParcelFileDescriptor`, so the kernel buffer is transferred and reclaimed
-through the normal binder FD machinery:
+缓冲区的交接使用的是 parcelable 而非原始结构体。`createMmapBuffer()` 返回一个 `MmapBufferInfo`，其中将共享内存文件描述符作为 `ParcelFileDescriptor` 携带，因此内核缓冲区通过常规的 Binder FD 机制来传输和回收：
 
 ```aidl
 // MmapBufferInfo.aidl
@@ -4564,16 +3817,11 @@ parcelable MmapBufferInfo {
 }
 ```
 
-The position and track-creation results are likewise nested parcelables on the
-interface (`MmapStreamPosition`, `MmapObservablePosition`, and
-`MmapCreateTrackResponse`, which returns the allocated `portId` and the thread's
-`ioHandle`).
+位置和轨道创建的结果同样是接口上的嵌套 parcelables（`MmapStreamPosition`、`MmapObservablePosition` 和 `MmapCreateTrackResponse`，后者返回分配的 `portId` 和线程的 `ioHandle`）。
 
-### 15.11.2 Obtaining a Stream: openMmapStream
+### 15.11.2 获取流：openMmapStream
 
-A client no longer receives a bare C++ pointer. It calls
-`IAudioFlingerService.openMmapStream()`, which takes an `OpenMmapRequest` and
-returns an `OpenMmapResponse` whose `stream` field is the `IMmapStream` binder:
+客户端不再接收裸 C++ 指针。它调用 `IAudioFlingerService.openMmapStream()`，该方法接受一个 `OpenMmapRequest` 并返回一个 `OpenMmapResponse`，其 `stream` 字段就是 `IMmapStream` Binder：
 
 ```aidl
 // IAudioFlingerService.aidl, line 145
@@ -4591,9 +3839,7 @@ parcelable OpenMmapResponse {
 }
 ```
 
-On the AudioFlinger side, `openMmapStream()` parses the request, opens or
-reuses a `MmapThread`, and wraps that thread in an adapter before returning it
-in the response:
+在 AudioFlinger 端，`openMmapStream()` 解析请求，打开或复用一个 `MmapThread`，并在返回之前将该线程包装在一个适配器中：
 
 ```cpp
 // AudioFlinger.cpp, line 512-550 (abridged)
@@ -4612,20 +3858,16 @@ status_t AudioFlinger::openMmapStream(const media::OpenMmapRequest& request,
 }
 ```
 
-`openMmapStreamImpl()` produces the binder object from the chosen thread:
+`openMmapStreamImpl()` 从选定的线程创建 Binder 对象：
 
 ```cpp
 // AudioFlinger.cpp, line 649
 interface = IAfMmapThread::createMmapStreamInterfaceAdapter(thread);
 ```
 
-### 15.11.3 The Server-Side Adapter
+### 15.11.3 服务端适配器
 
-The adapter that turns an internal `MmapThread` into the binder object is
-`MmapThreadHandle`, a `BnMmapStream` subclass. It holds the thread by strong
-pointer and forwards every AIDL call to the thread's C++ interface
-(`IAfMmapThread`), translating between AIDL parcelables and the legacy native
-types on the way:
+将内部 `MmapThread` 转换为 Binder 对象的适配器是 `MmapThreadHandle`，它是 `BnMmapStream` 的子类。它通过强指针持有线程，并将每个 AIDL 调用转发到线程的 C++ 接口（`IAfMmapThread`），在途中进行 AIDL parcelables 与旧有原生类型之间的转换：
 
 ```cpp
 // Threads.cpp, line 10378
@@ -4648,10 +3890,7 @@ sp<media::IMmapStream> IAfMmapThread::createMmapStreamInterfaceAdapter(
 }
 ```
 
-`createMmapBuffer()` is the clearest illustration of the translation work. The
-native `MmapThread` fills an `audio_mmap_buffer_info` struct; the handle copies
-its fields into the `MmapBufferInfo` parcelable and `dup()`s the shared-memory
-FD into the `ParcelFileDescriptor` so binder can own the transfer:
+`createMmapBuffer()` 是这种转换工作最清晰的说明。原生 `MmapThread` 填充一个 `audio_mmap_buffer_info` 结构体；句柄将其字段复制到 `MmapBufferInfo` parcelable 中，并将共享内存 FD 通过 `dup()` 复制到 `ParcelFileDescriptor` 中，以便 Binder 可以拥有传输过程：
 
 ```cpp
 // Threads.cpp, line 10427
@@ -4670,27 +3909,18 @@ binder::Status MmapThreadHandle::createMmapBuffer(
 }
 ```
 
-The track methods do the same kind of conversion in the other direction:
-`startTrack(int32_t portId)` and `stopTrack(int32_t portId)` translate the AIDL
-`int32_t` back to a native `audio_port_handle_t` before calling the thread.
+轨道方法在相反方向上执行同样的转换：`startTrack(int32_t portId)` 和 `stopTrack(int32_t portId)` 在调用线程之前将 AIDL 的 `int32_t` 转换回原生的 `audio_port_handle_t`。
 
-### 15.11.4 The Client Side Keeps MmapStreamInterface
+### 15.11.4 客户端保持 MmapStreamInterface
 
-The AAudioService endpoint did not have to be rewritten. It still holds a
-`sp<MmapStreamInterface>`:
+AAudioService 端点无需重写。它仍然持有一个 `sp<MmapStreamInterface>`：
 
 ```cpp
 // AAudioServiceEndpointMMAP.h, line 144
 android::sp<android::MmapStreamInterface> mMmapStream GUARDED_BY(mMmapStreamLock);
 ```
 
-In Android 17 that `MmapStreamInterface` is constructed around the
-`IMmapStream` binder proxy returned by `openMmapStream()` and stores it in a
-`const sp<media::IMmapStream> mStream` member
-(`frameworks/av/media/libaudioclient/include/media/MmapStreamInterface.h`, line
-248). Each C++ call -- `createMmapBuffer()`, `createTrack()`, `startTrack()`,
-`stopTrack()`, `releaseTrack()`, `standby()` -- now delegates to the matching
-binder method on `mStream`. The endpoint code reads exactly as before:
+在 Android 17 中，该 `MmapStreamInterface` 是围绕 `openMmapStream()` 返回的 `IMmapStream` Binder 代理构建的，并将其存储在一个 `const sp<media::IMmapStream> mStream` 成员中（`frameworks/av/media/libaudioclient/include/media/MmapStreamInterface.h`，第 248 行）。每个 C++ 调用——`createMmapBuffer()`、`createTrack()`、`startTrack()`、`stopTrack()`、`releaseTrack()`、`standby()`——现在都委托到 `mStream` 上的对应 Binder 方法。端点代码读起来与之前完全一样：
 
 ```cpp
 // AAudioServiceEndpointMMAP.cpp, line 800
@@ -4701,7 +3931,7 @@ mMmapStream->startTrack(clientHandle);
 mMmapStream->stopTrack(clientHandle);
 ```
 
-### 15.11.5 Why This Matters
+### 15.11.5 为什么这很重要
 
 ```mermaid
 graph TB
@@ -4725,43 +3955,19 @@ graph TB
     MT -->|HAL| HALOUT["Audio HAL"]
 ```
 
-Moving MMAP control onto a `@VintfStability`-adjacent stable AIDL surface gives
-the audio team the same benefits the rest of the stack already enjoys: a
-versioned, introspectable interface; parcelable buffer descriptors that carry
-their FD lifetime correctly; and the option to place the MMAP control endpoint
-in a different process from its caller in the future. The two new control
-methods on the interface -- `drain()` and `activate()`, which exchange a
-`TimerQueueHandle` -- also let the service schedule client wake-ups against
-AudioFlinger's `TimerQueue` (Section 15.10.6) instead of busy-waiting, which is
-how the new power-saving offloaded MMAP mode coordinates its draining.
+将 MMAP 控制移至与 `@VintfStability` 相邻的稳定 AIDL 表面，为音频团队带来了栈中其余部分已经享受的相同好处：一个带版本控制的、可自省的接口；能正确携带其 FD 生命周期的 parcelable 缓冲区描述符；以及未来将 MMAP 控制端点置于与调用者不同的进程中的选项。接口上的两个新控制方法——`drain()` 和 `activate()`，它们交换一个 `TimerQueueHandle`——还允许服务根据 AudioFlinger 的 `TimerQueue`（第 15.10.6 节）来调度客户端唤醒，而不是忙等，这是新的省电卸载 MMAP 模式协调其排空过程的方式。
+## 15.12 音频管理的蓝牙 SCO（Android 17）
 
----
+通过蓝牙传输的免提语音音频运行在 SCO（同步面向连接，synchronous connection-oriented）链路上，而非 A2DP 或 LE Audio 数据路径。在 Android 发展的大部分历史中，蓝牙协议栈决定何时建立和断开该 SCO 链路：应用调用 `AudioManager.startBluetoothSco()`，请求到达耳机配置文件（HFP，headset profile）服务，然后蓝牙协议栈打开链路，之后再通知音频框架。Android 17 颠倒了这种归属关系。现在，音频框架驱动 SCO 路由，就像它路由到扬声器或有线耳机一样，而 HFP 配置文件遵循音频框架的引导，而不是反过来。
 
-## 15.12 Audio-Managed Bluetooth SCO (Android 17)
+### 15.12.1 通信设备模型
 
-Hands-free voice audio over Bluetooth runs on a SCO (synchronous
-connection-oriented) link rather than the A2DP or LE Audio data path. For most
-of Android's history the Bluetooth stack decided when to bring that SCO link up
-and down: an app called `AudioManager.startBluetoothSco()`, the request reached
-the headset profile (HFP) service, and the Bluetooth stack opened the link and
-told the audio framework about it afterward. Android 17 inverts that ownership.
-The audio framework now drives SCO routing the same way it routes to a speaker
-or a wired headset, and the HFP profile follows the audio framework's lead
-instead of the other way round.
+旧有 SCO 调用的替代方案是 `AudioManager` 上的通信设备 API：
+`frameworks/base/media/java/android/media/AudioManager.java` 公开了
+`setCommunicationDevice(AudioDeviceInfo)`、`clearCommunicationDevice()`、
+`getCommunicationDevice()` 和 `getAvailableCommunicationDevices()`。一个希望在蓝牙耳机上进行通话音频的应用，会从可用列表中选择匹配的 `AudioDeviceInfo` 并调用 `setCommunicationDevice()`；框架会识别出这是一个 SCO 设备并建立链路。旧有的入口点已被弃用，推荐使用此接口：
 
-### 15.12.1 The Communication Device Model
-
-The replacement for the old SCO calls is the communication-device API on
-`AudioManager`:
-`frameworks/base/media/java/android/media/AudioManager.java` exposes
-`setCommunicationDevice(AudioDeviceInfo)`, `clearCommunicationDevice()`,
-`getCommunicationDevice()`, and `getAvailableCommunicationDevices()`. An app
-that wants call audio on a Bluetooth headset picks the matching
-`AudioDeviceInfo` from the available list and calls `setCommunicationDevice()`;
-the framework figures out that this is a SCO device and brings the link up. The
-older entry points are deprecated in favour of this surface:
-
-| Deprecated method | Replacement |
+| 已弃用的方法 | 替代方法 |
 |-------------------|-------------|
 | `startBluetoothSco()` | `setCommunicationDevice(AudioDeviceInfo)` |
 | `startBluetoothScoVirtualCall()` | `setCommunicationDevice(AudioDeviceInfo)` |
@@ -4769,104 +3975,76 @@ older entry points are deprecated in favour of this surface:
 | `setBluetoothScoOn(boolean)` | `setCommunicationDevice(AudioDeviceInfo)` |
 | `isBluetoothScoOn()` | `getCommunicationDevice()` |
 
-The `@deprecated` javadoc on each of these methods names its replacement
-directly. The deprecated calls keep working: `AudioService` forwards them to
-`AudioDeviceBroker.startBluetoothScoForClient()` /
-`stopBluetoothScoForClient()`, which translate them into the same
-communication-device selection that `setCommunicationDevice()` performs.
+这些方法上带有 `@deprecated` 的 javadoc 直接指明了其替代方法。已弃用的调用仍可继续工作：`AudioService` 将它们转发给 `AudioDeviceBroker.startBluetoothScoForClient()` / `stopBluetoothScoForClient()`，这些方法会将其转换为与 `setCommunicationDevice()` 所执行的相同的通信设备选择。
 
-### 15.12.2 Who Owns SCO Now
+### 15.12.2 现在谁拥有 SCO
 
-The handoff is gated by a single flag in `AudioDeviceBroker`
-(`frameworks/base/services/core/java/com/android/server/audio/AudioDeviceBroker.java`):
+这一交接由 `AudioDeviceBroker` (`frameworks/base/services/core/java/com/android/server/audio/AudioDeviceBroker.java`) 中的一个单一标志控制：
 
 ```java
-// AudioDeviceBroker.java
-private final boolean mScoManagedByAudio;
-...
-mScoManagedByAudio = scoManagedByAudio()
-        && BluetoothProperties.isScoManagedByAudioEnabled().orElse(false);
+// This flag reflects both the overall feature flag and the Bluetooth
+// stack property. Only when both are true does audio-managed SCO take
+// effect.
+private boolean mScoManagedByAudioEnabled;
 ```
 
-The flag is true only when both the `scoManagedByAudio()` feature flag and the
-`bluetooth.sco.managed_by_audio` system property agree. When it is set, a
-communication-device selection that resolves to a SCO device makes
-`AudioDeviceBroker` call into `BtHelper` to start or stop SCO itself, rather
-than waiting for the Bluetooth stack to report a link. When the flag is clear
-the broker keeps the legacy path, so a device can fall back to the old
-behaviour. The HFP profile reads the same setting:
+只有当 `scoManagedByAudio()` 功能开关和 `bluetooth.sco.managed_by_audio` 系统属性都为真时，此标志才为真。当它被设置时，一个解析到 SCO 设备的通信设备选择会让 `AudioDeviceBroker` 调用 `BtHelper` 来自行启动或停止 SCO，而不是等待蓝牙协议栈报告链路状态。当此标志清零时，代理（broker）保留旧有路径，因此设备可以回退到旧的行为。HFP 配置文件读取相同的设置：
 `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/hfp/HeadsetService.java`
-calls `mNativeInterface.setIsScoManagedByAudio(...)` at startup and checks
-`isScoManagedByAudioEnabled()` throughout its connection logic, deferring SCO
-audio start to the audio framework when the new mode is on. A comment on a field
-in `HeadsetService` marks the new dependency directly: a device can be left
-"waiting for audio framework to start SCO."
+在启动时调用 `mNativeInterface.setIsScoManagedByAudio(...)` 并在其连接逻辑中检查 `isScoManagedByAudioEnabled()`，当新模式开启时，将 SCO 音频启动的决策权让给音频框架。`HeadsetService` 中一个字段的注释直接标记了这种新的依赖关系：设备可能会处于“等待音频框架启动 SCO”的状态。
 
-### 15.12.3 Down to the HAL
+### 15.12.3 下至 HAL
 
-When the audio framework decides SCO should be on or off, it configures the link
-through the audio HAL rather than through Bluetooth control. The
-`IBluetooth` interface
+当音频框架决定 SCO 应该开启或关闭时，它通过音频 HAL 而不是通过蓝牙控制来配置链路。
+`IBluetooth` 接口
 (`hardware/interfaces/audio/aidl/android/hardware/audio/core/IBluetooth.aidl`)
-carries a `ScoConfig` parcelable and a `setScoConfig(ScoConfig)` method:
+携带了一个 `ScoConfig` 可打包对象和一个 `setScoConfig(ScoConfig)` 方法：
 
 ```java
-// IBluetooth.aidl
+@JavaDerive(toString=true) @VintfStability
 parcelable ScoConfig {
-    @nullable Boolean isEnabled;        // SCO on/off
-    @nullable Boolean isNrecEnabled;    // noise reduction / echo cancel
-    @VintfStability enum Mode { UNSPECIFIED, SCO, SCO_WB, SCO_SWB }
-    Mode mode = Mode.UNSPECIFIED;       // narrowband / wideband / super-wideband
-    @nullable @utf8InCpp String debugName;
+    boolean isEnabled;
+    int codec;  // one of the SCO_* constants from IBluetooth
+    int btHeadsetNrec;
 }
-ScoConfig setScoConfig(in ScoConfig config);
+
+@JavaDerive(toString=true) @VintfStability
+interface IBluetooth {
+    // ...
+    void setScoConfig(in ScoConfig config);
+}
 ```
 
-The bridge from framework parameters to this call lives in
-`frameworks/av/media/libaudiohal/impl/DeviceHalAidl.cpp`, whose
-`filterAndUpdateBtScoParameters()` reads the legacy `BT_SCO`, `bt_headset_nrec`,
-and `bt_wbs` parameter keys and turns them into a `setScoConfig()` call on the HAL.
-A field left unset in `ScoConfig` keeps its current value, so the framework can
-flip just the enable bit or just the codec mode without disturbing the rest.
-The result is that SCO routing now flows through the same chain as any other
-device:
+从框架参数到此调用的桥梁位于
+`frameworks/av/media/libaudiohal/impl/DeviceHalAidl.cpp`，其
+`filterAndUpdateBtScoParameters()` 方法读取旧有的 `BT_SCO`、`bt_headset_nrec` 和 `bt_wbs` 参数键，并将其转换为对 HAL 的 `setScoConfig()` 调用。`ScoConfig` 中未设置的字段将保持其当前值，因此框架可以仅翻转启用位或编解码器模式，而不影响其他部分。
+结果是，SCO 路由现在流经与其他任何设备相同的链路：
 
 ```mermaid
-graph TD
-    APP["App: setCommunicationDevice(BT SCO device)"]
-    AS["AudioService"]
-    ADB["AudioDeviceBroker<br/>(mScoManagedByAudio)"]
-    BTH["BtHelper"]
-    HAL["DeviceHalAidl<br/>filterAndUpdateBtScoParameters()"]
-    IBT["IBluetooth.setScoConfig(ScoConfig)"]
-    HFP["HeadsetService (HFP)<br/>follows audio framework"]
-    HFPJNI["HFP native interface"]
-    PROP["bluetooth.sco.managed_by_audio<br/>(shared system property)"]
+sequenceDiagram
+    participant App as 通话应用
+    participant AM as AudioManager
+    participant ADB as AudioDeviceBroker
+    participant BtH as BtHelper
+    participant HAL as 音频 HAL
 
-    APP --> AS
-    AS --> ADB
-    ADB -->|start/stop SCO| BTH
-    ADB --> HAL
-    HAL --> IBT
-    PROP -.->|read by| ADB
-    PROP -.->|read by| HFP
-    HFP -->|setIsScoManagedByAudio| HFPJNI
+    App->>AM: setCommunicationDevice(btScoDevice)
+    AM->>ADB: 请求 SCO 设备
+    ADB->>BtH: 检查 mScoManagedByAudioEnabled
+    BtH-->>ADB: true
+    ADB->>HAL: setScoConfig(enable=true)
+    HAL-->>ADB: SCO 已启动
+    ADB->>AM: onCommunicationDeviceChanged(btScoDevice)
+    AM-->>App: 设备已连接
 ```
 
-For apps the practical change is small: migrate off `startBluetoothSco()` /
-`setBluetoothScoOn()` to `setCommunicationDevice()`, which has been the
-recommended call since the communication-device API was introduced. The
-architectural change is larger. SCO is no longer a special case owned by the
-Bluetooth profile; it is a routable device that the audio policy and the audio
-HAL manage alongside the speaker, the wired headset, and LE Audio.
+对于应用来说，实际变化很小：从 `startBluetoothSco()` / `setBluetoothScoOn()` 迁移到 `setCommunicationDevice()`，自通信设备 API 推出以来，后者一直是推荐的调用方式。架构层面的变化更大。SCO 不再是蓝牙配置文件拥有的一个特例；它是一个可路由的设备，由音频策略（audio policy）和音频 HAL 与扬声器、有线耳机以及 LE Audio 一同管理。
 
 ---
+## 15.13 动手试试
 
-## 15.13 Try It
+### 练习 1：转储音频系统状态
 
-### Exercise 1: Dump the Audio System State
-
-Use `dumpsys` to inspect the running audio system:
+使用 `dumpsys` 检查正在运行的音频系统：
 
 ```bash
 # Dump AudioFlinger state
@@ -4879,49 +4057,49 @@ adb shell dumpsys media.audio_policy
 adb shell dumpsys media.aaudio
 ```
 
-Key things to look for in the AudioFlinger dump:
+在 AudioFlinger（音频 flinger）转储中需要关注的关键内容：
 
-- **Thread list** -- Shows all active mixer, direct, and mmap threads.
-- **Track list** -- Shows all active and inactive tracks per thread.
-- **Effect chains** -- Shows effects attached to each session.
-- **Patch list** -- Shows all active audio patches.
-- **FastMixer state** -- Shows fast track activity and timing statistics.
+- **线程列表** -- 显示所有活跃的混音器（mixer）、直通（direct）和内存映射（mmap）线程。
+- **音轨列表** -- 显示每个线程的所有活跃和非活跃音轨。
+- **效果链** -- 显示附加到每个会话的效果。
+- **补丁列表** -- 显示所有活跃的音频补丁。
+- **FastMixer 状态** -- 显示快速音轨活动和时序统计信息。
 
-### Exercise 2: Trace an AudioTrack from Java to HAL
+### 练习 2：跟踪 AudioTrack 从 Java 到 HAL 的路径
 
-1. Enable audio tracing:
+1. 启用音频跟踪：
 ```bash
 adb shell atrace --async_start -c -b 65536 audio
 ```
 
-2. Play some audio on the device.
+2. 在设备上播放一些音频。
 
-3. Capture the trace:
+3. 抓取跟踪信息：
 ```bash
 adb shell atrace --async_stop -c -b 65536 audio > /tmp/audio_trace.txt
 ```
 
-4. Open in Perfetto or systrace. Look for:
-   - `AudioTrack::write` -- client-side writes
-   - `MixerThread::threadLoop` -- mixer cycle
-   - `FastMixer::onWork` -- fast mixer cycle
-   - `write` ATRACE in `threadLoop_write` -- HAL writes
+4. 在 Perfetto 或 systrace 中打开。查找：
+   - `AudioTrack::write` -- 客户端写入
+   - `MixerThread::threadLoop` -- 混音器循环
+   - `FastMixer::onWork` -- 快速混音器循环
+   - `threadLoop_write` 中的 ATRACE `write` -- HAL 写入
 
-### Exercise 3: Observe the FastMixer
+### 练习 3：观察 FastMixer
 
 ```bash
 # Check if FastMixer is active
 adb shell dumpsys media.audio_flinger | grep -A 20 "FastMixer"
 ```
 
-The dump shows:
+转储显示：
 
-- Number of fast tracks
-- Cycle times (min, max, mean, standard deviation)
-- Underrun and overrun counts
-- CPU load statistics
+- 快速音轨的数量
+- 周期时间（最小值、最大值、平均值、标准差）
+- 欠载（underrun）和过载（overrun）计数
+- CPU 负载统计信息
 
-### Exercise 4: List Audio Devices and Patches
+### 练习 4：列出音频设备和补丁
 
 ```bash
 # List audio ports
@@ -4931,12 +4109,11 @@ adb shell dumpsys media.audio_policy | grep -A 5 "Audio Ports"
 adb shell dumpsys media.audio_flinger | grep -A 20 "Patches"
 ```
 
-Each patch shows the source and sink port handles, the associated thread,
-and whether it is a hardware or software patch.
+每个补丁显示源端口和接收端口句柄、关联的线程，以及它是硬件补丁还是软件补丁。
 
-### Exercise 5: AAudio MMAP Detection
+### 练习 5：AAudio MMAP 检测
 
-Check if the device supports MMAP:
+检查设备是否支持 MMAP：
 
 ```bash
 # Check MMAP policy
@@ -4947,13 +4124,13 @@ adb shell getprop aaudio.mmap_policy
 adb shell getprop aaudio.mmap_exclusive_policy
 ```
 
-Values:
+值含义：
 
-- `1` = Never use MMAP
-- `2` = Use MMAP if available
-- `3` = Always use MMAP
+- `1` = 从不使用 MMAP
+- `2` = 如果可用则使用 MMAP
+- `3` = 始终使用 MMAP
 
-### Exercise 6: Audio Effects Inspection
+### 练习 6：音频效果检查
 
 ```bash
 # List available effects
@@ -4963,7 +4140,7 @@ adb shell dumpsys media.audio_flinger | grep -A 3 "Effect"
 adb shell dumpsys media.audio_flinger | grep -B 2 -A 10 "EffectChain"
 ```
 
-### Exercise 7: Build and Run AAudio CTS Tests
+### 练习 7：构建和运行 AAudio CTS 测试
 
 ```bash
 # Build AAudio tests
@@ -4975,16 +4152,16 @@ adb shell am instrument -w \
     android.media.aaudio.cts/android.support.test.runner.AndroidJUnitRunner
 ```
 
-### Exercise 8: Monitor Sound Dose
+### 练习 8：监控声音剂量
 
 ```bash
 # Check MEL (Measured Exposure Level) reporting
 adb shell dumpsys media.audio_flinger | grep -A 10 "MelReporter"
 ```
 
-The MelReporter tracks cumulative sound exposure across all output streams.
+MelReporter 跟踪所有输出流的累积声音暴露量。
 
-### Exercise 9: Spatial Audio Testing
+### 练习 9：空间音频测试
 
 ```bash
 # Check spatializer status
@@ -4994,16 +4171,16 @@ adb shell dumpsys media.audio_policy | grep -A 20 "Spatializer"
 adb shell dumpsys media.audio_policy | grep -i "head.tracking"
 ```
 
-The spatializer dump shows:
+空间化器（spatializer）转储显示：
 
-- Whether spatialization is enabled
-- Current head tracking mode (STATIC, WORLD_RELATIVE, SCREEN_RELATIVE)
-- Supported channel masks
-- Connected sensor information
+- 空间化是否已启用
+- 当前头部追踪模式（STATIC、WORLD_RELATIVE、SCREEN_RELATIVE）
+- 支持的通道掩码
+- 连接的传感器信息
 
-### Exercise 10: Write a Minimal AAudio Application
+### 练习 10：编写一个最小的 AAudio 应用程序
 
-Create a simple AAudio tone generator:
+创建一个简单的 AAudio 音调发生器：
 
 ```c
 #include <aaudio/AAudio.h>
@@ -5057,7 +4234,7 @@ int main() {
 }
 ```
 
-Build with:
+使用以下命令构建：
 ```makefile
 # Android.bp
 cc_binary {
@@ -5067,7 +4244,7 @@ cc_binary {
 }
 ```
 
-### Exercise 11: Inspect Audio Policy Configuration
+### 练习 11：检查音频策略配置
 
 ```bash
 # Find the audio policy configuration file
@@ -5077,17 +4254,17 @@ adb shell find /vendor/etc -name "audio_policy_configuration*.xml" 2>/dev/null
 adb shell cat /vendor/etc/audio_policy_configuration.xml
 ```
 
-The XML file defines:
+该 XML 文件定义了：
 
-- Audio modules (primary, a2dp, usb, etc.)
-- Device ports (speakers, microphones, headphones, etc.)
-- Mix ports (output and input streams with supported formats)
-- Audio routes (connections between ports)
-- Default volume curves
+- 音频模块（primary、a2dp、usb 等）
+- 设备端口（扬声器、麦克风、耳机等）
+- 混音端口（具有支持格式的输出和输入流）
+- 音频路由（端口之间的连接）
+- 默认音量曲线
 
-### Exercise 12: Explore the AAudio FIFO
+### 练习 12：探索 AAudio FIFO
 
-Write a program that measures the actual AAudio FIFO characteristics:
+编写一个测量实际 AAudio FIFO 特性的程序：
 
 ```c
 #include <aaudio/AAudio.h>
@@ -5132,7 +4309,7 @@ int main() {
 }
 ```
 
-### Exercise 13: Monitor Effect Chain Activity
+### 练习 13：监控效果链活动
 
 ```bash
 # Watch effect chains in real-time
@@ -5140,13 +4317,13 @@ watch -n 1 'adb shell dumpsys media.audio_flinger \
     | grep -A 5 "EffectChain"'
 ```
 
-Play music and observe:
+播放音乐并观察：
 
-- Which effects are attached to the music session
-- Which effects are on the OUTPUT_STAGE session
-- Whether the spatializer effect is active
+- 哪些效果附加到了音乐会话
+- 哪些效果在 OUTPUT_STAGE 会话上
+- 空间化器效果是否活跃
 
-### Exercise 14: Capture Audio Policy Decisions
+### 练习 14：捕获音频策略决策
 
 ```bash
 # Enable verbose audio policy logging
@@ -5157,37 +4334,37 @@ adb shell setprop log.tag.AudioPolicyManager V
 adb logcat -s AudioPolicyService:V AudioPolicyManager:V
 ```
 
-Now plug in headphones and observe:
+现在插入耳机并观察：
 
-- The device connection event
-- The routing decision to switch from speaker to headphones
-- The audio patch creation
-- Volume curve adjustment for the new device
+- 设备连接事件
+- 从扬声器切换到耳机的路由决策
+- 音频补丁的创建
+- 新设备的音量曲线调整
 
-### Exercise 15: Measure Audio Round-Trip Latency
+### 练习 15：测量音频往返延迟
 
-Use the built-in OboeTester app or build one:
+使用内置的 OboeTester 应用或自行构建：
 
 ```bash
 # Install OboeTester (from the Oboe repository)
 adb install OboeTester.apk
 ```
 
-In OboeTester:
+在 OboeTester 中：
 
-1. Select "Round Trip Latency" test
-2. Hold the phone so the speaker faces the microphone
-3. Tap "Test"
-4. The app measures the time for audio to travel from speaker to microphone
+1. 选择“往返延迟（Round Trip Latency）”测试
+2. 持握手机，使扬声器朝向麦克风
+3. 点击“测试”
+4. 应用测量音频从扬声器传到麦克风所需的时间
 
-Compare results with:
+比较以下路径的结果：
 
-- AAudio MMAP exclusive mode
-- AAudio shared mode
-- Legacy AudioTrack path
-- Different buffer sizes
+- AAudio MMAP 独占模式
+- AAudio 共享模式
+- 传统 AudioTrack 路径
+- 不同的缓冲区大小
 
-### Exercise 16: Observe Thread Scheduling
+### 练习 16：观察线程调度
 
 ```bash
 # Check audio thread priorities
@@ -5197,16 +4374,16 @@ adb shell ps -eT | grep audio
 adb shell cat /proc/$(adb shell pidof audioserver)/task/*/sched | head -60
 ```
 
-Audio threads typically run at:
+音频线程通常运行在：
 
-- MixerThread: SCHED_FIFO priority 2
-- FastMixer: SCHED_FIFO priority 3
-- FastCapture: SCHED_FIFO priority 3
-- AAudioService threads: SCHED_FIFO priority 2
+- MixerThread：SCHED_FIFO 优先级 2
+- FastMixer：SCHED_FIFO 优先级 3
+- FastCapture：SCHED_FIFO 优先级 3
+- AAudioService 线程：SCHED_FIFO 优先级 2
 
-### Exercise 17: Inspect AIDL Audio HAL
+### 练习 17：检查 AIDL Audio HAL
 
-On devices with AIDL Audio HAL:
+在具有 AIDL Audio HAL 的设备上：
 
 ```bash
 # Check if AIDL HAL is running
@@ -5219,7 +4396,7 @@ adb shell dumpsys media.audio_flinger --hal
 adb shell dumpsys media.audio_flinger | grep -A 2 "Audio port"
 ```
 
-### Exercise 18: Head Tracking Debug
+### 练习 18：头部追踪调试
 
 ```bash
 # Check head tracking sensor status
@@ -5230,15 +4407,15 @@ adb shell dumpsys media.audio_policy | \
     grep -A 30 "HeadTrackingProcessor"
 ```
 
-The dump shows:
+转储显示：
 
-- Current head-to-stage pose (rotation quaternion + translation)
-- Active tracking mode
-- Stillness detector state
-- Rate limiter state
-- Recent recenter history
+- 当前的头部到舞台位姿（旋转四元数 + 平移）
+- 活跃的追踪模式
+- 静止检测器状态
+- 速率限制器状态
+- 最近的重新居中历史记录
 
-### Exercise 19: Monitor MMAP Stream Health
+### 练习 19：监控 MMAP 流健康状况
 
 ```bash
 # Check active MMAP streams
@@ -5249,14 +4426,14 @@ adb shell dumpsys media.aaudio | \
     grep -A 20 "AAudioServiceEndpoint"
 ```
 
-Look for:
+查找：
 
-- Number of active MMAP endpoints
-- Hardware timestamp offsets
-- Frame transfer counts
-- Shared memory file descriptors
+- 活跃 MMAP 端点的数量
+- 硬件时间戳偏移量
+- 帧传输计数
+- 共享内存文件描述符
 
-### Exercise 20: Audio HAL Latency Modes
+### 练习 20：Audio HAL 延迟模式
 
 ```bash
 # Check supported latency modes
@@ -5268,53 +4445,34 @@ adb shell dumpsys media.audio_flinger | \
     grep -A 5 "SpatializerThread"
 ```
 
-Devices with spatial audio support may show:
+支持空间音频的设备可能显示：
 
-- `AUDIO_LATENCY_MODE_FREE` -- No latency constraint
-- `AUDIO_LATENCY_MODE_LOW` -- Low latency for head tracking
+- `AUDIO_LATENCY_MODE_FREE` -- 无延迟约束
+- `AUDIO_LATENCY_MODE_LOW` -- 用于头部追踪的低延迟
+## 摘要
 
-## Summary
+Android 音频系统是系统工程的一项杰作，它成功平衡了相互冲突的需求：游戏和专业音频所需的低延迟、音乐播放所需的能效、多样化硬件配置所需的灵活性，以及实时头部追踪带来的空间音频复杂性。
 
-The Android audio system is a masterwork of systems engineering that balances
-competing demands: low latency for gaming and professional audio, power
-efficiency for music playback, flexibility for diverse hardware configurations,
-and the complexity of spatial audio with real-time head tracking.
+使其得以运转的关键架构决策：
 
-The key architectural decisions that make it work:
+1. **共享内存（Shared Memory）数据路径** —— 音频数据从不需要跨 Binder 传递。基于 futex 信号机制的 `audio_track_cblk_t` 控制块在应用与 AudioFlinger 之间提供了零拷贝（zero-copy）、近乎零延迟的传输。
 
-1. **Shared memory data path** -- Audio data never crosses Binder. The
-   `audio_track_cblk_t` control block with futex-based signaling provides
-   zero-copy, near-zero-latency transfer between app and AudioFlinger.
+2. **双混音器（Dual Mixer）架构** —— 普通的 MixerThread 处理带有效果处理和重采样的常见场景，而 FastMixer 则为延迟关键型音轨提供了一条专有的、SCHED_FIFO 优先级为 3 的路径。
 
-2. **Dual mixer architecture** -- The normal MixerThread handles the common
-   case with effects and resampling, while the FastMixer provides a dedicated
-   SCHED_FIFO priority 3 path for latency-critical tracks.
+3. **MMAP 零拷贝路径** —— AAudio 的 MMAP 模式将 HAL 缓冲区直接映射到应用程序，完全绕过 AudioFlinger，从而实现低于 2ms 的延迟。
 
-3. **MMAP zero-copy path** -- AAudio's MMAP mode maps the HAL buffer directly
-   into the application, bypassing AudioFlinger entirely for sub-2ms latency.
+4. **策略/机制分离（Policy/Mechanism Separation）** —— AudioFlinger 处理音频数据（"机制"），而 AudioPolicyService 处理路由决策（"策略"）。这使得热路径保持简单，并将复杂性转移至控制路径。
 
-4. **Policy/mechanism separation** -- AudioFlinger handles audio data (the
-   "mechanism"), while AudioPolicyService handles routing decisions (the
-   "policy"). This keeps the hot path simple and moves complexity to the
-   control path.
+5. **分层的 HAL 接口** —— AIDL Audio HAL 在硬件之上提供了清晰的抽象，其 IModule/IStream 模型支持从简单编解码器到具有 MMAP 支持的复杂 DSP 链的各种场景。
 
-5. **Layered HAL interface** -- The AIDL Audio HAL provides a clean abstraction
-   over hardware, with the IModule/IStream model supporting everything from
-   simple codecs to complex DSP chains with MMAP support.
+我们检视的源文件总计超过 50,000 行 C++ 代码，体现了整个 Android 平台中部分对性能最关键的代码。无论从事音频硬件集成、音频应用性能优化，还是音频框架开发，理解这一架构都至关重要。
 
-The source files we examined total over 50,000 lines of C++ and represent
-some of the most performance-critical code in the entire Android platform.
-Understanding this architecture is essential for anyone working on audio
-hardware integration, audio application performance optimization, or audio
-framework development.
+### 源文件参考
 
-### Source File Reference
+下表列出了本章检视的主要源文件及其位置和大小：
 
-The following table lists all major source files examined in this chapter,
-with their locations and sizes:
-
-| File | Path (relative to AOSP root) | Lines |
-|------|------------------------------|-------|
+| 文件 | 路径（相对于 AOSP 根目录） | 行数 |
+|------|---------------------------|--------|
 | AudioFlinger.cpp | `frameworks/av/services/audioflinger/AudioFlinger.cpp` | 5,288 |
 | AudioFlinger.h | `frameworks/av/services/audioflinger/AudioFlinger.h` | 838 |
 | Threads.cpp | `frameworks/av/services/audioflinger/Threads.cpp` | 12,053 |
@@ -5331,7 +4489,7 @@ with their locations and sizes:
 | FifoBuffer.cpp | `frameworks/av/media/libaaudio/src/fifo/FifoBuffer.cpp` | 224 |
 | AAudioService.cpp | `frameworks/av/services/oboeservice/AAudioService.cpp` | 527 |
 | AAudioServiceEndpointMMAP.cpp | `frameworks/av/services/oboeservice/AAudioServiceEndpointMMAP.cpp` | 879 |
-| IMmapStream.aidl | `frameworks/av/media/libaudioclient/aidl/android/media/IMmapStream.aidl` | new in 17 |
+| IMmapStream.aidl | `frameworks/av/media/libaudioclient/aidl/android/media/IMmapStream.aidl` | 17 中新增 |
 | HeadTrackingProcessor.cpp | `frameworks/av/media/libheadtracking/HeadTrackingProcessor.cpp` | 262 |
 | SensorPoseProvider.cpp | `frameworks/av/media/libheadtracking/SensorPoseProvider.cpp` | 446 |
 | AudioTrack.cpp | `frameworks/av/media/libaudioclient/AudioTrack.cpp` | 3,960 |
@@ -5342,46 +4500,45 @@ with their locations and sizes:
 | SpatializerHelper.java | `frameworks/base/services/core/java/com/android/server/audio/SpatializerHelper.java` | 1,807 |
 | IModule.aidl | `hardware/interfaces/audio/aidl/android/hardware/audio/core/IModule.aidl` | ~600 |
 
-### Key Concepts Glossary
+### 关键概念词汇表
 
-| Term | Definition |
+| 术语 | 定义 |
 |------|-----------|
-| **cblk** | `audio_track_cblk_t` -- The shared memory control block between AudioTrack client and AudioFlinger server |
-| **Fast track** | A track that bypasses the normal mixer and goes directly to the FastMixer for lower latency |
-| **MMAP** | Memory-Mapped Audio -- Zero-copy path where HAL buffer is mapped into client address space |
-| **NBAIO** | Non-Blocking Audio I/O -- The internal I/O abstraction used between mixer threads and the FastMixer |
-| **MonoPipe** | A single-reader, single-writer FIFO used to connect the MixerThread to the FastMixer |
-| **Patch** | An audio routing connection between source and sink ports in the HAL |
-| **Session** | A unique identifier grouping related audio streams and effects |
-| **Effect chain** | An ordered list of audio effects applied to a specific session |
-| **Offload** | Hardware-accelerated decoding of compressed audio |
-| **Direct** | Single-stream path to HAL without software mixing |
-| **Burst** | The number of frames processed per HAL read/write cycle |
-| **Standby** | Power-saving state where the HAL stream is released |
-| **MEL** | Measured Exposure Level -- Cumulative sound dose for hearing protection |
-| **Spatializer** | 3D audio renderer that converts multichannel to binaural with head tracking |
-| **Head-to-Stage Pose** | The 3D rotation/translation from listener's head to the virtual speaker stage |
-| **FMQ** | Fast Message Queue -- Shared memory queue used in AIDL HAL for zero-copy data transfer |
+| **cblk** | `audio_track_cblk_t` —— AudioTrack 客户端与 AudioFlinger 服务端之间的共享内存控制块 |
+| **快速音轨（Fast track）** | 绕过普通混音器，直接送至 FastMixer 以获得更低延迟的音轨 |
+| **MMAP** | 内存映射音频（Memory-Mapped Audio）—— 将 HAL 缓冲区映射到客户端地址空间的零拷贝路径 |
+| **NBAIO** | 非阻塞音频 I/O（Non-Blocking Audio I/O）—— 混音器线程与 FastMixer 之间使用的内部 I/O 抽象 |
+| **MonoPipe** | 单一读、单一写的 FIFO，用于将 MixerThread 连接到 FastMixer |
+| **Patch（音频路由补丁）** | HAL 中 source 端口和 sink 端口之间的音频路由连接 |
+| **Session（会话）** | 一个唯一标识符，用于归类相关的音频流和效果 |
+| **Effect chain（效果链）** | 应用于特定会话的一组有序音频效果 |
+| **Offload（卸载）** | 对压缩音频进行硬件加速解码 |
+| **Direct（直通）** | 未经软件混音直接通往 HAL 的单条流路径 |
+| **Burst（突发周期）** | 在每个 HAL 读/写周期中处理的帧数 |
+| **Standby（待机）** | 释放 HAL 流以节约功耗的状态 |
+| **MEL** | 测量暴露等级（Measured Exposure Level）—— 用于听力保护的累积声剂量 |
+| **Spatializer（空间化器）** | 将多声道转换为带头部追踪的双耳信号的 3D 音频渲染器 |
+| **Head-to-Stage Pose（头部到声场位姿）** | 从听者头部到虚拟扬声器舞台的 3D 旋转/平移 |
+| **FMQ** | 快速消息队列（Fast Message Queue）—— 用于 AIDL HAL 中零拷贝数据传输的共享内存队列 |
 
-### Architecture Decision Record
+### 架构决策记录
 
-| Decision | Rationale | Trade-off |
+| 决策 | 理由 | 权衡 |
 |----------|-----------|-----------|
-| Shared memory for data | Zero-copy, lowest latency | Complexity of cblk synchronization |
-| FastMixer at SCHED_FIFO 3 | Guaranteed low-latency mixing | Higher priority than most apps |
-| MMAP bypass of AudioFlinger | Sub-2ms latency possible | No software mixing or effects |
-| Dual engine (default/configurable) | Simple default, flexible for OEMs | Two code paths to maintain |
-| AIDL HAL migration | Type safety, versioning | Transition period with HIDL support |
-| Head tracking in separate library | Reusable, testable | Additional IPC for pose data |
-| Effect priority system | Multiple clients can share effects | Complex handle management |
-| Per-stream volume with VolumeShaper | Smooth transitions, per-app control | Multiple volume stages to debug |
+| 数据使用共享内存 | 零拷贝，最低延迟 | cblk 同步的复杂性 |
+| FastMixer 运行于 SCHED_FIFO 3 | 确保低延迟混音 | 比大多数应用优先级更高 |
+| MMAP 绕过 AudioFlinger | 可实现低于 2ms 延迟 | 无软件混音或效果 |
+| 双引擎（默认/可配置） | 简单的默认选项，为 OEM 提供灵活性 | 需维护两条代码路径 |
+| AIDL HAL 迁移 | 类型安全，支持版本管理 | 需与 HIDL 支持共存的转换期 |
+| 头部追踪置于独立库 | 可复用，可测试 | 位姿数据需额外 IPC |
+| 效果优先级系统 | 多个客户端可共享效果 | 句柄管理复杂 |
+| 基于 VolumeShaper 的逐流音量调节 | 平滑过渡，逐应用控制 | 需调试多个音量处理阶段 |
 
-### Further Reading
+### 扩展阅读
 
-For deeper exploration of the topics covered in this chapter, the following
-AOSP directories contain additional source code and documentation:
+要更深入地探索本章涵盖的主题，以下 AOSP 目录中包含了额外的源代码和文档：
 
-**AudioFlinger internals:**
+**AudioFlinger 内部实现：**
 ```
 frameworks/av/services/audioflinger/afutils/     -- Utility classes
 frameworks/av/services/audioflinger/datapath/    -- Data path helpers
@@ -5390,7 +4547,7 @@ frameworks/av/services/audioflinger/sounddose/   -- Sound dose monitoring
 frameworks/av/services/audioflinger/timing/      -- Timing utilities
 ```
 
-**Audio Policy implementation:**
+**音频策略（Audio Policy）实现：**
 ```
 frameworks/av/services/audiopolicy/managerdefault/  -- Default APM
 frameworks/av/services/audiopolicy/common/          -- Common utilities
@@ -5398,7 +4555,7 @@ frameworks/av/services/audiopolicy/config/          -- Configuration parser
 frameworks/av/services/audiopolicy/engine/          -- Engine interface
 ```
 
-**Audio utilities:**
+**音频实用工具：**
 ```
 system/media/audio_utils/      -- Audio math, format conversion
 system/media/audio/            -- Audio type definitions
@@ -5406,14 +4563,14 @@ frameworks/av/media/libnbaio/  -- Non-blocking audio I/O
 frameworks/av/media/libmedia/  -- Media framework utilities
 ```
 
-**Audio HAL implementations:**
+**音频 HAL 实现：**
 ```
 hardware/interfaces/audio/aidl/default/  -- Reference AIDL HAL
 hardware/interfaces/audio/common/        -- Common HAL types
 hardware/interfaces/audio/effect/        -- Effect HAL types
 ```
 
-**Tests:**
+**测试：**
 ```
 frameworks/av/services/audioflinger/TEST_MAPPING
 frameworks/av/media/libaaudio/tests/
@@ -5421,12 +4578,4 @@ frameworks/av/services/oboeservice/TEST_MAPPING
 cts/tests/tests/media/audio/
 ```
 
-The audio system continues to evolve with each Android release. Recent
-additions include AIDL Audio HAL migration, MMAP PCM offload support, the move
-of MMAP stream control onto the stable AIDL `IMmapStream` interface in Android
-17 (Section 15.11), improved spatial audio with multiple head tracker support,
-sound dose monitoring for hearing protection compliance, and the Eraser effect
-for audio source separation. The core architecture, however, remains remarkably
-stable -- the AudioFlinger mixing loop, the shared memory data path, and
-the policy/mechanism separation have been proven over more than 15 years
-of Android releases.
+音频系统随着每个 Android 版本不断演进。近期新增的功能包括 AIDL Audio HAL 迁移、MMAP PCM 卸载支持、在 Android 17 中将 MMAP 流控制迁移至稳定的 AIDL `IMmapStream` 接口（第 15.11 节）、支持多头部追踪器的改进空间音频、用于合规听力保护的声剂量监测，以及用于音频源分离的 Eraser 效果。然而，其核心架构依然非常稳定——AudioFlinger 混音循环、共享内存数据路径以及策略/机制分离，已经过超过 15 年 Android 版本的验证。

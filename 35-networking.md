@@ -1,25 +1,13 @@
-# Chapter 35: Networking and Connectivity
+# 第35章：网络与连接
 
-Android's networking stack is one of the most sophisticated subsystems in AOSP,
-spanning from high-level Java framework APIs down through native daemons and into
-the Linux kernel's networking primitives. This chapter traces the complete path a
-network packet takes, examines the key services and modules that manage
-connectivity, and explores how Android handles everything from Wi-Fi association
-to DNS resolution to VPN tunneling.
+Android 的网络栈是 AOSP 中最复杂的子系统之一，从高层 Java 框架 API 一直延伸到原生守护进程，并深入 Linux 内核的网络原语。本章将追踪网络数据包的完整路径，剖析管理连接的关键服务与模块，并探讨 Android 如何处理从 Wi-Fi 关联、DNS 解析到 VPN 隧道等各类任务。
 
 ---
+## 35.1 网络架构概述
 
-## 35.1 Networking Architecture Overview
+### 35.1.1 宏观图景
 
-### 35.1.1 The Big Picture
-
-Android networking is organized in layers that mirror the classic
-operating-system model but with Android-specific additions for modularity,
-security, and updatability. At the highest level, applications use APIs like
-`ConnectivityManager` and `WifiManager`. These APIs communicate via Binder IPC
-to system services running inside `system_server`. Those services, in turn,
-talk to native daemons (`netd`, the DNS resolver) and the Linux kernel through
-Netlink sockets, iptables/nftables commands, and BPF programs.
+Android 网络采用分层组织，与经典操作系统模型类似，但增加了针对可模块化、安全性和可更新性的 Android 特定扩展。在最高层，应用使用诸如 `ConnectivityManager` 和 `WifiManager` 之类的 API。这些 API 通过 Binder IPC 与运行在 `system_server` 中的系统服务通信。而这些服务又通过 Netlink 套接字、iptables/nftables 命令以及 BPF 程序与本机守护进程（`netd`、DNS 解析器）和 Linux 内核进行通信。
 
 ```mermaid
 graph TD
@@ -77,59 +65,39 @@ graph TD
     DRIVER -->|"Physical/Radio"| EXT["External Network"]
 ```
 
-### 35.1.2 Key Components Summary
+### 35.1.2 关键组件摘要
 
-| Component | Type | Location | Role |
+| 组件 | 类型 | 位置 | 角色 |
 |-----------|------|----------|------|
-| ConnectivityService | Java system service | `packages/modules/Connectivity/service/` | Central network management |
-| NetworkAgent | Java framework class | `packages/modules/Connectivity/framework/` | Bearer-to-CS communication |
-| NetworkFactory | Java framework class | `packages/modules/Connectivity/staticlibs/` | Creates NetworkAgents |
-| netd | Native daemon (C++) | `system/netd/` | Kernel network configuration |
-| DnsResolver | Native module (C++) | `packages/modules/DnsResolver/` | DNS resolution, DoT/DoH |
-| Wi-Fi Service | Java system service | `packages/modules/Wifi/service/` | Wi-Fi management |
-| NetworkStack | Mainline module | `packages/modules/NetworkStack/` | DHCP, network validation |
-| Tethering | Mainline module | `packages/modules/Connectivity/Tethering/` | USB/Wi-Fi/BT tethering |
+| ConnectivityService | Java 系统服务 | `packages/modules/Connectivity/service/` | 中央网络管理 |
+| NetworkAgent | Java 框架类 | `packages/modules/Connectivity/framework/` | 承载网到 CS 的通信 |
+| NetworkFactory | Java 框架类 | `packages/modules/Connectivity/staticlibs/` | 创建 NetworkAgent |
+| netd | 本机守护进程（C++） | `system/netd/` | 内核网络配置 |
+| DnsResolver | 本机模块（C++） | `packages/modules/DnsResolver/` | DNS 解析，DoT/DoH |
+| Wi-Fi Service | Java 系统服务 | `packages/modules/Wifi/service/` | Wi-Fi 管理 |
+| NetworkStack | Mainline 模块 | `packages/modules/NetworkStack/` | DHCP，网络验证 |
+| Tethering | Mainline 模块 | `packages/modules/Connectivity/Tethering/` | USB/Wi-Fi/BT 网络共享 |
 
-### 35.1.3 Mainline Modularization
+### 35.1.3 Mainline 模块化
 
-Starting with Android 10 (API 29), Google began extracting networking components
-into independently updatable Mainline modules. This was a pivotal architectural
-decision: it decoupled critical networking code from the slower platform OTA
-cadence, allowing Google to push security patches and feature updates through the
-Play Store.
+从 Android 10（API 29）开始，Google 开始将网络组件提取为可独立更新的 Mainline 模块。这是一个关键性的架构决策：它将关键网络代码与较慢的平台 OTA 节奏解耦，使 Google 能够通过 Play Store 推送安全补丁和功能更新。
 
-The key networking Mainline modules are:
+关键的网络 Mainline 模块包括：
 
-1. **Connectivity module** (`packages/modules/Connectivity/`): Contains
-   ConnectivityService, the tethering subsystem, and related framework code.
-2. **NetworkStack module** (`packages/modules/NetworkStack/`): Handles DHCP
-   client, network validation (captive portal detection), and IP provisioning.
-3. **Wi-Fi module** (`packages/modules/Wifi/`): The entire Wi-Fi subsystem
-   including WifiService, ClientModeImpl, and scanning logic.
-4. **DnsResolver module** (`packages/modules/DnsResolver/`): The native DNS
-   resolver with DoT and DoH support.
+1. **Connectivity 模块**（`packages/modules/Connectivity/`）：包含 ConnectivityService、网络共享子系统以及相关的框架代码。
+2. **NetworkStack 模块**（`packages/modules/NetworkStack/`）：处理 DHCP 客户端、网络验证（强制门户检测）以及 IP 配置。
+3. **Wi-Fi 模块**（`packages/modules/Wifi/`）：整个 Wi-Fi 子系统，包括 WifiService、ClientModeImpl 和扫描逻辑。
+4. **DnsResolver 模块**（`packages/modules/DnsResolver/`）：支持 DoT 和 DoH 的本机 DNS 解析器。
 
-Each module ships as an APEX package, providing a self-contained update unit
-with its own versioning, signing, and rollback capability.
+每个模块以 APEX 包形式发布，提供一个自包含的更新单元，具有自己的版本管理、签名和回滚能力。
 
-Android 17 pushes this trend further by carrying native networking binaries
-inside the modules themselves rather than only on the read-only system and
-vendor partitions. Two examples documented later in this chapter are the
-*mainline supplicant* (`/apex/com.android.wifi/bin/wpa_supplicant_mainline`, a
-wpa_supplicant build shipped inside the Wi-Fi APEX, Section 35.27) and the
-multi-proxy PAC handler services that the Connectivity APEX binds to as
-APEX-resident apps (Section 35.26). Both let Google update security-sensitive
-networking code through Play System Updates without an OEM build.
+Android 17 进一步推进了这一趋势，将本机网络二进制文件直接携带在模块内部，而不是仅放在只读的系统和供应商分区中。本章后面记录的两个例子是 *mainline supplicant*（`/apex/com.android.wifi/bin/wpa_supplicant_mainline`，一个内置于 Wi-Fi APEX 中的 wpa_supplicant 构建，第 35.27 节）以及多代理 PAC 处理程序服务（Connectivity APEX 将其作为 APEX 驻留应用绑定，第 35.26 节）。两者都使 Google 能够通过 Play 系统更新来更新安全敏感的网络代码，而无需 OEM 构建。
 
-### 35.1.4 Network IDs and Routing
+### 35.1.4 网络 ID 和路由
 
-Every active network in Android is assigned a unique **network ID** (netId), an
-integer in the range 100--65535. This ID is fundamental: it ties together routes,
-DNS configuration, iptables rules, and socket binding. When an application opens
-a socket, the kernel uses the netId (applied via an `fwmark` on the socket) to
-select the correct routing table.
+Android 中的每个活动网络都被分配一个唯一的 **网络 ID（network ID，netId）**，它是范围在 100–65535 的整数。该 ID 是基础：它将路由、DNS 配置、iptables 规则和套接字绑定联系在一起。当应用打开套接字时，内核使用 netId（通过套接字上的 `fwmark` 应用）来选择正确的路由表。
 
-From `system/netd/server/NetworkController.cpp`:
+来自 `system/netd/server/NetworkController.cpp`：
 
 ```cpp
 // Keep these in sync with ConnectivityService.java.
@@ -137,15 +105,15 @@ const unsigned MIN_NET_ID = 100;
 const unsigned MAX_NET_ID = 65535;
 ```
 
-The framework manages netId allocation through `NetIdManager`:
+框架通过 `NetIdManager` 管理 netId 分配：
 
 ```
 // Source: packages/modules/Connectivity/service/src/com/android/server/NetIdManager.java
 ```
 
-### 35.1.5 The Data Path: From App to Wire
+### 35.1.5 数据路径：从应用到网络
 
-When an application sends data, the following sequence occurs:
+当应用发送数据时，会发生以下序列：
 
 ```mermaid
 sequenceDiagram
@@ -167,19 +135,14 @@ sequenceDiagram
     Driver-->>App: (async) Completion
 ```
 
-The `fwmark` mechanism is central to Android's per-network routing. Each socket
-is tagged with a 32-bit mark whose bit layout is defined by the `Fwmark` union in
-`system/netd/include/Fwmark.h`:
+`fwmark` 机制是 Android 按网络路由的核心。每个套接字都带有一个 32 位标记，其位布局由 `system/netd/include/Fwmark.h` 中的 `Fwmark` 联合体定义：
 
-- The network ID (bits 0--15)
-- Whether the network was explicitly selected (bit 16)
-- Whether the socket is protected from the VPN (bit 17)
-- Permission bits (bits 18--19)
+- 网络 ID（位 0–15）
+- 网络是否被显式选择（位 16）
+- 套接字是否受 VPN 保护（位 17）
+- 权限位（位 18–19）
 
-The `FwmarkServer` in netd is responsible for applying these marks. It is a
-`SocketListener` on a UNIX domain socket: clients hand it a socket file
-descriptor, and it stamps the computed mark onto that socket with
-`setsockopt(SOL_SOCKET, SO_MARK, ...)` (it is not a BPF program or a cgroup hook):
+netd 中的 `FwmarkServer` 负责应用这些标记。它是一个基于 UNIX 域套接字的 `SocketListener`：客户端向它传递一个套接字文件描述符，它通过 `setsockopt(SOL_SOCKET, SO_MARK, ...)` 将计算出的标记标记到该套接字上（它不是 BPF 程序或 cgroup 钩子）：
 
 ```cpp
 // Source: system/netd/server/FwmarkServer.cpp:314-319
@@ -192,18 +155,13 @@ descriptor, and it stamps the computed mark onto that socket with
 ```
 
 ---
+## 35.2 连接服务（ConnectivityService）
 
-## 35.2 ConnectivityService
+### 35.2.1 概述
 
-### 35.2.1 Overview
+`ConnectivityService` 是 Android 网络的中枢神经系统。它由 16,000+ 行 Java 代码组成，是 `system_server` 中最大且最关键的服務之一。它负责管理所有网络的生命周期、满足应用网络请求、处理网络评分与选择，并协调原生守护进程进行路由和 DNS 配置。
 
-`ConnectivityService` is the central nervous system of Android networking. At
-16,000+ lines of Java code, it is one of the largest and most critical services
-in `system_server`. It manages the lifecycle of all networks, satisfies
-application network requests, handles network scoring and selection, and
-coordinates with native daemons for routing and DNS configuration.
-
-**Source file:**
+**源文件：**
 `packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java`
 
 ```java
@@ -232,20 +190,16 @@ public class ConnectivityService extends IConnectivityManager.Stub
 }
 ```
 
-### 35.2.2 The Handler Thread Model
+### 35.2.2 处理器线程模型（Handler Thread Model）
 
-ConnectivityService processes nearly all of its work on a single handler thread.
-This is deliberate: a single-threaded model eliminates the need for complex
-locking across the many data structures that track networks, requests, and
-callbacks. Messages are dispatched through an internal `InternalHandler` that
-processes events such as:
+ConnectivityService 几乎所有工作都在一个单独的处理器线程上处理。这是有意为之：单线程模型消除了在跟踪网络、请求和回调的众多数据结构上进行复杂加锁的需求。消息通过内部的 `InternalHandler` 分发，处理以下事件：
 
-- Network agent registration and unregistration
-- Network capability changes
-- Link property updates
-- Network score changes
-- Validation results from NetworkMonitor
-- Application network requests and callbacks
+- 网络代理（NetworkAgent）注册与注销
+- 网络能力变化
+- 链路属性更新
+- 网络评分变化
+- 来自网络监视器（NetworkMonitor）的验证结果
+- 应用网络请求与回调
 
 ```mermaid
 graph LR
@@ -270,15 +224,11 @@ graph LR
     HANDLER --> NETD_CMD
 ```
 
-### 35.2.3 NetworkAgent
+### 35.2.3 网络代理（NetworkAgent）
 
-`NetworkAgent` is the bridge between a network transport (Wi-Fi, cellular,
-Ethernet, VPN) and ConnectivityService. Each active network connection is
-represented by exactly one NetworkAgent instance. The agent communicates
-bidirectionally with ConnectivityService through an asynchronous message
-channel.
+`NetworkAgent` 是网络传输（Wi-Fi、蜂窝、以太网、VPN）与 ConnectivityService 之间的桥梁。每个活跃网络连接都由一个 NetworkAgent 实例唯一表示。该代理通过异步消息通道与 ConnectivityService 双向通信。
 
-**Source file:**
+**源文件：**
 `packages/modules/Connectivity/framework/src/android/net/NetworkAgent.java`
 
 ```java
@@ -308,7 +258,7 @@ public abstract class NetworkAgent {
 }
 ```
 
-The lifecycle of a NetworkAgent is:
+NetworkAgent 的生命周期如下：
 
 ```mermaid
 stateDiagram-v2
@@ -324,25 +274,23 @@ stateDiagram-v2
     Disconnected --> [*]
 ```
 
-**Key methods a transport must implement:**
+**传输必须实现的关键方法：**
 
-| Method | When Called | Purpose |
+| 方法 | 调用时机 | 目的 |
 |--------|-----------|---------|
-| `onNetworkUnwanted()` | CS no longer needs the network | Transport should disconnect |
-| `onBandwidthUpdateRequested()` | CS needs updated throughput | Transport should refresh |
-| `onValidationStatus()` | Network validated or failed | Transport may adjust behavior |
-| `onSignalStrengthThresholdsUpdated()` | Thresholds changed | Adjust signal monitoring |
-| `onStartSocketKeepalive()` | App requests keepalive | Offload to hardware if possible |
-| `onStopSocketKeepalive()` | Keepalive no longer needed | Stop hardware offload |
-| `onSaveAcceptUnvalidated()` | User accepts unvalidated | Remember preference |
+| `onNetworkUnwanted()` | ConnectivityService 不再需要该网络 | 传输应断开连接 |
+| `onBandwidthUpdateRequested()` | ConnectivityService 需要更新吞吐量 | 传输应刷新数据 |
+| `onValidationStatus()` | 网络已验证或验证失败 | 传输可调整行为 |
+| `onSignalStrengthThresholdsUpdated()` | 信号强度阈值发生变化 | 调整信号监控 |
+| `onStartSocketKeepalive()` | 应用请求保持连接 | 尽可能卸载到硬件 |
+| `onStopSocketKeepalive()` | 不再需要保持连接 | 停止硬件卸载 |
+| `onSaveAcceptUnvalidated()` | 用户接受未经验证的网络 | 记住偏好 |
 
-### 35.2.4 NetworkFactory
+### 35.2.4 网络工厂（NetworkFactory）
 
-While `NetworkAgent` represents an active network, `NetworkFactory` represents
-the _capability_ to create networks. Each transport registers a factory with
-ConnectivityService, declaring what kinds of networks it can provide.
+`NetworkAgent` 表示一个活跃的网络，而 `NetworkFactory` 则表示创建网络的「能力」。每个传输向 ConnectivityService 注册一个工厂，声明它能够提供何种网络。
 
-**Source file:**
+**源文件：**
 `packages/modules/Connectivity/staticlibs/device/android/net/NetworkFactory.java`
 
 ```java
@@ -368,11 +316,7 @@ public class NetworkFactory {
 }
 ```
 
-When an application files a `NetworkRequest`, ConnectivityService evaluates
-all registered factories. If a factory's declared capabilities match the
-request, ConnectivityService sends it a `CMD_REQUEST_NETWORK` message. The
-factory then decides whether to bring up a new network (create a NetworkAgent)
-or ignore the request.
+当应用提交 `NetworkRequest` 时，ConnectivityService 会评估所有已注册的工厂。如果某个工厂声明的能力与请求匹配，ConnectivityService 会向该工厂发送 `CMD_REQUEST_NETWORK` 消息。工厂随后决定是建立一个新网络（创建 NetworkAgent）还是忽略该请求。
 
 ```mermaid
 sequenceDiagram
@@ -391,79 +335,71 @@ sequenceDiagram
     CS->>App: onAvailable(network)
 ```
 
-### 35.2.5 NetworkRequest and NetworkCapabilities
+### 35.2.5 网络请求（NetworkRequest）与网络能力（NetworkCapabilities）
 
-Applications express their networking requirements through `NetworkRequest`
-objects, which wrap `NetworkCapabilities` constraints.
+应用通过 `NetworkRequest` 对象表达其网络需求，该对象封装了 `NetworkCapabilities` 约束。
 
-**Source file:**
+**源文件：**
 `packages/modules/Connectivity/framework/src/android/net/NetworkRequest.java`
 
-A `NetworkRequest` specifies:
+一个 `NetworkRequest` 指定：
 
-- **Required capabilities**: What the network must provide (e.g., `NET_CAPABILITY_INTERNET`)
-- **Forbidden capabilities**: What the network must not have (e.g., `NET_CAPABILITY_NOT_METERED` forbidden means metered is OK)
-- **Transport types**: Which bearers are acceptable (Wi-Fi, cellular, etc.)
-- **Network specifier**: For targeting specific networks (e.g., a particular Wi-Fi SSID)
+- **必需能力（Required capabilities）**：网络必须提供的能力（例如 `NET_CAPABILITY_INTERNET`）
+- **禁止能力（Forbidden capabilities）**：网络不得具有的能力（例如禁止 `NET_CAPABILITY_NOT_METERED` 表示允许按流量计费）
+- **传输类型（Transport types）**：可接受的承载类型（Wi-Fi、蜂窝等）
+- **网络指定器（Network specifier）**：用于定位特定网络（例如某个 Wi-Fi SSID）
 
-`NetworkCapabilities` is the richest descriptor in the system, encoding dozens
-of attributes about a network:
+`NetworkCapabilities` 是系统中信息最丰富的描述符，编码了网络的数十个属性：
 
-**Source file:**
+**源文件：**
 `packages/modules/Connectivity/framework/src/android/net/NetworkCapabilities.java`
 
-Key capability constants include:
+关键能力常量包括：
 
-| Capability | Meaning |
-|-----------|---------|
-| `NET_CAPABILITY_INTERNET` | Network has general Internet access |
-| `NET_CAPABILITY_VALIDATED` | System confirmed Internet connectivity |
-| `NET_CAPABILITY_NOT_METERED` | Network does not bill by usage |
-| `NET_CAPABILITY_NOT_VPN` | Network is not a VPN |
-| `NET_CAPABILITY_NOT_ROAMING` | Not on a roaming network |
-| `NET_CAPABILITY_NOT_CONGESTED` | Network is not congested |
-| `NET_CAPABILITY_NOT_SUSPENDED` | Network is not suspended |
-| `NET_CAPABILITY_CAPTIVE_PORTAL` | Behind a captive portal |
-| `NET_CAPABILITY_PARTIAL_CONNECTIVITY` | Limited connectivity |
-| `NET_CAPABILITY_MMS` | MMS capable |
-| `NET_CAPABILITY_ENTERPRISE` | Enterprise network |
-| `NET_CAPABILITY_LOCAL_NETWORK` | Local network (e.g., Thread) |
-
-Transport types include:
-
-| Transport | Description |
+| 能力 | 含义 |
 |-----------|-------------|
-| `TRANSPORT_CELLULAR` | Mobile data (LTE, 5G) |
+| `NET_CAPABILITY_INTERNET` | 网络具有常规互联网访问 |
+| `NET_CAPABILITY_VALIDATED` | 系统确认具备互联网连接 |
+| `NET_CAPABILITY_NOT_METERED` | 网络不按流量计费 |
+| `NET_CAPABILITY_NOT_VPN` | 网络不是 VPN |
+| `NET_CAPABILITY_NOT_ROAMING` | 不在漫游网络上 |
+| `NET_CAPABILITY_NOT_CONGESTED` | 网络未拥塞 |
+| `NET_CAPABILITY_NOT_SUSPENDED` | 网络未被挂起 |
+| `NET_CAPABILITY_CAPTIVE_PORTAL` | 位于强制门户后方 |
+| `NET_CAPABILITY_PARTIAL_CONNECTIVITY` | 连接受限 |
+| `NET_CAPABILITY_MMS` | 支持彩信 |
+| `NET_CAPABILITY_ENTERPRISE` | 企业网络 |
+| `NET_CAPABILITY_LOCAL_NETWORK` | 本地网络（例如 Thread） |
+
+传输类型包括：
+
+| 传输类型 | 描述 |
+|-----------|-------------|
+| `TRANSPORT_CELLULAR` | 移动数据（LTE、5G） |
 | `TRANSPORT_WIFI` | Wi-Fi |
-| `TRANSPORT_BLUETOOTH` | Bluetooth PAN |
-| `TRANSPORT_ETHERNET` | Wired Ethernet |
-| `TRANSPORT_VPN` | Virtual Private Network |
-| `TRANSPORT_WIFI_AWARE` | Wi-Fi Aware (NAN) |
-| `TRANSPORT_LOWPAN` | Low-power WAN (LoWPAN) |
-| `TRANSPORT_TEST` | Test networks |
-| `TRANSPORT_SATELLITE` | Satellite connectivity |
-| `TRANSPORT_THREAD` | Thread mesh networking |
+| `TRANSPORT_BLUETOOTH` | 蓝牙 PAN |
+| `TRANSPORT_ETHERNET` | 有线以太网 |
+| `TRANSPORT_VPN` | 虚拟专用网络 |
+| `TRANSPORT_WIFI_AWARE` | Wi-Fi Aware（NAN） |
+| `TRANSPORT_LOWPAN` | 低功耗广域网（LoWPAN） |
+| `TRANSPORT_TEST` | 测试网络 |
+| `TRANSPORT_SATELLITE` | 卫星连接 |
+| `TRANSPORT_THREAD` | Thread 网状网络 |
 
-### 35.2.6 Network Scoring and Selection
+### 35.2.6 网络评分与选择（Network Scoring and Selection）
 
-When multiple networks can satisfy a request, ConnectivityService must choose
-the best one. The network selection algorithm has evolved significantly over
-Android's history:
+当多个网络都能满足一个请求时，ConnectivityService 必须选择最佳网络。网络选择算法在 Android 历史中发生了显著演变：
 
-1. **Legacy scoring** (pre-Android 12): Simple integer scores. Higher wins.
-   Wi-Fi defaulted to 60, cellular to 50.
+1. **传统评分（Legacy scoring）**（Android 12 之前）：简单的整数分数，分数高者获胜。Wi-Fi 默认值为 60，蜂窝为 50。
 
-2. **Modern scoring** (Android 12+): A policy-based `NetworkScore` that
-   encodes multiple dimensions:
+2. **现代评分（Modern scoring）**（Android 12 及以上）：基于策略的 `NetworkScore`，编码了多个维度：
 
 ```java
 // From NetworkAgent.java
 public static final int WIFI_BASE_SCORE = 60;
 ```
 
-The `rematchAllNetworksAndRequests()` method is the heart of network selection.
-It runs on every significant network change and iterates through all active
-requests, finding the best network for each:
+`rematchAllNetworksAndRequests()` 方法是网络选择的核心。它在每次重大网络变化时运行，遍历所有活跃请求，为每个请求找到最佳网络：
 
 ```mermaid
 flowchart TD
@@ -490,28 +426,27 @@ flowchart TD
     LINGER --> ITERATE
 ```
 
-The scoring considers multiple policies:
+评分考虑多种策略：
 
-- **Transport primary**: Prefers the transport's primary network
-- **Validated over unvalidated**: Prefers networks that passed validation
-- **Metered vs unmetered**: Prefers unmetered when available
-- **User preference**: Respects user network selection
-- **VPN**: VPNs are handled specially with their own scoring rules
+- **传输主网络（Transport primary）**：优先选择传输的主网络
+- **已验证优于未验证（Validated over unvalidated）**：优先选择通过验证的网络
+- **按流量计费与非按流量计费（Metered vs unmetered）**：可用时优先选择非按流量计费
+- **用户偏好（User preference）**：尊重用户对网络的选择
+- **VPN**：使用专门的评分规则特殊处理 VPN
 
-### 35.2.7 LinkProperties
+### 35.2.7 链路属性（LinkProperties）
 
-`LinkProperties` describes the IP-level configuration of a network:
+`LinkProperties` 描述网络的 IP 层配置：
 
-- IP addresses (both IPv4 and IPv6)
-- DNS servers
-- Routing table entries
-- Interface name (e.g., `wlan0`, `rmnet0`)
+- IP 地址（IPv4 和 IPv6）
+- DNS 服务器
+- 路由表条目
+- 接口名称（例如 `wlan0`、`rmnet0`）
 - MTU
-- HTTP proxy settings
-- NAT64 prefix (for IPv6-only networks)
+- HTTP 代理设置
+- NAT64 前缀（用于纯 IPv6 网络）
 
-When a NetworkAgent updates its LinkProperties, ConnectivityService pushes the
-corresponding routes and DNS configuration to netd:
+当 NetworkAgent 更新其 LinkProperties 时，ConnectivityService 会将相应的路由和 DNS 配置推送到 netd：
 
 ```mermaid
 sequenceDiagram
@@ -530,10 +465,9 @@ sequenceDiagram
     NETD->>KERNEL: ip rule add fwmark (routing policy)
 ```
 
-### 35.2.8 Network Lifecycle Events and Callbacks
+### 35.2.8 网络生命周期事件与回调（Network Lifecycle Events and Callbacks）
 
-Applications receive network state changes through registered callbacks.
-ConnectivityService supports a rich set of callback events:
+应用通过注册的回调接收网络状态变化。ConnectivityService 支持丰富的回调事件集：
 
 ```java
 // From ConnectivityService.java import block
@@ -549,7 +483,7 @@ import static android.net.ConnectivityManager.CALLBACK_SUSPENDED;
 import static android.net.ConnectivityManager.CALLBACK_RESUMED;
 ```
 
-The callback lifecycle for a typical network connection:
+典型网络连接的回调生命周期：
 
 ```mermaid
 sequenceDiagram
@@ -571,11 +505,9 @@ sequenceDiagram
     CS->>App: onLost(oldNetwork)
 ```
 
-### 35.2.9 BPF-Based Traffic Control
+### 35.2.9 基于 BPF 的流量控制（BPF-Based Traffic Control）
 
-Modern Android increasingly uses eBPF (extended Berkeley Packet Filter) programs
-for traffic control, replacing traditional iptables rules. BPF programs are
-attached to cgroup hooks to enforce per-UID traffic policies.
+现代 Android 越来越多地使用 eBPF（扩展伯克利包过滤器）程序进行流量控制，替代传统的 iptables 规则。BPF 程序附加到 cgroup 钩子，以执行基于 UID 的流量策略。
 
 ```java
 // Source: packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java
@@ -596,47 +528,39 @@ import static com.android.net.module.util.BpfUtils.BPF_CGROUP_UDP6_RECVMSG;
 import static com.android.net.module.util.BpfUtils.BPF_CGROUP_UDP6_SENDMSG;
 ```
 
-These BPF programs provide:
+这些 BPF 程序提供：
 
-- **UID-based accounting**: Track bytes sent/received per UID
-- **Firewall enforcement**: Block/allow traffic per UID and chain
-- **Socket marking**: Apply fwmarks at socket creation time
-- **Data saver**: Restrict background data for metered networks
-- **Bandwidth control**: Enforce per-interface quotas
+- **基于 UID 的统计（UID-based accounting）**：跟踪每个 UID 发送/接收的字节数
+- **防火墙执行（Firewall enforcement）**：按照 UID 和链阻止/允许流量
+- **套接字标记（Socket marking）**：在套接字创建时应用 fwmark
+- **数据节省（Data saver）**：限制按流量计费网络的后台数据
+- **带宽控制（Bandwidth control）**：强制实施按接口的配额
 
-The `BpfNetMaps` class in the Connectivity module manages these maps, replacing
-many of the traditional iptables-based mechanisms:
+Connectivity 模块中的 `BpfNetMaps` 类管理这些映射，取代了许多传统的基于 iptables 的机制：
 
 ```java
 // Source: packages/modules/Connectivity/service/src/com/android/server/BpfNetMaps.java
 ```
 
-### 35.2.10 Frozen App Handling
+### 35.2.10 冻结应用处理（Frozen App Handling）
 
-ConnectivityService has sophisticated handling for frozen (cached) applications.
-When an app is frozen by the ActivityManager, its network callbacks are queued
-rather than delivered, avoiding unnecessary wake-ups:
+ConnectivityService 对冻结（缓存）的应用有精细的处理。当 ActivityManager 冻结应用时，其网络回调会被排队而非立即投递，以避免不必要的唤醒：
 
 ```java
 // Source: ConnectivityService.java import block
 import static com.android.server.connectivity.ConnectivityFlags.QUEUE_CALLBACKS_FOR_FROZEN_APPS;
 ```
 
-When the app is unfrozen, queued callbacks are delivered in order, ensuring the
-app has an accurate view of the current network state.
+当应用被解冻时，排队回调按顺序投递，确保应用拥有当前网络状态的准确视图。
 
 ---
+## 35.3 Wi-Fi 框架
 
-## 35.3 Wi-Fi Framework
+### 35.3.1 架构概述
 
-### 35.3.1 Architecture Overview
+AOSP 中的 Wi-Fi 框架是一个复杂的子系统，负责管理 Wi-Fi 无线电操作、网络扫描、连接管理、SoftAP（热点）、Wi-Fi Direct（P2P）和 Wi-Fi Aware（NAN）。自 Android 12 起，整个 Wi-Fi 栈作为 Mainline 模块提供。
 
-The Wi-Fi framework in AOSP is a complex subsystem that manages Wi-Fi radio
-operations, network scanning, connection management, SoftAP (hotspot), Wi-Fi
-Direct (P2P), and Wi-Fi Aware (NAN). Since Android 12, the entire Wi-Fi stack
-ships as a Mainline module.
-
-**Module root:** `packages/modules/Wifi/`
+**模块根目录：** `packages/modules/Wifi/`
 
 ```mermaid
 graph TD
@@ -700,11 +624,9 @@ graph TD
 
 ### 35.3.2 WifiServiceImpl
 
-`WifiServiceImpl` is the Binder-facing service that implements `IWifiManager`.
-It handles all public API calls from applications and delegates work to internal
-components.
+`WifiServiceImpl` 是面向 Binder 的服务，实现了 `IWifiManager`。它处理来自应用程序的所有公共 API 调用，并将工作委托给内部组件。
 
-**Source file:**
+**源文件：**
 `packages/modules/Wifi/service/java/com/android/server/wifi/WifiServiceImpl.java`
 
 ```java
@@ -720,21 +642,19 @@ components.
 // - TWT (Target Wake Time)
 ```
 
-Key responsibilities include:
+主要职责包括：
 
-- Permission enforcement (location, Wi-Fi state change, etc.)
-- API parameter validation
-- Delegation to `ActiveModeWarden` for mode changes
-- Broadcasting Wi-Fi state changes
-- Managing local-only hotspot requests
+- 权限强制执行（位置信息、Wi-Fi 状态变更等）
+- API 参数验证
+- 将模式变更委托给 `ActiveModeWarden`
+- 广播 Wi-Fi 状态变更
+- 管理仅限本地的热点请求
 
-### 35.3.3 ClientModeImpl: The Wi-Fi State Machine
+### 35.3.3 ClientModeImpl：Wi-Fi 状态机
 
-`ClientModeImpl` is the workhorse of Wi-Fi connectivity. It extends
-`StateMachine` and manages the complete lifecycle of a Wi-Fi connection: from
-scanning and authentication through DHCP and full connectivity.
+`ClientModeImpl` 是 Wi-Fi 连接的核心工作组件。它扩展了 `StateMachine`，并管理 Wi-Fi 连接的完整生命周期：从扫描、身份验证到 DHCP 和完全连接。
 
-**Source file:**
+**源文件：**
 `packages/modules/Wifi/service/java/com/android/server/wifi/ClientModeImpl.java`
 
 ```java
@@ -750,7 +670,7 @@ public class ClientModeImpl extends StateMachine implements ClientMode {
 }
 ```
 
-The state machine contains the following key states:
+该状态机包含以下关键状态：
 
 ```mermaid
 stateDiagram-v2
@@ -779,28 +699,26 @@ stateDiagram-v2
     }
 ```
 
-**State descriptions:**
+**状态描述：**
 
-| State | Description |
+| 状态 | 描述 |
 |-------|-------------|
-| `DefaultState` | Wi-Fi is off or initializing |
-| `ConnectableState` | Wi-Fi is on and ready to connect |
-| `DisconnectedState` | Not associated with any AP |
-| `L2ConnectingState` | Attempting 802.11 association |
-| `L2ConnectedState` | Associated at L2, waiting for L3 |
-| `WaitBeforeL3ProvisioningState` | Brief pause before IP provisioning |
-| `L3ProvisioningState` | Running DHCP or static IP config |
-| `L3ConnectedState` | Full IP connectivity established |
-| `ConnectedState` | Stable connected state |
-| `RoamingState` | Transitioning between APs |
+| `DefaultState` | Wi-Fi 关闭或正在初始化 |
+| `ConnectableState` | Wi-Fi 已开启并准备连接 |
+| `DisconnectedState` | 未关联任何接入点（AP） |
+| `L2ConnectingState` | 正在尝试 802.11 关联 |
+| `L2ConnectedState` | 已在 L2 层关联，等待 L3 层 |
+| `WaitBeforeL3ProvisioningState` | IP 配置前的短暂暂停 |
+| `L3ProvisioningState` | 运行 DHCP 或静态 IP 配置 |
+| `L3ConnectedState` | 建立完整的 IP 连接 |
+| `ConnectedState` | 稳定的已连接状态 |
+| `RoamingState` | 在 AP 之间切换 |
 
-### 35.3.4 WifiNative: The HAL Bridge
+### 35.3.4 WifiNative：HAL 桥接器
 
-`WifiNative` serves as the interface between the Java Wi-Fi framework and the
-native Wi-Fi HAL (Hardware Abstraction Layer). It manages hardware interfaces,
-delegates supplicant operations, and handles scan results.
+`WifiNative` 充当 Java Wi-Fi 框架与原生 Wi-Fi HAL（硬件抽象层）之间的接口。它管理硬件接口、委托 supplicant 操作，并处理扫描结果。
 
-**Source file:**
+**源文件：**
 `packages/modules/Wifi/service/java/com/android/server/wifi/WifiNative.java`
 
 ```java
@@ -813,7 +731,7 @@ delegates supplicant operations, and handles scan results.
 // HDM_CREATE_IFACE_NAN - Wi-Fi Aware interface
 ```
 
-The HAL communication path:
+HAL 通信路径：
 
 ```mermaid
 graph LR
@@ -829,49 +747,36 @@ graph LR
     SIFACE --> WPA
 ```
 
-### 35.3.5 wpa_supplicant Integration
+### 35.3.5 wpa_supplicant 集成
 
-Android uses the industry-standard `wpa_supplicant` for 802.11 authentication.
-The `SupplicantStaIfaceHal` class communicates with wpa_supplicant through an
-AIDL interface, handling:
+Android 使用行业标准的 `wpa_supplicant` 进行 802.11 身份验证。`SupplicantStaIfaceHal` 类通过 AIDL 接口与 wpa_supplicant 通信，处理：
 
-- WPA/WPA2/WPA3 authentication
-- 802.1X enterprise authentication (EAP-TLS, EAP-TTLS, EAP-PEAP, EAP-SIM, etc.)
-- FILS (Fast Initial Link Setup) for reduced connection time
-- OWE (Opportunistic Wireless Encryption) for open networks
-- SAE (Simultaneous Authentication of Equals) for WPA3
-- DPP (Device Provisioning Protocol) for easy onboarding
+- WPA/WPA2/WPA3 身份验证
+- 802.1X 企业级身份验证（EAP-TLS、EAP-TTLS、EAP-PEAP、EAP-SIM 等）
+- FILS（快速初始链路设置）以减少连接时间
+- OWE（机会性无线加密）用于开放网络
+- SAE（对等同时验证）用于 WPA3
+- DPP（设备配置协议）便于轻松入网
 
-`SupplicantStaIfaceHal` does not bind to one fixed transport. Its factory
-`createStaIfaceHalMockable()` in
-`packages/modules/Wifi/service/java/com/android/server/wifi/SupplicantStaIfaceHal.java`
-picks the first available backend in a strict preference order: the AIDL
-*mainline* implementation (a supplicant binary shipped inside the Wi-Fi APEX,
-covered in Section 35.27), then the AIDL *vendor* implementation (the supplicant
-on the vendor partition), then the legacy HIDL implementation. Each candidate
-exposes an `isServiceAvailable()` / `serviceDeclared()` probe; the first that
-answers yes wins. The same three-tier selection exists for Wi-Fi Direct in
-`SupplicantP2pIfaceHal`.
+`SupplicantStaIfaceHal` 不绑定单一传输方式。其工厂方法 `createStaIfaceHalMockable()`（位于 `packages/modules/Wifi/service/java/com/android/server/wifi/SupplicantStaIfaceHal.java`）会按照严格的优先级顺序选择第一个可用的后端：首先是 AIDL *主线*实现（即 Wi-Fi APEX 中包含的 supplicant 二进制文件，详见第 35.27 节），然后是 AIDL *供应商*实现（位于供应商分区的 supplicant），最后是传统的 HIDL 实现。每个候选都暴露 `isServiceAvailable()` / `serviceDeclared()` 探针；第一个返回“是”的胜出。在 `SupplicantP2pIfaceHal` 中，Wi-Fi Direct 也存在相同的三层选择机制。
 
-### 35.3.6 Network Selection
+### 35.3.6 网络选择
 
-The `WifiNetworkSelector` evaluates available scan results and selects the
-best network to connect to. It considers:
+`WifiNetworkSelector` 评估可用的扫描结果，并选择最佳网络进行连接。它考虑以下因素：
 
-1. **Saved network priority**: User-configured preferences
-2. **Signal strength (RSSI)**: Weighted by band (2.4 GHz, 5 GHz, 6 GHz)
-3. **Security type**: Prefers stronger security
-4. **Past performance**: Historical connection quality metrics
-5. **Network suggestions**: App-suggested networks
-6. **Enterprise policies**: Device admin restrictions
-7. **Blocked networks**: Temporarily disabled due to failures
+1. **已保存网络的优先级**：用户配置的偏好
+2. **信号强度（RSSI）**：按频段加权（2.4 GHz、5 GHz、6 GHz）
+3. **安全类型**：优先选择更强的安全性
+4. **历史性能**：历史连接质量指标
+5. **网络建议**：应用建议的网络
+6. **企业策略**：设备管理员限制
+7. **被屏蔽的网络**：因失败而暂时禁用
 
-### 35.3.7 SoftAP (Mobile Hotspot)
+### 35.3.7 SoftAP（移动热点）
 
-`SoftApManager` handles the mobile hotspot functionality, managing the AP
-interface lifecycle through its own state machine.
+`SoftApManager` 处理移动热点功能，通过自身的状态机管理 AP 接口的生命周期。
 
-**Source file:**
+**源文件：**
 `packages/modules/Wifi/service/java/com/android/server/wifi/SoftApManager.java`
 
 ```java
@@ -888,22 +793,20 @@ public class SoftApManager implements ActiveModeManager {
 }
 ```
 
-SoftAP features include:
+SoftAP 特性包括：
 
-- **Dual-band support**: Bridged AP mode provides simultaneous 2.4 GHz and 5 GHz
-- **Client management**: Track connected clients, enforce max client limits
-- **Coexistence**: `CoexManager` handles interference with cellular bands
-- **Auto-shutdown**: Configurable idle timeout when no clients are connected
-- **WPA3-SAE**: Support for WPA3 security in hotspot mode
-- **MAC randomization**: Privacy-preserving MAC for AP BSSID
+- **双频支持**：桥接 AP 模式可同时提供 2.4 GHz 和 5 GHz
+- **客户端管理**：跟踪已连接的客户端，强制执行最大客户端限制
+- **共存**：`CoexManager` 处理与蜂窝频段的干扰
+- **自动关闭**：无客户端连接时可配置的空闲超时
+- **WPA3-SAE**：热点模式下支持 WPA3 安全性
+- **MAC 随机化**：对 AP BSSID 采用隐私保护的 MAC
 
-### 35.3.8 Wi-Fi Direct (P2P)
+### 35.3.8 Wi-Fi Direct（P2P）
 
-Wi-Fi Direct allows devices to connect directly without an access point. The
-implementation lives in `packages/modules/Wifi/service/java/com/android/server/wifi/p2p/`
-and is managed by `WifiP2pServiceImpl`.
+Wi-Fi Direct 允许设备无需接入点直接连接。该实现位于 `packages/modules/Wifi/service/java/com/android/server/wifi/p2p/`，并由 `WifiP2pServiceImpl` 管理。
 
-The P2P connection flow:
+P2P 连接流程：
 
 ```mermaid
 sequenceDiagram
@@ -927,32 +830,25 @@ sequenceDiagram
     P2PB->>DevB: onConnectionInfoAvailable()
 ```
 
-### 35.3.9 Multi-Link Operation (MLO) and Wi-Fi 7
+### 35.3.9 多链路操作（MLO）与 Wi-Fi 7
 
-Modern AOSP includes support for Wi-Fi 7 (802.11be) features, including
-Multi-Link Operation. The `MloLink` class in the Wi-Fi framework represents
-individual links in an MLO connection:
+现代 AOSP 包含对 Wi-Fi 7（802.11be）特性的支持，包括多链路操作。Wi-Fi 框架中的 `MloLink` 类表示 MLO 连接中的单个链路：
 
 ```java
 // From ClientModeImpl.java imports
 import android.net.wifi.MloLink;
 ```
 
-MLO enables simultaneous transmission across multiple channels and bands,
-significantly improving throughput and latency.
+MLO 支持跨多个信道和频段同时传输，显著提高了吞吐量和延迟表现。
 
 ---
+## 35.4 netd（Network Daemon，网络守护进程）
 
-## 35.4 netd (Network Daemon)
+### 35.4.1 概述
 
-### 35.4.1 Overview
+`netd` 是一个原生守护进程，负责代表 Android 框架配置 Linux 内核的网络子系统。它以特权进程运行，是路由表操作、防火墙规则管理、带宽控制和接口配置的主要通路。
 
-`netd` is the native daemon responsible for configuring the Linux kernel's
-networking subsystem on behalf of the Android framework. It runs as a privileged
-process and is the primary pathway for routing table manipulation, firewall
-rule management, bandwidth control, and interface configuration.
-
-**Source directory:** `system/netd/`
+**源代码目录：** `system/netd/`
 
 ```mermaid
 graph TD
@@ -1007,12 +903,11 @@ graph TD
     XC --> XFRM
 ```
 
-### 35.4.2 NetdNativeService: The Binder Interface
+### 35.4.2 NetdNativeService：Binder 接口
 
-`NetdNativeService` exposes netd's functionality via AIDL Binder. It is the
-sole entry point for framework callers.
+`NetdNativeService` 通过 AIDL Binder 暴露 netd 的功能。它是框架调用者的唯一入口点。
 
-**Source file:** `system/netd/server/NetdNativeService.h`
+**源文件：** `system/netd/server/NetdNativeService.h`
 
 ```cpp
 // Source: system/netd/server/NetdNativeService.h
@@ -1058,13 +953,11 @@ class NetdNativeService : public BinderService<NetdNativeService>, public BnNetd
 };
 ```
 
-### 35.4.3 NetworkController: Routing and Networks
+### 35.4.3 NetworkController：路由与网络
 
-The `NetworkController` manages the creation and configuration of network
-abstractions within netd. Each network (physical, virtual, local, or
-unreachable) gets its own routing table and policy rules.
+`NetworkController` 负责管理 netd 内部网络抽象层的创建与配置。每个网络（物理、虚拟、本地或不可达网络）都有自己的路由表与策略规则。
 
-**Source file:** `system/netd/server/NetworkController.cpp`
+**源文件：** `system/netd/server/NetworkController.cpp`
 
 ```cpp
 // Source: system/netd/server/NetworkController.cpp
@@ -1084,22 +977,21 @@ class NetworkController::DelegateImpl : public PhysicalNetwork::Delegate {
 };
 ```
 
-Network types in netd:
+netd 中的网络类型：
 
-| Type | Class | Purpose |
+| 类型 | 类 | 用途 |
 |------|-------|---------|
-| Physical | `PhysicalNetwork` | Wi-Fi, cellular, Ethernet |
-| Virtual | `VirtualNetwork` | VPN networks |
-| Local | `LocalNetwork` | localhost and local interfaces |
-| Unreachable | `UnreachableNetwork` | Block traffic (reject routes) |
-| Dummy | `DummyNetwork` | Test/placeholder network |
+| Physical（物理） | `PhysicalNetwork` | Wi-Fi、蜂窝网络、以太网 |
+| Virtual（虚拟） | `VirtualNetwork` | VPN 网络 |
+| Local（本地） | `LocalNetwork` | localhost 与本地接口 |
+| Unreachable（不可达） | `UnreachableNetwork` | 阻止流量（拒绝路由） |
+| Dummy（虚拟） | `DummyNetwork` | 测试/占位网络 |
 
-### 35.4.4 iptables Chain Architecture
+### 35.4.4 iptables 链架构
 
-netd organizes iptables rules into carefully ordered chains. The ordering is
-critical for correct operation and is explicitly documented in the source.
+netd 将 iptables 规则组织成精心排序的链。排序对于正确运行至关重要，并已在源代码中明确记录。
 
-**Source file:** `system/netd/server/Controllers.cpp`
+**源文件：** `system/netd/server/Controllers.cpp`
 
 ```cpp
 // Source: system/netd/server/Controllers.cpp
@@ -1144,7 +1036,7 @@ static const std::vector<const char*> MANGLE_INPUT = {
 };
 ```
 
-The chain execution order for an incoming packet:
+入站数据包的链执行顺序：
 
 ```mermaid
 graph TD
@@ -1164,12 +1056,11 @@ graph TD
     NAT_POST --> OUT["Network Interface"]
 ```
 
-### 35.4.5 BandwidthController
+### 35.4.5 BandwidthController（带宽控制器）
 
-The `BandwidthController` implements data usage tracking and enforcement using
-iptables quota rules and BPF programs.
+`BandwidthController` 使用 iptables 配额规则和 BPF 程序来实现数据使用跟踪与强制执行。
 
-**Source file:** `system/netd/server/BandwidthController.cpp`
+**源文件：** `system/netd/server/BandwidthController.cpp`
 
 ```cpp
 // Source: system/netd/server/BandwidthController.cpp
@@ -1181,13 +1072,13 @@ const char BandwidthController::LOCAL_MANGLE_POSTROUTING[] = "bw_mangle_POSTROUT
 const char BandwidthController::LOCAL_GLOBAL_ALERT[] = "bw_global_alert";
 ```
 
-Bandwidth control features:
+带宽控制特性：
 
-- **Per-interface quotas**: Limit data usage on specific interfaces
-- **Global alerts**: Notify when total usage exceeds a threshold
-- **Naughty apps**: UIDs blocked from using metered networks (data saver)
-- **Nice apps**: UIDs exempt from data saver restrictions
-- **Shared costly chain**: Global quota across all metered interfaces
+- **按接口限额**：限制特定接口上的数据使用量
+- **全局告警**：当总使用量超过阈值时发出通知
+- **违规应用**：被阻止使用按流量计费网络的 UID（数据节省器）
+- **豁免应用**：不受数据节省器限制的 UID
+- **共享高成本链**：所有按流量计费接口的全局配额
 
 ```cpp
 // Source: system/netd/server/BandwidthController.cpp
@@ -1203,12 +1094,11 @@ Bandwidth control features:
 //     iptables -A bw_penalty_box -j bw_happy_box
 ```
 
-### 35.4.6 FirewallController
+### 35.4.6 FirewallController（防火墙控制器）
 
-The `FirewallController` manages per-UID network access rules, implementing
-Android's firewall chains for doze mode, battery saver, and app standby.
+`FirewallController` 管理基于 UID 的网络访问规则，实现了用于休眠模式、电池节省器和应用待命状态的 Android 防火墙链。
 
-**Source file:** `system/netd/server/FirewallController.cpp`
+**源文件：** `system/netd/server/FirewallController.cpp`
 
 ```cpp
 // Source: system/netd/server/FirewallController.cpp
@@ -1228,35 +1118,27 @@ const char* const FirewallController::ICMPV6_TYPES[] = {
 };
 ```
 
-The firewall supports two modes:
+防火墙支持两种模式：
 
-- **Denylist** (default): All traffic is allowed unless explicitly denied
-- **Allowlist**: All traffic is blocked unless explicitly allowed
+- **黑名单模式（Denylist）**（默认）：除非显式拒绝，否则允许所有流量
+- **白名单模式（Allowlist）**：除非显式允许，否则阻止所有流量
 
-The interface-scoped `fw_INPUT`/`fw_OUTPUT`/`fw_FORWARD` chains above are still
-iptables chains owned by `FirewallController`. The per-policy power-saving chains,
-however, are no longer iptables child chains: as §35.2.9 describes, they were moved
-into BPF and are now enforced by `BpfNetMaps` in the Connectivity module. They are
-identified by the `FIREWALL_CHAIN_*` constants (`ConnectivityManager` /
-`packages/modules/Connectivity/.../BpfNetMapsConstants.java`) rather than by
-`FirewallController` chain names, but the names and semantics map one-to-one:
+上述以接口为作用域的 `fw_INPUT`/`fw_OUTPUT`/`fw_FORWARD` 链仍然是 `FirewallController` 拥有的 iptables 链。然而，基于策略的省电链不再是 iptables 的子链：如 §35.2.9 所述，它们已被移入 BPF 并由 Connectivity 模块中的 `BpfNetMaps` 执行。它们不再通过 `FirewallController` 的链名标识，而是通过 `FIREWALL_CHAIN_*` 常量（位于 `ConnectivityManager` / `packages/modules/Connectivity/.../BpfNetMapsConstants.java`）标识，但名称和语义一一对应：
 
-| BPF firewall chain | Purpose | Mode |
+| BPF 防火墙链 | 用途 | 模式 |
 |-------|---------|------|
-| `FIREWALL_CHAIN_DOZABLE` | Doze mode allowlist | Allowlist |
-| `FIREWALL_CHAIN_STANDBY` | App standby denylist | Denylist |
-| `FIREWALL_CHAIN_POWERSAVE` | Battery saver allowlist | Allowlist |
-| `FIREWALL_CHAIN_RESTRICTED` | Background restriction allowlist | Allowlist |
-| `FIREWALL_CHAIN_LOW_POWER_STANDBY` | Low-power standby allowlist | Allowlist |
-| `FIREWALL_CHAIN_BACKGROUND` | Background network access allowlist | Allowlist |
+| `FIREWALL_CHAIN_DOZABLE` | 休眠模式白名单 | 白名单 |
+| `FIREWALL_CHAIN_STANDBY` | 应用待命黑名单 | 黑名单 |
+| `FIREWALL_CHAIN_POWERSAVE` | 电池节省器白名单 | 白名单 |
+| `FIREWALL_CHAIN_RESTRICTED` | 后台限制白名单 | 白名单 |
+| `FIREWALL_CHAIN_LOW_POWER_STANDBY` | 低功耗待命白名单 | 白名单 |
+| `FIREWALL_CHAIN_BACKGROUND` | 后台网络访问白名单 | 白名单 |
 
-### 35.4.7 RouteController
+### 35.4.7 RouteController（路由控制器）
 
-The `RouteController` manages Linux routing tables and policy rules. Each
-network gets its own routing table, identified by the netId. Policy routing
-rules use fwmarks to direct packets to the correct table.
+`RouteController` 管理 Linux 路由表与策略规则。每个网络都有自己的路由表，由 netId 标识。策略路由规则使用 fwmark（防火墙标记）将数据包引导到正确的路由表。
 
-The routing architecture:
+路由架构：
 
 ```mermaid
 graph TD
@@ -1272,44 +1154,36 @@ graph TD
     RTMAIN --> IF_DEFAULT["Default Interface"]
 ```
 
-### 35.4.8 XfrmController: IPsec
+### 35.4.8 XfrmController：IPsec
 
-The `XfrmController` manages Linux XFRM (IPsec transform) operations for
-VPN and other encrypted tunnel needs:
+`XfrmController` 管理 Linux XFRM（IPsec 变换）操作，用于 VPN 和其他加密隧道需求：
 
-**Source file:** `system/netd/server/XfrmController.cpp`
+**源文件：** `system/netd/server/XfrmController.cpp`
 
-It handles:
+它处理：
 
-- Security Association (SA) creation and deletion
-- Security Policy (SP) configuration
-- Tunnel interface management
-- ESP (Encapsulating Security Payload) configuration
-- SPI (Security Parameter Index) allocation
+- 安全关联（Security Association, SA）的创建与删除
+- 安全策略（Security Policy, SP）的配置
+- 隧道接口管理
+- ESP（封装安全载荷，Encapsulating Security Payload）配置
+- SPI（安全参数索引，Security Parameter Index）分配
 
 ### 35.4.9 FwmarkServer
 
-The `FwmarkServer` is a UNIX domain socket server within netd that handles
-socket tagging. When a socket is created, the C library (`bionic`) connects
-to the FwmarkServer, which applies the appropriate fwmark based on the
-process's UID, the default network, and any explicit network binding.
+`FwmarkServer` 是 netd 内部的 UNIX 域套接字服务器，负责处理套接字标记。当创建套接字时，C 库（`bionic`）会连接到 FwmarkServer，该服务器会根据进程的 UID、默认网络以及任何显式网络绑定来应用适当的 fwmark（防火墙标记）。
 
-**Source file:** `system/netd/server/FwmarkServer.cpp`
+**源文件：** `system/netd/server/FwmarkServer.cpp`
 
-This mechanism ensures that every socket is automatically routed through the
-correct network without application intervention.
+这一机制确保每个套接字都能自动通过正确的网络进行路由，无需应用程序干预。
 
 ---
+## 35.5 DNS 解析器（DNS Resolver）
 
-## 35.5 DNS Resolver
+### 35.5.1 架构（Architecture）
 
-### 35.5.1 Architecture
+DNS 解析器（DNS resolver）作为 netd 进程中的一个模块运行（作为共享库链接），但作为独立的 Mainline 模块维护，以实现独立更新。
 
-The DNS resolver runs as a module within the netd process (linked as a shared
-library) but is maintained as a separate Mainline module for independent
-updatability.
-
-**Module root:** `packages/modules/DnsResolver/`
+**模块根目录：** `packages/modules/DnsResolver/`
 
 ```mermaid
 graph TD
@@ -1349,12 +1223,11 @@ graph TD
     PDNS --> DOH
 ```
 
-### 35.5.2 Initialization
+### 35.5.2 初始化（Initialization）
 
-The resolver is initialized when netd starts, through the `resolv_init()`
-function:
+当 netd 启动时，通过 `resolv_init()` 函数初始化解析器：
 
-**Source file:** `packages/modules/DnsResolver/DnsResolver.cpp`
+**源文件：** `packages/modules/DnsResolver/DnsResolver.cpp`
 
 ```cpp
 // Source: packages/modules/DnsResolver/DnsResolver.cpp
@@ -1387,10 +1260,10 @@ bool resolv_init(const ResolverNetdCallbacks* callbacks) {
 }
 ```
 
-The `DnsResolver::start()` method launches two key components:
+`DnsResolver::start()` 方法启动两个关键组件：
 
-1. `DnsProxyListener`: Listens for DNS queries on a UNIX domain socket
-2. `DnsResolverService`: AIDL Binder interface for configuration
+1. `DnsProxyListener`：在 UNIX 域套接字（UNIX domain socket）上监听 DNS 查询
+2. `DnsResolverService`：用于配置的 AIDL Binder 接口（AIDL Binder interface）
 
 ```cpp
 // Source: packages/modules/DnsResolver/DnsResolver.cpp
@@ -1413,10 +1286,9 @@ bool DnsResolver::start() {
 }
 ```
 
-### 35.5.3 DNS Query Flow
+### 35.5.3 DNS 查询流程（DNS Query Flow）
 
-When an application calls `InetAddress.getByName()` or `getaddrinfo()`, the
-query follows this path:
+当应用调用 `InetAddress.getByName()` 或 `getaddrinfo()` 时，查询遵循以下路径：
 
 ```mermaid
 sequenceDiagram
@@ -1456,12 +1328,11 @@ sequenceDiagram
     Bionic-->>App: InetAddress[]
 ```
 
-### 35.5.4 DNS-over-TLS (DoT)
+### 35.5.4 DNS over TLS (DoT)
 
-The `DnsTlsTransport` class implements DNS-over-TLS (RFC 7858) for encrypted
-DNS queries on port 853.
+`DnsTlsTransport` 类实现了 DNS-over-TLS（RFC 7858），用于在端口 853 上加密 DNS 查询。
 
-**Source file:** `packages/modules/DnsResolver/DnsTlsTransport.cpp`
+**源文件：** `packages/modules/DnsResolver/DnsTlsTransport.cpp`
 
 ```cpp
 // Source: packages/modules/DnsResolver/DnsTlsTransport.cpp
@@ -1479,31 +1350,29 @@ std::vector<uint8_t> makeDnsQuery() {
 }  // namespace
 ```
 
-The DoT implementation features:
+DoT 实现具有以下特性：
 
-- **Session caching**: Reuses TLS sessions to reduce handshake overhead
-- **Connection reuse**: Multiplexes queries over persistent connections
-- **Validation**: Probes DoT servers before activating them
-- **Failover**: Falls back to plaintext DNS if DoT fails
+- **会话缓存（Session caching）**：重用 TLS 会话以减少握手开销
+- **连接复用（Connection reuse）**：在持久连接上多路复用查询
+- **验证（Validation）**：在激活 DoT 服务器之前对其进行探测
+- **故障切换（Failover）**：如果 DoT 失败，回退到明文 DNS
 
-Key classes in the DoT stack:
+DoT 栈中的关键类：
 
-| Class | File | Role |
+| 类（Class） | 文件（File） | 角色（Role） |
 |-------|------|------|
-| `DnsTlsTransport` | `DnsTlsTransport.cpp` | Connection management |
-| `DnsTlsSocket` | `DnsTlsSocket.cpp` | TLS socket wrapper |
-| `DnsTlsDispatcher` | `DnsTlsDispatcher.cpp` | Query routing |
-| `DnsTlsQueryMap` | `DnsTlsQueryMap.cpp` | Query/response matching |
-| `DnsTlsSessionCache` | `DnsTlsSessionCache.cpp` | TLS session reuse |
-| `DnsTlsServer` | `DnsTlsServer.cpp` | Server representation |
+| `DnsTlsTransport` | `DnsTlsTransport.cpp` | 连接管理 |
+| `DnsTlsSocket` | `DnsTlsSocket.cpp` | TLS 套接字封装 |
+| `DnsTlsDispatcher` | `DnsTlsDispatcher.cpp` | 查询路由 |
+| `DnsTlsQueryMap` | `DnsTlsQueryMap.cpp` | 查询/响应匹配 |
+| `DnsTlsSessionCache` | `DnsTlsSessionCache.cpp` | TLS 会话重用 |
+| `DnsTlsServer` | `DnsTlsServer.cpp` | 服务器表示 |
 
-### 35.5.5 DNS-over-HTTPS (DoH)
+### 35.5.5 DNS over HTTPS (DoH)
 
-DoH support was added in Android 13 and provides DNS encryption over HTTPS
-(RFC 8484). The DoH engine is implemented in Rust for memory safety and
-performance.
+DoH 支持在 Android 13 中添加，通过 HTTPS（RFC 8484）提供 DNS 加密。DoH 引擎使用 Rust 实现，以提高内存安全性和性能。
 
-**Source file:** `packages/modules/DnsResolver/PrivateDnsConfiguration.cpp`
+**源文件：** `packages/modules/DnsResolver/PrivateDnsConfiguration.cpp`
 
 ```cpp
 // Source: packages/modules/DnsResolver/PrivateDnsConfiguration.cpp
@@ -1532,19 +1401,18 @@ FeatureFlags makeDohFeatureFlags() {
 }
 ```
 
-DoH feature flags allow server-side control over:
+DoH 特性标志允许服务器端控制以下内容：
 
-- **Probe timeout**: How long to wait for DoH validation
-- **Idle timeout**: How long to keep idle connections open
-- **Session resumption**: TLS 1.3 session resumption (0-RTT)
-- **Early data**: TLS 1.3 early data for reduced latency
+- **探测超时（Probe timeout）**：等待 DoH 验证的时间
+- **空闲超时（Idle timeout）**：保持空闲连接打开的时间
+- **会话恢复（Session resumption）**：TLS 1.3 会话恢复（0-RTT）
+- **早期数据（Early data）**：TLS 1.3 早期数据，用于减少延迟
 
-### 35.5.6 Private DNS Configuration
+### 35.5.6 私有 DNS 配置（Private DNS Configuration）
 
-The `PrivateDnsConfiguration` class manages the lifecycle of private DNS
-(DoT/DoH) servers, including validation and failover.
+`PrivateDnsConfiguration` 类管理私有 DNS（DoT/DoH）服务器的生命周期，包括验证和故障切换。
 
-**Source file:** `packages/modules/DnsResolver/PrivateDnsConfiguration.cpp`
+**源文件：** `packages/modules/DnsResolver/PrivateDnsConfiguration.cpp`
 
 ```cpp
 // Source: packages/modules/DnsResolver/PrivateDnsConfiguration.cpp
@@ -1560,13 +1428,13 @@ std::vector<std::string> sortServers(
 }
 ```
 
-Private DNS modes:
+私有 DNS 模式：
 
-1. **Off**: All DNS queries are plaintext
-2. **Opportunistic** (default): Try DoT/DoH, fall back to plaintext
-3. **Strict**: Force DoT/DoH; fail if unavailable
+1. **关闭（Off）**：所有 DNS 查询均为明文
+2. **机会主义（Opportunistic）**（默认）：尝试 DoT/DoH，回退到明文
+3. **严格（Strict）**：强制使用 DoT/DoH；如果不可用则失败
 
-The validation state machine:
+验证状态机：
 
 ```mermaid
 stateDiagram-v2
@@ -1580,49 +1448,39 @@ stateDiagram-v2
     Fail --> [*]: Server removed
 ```
 
-### 35.5.7 Dns64 and NAT64
+### 35.5.7 Dns64 和 NAT64
 
-The `Dns64Configuration` class handles DNS64 prefix discovery for IPv6-only
-networks. When a network has no IPv4 connectivity, DNS64 synthesizes AAAA
-records from A records, and NAT64 (handled by clatd in the connectivity module)
-translates the packets.
+`Dns64Configuration` 类处理仅 IPv6 网络上的 DNS64 前缀发现。当网络没有 IPv4 连接时，DNS64 从 A 记录合成 AAAA 记录，而 NAT64（由连接模块中的 clatd 处理）转换数据包。
 
-**Source file:** `packages/modules/DnsResolver/Dns64Configuration.cpp`
+**源文件：** `packages/modules/DnsResolver/Dns64Configuration.cpp`
 
-### 35.5.8 Per-Network DNS Cache
+### 35.5.8 每网络 DNS 缓存（Per-Network DNS Cache）
 
-The resolver maintains separate DNS caches per network ID. This prevents
-DNS cache poisoning across networks and ensures that responses are appropriate
-for the network context (e.g., captive portal responses are not cached for
-the global DNS).
+解析器为每个网络 ID 维护独立的 DNS 缓存。这可以防止跨网络的 DNS 缓存投毒（DNS cache poisoning），并确保响应适合网络上下文（例如，门户验证响应不会被缓存到全局 DNS 中）。
 
-Key cache behaviors:
+关键缓存行为：
 
-- **TTL-based expiry**: Respects DNS record TTL values
-- **Network isolation**: Separate cache per netId
-- **Negative caching**: Caches NXDOMAIN responses
-- **Cache flushing**: Triggered on network changes
+- **基于 TTL 的过期（TTL-based expiry）**：遵守 DNS 记录 TTL 值
+- **网络隔离（Network isolation）**：每个 netId 有独立的缓存
+- **否定缓存（Negative caching）**：缓存 NXDOMAIN 响应
+- **缓存刷新（Cache flushing）**：在网络变化时触发
 
-### 35.5.9 DNS Query Logging
+### 35.5.9 DNS 查询日志（DNS Query Logging）
 
-The `DnsQueryLog` class provides diagnostic logging for DNS queries:
+`DnsQueryLog` 类提供 DNS 查询的诊断日志记录：
 
-**Source file:** `packages/modules/DnsResolver/DnsQueryLog.cpp`
+**源文件：** `packages/modules/DnsResolver/DnsQueryLog.cpp`
 
-This enables debugging via `dumpsys dnsresolver` and metrics collection for
-DNS performance monitoring.
+这允许通过 `dumpsys dnsresolver` 进行调试，并为 DNS 性能监控收集指标。
 
 ---
+## 35.6 VPN 框架（VPN Framework）
 
-## 35.6 VPN Framework
+### 35.6.1 架构概述（Architecture Overview）
 
-### 35.6.1 Architecture Overview
+Android 的 VPN 框架支持多种 VPN 类型：第三方 VPN 应用（VpnService API）、平台管理的 IKEv2 VPN，以及传统的 PPTP/L2TP VPN。核心实现位于 `Vpn` 类中。
 
-Android's VPN framework supports multiple VPN types: third-party VPN apps
-(VpnService API), platform-managed IKEv2 VPNs, and legacy PPTP/L2TP VPNs.
-The central implementation resides in the `Vpn` class.
-
-**Source file:**
+**源文件：**
 `frameworks/base/services/core/java/com/android/server/connectivity/Vpn.java`
 
 ```mermaid
@@ -1657,10 +1515,9 @@ graph TD
     VPN -->|"Configure"| ROUTING_VPN
 ```
 
-### 35.6.2 The Vpn Class
+### 35.6.2 Vpn 类（The Vpn Class）
 
-The `Vpn` class is one of the most complex classes in the connectivity stack,
-handling both third-party VPN apps and platform-managed VPNs.
+`Vpn` 类是连接栈（connectivity stack）中最复杂的类之一，同时处理第三方 VPN 应用和平台管理的 VPN。
 
 ```java
 // Source: frameworks/base/services/core/java/com/android/server/connectivity/Vpn.java
@@ -1694,15 +1551,13 @@ public class Vpn {
 }
 ```
 
-### 35.6.3 VPN Types
+### 35.6.3 VPN 类型（VPN Types）
 
-Android supports three VPN implementation approaches:
+Android 支持三种 VPN 实现方式：
 
-**1. Third-Party VPN (VpnService API)**
+**1. 第三方 VPN（VpnService API）**
 
-Applications extend `VpnService` and request a TUN interface from the kernel.
-All traffic matching the VPN's routing rules is redirected through this
-interface, where the app encrypts and tunnels it.
+应用继承 `VpnService` 并向内核请求一个 TUN 接口。所有匹配 VPN 路由规则的流量都会通过该接口重定向，应用在接口上对流量进行加密和隧道化。
 
 ```mermaid
 sequenceDiagram
@@ -1724,9 +1579,9 @@ sequenceDiagram
     App->>Kernel: Send via underlying network
 ```
 
-**2. Platform VPN (IKEv2)**
+**2. 平台 VPN（IKEv2）**
 
-For IKEv2 VPNs, the framework manages the entire connection lifecycle:
+对于 IKEv2 VPN，框架管理整个连接生命周期：
 
 ```java
 // Source: frameworks/base/services/core/java/com/android/server/connectivity/Vpn.java
@@ -1738,38 +1593,32 @@ import android.net.ipsec.ike.IkeSessionParams;
 import android.net.ipsec.ike.IkeTunnelConnectionParams;
 ```
 
-The platform handles:
+平台负责处理：
 
-- IKE negotiation (IKEv2 with EAP or certificate authentication)
-- IPsec SA management
-- MOBIKE for seamless network switching
-- Automatic retry with exponential backoff
-- Data stall detection and recovery
+- IKE 协商（使用 EAP 或证书认证的 IKEv2）
+- IPsec SA 管理
+- 用于无缝网络切换的 MOBIKE
+- 带指数退避的自动重试
+- 数据停滞检测与恢复
 
-**3. Legacy VPN (PPTP/L2TP)**
+**3. 传统 VPN（PPTP/L2TP）**
 
-Deprecated but still supported through the `LegacyVpnInfo` and `VpnProfile`
-classes.
+已弃用，但仍通过 `LegacyVpnInfo` 和 `VpnProfile` 类提供支持。
 
-### 35.6.4 Per-App VPN
+### 35.6.4 每应用 VPN（Per-App VPN）
 
-ConnectivityService can restrict VPN traffic to specific applications or
-exclude specific applications. This is implemented through UID ranges:
+ConnectivityService 可以将 VPN 流量限制到特定应用，或排除特定应用。这是通过 UID 范围（UID ranges）实现的：
 
 ```java
 // Source: Vpn.java imports
 import android.net.UidRangeParcel;
 ```
 
-The UID ranges are configured on the VPN's network via netd's
-`networkAddUidRanges()`. Packets from included UIDs are fwmarked for the VPN
-routing table.
+UID 范围通过 netd 的 `networkAddUidRanges()` 在 VPN 网络上配置。来自包含的 UID 的数据包会被设置防火墙标记（fwmark）以路由到 VPN 路由表。
 
-### 35.6.5 Always-On VPN
+### 35.6.5 始终开启 VPN（Always-On VPN）
 
-The always-on VPN feature ensures that a VPN is always active. If the
-connection drops, traffic is either blocked (lockdown mode) or allowed to
-flow through the underlying network (without lockdown).
+始终开启 VPN 功能确保 VPN 始终处于活动状态。如果连接断开，流量会被阻止（锁定模式）或允许通过底层网络流通（非锁定模式）。
 
 ```java
 // Source: Vpn.java
@@ -1777,21 +1626,19 @@ private static final String LOCKDOWN_ALLOWLIST_SETTING_NAME =
         Settings.Secure.ALWAYS_ON_VPN_LOCKDOWN_WHITELIST;
 ```
 
-Lockdown VPN implementation:
+锁定 VPN（Lockdown VPN）的实现：
 
-1. ConnectivityService blocks all traffic for the VPN's UID ranges using
-   `BLOCKED_REASON_LOCKDOWN_VPN`
-2. Only traffic through the VPN interface is permitted
-3. Certain essential system apps can be allowlisted
+1. ConnectivityService 通过 `BLOCKED_REASON_LOCKDOWN_VPN` 阻止 VPN 的 UID 范围的所有流量
+2. 只允许通过 VPN 接口的流量
+3. 某些必要的系统应用可以加入白名单
 
-### 35.6.6 VPN Network Agent
+### 35.6.6 VPN 网络代理（VPN Network Agent）
 
-The VPN registers a `NetworkAgent` with ConnectivityService, advertising
-capabilities that include:
+VPN 向 ConnectivityService 注册一个 `NetworkAgent`，通告包含以下特性的能力（capabilities）：
 
 - `TRANSPORT_VPN`
-- Capabilities inherited from underlying networks (metered, not-roaming, etc.)
-- Underlying network information for proper routing
+- 从底层网络继承的能力（按流量计费、非漫游等）
+- 底层网络信息，用于正确路由
 
 ```mermaid
 graph TD
@@ -1808,9 +1655,9 @@ graph TD
     VPN_NA -.->|"Fallback"| CELL_NA
 ```
 
-### 35.6.7 IKEv2 Data Stall Recovery
+### 35.6.7 IKEv2 数据停滞恢复（IKEv2 Data Stall Recovery）
 
-The Vpn class implements sophisticated data stall recovery for IKEv2 VPNs:
+`Vpn` 类为 IKEv2 VPN 实现了复杂的数据停滞恢复机制：
 
 ```java
 // Source: Vpn.java
@@ -1821,24 +1668,20 @@ private static final long[] DATA_STALL_RECOVERY_DELAYS_MS =
 private static final int MAX_MOBIKE_RECOVERY_ATTEMPT = 2;
 ```
 
-Recovery strategy:
+恢复策略：
 
-1. First 2 attempts: Try MOBIKE (IKEv2 Mobility and Multihoming) to migrate
-   the session to a different path
-2. Subsequent attempts: Full session restart with exponential backoff
-3. If all recovery attempts are exhausted, repeat the last interval
+1. 前 2 次尝试：尝试 MOBIKE（IKEv2 移动性与多宿主）将会话迁移到不同路径
+2. 后续尝试：完全重启会话，并采用指数退避
+3. 如果所有恢复尝试均已用尽，则重复最后一个间隔
 
 ---
+## 35.7 网络共享
 
-## 35.7 Tethering
+### 35.7.1 架构概述
 
-### 35.7.1 Architecture Overview
+网络共享（Tethering）模块允许 Android 设备通过 USB、Wi-Fi 热点、蓝牙、以太网或 Wi-Fi Direct 与其他设备共享其互联网连接。
 
-The Tethering module allows Android devices to share their Internet connection
-with other devices via USB, Wi-Fi hotspot, Bluetooth, Ethernet, or Wi-Fi
-Direct.
-
-**Module root:** `packages/modules/Connectivity/Tethering/`
+**模块根目录：** `packages/modules/Connectivity/Tethering/`
 
 ```mermaid
 graph TD
@@ -1884,13 +1727,11 @@ graph TD
     IPS --> FORWARDING
 ```
 
-### 35.7.2 The Tethering Class
+### 35.7.2 网络共享（Tethering）类
 
-`Tethering.java` is the central coordinator for all tethering operations. It
-manages the lifecycle of tethered interfaces and coordinates between upstream
-(Internet-providing) and downstream (client-facing) networks.
+`Tethering.java` 是所有网络共享操作的中心协调器。它管理已共享接口的生命周期，并在上游（提供互联网）和下游（面向客户端）网络之间进行协调。
 
-**Source file:**
+**源文件：**
 `packages/modules/Connectivity/Tethering/src/com/android/networkstack/tethering/Tethering.java`
 
 ```java
@@ -1906,24 +1747,23 @@ manages the lifecycle of tethered interfaces and coordinates between upstream
 // TETHERING_VIRTUAL   - Virtual tethering
 ```
 
-### 35.7.3 Tethering Types
+### 35.7.3 网络共享类型
 
-| Type | Interface | Transport | Use Case |
+| 类型 | 接口 | 传输方式 | 使用场景 |
 |------|-----------|-----------|----------|
-| Wi-Fi | wlan0/1 | 802.11 | Mobile hotspot |
-| USB RNDIS | rndis0 | USB | Wired to PC |
-| USB NCM | ncm0 | USB | Modern USB networking |
-| Bluetooth | bt-pan | BT PAN | Low-speed sharing |
-| Ethernet | eth0 | Ethernet | Automotive, TV |
-| Wi-Fi P2P | p2p0 | Wi-Fi Direct | Direct device sharing |
-| WiGig | wigig0 | 802.11ad | High-speed 60 GHz |
+| Wi-Fi | wlan0/1 | 802.11 | 移动热点 |
+| USB RNDIS | rndis0 | USB | 有线连接至 PC |
+| USB NCM | ncm0 | USB | 现代 USB 网络连接 |
+| 蓝牙 | bt-pan | BT PAN | 低速共享 |
+| 以太网 | eth0 | 以太网 | 汽车、电视 |
+| Wi-Fi P2P | p2p0 | Wi-Fi Direct | 直接设备共享 |
+| WiGig | wigig0 | 802.11ad | 高速 60 GHz |
 
-### 35.7.4 IpServer: Per-Interface Management
+### 35.7.4 IpServer：每个接口的管理
 
-Each tethered interface is managed by an `IpServer` instance that runs its
-own state machine.
+每个已共享接口由一个 `IpServer` 实例管理，该实例运行自己的状态机。
 
-**Source file:**
+**源文件：**
 `packages/modules/Connectivity/Tethering/src/android/net/ip/IpServer.java`
 
 ```mermaid
@@ -1945,13 +1785,11 @@ stateDiagram-v2
     }
 ```
 
-### 35.7.5 BPF Offload
+### 35.7.5 BPF 卸载
 
-The `BpfCoordinator` manages eBPF-based tethering offload, which bypasses
-the Linux networking stack for forwarded packets, dramatically improving
-throughput and reducing CPU usage.
+`BpfCoordinator` 管理基于 eBPF 的网络共享卸载，它绕过了 Linux 网络协议栈来处理转发的数据包，从而显著提高吞吐量并降低 CPU 使用率。
 
-**Source file:**
+**源文件：**
 `packages/modules/Connectivity/Tethering/src/com/android/networkstack/tethering/BpfCoordinator.java`
 
 ```java
@@ -1962,7 +1800,7 @@ import com.android.net.module.util.bpf.Tether4Value;
 import com.android.net.module.util.bpf.TetherStatsValue;
 ```
 
-The BPF tethering offload works by installing forwarding rules in eBPF maps:
+BPF 网络共享卸载的工作原理是在 eBPF 映射中安装转发规则：
 
 ```mermaid
 graph LR
@@ -1980,25 +1818,24 @@ graph LR
     end
 ```
 
-The BPF maps contain:
+eBPF 映射包含：
 
-- **Tether4Key/Tether4Value**: IPv4 connection tracking entries
-- **TetherStatsValue**: Per-interface traffic statistics
-- **Downstream/Upstream keys**: Direction-specific forwarding rules
+- **Tether4Key/Tether4Value**：IPv4 连接跟踪条目
+- **TetherStatsValue**：每个接口的流量统计
+- **Downstream/Upstream keys**：特定方向的转发规则
 
-### 35.7.6 IPv6 Tethering
+### 35.7.6 IPv6 网络共享
 
-The `IPv6TetheringCoordinator` manages IPv6 prefix delegation for tethered
-clients:
+`IPv6TetheringCoordinator` 管理已共享客户端的 IPv6 前缀委派：
 
-**Source file:**
+**源文件：**
 `packages/modules/Connectivity/Tethering/src/com/android/networkstack/tethering/IPv6TetheringCoordinator.java`
 
-IPv6 tethering uses:
+IPv6 网络共享使用：
 
-- **RouterAdvertisementDaemon**: Sends Router Advertisements to clients
-- **DadProxy**: Handles Duplicate Address Detection for tethered devices
-- **NeighborPacketForwarder**: Forwards neighbor discovery messages
+- **RouterAdvertisementDaemon**：向客户端发送路由器通告
+- **DadProxy**：处理已共享设备的重复地址检测
+- **NeighborPacketForwarder**：转发邻居发现消息
 
 ```mermaid
 sequenceDiagram
@@ -2015,38 +1852,35 @@ sequenceDiagram
     IPS->>Upstream: Forward (BPF or kernel)
 ```
 
-### 35.7.7 DHCP Server
+### 35.7.7 DHCP 服务器
 
-The tethering module includes its own DHCP server for assigning IPv4 addresses
-to tethered clients:
+网络共享模块包含自己的 DHCP 服务器，用于向网络共享客户端分配 IPv4 地址：
 
 ```java
 // Source: packages/modules/Connectivity/Tethering/src/android/net/dhcp/DhcpServingParamsParcelExt.java
 ```
 
-The DHCP server provides:
+DHCP 服务器提供：
 
-- IPv4 address assignment from a configured pool
-- Default gateway (the tethering device)
-- DNS server configuration (forwarded from upstream)
-- Lease management and renewal
+- 从配置的地址池分配 IPv4 地址
+- 默认网关（网络共享设备自身）
+- DNS 服务器配置（从上游转发）
+- 租约管理与续期
 
-### 35.7.8 Upstream Network Monitor
+### 35.7.8 上游网络监视器
 
-The `UpstreamNetworkMonitor` tracks available upstream networks and selects
-the best one for providing Internet to tethered clients. It registers
-network callbacks with ConnectivityService and responds to network changes.
+`UpstreamNetworkMonitor` 跟踪可用的上游网络，并选择最佳网络为网络共享客户端提供互联网连接。它向 ConnectivityService 注册网络回调，并响应网络变化。
 
-Selection priority (typical):
+选择优先级（典型）：
 
-1. DUN (Dedicated Upstream Network) capable cellular
+1. 支持 DUN（专用上游网络）的蜂窝网络
 2. Wi-Fi
-3. Regular cellular
-4. Ethernet
+3. 普通蜂窝网络
+4. 以太网
 
-### 35.7.9 NAT Configuration
+### 35.7.9 NAT 配置
 
-For IPv4 tethering, netd configures Network Address Translation (NAT) rules:
+对于 IPv4 网络共享，netd 配置网络地址转换（NAT）规则：
 
 ```mermaid
 graph LR
@@ -2056,26 +1890,21 @@ graph LR
     TETHER -->|"dst: 192.168.49.2"| CLIENT
 ```
 
-The NAT is configured through netd's tethering controller, which sets up
-iptables MASQUERADE rules in the nat/POSTROUTING chain.
+NAT 通过 netd 的网络共享控制器进行配置，该控制器在 nat/POSTROUTING 链中设置 iptables MASQUERADE 规则。
 
 ---
+## 35.8 网络安全配置（Network Security Config）
 
-## 35.8 Network Security Config
+### 35.8.1 概述
 
-### 35.8.1 Overview
+Android 的网络安全配置（Network Security Config）允许应用以声明式 XML 格式自定义其网络安全设置，包括证书固定（certificate pinning）、自定义信任锚（custom trust anchors）以及明文流量策略（cleartext traffic policies）。
 
-Android's Network Security Config allows applications to customize their
-network security settings in a declarative XML format. This includes
-certificate pinning, custom trust anchors, and cleartext traffic policies.
-
-**Framework source:**
+**框架源码：**
 `frameworks/base/packages/NetworkSecurityConfig/platform/src/android/security/net/config/`
 
-### 35.8.2 XML Configuration Format
+### 35.8.2 XML 配置格式
 
-Applications define their security configuration in
-`res/xml/network_security_config.xml`, referenced from the `AndroidManifest.xml`:
+应用在 `res/xml/network_security_config.xml` 中定义安全配置，并通过 `AndroidManifest.xml` 引用：
 
 ```xml
 <!-- Example network_security_config.xml -->
@@ -2109,12 +1938,11 @@ Applications define their security configuration in
 </network-security-config>
 ```
 
-### 35.8.3 NetworkSecurityConfig Class
+### 35.8.3 NetworkSecurityConfig 类
 
-The `NetworkSecurityConfig` class is the runtime representation of the security
-configuration:
+`NetworkSecurityConfig` 类是安全配置的运行时表示：
 
-**Source file:**
+**源文件：**
 `frameworks/base/packages/NetworkSecurityConfig/platform/src/android/security/net/config/NetworkSecurityConfig.java`
 
 ```java
@@ -2139,12 +1967,11 @@ public final class NetworkSecurityConfig {
 }
 ```
 
-### 35.8.4 XML Parsing
+### 35.8.4 XML 解析
 
-The `XmlConfigSource` class parses the XML configuration and creates
-the runtime `NetworkSecurityConfig` objects:
+`XmlConfigSource` 类负责解析 XML 配置并创建运行时 `NetworkSecurityConfig` 对象：
 
-**Source file:**
+**源文件：**
 `frameworks/base/packages/NetworkSecurityConfig/platform/src/android/security/net/config/XmlConfigSource.java`
 
 ```java
@@ -2161,36 +1988,36 @@ public class XmlConfigSource implements ConfigSource {
 }
 ```
 
-### 35.8.5 Configuration Elements
+### 35.8.5 配置元素
 
-| Element | Description |
+| 元素（Element） | 描述（Description） |
 |---------|-------------|
-| `<base-config>` | Default config for all connections |
-| `<domain-config>` | Per-domain overrides |
-| `<debug-overrides>` | Debug-build-only settings |
-| `<trust-anchors>` | Custom CA certificates |
-| `<certificates>` | Certificate source (`system`, `user`, `@raw/`) |
-| `<pin-set>` | Certificate pinning with expiration |
-| `<pin>` | Individual pin (SHA-256 digest of public key) |
-| `cleartextTrafficPermitted` | Allow/deny HTTP |
-| `<certificateTransparency>` | CT verification requirement |
+| `<base-config>` | 所有连接的默认配置 |
+| `<domain-config>` | 按域（domain）覆盖 |
+| `<debug-overrides>` | 仅调试构建的设置 |
+| `<trust-anchors>` | 自定义 CA 证书 |
+| `<certificates>` | 证书来源（`system`、`user`、`@raw/`） |
+| `<pin-set>` | 带有过期时间的证书固定（certificate pinning） |
+| `<pin>` | 单个固定（公钥的 SHA-256 摘要） |
+| `cleartextTrafficPermitted` | 允许/禁止 HTTP |
+| `<certificateTransparency>` | CT 验证要求 |
 
-### 35.8.6 Key Implementation Classes
+### 35.8.6 关键实现类
 
-| Class | Role |
+| 类（Class） | 角色（Role） |
 |-------|------|
-| `NetworkSecurityConfig` | Runtime config representation |
-| `XmlConfigSource` | XML parser |
-| `ManifestConfigSource` | Reads manifest for config reference |
-| `ApplicationConfig` | Per-app configuration manager |
-| `NetworkSecurityTrustManager` | Custom `X509TrustManager` |
-| `RootTrustManager` | Root of trust chain |
-| `PinSet` | Certificate pin storage |
-| `CertificatesEntryRef` | Certificate source reference |
-| `SystemCertificateSource` | System CA store |
-| `DirectoryCertificateSource` | Directory-based CA source |
+| `NetworkSecurityConfig` | 运行时配置表示 |
+| `XmlConfigSource` | XML 解析器 |
+| `ManifestConfigSource` | 从清单中读取配置引用 |
+| `ApplicationConfig` | 按应用配置管理器 |
+| `NetworkSecurityTrustManager` | 自定义 `X509TrustManager` |
+| `RootTrustManager` | 信任链的根 |
+| `PinSet` | 证书固定存储 |
+| `CertificatesEntryRef` | 证书来源引用 |
+| `SystemCertificateSource` | 系统 CA 存储 |
+| `DirectoryCertificateSource` | 基于目录的 CA 来源 |
 
-### 35.8.7 Certificate Pinning Flow
+### 35.8.7 证书固定流程
 
 ```mermaid
 sequenceDiagram
@@ -2215,10 +2042,9 @@ sequenceDiagram
     end
 ```
 
-### 35.8.8 Certificate Transparency
+### 35.8.8 证书透明度（Certificate Transparency）
 
-Starting with Android 16, Certificate Transparency (CT) verification is
-enabled by default for apps targeting the latest SDK:
+从 Android 16 开始，针对以最新 SDK 为目标的应用，证书透明度（CT）验证默认启用：
 
 ```java
 // Source: NetworkSecurityConfig.java
@@ -2227,10 +2053,9 @@ enabled by default for apps targeting the latest SDK:
 static final long DEFAULT_ENABLE_CERTIFICATE_TRANSPARENCY = 407952621L;
 ```
 
-The `CertificateTransparencyService` in the Connectivity module manages
-CT log list updates and verification:
+Connectivity 模块中的 `CertificateTransparencyService` 负责管理 CT 日志列表更新和验证：
 
-**Source directory:**
+**源码目录：**
 `packages/modules/Connectivity/networksecurity/service/src/com/android/server/net/ct/`
 
 ```xml
@@ -2242,10 +2067,9 @@ CT log list updates and verification:
 </network-security-config>
 ```
 
-### 35.8.9 Cleartext Traffic Restrictions
+### 35.8.9 明文流量限制
 
-By default, Android blocks cleartext (non-HTTPS) traffic for apps targeting
-Android 9+. The `StrictController` in netd enforces this at the network level:
+默认情况下，Android 会阻止以 Android 9+ 为目标的应用使用明文（非 HTTPS）流量。netd 中的 `StrictController` 在网络级别强制执行此限制：
 
 ```
 // Source: system/netd/server/Controllers.cpp
@@ -2258,19 +2082,11 @@ static const std::vector<const char*> FILTER_OUTPUT = {
 };
 ```
 
-### 35.8.10 The usesCleartextTraffic Manifest Flag Is Deprecated in Android 17
+### 35.8.10 Android 17 已弃用 usesCleartextTraffic 清单标志
 
-The manifest attribute `android:usesCleartextTraffic` is the older, coarser
-control: a single boolean on `<application>` that the runtime folds into the
-default `NetworkSecurityConfig` when the app ships no XML config of its own.
-Android 17 (`CINNAMON_BUN`, API 37) begins deprecating it in favor of the
-Network Security Config XML.
+清单属性 `android:usesCleartextTraffic` 是较旧、较粗粒度的控制方式：`<application>` 上的一个布尔值，当应用未自带 XML 配置时，运行时将其合并到默认的 `NetworkSecurityConfig` 中。Android 17（`CINNAMON_BUN`，API 37）开始弃用该属性，转而推荐使用网络安全配置 XML。
 
-The change is wired as a compatibility change plus an aconfig flag. The
-`network_security` flag `deprecate_uses_cleartext_traffic2`
-(`frameworks/base/core/java/android/security/flags.aconfig`) is described as
-"the XML application flag usesCleartextTraffic is ignored for targetSdk version
-C+". The matching `@ChangeId` lives in `ManifestConfigSource`:
+该变更通过兼容性变更和 aconfig 标志实现。`network_security` 标志 `deprecate_uses_cleartext_traffic2`（`frameworks/base/core/java/android/security/flags.aconfig`）的描述为“对于目标 SDK 版本 C+ 的应用，XML 应用标志 usesCleartextTraffic 将被忽略”。相应的 `@ChangeId` 位于 `ManifestConfigSource` 中：
 
 ```java
 // frameworks/base/packages/NetworkSecurityConfig/platform/src/android/security/net/config/ManifestConfigSource.java
@@ -2279,9 +2095,7 @@ C+". The matching `@ChangeId` lives in `ManifestConfigSource`:
 static final long DEPRECATE_USES_CLEARTEXT_TRAFFIC = 415007211L;
 ```
 
-When the config source builds the default config for an app with no XML, it
-reads the manifest flag and then zeroes it out if both the change and the
-aconfig flag are on:
+当配置源为没有 XML 的应用构建默认配置时，它会读取清单标志，然后如果变更和 aconfig 标志都启用，则将其清零：
 
 ```java
 boolean usesCleartextTraffic =
@@ -2293,37 +2107,26 @@ if (CompatChanges.isChangeEnabled(DEPRECATE_USES_CLEARTEXT_TRAFFIC) &&
 }
 ```
 
-For an affected app, the manifest attribute is treated as `false` regardless of
-its declared value. An app that still needs cleartext for specific hosts must
-say so in a Network Security Config (a `<domain-config cleartextTrafficPermitted=
-"true">` for those hosts), which is the more granular and auditable mechanism the
-deprecation pushes apps toward. `DEFAULT_CLEARTEXT_TRAFFIC_PERMITTED` itself is
-unchanged (still `true`), so the default-deny-by-target-SDK behavior in the table
-below is what governs apps that supply neither the manifest flag nor an XML
-config.
+对于受影响的应用，无论清单属性声明的值是什么，都将被视为 `false`。如果应用仍需要对特定主机使用明文，则必须在网络安全配置中明确声明（为这些主机添加 `<domain-config cleartextTrafficPermitted="true">`），这是弃用机制推动应用转向的粒度更细、更可审计的方案。`DEFAULT_CLEARTEXT_TRAFFIC_PERMITTED` 本身保持不变（仍为 `true`），因此下表中按目标 SDK 默认禁止的行为适用于既未提供清单标志也未提供 XML 配置的应用。
 
-### 35.8.11 Default Security Behavior by Target SDK
+### 35.8.11 按目标 SDK 的默认安全行为
 
-| Target SDK | Cleartext | User CAs | CT Required |
+| 目标 SDK（Target SDK） | 明文（Cleartext） | 用户 CA（User CAs） | 要求 CT（CT Required） |
 |-----------|-----------|----------|------------|
-| < 24 (Android 7) | Allowed | Trusted | No |
-| 24-27 | Allowed | Not trusted | No |
-| 28+ (Android 9) | Blocked | Not trusted | No |
-| 36+ (BAKLAVA) | Blocked | Not trusted | Yes (default) |
-| 37+ (CINNAMON_BUN) | Blocked | Not trusted | Yes; `usesCleartextTraffic` manifest flag ignored |
+| < 24（Android 7） | 允许 | 受信任 | 否 |
+| 24-27 | 允许 | 不受信任 | 否 |
+| 28+（Android 9） | 禁止 | 不受信任 | 否 |
+| 36+（BAKLAVA） | 禁止 | 不受信任 | 是（默认） |
+| 37+（CINNAMON_BUN） | 禁止 | 不受信任 | 是；忽略 `usesCleartextTraffic` 清单标志 |
 
 ---
+## 35.9 NetworkStack 模块
 
-## 35.9 NetworkStack Module
+### 35.9.1 概述
 
-### 35.9.1 Overview
+NetworkStack Mainline 模块处理 IP 配置、网络验证（Captive Portal 检测）和 DHCP。它作为一个独立进程（`com.android.networkstack`）运行，拥有 `NETWORK_STACK` 权限，将这些关键功能与系统其他部分隔离开来。
 
-The NetworkStack Mainline module handles IP provisioning, network validation
-(captive portal detection), and DHCP. It runs in a separate process
-(`com.android.networkstack`) with `NETWORK_STACK` permission, isolating
-these critical functions from the rest of the system.
-
-**Module root:** `packages/modules/NetworkStack/`
+**模块根目录：** `packages/modules/NetworkStack/`
 
 ```mermaid
 graph TD
@@ -2359,14 +2162,11 @@ graph TD
     NM --> IPMS
 ```
 
-### 35.9.2 NetworkMonitor: Network Validation
+### 35.9.2 NetworkMonitor：网络验证
 
-`NetworkMonitor` is a state machine that validates network connectivity by
-probing Internet endpoints. It detects captive portals, partial connectivity,
-and data stalls.
+`NetworkMonitor` 是一个状态机，通过探测互联网端点来验证网络连通性。它可以检测 Captive Portal、部分连通性和数据停滞（Data Stall）。
 
-**Source file:**
-`packages/modules/NetworkStack/src/com/android/server/connectivity/NetworkMonitor.java`
+**源文件：** `packages/modules/NetworkStack/src/com/android/server/connectivity/NetworkMonitor.java`
 
 ```java
 // Source: packages/modules/NetworkStack/src/com/android/server/connectivity/NetworkMonitor.java
@@ -2381,7 +2181,7 @@ public class NetworkMonitor extends StateMachine {
 }
 ```
 
-The validation state machine:
+验证状态机：
 
 ```mermaid
 stateDiagram-v2
@@ -2408,17 +2208,17 @@ stateDiagram-v2
     }
 ```
 
-### 35.9.3 Validation Probes
+### 35.9.3 验证探测
 
-NetworkMonitor performs multiple types of probes to determine network status:
+NetworkMonitor 执行多种类型的探测来确定网络状态：
 
-| Probe | URL/Method | Purpose |
+| 探测类型 | URL/方法 | 目的 |
 |-------|-----------|---------|
-| HTTP | `http://connectivitycheck.gstatic.com/generate_204` | Detect captive portals |
-| HTTPS | `https://www.google.com/generate_204` | Verify TLS works |
-| DNS | A/AAAA queries for probe hostnames | Verify DNS resolution |
-| Fallback | Configurable fallback URLs | Alternative probing |
-| Private DNS | Probe private DNS hostname | Verify DoT/DoH |
+| HTTP | `http://connectivitycheck.gstatic.com/generate_204` | 检测 Captive Portal |
+| HTTPS | `https://www.google.com/generate_204` | 验证 TLS 工作正常 |
+| DNS | 对探测主机名进行 A/AAAA 查询 | 验证 DNS 解析 |
+| 备用 | 可配置的备用 URL | 替代探测 |
+| 私有 DNS | 探测私有 DNS 主机名 | 验证 DoT/DoH |
 
 ```java
 // Source: NetworkMonitor.java imports showing probe constants
@@ -2430,10 +2230,9 @@ import static com.android.networkstack.util.NetworkStackUtils.CAPTIVE_PORTAL_OTH
 import static com.android.networkstack.util.NetworkStackUtils.CAPTIVE_PORTAL_OTHER_HTTP_URLS;
 ```
 
-### 35.9.4 Captive Portal Detection
+### 35.9.4 Captive Portal 检测
 
-Captive portal detection works by comparing HTTP responses against expected
-values:
+Captive Portal 检测通过将 HTTP 响应与预期值进行比较来工作：
 
 ```mermaid
 flowchart TD
@@ -2460,20 +2259,19 @@ flowchart TD
     TIMEOUT --> INVALID
 ```
 
-When a captive portal is detected:
+当检测到 Captive Portal 时：
 
-1. NetworkMonitor reports `NETWORK_TEST_RESULT_INVALID` with a redirect URL
-2. ConnectivityService adds `NET_CAPABILITY_CAPTIVE_PORTAL` to the network
-3. A notification is shown to the user
-4. The user taps the notification and is shown the portal login page
-5. After login, NetworkMonitor re-validates
+1. NetworkMonitor 报告 `NETWORK_TEST_RESULT_INVALID` 并附带重定向 URL
+2. ConnectivityService 将 `NET_CAPABILITY_CAPTIVE_PORTAL` 添加到该网络
+3. 向用户显示一条通知
+4. 用户点击通知，看到 Portal 登录页面
+5. 登录后，NetworkMonitor 重新验证
 
-### 35.9.5 Data Stall Detection
+### 35.9.5 数据停滞检测
 
-NetworkMonitor also detects data stalls on validated networks using two
-mechanisms:
+NetworkMonitor 还通过两种机制检测已验证网络上的数据停滞：
 
-**DNS-based detection:**
+**基于 DNS 的检测：**
 
 ```java
 // Source: NetworkMonitor.java imports
@@ -2481,18 +2279,16 @@ import static android.net.util.DataStallUtils.DATA_STALL_EVALUATION_TYPE_DNS;
 import static android.net.util.DataStallUtils.DEFAULT_CONSECUTIVE_DNS_TIMEOUT_THRESHOLD;
 ```
 
-If consecutive DNS queries time out beyond a threshold, a data stall is
-reported.
+如果连续 DNS 查询超时超过阈值，则报告数据停滞。
 
-**TCP-based detection:**
+**基于 TCP 的检测：**
 
 ```java
 import static android.net.util.DataStallUtils.DATA_STALL_EVALUATION_TYPE_TCP;
 import static android.net.util.DataStallUtils.DEFAULT_TCP_POLLING_INTERVAL_MS;
 ```
 
-TCP metrics (packet loss rate, retransmission count) are polled at regular
-intervals. If the failure rate exceeds a threshold, a data stall is detected.
+TCP 指标（丢包率、重传计数）会定期轮询。如果失败率超过阈值，则检测到数据停滞。
 
 ```mermaid
 graph TD
@@ -2511,18 +2307,17 @@ graph TD
     REPORT --> CS_ACTION["CS: Notify apps via<br/>ConnectivityDiagnosticsManager"]
 ```
 
-### 35.9.6 IpClient: IP Provisioning
+### 35.9.6 IpClient：IP 配置
 
-`IpClient` (formerly `IpManager`) handles the IP provisioning lifecycle for
-a network interface. It manages:
+`IpClient`（原名 `IpManager`）处理网络接口的 IP 配置生命周期。它管理：
 
-- DHCP client for IPv4 address assignment
-- IPv6 SLAAC (Stateless Address Autoconfiguration)
-- Router discovery
-- Neighbor discovery
-- APF (Android Packet Filter) program installation (see §35.30)
+- 用于 IPv4 地址分配的 DHCP 客户端
+- IPv6 SLAAC（无状态地址自动配置）
+- 路由器发现
+- 邻居发现
+- APF（Android 数据包过滤器）程序安装（参见 §35.30）
 
-The IP provisioning flow:
+IP 配置流程：
 
 ```mermaid
 sequenceDiagram
@@ -2551,17 +2346,16 @@ sequenceDiagram
 
 ### 35.9.7 IpMemoryStore
 
-The `IpMemoryStore` persists network-related data across connections, enabling
-faster reconnections and smarter network selection:
+`IpMemoryStore` 持久化跨连接的网络相关数据，实现更快的重连和更智能的网络选择：
 
-- **L2 key mapping**: Maps L2 (MAC/BSSID) information to stored data
-- **Network attributes**: Stores previously assigned addresses, DNS servers
-- **Blob storage**: Generic key-value storage for network metadata
-- **Expiry management**: Automatically cleans up stale entries
+- **L2 密钥映射**：将 L2（MAC/BSSID）信息映射到存储的数据
+- **网络属性**：存储之前分配的地址、DNS 服务器
+- **Blob 存储**：网络元数据的通用键值存储
+- **过期管理**：自动清理过期条目
 
-### 35.9.8 Module Isolation
+### 35.9.8 模块隔离
 
-The NetworkStack module runs in its own process with specific permissions:
+NetworkStack 模块在自己的进程中运行，具有特定的权限：
 
 ```mermaid
 graph TD
@@ -2583,51 +2377,30 @@ graph TD
     class NS,NM,IPC stack
 ```
 
-This process isolation provides:
+这种进程隔离提供了：
 
-- **Security**: Network validation code runs with limited privileges
-- **Updatability**: Module can be updated independently
-- **Stability**: Crashes in NetworkStack do not bring down system_server
-- **Testability**: Easier to test in isolation
+- **安全性**：网络验证代码以受限权限运行
+- **可更新性**：模块可以独立更新
+- **稳定性**：NetworkStack 的崩溃不会导致 system_server 宕机
+- **可测试性**：更容易进行隔离测试
+## 35.10 VCN（虚拟运营商网络）
 
----
+虚拟运营商网络（Virtual Carrier Network, VCN）子系统通过任意可用传输（蜂窝网络或 Wi-Fi）提供运营商级 IPsec 隧道，并将结果作为单一、无缝的移动网络呈现给平台其他部分。传统 VPN 服务于用户隐私，而 VCN 服务于*运营商*：移动运营商可以配置设备，将所有流量封装在 IKEv2/IPsec 隧道中，回传至运营商网关，从而有效创建一个跟随用户跨物理传输的"虚拟"运营商网络。
 
-## 35.10 VCN (Virtual Carrier Network)
+### 35.10.1 动机与设计目标
 
-The Virtual Carrier Network (VCN) subsystem provides carrier-grade IPsec
-tunneling over any available transport -- cellular or Wi-Fi -- presenting the
-result as a single, seamless mobile network to the rest of the platform. Where a
-traditional VPN serves user privacy, VCN serves the *carrier*: a mobile operator
-can configure the device to wrap all traffic in an IKEv2/IPsec tunnel back to
-the carrier's gateway, effectively creating a "virtual" carrier network that
-follows the subscriber across physical transports.
+部署 Wi-Fi 分流（ePDG）或私有网络的运营商需要一种机制，将用户流量从设备安全地隧道传输到运营商网关，无论设备处于 Wi-Fi、蜂窝网络还是在两者之间切换。VCN 提供：
 
-### 35.10.1 Motivation and Design Goals
+1. **面向运营商的隧道**：与用户 VPN 不同，VCN 隧道与运营商订阅组绑定。只有运营商的预配置应用（拥有运营商权限）才能安装 VCN 配置。
+2. **无缝移动性**：当底层传输发生变化（例如从 Wi-Fi 切换到蜂窝网络）时，VCN 通过 MOBIKE（RFC 4555）迁移 IKE/IPsec 会话，避免应用可见的 TCP 连接重置。
+3. **安全模式回退**：如果在超时时间内无法建立隧道，VCN 会回退到"安全模式"——暴露原始底层网络，确保设备不会完全失去连接。
+4. **按能力连接网关**：单个 VCN 实例可以管理多个网关连接，每个连接服务于不同的 `NetworkCapabilities`（例如一个用于 INTERNET，另一个用于 DUN/网络共享）。
 
-Carriers that deploy Wi-Fi Offload (ePDG) or private networks need a mechanism
-to tunnel subscriber traffic securely from the device to the carrier gateway,
-regardless of whether the device is on Wi-Fi, cellular, or switching between
-them. VCN provides:
+### 35.10.2 架构
 
-1. **Carrier-bound tunneling**: Unlike user VPNs, VCN tunnels are tied to a
-   carrier subscription group. Only the carrier's provisioning app (with
-   carrier privileges) can install a VCN configuration.
-2. **Seamless mobility**: When the underlying transport changes (e.g., Wi-Fi to
-   cellular), the VCN migrates the IKE/IPsec session via MOBIKE (RFC 4555),
-   avoiding TCP connection resets visible to applications.
-3. **Safe-mode fallback**: If the tunnel cannot be established within a timeout,
-   VCN falls back to "safe mode" -- exposing the raw underlying networks so the
-   device is never left without connectivity.
-4. **Per-capability gateway connections**: A single VCN instance can manage
-   multiple gateway connections, each serving different `NetworkCapabilities`
-   (e.g., one for INTERNET, another for DUN/tethering).
+**模块根目录：** `packages/modules/Connectivity/Vcn/`
 
-### 35.10.2 Architecture
-
-**Module root:** `packages/modules/Connectivity/Vcn/`
-
-The VCN subsystem is organised into four main classes, each at a different
-level of granularity:
+VCN 子系统组织为四个主要类，每个类处于不同的粒度级别：
 
 ```mermaid
 graph TD
@@ -2681,7 +2454,7 @@ graph TD
     NA -->|"Registered with"| CS["ConnectivityService"]
 ```
 
-The hierarchy from the AOSP source captures this precisely:
+AOSP 源码中的层次结构精确描述了这一点：
 
 ```
 // Source: packages/modules/Connectivity/Vcn/service-b/src/com/android/server/VcnManagementService.java
@@ -2711,18 +2484,12 @@ VcnManagementService --1:1--> TelephonySubscriptionTracker
 
 ### 35.10.3 VcnManagementService
 
-`VcnManagementService` is the top-level system service, registered with
-`ServiceManager` and accessible via `VcnManager`. It is responsible for:
+`VcnManagementService` 是顶层系统服务，向 `ServiceManager` 注册，并通过 `VcnManager` 访问。它负责：
 
-- **Config persistence**: VCN configs are stored as XML in
-  `/data/system/vcn/configs.xml` and survive reboots.
-- **Carrier-privilege enforcement**: Only apps with carrier privileges for the
-  subscription group can set or clear VCN configs.
-- **Vcn lifecycle management**: Creates and tears down `Vcn` instances as
-  subscription groups become active/inactive.
-- **Underlying network policy**: Provides `VcnUnderlyingNetworkPolicy` to
-  ConnectivityService, controlling whether underlying networks are marked
-  as `NOT_VCN_MANAGED`.
+- **配置持久化**：VCN 配置以 XML 形式存储在 `/data/system/vcn/configs.xml` 中，重启后仍然保留。
+- **运营商权限强制执行**：只有具有订阅组运营商权限的应用才能设置或清除 VCN 配置。
+- **Vcn 生命周期管理**：当订阅组变为活动/非活动时，创建和销毁 `Vcn` 实例。
+- **底层网络策略**：向 `ConnectivityService` 提供 `VcnUnderlyingNetworkPolicy`，控制底层网络是否标记为 `NOT_VCN_MANAGED`。
 
 ```java
 // Source: packages/modules/Connectivity/Vcn/service-b/src/com/android/server/VcnManagementService.java
@@ -2745,14 +2512,10 @@ public class VcnManagementService extends IVcnManagementService.Stub {
 
 ### 35.10.4 TelephonySubscriptionTracker
 
-The `TelephonySubscriptionTracker` de-noises subscription change events and
-provides a stable snapshot of active subscription groups to
-`VcnManagementService`. A subscription group is considered "active and ready"
-when:
+`TelephonySubscriptionTracker` 对订阅变更事件进行去噪处理，并向 `VcnManagementService` 提供活动订阅组的稳定快照。当满足以下条件时，订阅组被视为"活动且就绪"：
 
-1. At least one contained subscription ID has carrier config loaded
-   (`CarrierConfigManager.isConfigForIdentifiedCarrier()` returns true).
-2. The subscription is listed as active per `SubscriptionManager`.
+1. 至少一个包含的订阅 ID 已加载运营商配置（`CarrierConfigManager.isConfigForIdentifiedCarrier()` 返回 true）。
+2. 根据 `SubscriptionManager`，订阅被列为活动状态。
 
 ```java
 // Source: packages/modules/Connectivity/Vcn/service-b/src/com/android/server/vcn/TelephonySubscriptionTracker.java
@@ -2763,12 +2526,9 @@ public class TelephonySubscriptionTracker extends BroadcastReceiver {
 }
 ```
 
-### 35.10.5 The Vcn Class
+### 35.10.5 Vcn 类
 
-Each `Vcn` instance manages all `VcnGatewayConnection`s for a single
-subscription group. It acts as a `Handler`, processing messages for
-configuration updates, network requests, subscription changes, safe-mode
-transitions, and mobile data toggles.
+每个 `Vcn` 实例管理单个订阅组的所有 `VcnGatewayConnection`。它充当 `Handler`，处理配置更新、网络请求、订阅变更、安全模式转换和移动数据开关等消息。
 
 ```java
 // Source: packages/modules/Connectivity/Vcn/service-b/src/com/android/server/vcn/Vcn.java
@@ -2789,22 +2549,20 @@ public class Vcn extends Handler {
 }
 ```
 
-Key message types handled by `Vcn`:
+`Vcn` 处理的关键消息类型：
 
-| Message | Trigger |
-|---------|---------|
-| `MSG_EVENT_CONFIG_UPDATED` | Carrier app updated VCN configuration |
-| `MSG_EVENT_NETWORK_REQUESTED` | New `NetworkRequest` from `VcnNetworkProvider` |
-| `MSG_EVENT_SUBSCRIPTIONS_CHANGED` | Subscription snapshot changed |
-| `MSG_EVENT_GATEWAY_CONNECTION_QUIT` | A gateway connection tore down |
-| `MSG_EVENT_SAFE_MODE_STATE_CHANGED` | Safe-mode timer fired or cleared |
-| `MSG_EVENT_MOBILE_DATA_TOGGLED` | User toggled mobile data |
+| 消息 | 触发条件 |
+|------|----------|
+| `MSG_EVENT_CONFIG_UPDATED` | 运营商应用更新了 VCN 配置 |
+| `MSG_EVENT_NETWORK_REQUESTED` | 来自 `VcnNetworkProvider` 的新 `NetworkRequest` |
+| `MSG_EVENT_SUBSCRIPTIONS_CHANGED` | 订阅快照发生变化 |
+| `MSG_EVENT_GATEWAY_CONNECTION_QUIT` | 网关连接已拆除 |
+| `MSG_EVENT_SAFE_MODE_STATE_CHANGED` | 安全模式定时器触发或清除 |
+| `MSG_EVENT_MOBILE_DATA_TOGGLED` | 用户切换移动数据 |
 
-### 35.10.6 VcnGatewayConnection State Machine
+### 35.10.6 VcnGatewayConnection 状态机
 
-`VcnGatewayConnection` is the heart of the VCN subsystem -- a `StateMachine`
-managing a single IKEv2/IPsec tunnel and its corresponding `NetworkAgent`. The
-state machine has five states:
+`VcnGatewayConnection` 是 VCN 子系统的核心——一个管理单个 IKEv2/IPsec 隧道及其对应 `NetworkAgent` 的 `StateMachine`。该状态机包含五个状态：
 
 ```mermaid
 stateDiagram-v2
@@ -2821,7 +2579,7 @@ stateDiagram-v2
     RetryTimeoutState --> DisconnectingState : Teardown requested
 ```
 
-Key events processed by the state machine:
+状态机处理的关键事件：
 
 ```java
 // Source: packages/modules/Connectivity/Vcn/service-b/src/com/android/server/vcn/VcnGatewayConnection.java
@@ -2834,19 +2592,17 @@ private static final int EVENT_TRANSFORM_CREATED = 5;
 private static final int EVENT_SETUP_COMPLETED = 6;
 ```
 
-Critical timeouts govern the behaviour:
+关键超时控制行为：
 
-| Timeout | Value | Purpose |
-|---------|-------|---------|
-| `NETWORK_LOSS_DISCONNECT_TIMEOUT` | 30 s | Grace period before tearing down after underlying network lost |
-| `TEARDOWN_TIMEOUT` | 5 s | Maximum time to wait for IKE session closure |
-| `SAFEMODE_TIMEOUT` | 30 s | Time before entering safe mode if tunnel cannot establish |
+| 超时 | 值 | 目的 |
+|------|-----|------|
+| `NETWORK_LOSS_DISCONNECT_TIMEOUT` | 30 秒 | 底层网络丢失后，拆除隧道前的宽限期 |
+| `TEARDOWN_TIMEOUT` | 5 秒 | 等待 IKE 会话关闭的最大时间 |
+| `SAFEMODE_TIMEOUT` | 30 秒 | 如果隧道无法建立，进入安全模式前的时间 |
 
-### 35.10.7 Underlying Network Selection
+### 35.10.7 底层网络选择
 
-The `UnderlyingNetworkController` evaluates available physical networks
-(cellular, Wi-Fi) and selects the best one for the tunnel. Selection is based
-on carrier-defined priority templates:
+`UnderlyingNetworkController` 评估可用的物理网络（蜂窝网络、Wi-Fi），并选择最佳网络用于隧道。选择基于运营商定义的优先级模板：
 
 ```java
 // Source: packages/modules/Connectivity/Vcn/service-b/src/com/android/server/vcn/routeselection/UnderlyingNetworkController.java
@@ -2864,33 +2620,25 @@ public class UnderlyingNetworkController {
 }
 ```
 
-The `NetworkPriorityClassifier` implements the priority logic. Carriers
-configure `VcnUnderlyingNetworkTemplate` objects (cell or Wi-Fi templates)
-with match criteria including:
+`NetworkPriorityClassifier` 实现优先级逻辑。运营商配置 `VcnUnderlyingNetworkTemplate` 对象（蜂窝模板或 Wi-Fi 模板），匹配条件包括：
 
-- **Cellular**: roaming state, opportunistic flag, home/roaming PLMN
-- **Wi-Fi**: SSID, RSSI thresholds (with entry/exit hysteresis)
+- **蜂窝网络**：漫游状态、机会性标志、归属/漫游 PLMN
+- **Wi-Fi**：SSID、RSSI 阈值（带进入/退出迟滞）
 
-### 35.10.8 Safe Mode
+### 35.10.8 安全模式
 
-Safe mode is VCN's critical reliability mechanism. If a `VcnGatewayConnection`
-cannot establish a tunnel within `SAFEMODE_TIMEOUT_SECONDS` (30 seconds), the
-entire `Vcn` instance enters safe mode:
+安全模式是 VCN 的关键可靠性机制。如果 `VcnGatewayConnection` 在 `SAFEMODE_TIMEOUT_SECONDS`（30 秒）内无法建立隧道，整个 `Vcn` 实例将进入安全模式：
 
-1. Underlying networks are no longer marked as restricted (the
-   `NET_CAPABILITY_NOT_VCN_MANAGED` capability is restored).
-2. Applications can access the raw underlying networks directly.
-3. The VCN continues attempting to establish the tunnel in the background.
-4. Once the tunnel is re-established, the VCN exits safe mode.
+1. 底层网络不再被标记为受限（`NET_CAPABILITY_NOT_VCN_MANAGED` 能力恢复）。
+2. 应用可以直接访问原始底层网络。
+3. VCN 继续在后台尝试建立隧道。
+4. 一旦隧道重新建立，VCN 退出安全模式。
 
-This ensures that a misconfigured or unreachable carrier gateway never leaves
-the device without network connectivity.
+这确保配置错误或不可达的运营商网关不会让设备失去网络连接。
 
 ### 35.10.9 VcnNetworkProvider
 
-`VcnNetworkProvider` registers with `ConnectivityService` as a `NetworkProvider`
-and routes incoming `NetworkRequest`s to the appropriate `Vcn` instance. It
-builds a capability filter that matches cellular-type requests:
+`VcnNetworkProvider` 以 `NetworkProvider` 身份向 `ConnectivityService` 注册，并将传入的 `NetworkRequest` 路由到相应的 `Vcn` 实例。它构建一个能力过滤器，匹配蜂窝类型的请求：
 
 ```java
 // Source: packages/modules/Connectivity/Vcn/service-b/src/com/android/server/vcn/VcnNetworkProvider.java
@@ -2909,16 +2657,13 @@ private NetworkCapabilities buildCapabilityFilter() {
 }
 ```
 
-### 35.10.10 Integration with ConnectivityService
+### 35.10.10 与 ConnectivityService 的集成
 
-From `ConnectivityService`'s perspective, a VCN tunnel appears as a regular
-cellular `NetworkAgent`. The key distinction is the `NOT_VCN_MANAGED` capability:
+从 `ConnectivityService` 的角度看，VCN 隧道表现为一个常规的蜂窝 `NetworkAgent`。关键区别在于 `NOT_VCN_MANAGED` 能力：
 
-- **Underlying networks** (raw Wi-Fi/cellular) are marked as *lacking*
-  `NOT_VCN_MANAGED` when VCN is active, making them invisible to most apps.
-- **The VCN NetworkAgent** carries `NOT_VCN_MANAGED`, so it satisfies normal
-  `NetworkRequest`s.
-- In safe mode, underlying networks regain `NOT_VCN_MANAGED`.
+- **底层网络**（原始 Wi-Fi/蜂窝）在 VCN 活动时被标记为*缺少* `NOT_VCN_MANAGED`，从而对大多数应用不可见。
+- **VCN NetworkAgent** 携带 `NOT_VCN_MANAGED`，因此满足正常的 `NetworkRequest`。
+- 在安全模式下，底层网络重新获得 `NOT_VCN_MANAGED`。
 
 ```mermaid
 sequenceDiagram
@@ -2945,10 +2690,10 @@ sequenceDiagram
     CS-->>App: onAvailable(VCN network)
 ```
 
-### 35.10.11 Key Source Files
+### 35.10.11 关键源文件
 
-| Class | Path | Lines |
-|-------|------|-------|
+| 类 | 路径 | 行数 |
+|-----|------|------|
 | VcnManagementService | `packages/modules/Connectivity/Vcn/service-b/src/com/android/server/VcnManagementService.java` | 1,551 |
 | Vcn | `packages/modules/Connectivity/Vcn/service-b/src/com/android/server/vcn/Vcn.java` | 791 |
 | VcnGatewayConnection | `packages/modules/Connectivity/Vcn/service-b/src/com/android/server/vcn/VcnGatewayConnection.java` | 3,122 |
@@ -2956,48 +2701,35 @@ sequenceDiagram
 | UnderlyingNetworkController | `packages/modules/Connectivity/Vcn/service-b/src/com/android/server/vcn/routeselection/UnderlyingNetworkController.java` | ~400 |
 | TelephonySubscriptionTracker | `packages/modules/Connectivity/Vcn/service-b/src/com/android/server/vcn/TelephonySubscriptionTracker.java` | ~350 |
 | NetworkPriorityClassifier | `packages/modules/Connectivity/Vcn/service-b/src/com/android/server/vcn/routeselection/NetworkPriorityClassifier.java` | ~300 |
+## 35.11 Thread 网络（Thread Network）
 
----
+Thread 是一个基于 IPv6 的网状网络协议，专为低功耗 IoT（物联网）设备设计，构建于 IEEE 802.15.4 无线电标准之上。Android 的 Thread 实现作为 Connectivity Mainline 模块的一部分加入，使 Android 设备能够充当 Thread 边界路由器（Thread Border Router）——将 Thread 网状网络桥接到更广泛的 IP 基础设施（Wi-Fi/以太网）。
 
-## 35.11 Thread Network
+### 35.11.1 什么是 Thread？
 
-Thread is an IPv6-based mesh networking protocol designed for low-power IoT
-(Internet of Things) devices, built on the IEEE 802.15.4 radio standard.
-Android's Thread implementation, added as part of the Connectivity Mainline
-module, allows Android devices to serve as Thread Border Routers -- bridging
-Thread mesh networks to the wider IP infrastructure (Wi-Fi/Ethernet).
+Thread 是一种低功耗、低延迟的网状网络协议，由 Thread 组织（Thread Group）标准化。主要特性：
 
-### 35.11.1 What is Thread?
+- **IEEE 802.15.4**：使用 2.4 GHz 频段，传输速率为 250 kbps，信道页面 0（信道 11-26）。
+- **原生 IPv6**：每个 Thread 设备都获得一个全局可路由的 IPv6 地址；无需 NAT 或应用层网关。
+- **网状拓扑**：设备自组织成网状结构，路由器（Router）负责转发数据包，单个领导者（Leader）协调网络。
+- **低功耗**：终端设备（子节点，Child）可长时间休眠，将数据包缓冲委托给其父路由器（Parent Router）。
+- **Thread 1.3**：当前版本，支持服务注册协议（Service Registration Protocol, SRP）、多播和用于 IPv4 连接的 NAT64 等功能。
 
-Thread is a low-power, low-latency mesh networking protocol standardised by
-the Thread Group. Key properties:
+Thread 网络中的设备角色：
 
-- **IEEE 802.15.4**: Uses the 2.4 GHz radio band with 250 kbps throughput,
-  channel pages 0 (channels 11-26).
-- **IPv6 native**: Every Thread device gets a globally routable IPv6 address;
-  no NAT or application-layer gateways needed.
-- **Mesh topology**: Devices self-organise into a mesh, with Routers forwarding
-  packets and a single Leader coordinating the network.
-- **Low power**: End devices (Children) can sleep for extended periods,
-  delegating packet buffering to their parent Router.
-- **Thread 1.3**: The current version, supporting features like Service
-  Registration Protocol (SRP), multicast, and NAT64 for IPv4 connectivity.
+| 角色 | 描述 |
+|------|------|
+| 领导者（Leader） | 被选举出的路由器，管理路由器 ID 分配和网络数据 |
+| 路由器（Router） | 完整参与节点，转发数据包并可充当子节点的父节点 |
+| 子节点（Child） | 与父路由器关联的终端设备；可休眠以节省电量 |
+| 边界路由器（Border Router） | 能够连接到外部 IP 网络（Wi-Fi/以太网）的路由器 |
+| 分离（Detached） | 当前不属于任何 Thread 分区的设备 |
 
-Device roles in a Thread network:
+### 35.11.2 架构
 
-| Role | Description |
-|------|-------------|
-| Leader | Elected Router that manages Router ID assignment and network data |
-| Router | Full participant that forwards packets and can act as parent for Children |
-| Child | End device associated with a parent Router; may sleep to save power |
-| Border Router | Router with connectivity to external IP networks (Wi-Fi/Ethernet) |
-| Detached | Device not currently part of a Thread partition |
+**模块根目录：** `packages/modules/Connectivity/thread/`
 
-### 35.11.2 Architecture
-
-**Module root:** `packages/modules/Connectivity/thread/`
-
-Android's Thread implementation spans three layers:
+Android 的 Thread 实现涵盖三个层次：
 
 ```mermaid
 graph TD
@@ -3040,11 +2772,9 @@ graph TD
     TNF --> CS
 ```
 
-### 35.11.3 ThreadNetworkManager and ThreadNetworkController
+### 35.11.3 ThreadNetworkManager 和 ThreadNetworkController
 
-`ThreadNetworkManager` is the public `@SystemApi` entry point, registered as
-the `thread_network` system service. It provides access to
-`ThreadNetworkController` instances -- currently a single controller per device:
+`ThreadNetworkManager` 是公开的 `@SystemApi` 入口点，注册为 `thread_network` 系统服务。它提供对 `ThreadNetworkController` 实例的访问——目前每台设备只有一个控制器：
 
 ```java
 // Source: packages/modules/Connectivity/thread/framework/java/android/net/thread/ThreadNetworkManager.java
@@ -3061,7 +2791,7 @@ public final class ThreadNetworkManager {
 }
 ```
 
-`ThreadNetworkController` exposes the full Thread control plane:
+`ThreadNetworkController` 公开完整的 Thread 控制平面：
 
 ```java
 // Source: packages/modules/Connectivity/thread/framework/java/android/net/thread/ThreadNetworkController.java
@@ -3083,24 +2813,22 @@ public final class ThreadNetworkController {
 }
 ```
 
-Key APIs on the controller:
+控制器上的关键 API：
 
-| Method | Permission | Description |
+| 方法 | 权限 | 描述 |
 |--------|------------|-------------|
-| `setEnabled()` | `THREAD_NETWORK_PRIVILEGED` | Enable/disable Thread radio (persistent across reboots) |
-| `join()` | `THREAD_NETWORK_PRIVILEGED` | Join a Thread network with an Operational Dataset |
-| `leave()` | `THREAD_NETWORK_PRIVILEGED` | Leave the current Thread network |
-| `scheduleMigration()` | `THREAD_NETWORK_PRIVILEGED` | Schedule migration to a new dataset |
-| `createRandomizedDataset()` | `THREAD_NETWORK_PRIVILEGED` | Generate a new random dataset |
-| `registerStateCallback()` | -- | Observe role, connectivity, and enabled state |
-| `registerOperationalDatasetCallback()` | -- | Observe dataset changes |
-| `setChannelMaxPowers()` | `THREAD_NETWORK_PRIVILEGED` | Set per-channel transmit power limits |
+| `setEnabled()` | `THREAD_NETWORK_PRIVILEGED` | 启用/禁用 Thread 无线电（重启后持久化） |
+| `join()` | `THREAD_NETWORK_PRIVILEGED` | 使用操作数据集（Operational Dataset）加入 Thread 网络 |
+| `leave()` | `THREAD_NETWORK_PRIVILEGED` | 离开当前 Thread 网络 |
+| `scheduleMigration()` | `THREAD_NETWORK_PRIVILEGED` | 调度迁移到新数据集 |
+| `createRandomizedDataset()` | `THREAD_NETWORK_PRIVILEGED` | 生成新的随机数据集 |
+| `registerStateCallback()` | -- | 观察角色、连接和启用状态 |
+| `registerOperationalDatasetCallback()` | -- | 观察数据集变化 |
+| `setChannelMaxPowers()` | `THREAD_NETWORK_PRIVILEGED` | 设置每个信道的最大发射功率 |
 
-### 35.11.4 Active Operational Dataset
+### 35.11.4 主动操作数据集（Active Operational Dataset）
 
-An `ActiveOperationalDataset` contains all parameters needed to join a Thread
-network. It is serialised as a TLV (Type-Length-Value) byte array, following
-the Thread specification:
+`ActiveOperationalDataset` 包含加入 Thread 网络所需的所有参数。它被序列化为 TLV（类型-长度-值）字节数组，遵循 Thread 规范：
 
 ```java
 // Source: packages/modules/Connectivity/thread/framework/java/android/net/thread/ActiveOperationalDataset.java
@@ -3114,24 +2842,22 @@ public final class ActiveOperationalDataset implements Parcelable {
 }
 ```
 
-The dataset contains:
+数据集包含：
 
-| Field | Length | Description |
+| 字段 | 长度 | 描述 |
 |-------|--------|-------------|
-| Network Name | 1-16 bytes (UTF-8) | Human-readable network identifier |
-| Network Key | 16 bytes | AES-128 encryption key for the mesh |
-| Extended PAN ID | 8 bytes | Unique network identifier |
-| Mesh-Local Prefix | 64 bits | IPv6 prefix for mesh-internal addresses |
-| PSKc | 16 bytes | Pre-Shared Key for commissioner authentication |
-| Channel | 2 bytes | IEEE 802.15.4 channel (page + number) |
-| PAN ID | 2 bytes | Short PAN identifier |
-| Security Policy | variable | Key rotation time and security flags |
+| 网络名称（Network Name） | 1-16 字节（UTF-8） | 人类可读的网络标识符 |
+| 网络密钥（Network Key） | 16 字节 | 用于网状网络的 AES-128 加密密钥 |
+| 扩展 PAN ID（Extended PAN ID） | 8 字节 | 唯一的网络标识符 |
+| 网状本地前缀（Mesh-Local Prefix） | 64 位 | 用于网状内部地址的 IPv6 前缀 |
+| PSKc | 16 字节 | 用于专员认证的预共享密钥 |
+| 信道（Channel） | 2 字节 | IEEE 802.15.4 信道（页面 + 编号） |
+| PAN ID | 2 字节 | 短 PAN 标识符 |
+| 安全策略（Security Policy） | 可变 | 密钥轮换时间和安全标志 |
 
 ### 35.11.5 ThreadNetworkControllerService
 
-The service implementation lives in
-`ThreadNetworkControllerService`, which communicates with the native
-`ot-daemon` process via AIDL:
+服务实现在 `ThreadNetworkControllerService` 中，它通过 AIDL 与本机 `ot-daemon` 进程通信：
 
 ```java
 // Source: packages/modules/Connectivity/thread/service/java/com/android/server/thread/ThreadNetworkControllerService.java
@@ -3149,7 +2875,7 @@ final class ThreadNetworkControllerService extends IThreadNetworkController.Stub
 }
 ```
 
-The service initialises `ot-daemon` with the device configuration:
+该服务使用设备配置初始化 `ot-daemon`：
 
 ```java
 // Source: ThreadNetworkControllerService.java (simplified)
@@ -3170,30 +2896,25 @@ private IOtDaemon getOtDaemon() throws RemoteException {
 }
 ```
 
-### 35.11.6 OpenThread and ot-daemon
+### 35.11.6 OpenThread 和 ot-daemon
 
-The native Thread protocol implementation is based on
-[OpenThread](https://openthread.io/), Google's open-source Thread stack. The
-`ot-daemon` process runs as a system daemon, initialised via an `.rc` file:
+本机 Thread 协议实现基于 [OpenThread](https://openthread.io/)，这是谷歌的开源 Thread 协议栈。`ot-daemon` 进程作为系统守护进程运行，通过 `.rc` 文件初始化：
 
 ```
 # packages/modules/Connectivity/thread/apex/ot-daemon.34rc
 service ot-daemon /apex/com.android.tethering/bin/ot-daemon
 ```
 
-`ot-daemon` manages:
+`ot-daemon` 管理：
 
-- The IEEE 802.15.4 radio driver (via the Thread Radio Co-Processor interface)
-- The Thread mesh protocol stack (MLE, routing, 6LoWPAN)
-- A TUN interface (`thread-wpan0`) for passing IPv6 traffic between the
-  Thread mesh and the Android networking stack
-- Service Registration Protocol (SRP) for mDNS service discovery
+- IEEE 802.15.4 无线电驱动程序（通过 Thread 无线电协处理器接口）
+- Thread 网状协议栈（MLE、路由、6LoWPAN）
+- 用于在 Thread 网状网络与 Android 网络协议栈之间传输 IPv6 流量的 TUN 接口（`thread-wpan0`）
+- 用于 mDNS 服务发现的服务注册协议（SRP）
 
-### 35.11.7 Connectivity Integration
+### 35.11.7 连接集成
 
-Thread networks integrate with `ConnectivityService` through a `NetworkAgent`
-with `TRANSPORT_THREAD`. The service creates a `LocalNetworkConfig` for the
-Thread interface and registers multicast routing rules:
+Thread 网络通过具有 `TRANSPORT_THREAD` 的 `NetworkAgent` 与 `ConnectivityService` 集成。该服务为 Thread 接口创建 `LocalNetworkConfig` 并注册多播路由规则：
 
 ```mermaid
 sequenceDiagram
@@ -3213,7 +2934,7 @@ sequenceDiagram
     Note over TUN,UP: IPv6 traffic bridged<br/>between Thread mesh and upstream
 ```
 
-The upstream network request prefers Wi-Fi or Ethernet with INTERNET capability:
+上游网络请求优先选择具有 INTERNET 能力的 Wi-Fi 或以太网：
 
 ```java
 // Source: ThreadNetworkControllerService.java
@@ -3226,10 +2947,9 @@ private NetworkRequest newUpstreamNetworkRequest() {
 }
 ```
 
-### 35.11.8 Ephemeral Key Commissioning
+### 35.11.8 临时密钥调配（Ephemeral Key Commissioning）
 
-Thread 1.3 introduced the Ephemeral Key (ePSKc) mechanism for secure device
-commissioning. A new device can use a short-lived key to join the network:
+Thread 1.3 引入了临时密钥（ePSKc）机制用于安全设备调配。新设备可以使用短有效期密钥加入网络：
 
 ```java
 // Source: ThreadNetworkController.java
@@ -3243,15 +2963,11 @@ private static final Duration EPHEMERAL_KEY_LIFETIME_MAX =
         Duration.ofMinutes(10);
 ```
 
-When enabled, an external commissioner (e.g., a smartphone app) can use the
-ephemeral key to establish a DTLS session with the Border Router, obtain the
-network credentials, and join the Thread mesh.
+启用后，外部调配器（例如智能手机应用）可以使用临时密钥与边界路由器建立 DTLS 会话，获取网络凭据，然后加入 Thread 网状网络。
 
-### 35.11.9 Country Code and Channel Management
+### 35.11.9 国家代码和信道管理
 
-`ThreadNetworkCountryCode` coordinates with Wi-Fi and Telephony country code
-modules to determine the operating region, which affects allowed channels
-and transmit power. The service is initialised after both modules are ready:
+`ThreadNetworkCountryCode` 与 Wi-Fi 和电话国家代码模块协调以确定工作区域，这会影响允许的信道和发射功率。该服务在两个模块都就绪后初始化：
 
 ```java
 // Source: ThreadNetworkService.java
@@ -3270,9 +2986,9 @@ public void onBootPhase(int phase) {
 }
 ```
 
-### 35.11.10 Key Source Files
+### 35.11.10 关键源文件
 
-| Class | Path |
+| 类 | 路径 |
 |-------|------|
 | ThreadNetworkManager | `packages/modules/Connectivity/thread/framework/java/android/net/thread/ThreadNetworkManager.java` |
 | ThreadNetworkController | `packages/modules/Connectivity/thread/framework/java/android/net/thread/ThreadNetworkController.java` |
@@ -3284,17 +3000,13 @@ public void onBootPhase(int phase) {
 | NsdPublisher | `packages/modules/Connectivity/thread/service/java/com/android/server/thread/NsdPublisher.java` |
 
 ---
+## 35.12 深入探讨：ConnectivityService 内部机制
 
-## 35.12 Deep Dive: ConnectivityService Internals
+本附录章节对 ConnectivityService 最关键的内部机制进行了更深入的探讨。
 
-This appendix section provides additional depth on the most critical internal
-mechanisms of ConnectivityService.
+### 35.12.1 网络代理注册
 
-### 35.12.1 Network Agent Registration
-
-When a transport (Wi-Fi, cellular, etc.) creates a NetworkAgent and calls
-`register()`, ConnectivityService processes the registration through
-`handleRegisterNetworkAgent()`:
+当传输层（Wi-Fi、蜂窝网络等）创建 NetworkAgent 并调用 `register()` 时，ConnectivityService 通过 `handleRegisterNetworkAgent()` 处理注册过程：
 
 ```java
 // Source: packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java
@@ -3333,22 +3045,19 @@ private void handleRegisterNetworkAgent(NetworkAgentInfo nai,
 }
 ```
 
-The registration process:
+注册过程：
 
-1. **Sanitize capabilities**: The declared capabilities are validated and
-   mixed with system-level overrides
-2. **Process link properties**: Validate routes, DNS servers, and interface
-3. **Store the agent**: Add to the tracking data structures
-4. **Start NetworkMonitor**: Begin validation probes
-5. **Handle local networks**: Configure forwarding for Thread, etc.
-6. **Update network info**: Trigger rematch if the network is connected
-7. **Process enqueued messages**: Deliver any messages queued during registration
+1. **清理能力信息（Sanitize capabilities）**：验证声明的能力，并与系统级覆盖设置进行混合
+2. **处理链路属性（Process link properties）**：验证路由、DNS 服务器和接口
+3. **存储代理（Store the agent）**：添加到跟踪数据结构中
+4. **启动 NetworkMonitor**：开始验证探测
+5. **处理本地网络（Handle local networks）**：配置 Thread 等网络的转发
+6. **更新网络信息（Update network info）**：如果网络已连接，触发重新匹配
+7. **处理排队消息（Process enqueued messages）**：传递注册期间排队的任何消息
 
-### 35.12.2 The Rematch Algorithm
+### 35.12.2 重新匹配算法
 
-The `rematchAllNetworksAndRequests()` method is the heart of network selection.
-It runs every time something changes that could affect which network best
-satisfies each request.
+`rematchAllNetworksAndRequests()` 方法是网络选择的核心。每当可能影响哪个网络最满足每个请求的条件发生变化时，它都会运行。
 
 ```java
 // Source: packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java
@@ -3376,30 +3085,29 @@ private void rematchNetworksAndRequests(
 }
 ```
 
-The rematch is a three-phase process:
+重新匹配是一个三阶段过程：
 
-**Phase 1: Compute reassignment (`computeNetworkReassignment`)**
+**阶段 1：计算重新分配（Compute reassignment - `computeNetworkReassignment`）**
 
-- For each network request, find the best network that satisfies it
-- Compare capabilities, score, and other attributes
-- Build a `NetworkReassignment` object describing all changes
+- 对于每个网络请求，找到满足该请求的最佳网络
+- 比较能力、评分和其他属性
+- 构建描述所有更改的 `NetworkReassignment` 对象
 
-**Phase 2: Apply reassignment (`applyNetworkReassignment`)**
+**阶段 2：应用重新分配（Apply reassignment - `applyNetworkReassignment`）**
 
-- Update the default network if it changed
-- Send callbacks to applications (onAvailable, onLost, etc.)
-- Configure forwarding rules for local networks
-- Update linger timers
+- 如果默认网络发生变化，则更新默认网络
+- 向应用程序发送回调（onAvailable、onLost 等）
+- 配置本地网络的转发规则
+- 更新延迟销毁定时器（linger timers）
 
-**Phase 3: Issue network needs (`issueNetworkNeeds`)**
+**阶段 3：发出网络需求（Issue network needs - `issueNetworkNeeds`）**
 
-- Notify network factories about unsatisfied requests
-- Allow factories to bring up new networks if needed
+- 通知网络工厂有关未满足的请求
+- 允许工厂在需要时启动新网络
 
-### 35.12.3 NetworkReassignment Data Structure
+### 35.12.3 NetworkReassignment 数据结构
 
-The `NetworkReassignment` class accumulates all changes that result from a
-rematch into a single atomic operation:
+`NetworkReassignment` 类将所有来自重新匹配的更改累积到一个原子操作中：
 
 ```java
 // Source: packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java
@@ -3431,10 +3139,9 @@ private static class NetworkReassignment {
 }
 ```
 
-### 35.12.4 Default Network Selection
+### 35.12.4 默认网络选择
 
-When the default network changes, ConnectivityService must update the kernel's
-default routing and notify all interested applications:
+当默认网络发生变化时，ConnectivityService 必须更新内核的默认路由并通知所有感兴趣的应用程序：
 
 ```java
 // Source: packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java
@@ -3453,7 +3160,7 @@ private void makeDefaultNetwork(
 }
 ```
 
-The full default network change process:
+完整的默认网络更改过程：
 
 ```mermaid
 sequenceDiagram
@@ -3476,10 +3183,9 @@ sequenceDiagram
     CS->>CS: teardownUnneededNetwork(oldNai)
 ```
 
-### 35.12.5 ConnectivityFlags: Feature Flags
+### 35.12.5 ConnectivityFlags：特性开关
 
-ConnectivityService uses runtime feature flags to enable or disable specific
-behaviors, allowing gradual rollouts and quick rollbacks:
+ConnectivityService 使用运行时特性开关来启用或禁用特定行为，从而实现逐步发布和快速回滚：
 
 ```java
 // Source: packages/modules/Connectivity/service/src/com/android/server/connectivity/ConnectivityFlags.java
@@ -3512,23 +3218,22 @@ public final class ConnectivityFlags {
 }
 ```
 
-Notable feature flags:
+值得注意的特性开关：
 
-| Flag | Purpose |
+| 开关 | 用途 |
 |------|---------|
-| `QUEUE_CALLBACKS_FOR_FROZEN_APPS` | Queue network callbacks for frozen apps |
-| `DELAY_DESTROY_SOCKETS` | Delay socket destruction on network switch |
-| `CLOSE_QUIC_CONNECTION` | Close QUIC connections on network change |
-| `BACKGROUND_FIREWALL_CHAIN` | Background firewall chain enforcement |
-| `CELLULAR_DATA_INACTIVITY_TIMEOUT` | Cellular idle timeout |
-| `WIFI_DATA_INACTIVITY_TIMEOUT` | Wi-Fi idle timeout |
-| `INGRESS_TO_VPN_ADDRESS_FILTERING` | Filter ingress to VPN addresses |
-| `REQUEST_RESTRICTED_WIFI` | Allow restricted Wi-Fi requests |
+| `QUEUE_CALLBACKS_FOR_FROZEN_APPS` | 为冻结应用排队网络回调 |
+| `DELAY_DESTROY_SOCKETS` | 网络切换时延迟销毁套接字 |
+| `CLOSE_QUIC_CONNECTION` | 网络变更时关闭 QUIC 连接 |
+| `BACKGROUND_FIREWALL_CHAIN` | 后台防火墙链强制执行 |
+| `CELLULAR_DATA_INACTIVITY_TIMEOUT` | 蜂窝空闲超时 |
+| `WIFI_DATA_INACTIVITY_TIMEOUT` | Wi-Fi 空闲超时 |
+| `INGRESS_TO_VPN_ADDRESS_FILTERING` | 过滤 VPN 地址的入站流量 |
+| `REQUEST_RESTRICTED_WIFI` | 允许受限 Wi-Fi 请求 |
 
-### 35.12.6 DNS Resolver Unsolicited Events
+### 35.12.6 DNS 解析器非请求事件
 
-ConnectivityService registers for unsolicited events from the DNS resolver
-to monitor DNS health and handle NAT64 prefix changes:
+ConnectivityService 注册接收来自 DNS 解析器的非请求事件，以监控 DNS 健康状态并处理 NAT64 前缀变化：
 
 ```java
 // Source: packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java
@@ -3556,10 +3261,9 @@ public void onNat64PrefixEvent(final Nat64PrefixEventParcel event) {
 }
 ```
 
-### 35.12.7 Blocked Reasons
+### 35.12.7 阻塞原因
 
-ConnectivityService tracks why network access might be blocked for a specific
-UID, using a bitmask of reasons:
+ConnectivityService 会跟踪特定 UID 的网络访问可能被阻塞的原因，使用位掩码表示原因：
 
 ```java
 // From ConnectivityManager:
@@ -3570,28 +3274,24 @@ import static android.net.ConnectivityManager.BLOCKED_REASON_NONE;
 import static android.net.ConnectivityManager.BLOCKED_METERED_REASON_MASK;
 ```
 
-Blocked reasons and their triggers:
+阻塞原因及其触发条件：
 
-| Reason | Trigger |
+| 原因 | 触发条件 |
 |--------|---------|
-| `BLOCKED_REASON_NONE` | Traffic is not blocked |
-| `BLOCKED_REASON_APP_BACKGROUND` | App is in background with restrictions |
-| `BLOCKED_REASON_LOCKDOWN_VPN` | VPN lockdown active, app not in VPN |
-| `BLOCKED_REASON_NETWORK_RESTRICTED` | Network is restricted |
-| `BLOCKED_METERED_REASON_*` | Metered network restrictions (data saver) |
+| `BLOCKED_REASON_NONE` | 流量未被阻塞 |
+| `BLOCKED_REASON_APP_BACKGROUND` | 应用处于后台且受到限制 |
+| `BLOCKED_REASON_LOCKDOWN_VPN` | VPN 锁定模式激活，应用不在 VPN 中 |
+| `BLOCKED_REASON_NETWORK_RESTRICTED` | 网络受限 |
+| `BLOCKED_METERED_REASON_*` | 计量网络限制（数据节省模式） |
 
-Applications receive blocked status changes through the `onBlockedStatusChanged`
-callback.
+应用程序通过 `onBlockedStatusChanged` 回调接收阻塞状态变化。
 
 ---
+## 35.13 深入探讨：Wi-Fi 内部机制
 
-## 35.13 Deep Dive: Wi-Fi Internals
+### 35.13.1 ActiveModeWarden：Wi-Fi 模式管理
 
-### 35.13.1 ActiveModeWarden: Wi-Fi Mode Management
-
-The `ActiveModeWarden` manages the Wi-Fi chip's operating modes. Modern Wi-Fi
-chips support concurrent operation in multiple modes (STA + STA, STA + AP,
-STA + P2P, etc.), and the warden coordinates these.
+`ActiveModeWarden` 管理 Wi-Fi 芯片的运行模式。现代 Wi-Fi 芯片支持多种模式的同时运行（STA + STA、STA + AP、STA + P2P 等），而该监管者负责协调这些模式。
 
 ```mermaid
 graph TD
@@ -3609,9 +3309,9 @@ graph TD
     CMM2 --> CMI2
 ```
 
-### 35.13.2 Client Roles
+### 35.13.2 客户端角色
 
-Each ClientModeManager operates in a specific role:
+每个 `ClientModeManager` 在特定角色下运行：
 
 ```java
 // Source: packages/modules/Wifi/service/java/com/android/server/wifi/ClientModeImpl.java
@@ -3622,17 +3322,15 @@ Each ClientModeManager operates in a specific role:
 // ROLE_CLIENT_SCAN_ONLY - scan-only mode (no connection)
 ```
 
-The dual-STA architecture enables:
+双 STA 架构可实现：
 
-- **Make-Before-Break** (MBB): Connect to a new network before disconnecting
-  from the old one, eliminating connectivity gaps during handover
-- **Dual simultaneous connections**: Connect to two different networks at once
-  (e.g., Internet + IoT network)
-- **Wi-Fi Direct while connected**: Maintain STA connection during P2P
+- **先接后断**（MBB）：在断开旧网络之前先连接到新网络，消除切换期间的连接中断
+- **双同时连接**：同时连接到两个不同的网络（例如，互联网 + 物联网网络）
+- **连接时的 Wi-Fi Direct**：在 P2P 期间保持 STA 连接
 
-### 35.13.3 Wi-Fi Scanning Architecture
+### 35.13.3 Wi-Fi 扫描架构
 
-Wi-Fi scanning is a multi-layered process:
+Wi-Fi 扫描是一个多层过程：
 
 ```mermaid
 graph TD
@@ -3664,30 +3362,28 @@ graph TD
     WNATIVE --> DRIVER
 ```
 
-**Preferred Network Offload (PNO)**: Hardware-offloaded scanning that runs even
-when the CPU is asleep. The Wi-Fi firmware scans for preferred networks and
-wakes the CPU only when a match is found.
+**首选网络卸载（PNO）**：即使在 CPU 休眠时也能运行的硬件卸载扫描。Wi-Fi 固件扫描首选网络，仅在找到匹配项时唤醒 CPU。
 
-### 35.13.4 Wi-Fi Security Protocols
+### 35.13.4 Wi-Fi 安全协议
 
-ClientModeImpl supports a comprehensive set of security protocols:
+`ClientModeImpl` 支持全面的安全协议集：
 
-| Protocol | Key | Authentication | Introduced |
+| 协议 | 密钥 | 认证 | 引入版本 |
 |----------|-----|---------------|------------|
-| Open | None | None | Original |
-| WEP | Shared key | Pre-shared key | Original (deprecated) |
+| Open | 无 | 无 | 原始 |
+| WEP | 共享密钥 | 预共享密钥 | 原始（已弃用） |
 | WPA-Personal | TKIP/AES | PSK | Android 1.0 |
 | WPA2-Personal | AES | PSK | Android 1.0 |
 | WPA3-Personal | AES | SAE | Android 10 |
 | WPA2-Enterprise | AES | 802.1X/EAP | Android 1.0 |
 | WPA3-Enterprise | AES-256 | 802.1X/EAP | Android 10 |
-| OWE | AES | Opportunistic | Android 10 |
-| WAPI | SMS4 | Certificate/PSK | Android 11 |
-| DPP | AES | Device Provisioning | Android 10 |
+| OWE | AES | 机会性 | Android 10 |
+| WAPI | SMS4 | 证书/PSK | Android 11 |
+| DPP | AES | 设备配置 | Android 10 |
 
-### 35.13.5 Wi-Fi Network Scoring Details
+### 35.13.5 Wi-Fi 网络评分细节
 
-The WifiNetworkSelector uses a sophisticated scoring algorithm:
+`WifiNetworkSelector` 使用复杂的评分算法：
 
 ```mermaid
 graph TD
@@ -3704,13 +3400,11 @@ graph TD
 ```
 
 ---
+## 35.14 深入剖析：netd 内部机制
 
-## 35.14 Deep Dive: netd Internals
+### 35.14.1 netd 进程架构
 
-### 35.14.1 netd Process Architecture
-
-The `netd` process runs as `root` (or with `CAP_NET_ADMIN`) and consists of
-several threads:
+`netd` 进程以 `root`（或带有 `CAP_NET_ADMIN` 权限）运行，由多个线程组成：
 
 ```mermaid
 graph TD
@@ -3737,9 +3431,7 @@ graph TD
 
 ### 35.14.2 IptablesRestoreController
 
-Rather than executing individual iptables commands (which would require forking
-a process for each rule change), netd uses `iptables-restore` to batch rule
-updates:
+`netd` 并非执行单独的 iptables 命令（每次规则变更都需要 fork 一个进程），而是使用 `iptables-restore` 批量提交规则更新：
 
 ```cpp
 // Source: system/netd/server/IptablesRestoreController.cpp
@@ -3747,57 +3439,51 @@ updates:
 // processes, sending batches of rules and reading back results.
 ```
 
-This approach provides:
+这种方式提供了：
 
-- **Atomicity**: Multiple rules are applied as a single transaction
-- **Performance**: No process fork overhead per rule
-- **Error handling**: Failures in a batch are reported as a group
+- **原子性（Atomicity）**：多条规则作为一个事务一次性应用
+- **性能（Performance）**：无需为每条规则付出进程 fork 开销
+- **错误处理（Error handling）**：批量中的失败会整体报告
 
-### 35.14.3 SockDiag: Socket Diagnostics
+### 35.14.3 SockDiag：套接字诊断
 
-The `SockDiag` class uses Linux's SOCK_DIAG netlink interface to enumerate and
-manipulate kernel sockets:
+`SockDiag` 类利用 Linux 的 SOCK_DIAG netlink 接口来枚举和操作内核套接字：
 
-**Source file:** `system/netd/server/SockDiag.cpp`
+**源文件：** `system/netd/server/SockDiag.cpp`
 
-This is used for:
+其用途包括：
 
-- **Socket destruction**: When VPN is enabled/disabled or networks change,
-  existing sockets must be destroyed to force reconnection through the new path
-- **Connection tracking**: Enumerate TCP connections for diagnostics
-- **UID-based socket operations**: Target sockets by application UID
+- **销毁套接字（Socket destruction）**：当 VPN 启用/禁用或网络发生变化时，需要销毁现有套接字，强制应用程序通过新路径重新连接
+- **连接跟踪（Connection tracking）**：枚举 TCP 连接以进行诊断
+- **基于 UID 的套接字操作（UID-based socket operations）**：按应用程序 UID 定位套接字
 
 ### 35.14.4 WakeupController
 
-The `WakeupController` tracks which network packets wake the device from sleep:
+`WakeupController` 跟踪哪些网络数据包将设备从休眠状态唤醒：
 
-**Source file:** `system/netd/server/WakeupController.cpp`
+**源文件：** `system/netd/server/WakeupController.cpp`
 
-It uses NFLOG (netfilter logging) to capture packet metadata when the device
-wakes up, helping identify applications that cause excessive wakeups.
+它使用 NFLOG（Netfilter 日志记录）在设备唤醒时捕获数据包元数据，帮助识别导致过度唤醒的应用程序。
 
 ### 35.14.5 TcpSocketMonitor
 
-The `TcpSocketMonitor` polls TCP socket statistics at regular intervals to
-detect network quality issues:
+`TcpSocketMonitor` 以固定间隔轮询 TCP 套接字统计信息，以检测网络质量问题：
 
-**Source file:** `system/netd/server/TcpSocketMonitor.cpp`
+**源文件：** `system/netd/server/TcpSocketMonitor.cpp`
 
-Monitored metrics include:
+监控的指标包括：
 
-- Retransmission count
-- Round-trip time (RTT)
-- Send congestion window size
-- Packet loss rate
+- 重传计数（Retransmission count）
+- 往返时间（Round-trip time, RTT）
+- 发送拥塞窗口大小（Send congestion window size）
+- 丢包率（Packet loss rate）
 
 ---
+## 35.15 深入剖析：NetworkMonitor 验证机制
 
-## 35.15 Deep Dive: NetworkMonitor Validation
+### 35.15.1 探测配置
 
-### 35.15.1 Probe Configuration
-
-NetworkMonitor's probe behavior is highly configurable through DeviceConfig
-and resource overlays:
+NetworkMonitor 的探测行为可通过 DeviceConfig 和资源叠加层进行高度配置：
 
 ```java
 // Source: packages/modules/NetworkStack/src/com/android/server/connectivity/NetworkMonitor.java
@@ -3810,20 +3496,19 @@ and resource overlays:
 // CAPTIVE_PORTAL_OTHER_HTTP_URLS - Additional HTTP URLs
 ```
 
-| Configuration | Default | Purpose |
+| 配置项 | 默认值 | 作用 |
 |--------------|---------|---------|
-| HTTP probe URL | `connectivitycheck.gstatic.com/generate_204` | Primary portal detection |
-| HTTPS probe URL | `www.google.com/generate_204` | TLS verification |
-| Probe timeout | 10 seconds | Maximum wait per probe |
-| DNS timeout | 5 seconds | DNS resolution timeout |
-| Evaluation interval | Variable | Time between validation attempts |
-| Data stall DNS threshold | 5 consecutive | DNS timeout threshold |
-| Data stall TCP interval | 2 seconds | TCP metrics polling interval |
+| HTTP 探测 URL | `connectivitycheck.gstatic.com/generate_204` | 主要门户检测 |
+| HTTPS 探测 URL | `www.google.com/generate_204` | TLS 验证 |
+| 探测超时时间 | 10 秒 | 每次探测的最长等待时间 |
+| DNS 超时时间 | 5 秒 | DNS 解析超时时间 |
+| 评估间隔 | 可变 | 验证尝试之间的时间间隔 |
+| 数据停滞 DNS 阈值 | 连续 5 次 | DNS 超时阈值 |
+| 数据停滞 TCP 间隔 | 2 秒 | TCP 指标轮询间隔 |
 
-### 35.15.2 Multi-URL Probing
+### 35.15.2 多 URL 探测
 
-To reduce false positives, NetworkMonitor supports probing multiple URLs
-simultaneously:
+为减少误报，NetworkMonitor 支持同时探测多个 URL：
 
 ```mermaid
 graph TD
@@ -3855,10 +3540,9 @@ graph TD
     COMBINE --> RESULT
 ```
 
-### 35.15.3 Private DNS Validation
+### 35.15.3 私有 DNS 验证
 
-When Private DNS (DoT/DoH) is configured, NetworkMonitor performs additional
-validation:
+当配置了私有 DNS（DoT/DoH）时，NetworkMonitor 会执行额外的验证：
 
 ```java
 // Source: NetworkMonitor.java
@@ -3869,19 +3553,18 @@ validation:
 // This ensures the probe goes through the actual DNS resolution path.
 ```
 
-The validation process:
+验证过程如下：
 
-1. Resolve the private DNS hostname to get server IPs
-2. Establish a TLS connection to port 853 (DoT) or HTTPS (DoH)
-3. Send a synthetic DNS query
-4. Verify the response is valid
-5. If successful, mark private DNS as validated
-6. If failed, mark as broken and optionally fall back to plaintext
+1. 解析私有 DNS 主机名以获取服务器 IP
+2. 与端口 853（DoT）建立 TLS 连接，或通过 HTTPS（DoH）建立连接
+3. 发送一个合成的 DNS 查询
+4. 验证响应是否有效
+5. 若成功，则将私有 DNS 标记为已验证
+6. 若失败，则标记为损坏，并可选择回退到明文 DNS
 
-### 35.15.4 Captive Portal User Flow
+### 35.15.4 强制门户用户流程
 
-When a captive portal is detected, the system guides the user through
-sign-in:
+当检测到强制门户时，系统会引导用户完成登录：
 
 ```mermaid
 sequenceDiagram
@@ -3906,17 +3589,13 @@ sequenceDiagram
 ```
 
 ---
+## 35.16 深入探讨：IPv6 专有网络与 CLAT
 
-## 35.16 Deep Dive: IPv6-Only Networks and CLAT
+### 35.16.1 NAT64 / CLAT 架构
 
-### 35.16.1 NAT64 / CLAT Architecture
+Android 通过结合 DNS64（合成 AAAA 记录）和 CLAT（客户端侧本地地址转换，Client-side Local Address Translation）支持 IPv6 专有网络（IPv6-only networks）。CLAT 在连接模块中运行，将 IPv4 数据包转换为 IPv6，以便在 IPv6 专有网络上传输。
 
-Android supports IPv6-only networks through a combination of DNS64 (synthetic
-AAAA records) and CLAT (Client-side Local Address Translation). CLAT runs in
-the connectivity module and translates IPv4 packets to IPv6 for transmission
-over the IPv6-only network.
-
-**Source directory:** `packages/modules/Connectivity/clatd/`
+**源目录：** `packages/modules/Connectivity/clatd/`
 
 ```mermaid
 graph LR
@@ -3942,17 +3621,16 @@ graph LR
     NAT64 -->|"IPv4 packet<br/>dst: 203.0.113.1"| V4_DST
 ```
 
-CLAT provides:
+CLAT 提供：
 
-- Transparent IPv4 connectivity over IPv6-only networks
-- Per-process CLAT interface (v4-wlan0, v4-rmnet0)
-- BPF-accelerated translation for performance
-- Automatic configuration via DNS64 prefix discovery
+- 在 IPv6 专有网络上的透明 IPv4 连接
+- 每进程 CLAT 接口（v4-wlan0、v4-rmnet0）
+- 基于 BPF 加速的翻译（BPF-accelerated translation）以提升性能
+- 通过 DNS64 前缀发现（DNS64 prefix discovery）实现自动配置
 
-### 35.16.2 DNS64 Prefix Discovery
+### 35.16.2 DNS64 前缀发现
 
-The DnsResolver discovers the NAT64 prefix by querying for the synthetic
-AAAA record of `ipv4only.arpa`:
+DnsResolver 通过查询 `ipv4only.arpa` 的合成 AAAA 记录来发现 NAT64 前缀：
 
 ```mermaid
 sequenceDiagram
@@ -3968,20 +3646,16 @@ sequenceDiagram
 ```
 
 ---
+## 35.17 深入探讨：网络共享卸载（Tethering Offload）
 
-## 35.17 Deep Dive: Tethering Offload
+### 35.17.1 硬件卸载 HAL（Hardware Offload HAL）
 
-### 35.17.1 Hardware Offload HAL
+除了基于 BPF 的卸载外，Android 还通过 HAL 接口支持硬件网络共享卸载：
 
-In addition to BPF-based offload, Android supports hardware tethering offload
-through a HAL interface:
-
-**Source file:**
+**源文件：**
 `packages/modules/Connectivity/Tethering/src/com/android/networkstack/tethering/OffloadHalAidlImpl.java`
 
-The hardware offload HAL allows the modem or network processor to handle
-tethering forwarding entirely in hardware, achieving maximum throughput with
-zero CPU involvement.
+硬件卸载 HAL 允许调制解调器或网络处理器完全在硬件中处理网络共享转发，实现零 CPU 参与下的最大吞吐量。
 
 ```mermaid
 graph TD
@@ -4006,36 +3680,33 @@ graph TD
     style PKT_HW fill:#c8e6c9
 ```
 
-Performance comparison:
+性能对比：
 
-- **Software path**: ~500 Mbps (CPU-bound)
-- **BPF path**: ~2 Gbps (kernel bypass)
-- **Hardware path**: Line rate (zero CPU)
+- **软件路径**：约 500 Mbps（受 CPU 限制）
+- **BPF 路径**：约 2 Gbps（内核旁路）
+- **硬件路径**：线路速率（零 CPU）
 
-### 35.17.2 Connection Tracking Integration
+### 35.17.2 连接跟踪集成（Connection Tracking Integration）
 
-The `BpfCoordinator` integrates with the Linux connection tracking subsystem
-(conntrack) to monitor active NAT sessions:
+`BpfCoordinator` 与 Linux 连接跟踪子系统（conntrack）集成，用于监控活动的 NAT 会话：
 
 ```java
 // Source: packages/modules/Connectivity/Tethering/src/com/android/networkstack/tethering/BpfCoordinator.java
 import static com.android.net.module.util.ip.ConntrackMonitor.ConntrackEvent;
 ```
 
-Conntrack events trigger BPF map updates:
+连接跟踪事件会触发 BPF 映射更新：
 
-- **New connection**: Install forwarding entry in BPF map
-- **Connection update**: Refresh timeout, update counters
-- **Connection destroy**: Remove entry from BPF map
+- **新连接**：在 BPF 映射中安装转发条目
+- **连接更新**：刷新超时时间，更新计数器
+- **连接销毁**：从 BPF 映射中移除条目
 
 ---
+## 35.18 深入探讨：QUIC 与现代协议
 
-## 35.18 Deep Dive: QUIC and Modern Protocols
+### 35.18.1 QUIC 连接管理
 
-### 35.18.1 QUIC Connection Management
-
-ConnectivityService includes handling for QUIC (HTTP/3) connections during
-network transitions:
+ConnectivityService 在「网络（Network）」切换期间包含对 QUIC (HTTP/3) 连接的处理：
 
 ```java
 // Source: ConnectivityFlags.java
@@ -4043,14 +3714,11 @@ public static final String CLOSE_QUIC_CONNECTION =
         "close_quic_connection";
 ```
 
-Unlike TCP, QUIC connections use UDP and may not be properly reset during
-network changes. The `CLOSE_QUIC_CONNECTION` flag enables explicit QUIC
-connection termination to prevent stale connections.
+与 TCP 不同，QUIC 连接使用 UDP，并且在网络变更时可能无法被正确重置。`CLOSE_QUIC_CONNECTION` 标志允许显式终止 QUIC 连接，以防止出现失效连接。
 
-### 35.18.2 Socket Destruction on Network Change
+### 35.18.2 网络变更时的套接字销毁
 
-When the default network changes, ConnectivityService can destroy sockets on
-the old network to force applications to reconnect:
+当默认网络发生变更时，ConnectivityService 可以销毁旧网络上的套接字，强制应用重新连接：
 
 ```java
 // Source: ConnectivityFlags.java
@@ -4058,21 +3726,19 @@ public static final String DELAY_DESTROY_SOCKETS =
         "delay_destroy_sockets";
 ```
 
-The socket destruction process:
+套接字销毁过程：
 
-1. Identify sockets bound to the old network (via UID range and fwmark)
-2. Send RST for TCP sockets using the `SockDiag` interface
-3. For QUIC, send CONNECTION_CLOSE if the flag is enabled
-4. Optionally delay destruction to allow graceful migration
+1. 识别绑定到旧网络的套接字（通过 UID 范围和 fwmark）
+2. 使用 `SockDiag` 接口为 TCP 套接字发送 RST
+3. 对于 QUIC，如果启用了该标志，则发送 CONNECTION_CLOSE
+4. （可选）延迟销毁以允许平滑迁移
 
 ---
+## 35.19 深入探讨：卫星连接（Satellite Connectivity）
 
-## 35.19 Deep Dive: Satellite Connectivity
+### 35.19.1 卫星网络支持（Satellite Network Support）
 
-### 35.19.1 Satellite Network Support
-
-Android includes support for satellite-based connectivity, a feature added for
-emergency and remote scenarios:
+Android 包含对基于卫星的连接的支持，该功能为应急和远程场景而添加：
 
 ```java
 // Source: ConnectivityService.java imports
@@ -4085,25 +3751,21 @@ public static final String USE_SATELLITE_REPORTED_SUSPENDED_AND_ROAMING =
         "use_satellite_reported_suspended_and_roaming";
 ```
 
-Satellite networks are treated as a distinct transport type with special
-characteristics:
+卫星网络被视为一种具有特殊特性的独立传输类型：
 
-- **High latency**: Round-trip times of 500ms+ (GEO) to 20-50ms (LEO)
-- **Bandwidth constrained**: Limited throughput
-- **Intermittent**: May be suspended during satellite hand-off
-- **Metered**: Typically billed per byte
+- **高延迟（High latency）**：往返时间（round-trip times）为 500ms 以上（GEO）至 20-50ms（LEO）
+- **带宽受限（Bandwidth constrained）**：吞吐量（throughput）有限
+- **间歇性（Intermittent）**：在卫星切换（hand-off）期间可能暂停
+- **计量计费（Metered）**：通常按字节计费
 
-ConnectivityService handles satellite-specific states like suspended and
-roaming differently from terrestrial networks, using carrier-reported status.
+ConnectivityService 使用运营商上报的状态（carrier-reported status），以不同于地面网络的方式处理卫星特定的状态，如暂停（suspended）和漫游（roaming）。
 
 ---
+## 35.20 深入解析：Thread 网状网络
 
-## 35.20 Deep Dive: Thread Mesh Networking
+### 35.20.1 Thread 网络支持
 
-### 35.20.1 Thread Network Support
-
-Android includes support for Thread, a low-power mesh networking protocol
-designed for IoT devices:
+Android 包含对 Thread 的支持，这是一种专为 IoT 设备设计的低功耗网状网络协议：
 
 ```java
 // Source: ConnectivityService.java imports
@@ -4113,27 +3775,25 @@ import static android.net.NetworkCapabilities.TRANSPORT_THREAD;
 import static com.android.server.connectivity.ConnectivityFlags.SATISFIED_BY_LOCAL_NETWORK_METRICS;
 ```
 
-Thread networks are classified as local networks (`NET_CAPABILITY_LOCAL_NETWORK`)
-and are managed through the Thread Network module:
+Thread 网络被归类为本地网络（`NET_CAPABILITY_LOCAL_NETWORK`），并通过 Thread Network 模块进行管理：
 
 ```
 // Source: packages/modules/Connectivity/thread/
 ```
 
-The Thread integration enables:
+Thread 的集成支持以下功能：
 
-- Border Router functionality (Thread <-> Wi-Fi/Ethernet)
-- Matter protocol support for smart home devices
-- IPv6 mesh networking with 6LoWPAN
-- Low-power operation for battery-powered devices
+- 边界路由器功能（Thread <-> Wi-Fi/Ethernet）
+- 支持智能家居设备的 Matter 协议
+- 基于 6LoWPAN 的 IPv6 网状网络
+- 为电池供电设备提供低功耗运行
 
 ---
+## 35.21 深入探讨：网络权限模型（Network Permissions Model）
 
-## 35.21 Deep Dive: Network Permissions Model
+### 35.21.1 权限层次结构（Permission Hierarchy）
 
-### 35.21.1 Permission Hierarchy
-
-Android's network access is governed by a multi-layered permission model:
+Android 的网络访问由多层权限模型（multi-layered permission model）管控：
 
 ```mermaid
 graph TD
@@ -4160,13 +3820,9 @@ graph TD
     NET_STACK --> |"Required for"| STACK["NetworkStack operations"]
 ```
 
-### 35.21.2 INTERNET Permission Enforcement
+### 35.21.2 INTERNET 权限（INTERNET Permission）的强制执行
 
-The `INTERNET` permission is unique in Android: it is enforced at the kernel
-level through the `inet` supplementary group (GID 3003). When an app has the
-permission, its process is given this group at fork time. The kernel's paranoid
-network security (configured via `/proc/sys/net/`) restricts socket creation
-to processes with the appropriate GID.
+`INTERNET` 权限在 Android 中具有独特性：它在内核层面通过 `inet` 补充组（supplementary group，GID 3003）强制执行。当应用拥有该权限时，其进程在 fork 时会被赋予该组。内核对网络安全的强化检查（通过 `/proc/sys/net/` 配置）限制只有具备相应 GID 的进程才能创建套接字（socket）。
 
 ```
 // From system/netd/server/NetdNativeService.h
@@ -4175,15 +3831,11 @@ binder::Status trafficSetNetPermForUids(
     const std::vector<int32_t>& uids) override;
 ```
 
-Apps without `INTERNET` permission literally cannot create AF_INET or AF_INET6
-sockets -- the `socket()` system call returns `EACCES`.
+没有 `INTERNET` 权限的应用实际上无法创建 AF_INET 或 AF_INET6 套接字——`socket()` 系统调用会返回 `EACCES`。
 
-### 35.21.3 Location Permission for Wi-Fi Scans
+### 35.21.3 Wi-Fi 扫描的位置权限（Location Permission）
 
-Starting with Android 8.0, accessing Wi-Fi scan results requires location
-permission because BSSID/SSID data can be used for location tracking.
-ConnectivityService and WifiService redact location-sensitive data based on
-the caller's permission level:
+自 Android 8.0 起，访问 Wi-Fi 扫描结果需要位置权限（location permission），因为 BSSID/SSID 数据可用于位置追踪。ConnectivityService 和 WifiService 会根据调用者的权限级别对位置敏感数据进行擦写处理：
 
 ```java
 // Source: packages/modules/Connectivity/framework/src/android/net/NetworkCapabilities.java
@@ -4195,78 +3847,59 @@ import static android.net.NetworkCapabilities.REDACT_FOR_THREAD_NETWORK_PRIVILEG
 import static android.net.NetworkCapabilities.REDACT_NONE;
 ```
 
-### 35.21.4 UID-Based Network Isolation
+### 35.21.4 基于 UID 的网络隔离（UID-Based Network Isolation）
 
-Each socket in Android is tagged with its owner's UID. This enables:
+Android 中的每个套接字都会标记其所属的 UID。这实现了以下功能：
 
-- Per-UID firewall rules (allow/deny network access)
-- Per-UID traffic accounting (data usage tracking)
-- Per-UID VPN routing (per-app VPN)
-- Per-UID network selection (enterprise profiles)
+- 基于 UID 的防火墙规则（允许/拒绝网络访问）
+- 基于 UID 的流量统计（数据用量追踪）
+- 基于 UID 的 VPN 路由（按应用 VPN）
+- 基于 UID 的网络选择（企业配置文件）
 
-The UID information flows from:
+UID 信息流经以下环节：
 
-1. Process creation (kernel assigns UID)
-2. Socket creation (kernel tags socket with UID via cgroup)
-3. BPF programs (read UID from socket, apply policy)
-4. iptables/nftables (match on UID for filtering)
+1. 进程创建（内核分配 UID）
+2. 套接字创建（内核通过 cgroup 将套接字标记为对应 UID）
+3. BPF 程序（从套接字读取 UID，应用策略）
+4. iptables/nftables（匹配 UID 进行过滤）
 
 ---
+## 35.22 深入探究：多播与mDNS
 
-## 35.22 Deep Dive: Multicast and mDNS
+### 35.22.1 mDNS服务发现
 
-### 35.22.1 mDNS Service Discovery
+mDNS（多播DNS）为Android的网络服务发现（NSD）API提供支持。其实现已迁移至Connectivity模块：`NsdService`（位于 `packages/modules/Connectivity/service-t/src/com/android/server/NsdService.java`）驱动着纯Java的mDNS协议栈，该协议栈位于 `packages/modules/Connectivity/service-t/src/com/android/server/connectivity/mdns/` 目录下（包括 `MdnsDiscoveryManager`、`MdnsAdvertiser`、`MdnsSocketProvider` 以及数据包读写类）。因此，服务发现和广告不再依赖于原生守护进程。一个名为 `MDnsService` 的旧版实现仍然存在于 `system/netd/server/MDnsService.cpp` 中，作为兼容性后端，但新设备会使用模块内的Java后端。
 
-mDNS (multicast DNS) powers Android's Network Service Discovery (NSD) API. The
-implementation has moved into the Connectivity module: `NsdService`
-(`packages/modules/Connectivity/service-t/src/com/android/server/NsdService.java`)
-drives a pure-Java mDNS stack under
-`packages/modules/Connectivity/service-t/src/com/android/server/connectivity/mdns/`
-(`MdnsDiscoveryManager`, `MdnsAdvertiser`, `MdnsSocketProvider`, and the packet
-reader/writer classes), so discovery and advertisement no longer depend on a
-native daemon. A legacy `MDnsService` still ships in `system/netd/server/MDnsService.cpp`
-as the compatibility backend, but new devices use the in-module Java backend.
+mDNS支持以下功能：
 
-mDNS enables:
+- 本地网络上的设备发现（例如Chromecast、打印机）
+- 服务广告（NSD - 网络服务发现API）
+- 零配置网络
 
-- Device discovery on local networks (e.g., Chromecast, printers)
-- Service advertisement (NSD - Network Service Discovery API)
-- Zero-configuration networking
+在Android 17中，NSD发现还受限于基于「应用级别、服务类型级别」的访问模型，该模型由 `ACCESS_LOCAL_NETWORK` 权限和系统「选择器」UI 管控。该访问控制流程将在第35.28节中介绍。
 
-In Android 17, NSD discovery is also gated by a per-app, per-service-type
-access model backed by the `ACCESS_LOCAL_NETWORK` permission and a system
-"picker" UI. That access-control flow is covered in Section 35.28.
+### 35.22.2 本地网络的多播路由
 
-### 35.22.2 Multicast Routing for Local Networks
-
-ConnectivityService manages multicast routing for local networks (Thread, etc.):
+ConnectivityService管理着本地网络（如Thread网络等）的多播路由：
 
 ```java
 // Source: ConnectivityService.java
 import static android.net.MulticastRoutingConfig.FORWARD_NONE;
 ```
 
-The multicast routing configuration controls how multicast packets are forwarded
-between local network interfaces and upstream networks, enabling IoT device
-communication across network boundaries.
+多播路由配置控制着多播数据包在本地网络接口与上游网络之间的转发方式，从而实现物联网设备跨网络边界的通信。
+## 35.23 深入探讨：DSCP 策略
 
----
+### 35.23.1 差异化服务代码点（DSCP）标记
 
-## 35.23 Deep Dive: DSCP Policy
-
-### 35.23.1 Differentiated Services Code Point (DSCP) Marking
-
-ConnectivityService supports DSCP policy management for QoS (Quality of
-Service) marking:
+ConnectivityService 支持用于 QoS（服务质量）标记的 DSCP 策略管理：
 
 ```java
 // Source: ConnectivityService.java
 import com.android.server.connectivity.DscpPolicyTracker;
 ```
 
-DSCP policies allow applications to mark their traffic for priority handling
-by the network infrastructure. The `DscpPolicyTracker` manages per-network
-DSCP rules through traffic control (TC) mechanisms.
+DSCP 策略允许应用标记其流量，以便网络基础设施进行优先级处理。`DscpPolicyTracker` 通过流量控制（TC）机制管理每网络的 DSCP 规则。
 
 ```java
 // NetworkAgent DSCP events
@@ -4274,13 +3907,11 @@ public static final int EVENT_REMOVE_ALL_DSCP_POLICIES = BASE + /* ... */;
 ```
 
 ---
-
-## 35.24 Deep Dive: QoS and Keepalive
+## 35.24 深入探讨：QoS 与 Keepalive
 
 ### 35.24.1 Socket Keepalive
 
-Android provides hardware-offloaded socket keepalive for maintaining NAT
-bindings and detecting connection failures:
+Android 提供了硬件卸载的 socket keepalive 功能，用于维护网络地址转换（NAT）绑定和检测连接故障：
 
 ```java
 // Source: packages/modules/Connectivity/framework/src/android/net/NetworkAgent.java
@@ -4292,13 +3923,13 @@ public static final int CMD_ADD_KEEPALIVE_PACKET_FILTER = BASE + 16;
 public static final int CMD_REMOVE_KEEPALIVE_PACKET_FILTER = BASE + 17;
 ```
 
-Hardware keepalive offload:
+硬件 keepalive 卸载流程：
 
-1. The application requests a keepalive via `SocketKeepalive`
-2. ConnectivityService assigns a hardware slot
-3. The NetworkAgent configures the hardware to send periodic packets
-4. For TCP, a packet filter is also installed to handle ACK responses
-5. The CPU remains asleep; only the network hardware is active
+1. 应用程序通过 `SocketKeepalive` 请求 keepalive
+2. `ConnectivityService` 分配一个硬件槽位
+3. `NetworkAgent` 配置硬件发送周期性数据包
+4. 对于 TCP，还会安装数据包过滤器以处理 ACK 响应
+5. CPU 保持休眠状态，仅网络硬件处于活动状态
 
 ```mermaid
 sequenceDiagram
@@ -4319,44 +3950,42 @@ sequenceDiagram
     KT->>App: Callback with result
 ```
 
-### 35.24.2 QoS Callbacks
+### 35.24.2 QoS 回调
 
-ConnectivityService supports per-flow QoS callbacks for applications that need
-to monitor quality metrics:
+`ConnectivityService` 支持针对需要监控质量指标的应用程序提供基于流的服务质量（QoS）回调：
 
 ```java
 // Source: NetworkAgent.java
 public static final int CMD_REGISTER_QOS_CALLBACK = BASE + 20;
 ```
 
-QoS callbacks provide:
+QoS 回调提供以下信息：
 
-- EPS bearer QoS attributes (LTE)
-- NR QoS session attributes (5G)
-- Per-flow bandwidth and latency information
+- EPS 承载 QoS 属性（LTE）
+- NR QoS 会话属性（5G）
+- 每个流的带宽和延迟信息
 
 ---
+## 35.25 网络类型及其 Android 表示
 
-## 35.25 Network Types and Their Android Representation
+### 35.25.1 完整传输层到实现的映射
 
-### 35.25.1 Complete Transport-to-Implementation Mapping
-
-| Transport | Interface Pattern | NetworkAgent Location | HAL |
+| 传输层 | 接口模式 | NetworkAgent 位置 | HAL |
 |-----------|------------------|----------------------|-----|
-| Wi-Fi | wlan0, wlan1 | `WifiNetworkAgent` (in ClientModeImpl) | Wi-Fi AIDL HAL |
-| Cellular | rmnet0, rmnet1 | `TelephonyNetworkAgent` (in TelephonyNetworkFactory) | Radio AIDL HAL |
-| Ethernet | eth0 | `EthernetNetworkAgent` | None (kernel driver) |
-| Bluetooth | bt-pan | `BluetoothNetworkAgent` (in BluetoothPan) | Bluetooth AIDL HAL |
-| VPN | tun0, ipsec0 | Vpn-internal agent | None (kernel TUN) |
+| Wi-Fi | wlan0, wlan1 | `WifiNetworkAgent`（在 ClientModeImpl 中） | Wi-Fi AIDL HAL |
+| 蜂窝网络 | rmnet0, rmnet1 | `TelephonyNetworkAgent`（在 TelephonyNetworkFactory 中） | Radio AIDL HAL |
+| 以太网 | eth0 | `EthernetNetworkAgent` | 无（内核驱动） |
+| 蓝牙 | bt-pan | `BluetoothNetworkAgent`（在 BluetoothPan 中） | Bluetooth AIDL HAL |
+| VPN | tun0, ipsec0 | Vpn 内部代理 | 无（内核 TUN） |
 | Wi-Fi Aware | aware0 | `WifiAwareNetworkAgent` | Wi-Fi AIDL HAL |
 | LoWPAN | lowpan0 | `LowpanNetworkAgent` | LoWPAN HAL |
 | Thread | thread0 | `ThreadNetworkAgent` | Thread HAL |
-| Satellite | sat0 | `SatelliteNetworkAgent` | Satellite HAL |
-| Test | test0 | `TestNetworkAgent` | None |
+| 卫星 | sat0 | `SatelliteNetworkAgent` | Satellite HAL |
+| 测试 | test0 | `TestNetworkAgent` | 无 |
 
-### 35.25.2 Network Lifecycle Complete Flow
+### 35.25.2 网络生命周期完整流程
 
-The complete lifecycle of a network from creation to destruction:
+网络从创建到销毁的完整生命周期：
 
 ```mermaid
 graph TD
@@ -4383,79 +4012,37 @@ graph TD
     NOTIFY_LOST --> DONE["Network removed"]
 ```
 
-This comprehensive flow shows how a network moves through every stage from
-factory registration through active use, lingering, and eventual teardown,
-highlighting the interactions between the application, ConnectivityService,
-NetworkAgent, NetworkMonitor, and the kernel.
+此完整流程图展示了网络如何经历从工厂注册、活跃使用、闲置等待到最终拆除的各个阶段，突出了应用程序、ConnectivityService、NetworkAgent、NetworkMonitor 与内核之间的交互。
+## 35.26 多代理与多 PAC 框架
 
----
+### 35.26.1 为何需要新的代理栈
 
-## 35.26 Multi-Proxy and Multi-PAC Framework
+过去，Android 仅支持一个全局系统级 HTTP 代理。该代理要么是静态的主机/端口，要么是一个「代理自动配置（Proxy Auto-Config，PAC）」URL：一个 JavaScript 文件，其 `FindProxyForURL(url, host)` 函数返回针对给定请求应使用的代理（如果有）。旧实现位于 `packages/modules/Connectivity/service/src/com/android/server/connectivity/ProxyTracker.java`，它持有一个全局 `ProxyInfo`，并且对于 PAC，会将脚本交给一个单独的进程外 PAC 处理器。所有网络和所有应用共享同一个代理决策。
 
-### 35.26.1 Why a New Proxy Stack
+这种模型在多网络设备上会失效。受管的工作网络可能自带 PAC 脚本，而个人 Wi-Fi 不使用；VPN 可能需要与底层传输不同的代理。Android 17 引入了一个重新设计的代理栈，能够同时运行「多个独立的 PAC 脚本」，并根据上下文（网络、用户或应用 UID）进行选择。新版 PAC 处理器的 AIDL 头文件直接说明了目标：支持「运行多个 PacProcessor，以便根据上下文（如网络、用户或应用 UID）使用不同的 PAC 脚本」（`packages/modules/Connectivity/commercial/pac/multipacprocessor/src/com/android/multipacprocessor/IMultiPacService.aidl`）。
 
-Historically Android supported a single, system-wide HTTP proxy. The proxy was
-either a static host/port or a **PAC** (Proxy Auto-Config) URL: a JavaScript
-file whose `FindProxyForURL(url, host)` function returns which proxy (if any) to
-use for a given request. The legacy implementation lives in
-`packages/modules/Connectivity/service/src/com/android/server/connectivity/ProxyTracker.java`,
-which holds one global `ProxyInfo` and, for PAC, hands the script to a single
-out-of-process PAC processor. Every network and every app shares that one proxy
-decision.
+这是 17 代码树中一个已搭建骨架的功能：连接、服务契约和协调器已通过标志就位，而若干叶操作仍为存根（`UnsupportedOperationException`）。此处对其加以记录，因为架构是持久化的部分，也是集成开发者需要理解的内容。
 
-That model breaks down on a multi-network device. A managed work network may
-ship its own PAC script while the personal Wi-Fi uses none; a VPN may want a
-different proxy than the underlying transport. Android 17 introduces a redesigned
-proxy stack that can run **multiple independent PAC scripts simultaneously**,
-selected by context (network, user, or application UID). The AIDL header for the
-new PAC processor states the goal directly: it supports "running multiple
-PacProcessors to allow using different PAC scripts to be used based on context,
-such as network, user, or application UID"
-(`packages/modules/Connectivity/commercial/pac/multipacprocessor/src/com/android/multipacprocessor/IMultiPacService.aidl`).
+### 35.26.2 两个协作服务：PacProcessor 与 ProxyServer
 
-This is a scaffolded feature in the 17 tree: the wiring, service contracts, and
-coordinator are in place behind a flag, while several leaf operations are still
-stubbed (`UnsupportedOperationException`). It is documented here because the
-architecture is the durable part and is what an integrator needs to understand.
+新栈将旧单一 PAC 服务的工作拆分为两个协作的、驻留在 APEX 中的服务，每个服务运行自己的一对 `{ProxyServer; PacProcessor}` 实例池：
 
-### 35.26.2 Two Cooperating Services: PacProcessor and ProxyServer
+- **MultiPacService** —— 运行实际评估 PAC JavaScript 的 `PacProcessor` 实例。包 `com.android.multiproxyhandler` 提供代理侧；包 `com.android.multipacprocessor` 提供 PAC 侧（`packages/modules/Connectivity/commercial/pac/multipacprocessor/src/com/android/multipacprocessor/MultiPacService.java`）。
+- **MultiProxyService** —— 运行本地 HTTP 代理服务器。根据其 AIDL 文档，其目的在于「运行本地 HTTP 服务器 [...] 为无法直接访问 PacProcessor 的应用提供 PAC 支持」（`packages/modules/Connectivity/commercial/pac/multiproxyhandler/src/com/android/multiproxyhandler/MultiProxyService.java`）。
 
-The new stack splits the job that the legacy single PAC service did into two
-cooperating, APEX-resident services, each running its own pool of paired
-`{ProxyServer; PacProcessor}` instances:
-
-- **MultiPacService** — runs the `PacProcessor` instances that actually evaluate
-  PAC JavaScript. Package `com.android.multiproxyhandler` ships the proxy side;
-  package `com.android.multipacprocessor` ships the PAC side
-  (`packages/modules/Connectivity/commercial/pac/multipacprocessor/src/com/android/multipacprocessor/MultiPacService.java`).
-- **MultiProxyService** — runs local HTTP proxy servers. Its purpose, per its
-  AIDL doc, is "running local HTTP servers \[...] to provide PAC support for apps
-  that can't directly access PacProcessors"
-  (`packages/modules/Connectivity/commercial/pac/multiproxyhandler/src/com/android/multiproxyhandler/MultiProxyService.java`).
-
-Both are exposed via AIDL stubs —
+两者均通过 AIDL 存根暴露 ——
 `packages/modules/Connectivity/commercial/pac/multipacprocessor/src/com/android/multipacprocessor/IMultiPacService.aidl`
-and
-`packages/modules/Connectivity/commercial/pac/multiproxyhandler/src/com/android/multiproxyhandler/IMultiProxyService.aidl`.
-In the 17 tree both interface bodies are intentionally empty placeholders; the
-binding, lifecycle, and intent contracts are settled, and the RPC methods are
-filled in as the implementation lands. Both apps live inside the Connectivity
-(`com.android.tethering`) APEX, which is why the coordinator restricts its
-service lookup to packages under `/apex/com.android.tethering/`.
+和
+`packages/modules/Connectivity/commercial/pac/multiproxyhandler/src/com/android/multiproxyhandler/IMultiProxyService.aidl`。
+在 17 代码树中，两个接口体均为故意留空的占位符；绑定、生命周期和 Intent 契约已确定，RPC 方法将在实现落地时填充。两个应用都位于 Connectivity（`com.android.tethering`）APEX 中，这就是协调器将其服务查找限制在 `/apex/com.android.tethering/` 下的包的原因。
 
 ### 35.26.3 PacCoordinator
 
-The orchestrator is `PacCoordinator`
-(`packages/modules/Connectivity/service/src/com/android/server/connectivity/proxy/PacCoordinator.java`).
-Its own class comment describes the role: it coordinates "the PAC script download
-and \[manages] the MultiPacService and MultiProxyService services \[...] keeps
-track of the PAC scripts that are currently in use and ensures that the
-corresponding PAC components serving these scripts are running."
+编排器是 `PacCoordinator`
+（`packages/modules/Connectivity/service/src/com/android/server/connectivity/proxy/PacCoordinator.java`）。
+其类注释描述了角色：它协调「PAC 脚本下载并管理 MultiPacService 和 MultiProxyService 服务 [...] 跟踪当前正在使用的 PAC 脚本，并确保服务于这些脚本的相应 PAC 组件正在运行」。
 
-It runs entirely on the ConnectivityService handler thread. Every public method
-opens with `ensureRunningOnHandlerThread()`, and the service-binding callbacks
-are posted back onto that handler via `mConnectivityServiceHandler::post`, so all
-state mutation is single-threaded. The two key entry points are:
+它完全在 ConnectivityService 处理线程上运行。每个公共方法都以 `ensureRunningOnHandlerThread()` 开头，服务绑定回调通过 `mConnectivityServiceHandler::post` 发布回该处理线程，因此所有状态变更都是单线程的。两个关键入口点是：
 
 ```java
 // PacCoordinator.java
@@ -4469,24 +4056,13 @@ public void startServingPacScript(ProxyInfo proxy, Optional<Integer> netId) {
 public void stopServingPacScript(ProxyInfo proxy, Optional<Integer> netId) { ... }
 ```
 
-`startServingPacScript()` binds to both services if needed, then schedules a
-download of the PAC script and, on completion, asks the two services to stand up
-a `{ProxyServer; PacProcessor}` pair for that script. If a pair is already
-running for the key, the call is a no-op. The key is a `PacKey`
-(`packages/modules/Connectivity/commercial/pac/common/src/com/android/commercial/PacKey.java`),
-a parcelable pair of the PAC `Uri` and an `Optional<Integer>` network id —
-`Optional.empty()` (serialized as `-1`) means the default network. The download
-itself is delegated to `PacDownloader`
-(`packages/modules/Connectivity/service/src/com/android/server/connectivity/proxy/PacDownloader.java`),
-which fetches the script over the requested network so a per-network PAC is
-retrieved through that network.
+`startServingPacScript()` 在必要时绑定到两个服务，然后安排下载 PAC 脚本，完成后要求两个服务为那个脚本启动一个 `{ProxyServer; PacProcessor}` 对。如果该键已有一对在运行，则调用为空操作。键是 `PacKey`
+（`packages/modules/Connectivity/commercial/pac/common/src/com/android/commercial/PacKey.java`），一个可打包的对，包含 PAC `Uri` 和一个 `Optional<Integer>` 网络 ID —— `Optional.empty()`（序列化为 `-1`）表示默认网络。下载本身委托给 `PacDownloader`
+（`packages/modules/Connectivity/service/src/com/android/server/connectivity/proxy/PacDownloader.java`），它通过请求的网络获取脚本，以便按网络获取 PAC。
 
-Binding uses `BIND_AUTO_CREATE | BIND_NOT_FOREGROUND`. The `NOT_FOREGROUND` flag
-is deliberate: a long-running or blocking PAC evaluation (the proxy server makes
-blocking calls into the PAC processor while resolving a URL) must not be allowed
-to drag the system process into a foreground-priority state.
+绑定使用 `BIND_AUTO_CREATE | BIND_NOT_FOREGROUND`。`NOT_FOREGROUND` 标志是有意为之：长时间运行或阻塞的 PAC 评估（代理服务器在解析 URL 时会阻塞调用 PAC 处理器）不得将系统进程拖拽到前台优先级状态。
 
-Description of how a PAC request flows through the coordinator:
+描述 PAC 请求通过协调器的流程：
 
 ```mermaid
 graph TD
@@ -4503,13 +4079,11 @@ graph TD
     PC -->|"setup complete"| PT
 ```
 
-### 35.26.4 MultiProxyTracker and ConnectivityService Wiring
+### 35.26.4 MultiProxyTracker 与 ConnectivityService 的集成
 
-`ConnectivityService` reaches the new stack through the `IProxyTracker`
-interface. The legacy `ProxyTracker` and the new `MultiProxyTracker`
-(`packages/modules/Connectivity/service/src/com/android/server/connectivity/proxy/MultiProxyTracker.java`)
-both implement that interface, so the rest of ConnectivityService is agnostic to
-which one is in use. The selection happens at construction, gated by a flag:
+`ConnectivityService` 通过 `IProxyTracker` 接口访问新栈。旧版 `ProxyTracker` 和新版 `MultiProxyTracker`
+（`packages/modules/Connectivity/service/src/com/android/server/connectivity/proxy/MultiProxyTracker.java`）
+都实现了该接口，因此 ConnectivityService 的其余部分对实际使用的是哪一个没有感知。选择发生在构造时，由标志控制：
 
 ```java
 // ConnectivityService.java
@@ -4521,40 +4095,20 @@ mProxyTracker = multiProxyEnabled
         : /* legacy ProxyTracker */ ...;
 ```
 
-`isMultiProxyEnabled()` returns `com.android.tethering.flags.Flags.enableMultiProxySystem()`,
-so both an aconfig flag and a resource overlay (`config_enable_multi_proxy_system`)
-must be set before the multi-proxy path is used; otherwise ConnectivityService
-falls back to the classic single `ProxyTracker`. `MultiProxyTracker` is the
-`IProxyTracker` whose `updateNetworkProxy(network, newProxy, oldProxy)` and
-`updateDefaultNetworkState(...)` callbacks are what ultimately drive
-`PacCoordinator.startServingPacScript()` per network. It also serves as the
-`MultiPacProxyInstalledListener` that `PacCoordinator` notifies once a proxy
-server is running and its PAC script is loaded.
+`isMultiProxyEnabled()` 返回 `com.android.tethering.flags.Flags.enableMultiProxySystem()`，因此必须同时设置 aconfig 标志和资源叠加（`config_enable_multi_proxy_system`）才能使用多代理路径；否则 ConnectivityService 回退到传统的单一 `ProxyTracker`。`MultiProxyTracker` 是 `IProxyTracker`，其 `updateNetworkProxy(network, newProxy, oldProxy)` 和 `updateDefaultNetworkState(...)` 回调最终按网络驱动 `PacCoordinator.startServingPacScript()`。它还充当 `MultiPacProxyInstalledListener`，一旦代理服务器运行且其 PAC 脚本加载完毕，`PacCoordinator` 会通知该监听器。
 
 ---
+## 35.27 Mainline Supplicant
 
-## 35.27 The Mainline Supplicant
+### 35.27.1 动机
 
-### 35.27.1 Motivation
+传统的 `wpa_supplicant` 是一个厂商组件：它位于 vendor 分区，并通过 Wi-Fi supplicant HAL 访问。因此，修复 supplicant 缺陷或发布新的 Wi-Fi 功能需要 OEM 构建。Android 17 增加了第二个*可更新的* supplicant —— **mainline supplicant** —— 它内置在 Wi-Fi APEX（`com.android.wifi`）中，这样 Google 可以通过 Play 系统更新来更新它。
 
-The traditional `wpa_supplicant` is a vendor component: it lives on the vendor
-partition and is reached through the Wi-Fi supplicant HAL. Fixing a supplicant
-bug or shipping a new Wi-Fi feature therefore required an OEM build. Android 17
-adds a second, *updatable* supplicant — the **mainline supplicant** — shipped
-inside the Wi-Fi APEX (`com.android.wifi`) so Google can update it through Play
-System Updates.
+mainline supplicant **不**替换 vendor supplicant。它与 vendor supplicant 并行运行，并充当一个轻量级的前端：其根 AIDL 接口将大部分 STA/P2P 工作交给 vendor supplicant，而 mainline 二进制文件本身拥有一小部分不断演进的能力（当前：Wi-Fi Aware / NAN 接口管理和按用户身份）。这使得新的 supplicant 端代码可以在模块内发布，同时保留现有 vendor 行为不变。
 
-The mainline supplicant does **not** replace the vendor supplicant. It runs
-alongside it and acts as a thin front door: its root AIDL interface hands back
-the vendor supplicant for the bulk of STA/P2P work, while the mainline binary
-itself owns a small, evolving set of capabilities (today: Wi-Fi Aware / NAN
-interface management and per-user identity). This lets new supplicant-side code
-ship in the module while existing vendor behavior is untouched.
+### 35.27.2 wifi_mainline_supplicant 服务
 
-### 35.27.2 The wifi_mainline_supplicant Service
-
-The binary is launched by an init service declared in
-`external/wpa_supplicant_8/wpa_supplicant/aidl/config/mainline_supplicant.rc`:
+该二进制文件由 `external/wpa_supplicant_8/wpa_supplicant/aidl/config/mainline_supplicant.rc` 中声明的 init 服务启动：
 
 ```
 service wpa_supplicant_mainline /apex/com.android.wifi/bin/wpa_supplicant_mainline \
@@ -4570,22 +4124,11 @@ service wpa_supplicant_mainline /apex/com.android.wifi/bin/wpa_supplicant_mainli
     oneshot
 ```
 
-Key points: the executable lives under `/apex/com.android.wifi/bin/` (inside the
-module, hence updatable); it registers in servicemanager under the AIDL instance
-name `wifi_mainline_supplicant`; it runs as user `wifi` with `NET_RAW`/`NET_ADMIN`
-capabilities; and it is `disabled oneshot`, so init does not start it at boot —
-the framework starts it on demand. A matching SELinux domain is defined in
-`system/sepolicy/private/wifi_mainline_supplicant.te`. The C++ side of the
-interface is implemented in
-`external/wpa_supplicant_8/wpa_supplicant/aidl/mainline_supplicant.cpp`.
+要点：可执行文件位于 `/apex/com.android.wifi/bin/`（在模块内，因此可更新）；它在 servicemanager 中注册，AIDL 实例名称为 `wifi_mainline_supplicant`；它以 `wifi` 用户身份运行，具有 `NET_RAW`/`NET_ADMIN` 能力；它是 `disabled oneshot`，因此 init 不会在启动时启动它——框架按需启动它。匹配的 SELinux 域在 `system/sepolicy/private/wifi_mainline_supplicant.te` 中定义。接口的 C++ 端在 `external/wpa_supplicant_8/wpa_supplicant/aidl/mainline_supplicant.cpp` 中实现。
 
 ### 35.27.3 IMainlineSupplicant
 
-The AIDL contract is
-`packages/modules/Wifi/aidl/mainline_supplicant/android/system/wifi/mainline_supplicant/IMainlineSupplicant.aidl`,
-in package `android.system.wifi.mainline_supplicant`. It is explicitly an
-*unstable* interface (it ships with the module, not the platform), and it is
-small:
+AIDL 契约位于 `packages/modules/Wifi/aidl/mainline_supplicant/android/system/wifi/mainline_supplicant/IMainlineSupplicant.aidl`，包名为 `android.system.wifi.mainline_supplicant`。它明确是一个*不稳定*接口（随模块而非平台一起发布），并且很小：
 
 ```java
 interface IMainlineSupplicant {
@@ -4596,19 +4139,13 @@ interface IMainlineSupplicant {
 }
 ```
 
-- `getVendorSupplicant()` returns the standard vendor `ISupplicant` root —
-  this is how STA and P2P operations get routed back to the vendor supplicant.
-- `addNanInterface()` / `removeNanInterface()` register and tear down a Wi-Fi
-  Aware (NAN) interface (e.g. `aware0`), returning the vendor NAN iface object.
-- `setCurrentUserIdentity()` tells the supplicant which user is in the
-  foreground so it can load that user's credential-encrypted (CE) configuration.
+- `getVendorSupplicant()` 返回标准的 vendor `ISupplicant` 根——这是如何将 STA 和 P2P 操作路由回 vendor supplicant 的方式。
+- `addNanInterface()` / `removeNanInterface()` 注册和拆除 Wi-Fi Aware（NAN）接口（例如 `aware0`），并返回 vendor NAN iface 对象。
+- `setCurrentUserIdentity()` 告诉 supplicant 哪个用户在前台，以便它可以加载该用户的凭据加密（CE）配置。
 
 ### 35.27.4 MainlineSupplicantAidlManager
 
-The framework side is `MainlineSupplicantAidlManager`
-(`packages/modules/Wifi/service/java/com/android/server/wifi/MainlineSupplicantAidlManager.java`).
-It resolves the binder by name through a small JNI shim,
-`packages/modules/Wifi/service/java/com/android/server/wifi/mainline_supplicant/ServiceManagerWrapper.java`:
+框架端是 `MainlineSupplicantAidlManager`（`packages/modules/Wifi/service/java/com/android/server/wifi/MainlineSupplicantAidlManager.java`）。它通过一个小的 JNI shim 按名称解析 binder，该 shim 位于 `packages/modules/Wifi/service/java/com/android/server/wifi/mainline_supplicant/ServiceManagerWrapper.java`：
 
 ```java
 // MainlineSupplicantAidlManager.java
@@ -4620,16 +4157,9 @@ protected IMainlineSupplicant getNewServiceBinderMockable() {
 }
 ```
 
-`startDaemon()` fetches the binder, caches the vendor `ISupplicant` returned by
-`getVendorSupplicant()`, and links a death recipient; `terminate()` asks the
-supplicant to exit and waits on a latch for the binder-death confirmation. NAN
-interface acquisition (`getWifiNanIface()`) wraps `addNanInterface()` and hands
-the result to the Aware stack as an `AwareIfaceAidlSupplicantImpl`. Death
-callbacks are posted onto the `WifiThreadRunner`, keeping the manager's state
-single-threaded.
+`startDaemon()` 获取 binder，缓存由 `getVendorSupplicant()` 返回的 vendor `ISupplicant`，并链接一个死亡接收器；`terminate()` 要求 supplicant 退出，并等待一个 latch 以确认 binder 死亡。NAN 接口获取（`getWifiNanIface()`）包装了 `addNanInterface()`，并将结果作为 `AwareIfaceAidlSupplicantImpl` 传递给 Aware 栈。死亡回调被发布到 `WifiThreadRunner` 上，使管理器的状态保持单线程。
 
-Whether the mainline supplicant is used at all is decided by
-`isServiceAvailable()`, which requires several conditions to all hold:
+是否使用 mainline supplicant 由 `isServiceAvailable()` 决定，它需要满足多个条件：
 
 ```java
 // MainlineSupplicantAidlManager.java
@@ -4643,17 +4173,11 @@ public static boolean isServiceAvailable(WifiContext context) {
 }
 ```
 
-That is: a resource overlay (`config_wifiMainlineSupplicantEnabled`) enables it,
-the platform is Android 17+ (or a PC form factor), the `mainlineSupplicant`
-aconfig flag is on, the binary actually exists inside the Wi-Fi APEX, and the
-device is not one of the resource-constrained form factors (watch, embedded,
-leanback/TV, automotive) that `isUnsupportedDevice()` excludes.
+也就是说：一个资源叠加层（`config_wifiMainlineSupplicantEnabled`）启用它，平台是 Android 17+（或 PC 形态），`mainlineSupplicant` aconfig 标志打开，二进制文件确实存在于 Wi-Fi APEX 内部，并且设备不是由 `isUnsupportedDevice()` 排除的资源受限形态（手表、嵌入式、leanback/TV、汽车）。
 
-### 35.27.5 HAL Selection: Mainline, Vendor, or HIDL
+### 35.27.5 HAL 选择：Mainline、Vendor 或 HIDL
 
-Section 35.3.5 noted that `SupplicantStaIfaceHal.createStaIfaceHalMockable()`
-picks a backend in a preference order. The mainline supplicant slots in at the
-top of that order:
+第 35.3.5 节提到 `SupplicantStaIfaceHal.createStaIfaceHalMockable()` 按照偏好顺序选择一个后端。mainline supplicant 被置于该顺序的顶部：
 
 ```java
 // SupplicantStaIfaceHal.java
@@ -4669,93 +4193,42 @@ if (SupplicantStaIfaceHalAidlMainlineImpl.isServiceAvailable(mContext)) {
 }
 ```
 
-The mainline STA implementation
-(`packages/modules/Wifi/service/java/com/android/server/wifi/SupplicantStaIfaceHalAidlMainlineImpl.java`)
-and its P2P counterpart
-(`packages/modules/Wifi/service/java/com/android/server/wifi/p2p/SupplicantP2pIfaceHalAidlMainlineImpl.java`)
-both start the mainline daemon, call `getVendorSupplicant()` to obtain the vendor
-`ISupplicant`, and then drive ordinary STA/P2P operations through that vendor
-interface. The mainline-only surface (NAN interface management, current-user
-identity) is reached directly through `IMainlineSupplicant`. So on a device where
-the mainline supplicant is enabled, the framework gets an updatable supplicant
-process whose Aware/identity logic ships in the module while its STA/P2P
-mechanics still run through the vendor supplicant.
+mainline STA 实现（`packages/modules/Wifi/service/java/com/android/server/wifi/SupplicantStaIfaceHalAidlMainlineImpl.java`）及其 P2P 对应实现（`packages/modules/Wifi/service/java/com/android/server/wifi/p2p/SupplicantP2pIfaceHalAidlMainlineImpl.java`）都启动 mainline 守护进程，调用 `getVendorSupplicant()` 来获取 vendor `ISupplicant`，然后通过该 vendor 接口驱动普通的 STA/P2P 操作。仅 mainline 的功能（NAN 接口管理、当前用户身份）直接通过 `IMainlineSupplicant` 访问。因此，在启用了 mainline supplicant 的设备上，框架获得了一个可更新的 supplicant 进程，其 Aware/身份逻辑在模块中发布，而其 STA/P2P 机制仍然通过 vendor supplicant 运行。
 
 ---
+## 35.28 NSD 服务访问选择器与本地网络权限
 
-## 35.28 NSD Service-Access Picker and the Local-Network Permission
+### 35.28.1 问题：本地网络可见性
 
-### 35.28.1 The Problem: Local Network Visibility
+直到最近，任何拥有 `INTERNET` 权限的应用都可以使用 NSD API 枚举本地网络上的每个 mDNS 服务——打印机、智能家居中心、电视、其他手机。这是一个重大的隐私泄露：某人家庭网络上的服务集合具有识别性。Android 17 通过一个新的运行时权限 `ACCESS_LOCAL_NETWORK` 以及一个**服务访问选择器（service-access picker）**来弥补这一漏洞：这是一个由用户驱动的白名单，允许应用访问其不具备全面发现权限的特定服务。
 
-Until recently, any app with the `INTERNET` permission could use the NSD API to
-enumerate every mDNS service on the local network — printers, smart-home hubs,
-TVs, other phones. That is a meaningful privacy leak: the set of services on
-someone's home network is identifying. Android 17 closes it with a new
-runtime permission, `ACCESS_LOCAL_NETWORK`, plus a **service-access picker**: a
-user-driven allowlist that lets an app reach specific services it does not have
-blanket permission to discover.
+### 35.28.2 DiscoveryRequest 标志
 
-### 35.28.2 DiscoveryRequest Flags
+`DiscoveryRequest`（位于 `packages/modules/Connectivity/framework-t/src/android/net/nsd/DiscoveryRequest.java`）新增了三个标志，用于告知 `NsdService` 当应用在未持有 `ACCESS_LOCAL_NETWORK` 权限的情况下发现服务时应如何行为：
 
-`DiscoveryRequest`
-(`packages/modules/Connectivity/framework-t/src/android/net/nsd/DiscoveryRequest.java`)
-gains three flags that tell `NsdService` how to behave when an app discovers
-services without holding `ACCESS_LOCAL_NETWORK`:
+- `FLAG_NO_PICKER` —— 从不显示选择器；若应用缺少该权限则失败。
+- `FLAG_SHOW_PICKER` —— 强制显示选择器界面；选择后，即使没有权限，应用也被授予对所选服务的访问权限。
+- `FLAG_USER_APPROVED_ONLY` —— 不显示任何内容；仅返回用户已为该应用批准的服务。
 
-- `FLAG_NO_PICKER` — never show the picker; fail if the app lacks the
-  permission.
-- `FLAG_SHOW_PICKER` — force the picker UI; on selection the app is granted
-  access to the chosen service even without the permission.
-- `FLAG_USER_APPROVED_ONLY` — show nothing; return only services the user has
-  already approved for this app.
+如果既未设置 `FLAG_NO_PICKER` 也未设置 `FLAG_SHOW_PICKER`，则默认行为取决于应用的权限以及 `USE_NSD_PICKER_WHEN_NO_LOCAL_NET_PERMISSION` 兼容性变更。
 
-If neither `FLAG_NO_PICKER` nor `FLAG_SHOW_PICKER` is set, the default behavior
-depends on the app's permission and the `USE_NSD_PICKER_WHEN_NO_LOCAL_NET_PERMISSION`
-compatibility change.
+### 35.28.3 NsdService 中的实施
 
-### 35.28.3 Enforcement in NsdService
+`NsdService`（位于 `packages/modules/Connectivity/service-t/src/com/android/server/NsdService.java`）通过 aconfig 标志 `FLAG_NSD_SERVICE_PICKER`（`mEnablePicker = mDeps.isAconfigFlagEnabled(FLAG_NSD_SERVICE_PICKER)`）来启用该功能。有两个重要的执行点：
 
-`NsdService`
-(`packages/modules/Connectivity/service-t/src/com/android/server/NsdService.java`)
-gates the feature on the aconfig flag `FLAG_NSD_SERVICE_PICKER`
-(`mEnablePicker = mDeps.isAconfigFlagEnabled(FLAG_NSD_SERVICE_PICKER)`). Two
-enforcement points matter:
+- **发现（Discovery）**：`checkDiscoveryPermissionsAndPicker()` 根据请求标志和调用者的权限，决定是直接发现、拒绝还是启动选择器。当选择选择器路径时，`NsdService` 不会将原始结果传递给应用，而是通过 `PickerListener` 路由结果，其 `startPicker()` 会显示系统界面。
+- **解析/注册回调（Resolve / register-callback）**：`checkQueryServicePermissions()` 在以下两种情况下允许操作：当调用者持有 `ACCESS_LOCAL_NETWORK` 时，或者当服务位于每个应用的白名单中时（`mAccessRepository.isServiceAllowed(uid, packageName, serviceName, serviceType)`）。
 
-- **Discovery**: `checkDiscoveryPermissionsAndPicker()` decides, from the request
-  flags and the caller's permission, whether to discover directly, refuse, or
-  launch the picker. When the picker path is chosen, `NsdService` does not deliver
-  raw results to the app — it routes them through a `PickerListener` whose
-  `startPicker()` shows the system UI.
-- **Resolve / register-callback**: `checkQueryServicePermissions()` allows an
-  operation either when the caller holds `ACCESS_LOCAL_NETWORK` or when the
-  service is in the per-app allowlist
-  (`mAccessRepository.isServiceAllowed(uid, packageName, serviceName, serviceType)`).
+当用户选择某个服务时，`handleServiceSelected()` 将其记录：`mAccessRepository.addAllowedService(uid, packageName, serviceName, serviceType)`。在客户端连接/断开时，`NsdService` 调用 `loadPackage()` 和 `unloadPackage()`，以便仅在客户端活跃时才会将白名单载入内存。
 
-When the user picks a service, `handleServiceSelected()` records it:
-`mAccessRepository.addAllowedService(uid, packageName, serviceName, serviceType)`.
-On client connect/disconnect, `NsdService` calls `loadPackage()` and
-`unloadPackage()` so the allowlist is paged in only while a client is active.
+### 35.28.4 ServiceAccessRepository 和 ServiceAccessDb
 
-### 35.28.4 ServiceAccessRepository and ServiceAccessDb
+白名单本身分为一个内存存储库和一个基于 SQLite 的持久化存储，两者均位于 `packages/modules/Connectivity/service-t/src/com/android/server/connectivity/mdns/internal/` 下：
 
-The allowlist itself is split into an in-memory repository and a SQLite-backed
-store, both under
-`packages/modules/Connectivity/service-t/src/com/android/server/connectivity/mdns/internal/`:
+- `ServiceAccessRepository.java` 是内存缓存和协调器。它将每个 `(uid, packageName)` 映射到用户批准的 `(serviceName, serviceType)` 元组集合，保留“最后可见”时间戳用于 LRU 淘汰，限制每个客户端的条目数，并完全在 `NsdService` 的处理线程上运行（明确为非线程安全）。其主要方法包括 `addAllowedService()`、`isServiceAllowed()`、`loadPackage()`、`unloadPackage()`，以及一个 `maybeScheduleDatabaseMaintenance()`，用于清除已卸载包的条目。
+- `ServiceAccessDb.java` 是持久化层：一个小型 SQLite 数据库（`NsdServiceAccess.db`），包含一个跟踪已知包的 `package` 表和一个保存已批准的 `(uid, package, serviceName, serviceType, last_seen_time)` 行的 `service_access` 表，并具有级联删除功能，以便卸载包时删除其授权记录。
 
-- `ServiceAccessRepository.java` is the in-memory cache and orchestrator. It maps
-  each `(uid, packageName)` to the set of `(serviceName, serviceType)` tuples the
-  user approved, keeps "last seen" timestamps for LRU eviction, caps entries per
-  client, and runs entirely on the `NsdService` handler thread (it is explicitly
-  not thread-safe). Its main methods are `addAllowedService()`, `isServiceAllowed()`,
-  `loadPackage()`, `unloadPackage()`, and a `maybeScheduleDatabaseMaintenance()`
-  that prunes entries for uninstalled packages.
-- `ServiceAccessDb.java` is the persistence layer: a small SQLite database
-  (`NsdServiceAccess.db`) with a `package` table tracking known packages and a
-  `service_access` table holding the approved `(uid, package, serviceName,
-  serviceType, last_seen_time)` rows, with a cascading delete so uninstalling a
-  package removes its grants.
-
-Description of the access-control decision path:
+访问控制决策路径说明：
 
 ```mermaid
 graph TD
@@ -4775,117 +4248,50 @@ graph TD
 
 ### 35.28.5 NsdManager API
 
-For apps, `NsdManager`
-(`packages/modules/Connectivity/framework-t/src/android/net/nsd/NsdManager.java`)
-adds `checkPermissionForService(serviceName, serviceType, executor, resultReceiver)`
-so an app can ask whether a previously approved service is still accessible before
-resolving it. The result is one of `SERVICE_PERMISSION_GRANTED` or
-`SERVICE_PERMISSION_DENIED`. This pairs with the `DiscoveryRequest` flags so an
-app can drive the whole flow: discover with `FLAG_USER_APPROVED_ONLY`, and if a
-service it cares about is missing, re-discover with `FLAG_SHOW_PICKER` to prompt
-the user.
+对于应用而言，`NsdManager`（位于 `packages/modules/Connectivity/framework-t/src/android/net/nsd/NsdManager.java`）新增了 `checkPermissionForService(serviceName, serviceType, executor, resultReceiver)`，以便应用在解析之前可以询问某个之前批准的服务是否仍然可访问。结果为 `SERVICE_PERMISSION_GRANTED` 或 `SERVICE_PERMISSION_DENIED`。这与 `DiscoveryRequest` 标志配合使用，使应用能够驱动整个流程：使用 `FLAG_USER_APPROVED_ONLY` 进行发现，如果关心的服务缺失，则使用 `FLAG_SHOW_PICKER` 重新发现以提示用户。
 
 ---
+## 35.29 Wi-Fi USD：非同步服务发现（Unsynchronized Service Discovery）
 
-## 35.29 Wi-Fi USD: Unsynchronized Service Discovery
+NSD/mDNS（§35.28）通过现有 IP 网络发现服务。Android 17 增加了一种互补的发现机制，它在协议栈更底层运行，在任何 IP 连接建立之前即可工作：Wi-Fi 非同步服务发现（Unsynchronized Service Discovery, USD）。USD 是本章已介绍的 Wi-Fi Aware（NAN）家族成员（§35.25.1 将 `aware0` 映射至 `WifiAwareNetworkAgent`），它允许两台设备无需先建立网络、获取 IP 地址，或者——如名称所示——无需任何事先的时间和信道同步，即可在空中广播和查找服务。这使得它非常适合在刚进入范围内的新设备上快速查找服务。
 
-NSD/mDNS (§35.28) discovers services over an existing IP network. Android 17
-adds a complementary discovery mechanism that runs lower in the stack, before any
-IP connectivity exists: Wi-Fi Unsynchronized Service Discovery (USD). USD is a
-member of the Wi-Fi Aware (NAN) family already introduced in this chapter
-(§35.25.1 maps `aware0` to `WifiAwareNetworkAgent`), and it lets two devices
-advertise and find services over the air without first establishing a network,
-an IP address, or — as the name says — any prior time and channel
-synchronization. That makes it well suited to quickly finding a service on a new
-device that has just come into range.
+其模型为发布/订阅（publish/subscribe）。*发布者（publisher）*设备广播一个命名的服务，*订阅者（subscriber）*设备搜索该服务；当订阅者接收到匹配的广播时，它会与发布者交换后续消息，以传递特定于服务的配置信息。该实现遵循 Wi-Fi Aware 规范 4.0 版本。
 
-The model is publish/subscribe. A *publisher* device advertises a named service
-and a *subscriber* device searches for it; when a subscriber receives a matching
-advertisement it exchanges follow-up messages with the publisher to carry
-service-specific configuration information. The implementation follows the Wi-Fi
-Aware Specification version 4.0.
+该特性在 Wifi 主线模块（mainline module）中作为一个新的系统服务呈现，而非位于 `frameworks/base`。管理器类为
+`packages/modules/Wifi/framework/java/android/net/wifi/usd/UsdManager.java`，
+注册在 `Context.WIFI_USD_SERVICE` 常量下（字符串值为 `"wifi_usd"`，声明于
+`frameworks/base/core/java/android/content/Context.java:5484`）。由于 API 通过主线模块发布，管理器通过三种方式控制：
 
-The feature surfaces as a new system service in the Wifi mainline module rather
-than in `frameworks/base`. The manager class is
-`packages/modules/Wifi/framework/java/android/net/wifi/usd/UsdManager.java`,
-registered under the `Context.WIFI_USD_SERVICE` constant (string value
-`"wifi_usd"`, declared at
-`frameworks/base/core/java/android/content/Context.java:5484`). Because the API
-ships in a mainline module, the manager is gated three ways:
-
-- A `@FlaggedApi(Flags.FLAG_USD)` annotation and `@SystemApi` visibility on
-  `UsdManager` (`UsdManager.java:65-66`), so it is a system-app-only, flag-guarded
-  API.
-- A minimum SDK gate: `@RequiresApi(Build.VERSION_CODES.BAKLAVA)` on the class,
-  and the registration in
+- 在 `UsdManager` 上使用 `@FlaggedApi(Flags.FLAG_USD)` 注解和 `@SystemApi` 可见性（`UsdManager.java:65-66`），因此它是一个仅限系统应用、受标志保护的 API。
+- 最低 SDK 门槛：类上使用 `@RequiresApi(Build.VERSION_CODES.BAKLAVA)`，并且在
   `packages/modules/Wifi/framework/java/android/net/wifi/WifiFrameworkInitializer.java`
-  only registers the service when `Flags.usd() && Environment.isSdkAtLeastB()`.
-- A device-capability gate: registration returns `null` unless the device
-  resource `config_deviceSupportsWifiUsd` is true, so `getSystemService()`
-  yields no `UsdManager` on hardware that cannot do USD.
+  中仅当 `Flags.usd() && Environment.isSdkAtLeastB()` 时才注册该服务。
+- 设备能力门槛：除非设备资源 `config_deviceSupportsWifiUsd` 为 true，否则注册返回 `null`，因此在无法执行 USD 的硬件上，`getSystemService()` 不会产生 `UsdManager`。
 
-The companion classes in `android.net.wifi.usd` describe the discovery shape:
-`PublishConfig`/`SubscribeConfig` (what to advertise or look for),
-`PublishSession`/`SubscribeSession` with their callbacks, `DiscoveryResult`, and
-`Characteristics` (device USD limits, read via `UsdManager.getCharacteristics()`).
-`UsdManager` also exposes `publish(...)`, `subscribe(...)`, and
-publisher/subscriber availability listeners
-(`registerPublisherStatusListener`/`registerSubscriberStatusListener`), since
-USD availability depends on concurrent radio use.
+`android.net.wifi.usd` 中的配套类描述了发现的形态：`PublishConfig`/`SubscribeConfig`（要广播或查找的内容）、
+`PublishSession`/`SubscribeSession` 及其回调、`DiscoveryResult` 以及 `Characteristics`（设备 USD 限制，通过 `UsdManager.getCharacteristics()` 读取）。
+`UsdManager` 还暴露了 `publish(...)`、`subscribe(...)` 以及发布者/订阅者可用性监听器
+（`registerPublisherStatusListener`/`registerSubscriberStatusListener`），因为 USB 的可用性取决于并发的无线电使用情况。
 
-The server side lives in the same module under
-`packages/modules/Wifi/service/java/com/android/server/wifi/usd/`:
-`UsdService` (the `SystemService` that publishes the binder under
-`Context.WIFI_USD_SERVICE`), `UsdServiceImpl`, `UsdRequestManager`, and
-`UsdNativeManager`, which drives the discovery down to the Wi-Fi HAL. So where
-NSD answers "what services are reachable on the network I am already on", USD
-answers the earlier question "what devices and services are nearby over the air,
-before any network exists" — the two sit at adjacent layers of the
-service-discovery story.
+服务端位于同一模块下的
+`packages/modules/Wifi/service/java/com/android/server/wifi/usd/`：
+`UsdService`（将 binder 发布到 `Context.WIFI_USD_SERVICE` 下的 `SystemService`），
+`UsdServiceImpl`、`UsdRequestManager` 和 `UsdNativeManager`，后者驱动发现过程直至 Wi-Fi HAL。
+因此，NSD 回答的是“我当前所在的网络上可以访问哪些服务”，而 USD 回答的是更早的问题“在还没有任何网络时，附近空中哪些设备和服务可用”——两者位于服务发现故事中的相邻层次。
+## 35.30 APF：Android 数据包过滤器
 
----
+本章至此的所有内容都假设应用处理器（Application Processor, AP）在唤醒状态下查看数据包。这个假设正是闲置设备耗电的根源。一部放在口袋里、连接着 Wi-Fi 的手机，仍然会持续收到一阵阵并非发往自身的组播和广播流量：mDNS 服务通告、SSDP/UPnP 发现、其他主机的 ARP 探针、IPv6 路由器宣告，以及网络上所有其他设备发出的各种杂乱对话。通常情况下，NIC 收到的每一帧都会唤醒 AP 脱离低功耗睡眠状态，仅仅为了让网络协议栈查看一下、判定无意义后丢弃。在繁忙的家庭或办公室网络中，这可能导致每分钟数百次不必要的唤醒，而唤醒是移动 SoC 在功耗方面代价最高的操作之一。
 
-## 35.30 APF: The Android Packet Filter
+Android 数据包过滤器（Android Packet Filter, APF）就是为了赢回这部分功耗而生的。APF 将一个小型数据包过滤程序*下推到 Wi-Fi（或以太网）NIC 固件中*，这样固件自身就能判断传入的帧是否值得唤醒 AP。当 AP 保持睡眠时，无意义的组播和广播被丢弃；只有程序判定为「通过（PASS）」的帧才会向上冒泡并唤醒主机。常驻固件的解释器和字节码定义位于 Google APF 硬件项目的 `hardware/google/apf/` 目录下，而框架端负责生成此类程序的编译器则位于 NetworkStack 主线模块的 `packages/modules/NetworkStack/src/android/net/apf/` 目录中。
 
-Everything in this chapter so far assumes the application processor (AP) is
-awake to look at packets. That assumption is exactly what kills battery on an
-idle device. A phone sitting in a pocket on Wi-Fi still receives a steady drizzle
-of multicast and broadcast traffic that is not addressed to it: mDNS service
-announcements, SSDP/UPnP discovery, ARP probes from other hosts, IPv6 router
-advertisements, and assorted chatter from every other device on the network.
-Each frame the NIC receives normally wakes the AP out of its low-power sleep
-state just so the network stack can look at it, decide it is uninteresting, and
-drop it. On a busy home or office network that can be hundreds of needless
-wakeups per minute, and wakeups are one of the most expensive things a mobile
-SoC does for power.
+### 35.30.1 两大部分：解释器与生成器
 
-The Android Packet Filter (APF) exists to win back that power. APF pushes a
-small packet-filtering program *down into the Wi-Fi (or Ethernet) NIC firmware*,
-so the firmware itself can decide whether an incoming frame is worth waking the
-AP for. Uninteresting multicast and broadcast is dropped while the AP stays
-asleep; only frames the program decides to PASS bubble up and wake the host. The
-firmware-resident interpreter and bytecode definition live in the Google APF
-hardware project at `hardware/google/apf/`, and the framework-side compiler that
-generates the programs lives in the NetworkStack mainline module at
-`packages/modules/NetworkStack/src/android/net/apf/`.
+APF 跨越两个代码库，两者必须就字节码约定达成一致：
 
-### 35.30.1 The Two Halves: Interpreter and Generator
+- **解释器**是一个微小的、独立运行的 C 语言虚拟机，被编译进 NIC 固件（或供应商 HAL 垫片）。其参考实现在 `hardware/google/apf/next/apf_interpreter.c` 中，字节码和机器模型定义在 `hardware/google/apf/next/apf.h` 中。还保留了版本化快照（`v2/`、`v4/`、`v6/`、`v6.1/`），以便固件可以固定到某个已知修订版本。
+- **生成器**是 NetworkStack 模块中的 Java 代码，它在运行时根据当前网络状态（设备自身的地址、组播过滤器设置、RA 过滤器、mDNS 卸载规则等）*编译*一个 APF 程序，并将生成的字节数组安装到固件中。
 
-APF is split across two codebases that must agree on a bytecode contract:
-
-- **The interpreter** is a tiny, freestanding C virtual machine compiled into the
-  NIC firmware (or a vendor HAL shim). Its reference implementation is
-  `hardware/google/apf/next/apf_interpreter.c`, with the bytecode and machine
-  model defined in `hardware/google/apf/next/apf.h`. Versioned snapshots
-  (`v2/`, `v4/`, `v6/`, `v6.1/`) are kept so firmware can pin a known revision.
-- **The generator** is Java code in the NetworkStack module that *compiles* an
-  APF program at runtime from the current network state (the device's own
-  addresses, multicast filter setting, RA filters, mDNS offload rules, and so
-  on) and installs the resulting byte array into the firmware.
-
-The device never ships a fixed filter. The framework regenerates and reinstalls
-the program whenever the relevant state changes, because the program embeds the
-device's current IP addresses and other live values as literal bytes.
+设备永远不会带有一个固定的过滤器。每当相关状态发生变化时，框架都会重新生成并重新安装该程序，因为程序将设备当前的 IP 地址和其他实时值作为字面字节嵌入了。
 
 ```mermaid
 graph LR
@@ -4907,94 +4313,37 @@ graph LR
     VM -.->|"transmit: build + send reply<br/>(ARP/ND/mDNS offload)"| PKT2["Reply frame"]
 ```
 
-### 35.30.2 The Bytecode Machine Model
+### 35.30.2 字节码机器模型
 
-The header comment in `hardware/google/apf/next/apf.h` defines the abstract
-machine precisely. An APF machine has:
+`hardware/google/apf/next/apf.h` 中的头注释精确地定义了抽象的机器。一台 APF 机器包含：
 
-1. A read-only program of bytecode instructions.
-2. Two 32-bit registers, `R0` and `R1`.
-3. Sixteen 32-bit temporary memory slots, cleared between packets.
-4. A read-only copy of the packet.
-5. An optional read-write transmit buffer (APFv6+), used to build a reply.
+1. 一个只读的字节码指令程序。
+2. 两个 32 位寄存器 `R0` 和 `R1`。
+3. 十六个 32 位的临时内存槽位，在数据包之间清零。
+4. 数据包的一个只读副本。
+5. 一个可选的读写发送缓冲区（APFv6+），用于构建回复。
 
-Each instruction begins with one byte whose top 5 bits are the opcode, next 2
-bits encode the length of an immediate (0, 1, 2, or 4 bytes), and bottom bit
-selects a register. The instruction set is deliberately small: packet loads
-(`ldb`/`ldh`/`ldw` and their indexed `*x` variants) pull 1/2/4 bytes from a
-packet offset into a register; arithmetic and bitwise ops (`add`, `and`, `or`,
-`sh`, ...) combine a register with an immediate or the other register; and
-conditional jumps (`jeq`, `jne`, `jgt`, `jlt`, `jset`, and the byte-sequence
-match `jbsmatch`) compare `R0` against a value and branch. These opcodes are
-enumerated as the `*_OPCODE` defines in `apf.h` (for example `LDB_OPCODE`,
-`JEQ_OPCODE`, `JBSMATCH_OPCODE`) and mirrored on the Java side by the
-`Opcodes` enum in
-`packages/modules/NetworkStack/src/android/net/apf/BaseApfGenerator.java`.
+每条指令以一个字节开始：其高 5 位是操作码，接下来 2 位编码立即数长度（0、1、2 或 4 字节），最低位选择寄存器。指令集刻意保持精简：数据包加载（`ldb`/`ldh`/`ldw` 及其索引形式 `*x`）从数据包偏移处取出 1/2/4 字节放入寄存器；算术和位操作（`add`、`and`、`or`、`sh` 等）将寄存器与立即数或另一个寄存器结合；条件跳转（`jeq`、`jne`、`jgt`、`jlt`、`jset` 以及字节序列匹配 `jbsmatch`）将 `R0` 与某个值进行比较并分支。这些操作码在 `apf.h` 中枚举为 `*_OPCODE` 定义（例如 `LDB_OPCODE`、`JEQ_OPCODE`、`JBSMATCH_OPCODE`），并在 Java 端由 `packages/modules/NetworkStack/src/android/net/apf/BaseApfGenerator.java` 中的 `Opcodes` 枚举镜像。
 
-The interpreter pre-fills several of the sixteen memory slots before each run so
-programs do not have to recompute common values. Per the slot table in `apf.h`
-(and the `memory_type` union near the top of `apf_interpreter.c`), slot 13 holds
-the computed IPv4 header length, slot 14 holds the total packet size, and slot 15
-holds the *filter age in seconds* since the program was installed, which lets a
-filter rate-limit a packet to one every N seconds or expire a stale rule.
+解释器在每次运行前会预填充十六个内存槽位中的若干个，这样程序就不必重新计算常用值。根据 `apf.h` 中的槽位表（以及 `apf_interpreter.c` 顶部的 `memory_type` 联合体），槽位 13 保存计算出的 IPv4 头部长度，槽位 14 保存数据包总大小，槽位 15 保存程序安装后的*过滤器已用秒数*，这使得过滤器可以将某个数据包的频率限制为每 N 秒一次，或者使过期的规则失效。
 
-PASS and DROP are encoded as jumps off the end of the program, which keeps the
-core loop branchless and trivial. The header comment spells out the convention:
-jumping to one byte past the end of the program means "pass this packet to the
-AP", and jumping to two bytes past the end means "drop it". The interpreter
-turns that into return codes at the top of its dispatch loop in
-`apf_interpreter.c`: the `PASS`/`DROP`/`EXCEPTION` macros resolve to `1`/`0`/`2`,
-and `apf_run()` returns one of them. Any internal error or assertion failure is
-deliberately converted to `PASS` (`ASSERT_RETURN` returns `EXCEPTION`, and the
-runner rewrites `EXCEPTION` to `PASS` before returning) so a buggy or
-adversarial program can never cause a packet to be silently lost: when in doubt,
-wake the AP. APFv6 adds a transmit path: the program can `allocate` a tx buffer,
-copy bytes into it, and `transmit` it, which is how the firmware answers ARP
-requests, IPv6 neighbor solicitations, and offloaded mDNS queries on the AP's
-behalf without ever waking it. The host-side allocate/transmit callbacks are the
-`apf_allocate_tx_buffer()` / `apf_transmit_tx_buffer()` functions declared in
-`hardware/google/apf/next/apf_interpreter.h`.
+「通过（PASS）」和「丢弃（DROP）」被编码为跳转到程序末尾之外，这使得核心循环保持无分支且简单。头注释明确说明了约定：跳转到程序末尾之后的一个字节意味着「将此数据包传递给 AP」，跳转到末尾之后的两个字节意味着「丢弃它」。解释器在其 `apf_interpreter.c` 调度循环顶部将其转换为返回码：`PASS`/`DROP`/`EXCEPTION` 宏分别解析为 `1`/`0`/`2`，`apf_run()` 返回其中之一。任何内部错误或断言失败都会被有意转换为 `PASS`（`ASSERT_RETURN` 返回 `EXCEPTION`，运行器在返回前将 `EXCEPTION` 重写为 `PASS`），因此一个有缺陷的或恶意的程序永远不会导致数据包被静默丢弃：如有疑问，唤醒 AP。APFv6 增加了一条发送路径：程序可以 `allocate` 一个发送缓冲区，将字节复制进去，然后 `transmit` 它；这就是固件如何代表 AP 回答 ARP 请求、IPv6 邻居请求以及卸载的 mDNS 查询，而无需唤醒 AP。主机端的 allocate/transmit 回调函数是 `hardware/google/apf/next/apf_interpreter.h` 中声明的 `apf_allocate_tx_buffer()` / `apf_transmit_tx_buffer()`。
 
-A matching disassembler (`hardware/google/apf/disassembler.c`) and the assembler
-library (`hardware/google/apf/apflib.c`) let developers read installed programs
-back as human-readable assembly, which is invaluable when debugging why a packet
-was or was not dropped.
+配套的反汇编器（`hardware/google/apf/disassembler.c`）和汇编库（`hardware/google/apf/apflib.c`）允许开发者以可读的汇编形式读取已安装的程序，这在调试数据包为何被丢弃或未被丢弃时非常宝贵。
 
-### 35.30.3 Capabilities Negotiation
+### 35.30.3 能力协商
 
-Before any program can be installed, the framework must learn what the firmware
-can actually run. That contract is the `ApfCapabilities` class at
-`packages/modules/Connectivity/framework/src/android/net/apf/ApfCapabilities.java`,
-which carries three fields:
+在安装任何程序之前，框架必须了解固件实际能运行什么。这个契约是 `packages/modules/Connectivity/framework/src/android/net/apf/ApfCapabilities.java` 中的 `ApfCapabilities` 类，它携带三个字段：
 
-- `apfVersionSupported`: the APF instruction-set version the firmware
-  implements, where `0` means no APF support at all.
-- `maximumApfProgramSize`: how many bytes of NIC RAM are available for the
-  program plus its data region.
-- `apfPacketFormat`: the link-layer frame format the firmware hands to the
-  filter (one of the `ARPHRD_*` constants; the generator currently only emits
-  code for `ARPHRD_ETHER` Ethernet framing).
+- `apfVersionSupported`：固件实现的 APF 指令集版本，其中 `0` 表示完全不支持 APF。
+- `maximumApfProgramSize`：可用于程序及其数据区域的 NIC RAM 字节数。
+- `apfPacketFormat`：固件传递给过滤器的链路层帧格式（`ARPHRD_*` 常量之一；生成器目前只为 `ARPHRD_ETHER` 以太网帧格式生成代码）。
 
-`IpClient.maybeCreateApfFilter()` (around line 2936 of
-`packages/modules/NetworkStack/src/android/net/ip/IpClient.java`) reads these
-capabilities and decides whether and how to build a filter. The logic there is
-worth noting: if a device advertises APFv3+ but exposes fewer than 1024 bytes of
-RAM, IpClient downgrades the configured version to `2`, because the counter
-region APF reserves at the end of RAM would leave too little room for an actual
-program. It also refuses to build a filter for any `apfPacketFormat` other than
-`ARPHRD_ETHER`, since the generator's hard-coded packet offsets assume Ethernet
-framing. The fully populated `ApfConfiguration` (multicast filter state, RA
-minimum lifetime, ARP/ND/mDNS/IGMP/MLD offload flags, and RAM size) is then
-handed to `ApfFilter.maybeCreate()`.
+`IpClient.maybeCreateApfFilter()`（位于 `packages/modules/NetworkStack/src/android/net/ip/IpClient.java` 第 2936 行附近）读取这些能力，并决定是否以及如何构建一个过滤器。那里的逻辑值得注意：如果设备声明支持 APFv3+ 但暴露的 RAM 少于 1024 字节，`IpClient` 会将配置版本降级到 `2`，因为 APF 在 RAM 末尾保留的计数器区域会留给实际程序的空间太少。它也会拒绝为 `ARPHRD_ETHER` 之外的任何 `apfPacketFormat` 构建过滤器，因为生成器硬编码的数据包偏移量假设了以太网帧。完整填充的 `ApfConfiguration`（多播过滤器状态、RA 最小生命周期、ARP/ND/mDNS/IGMP/MLD 卸载标志以及 RAM 大小）随后被传递给 `ApfFilter.maybeCreate()`。
 
-### 35.30.4 The Interpreter <-> Generator Version-Sync Contract
+### 35.30.4 解释器与生成器的版本同步契约
 
-Because the interpreter lives in firmware and the generator lives in an
-updatable mainline module, the two must never disagree about what a given opcode
-means. The contract is the version number returned by `apf_version()` in
-`apf_interpreter.c` (currently the date-stamped value `20250228`) on the firmware
-side, matched against version constants on the framework side in
-`BaseApfGenerator.java`:
+由于解释器驻留在固件中，而生成器驻留在可更新的主线模块中，两者绝不能对某个操作码的含义产生分歧。契约是固件端 `apf_interpreter.c` 中 `apf_version()` 返回的版本号（目前是带日期的值 `20250228`），与框架端 `BaseApfGenerator.java` 中的版本常量相匹配：
 
 ```java
 // This version number syncs up with APF_VERSION in hardware/google/apf/apf_interpreter.h
@@ -5005,146 +4354,61 @@ public static final int APF_VERSION_6 = 6000;
 public static final int APF_VERSION_61 = 6100;
 ```
 
-The generator picks the most capable program format the firmware can run.
-`ApfFilter.createApfGenerator()` (around line 4187 of `ApfFilter.java`)
-instantiates an `ApfV61Generator`, `ApfV6Generator`, or `ApfV4Generator`
-depending on the negotiated version, gated through `useApfV61Generator()` /
-`useApfV6Generator()`, which call each generator's `supportsVersion()` check (for
-example `ApfV6Generator.supportsVersion()` returns true only for
-`version >= APF_VERSION_6`). All three derive from `ApfV4GeneratorBase`, and
-`BaseApfGenerator.requireApfVersion()` throws `IllegalInstructionException` if
-generator code ever tries to emit an instruction the negotiated firmware version
-cannot execute. That compile-time guard is what keeps a newer NetworkStack from
-shipping an APFv6 opcode to firmware that only understands APFv4.
+生成器会选择固件能运行的最高能力程序格式。`ApfFilter.createApfGenerator()`（位于 `ApfFilter.java` 第 4187 行附近）根据协商的版本实例化 `ApfV61Generator`、`ApfV6Generator` 或 `ApfV4Generator`，通过 `useApfV61Generator()` / `useApfV6Generator()` 进行门控，这些方法会调用每个生成器的 `supportsVersion()` 检查（例如，`ApfV6Generator.supportsVersion()` 仅在 `version >= APF_VERSION_6` 时返回 true）。三者都派生自 `ApfV4GeneratorBase`，而 `BaseApfGenerator.requireApfVersion()` 在生成器代码试图发出协商版本固件无法执行的指令时会抛出 `IllegalInstructionException`。正是这个编译时保护机制，阻止了较新的 NetworkStack 向仅理解 APFv4 的固件发送 APFv6 操作码。
 
-### 35.30.5 Compiling and Installing a Program
+### 35.30.5 编译与安装程序
 
-`ApfFilter.installNewProgram()` (around line 4302 of `ApfFilter.java`) is the
-heart of the compile-and-install loop. It runs whenever relevant state changes
-(a new IP address, a toggled multicast filter, a fresh router advertisement,
-updated mDNS offload rules). The flow is:
+`ApfFilter.installNewProgram()`（位于 `ApfFilter.java` 第 4302 行附近）是编译加安装循环的核心。每当相关状态改变（新的 IP 地址、多播过滤器切换、新的路由器宣告、更新的 mDNS 卸载规则）时，它就会运行。流程如下：
 
-1. Create a generator for the negotiated version (`createApfGenerator()`).
-2. Emit a prologue, then progressively fit in as much filtering as the program
-   budget allows. The code is explicit about prioritization: it first reserves
-   room for mDNS offload rules (so the device can answer service queries from
-   firmware rather than waking for them), then RA filters, sizing everything
-   against `mMaximumApfProgramSize`. If a piece does not fit, it is dropped from
-   this program rather than overflowing NIC RAM.
-3. Call `gen.generate()` to assemble the instruction list into the final
-   `byte[]` program.
-4. Hand the bytes to `installPacketFilter()`, which calls through the
-   `IApfController` interface to the Wi-Fi HAL, which writes the program into NIC
-   RAM. IpClient wires up two controller implementations (`mIpClientApfController`
-   and `mNonHalApfController` around line 1144 of `IpClient.java`) depending on
-   whether the program is installed via the IpClient callback path or directly
-   through a non-HAL API. On any install failure the filter records a
-   `QE_APF_INSTALL_FAILURE` network-quirk metric.
+1. 为协商的版本创建一个生成器（`createApfGenerator()`）。
+2. 发出一个序言，然后逐步在程序预算允许的范围内尽可能多地添加过滤逻辑。代码明确规定了优先级：它首先为 mDNS 卸载规则保留空间（这样设备可以从固件回答服务查询，而无需唤醒），然后是 RA 过滤器，根据 `mMaximumApfProgramSize` 进行大小调整。如果某部分放不下，则从该程序中移除，而不是溢出 NIC RAM。
+3. 调用 `gen.generate()` 将指令列表组装成最终的 `byte[]` 程序。
+4. 将字节数据交给 `installPacketFilter()`，该方法通过 `IApfController` 接口调用 Wi-Fi HAL，由 HAL 将程序写入 NIC RAM。`IpClient` 根据程序是通过 `IpClient` 回调路径安装还是直接通过非 HAL API 安装，链接了两个控制器实现（`mIpClientApfController` 和 `mNonHalApfController`，位于 `IpClient.java` 第 1144 行附近）。任何安装失败时，过滤器都会记录一个 `QE_APF_INSTALL_FAILURE` 网络异常指标。
 
-A subtle but important detail is *liveness*: the program is not generic. It bakes
-the device's current unicast IPv4/IPv6 addresses into `jeq` comparisons so that
-broadcast/multicast destined for *those* addresses is passed while everything
-else is dropped. The moment an address changes, the old program is stale and
-`installNewProgram()` must run again. The "filter age" slot (slot 15) the
-interpreter pre-fills lets time-sensitive rules (such as RA lifetime checks and
-rate limits) reason about how long the current program has been live without the
-framework having to reinstall on a timer.
+一个微妙但重要的细节是*时效性*：程序不是通用的。它将设备当前的单播 IPv4/IPv6 地址烘焙进 `jeq` 比较中，这样发往*这些*地址的广播/多播会被传递，而其他所有流量则被丢弃。当地址发生变化时，旧程序就过时了，必须再次运行 `installNewProgram()`。解释器预填充的「过滤器已用时」槽位（槽位 15）使得对时间敏感的规则（如 RA 生命周期检查和速率限制）能够推理当前程序已运行了多久，而无需框架按时重新安装。
 
-The net effect is a clean division of labor: the framework, with full visibility
-into network state and an updatable code path, does the thinking and compiles a
-tailored program; the firmware, with the AP asleep, does nothing but run a few
-hundred bytes of branchless bytecode per frame and decides PASS or DROP. That is
-how an idle Android device stays on the network without paying the wakeup tax for
-traffic it never wanted.
+最终效果是明确的分工：框架拥有对网络状态的全面可见性和可更新的代码路径，负责思考并编译出一个定制的程序；固件在 AP 休眠时，每帧只需运行几百字节的无分支字节码，决定「通过」或「丢弃」。这就是闲置的 Android 设备如何在不需要支付唤醒代价的情况下保持在网络上，处理那些它从未想要的流量而不被唤醒。
+## 35.31 Wi-Fi RTT 与 802.11az 安全测距
 
----
+Wi-Fi RTT（往返时间）允许设备通过计时 IEEE 802.11mc 定义的精细时间测量（FTM）帧交换，测量其到 Wi-Fi 接入点或其他设备的距离。该 API 自 Android 9 起就已存在：应用构建一个 `RangingRequest`，通过 `WifiRttManager` 提交，然后收到一个包含距离（毫米）和距离标准差的 `RangingResult` 对象列表。Android 17 保留了该 API，并增加了对较新的 IEEE 802.11az 测距修订版（包括其安全变体）的支持。
 
-## 35.31 Wi-Fi RTT and 802.11az Secure Ranging
+这些框架类位于 Wifi 主线模块的 `packages/modules/Wifi/framework/java/android/net/wifi/rtt/` 目录下。
 
-Wi-Fi RTT (Round-Trip Time) lets a device measure its distance to a Wi-Fi
-access point or to another device by timing the fine-timing-measurement (FTM)
-frame exchange defined by IEEE 802.11mc. The API has existed since Android 9:
-an app builds a `RangingRequest`, submits it through `WifiRttManager`, and gets
-back a list of `RangingResult` objects carrying a distance in millimetres and a
-distance standard deviation. Android 17 keeps that API and adds support for the
-newer IEEE 802.11az ranging amendment, including its secure variant.
-
-The framework classes live in the Wifi mainline module under
-`packages/modules/Wifi/framework/java/android/net/wifi/rtt/`.
-
-### 35.31.1 The Ranging Request Path
+### 35.31.1 测距请求路径
 
 `WifiRttManager`
-(`packages/modules/Wifi/framework/java/android/net/wifi/rtt/WifiRttManager.java`)
-is obtained from `Context.getSystemService(WifiRttManager.class)` and gated on
-the `android.hardware.wifi.rtt` feature. A ranging request names its peers two
-ways:
+（`packages/modules/Wifi/framework/java/android/net/wifi/rtt/WifiRttManager.java`）
+通过 `Context.getSystemService(WifiRttManager.class)` 获取，并且受 `android.hardware.wifi.rtt` 功能限制。测距请求可以通过两种方式指定对端：
 
-- By `ScanResult` (or `ResponderConfig`), to range against an access point.
-- By `PeerHandle`, to range against another Wi-Fi Aware (NAN) peer. The
-  `PeerHandle` is the same opaque Aware peer identifier described in the Aware
-  material earlier in this chapter; ranging reuses it so an app that has already
-  discovered a peer over Aware can measure distance to it without a separate
-  association.
+- 通过 `ScanResult`（或 `ResponderConfig`），对接入点进行测距。
+- 通过 `PeerHandle`，对另一个 Wi-Fi Aware（NAN）对端进行测距。`PeerHandle` 与本章前面 Aware 内容中描述的不透明 Aware 对端标识符相同；测距重用了它，因此已经通过 Aware 发现对端的应用可以在无需单独关联的情况下测量其距离。
 
 `ResponderConfig`
-(`.../rtt/ResponderConfig.java`) describes one peer. For 802.11az it gains a
-`supports80211azNtb` field with `is80211azNtbSupported()` / Builder
-`set80211azNtbSupported()` (NTB = non-trigger-based ranging), plus
-`getPeerHandle()` / `setPeerHandle()` for the Aware case and a
-`getSecureRangingConfig()` accessor. The `fromScanResult()` factory inspects the
-scan result's capabilities and, when it sees PASN support, fills in a secure
-configuration automatically.
+（`.../rtt/ResponderConfig.java`）描述一个对端。对于 802.11az，它新增了一个 `supports80211azNtb` 字段，带有 `is80211azNtbSupported()` / Builder `set80211azNtbSupported()`（NTB = 非触发式测距），以及用于 Aware 场景的 `getPeerHandle()` / `setPeerHandle()` 和一个 `getSecureRangingConfig()` 访问器。`fromScanResult()` 工厂方法检查扫描结果的能力，当检测到 PASN 支持时，自动填充安全配置。
 
-### 35.31.2 802.11az Secure Ranging: PASN and Frame Protection
+### 35.31.2 802.11az 安全测距：PASN 与帧保护
 
-The 802.11mc exchange is unauthenticated, so a nearby attacker can spoof FTM
-frames and lie about distance. 802.11az adds Pre-Association Security
-Negotiation (PASN): the two devices run a lightweight authenticated key
-exchange before ranging, then protect the ranging frames. Android 17 exposes
-this through two new classes, both guarded by the `secure_ranging` aconfig flag
-(`packages/modules/Wifi/flags/wifi_flags.aconfig`):
+802.11mc 交换是未经身份验证的，因此附近的攻击者可以伪造 FTM 帧并谎报距离。802.11az 增加了预关联安全协商（Pre-Association Security Negotiation, PASN）：两个设备在测距之前运行轻量级认证密钥交换，然后保护测距帧。Android 17 通过两个新类公开此功能，这两个类均由 `secure_ranging` aconfig 标志保护（`packages/modules/Wifi/flags/wifi_flags.aconfig`）：
 
-- `SecureRangingConfig` (`.../rtt/SecureRangingConfig.java`) carries the
-  per-session security options: `isSecureHeLtfEnabled()` (encrypted HE-LTF
-  Long Training Fields, which prevent an observer from replaying the ranging
-  waveform), `isRangingFrameProtectionEnabled()`, and the `PasnConfig` to use.
-- `PasnConfig` (`.../rtt/PasnConfig.java`) holds the authentication parameters:
-  a set of base AKMs (`AKM_PASN`, `AKM_SAE`, `AKM_FT_*`, `AKM_FILS_*`) and
-  pairwise ciphers (`CIPHER_CCMP_128`, `CIPHER_GCMP_256`, and so on), an
-  optional password or SSID, and a PASN comeback cookie. The static helpers
-  `getBaseAkmsFromCapabilities()` and `getCiphersFromCapabilities()` derive the
-  AKM and cipher bitmasks from a scan result's capability string.
+- `SecureRangingConfig`（`.../rtt/SecureRangingConfig.java`）包含每个会话的安全选项：`isSecureHeLtfEnabled()`（加密的 HE-LTF 长训练字段，防止观察者重放测距波形）、`isRangingFrameProtectionEnabled()` 以及要使用的 `PasnConfig`。
+- `PasnConfig`（`.../rtt/PasnConfig.java`）保存身份验证参数：一组基本 AKM（`AKM_PASN`、`AKM_SAE`、`AKM_FT_*`、`AKM_FILS_*`）和成对密码（`CIPHER_CCMP_128`、`CIPHER_GCMP_256` 等）、可选的密码或 SSID，以及 PASN 恢复 cookie。静态辅助方法 `getBaseAkmsFromCapabilities()` 和 `getCiphersFromCapabilities()` 从扫描结果的能力字符串派生 AKM 和密码位掩码。
 
-The PASN key cache is what lets repeated ranging sessions skip the full
-handshake: when the responder cannot immediately admit a requester it returns a
-*comeback cookie* and a back-off delay, which the requester echoes on its next
-attempt. `RangingResult` surfaces both through `getPasnComebackCookie()` and
-`getPasnComebackAfterMillis()`, alongside `isRangingAuthenticated()`,
-`isRangingFrameProtected()`, and `isSecureHeLtfEnabled()` so the caller can tell
-whether a given measurement was actually secured.
+PASN 密钥缓存允许重复的测距会话跳过完整握手：当响应者无法立即接纳请求者时，它返回一个 *恢复 cookie* 和一个退避延迟，请求者在下次尝试时回显该 cookie。`RangingResult` 通过 `getPasnComebackCookie()` 和 `getPasnComebackAfterMillis()` 公开这两者，以及 `isRangingAuthenticated()`、`isRangingFrameProtected()` 和 `isSecureHeLtfEnabled()`，以便调用者可以判断给定的测量是否实际经过安全保护。
 
-### 35.31.3 Choosing a Security Mode
+### 35.31.3 选择安全模式
 
 `RangingRequest`
-(`.../rtt/RangingRequest.java`) gains a security mode that the requester sets
-with `Builder.setSecurityMode()`:
+（`.../rtt/RangingRequest.java`）新增了一个安全模式，请求者可以通过 `Builder.setSecurityMode()` 设置：
 
-| Mode | Behavior |
-|------|----------|
-| `SECURITY_MODE_OPEN` | Plain 802.11mc/az ranging, no authentication |
-| `SECURITY_MODE_OPPORTUNISTIC` | Use secure ranging when both peers support it, otherwise fall back to open |
-| `SECURITY_MODE_SECURE_AUTH` | Require authenticated PASN with a base AKM; drop peers that cannot do it |
+| 模式 | 行为 |
+|------|------|
+| `SECURITY_MODE_OPEN` | 纯 802.11mc/az 测距，无身份验证 |
+| `SECURITY_MODE_OPPORTUNISTIC` | 当两个对端都支持时使用安全测距，否则回退到开放模式 |
+| `SECURITY_MODE_SECURE_AUTH` | 要求使用基本 AKM 进行身份验证的 PASN；丢弃无法执行的对端 |
 
-`WifiRttManager.getRttCharacteristics()` advertises what the local radio can do
-through new boolean keys: `CHARACTERISTICS_KEY_BOOLEAN_NTB_INITIATOR`,
-`CHARACTERISTICS_KEY_BOOLEAN_SECURE_HE_LTF_SUPPORTED`,
-`CHARACTERISTICS_KEY_BOOLEAN_RANGING_FRAME_PROTECTION_SUPPORTED`, and an integer
-`CHARACTERISTICS_KEY_INT_MAX_SUPPORTED_SECURE_HE_LTF_PROTO_VERSION`. An app can
-read these once and decide whether to ask for `SECURITY_MODE_SECURE_AUTH` or
-settle for opportunistic security.
+`WifiRttManager.getRttCharacteristics()` 通过新的布尔键公布本地无线电的能力：`CHARACTERISTICS_KEY_BOOLEAN_NTB_INITIATOR`、`CHARACTERISTICS_KEY_BOOLEAN_SECURE_HE_LTF_SUPPORTED`、`CHARACTERISTICS_KEY_BOOLEAN_RANGING_FRAME_PROTECTION_SUPPORTED` 以及一个整型键 `CHARACTERISTICS_KEY_INT_MAX_SUPPORTED_SECURE_HE_LTF_PROTO_VERSION`。应用可以一次性读取这些信息，并决定请求 `SECURITY_MODE_SECURE_AUTH` 还是满足于机会性安全。
 
-The decision path for a single peer:
+单个对端的决策路径：
 
 ```mermaid
 flowchart TD
@@ -5161,15 +4425,12 @@ flowchart TD
     I --> J["RangingResult: authenticated, frame-protected"]
     H --> K["RangingResult: distance only"]
 ```
-
----
-
-## 35.32 Try It: Network Debugging
+## 35.32 动手实践：网络调试
 
 ### 35.32.1 dumpsys connectivity
 
-The most powerful tool for debugging Android networking is `dumpsys connectivity`.
-It provides a comprehensive snapshot of the entire connectivity state.
+调试 Android 网络最强大的工具是 `dumpsys connectivity`。
+它提供了整个连接状态的全貌快照。
 
 ```bash
 # Full connectivity dump
@@ -5191,12 +4452,11 @@ adb shell dumpsys connectivity requests
 adb shell dumpsys connectivity trafficcontroller
 ```
 
-**Reading the output:**
+**读懂输出：**
 
-The dump includes several sections:
+该 dump 包含以下几个部分：
 
-1. **NetworkAgentInfo**: Lists all active networks with their capabilities,
-   score, and validation status:
+1. **NetworkAgentInfo**：列出所有活跃网络及其能力、评分和验证状态：
 
 ```
 NetworkAgentInfo [WIFI () - 100] {
@@ -5213,14 +4473,14 @@ NetworkAgentInfo [WIFI () - 100] {
 }
 ```
 
-2. **Network requests**: Shows what applications have requested:
+2. **Network requests**：显示应用已请求的内容：
 
 ```
 NetworkRequest [ REQUEST id=1, [ Capabilities: INTERNET&NOT_RESTRICTED
   &TRUSTED&NOT_VPN ] ]
 ```
 
-3. **Default network**: The currently selected default network
+3. **Default network**：当前选中的默认网络
 
 ### 35.32.2 dumpsys wifi
 
@@ -5233,13 +4493,13 @@ adb shell dumpsys wifi scan    # Scan results
 adb shell dumpsys wifi config  # Saved networks
 ```
 
-Key information in the Wi-Fi dump:
+Wi-Fi dump 中的关键信息：
 
-- Current connection state and RSSI
-- Scan results with channel information
-- Saved network configurations
-- SoftAP state
-- Connection history and failure reasons
+- 当前连接状态与 RSSI
+- 扫描结果及信道信息
+- 已保存的网络配置
+- SoftAP 状态
+- 连接历史与失败原因
 
 ### 35.32.3 dumpsys netd
 
@@ -5256,7 +4516,7 @@ adb shell iptables -L -v -n
 adb shell ip6tables -L -v -n
 ```
 
-### 35.32.4 DNS Debugging
+### 35.32.4 DNS 调试
 
 ```bash
 # DNS resolver state
@@ -5270,7 +4530,7 @@ adb shell settings get global private_dns_mode
 adb shell settings get global private_dns_specifier
 ```
 
-### 35.32.5 Network Diagnostics Commands
+### 35.32.5 网络诊断命令
 
 ```bash
 # Check connectivity
@@ -5298,8 +4558,8 @@ adb shell cat /proc/net/dev
 
 ### 35.32.6 ConnectivityDiagnosticsManager
 
-For programmatic network diagnostics, Android provides the
-`ConnectivityDiagnosticsManager` API:
+对于程序化网络诊断，Android 提供了
+`ConnectivityDiagnosticsManager` API：
 
 ```java
 // Register for connectivity diagnostics
@@ -5336,9 +4596,9 @@ cdm.registerConnectivityDiagnosticsCallback(
         });
 ```
 
-### 35.32.7 Simulating Network Conditions
+### 35.32.7 模拟网络条件
 
-For testing, Android provides several tools to simulate network conditions:
+为测试目的，Android 提供了多种工具来模拟网络条件：
 
 ```bash
 # Enable/disable Wi-Fi
@@ -5360,9 +4620,9 @@ adb shell settings put global captive_portal_mode 1  # Enable (prompt)
 adb shell dumpsys connectivity --diag
 ```
 
-### 35.32.8 Reading BPF Maps
+### 35.32.8 读取 BPF 映射
 
-For advanced debugging of BPF-based traffic control:
+针对基于 BPF 的流量控制进行高级调试：
 
 ```bash
 # Dump tethering BPF stats
@@ -5375,9 +4635,9 @@ adb shell cat /sys/fs/bpf/
 adb shell dumpsys connectivity trafficcontroller
 ```
 
-### 35.32.9 Common Debugging Scenarios
+### 35.32.9 常见调试场景
 
-**Scenario 1: Network connected but no Internet**
+**场景 1：网络已连接但无法上网**
 
 ```bash
 # 1. Check network validation state
@@ -5396,7 +4656,7 @@ adb shell dumpsys connectivity | grep "CAPTIVE_PORTAL"
 adb shell iptables -L fw_OUTPUT -v -n
 ```
 
-**Scenario 2: VPN not working**
+**场景 2：VPN 无法工作**
 
 ```bash
 # 1. Check VPN state
@@ -5415,7 +4675,7 @@ adb shell ip route show table <vpn-netid>
 adb shell dumpsys connectivity | grep "UidRange"
 ```
 
-**Scenario 3: Slow Wi-Fi**
+**场景 3：Wi-Fi 速度慢**
 
 ```bash
 # 1. Check signal strength
@@ -5434,7 +4694,7 @@ adb shell dumpsys wifi scan | grep "freq"
 adb shell dumpsys connectivity | grep "Bandwidth"
 ```
 
-**Scenario 4: Tethering issues**
+**场景 4：热点分享问题**
 
 ```bash
 # 1. Check tethering state
@@ -5453,9 +4713,9 @@ adb shell dumpsys tethering | grep "DHCP"
 adb shell cat /proc/sys/net/ipv4/ip_forward
 ```
 
-### 35.32.10 Network Logging and Tracing
+### 35.32.10 网络日志与追踪
 
-For deeper analysis, enable verbose logging:
+为进行更深层次的分析，启用详细日志：
 
 ```bash
 # Enable verbose connectivity logging
@@ -5472,18 +4732,18 @@ adb logcat -s ConnectivityService:V NetworkAgent:V \
 adb shell setprop log.tag.Netd VERBOSE
 ```
 
-### 35.32.11 Developer Options: Network Settings
+### 35.32.11 开发者选项：网络设置
 
-The Settings app provides several network-related developer options:
+「设置」应用提供了几个与网络相关的开发者选项：
 
-| Setting | Effect |
-|---------|--------|
-| Wi-Fi verbose logging | Enables detailed Wi-Fi logs |
-| Mobile data always active | Keeps cellular active alongside Wi-Fi |
-| USB configuration | Select USB tethering mode |
-| Networking diagnostics | Run connectivity tests |
+| 设置项 | 效果 |
+|--------|------|
+| Wi-Fi 详细日志记录 | 启用详细的 Wi-Fi 日志 |
+| 移动数据始终保持活跃 | Wi-Fi 开启时仍保持蜂窝网络激活 |
+| USB 配置 | 选择 USB 共享网络模式 |
+| 网络诊断 | 运行连接性测试 |
 
-### 35.32.12 Programmatic Network Testing
+### 35.32.12 程序化网络测试
 
 ```java
 // Test if a specific network has connectivity
@@ -5540,51 +4800,27 @@ cm.requestNetwork(wifiRequest, new ConnectivityManager.NetworkCallback() {
 ```
 
 ---
+## 总结
 
-## Summary
+Android 的网络连接栈是一个深度分层的系统，它将 Java 框架服务、原生守护进程、eBPF 程序和 Linux 内核子系统整合成一个有机整体。关键的架构要点如下：
 
-Android's networking and connectivity stack is a deeply layered system that
-combines Java framework services, native daemons, eBPF programs, and Linux
-kernel subsystems into a cohesive whole. The key architectural insights are:
+1. **ConnectivityService 是编排器**：所有网络管理都通过这一单一服务进行，该服务维护所有网络、请求及其匹配的全局视图。
 
-1. **ConnectivityService is the orchestrator**: All network management flows
-   through this single service, which maintains a global view of all networks,
-   requests, and their matching.
+2. **NetworkAgent 是网络抽象层**：每种传输方式（Wi-Fi、蜂窝、VPN）都通过这个统一接口与 ConnectivityService 通信，从而实现与传输方式无关的网络管理。
 
-2. **NetworkAgent is the network abstraction**: Each transport (Wi-Fi, cellular,
-   VPN) communicates with ConnectivityService through this uniform interface,
-   enabling transport-agnostic network management.
+3. **Mainline 模块化提升敏捷性**：关键网络组件（Connectivity、NetworkStack、Wi-Fi、DnsResolver）作为可独立更新的 APEX 模块发布，将安全修复与平台 OTA 解耦。
 
-3. **Mainline modularization enables agility**: Critical networking components
-   (Connectivity, NetworkStack, Wi-Fi, DnsResolver) ship as independently
-   updatable APEX modules, decoupling security fixes from platform OTAs.
+4. **eBPF 正在取代 iptables**：现代 Android 越来越多地使用 BPF 程序进行流量控制，相比传统的 iptables 链，提供了更好的性能和更灵活的策略执行。
 
-4. **eBPF is replacing iptables**: Modern Android increasingly uses BPF programs
-   for traffic control, offering better performance and more flexible policy
-   enforcement than traditional iptables chains.
+5. **按网络隔离是基础**：netId/fwmark 机制确保路由、DNS 和防火墙规则正确地作用于单个网络，从而支持每应用 VPN 和多网络连接等特性。
 
-5. **Per-network isolation is fundamental**: The netId/fwmark mechanism ensures
-   that routing, DNS, and firewall rules are correctly scoped to individual
-   networks, enabling features like per-app VPN and multi-network connectivity.
+6. **安全是分层的**：从网络安全配置（应用层）到加密 DNS（传输层）再到防火墙规则（网络层），Android 应用纵深防御来保护网络通信。
 
-6. **Security is layered**: From Network Security Config (application-level)
-   through encrypted DNS (transport-level) to firewall rules (network-level),
-   Android applies defense in depth to protect network communications.
+网络栈仍在快速演进。最近的增强包括 Wi-Fi 7 MLO 支持、卫星连接、Thread 网状网络以及用于加密 DNS 的 DoH。Android 17 通过以下方式将模块化推进到原生代码中：*mainline supplicant*（在 Wi-Fi APEX 内部交付的可更新 `wpa_supplicant`）；通过 `PacCoordinator` 以及驻留在 APEX 中的 MultiPacService/MultiProxyService 重新设计代理栈，以支持每个网络/用户/UID 的多个并发 PAC 脚本；并在新的 `ACCESS_LOCAL_NETWORK` 权限背后添加了一个由用户驱动的每应用 NSD 服务访问选择器。这种模块化架构确保这些特性无需等待完整的平台升级即可交付给用户。
 
-The networking stack continues to evolve rapidly. Recent additions include
-Wi-Fi 7 MLO support, satellite connectivity, Thread mesh networking, and
-DoH for encrypted DNS. Android 17 pushes modularization into native code with
-the *mainline supplicant* (an updatable `wpa_supplicant` shipped inside the
-Wi-Fi APEX), redesigns the proxy stack to support multiple concurrent PAC
-scripts per network/user/UID via `PacCoordinator` and the APEX-resident
-MultiPacService/MultiProxyService, and adds a per-app, user-driven NSD
-service-access picker behind the new `ACCESS_LOCAL_NETWORK` permission. The
-modular architecture ensures these features can be delivered to users without
-waiting for full platform upgrades.
+### 关键源文件参考
 
-### Key Source Files Reference
-
-| File | Path |
+| 文件 | 路径 |
 |------|------|
 | ConnectivityService | `packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java` |
 | NetworkAgent | `packages/modules/Connectivity/framework/src/android/net/NetworkAgent.java` |

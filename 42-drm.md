@@ -1,54 +1,22 @@
-# Chapter 42: DRM and Content Protection
+# 第42章：DRM与内容保护
 
-Digital Rights Management (DRM) is one of the most commercially critical subsystems in
-Android. Every time a user streams a movie from Netflix, rents a film on Google Play, or
-watches live sports through a premium app, the DRM framework silently negotiates licenses,
-decrypts content, and enforces output-protection policies -- all without the user noticing.
-This chapter dissects Android's DRM architecture from the Java API surface down through the
-native framework, across the HAL boundary, and into the vendor-supplied plugin
-implementations that perform the actual cryptographic operations.
+数字版权管理（Digital Rights Management, DRM）是Android中最具商业关键性的子系统之一。每当用户从Netflix流式播放电影、在Google Play租借影片，或通过高级应用观看体育赛事直播时，DRM框架都会静默地协商许可证、解密内容并执行输出保护策略——整个过程用户毫无察觉。本章将从Java API表面层开始，深入原生框架，跨越HAL边界，直至执行实际加密操作的供应商提供的插件实现，对Android的DRM架构进行剖析。
 
-We begin with a high-level architectural overview (Section 42.1), then trace the framework
-code that applications interact with (Section 42.2). We next examine the stable AIDL HAL
-contracts that vendor plugins must implement (Section 42.3), discuss the Widevine DRM
-system that ships on virtually every Android device (Section 42.4), and walk through the
-ClearKey reference plugin line by line (Section 42.5). We then cover the secure codec path
-that protects decrypted frames from being captured in the clear (Section 42.6), the metrics
-and logging infrastructure that enables diagnostics without leaking protected material
-(Section 42.7), and the Android 17 DRM HAL changes that freeze the AIDL interface at version
-2 and add the key-handle decrypt-decode fast path (Section 42.8), before finishing with
-hands-on exercises (Section 42.9).
+我们首先进行高层架构概述（第42.1节），然后追踪应用交互的框架代码（第42.2节）。接着检查供应商插件必须实现的稳定AIDL HAL合约（第42.3节），讨论几乎每台Android设备上都搭载的Widevine DRM系统（第42.4节），并逐行解析ClearKey参考插件（第42.5节）。随后涵盖保护解密帧不被以明文形式捕获的安全编解码器路径（第42.6节），支持在不泄露受保护材料的前提下进行诊断的指标和日志基础设施（第42.7节），以及冻结AIDL接口至版本2并增加密钥句柄解密-解码快速路径的Android 17 DRM HAL改动（第42.8节），最后以动手练习（第42.9节）收尾。
+## 42.1 DRM 架构概述
 
----
+### 42.1.1 DRM 解决的问题
 
-## 42.1 DRM Architecture Overview
+内容所有者——电影制片厂、音乐厂牌、体育联盟——在严格条件下授权其素材给流媒体服务：内容必须在传输和静态时加密；解密密钥绝不能暴露给应用代码；解密后的帧必须防止屏幕截图或 HDMI 盗录；并且系统必须在播放完成后向许可证服务器报告（安全停播）。Android 的 DRM 框架旨在满足这些要求，同时向应用开发者提供一个清晰、与 DRM 方案无关的 API。
 
-### 42.1.1 The Problem DRM Solves
+### 42.1.2 核心组件
 
-Content owners -- movie studios, music labels, sports leagues -- license their material to
-streaming services under strict conditions: the content must be encrypted in transit and at
-rest; decryption keys must never be exposed to application code; the decrypted frames must
-be protected from screen-capture or HDMI ripping; and the system must report back to the
-license server when playback completes (secure stops). Android's DRM framework exists to
-satisfy these requirements while presenting a clean, DRM-scheme-agnostic API to application
-developers.
+DRM 子系统包含跨越三个进程边界的四个主要组件：
 
-### 42.1.2 Core Components
-
-The DRM subsystem comprises four principal components that span three process boundaries:
-
-1. **MediaDrm** -- The Java API that applications use to negotiate licenses and manage
-   sessions. Lives in the app process.
-
-2. **MediaCrypto** -- A companion Java API that bridges the DRM session to the codec.
-   Also lives in the app process but delegates all cryptographic work across Binder.
-
-3. **DRM Framework (libmediadrm)** -- The native C++ layer in `mediaserver` /
-   `mediadrmserver` that routes calls to the appropriate HAL backend, manages sessions via
-   the `DrmSessionManager`, and collects metrics.
-
-4. **DRM HAL Plugin** -- A vendor-supplied AIDL service (or legacy HIDL service) that
-   implements the actual cryptographic operations. Runs in its own process.
+1. **MediaDrm** —— 应用用于协商许可证和管理会话的 Java API。位于应用进程中。
+2. **MediaCrypto** —— 配套的 Java API，将 DRM 会话桥接到编解码器。同样位于应用进程中，但所有加密工作通过 Binder 委托出去。
+3. **DRM 框架（libmediadrm）** —— `mediaserver` / `mediadrmserver` 中的原生 C++ 层，负责将调用路由到相应的 HAL 后端，通过 `DrmSessionManager` 管理会话，并收集指标。
+4. **DRM HAL 插件** —— 供应商提供的 AIDL 服务（或旧版 HIDL 服务），实现实际的加密操作。运行在自己的进程中。
 
 ```
 Source path: frameworks/av/drm/          (native framework)
@@ -57,10 +25,9 @@ Source path: frameworks/av/drm/          (native framework)
              frameworks/av/drm/mediadrm/plugins/clearkey/   (reference plugin)
 ```
 
-### 42.1.3 End-to-End Architecture Diagram
+### 42.1.3 端到端架构图
 
-The following diagram shows how a DRM-protected playback session flows from the application
-layer down through the framework to the hardware-backed plugin:
+下图展示了受 DRM 保护的播放会话如何从应用层向下流经框架到达硬件支持的插件：
 
 ```mermaid
 graph TB
@@ -110,12 +77,9 @@ graph TB
     CP -->|secure decrypt| TEE
 ```
 
-### 42.1.4 UUID-Based Scheme Selection
+### 42.1.4 基于 UUID 的方案选择
 
-Every DRM scheme is identified by a 16-byte UUID. When an application encounters
-DRM-protected content, it reads the scheme UUID from the content metadata (typically from
-PSSH boxes in ISO BMFF containers or ContentProtection elements in DASH manifests) and
-queries whether the device supports it:
+每个 DRM 方案由一个 16 字节的 UUID 标识。当应用遇到受 DRM 保护的内容时，它会从内容元数据（通常来自 ISO BMFF 容器中的 PSSH 盒子或 DASH 清单中的 ContentProtection 元素）读取方案 UUID，并查询设备是否支持该方案：
 
 ```java
 // Source: frameworks/base/media/java/android/media/MediaDrm.java
@@ -125,17 +89,16 @@ public static final boolean isCryptoSchemeSupported(@NonNull UUID uuid) {
 }
 ```
 
-The well-known UUIDs include:
+常见的 UUID 包括：
 
-| DRM Scheme | UUID |
+| DRM 方案 | UUID |
 |-----------|------|
 | Widevine | `edef8ba9-79d6-4ace-a3c8-27dcd51d21ed` |
-| ClearKey (Common PSSH) | `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` |
+| ClearKey（通用 PSSH） | `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` |
 | ClearKey | `e2719d58-a985-b3c9-781a-b030af78d30e` |
 | PlayReady | `9a04f079-9840-4286-ab92-e65be0885f95` |
 
-At the native layer, `DrmHal::isCryptoSchemeSupported()` tries the AIDL HAL first, then
-falls back to the legacy HIDL HAL:
+在原生层，`DrmHal::isCryptoSchemeSupported()` 首先尝试 AIDL HAL，然后回退到旧版 HIDL HAL：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/DrmHal.cpp
@@ -152,13 +115,11 @@ DrmStatus DrmHal::isCryptoSchemeSupported(const uint8_t uuid[16],
 }
 ```
 
-This dual-backend pattern permeates every method in `DrmHal`. The class attempts AIDL
-first; if the AIDL HAL is not initialized (`initCheck() != OK`), it falls through to
-HIDL.
+这种双后端模式贯穿 `DrmHal` 的每个方法。该类首先尝试 AIDL；如果 AIDL HAL 未初始化（`initCheck() != OK`），则回退到 HIDL。
 
-### 42.1.5 The Playback Lifecycle
+### 42.1.5 播放生命周期
 
-A complete DRM playback session follows these steps:
+一个完整的 DRM 播放会话遵循以下步骤：
 
 ```mermaid
 sequenceDiagram
@@ -202,10 +163,9 @@ sequenceDiagram
     MediaDrm->>DrmPlugin: closeSession(sessionId)
 ```
 
-### 42.1.6 Security Levels
+### 42.1.6 安全等级
 
-The DRM HAL defines a hierarchy of security levels that express the robustness of the
-device's DRM implementation. These are defined in the AIDL enum:
+DRM HAL 定义了一个安全等级层次结构，用于表示设备 DRM 实现的健壮性。这些在 AIDL 枚举中定义：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/SecurityLevel.aidl
@@ -220,9 +180,7 @@ enum SecurityLevel {
 }
 ```
 
-Higher security levels unlock higher-quality content. A device with `HW_SECURE_ALL` can
-stream 4K HDR from premium services, while one limited to `SW_SECURE_CRYPTO` may be
-restricted to SD resolution. The security level is selected when opening a session:
+更高的安全等级可以解锁更高质量的内容。具有 `HW_SECURE_ALL` 的设备可以从高级服务流式传输 4K HDR 内容，而仅限于 `SW_SECURE_CRYPTO` 的设备可能被限制为标清分辨率。安全等级在打开会话时选择：
 
 ```java
 // Source: frameworks/base/media/java/android/media/MediaDrm.java
@@ -236,13 +194,11 @@ public byte[] openSession(@SecurityLevel int level) throws
 ```
 
 ---
+## 42.2 DRM（数字版权管理）框架
 
-## 42.2 DRM Framework
+### 42.2.1 源码树布局
 
-### 42.2.1 Source Tree Layout
-
-The DRM framework code lives under `frameworks/av/drm/` and splits into several
-libraries and directories:
+DRM 框架代码位于 `frameworks/av/drm/` 目录下，并拆分为多个库和目录：
 
 ```
 frameworks/av/drm/
@@ -279,21 +235,15 @@ frameworks/av/drm/
 
 ### 42.2.2 MediaDrm Java API
 
-The `MediaDrm` class (`frameworks/base/media/java/android/media/MediaDrm.java`) is the
-primary application-facing API. It is a `final class` implementing `AutoCloseable`, which
-means sessions are automatically cleaned up if the developer uses try-with-resources.
+`MediaDrm` 类（`frameworks/base/media/java/android/media/MediaDrm.java`）是面向应用的主要 API。它是一个实现了 `AutoCloseable` 的 `final class`，这意味着若开发者使用 try-with-resources，会话会被自动清理。
 
-Key design characteristics:
+关键设计特性：
 
-- **UUID-based construction**: A `MediaDrm` instance is created for a specific DRM scheme
-  UUID. The constructor calls `native_setup()` which connects to the native
-  `DrmMetricsLogger` layer, which in turn creates the `DrmHal` object.
+- **基于 UUID 的构造**：为特定的 DRM 方案 UUID 创建 `MediaDrm` 实例。构造函数调用 `native_setup()`，该方法连接到原生 `DrmMetricsLogger` 层，进而创建 `DrmHal` 对象。
 
-- **Session-oriented**: All key operations (getKeyRequest, provideKeyResponse, etc.)
-  operate on a session identified by an opaque byte-array session ID.
+- **面向会话**：所有关键操作（getKeyRequest、provideKeyResponse 等）都在一个由不透明字节数组会话 ID 标识的会话上执行。
 
-- **Listener architecture**: The class supports four listener types, all managed through a
-  generic `ConcurrentHashMap<Integer, ListenerWithExecutor>` pattern:
+- **监听器架构**：该类支持四种监听器类型，全部通过通用的 `ConcurrentHashMap<Integer, ListenerWithExecutor>` 模式管理：
 
 ```java
 // Source: frameworks/base/media/java/android/media/MediaDrm.java
@@ -306,15 +256,11 @@ private final Map<Integer, ListenerWithExecutor> mListenerMap =
         new ConcurrentHashMap<>();
 ```
 
-Events originate from the HAL plugin via the `IDrmPluginListener` AIDL interface, propagate
-through the `DrmHalListener` native class, and arrive at `MediaDrm.postEventFromNative()`
-which dispatches to the registered listener on the appropriate executor.
+事件通过 `IDrmPluginListener` AIDL 接口从 HAL 插件起源，经由 `DrmHalListener` 原生类传播，最后到达 `MediaDrm.postEventFromNative()`，该方法将事件分派到相应 executor 上已注册的监听器。
 
-### 42.2.3 Key Request / Response Flow
+### 42.2.3 密钥请求/响应流程
 
-The license acquisition process is the heart of DRM operation. The application calls
-`getKeyRequest()` to generate an opaque license request, sends it to a license server over
-HTTPS, and provides the response back:
+许可证获取流程是 DRM 操作的核心。应用调用 `getKeyRequest()` 生成一个不透明的许可证请求，将其通过 HTTPS 发送到许可证服务器，并提供响应：
 
 ```mermaid
 graph LR
@@ -334,28 +280,27 @@ graph LR
     end
 ```
 
-The key type determines the behavior:
+密钥类型决定了行为：
 
-| Key Type | Constant | Behavior |
-|----------|----------|----------|
-| Streaming | `KEY_TYPE_STREAMING` (1) | Keys valid only for current session |
-| Offline | `KEY_TYPE_OFFLINE` (2) | Keys persisted, usable without network |
-| Release | `KEY_TYPE_RELEASE` (3) | Release previously saved offline keys |
+| 密钥类型 | 常量 | 行为 |
+|----------|------|------|
+| 流式 | `KEY_TYPE_STREAMING` (1) | 密钥仅对当前会话有效 |
+| 离线 | `KEY_TYPE_OFFLINE` (2) | 密钥持久化，无需网络即可使用 |
+| 释放 | `KEY_TYPE_RELEASE` (3) | 释放之前保存的离线密钥 |
 
-The key request type returned from the plugin tells the application what to do:
+插件返回的密钥请求类型告知应用应执行的操作：
 
-| Request Type | Constant | Meaning |
-|-------------|----------|---------|
-| Initial | `REQUEST_TYPE_INITIAL` (0) | First license request |
-| Renewal | `REQUEST_TYPE_RENEWAL` (1) | License renewal before expiry |
-| Release | `REQUEST_TYPE_RELEASE` (2) | Key release confirmation |
-| None | `REQUEST_TYPE_NONE` (3) | Keys already available, no request needed |
-| Update | `REQUEST_TYPE_UPDATE` (4) | Keys loaded but need value update |
+| 请求类型 | 常量 | 含义 |
+|---------|------|------|
+| 初始 | `REQUEST_TYPE_INITIAL` (0) | 首次许可证请求 |
+| 续期 | `REQUEST_TYPE_RENEWAL` (1) | 到期前续期许可证 |
+| 释放 | `REQUEST_TYPE_RELEASE` (2) | 密钥释放确认 |
+| 无 | `REQUEST_TYPE_NONE` (3) | 密钥已可用，无需请求 |
+| 更新 | `REQUEST_TYPE_UPDATE` (4) | 密钥已加载但需要更新值 |
 
-### 42.2.4 MediaCrypto -- The Codec Bridge
+### 42.2.4 MediaCrypto——编解码器桥梁
 
-`MediaCrypto` (`frameworks/base/media/java/android/media/MediaCrypto.java`) is the bridge
-between the DRM session and the media codec. It is a simpler class than `MediaDrm`:
+`MediaCrypto`（`frameworks/base/media/java/android/media/MediaCrypto.java`）是 DRM 会话与媒体编解码器之间的桥梁。它比 `MediaDrm` 更简单：
 
 ```java
 // Source: frameworks/base/media/java/android/media/MediaCrypto.java
@@ -371,15 +316,11 @@ public final class MediaCrypto {
 }
 ```
 
-The `requiresSecureDecoderComponent()` method is critical: it queries the HAL plugin to
-determine whether the current security policy requires a secure decoder. If it returns
-`true`, the application must configure `MediaCodec` with the `CONFIGURE_FLAG_SECURE` flag,
-and all decoded frames stay in secure (protected) memory that cannot be read by the CPU.
+`requiresSecureDecoderComponent()` 方法至关关键：它查询 HAL 插件以确定当前安全策略是否需要安全解码器。若返回 `true`，应用必须使用 `CONFIGURE_FLAG_SECURE` 标志配置 `MediaCodec`，且所有解码后的帧将保留在无法由 CPU 读取的安全（受保护）内存中。
 
-### 42.2.5 DrmHal -- The Unified Native Entry Point
+### 42.2.5 DrmHal——统一的原生入口点
 
-The `DrmHal` class (`frameworks/av/drm/libmediadrm/DrmHal.cpp`) is a thin routing layer
-that holds both an AIDL backend (`DrmHalAidl`) and a HIDL backend (`DrmHalHidl`):
+`DrmHal` 类（`frameworks/av/drm/libmediadrm/DrmHal.cpp`）是一个轻量路由层，同时持有 AIDL 后端（`DrmHalAidl`）和 HIDL 后端（`DrmHalHidl`）：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/DrmHal.cpp
@@ -389,11 +330,9 @@ DrmHal::DrmHal() {
 }
 ```
 
-Every API method follows the same pattern: try AIDL first, fall through to HIDL. This
-design maintains backward compatibility with devices shipping HIDL-based DRM HALs while
-preferring the newer AIDL interface on modern devices.
+每个 API 方法都遵循相同模式：先尝试 AIDL，再回退到 HIDL。这种设计在优先使用新式设备上的 AIDL 接口的同时，保持了与搭载基于 HIDL 的 DRM HAL 设备的向后兼容性。
 
-The `createPlugin()` method demonstrates this fallthrough:
+`createPlugin()` 方法展示了这种回退逻辑：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/DrmHal.cpp
@@ -405,17 +344,11 @@ DrmStatus DrmHal::createPlugin(const uint8_t uuid[16],
 }
 ```
 
-### 42.2.6 DrmHalAidl -- The AIDL Backend
+### 42.2.6 DrmHalAidl——AIDL 后端
 
-`DrmHalAidl` (`frameworks/av/drm/libmediadrm/DrmHalAidl.cpp`, approximately 1,260 lines)
-contains the full AIDL integration logic. At initialization, it discovers AIDL DRM HAL
-services using `AServiceManager`, queries their supported crypto schemes, and instantiates
-the appropriate `IDrmPlugin` via the factory:
+`DrmHalAidl`（`frameworks/av/drm/libmediadrm/DrmHalAidl.cpp`，约 1,260 行）包含了完整的 AIDL 集成逻辑。初始化时，它使用 `AServiceManager` 发现 AIDL DRM HAL 服务，查询其支持的加密方案，并通过工厂实例化合适的 `IDrmPlugin`：
 
-The class performs extensive type conversion between the framework's legacy types
-(`Vector<uint8_t>`, `KeyedVector<String8, String8>`) and the AIDL types
-(`std::vector<uint8_t>`, `std::vector<KeyValue>`). The `toKeyValueVector()` and
-`toKeyedVector()` helper functions handle this translation:
+该类在框架遗留类型（`Vector<uint8_t>`、`KeyedVector<String8, String8>`）与 AIDL 类型（`std::vector<uint8_t>`、`std::vector<KeyValue>`）之间执行大量类型转换。`toKeyValueVector()` 和 `toKeyedVector()` 辅助函数处理这种转换：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/DrmHalAidl.cpp
@@ -432,11 +365,9 @@ static std::vector<KeyValue> toKeyValueVector(
 }
 ```
 
-### 42.2.7 DrmSessionManager -- Resource Management
+### 42.2.7 DrmSessionManager——资源管理
 
-The `DrmSessionManager` (`frameworks/av/drm/libmediadrm/DrmSessionManager.cpp`) manages
-DRM session lifecycles and integrates with Android's `ResourceManagerService` to enable
-session reclamation under resource pressure.
+`DrmSessionManager`（`frameworks/av/drm/libmediadrm/DrmSessionManager.cpp`）管理 DRM 会话的生命周期，并与 Android 的 `ResourceManagerService` 集成，以便在资源压力下回收会话。
 
 ```mermaid
 graph TB
@@ -458,8 +389,7 @@ graph TB
     SM -->|closeSession| DP
 ```
 
-When a session is opened, the manager registers it with the `ResourceManagerService` as a
-`kDrmSession` resource:
+当会话打开时，管理器将其注册到 `ResourceManagerService` 中，作为 `kDrmSession` 资源：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/DrmSessionManager.cpp
@@ -476,15 +406,11 @@ static std::vector<MediaResourceParcel> toResourceVec(
 }
 ```
 
-If the system runs low on DRM session resources (many DRM implementations limit concurrent
-sessions), the `ResourceManagerService` can reclaim sessions from lower-priority
-applications by calling back into the `DrmSessionManager`, which closes the session and
-delivers an `EVENT_SESSION_RECLAIMED` event to the app.
+若系统 DRM 会话资源不足（许多 DRM 实现限制了并发会话数），`ResourceManagerService` 可以通过回调 `DrmSessionManager` 来回收优先级较低的应用程序的会话，后者关闭会话并向应用发送 `EVENT_SESSION_RECLAIMED` 事件。
 
-### 42.2.8 DRM Event Propagation
+### 42.2.8 DRM 事件传播
 
-Events flow from the HAL plugin through the framework to the application via the
-`IDrmPluginListener` AIDL callback interface and the `DrmHalListener` class:
+事件从 HAL 插件经由框架流向应用，通过 `IDrmPluginListener` AIDL 回调接口和 `DrmHalListener` 类实现：
 
 ```mermaid
 sequenceDiagram
@@ -502,8 +428,7 @@ sequenceDiagram
     MediaDrm->>App: onKeyStatusChange(md, sessionId, keyInfo, hasNewUsableKey)
 ```
 
-The `DrmHalListener` translates AIDL event types to framework event types and increments
-metrics counters for every event:
+`DrmHalListener` 将 AIDL 事件类型转换为框架事件类型，并为每个事件递增度量计数器：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/DrmHalListener.cpp
@@ -516,19 +441,16 @@ metrics counters for every event:
 }
 ```
 
-### 42.2.9 Provisioning
+### 42.2.9 预置（Provisioning）
 
-Some DRM schemes require device provisioning -- a one-time process where the device obtains
-unique credentials from a provisioning server. The flow mirrors the key request/response
-pattern:
+某些 DRM 方案需要设备预置——这是一种一次性过程，设备从预置服务器获取唯一凭据。流程与密钥请求/响应模式相似：
 
-1. The application catches `NotProvisionedException` from `openSession()` or
-   `getKeyRequest()`.
-2. It calls `getProvisionRequest()` to get an opaque provisioning request.
-3. It sends the request to the provisioning server URL.
-4. It provides the response via `provideProvisionResponse()`.
+1. 应用捕获来自 `openSession()` 或 `getKeyRequest()` 的 `NotProvisionedException`。
+2. 调用 `getProvisionRequest()` 获取不透明的预置请求。
+3. 将请求发送到预置服务器 URL。
+4. 通过 `provideProvisionResponse()` 提供响应。
 
-The HAL method signature is:
+HAL 方法签名如下：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/IDrmPlugin.aidl
@@ -536,30 +458,26 @@ ProvisionRequest getProvisionRequest(
         in String certificateType, in String certificateAuthority);
 ```
 
-### 42.2.10 Secure Stops
+### 42.2.10 安全停止（Secure Stops）
 
-Secure stops are a mechanism for enforcing concurrent stream limits. The HAL plugin
-persists a signed session record each time a `MediaCrypto` object is created. When playback
-completes, the application retrieves and relays these records to the license server, which
-verifies that the session is genuinely terminated.
+安全停止是一种强制实施并发流限制的机制。每次创建 `MediaCrypto` 对象时，HAL 插件都会持久化一个签名的会话记录。播放完成后，应用检索这些记录并将其转发给许可证服务器，服务器验证会话是否确实终止。
 
-The `IDrmPlugin` interface provides a complete secure stop lifecycle:
+`IDrmPlugin` 接口提供了完整的安全停止生命周期：
 
-| Method | Purpose |
-|--------|---------|
-| `getSecureStops()` | Get all secure stop records |
-| `getSecureStopIds()` | Get all secure stop IDs |
-| `getSecureStop(SecureStopId)` | Get a specific secure stop by ID |
-| `releaseSecureStops(OpaqueData)` | Release with server confirmation |
-| `releaseSecureStop(SecureStopId)` | Release specific stop by ID |
-| `releaseAllSecureStops()` | Release all stops |
-| `removeSecureStop(SecureStopId)` | Remove without server confirmation |
-| `removeAllSecureStops()` | Remove all without confirmation |
+| 方法 | 用途 |
+|------|------|
+| `getSecureStops()` | 获取所有安全停止记录 |
+| `getSecureStopIds()` | 获取所有安全停止 ID |
+| `getSecureStop(SecureStopId)` | 按 ID 获取特定安全停止 |
+| `releaseSecureStops(OpaqueData)` | 通过服务器确认释放 |
+| `releaseSecureStop(SecureStopId)` | 按 ID 释放特定停止 |
+| `releaseAllSecureStops()` | 释放所有停止 |
+| `removeSecureStop(SecureStopId)` | 无需服务器确认即移除 |
+| `removeAllSecureStops()` | 无需确认即移除所有 |
 
-### 42.2.11 Offline License Management
+### 42.2.11 离线许可证管理
 
-Offline licenses allow content to be played without a network connection. The framework
-provides methods to manage offline license state:
+离线许可证允许在无网络连接的情况下播放内容。框架提供了管理离线许可证状态的方法：
 
 ```java
 // Key flow for offline licenses
@@ -578,7 +496,7 @@ List<KeySetId> offlineKeys = mediaDrm.getOfflineLicenseKeySetIds();
 OfflineLicenseState state = mediaDrm.getOfflineLicenseState(keySetId);
 ```
 
-The `IDrmPlugin` HAL supports three offline license states:
+`IDrmPlugin` HAL 支持三种离线许可证状态：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/OfflineLicenseState.aidl
@@ -589,10 +507,9 @@ enum OfflineLicenseState {
 }
 ```
 
-### 42.2.12 Plugin Path Resolution
+### 42.2.12 插件路径解析
 
-Legacy shared-library-based plugins are loaded from a vendor-specific path determined at
-runtime:
+基于共享库的遗留插件从运行时确定的供应商特定路径加载：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/DrmPluginPath.cpp
@@ -606,7 +523,7 @@ const char* getDrmPluginPath() {
 }
 ```
 
-The `SharedLibrary` class wraps `dlopen`/`dlsym`:
+`SharedLibrary` 类封装了 `dlopen`/`dlsym`：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/SharedLibrary.cpp
@@ -621,13 +538,11 @@ void *SharedLibrary::lookup(const char *symbol) const {
 }
 ```
 
-### 42.2.13 HAL Discovery
+### 42.2.13 HAL 发现
 
-The `DrmUtils` module (`frameworks/av/drm/libmediadrm/DrmUtils.cpp`) is responsible for
-discovering available DRM HAL services. It enumerates both AIDL and HIDL service
-registrations:
+`DrmUtils` 模块（`frameworks/av/drm/libmediadrm/DrmUtils.cpp`）负责发现可用的 DRM HAL 服务。它枚举 AIDL 和 HIDL 服务注册：
 
-For HIDL, it iterates through all versions (1.0 through 1.4) of the IDrmFactory interface:
+对于 HIDL，它遍历 `IDrmFactory` 接口的所有版本（1.0 到 1.4）：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/DrmUtils.cpp
@@ -650,34 +565,26 @@ void MakeHidlFactories(const uint8_t uuid[16], V& factories,
 }
 ```
 
-For AIDL, the discovery uses `AServiceManager` to find registered
-`android.hardware.drm.IDrmFactory` services.
+对于 AIDL，发现过程使用 `AServiceManager` 查找已注册的 `android.hardware.drm.IDrmFactory` 服务。
+## 42.3 DRM HAL（数字版权管理硬件抽象层）
 
----
+### 42.3.1 HAL 的演进
 
-## 42.3 DRM HAL
+DRM HAL 经历了显著的演进过程：
 
-### 42.3.1 HAL Evolution
+| 版本 | 接口 | 传输方式 | 说明 |
+|------|------|----------|------|
+| 1.0 | HIDL | hwbinder | 初始 DRM HAL |
+| 1.1 | HIDL | hwbinder | 新增指标（DrmMetricGroup） |
+| 1.2 | HIDL | hwbinder | 新增离线许可证管理 |
+| 1.3 | HIDL | hwbinder | 新增日志消息 |
+| 1.4 | HIDL | hwbinder | 新增带等级要求的 `requiresSecureDecoder` |
+| AIDL V1 | AIDL | binder | 统一接口，稳定的 AIDL（已冻结） |
+| AIDL V2（当前在 17） | AIDL | binder | 已冻结；新增 `ICryptoPlugin::getKeyHandle()` 和 `KeyHandleResult` 可打包类型 |
 
-The DRM HAL has gone through significant evolution:
+在 `hardware/interfaces/drm/aidl/Android.bp` 中，`versions_with_info` 块同时声明了 V1 和 V2，并且接口被标记为 `frozen: true`，因此 Android 17 将 V2 作为最高冻结的 AIDL DRM HAL 版本。第 42.8 节详细介绍了 V2 相对于 V1 的新增内容，以及框架如何通过版本门控来使用新方法。
 
-| Version | Interface | Transport | Notes |
-|---------|-----------|-----------|-------|
-| 1.0 | HIDL | hwbinder | Initial DRM HAL |
-| 1.1 | HIDL | hwbinder | Added metrics (DrmMetricGroup) |
-| 1.2 | HIDL | hwbinder | Added offline license management |
-| 1.3 | HIDL | hwbinder | Added log messages |
-| 1.4 | HIDL | hwbinder | Added requiresSecureDecoder with level |
-| AIDL V1 | AIDL | binder | Unified interface, stable AIDL (frozen) |
-| AIDL V2 (current in 17) | AIDL | binder | Frozen; adds `ICryptoPlugin::getKeyHandle()` and the `KeyHandleResult` parcelable |
-
-The `versions_with_info` block in
-`hardware/interfaces/drm/aidl/Android.bp` declares both V1 and V2, and the interface is
-marked `frozen: true`, so Android 17 ships V2 as the highest frozen AIDL DRM HAL version.
-Section 42.8 covers exactly what V2 adds over V1 and how the framework version-gates the new
-method.
-
-The directory structure reflects this evolution:
+目录结构反映了这一演进：
 
 ```
 hardware/interfaces/drm/
@@ -693,10 +600,9 @@ hardware/interfaces/drm/
     common/     Shared utilities
 ```
 
-### 42.3.2 IDrmFactory -- The Entry Point
+### 42.3.2 IDrmFactory——入口点
 
-The `IDrmFactory` is the HAL entry point. A vendor registers one or more factory services;
-the framework discovers them and uses the factory to create plugin instances:
+`IDrmFactory` 是 HAL 的入口点。供应商注册一个或多个工厂服务；框架发现这些服务并使用工厂创建插件实例：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/IDrmFactory.aidl
@@ -712,8 +618,7 @@ interface IDrmFactory {
 }
 ```
 
-The `CryptoSchemes` return value tells the framework which UUIDs and content types the
-factory supports, along with the minimum and maximum security levels for each MIME type:
+`CryptoSchemes` 返回值向框架告知工厂支持的 UUID 和内容类型，以及每种 MIME 类型的最低和最高安全级别：
 
 ```mermaid
 classDiagram
@@ -738,45 +643,42 @@ classDiagram
     CryptoSchemes --> SupportedContentType
 ```
 
-### 42.3.3 IDrmPlugin -- Session and Key Management
+### 42.3.3 IDrmPlugin——会话和密钥管理
 
-The `IDrmPlugin` interface (`hardware/interfaces/drm/aidl/android/hardware/drm/IDrmPlugin.aidl`,
-approximately 750 lines) is the largest interface in the DRM HAL. It covers session
-management, key acquisition, provisioning, secure stops, property access, crypto
-operations, and metrics.
+`IDrmPlugin` 接口（`hardware/interfaces/drm/aidl/android/hardware/drm/IDrmPlugin.aidl`，约 750 行）是 DRM HAL 中最大的接口。它涵盖会话管理、密钥获取、预配、安全停留、属性访问、加密操作和指标。
 
-The full method inventory:
+完整方法清单：
 
-**Session Management:**
+**会话管理：**
 
-| Method | Signature |
-|--------|-----------|
+| 方法 | 签名 |
+|------|------|
 | `openSession` | `byte[] openSession(in SecurityLevel securityLevel)` |
 | `closeSession` | `void closeSession(in byte[] sessionId)` |
 | `getNumberOfSessions` | `NumberOfSessions getNumberOfSessions()` |
 | `getSecurityLevel` | `SecurityLevel getSecurityLevel(in byte[] sessionId)` |
 
-**Key Management:**
+**密钥管理：**
 
-| Method | Signature |
-|--------|-----------|
+| 方法 | 签名 |
+|------|------|
 | `getKeyRequest` | `KeyRequest getKeyRequest(in byte[] scope, in byte[] initData, in String mimeType, in KeyType keyType, in KeyValue[] optionalParameters)` |
 | `provideKeyResponse` | `KeySetId provideKeyResponse(in byte[] scope, in byte[] response)` |
 | `removeKeys` | `void removeKeys(in byte[] sessionId)` |
 | `restoreKeys` | `void restoreKeys(in byte[] sessionId, in KeySetId keySetId)` |
 | `queryKeyStatus` | `List<KeyValue> queryKeyStatus(in byte[] sessionId)` |
 
-**Provisioning:**
+**预配（Provisioning）：**
 
-| Method | Signature |
-|--------|-----------|
+| 方法 | 签名 |
+|------|------|
 | `getProvisionRequest` | `ProvisionRequest getProvisionRequest(in String certificateType, in String certificateAuthority)` |
 | `provideProvisionResponse` | `ProvideProvisionResponseResult provideProvisionResponse(in byte[] response)` |
 
-**Secure Stops:**
+**安全停留（Secure Stops）：**
 
-| Method | Signature |
-|--------|-----------|
+| 方法 | 签名 |
+|------|------|
 | `getSecureStops` | `List<SecureStop> getSecureStops()` |
 | `getSecureStopIds` | `List<SecureStopId> getSecureStopIds()` |
 | `getSecureStop` | `SecureStop getSecureStop(in SecureStopId secureStopId)` |
@@ -786,68 +688,67 @@ The full method inventory:
 | `removeSecureStop` | `void removeSecureStop(in SecureStopId secureStopId)` |
 | `removeAllSecureStops` | `void removeAllSecureStops()` |
 
-**Offline License Management:**
+**离线许可证管理：**
 
-| Method | Signature |
-|--------|-----------|
+| 方法 | 签名 |
+|------|------|
 | `getOfflineLicenseKeySetIds` | `List<KeySetId> getOfflineLicenseKeySetIds()` |
 | `getOfflineLicenseState` | `OfflineLicenseState getOfflineLicenseState(in KeySetId keySetId)` |
 | `removeOfflineLicense` | `void removeOfflineLicense(in KeySetId keySetId)` |
 
-**Properties:**
+**属性：**
 
-| Method | Signature |
-|--------|-----------|
+| 方法 | 签名 |
+|------|------|
 | `getPropertyString` | `String getPropertyString(in String propertyName)` |
 | `getPropertyByteArray` | `byte[] getPropertyByteArray(in String propertyName)` |
 | `setPropertyString` | `void setPropertyString(in String propertyName, in String value)` |
 | `setPropertyByteArray` | `void setPropertyByteArray(in String propertyName, in byte[] value)` |
 
-Standard property names include:
+标准属性名称包括：
 
-| Property | Type | Description |
-|----------|------|-------------|
-| `vendor` | String | DRM scheme vendor name |
-| `version` | String | DRM scheme version |
-| `description` | String | Human-readable description |
-| `deviceUniqueId` | byte[] | Device unique identifier |
+| 属性 | 类型 | 描述 |
+|------|------|------|
+| `vendor` | String | DRM 方案供应商名称 |
+| `version` | String | DRM 方案版本 |
+| `description` | String | 人类可读的描述 |
+| `deviceUniqueId` | byte[] | 设备唯一标识符 |
 
-**Crypto Operations:**
+**加密操作：**
 
-| Method | Signature |
-|--------|-----------|
+| 方法 | 签名 |
+|------|------|
 | `encrypt` | `byte[] encrypt(in byte[] sessionId, in byte[] keyId, in byte[] input, in byte[] iv)` |
 | `decrypt` | `byte[] decrypt(in byte[] sessionId, in byte[] keyId, in byte[] input, in byte[] iv)` |
 | `sign` | `byte[] sign(in byte[] sessionId, in byte[] keyId, in byte[] message)` |
 | `verify` | `boolean verify(in byte[] sessionId, in byte[] keyId, in byte[] message, in byte[] signature)` |
 | `signRSA` | `byte[] signRSA(...)` |
 
-**Configuration:**
+**配置：**
 
-| Method | Signature |
-|--------|-----------|
+| 方法 | 签名 |
+|------|------|
 | `setCipherAlgorithm` | `void setCipherAlgorithm(in byte[] sessionId, in String algorithm)` |
 | `setMacAlgorithm` | `void setMacAlgorithm(in byte[] sessionId, in String algorithm)` |
 | `getHdcpLevels` | `HdcpLevels getHdcpLevels()` |
 | `requiresSecureDecoder` | `boolean requiresSecureDecoder(in String mime, in SecurityLevel level)` |
 
-**Metrics and Logging:**
+**指标与日志：**
 
-| Method | Signature |
-|--------|-----------|
+| 方法 | 签名 |
+|------|------|
 | `getMetrics` | `List<DrmMetricGroup> getMetrics()` |
 | `getLogMessages` | `List<LogMessage> getLogMessages()` |
 
-**Listener:**
+**监听器：**
 
-| Method | Signature |
-|--------|-----------|
+| 方法 | 签名 |
+|------|------|
 | `setListener` | `void setListener(in IDrmPluginListener listener)` |
 
-### 42.3.4 ICryptoPlugin -- Decryption Engine
+### 42.3.4 ICryptoPlugin——解密引擎
 
-The `ICryptoPlugin` interface (`hardware/interfaces/drm/aidl/android/hardware/drm/ICryptoPlugin.aidl`)
-handles the actual decryption of content samples. It is a more focused interface:
+`ICryptoPlugin` 接口（`hardware/interfaces/drm/aidl/android/hardware/drm/ICryptoPlugin.aidl`）负责实际解密内容样本。这是一个更加聚焦的接口：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/ICryptoPlugin.aidl
@@ -863,9 +764,7 @@ interface ICryptoPlugin {
 }
 ```
 
-The `decrypt()` method is the performance-critical path -- it is called for every encrypted
-media sample during playback. The `DecryptArgs` parcelable bundles all parameters into a
-single IPC call:
+`decrypt()` 方法是性能关键路径——播放期间每个加密媒体样本都会调用它。`DecryptArgs` 可打包类型将所有参数打包到一次 IPC 调用中：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/DecryptArgs.aidl
@@ -882,14 +781,11 @@ parcelable DecryptArgs {
 }
 ```
 
-The `secure` flag in `DecryptArgs` controls whether the output goes to a normal shared
-memory buffer (`nonsecureMemory`) or to a secure buffer handle (`secureMemory`) that only
-the hardware compositor and secure video decoder can access.
+`DecryptArgs` 中的 `secure` 标志控制输出是进入普通的共享内存缓冲区（`nonsecureMemory`）还是只能由硬件合成器和安全视频解码器访问的安全缓冲区句柄（`secureMemory`）。
 
-### 42.3.5 IDrmPluginListener -- Asynchronous Events
+### 42.3.5 IDrmPluginListener——异步事件
 
-The `IDrmPluginListener` interface allows the HAL plugin to notify the framework of
-asynchronous events:
+`IDrmPluginListener` 接口允许 HAL 插件向框架通知异步事件：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/IDrmPluginListener.aidl
@@ -906,8 +802,7 @@ interface IDrmPluginListener {
 }
 ```
 
-All methods are `oneway` (fire-and-forget) to prevent the HAL from blocking on the
-framework. The event types are:
+所有方法都是 `oneway`（即发即忘），以防止 HAL 阻塞在框架上。事件类型如下：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/EventType.aidl
@@ -920,9 +815,9 @@ enum EventType {
 }
 ```
 
-### 42.3.6 Status Codes
+### 42.3.6 状态码
 
-The DRM HAL defines a comprehensive set of status codes that cover every failure mode:
+DRM HAL 定义了一套全面的状态码，覆盖所有故障模式：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/Status.aidl
@@ -970,13 +865,11 @@ enum Status {
 }
 ```
 
-These status codes map to Java error codes in `MediaDrm.ErrorCodes` and
-`MediaCodec.CryptoException` error codes, giving applications granular insight into
-failures.
+这些状态码映射到 `MediaDrm.ErrorCodes` 和 `MediaCodec.CryptoException` 错误码中的 Java 错误码，为应用程序提供细粒度的故障信息。
 
-### 42.3.7 AIDL Data Types
+### 42.3.7 AIDL 数据类型
 
-The DRM HAL defines numerous AIDL parcelable types. Here is the complete type hierarchy:
+DRM HAL 定义了众多 AIDL 可打包类型。以下是完整的类型层次结构：
 
 ```mermaid
 classDiagram
@@ -1047,10 +940,9 @@ classDiagram
     DrmMetric --> DrmMetricNamedValue
 ```
 
-### 42.3.8 VTS Testing
+### 42.3.8 VTS 测试
 
-The DRM HAL includes a comprehensive Vendor Test Suite (VTS) that validates HAL
-implementations against the interface contracts:
+DRM HAL 包含一套全面的供应商测试套件（VTS），用于验证 HAL 实现是否符合接口契约：
 
 ```
 hardware/interfaces/drm/aidl/vts/
@@ -1061,31 +953,26 @@ hardware/interfaces/drm/aidl/vts/
         drm_hal_common.h    Test helper class definitions
 ```
 
-The VTS tests exercise every method on both `IDrmPlugin` and `ICryptoPlugin`, verifying
-correct behavior for both success and error paths.
+VTS 测试执行了 `IDrmPlugin` 和 `ICryptoPlugin` 上的每个方法，验证了成功路径和错误路径的正确行为。
 
 ---
-
 ## 42.4 Widevine DRM
 
-### 42.4.1 Overview
+### 42.4.1 概述
 
-Widevine is Google's DRM technology and the most widely deployed content protection system
-on Android. It is a proprietary, closed-source implementation, but its architecture is
-well-documented through the public DRM HAL interfaces it implements. Widevine is
-identified by UUID `edef8ba9-79d6-4ace-a3c8-27dcd51d21ed`.
+Widevine 是 Google 的 DRM 技术，也是 Android 上部署最广泛的内容保护系统。它是一个专有的闭源实现，但其架构通过其实现的公开 DRM HAL 接口得到了良好的文档化。Widevine 由 UUID `edef8ba9-79d6-4ace-a3c8-27dcd51d21ed` 标识。
 
-### 42.4.2 Security Levels: L1, L2, L3
+### 42.4.2 安全级别：L1、L2、L3
 
-Widevine defines three security levels that map to the HAL's SecurityLevel enum:
+Widevine 定义了三个安全级别，分别映射到 HAL 的 `SecurityLevel` 枚举：
 
-| Widevine Level | HAL SecurityLevel | Requirements |
-|---------------|------------------|--------------|
-| **L1** | `HW_SECURE_ALL` | All crypto operations and content processing in TEE. Keys and decrypted content never leave secure hardware. Required for HD/4K/HDR content. |
-| **L2** | `HW_SECURE_CRYPTO` | Crypto operations in TEE, but decoding in software. Keys protected in hardware but decrypted content accessible to CPU. Rarely used in practice. |
-| **L3** | `SW_SECURE_CRYPTO` | All operations in software with whitebox crypto obfuscation. No hardware security. Limited to SD resolution by most license policies. |
+| Widevine 级别 | HAL SecurityLevel | 要求 |
+|---------------|------------------|------|
+| **L1** | `HW_SECURE_ALL` | 所有加密操作和内容处理均在 TEE 中完成。密钥和解密后的内容绝不会离开安全硬件。高清/4K/HDR 内容必须使用此级别。 |
+| **L2** | `HW_SECURE_CRYPTO` | 加密操作在 TEE 中完成，但解码在软件中完成。密钥在硬件中受保护，但解密后的内容 CPU 可访问。实际中很少使用。 |
+| **L3** | `SW_SECURE_CRYPTO` | 所有操作在软件中完成，使用白盒加密混淆。无硬件安全保护。大多数许可策略限制为标清分辨率。 |
 
-**Widevine L1 -- HW_SECURE_ALL data path:**
+**Widevine L1 —— HW_SECURE_ALL 数据路径：**
 
 ```mermaid
 graph TB
@@ -1099,7 +986,7 @@ graph TB
     style L1_DISP fill:#4a9,stroke:#333,color:#fff
 ```
 
-**Widevine L3 -- SW_SECURE_CRYPTO data path:**
+**Widevine L3 —— SW_SECURE_CRYPTO 数据路径：**
 
 ```mermaid
 graph TB
@@ -1112,24 +999,17 @@ graph TB
     style L3_DEC fill:#d84,stroke:#333,color:#fff
 ```
 
-### 42.4.3 TEE Integration
+### 42.4.3 TEE 集成
 
-For L1 security, Widevine relies on OEMCrypto, a standardized interface that device
-manufacturers implement inside their Trusted Execution Environment (TEE) -- typically
-ARM TrustZone or similar hardware-isolated environment.
+对于 L1 安全级别，Widevine 依赖于 OEMCrypto，这是一个标准化的接口，设备制造商在其可信执行环境（TEE）中实现该接口——通常是 ARM TrustZone 或类似的硬件隔离环境。
 
-OEMCrypto provides:
+OEMCrypto 提供：
 
-1. **Device key storage**: Unique per-device RSA key pair stored in hardware-protected
-   storage during manufacturing.
-2. **Session key derivation**: Content keys are encrypted (wrapped) by the license server
-   using the device's public key and unwrapped inside the TEE.
-3. **Content decryption**: AES-CTR or AES-CBC decryption of media samples happens entirely
-   within the secure world.
-4. **Output protection enforcement**: The TEE verifies HDCP levels on display outputs
-   before allowing decrypted content to be rendered.
-5. **Secure buffer management**: Decrypted video frames are written to secure memory
-   regions that cannot be read by the normal-world CPU.
+1. **设备密钥存储**：制造过程中，每个设备唯一的 RSA 密钥对存储在硬件保护的存储中。
+2. **会话密钥派生**：内容密钥由许可证服务器使用设备的公钥加密（封装），并在 TEE 内部解封。
+3. **内容解密**：媒体样本的 AES-CTR 或 AES-CBC 解密完全在安全世界中完成。
+4. **输出保护执行**：TEE 在允许渲染解密内容之前，验证显示输出的 HDCP 级别。
+5. **安全缓冲区管理**：解密的视频帧写入安全内存区域，普通世界 CPU 无法读取这些区域。
 
 ```mermaid
 graph LR
@@ -1161,77 +1041,60 @@ graph LR
     HDCP --> DISP
 ```
 
-### 42.4.4 Provisioning Flow
+### 42.4.4 配置流程
 
-Widevine devices are provisioned in two ways:
+Widevine 设备通过两种方式进行配置：
 
-1. **Factory Provisioning**: During device manufacturing, a unique device certificate
-   (containing the device's RSA public key and attestation from Widevine) is burned into
-   the TEE's secure storage. This is the standard approach for L1 devices.
+1. **工厂配置**：在设备制造过程中，将唯一的设备证书（包含设备的 RSA 公钥和来自 Widevine 的证明）写入 TEE 的安全存储中。这是 L1 设备的标准方法。
 
-2. **Online Provisioning**: If the device certificate is not present (or for L3 devices),
-   the device can request provisioning at runtime. The `getProvisionRequest()` /
-   `provideProvisionResponse()` HAL methods handle this flow.
+2. **在线配置**：如果设备证书不存在（或对于 L3 设备），设备可以在运行时请求配置。`getProvisionRequest()` / `provideProvisionResponse()` HAL 方法处理此流程。
 
-### 42.4.5 License Request Structure
+### 42.4.5 许可证请求结构
 
-Widevine license requests contain:
+Widevine 许可证请求包含：
 
-- Device certificate (proving device identity and security level)
-- Content identification (from PSSH data)
-- Requested key types (streaming or offline)
-- HDCP and output protection capabilities
-- Client information (app package name, device model)
+- 设备证书（证明设备身份和安全级别）
+- 内容标识（来自 PSSH 数据）
+- 请求的密钥类型（流式或离线）
+- HDCP 和输出保护能力
+- 客户端信息（应用包名、设备型号）
 
-The license server evaluates these against the content owner's policy and returns
-appropriately scoped content keys encrypted for the device.
+许可证服务器根据内容所有者的策略评估这些信息，并返回针对该设备加密的、作用域适当的内容密钥。
 
-### 42.4.6 HDCP Enforcement
+### 42.4.6 HDCP 执行
 
-Widevine enforces HDCP (High-bandwidth Digital Content Protection) through the
-`getHdcpLevels()` method:
+Widevine 通过 `getHdcpLevels()` 方法强制执行 HDCP（高带宽数字内容保护）：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/IDrmPlugin.aidl
 HdcpLevels getHdcpLevels();
 ```
 
-This returns both the currently negotiated HDCP level (depends on connected displays) and
-the maximum HDCP level the device supports. Content policies may require specific HDCP
-levels (e.g., HDCP 2.2 for 4K content), and the DRM plugin must enforce these requirements,
-returning `ERROR_DRM_INSUFFICIENT_OUTPUT_PROTECTION` if the requirements are not met.
+该方法返回当前协商的 HDCP 级别（取决于连接的显示器）以及设备支持的最大 HDCP 级别。内容策略可能要求特定的 HDCP 级别（例如，4K 内容需要 HDCP 2.2），DRM 插件必须强制执行这些要求，如果未满足则返回 `ERROR_DRM_INSUFFICIENT_OUTPUT_PROTECTION`。
 
-### 42.4.7 Integration with MediaCodec
+### 42.4.7 与 MediaCodec 集成
 
-When Widevine reports that a secure decoder is required (via
-`requiresSecureDecoderComponent()` returning `true`), the `MediaCodec` must be configured
-with:
+当 Widevine 报告需要安全解码器时（通过 `requiresSecureDecoderComponent()` 返回 `true`），必须使用以下代码配置 `MediaCodec`：
 
 ```java
 codec.configure(format, surface, mediaCrypto,
         MediaCodec.CONFIGURE_FLAG_SECURE);
 ```
 
-This triggers the codec to allocate secure input and output buffers. The encrypted input
-is decrypted by the `ICryptoPlugin::decrypt()` call with `DecryptArgs.secure = true`, and
-the decrypted output goes directly to a secure buffer that only the hardware video decoder
-and display compositor can access.
+这会触发编解码器分配安全输入和输出缓冲区。加密输入通过 `ICryptoPlugin::decrypt()` 调用解密，其中 `DecryptArgs.secure = true`，解密后的输出直接进入安全缓冲区，只有硬件视频解码器和显示合成器可以访问。
 
 ---
+## 42.5 ClearKey DRM 插件
 
-## 42.5 ClearKey DRM Plugin
+### 42.5.1 目的与设计
 
-### 42.5.1 Purpose and Design
+ClearKey 是 AOSP 中包含的参考 DRM 实现。它使用通过 JSON Web 密钥（JWK）传递的未加密（"clear"）密钥来实现 ISO/IEC 23001-7 通用加密标准。它的作用有三：
 
-ClearKey is the reference DRM implementation included in AOSP. It implements the ISO/IEC
-23001-7 Common Encryption standard using unencrypted ("clear") keys delivered via JSON Web
-Keys (JWK). It serves three purposes:
+1. **测试**：开发者可以在没有商业 DRM 服务器的情况下测试 DRM 播放流程。
+2. **合规性**：验证 DRM 框架接口是否正常工作。
+3. **参考**：展示如何实现一个 DRM HAL 插件。
 
-1. **Testing**: Developers can test DRM playback flows without a commercial DRM server.
-2. **Compliance**: It validates that the DRM framework interfaces work correctly.
-3. **Reference**: It demonstrates how to implement a DRM HAL plugin.
-
-ClearKey supports two UUIDs:
+ClearKey 支持两个 UUID：
 
 ```cpp
 // Source: frameworks/av/drm/mediadrm/plugins/clearkey/common/ClearKeyUUID.cpp
@@ -1246,7 +1109,7 @@ const std::array<uint8_t, 16> kClearKeyUUID{
 };
 ```
 
-### 42.5.2 Source Layout
+### 42.5.2 源代码结构
 
 ```
 frameworks/av/drm/mediadrm/plugins/clearkey/
@@ -1285,9 +1148,9 @@ frameworks/av/drm/mediadrm/plugins/clearkey/
         ...
 ```
 
-### 42.5.3 Service Entry Point
+### 42.5.3 服务入口点
 
-The ClearKey HAL runs as a standalone binder service:
+ClearKey HAL 作为一个独立的 binder 服务运行：
 
 ```cpp
 // Source: frameworks/av/drm/mediadrm/plugins/clearkey/aidl/Service.cpp
@@ -1307,12 +1170,11 @@ int main(int /*argc*/, char* argv[]) {
 }
 ```
 
-The service registers itself as `android.hardware.drm.IDrmFactory/clearkey` in the
-binder service manager.
+该服务在 binder 服务管理器中注册为 `android.hardware.drm.IDrmFactory/clearkey`。
 
-### 42.5.4 DrmFactory -- Plugin Creation
+### 42.5.4 DrmFactory——插件创建
 
-The ClearKey `DrmFactory` validates the UUID and creates plugin instances:
+ClearKey `DrmFactory` 验证 UUID 并创建插件实例：
 
 ```cpp
 // Source: frameworks/av/drm/mediadrm/plugins/clearkey/aidl/DrmFactory.cpp
@@ -1331,7 +1193,7 @@ The ClearKey `DrmFactory` validates the UUID and creates plugin instances:
 }
 ```
 
-The factory also reports supported MIME types and security levels:
+工厂还报告支持的 MIME 类型和安全级别：
 
 ```cpp
 // Source: frameworks/av/drm/mediadrm/plugins/clearkey/aidl/DrmFactory.cpp
@@ -1353,15 +1215,13 @@ The factory also reports supported MIME types and security levels:
 }
 ```
 
-Note that ClearKey only supports `SW_SECURE_CRYPTO` -- it is a software-only plugin with
-no hardware security backing.
+注意，ClearKey 仅支持 `SW_SECURE_CRYPTO`——它是一个纯软件插件，没有硬件安全支撑。
 
-### 42.5.5 DrmPlugin -- Session and Key Management
+### 42.5.5 DrmPlugin——会话与密钥管理
 
-The ClearKey `DrmPlugin` (`frameworks/av/drm/mediadrm/plugins/clearkey/aidl/DrmPlugin.cpp`,
-approximately 1100 lines) implements the full `IDrmPlugin` interface. Key aspects:
+ClearKey `DrmPlugin`（`frameworks/av/drm/mediadrm/plugins/clearkey/aidl/DrmPlugin.cpp`，约1100行）实现了完整的 `IDrmPlugin` 接口。关键方面：
 
-**Initialization:**
+**初始化：**
 
 ```cpp
 // Source: frameworks/av/drm/mediadrm/plugins/clearkey/aidl/DrmPlugin.cpp
@@ -1380,7 +1240,7 @@ DrmPlugin::DrmPlugin(SessionLibrary* sessionLibrary)
 }
 ```
 
-**Properties initialization:**
+**属性初始化：**
 
 ```cpp
 // Source: frameworks/av/drm/mediadrm/plugins/clearkey/aidl/DrmPlugin.cpp
@@ -1394,9 +1254,9 @@ void DrmPlugin::initProperties() {
 }
 ```
 
-**Secure stop management:**
+**安全停止管理：**
 
-ClearKey implements secure stops as a test environment (not a secure implementation):
+ClearKey 将安全停止作为测试环境实现（并非安全实现）：
 
 ```cpp
 // Source: frameworks/av/drm/mediadrm/plugins/clearkey/aidl/DrmPlugin.cpp
@@ -1416,15 +1276,14 @@ void DrmPlugin::installSecureStop(
 }
 ```
 
-### 42.5.6 CryptoPlugin -- Decryption
+### 42.5.6 CryptoPlugin——解密
 
-The ClearKey `CryptoPlugin` (`frameworks/av/drm/mediadrm/plugins/clearkey/aidl/CryptoPlugin.cpp`)
-implements the actual decryption. It supports two modes:
+ClearKey `CryptoPlugin`（`frameworks/av/drm/mediadrm/plugins/clearkey/aidl/CryptoPlugin.cpp`）实现实际解密。它支持两种模式：
 
-1. **UNENCRYPTED** (`Mode::UNENCRYPTED`): Simply copies clear data bytes.
-2. **AES_CTR** (`Mode::AES_CTR`): Decrypts using AES-128-CTR mode.
+1. **UNENCRYPTED**（`Mode::UNENCRYPTED`）：简单复制明文数据字节。
+2. **AES_CTR**（`Mode::AES_CTR`）：使用 AES-128-CTR 模式解密。
 
-The decrypt method shows the complete flow:
+`decrypt` 方法展示了完整流程：
 
 ```cpp
 // Source: frameworks/av/drm/mediadrm/plugins/clearkey/aidl/CryptoPlugin.cpp
@@ -1467,14 +1326,11 @@ The decrypt method shows the complete flow:
 }
 ```
 
-Note the extensive overflow-protection checks using `__builtin_add_overflow`. Each check
-references a specific security advisory (e.g., `android_errorWriteLog(0x534e4554,
-"176496160")`), showing that these bounds checks were added in response to real
-vulnerabilities.
+注意大量使用 `__builtin_add_overflow` 进行的溢出保护检查。每个检查都引用特定的安全公告（例如 `android_errorWriteLog(0x534e4554, "176496160")`），表明这些边界检查是为了应对真实漏洞而添加的。
 
-### 42.5.7 AES-CTR Decryption Implementation
+### 42.5.7 AES-CTR 解密实现
 
-The actual AES-CTR decryption uses OpenSSL:
+实际 AES-CTR 解密使用 OpenSSL：
 
 ```cpp
 // Source: frameworks/av/drm/mediadrm/plugins/clearkey/common/AesCtrDecryptor.cpp
@@ -1524,13 +1380,11 @@ CdmResponseType AesCtrDecryptor::decrypt(
 }
 ```
 
-The implementation processes subsamples sequentially: clear data is memcpy'd while
-encrypted data is decrypted using `AES_ctr128_encrypt()` from OpenSSL. The IV counter
-state is maintained across subsamples for correct CTR mode operation.
+该实现按顺序处理子样本：明文数据通过 `memcpy` 复制，加密数据则使用 OpenSSL 的 `AES_ctr128_encrypt()` 进行解密。IV 计数器状态在子样本之间保持，以确保 CTR 模式的正确操作。
 
-### 42.5.8 JSON Web Key (JWK) Handling
+### 42.5.8 JSON Web 密钥（JWK）处理
 
-ClearKey uses JSON Web Keys for key delivery. The key response format is:
+ClearKey 使用 JSON Web 密钥进行密钥传递。密钥响应格式为：
 
 ```json
 {
@@ -1545,17 +1399,16 @@ ClearKey uses JSON Web Keys for key delivery. The key response format is:
 }
 ```
 
-The `JsonWebKey` parser (`frameworks/av/drm/mediadrm/plugins/clearkey/common/JsonWebKey.cpp`)
-extracts the key ID and key value from this JSON structure.
+`JsonWebKey` 解析器（`frameworks/av/drm/mediadrm/plugins/clearkey/common/JsonWebKey.cpp`）从该 JSON 结构中提取密钥 ID 和密钥值。
 
-For offline licenses, the `type` field is `"persistent-license"`:
+对于离线许可证，`type` 字段为 `"persistent-license"`：
 
 ```cpp
 // Source: frameworks/av/drm/mediadrm/plugins/clearkey/aidl/DrmPlugin.cpp
 const std::string kOfflineLicense("\"type\":\"persistent-license\"");
 ```
 
-### 42.5.9 Session Architecture
+### 42.5.9 会话架构
 
 ```mermaid
 classDiagram
@@ -1585,19 +1438,18 @@ classDiagram
     Session --> AesCtrDecryptor
 ```
 
-The `SessionLibrary` is a singleton that manages all open sessions. Each `Session` holds
-its own key map and delegates decryption to the `AesCtrDecryptor`.
+`SessionLibrary` 是一个单例，管理所有打开的会话。每个 `Session` 持有自己的密钥映射，并将解密委托给 `AesCtrDecryptor`。
 
-### 42.5.10 Building ClearKey
+### 42.5.10 构建 ClearKey
 
-ClearKey can be built as a persistent service or a lazy (on-demand) service:
+ClearKey 可以构建为持久服务或惰性（按需）服务：
 
 ```makefile
 # Source: frameworks/av/drm/mediadrm/plugins/clearkey/service.mk
 # Persistent service configuration
 ```
 
-The VINTF manifest declaration:
+VINTF 清单声明：
 
 ```xml
 <!-- Source: frameworks/av/drm/mediadrm/plugins/clearkey/aidl/
@@ -1610,39 +1462,33 @@ The VINTF manifest declaration:
 </manifest>
 ```
 
-### 42.5.11 ClearKey vs. Production DRM
+### 42.5.11 ClearKey 与生产级 DRM 对比
 
-The following table highlights what ClearKey implements vs. what a production DRM system
-like Widevine must provide:
+下表突出显示了 ClearKey 实现的功能与生产级 DRM 系统（如 Widevine）必须提供的功能之间的差异：
 
-| Feature | ClearKey | Widevine (L1) |
-|---------|----------|---------------|
-| Key transport | Clear JSON | Encrypted (device key) |
-| Key storage | In-memory | TEE secure storage |
-| Decryption | OpenSSL in normal world | OEMCrypto in TEE |
-| Secure buffers | Not supported | Required |
-| Security level | SW_SECURE_CRYPTO only | Up to HW_SECURE_ALL |
-| HDCP enforcement | None (HDCP_NONE) | Full (HDCP 2.2+) |
-| Provisioning | Not needed | Factory + online |
-| Output protection | None | HDCP + secure display path |
-| Offline licenses | Simulated (memory FS) | Persistent secure storage |
-| Secure stops | Test implementation | Cryptographically signed |
+| 特性 | ClearKey | Widevine (L1) |
+|------|----------|---------------|
+| 密钥传输 | 明文 JSON | 加密（设备密钥） |
+| 密钥存储 | 内存中 | TEE 安全存储 |
+| 解密 | 正常世界的 OpenSSL | TEE 中的 OEMCrypto |
+| 安全缓冲区 | 不支持 | 需要 |
+| 安全级别 | 仅 SW_SECURE_CRYPTO | 最高至 HW_SECURE_ALL |
+| HDCP 执行 | 无（HDCP_NONE） | 完整（HDCP 2.2+） |
+| 预配 | 不需要 | 工厂 + 在线 |
+| 输出保护 | 无 | HDCP + 安全显示路径 |
+| 离线许可证 | 模拟（内存文件系统） | 持久安全存储 |
+| 安全停止 | 测试实现 | 加密签名 |
 
 ---
+## 42.6 安全编解码路径（Secure Codec Path）
 
-## 42.6 Secure Codec Path
+### 42.6.1 内容保护问题（The Content Protection Problem）
 
-### 42.6.1 The Content Protection Problem
+当受 DRM 保护的内容被解密用于播放时，解密后的帧不得被应用程序代码或设备上运行的其他软件访问。如果应用程序能够读取原始的已解码帧，则可能记录并重新分发内容，从而违背 DRM 的初衷。安全编解码路径确保解密后的内容在从解密到显示的整个过程中都流经硬件保护的内存。
 
-When DRM-protected content is decrypted for playback, the decrypted frames must not be
-accessible to application code or other software running on the device. If an application
-could read the raw decoded frames, it could record and redistribute the content, defeating
-the purpose of DRM. The secure codec path ensures that decrypted content flows through
-hardware-protected memory from decryption to display.
+### 42.6.2 加密缓冲区流程（Encrypted Buffer Flow）
 
-### 42.6.2 Encrypted Buffer Flow
-
-The path from encrypted media to screen involves several transitions:
+从加密媒体到屏幕的路径涉及多个转换阶段：
 
 ```mermaid
 graph LR
@@ -1675,10 +1521,9 @@ graph LR
     E --> F --> G --> H
 ```
 
-### 42.6.3 CryptoInfo and queueSecureInputBuffer
+### 42.6.3 CryptoInfo 与 queueSecureInputBuffer
 
-When an application queues an encrypted buffer to `MediaCodec`, it provides a
-`CryptoInfo` object describing the encryption:
+当应用程序将一个加密缓冲区入队到 `MediaCodec` 时，需要提供一个描述加密信息的 `CryptoInfo` 对象：
 
 ```java
 MediaCodec.CryptoInfo cryptoInfo = new MediaCodec.CryptoInfo();
@@ -1701,10 +1546,9 @@ codec.queueSecureInputBuffer(bufferIndex, 0, cryptoInfo,
         presentationTimeUs, 0);
 ```
 
-### 42.6.4 Subsample Structure
+### 42.6.4 子样本结构（Subsample Structure）
 
-The Common Encryption (CENC) standard defines a subsample structure where each media
-sample consists of alternating clear and encrypted regions:
+公共加密标准（Common Encryption, CENC）定义了一种子样本结构，其中每个媒体样本由交替的明文区域和加密区域组成：
 
 ```mermaid
 graph LR
@@ -1714,7 +1558,7 @@ graph LR
     end
 ```
 
-This is represented in the HAL as an array of `SubSample`:
+在硬件抽象层（HAL）中，这一结构由 `SubSample` 数组表示：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/SubSample.aidl
@@ -1724,12 +1568,11 @@ parcelable SubSample {
 }
 ```
 
-The clear portions (typically NAL unit headers in H.264/H.265) remain unencrypted so
-the codec can parse the stream structure without decryption.
+明文部分（通常为 H.264/H.265 的 NAL 单元头部）保持未加密状态，以便编解码器无需解密即可解析流结构。
 
-### 42.6.5 Pattern Encryption (CENC Pattern Mode)
+### 42.6.5 模式加密（Pattern Encryption，CENC 模式模式）
 
-Modern CENC defines a pattern mode where encryption alternates in fixed-size blocks:
+现代 CENC 定义了一种模式模式，加密过程在固定大小的块上交替进行：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/Pattern.aidl
@@ -1739,15 +1582,11 @@ parcelable Pattern {
 }
 ```
 
-For example, a pattern of `{1, 9}` means encrypt one 16-byte block then skip nine,
-repeating across the entire encrypted portion. This reduces computational overhead while
-still protecting the content visually (since even partial encryption of video frames
-makes them unwatchable).
+例如，模式 `{1, 9}` 表示加密一个 16 字节块，然后跳过九个块，在加密部分中重复进行。这降低了计算开销，同时仍能在视觉上保护内容（因为即使是视频帧的部分加密也足以使其不可观看）。
 
-### 42.6.6 Shared Buffer Architecture
+### 42.6.6 共享缓冲区架构（Shared Buffer Architecture）
 
-The `ICryptoPlugin` uses shared memory to pass encrypted data from the framework to the
-HAL plugin for decryption:
+`ICryptoPlugin` 使用共享内存将加密数据从框架传递到 HAL 插件进行解密：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/SharedBuffer.aidl
@@ -1758,15 +1597,14 @@ parcelable SharedBuffer {
 }
 ```
 
-The `setSharedBufferBase()` method establishes the memory mapping:
+`setSharedBufferBase()` 方法用于建立内存映射：
 
 ```
 // From ICryptoPlugin.aidl
 void setSharedBufferBase(in SharedBuffer base);
 ```
 
-There can be multiple shared buffers per crypto plugin, distinguished by `bufferId`. The
-`CryptoHalAidl` layer validates buffer bounds to prevent out-of-bounds access:
+每个加密插件可以有多个共享缓冲区，通过 `bufferId` 进行区分。`CryptoHalAidl` 层会对缓冲区边界进行校验，以防止越界访问：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/CryptoHalAidl.cpp
@@ -1786,9 +1624,9 @@ status_t CryptoHalAidl::checkSharedBuffer(
 }
 ```
 
-### 42.6.7 Destination Buffer Types
+### 42.6.7 目标缓冲区类型（Destination Buffer Types）
 
-The decrypt output can go to two types of destinations:
+解密的输出可以发往两种类型的目标：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/DestinationBuffer.aidl
@@ -1798,14 +1636,11 @@ union DestinationBuffer {
 }
 ```
 
-For L1 (secure) playback, the destination is a `secureMemory` handle. The CPU cannot read
-this memory; only the secure video decoder hardware can access it. For L3 (non-secure)
-playback, the destination is `nonsecureMemory`.
+对于 L1（安全）播放，目标是一个 `secureMemory` 句柄。CPU 无法读取该内存，只有安全视频解码器硬件可以访问。对于 L3（非安全）播放，目标为 `nonsecureMemory`。
 
-### 42.6.8 Secure Decoder Selection
+### 42.6.8 安全解码器选择（Secure Decoder Selection）
 
-The framework determines whether to use a secure decoder by querying both the DRM plugin
-and the crypto plugin:
+框架通过同时查询 DRM 插件和加密插件来确定是否使用安全解码器：
 
 ```mermaid
 graph TB
@@ -1820,47 +1655,31 @@ graph TB
     E -->|no| F[Use normal codec]
 ```
 
-### 42.6.9 Resolution Notification
+### 42.6.9 分辨率通知（Resolution Notification）
 
-The `ICryptoPlugin::notifyResolution()` method informs the plugin of the current display
-resolution:
+`ICryptoPlugin::notifyResolution()` 方法用于通知插件当前的显示分辨率：
 
 ```
 void notifyResolution(in int width, in int height);
 ```
 
-This enables the plugin to enforce resolution-based policies. For example, a license might
-allow 4K playback only at L1 security but restrict L3 to 480p. The plugin can check the
-resolution against the license policy and return
-`ERROR_DRM_INSUFFICIENT_OUTPUT_PROTECTION` or `ERROR_DRM_INSUFFICIENT_SECURITY` if the
-policy is violated.
+这使插件能够执行基于分辨率的策略。例如，许可证可能允许在 L1 安全级别下播放 4K，但将 L3 限制为 480p。插件可以根据许可证策略检查分辨率，并在违反策略时返回 `ERROR_DRM_INSUFFICIENT_OUTPUT_PROTECTION` 或 `ERROR_DRM_INSUFFICIENT_SECURITY`。
 
-### 42.6.10 Key Handle Optimization
+### 42.6.10 密钥句柄优化（Key Handle Optimization）
 
-The V2 DRM HAL adds `getKeyHandle()` to `ICryptoPlugin` for combined decrypt-and-decode
-hardware paths:
+V2 DRM HAL 为 `ICryptoPlugin` 增加了 `getKeyHandle()` 方法，用于支持解密与解码一体化的硬件路径：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/ICryptoPlugin.aidl
 KeyHandleResult getKeyHandle(in byte[] keyId, in Mode mode);
 ```
 
-This resolves a key ID into an opaque handle (`KeyHandleResult.keyHandle`) that a fused
-secure decrypt-decode component can consume directly, instead of routing each sample through
-`decrypt()`. The handle can reference a pre-loaded key inside the TEE, avoiding repeated
-key-ID-to-key-material resolution. Because this method only exists from V2 of the AIDL HAL,
-the framework version-gates the call; Section 42.8 traces that gating and the full Android 17
-plumbing.
+该方法将一个密钥 ID 解析为不透明句柄（`KeyHandleResult.keyHandle`），该句柄可由融合了安全解密与解码的组件直接消费，而无需通过 `decrypt()` 路由每个样本。该句柄可以引用 TEE 内预加载的密钥，从而避免重复的密钥 ID 到密钥材料的解析。由于此方法仅存在于 AIDL HAL 的 V2 版本中，框架会进行版本门控；第 42.8 节将追踪该门控机制以及完整的 Android 17 管道实现。
+## 42.7 DRM 指标与日志记录
 
----
+### 42.7.1 指标架构
 
-## 42.7 DRM Metrics and Logging
-
-### 42.7.1 Metrics Architecture
-
-Android's DRM framework includes a comprehensive metrics system that tracks the
-performance and reliability of DRM operations without exposing any sensitive content or
-key material.
+Android 的 DRM 框架包含一套全面的指标系统，用于追踪 DRM 操作的性能和可靠性，而不会暴露任何敏感内容或密钥材料。
 
 ```mermaid
 graph TB
@@ -1895,10 +1714,9 @@ graph TB
     MM --> DS
 ```
 
-### 42.7.2 Framework Metrics Collection
+### 42.7.2 框架指标收集
 
-The `MediaDrmMetrics` class (`frameworks/av/drm/libmediadrm/DrmMetrics.cpp`) collects
-operational metrics at the framework level using counter and distribution metric types:
+`MediaDrmMetrics` 类（位于 `frameworks/av/drm/libmediadrm/DrmMetrics.cpp`）使用计数器和分布指标类型在框架层收集操作指标：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/DrmMetrics.cpp
@@ -1920,23 +1738,23 @@ MediaDrmMetrics::MediaDrmMetrics()
 }
 ```
 
-The metrics tracked include:
+跟踪的指标包括：
 
-| Metric | Type | Description |
+| 指标（Metric） | 类型（Type） | 描述（Description） |
 |--------|------|-------------|
-| `open_session` | Counter | Session open attempts, by status |
-| `close_session` | Counter | Session close attempts, by status |
-| `get_key_request` | Distribution | Key request latency (microseconds) |
-| `provide_key_response` | Distribution | Key response processing time |
-| `get_provision_request` | Counter | Provisioning request count |
-| `provide_provision_response` | Counter | Provisioning response count |
-| `key_status_change` | Counter | Key status events, by type |
-| `event` | Counter | DRM events, by type |
-| `get_device_unique_id` | Counter | Device ID requests |
+| `open_session` | 计数器（Counter） | 按状态统计的会话打开尝试次数 |
+| `close_session` | 计数器（Counter） | 按状态统计的会话关闭尝试次数 |
+| `get_key_request` | 分布（Distribution） | 密钥请求延迟（微秒） |
+| `provide_key_response` | 分布（Distribution） | 密钥响应处理时间 |
+| `get_provision_request` | 计数器（Counter） | 预置请求次数 |
+| `provide_provision_response` | 计数器（Counter） | 预置响应次数 |
+| `key_status_change` | 计数器（Counter） | 按类型统计的密钥状态事件 |
+| `event` | 计数器（Counter） | 按类型统计的 DRM 事件 |
+| `get_device_unique_id` | 计数器（Counter） | 设备 ID 请求次数 |
 
-### 42.7.3 Session Lifespan Tracking
+### 42.7.3 会话生命周期跟踪
 
-The framework tracks the start and end times of each session:
+框架会跟踪每个会话的开始和结束时间：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/DrmMetrics.cpp
@@ -1964,9 +1782,9 @@ void MediaDrmMetrics::SetSessionEnd(
 }
 ```
 
-### 42.7.4 Metrics Serialization
+### 42.7.4 指标序列化
 
-Metrics are serialized using Protocol Buffers for efficient storage and transmission:
+指标使用 Protocol Buffers 进行序列化，以实现高效的存储和传输：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/DrmMetrics.cpp
@@ -2008,11 +1826,9 @@ status_t MediaDrmMetrics::GetSerializedMetrics(
 }
 ```
 
-### 42.7.5 DrmMetricsLogger -- MediaMetrics Integration
+### 42.7.5 DrmMetricsLogger —— MediaMetrics 集成
 
-The `DrmMetricsLogger` class (`frameworks/av/drm/libmediadrm/DrmMetricsLogger.cpp`) is a
-wrapper around `DrmHal` that intercepts every API call, captures timing and result codes,
-and reports them to the `MediaMetrics` service:
+`DrmMetricsLogger` 类（位于 `frameworks/av/drm/libmediadrm/DrmMetricsLogger.cpp`）是 `DrmHal` 的一个包装器，它会拦截每个 API 调用，捕获执行时间和结果码，并将它们上报给 `MediaMetrics` 服务：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/DrmMetricsLogger.cpp
@@ -2023,7 +1839,7 @@ DrmMetricsLogger::DrmMetricsLogger(IDrmFrontend frontend)
       mFrontend(frontend) {}
 ```
 
-The logger converts DRM error codes to enumerated values for consistent reporting:
+该记录器将 DRM 错误码转换为枚举值，以实现一致的报告：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/DrmMetricsLogger.cpp
@@ -2041,13 +1857,11 @@ int MediaErrorToEnum(status_t err) {
 }
 ```
 
-### 42.7.6 DrmMetricsConsumer -- PersistableBundle Export
+### 42.7.6 DrmMetricsConsumer —— PersistableBundle 导出
 
-The `DrmMetricsConsumer` class (`frameworks/av/drm/libmediadrm/DrmMetricsConsumer.cpp`)
-converts metrics into `PersistableBundle` objects that are returned to applications through
-`MediaDrm.getMetrics()`.
+`DrmMetricsConsumer` 类（位于 `frameworks/av/drm/libmediadrm/DrmMetricsConsumer.cpp`）将指标转换为 `PersistableBundle` 对象，这些对象通过 `MediaDrm.getMetrics()` 返回给应用。
 
-Metrics are organized into success and error counts:
+指标被组织成成功次数和错误次数：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/DrmMetricsConsumer.cpp
@@ -2077,9 +1891,9 @@ void ExportCounterMetric(const CounterMetric<T> &counter,
 }
 ```
 
-### 42.7.7 Plugin-Level Metrics
+### 42.7.7 插件级指标
 
-The HAL provides plugin-specific metrics through the `getMetrics()` method:
+HAL 通过 `getMetrics()` 方法提供特定于插件的指标：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/DrmMetricGroup.aidl
@@ -2088,8 +1902,7 @@ parcelable DrmMetricGroup {
 }
 ```
 
-Each `DrmMetric` consists of a name, a set of attributes (dimensions), and a set of
-values (measurements):
+每个 `DrmMetric` 包含一个名称、一组属性（维度）和一组值（测量结果）：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/DrmMetric.aidl
@@ -2100,7 +1913,7 @@ parcelable DrmMetric {
 }
 ```
 
-The AIDL documentation provides a concrete example:
+AIDL 文档提供了具体示例：
 
 ```
 DrmMetricGroup {
@@ -2125,9 +1938,9 @@ DrmMetricGroup {
 }
 ```
 
-### 42.7.8 Log Messages
+### 42.7.8 日志消息
 
-Both `IDrmPlugin` and `ICryptoPlugin` support `getLogMessages()`:
+`IDrmPlugin` 和 `ICryptoPlugin` 都支持 `getLogMessages()`：
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/LogMessage.aidl
@@ -2138,14 +1951,11 @@ parcelable LogMessage {
 }
 ```
 
-These log messages are designed for debugging DRM issues without exposing sensitive
-information. They are accessible to applications through `MediaDrm.getLogMessages()` and
-can be included in bug reports.
+这些日志消息旨在用于调试 DRM 问题，同时不会暴露敏感信息。应用可通过 `MediaDrm.getLogMessages()` 访问它们，并且可以包含在错误报告中。
 
-### 42.7.9 Error Codes for Applications
+### 42.7.9 应用错误码
 
-The Java `MediaDrm.ErrorCodes` class provides applications with structured error
-information:
+Java 的 `MediaDrm.ErrorCodes` 类为应用提供结构化的错误信息：
 
 ```java
 // Source: frameworks/base/media/java/android/media/MediaDrm.java
@@ -2173,9 +1983,7 @@ public final static class ErrorCodes {
 }
 ```
 
-Each error code includes recovery guidance in its Javadoc. The `MediaDrmStateException`
-also carries vendor-specific error codes accessible through the `MediaDrmThrowable`
-interface:
+每个错误码在其 Javadoc 中都包含恢复指导。`MediaDrmStateException` 还携带供应商特定的错误码，可通过 `MediaDrmThrowable` 接口访问：
 
 ```java
 // Source: frameworks/base/media/java/android/media/MediaDrm.java
@@ -2185,20 +1993,13 @@ public int getErrorContext();   // Additional error context
 ```
 
 ---
+## 42.8 Android 17 中的 DRM HAL 变更
 
-## 42.8 DRM HAL Changes in Android 17
+Android 17 并未改变上述 DRM 堆栈的结构。Java API、`libmediadrm`、双重 AIDL+HIDL 路由、ClearKey 以及安全编解码器路径均保持原样。变化的是 AIDL DRM HAL 合约：`android.hardware.drm` 接口现已在版本 2 处冻结，并且 V2 相对于 V1 的变更已贯穿整个框架。本节将精准确定 V2 的具体内容、框架在运行时如何发现该版本，以及它对安全解码路径的重要性。
 
-Android 17 does not change the shape of the DRM stack described above. The Java API,
-`libmediadrm`, the dual AIDL+HIDL routing, ClearKey, and the secure codec path all carry
-forward. What changed is the AIDL DRM HAL contract: the `android.hardware.drm` interface is
-now frozen at version 2, and the V2 delta over V1 is wired all the way through the framework.
-This section pins down exactly what is in V2, how the framework discovers it at runtime, and
-why it matters for the secure decode path.
+### 42.8.1 AIDL DRM HAL 在 V2 冻结
 
-### 42.8.1 The AIDL DRM HAL Is Frozen at V2
-
-The DRM HAL interface bundle declares its versions in its build file. In Android 17 the
-interface is frozen and the highest declared version is 2:
+DRM HAL 接口包在其构建文件中声明了版本。在 Android 17 中，该接口已冻结，声明的最高版本为 2：
 
 ```
 // Source: hardware/interfaces/drm/aidl/Android.bp
@@ -2213,10 +2014,7 @@ aidl_interface {
 }
 ```
 
-A matching `aidl_api/android.hardware.drm/2/` snapshot directory holds the frozen V2 ABI.
-`frozen: true` means the AIDL toolchain rejects any unversioned change to the interface; a
-new method or field would have to land as a future V3. The convenience default in the same
-build file pins the NDK link target to V2:
+匹配的 `aidl_api/android.hardware.drm/2/` 快照目录保存了冻结后的 V2 ABI。`frozen: true` 意味着 AIDL 工具链会拒绝任何未版本化的接口变更；新方法或字段必须作为未来的 V3 引入。同一构建文件中的便利默认值将 NDK 链接目标固定为 V2：
 
 ```
 // Source: hardware/interfaces/drm/aidl/Android.bp
@@ -2226,10 +2024,9 @@ cc_defaults {
 }
 ```
 
-### 42.8.2 What V2 Adds Over V1
+### 42.8.2 V2 相对于 V1 的新增内容
 
-Comparing the two frozen snapshots shows the V2 delta is small and surgical. It is confined
-to `ICryptoPlugin`: a single new method, plus one new parcelable that the method returns.
+对比两个冻结快照可以看出，V2 的变更很小且精准，仅限于 `ICryptoPlugin`：一个单一的新方法，以及该方法返回的一个新的可打包类型。
 
 ```
 // Source: hardware/interfaces/drm/aidl/android/hardware/drm/ICryptoPlugin.aidl
@@ -2247,26 +2044,13 @@ parcelable KeyHandleResult {
 }
 ```
 
-The V1 `aidl_api` snapshot of `ICryptoPlugin` has the original six methods (`decrypt`,
-`getLogMessages`, `notifyResolution`, `requiresSecureDecoderComponent`,
-`setMediaDrmSession`, `setSharedBufferBase`). V2 adds `getKeyHandle()` as a seventh, and the
-`KeyHandleResult.aidl` file only exists from version 2 onward (its header carries a 2025
-copyright). No other interface (`IDrmFactory`, `IDrmPlugin`, `IDrmPluginListener`) changed
-between V1 and V2.
+V1 的 `aidl_api` 快照中 `ICryptoPlugin` 有六个原始方法（`decrypt`、`getLogMessages`、`notifyResolution`、`requiresSecureDecoderComponent`、`setMediaDrmSession`、`setSharedBufferBase`）。V2 新增了 `getKeyHandle()` 作为第七个方法，并且 `KeyHandleResult.aidl` 文件只存在于版本 2 及更高版本中（其头部带有 2025 年版权）。没有其他接口（`IDrmFactory`、`IDrmPlugin`、`IDrmPluginListener`）在 V1 和 V2 之间发生变化。
 
-The purpose of `getKeyHandle()` is the combined decrypt-and-decode hardware path. Its
-contract notes that the returned handle "is used by components that perform decryption and
-decoding in the same step." Instead of calling `decrypt()` for every sample and handing the
-decrypted bytes to a separate decoder, a fused secure component can resolve the key once into
-an opaque handle and then drive a single hardware operation that both decrypts and decodes,
-keeping the content in protected memory throughout.
+`getKeyHandle()` 的目的是用于组合的解密与解码硬件路径。其合约指出，返回的句柄“由在同一步骤中执行解密和解码的组件使用”。无需为每个样本调用 `decrypt()` 并将解密后的字节传递给独立解码器，融合的安全组件可以将密钥解析为一个不透明句柄，然后驱动一个同时进行解密和解码的单一硬件操作，从而在整个过程中将内容保留在受保护内存中。
 
-### 42.8.3 Runtime Version Gating in the Framework
+### 42.8.3 框架中的运行时版本门控
 
-Because V2 is a strict superset of V1, the framework must not blindly call `getKeyHandle()`
-against an older plugin. Android 17 adds the method to the full `libmediadrm` crypto stack
-and gates it on the negotiated interface version. The unified `CryptoHal` router forwards to
-the AIDL backend when it is active, otherwise to HIDL:
+由于 V2 是 V1 的严格超集，框架不能盲目地对旧版插件调用 `getKeyHandle()`。Android 17 将该方法添加到完整的 `libmediadrm` 加密堆栈中，并根据协商的接口版本进行门控。统一的 `CryptoHal` 路由器在 AIDL 后端激活时转发到该后端，否则转发到 HIDL：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/CryptoHal.cpp
@@ -2282,9 +2066,7 @@ DrmStatus CryptoHal::getKeyHandle(const uint8_t key[16], CryptoPlugin::Mode mode
 }
 ```
 
-The AIDL backend queries the plugin's reported interface version and refuses the call if the
-plugin only implements V1, returning `ERROR_UNSUPPORTED` rather than crossing a Binder call
-the plugin cannot satisfy:
+AIDL 后端查询插件报告的接口版本，如果插件仅实现 V1，则拒绝该调用，返回 `ERROR_UNSUPPORTED`，而不是跨越插件无法满足的 Binder 调用：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/CryptoHalAidl.cpp
@@ -2294,11 +2076,7 @@ if (mPlugin->getInterfaceVersion(&version).isOk() && version < 2) {
 }
 ```
 
-Before reaching the plugin, `CryptoHalAidl::getKeyHandle()` runs the same subsample and
-buffer-bounds validation as `decrypt()` does, using `__builtin_add_overflow` to reject
-integer-overflowing subsample sizes and to confirm the sample fits inside the source buffer.
-It then forwards a 16-byte key ID and the cipher mode to the plugin and copies out the opaque
-handle:
+在到达插件之前，`CryptoHalAidl::getKeyHandle()` 会执行与 `decrypt()` 相同的子样本和缓冲区边界验证，使用 `__builtin_add_overflow` 来拒绝可能整数溢出的子样本大小，并确认样本适合源缓冲区。然后它将 16 字节的密钥 ID 和密码模式转发给插件，并复制出不透明句柄：
 
 ```cpp
 // Source: frameworks/av/drm/libmediadrm/CryptoHalAidl.cpp
@@ -2309,11 +2087,9 @@ if (err != OK) { /* log and return */ }
 keyHandle = toVector(result.keyHandle);
 ```
 
-### 42.8.4 Caller and ClearKey Behavior
+### 42.8.4 调用方与 ClearKey 行为
 
-The handle path is driven from the codec buffer channel. `CCodecBufferChannel` calls
-`mCrypto->getKeyHandle()` in its encrypted-buffer attach path, falling back to the normal
-`decrypt()` flow when the HAL does not provide a handle:
+句柄路径由编解码器缓冲区通道驱动。`CCodecBufferChannel` 在其加密缓冲区附加路径中调用 `mCrypto->getKeyHandle()`，当 HAL 未提供句柄时，回退到正常的 `decrypt()` 流程：
 
 ```
 // Source: frameworks/av/media/codec2/sfplugin/CCodecBufferChannel.cpp
@@ -2339,8 +2115,7 @@ sequenceDiagram
     end
 ```
 
-The AOSP reference ClearKey plugin does implement the V2 method, but since it is a
-software-only plugin with no fused secure decode-decrypt block, it simply declines:
+AOSP 参考 ClearKey 插件确实实现了 V2 方法，但由于它是一个纯软件插件，没有融合的安全解码-解密模块，因此它只是拒绝：
 
 ```cpp
 // Source: frameworks/av/drm/mediadrm/plugins/clearkey/aidl/CryptoPlugin.cpp
@@ -2351,20 +2126,12 @@ software-only plugin with no fused secure decode-decrypt block, it simply declin
 }
 ```
 
-So even on a device whose HAL advertises V2, a scheme without a hardware key-handle path
-(ClearKey, or any L3-only plugin) returns `ERROR_DRM_CANNOT_HANDLE`, and the codec channel
-transparently uses the per-sample `decrypt()` path. The key-handle fast path is an
-opportunistic optimization for hardware-backed schemes (Widevine L1), not a new requirement
-for every plugin.
+因此，即使设备上的 HAL 宣传支持 V2，没有硬件密钥句柄路径的方案（ClearKey，或任何仅 L3 的插件）也会返回 `ERROR_DRM_CANNOT_HANDLE`，编解码器通道将透明地使用每个样本的 `decrypt()` 路径。密钥句柄快速路径是针对硬件支持方案（如 Widevine L1）的机会性优化，而非对所有插件的新要求。
+## 42.9 动手实践：数字版权管理（DRM）实验练习
 
----
+### 42.9.1 练习1：查询支持的DRM方案
 
-## 42.9 Try It: DRM Experimentation Exercises
-
-### 42.9.1 Exercise 1: Query Supported DRM Schemes
-
-Write a simple Android application that queries which DRM schemes are available on the
-device:
+编写一个简单的 Android 应用程序，查询设备上可用的 DRM 方案：
 
 ```java
 import android.media.MediaDrm;
@@ -2406,15 +2173,15 @@ public class DrmSchemeQuery {
 }
 ```
 
-**What to observe:**
+**观察要点：**
 
-- Most Android devices will report Widevine and ClearKey as supported.
-- The security level check reveals whether the device has L1 (hardware TEE) support.
-- `getSupportedCryptoSchemes()` returns all registered HAL factory UUIDs.
+- 大多数 Android 设备会报告支持 Widevine 和 ClearKey。
+- 安全级别检查可揭示设备是否具有 L1（硬件 TEE）支持。
+- `getSupportedCryptoSchemes()` 返回所有已注册的 HAL 工厂 UUID。
 
-### 42.9.2 Exercise 2: ClearKey Playback with ExoPlayer
+### 42.9.2 练习2：使用 ExoPlayer 播放 ClearKey 加密内容
 
-Use ExoPlayer (now part of AndroidX Media3) to play ClearKey-encrypted DASH content:
+使用 ExoPlayer（现为 AndroidX Media3 的一部分）播放 ClearKey 加密的 DASH 内容：
 
 ```java
 import androidx.media3.exoplayer.ExoPlayer;
@@ -2464,9 +2231,9 @@ public class ClearKeyPlayback {
 }
 ```
 
-### 42.9.3 Exercise 3: Inspect DRM Properties
+### 42.9.3 练习3：检查 DRM 属性
 
-Open a DRM session and query plugin properties:
+打开一个 DRM 会话并查询插件属性：
 
 ```java
 import android.media.MediaDrm;
@@ -2518,9 +2285,9 @@ public class DrmPropertyInspector {
 }
 ```
 
-### 42.9.4 Exercise 4: Examine HAL Interfaces with dumpsys
+### 42.9.4 练习4：使用 dumpsys 查看 HAL 接口
 
-Use `adb shell` to inspect the running DRM HAL:
+使用 `adb shell` 检查正在运行的 DRM HAL：
 
 ```bash
 # List registered DRM HAL services
@@ -2539,9 +2306,9 @@ adb shell lshal | grep drm
 adb shell cmd drm_manager list
 ```
 
-### 42.9.5 Exercise 5: Trace DRM Operations
+### 42.9.5 练习5：跟踪 DRM 操作
 
-Use `atrace` and `systrace` to observe DRM operations during playback:
+使用 `atrace` 和 `systrace` 在播放期间观察 DRM 操作：
 
 ```bash
 # Enable DRM-related trace tags
@@ -2556,9 +2323,9 @@ adb logcat -s DrmHal:V DrmHalAidl:V CryptoHalAidl:V \
     DrmSessionManager:V DrmMetricsLogger:V
 ```
 
-### 42.9.6 Exercise 6: Build ClearKey from Source
+### 42.9.6 练习6：从源代码构建 ClearKey
 
-Build the ClearKey HAL plugin from the AOSP source:
+从 AOSP 源代码构建 ClearKey HAL 插件：
 
 ```bash
 # Navigate to the AOSP source tree
@@ -2579,9 +2346,9 @@ adb shell /data/nativetest64/VtsHalDrmTargetTest/VtsHalDrmTargetTest \
     --hal_service_instance=android.hardware.drm.IDrmFactory/clearkey
 ```
 
-### 42.9.7 Exercise 7: Monitor DRM Session Lifecycle
+### 42.9.7 练习7：监控 DRM 会话生命周期
 
-Write a listener-based monitor that tracks all DRM events:
+编写一个基于监听器的监控器，跟踪所有 DRM 事件：
 
 ```java
 import android.media.MediaDrm;
@@ -2643,9 +2410,9 @@ public class DrmSessionMonitor {
 }
 ```
 
-### 42.9.8 Exercise 8: Inspect ClearKey Source Code
+### 42.9.8 练习8：检查 ClearKey 源代码
 
-Trace the complete ClearKey key-request/response flow through the source:
+跟踪 ClearKey 从密钥请求到响应的完整流程，贯穿源代码：
 
 ```bash
 # Step 1: Start at the factory
@@ -2681,40 +2448,29 @@ Trace the complete ClearKey key-request/response flow through the source:
 ```
 
 ---
+## 总结
 
-## Summary
+Android 的 DRM 架构是一个多层系统，旨在满足内容保护、设备多样性和应用简洁性之间的冲突需求。
 
-Android's DRM architecture is a multi-layered system designed to satisfy the conflicting
-demands of content protection, device diversity, and application simplicity.
+**关键架构决策：**
 
-**Key architectural decisions:**
+1. **基于 UUID 的抽象**：应用程序通过与方案无关的 API 与 DRM 交互。UUID 机制允许多个 DRM 系统在同一设备上共存。
 
-1. **UUID-based abstraction**: Applications interact with DRM through scheme-agnostic APIs.
-   The UUID mechanism allows multiple DRM systems to coexist on a single device.
+2. **HAL 隔离**：加密实现在独立进程（可能位于 TEE 中）中运行，与应用程序代码隔离。AIDL HAL 提供了框架与供应商插件之间稳定的、有版本约定的契约。
 
-2. **HAL isolation**: The cryptographic implementation runs in a separate process (and
-   potentially in a TEE), isolated from application code. The AIDL HAL provides a stable,
-   versioned contract between the framework and vendor plugins.
+3. **双后端兼容性**：`DrmHal` / `CryptoHal` 路由层同时支持 AIDL 和 HIDL 后端，支持从 HIDL 到 AIDL 的逐步迁移，而不会破坏现有的供应商实现。
 
-3. **Dual-backend compatibility**: The `DrmHal` / `CryptoHal` routing layer supports both
-   AIDL and HIDL backends, enabling gradual migration from HIDL to AIDL without breaking
-   existing vendor implementations.
+4. **安全缓冲区管道**：对于 L1 安全级别，解密后的内容永远不会触及 CPU 可访问的内存。从解密到解码再到显示的整个路径都在硬件保护的内存中运行。
 
-4. **Secure buffer pipeline**: For L1 security, decrypted content never touches
-   CPU-accessible memory. The entire path from decryption through decoding to display
-   runs in hardware-protected memory.
+5. **全面的指标**：三层指标系统（框架计数器、插件指标、日志消息）提供了诊断可见性，同时不会损害内容安全。
 
-5. **Comprehensive metrics**: The three-tier metrics system (framework counters,
-   plugin metrics, log messages) provides diagnostic visibility without compromising
-   content security.
+**供进一步探索的关键源文件：**
 
-**Key source files for further exploration:**
-
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
 | MediaDrm Java API | `frameworks/base/media/java/android/media/MediaDrm.java` |
 | MediaCrypto Java API | `frameworks/base/media/java/android/media/MediaCrypto.java` |
-| DrmHal (unified) | `frameworks/av/drm/libmediadrm/DrmHal.cpp` |
+| DrmHal (统一) | `frameworks/av/drm/libmediadrm/DrmHal.cpp` |
 | DrmHalAidl | `frameworks/av/drm/libmediadrm/DrmHalAidl.cpp` |
 | CryptoHalAidl | `frameworks/av/drm/libmediadrm/CryptoHalAidl.cpp` |
 | DrmSessionManager | `frameworks/av/drm/libmediadrm/DrmSessionManager.cpp` |
@@ -2730,4 +2486,4 @@ demands of content protection, device diversity, and application simplicity.
 | ClearKey CryptoPlugin | `frameworks/av/drm/mediadrm/plugins/clearkey/aidl/CryptoPlugin.cpp` |
 | ClearKey AES-CTR | `frameworks/av/drm/mediadrm/plugins/clearkey/common/AesCtrDecryptor.cpp` |
 | ClearKey UUID | `frameworks/av/drm/mediadrm/plugins/clearkey/common/ClearKeyUUID.cpp` |
-| VTS Tests | `hardware/interfaces/drm/aidl/vts/drm_hal_test.cpp` |
+| VTS 测试 | `hardware/interfaces/drm/aidl/vts/drm_hal_test.cpp` |

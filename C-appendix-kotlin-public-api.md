@@ -1,108 +1,44 @@
-# Appendix C: Why AOSP Doesn't Adopt Kotlin for Public Framework APIs
+# 附录 C：为什么 AOSP 不在公共框架 API 中采用 Kotlin
 
-A reader new to AOSP quickly notices an asymmetry. Kotlin is everywhere in the
-upper layers of the tree — SystemUI, Settings, Launcher3, parts of CTS — yet the
-public framework APIs that apps compile against are still defined in Java. This
-appendix lays out the constraints that produce that asymmetry. It is not
-advocacy and does not predict when, or whether, the situation will change. It
-collects the engineering facts: where Kotlin is allowed, where it is not, the
-binary contract that gates the difference, and the toolchain that enforces that
-contract. After reading it you should be able to look at any class in
-`frameworks/base/` and predict whether Kotlin source there is risk-free or
-whether it would break something. The rule the appendix builds toward is
-straightforward: trace the class outward to its nearest API boundary. If the
-boundary is a `current.txt` member, an `@SystemApi`, a module-library export, or
-anything else apps or vendor code links against, the freeze applies and Kotlin
-source there imports kotlinc-emission risk. If the boundary is intra-process and
-recompiles in lock-step with the framework — a `LocalServices` interface, a
-binder server stub, a SystemUI internal — Kotlin is safe. The precise definition
-of "public API" used throughout the appendix is in the section titled "The
-Public API Contract".
+AOSP 的新读者很快会注意到一个不对称现象：Kotlin 在系统树的上层随处可见——SystemUI、Settings、Launcher3、CTS 的部分模块——但应用编译时所依赖的公共框架 API 仍然是用 Java 定义的。本附录列出了造成这种不对称的约束条件。它不是立场声明，也不预测情况何时或是否会改变。它收集了工程事实：Kotlin 允许在哪里使用，不允许在哪里使用，决定这种差异的二进制合约（binary contract），以及执行该合约的工具链。阅读后，你应该能查看 `frameworks/base/` 中的任何类，并预测该位置使用 Kotlin 源码是没有风险的，还是会造成问题。本附录最终推导出的规则很简单：从该类出发向外追溯到最近的 API 边界。如果边界是 `current.txt` 成员、`@SystemApi`、模块库导出（module-library export），或任何应用或厂商代码链接到的内容，则冻结（freeze）适用，该处的 Kotlin 源码会带来 kotlinc 发射（emission）风险。如果边界是进程内（intra-process）的，并且与框架同步重新编译——例如 `LocalServices` 接口、binder 服务端存根、SystemUI 内部——则 Kotlin 是安全的。本附录中使用的“公共 API”的精确定义，请参见标题为“公共 API 合约”的章节。
 
-The appendix is organized to be read top to bottom but the sections can be
-consulted independently. The engineering core is "The Java/Kotlin ABI Gap" and
-"Toolchain Lock-In"; the surrounding sections frame the freeze, expand it to
-vendor and Mainline surfaces, and inventory where Kotlin already lives safely
-inside the platform.
+本附录按从头到尾的顺序组织，但各节可以独立查阅。工程核心部分为“Java/Kotlin ABI 差距”与“工具链锁定”；周边章节描述了冻结的范围，将其扩展到厂商和 Mainline 表面，并盘点了 Kotlin 已在平台内部安全存在的位置。
 
-A note on sourcing. Every concrete file path, line count, and tool name comes
-from inspecting the AOSP checkout directly. Where the appendix cites ~65k lines
-or ~750k rows, the numbers were measured at one point in time and will drift as
-the tree evolves; the orders of magnitude are what the argument depends on.
+关于来源说明：每个具体的文件路径、行数和工具名称均来自直接检查 AOSP 检出副本。本附录中引用的约 6.5 万行或约 75 万行数据是在某个时间点测量的，会随着系统树的演变而有所变动；论证所依赖的是数量级。
+## 不对称性（Asymmetry）
 
-## The Asymmetry
+查看不对称性最清晰的方式是统计文件数量。Kotlin 和 Java 源码在整个代码树中共存，但集中出现在截然不同的位置。对 AOSP 检出目录执行 `find` 命令后得到以下清单。
 
-The cleanest way to see the asymmetry is to count files. Kotlin and Java sources
-coexist across the tree, but they cluster in very different places. Running
-`find` over the AOSP checkout produces the inventory below.
+| 路径 | Kotlin 文件数 | 备注 |
+|------|--------------|------|
+| `frameworks/base/packages/SystemUI/` | 7,846 | 重度使用者；系统 UI 外壳及快速设置 |
+| `packages/apps/Settings/` | 1,576 | 设置应用，应用层代码 |
+| `cts/` | 925 | 兼容性测试套件（Compatibility Test Suite） |
+| `packages/apps/Launcher3/` | 949 | 启动器应用 |
+| `frameworks/base/services/` | 237 | 全部位于权限子系统 |
+| `frameworks/base/core/` | 35 | 应用调用的 API 表面层 |
+| `frameworks/base/`（总计） | 10,461 | 所有子目录之和 |
+| `frameworks/base/` Java 总计 | 17,871 | 对比参考点 |
 
-| Path | Kotlin files | Notes |
-|------|--------------|-------|
-| `frameworks/base/packages/SystemUI/` | 7,846 | The heavy adopter; system UI shell and quick settings |
-| `packages/apps/Settings/` | 1,576 | Settings app, app-layer code |
-| `cts/` | 925 | Compatibility Test Suite |
-| `packages/apps/Launcher3/` | 949 | Launcher app |
-| `frameworks/base/services/` | 237 | All in the permission subsystem |
-| `frameworks/base/core/` | 35 | The API-surface layer that apps call into |
-| `frameworks/base/` (total) | 10,461 | Sum across all subdirectories |
-| `frameworks/base/` Java total | 17,871 | Reference point for comparison |
+表中两个数字对本附录内容起到关键作用。
 
-Two numbers in that table do most of the work for this appendix.
+第一个是 35。`frameworks/base/core/` 是构成公开 Android SDK 的 `android.*` 类所在的位置。该目录仅包含 35 个 Kotlin 文件（而 Java 文件有数万个），这最直接地体现了策略——公开 API 表面绝大部分是用 Java 定义的。
 
-The first is 35. `frameworks/base/core/` is where the `android.*` classes that
-constitute the public Android SDK live. The fact that this directory contains
-only 35 Kotlin files — against tens of thousands of Java files — is the most
-direct statement of the policy. The public API surface is overwhelmingly defined
-in Java.
+第二个是 237。`frameworks/base/services/` 是 `system_server` 及其托管的数十个系统服务的主目录。237 个 Kotlin 文件听起来像是实质性采用，但需要看它们具体分布在何处。`frameworks/base/services/` 下的每个生产（非测试）Kotlin 文件都位于权限访问子树 `frameworks/base/services/permission/java/com/android/server/permission/access/` 内。主要服务——如 `ActivityManagerService`、`PackageManagerService`、`WindowManagerService`、输入管道、显示管道——仍然是 Java。
 
-The second is 237. `frameworks/base/services/` is the home of `system_server`
-and the dozens of system services it hosts. 237 Kotlin files sounds like
-meaningful adoption until you look at where they sit. Every production
-(non-test) Kotlin file under `frameworks/base/services/` is inside the
-permission access subtree at
-`frameworks/base/services/permission/java/com/android/server/permission/access/`.
-The major services — `ActivityManagerService`, `PackageManagerService`,
-`WindowManagerService`, the input pipeline, the display pipeline — are still
-Java.
+本附录所关注的「公开 API」由 metalava 生成并验证的三个签名文件定义：
 
-The "public API" that this appendix worries about is defined in three signature
-files that metalava produces and validates against:
+- `frameworks/base/core/api/current.txt` —— 规范的公开 Android SDK 签名。树内副本约 6.5 万行，4 MB，采用 metalava 的「签名格式：6.0」。
+- `frameworks/base/services/api/current.txt` —— 向进程内调用方暴露的系统服务 API 表面。
+- 位于 `frameworks/base/*/api/` 下的对应 `system-current.txt` 和 `module-lib-current.txt` 文件，它们分别定义了 `@SystemApi` 表面（对使用平台密钥签名的平台组件可见）和模块库表面（对 Mainline 模块在编译时可见）。
 
-- `frameworks/base/core/api/current.txt` — the canonical public Android SDK
-  signature. The in-tree copy is ~65k lines, ~4 MB, in
-  metalava's "Signature format: 6.0".
-- `frameworks/base/services/api/current.txt` — the system-services API surface
-  exposed to in-process callers.
-- The corresponding `system-current.txt` and `module-lib-current.txt` siblings
-  under `frameworks/base/*/api/` that define the `@SystemApi` surface (visible
-  to platform components signed with the platform key) and the module-library
-  surface (visible to Mainline modules at compile time).
+这些签名文件是语言无关的文本。其中没有任何内容依赖于实现源代码是用 Java 还是 Kotlin 编写的——但正如本附录其余部分所示，它们所描述的 JVM 签名从两种语言中生成时，稳定性并不相同。
 
-These signature files are language-neutral text. Nothing in them depends on
-whether the implementing source was written in Java or Kotlin — but, as the rest
-of this appendix shows, the JVM signatures they describe are not equally stable
-to produce from the two languages.
+在进入图表之前值得记录的第二个观察：清单并未说明 Kotlin 在 `frameworks/base/` 中「不安全」，而是说 Kotlin 在公开 API 表面中「不存在」。`frameworks/base/core/` 中有 35 个 Kotlin 文件，`frameworks/base/services/` 中有 237 个——这些文件可以被编译、发布和运行。安全与不安全的界限贯穿具体类，而非目录。`frameworks/base/core/` 中从未出现在 `current.txt` 里的 Kotlin 类，只是碰巧位于包含 API 的目录中的内部代码。分类的依据是 metalava 是否将该类纳入签名文件，而不是它在源码树中的位置。
 
-A second observation worth registering before the diagram: the inventory does
-not say Kotlin is *unsafe* in `frameworks/base/`. It says Kotlin is *absent*
-from the public API surface specifically. There are 35 Kotlin files in
-`frameworks/base/core/` and 237 in `frameworks/base/services/` — those files
-compile, ship, and run. The boundary between safe and unsafe runs through
-individual classes, not through directories. A Kotlin class in
-`frameworks/base/core/` that never appears in `current.txt` is just internal
-code that happens to live in the API-bearing directory. The classification is by
-whether metalava picks the class up, not by where it lives in the source tree.
+第三个观察：方向性不对称。SystemUI 和设置应用在依赖关系图中「位于」框架的「下游」——它们消费公开 API 表面，但不对其做贡献。它们使用 Kotlin 的自由度不受约束，因为没有任何东西依赖它们的内部类形状。相比之下，框架「位于」它们「上游」：框架的类是应用和厂商代码所链接的，其自由度以二进制稳定性为代价。同样的 Kotlin 源码模式在 SystemUI 中无风险，但在 `frameworks/base/core/java/android/` 中则带有风险。
 
-A third observation: the directional asymmetry. SystemUI and the Settings app
-live "below" the framework in the dependency graph — they consume the public API
-surface but do not contribute to it. Their freedom to use Kotlin is
-unconstrained because nothing depends on their internal class shapes. The
-framework, in contrast, sits "above" them: its classes are what apps and vendor
-code link against, and freedom there is bought at the cost of binary stability.
-The same Kotlin source pattern that is risk-free in SystemUI is risk-bearing in
-`frameworks/base/core/java/android/`.
-
-Where Kotlin is allowed across the AOSP API surface layers.
+在整个 AOSP API 表面层中 Kotlin 被允许使用的位置。
 
 ```mermaid
 graph TB
@@ -128,19 +64,10 @@ graph TB
     H --> S
 ```
 
-The diagram is not a build-time dependency graph. It is a freedom-of-language
-map. Each higher box constrains itself to Java so that the languages used below
-it cannot leak through. A class in `android.*` may end up calling a Kotlin
-implementation in a service, but the call goes through a binder interface or a
-manager-class facade whose signature is Java-shaped. The point at which a method
-is exposed to apps is the point at which Kotlin stops.
+该图并非构建时依赖关系图，而是一张语言自由度地图。每个更高的盒子自我约束为 Java，以防止其下方使用的语言泄露出来。`android.*` 中的某个类最终可能调用服务中的 Kotlin 实现，但调用经由 Binder 接口或管理器类外观，后者的签名是 Java 形状的。方法暴露给应用的那个点，正是 Kotlin 停止之处。
+## 公共 API 契约
 
-## The Public API Contract
-
-The phrase "public API" inside AOSP has a precise definition: it is the set of
-class members listed in `frameworks/base/core/api/current.txt` (and the adjacent
-`system-current.txt`, `module-lib-current.txt`, `test-current.txt`). This file
-is human-readable text. Its first lines look like:
+AOSP 中的「公共 API（Public API）」有一个精确的定义：它是 `frameworks/base/core/api/current.txt`（以及相邻的 `system-current.txt`、`module-lib-current.txt`、`test-current.txt`）中列出的类成员集合。该文件是人类可读的文本。其开头几行如下：
 
 ```
 // Signature format: 6.0
@@ -150,41 +77,22 @@ package android {
     ctor public Manifest();
 ```
 
-Every entry is a fully resolved JVM signature: package, modifiers, return type,
-parameter types, exceptions. There are no Kotlin keywords in the file because
-the format predates Kotlin and was designed to describe what the runtime sees,
-not what the source-level developer wrote.
+每个条目都是一个完全解析的 JVM 签名：包名、修饰符、返回类型、参数类型、异常。文件中没有 Kotlin 关键字，因为该格式早于 Kotlin，旨在描述运行时所见内容，而非源代码级开发人员所写内容。
 
-The shape of an entry is worth dwelling on. A class declaration nests inside a
-`package` block, with each member declared as a single line containing:
+条目的形式值得细究。类声明嵌套在 `package` 块内，每个成员声明为单独一行，包含：
 
-- The visibility (`public`, `protected`).
-- Modifiers in a fixed order (`static`, `final`, `abstract`, `synchronized`,
-  `native`, `default`).
-- The return type, qualified by package.
-- The member name.
-- For methods, the parameter list with each parameter typed and named.
-- For methods, an optional `throws` clause listing checked exceptions.
+- 可见性（`public`、`protected`）。
+- 按固定顺序排列的修饰符（`static`、`final`、`abstract`、`synchronized`、`native`、`default`）。
+- 返回类型，使用包名限定。
+- 成员名称。
+- 对于方法：参数列表，每个参数指定类型和名称。
+- 对于方法：可选的 `throws` 子句，列出受检异常。
 
-The format is whitespace-significant in places (each member starts with leading
-spaces matching its nesting depth) but otherwise has the regularity of a
-generated artifact. Diff tools have no trouble showing what changed between two
-snapshots, which matters because almost every framework change runs through the
-`m update-api` workflow and produces a textual delta that the API council
-reviews member by member.
+该格式在某些地方对空白敏感（每个成员以与其嵌套深度匹配的前导空格开头），但除此之外具有生成产物的规律性。差异工具可以轻松显示两个快照之间的变化，这一点很重要，因为几乎所有框架变更都会经过 `m update-api` 工作流，并产生一个文本差异，由 API 委员会逐成员审查。
 
-Several signature surfaces exist in parallel — public (`current.txt`),
-`@SystemApi` (`system-current.txt`), the module-library surface used by Mainline
-(`module-lib-current.txt`), and `@TestApi` (`test-current.txt`) — plus per-
-subsystem files such as `frameworks/base/services/api/current.txt`. They all
-share the same format. Each surface is produced by **metalava**, a Kotlin tool
-at `tools/metalava/` that reads framework source through PSI (for Kotlin) and
-Turbine (for Java) and emits the language-neutral signature text. The build
-re-runs metalava, compares the generated snapshot against the checked-in
-`current.txt`, and fails the build on any drift; intentional additions go
-through `m update-api` plus API council review of the textual delta.
+存在多个并行的签名表面（surface）——公共 API（`current.txt`）、`@SystemApi`（`system-current.txt`）、Mainline 使用的模块库表面（`module-lib-current.txt`）、以及 `@TestApi`（`test-current.txt`）——还有每个子系统的文件，例如 `frameworks/base/services/api/current.txt`。它们都采用相同的格式。每个表面由 **metalava** 生成，该工具位于 `tools/metalava/`，是一个 Kotlin 工具，通过 PSI（用于 Kotlin）和 Turbine（用于 Java）读取框架源代码，并输出语言无关的签名文本。构建时会重新运行 metalava，将生成的快照与检入的 `current.txt` 进行比较，任何偏差都会导致构建失败；有意的添加通过 `m update-api` 以及 API 委员会对文本差异的审查进行。
 
-How a framework class becomes part of the public API contract.
+框架类如何成为公共 API 契约的一部分。
 
 ```mermaid
 flowchart LR
@@ -202,57 +110,32 @@ flowchart LR
     SIG --> OEM
 ```
 
-Once an API ships in a numbered SDK release, its signature is frozen forever.
-Each SDK release snapshots the surface into `prebuilts/sdk/<N>/public/api/
-android.txt` and pins the stub jar that apps compile against at
-`prebuilts/sdk/<N>/public/android.jar`. Removing an entry, changing a parameter
-or return type, or changing the JVM signature behind an unchanged textual entry
-all count as breaking changes.
+一旦 API 作为特定 SDK 版本的一部分发布，其签名就永远冻结。每个 SDK 版本都会将表面快照保存到 `prebuilts/sdk/<N>/public/api/android.txt` 中，并将应用程序编译时使用的桩 JAR 固定在 `prebuilts/sdk/<N>/public/android.jar`。删除条目、更改参数或返回类型，或更改未修改的文本条目背后的 JVM 签名，都算作破坏性变更。
 
-Devices bake an SDK level in at manufacture, and that determines the "stable
-forever" promise. A phone that launched with SDK 30 will still be running
-SDK 30 four or five years later (longer for OEM long-life devices). Apps
-targeting `compileSdk = 30` must continue to install and run on that device.
-The OEM cannot fix a regression in the platform's binary contract by issuing a
-kotlinc upgrade or a metadata format update, because the original device's
-runtime classloader is what defines compatibility.
+设备在制造时固化了 SDK 级别，这决定了“永远稳定”的承诺。在 SDK 30 上发布的手机，四年或五年后仍将运行 SDK 30（对于 OEM 的长寿命设备来说时间更长）。针对 `compileSdk = 30` 的应用必须继续在该设备上安装和运行。OEM 无法通过发布 kotlinc 升级或元数据格式更新来修复平台二进制契约中的回归，因为原始设备的运行时类加载器才是定义兼容性的因素。
 
-That window — roughly ten years from first ship to last realistic in-service
-use — is the time horizon every member of `current.txt` must survive. The API
-council applies that horizon every time it approves a new method, and once it
-ships the signature cannot be retracted.
+这个窗口——从首次发布到实际在用的最晚时间，大约十年——是 `current.txt` 中每个成员必须存续的时间跨度。API 委员会在批准每个新方法时都会应用这个跨度，一旦签名发布，就无法撤销。
+## Java/Kotlin ABI 差异
 
-## The Java/Kotlin ABI Gap
+兼容性问题并非 Kotlin 缺乏特性，而是从 Kotlin 源码到 JVM 签名的映射具有 Java 映射所不具备的自由度。kotlinc 编译器、Kotlin 元数据格式以及 Kotlin 标准库都可能演化。当它们变化时，一个未修改的源码类的 JVM 可见签名可能发生偏移。对于与 kotlinc 同步重新编译的内部代码，这是不可见的。但对于冻结的公开表面，每一次偏移都是一次二进制破坏。
 
-The compatibility problem is not that Kotlin lacks features. It is that the
-mapping from Kotlin source to JVM signatures has degrees of freedom that the
-Java mapping does not. The kotlinc compiler, the Kotlin metadata format, and the
-Kotlin standard library can all evolve. When they do, the JVM-visible signatures
-of an unchanged source class can shift. For internal code that recompiles in
-lock-step with kotlinc, this is invisible. For a frozen public surface, every
-shift is a binary break.
+本节将详细说明映射不稳定的具体特性表面。
 
-This section walks through the specific feature surfaces where the mapping is
-unstable.
+### `@JvmOverloads` 与默认参数重载冻结
 
-### `@JvmOverloads` and default-arg overload freeze
-
-Kotlin lets a function declare default values for parameters. From a single
-source declaration:
+Kotlin 允许函数为参数声明默认值。从一个源码声明开始：
 
 ```kotlin
 fun openFile(path: String, mode: Int = 0, encoding: String = "UTF-8"): File
 ```
 
-Without an annotation, kotlinc emits a single JVM method:
+如果没有注解，kotlinc 会发出一个单独的 JVM 方法：
 
 ```
 openFile(Ljava/lang/String;ILjava/lang/String;)Ljava/io/File;
 ```
 
-Java callers must pass all three arguments. With `@JvmOverloads`, the compiler
-synthesizes additional overloads — one for each truncation of trailing defaulted
-parameters:
+Java 调用方必须传递所有三个参数。使用 `@JvmOverloads` 后，编译器会合成额外的重载——每个重载对应尾部带默认值参数的每次截断：
 
 ```
 openFile(Ljava/lang/String;)Ljava/io/File;
@@ -260,29 +143,13 @@ openFile(Ljava/lang/String;I)Ljava/io/File;
 openFile(Ljava/lang/String;ILjava/lang/String;)Ljava/io/File;
 ```
 
-On a public surface this raises two distinct freezing problems. First, the set
-of synthesized overloads is determined by the order of parameters: changing the
-order in source changes the synthesized signatures. Second, default values are
-encoded as `$default` synthetic helpers (e.g. `openFile$default`) that the
-compiler inserts into the bytecode. The presence and shape of these helpers is
-part of the binary surface a Java caller sees. Removing `@JvmOverloads` from a
-public class would silently delete several JVM methods and break any compiled
-caller. Adding a new parameter at the end (even with a default) appends new
-entries to the overload set, but reordering existing parameters renames them.
+在公开表面，这引发了两种不同的冻结问题。首先，合成重载的集合由参数顺序决定：改变源码中的顺序会改变合成的签名。其次，默认值被编码为 `$default` 合成辅助方法（例如 `openFile$default`），编译器将其插入字节码。这些辅助方法的存在和形态是 Java 调用方所见的二进制表面的一部分。从公开类中移除 `@JvmOverloads` 会静默删除多个 JVM 方法，并破坏所有已编译的调用方。在末尾添加新参数（即使有默认值）会向重载集追加新条目，但重新排序现有参数会重命名它们。
 
-The note compiled while writing this appendix confirms that the only AOSP usages
-of `@JvmOverloads` are in `frameworks/base/services/tests/displayservicetests/`
-— test utility files like `TestUtils.kt`, `PersistentDataStoreTestUtils.kt`,
-`DisplayDeviceConfigTestUtils.kt`, and `ClamperTestUtils.kt`. No production
-service uses it. The reason is straightforward: production Kotlin in AOSP only
-calls into Java, never the reverse. There is no Java caller in the platform that
-needs the synthesized overloads.
+在编写本附录时编译的注释确认，`@JvmOverloads` 在 AOSP 中唯一的用法位于 `frameworks/base/services/tests/displayservicetests/`——测试工具文件如 `TestUtils.kt`、`PersistentDataStoreTestUtils.kt`、`DisplayDeviceConfigTestUtils.kt` 和 `ClamperTestUtils.kt`。没有生产服务使用它。原因很简单：AOSP 中的生产 Kotlin 只调用 Java，从不反向调用。平台中没有需要合成重载的 Java 调用方。
 
-### `@JvmStatic` and the `Companion.foo()` vs `Foo.foo()` choice
+### `@JvmStatic` 与 `Companion.foo()` 和 `Foo.foo()` 的选择
 
-A Kotlin `companion object` holds members that look like statics from inside
-Kotlin (`MyClass.foo()`) but are emitted as instance methods on a synthetic
-inner `Companion` class. Without `@JvmStatic`:
+Kotlin 的 `companion object` 持有在 Kotlin 内部看起来像静态成员的成员（`MyClass.foo()`），但在 JVM 上作为合成内部 `Companion` 类的实例方法发出。没有 `@JvmStatic` 时：
 
 ```kotlin
 class Foo {
@@ -292,7 +159,7 @@ class Foo {
 }
 ```
 
-The Java-visible signatures are:
+Java 可见的签名是：
 
 ```
 public final class Foo
@@ -301,8 +168,7 @@ public static final class Foo$Companion
 public static final Foo$Companion Foo.Companion
 ```
 
-A Java caller writes `Foo.Companion.bar()`. Annotating with `@JvmStatic` adds a
-second, static, copy of the method on the outer class:
+Java 调用方编写 `Foo.Companion.bar()`。使用 `@JvmStatic` 注解会在外部类上添加一个静态副本：
 
 ```kotlin
 class Foo {
@@ -319,14 +185,9 @@ public static final class Foo$Companion
     public final int bar()
 ```
 
-Now `Foo.bar()` works from Java too. The decision is observable in `current.txt`
-because both methods are part of the public surface. Once shipped, neither can
-be removed.
+现在 `Foo.bar()` 在 Java 中也可用。该决策在 `current.txt` 中可见，因为两个方法都是公开表面的一部分。一旦发布，两者都不能移除。
 
-The AOSP usage pattern of `@JvmStatic` confirms the asymmetry: every hit in
-`frameworks/base/services/` is inside the `services/tests/` subtree, where the
-JUnit runner (Java) needs to invoke `@BeforeClass`/`@AfterClass` methods
-declared on Kotlin test companions. Concrete example from `ApexUpdateTest.kt`:
+AOSP 中 `@JvmStatic` 的使用模式证实了不对称性：在 `frameworks/base/services/` 中的每个命中都在 `services/tests/` 子树内，其中 JUnit 运行器（Java）需要调用 Kotlin 测试伴生对象上声明的 `@BeforeClass`/`@AfterClass` 方法。来自 `ApexUpdateTest.kt` 的具体示例：
 
 ```kotlin
 @JvmStatic
@@ -336,95 +197,52 @@ fun initApexHelper(testInformation: TestInformation) {
 }
 ```
 
-Production Kotlin avoids `@JvmStatic` because nothing in the platform calls
-those Kotlin methods from Java. Public API code, by definition, must be callable
-from Java apps — so every static factory or constant in a public Kotlin class
-would have to commit to one of these emission shapes and freeze it.
+生产 Kotlin 避免使用 `@JvmStatic`，因为平台中没有东西会从 Java 调用这些 Kotlin 方法。公开 API 代码，根据定义，必须能够被 Java 应用调用——因此公开 Kotlin 类中的每个静态工厂或常量都必须提交到这些发出形态之一并冻结它。
 
-### `@JvmName` mangling
+### `@JvmName` 名字修饰
 
-Kotlin allows the source-level function name to differ from the JVM-level method
-name:
+Kotlin 允许源码级函数名与 JVM 级方法名不同：
 
 ```kotlin
 @JvmName("safeOpen")
 fun open(path: String): File
 ```
 
-The Kotlin caller writes `open(path)`. The Java caller writes `safeOpen(path)`.
-On the JVM, only `safeOpen` exists. Removing the `@JvmName` annotation (or
-changing its argument) renames the symbol that Java code is linked to. On a
-public surface, this is a hard break for every app already compiled against the
-previous name.
+Kotlin 调用方编写 `open(path)`。Java 调用方编写 `safeOpen(path)`。在 JVM 上，只存在 `safeOpen`。移除 `@JvmName` 注解（或更改其参数）会重命名 Java 代码链接到的符号。在公开表面，这对于每个已针对旧名称编译的应用来说都是一次硬破坏。
 
-`@JvmName` is also implicitly applied in places the developer does not annotate.
-Top-level Kotlin functions compile into a synthetic class named after the source
-file (e.g. `Utils.kt` becomes `UtilsKt`). The class name can be customized with
-`@file:JvmName("Utils")`. The framework's API surface contract has no way to
-express "rename the synthesizing class" without breaking apps that resolved
-against the old name.
+`@JvmName` 也会在开发者未注解的地方隐式应用。顶层 Kotlin 函数编译到以源文件名命名的合成类中（例如 `Utils.kt` 变成 `UtilsKt`）。类名可以使用 `@file:JvmName("Utils")` 自定义。框架的 API 表面契约无法表示“重命名合成类”而不破坏针对旧名称解析的应用。
 
-### `suspend` functions and `Continuation` in JVM signatures
+### `suspend` 函数与 JVM 签名中的 `Continuation`
 
-A `suspend` function in source:
+源码中的 `suspend` 函数：
 
 ```kotlin
 suspend fun load(): Result
 ```
 
-Becomes a JVM method whose signature appends a `kotlin.coroutines.Continuation`
-parameter:
+变成 JVM 方法，其签名附加了 `kotlin.coroutines.Continuation` 参数：
 
 ```
 load(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 ```
 
-The return type is erased to `Object` because the coroutine machinery delivers
-the result asynchronously. For an internal Kotlin caller, the source-level
-signature is what matters; the compiler hides the transformation. For a Java
-caller, the only thing visible is the JVM signature — including `Continuation`,
-including the erased return type, including the way exceptions get wrapped into
-`kotlin.Result` boxing.
+返回类型被擦除为 `Object`，因为协程机制异步传递结果。对于内部 Kotlin 调用方，源码级签名是关键；编译器隐藏了转换。对于 Java 调用方，唯一可见的是 JVM 签名——包括 `Continuation`、擦除的返回类型、以及异常被包装到 `kotlin.Result` 装箱的方式。
 
-Two stability problems flow from this. First, `kotlin.coroutines.Continuation`
-is a Kotlin standard-library type. Its package, its method names, and the
-runtime semantics it expects must remain frozen at the JVM level. Second, the
-lowering of `suspend` to `Continuation` is a kotlinc implementation choice. Past
-Kotlin releases have considered alternative lowerings (state machines vs.
-CPS-style, different boxing strategies). A future kotlinc that adjusted the
-lowering for any reason could change the JVM signature of an unchanged source
-declaration.
+这带来了两个稳定性问题。首先，`kotlin.coroutines.Continuation` 是 Kotlin 标准库类型。其包名、方法名以及它所期望的运行时语义必须在 JVM 级别保持冻结。其次，将 `suspend` 降低为 `Continuation` 是 kotlinc 的实现选择。过去的 Kotlin 版本考虑过其他降低方式（状态机 vs CPS 风格，不同的装箱策略）。未来 kotlinc 因任何原因调整降低方式都可能改变未更改源码声明的 JVM 签名。
 
-No public Android API exposes `suspend` today. Coroutine-based APIs in AndroidX
-live above the framework SDK and ship as separate artifacts, where the suspend
-signatures can evolve with the AndroidX artifact's own version cadence.
+目前没有公开的 Android API 暴露 `suspend`。AndroidX 中基于协程的 API 位于框架 SDK 之上，作为单独的构件发布，其中 suspend 签名可以随着 AndroidX 构件的版本节奏演化。
 
-### `inline` functions exposing source bytecode
+### `inline` 函数暴露源码字节码
 
-An `inline` function in Kotlin is not just a hint to the optimizer; it is a
-contract that the function's body will be inlined at every call site. Kotlin
-uses this for `reified` type parameters (which require the type to be visible at
-the call site, not erased) and for performance-sensitive lambda-taking APIs.
+Kotlin 中的 `inline` 函数不仅仅是给优化器的提示；它是一个契约，函数体将在每个调用点内联。Kotlin 将其用于 `reified` 类型参数（要求类型在调用点可见，不被擦除）以及性能敏感的 lambda 接受 API。
 
-The implication for binary stability is that the compiled bytecode of an
-`inline` function — every instruction in its body, including references to
-private helpers — is copied into every caller's class file. If the framework
-declares a public `inline fun` and the source body changes between SDK releases,
-apps that compiled against the old version still contain the old body inline.
-Conversely, if the framework needs to fix a bug in an `inline` function, only
-newly recompiled callers see the fix.
+对二进制稳定性的影响是，`inline` 函数的编译后字节码——其体中的每条指令，包括对私有辅助方法的引用——被复制到每个调用方的类文件中。如果框架声明了一个 `inline fun`，并且源码体在 SDK 版本之间发生变化，针对旧版本编译的应用仍然包含旧的内联体。相反，如果框架需要修复 `inline` 函数中的错误，只有新重新编译的调用方才能看到修复。
 
-For a platform that ships compiled apps to billions of devices, "the fix only
-applies if every caller rebuilds" is not viable. Java has no equivalent: `static
-final` methods can be redirected at the implementation, but the JVM resolves
-them through the runtime classloader. A Kotlin `inline` function is closer to a
-C++ header-defined template than to a Java method, and the freezing semantics
-that work for Java methods do not work for inlined Kotlin bodies.
+对于将编译后的应用分发到数十亿设备的平台来说，“只有每次调用方重新编译时才应用修复”是不可行的。Java 没有等价物：`static final` 方法可以在实现处重定向，但 JVM 通过运行时类加载器解析它们。Kotlin 的 `inline` 函数更接近于 C++ 头文件中定义的模板，而不是 Java 方法，并且适用于 Java 方法的冻结语义不适用于内联的 Kotlin 体。
 
-### Value classes / inline classes and parameter-signature mangling
+### 值类/内联类与参数签名名字修饰
 
-A Kotlin value class (formerly inline class) wraps a single backing value at
-compile time and unwraps it at the call boundary:
+Kotlin 值类（以前称为内联类）在编译时包装单个底层值，并在调用边界处解包：
 
 ```kotlin
 @JvmInline
@@ -433,45 +251,29 @@ value class UserId(val value: Long)
 fun grantAccess(user: UserId)
 ```
 
-The JVM emission for `grantAccess` is not `grantAccess(LUserId;)V`. It is
-mangled: kotlinc inserts a hash of the parameter shape into the method name to
-avoid clashing with overloads where `UserId` and `Long` would erase to the same
-signature:
+`grantAccess` 的 JVM 发出不是 `grantAccess(LUserId;)V`。它被修饰了：kotlinc 将参数形状的哈希值插入方法名，以避免与 `UserId` 和 `Long` 擦除为相同签名的重载冲突：
 
 ```
 grantAccess-{hash}(J)V
 ```
 
-The exact mangling scheme — what gets hashed, what character separates the
-original name from the hash, how synthetic constructors interact — has been
-refined across Kotlin releases. A frozen public API cannot tolerate the mangling
-scheme changing, and it cannot tolerate the developer inadvertently adding an
-overload that perturbs the hash of an existing method.
+确切的修饰方案——什么被哈希，什么字符分隔原始名称和哈希，合成构造函数如何交互——已经在 Kotlin 版本中不断改进。冻结的公开 API 不能容忍修饰方案的变化，也不能容忍开发者无意中添加的重载扰乱了现有方法的哈希值。
 
-### `Result<T>` mangling on JVM
+### `Result<T>` 在 JVM 上的名字修饰
 
-`kotlin.Result<T>` is a value class. Any function returning `Result<Foo>` is
-subject to the same name-mangling that any other value-class-returning function
-gets:
+`kotlin.Result<T>` 是一个值类。任何返回 `Result<Foo>` 的函数都会受到与其他返回值类函数相同的名字修饰：
 
 ```kotlin
 fun fetch(): Result<Data>
 ```
 
-Becomes something like `fetch-{hash}()Ljava/lang/Object;` at the JVM level. The
-Java type seen at the call boundary is `Object` because `Result` boxes through
-erasure. Direct Java consumption of a `Result`-returning Kotlin API is awkward
-at best.
+在 JVM 级别变成类似 `fetch-{hash}()Ljava/lang/Object;` 的形式。在调用边界处看到的 Java 类型是 `Object`，因为 `Result` 通过擦除进行装箱。直接使用 Java 消费返回 `Result` 的 Kotlin API 充其量是尴尬的。
 
-The official Kotlin guidance is that `Result` should not appear in public
-Java-visible APIs. For internal code that interoperates between Kotlin callers,
-`Result` is convenient. For a public surface that must be Java-callable, it is
-not viable.
+官方的 Kotlin 指南是 `Result` 不应出现在公开的 Java 可见 API 中。对于内部需要 Kotlin 调用方互操作的代码，`Result` 很方便。对于必须可被 Java 调用的公开表面，它是不可行的。
 
-### Companion-object `INSTANCE` static fields
+### 伴生对象 `INSTANCE` 静态字段
 
-A Kotlin `object` (declared at the top level, not as a companion) compiles to a
-class with a single static `INSTANCE` field:
+Kotlin 的 `object`（在顶层声明，不是作为伴生对象）编译成一个类，带有一个静态 `INSTANCE` 字段：
 
 ```kotlin
 object UriRegistry {
@@ -479,7 +281,7 @@ object UriRegistry {
 }
 ```
 
-Becomes:
+变成：
 
 ```
 public final class UriRegistry
@@ -487,27 +289,19 @@ public final class UriRegistry
     public final Class<?> lookup(String)
 ```
 
-A Java caller writes `UriRegistry.INSTANCE.lookup("content")`. The `INSTANCE`
-field is part of the binary surface. Renaming the `object` in Kotlin source
-renames the class; restructuring the singleton (for instance, splitting it into
-a per-user-id keyed map) deletes the `INSTANCE` field. Both are breaking changes
-for any compiled Java caller, and they appear in `current.txt` as field entries
-that must survive the SDK lifetime.
+Java 调用方编写 `UriRegistry.INSTANCE.lookup("content")`。`INSTANCE` 字段是二进制表面的一部分。在 Kotlin 源码中重命名 `object` 会重命名该类；重构单例（例如，拆分为每个用户 ID 键控的映射）会删除 `INSTANCE` 字段。两者对于任何已编译的 Java 调用方都是破坏性变更，并且它们作为必须在 SDK 生命周期内存活的字段条目出现在 `current.txt` 中。
 
-Companion object `INSTANCE` accessors (the `Foo.Companion` field generated for
-any `class Foo { companion object { ... } }`) have the same property. They are
-public fields the binary surface must preserve.
+伴生对象 `INSTANCE` 访问器（为任何 `class Foo { companion object { ... } }` 生成的 `Foo.Companion` 字段）具有相同的属性。它们是公开字段，二进制表面必须保留。
 
-### `data class` synthesis and `componentN` accessors
+### `data class` 合成与 `componentN` 访问器
 
-A Kotlin `data class` triggers the compiler to synthesize a fixed set of members
-alongside the declared fields:
+Kotlin 的 `data class` 会触发编译器在声明的字段旁边合成一组固定的成员：
 
 ```kotlin
 data class Point(val x: Int, val y: Int)
 ```
 
-becomes, at the JVM level, approximately:
+在 JVM 级别大致变成：
 
 ```
 public final class Point
@@ -523,24 +317,13 @@ public final class Point
     public String toString()
 ```
 
-Each synthesized member is part of the binary surface. The `componentN`
-accessors enable Kotlin destructuring (`val (x, y) = point`); they are numbered
-by parameter position. Reordering the fields in source renames the components:
-what was `component1` becomes `component2`. The `copy` method takes the same
-parameters as the constructor; adding a new field at the end appends a parameter
-to `copy` and keeps the `copy$default` synthetic helper; reordering the fields
-again breaks compiled callers that named-arg `copy`.
+每个合成成员都是二进制表面的一部分。`componentN` 访问器支持 Kotlin 解构声明（`val (x, y) = point`）；它们按参数位置编号。在源码中重新排序字段会重命名这些组件：之前是 `component1` 的变成 `component2`。`copy` 方法接受与构造函数相同的参数；在末尾添加新字段会向 `copy` 追加一个参数，并保持 `copy$default` 合成辅助方法；重新排序字段再次破坏使用命名参数 `copy` 的已编译调用方。
 
-A public `data class` would have to commit to its field order, its `componentN`
-numbering, the `copy` overload set, and the synthesized `equals`/`hashCode`
-semantics for the SDK lifetime. This is more constraint than a Java `record`
-(where only the canonical accessor names and the `equals`/`hashCode` contract
-are guaranteed) and it is more constraint than a hand-rolled Java class (where
-the developer chooses which of these members exist).
+一个公开的 `data class` 必须承诺其字段顺序、`componentN` 编号、`copy` 重载集以及合成的 `equals`/`hashCode` 语义在 SDK 生命周期内保持不变。这比 Java 的 `record`（仅保证规范访问器名称和 `equals`/`hashCode` 契约）有更多约束，也比手工编写的 Java 类（开发者选择哪些成员存在）有更多约束。
 
-### Top-level functions and the `Kt` synthetic class
+### 顶层函数与 `Kt` 合成类
 
-Kotlin allows functions and properties at file top level, outside any class:
+Kotlin 允许函数和属性位于文件顶层，在任何类之外：
 
 ```kotlin
 // File: PathUtils.kt
@@ -550,8 +333,7 @@ fun normalizePath(path: String): String = ...
 const val PATH_SEPARATOR = "/"
 ```
 
-kotlinc compiles this into a synthetic class whose name is the file name with
-`Kt` appended:
+kotlinc 将其编译成一个合成类，其名称是文件名后附加 `Kt`：
 
 ```
 public final class PathUtilsKt
@@ -559,117 +341,31 @@ public final class PathUtilsKt
     public static final String PATH_SEPARATOR
 ```
 
-The class name is part of the binary surface. Renaming the source file renames
-the class; `@file:JvmName("PathUtils")` overrides the suffix. For Java callers,
-the static methods are reachable as `PathUtilsKt.normalizePath(...)` (or
-`PathUtils.normalizePath(...)` if the JvmName is set). For Kotlin callers, the
-synthetic class is invisible — they import the function directly.
+类名是二进制表面的一部分。重命名源文件会重命名该类；`@file:JvmName("PathUtils")` 会覆盖后缀。对于 Java 调用方，静态方法可以作为 `PathUtilsKt.normalizePath(...)`（如果设置了 JvmName，则为 `PathUtils.normalizePath(...)`）访问。对于 Kotlin 调用方，合成类是不可见的——他们直接导入函数。
 
-A public top-level function in the framework would commit to a class name that
-did not exist in the source. Renaming the file would silently break compiled
-Java callers. Splitting the file would split the synthetic class into two
-synthetic classes, again breaking callers. Java has no equivalent: every static
-method in Java sits on a developer-named class, so the class identity is part of
-the source-level decision.
+框架中的公开顶层函数会提交到一个在源码中不存在的类名。重命名文件会静默破坏已编译的 Java 调用方。拆分文件会将合成类拆分为两个合成类，同样破坏调用方。Java 没有等价物：Java 中的每个静态方法都位于开发者命名的类上，因此类标识是源码级决策的一部分。
 
-### Boot classpath sharing forces one stdlib version on every app
+### 引导类路径共享强制每个应用使用一个 stdlib 版本
 
-Everything above describes how a single Kotlin source declaration produces a
-*set* of JVM artifacts — signatures, helpers, mangled names, metadata blobs —
-that the framework would have to freeze. There is a second binary-stability
-concern operating one layer beneath signature shape: the Android runtime model
-loads the public framework API into a classloader that every app on the device
-shares, and a public Kotlin API would force `kotlin-stdlib.jar` into that
-shared classloader too.
+以上所有内容描述了单个 Kotlin 源码声明如何产生一组 JVM 产物——签名、辅助方法、修饰名称、元数据 blob——框架必须冻结这些。在签名形状之下还有第二个二进制稳定性问题：Android 运行时模型将公开框架 API 加载到设备上每个应用共享的类加载器中，而公开的 Kotlin API 将强制 `kotlin-stdlib.jar` 也进入该共享类加载器。
 
-The framework's public API ships as `framework.jar` (plus adjacent jars like
-`services.jar`, `framework-graphics.jar`, `framework-location.jar`, `ext.jar`,
-`telephony-common.jar`) on the device's **boot classpath**. The composition is
-configured by Soong via `PRODUCT_BOOT_JARS`, with the default set defined at
-`build/make/target/product/default_art_config.mk:38` — `framework-minus-apex`,
-`ext`, `telephony-common`, `framework-graphics`, `framework-location`, and the
-per-APEX jars (ART, conscrypt, i18n, and the rest). At device boot, ART
-ahead-of-time compiles these jars into a boot image and the zygote process
-loads it into its address space.
+框架的公开 API 作为 `framework.jar`（加上相邻的 jar，如 `services.jar`、`framework-graphics.jar`、`framework-location.jar`、`ext.jar`、`telephony-common.jar`）位于设备的**引导类路径**上。组成由 Soong 通过 `PRODUCT_BOOT_JARS` 配置，默认集在 `build/make/target/product/default_art_config.mk:38` 定义——`framework-minus-apex`、`ext`、`telephony-common`、`framework-graphics`、`framework-location` 以及每个 APEX 的 jar（ART、conscrypt、i18n 等）。在设备启动时，ART 会将这些 jar 预编译为启动映像，zygote 进程将其加载到其地址空间中。
 
-`com.android.internal.os.ZygoteInit.preloadClasses()` at
-`frameworks/base/core/java/com/android/internal/os/ZygoteInit.java:284` reads
-the `/system/etc/preloaded-classes` text file and eagerly initializes every
-named class so that the boot image's class objects, static fields, and
-JIT-compiled code are resident in the zygote's heap before any app forks.
-Every app process started afterward is forked from that zygote and inherits
-the resolved class objects directly — `android.app.Activity` is literally the
-same class object in the zygote and in every app, with no per-app load step.
+`com.android.internal.os.ZygoteInit.preloadClasses()` 在 `frameworks/base/core/java/com/android/internal/os/ZygoteInit.java:284` 读取 `/system/etc/preloaded-classes` 文本文件，并急切地初始化每个命名的类，以便在应用派生之前，启动映像的类对象、静态字段和 JIT 编译代码驻留在 zygote 的堆中。之后启动的每个应用进程都是从该 zygote 派生而来，并直接继承已解析的类对象——`android.app.Activity` 在 zygote 和每个应用中实际上是同一个类对象，无需每个应用加载步骤。
 
-App-specific code sits one classloader below. An installed APK is loaded by
-`dalvik.system.PathClassLoader`
-(`libcore/dalvik/src/main/java/dalvik/system/PathClassLoader.java:44`) whose
-parent is the boot classloader. `ClassLoader.loadClass()`
-(`libcore/ojluni/src/main/java/java/lang/ClassLoader.java:622`) follows the
-standard parent-first delegation: it calls `parent.loadClass(name)` at line
-630 *before* it ever calls `findClass()` on its own dex at line 642. Any
-class name that resolves in BOOTCLASSPATH wins over the same name in the
-app's APK.
+应用特定代码位于一个类加载器之下。安装的 APK 由 `dalvik.system.PathClassLoader`（`libcore/dalvik/src/main/java/dalvik/system/PathClassLoader.java:44`）加载，其父加载器是引导类加载器。`ClassLoader.loadClass()`（`libcore/ojluni/src/main/java/java/lang/ClassLoader.java:622`）遵循标准的父类优先委托：它先调用 `parent.loadClass(name)`（第 630 行），然后才调用自己的 `findClass()`（第 642 行）。任何在 BOOTCLASSPATH 中解析的类名都会覆盖应用 APK 中同名的类。
 
-For Java this is unproblematic. The framework's transitive dependencies on
-`java.*` and `javax.*` are themselves part of the JDK's strictly-versioned
-core, evolving under OpenJDK with explicit JLS compatibility guarantees, and
-apps cannot ship their own `java.util.HashMap` even if they wanted to — the
-classloader delegation hands every resolution back up to the platform copy by
-design. For Kotlin it is the central sticking point. A `suspend` function on
-the public surface drags in `kotlin.coroutines.Continuation`. A
-`Result<T>`-returning method drags in `kotlin.Result`. Even a plain class
-written in Kotlin emits a `@kotlin.Metadata` annotation that the Kotlin
-reflection layer reads when an app calls `Foo::class` on the class. All of
-those types live in `kotlin-stdlib.jar`.
+对于 Java，这没有问题。框架对 `java.*` 和 `javax.*` 的传递依赖本身是 JDK 严格版本化核心的一部分，在 OpenJDK 下演化，具有明确的 JLS 兼容性保证，并且即使应用想提供自己的 `java.util.HashMap` 也不可能——类加载器委托会将每个解析交回给平台副本，这是设计使然。对于 Kotlin，这是核心症结。公开表面上的 `suspend` 函数会引入 `kotlin.coroutines.Continuation`。返回 `Result<T>` 的方法会引入 `kotlin.Result`。即使是普通 Kotlin 编写的类也会发出一个 `@kotlin.Metadata` 注解，当应用在类上调用 `Foo::class` 时，Kotlin 反射层会读取该注解。所有这些类型都位于 `kotlin-stdlib.jar` 中。
 
-The verified state today: no boot classpath jar in AOSP links `kotlin-stdlib`.
-`external/kotlinc/Android.bp:59` declares `kotlin-stdlib` as a `java_import`
-of the prebuilt jar, but the modules that depend on it are non-boot — SystemUI's
-plugin and shared subprojects explicitly set `static_kotlin_stdlib: false` to
-keep their own stdlib internal to their APK rather than promoted to shared
-state. The Kotlin code that does run inside boot-classpath jars (parts of
-`system_server` and other framework services, see "Where Kotlin Already Lives
-in AOSP" below) compiles to JVM signatures that hold no Kotlin type at the
-public boundary, so no `kotlin-stdlib` reference reaches the shared
-classloader.
+目前的已验证状态：AOSP 中没有引导类路径 jar 链接 `kotlin-stdlib`。`external/kotlinc/Android.bp:59` 将 `kotlin-stdlib` 声明为预构建 jar 的 `java_import`，但依赖它的模块是非引导的——SystemUI 的插件和共享子项目显式设置 `static_kotlin_stdlib: false` 以保持自己的 stdlib 内部到其 APK 中，而不是提升为共享状态。在引导类路径 jar 内运行的 Kotlin 代码（system_server 的部分和框架服务的其他部分，参见下面的“Kotlin 已经在 AOSP 中的位置”）编译成在公开边界上不持有任何 Kotlin 类型的 JVM 签名，因此没有 `kotlin-stdlib` 引用到达共享类加载器。
 
-Adding the first public Kotlin signature inverts that. The framework jar that
-exposes a `Result<T>` return type, a `suspend` parameter, or even just a public
-top-level function's synthetic `Kt` class with Kotlin metadata must link
-against `kotlin-stdlib`, and that `kotlin-stdlib` would have to ship inside
-the boot classpath. Every app process forked from the zygote would resolve
-`kotlin.Result`, `kotlin.coroutines.Continuation`, and the metadata-format
-types from the boot classpath — not from the version bundled in the app's own
-APK.
+添加第一个公开的 Kotlin 签名会逆转这一点。暴露 `Result<T>` 返回类型、`suspend` 参数，甚至只是一个带有 Kotlin 元数据的公开顶层函数合成 `Kt` 类的框架 jar 必须链接 `kotlin-stdlib`，并且该 `kotlin-stdlib` 必须作为引导类路径的一部分提供。从 zygote 派生的每个应用进程将从引导类路径解析 `kotlin.Result`、`kotlin.coroutines.Continuation` 以及元数据格式类型——而不是从应用自身 APK 中捆绑的版本。
 
-This is more disruptive than the Java analogue because of where Kotlin sits on
-the version-stability spectrum. Apps today commonly ship with different
-`kotlin-stdlib` versions — a library compiled against Kotlin 1.6 in the same
-APK as application code on Kotlin 2.0, with R8/D8 at `prebuilts/r8/r8.jar`
-minifying the union into the APK's `classes.dex`. Parent-first delegation
-means the on-device boot classpath's `kotlin-stdlib` wins regardless of which
-version the app's Gradle build selected. If the device's `kotlin-stdlib` is
-older than the app's, methods the app linked against may be absent and
-`NoSuchMethodError` surfaces at runtime; if it is newer with a tightened
-nullability or generic signature, the app's compiled call sites may fail
-bytecode verification. The app developer has no recourse from inside the APK
-because the resolution happens above their classloader.
+这比 Java 的类比更具破坏性，因为 Kotlin 在版本稳定性谱系中的位置。今天的应用通常附带不同版本的 `kotlin-stdlib`——针对 Kotlin 1.6 编译的库与 Kotlin 2.0 的应用代码在同一个 APK 中，使用 R8/D8（位于 `prebuilts/r8/r8.jar`）将合并结果最小化到 APK 的 `classes.dex` 中。父类优先委托意味着设备上引导类路径的 `kotlin-stdlib` 胜出，无论应用 Gradle 构建选择了哪个版本。如果设备的 `kotlin-stdlib` 比应用的旧，应用链接到的方法可能缺失，运行时出现 `NoSuchMethodError`；如果更新，并且可空性或泛型签名收紧，应用的编译调用点可能无法通过字节码验证。应用开发者无法在 APK 内部解决，因为解析发生在其类加载器之上。
 
-The only existing AOSP precedent for working around this kind of conflict is
-classloader namespace isolation. WebView runs in a separate zygote —
-`WebViewZygote` at
-`frameworks/base/core/java/android/webkit/WebViewZygote.java:32` — so the
-WebView APK's transitive dependencies do not have to coexist with the main
-zygote's preloaded class set. The cost is a second zygote process, a second
-copy of every shared library both processes touch, and an explicit inter-
-zygote contract for which classes are sharable. Replicating that pattern for
-"Kotlin-using" apps would mean either a per-stdlib-version zygote (which the
-system cannot predict at fork time) or a runtime classloader rewrite that
-lets each app see its own `kotlin-stdlib` while still resolving `android.*`
-from the boot — neither of which exists today.
+AOSP 中解决此类冲突的唯一现有先例是类加载器命名空间隔离。WebView 在单独的 zygote 中运行——`WebViewZygote` 位于 `frameworks/base/core/java/android/webkit/WebViewZygote.java:32`——因此 WebView APK 的传递依赖不必与主 zygote 的预加载类集共存。代价是第二个 zygote 进程、两个进程接触的每个共享库的第二个副本，以及一个显式的跨 zygote 契约，规定哪些类是可共享的。为“使用 Kotlin”的应用复制该模式意味着要么每个 stdlib 版本都有一个 zygote（系统在派生时无法预测），要么进行运行时类加载器重写，让每个应用在看到自己的 `kotlin-stdlib` 的同时仍从引导类路径解析 `android.*`——这两者目前都不存在。
 
-Java method-signature stability vs. Kotlin metadata pinning.
+Java 方法签名稳定性 vs. Kotlin 元数据固定。
 
 ```mermaid
 flowchart TB
@@ -687,120 +383,50 @@ flowchart TB
     end
 ```
 
-The contrast in that diagram is the engineering crux. For Java, a single source
-declaration maps to a single, well-defined JVM signature, and `javac` versions
-do not change that mapping. For Kotlin, a single source declaration maps to a
-*set* of JVM artifacts — signatures, synthetic helpers, mangled names,
-`Continuation` parameters, value-class hashes, plus the `kotlin.Metadata`
-annotation blob that the Kotlin reflection and tooling layers parse to
-reconstruct source-level semantics. The shape of that set depends on the kotlinc
-version, the metadata format version, and the interop annotations the source
-uses. To freeze a Kotlin public API the way Java APIs are frozen, every piece of
-that machinery would need to be declared a binary contract — kotlinc cannot
-evolve any of them without breaking compiled callers. And, as the boot
-classpath section above showed, that contract would extend past the
-framework's own signatures into the `kotlin-stdlib` version that the device's
-shared classloader would force on every Kotlin-using app.
+该图中的对比是工程难题的核心。对于 Java，单个源码声明映射到单个、定义良好的 JVM 签名，并且 `javac` 版本不会改变该映射。对于 Kotlin，单个源码声明映射到一组 JVM 产物——签名、合成辅助方法、修饰名称、`Continuation` 参数、值类哈希、以及 Kotlin 反射和工具层解析以重建源码级语义的 `kotlin.Metadata` 注解 blob。该组的形态取决于 kotlinc 版本、元数据格式版本以及源码使用的互操作注解。要像冻结 Java API 那样冻结 Kotlin 公开 API，该机制中的每一部分都需要声明为二进制契约——kotlinc 不能演化其中任何一个而不破坏已编译的调用方。而且，正如上面的引导类路径部分所示，该契约将从框架自身的签名扩展到设备共享类加载器将强制每个使用 Kotlin 的应用使用的 `kotlin-stdlib` 版本。
+## 工具链锁定
 
-## Toolchain Lock-In
+「公共 API 合约」中描述的签名合约由 Java 形态的工具链强制实施。即使个别工具恰好用 Kotlin 编写，其输入和输出格式也是为 Java/JVM 签名模型设计的。
 
-The signature contract described in "The Public API Contract" is enforced by a
-Java-shaped toolchain. Even where individual tools happen to be written in
-Kotlin, their input and output formats are designed for the Java/JVM signature
-model.
+**Metalava** 位于 `tools/metalava/`。它本身是一个 Kotlin 工具——其子模块中共有 657 个 `.kt` 文件。metalava 用 Kotlin 编写却运行在 Java 形态的 API 上，这是约束的一部分，而非矛盾：metalava 可以消费 Kotlin 源码来生成签名，但签名*格式*（定义在 `tools/metalava/FORMAT.md`）没有专门用于 Kotlin 特定构造的语法。在 `current.txt` 中无法写出 `suspend`、`inline`、`value class` 或 `data class`。使用这些特性的 Kotlin 源文件要么被扁平化为其 JVM 可见的投影（丢失源级语义），要么被 API lint 拒绝。
 
-**Metalava** lives at `tools/metalava/`. It is itself a Kotlin tool — 657 `.kt`
-files across its sub-modules. That metalava is written in Kotlin while operating
-on a Java-shaped API is part of the constraint, not a contradiction: metalava
-can consume Kotlin source to produce signatures, but the signature *format*
-(defined in `tools/metalava/FORMAT.md`) has no syntax for Kotlin-specific
-constructs. There is no way to write `suspend`, `inline`, `value class`, or
-`data class` in `current.txt`. A Kotlin source file that uses those features is
-either flattened to its JVM-visible projection (losing the source-level
-semantics) or rejected by API lint.
+这种扁平化具有信息性。Metalava 拥有统一的 `Item` 模型——类是一个 `Item`，方法是一个 `Item`，字段是一个 `Item`——并且该模型故意设计为语言无关。PSI 前端（读取 Kotlin 源码）和 Turbine 前端（读取 Java 源码）都生成相同形状的 Item。当 metalava 发出签名时，它遍历这些 Item 并按格式规范写入。一个 Kotlin `data class Foo(val x: Int)` 被 PSI 前端读取，然后投影为等价的 Java 声明：一个带有 final 字段风格访问器 `getX`、一个合成的构造函数以及 `equals`/`hashCode`/`toString`/`copy`/`componentN` 簇的类。签名文件显示的是投影，而非源码。永久冻结的合约就是这投影；源码是实现细节。
 
-The flattening is informative. Metalava has a unified `Item` model — a class is
-an `Item`, a method is an `Item`, a field is an `Item` — and that model is
-intentionally language-neutral. The PSI frontend (which reads Kotlin source) and
-the Turbine frontend (which reads Java source) both produce Items in the same
-shape. When metalava emits a signature, it walks the Items and writes them in
-the format spec. A Kotlin `data class Foo(val x: Int)` is read by the PSI
-frontend, then projected to the equivalent Java declarations: a class with a
-final field-style accessor `getX`, a synthesized constructor, and the
-`equals`/`hashCode`/`toString`/`copy`/`componentN` cluster. The signature file
-shows the projection, not the source. The frozen-forever contract is the
-projection; the source is implementation detail.
+这也意味着，只要 Kotlin 成员不属于公共表面，内部的 Kotlin 源码变更——比如重构 `data class` 以添加新字段、拆分密封层次结构、重命名顶层函数——不会出现在 `current.txt` 中。Metalava 只包含它视为 `public` 或 `protected` 且未标注 `@hide` 的成员。`frameworks/base/core/` 中 35 个 Kotlin 文件的绝大多数符合 `@hide` 或包级私有，因此它们存在但对 API 检查不可见。
 
-This also means that an internal Kotlin source change — refactoring a `data
-class` to add a new field, splitting a sealed hierarchy, renaming a top-level
-function — does not show up in `current.txt` as long as the Kotlin members are
-not part of the public surface. Metalava only includes members it sees as
-`public` or `protected` and that are not annotated `@hide`. The vast majority of
-the 35 Kotlin files in `frameworks/base/core/` qualify as `@hide` or as
-package-private, so they exist but are invisible to the API check.
+metalava 模块布局展示了关注点分离：
 
-The metalava module layout shows the separation of concerns:
+- `tools/metalava/metalava/` —— 主要工具入口点。
+- `tools/metalava/metalava-model/` —— 抽象 API 模型，独立于任何语言前端。
+- `tools/metalava/metalava-model-psi/` —— Kotlin 源码前端（使用 JetBrains PSI）。
+- `tools/metalava/metalava-model-source/` —— 通用基于源码的模型。
+- `tools/metalava/metalava-model-text/` —— 文本（签名文件）前端，用于 `current.txt` 的往返。
+- `tools/metalava/metalava-model-turbine/` —— 基于 Turbine 的 Java 前端。
+- `tools/metalava/metalava-reporter/` —— 问题报告子系统。
+- `tools/metalava/metalava-testing/` —— 测试工具。
+- `tools/metalava/stub-annotations/` —— 用于生成桩的注解 jar。
 
-- `tools/metalava/metalava/` — the main tool entry point.
-- `tools/metalava/metalava-model/` — abstract API model independent of any
-  language frontend.
-- `tools/metalava/metalava-model-psi/` — Kotlin source frontend (using JetBrains
-  PSI).
-- `tools/metalava/metalava-model-source/` — generic source-based model.
-- `tools/metalava/metalava-model-text/` — text (signature file) frontend, used
-  for round-tripping `current.txt`.
-- `tools/metalava/metalava-model-turbine/` — Turbine-based Java frontend.
-- `tools/metalava/metalava-reporter/` — issue reporting subsystem.
-- `tools/metalava/metalava-testing/` — test utilities.
-- `tools/metalava/stub-annotations/` — annotation jar used in generated stubs.
+文本模型是规范模型。PSI 和 Turbine 的存在是为了给它提供数据。未来的 Kotlin 感知公共 API 将需要一个文本模型，能够表达并往返它允许出现在公共表面上的每个 Kotlin 构造。
 
-The text model is the canonical one. PSI and Turbine exist to feed it. A future
-Kotlin-aware public API would need a text model that can express, and
-round-trip, every Kotlin construct it would admit on the public surface.
+**文档生成**。平台参考文档流水线运行 Doclava（历史 Javadoc 派生工具）和 Dackka（较新的 Kotlin 感知文档工具）。Dackka 理解 Kotlin 源码，但生成的文档页面描述的是 Kotlin API 的 Java 投影——因为应用开发者在调用平台时在 IDE 中看到的正是这个投影。一个 Kotlin `data class` 在文档中会显示其合成的 `equals`、`hashCode`、`toString`、`copy` 和 `componentN` 方法，每个都单独列出，因为 Java 调用者看到的就是这样。只有当阅读者处于 Kotlin 模式时，文档才能显示源码级别的 Kotlin 形状；底层合约仍然是 JVM 投影。
 
-**Documentation generation**. The platform reference documentation pipeline runs
-Doclava (the historical Javadoc-derived tool) and Dackka (the newer Kotlin-aware
-doc tool). Dackka understands Kotlin source but produces documentation pages
-that describe the Java-projection of Kotlin APIs — because that is what app
-developers see in their IDE when they call into the platform. A Kotlin `data
-class` shows up in the docs with its synthesized `equals`, `hashCode`,
-`toString`, `copy`, and `componentN` methods listed individually, because that
-is what Java callers see. The documentation can show source-level Kotlin shape
-only when the reader is in Kotlin mode; the underlying contract is still the JVM
-projection.
+**隐藏 API 强制**是 Java 形态工具链的第二大支柱。拒绝列表维护在 `frameworks/base/boot/hiddenapi/` 下的纯文本文件中：
 
-**Hidden API enforcement** is the second pillar of the Java-shaped toolchain.
-The blocklist is maintained in plain-text files under
-`frameworks/base/boot/hiddenapi/`:
+- `hiddenapi-unsupported.txt` —— 完全屏蔽的 API。
+- `hiddenapi-unsupported-packages.txt` —— 整个包被屏蔽的表面。
+- `hiddenapi-max-target-o.txt` —— 针对 SDK O 或更早版本的 API（传统屏蔽）。
+- `hiddenapi-max-target-p.txt` —— 针对 SDK P 或更早版本的 API。
+- `hiddenapi-max-target-q.txt` —— 针对 SDK Q 或更早版本的 API。
+- `hiddenapi-max-target-r-loprio.txt` —— 针对 R 或更早版本的 API，低优先级。
 
-- `hiddenapi-unsupported.txt` — fully blocked APIs.
-- `hiddenapi-unsupported-packages.txt` — entire packages with the surface
-  blocked.
-- `hiddenapi-max-target-o.txt` — APIs targeted at SDK O or earlier (legacy
-  block).
-- `hiddenapi-max-target-p.txt` — APIs targeted at SDK P or earlier.
-- `hiddenapi-max-target-q.txt` — APIs targeted at SDK Q or earlier.
-- `hiddenapi-max-target-r-loprio.txt` — APIs targeted at R or earlier, low
-  priority.
+一个被屏蔽的 Kotlin 扩展函数显示为 `Lcom/example/UtilsKt;->extensionMethod(Lcom/example/Receiver;)V`，而不是其 Kotlin 源码签名。这些文件中的每一行都是 JVM 描述符，形式为 `Lpackage/Class;->method(Lpackage/Type;)Lpackage/Return;`。该格式与 `dexdump`、ART 运行时检查以及所有内省编译后类文件的工具使用的格式相同。Kotlin 源码编译成 JVM class 文件，因此 Kotlin 代码可以通过这些描述符访问——但描述符使用的是 kotlinc 发出的形状，而非源码级别的 Kotlin 名称。
 
-A blocked Kotlin extension function appears as
-`Lcom/example/UtilsKt;->extensionMethod(Lcom/example/Receiver;)V`, not by its
-Kotlin source signature. Each line in these files is a JVM descriptor in the
-form `Lpackage/Class;->method(Lpackage/Type;)Lpackage/Return;`. The format is
-the same form used by `dexdump`, by ART's runtime checks, and by every tool that
-introspects compiled class files. Kotlin source compiles into JVM class files,
-so Kotlin code is reachable via these descriptors — but the descriptor uses the
-kotlinc-emitted shape, not the source-level Kotlin name.
+构建系统将源文本文件合并为单个生成的 CSV：
 
-The build system merges the source text files into a single generated CSV:
+- `out/soong/hiddenapi/hiddenapi-flags.csv` —— 构建时产物，约 75 万行。每行是一个成员描述符加上标志列表（`public-api`、`sdk`、`system-api`、`test-api`、`blocked` 等）。
+- `prebuilts/runtime/appcompat/hiddenapi-flags.csv` —— 为应用兼容性检查而发布的预构建副本（约 51 MB）。
 
-- `out/soong/hiddenapi/hiddenapi-flags.csv` — the build-time artifact, ~750k
-  rows. Each row is a member descriptor plus a flag list (`public-api`, `sdk`,
-  `system-api`, `test-api`, `blocked`, etc.).
-- `prebuilts/runtime/appcompat/hiddenapi-flags.csv` — the prebuilt copy shipped
-  for app-compat checks (~51 MB).
-
-Sample rows from the generated file:
+生成文件中的示例行：
 
 ```
 Landroid/Manifest$permission;-><init>()V,public-api,sdk,system-api,test-api
@@ -808,206 +434,76 @@ Landroid/Manifest$permission;->ACCEPT_HANDOVER:Ljava/lang/String;,public-api,sdk
 Landroid/Manifest$permission;->ACCESSIBILITY_MOTION_EVENT_OBSERVING:Ljava/lang/String;,blocked,test-api
 ```
 
-The CSV is loaded into ART at runtime. When an app calls
-`Manifest.permission.ACCESSIBILITY_MOTION_EVENT_OBSERVING`, the runtime checks
-the flags. `blocked` triggers a hard exception; the various `max-target-*` flags
-trigger softer warnings or version-gated blocks. The granularity is
-per-descriptor. A Kotlin API that emits multiple descriptors per source
-declaration (overloads from `@JvmOverloads`, the `Companion` accessor plus the
-`@JvmStatic` projection, the value-class-mangled name plus an unmangled erased
-fallback) would multiply the entries needed to express the same source-level
-intent in this CSV.
+该 CSV 在运行时加载到 ART 中。当应用调用 `Manifest.permission.ACCESSIBILITY_MOTION_EVENT_OBSERVING` 时，运行时检查这些标志。`blocked` 会触发硬异常；各种 `max-target-*` 标志触发较软的警告或版本门控屏蔽。粒度是按描述符的。一个 Kotlin API 如果为每个源码声明发出多个描述符（来自 `@JvmOverloads` 的重载、`Companion` 访问器加上 `@JvmStatic` 投影、值类 mangled 名称加上 unmangled 擦除回退），那么要在该 CSV 中表达相同的源码级别意图，就需要成倍增加条目。
 
-**jarjar rules**. Several framework modules rewrite their dependency class names
-during build to avoid colliding with app-visible classes. The rules are declared
-in `.jarjar` files processed by the jarjar tool. Kotlin metadata annotations
-(`kotlin.Metadata`) embed string references to the original class names — a
-jarjar rewrite that renames `kotlin.collections.MapsKt` to
-`com.android.internal.kotlin.collections.MapsKt` would mismatch with the
-metadata blob and break Kotlin reflection at runtime. Java has no equivalent
-embedded metadata; jarjar over Java is a straightforward textual rewrite.
+**jarjar 规则**。多个框架模块在构建期间重写其依赖的类名，以避免与应用可见的类冲突。这些规则声明在 `.jarjar` 文件中，由 jarjar 工具处理。Kotlin 元数据注解（`kotlin.Metadata`）嵌入了对原始类名的字符串引用——如果将 `kotlin.collections.MapsKt` 重写为 `com.android.internal.kotlin.collections.MapsKt` 的 jarjar 重写，将与元数据 blob 不匹配，并在运行时破坏 Kotlin 反射。Java 没有等效的内嵌元数据；针对 Java 的 jarjar 是直接的文本重写。
 
-**`@SystemApi` and `@UnsupportedAppUsage`** are processed by metalava and by the
-hidden API toolchain. `@SystemApi` widens the surface for platform-signed
-callers; the corresponding `system-current.txt` is its frozen signature.
-`@UnsupportedAppUsage` is the annotation framework code uses to mark members
-that should land in the hidden API CSV with a specific max-target flag — a
-Kotlin equivalent of these annotations would need both a Kotlin source-level
-annotation type and a metalava rule to project that annotation into the
-generated CSV correctly.
+**`@SystemApi` 和 `@UnsupportedAppUsage`** 由 metalava 和隐藏 API 工具链处理。`@SystemApi` 为平台签名调用者扩大表面；对应的 `system-current.txt` 是其冻结签名。`@UnsupportedAppUsage` 是框架代码用来标记应进入隐藏 API CSV（带有特定 max-target 标志）的成员的注解——这些注解的 Kotlin 等价物需要同时有一个 Kotlin 源码级别的注解类型和一个 metalava 规则，以正确将注解投影到生成的 CSV 中。
 
-The annotations themselves come with subtle constraints. `@SystemApi` accepts
-client-type arguments (`MODULE_LIBRARIES`, `PRIVILEGED_APPS`, `MODULE_APPS`)
-that gate which downstream consumers see the member. Metalava reads those
-arguments and routes the member into the appropriate signature surface; an
-incorrectly routed annotation leaks into the wrong `current.txt`, and the
-build's `m checkapi` step catches the leak. For Java source, the annotation
-processing is unambiguous: the annotation sits on the declaration, metalava
-reads the AST node, the routing happens. For Kotlin source, metalava has to
-reach the same conclusion via a Kotlin source frontend — and any future Kotlin
-annotation that has source-level shape (file-level annotations, target-class
-extensions, repeating annotations with non-trivial retention semantics) needs
-explicit support in the metalava annotation extraction logic in
-`tools/metalava/.../ExtractAnnotations.kt`.
+注解本身带有微妙的约束。`@SystemApi` 接受客户端类型参数（`MODULE_LIBRARIES`、`PRIVILEGED_APPS`、`MODULE_APPS`），用于门控哪些下游消费者可以看到该成员。Metalava 读取这些参数并将成员路由到适当的签名表面；路由错误的注解会泄漏到错误的 `current.txt` 中，构建的 `m checkapi` 步骤会捕获泄漏。对于 Java 源码，注解处理是明确的：注解位于声明上，metalava 读取 AST 节点，路由发生。对于 Kotlin 源码，metalava 必须通过 Kotlin 源码前端得出相同结论——任何未来的 Kotlin 注解如果具有源码级别的形状（文件级别注解、目标类扩展、具有非平凡保留语义的可重复注解），都需要在 `tools/metalava/.../ExtractAnnotations.kt` 中的 metalava 注解提取逻辑中得到显式支持。
 
-The `out/soong/hiddenapi/hiddenapi-flags.csv` artifact is the merge point of
-every input mentioned above: source `.txt` blocklists, `@SystemApi` membership,
-`@UnsupportedAppUsage` annotations, and public-API stub descriptors all flow
-through Soong into a single descriptor-keyed table. The same machinery feeds
-`prebuilts/runtime/appcompat/hiddenapi-flags.csv`, the prebuilt copy older
-runtimes consult during app-compat fallbacks. Any change to the descriptor
-shape, the flag vocabulary, or the way Kotlin members map to descriptors flows
-through this pipeline.
+`out/soong/hiddenapi/hiddenapi-flags.csv` 产物是上述所有输入的合并点：源码 `.txt` 拒绝列表、`@SystemApi` 成员资格、`@UnsupportedAppUsage` 注解以及公共 API 桩描述符都通过 Soong 流入一个以描述符为键的表。同样的机制供应 `prebuilts/runtime/appcompat/hiddenapi-flags.csv`，即旧运行时在应用兼容回退期间查询的预构建副本。任何对描述符形状、标志词汇或 Kotlin 成员到描述符映射方式的更改都会经过这条流水线。
+## OEM、供应商和 Mainline 约束
 
-## OEM, Vendor, and Mainline Constraints
+公共 API 约定并非系统中唯一的冻结点。两个相邻的层面——供应商分区（vendor partition）和 Mainline 模块——将“永久稳定”属性扩展到更多层级。
 
-The public API contract is not the only freeze in the system. Two adjacent
-surfaces — the vendor partition and Mainline modules — extend the "stable
-forever" property to additional layers.
+**供应商分区冻结**。当 OEM 设备以 SDK 级别 N 启动时，供应商分区是根据该级别冻结的系统 API（system-API）和模块库（module-library）表面构建的。同一设备后续的 OS 升级（在 Project Treble 的框架-供应商分离框架内）必须保持与现有供应商分区的二进制兼容性。系统 API 表面作为框架（内部允许 Java + Kotlin，外部表现为 Java 形态）与供应商代码（通常为 C++，有时为 Java）之间的二进制契约。`@SystemApi` 类上的 Kotlin 发射偏移会破坏每个针对先前形态编译的设备的供应商分区。
 
-**Vendor partition freeze**. When an OEM device launches with SDK level N, the
-vendor partition is built against the system-API and module-library surfaces
-frozen at that level. Subsequent OS upgrades on the same device (within Project
-Treble's framework-vendor split) must preserve binary compatibility with the
-existing vendor partition. The system-API surface acts as the binary contract
-between the framework (Java + Kotlin allowed internally, Java-shaped externally)
-and vendor code (typically C++, sometimes Java). A Kotlin emission shift on a
-`@SystemApi` class would break vendor partitions on every device that compiled
-against the previous shape.
+**Mainline APEX 模块**是第二个冻结点。Mainline 模块是一个 APEX 包，包含通过 Play Store 更新而非完整系统 OTA 交付的平台组件。其架构文档位于 `system/apex/docs/README.md`（支持文档位于 `system/apex/tests/README.md` 和 `system/apex/shim/README.md`）。每个 Mainline 模块声明一个 `min_sdk_version`，并针对该 SDK 级别的模块库表面进行编译。APEX 构建规则位于 `build/soong/apex/apex.go` 和 `build/soong/android/apex.go`，两者共同强制 APEX 文件不依赖于其声明 SDK 下限之外的符号。
 
-**Mainline APEX modules** are the second freeze. A Mainline module is an APEX
-package containing platform components that ship through Play Store updates
-rather than full system OTAs. The architecture is documented in
-`system/apex/docs/README.md` (with supporting docs in
-`system/apex/tests/README.md` and `system/apex/shim/README.md`). Each Mainline
-module declares a `min_sdk_version` and is compiled against the module-library
-surface at that SDK level. The APEX-build rules live in
-`build/soong/apex/apex.go` and `build/soong/android/apex.go`, which together
-enforce that an APEX file does not depend on symbols outside its declared SDK
-floor.
+一个通过 Play Store 更新交付到五年旧设备的 Mainline 模块，仍然必须针对该设备冻结的模块库表面解析其引用的每个符号。如果框架在 SDK N 和 SDK N+3 之间引入了新的 Kotlin 形态的公共方法，那么 SDK N 的设备将没有该方法。该 Mainline 模块要么必须声明更高的 `min_sdk_version`（失去覆盖范围），要么保持 Java 形态（不损失任何东西）。
 
-A Mainline module that ships in Play Store updates to a five-year-old device
-must still resolve every symbol it references against that device's frozen
-module-library surface. If the framework introduced a new Kotlin-shaped public
-method between SDK N and SDK N+3, the device at SDK N would not have it. The
-Mainline module either has to declare a higher `min_sdk_version` (losing reach)
-or stay Java-shaped (losing nothing).
-
-**kotlinc release cadence vs. AOSP cadence**. Soong's Kotlin integration
-hard-pins a specific kotlinc version. The build's prebuilt kotlinc lives at
-`external/kotlinc/`, with version stamped in `external/kotlinc/build.txt`:
+**kotlinc 发布节奏 vs. AOSP 节奏**。Soong 的 Kotlin 集成硬绑定了一个特定的 kotlinc 版本。构建的预构建 kotlinc 位于 `external/kotlinc/`，版本信息记录在 `external/kotlinc/build.txt`：
 
 ```
 2.2.0-release-294
 ```
 
-The pinning is enforced in Soong's compiler-flag plumbing:
+该绑定通过 Soong 的编译器标志管道强制执行：
 
-- `build/soong/java/kotlin.go` — defines the Ninja rules for `kotlinc`
-  invocation, kotlin-jar snapshotting, and incremental compilation.
-- `build/soong/java/kotlin_test.go` — unit tests for those rules.
-- `build/soong/java/config/kotlin.go` — declares the variables Soong uses to
-  find kotlinc components (`external/kotlinc/bin/kotlinc`,
-  `external/kotlinc/lib/kotlin-stdlib.jar`,
-  `external/kotlinc/lib/kotlin-compiler.jar`, the Compose plugin, kapt,
-  jvm-abi-gen).
+- `build/soong/java/kotlin.go` — 定义 `kotlinc` 调用的 Ninja 规则、kotlin-jar 快照和增量编译。
+- `build/soong/java/kotlin_test.go` — 这些规则的单元测试。
+- `build/soong/java/config/kotlin.go` — 声明 Soong 用于查找 kotlinc 组件的变量（`external/kotlinc/bin/kotlinc`、`external/kotlinc/lib/kotlin-stdlib.jar`、`external/kotlinc/lib/kotlin-compiler.jar`、Compose 插件、kapt、jvm-abi-gen）。
 
-The same config file forbids callers from overriding `-no-jdk`, `-no-stdlib`, or
-`-language-version`. The platform decides which Kotlin language version to
-compile against; individual modules cannot opt into a newer or older version.
-The kotlinc JVM is invoked with `-J-Xmx8192M` to handle the heap pressure of
-compiling the platform's Kotlin modules in a single pass.
+同一配置文件禁止调用者覆盖 `-no-jdk`、`-no-stdlib` 或 `-language-version`。平台决定要编译的 Kotlin 语言版本；单个模块不能选择更新或更旧的版本。kotlinc JVM 使用 `-J-Xmx8192M` 调用，以处理一次性编译平台所有 Kotlin 模块的堆压力。
 
-The pinned kotlinc version is the source of a coupling problem. AOSP picks a
-version, validates it across the tree, ships it. Public APIs compiled with that
-kotlinc emit the JVM signatures that version produces. Upgrading kotlinc to a
-newer version (for a Compose update, for a Kotlin language feature the platform
-wants internally, for a security fix) could change the emitted signatures of any
-public Kotlin class. The current solution to that risk is to keep public classes
-Java. The risk does not arise.
+固定的 kotlinc 版本是耦合问题的根源。AOSP 选择一个版本，在整个树中验证它，然后发布。使用该 kotlinc 编译的公共 API 会发出该版本产生的 JVM 签名。将 kotlinc 升级到更新版本（为了 Compose 更新、为了平台内部需要的 Kotlin 语言特性、为了安全修复）可能会改变任何公共 Kotlin 类的发射签名。目前对此风险的解决方案是保持公共类为 Java 形态。这样风险就不会出现。
 
-For internal Kotlin (services, SystemUI, Settings, apps), the kotlinc pin is
-fine. Everything internal recompiles when kotlinc is upgraded. The frozen
-artifacts are the public stubs and the hidden API CSV; both are regenerated as
-part of the kotlinc bump and the changes are validated by the API and hidden API
-checks before the bump lands.
+对于内部 Kotlin（服务、SystemUI、设置、应用），kotlinc 的固定是没问题的。当 kotlinc 升级时，所有内部代码都会重新编译。冻结的工件是公共存根（public stubs）和隐藏 API CSV；两者都会作为 kotlinc 升级的一部分重新生成，并且在升级落地之前，API 和隐藏 API 检查会验证这些更改。
 
-A concrete way to see the cadence problem is to walk through what would happen
-if the framework added a single Kotlin public method to `android.os.SomeClass`.
-The method ships in SDK level N, compiled by kotlinc 2.2.0. The frozen artifact
-at `prebuilts/sdk/N/public/api/android.txt` records the JVM signature kotlinc
-2.2.0 produced. Devices launch with SDK N and bake that artifact into their stub
-jar. A year later, AOSP picks up kotlinc 2.4.0 to enable a new Compose feature.
-If kotlinc 2.4.0's emission of the same source class produces a different JVM
-signature — even slightly, even for an opaque mangling reason — apps that
-compiled against the SDK N stub will fail to resolve the method on devices
-running the new framework. The framework either has to keep the old kotlinc
-emission shape pinned (defeating the purpose of the upgrade) or to ship a
-compatibility shim that forwards the new shape to the old shape (multiplying the
-surface). Java has neither problem because `javac` does not have feature
-versions that affect emitted signatures.
+一个具体体现节奏问题的方式是，假设框架向 `android.os.SomeClass` 添加了一个 Kotlin 公共方法。该方法随 SDK 级别 N 发布，由 kotlinc 2.2.0 编译。位于 `prebuilts/sdk/N/public/api/android.txt` 的冻结工件记录了 kotlinc 2.2.0 产生的 JVM 签名。设备以 SDK N 启动，并将该工件烘焙到其存根 jar 中。一年后，AOSP 选择 kotlinc 2.4.0 以启用新的 Compose 特性。如果 kotlinc 2.4.0 对相同源代码类的发射产生了不同的 JVM 签名——即使是轻微的、由于不透明的名称修饰原因——那么针对 SDK N 存根编译的应用将无法在运行新框架的设备上解析该方法。框架要么必须保持旧的 kotlinc 发射形态固定（违背升级目的），要么提供一个兼容性垫片（shim），将新形态转发到旧形态（增加表面积）。Java 没有这两个问题，因为 `javac` 没有影响发射签名的特性版本。
 
-The vendor-side mirror of the kotlinc problem is that vendor partitions are
-typically built once, at device launch, and not rebuilt for the life of the
-device. A vendor service that links against a framework Kotlin API gets the
-kotlinc-N emission baked in. When the framework is updated to kotlinc N+1 via an
-OS upgrade, the vendor partition still expects kotlinc-N emission. The framework
-cannot recompile the vendor partition. Java avoids this entirely;
-Kotlin-on-the-public-surface would create a new freeze axis (kotlinc emission
-shape) that has no counterpart in the vendor-partition contract today.
+供应商端镜像的 kotlinc 问题是，供应商分区通常在设备启动时构建一次，并且在设备的生命周期内不会重新构建。链接到框架 Kotlin API 的供应商服务会嵌入 kotlinc-N 发射。当框架通过 OS 升级更新到 kotlinc N+1 时，供应商分区仍然期望 kotlinc-N 发射。框架无法重新编译供应商分区。Java 完全避免了这一点；公共表面上的 Kotlin 会创建一个新的冻结轴（kotlinc 发射形态），而当前供应商分区契约中没有对应的轴。
 
-The Mainline picture sharpens the problem because Mainline modules ship more
-frequently than the OS. A Mainline APEX built today targets a `min_sdk_version`
-of (say) Android 11. It must run on every device at SDK 11 or higher. If the
-framework introduced a Kotlin public API at SDK 12 and the Mainline module wants
-to use it, the module either:
+Mainline 的情况更尖锐，因为 Mainline 模块的发布频率高于 OS。今天构建的 Mainline APEX 目标是 `min_sdk_version` 为（例如）Android 11。它必须在 SDK 11 或更高版本的每台设备上运行。如果框架在 SDK 12 引入了 Kotlin 公共 API，并且 Mainline 模块想要使用它，那么该模块要么：
 
-1. Raises its `min_sdk_version` to 12 (losing reach across older devices).
-2. Uses runtime reflection to call the API conditionally (defeating compile-time
-   type checking).
-3. Stays on the equivalent Java API.
+1. 将其 `min_sdk_version` 提高到 12（失去对旧设备的覆盖范围）。
+2. 使用运行时反射有条件地调用该 API（违背编译时类型检查）。
+3. 继续使用等效的 Java API。
 
-Option 3 is the path of least resistance, which is what the inventory above
-shows: Mainline modules are Java-shaped on their entry points, even when their
-internal implementations are Kotlin.
+选项 3 是阻力最小的路径，这正是上述清单所显示的：Mainline 模块在其入口点采用 Java 形态，即使其内部实现是 Kotlin。
 
-The historical context matters as well. Project Treble formalized the
-framework-vendor split, and the system-API surface was retrofitted to be a
-stable contract across that split. The Mainline initiative formalized the
-framework-module split, and the module-library surface was added on top of
-system-API to give modules a controlled inter-module contract. Each new freeze
-axis was added with explicit signature management, explicit toolchain support,
-and explicit test infrastructure. Adding "Kotlin emission shape" as a fourth
-freeze axis would require equivalent work — which has not happened.
+历史背景也很重要。Project Treble 正式确定了框架-供应商分离，并且系统 API 表面被改造成跨该分离的稳定契约。Mainline 倡议正式确定了框架-模块分离，并且在系统 API 之上添加了模块库表面，以便为模块提供受控的模块间契约。每个新的冻结轴都伴随着明确的签名管理、明确的工具链支持和明确的测试基础设施。将“Kotlin 发射形态”添加为第四个冻结轴需要相应的工作——而这尚未完成。
 
-For deeper context on the APEX format and update flow, see [Chapter 54 —
-Mainline Modules](54-mainline-modules.md) at the repo root.
+关于 APEX 格式和更新流程的更多背景信息，请参阅仓库根目录下的[第 54 章 — Mainline 模块](54-mainline-modules.md)。
+## Kotlin 在 AOSP 中已存在的部分
 
-## Where Kotlin Already Lives in AOSP
+Kotlin 在平台中的角色虽大但局部化。在「不对称性」中引入的清单可进一步扩展，加入每个位置所扮演的角色：
 
-Kotlin's role in the platform is substantial but localized. The inventory
-introduced in "The Asymmetry" can be expanded with the role each location plays:
-
-| Path | Kotlin files | Role |
+| 路径 | Kotlin 文件数 | 角色 |
 |------|--------------|------|
-| `frameworks/base/packages/SystemUI/` | 7,846 | System UI shell: lock screen, notifications, quick settings, status bar, system bars, Compose for UI |
-| `packages/apps/Settings/` | 1,576 | Settings app |
-| `packages/apps/Launcher3/` | 949 | Launcher home and recents |
-| `cts/` | 925 | Compatibility Test Suite (Kotlin used freely in tests) |
-| `frameworks/base/services/` | 237 | All in `services/permission/`, plus tests; no other system service uses production Kotlin |
-| `frameworks/base/core/` | 35 | Sparse use in framework internals; not exposed on the public API surface |
-| `tools/metalava/` | 657 | The signature tool itself is Kotlin |
+| `frameworks/base/packages/SystemUI/` | 7,846 | 系统 UI 外壳：锁屏、通知、快捷设置、状态栏、系统栏、Compose 用于 UI |
+| `packages/apps/Settings/` | 1,576 | 设置应用 |
+| `packages/apps/Launcher3/` | 949 | Launcher 主屏幕和最近任务 |
+| `cts/` | 925 | 兼容性测试套件（CTS）（测试中可自由使用 Kotlin） |
+| `frameworks/base/services/` | 237 | 全部位于 `services/permission/` 内，外加测试；没有其他系统服务使用生产环境 Kotlin |
+| `frameworks/base/core/` | 35 | 在框架内部零散使用；未暴露在公共 API 表面 |
+| `tools/metalava/` | 657 | 签名工具本身是 Kotlin 编写 |
 
-Within `frameworks/base/services/`, the production Kotlin is concentrated in the
-permission access subsystem introduced in Android 13. Three representative files
-illustrate the shape:
+在 `frameworks/base/services/` 内部，生产环境 Kotlin 集中在 Android 13 引入的权限访问子系统中。三个代表性文件展示了具体形态：
 
-**`AccessCheckingService.kt`** —
-`frameworks/base/services/permission/java/com/android/server/permission/access/AccessCheckingService.kt`,
-323 lines. This is the entry-point class for the new permission stack. It
-extends `SystemService`, registers manager interfaces with `LocalServices`, and
-exposes its state via the `getState { ... }` scope helper. The relevant
-fragment:
+**`AccessCheckingService.kt`** —  
+`frameworks/base/services/permission/java/com/android/server/permission/access/AccessCheckingService.kt`，323 行。这是新权限栈的入口类。它扩展 `SystemService`，向 `LocalServices` 注册管理器接口，并通过 `getState { ... }` 作用域辅助函数暴露其状态。相关片段：
 
 ```kotlin
 @Keep
@@ -1023,16 +519,9 @@ class AccessCheckingService(context: Context) : SystemService(context) {
         LocalServices.addService(PermissionManagerServiceInterface::class.java, permissionService)
 ```
 
-It is safely Kotlin because every interface it presents to external callers —
-`AppOpsCheckingServiceInterface`, `PermissionManagerServiceInterface`,
-`AppFunctionAccessServiceInterface` — is a Java interface registered into a
-Java-shaped service registry. Other system code calls into those Java interfaces
-and never sees a Kotlin class. The service's binder surface (defined in
-`IPermissionManager.aidl` and friends) is AIDL, which is Java-shaped by
-construction.
+它是安全的 Kotlin 代码，因为它向外部调用者呈现的每个接口——`AppOpsCheckingServiceInterface`、`PermissionManagerServiceInterface`、`AppFunctionAccessServiceInterface`——都是注册到 Java 类型服务注册表中的 Java 接口。其他系统代码调用这些 Java 接口，永远不会看到 Kotlin 类。该服务的 binder 表面（在 `IPermissionManager.aidl` 等中定义）是 AIDL，由其构造方式可知是 Java 类型的。
 
-The internal implementation is unapologetically Kotlin-idiomatic. Near the
-bottom of the file:
+内部实现则毫不掩饰地采用 Kotlin 惯用风格。文件底部附近：
 
 ```kotlin
 @OptIn(ExperimentalContracts::class)
@@ -1042,30 +531,12 @@ internal inline fun <T> getState(action: GetStateScope.() -> T): T {
 }
 ```
 
-This single declaration uses three Kotlin features that would each be
-problematic on a public surface: a function type with receiver
-(`GetStateScope.() -> T`) which has no Java equivalent; an `inline` function
-with a `reified`-adjacent lambda parameter that gets inlined into every caller's
-bytecode; and the experimental `contract` API from `kotlin.contracts`, which is
-itself opt-in and source-level only. The function is `internal`, the package is
-`com.android.server.permission.access` (server-only), and the only callers are
-other Kotlin classes in the same package. Every one of the three problematic
-features is fine here because the boundary is intra-Kotlin within a single
-subsystem.
+这一行声明使用了三个在公共表面上都会成为问题的 Kotlin 特性：带接收者的函数类型（`GetStateScope.() -> T`），Java 中无对应物；一个带有类似 `reified` 的 lambda 参数的 `inline` 函数，该 lambda 会被内联到每个调用者的字节码中；以及来自 `kotlin.contracts` 的实验性 `contract` API（需主动启用，且仅限源码级别）。该函数是 `internal` 的，包是 `com.android.server.permission.access`（仅服务端），且唯一调用者来自同一包中的其他 Kotlin 类。这三个有问题的特性在此处都无问题，因为边界是同一子系统内的 Kotlin 内部。
 
-Compare with how the same pattern would have to be expressed if `getState` were
-on a public Java surface. The `inline` function would have to become a regular
-method (no inlining benefit). The function type with receiver would have to
-become an explicit `GetStateScope` parameter. The `contract` would have no equivalent. The
-result would be uglier and slower than either the Kotlin original or what an
-equivalent Java design would produce — which is one of the reasons the team
-chose to keep the implementation Kotlin and the boundary Java.
+对比一下，如果 `getState` 位于公共 Java 表面上，同样的模式将不得不如何表达。`inline` 函数将不得不变成普通方法（失去内联优势）。带接收者的函数类型将不得不变成显式的 `GetStateScope` 参数。`contract` 则没有对应物。结果会比 Kotlin 原始版本或等效的 Java 设计更丑陋且更慢——这正是团队选择将实现保留为 Kotlin 而边界保留为 Java 的原因之一。
 
-**`AccessPolicy.kt`** —
-`frameworks/base/services/permission/java/com/android/server/permission/access/AccessPolicy.kt`,
-527 lines. The `AccessPolicy` class indexes a map of `SchemePolicy`
-implementations and delegates per-scheme work to subclasses. The relevant
-declaration:
+**`AccessPolicy.kt`** —  
+`frameworks/base/services/permission/java/com/android/server/permission/access/AccessPolicy.kt`，527 行。`AccessPolicy` 类索引了一个 `SchemePolicy` 实现映射，并将按方案的工作委托给子类。相关声明：
 
 ```kotlin
 class AccessPolicy
@@ -1074,16 +545,10 @@ private constructor(
 )
 ```
 
-with an abstract `SchemePolicy` base class declared later in the file. The
-abstract-class-plus-subclasses pattern is purely internal:
-`AppIdPermissionPolicy`, `DevicePermissionPolicy`, `AppIdAppOpPolicy`,
-`PackageAppOpPolicy`, and `AppIdAppFunctionAccessPolicy` are all package-private
-to the permission subsystem and do not appear in any signature file.
+并在文件后面声明了一个抽象的 `SchemePolicy` 基类。抽象类加子类的模式纯粹是内部实现：`AppIdPermissionPolicy`、`DevicePermissionPolicy`、`AppIdAppOpPolicy`、`PackageAppOpPolicy` 和 `AppIdAppFunctionAccessPolicy` 都是权限子系统的包私有类，不出现在任何签名文件中。
 
-**`Permission.kt`** —
-`frameworks/base/services/permission/java/com/android/server/permission/access/permission/Permission.kt`,
-185 lines. A `data class` modeling a single permission entry with a `companion
-object` of constants:
+**`Permission.kt`** —  
+`frameworks/base/services/permission/java/com/android/server/permission/access/permission/Permission.kt`，185 行。一个 `data class`，建模单个权限条目，并带有一个常量的 `companion object`：
 
 ```kotlin
 data class Permission(
@@ -1104,293 +569,72 @@ data class Permission(
 }
 ```
 
-This file shows the features that would be a public-API liability — `data class`
-synthesizing `equals`, `hashCode`, `toString`, `copy`, `componentN`; default
-parameter values; companion-object constants — all present here without
-consequence because nothing outside `services/permission/` references
-`Permission` by type.
+该文件展示了哪些特性会成为公共 API 的负担——`data class` 合成 `equals`、`hashCode`、`toString`、`copy`、`componentN`；默认参数值；伴生对象常量——所有这些在此处都无后果，因为 `services/permission/` 之外没有任何东西按类型引用 `Permission`。
 
-**Permission subsystem testing**. The `services/tests/` Kotlin files round out
-the picture. JUnit's runner is Java; when a Kotlin test wants a `@BeforeClass`
-setup, the Java runner needs a static method on the test class. Kotlin test code
-therefore puts the setup inside a `companion object` and annotates it
-`@JvmStatic`. The test utility files in `services/tests/displayservicetests/`
-use `@JvmOverloads` to expose default-parameter helpers to Java test code that
-has not been migrated to Kotlin. These usages do not appear in production
-because production Kotlin in AOSP only calls into Java; only the Java test
-runner actually needs to reach into Kotlin from outside.
+**权限子系统测试**。`services/tests/` 中的 Kotlin 文件完善了整体情况。JUnit 的运行器是 Java；当 Kotlin 测试需要 `@BeforeClass` 设置时，Java 运行器需要在测试类上有一个静态方法。因此 Kotlin 测试代码将设置放在 `companion object` 内，并用 `@JvmStatic` 注解。`services/tests/displayservicetests/` 中的测试工具文件使用 `@JvmOverloads` 向尚未迁移到 Kotlin 的 Java 测试代码暴露带有默认参数的辅助方法。这些用法不会出现在生产环境中，因为 AOSP 中的生产环境 Kotlin 只调用 Java；只有 Java 测试运行器才实际需要从外部访问 Kotlin。
 
-A few additional notes on where Kotlin appears help round out the picture:
+关于 Kotlin 出现位置的几个补充说明有助于完善整体画面：
 
-**The CTS Kotlin tests.** Roughly 925 Kotlin files live under `cts/`. CTS
-validates that an OEM build conforms to the Android compatibility definition;
-tests in CTS are necessarily Java-callable from the test runner, but the test
-bodies themselves can be Kotlin. CTS uses Kotlin freely because the tests do not
-ship in the OS — they run against the OS. The frozen-forever constraint does not
-apply.
+**CTS Kotlin 测试**。大约 925 个 Kotlin 文件位于 `cts/` 下。CTS 验证 OEM 构建是否符合 Android 兼容性定义；CTS 中的测试必然能从测试运行器以 Java 方式调用，但测试主体本身可以是 Kotlin。CTS 可以自由使用 Kotlin，因为这些测试并不随系统一起发布——它们对系统运行。冻结永久的约束不适用。
 
-**Settings, Launcher3, and the app layer.** These apps ship with the system
-image but are functionally apps. They compile against the public SDK and share
-the same lifecycle constraints as third-party apps; their Kotlin use is governed
-by the same rules as any well-managed Kotlin codebase. The ABI between Settings
-and the framework is the public + system-API surface — Java-shaped — even though
-Settings' internal classes are heavily Kotlin.
+**Settings、Launcher3 和应用层**。这些应用随系统映像发布，但从功能上讲是应用。它们针对公共 SDK 编译，并共享与第三方应用相同的生命周期约束；它们对 Kotlin 的使用受任何良好管理的 Kotlin 代码库相同规则的约束。Settings 与框架之间的 ABI 是公共 + 系统 API 表面——Java 类型——尽管 Settings 的内部类大量使用 Kotlin。
 
-**SystemUI's role.** SystemUI is the system_server-adjacent process that hosts
-the lock screen, notifications, quick settings, and system bars. It is the
-largest Kotlin codebase in AOSP at 7,846 files. SystemUI's interface to the rest
-of the platform is via well-defined boundaries: AIDL for binder calls, content
-providers for shared state, intents for activity launches. None of those
-boundaries surface Kotlin types as parameters. SystemUI can refactor freely; the
-ABI it presents to the rest of the system is bounded by AIDL and the platform's
-intent contracts.
+**SystemUI 的角色**。SystemUI 是与 system_server 相邻的进程，承载锁屏、通知、快捷设置和系统栏。它是 AOSP 中最大的 Kotlin 代码库，包含 7,846 个文件。SystemUI 与平台其他部分的接口通过明确定义的边界：用于 binder 调用的 AIDL、用于共享状态的 Content Provider、用于启动活动的 Intent。这些边界均不暴露 Kotlin 类型作为参数。SystemUI 可以自由重构；它向系统其余部分呈现的 ABI 受 AIDL 和平台 Intent 契约的约束。
 
-**Tests across `frameworks/base/services/`.** The same Kotlin-test/Java-runner
-interop pattern noted under `@JvmOverloads`, `@JvmStatic`, and "Permission
-subsystem testing" appears throughout `services/tests/`; see those subsections.
+**`frameworks/base/services/` 中的测试**。在 `@JvmOverloads`、`@JvmStatic` 和「权限子系统测试」下提到的 Kotlin 测试/Java 运行器互操作模式同样出现在 `services/tests/` 中；请参考那些小节。
 
-**`frameworks/base/core/` Kotlin.** The 35 files here are an interesting
-outlier. They include some support utilities, occasional helper classes, and a
-small amount of newer code. None of them appears as a public-API entry in
-`current.txt` because nothing in the Kotlin source declares a `public` type that
-crosses into the `android.*` namespace and resolves through metalava as a public
-member. Kotlin source can sit in `frameworks/base/core/` as long as it stays out
-of the public API surface — and the API check is what enforces that boundary.
+**`frameworks/base/core/` 中的 Kotlin**。这里的 35 个文件是一个有趣的离群值。它们包含一些支持工具、偶尔的辅助类以及少量较新的代码。没有一个出现在 `current.txt` 的公共 API 条目中，因为 Kotlin 源码中没有声明任何跨越到 `android.*` 命名空间并通过 metalava 解析为公共成员的 `public` 类型。Kotlin 源码可以放在 `frameworks/base/core/` 中，只要它不进入公共 API 表面——而 API 检查正是强制这一边界的机制。
 
-**The kotlin-stdlib boot inclusion.** When the boot classpath is computed by
-Soong, the stdlib jars are added so that Kotlin classes in the boot image
-resolve their stdlib dependencies at runtime. This means stdlib types like
-`kotlin.collections.MapsKt`, `kotlin.coroutines.Continuation`, `kotlin.Result`,
-and `kotlin.Metadata` are all reachable from any process in the system. They do
-not appear in `current.txt` because metalava is told to exclude them, but they
-are present at runtime. A future Kotlin-on-the-public-surface story would need
-to decide whether stdlib types are part of the public API (they would be,
-transitively, through any public method that returns a stdlib type) or whether
-the public API can use only a vetted subset of stdlib.
+**kotlin-stdlib 引导包含**。当 Soong 计算引导类路径时，会添加 stdlib jar，以便引导映像中的 Kotlin 类在运行时解析其 stdlib 依赖。这意味着像 `kotlin.collections.MapsKt`、`kotlin.coroutines.Continuation`、`kotlin.Result` 和 `kotlin.Metadata` 这样的 stdlib 类型可以从系统中的任何进程访问。它们不会出现在 `current.txt` 中，因为 metalava 被配置为排除它们，但它们在运行时存在。未来的 Kotlin 公共表面方案需要决定 stdlib 类型是否应成为公共 API 的一部分（如果是，任何返回 stdlib 类型的公共方法都会传递性地将其纳入），还是公共 API 只能使用经过审查的 stdlib 子集。
+## 最难以公开面世的 Kotlin 特性
 
-## The Kotlin Features Hardest for a Public Surface
+「ABI 鸿沟」一节逐一介绍了具体的生成机制。本节则退后一步，将这些特性依照它们在冻结的公开表面上施加的设计压力种类进行分组。
 
-The ABI gap section walked through individual emission mechanics. This section
-steps back and groups the same features by the kind of design pressure they put
-on a frozen public surface.
+**伴生对象（Companion objects）。** 正如「Java/Kotlin ABI 鸿沟」中 `@JvmStatic` 小节所详述的，每个伴生对象都锁定了一个选择：是否在外部类上暴露静态成员。这个选择在 `current.txt` 中是可观察的；一旦做出，便无法撤销。对于内部代码，默认行为——Java 调用者通过 `Foo.Companion` 访问——是可以接受的，因为不存在 Java 调用者。但对于公开类，这个选择是永久性的，并影响每位应用开发者的 IDE 体验。还有一个下游的微妙之处：标记了 `@JvmStatic` 的伴生对象成员在字节码中会被复制，一份在伴生类上，一份在外部类上。任何对该成员的反射查找都会看到两个副本，而遍历类层次结构的工具（如 Hilt 风格的依赖注入、模拟生成器、运行时注解扫描器）必须处理这种重复。
 
-**Companion objects.** As detailed in the `@JvmStatic` subsection of "The
-Java/Kotlin ABI Gap", every companion object pins a choice of whether to expose
-statics on the outer class. The choice is observable in `current.txt`; once made
-it cannot be undone. For internal code the default — Java callers go through
-`Foo.Companion` — is fine because there are no Java callers. For a public class,
-the choice is permanent and influences the IDE experience of every app
-developer. There is also a downstream subtlety: companion-object members marked
-`@JvmStatic` are duplicated in the bytecode, once on the companion class and
-once on the outer class. Any reflective lookup of the member sees both copies,
-and tooling that walks the class hierarchy (Hilt-style dependency injection,
-mock generators, runtime annotation scanners) has to reckon with the
-duplication.
+**默认参数（Default arguments）。** 详见 `@JvmOverloads` 小节。一个永久冻结的后果是：在公开 Kotlin 函数中重新排列参数会静默地破坏先前合成的重载；而事后添加 `@JvmOverloads`（或移除它）则会改变重载集合的大小。还有一个与演进相关的问题：即使在 Kotlin 内部，在现有函数的*末尾*添加一个带默认值的新参数是源码兼容的，但并不总是二进制兼容的，因为合成的 `$default` 辅助函数使用一个位掩码，其宽度依赖于参数个数。当一个函数跨越 kotlinc 内部的宽度阈值时，会得到不同的 `$default` 合成形态，需要重新编译所有调用者。Java 没有等效机制；要么添加一个新重载，要么不做。
 
-**Default arguments.** Detailed under the `@JvmOverloads` subsection. The
-frozen-forever consequence is that reordering parameters in a public Kotlin
-function would silently break previously synthesized overloads, and adding
-`@JvmOverloads` later (or removing it) changes the size of the overload set.
-There is a related concern around evolution: even within Kotlin, adding a new
-defaulted parameter at the *end* of an existing function is source-compatible
-but not always binary-compatible, because the synthetic `$default` helper takes
-a bitmask whose width is parameter-count-dependent. A function that crosses an
-internal kotlinc width threshold gets a different `$default` synthetic shape
-and requires recompilation of all callers. Java has no equivalent; you either
-add a new overload or you do not.
+**内联类 / 值类（Inline classes / value classes）。** 详见值类小节。名称修饰（mangling）方案依赖于 kotlinc；每个接收或返回值类的方法所推断出的 JVM 签名是一个哈希值，而不是稳定的字符串。对于公开 API，整个名称修饰规范需要被声明为一种二进制契约，使得 kotlinc 不能随意演进。还有一个二阶问题：值类在某些调用边界会“拆箱”，在另一些边界会“装箱”。确切的拆箱规则——`UserId` 何时作为 `long` 传递，何时作为对象引用传递——也是 kotlinc 的生成决策，会影响 Java 调用者可见的 JVM 签名。
 
-**Inline classes / value classes.** Detailed under the value-class subsection.
-The mangling scheme depends on kotlinc; the inferred JVM signature of every
-method that takes or returns a value class is a hash, not a stable string. For a
-public API, the entire mangling discipline would need to be declared a binary
-contract that kotlinc could not evolve. There is a second-order concern as well:
-value classes "unbox" at certain call boundaries and "box" at others. The exact
-unboxing rules — when a `UserId` is passed as a `long` versus when it is passed
-as an object reference — is also a kotlinc emission decision that affects the
-JVM signatures observable to Java callers.
+**类型别名（Typealiases）。** Kotlin 的类型别名仅在源码层面有效。`typealias UserId = Long` 在 JVM 层面解析为 `Long`——对签名没有影响。在内部 Kotlin 中它们完全安全，在公开边界上也是安全的，*前提是* metalava 在生成 `current.txt` 之前能够展开它们。如今 metalava 对它所消费的 Kotlin 源码已经这样做了。风险纯粹在于工具层面。另一方面，类型别名不会将其自身标识带入 API：两个解析为相同底层类型的类型别名在 JVM 层面是无法区分的，因此 `current.txt` 只能显示已解析的类型，而不能显示源码作者使用的别名。对于将命名视为契约一部分的公开 API，这是一个源码层面的便利，必须在 API 边界处被摊平。
 
-**Typealiases.** Kotlin typealiases are source-level only. `typealias UserId =
-Long` resolves to `Long` at the JVM level — no signature impact. They are
-entirely safe in internal Kotlin and also safe at the public boundary,
-*provided* metalava is taught to expand them before emitting `current.txt`.
-Today metalava does this for the Kotlin source it consumes. The risk is purely
-tooling. The flip side is that a typealias does not carry its own identity into
-the API: two typealiases that resolve to the same underlying type are
-indistinguishable at the JVM level, so `current.txt` can only ever show the
-resolved type, not the alias the source author used. For a public API where
-naming is part of the contract, this is a source-level pleasantry that must be
-flattened away at the API boundary.
+**`suspend` 函数（`suspend` functions）。** 详见 suspend 小节。`Continuation` 参数和 `Object` 擦除返回类型编码了 kotlinc 对协程降级（coroutine lowering）的选择。对于冻结的公开 API，这种降级需要成为一项契约。降级还会将公开 API 与协程运行时纠缠在一起：`Continuation` 接口位于 `kotlin.coroutines` 中，但实际的协程机制（调度器、上下文、取消、结构化并发）位于 `kotlinx.coroutines` 中——这是一个独立的库，拥有自己的版本节奏，且不属于启动类路径（boot classpath）。公开的 `suspend` API 必须声明哪个协程运行时是隐式契约，或者必须自带运行时，或者必须保持不可知——这些都是非平凡的决策。
 
-**`suspend` functions.** Detailed under the suspend subsection. The
-`Continuation` parameter and the `Object` erased return type encode kotlinc's
-choice of coroutine lowering. For a frozen public API the lowering would need to
-be a contract. The lowering also entangles the public API with the coroutines
-runtime: the `Continuation` interface lives in `kotlin.coroutines`, but the
-actual coroutine machinery (dispatchers, contexts, cancellation, structured
-concurrency) lives in `kotlinx.coroutines`, a separate library that has its own
-version cadence and is not part of the boot classpath. A public `suspend` API
-would have to declare which coroutine runtime is the implicit contract, or it
-would have to ship its own runtime, or it would have to remain agnostic — all of
-which are non-trivial decisions.
+**空值注解（Nullability annotations）。** Kotlin 的 `T?` 与 `T` 在 JVM 方法签名中通过 `@Nullable`/`@NonNull` 注解（通常是 JetBrains 注解 `org.jetbrains.annotations.Nullable` 和 `.NotNull`）体现。对于 Java 调用者，这些注解是建议性的——字节码签名不论有无注解都是相同的。对于消费 Java API 的 Kotlin 调用者，注解则很重要：它们决定了 Kotlin 推断出 `T` 还是 `T?`。公开框架的 Java 使用 `androidx.annotation.Nullable`/`androidx.annotation.NonNull` 来表达相同意图。迁移到 Kotlin 源码要么显式保留这些注解，要么依赖 kotlinc 生成 JetBrains 风格的注解——而框架的空值处理策略必须声明哪个注解命名空间是契约。还有一个更隐蔽的问题涉及“平台类型”（platform types）：当 Kotlin 代码消费没有空值注解的 Java API 时，参数或返回类型会变成“平台类型”，不进行编译时空值检查。反过来——C++ 面：一个 Kotlin 公开 API 被 Java 消费——空值信息会完全丢失，除非 metalava 被教导将其投影到 Java 可调用的注解中。
 
-**Nullability annotations.** Kotlin's `T?` vs `T` is reflected in JVM method
-signatures as `@Nullable`/`@NonNull` annotations (typically the JetBrains
-annotations `org.jetbrains.annotations.Nullable` and `.NotNull`). For Java
-callers, these annotations are advisory — the bytecode signature is the same
-with or without them. For Kotlin callers consuming a Java API, the annotations
-matter: they determine whether Kotlin infers `T` or `T?`. Public framework Java
-uses `androidx.annotation.Nullable`/`androidx.annotation.NonNull` to express the
-same intent. Migrating to Kotlin source would either preserve those annotations
-explicitly or rely on kotlinc emitting JetBrains-flavor annotations — and the
-framework's nullability story would have to declare which annotation namespace
-is the contract. There is also a quieter concern around `platform types`: when
-Kotlin code consumes a Java API without nullability annotations, the parameter
-or return type becomes a "platform type" with no compile-time null check. The
-reverse — a Kotlin public API consumed from Java — drops the nullability
-information entirely unless metalava is taught to project it into Java-callable
-annotations.
+**密封类和密封接口（Sealed classes and sealed interfaces）。** Kotlin 的 `sealed` 类将子类化限制为在同一文件或模块中声明的一组已知类型。字节码通过 `kotlin.Metadata` 标志标记该类，Kotlin 的穷尽 `when` 检查依赖于该标志。从 Java 角度看，密封性在语言层面是不可见的：如果 JVM 不强制执行源码级别的子类化限制，Java 调用者可以扩展密封类。kotlinc 仅在定位到 JVM 17+ 时才会生成 JVM `PermittedSubclasses` 属性，因此公开 Kotlin 密封类的强制力底线取决于 kotlinc 的目标版本——这本身就是一个冻结轴。一个公开的 Kotlin 密封类必须承诺一种能够在 SDK 生命周期内同时经受 Kotlin 和 Java 消费者考验的密封语义。
 
-**Sealed classes and sealed interfaces.** A Kotlin `sealed` class restricts
-subclassing to a known set of types declared in the same file or module. The
-bytecode marks the class with a `kotlin.Metadata` flag, and Kotlin's exhaustive
-`when` checking relies on it. From Java, the sealing is invisible at the
-language level: a Java caller can extend the sealed class if the source-level
-subclass restriction is not enforced by the JVM. kotlinc only emits the JVM
-`PermittedSubclasses` attribute when targeting JVM 17+, so a public Kotlin
-sealed class's enforcement floor depends on the kotlinc target version — itself
-a freeze axis. A public Kotlin sealed class would have to commit to a specific
-sealing semantics that survives both Kotlin and Java consumers across the SDK
-lifetime.
+**扩展函数（Extension functions）。** Kotlin 扩展函数——`fun String.lastSegment(): String`——编译为一个静态方法，其第一个参数是接收者。包含该静态方法的类以源文件命名（默认情况下为 `UtilsKt`）。对于 Java 调用者，扩展函数只是一个合成类上的静态方法；对于 Kotlin 调用者，则可以通过接收者的点号表示法访问。向框架添加一个公开扩展函数会在一个新的（或现有的）Kt 类上添加一个静态方法，移除它则会删除该方法。扩展函数位于哪个文件、接收者是第一个还是最后一个参数，所有这些选择在 `current.txt` 中都是可观察的。
 
-**Extension functions.** A Kotlin extension function — `fun
-String.lastSegment(): String` — compiles to a static method whose first
-parameter is the receiver. The class containing the static method is named after
-the source file (`UtilsKt`, by default). For Java callers, the extension
-function is just a static method on a synthetic class; for Kotlin callers, it is
-reachable via dot-notation on the receiver. Adding a public extension function
-to the framework would put a new static method on a new (or existing) Kt class,
-and removing it would delete the method. The choices about which file the
-extension lives in and whether the receiver is the first or last parameter are
-all observable in `current.txt`.
+在每种情况下，该特性在内部都很便利，但在外部却受到约束。反复出现的主题与 ABI 部分描述的相同：Kotlin 的源码层抽象比 Java 更丰富，而这种丰富性的代价是在编译时支付的——将单个声明映射为一*组* JVM 产物，其确切组成取决于编译器。一个永久冻结的表面需要每个产物都是可单独命名的、可单独引用的，并且在每一次未来的编译器升级中都能被单独保留。
+## 采用所需的准备工作
 
-In every case, the feature is convenient internally and constrained externally.
-The recurring theme is the same one the ABI section described: Kotlin's
-source-level abstractions are richer than Java's, and the cost of that richness
-is paid at compile time by mapping a single declaration into a *set* of JVM
-artifacts whose exact composition depends on the compiler. A frozen-forever
-surface needs each artifact to be individually nameable, individually citable,
-and individually preserved across every future compiler upgrade.
+以下是一组约束的快照，而非路线图。如果 AOSP 项目决定接纳 Kotlin 进入公开框架 API 表面，那么以下列表列出了需要满足的条件。各项按依赖顺序排列：后续每一项均以前几项为前提。
 
-## What Adoption Would Require
+1. **稳定的 Kotlin 元数据格式，声明为二进制契约。** 嵌入在每个 Kotlin 类文件中的 `kotlin.Metadata` 注解编码了源码级别的形态（密封层级、可空性、默认值、挂起降级），这些被 Kotlin 反射和工具链使用。目前该格式有版本控制且与 kotlinc 耦合。Kotlin 社区已通过 KEEP（Kotlin 演进与增强流程）提案讨论了二进制稳定性问题。为了使 AOSP 在公开表面使用 Kotlin，元数据格式必须是一个声明式的、外部版本化的二进制契约，具有明确的向后和向前兼容性保证，以及匹配 AOSP 十年周期的弃用策略。当前每个 `kotlin.Metadata` 版本的兼容性行为是“kotlinc N 可以读取 kotlinc N-K（对于某个有限 K）生成的元数据”——这个 K 对于频繁重新编译的 Gradle 驱动的 Kotlin 项目来说足够，但不足以应对十年周期。
 
-This is a snapshot of constraints, not a roadmap. If the AOSP project decided to
-admit Kotlin on the public framework API surface, the following list captures
-what would need to be in place. Items are listed in dependency order: each later
-item presupposes the earlier ones.
+2. **支持 Kotlin 的 metalava，能输出 `current.txt` 等效签名。** `tools/metalava/FORMAT.md` 中定义的签名格式需要增加对 Kotlin 结构的语法：`suspend`、`inline`、`value class`、`data class`、`sealed class`/`interface`、默认参数、可空性、`companion object` 形态。每一项添加本身都是一个 API 设计问题——新语法必须能在文本模型中往返，并能经受未来 kotlinc 的演进。`tools/metalava/metalava-model-text/` 中的文本模型需要扩展以解析和输出新结构，而 `tools/metalava/metalava/src/main/.../ComparisonVisitor.kt` 中的比较逻辑需要为哪些 Kotlin 特定的变更构成破坏性差异制定规则。目前 metalava 可以通过其 PSI 模型（`tools/metalava/metalava-model-psi/`）读取 Kotlin 源码，但输出的是 Java 投影签名。
 
-1. **A stable Kotlin metadata format declared as a binary contract.** The
-   `kotlin.Metadata` annotation embedded in every Kotlin class file encodes
-   source-level shape (sealed hierarchies, nullability, default values, suspend
-   lowering) that Kotlin reflection and tooling consume. Today the format is
-   versioned and kotlinc-coupled. The Kotlin community has discussed binary
-   stability through KEEP (Kotlin Evolution and Enhancement Process) proposals.
-   For AOSP to consume Kotlin on the public surface, the metadata format would
-   have to be a declared, externally-versioned binary contract, with explicit
-   backward and forward compatibility guarantees and a deprecation policy that
-   matches AOSP's ten-year horizon. The current per-`kotlin.Metadata`-version
-   compatibility behaviour is "kotlinc N can read metadata from kotlinc N-K for
-   some bounded K" — bounded enough for Gradle-driven Kotlin projects that
-   recompile frequently, but not bounded for ten years.
+3. **追踪 Kotlin 描述符的隐藏 API 强制机制。** `out/soong/hiddenapi/hiddenapi-flags.csv` 中的 CSV 使用原始的 JVM 描述符。Kotlin 类已经通过 kotlinc 输出的形态出现在其中，但每个源码特性的多重性（一个 `@JvmOverloads` 声明产生 N 个描述符行）使得基于源码的策略难以表达。描述符级别的 CSV 需要一个更高级的伴随映射，将“源码声明 X 在公开 API 中”映射到“JVM 描述符 {d1, d2, ..., dN} 必须全部一致地标记”。没有这个映射，更新 Kotlin 公开 API 的作者就无法轻松确认所有生成的描述符都落入了正确的隐藏 API 类别。
 
-2. **A Kotlin-aware metalava that emits `current.txt`-equivalent signatures.**
-   The signature format defined in `tools/metalava/FORMAT.md` would need to grow
-   syntax for Kotlin constructs: `suspend`, `inline`, `value class`, `data
-   class`, `sealed class`/`interface`, default arguments, nullability,
-   `companion object` shape. Each addition is an API design problem in itself —
-   the new syntax must round-trip through the text model and survive future
-   kotlinc evolution. The text model in `tools/metalava/metalava-model-text/`
-   would need extensions to parse and emit the new constructs, and the
-   comparison logic in
-   `tools/metalava/metalava/src/main/.../ComparisonVisitor.kt` would need rules
-   for which Kotlin-specific changes constitute breaking deltas. Today metalava
-   can read Kotlin source via its PSI model
-   (`tools/metalava/metalava-model-psi/`) but emits a Java-projection signature.
+4. **更新后的文档工具链。** Dackka 当前能够理解 Kotlin 源码，但参考文档需要一个共享模型，其中 Kotlin 源码级视图和 Java JVM 投影视图都是第一等公民。使用 Java 工具链针对 Kotlin 平台 API 的应用开发者必须看到一致的 Javadoc；使用 Kotlin 工具链的应用开发者必须看到源码级别的 Kotlin 签名。当前模型假设底层 API 是 Java 形态的。一个真正的双语 API 表面意味着双语文档，且工具链需要理解：例如，Kotlin `data class` 在 Kotlin 视角下应以其源码字段渲染，而在 Java 视角下则应以合成的 `componentN` 方法渲染。
 
-3. **Hidden API enforcement that tracks Kotlin descriptors.** The CSV at
-   `out/soong/hiddenapi/hiddenapi-flags.csv` uses raw JVM descriptors. Kotlin
-   classes already appear in it via their kotlinc-emitted shapes, but the
-   per-source-feature multiplicity (one `@JvmOverloads` declaration producing N
-   descriptor rows) makes per-source policy hard to express. A descriptor-level
-   CSV would need a higher-level companion that maps "source declaration X is in
-   the public API" to "JVM descriptors {d1, d2, ..., dN} must all be flagged
-   consistently". Without that mapping, an author updating a Kotlin public API
-   has no easy way to confirm that all the resulting descriptors landed in the
-   right hidden API category.
+5. **API 委员会对命名约定规则做出裁决。** `tools/metalava/API-LINT.md` 中的 lint 规则针对 Java 命名约定校准（`is`/`get` 访问器对、复数集合方法、`setOnXxxListener` 回调注册模式）。Kotlin 惯用语言——属性语法、运算符重载、中缀函数、扩展函数——需要明确的接受或拒绝规则，并由 API 委员会作为政策批准。这些规则还必须与 Java 可调用投影组合：公开类上的 Kotlin `var` 编译成 `getX`/`setX` Java 访问器，但规则正文需要指定 Kotlin 源码是否使用 `var`、Java 访问器名称，还是两者都作为规范的契约。
 
-4. **Updated documentation tooling.** Dackka understands Kotlin source today,
-   but the reference docs would need a shared model where the Kotlin
-   source-level view and the Java JVM-projection view are both first-class. App
-   developers using Java tooling against a Kotlin platform API must see a
-   coherent Javadoc; app developers using Kotlin tooling must see source-level
-   Kotlin signatures. The current model assumes the underlying API is
-   Java-shaped. A genuinely bilingual API surface implies bilingual
-   documentation, with the toolchain understanding that, for instance, a Kotlin
-   `data class` should be rendered with its source-level fields when viewed from
-   Kotlin and with its synthesized `componentN` methods when viewed from Java.
+6. **kotlinc 发布与 AOSP 节奏对齐。** 框架能够采用而不在任何公开类上产生可观察签名变化的 kotlinc 版本。这是最强的约束，因为它将两个独立组织的发布周期捆绑在一起。AOSP 大约每年发布一次主要 SDK；kotlinc 的发布火车更快且不与 SDK 边界对齐。实际的缓解措施是声明“每个公开 API 表面冻结一个 kotlinc 版本”——相当于 Kotlin 的 `LOCAL_SDK_VERSION`——使得每个已发布的 SDK 绑定到产生其签名的那个 kotlinc。实施该措施需要 Soong 机制追踪哪个 kotlinc 编译了哪个 `current.txt`，并对下游 Mainline 模块强制绑定。
 
-5. **An API Council ruling on naming convention rules.** The lint rules in
-   `tools/metalava/API-LINT.md` are calibrated to Java naming conventions
-   (`is`/`get` accessor pairs, plural collection methods, `setOnXxxListener`
-   callback registration patterns). Kotlin idioms — property syntax, operator
-   overloads, infix functions, extension functions — would need explicit
-   acceptance or rejection rules, ratified by the API Council as policy. The
-   rules also have to compose with the Java-callable projection: a Kotlin `var`
-   on a public class compiles to `getX`/`setX` Java accessors, but the rule body
-   would need to specify whether the Kotlin source uses `var`, the Java accessor
-   names, or both as the canonical contract.
+7. **迁移和审计工具链。** 即使上述所有条件都满足，AOSP 项目仍将面临一次性迁移成本。每个提议进行 Kotlin 化的现有 Java 公开 API 类都需要并排审计：确认将这些源码声明通过新的支持 Kotlin 的 metalava 处理时，能产生与 Java 源码相同的 `current.txt` 条目。任何条目差异都是二进制破坏。目前尚不存在这样的审计工具。
 
-6. **kotlinc release alignment with AOSP cadence.** A version of kotlinc that
-   the framework can adopt without observable signature shifts on any public
-   class. This is the strongest constraint because it ties two independent
-   organizations' release cycles together. AOSP cuts a major SDK roughly
-   annually; the kotlinc release train is faster and not aligned to SDK
-   boundaries. The practical mitigation is to declare a "frozen kotlinc version
-   per public API surface" — a Kotlin equivalent of `LOCAL_SDK_VERSION` — so
-   that every shipped SDK is bound to the kotlinc that produced its signatures.
-   Implementing that requires Soong machinery to track which kotlinc compiled
-   which `current.txt` and to enforce the binding for downstream Mainline
-   modules.
+8. **对 `suspend` API 的协程运行时决策。** 正如“对公开表面最困难的 Kotlin 特性”中所讨论的，公开的 `suspend` API 将消费者与协程运行时绑定在一起。AOSP 必须（a）将 `kotlinx.coroutines` 声明为冻结的平台库，并承担由此带来的所有二进制稳定性义务，或者（b）提供自己的最小协程运行时，或者（c）完全避免在公开表面使用 `suspend`。每个选项都是多年期的承诺。
 
-7. **Tooling for migration and audit.** Even if all of the above were in place,
-   the AOSP project would face a one-time migration cost. Each existing Java
-   public-API class proposed for Kotlinization would need a side-by-side audit:
-   confirm that the source declarations, when run through the new Kotlin-aware
-   metalava, produce the same `current.txt` entries as the Java source did.
-   Anywhere the entries differ is a binary break. The audit tooling does not
-   exist today.
+此列表是当前从 AOSP 代码树内部可见的约束快照。它不预测这些约束将如何（或是否）被解决，也不倡导着手处理其中任何一项。
+## 试用（Try It）
 
-8. **A coroutines-runtime decision for `suspend` APIs.** As discussed in "The
-   Kotlin Features Hardest for a Public Surface", a public `suspend` API ties
-   consumers to a coroutines runtime. AOSP would have to either (a) declare
-   `kotlinx.coroutines` as a frozen platform library, with all the binary
-   stability that entails, or (b) ship its own minimal coroutine runtime, or (c)
-   avoid `suspend` entirely on the public surface. Each option is a multi-year
-   commitment.
+下面的五个练习可以让你在真实的 AOSP 检出环境中验证附录中的说法。每个练习使用的命令均从 AOSP 根目录执行。
 
-This list is a snapshot of the constraints visible from inside the AOSP tree
-today. It is not a prediction of how (or whether) these constraints will be
-addressed, and it is not advocacy for any of the items being undertaken.
+### 练习 C-1：盘点平台树中的 Kotlin 文件
 
-## Try It
-
-The five exercises below let you verify the appendix's claims against the actual
-AOSP checkout. Each uses commands that work from the AOSP root.
-
-### Exercise C-1: Inventory Kotlin in the platform tree
-
-The asymmetry table at the top of the appendix is generated by counting `.kt`
-files in selected paths. Run the same `find` commands to confirm the numbers in
-your local tree, then compare against the inventory table in this appendix.
+附录顶部的非对称表是通过统计选定路径下的 `.kt` 文件生成的。执行相同的 `find` 命令来确认你本地树中的数字，然后与附录中的清单表进行对比。
 
 ```bash
 cd $AOSP
@@ -1405,14 +649,11 @@ echo "frameworks/base total Kotlin:    $(find frameworks/base -name '*.kt' | wc 
 echo "frameworks/base total Java:      $(find frameworks/base -name '*.java' | wc -l)"
 ```
 
-**Expected output**: numbers in the same orders of magnitude as the table, with
-`frameworks/base/core` and `frameworks/base/services` both small relative to the
-Java total. The exact counts will drift as the tree evolves.
+**预期输出**：数字的数量级应与表中一致，其中 `frameworks/base/core` 和 `frameworks/base/services` 相对于 Java 总数都较小。确切的计数会随着代码树的发展而变化。
 
-### Exercise C-2: Inspect a public API signature file
+### 练习 C-2：检查公共 API 签名文件
 
-Open `frameworks/base/core/api/current.txt` and look at the structure. It is
-large (~65k lines), so use a pager.
+打开 `frameworks/base/core/api/current.txt` 并查看其结构。该文件很大（约 6.5 万行），因此请使用分页器。
 
 ```bash
 cd $AOSP
@@ -1430,16 +671,11 @@ find frameworks/base/core -name 'Manifest.java' -path '*/java/android/*'
 head -3 frameworks/base/core/java/android/Manifest.java
 ```
 
-**What to look for**: the signature file opens with `// Signature format: 6.0`
-followed by `package android {`. Every class is described in Java-flavor syntax.
-The `Manifest.java` source file should exist at
-`frameworks/base/core/java/android/Manifest.java` and be Java, not Kotlin.
+**要查看的内容**：签名文件以 `// Signature format: 6.0` 开头，接着是 `package android {`。每个类都用 Java 风格语法描述。`Manifest.java` 源文件应存在于 `frameworks/base/core/java/android/Manifest.java`，并且是 Java 文件，而非 Kotlin。
 
-### Exercise C-3: Trace a Kotlin-implementing service across binder
+### 练习 C-3：追踪一个通过 Binder 实现的 Kotlin 服务
 
-`AccessCheckingService` is one of the few production Kotlin services in the
-platform. Confirm that despite its Kotlin source, the contract it presents to
-other system code is Java-shaped.
+`AccessCheckingService` 是平台中少数生产级 Kotlin 服务之一。确认尽管其源码是 Kotlin，但它暴露给其他系统代码的契约却是 Java 形态的。
 
 ```bash
 cd $AOSP
@@ -1459,16 +695,11 @@ grep -rn 'PermissionManagerServiceInterface\|AppOpsCheckingServiceInterface' \
 find frameworks/base -name 'IPermissionManager.aidl'
 ```
 
-**What to look for**: `AccessCheckingService` extends the Java `SystemService`
-base class, registers Java interfaces, and the corresponding binder surface is
-defined in an `.aidl` file that compiles to Java stubs. The Kotlin
-implementation never crosses the process boundary as Kotlin.
+**要查看的内容**：`AccessCheckingService` 继承自 Java 的 `SystemService` 基类，注册了 Java 接口，相应的 Binder 表面定义在 `.aidl` 文件中，该文件编译为 Java 桩代码。Kotlin 实现永远不会以 Kotlin 的形式跨越进程边界。
 
-### Exercise C-4: Find `@JvmStatic` / `@JvmOverloads` in AOSP
+### 练习 C-4：在 AOSP 中查找 `@JvmStatic` / `@JvmOverloads`
 
-These two annotations exist to make Kotlin code callable from Java. Production
-framework code rarely needs them, because production Kotlin calls into Java (not
-the reverse). Verify the pattern by searching the tree.
+这两个注解用于使 Kotlin 代码可从 Java 中调用。生产框架代码很少需要它们，因为生产级 Kotlin 会调用 Java（而非相反）。通过在代码树中搜索来验证这一模式。
 
 ```bash
 cd $AOSP
@@ -1484,18 +715,11 @@ grep -rln '@JvmStatic' frameworks/base/services/ | grep -v '/tests/' | head -10
 grep -rln '@JvmOverloads' frameworks/base/services/ | grep -v '/tests/' | head -10
 ```
 
-**What to look for**: every hit in the first two searches is inside a `tests/`
-subdirectory. The third and fourth searches return no results. The takeaway:
-AOSP service Kotlin is one-direction Kotlin-to-Java; it does not need to project
-itself back into Java-callable shape, which is why `@JvmStatic` and
-`@JvmOverloads` are absent from production. A public API would need these
-annotations everywhere, and would have to commit to their emission shape
-forever.
+**要查看的内容**：前两次搜索的每个命中结果都在 `tests/` 子目录中。第三次和第四次搜索没有返回结果。关键结论：AOSP 服务中的 Kotlin 是单向的（Kotlin 调用 Java）；它不需要将自己投射回 Java 可调用的形态，这就是 `@JvmStatic` 和 `@JvmOverloads` 在生产代码中缺席的原因。公共 API 则到处都需要这些注解，并且必须永远承诺它们的发出形态。
 
-### Exercise C-5: Inspect metalava
+### 练习 C-5：检查 metalava
 
-Metalava is the tool that defines the public API contract. Read its top-level
-layout, its format spec, and its compatibility doc.
+Metalava 是定义公共 API 契约的工具。阅读其顶层布局、格式规范以及兼容性文档。
 
 ```bash
 cd $AOSP
@@ -1523,105 +747,64 @@ ls -d tools/metalava/metalava-* | wc -l
 find tools/metalava -name '*.kt' | wc -l
 ```
 
-**What to look for**: the tool is itself Kotlin (the `.kt` count should be about
-657), but the signature format it emits (`FORMAT.md`) has no Kotlin-specific
-syntax. The compatibility policy is what gates whether a change to `current.txt`
-is allowed; it does not have a separate Kotlin track. The module list
-(`metalava-*` directories) shows the language frontends and the text model.
-Running metalava as a tool requires a built binary and is not part of this
-exercise.
+**要查看的内容**：该工具本身是 Kotlin 编写的（`.kt` 文件数量大约为 657），但它输出的签名格式（`FORMAT.md`）不包含 Kotlin 特有的语法。兼容性策略决定了是否允许对 `current.txt` 进行修改；它没有单独的 Kotlin 轨道。模块列表（`metalava-*` 目录）显示了语言前端和文本模型。运行 metalava 工具需要构建好的二进制文件，不属于本练习范围。
+## 概述
 
-## Summary
+Kotlin 在 AOSP 内部的作用与其在公开 API 表面上的缺席之间的不对称并非风格偏好所致。这是四个约束共同作用于同一产物——位于 `prebuilts/sdk/<N>/public/api/android.txt` 的按 SDK 冻结的签名快照及其实时源 `frameworks/base/core/api/current.txt`——所造成的结果。
 
-The asymmetry between Kotlin's role inside AOSP and its absence from the public
-API surface is not a stylistic preference. It is a consequence of four
-constraints that all bear on the same artifact, the per-SDK frozen signature
-snapshot in `prebuilts/sdk/<N>/public/api/android.txt` and its live source
-`frameworks/base/core/api/current.txt`.
+第一个约束是契约的生命周期。服役中的设备在近十年内停留在固定的 SDK 级别上。`current.txt` 中的每个签名必须在整个生命周期内兼容每个 kotlinc 版本、每个 Kotlin 元数据格式修订版、每个标准库变更。这一生命周期约束不适用于内部 Kotlin，因为编译器发出的签名中的任何变化都会在下次构建中通过重新编译被吸收。
 
-The first constraint is the lifetime of the contract. Devices in service stay on
-a fixed SDK level for the better part of a decade. Every signature in
-`current.txt` must remain compatible across every kotlinc release, every Kotlin
-metadata format revision, every standard-library change, for that lifetime. No
-comparable lifetime constraint applies to internal Kotlin, where any change in
-compiler-emitted signatures is absorbed by recompilation in the next build.
+第二个约束是二进制映射。Java 源声明一对一地映射到 JVM 签名。Kotlin 源声明则映射到一组 JVM 构件——重载、名称修饰、伴生访问器、合成辅助方法、`Continuation` 参数、元数据 blob——其组成取决于编译器。冻结这组构件需要独立冻结每个部分。「Java/Kotlin ABI 差距」一节介绍了这种多样性体现的八个特性类别；每个类别本身都是一个冻结问题。
 
-The second constraint is the binary mapping. Java source declarations map to JVM
-signatures one-to-one. Kotlin source declarations map to a set of JVM artifacts
-— overloads, mangled names, companion accessors, synthetic helpers,
-`Continuation` parameters, metadata blobs — whose composition depends on the
-compiler. Freezing the set requires freezing each piece independently. The
-"Java/Kotlin ABI Gap" section walked through eight feature categories where this
-multiplicity manifests; each category is independently a freezing problem.
+第三个约束是工具链。Metalava、隐藏 API 执行、Doclava/Dackka、jarjar 以及 `@SystemApi`/`@UnsupportedAppUsage` 注解管道都在 JVM 描述符上运行。它们虽然能消费 Kotlin 源（metalava 和 Dackka 可以读取），但输出的是语言无关的 JVM 形态契约——`current.txt` 文本、描述符 CSV、Javadoc HTML。Kotlin 形态的公开 API 需要能够将 Kotlin 构造作为一等公民的并行工具。工具链本身并不反对 Kotlin；它只是尚未对 Kotlin 源码层进行建模。
 
-The third constraint is the toolchain. Metalava, hidden API enforcement,
-Doclava/Dackka, jarjar, and the `@SystemApi`/`@UnsupportedAppUsage` annotation
-pipeline all operate on JVM descriptors. They consume Kotlin source (metalava
-and Dackka can read it) but their output is the language-neutral, JVM-shaped
-contract — `current.txt` text, descriptor CSVs, Javadoc HTML. A Kotlin-shape
-public API would require parallel tooling that admits Kotlin constructs as
-first-class. The toolchain itself is not in opposition to Kotlin; it simply does
-not yet model the Kotlin source layer.
+第四个约束是运行时共享。框架 jar 被加载到与从 zygote 派生的每个应用进程共享的单个引导类路径中，而父优先的类加载器委托意味着 BOOTCLASSPATH 中的任何类型都会覆盖应用 APK 中同名的类型。将 Kotlin 签名放到公开 API 上会强制将 `kotlin-stdlib` 放入引导类路径，这将覆盖每个应用的 Gradle 构建所打包的任何版本的 `kotlin-stdlib`。OEM 无法在设备镜像内部解决此问题，应用开发者也无法在 APK 内部解决；唯一的出路是 WebView 风格的按进程 zygote 隔离，而 AOSP 目前仅在一种充分合理的场景下为此付出代价。
 
-The fourth constraint is runtime sharing. Framework jars load into a single
-boot classpath shared with every app process forked from the zygote, and
-parent-first classloader delegation means any type in BOOTCLASSPATH wins over
-the same name in the app's APK. Putting Kotlin signatures on the public API
-forces `kotlin-stdlib` into the boot classpath, which then overrides whatever
-`kotlin-stdlib` version each app's Gradle build bundled. The OEM cannot fix
-this from inside the device's image and the app developer cannot fix it from
-inside the APK; the only escape is WebView-style per-process zygote
-isolation, which AOSP only pays the cost of in one well-justified case today.
+结果如清单所示。Kotlin 存在于应用和 UI 层、测试代码、metalava 自身、权限子系统以及 `frameworks/base/core/` 的少数角落中。它没有出现在 `current.txt` 中，因为将其放入其中的成本尚未完全承担。
+## 关键源文件参考
 
-The result is what the inventory shows. Kotlin lives in the app and UI layer,
-in test code, in metalava itself, in the permission subsystem, and in a few
-corners of `frameworks/base/core/`. It does not appear in `current.txt` because
-the cost of putting it there has not yet been paid in full.
-
-## Key Source Files Reference
-
-| Path | Purpose |
-|------|---------|
-| `tools/metalava/` | The signature tool. Itself Kotlin (657 .kt files); emits language-neutral signature text. |
-| `tools/metalava/FORMAT.md` | Specification of the `current.txt` text format. |
-| `tools/metalava/COMPATIBILITY.md` | Compatibility policy enforced by metalava on signature drift. |
-| `tools/metalava/API-LINT.md` | API lint rule documentation. |
-| `frameworks/base/core/api/current.txt` | Public API signature snapshot (`android.*`); ~65k lines. |
-| `frameworks/base/services/api/current.txt` | API surface for system services. |
-| `frameworks/base/api/` | Build logic (`api.go`, `Android.bp`, `StubLibraries.bp`, `ApiDocs.bp`) that orchestrates signature generation. |
-| `prebuilts/sdk/<N>/public/api/android.txt` | Frozen public API signature for SDK level N (e.g. `prebuilts/sdk/34/public/api/android.txt`). |
-| `prebuilts/sdk/<N>/public/android.jar` | Frozen stub jar apps compile against at SDK level N. |
-| `frameworks/base/boot/hiddenapi/hiddenapi-unsupported.txt` | Source blocklist: fully blocked APIs. |
-| `frameworks/base/boot/hiddenapi/hiddenapi-unsupported-packages.txt` | Source blocklist: entirely-blocked packages. |
-| `frameworks/base/boot/hiddenapi/hiddenapi-max-target-o.txt` | Source blocklist: legacy O-or-earlier APIs. |
-| `frameworks/base/boot/hiddenapi/hiddenapi-max-target-p.txt` | Source blocklist: P-or-earlier APIs. |
-| `frameworks/base/boot/hiddenapi/hiddenapi-max-target-q.txt` | Source blocklist: Q-or-earlier APIs. |
-| `frameworks/base/boot/hiddenapi/hiddenapi-max-target-r-loprio.txt` | Source blocklist: R-or-earlier APIs (low priority). |
-| `out/soong/hiddenapi/hiddenapi-flags.csv` | Generated descriptor enforcement table (~750k rows). |
-| `prebuilts/runtime/appcompat/hiddenapi-flags.csv` | Prebuilt descriptor table shipped for app-compat checks (~51 MB). |
-| `build/soong/java/kotlin.go` | Soong kotlinc Ninja rules (compile, snapshot, incremental). |
-| `build/soong/java/kotlin_test.go` | Unit tests for the kotlinc rules. |
-| `build/soong/java/config/kotlin.go` | Soong configuration: kotlinc binary paths, plugins, forbidden flags. |
-| `external/kotlinc/` | Pinned prebuilt kotlinc. |
-| `external/kotlinc/build.txt` | Pinned kotlinc version stamp (`2.2.0-release-294`). |
-| `external/kotlinc/bin/kotlinc` | The kotlinc binary. |
-| `external/kotlinc/lib/kotlin-stdlib.jar` | Kotlin standard library prebuilt; non-boot dependency today (no boot classpath jar links it). |
-| `external/kotlinc/Android.bp` | `kotlin-stdlib` `java_import` declaration (line 59). |
-| `build/make/target/product/default_art_config.mk` | `PRODUCT_BOOT_JARS` default composition (line 38). |
-| `frameworks/base/core/java/com/android/internal/os/ZygoteInit.java` | `preloadClasses()` reads `/system/etc/preloaded-classes` (line 284). |
-| `libcore/dalvik/src/main/java/dalvik/system/PathClassLoader.java` | App classloader; parent is the boot classloader (line 44). |
-| `libcore/ojluni/src/main/java/java/lang/ClassLoader.java` | `loadClass()` parent-first delegation (line 622). |
-| `frameworks/base/core/java/android/webkit/WebViewZygote.java` | Separate zygote that isolates WebView's classloader from the main one (line 32). |
-| `external/kotlinc/lib/kotlin-compiler.jar` | Kotlin compiler jar. |
-| `external/kotlinc/lib/compose-compiler-plugin.jar` | Compose compiler plugin. |
-| `external/kotlinc/lib/kotlin-annotation-processing.jar` | kapt (Kotlin annotation processing). |
-| `external/kotlinc/lib/jvm-abi-gen.jar` | JVM ABI generation plugin. |
-| `frameworks/base/services/permission/java/com/android/server/permission/access/AccessCheckingService.kt` | Sample production Kotlin service (323 lines); extends `SystemService`. |
-| `frameworks/base/services/permission/java/com/android/server/permission/access/AccessPolicy.kt` | Sample policy hierarchy (527 lines); abstract `SchemePolicy` plus concrete subclasses. |
-| `frameworks/base/services/permission/java/com/android/server/permission/access/permission/Permission.kt` | Sample `data class` with companion object (185 lines). |
-| `frameworks/base/services/permission/java/com/android/server/permission/access/AccessPersistence.kt` | Production `companion object` usage example. |
-| `system/apex/docs/README.md` | APEX/Mainline binary stability docs. |
-| `system/apex/tests/README.md` | APEX test infrastructure docs. |
-| `system/apex/shim/README.md` | APEX shim module docs. |
-| `build/soong/apex/apex.go` | Main Soong APEX module definition. |
-| `build/soong/android/apex.go` | Cross-cutting APEX utilities. |
+| 路径 | 用途 |
+|------|------|
+| `tools/metalava/` | 签名工具（signature tool），本身为 Kotlin（657 个 .kt 文件），生成语言无关的签名文本。 |
+| `tools/metalava/FORMAT.md` | `current.txt` 文本格式规范（specification）。 |
+| `tools/metalava/COMPATIBILITY.md` | metalava 对签名漂移（signature drift）执行的兼容性策略（compatibility policy）。 |
+| `tools/metalava/API-LINT.md` | API lint 规则文档。 |
+| `frameworks/base/core/api/current.txt` | 公共 API 签名快照（public API signature snapshot）（`android.*`）；约 65000 行。 |
+| `frameworks/base/services/api/current.txt` | 系统服务 API 表面（API surface）。 |
+| `frameworks/base/api/` | 协调签名生成的构建逻辑（build logic）（`api.go`、`Android.bp`、`StubLibraries.bp`、`ApiDocs.bp`）。 |
+| `prebuilts/sdk/<N>/public/api/android.txt` | SDK 级别 N 的冻结公共 API 签名（frozen public API signature）（例如 `prebuilts/sdk/34/public/api/android.txt`）。 |
+| `prebuilts/sdk/<N>/public/android.jar` | 应用在 SDK 级别 N 编译时使用的冻结桩 jar（frozen stub jar）。 |
+| `frameworks/base/boot/hiddenapi/hiddenapi-unsupported.txt` | 源阻止列表（source blocklist）：完全阻止的 API。 |
+| `frameworks/base/boot/hiddenapi/hiddenapi-unsupported-packages.txt` | 源阻止列表：整个被阻止的软件包。 |
+| `frameworks/base/boot/hiddenapi/hiddenapi-max-target-o.txt` | 源阻止列表：旧版 O 及更早 API。 |
+| `frameworks/base/boot/hiddenapi/hiddenapi-max-target-p.txt` | 源阻止列表：P 及更早 API。 |
+| `frameworks/base/boot/hiddenapi/hiddenapi-max-target-q.txt` | 源阻止列表：Q 及更早 API。 |
+| `frameworks/base/boot/hiddenapi/hiddenapi-max-target-r-loprio.txt` | 源阻止列表：R 及更早 API（低优先级）。 |
+| `out/soong/hiddenapi/hiddenapi-flags.csv` | 生成的描述符强制执行表（generated descriptor enforcement table）（约 75 万行）。 |
+| `prebuilts/runtime/appcompat/hiddenapi-flags.csv` | 为应用兼容性检查提供的预构建描述符表（prebuilt descriptor table）（约 51 MB）。 |
+| `build/soong/java/kotlin.go` | Soong kotlinc Ninja 规则（编译、快照、增量）。 |
+| `build/soong/java/kotlin_test.go` | kotlinc 规则的单元测试（unit tests）。 |
+| `build/soong/java/config/kotlin.go` | Soong 配置：kotlinc 二进制路径、插件、禁止的标志。 |
+| `external/kotlinc/` | 固定的预构建 kotlinc。 |
+| `external/kotlinc/build.txt` | 固定的 kotlinc 版本戳（`2.2.0-release-294`）。 |
+| `external/kotlinc/bin/kotlinc` | kotlinc 二进制文件。 |
+| `external/kotlinc/lib/kotlin-stdlib.jar` | Kotlin 标准库预构建；目前为非引导依赖（没有引导类路径 jar 链接它）。 |
+| `external/kotlinc/Android.bp` | `kotlin-stdlib` `java_import` 声明（第 59 行）。 |
+| `build/make/target/product/default_art_config.mk` | `PRODUCT_BOOT_JARS` 默认组成（第 38 行）。 |
+| `frameworks/base/core/java/com/android/internal/os/ZygoteInit.java` | `preloadClasses()` 读取 `/system/etc/preloaded-classes`（第 284 行）。 |
+| `libcore/dalvik/src/main/java/dalvik/system/PathClassLoader.java` | 应用类加载器（app classloader）；父类为引导类加载器（boot classloader）（第 44 行）。 |
+| `libcore/ojluni/src/main/java/java/lang/ClassLoader.java` | `loadClass()` 的父优先委托（parent-first delegation）（第 622 行）。 |
+| `frameworks/base/core/java/android/webkit/WebViewZygote.java` | 独立的 zygote，将 WebView 的类加载器与主类加载器隔离（第 32 行）。 |
+| `external/kotlinc/lib/kotlin-compiler.jar` | Kotlin 编译器 jar。 |
+| `external/kotlinc/lib/compose-compiler-plugin.jar` | Compose 编译器插件。 |
+| `external/kotlinc/lib/kotlin-annotation-processing.jar` | kapt（Kotlin 注解处理）。 |
+| `external/kotlinc/lib/jvm-abi-gen.jar` | JVM ABI 生成插件。 |
+| `frameworks/base/services/permission/java/com/android/server/permission/access/AccessCheckingService.kt` | 示例生产 Kotlin 服务（323 行）；继承 `SystemService`。 |
+| `frameworks/base/services/permission/java/com/android/server/permission/access/AccessPolicy.kt` | 示例策略层次结构（527 行）；抽象 `SchemePolicy` 及具体子类。 |
+| `frameworks/base/services/permission/java/com/android/server/permission/access/permission/Permission.kt` | 示例 `data class`（带伴生对象）（185 行）。 |
+| `frameworks/base/services/permission/java/com/android/server/permission/access/AccessPersistence.kt` | 生产环境 `companion object` 使用示例。 |
+| `system/apex/docs/README.md` | APEX/Mainline 二进制稳定性文档。 |
+| `system/apex/tests/README.md` | APEX 测试基础设施文档。 |
+| `system/apex/shim/README.md` | APEX shim 模块文档。 |
+| `build/soong/apex/apex.go` | 主 Soong APEX 模块定义。 |
+| `build/soong/android/apex.go` | 横切 APEX 工具。 |

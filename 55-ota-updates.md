@@ -1,31 +1,15 @@
-# Chapter 55: OTA Updates
+# 第55章：OTA更新
 
-Over-the-Air (OTA) updates are the mechanism by which Android devices receive
-new system images, security patches, and feature updates without requiring
-physical access or manual flashing. What began as a simple "download a zip, boot
-into recovery, apply it" model has evolved into one of AOSP's most sophisticated
-subsystems -- spanning a dedicated native daemon (`update_engine`), kernel-level
-copy-on-write snapshots, bootloader integration protocols, and a streaming
-pipeline that can apply gigabyte-scale payloads without ever writing the full
-image to userdata.
+空中下载（Over-the-Air, OTA）更新是 Android 设备接收新系统映像、安全补丁和功能更新的机制，无需物理连接或手动刷机。最初只是简单的“下载压缩包、进入恢复模式、应用更新”的模式，现已演变为 AOSP 最复杂的子系统之一——涵盖专用的原生守护进程（`update_engine`）、内核级别的写时复制（copy-on-write，CoW）快照、引导加载程序集成协议，以及无需将完整映像写入用户数据分区即可应用千兆字节级负载的流式处理管道。
 
-This chapter traces an OTA update from the moment a server announces its
-availability to the moment the device has rebooted into the new software and
-marked the slot as successful. We examine every layer: the payload binary
-format, the action pipeline inside `update_engine`, the A/B and Virtual A/B
-slot-switching mechanisms, the `snapuserd` daemon that makes compressed
-copy-on-write possible in userspace, the Python tooling that generates payloads,
-recovery mode as the legacy fallback, and the framework APIs that tie everything
-together.
+本章追踪一次 OTA 更新的完整过程，从服务器宣布更新可用，到设备重启进入新软件并将槽位标记为成功。我们将检查每一层：负载二进制格式、`update_engine` 内部的动作管道、A/B 和虚拟 A/B 槽位切换机制、在用户空间实现压缩写时复制的 `snapuserd` 守护进程、生成负载的 Python 工具、作为传统后备方案的恢复模式，以及将所有内容整合在一起的框架 API。
 
 ---
+## 55.1 OTA 架构概述
 
-## 55.1 OTA Architecture Overview
+### 55.1.1 三种更新方案
 
-### 55.1.1 The Three Update Schemes
-
-Android has used three distinct OTA schemes across its history. Understanding all
-three is essential because production devices span the full range.
+Android 在其发展历程中使用了三种不同的 OTA 方案。理解这三种方案至关重要，因为生产设备涵盖了所有类型。
 
 ```
 Source path: system/update_engine/         -- A/B and Virtual A/B engine
@@ -33,36 +17,13 @@ Source path: system/update_engine/         -- A/B and Virtual A/B engine
              system/fs/fs_mgr/libsnapshot/ -- Virtual A/B snapshots
 ```
 
-In Android 17 the snapshot code moved out of `system/core`: `libsnapshot`,
-`snapuserd`, and the COW format implementation now live under
-`system/fs/fs_mgr/libsnapshot/` (the `system/core/fs_mgr/libsnapshot/` path used
-by earlier releases no longer exists). All snapshot citations in this chapter
-use the new location.
+在 Android 17 中，快照代码已移出 `system/core`：`libsnapshot`、`snapuserd` 以及 COW 格式实现现在位于 `system/fs/fs_mgr/libsnapshot/` 下（早期版本使用的 `system/core/fs_mgr/libsnapshot/` 路径已不复存在）。本章中所有快照引用均使用新路径。
 
-**Non-A/B (Legacy)**. The original scheme, used from Android 1.0 through
-approximately Android 9 (though it remains supported). The device has a single
-set of partitions (system, boot, vendor, etc.) plus a dedicated `recovery`
-partition. To update, the device reboots into recovery, which mounts the OTA
-package (a signed zip file containing an updater binary and image data), and
-applies block-level patches in-place. If the update fails partway through, the
-device may be left in an unbootable state -- the dreaded "brick."
+**非 A/B（传统方案）**。最初的方案，从 Android 1.0 一直使用到大约 Android 9（尽管它仍然受支持）。设备拥有一组分区（system、boot、vendor 等），外加一个专用的 `recovery` 分区。要进行更新，设备会重启进入 recovery，挂载 OTA 包（一个包含更新程序二进制文件和镜像数据的带签名 zip 文件），并就地应用块级补丁。如果更新中途失败，设备可能会陷入无法启动的状态——即令人恐惧的「变砖」。
 
-**A/B (Seamless)**. Introduced in Android 7.0. The device carries two copies of
-every updatable partition: slot A and slot B. While the user runs from one slot,
-`update_engine` writes the new image to the other slot in the background. When
-complete, the bootloader is instructed to switch active slots. If the new slot
-fails to boot, the bootloader rolls back. The device never enters recovery for
-OTA purposes, and the user experiences zero downtime during the write phase.
-The cost is roughly doubled partition storage.
+**A/B（无缝更新）**。在 Android 7.0 中引入。设备为每个可更新分区保留两份副本：槽位 A 和槽位 B。当用户从一个槽位运行时，`update_engine` 在后台将新镜像写入另一个槽位。完成后，引导加载程序被指示切换活动槽位。如果新槽位无法启动，引导加载程序会回滚。设备绝不会为了 OTA 而进入 recovery，用户在写入阶段体验零停机时间。代价是分区存储大约翻倍。
 
-**Virtual A/B**. Introduced in Android 11 and mandatory since Android 13.
-Virtual A/B retains the seamless-update user experience of A/B but eliminates
-the need to physically duplicate every partition. Instead, it uses device-mapper
-snapshots (and, since Android 12, compressed copy-on-write via `snapuserd`) to
-store only the *changed blocks* during the update. After reboot and successful
-verification, the snapshot is *merged* into the base partition, reclaiming the
-temporary storage. This gives A/B reliability with near-non-A/B storage
-efficiency.
+**虚拟 A/B**。在 Android 11 中引入，从 Android 13 开始成为强制要求。虚拟 A/B 保留了 A/B 的无缝更新用户体验，但无需物理复制每个分区。相反，它使用设备映射器快照（以及自 Android 12 起通过 `snapuserd` 实现的压缩写时复制）来仅存储更新过程中*发生变化的块*。重启并成功验证后，快照会被*合并*到基础分区中，回收临时存储。这提供了 A/B 的可靠性，同时存储效率接近非 A/B。
 
 ```mermaid
 timeline
@@ -87,15 +48,11 @@ timeline
                      : squashfs OTA support removed
 ```
 
-Android 17 does not introduce a new scheme; it refines Virtual A/B. The big
-changes are the **UBLK** userspace-block-driver backend for serving snapshots
-(an alternative to the `dm-user` path), **zstd compression for `REPLACE`
-operations**, and the removal of squashfs build/OTA support. These are covered
-in detail in section 55.26.
+Android 17 并未引入新方案，而是对虚拟 A/B 进行了完善。主要的变更包括：用于提供快照服务的 **UBLK（用户空间块驱动）后端**（`dm-user` 路径的替代方案）、**`REPLACE` 操作的 zstd 压缩**，以及移除了 squashfs 构建/OTA 支持。这些将在 55.26 节中详细说明。
 
-### 55.1.2 High-Level Data Flow
+### 55.1.2 高层数据流
 
-Regardless of the scheme, every OTA update follows a common lifecycle:
+无论采用哪种方案，每次 OTA 更新都遵循相同的生命周期：
 
 ```mermaid
 flowchart TD
@@ -117,24 +74,24 @@ flowchart TD
     P --> Q[Mark slot successful]
 ```
 
-### 55.1.3 Partition Layout Comparison
+### 55.1.3 分区布局对比
 
-The following table summarizes how partitions are organized under each scheme.
+下表总结了每种方案下的分区组织方式。
 
-| Aspect | Non-A/B | A/B | Virtual A/B |
+| 方面 | 非 A/B | A/B | 虚拟 A/B |
 |--------|---------|-----|-------------|
-| Physical partitions | system, boot, vendor, recovery | system_a/b, boot_a/b, vendor_a/b | system_a/b (logical), boot_a/b (physical) |
-| Recovery partition | Dedicated | None (recovery in boot) | None (recovery in boot or init_boot) |
-| Storage overhead | ~0% | ~100% (full duplication) | ~5-15% (COW of changed blocks) |
-| Update target | In-place on running partitions | Inactive slot | COW device mapped over inactive slot |
-| Rollback | Not guaranteed | Automatic via bootloader | Automatic via bootloader |
-| Downtime | Full reboot + apply time | Reboot only (~30s) | Reboot only (~30s) |
-| Post-update merge | None | None | Background merge of COW |
-| Minimum Android version | 1.0 | 7.0 | 11 |
+| 物理分区 | system、boot、vendor、recovery | system_a/b、boot_a/b、vendor_a/b | system_a/b（逻辑分区）、boot_a/b（物理分区） |
+| Recovery 分区 | 专用 | 无（recovery 在 boot 中） | 无（recovery 在 boot 或 init_boot 中） |
+| 存储开销 | ~0% | ~100%（完全复制） | ~5-15%（变化块的 COW） |
+| 更新目标 | 就地更新运行中的分区 | 非活动槽位 | 映射到非活动槽位上的 COW 设备 |
+| 回滚 | 无法保证 | 通过引导加载程序自动回滚 | 通过引导加载程序自动回滚 |
+| 停机时间 | 完整重启 + 应用时间 | 仅重启（约 30 秒） | 仅重启（约 30 秒） |
+| 更新后合并 | 无 | 无 | 后台 COW 合并 |
+| 最低 Android 版本 | 1.0 | 7.0 | 11 |
 
-### 55.1.4 Key System Properties
+### 55.1.4 关键系统属性
 
-The update scheme is determined by system properties and fstab configuration:
+更新方案由系统属性和 fstab 配置决定：
 
 ```
 # A/B device detection
@@ -154,16 +111,13 @@ ro.virtual_ab.compression.xor.enabled=true
 ro.virtual_ab.ublk.enabled=true   # Device configured for UBLK snapshots
 ```
 
-The `ro.virtual_ab.ublk.enabled` property is one of three conditions checked by
-`IsUblkEnabled()` before snapshots are served over UBLK rather than `dm-user`;
-the other two are an aconfig flag and a kernel version of 6.6 or newer (see
-section 55.26).
+`ro.virtual_ab.ublk.enabled` 属性是 `IsUblkEnabled()` 在通过 UBLK 而非 `dm-user` 提供快照服务之前检查的三个条件之一；另外两个是 aconfig 标志和内核版本为 6.6 或更高（参见 55.26 节）。
 
 ```
 Source: system/fs/fs_mgr/libsnapshot/capabilities.cpp
 ```
 
-The relevant feature flag detection code lives in:
+相关的功能标志检测代码位于：
 
 ```
 Source: system/update_engine/aosp/dynamic_partition_control_android.h
@@ -177,10 +131,9 @@ FeatureFlag GetVirtualAbCompressionFeatureFlag() override;
 FeatureFlag GetVirtualAbCompressionXorFeatureFlag() override;
 ```
 
-Each `FeatureFlag` can be `NONE`, `RETROFIT`, or `LAUNCH`, distinguishing
-devices that were upgraded to a feature from those that shipped with it.
+每个 `FeatureFlag` 可以是 `NONE`、`RETROFIT` 或 `LAUNCH`，用于区分从旧版本升级到该功能的设备与出厂即带该功能的设备。
 
-### 55.1.5 Source Tree Map
+### 55.1.5 源码树映射
 
 ```
 system/update_engine/
@@ -233,19 +186,13 @@ system/fs/fs_mgr/libsnapshot/        -- (moved from system/core in Android 17)
 frameworks/base/core/java/android/os/
     UpdateEngine.java                -- Framework API wrapper
 ```
+## 55.2 update_engine（更新引擎）
 
----
+`update_engine` 是一个原生守护进程（native daemon），负责驱动 A/B 和虚拟 A/B（Virtual A/B）更新。它最初作为 Chrome OS 的一部分开发，从 Android 7.0 开始适应 Android 的 A/B 方案。在 Android 上，它作为一个持久化的系统服务运行，通过 Binder 监听更新命令。
 
-## 55.2 update_engine
+### 55.2.1 守护进程生命周期（Daemon Lifecycle）
 
-`update_engine` is the native daemon that drives A/B and Virtual A/B updates.
-Originally developed as part of Chrome OS, it was adapted for Android starting
-with the A/B scheme in Android 7.0. On Android, it runs as a persistent
-system service, listening for update commands over Binder.
-
-### 55.2.1 Daemon Lifecycle
-
-The daemon starts from `main.cc`:
+守护进程从 `main.cc` 启动：
 
 ```
 Source: system/update_engine/main.cc
@@ -266,7 +213,7 @@ int main(int argc, char** argv) {
 }
 ```
 
-On Android, `DaemonBase::CreateInstance()` returns a `DaemonAndroid`:
+在 Android 上，`DaemonBase::CreateInstance()` 返回一个 `DaemonAndroid` 对象：
 
 ```
 Source: system/update_engine/aosp/daemon_android.cc
@@ -301,16 +248,14 @@ int DaemonAndroid::OnInit() {
 }
 ```
 
-The daemon registers two Binder services:
+守护进程注册了两个 Binder 服务：
 
-1. `android.os.UpdateEngineService` -- the primary interface
-2. A "stable" AIDL variant for cross-version compatibility
+1. `android.os.UpdateEngineService` —— 主要接口
+2. 一个“稳定”的 AIDL 变体，用于跨版本兼容
 
-### 55.2.2 The Action Pipeline
+### 55.2.2 动作管道（The Action Pipeline）
 
-`update_engine` uses an *action pipeline* pattern. Each step of the update is an
-`Action` subclass, and they are chained together by an `ActionProcessor`. Data
-flows between actions through type-safe `ActionPipe` connections.
+`update_engine` 使用一种*动作管道（action pipeline）*模式。更新的每一步都是一个 `Action` 子类，它们通过 `ActionProcessor` 串联在一起。数据通过类型安全的 `ActionPipe` 连接在动作之间流动。
 
 ```mermaid
 flowchart LR
@@ -329,8 +274,7 @@ Source: system/update_engine/common/action.h
         system/update_engine/common/action_processor.h
 ```
 
-The `ActionProcessor` runs one action at a time. When an action completes
-(success or failure), the processor advances to the next or terminates:
+`ActionProcessor` 一次运行一个动作。当一个动作完成（成功或失败）时，处理器进入下一个动作或终止：
 
 ```cpp
 // action_processor.cc
@@ -351,25 +295,21 @@ void ActionProcessor::ActionComplete(AbstractAction* actionptr,
 }
 ```
 
-### 55.2.3 UpdateAttempterAndroid
+### 55.2.3 UpdateAttempterAndroid（UpdateAttempterAndroid）
 
-The `UpdateAttempterAndroid` class is the top-level orchestrator for Android
-updates. It implements `ServiceDelegateAndroidInterface` (called by the Binder
-service) and `ActionProcessorDelegate` (receiving callbacks from the pipeline).
+`UpdateAttempterAndroid` 类是 Android 更新的顶层编排器（top-level orchestrator）。它实现了 `ServiceDelegateAndroidInterface`（由 Binder 服务调用）和 `ActionProcessorDelegate`（从管道接收回调）。
 
 ```
 Source: system/update_engine/aosp/update_attempter_android.h
 ```
 
-Key responsibilities:
+关键职责：
 
-- **ApplyPayload**: Entry point for an update. Parses the URL/fd, headers,
-  constructs the `InstallPlan`, builds the action pipeline, and starts it.
-
-- **SuspendUpdate / ResumeUpdate**: Pauses and resumes an in-progress download.
-- **CancelUpdate**: Aborts a running update and cleans up.
-- **ResetStatus**: Clears persistent state from a completed or failed update.
-- **CleanupSuccessfulUpdate**: Triggers snapshot merge on Virtual A/B.
+- **ApplyPayload（应用有效载荷）**：更新的入口点。解析 URL/文件描述符、头部，构建 `InstallPlan`，构造动作管道，并启动它。
+- **SuspendUpdate / ResumeUpdate（暂停/恢复更新）**：暂停和恢复正在进行的下载。
+- **CancelUpdate（取消更新）**：中止正在运行的更新并清理。
+- **ResetStatus（重置状态）**：清除已完成或失败更新的持久状态。
+- **CleanupSuccessfulUpdate（清理成功更新）**：触发虚拟 A/B 的快照合并（snapshot merge）。
 
 ```cpp
 // The update status state machine
@@ -403,10 +343,9 @@ stateDiagram-v2
     CLEANUP_PREVIOUS_UPDATE --> IDLE : Merge complete
 ```
 
-### 55.2.4 The OTA Result Tracking
+### 55.2.4 OTA 结果追踪（The OTA Result Tracking）
 
-After a reboot, `update_engine` determines the outcome of the previous update
-attempt:
+重启后，`update_engine` 确定前一次更新尝试的结果：
 
 ```cpp
 // update_attempter_android.h
@@ -418,13 +357,11 @@ enum class OTAResult {
 };
 ```
 
-The `GetOTAUpdateResult()` method checks persistent preferences and boot slot
-state to determine if the update succeeded, was rolled back, or was never
-attempted. This drives metrics reporting and merge scheduling.
+`GetOTAUpdateResult()` 方法检查持久偏好（persistent preferences）和启动槽状态（boot slot state），以确定更新是否成功、被回滚或从未尝试。这驱动着指标上报和合并调度。
 
-### 55.2.5 Building the Update Actions
+### 55.2.5 构建更新动作（Building the Update Actions）
 
-When `ApplyPayload` is called, `BuildUpdateActions` constructs the pipeline:
+当调用 `ApplyPayload` 时，`BuildUpdateActions` 构建管道：
 
 ```mermaid
 flowchart TD
@@ -442,31 +379,31 @@ flowchart TD
     end
 ```
 
-### 55.2.6 Binder Service Interface
+### 55.2.6 Binder 服务接口（Binder Service Interface）
 
-The Binder interface exposes these primary methods:
+Binder 接口暴露了以下主要方法：
 
 ```
 Source: system/update_engine/aosp/binder_service_android.h
 ```
 
-| Method | Description |
-|--------|-------------|
-| `applyPayload(url, offset, size, headers)` | Start update from URL |
-| `applyPayloadFd(fd, offset, size, headers)` | Start update from file descriptor |
-| `bind(callback)` | Register for status callbacks |
-| `suspend()` | Pause download |
-| `resume()` | Resume download |
-| `cancel()` | Cancel update |
-| `resetStatus()` | Clear completed/failed state |
-| `verifyPayloadApplicable(metadata_file)` | Check if a payload can be applied |
-| `allocateSpaceForPayload(metadata, headers)` | Pre-allocate space for VAB |
-| `cleanupSuccessfulUpdate(callback)` | Trigger snapshot merge |
-| `setShouldSwitchSlotOnReboot(metadata)` | Set slot switch flag |
-| `resetShouldSwitchSlotOnReboot()` | Clear slot switch flag |
-| `triggerPostinstall(partition)` | Run postinstall for a partition |
+| 方法 | 说明 |
+|------|------|
+| `applyPayload(url, offset, size, headers)` | 从 URL 开始更新 |
+| `applyPayloadFd(fd, offset, size, headers)` | 从文件描述符开始更新 |
+| `bind(callback)` | 注册状态回调 |
+| `suspend()` | 暂停下载 |
+| `resume()` | 恢复下载 |
+| `cancel()` | 取消更新 |
+| `resetStatus()` | 清除已完成/失败状态 |
+| `verifyPayloadApplicable(metadata_file)` | 检查有效载荷是否可应用 |
+| `allocateSpaceForPayload(metadata, headers)` | 为虚拟 A/B 预分配空间 |
+| `cleanupSuccessfulUpdate(callback)` | 触发快照合并 |
+| `setShouldSwitchSlotOnReboot(metadata)` | 设置槽位切换标志 |
+| `resetShouldSwitchSlotOnReboot()` | 清除槽位切换标志 |
+| `triggerPostinstall(partition)` | 为分区运行安装后脚本（postinstall） |
 
-The `applyPayload` headers are key-value pairs that control behavior:
+`applyPayload` 的头部是控制行为的键值对：
 
 ```
 METADATA_HASH=<base64>     -- Expected hash of payload metadata
@@ -479,23 +416,18 @@ NETWORK_ID=<id>            -- Network to use for download
 ```
 
 ---
+## 55.3 Payload 格式
 
-## 55.3 Payload Format
+OTA 负载是一个二进制文件，它编码了将源分区布局转换为目标布局所需的所有信息。完整更新和增量更新均使用相同的格式。
 
-The OTA payload is a binary file that encodes all the information needed to
-transform a source partition layout into a target layout. The same format is
-used for both full and delta (incremental) updates.
-
-### 55.3.1 Payload Binary Structure
+### 55.3.1 负载二进制结构
 
 ```
 Source: system/update_engine/payload_consumer/payload_constants.cc
         system/update_engine/payload_consumer/payload_metadata.cc
 ```
 
-The payload begins with a fixed 24-byte header, followed by a serialized
-protobuf manifest, an optional metadata signature, the binary data blobs, and
-finally a payload signature.
+负载以一个固定的 24 字节头部开始，随后是一个序列化的 protobuf 清单、一个可选的元数据签名、二进制数据块，最后是负载签名。
 
 ```mermaid
 block-beta
@@ -516,7 +448,7 @@ block-beta
     class hdr_label titleOnly
 ```
 
-The header fields are parsed in `PayloadMetadata::ParsePayloadHeader`:
+头部字段在 `PayloadMetadata::ParsePayloadHeader` 中解析：
 
 ```cpp
 // payload_metadata.cc
@@ -529,19 +461,18 @@ const uint64_t PayloadMetadata::kDeltaMetadataSignatureSizeSize = 4;
 // Total header: 4 + 8 + 8 + 4 = 24 bytes
 ```
 
-The magic bytes `CrAU` are a legacy from Chrome OS Update format:
+魔数字节 `CrAU` 源自 Chrome OS 更新格式：
 
 ```cpp
 // payload_constants.cc
 const char kDeltaMagic[4] = {'C', 'r', 'A', 'U'};
 ```
 
-### 55.3.2 Major and Minor Versions
+### 55.3.2 主版本号和次版本号
 
-The payload format has two version numbers:
+负载格式有两个版本号：
 
-**Major version** identifies the overall format. Currently only version 2
-(Brillo) is supported:
+**主版本号** 标识整体格式。目前仅支持版本 2 (Brillo)：
 
 ```cpp
 const uint64_t kBrilloMajorPayloadVersion = 2;
@@ -549,35 +480,30 @@ const uint64_t kMinSupportedMajorPayloadVersion = kBrilloMajorPayloadVersion;
 const uint64_t kMaxSupportedMajorPayloadVersion = kBrilloMajorPayloadVersion;
 ```
 
-**Minor version** identifies the set of supported operations and features:
+**次版本号** 标识所支持的操作和功能集：
 
-| Minor Version | Constant | Feature |
-|--------------|----------|---------|
-| 0 | `kFullPayloadMinorVersion` | Full payload (no source needed) |
-| 2 | `kSourceMinorPayloadVersion` | Source-based delta (A-to-B) |
-| 3 | `kOpSrcHashMinorPayloadVersion` | Per-operation source hash |
-| 4 | `kBrotliBsdiffMinorPayloadVersion` | BROTLI_BSDIFF, ZERO, DISCARD |
-| 5 | `kPuffdiffMinorPayloadVersion` | PUFFDIFF operation |
-| 6 | `kVerityMinorPayloadVersion` | Verity hash tree + FEC generation |
-| 7 | `kPartialUpdateMinorPayloadVersion` | Partial updates (e.g., kernel only) |
-| 8 | `kZucchiniMinorPayloadVersion` | ZUCCHINI binary diffing |
-| 9 | `kLZ4DIFFMinorPayloadVersion` | LZ4DIFF for EROFS |
-| 10 | `kZstdMinorPayloadVersion` | REPLACE_ZSTD (zstd-compressed REPLACE) |
+| 次版本号 | 常量 | 功能 |
+|---------|------|------|
+| 0 | `kFullPayloadMinorVersion` | 完整负载（无需源） |
+| 2 | `kSourceMinorPayloadVersion` | 基于源的增量更新（A 到 B） |
+| 3 | `kOpSrcHashMinorPayloadVersion` | 每个操作的源哈希 |
+| 4 | `kBrotliBsdiffMinorPayloadVersion` | BROTLI_BSDIFF、ZERO、DISCARD |
+| 5 | `kPuffdiffMinorPayloadVersion` | PUFFDIFF 操作 |
+| 6 | `kVerityMinorPayloadVersion` | Verity 哈希树 + FEC 生成 |
+| 7 | `kPartialUpdateMinorPayloadVersion` | 部分更新（例如仅内核） |
+| 8 | `kZucchiniMinorPayloadVersion` | ZUCCHINI 二进制差异 |
+| 9 | `kLZ4DIFFMinorPayloadVersion` | 针对 EROFS 的 LZ4DIFF |
+| 10 | `kZstdMinorPayloadVersion` | REPLACE_ZSTD（zstd 压缩的 REPLACE） |
 
 ```
 Source: system/update_engine/payload_consumer/payload_constants.h
 ```
 
-Android 17 added minor version 10 (`kZstdMinorPayloadVersion`), and
-`kMaxSupportedMinorPayloadVersion` is now `kZstdMinorPayloadVersion`. The minor
-version of a payload is the highest version whose features it uses; a device
-refuses any payload whose minor version exceeds the maximum it supports
-(`kUnsupportedMinorPayloadVersion`, error 45).
+Android 17 增加了次版本号 10（`kZstdMinorPayloadVersion`），现在 `kMaxSupportedMinorPayloadVersion` 即为 `kZstdMinorPayloadVersion`。一个负载的次版本号是它所使用功能的最高版本；设备会拒绝任何次版本号超过其支持的最大值的负载（`kUnsupportedMinorPayloadVersion`，错误 45）。
 
-### 55.3.3 The DeltaArchiveManifest
+### 55.3.3 DeltaArchiveManifest
 
-The manifest is a protobuf message that describes every partition and every
-operation needed to produce the target image. Key fields include:
+清单是一个 protobuf 消息，描述了生成目标镜像所需的每个分区和每个操作。关键字段包括：
 
 ```protobuf
 message DeltaArchiveManifest {
@@ -623,9 +549,9 @@ message InstallOperation {
 }
 ```
 
-### 55.3.4 Install Operation Types
+### 55.3.4 安装操作类型
 
-Each operation transforms source blocks into target blocks:
+每个操作将源块转换为目标块：
 
 ```mermaid
 flowchart LR
@@ -648,34 +574,27 @@ flowchart LR
     end
 ```
 
-| Operation | Source Required | Description |
-|-----------|---------------|-------------|
-| `REPLACE` | No | Write raw uncompressed data to target extents |
-| `REPLACE_BZ` | No | Decompress bzip2 blob, write to target |
-| `REPLACE_XZ` | No | Decompress XZ blob, write to target |
-| `REPLACE_ZSTD` | No | Decompress zstd blob, write to target (Android 17) |
-| `ZERO` | No | Fill target extents with zeros |
-| `DISCARD` | No | Issue discard/trim to target extents |
-| `SOURCE_COPY` | Yes | Copy extents from source to target |
-| `SOURCE_BSDIFF` | Yes | Read source, apply bsdiff patch, write target |
-| `BROTLI_BSDIFF` | Yes | Like SOURCE_BSDIFF but blob is Brotli-compressed |
-| `PUFFDIFF` | Yes | Deflate-aware diff -- handles gzip/zlib streams |
-| `ZUCCHINI` | Yes | Executable-aware binary diff |
-| `LZ4DIFF_BSDIFF` | Yes | LZ4-compressed block diff (EROFS optimization) |
-| `LZ4DIFF_PUFFDIFF` | Yes | LZ4 + puffdiff combination |
+| 操作 | 是否需要源 | 描述 |
+|------|-----------|------|
+| `REPLACE` | 否 | 将原始未压缩数据写入目标区间 |
+| `REPLACE_BZ` | 否 | 解压 bzip2 数据块，写入目标 |
+| `REPLACE_XZ` | 否 | 解压 XZ 数据块，写入目标 |
+| `REPLACE_ZSTD` | 否 | 解压 zstd 数据块，写入目标（Android 17） |
+| `ZERO` | 否 | 用零填充目标区间 |
+| `DISCARD` | 否 | 对目标区间发出 discard/trim 操作 |
+| `SOURCE_COPY` | 是 | 从源复制区间到目标 |
+| `SOURCE_BSDIFF` | 是 | 读取源，应用 bsdiff 补丁，写入目标 |
+| `BROTLI_BSDIFF` | 是 | 类似 SOURCE_BSDIFF，但数据块采用 Brotli 压缩 |
+| `PUFFDIFF` | 是 | 感知 deflate 的差异——处理 gzip/zlib 流 |
+| `ZUCCHINI` | 是 | 感知可执行文件的二进制差异 |
+| `LZ4DIFF_BSDIFF` | 是 | LZ4 压缩的块差异（EROFS 优化） |
+| `LZ4DIFF_PUFFDIFF` | 是 | LZ4 + puffdiff 组合 |
 
-### 55.3.5 Full vs. Delta Payloads
+### 55.3.5 完整负载与增量负载
 
-**Full payloads** contain the complete target image. Every operation is one of
-the `REPLACE` variants, `ZERO`, or `DISCARD`. No source partition is needed.
-The minor version is 0 (`kFullPayloadMinorVersion`). Full payloads are larger
-but can update any device regardless of its current state.
+**完整负载** 包含完整的目标镜像。每个操作都是 `REPLACE`、`ZERO` 或 `DISCARD` 的变体。不需要源分区。次版本号为 0（`kFullPayloadMinorVersion`）。完整负载较大，但可以更新任何设备，无论其当前状态如何。
 
-**Delta (incremental) payloads** encode only the differences between a known
-source image and the target. They use `SOURCE_COPY`, `SOURCE_BSDIFF`,
-`PUFFDIFF`, `ZUCCHINI`, and similar operations that reference source blocks.
-Delta payloads are dramatically smaller (often 50-200 MB vs. 2-4 GB for a full
-payload) but require the device to be running the exact source build.
+**增量负载** 仅编码已知源镜像与目标镜像之间的差异。它们使用 `SOURCE_COPY`、`SOURCE_BSDIFF`、`PUFFDIFF`、`ZUCCHINI` 以及类似的需要引用源块的操作。增量负载要小得多（通常 50-200 MB，而完整负载为 2-4 GB），但要求设备运行的是确切的源构建版本。
 
 ```mermaid
 flowchart TD
@@ -692,24 +611,19 @@ flowchart TD
     end
 ```
 
-### 55.3.6 Payload Signing and Verification
+### 55.3.6 负载签名与验证
 
-Payloads are cryptographically signed to prevent tampering:
+负载经过加密签名以防止篡改：
 
-1. **Metadata signature**: Signs the header + manifest, verified before parsing
-   the manifest to prevent exploitation of protobuf parsing bugs.
+1. **元数据签名**：对头部 + 清单进行签名，在解析清单之前进行验证，以防止利用 protobuf 解析漏洞。
 
-2. **Payload signature**: Signs the entire payload (excluding the signature
-   itself), verified after all operations are applied.
+2. **负载签名**：对整个负载（不包括签名本身）进行签名，在所有操作应用完成后进行验证。
 
 ```
 Source: system/update_engine/payload_consumer/payload_verifier.h
 ```
 
-The device carries trusted certificates in `/system/etc/security/otacerts.zip`
-(or the path specified by `kUpdateCertificatesPath`). During verification,
-`PayloadVerifier` extracts the public keys from these certificates and validates
-the RSA/EC signatures.
+设备在 `/system/etc/security/otacerts.zip`（或 `kUpdateCertificatesPath` 指定的路径）中携带受信任的证书。在验证期间，`PayloadVerifier` 从这些证书中提取公钥，并验证 RSA/EC 签名。
 
 ```mermaid
 sequenceDiagram
@@ -732,23 +646,18 @@ sequenceDiagram
 ```
 
 ---
+## 55.4 DeltaPerformer（增量执行器）
 
-## 55.4 The DeltaPerformer
+`DeltaPerformer` 是实际将负载操作应用到目标分区的工作类。它实现了 `FileWriter`（文件写入器）接口，在下载负载字节时增量接收这些字节。
 
-The `DeltaPerformer` is the workhorse class that actually applies payload
-operations to target partitions. It implements the `FileWriter` interface,
-receiving payload bytes incrementally as they are downloaded.
-
-### 55.4.1 Streaming Application
+### 55.4.1 流式应用
 
 ```
 Source: system/update_engine/payload_consumer/delta_performer.h
         system/update_engine/payload_consumer/delta_performer.cc
 ```
 
-`DeltaPerformer::Write()` is called repeatedly with chunks of the payload as
-they arrive from the network. The performer maintains internal state to track
-where it is in the parsing/application process:
+当负载块从网络到达时，会重复调用 `DeltaPerformer::Write()`。执行器维护内部状态以跟踪解析/应用过程中的当前位置：
 
 ```mermaid
 flowchart TD
@@ -771,7 +680,7 @@ flowchart TD
     K -->|Yes| O[Extract and verify signature]
 ```
 
-Key state variables in the performer:
+执行器中的关键状态变量：
 
 ```cpp
 class DeltaPerformer : public FileWriter {
@@ -793,10 +702,9 @@ class DeltaPerformer : public FileWriter {
 };
 ```
 
-### 55.4.2 Operation Dispatch
+### 55.4.2 操作分发
 
-Once the manifest is parsed and partitions are prepared, each operation is
-dispatched based on its type:
+解析清单并准备好分区后，每个操作会根据其类型进行分发：
 
 ```cpp
 bool DeltaPerformer::PerformInstallOperation(
@@ -823,11 +731,7 @@ bool DeltaPerformer::PerformInstallOperation(
 }
 ```
 
-The decompression for a `REPLACE_*` operation is applied by stacking the right
-`ExtentWriter` on top of the partition writer. `InstallOperationExecutor::ExecuteReplaceOperation`
-wraps the base writer in a `BzipExtentWriter`, `XzExtentWriter`, or -- new in
-Android 17 -- a `ZstdExtentWriter` depending on the operation type, then writes
-the decompressed bytes to the target extents:
+对于 `REPLACE_*` 操作，通过在分区写入器之上堆叠合适的 `ExtentWriter` 来应用解压缩。`InstallOperationExecutor::ExecuteReplaceOperation` 根据操作类型，将基础写入器包装在 `BzipExtentWriter`、`XzExtentWriter` 或 Android 17 中新增的 `ZstdExtentWriter` 中，然后将解压缩后的字节写入目标区域：
 
 ```
 Source: system/update_engine/payload_consumer/install_operation_executor.cc
@@ -844,15 +748,11 @@ if (operation.type() == InstallOperation::REPLACE_BZ) {
 }
 ```
 
-`ZstdExtentWriter` feeds incoming bytes through a streaming `ZSTD_DStream` and
-forwards the decompressed output to the next writer in the stack.
+`ZstdExtentWriter` 将传入的字节送入流式 `ZSTD_DStream`，并将解压缩后的输出转发到堆栈中的下一个写入器。
 
-### 55.4.3 Partition Writers
+### 55.4.3 分区写入器
 
-The actual I/O is delegated to `PartitionWriterInterface` implementations. For
-standard A/B updates, a `PartitionWriter` writes directly to the block device.
-For Virtual A/B with compression, a `VABCPartitionWriter` writes through a COW
-writer.
+实际的 I/O 委托给 `PartitionWriterInterface`（分区写入器接口）的实现。对于标准的 A/B 更新，`PartitionWriter` 直接写入块设备。对于带压缩的虚拟 A/B（Virtual A/B），`VABCPartitionWriter` 通过 COW 写入器进行写入。
 
 ```
 Source: system/update_engine/payload_consumer/vabc_partition_writer.h
@@ -887,18 +787,17 @@ classDiagram
     PartitionWriterInterface <|-- VABCPartitionWriter
 ```
 
-The VABC partition writer translates OTA operations into COW operations:
+VABC 分区写入器将 OTA 操作转换为 COW 操作：
 
-| OTA Operation | COW Operation |
+| OTA 操作 | COW 操作 |
 |--------------|---------------|
 | `ZERO` | `COW_ZERO` |
 | `SOURCE_COPY` | `COW_COPY` |
-| `REPLACE` / `*_BSDIFF` / etc. | `COW_REPLACE` |
+| `REPLACE` / `*_BSDIFF` 等 | `COW_REPLACE` |
 
-### 55.4.4 Checkpointing and Resume
+### 55.4.4 检查点与恢复
 
-`DeltaPerformer` supports resuming interrupted updates. Periodically (every
-`kCheckpointFrequencySeconds`), it saves progress to persistent preferences:
+`DeltaPerformer` 支持恢复被中断的更新。它会定期（每隔 `kCheckpointFrequencySeconds`）将进度保存到持久化首选项中：
 
 ```cpp
 bool DeltaPerformer::CheckpointUpdateProgress(bool force) {
@@ -910,17 +809,14 @@ bool DeltaPerformer::CheckpointUpdateProgress(bool force) {
 }
 ```
 
-When the device reboots mid-update (power loss, crash), the next `ApplyPayload`
-call detects the stored checkpoint and resumes from where it left off, skipping
-already-applied operations.
+当设备在更新过程中重启（断电、崩溃）时，下一次 `ApplyPayload` 调用会检测已存储的检查点，并从上次中断的位置继续执行，跳过已应用的操作。
 
 ---
+## 55.5 A/B 更新：插槽切换与回滚
 
-## 55.5 A/B Updates: Slot Switching and Rollback
+### 55.5.1 引导控制硬件抽象层（Boot Control HAL）
 
-### 55.5.1 Boot Control HAL
-
-The slot management layer is abstracted behind `BootControlInterface`:
+插槽管理层被抽象在 `BootControlInterface` 背后：
 
 ```
 Source: system/update_engine/common/boot_control_interface.h
@@ -946,8 +842,7 @@ class BootControlInterface {
 };
 ```
 
-On Android, `BootControlAndroid` implements this via the Boot Control HAL
-(`IBootControl`):
+在 Android 上，`BootControlAndroid` 通过引导控制硬件抽象层（Boot Control HAL）（`IBootControl`）实现此功能：
 
 ```
 Source: system/update_engine/aosp/boot_control_android.h
@@ -960,9 +855,9 @@ class BootControlAndroid final : public BootControlInterface {
 };
 ```
 
-### 55.5.2 Slot Naming Convention
+### 55.5.2 插槽命名约定
 
-AOSP supports up to 26 slots (A through Z), though in practice only 2 are used:
+AOSP 支持最多 26 个插槽（A 到 Z），尽管实际中仅使用 2 个：
 
 ```cpp
 static std::string SlotName(Slot slot) {
@@ -972,9 +867,9 @@ static std::string SlotName(Slot slot) {
 }
 ```
 
-Partition names are suffixed: `system_a`, `system_b`, `boot_a`, `boot_b`, etc.
+分区名称带有后缀：`system_a`、`system_b`、`boot_a`、`boot_b` 等。
 
-### 55.5.3 The A/B Update Lifecycle
+### 55.5.3 A/B 更新生命周期
 
 ```mermaid
 sequenceDiagram
@@ -1007,18 +902,18 @@ sequenceDiagram
     UE->>UE: CleanupPreviousUpdate (VAB merge)
 ```
 
-### 55.5.4 Bootloader Integration
+### 55.5.4 引导加载程序集成
 
-The bootloader maintains per-slot metadata:
+引导加载程序维护每个插槽的元数据：
 
-| Field | Description |
+| 字段 | 描述 |
 |-------|-------------|
-| `bootable` | Whether the slot can be booted |
-| `successful` | Whether the slot has been verified |
-| `active` | Which slot to boot next |
-| `retry_count` | Remaining boot attempts before marking unbootable |
+| `bootable` | 插槽是否可以引导 |
+| `successful` | 插槽是否已验证成功 |
+| `active` | 下次应引导哪个插槽 |
+| `retry_count` | 在标记为不可引导前剩余的引导尝试次数 |
 
-The boot flow:
+引导流程：
 
 ```mermaid
 flowchart TD
@@ -1043,20 +938,15 @@ flowchart TD
     N --> A
 ```
 
-### 55.5.5 Rollback Mechanism
+### 55.5.5 回滚机制
 
-Rollback is automatic and requires no user intervention:
+回滚是自动的，无需用户干预：
 
-1. **Boot failure**: If the device cannot boot the new slot at all, the
-   bootloader's retry counter reaches zero, and it switches back.
+1. **引导失败**：如果设备完全无法引导新插槽，引导加载程序的重试计数器归零，然后切换回旧插槽。
 
-2. **Verification failure**: `update_verifier` reads all blocks listed in the
-   `care_map` and relies on dm-verity to detect corruption. If any read fails,
-   the device reboots. After enough failures, the bootloader marks the slot
-   unbootable.
+2. **验证失败**：`update_verifier` 读取 `care_map` 中列出的所有块，并依赖设备映射器验证（dm-verity）来检测损坏。如果任何读取失败，设备会重新启动。失败次数足够多后，引导加载程序将该插槽标记为不可引导。
 
-3. **Explicit rollback**: `update_engine` can be asked to rollback by marking
-   the previous slot active again, but this is not commonly exposed to users.
+3. **显式回滚**：可以请求 `update_engine` 进行回滚，方法是将前一插槽重新标记为活跃，但这通常不向用户公开。
 
 ```
 Source: bootable/recovery/update_verifier/update_verifier.cpp
@@ -1070,12 +960,9 @@ Source: bootable/recovery/update_verifier/update_verifier.cpp
 // Upon detecting verification failures, the device will be rebooted.
 ```
 
-### 55.5.6 The care_map
+### 55.5.6 受关注映射表（care_map）
 
-The `care_map` is a protobuf file that lists which blocks on each partition
-contain meaningful data (as opposed to free/unused space). `update_verifier`
-reads only these "cared" blocks to trigger dm-verity verification without
-reading the entire partition:
+`care_map` 是一个协议缓冲区（protobuf）文件，列出每个分区中包含有意义数据的块（相对于空闲/未使用空间）。`update_verifier` 仅读取这些“受关注”的块来触发设备映射器验证（dm-verity）检查，而无需读取整个分区：
 
 ```protobuf
 // bootable/recovery/update_verifier/care_map.proto
@@ -1091,25 +978,18 @@ message CareMap {
 ```
 
 ---
+## 55.6 虚拟 A/B 更新
 
-## 55.6 Virtual A/B Updates
+虚拟 A/B 是最复杂的更新方案。它通过使用写时复制（COW）快照，在提供与 A/B 方案相同的无缝更新体验的同时，所需的存储空间与非 A/B 方案大致相同。
 
-Virtual A/B is the most complex update scheme. It provides the seamless update
-experience of A/B while using roughly the same storage as non-A/B by employing
-copy-on-write (COW) snapshots.
-
-### 55.6.1 Architecture Overview
+### 55.6.1 架构概览
 
 ```
 Source: system/fs/fs_mgr/libsnapshot/
         system/update_engine/aosp/dynamic_partition_control_android.h
 ```
 
-The key insight: rather than maintaining a full copy of each partition, Virtual
-A/B stores only the *differences* between the running (source) and updated
-(target) versions. These differences are stored in COW format, and a daemon
-(`snapuserd`) presents a merged view of the base partition + COW data to the
-rest of the system.
+关键思路：虚拟 A/B 并不维护每个分区的完整副本，而只存储正在运行（源）版本与更新后（目标）版本之间的*差异*。这些差异以 COW 格式存储，守护进程 `snapuserd` 向系统其余部分呈现基础分区和 COW 数据合并后的视图。
 
 ```mermaid
 flowchart TD
@@ -1136,22 +1016,15 @@ flowchart TD
     end
 ```
 
-### 55.6.2 Dynamic Partitions and Super
+### 55.6.2 动态分区与 Super
 
-Virtual A/B builds on the *dynamic partitions* feature (introduced in Android
-10), which uses a "super" partition containing logical volume metadata. The
-super partition is a physical partition that contains a GPT-like metadata table
-(LpMetadata) describing logical partitions (system, vendor, product, etc.)
-within it.
+虚拟 A/B 构建在*动态分区*特性（Android 10 引入）之上，后者使用一个包含逻辑卷元数据的“super”分区。super 分区是一个物理分区，其中包含一个类似 GPT 的元数据表（LpMetadata），描述其内部的逻辑分区（system、vendor、product 等）。
 
-For Virtual A/B, the logical partitions have A and B entries in the metadata,
-but the actual data can overlap because the inactive slot may not physically
-exist until a COW is created.
+对于虚拟 A/B，逻辑分区在元数据中有 A 和 B 条目，但实际数据可以重叠，因为非活动槽位在创建 COW 之前可能并不实际存在。
 
-### 55.6.3 Snapshot Manager
+### 55.6.3 快照管理器
 
-The `ISnapshotManager` interface (implemented by `SnapshotManager`) coordinates
-snapshot creation, merge, and cleanup:
+`ISnapshotManager` 接口（由 `SnapshotManager` 实现）协调快照的创建、合并和清理：
 
 ```
 Source: system/fs/fs_mgr/libsnapshot/include/libsnapshot/snapshot.h
@@ -1177,30 +1050,26 @@ class ISnapshotManager {
 };
 ```
 
-### 55.6.4 The COW Format
+### 55.6.4 COW 格式
 
-The Copy-On-Write format stores the modified blocks efficiently. AOSP has
-iterated on this format; v2 and v3 are both still readable, and the Android 17
-writer (`CowWriterV3`) emits the v3 layout (`header_.prefix.major_version = 3`):
+写时复制格式高效地存储已修改的块。AOSP 对此格式进行了迭代；v2 和 v3 版本仍然可读，Android 17 的写入器（`CowWriterV3`）输出 v3 布局（`header_.prefix.major_version = 3`）：
 
 ```
 Source: system/fs/fs_mgr/libsnapshot/libsnapshot_cow/writer_v3.cpp
         system/fs/fs_mgr/libsnapshot/libsnapshot_cow/cow_format.cpp
 ```
 
-The v3 format carries per-operation compression metadata, so a single COW image
-can mix uncompressed, lz4, and zstd blocks, and it supports the larger
-compression factors selected by `--compression_factor` (4k through 256k).
+v3 格式携带每操作的压缩元数据，因此一个 COW 镜像可以混合未压缩、lz4 和 zstd 块，并支持通过 `--compression_factor` 选择的更大压缩因子（4k 至 256k）。
 
-COW operations:
+COW 操作：
 
-| Operation | Description |
+| 操作 | 描述 |
 |-----------|-------------|
-| `COW_COPY` | Block unchanged; read from source |
-| `COW_REPLACE` | Block replaced; full new data in COW |
-| `COW_ZERO` | Block is all zeros |
-| `COW_XOR` | Block changed slightly; store XOR delta |
-| `COW_LABEL` | Checkpoint marker for crash recovery |
+| `COW_COPY` | 块未改变；从源读取 |
+| `COW_REPLACE` | 块被替换；完整的新的数据在 COW 中 |
+| `COW_ZERO` | 块全为零 |
+| `COW_XOR` | 块轻微改变；存储 XOR 增量 |
+| `COW_LABEL` | 用于崩溃恢复的检查点标记 |
 
 ```mermaid
 flowchart LR
@@ -1221,14 +1090,7 @@ flowchart LR
 
 ### 55.6.5 snapuserd
 
-`snapuserd` is the userspace daemon that serves snapshot block devices. It runs
-very early in the boot process (first-stage init) and presents merged views of
-base-partition + COW data to the kernel through a userspace block device. That
-block device is abstracted behind an `IBlockServer` interface: historically the
-only backend was `dm-user`, but Android 17 added a `ublk` backend that the
-daemon can select at startup (covered in section 55.26). The interface lives in
-`snapuserd/include/snapuserd/block_server.h`; the two implementations are
-`dm_user_block_server.cpp` and `ublk_block_server.cpp`.
+`snapuserd` 是为快照块设备提供服务的用户空间守护进程。它在启动过程非常早的阶段（第一阶段 init）运行，并通过用户空间块设备向内核呈现基础分区和 COW 数据的合并视图。该块设备抽象在 `IBlockServer` 接口之后：历史上唯一的后端是 `dm-user`，但 Android 17 添加了一个 `ublk` 后端，守护进程可以在启动时选择该后端（在第 55.26 节中介绍）。该接口位于 `snapuserd/include/snapuserd/block_server.h`；两个实现分别是 `dm_user_block_server.cpp` 和 `ublk_block_server.cpp`。
 
 ```
 Source: system/fs/fs_mgr/libsnapshot/snapuserd/
@@ -1271,7 +1133,7 @@ flowchart TD
     DM_VERITY --> MOUNT[Mounted filesystem]
 ```
 
-The `SnapshotHandler` class manages a single partition snapshot:
+`SnapshotHandler` 类管理单个分区快照：
 
 ```cpp
 // snapuserd_core.h
@@ -1291,11 +1153,9 @@ class SnapshotHandler : public std::enable_shared_from_this<SnapshotHandler> {
 };
 ```
 
-### 55.6.6 The Merge Process
+### 55.6.6 合并过程
 
-After the device boots into the new slot and `update_verifier` confirms
-integrity, the COW data must be *merged* into the base partition. This
-permanently applies the update and frees the COW storage.
+设备启动到新槽位且 `update_verifier` 确认完整性后，必须将 COW 数据*合并*到基础分区。这将永久应用更新并释放 COW 存储。
 
 ```mermaid
 sequenceDiagram
@@ -1322,7 +1182,7 @@ sequenceDiagram
     CPA->>UE: ActionComplete(kSuccess)
 ```
 
-The merge happens in the background, orchestrated by `CleanupPreviousUpdateAction`:
+合并过程在后台进行，由 `CleanupPreviousUpdateAction` 协调：
 
 ```
 Source: system/update_engine/aosp/cleanup_previous_update_action.h
@@ -1340,7 +1200,7 @@ class CleanupPreviousUpdateAction : public Action<...> {
 };
 ```
 
-### 55.6.7 Merge State Machine
+### 55.6.7 合并状态机
 
 ```mermaid
 stateDiagram-v2
@@ -1354,7 +1214,7 @@ stateDiagram-v2
     MERGE_COMPLETE --> [*] : Cleanup
 ```
 
-Inside `snapuserd`, per-block-group merge states track fine-grained progress:
+在 `snapuserd` 内部，每个块组的合并状态跟踪细粒度的进度：
 
 ```cpp
 enum class MERGE_GROUP_STATE {
@@ -1367,21 +1227,17 @@ enum class MERGE_GROUP_STATE {
 };
 ```
 
-### 55.6.8 Compression and XOR
+### 55.6.8 压缩与 XOR
 
-Virtual A/B Compression (VABC) compresses the COW data to reduce space usage.
-Supported compression algorithms:
+虚拟 A/B 压缩（VABC）压缩 COW 数据以节省空间。支持的压缩算法：
 
-| Algorithm | Property Value | Characteristics |
+| 算法 | 属性值 | 特性 |
 |-----------|---------------|-----------------|
-| LZ4 | `lz4` | Fast decompression, moderate ratio |
-| Zstandard | `zstd` | Better ratio, good speed |
-| None | `none` | No compression |
+| LZ4 | `lz4` | 解压速度快，压缩比适中 |
+| Zstandard | `zstd` | 压缩比更好，速度良好 |
+| 无 | `none` | 不压缩 |
 
-XOR compression (`ro.virtual_ab.compression.xor.enabled=true`) further reduces
-COW size by storing XOR deltas instead of full replacement blocks. When a block
-changes only slightly (e.g., a timestamp in a header), the XOR of old and new
-blocks compresses much better than the full new block.
+XOR 压缩（`ro.virtual_ab.compression.xor.enabled=true`）通过存储 XOR 增量而非完整替换块来进一步减小 COW 体积。当一个块仅发生微小变化（例如头部中的时间戳）时，新旧块的 XOR 压缩效果远好于完整的新块。
 
 ```mermaid
 flowchart LR
@@ -1398,10 +1254,9 @@ flowchart LR
     end
 ```
 
-### 55.6.9 Space Allocation
+### 55.6.9 空间分配
 
-Before an update begins, `update_engine` must ensure enough space exists for the
-COW data. This is handled by `AllocateSpaceForPayload`:
+在更新开始之前，`update_engine` 必须确保有足够空间用于 COW 数据。这由 `AllocateSpaceForPayload` 处理：
 
 ```cpp
 // update_attempter_android.h
@@ -1411,31 +1266,27 @@ uint64_t AllocateSpaceForPayload(
     Error* error) override;
 ```
 
-The COW data can be stored in:
+COW 数据可以存储在：
 
-- **Super partition free space**: If the super partition has unused capacity.
-- **Userdata partition**: The `/data` partition provides overflow storage.
+- **Super 分区空闲空间**：如果 super 分区有未使用的容量。
+- **Uerdata 分区**：`/data` 分区提供溢出存储。
 
-The system checks `ro.virtual_ab.compression.enabled` and estimates COW size
-based on the payload manifest. If insufficient space is available, the API
-returns the required size, and the framework can prompt the user to free space.
+系统检查 `ro.virtual_ab.compression.enabled` 并根据负载清单估算 COW 大小。如果可用空间不足，API 返回所需大小，框架可以提示用户释放空间。
 
 ---
+## 55.7 有效载荷生成
 
-## 55.7 Payload Generation
-
-OTA payloads are generated on the build server using Python scripts and native
-tools.
+OTA 有效载荷（OTA payloads）在构建服务器上使用 Python 脚本和原生工具生成。
 
 ### 55.7.1 ota_from_target_files
 
-The primary entry point for OTA generation:
+OTA 生成的主要入口点：
 
 ```
 Source: build/make/tools/releasetools/ota_from_target_files.py
 ```
 
-Usage:
+用法：
 ```bash
 # Full OTA
 ota_from_target_files target-files.zip ota_package.zip
@@ -1445,7 +1296,7 @@ ota_from_target_files -i source-target-files.zip \
     target-target-files.zip ota_package.zip
 ```
 
-The script supports numerous options:
+该脚本支持大量选项：
 
 ```python
 # Key options (from source)
@@ -1466,13 +1317,9 @@ OPTIONS.compression_factor = None        # 4k-256k
 OPTIONS.enable_replace_zstd = False      # Android 17: zstd for REPLACE ops
 ```
 
-The `--enable_replace_zstd` flag (added in Android 17) makes `delta_generator`
-emit `REPLACE_ZSTD` operations instead of plain `REPLACE`, shrinking full
-payloads and the full portions of incremental payloads. It is passed through to
-the native generator as `--enable_replace_zstd=true` and is mutually disabled by
-`--disable_replace_compression`.
+`--enable_replace_zstd` 标志（在 Android 17 中添加）使 `delta_generator` 发出 `REPLACE_ZSTD` 操作而非普通的 `REPLACE`，从而缩小完整有效载荷以及增量有效载荷的完整部分。该标志通过 `--enable_replace_zstd=true` 传递给原生生成器，并与 `--disable_replace_compression` 互斥禁用。
 
-Key constants referenced during generation:
+生成过程中引用的关键常量：
 
 ```python
 POSTINSTALL_CONFIG = 'META/postinstall_config.txt'
@@ -1481,7 +1328,7 @@ MISC_INFO = 'META/misc_info.txt'
 AB_PARTITIONS = 'META/ab_partitions.txt'
 ```
 
-### 55.7.2 Generation Flow
+### 55.7.2 生成流程
 
 ```mermaid
 flowchart TD
@@ -1515,13 +1362,13 @@ flowchart TD
 
 ### 55.7.3 brillo_update_payload
 
-The lower-level shell script for direct payload manipulation:
+用于直接操作有效载荷的低级 Shell 脚本：
 
 ```
 Source: system/update_engine/scripts/brillo_update_payload
 ```
 
-Commands:
+命令：
 ```bash
 # Generate unsigned payload
 brillo_update_payload generate \
@@ -1558,7 +1405,7 @@ brillo_update_payload verify \
 
 ### 55.7.4 delta_generator
 
-The native binary that does the actual diff computation:
+执行实际差异计算的原生二进制文件：
 
 ```
 Source: system/update_engine/payload_generator/generate_delta_main.cc
@@ -1573,20 +1420,19 @@ bool GenerateUpdatePayloadFile(const PayloadGenerationConfig& config,
                                uint64_t* metadata_size);
 ```
 
-For each partition, `delta_generator`:
+对于每个分区，`delta_generator`：
 
-1. Reads the source and target images.
-2. Identifies the filesystem type (ext4, EROFS, etc.).
-3. Groups blocks by file for better diffing.
-4. Selects the best diff algorithm per block range:
-   - `SOURCE_COPY` for identical blocks.
-   - `ZERO` for zero-filled blocks.
-   - `BSDIFF`, `PUFFDIFF`, `ZUCCHINI`, or `LZ4DIFF` based on content type
-     and enabled features.
-   - `REPLACE` (with compression) as fallback.
-5. Serializes operations and data blobs into the payload format.
+1. 读取源镜像和目标镜像。
+2. 识别文件系统类型（ext4、EROFS 等）。
+3. 按文件对块进行分组以便更好地进行差异比较。
+4. 为每个块范围选择最佳差异算法：
+   - 对于相同块使用 `SOURCE_COPY`。
+   - 对于零填充块使用 `ZERO`。
+   - 根据内容类型和启用的功能选择 `BSDIFF`、`PUFFDIFF`、`ZUCCHINI` 或 `LZ4DIFF`。
+   - 使用 `REPLACE`（带压缩）作为回退。
+5. 将操作和数据块序列化为有效载荷格式。
 
-### 55.7.5 Diff Algorithm Selection
+### 55.7.5 差异算法选择
 
 ```mermaid
 flowchart TD
@@ -1614,9 +1460,9 @@ flowchart TD
     R -->|No| T[REPLACE with compression]
 ```
 
-### 55.7.6 OTA Package Structure
+### 55.7.6 OTA 包结构
 
-For A/B devices, the output OTA zip contains:
+对于 A/B 设备，输出的 OTA zip 包含：
 
 ```
 ota_package.zip
@@ -1628,7 +1474,7 @@ ota_package.zip
     care_map.pb                    -- Block care map for verification
 ```
 
-The `payload_properties.txt` contains values needed by the client:
+`payload_properties.txt` 包含客户端所需的值：
 
 ```
 FILE_HASH=<sha256>
@@ -1637,17 +1483,12 @@ METADATA_HASH=<sha256>
 METADATA_SIZE=<bytes>
 ```
 
-For non-A/B devices, the zip contains the traditional updater-script and
-update-binary instead of a payload.bin.
+对于非 A/B 设备，zip 包包含传统的 updater-script 和 update-binary，而不是 payload.bin。
+## 55.8 流式更新（Streaming Updates）
 
----
+A/B 机制的关键优势之一是支持**流式**更新——负载可以在下载过程中同时应用，无需先保存整个文件。
 
-## 55.8 Streaming Updates
-
-One of A/B's key advantages is support for *streaming* updates -- the payload
-can be applied as it downloads, without first saving the entire file.
-
-### 55.8.1 Download Architecture
+### 55.8.1 下载架构（Download Architecture）
 
 ```mermaid
 flowchart LR
@@ -1671,75 +1512,60 @@ flowchart LR
     DP -->|block writes| TARGET
 ```
 
-The `LibcurlHttpFetcher` handles:
+`LibcurlHttpFetcher` 负责处理：
 
-- HTTP/HTTPS downloads with TLS.
-- Range requests for resuming interrupted downloads.
-- Network selection (cellular vs. Wi-Fi) via `NetworkSelectorInterface`.
+- 基于 TLS 的 HTTP/HTTPS 下载。
+- 用于恢复中断下载的区间请求（Range requests）。
+- 通过 `NetworkSelectorInterface` 进行网络选择（蜂窝网络 vs Wi-Fi）。
 
-### 55.8.2 Streaming Flow
+### 55.8.2 流式流程（Streaming Flow）
 
-Because `DeltaPerformer` processes the payload incrementally:
+由于 `DeltaPerformer` 是增量处理负载：
 
-1. It parses the header (24 bytes) from the first chunk.
-2. It accumulates bytes until the full manifest is available.
-3. It parses the manifest and prepares partitions.
-4. For each subsequent operation, it waits until enough data blob bytes have
-   arrived, then applies the operation immediately.
+1. 从第一个数据块解析头部（24 字节）。
+2. 持续累积字节，直到获得完整的清单（manifest）。
+3. 解析清单并准备分区。
+4. 对于后续的每个操作，等待足够的数据块字节到达后，立即应用该操作。
+5. 写入操作采用流水线方式：当一个操作的数据正在写入目标时，下一个操作的数据正在下载。
 
-5. The write is pipelined: while one operation's data is being written to the
-   target, the next operation's data is being downloaded.
+这意味着设备永远不需要预留等于完整负载大小的空闲空间。`DeltaPerformer::buffer_` 缓冲区仅保存当前操作的数据。
 
-This means the device never needs free space equal to the full payload size. The
-buffer `DeltaPerformer::buffer_` holds only the data for the current operation.
+### 55.8.3 基于文件描述符的更新（File Descriptor-Based Updates）
 
-### 55.8.3 File Descriptor-Based Updates
-
-In addition to URL-based streaming, updates can be applied from a local file
-descriptor:
+除了基于 URL 的流式更新外，还可以从本地文件描述符应用更新：
 
 ```java
 // UpdateEngine.java
 updateEngine.applyPayloadFd(fd, offset, size, headerKeyValuePairs);
 ```
 
-This is used for:
+此方式用于：
 
-- ADB sideload: `adb sideload ota_package.zip`
-- SD card installation
-- Updates downloaded by the OTA client app to local storage
+- ADB sideload：`adb sideload ota_package.zip`
+- SD 卡安装
+- OTA 客户端应用下载到本地存储的更新
 
-### 55.8.4 Network Considerations
+### 55.8.4 网络考量（Network Considerations）
 
-The update engine supports:
+更新引擎支持：
 
-- **Suspend/Resume**: If the device loses connectivity, the download pauses.
-  When resumed, it uses HTTP Range headers to continue from where it left off.
-
-- **Multi-network**: The `NETWORK_ID` header allows specifying which network
-  interface to use.
-
-- **Metered network awareness**: The OTA client (not update_engine itself)
-  typically decides whether to download over metered connections.
+- **暂停/恢复**：如果设备失去连接，则暂停下载。恢复时使用 HTTP Range 头从断点处继续。
+- **多网络**：`NETWORK_ID` 头部允许指定要使用的网络接口。
+- **计费网络感知**：OTA 客户端（而非 update_engine 本身）通常决定是否在计费网络上下载。
 
 ---
+## 55.9 恢复模式（Recovery Mode）
 
-## 55.9 Recovery Mode
+虽然 A/B 和虚拟 A/B 更新避免了恢复模式，但恢复模式仍然是非 A/B 更新的机制，并提供了重要的回退功能。
 
-While A/B and Virtual A/B updates avoid recovery mode, it remains the mechanism
-for non-A/B updates and provides important fallback functionality.
-
-### 55.9.1 Recovery Architecture
+### 55.9.1 恢复架构（Recovery Architecture）
 
 ```
 Source: bootable/recovery/recovery_main.cpp
         bootable/recovery/recovery.cpp
 ```
 
-Recovery is a minimal Linux environment with its own init, UI, and a stripped-
-down set of utilities. On non-A/B devices, it lives in a dedicated `recovery`
-partition. On A/B devices, it is embedded in the `boot` or `init_boot`
-partition and extracted at boot time.
+恢复是一个精简的 Linux 环境，拥有自己的 init、UI 和一组精简后的工具。在非 A/B 设备上，它位于专用的 `recovery` 分区中。在 A/B 设备上，它嵌入在 `boot` 或 `init_boot` 分区中，并在启动时被提取出来。
 
 ```mermaid
 flowchart TD
@@ -1764,10 +1590,9 @@ flowchart TD
     REC --> INSTALL
 ```
 
-### 55.9.2 Bootloader Control Block (BCB)
+### 55.9.2 引导加载程序控制块（Bootloader Control Block, BCB）
 
-Recovery communicates with the main system through the Bootloader Control Block,
-a well-known structure in the `misc` partition:
+恢复系统通过引导加载程序控制块（Bootloader Control Block，BCB）与主系统通信，BCB 是 `misc` 分区中的一个已知结构：
 
 ```
 Source: bootable/recovery/bootloader_message/
@@ -1783,40 +1608,38 @@ struct bootloader_message {
 };
 ```
 
-The BCB protocol:
+BCB 协议如下：
 
-1. The main system writes `boot-recovery` to `command` and the recovery
-   arguments to `recovery`.
+1. 主系统将 `boot-recovery` 写入 `command`，将恢复参数写入 `recovery`。
+2. 引导加载程序读取 `command` 并引导进入恢复模式。
+3. 恢复系统从 BCB 读取其参数。
+4. 完成后，恢复系统清除 BCB，以便设备正常启动。
 
-2. The bootloader reads `command` and boots into recovery.
-3. Recovery reads its arguments from the BCB.
-4. On completion, recovery clears the BCB so the device boots normally.
-
-### 55.9.3 Recovery Commands
+### 55.9.3 恢复命令（Recovery Commands）
 
 ```
 Source: bootable/recovery/recovery.cpp (start_recovery function)
 ```
 
-Recovery accepts these commands via the BCB or `/cache/recovery/command`:
+恢复系统通过 BCB 或 `/cache/recovery/command` 接受以下命令：
 
-| Command | Description |
+| 命令 | 描述 |
 |---------|-------------|
-| `--update_package=<path>` | Install an OTA package |
-| `--install_with_fuse` | Use FUSE for large packages |
-| `--wipe_data` | Factory reset |
-| `--wipe_cache` | Wipe cache partition |
-| `--prompt_and_wipe_data` | Show corruption prompt, offer reset |
-| `--sideload` | Enter ADB sideload mode |
-| `--sideload_auto_reboot` | Sideload then auto-reboot |
-| `--rescue` | Enter rescue mode |
-| `--just_exit` | Do nothing, reboot |
-| `--shutdown_after` | Shut down instead of reboot |
-| `--show_text` | Show text mode UI |
+| `--update_package=<path>` | 安装 OTA 包 |
+| `--install_with_fuse` | 对大包使用 FUSE |
+| `--wipe_data` | 恢复出厂设置 |
+| `--wipe_cache` | 清除缓存分区 |
+| `--prompt_and_wipe_data` | 显示损坏提示，提供重置选项 |
+| `--sideload` | 进入 ADB 侧载模式 |
+| `--sideload_auto_reboot` | 侧载后自动重启 |
+| `--rescue` | 进入救援模式 |
+| `--just_exit` | 不做任何操作，重启 |
+| `--shutdown_after` | 关机而非重启 |
+| `--show_text` | 显示文本模式 UI |
 
-### 55.9.4 OTA Package Installation in Recovery
+### 55.9.4 恢复模式下的 OTA 包安装（OTA Package Installation in Recovery）
 
-For non-A/B devices, recovery installs OTA packages:
+对于非 A/B 设备，恢复模式安装 OTA 包：
 
 ```mermaid
 sequenceDiagram
@@ -1835,12 +1658,12 @@ sequenceDiagram
     REC->>REC: Reboot
 ```
 
-The `InstallPackage` function in `install.cpp` handles:
+`install.cpp` 中的 `InstallPackage` 函数负责处理：
 
-1. Signature verification using `/system/etc/security/otacerts.zip`.
-2. Extracting and executing the `META-INF/com/google/android/update-binary`.
-3. Monitoring progress through a pipe (command protocol: `progress`, `set_progress`, `ui_print`).
-4. Retry logic (up to 4 retries for I/O errors).
+1. 使用 `/system/etc/security/otacerts.zip` 进行签名验证。
+2. 提取并执行 `META-INF/com/google/android/update-binary`。
+3. 通过管道监控进度（命令协议：`progress`、`set_progress`、`ui_print`）。
+4. 重试逻辑（I/O 错误最多重试 4 次）。
 
 ```cpp
 // install.cpp
@@ -1852,53 +1675,51 @@ static constexpr float VERIFICATION_PROGRESS_FRACTION = 0.25;
 static constexpr int RETRY_LIMIT = 4;
 ```
 
-### 55.9.5 ADB Sideload
+### 55.9.5 ADB 侧载（ADB Sideload）
 
-Recovery supports receiving OTA packages over ADB:
+恢复模式支持通过 ADB 接收 OTA 包：
 
 ```bash
 # On host
 adb sideload ota_package.zip
 ```
 
-When in sideload mode, recovery starts a mini ADB daemon (`minadbd`) that
-accepts the package over USB and feeds it to the installer.
+当处于侧载模式时，恢复系统启动一个迷你 ADB 守护进程（`minadbd`），该进程通过 USB 接收包并将其传递给安装程序。
 
-### 55.9.6 Recovery UI
+### 55.9.6 恢复 UI（Recovery UI）
 
-Recovery provides a text/graphical UI for user interaction:
+恢复模式提供文本/图形界面用于用户交互：
 
 ```
 Source: bootable/recovery/recovery_ui/
 ```
 
-The UI supports:
+UI 支持：
 
-- Menu navigation via volume keys and power button.
-- Progress bars for installation and verification.
-- Multiple resolution resources (`res-hdpi`, `res-xhdpi`, etc.).
-- Locale-specific text overlays.
+- 通过音量键和电源键进行菜单导航。
+- 用于安装和验证的进度条。
+- 多种分辨率资源（`res-hdpi`、`res-xhdpi` 等）。
+- 特定语言环境的文本叠加。
 
-Menu items (from `Device::GetMenuItems()`):
+菜单项（来自 `Device::GetMenuItems()`）：
 
-| Item | Action |
+| 项目 | 操作 |
 |------|--------|
-| Reboot system now | `REBOOT` |
-| Reboot to bootloader | `REBOOT_BOOTLOADER` |
-| Enter fastboot | `ENTER_FASTBOOT` |
-| Apply update from ADB | `APPLY_ADB_SIDELOAD` |
-| Apply update from SD card | `APPLY_SDCARD` |
-| Wipe data/factory reset | `WIPE_DATA` |
-| Wipe cache partition | `WIPE_CACHE` |
-| Mount /system | `MOUNT_SYSTEM` |
-| View recovery logs | `VIEW_RECOVERY_LOGS` |
-| Run graphics test | `RUN_GRAPHICS_TEST` |
-| Power off | `SHUTDOWN` |
+| 立即重启系统 | `REBOOT` |
+| 重启到引导加载程序 | `REBOOT_BOOTLOADER` |
+| 进入 fastboot | `ENTER_FASTBOOT` |
+| 通过 ADB 应用更新 | `APPLY_ADB_SIDELOAD` |
+| 从 SD 卡应用更新 | `APPLY_SDCARD` |
+| 清除数据/恢复出厂设置 | `WIPE_DATA` |
+| 清除缓存分区 | `WIPE_CACHE` |
+| 挂载 /system | `MOUNT_SYSTEM` |
+| 查看恢复日志 | `VIEW_RECOVERY_LOGS` |
+| 运行图形测试 | `RUN_GRAPHICS_TEST` |
+| 关机 | `SHUTDOWN` |
 
-### 55.9.7 Virtual A/B Awareness in Recovery
+### 55.9.7 恢复模式中的虚拟 A/B 感知（Virtual A/B Awareness in Recovery）
 
-Recovery is aware of Virtual A/B snapshots. When mounting the system partition,
-it first sets up snapshot devices:
+恢复模式能够感知虚拟 A/B 快照。在挂载系统分区时，它首先设置快照设备：
 
 ```cpp
 // recovery.cpp
@@ -1915,8 +1736,7 @@ case Device::MOUNT_SYSTEM:
   break;
 ```
 
-Recovery can also cancel an in-progress Virtual A/B update (e.g., when the user
-wants to sideload a different OTA):
+恢复模式还可以取消正在进行的虚拟 A/B 更新（例如，当用户想要侧载不同的 OTA 时）：
 
 ```cpp
 // In ask_to_cancel_ota()
@@ -1927,20 +1747,15 @@ std::vector<std::string> headers{
   "an update via ADB will be required."
 };
 ```
+## 55.10 框架集成：UpdateEngine API
 
----
-
-## 55.10 Framework Integration: UpdateEngine API
-
-### 55.10.1 The UpdateEngine Java API
+### 55.10.1 UpdateEngine Java API
 
 ```
 Source: frameworks/base/core/java/android/os/UpdateEngine.java
 ```
 
-`UpdateEngine` is a `@SystemApi` class that wraps the Binder interface to
-`update_engine`. On Google devices, GmsCore (Google Play Services) is the
-primary client.
+`UpdateEngine` 是一个 `@SystemApi` 类，封装了与 `update_engine` 通信的 Binder 接口。在 Google 设备上，GmsCore（Google Play Services）是主要客户端。
 
 ```java
 @SystemApi
@@ -1969,31 +1784,31 @@ public class UpdateEngine {
 }
 ```
 
-### 55.10.2 Error Codes
+### 55.10.2 错误码
 
 ```
 Source: frameworks/base/core/java/android/os/UpdateEngine.java
 ```
 
-The `ErrorCodeConstants` class exposes error codes from `update_engine`:
+`ErrorCodeConstants` 类公开了来自 `update_engine` 的错误码：
 
-| Constant | Value | Meaning |
-|----------|-------|---------|
-| `SUCCESS` | 0 | Update applied successfully |
-| `ERROR` | 1 | Generic error |
-| `FILESYSTEM_COPIER_ERROR` | 4 | Filesystem copy failed |
-| `POST_INSTALL_RUNNER_ERROR` | 5 | Postinstall script failed |
-| `PAYLOAD_MISMATCHED_TYPE_ERROR` | 6 | Payload incompatible |
-| `INSTALL_DEVICE_OPEN_ERROR` | 7 | Cannot open target device |
-| `KERNEL_DEVICE_OPEN_ERROR` | 8 | Cannot open kernel device |
-| `DOWNLOAD_TRANSFER_ERROR` | 9 | Network download failed |
-| `PAYLOAD_HASH_MISMATCH_ERROR` | 10 | Payload hash mismatch |
-| `PAYLOAD_SIZE_MISMATCH_ERROR` | 11 | Payload size mismatch |
-| `DOWNLOAD_PAYLOAD_VERIFICATION_ERROR` | 12 | Signature verification failed |
-| `PAYLOAD_TIMESTAMP_ERROR` | 51 | Anti-rollback timestamp violation |
-| `UPDATED_BUT_NOT_ACTIVE` | 52 | Applied but slot not switched |
+| 常量 | 值 | 含义 |
+|------|---|------|
+| `SUCCESS` | 0 | 更新成功应用 |
+| `ERROR` | 1 | 一般错误 |
+| `FILESYSTEM_COPIER_ERROR` | 4 | 文件系统复制失败 |
+| `POST_INSTALL_RUNNER_ERROR` | 5 | 安装后脚本失败 |
+| `PAYLOAD_MISMATCHED_TYPE_ERROR` | 6 | 载荷类型不兼容 |
+| `INSTALL_DEVICE_OPEN_ERROR` | 7 | 无法打开目标设备 |
+| `KERNEL_DEVICE_OPEN_ERROR` | 8 | 无法打开内核设备 |
+| `DOWNLOAD_TRANSFER_ERROR` | 9 | 网络下载失败 |
+| `PAYLOAD_HASH_MISMATCH_ERROR` | 10 | 载荷哈希不匹配 |
+| `PAYLOAD_SIZE_MISMATCH_ERROR` | 11 | 载荷大小不匹配 |
+| `DOWNLOAD_PAYLOAD_VERIFICATION_ERROR` | 12 | 签名验证失败 |
+| `PAYLOAD_TIMESTAMP_ERROR` | 51 | 防回滚时间戳违规 |
+| `UPDATED_BUT_NOT_ACTIVE` | 52 | 已应用但未切换槽位 |
 
-### 55.10.3 Update Status Codes
+### 55.10.3 更新状态码
 
 ```java
 public static final class UpdateStatusConstants {
@@ -2010,41 +1825,34 @@ public static final class UpdateStatusConstants {
 }
 ```
 
-The Java `UpdateStatusConstants` class stops at `DISABLED = 9`. The native
-`UpdateStatus` enum (`system/update_engine/client_library/include/update_engine/update_status.h`)
-carries two additional states that are not mirrored in the Java constants:
-`NEED_PERMISSION_TO_UPDATE = 10` and `CLEANUP_PREVIOUS_UPDATE = 11` (the
-post-reboot snapshot-merge phase of a Virtual A/B update).
+Java 的 `UpdateStatusConstants` 类只定义到 `DISABLED = 9`。原生（native）的 `UpdateStatus` 枚举（`system/update_engine/client_library/include/update_engine/update_status.h`）包含两个额外状态，而这些状态未在 Java 常量中体现：`NEED_PERMISSION_TO_UPDATE = 10` 和 `CLEANUP_PREVIOUS_UPDATE = 11`（即 Virtual A/B 更新中重启后的快照合并阶段）。
 
 ### 55.10.4 UpdateEngineStable
 
-For OEM updaters that need to work across Android versions, AOSP provides
-`UpdateEngineStable`:
+对于需要在多个 Android 版本间工作的 OEM 更新程序，AOSP 提供了 `UpdateEngineStable`：
 
 ```
 Source: frameworks/base/core/java/android/os/UpdateEngineStable.java
 ```
 
-This binds to a "stable" AIDL interface rather than the versioned one, providing
-forward/backward compatibility for the core `applyPayload` / `bind` / `cancel`
-operations.
+它绑定到一个“稳定”的 AIDL 接口，而非有版本号的接口，从而为核心操作 `applyPayload` / `bind` / `cancel` 提供向前和向后兼容性。
 
-### 55.10.5 The Updater Sample App
+### 55.10.5 更新程序示例应用
 
-AOSP includes a sample OTA client application:
+AOSP 包含一个示例 OTA 客户端应用：
 
 ```
 Source: bootable/recovery/updater_sample/
 ```
 
-This demonstrates the complete flow of using the `UpdateEngine` API:
+这演示了使用 `UpdateEngine` API 的完整流程：
 
-- Parsing an OTA server response.
-- Calling `applyPayload` with proper headers.
-- Displaying download and verification progress.
-- Handling completion and requesting reboot.
+- 解析 OTA 服务器响应。
+- 使用正确的标头调用 `applyPayload`。
+- 显示下载和验证进度。
+- 处理完成并请求重启。
 
-### 55.10.6 End-to-End Update Flow
+### 55.10.6 端到端更新流程
 
 ```mermaid
 sequenceDiagram
@@ -2102,22 +1910,19 @@ sequenceDiagram
 ```
 
 ---
+## 55.11 安装后处理（Postinstall）
 
-## 55.11 Postinstall
+### 55.11.1 何为安装后处理？
 
-### 55.11.1 What Is Postinstall?
+当所有分区数据写入并验证完毕后，`update_engine` 会从新写入的目标分区运行 *postinstall* 脚本。其主要用途包括：
 
-After all partition data is written and verified, `update_engine` can run
-*postinstall* scripts from the newly-written target partitions. This is
-primarily used for:
+- 对新构建的系统应用进行 DEX 优化（dex2oat）。
+- 文件系统重新标记（relabeling）。
+- 自定义 OEM 设置步骤。
 
-- DEX optimization (dex2oat) of system apps for the new build.
-- Filesystem relabeling.
-- Custom OEM setup steps.
+### 55.11.2 安装后处理配置
 
-### 55.11.2 Postinstall Configuration
-
-The postinstall configuration is embedded in the OTA package manifest:
+安装后处理的配置嵌入在 OTA 包清单中：
 
 ```protobuf
 message PartitionUpdate {
@@ -2144,17 +1949,16 @@ flowchart TD
     B --> J[All done]
 ```
 
-The postinstall script runs in a restricted environment:
+安装后处理脚本在受限环境中运行：
 
-- The target partition is mounted at a temporary path.
-- The script inherits `update_engine`'s UID/GID.
-- SELinux context is `update_engine`.
-- Progress is communicated back through a progress pipe.
+- 目标分区挂载在临时路径上。
+- 脚本继承 `update_engine` 的 UID/GID。
+- SELinux 上下文为 `update_engine`。
+- 进度通过进度管道（progress pipe）进行回传。
 
-### 55.11.4 Triggering Postinstall Separately
+### 55.11.4 单独触发安装后处理
 
-The Binder interface allows triggering postinstall for a specific partition
-without a full OTA:
+Binder 接口允许在无需完整 OTA 的情况下，针对特定分区触发安装后处理：
 
 ```cpp
 // binder_service_android.h
@@ -2162,17 +1966,14 @@ android::binder::Status triggerPostinstall(
     const android::String16& partition) override;
 ```
 
-This is useful for scenarios like updating a single APEX that requires
-postinstall processing.
+这对于需要安装后处理流程的单个 APEX 更新等场景非常有用。
 
 ---
+## 55.12 防回滚保护（Anti-Rollback Protection）
 
-## 55.12 Anti-Rollback Protection
+### 55.12.1 基于时间戳的保护（Timestamp-Based Protection）
 
-### 55.12.1 Timestamp-Based Protection
-
-The OTA payload manifest includes a `max_timestamp` field. `DeltaPerformer`
-checks this against the device's current build timestamp:
+OTA 负载清单中包含一个 `max_timestamp` 字段。`DeltaPerformer` 会将其与设备当前的构建时间戳进行比对：
 
 ```cpp
 ErrorCode DeltaPerformer::CheckTimestampError() const {
@@ -2181,30 +1982,26 @@ ErrorCode DeltaPerformer::CheckTimestampError() const {
 }
 ```
 
-This prevents downgrading to older, potentially vulnerable builds.
+这样可以防止降级到更旧的、可能存在漏洞的构建版本。
 
-### 55.12.2 Security Patch Level (SPL) Checking
+### 55.12.2 安全补丁级别（SPL）检查
 
-The SPL is verified during OTA installation:
+在 OTA 安装过程中会验证 SPL：
 
 ```
 Source: bootable/recovery/install/include/install/spl_check.h
 ```
 
-If the target build has an older SPL than the source, the OTA is rejected unless
-the `--spl_downgrade` flag was used during generation.
+如果目标构建版本的 SPL 比源版本更旧，OTA 将被拒绝，除非在生成时使用了 `--spl_downgrade` 标志。
 
-### 55.12.3 Verified Boot Integration
+### 55.12.3 验证启动集成（Verified Boot Integration）
 
-On A/B and Virtual A/B devices:
+对于 A/B 和虚拟 A/B（Virtual A/B）设备：
 
-- Each slot has its own `vbmeta` partition containing Android Verified Boot
-  metadata.
-
-- The bootloader verifies the chain of trust before booting a slot.
-- `dm-verity` protects partition integrity at runtime.
-- `update_verifier` triggers a full dm-verity scan of cared blocks on first
-  boot.
+- 每个槽位（slot）都有自己的 `vbmeta` 分区，其中包含 Android 验证启动（Android Verified Boot）元数据。
+- 引导加载程序在启动某个槽位之前会验证信任链（chain of trust）。
+- `dm-verity` 在运行时保护分区完整性。
+- `update_verifier` 在首次启动时会触发对关注块（cared blocks）的完整 `dm-verity` 扫描。
 
 ```mermaid
 flowchart TD
@@ -2219,86 +2016,75 @@ flowchart TD
 ```
 
 ---
+## 55.13 指标与日志
 
-## 55.13 Metrics and Logging
+### 55.13.1 更新指标
 
-### 55.13.1 Update Metrics
-
-`update_engine` collects detailed metrics about each update attempt:
+`update_engine` 会收集关于每次更新尝试的详细指标：
 
 ```
 Source: system/update_engine/aosp/update_attempter_android.h
 ```
 
-Tracked metrics include:
+跟踪的指标包括：
 
-- `kPrefsPayloadAttemptNumber` -- Number of attempts for current payload.
-- `kPrefsNumReboots` -- Number of reboots during update.
-- `kPrefsCurrentBytesDownloaded` -- Download progress.
-- `kPrefsTotalBytesDownloaded` -- Total download across all attempts.
-- `kPrefsUpdateTimestampStart` -- When the update started.
-- `kPrefsUpdateBootTimestampStart` -- Boot-time version of above.
+- `kPrefsPayloadAttemptNumber` —— 当前负载（payload）的尝试次数。
+- `kPrefsNumReboots` —— 更新期间的重新启动次数。
+- `kPrefsCurrentBytesDownloaded` —— 当前下载进度。
+- `kPrefsTotalBytesDownloaded` —— 所有尝试的总下载量。
+- `kPrefsUpdateTimestampStart` —— 更新开始的时间。
+- `kPrefsUpdateBootTimestampStart` —— 上方指标的开机时间版本。
 
-These are reported via `MetricsReporterInterface` after successful completion or
-failure.
+这些指标在成功完成或失败后通过 `MetricsReporterInterface` 进行报告。
 
-### 55.13.2 Merge Statistics
+### 55.13.2 合并统计信息
 
-For Virtual A/B, merge performance is recorded in a `SnapshotMergeReport`
-protobuf. After the merge finishes, `CleanupPreviousUpdateAction::ReportMergeStats`
-calls `SnapshotManager::ReadMergeReport()` and forwards the values to statsd via
-`SNAPSHOT_MERGE_REPORTED`:
+对于虚拟 A/B（Virtual A/B），合并性能记录在 `SnapshotMergeReport` protobuf 中。合并完成后，`CleanupPreviousUpdateAction::ReportMergeStats` 调用 `SnapshotManager::ReadMergeReport()`，并通过 `SNAPSHOT_MERGE_REPORTED` 将值转发给 statsd：
 
 ```
 Source: system/update_engine/aosp/cleanup_previous_update_action.cc (ReportMergeStats)
         system/fs/fs_mgr/libsnapshot/android/snapshot/snapshot.proto (SnapshotMergeReport)
 ```
 
-Reported fields include:
+报告字段包括：
 
-- `merge_total_time_ms` -- total merge duration.
-- `resume_count` -- how many times the merge was interrupted and resumed.
-- `cow_file_size`, `total_cow_size_bytes`, `estimated_cow_size_bytes` -- COW
-  storage usage (actual vs. estimated).
-- `merge_failure_code` -- failure category if the merge did not complete.
-- `compression_enabled`, `xor_compression_used`, `iouring_used` -- which COW
-  features were active.
-- `ublk_used` -- new in Android 17, whether snapshots were served over the UBLK
-  backend rather than `dm-user`.
+- `merge_total_time_ms` —— 合并总持续时间。
+- `resume_count` —— 合并被中断并恢复的次数。
+- `cow_file_size`、`total_cow_size_bytes`、`estimated_cow_size_bytes` —— COW 存储使用量（实际值 vs. 估算值）。
+- `merge_failure_code` —— 如果合并未完成，则记录失败类别。
+- `compression_enabled`、`xor_compression_used`、`iouring_used` —— 哪些 COW 功能处于活动状态。
+- `ublk_used` —— 新增于 Android 17，表示快照是否通过 UBLK 后端而非 `dm-user` 提供。
 
-In Android 17 the older `ISnapshotMergeStats` / `snapshot_stats.h` accumulator
-that update_engine used to instantiate was removed; stats are now read back from
-the persisted merge report instead.
+在 Android 17 中，之前 update_engine 用于实例化的较旧 `ISnapshotMergeStats` / `snapshot_stats.h` 累加器已被移除；现在改为从持久化合并报告中回读统计信息。
 
-### 55.13.3 Log Locations
+### 55.13.3 日志位置
 
-| Log | Location | When |
-|-----|----------|------|
-| update_engine daemon | `logcat -b all | grep update_engine` | During update |
-| update_engine log file | `/data/misc/update_engine_log/` | Persisted |
-| Recovery log | `/cache/recovery/last_log` | After recovery mode |
-| Kernel messages in recovery | `/cache/recovery/last_kmsg` | After recovery mode |
-| Update verifier | `logcat -b all | grep update_verifier` | First boot after OTA |
-| snapuserd | `logcat -b all | grep snapuserd` | During merge |
+| 日志 | 位置 | 时机 |
+|-----|------|------|
+| update_engine 守护进程 | `logcat -b all | grep update_engine` | 更新期间 |
+| update_engine 日志文件 | `/data/misc/update_engine_log/` | 持久化 |
+| Recovery 日志 | `/cache/recovery/last_log` | 恢复模式之后 |
+| Recovery 中的内核消息 | `/cache/recovery/last_kmsg` | 恢复模式之后 |
+| 更新验证器 | `logcat -b all | grep update_verifier` | OTA 后首次启动 |
+| snapuserd | `logcat -b all | grep snapuserd` | 合并期间 |
 
 ---
+## 55.14 排查 OTA 更新失败问题
 
-## 55.14 Troubleshooting OTA Failures
+### 55.14.1 常见失败模式
 
-### 55.14.1 Common Failure Modes
+| 症状 | 可能原因 | 诊断方法 |
+|------|---------|----------|
+| `DOWNLOAD_TRANSFER_ERROR` | 网络问题 | 检查连接，重试 |
+| `PAYLOAD_HASH_MISMATCH_ERROR` | 下载内容损坏 | 重新下载负载（payload） |
+| `PAYLOAD_TIMESTAMP_ERROR` | 违反防回滚机制 | 目标版本早于当前版本 |
+| `FILESYSTEM_COPIER_ERROR` | 目标设备 I/O 错误 | 检查存储健康状况 |
+| `POST_INSTALL_RUNNER_ERROR` | 安装后脚本执行失败 | 检查安装后日志 |
+| 合并卡住 | I/O 竞争 | 检查 `snapuserd` 日志及存储负载 |
+| OTA 后启动循环 | 新版本存在致命错误 | 启动加载器将在重试次数用尽后自动回滚 |
+| 空间不足（VABC） | 没有足够的空间用于 COW | 释放 /data 空间，检查超级分区（super）剩余空间 |
 
-| Symptom | Likely Cause | Diagnostic |
-|---------|-------------|------------|
-| `DOWNLOAD_TRANSFER_ERROR` | Network issue | Check connectivity, retry |
-| `PAYLOAD_HASH_MISMATCH_ERROR` | Corrupt download | Re-download payload |
-| `PAYLOAD_TIMESTAMP_ERROR` | Anti-rollback violation | Target build is older than source |
-| `FILESYSTEM_COPIER_ERROR` | I/O error on target | Check storage health |
-| `POST_INSTALL_RUNNER_ERROR` | Postinstall script failed | Check postinstall logs |
-| Merge stalls | I/O contention | Check `snapuserd` logs, storage load |
-| Boot loop after OTA | New build has fatal bug | Bootloader will rollback after retry exhaustion |
-| Insufficient space (VABC) | Not enough room for COW | Free space on /data, check super free space |
-
-### 55.14.2 Debugging update_engine
+### 55.14.2 调试 update_engine
 
 ```bash
 # Enable verbose logging
@@ -2311,7 +2097,7 @@ adb shell kill -SIGUSR1 $(adb shell pidof update_engine)
 adb shell ls /data/misc/update_engine/prefs/
 ```
 
-### 55.14.3 Debugging snapuserd
+### 55.14.3 调试 snapuserd
 
 ```bash
 # Check if snapuserd is running
@@ -2325,9 +2111,9 @@ adb shell cat /sys/block/dm-*/dm/name
 adb shell snapshotctl dump
 ```
 
-### 55.14.4 Recovering from a Failed Virtual A/B Update
+### 55.14.4 从失败的虚拟 A/B 更新中恢复
 
-If an update fails before reboot:
+如果更新在重启前失败：
 ```bash
 # Cancel the update
 adb shell update_engine_client --cancel
@@ -2336,22 +2122,17 @@ adb shell update_engine_client --cancel
 adb shell update_engine_client --reset_status
 ```
 
-If the device is in a boot loop after an update:
+如果设备在更新后进入启动循环：
 
-1. The bootloader will automatically rollback after exhausting retry attempts.
-2. If stuck, boot into recovery and use "Wipe data" or sideload a known-good OTA.
+1. 启动加载器将在重试次数用尽后自动回滚。
+2. 如果卡住，进入恢复模式并使用「清除数据」或侧载一个已知良好的 OTA 更新包。
+## 55.15 内部机制深入探索：完整的数据路径
 
----
+为了加深理解，我们追踪一个单独的 REPLACE（替换）操作在完整堆栈中的流程，从网络字节到磁盘块。
 
-## 55.15 Internals Deep Dive: The Complete Data Path
+### 55.15.1 单个 REPLACE（替换）操作
 
-To solidify understanding, let us trace a single REPLACE operation through the
-entire stack, from network byte to disk block.
-
-### 55.15.1 A Single REPLACE Operation
-
-Consider a delta OTA where one 4 KB block of the `system` partition is
-completely replaced with new content.
+考虑一个差分（delta）OTA，其中 `system` 分区的一个 4 KB 数据块被完全替换为新内容。
 
 ```mermaid
 flowchart TD
@@ -2392,9 +2173,9 @@ flowchart TD
     end
 ```
 
-### 55.15.2 Data Flow for a SOURCE_COPY Operation
+### 55.15.2 SOURCE_COPY（源复制）操作的数据流
 
-A `SOURCE_COPY` is even simpler -- no data blob is needed:
+一个 `SOURCE_COPY`（源复制）操作则更加简单——不需要数据块（data blob）：
 
 ```mermaid
 flowchart LR
@@ -2408,13 +2189,11 @@ flowchart LR
     end
 ```
 
-For Virtual A/B, `SOURCE_COPY` becomes `COW_COPY` -- the most efficient
-operation, as it stores no data at all. During reads, `snapuserd` fetches the
-block from the source partition.
+对于虚拟 A/B（Virtual A/B），`SOURCE_COPY` 变为 `COW_COPY`——这是最高效的操作，因为它完全不存储数据。在读取期间，`snapuserd` 从源分区获取数据块。
 
-### 55.15.3 Data Flow for XOR Operations
+### 55.15.3 XOR（异或）操作的数据流
 
-When XOR is enabled, small changes generate even smaller COW entries:
+当启用 XOR（异或）时，小改动会生成更小的 COW（写时复制）条目：
 
 ```mermaid
 flowchart LR
@@ -2427,32 +2206,28 @@ flowchart LR
 ```
 
 ---
+## 55.16 高级主题（Advanced Topics）
 
-## 55.16 Advanced Topics
+### 55.16.1 部分更新（Partial Updates）
 
-### 55.16.1 Partial Updates
-
-Since minor version 7, the payload format supports partial updates -- updating
-only a subset of partitions. This is controlled by the `--partial` flag:
+自次要版本 7 起，payload 格式支持部分更新——仅更新部分分区。通过 `--partial` 标志控制：
 
 ```bash
 ota_from_target_files.py --partial "boot vendor" \
     -i source.zip target.zip partial_ota.zip
 ```
 
-Partial updates are useful for:
+部分更新适用于以下场景：
 
-- Security-critical kernel updates that don't touch system.
-- Vendor partition updates independent of system.
-- Faster OTA cycles for specific components.
+- 不涉及系统的安全关键内核更新。
+- 独立于系统的供应商分区更新。
+- 针对特定组件的更快 OTA 周期。
 
-The `untouched_dynamic_partitions` field in `InstallPlan` tracks which
-partitions are left unchanged.
+`InstallPlan` 中的 `untouched_dynamic_partitions` 字段跟踪哪些分区保持不变。
 
-### 55.16.2 Multi-Payload Updates
+### 55.16.2 多负载更新（Multi-Payload Updates）
 
-`update_engine` supports applying multiple payloads in sequence via the
-`payloads` vector in `InstallPlan`:
+`update_engine` 支持通过 `InstallPlan` 中的 `payloads` 向量依次应用多个负载：
 
 ```cpp
 struct InstallPlan {
@@ -2462,31 +2237,25 @@ struct InstallPlan {
 };
 ```
 
-This is used with `--include_secondary` for updating both primary and secondary
-slot images in a staged process.
+与 `--include_secondary` 结合使用，可在分阶段过程中同时更新主副槽位镜像。
 
-### 55.16.3 APEX Updates via OTA
+### 55.16.3 通过 OTA 进行 APEX 更新（APEX Updates via OTA）
 
-Modern Android distributes some system components as APEX packages. The OTA
-system integrates with APEX handling:
+现代 Android 将部分系统组件以 APEX 包的形式分发。OTA 系统集成了对 APEX 的处理：
 
 ```
 Source: system/update_engine/aosp/apex_handler_android.h
 ```
 
-During postinstall, APEX packages in the new build may need to be activated or
-decompressed. The `ApexHandlerInterface` manages this integration.
+在后安装（postinstall）期间，新版本中的 APEX 包可能需要激活或解压缩。`ApexHandlerInterface` 管理此集成。
 
-### 55.16.4 Dynamic Partition Resizing
+### 55.16.4 动态分区大小调整（Dynamic Partition Resizing）
 
-Virtual A/B supports resizing dynamic partitions during an update. If the target
-build has a larger `system` partition, the OTA process:
+虚拟 A/B（Virtual A/B）支持在更新期间调整动态分区大小。如果目标版本具有更大的 `system` 分区，则 OTA 过程：
 
-1. Reads the target partition layout from the manifest's
-   `dynamic_partition_metadata`.
-
-2. Updates the logical partition metadata in the super partition.
-3. Creates COW snapshots sized for the new partition layout.
+1. 从清单的 `dynamic_partition_metadata` 中读取目标分区布局。
+2. 更新超级分区中的逻辑分区元数据。
+3. 创建适应新分区布局大小的 COW 快照。
 
 ```cpp
 // dynamic_partition_control_android.h
@@ -2498,15 +2267,15 @@ bool PreparePartitionsForUpdate(uint32_t source_slot,
                                 ErrorCode* error);
 ```
 
-### 55.16.5 Non-A/B OTA Internals
+### 55.16.5 非 A/B OTA 内部机制（Non-A/B OTA Internals）
 
-For completeness, the non-A/B path uses an entirely different code path:
+为完整起见，非 A/B 路径使用完全不同的代码路径：
 
 ```
 Source: build/make/tools/releasetools/non_ab_ota.py
 ```
 
-Non-A/B OTAs use the `edify` scripting language in `updater-script`:
+非 A/B OTA 在 `updater-script` 中使用 `edify` 脚本语言：
 
 ```edify
 # Example updater-script fragment
@@ -2518,14 +2287,11 @@ block_image_update("/dev/block/.../system",
     "system.patch.dat");
 ```
 
-The `update-binary` (typically `update_engine_sideload` on newer builds)
-interprets these scripts to apply block-level patches.
+`update-binary`（在新版本上通常为 `update_engine_sideload`）解释这些脚本以应用块级补丁。
 
-### 55.16.6 Two-Step Updates
+### 55.16.6 两步更新（Two-Step Updates）
 
-The `--two_step` flag generates OTAs that update recovery first, then use the
-new recovery to update the rest of the system. This ensures that any new
-features needed in the updater script are available:
+`--two_step` 标志生成的 OTA 先更新恢复（recovery）分区，然后使用新的恢复分区更新系统的其余部分。这确保了更新脚本所需的任何新功能可用：
 
 ```mermaid
 flowchart TD
@@ -2534,76 +2300,63 @@ flowchart TD
     C --> D[Reboot into updated system]
 ```
 
-### 55.16.7 Brick OTAs
+### 55.16.7 砖块 OTA（Brick OTAs）
 
-A specialized OTA type for deliberately making a device unbootable (e.g., for
-carrier returns or fleet management):
+一种专用的 OTA 类型，用于故意使设备无法启动（例如，用于运营商退货或车队管理）：
 
 ```
 Source: build/make/tools/releasetools/create_brick_ota.py
 ```
 
-These are tightly controlled and require specific signing keys.
+这些受到严格控制，需要特定的签名密钥。
 
 ---
+## 55.17 安全注意事项（Security Considerations）
 
-## 55.17 Security Considerations
+### 55.17.1 负载签名（Payload Signing）
 
-### 55.17.1 Payload Signing
+所有生产环境下的 OTA 负载（payload）都必须使用设备的 OTA 密钥（OTA key）进行签名。签名链如下：
 
-All production OTA payloads must be signed with the device's OTA key. The
-signing chain:
+1. 构建系统使用发布密钥（release key）对负载签名。
+2. 设备在 `otacerts.zip` 中携带匹配的证书。
+3. `update_engine`（或恢复模式）在应用前验证签名。
 
-1. Build system signs the payload with the release key.
-2. Device carries matching certificates in `otacerts.zip`.
-3. `update_engine` (or recovery) verifies the signature before applying.
+对于开发环境，使用 `build/make/target/product/security/` 中的测试密钥。
 
-For development, test keys in `build/make/target/product/security/` are used.
+### 55.17.2 元数据签名（Metadata Signature）
 
-### 55.17.2 Metadata Signature
+元数据（头部 + 清单）与完整负载分开签名。这使得 `update_engine` 可以在处理任何操作之前验证清单，从而防止利用清单处理程序解析漏洞的攻击。
 
-The metadata (header + manifest) is signed separately from the full payload.
-This allows `update_engine` to verify the manifest before processing any
-operations, preventing attacks that exploit parsing vulnerabilities in the
-manifest handler.
+### 55.17.3 传输安全（Transport Security）
 
-### 55.17.3 Transport Security
+`update_engine` 使用 HTTPS（通过 libcurl）下载负载，提供传输层加密和服务器身份验证。负载签名提供了独立于传输安全的端到端完整性。
 
-`update_engine` uses HTTPS (via libcurl) for downloading payloads, providing
-transport-layer encryption and server authentication. The payload signature
-provides end-to-end integrity independent of transport security.
+### 55.17.4 SELinux 上下文（SELinux Context）
 
-### 55.17.4 SELinux Context
+`update_engine` 在 `update_engine` SELinux 域中运行，该域具有：
 
-`update_engine` runs with the `update_engine` SELinux domain, which has:
+- 对源分区的读取权限。
+- 对目标分区（非活跃槽位）的写入权限。
+- 对启动控制 HAL（Boot Control HAL）的访问权限。
+- 对 `/data/misc/update_engine/` 中持久化数据的访问权限。
+- 无权访问用户数据、应用数据或大多数系统服务。
 
-- Read access to source partitions.
-- Write access to target partitions (inactive slot).
-- Access to the Boot Control HAL.
-- Access to its persistent data in `/data/misc/update_engine/`.
-- No access to user data, app data, or most system services.
+### 55.17.5 校验与 COW 的交互（Verity and COW Interaction）
 
-### 55.17.5 Verity and COW Interaction
-
-For Virtual A/B, dm-verity must work with the snapshot layer:
+对于虚拟 A/B（Virtual A/B），dm-verity 必须与快照层（snapshot layer）协同工作：
 
 ```
 dm-user (snapuserd) --> dm-verity --> mounted filesystem
 ```
 
-The verity hash tree and FEC (Forward Error Correction) data are part of the
-target partition image and are included in the COW. `snapuserd` serves these
-metadata blocks alongside content blocks, allowing dm-verity to verify the
-merged view transparently.
+校验哈希树（verity hash tree）和 FEC（前向纠错，Forward Error Correction）数据是目标分区镜像的一部分，并包含在 COW 中。`snapuserd` 在提供内容块的同时也提供这些元数据块，从而使 dm-verity 能够透明地验证合并后的视图。
 
 ---
+## 55.18 update_engine 服务配置
 
-## 55.18 update_engine Service Configuration
+### 55.18.1 Init 服务定义
 
-### 55.18.1 Init Service Definition
-
-On Android, `update_engine` is started by init as a persistent service. The
-Chrome OS heritage is visible in the Upstart-style configuration file:
+在 Android 上，`update_engine` 由 init 作为持久服务启动。Upstart 风格的配置文件中可见 Chrome OS 的印记：
 
 ```
 Source: system/update_engine/init/update-engine.conf
@@ -2620,8 +2373,7 @@ respawn limit 10 20  # Max 10 restarts in 20 seconds
 exec ionice -c3 update_engine
 ```
 
-On Android, this is translated to an init `.rc` service definition in
-`system/update_engine/update_engine.rc`:
+在 Android 上，这被转换为 init `.rc` 服务定义，位于 `system/update_engine/update_engine.rc`：
 
 ```
 service update_engine /system/bin/update_engine --logtostderr --logtofile --foreground
@@ -2635,64 +2387,57 @@ on property:ro.boot.slot_suffix=*
     enable update_engine
 ```
 
-Key service characteristics:
+关键服务特性：
 
-- Runs as **root** (needs direct block device access).
-- Member of `system`, `wakelock`, `inet`, `cache`, `media_rw` groups.
-- Started **disabled** and only enabled once `ro.boot.slot_suffix` is set,
-  so it never runs on a non-A/B device.
-- Logs to both stderr and a file (`--logtostderr --logtofile`).
-- Applies the `OtaProfiles` task profile to keep its CPU and I/O footprint
-  out of the foreground UI's way during an update.
+- 以 **root** 身份运行（需要直接访问块设备）。
+- 属于 `system`、`wakelock`、`inet`、`cache`、`media_rw` 组。
+- 启动时为 **disabled**，仅当 `ro.boot.slot_suffix` 设置后才启用，因此在非 A/B 设备上从不运行。
+- 日志同时输出到 stderr 和文件（`--logtostderr --logtofile`）。
+- 应用 `OtaProfiles` 任务配置文件，确保其 CPU 和 I/O 占用在更新期间不影响前台界面。
 
-### 55.18.2 Persistent Preferences
+### 55.18.2 持久化偏好设置
 
-`update_engine` stores its state in a persistent preferences directory:
+`update_engine` 将其状态存储在持久化偏好设置目录中：
 
 ```
 /data/misc/update_engine/prefs/
 ```
 
-Key preference files:
+关键偏好设置文件：
 
-| Preference | Purpose |
+| 偏好设置 | 目的 |
 |-----------|---------|
-| `update-state-initialized` | Whether state was initialized |
-| `update-state-next-operation` | Resume point (operation index) |
-| `update-state-next-data-offset` | Resume point (data offset) |
-| `update-state-next-data-length` | Expected data length |
-| `update-state-payload-index` | Current payload in multi-payload |
-| `update-state-manifest-metadata-size` | Cached manifest size |
-| `update-state-manifest-signature-size` | Cached signature size |
-| `update-completed-on-boot-id` | Boot ID when update completed |
-| `previous-version` | Pre-update build fingerprint |
-| `boot-id` | Current boot ID for tracking reboots |
-| `payload-attempt-number` | Number of attempts for current payload |
-| `total-bytes-downloaded` | Cumulative download progress |
-| `dynamic-partition-metadata-updated` | Whether metadata was updated |
+| `update-state-initialized` | 状态是否已初始化 |
+| `update-state-next-operation` | 恢复点（操作索引） |
+| `update-state-next-data-offset` | 恢复点（数据偏移） |
+| `update-state-next-data-length` | 预期数据长度 |
+| `update-state-payload-index` | 多负载中的当前负载 |
+| `update-state-manifest-metadata-size` | 缓存的清单大小 |
+| `update-state-manifest-signature-size` | 缓存的签名大小 |
+| `update-completed-on-boot-id` | 更新完成时的启动 ID |
+| `previous-version` | 更新前的构建指纹 |
+| `boot-id` | 当前启动 ID，用于跟踪重启 |
+| `payload-attempt-number` | 当前负载的尝试次数 |
+| `total-bytes-downloaded` | 累计下载进度 |
+| `dynamic-partition-metadata-updated` | 元数据是否已更新 |
 
-### 55.18.3 CPU Throttling
+### 55.18.3 CPU 节流
 
-To prevent the update from heating up the device or draining the battery too
-quickly, `update_engine` employs CPU throttling:
+为了防止更新导致设备过热或过快耗尽电池，`update_engine` 采用了 CPU 节流：
 
 ```
 Source: system/update_engine/common/cpu_limiter.h
         system/update_engine/common/cpu_limiter.cc
 ```
 
-The `CPULimiter` class monitors system load and throttles the update process
-when the CPU is under heavy use. This is especially important during the
-compute-intensive phases of applying diff operations (bsdiff, puffdiff,
-zucchini).
+`CPULimiter` 类监控系统负载，并在 CPU 使用较高时对更新进程进行节流。这在应用差异操作（bsdiff、puffdiff、zucchini）的计算密集型阶段尤为重要。
 
 ---
+## 55.19 错误码参考
 
-## 55.19 Error Code Reference
+### 55.19.1 完整的原生错误码
 
-### 55.19.1 Complete Native Error Codes
-
-The full error code enumeration lives in:
+完整的错误码枚举位于：
 
 ```
 Source: system/update_engine/common/error_code.h
@@ -2748,28 +2493,26 @@ enum class ErrorCode : int {
 };
 ```
 
-### 55.19.2 Error Code Categories
+### 55.19.2 错误码分类
 
-These error codes can be grouped by failure phase:
+这些错误码可按失败阶段分组：
 
-| Phase | Error Codes | Description |
-|-------|------------|-------------|
-| Download | 9, 14, 57, 58 | Network, write, curl errors |
-| Metadata | 21-26, 32-33, 44-45 | Header/manifest validation |
-| Operations | 27-29 | Per-operation hash mismatch |
-| Verification | 10-12, 15-16, 47 | Payload/partition hash failures |
-| Device | 7, 8, 60, 61 | Storage/device access errors |
-| Policy | 48, 51, 52, 65, 66 | User canceled, timestamp, state |
-| Postinstall | 5, 63 | Script failure, mount error |
+| 阶段 | 错误码 | 描述 |
+|------|--------|------|
+| 下载 | 9, 14, 57, 58 | 网络、写入、curl 错误 |
+| 元数据 | 21-26, 32-33, 44-45 | 头/清单验证 |
+| 操作 | 27-29 | 每次操作的哈希不匹配 |
+| 校验 | 10-12, 15-16, 47 | 负载/分区哈希失败 |
+| 设备 | 7, 8, 60, 61 | 存储/设备访问错误 |
+| 策略 | 48, 51, 52, 65, 66 | 用户取消、时间戳、状态 |
+| 安装后 | 5, 63 | 脚本失败、挂载错误 |
 
 ---
+## 55.20 DownloadAction 详解
 
-## 55.20 The DownloadAction in Detail
+### 55.20.1 DownloadAction 初始化
 
-### 55.20.1 DownloadAction Initialization
-
-The `DownloadAction` is the most complex action in the pipeline. It coordinates
-the `HttpFetcher`, `DeltaPerformer`, and resume logic.
+`DownloadAction` 是流水线中最复杂的动作。它协调了 `HttpFetcher`、`DeltaPerformer` 以及恢复（resume）逻辑。
 
 ```
 Source: system/update_engine/download_action.cc
@@ -2805,17 +2548,14 @@ void DownloadAction::PerformAction() {
 }
 ```
 
-Key design decisions:
+关键设计决策：
 
-- The target slot is marked **unbootable** before any writes begin, ensuring
-  the bootloader will not attempt to boot a partially-written image.
+- 目标槽位在写入开始之前被标记为 **不可启动**，确保引导加载程序不会尝试启动部分写入的镜像。
+- `MultiRangeHttpFetcher` 封装了原始的 `HttpFetcher`，以支持用于恢复的 Range 请求。
 
-- The `MultiRangeHttpFetcher` wraps the raw `HttpFetcher` to support Range
-  requests for resuming.
+### 55.20.2 进度报告
 
-### 55.20.2 Progress Reporting
-
-Progress updates are throttled to avoid flooding the Binder callbacks:
+进度更新会被节流，以避免淹没 Binder 回调：
 
 ```cpp
 // update_attempter_android.cc
@@ -2823,8 +2563,7 @@ const double kBroadcastThresholdProgress = 0.01;  // 1%
 const int kBroadcastThresholdSeconds = 10;
 ```
 
-The `UpdateAttempterAndroid::BytesReceived` callback computes overall progress
-as a weighted combination of download progress and operation progress:
+`UpdateAttempterAndroid::BytesReceived` 回调通过下载进度和操作进度的加权组合来计算整体进度：
 
 ```cpp
 // DeltaPerformer weights (from delta_performer.h)
@@ -2833,22 +2572,20 @@ static const unsigned kProgressOperationsWeight;   // Apply contribution
 // These add up to 100
 ```
 
-### 55.20.3 The MultiRangeHttpFetcher
+### 55.20.3 MultiRangeHttpFetcher
 
-For multi-payload updates, the `MultiRangeHttpFetcher` handles:
+对于多负载更新，`MultiRangeHttpFetcher` 处理：
 
-- Sequential downloading of multiple payloads.
-- Byte range requests for each payload (allowing resume at payload boundaries).
-- Delegation of received bytes to the appropriate `DeltaPerformer`.
+- 多个负载的顺序下载。
+- 每个负载的字节范围请求（允许在负载边界处恢复）。
+- 将接收到的字节委托给相应的 `DeltaPerformer`。
 
 ---
-
-## 55.21 Filesystem Verification
+## 55.21 文件系统验证
 
 ### 55.21.1 FilesystemVerifierAction
 
-After all operations are applied, the `FilesystemVerifierAction` reads back the
-target partitions and computes their hashes:
+在所有操作完成后，`FilesystemVerifierAction` 会回读目标分区并计算其哈希值：
 
 ```mermaid
 flowchart TD
@@ -2863,16 +2600,15 @@ flowchart TD
     B --> I[All partitions verified]
 ```
 
-This step is critical because it catches:
+此步骤至关重要，因为它能捕获以下问题：
 
-- Bit-rot on the storage medium.
-- Bugs in the DeltaPerformer.
-- Incomplete writes due to power loss (before checkpoint).
+- 存储介质上的数据腐化（Bit-rot）。
+- DeltaPerformer 中的缺陷。
+- 因断电（在检查点之前）导致的未完整写入。
 
-### 55.21.2 Verity Hash Tree Generation
+### 55.21.2 哈希树（Verity Hash Tree）生成
 
-For partitions with dm-verity, the performer also generates the verity hash
-tree and FEC (Forward Error Correction) data as part of the update:
+对于启用 dm-verity 的分区，执行程序还会在更新过程中生成验证哈希树和 FEC（前向纠错）数据：
 
 ```protobuf
 message PartitionUpdate {
@@ -2891,22 +2627,16 @@ message PartitionUpdate {
 }
 ```
 
-When `write_verity` is true in the `InstallPlan`, the performer computes
-hash trees and FEC codes on-device after writing partition data, rather than
-including them in the payload. This saves payload size significantly.
+当 `InstallPlan` 中的 `write_verity` 为 true 时，执行程序会在设备端写入分区数据后计算哈希树和 FEC 码，而不是将其包含在负载中。这可以显著减小负载大小。
+## 55.22 安装计划数据结构
 
----
-
-## 55.22 The Install Plan Data Structure
-
-The `InstallPlan` is the central data structure that flows through the action
-pipeline, carrying all information needed to apply an update.
+`InstallPlan` 是贯穿操作管道（action pipeline）的核心数据结构，包含应用更新所需的所有信息。
 
 ```
 Source: system/update_engine/payload_consumer/install_plan.h
 ```
 
-### 55.22.1 Top-Level Fields
+### 55.22.1 顶级字段
 
 ```cpp
 struct InstallPlan {
@@ -2933,9 +2663,9 @@ struct InstallPlan {
 };
 ```
 
-### 55.22.2 Per-Partition Information
+### 55.22.2 每个分区的信息
 
-Each partition entry contains source and target metadata:
+每个分区条目包含源和目标元数据：
 
 ```cpp
 struct Partition {
@@ -2973,9 +2703,9 @@ struct Partition {
 };
 ```
 
-### 55.22.3 Payload Metadata
+### 55.22.3 有效负载元数据
 
-Each payload in the plan carries URL, size, and hash information:
+计划中的每个有效负载（payload）包含 URL、大小和哈希信息：
 
 ```cpp
 struct Payload {
@@ -2992,11 +2722,9 @@ struct Payload {
 ```
 
 ---
+## 55.23 分区写入器工厂
 
-## 55.23 Partition Writer Factory
-
-The factory function selects the appropriate writer implementation based on
-device capabilities:
+工厂函数根据设备能力选择适当的写入器实现：
 
 ```
 Source: system/update_engine/payload_consumer/partition_writer.h
@@ -3014,7 +2742,7 @@ std::unique_ptr<PartitionWriterInterface> CreatePartitionWriter(
 }
 ```
 
-The selection logic:
+选择逻辑：
 
 ```mermaid
 flowchart TD
@@ -3025,52 +2753,44 @@ flowchart TD
     B -->|No| E
 ```
 
-The `VABCPartitionWriter` uses `ICowWriter` (from libsnapshot) to write COW
-operations. The regular `PartitionWriter` opens the target block device directly
-with `pwrite()`.
+`VABCPartitionWriter` 使用 `ICowWriter`（来自 libsnapshot）来写入 COW 操作。常规的 `PartitionWriter` 通过 `pwrite()` 直接打开目标块设备。
 
-### 55.23.1 PartitionWriter I/O Path
+### 55.23.1 PartitionWriter I/O 路径
 
-For standard A/B (non-VABC):
+对于标准 A/B（非 VABC）：
 
 ```
 DeltaPerformer -> PartitionWriter -> ExtentWriter -> FileDescriptor -> pwrite()
                                                                     -> /dev/block/by-name/system_b
 ```
 
-### 55.23.2 VABCPartitionWriter I/O Path
+### 55.23.2 VABCPartitionWriter I/O 路径
 
-For Virtual A/B with Compression:
+对于带压缩的虚拟 A/B：
 
 ```
 DeltaPerformer -> VABCPartitionWriter -> ICowWriter -> CowWriterV3
                                                     -> COW file on /data
 ```
 
-The `ICowWriter` serializes operations into the COW binary format. The COW file
-is later read by `snapuserd` during boot.
+`ICowWriter` 将操作序列化到 COW 二进制格式。COW 文件稍后在启动期间由 `snapuserd` 读取。
 
-### 55.23.3 XOR Map Handling
+### 55.23.3 XOR 映射处理
 
-When XOR compression is enabled, the `VABCPartitionWriter` maintains an
-`ExtentMap` that tracks which target blocks have XOR merge operations:
+当启用 XOR 压缩时，`VABCPartitionWriter` 维护一个 `ExtentMap`，用于跟踪哪些目标块具有 XOR 合并操作：
 
 ```cpp
 ExtentMap<const CowMergeOperation*, ExtentLess> xor_map_;
 ```
 
-For blocks in the XOR map, source copy operations produce `COW_XOR` entries
-instead of `COW_COPY`, storing the XOR delta between old and new data for
-better compression.
+对于 XOR 映射中的块，源复制操作生成 `COW_XOR` 条目而不是 `COW_COPY`，存储新旧数据之间的 XOR 增量以实现更好的压缩。
 
 ---
+## 55.24 更新验证器（Update Verifier）
 
-## 55.24 The Update Verifier
+### 55.24.1 用途与时机
 
-### 55.24.1 Purpose and Timing
-
-The `update_verifier` runs as a one-shot service during the first boot after an
-OTA update. It is triggered by init before the system is fully operational:
+`update_verifier` 在 OTA 更新后的首次启动中作为一次性服务（one-shot service）运行。它由 init 在系统完全启动前触发：
 
 ```
 Source: bootable/recovery/update_verifier/update_verifier.cpp
@@ -3082,7 +2802,7 @@ Source: bootable/recovery/update_verifier/update_verifier.cpp
 // verification if it's the first boot post an A/B OTA update.
 ```
 
-### 55.24.2 Verification Process
+### 55.24.2 验证过程
 
 ```mermaid
 flowchart TD
@@ -3097,42 +2817,37 @@ flowchart TD
     H -->|No| J["Reboot device<br/>bootloader decrements retry count"]
 ```
 
-The care_map contains only the blocks that have actual filesystem data (not
-free space), so verification is faster than reading the entire partition.
+care_map 仅包含实际存在文件系统数据（不含空闲空间）的块，因此验证速度比读取整个分区更快。
 
-### 55.24.3 dm-verity Integration
+### 55.24.3 dm-verity 集成
 
-`update_verifier` does not compute hashes itself. Instead, it relies on
-dm-verity in the kernel to verify each block as it is read:
+`update_verifier` 自身并不计算哈希值，而是依赖内核中的 dm-verity 在读取每个块时进行验证：
 
-- **Enforcing mode**: dm-verity reboots the device on corruption.
-- **EIO mode**: dm-verity returns I/O errors, and `update_verifier` reboots.
-- **Other modes**: Not supported; `update_verifier` reboots.
+- **强制模式（Enforcing mode）**：dm-verity 在检测到损坏时重启设备。
+- **EIO 模式（EIO mode）**：dm-verity 返回 I/O 错误，`update_verifier` 触发重启。
+- **其他模式**：不支持；`update_verifier` 直接重启。
 
-This design means the verification is as strong as the device's verified boot
-chain, requiring no additional trust in the verifier binary itself.
+这种设计意味着验证强度等同于设备的已验证启动链（verified boot chain），无需对验证器二进制文件本身额外增加信任。
 
 ---
+## 55.25 Sideload 模式：update_engine_sideload
 
-## 55.25 Sideload Mode: update_engine_sideload
+### 55.25.1 基于恢复的 OTA 应用
 
-### 55.25.1 Recovery-Based OTA Application
-
-For recovery-mode OTA application (ADB sideload on A/B devices), a special
-build of `update_engine` called `update_engine_sideload` is used:
+对于恢复模式下的 OTA 应用（在 A/B 设备上通过 ADB sideload），使用了一个特殊构建的 `update_engine`，称为 `update_engine_sideload`：
 
 ```
 Source: system/update_engine/aosp/sideload_main.cc
 ```
 
-This stripped-down version:
+这个精简版本：
 
-- Does not require a running Android system.
-- Does not use Binder (no framework services available).
-- Reads the payload directly from an ADB connection or file.
-- Applies operations directly, without network fetching.
+- 不需要运行中的 Android 系统。
+- 不使用 Binder（无框架服务可用）。
+- 直接从 ADB 连接或文件读取负载（payload）。
+- 直接应用操作，无需网络获取。
 
-### 55.25.2 Sideload Flow
+### 55.25.2 Sideload 流程
 
 ```mermaid
 sequenceDiagram
@@ -3152,29 +2867,15 @@ sequenceDiagram
 ```
 
 ---
+## 55.26 Android 17 OTA 变更
 
-## 55.26 Android 17 OTA Changes
+Android 17 并未引入第四个更新方案，而是沿三个方向改进了 Virtual A/B：新的用户态块设备后端（UBLK）用于服务快照、对 `REPLACE` 操作采用 zstd 压缩，以及在生成和应用两端的移除和内存优化。本节汇总这些变更，并将其与本章前面描述的机制联系起来。
 
-Android 17 does not add a fourth update scheme. Instead it refines Virtual A/B
-along three axes: a new userspace-block-device backend (UBLK) for serving
-snapshots, zstd compression for `REPLACE` operations, and a set of removals and
-memory optimizations on both the generation and application sides. This section
-collects those changes and ties them back to the mechanisms described earlier in
-the chapter.
+### 55.26.1 UBLK 快照后端
 
-### 55.26.1 The UBLK Snapshot Backend
+在 Android 16 中，`snapuserd` 仅通过内核 `dm-user` 设备提供快照块设备：内核通过 `dm-user` 字符设备将每个 I/O 请求转发到用户态，`snapuserd` 返回合并后的基础加 COW 数据。Android 17 引入了基于 **UBLK**（用户态块设备驱动）的第二个后端，`snapuserd` 通过 `libublksrv` 主机库（位于 `external/ublksrv`）在内核 `ublk` 驱动上注册一个 `/dev/ublkb*` 块设备并提供请求服务。
 
-Through Android 16, `snapuserd` served snapshot block devices exclusively
-through the kernel `dm-user` device: the kernel forwarded each I/O request up to
-userspace over a `dm-user` character device, and `snapuserd` replied with merged
-base-plus-COW data. Android 17 introduces a second backend built on **UBLK**
-(userspace block driver), where `snapuserd` registers a `/dev/ublkb*` block
-device and services requests through the in-kernel `ublk` driver via the
-`libublksrv` host library (`external/ublksrv`).
-
-Both backends sit behind the same `IBlockServer` abstraction, so the merge
-logic, COW reader, and worker threads are unchanged; only the transport between
-kernel and daemon differs.
+两个后端都位于相同的 `IBlockServer` 抽象之后，因此合并逻辑、COW 读取器和工作线程保持不变；仅内核与守护进程之间的传输方式不同。
 
 ```
 Source: system/fs/fs_mgr/libsnapshot/snapuserd/include/snapuserd/block_server.h
@@ -3182,7 +2883,7 @@ Source: system/fs/fs_mgr/libsnapshot/snapuserd/include/snapuserd/block_server.h
         system/fs/fs_mgr/libsnapshot/snapuserd/ublk_block_server.cpp
 ```
 
-Block-server backend selection:
+块服务器后端选择：
 
 ```mermaid
 flowchart TD
@@ -3200,7 +2901,7 @@ flowchart TD
     F --> I
 ```
 
-`IsUblkEnabled()` requires three conditions to all hold before UBLK is used:
+`IsUblkEnabled()` 要求同时满足三个条件才会使用 UBLK：
 
 ```
 Source: system/fs/fs_mgr/libsnapshot/capabilities.cpp
@@ -3217,14 +2918,9 @@ bool IsUblkEnabled() {
 }
 ```
 
-`KernelSupportsUblk()` parses `uname()` and returns true only for kernel 6.6 or
-newer. The aconfig flag (`com::android::libsnapshot::vabc_with_ublk_support`) is
-the rollout gate; the build flag `RELEASE_VABC_UBLK_ENABLE_FLAG` drives it and
-was advanced to true in trunk staging during the 17 cycle.
+`KernelSupportsUblk()` 解析 `uname()`，仅在内核版本 6.6 或更新时返回 true。aconfig 标记（`com::android::libsnapshot::vabc_with_ublk_support`）是发布控制阀；构建标记 `RELEASE_VABC_UBLK_ENABLE_FLAG` 驱动它，并在 17 开发周期的主干暂存中已设置为 true。
 
-The chosen mode is persisted as a hint file at `/metadata/ota/snapuserd_mode`
-(`kSnapuserdModeHintFile`) so that the daemon makes a consistent choice across
-the boot stages, and first-stage init starts the daemon in the right mode:
+选定的模式作为提示文件持久化存储在 `/metadata/ota/snapuserd_mode`（`kSnapuserdModeHintFile`），以便守护进程在启动阶段保持一致选择，并且第一阶段 init 以正确模式启动守护进程：
 
 ```
 Source: system/core/init/snapuserd_transition.cpp (LaunchFirstStageSnapuserd)
@@ -3239,16 +2935,11 @@ LOG(INFO) << "using snapuserd in " << (use_ublk ? "UBLK" : "dm-user") << " mode"
 LaunchFirstStageSnapuserd(use_ublk);
 ```
 
-`LaunchFirstStageSnapuserd` forks `snapuserd` with `-ublk` or an explicit
-`-noublk` flag, so the early-boot daemon never relies on auto-detection. When
-UBLK is active, first-stage init also recognizes `/dev/block/ublkb*` and
-`/dev/ublk*` misc devices while waiting for partitions to appear.
+`LaunchFirstStageSnapuserd` 使用 `-ublk` 或显式的 `-noublk` 标记派生 `snapuserd`，因此早期启动的守护进程从不依赖自动检测。当 UBLK 激活时，第一阶段 init 也会在等待分区出现时识别 `/dev/block/ublkb*` 和 `/dev/ublk*` 杂项设备。
 
-### 55.26.2 Forcing dm-user Per Update: disable_ublk
+### 55.26.2 每次更新强制使用 dm-user：disable_ublk
 
-Even on a UBLK-configured device, a specific OTA can force the legacy `dm-user`
-backend. The payload manifest carries a `disable_ublk` knob in
-`DynamicPartitionMetadata`:
+即使在配置了 UBLK 的设备上，特定的 OTA 也可以强制使用传统的 `dm-user` 后端。载荷清单在 `DynamicPartitionMetadata` 中包含一个 `disable_ublk` 旋钮：
 
 ```
 Source: system/update_engine/update_metadata.proto (DynamicPartitionMetadata.disable_ublk)
@@ -3265,18 +2956,11 @@ message DynamicPartitionMetadata {
 }
 ```
 
-`ota_from_target_files` exposes a corresponding option to set this from the
-manifest, and it also disables UBLK automatically when the target build does not
-declare UBLK support. This gives OEMs an escape hatch if a particular kernel or
-device exhibits a UBLK regression, without rebuilding the device configuration.
+`ota_from_target_files` 公开了相应的选项，用于从清单中设置此值；当目标构建未声明 UBLK 支持时，它也会自动禁用 UBLK。这为 OEM 提供了一个逃生口，如果特定内核或设备出现 UBLK 回归问题，无需重建设备配置即可规避。
 
-### 55.26.3 zstd Compression for REPLACE Operations
+### 55.26.3 REPLACE 操作的 zstd 压缩
 
-Earlier releases compressed `REPLACE` data with bzip2 (`REPLACE_BZ`) or XZ
-(`REPLACE_XZ`). Android 17 adds `REPLACE_ZSTD` (operation type 14, minor payload
-version 10), which decompresses a zstd blob into the target extents. zstd gives
-ratios close to XZ at much higher decompression speed, which matters because
-`REPLACE` data dominates full payloads and the full portions of incrementals.
+早期版本使用 bzip2（`REPLACE_BZ`）或 XZ（`REPLACE_XZ`）压缩 `REPLACE` 数据。Android 17 增加了 `REPLACE_ZSTD`（操作类型 14，次要载荷版本 10），它将 zstd 块解压缩到目标 extent 中。zstd 的压缩率接近 XZ，但解压速度更快，这一点很重要，因为 `REPLACE` 数据在完整载荷和增量载荷的完整部分中占主导地位。
 
 ```
 Source: system/update_engine/payload_consumer/zstd_extent_writer.cc
@@ -3284,39 +2968,19 @@ Source: system/update_engine/payload_consumer/zstd_extent_writer.cc
         system/update_engine/payload_generator/zstd_android.cc
 ```
 
-On the application side, `REPLACE_ZSTD` dispatches through the same
-`PerformReplaceOperation` path as the other `REPLACE` variants (section 55.4.2);
-`InstallOperationExecutor` simply stacks a `ZstdExtentWriter` on top of the
-target writer. On the generation side, `--enable_replace_zstd` (section 55.7.1)
-tells `delta_generator` to emit `REPLACE_ZSTD` rather than `REPLACE`. Note this
-is distinct from VABC's `--vabc_compression_param=zstd,<level>`: the former
-compresses payload `REPLACE` blobs, the latter compresses the COW image written
-on-device.
+在应用端，`REPLACE_ZSTD` 通过与其他 `REPLACE` 变体相同的 `PerformReplaceOperation` 路径分发（第 55.4.2 节）；`InstallOperationExecutor` 只是在目标写入器之上叠加一个 `ZstdExtentWriter`。在生成端，`--enable_replace_zstd`（第 55.7.1 节）告诉 `delta_generator` 生成 `REPLACE_ZSTD` 而非 `REPLACE`。注意，这与 VABC 的 `--vabc_compression_param=zstd,<level>` 不同：前者压缩载荷中的 `REPLACE` 块，后者压缩设备上写入的 COW 映像。
 
-### 55.26.4 Removals and Memory Optimizations
+### 55.26.4 移除和内存优化
 
-Android 17 trims the OTA stack and reduces its peak memory footprint:
+Android 17 精简了 OTA 栈并降低了峰值内存占用：
 
-- **squashfs OTA support removed.** Build and OTA support for squashfs images
-  was removed from Soong, init, and the releasetools path (the
-  `libsquashfs_utils` dependency was dropped). Devices using squashfs system
-  images are no longer supported by the OTA generator.
+- **移除了 squashfs OTA 支持。** 从 Soong、init 和 releasetools 路径中移除了对 squashfs 映像的构建和 OTA 支持（同时移除了 `libsquashfs_utils` 依赖）。OTA 生成器不再支持使用 squashfs 系统映像的设备。
 
-- **Retrofit dynamic-partition logic dropped.** The legacy retrofit path for
-  devices that gained dynamic partitions via an update was removed, simplifying
-  `DynamicPartitionMetadata` handling.
+- **移除了动态分区适配逻辑。** 删除了通过更新获得动态分区的设备的传统适配路径，简化了 `DynamicPartitionMetadata` 处理。
 
-- **Lower peak RAM during application.** `update_engine` no longer keeps the raw
-  manifest bytes resident after parsing and frees per-partition manifest memory
-  once a partition is finished. Large diff patches are now written to a
-  temporary file and applied via a file descriptor instead of being buffered
-  entirely in memory, which matters for the multi-gigabyte partitions on modern
-  devices.
+- **降低应用期间的峰值 RAM。** `update_engine` 不再在解析后保留原始清单字节，并在分区完成后释放每分区的清单内存。大型差异补丁现在写入临时文件，并通过文件描述符应用，而不是完全缓冲在内存中，这对现代设备上的数 GB 分区很重要。
 
-- **Merge-stats interface simplified.** The standalone `ISnapshotMergeStats` /
-  `snapshot_stats.h` accumulator was removed; merge metrics are read back from
-  the persisted `SnapshotMergeReport` (section 55.13.2), which gained the
-  `ublk_used` field to record which backend served the merge.
+- **简化了合并统计接口。** 独立的 `ISnapshotMergeStats` / `snapshot_stats.h` 累加器被移除；合并指标从持久化的 `SnapshotMergeReport`（第 55.13.2 节）中读回，该报告新增了 `ublk_used` 字段以记录哪个后端服务于合并。
 
 ```
 Source: build/make/tools/releasetools/ota_from_target_files.py
@@ -3324,58 +2988,37 @@ Source: build/make/tools/releasetools/ota_from_target_files.py
         system/fs/fs_mgr/libsnapshot/android/snapshot/snapshot.proto
 ```
 
-These changes are invisible to OTA clients: the `UpdateEngine` Java API, the
-payload format header, and the action pipeline are unchanged. A device that
-takes a 17 OTA may simply find its snapshots served over UBLK and its `REPLACE`
-data carried as zstd, with no change to how an update is requested or monitored.
+这些变更对 OTA 客户端不可见：`UpdateEngine` Java API、载荷格式头部和操作流水线均保持不变。接收 17 OTA 的设备只需注意其快照通过 UBLK 提供服务、`REPLACE` 数据以 zstd 形式承载，而更新请求或监控方式无需任何更改。
 
 ---
+## 55.27 动态系统更新（DSU）与 gsid
 
-## 55.27 Dynamic System Updates (DSU) and gsid
+到目前为止描述的所有机制都会重写已安装的系统：A/B OTA 切换槽位，虚拟 A/B OTA 在真实分区上写入 COW 快照。**动态系统更新（Dynamic System Updates，DSU）**则采取相反的策略。它会启动一个下载的通用系统映像（Generic System Image，GSI），*完全不触碰已安装的系统*。真实的 `system`/`product` 分区保持原样；GSI 和一个新的空 `userdata` 存放在 `/data` 上的映像文件中，通过设备映射器（device-mapper）块设备暴露出来，设备会启动进入这些分区一次或多次。禁用或清除 DSU 后，下次重启就会回到原始未修改的操作系统。这使得 DSU 成为尝试新平台构建、针对 GSI 运行 CTS、或者让应用开发者通过干净映像进行验证的首选工具，所有这些都不需要刷机，且完全可逆。
 
-Every mechanism described so far rewrites the *installed* system: an A/B OTA
-flips slots, a Virtual A/B OTA writes COW snapshots over the real partitions.
-**Dynamic System Updates (DSU)** is the opposite trade. It boots a downloaded
-Generic System Image (GSI) *without touching the installed system at all*. The
-real `system`/`product` partitions stay exactly as they were; the GSI and a
-fresh empty `userdata` live in image files on `/data`, are exposed as
-device-mapper block devices, and the device boots into them for one or more
-boots. Disable or wipe the DSU and the next reboot returns to the original,
-untouched OS. This makes DSU the tool of choice for trying a new platform build,
-running CTS against a GSI, or letting an app developer validate against a clean
-image, all without flashing and all reversible.
+DSU 复用了本章在虚拟 A/B 中已经介绍过的相同动态分区和映像映射机制（`libfiemap` 的 `ImageManager`、`liblp` 元数据、设备映射器）。DSU 独有的组件是一个小型系统守护进程 **`gsid`**（约 3.8K 行 C++ 代码，位于 `system/gsid/`），它负责将映像放置到这些动态映像文件中，并设置一次性启动。
 
-DSU reuses the same dynamic-partition and image-mapping machinery this chapter
-already covered for Virtual A/B (`libfiemap`'s `ImageManager`, `liblp` metadata,
-device-mapper). The piece unique to DSU is a small system daemon, **`gsid`**
-(roughly 3.8K lines of C++ in `system/gsid/`), that stages the image into those
-dynamic image files and arms the one-shot boot.
+### 55.27.1 gsid 守护进程与 IGsiService
 
-### 55.27.1 The gsid daemon and IGsiService
-
-`gsid` runs as the `gsiservice` AIDL service. Its `.rc` file declares it
-`oneshot` and `disabled`, so it is started on demand (by binder) rather than at
-every boot, running as root with the `system`/`media_rw` groups:
+`gsid` 以 `gsiservice` AIDL 服务的方式运行。其 `.rc` 文件声明为 `oneshot` 和 `disabled`，因此它会按需启动（通过 binder），而不是在每次启动时启动，以 root 身份运行并拥有 `system`/`media_rw` 组：
 
 ```
 Source: system/gsid/gsid.rc
         system/gsid/daemon.cpp (main: Register / run-startup-tasks / verify-image-maps)
 ```
 
-The daemon exposes `IGsiService`, the binder interface every DSU client talks
-to. Its methods map directly onto the install lifecycle:
+该守护进程暴露了 `IGsiService`，这是所有 DSU 客户端与之通信的 binder 接口。其方法直接映射到安装生命周期：
 
-| `IGsiService` method | Purpose |
+| `IGsiService` 方法 | 用途 |
 |----------------------|---------|
-| `openInstall(installDir)` | Begin a DSU installation under `/data/gsi` (or an SD card under `/mnt/media_rw`) |
-| `createPartition(name, size, readOnly)` | Allocate a dynamic image (e.g. `system`, `userdata`) |
-| `commitGsiChunkFromStream` / `commitGsiChunkFromAshmem` | Stream the image bytes into the partition |
-| `closePartition` / `closeInstall` | Finalize one partition / the whole installation |
-| `enableGsi(oneShot, dsuSlot)` | Mark the staged DSU bootable (optionally one-shot) |
-| `getInstallProgress` | Poll a `GsiProgress` (`STATUS_WORKING` until `STATUS_COMPLETE`) |
-| `isGsiInstalled` / `isGsiRunning` / `isGsiEnabled` | Query state |
-| `disableGsi` / `removeGsi` | Disable (keep images) or wipe (reclaim space) |
-| `getActiveDsuSlot` / `getInstalledDsuSlots` | Slot discovery (e.g. `dsu`, or a `.lock` locked DSU) |
+| `openInstall(installDir)` | 在 `/data/gsi`（或 SD 卡下的 `/mnt/media_rw`）下开始 DSU 安装 |
+| `createPartition(name, size, readOnly)` | 分配一个动态映像（例如 `system`、`userdata`） |
+| `commitGsiChunkFromStream` / `commitGsiChunkFromAshmem` | 将映像字节流式传输到分区中 |
+| `closePartition` / `closeInstall` | 结束单个分区/整个安装 |
+| `enableGsi(oneShot, dsuSlot)` | 将已放置的 DSU 标记为可启动（可选一次性） |
+| `getInstallProgress` | 轮询 `GsiProgress`（`STATUS_WORKING` 直到 `STATUS_COMPLETE`） |
+| `isGsiInstalled` / `isGsiRunning` / `isGsiEnabled` | 查询状态 |
+| `disableGsi` / `removeGsi` | 禁用（保留映像）或清除（回收空间） |
+| `getActiveDsuSlot` / `getInstalledDsuSlots` | 槽位发现（例如 `dsu`，或 `.lock` 锁定的 DSU） |
 
 ```
 Source: system/gsid/aidl/android/gsi/IGsiService.aidl
@@ -3383,31 +3026,18 @@ Source: system/gsid/aidl/android/gsi/IGsiService.aidl
         system/gsid/gsi_service.cpp (EnableGsi, SetBootMode, RunStartupTasks)
 ```
 
-The framework-facing entry point is `android.os.image.DynamicSystemManager`, and
-the command-line entry point is `gsi_tool` (`system/gsid/gsi_tool.cpp`), whose
-subcommands (`install`, `enable`, `disable`, `wipe`, `wipe-data`, `status`,
-`cancel`) are thin wrappers over the same binder calls.
+面向框架的入口点是 `android.os.image.DynamicSystemManager`，命令行入口点是 `gsi_tool`（`system/gsid/gsi_tool.cpp`），其子命令（`install`、`enable`、`disable`、`wipe`、`wipe-data`、`status`、`cancel`）是对相同 binder 调用的简单封装。
 
-### 55.27.2 Staging into dynamic partitions
+### 55.27.2 放置到动态分区中
 
-`gsi_tool install` (or `DynamicSystemInstallationService` on a real download)
-drives a fixed sequence of `IGsiService` calls. For the default `system`
-partition it first creates a writable `userdata` image, then a read-only
-`system` image, then streams the GSI bytes into it:
+`gsi_tool install`（或实际下载中的 `DynamicSystemInstallationService`）驱动一系列固定的 `IGsiService` 调用。对于默认的 `system` 分区，它首先创建一个可写的 `userdata` 映像，然后创建一个只读的 `system` 映像，最后将 GSI 字节流式传输到其中：
 
 ```
 Source: system/gsid/gsi_tool.cpp (Install: openInstall -> createPartition("userdata")
         -> createPartition("system") -> commitGsiChunkFromStream -> closeInstall -> enableGsi)
 ```
 
-Behind `createPartition`, `gsid` uses a `PartitionInstaller`
-(`system/gsid/partition_installer.h`) backed by `libfiemap`'s `ImageManager`.
-The image data lives under `/data/gsi/dsu/` (default folder
-`kDefaultDsuImageFolder = "/data/gsi/dsu/"`) while the `liblp` partition metadata
-and DSU bookkeeping live under `/metadata/gsi/dsu/` (`DSU_METADATA_PREFIX`). When
-the DSU later boots, these images are mapped as device-mapper block devices,
-which is exactly the dynamic-partition path Virtual A/B uses, so the kernel sees
-ordinary block devices for `system` and `userdata`.
+在 `createPartition` 背后，`gsid` 使用了一个由 `libfiemap` 的 `ImageManager` 支持的 `PartitionInstaller`（`system/gsid/partition_installer.h`）。映像数据存放在 `/data/gsi/dsu/`（默认文件夹 `kDefaultDsuImageFolder = "/data/gsi/dsu/"`）下，而 `liblp` 分区元数据和 DSU 记账信息存放在 `/metadata/gsi/dsu/`（`DSU_METADATA_PREFIX`）下。当 DSU 稍后启动时，这些映像被映射为设备映射器块设备，这正是虚拟 A/B 所使用的动态分区路径，因此内核能将这些映像视为 `system` 和 `userdata` 的普通块设备。
 
 ```
 Source: system/gsid/file_paths.h (kDefaultDsuImageFolder, kDsuInstallStatusFile, kDsuOneShotBootFile)
@@ -3415,17 +3045,13 @@ Source: system/gsid/file_paths.h (kDefaultDsuImageFolder, kDsuInstallStatusFile,
         system/gsid/include/libgsi/libgsi.h (DSU_METADATA_PREFIX "/metadata/gsi/dsu/")
 ```
 
-### 55.27.3 Arming the one-shot boot
+### 55.27.3 设置一次性启动
 
-`enableGsi(oneShot, dsuSlot)` is what actually makes the staged image bootable.
-`GsiService::EnableGsi` writes three pieces of state under `/metadata/gsi/dsu/`:
+`enableGsi(oneShot, dsuSlot)` 才是真正使已放置的映像变得可启动的方法。`GsiService::EnableGsi` 在 `/metadata/gsi/dsu/` 下写入三条状态信息：
 
-- the active slot name into `kDsuActiveFile` (`active`),
-- the boot-attempt counter via `ResetBootAttemptCounter` into the install-status
-  file (`kDsuInstallStatusFile`, holding an int counter, or `ok` / `disabled` /
-  `wipe`),
-- and, when `oneShot` is true, a marker file `kDsuOneShotBootFile`
-  (`one_shot_boot`) via `SetBootMode`.
+- 活动槽位名称写入 `kDsuActiveFile`（`active`），
+- 通过 `ResetBootAttemptCounter` 将启动尝试计数器写入安装状态文件（`kDsuInstallStatusFile`，保存整数计数器，或 `ok`/`disabled`/`wipe`），
+- 并且，当 `oneShot` 为 true 时，通过 `SetBootMode` 写入一个标记文件 `kDsuOneShotBootFile`（`one_shot_boot`）。
 
 ```
 Source: system/gsid/gsi_service.cpp (EnableGsi line 1017, SetBootMode line 558,
@@ -3433,17 +3059,9 @@ Source: system/gsid/gsi_service.cpp (EnableGsi line 1017, SetBootMode line 558,
         system/gsid/libgsi.cpp (CanBootIntoGsi, MarkSystemAsGsi, DisableGsi, UninstallGsi)
 ```
 
-The one-shot semantics live in `libgsi.cpp::CanBootIntoGsi`, called early in
-boot. It allows at most `kMaxBootAttempts` (1) tries; if the one-shot marker is
-present it pre-writes `disabled` into the status file so that *this* boot enters
-the GSI but the *next* reboot falls back to the installed system automatically.
-`gsid run-startup-tasks` (the `exec_background` line in `gsid.rc`, running
-`RunStartupTasks`) then marks a successful GSI boot as `ok`, or honors a pending
-`wipe` request by reclaiming the images. The fallback is deliberately
-fail-safe: a GSI that fails to boot once is abandoned, so a bad image can never
-brick the device.
+一次性语义存在于 `libgsi.cpp::CanBootIntoGsi` 中，在启动早期被调用。它最多允许 `kMaxBootAttempts`（1）次尝试；如果存在一次性标记，它会将 `disabled` 预写入状态文件，这样*这次*启动会进入 GSI，但*下一次*重启会自动回退到已安装的系统。`gsid run-startup-tasks`（`gsid.rc` 中的 `exec_background` 行，运行 `RunStartupTasks`）随后将成功的 GSI 启动标记为 `ok`，或通过回收映像来执行挂起的 `wipe` 请求。这种回退机制设计为绝对安全：一次启动失败的 GSI 将被废弃，因此糟糕的映像永远不会使设备变砖。
 
-This install-then-arm-then-boot flow ties the gsid pieces together:
+这个“安装→设置→启动”流程将 gsid 的各部分整合在一起：
 
 ```mermaid
 flowchart TD
@@ -3467,34 +3085,17 @@ flowchart TD
     GSIRUN -.->|"one-shot: next reboot"| ORIG
 ```
 
-### 55.27.4 Where DSU surfaces elsewhere in the book
+### 55.27.4 DSU 在本书其他章节中的体现
 
-DSU is wired into two subsystems covered in other chapters:
+DSU 连接到了其他章节介绍的两个子系统：
 
-- **Developer options (Chapter 50).** The Settings developer-options screen
-  exposes a `SelectDSUPreferenceController` (`50-settings-app.md`, section on
-  developer-option preference controllers) that lets a developer pick and load a
-  DSU image. This is the GUI front end to the same `IGsiService` calls
-  `gsi_tool` makes.
-- **First-stage mount (Chapter 4).** During early boot,
-  `FirstStageMountAndroid` (`system/core/init/first_stage_mount_android.cpp`) is
-  the code that consults `libgsi` (`CanBootIntoGsi`, `GetActiveDsu`, `MarkSystemAsGsi`) and maps the
-  DSU image files as the `system`/`userdata` device-mapper devices, then exports
-  the `ro.gsid.image_running` / DSU-slot properties (`04-boot-and-init.md`). DSU
-  reuses the same first-stage logical-partition mount path that ordinary dynamic
-  partitions and Virtual A/B rely on.
+- **开发者选项（第 50 章）。** 设置的开发者选项界面暴露了一个 `SelectDSUPreferenceController`（`50-settings-app.md`，开发者选项偏好控制器部分），允许开发者选择并加载 DSU 映像。这是 `gsi_tool` 所调用的相同 `IGsiService` 调用的 GUI 前端。
+- **第一阶段挂载（第 4 章）。** 在早期启动期间，`FirstStageMountAndroid`（`system/core/init/first_stage_mount_android.cpp`）会检查 `libgsi`（`CanBootIntoGsi`、`GetActiveDsu`、`MarkSystemAsGsi`）并将 DSU 映像文件映射为 `system`/`userdata` 设备映射器设备，然后导出 `ro.gsid.image_running` / DSU 槽位属性（`04-boot-and-init.md`）。DSU 复用了普通动态分区和虚拟 A/B 依赖的相同第一阶段逻辑分区挂载路径。
 
-In short, `gsid` is a focused staging-and-arming daemon: it borrows OTA's
-dynamic-partition and image-mapping infrastructure to place a downloaded system
-image into `/data`, writes a few small marker files under `/metadata/gsi/dsu`,
-and lets first-stage init boot it for a controlled, reversible trial of a whole
-new system image.
+简而言之，`gsid` 是一个专注于放置和设置的守护进程：它借用了 OTA 的动态分区和映像映射基础设施，将下载的系统映像放置到 `/data` 中，在 `/metadata/gsi/dsu` 下写入几个小的标记文件，并让第一阶段初始化进程启动它，以进行受控、可逆的整个新系统映像试用。
+## 55.28 动手实践：OTA 实验
 
----
-
-## 55.28 Try It: Hands-On OTA Experiments
-
-### 55.28.1 Inspecting a Payload
+### 55.28.1 检查负载
 
 ```bash
 # Build the OTA tools
@@ -3515,7 +3116,7 @@ python3 system/update_engine/scripts/payload_info.py payload.bin
 #     - Data blob size
 ```
 
-### 55.28.2 Generating a Full OTA
+### 55.28.2 生成完整 OTA
 
 ```bash
 # After building an image
@@ -3535,7 +3136,7 @@ unzip -l full_ota.zip
 # care_map.pb
 ```
 
-### 55.28.3 Generating an Incremental OTA
+### 55.28.3 生成增量 OTA
 
 ```bash
 # Build source version
@@ -3552,7 +3153,7 @@ python3 build/make/tools/releasetools/ota_from_target_files.py \
     incremental_ota.zip
 ```
 
-### 55.28.4 Applying an OTA via ADB
+### 55.28.4 通过 ADB 应用 OTA
 
 ```bash
 # On the host, push the OTA package
@@ -3570,7 +3171,7 @@ adb reboot sideload
 adb sideload full_ota.zip
 ```
 
-### 55.28.5 Monitoring Update Progress
+### 55.28.5 监控更新进度
 
 ```bash
 # Watch update_engine logs
@@ -3589,7 +3190,7 @@ adb shell bootctl is-slot-marked-successful 0
 adb shell bootctl is-slot-marked-successful 1
 ```
 
-### 55.28.6 Observing Virtual A/B Merge
+### 55.28.6 观察虚拟 A/B 合并
 
 ```bash
 # After rebooting into new slot, watch the merge
@@ -3602,7 +3203,7 @@ adb shell snapshotctl dump
 adb shell snapshotctl map-snapshots
 ```
 
-### 55.28.7 Simulating an Update on Cuttlefish
+### 55.28.7 在 Cuttlefish 上模拟更新
 
 ```bash
 # Launch Cuttlefish
@@ -3616,7 +3217,7 @@ launch_cvd
 # making it ideal for OTA testing.
 ```
 
-### 55.28.8 Examining Recovery Mode
+### 55.28.8 检查恢复模式
 
 ```bash
 # Boot into recovery
@@ -3632,7 +3233,7 @@ adb pull /cache/recovery/last_log
 adb pull /cache/recovery/last_kmsg
 ```
 
-### 55.28.9 Building a Custom OTA with VABC Options
+### 55.28.9 使用 VABC 选项构建自定义 OTA
 
 ```bash
 # Generate OTA with specific VABC options
@@ -3648,7 +3249,7 @@ python3 build/make/tools/releasetools/ota_from_target_files.py \
     optimized_ota.zip
 ```
 
-### 55.28.10 Payload Verification
+### 55.28.10 负载验证
 
 ```bash
 # Verify a payload's integrity
@@ -3663,28 +3264,10 @@ brillo_update_payload properties \
     --properties_file -
 ```
 
-### 55.28.11 Checking the Snapshot Backend (Android 17)
+### 55.28.11 检查快照后端（Android 17）
 
-```bash
-# Is the device configured for UBLK snapshots?
-adb shell getprop ro.virtual_ab.ublk.enabled
-
-# Kernel version (UBLK requires 6.6+)
-adb shell uname -r
-
-# After an OTA, see which mode first-stage init selected
-adb logcat -b all | grep -i "snapuserd in"   # "UBLK mode" or "dm-user mode"
-
-# UBLK block devices appear when the backend is active
-adb shell ls -la /dev/block/ublkb* /dev/ublk* 2>/dev/null
-
-# The persisted mode hint chosen for this update
-adb shell cat /metadata/ota/snapuserd_mode    # "ublk" or "dm-user"
-```
-
----
-
-## 55.29 Summary
+__CODE_b4cec600__
+## 55.29 总结
 
 ```mermaid
 mindmap
@@ -3739,28 +3322,23 @@ mindmap
       Status callbacks
 ```
 
-The OTA subsystem is one of Android's most critical yet least visible pieces of
-infrastructure. A well-functioning OTA pipeline means devices stay secure and
-up-to-date without user intervention. The evolution from non-A/B through A/B to
-Virtual A/B reflects a persistent engineering drive toward reliability (no
-bricks), user experience (no downtime), and storage efficiency (no wasted
-space).
+OTA 子系统是 Android 最关键但最不显眼的基础设施之一。运作良好的 OTA 管道确保设备无需用户干预即可保持安全且处于最新状态。从非 A/B 到 A/B 再到虚拟 A/B（Virtual A/B）的演进，反映了工程团队对可靠性（不造成变砖）、用户体验（无停机）和存储效率（无空间浪费）的持续追求。
 
-The key source paths for further exploration:
+进一步探索的关键源码路径如下：
 
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
-| update_engine daemon | `system/update_engine/` |
-| Android-specific integration | `system/update_engine/aosp/` |
-| Payload consumer (application) | `system/update_engine/payload_consumer/` |
-| Payload generator (creation) | `system/update_engine/payload_generator/` |
-| OTA generation scripts | `build/make/tools/releasetools/` |
-| Recovery mode | `bootable/recovery/` |
-| Update verifier | `bootable/recovery/update_verifier/` |
-| Snapshot manager | `system/fs/fs_mgr/libsnapshot/` |
-| UBLK enablement decision | `system/fs/fs_mgr/libsnapshot/capabilities.cpp` |
-| snapuserd daemon | `system/fs/fs_mgr/libsnapshot/snapuserd/` |
-| UBLK block server | `system/fs/fs_mgr/libsnapshot/snapuserd/ublk_block_server.cpp` |
-| COW format implementation | `system/fs/fs_mgr/libsnapshot/libsnapshot_cow/` |
-| zstd REPLACE writer | `system/update_engine/payload_consumer/zstd_extent_writer.cc` |
-| Framework API | `frameworks/base/core/java/android/os/UpdateEngine.java` |
+| update_engine 守护进程 | `system/update_engine/` |
+| Android 特定集成 | `system/update_engine/aosp/` |
+| 有效载荷消费者（应用） | `system/update_engine/payload_consumer/` |
+| 有效载荷生成器（创建） | `system/update_engine/payload_generator/` |
+| OTA 生成脚本 | `build/make/tools/releasetools/` |
+| 恢复模式 | `bootable/recovery/` |
+| 更新验证器 | `bootable/recovery/update_verifier/` |
+| 快照管理器 | `system/fs/fs_mgr/libsnapshot/` |
+| UBLK 启用决策 | `system/fs/fs_mgr/libsnapshot/capabilities.cpp` |
+| snapuserd 守护进程 | `system/fs/fs_mgr/libsnapshot/snapuserd/` |
+| UBLK 块服务器 | `system/fs/fs_mgr/libsnapshot/snapuserd/ublk_block_server.cpp` |
+| COW 格式实现 | `system/fs/fs_mgr/libsnapshot/libsnapshot_cow/` |
+| zstd REPLACE 写入器 | `system/update_engine/payload_consumer/zstd_extent_writer.cc` |
+| 框架 API | `frameworks/base/core/java/android/os/UpdateEngine.java` |

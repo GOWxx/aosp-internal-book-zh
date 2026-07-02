@@ -1,34 +1,15 @@
-# Chapter 59: Architecture Support
+# 第59章：架构支持
 
-Android runs on a wider range of processor architectures than any other major
-operating system. From low-power ARM Cortex-A7 chips in entry-level phones to
-high-performance Cortex-X4 cores in flagship devices, from Intel x86 in
-Chromebooks and emulators to the emerging RISC-V ecosystem, the AOSP build
-system must produce correct, optimized code for every target. This chapter
-traces exactly how architecture support works -- from the Soong toolchain
-definitions that select compiler flags, through the bionic libc assembly
-routines hand-tuned for individual CPU cores, to the ART runtime entrypoints
-that bridge managed Java code with native hardware.
+Android 运行的处理器架构种类比任何其他主流操作系统都更广泛。从入门级手机中的低功耗 ARM Cortex-A7 芯片，到旗舰设备中的高性能 Cortex-X4 核心，从 Chromebook 和模拟器中的 Intel x86，到新兴的 RISC-V 生态系统，AOSP 构建系统必须为每个目标生成正确且经过优化的代码。本章将详细追溯架构支持的工作原理——从选择编译器标志的 Soong 工具链定义，到针对单个 CPU 核心手工调优的 bionic libc 汇编例程，再到连接托管 Java 代码与原生硬件的 ART 运行时入口点。
 
-Understanding this machinery matters for several audiences. Device bring-up
-engineers need to add a new `BoardConfig.mk` that declares the right
-`TARGET_ARCH` and `TARGET_CPU_VARIANT`. Performance engineers need to know where
-architecture-specific hot paths live so they can tune or replace them. Platform
-developers working on the build system need to understand the layered design of
-Soong's `Toolchain` interface, its architecture variants, and the multilib
-mechanism that lets a single `Android.bp` module produce both 32-bit and 64-bit
-binaries.
+理解这一机制对几类受众都很重要。设备启动工程师需要添加一个新的 `BoardConfig.mk`，在其中声明正确的 `TARGET_ARCH` 和 `TARGET_CPU_VARIANT`。性能工程师需要了解特定架构的热路径所在位置，以便对其进行调优或替换。从事构建系统工作的平台开发者需要理解 Soong 的 `Toolchain` 接口的分层设计、其架构变体，以及允许单个 `Android.bp` 模块同时生成 32 位和 64 位二进制文件的多库（multilib）机制。
 
 ---
+## 59.1 支持的架构（Supported Architectures）
 
-## 59.1 Supported Architectures
+AOSP 官方支持五种 CPU 架构（CPU architectures），每种架构都映射到特定的 Soong `ArchType` 和 Clang 目标三元组（Clang target triple）。这五种架构通过 `build/soong/cc/config/` 下文件中的 `registerToolchainFactory()` 调用进行注册：
 
-AOSP officially supports five CPU architectures, each mapped to a specific
-Soong `ArchType` and Clang target triple. These five architectures are
-registered via `registerToolchainFactory()` calls in the files under
-`build/soong/cc/config/`:
-
-| Architecture | Soong ArchType | Clang Triple | Device Config File | Bits |
+| 架构（Architecture） | Soong ArchType | Clang 三元组（Clang Triple） | 设备配置文件（Device Config File） | 位数（Bits） |
 |---|---|---|---|---|
 | ARM (32-bit) | `android.Arm` | `armv7a-linux-androideabi` | `arm_device.go` | 32 |
 | ARM64 | `android.Arm64` | `aarch64-linux-android` | `arm64_device.go` | 64 |
@@ -36,17 +17,11 @@ registered via `registerToolchainFactory()` calls in the files under
 | x86_64 | `android.X86_64` | `x86_64-linux-android` | `x86_64_device.go` | 64 |
 | RISC-V 64 | `android.Riscv64` | `riscv64-linux-android` | `riscv64_device.go` | 64 |
 
-Each architecture has a corresponding `*_device.go` file in
-`build/soong/cc/config/` that defines architecture-specific compiler flags, CPU
-variant tuning, and linker flags. These five files -- plus the shared
-`global.go`, `toolchain.go`, `clang.go`, and `bionic.go` -- form the
-foundation of AOSP's cross-compilation infrastructure.
+每种架构在 `build/soong/cc/config/` 下都有一个对应的 `*_device.go` 文件，用于定义特定于架构的编译器标志、CPU 变体（CPU variant）调优和链接器标志。这五个文件加上共享的 `global.go`、`toolchain.go`、`clang.go` 和 `bionic.go`，构成了 AOSP 交叉编译基础设施的基础。
 
-### 59.1.1 Architecture Registration Flow
+### 59.1.1 架构注册流程（Architecture Registration Flow）
 
-Every architecture registers itself with the build system during Go package
-initialization. The pattern is identical across all five architectures. Here is
-the registration from `arm64_device.go`:
+每种架构都在 Go 包初始化期间向构建系统注册自身。所有五种架构的模式相同。以下是 `arm64_device.go` 中的注册代码：
 
 ```go
 // build/soong/cc/config/arm64_device.go
@@ -55,7 +30,7 @@ func init() {
 }
 ```
 
-And the corresponding registration from `riscv64_device.go`:
+以及来自 `riscv64_device.go` 的相应注册：
 
 ```go
 // build/soong/cc/config/riscv64_device.go
@@ -64,11 +39,7 @@ func init() {
 }
 ```
 
-The `registerToolchainFactory` function in `toolchain.go` stores these factories
-in a map indexed by OS type, architecture type, and a boolean that selects
-between the ordinary toolchain and the Lightweight Fault Isolation (LFI)
-toolchain (section 59.9). A parallel `registerLFIToolchainFactory` populates
-the `true` slot:
+`toolchain.go` 中的 `registerToolchainFactory` 函数将这些工厂函数存储在一个映射中，该映射由操作系统类型、架构类型以及一个布尔值（用于选择普通工具链还是轻量级故障隔离（LFI）工具链，参见第 59.9 节）索引。并行的 `registerLFIToolchainFactory` 填充 `true` 槽位：
 
 ```go
 // build/soong/cc/config/toolchain.go
@@ -85,10 +56,7 @@ func registerLFIToolchainFactory(os android.OsType, arch android.ArchType, facto
 }
 ```
 
-When Soong needs to compile a module for a given OS and architecture, it looks
-up the factory (passing whether the target is an LFI variant) and calls it with
-the target `Arch` struct. The factory returns a `Toolchain` implementation that
-provides all the flags needed:
+当 Soong 需要为给定的操作系统和架构编译模块时，它会查找工厂函数（传递目标是否为 LFI 变体），并使用目标 `Arch` 结构体调用它。工厂返回一个 `Toolchain` 实现，提供所有需要的标志：
 
 ```go
 // build/soong/cc/config/toolchain.go
@@ -122,11 +90,9 @@ graph TD
     M --> N
 ```
 
-### 59.1.2 The Toolchain Interface
+### 59.1.2 工具链接口（The Toolchain Interface）
 
-All architecture-specific toolchains implement the `Toolchain` interface defined
-in `build/soong/cc/config/toolchain.go`. This is the central abstraction that
-lets Soong compile C/C++ code without hard-coding any architecture details:
+所有特定于架构的工具链都实现了定义在 `build/soong/cc/config/toolchain.go` 中的 `Toolchain` 接口。这是让 Soong 编译 C/C++ 代码而无需硬编码任何架构细节的核心抽象：
 
 ```go
 // build/soong/cc/config/toolchain.go
@@ -163,32 +129,17 @@ type Toolchain interface {
 }
 ```
 
-The interface breaks down into several logical groups:
+该接口分为几个逻辑组：
 
-**Identity**: `Name()` and `ClangTriple()` identify the target. `Name()`
-returns a short identifier like `"arm64"` or `"x86"`. `ClangTriple()` returns
-the full Clang target triple used with the `--target=` flag.
+**标识（Identity）**：`Name()` 和 `ClangTriple()` 标识目标。`Name()` 返回简短的标识符，如 `"arm64"` 或 `"x86"`。`ClangTriple()` 返回完整的 Clang 目标三元组，用于 `--target=` 标志。
 
-**Compilation flags**: `Cflags()`, `Cppflags()`, `ToolchainCflags()`, and
-`Asflags()` provide the flags passed to the compiler at various levels.
-`ToolchainCflags()` carries architecture-variant and CPU-variant specific flags
-that are layered on top of the base `Cflags()`.
+**编译标志（Compilation flags）**：`Cflags()`、`Cppflags()`、`ToolchainCflags()` 和 `Asflags()` 提供在多个级别传递给编译器的标志。`ToolchainCflags()` 包含特定于架构变体和 CPU 变体的标志，这些标志叠加在基础 `Cflags()` 之上。
 
-**Linking**: `Ldflags()`, `ToolchainLdflags()`, and the CRT (C Runtime)
-methods control how binaries are linked. Both now return a `FlagsWithDeps`
-struct rather than a bare string, and `Ldflags()` takes a
-`ToolchainFlagsContext` so a toolchain can register Ninja phony rules or glob
-paths while computing its link flags. Every bionic-based toolchain uses CRT
-objects like `crtbegin_dynamic` and `crtend_android`.
+**链接（Linking）**：`Ldflags()`、`ToolchainLdflags()` 以及 CRT（C 运行时）方法控制二进制的链接方式。两者现在都返回 `FlagsWithDeps` 结构体，而不是裸字符串，并且 `Ldflags()` 接受 `ToolchainFlagsContext`，以便工具链在计算链接标志时可以注册 Ninja 伪规则（phony rules）或全局路径。每个基于 bionic 的工具链都使用 CRT 对象，如 `crtbegin_dynamic` 和 `crtend_android`。
 
-**Platform**: `Bionic()`, `Glibc()`, and `Musl()` indicate which C library the
-toolchain links against. `Lfi()` reports whether this is a Lightweight Fault
-Isolation toolchain (covered in section 59.9), and defaults to `false` for the
-ordinary bionic toolchains.
+**平台（Platform）**：`Bionic()`、`Glibc()` 和 `Musl()` 指示工具链链接的 C 库。`Lfi()` 报告这是否是一个轻量级故障隔离工具链（在第 59.9 节中介绍），对于普通的 bionic 工具链默认为 `false`。
 
-The base types `toolchain64Bit` and `toolchain32Bit` provide the `Is64Bit()`
-method, while `toolchainBionic` provides the Android-specific CRT objects and
-default shared libraries:
+基础类型 `toolchain64Bit` 和 `toolchain32Bit` 提供了 `Is64Bit()` 方法，而 `toolchainBionic` 提供了 Android 特定的 CRT 对象和默认共享库：
 
 ```go
 // build/soong/cc/config/bionic.go
@@ -206,11 +157,9 @@ var (
 )
 ```
 
-### 59.1.3 The Arch Struct
+### 59.1.3 架构结构体（The Arch Struct）
 
-Soong represents a target architecture using the `Arch` struct from
-`build/soong/android/arch.go`. This struct carries all the information needed
-to select the right toolchain, compiler flags, and source files:
+Soong 使用来自 `build/soong/android/arch.go` 的 `Arch` 结构体表示目标架构。该结构体携带选择正确工具链、编译器标志和源文件所需的所有信息：
 
 ```go
 // build/soong/android/arch.go
@@ -223,25 +172,19 @@ type Arch struct {
 }
 ```
 
-Each field has a specific role:
+每个字段都有特定作用：
 
-- **`ArchType`**: One of `Arm`, `Arm64`, `X86`, `X86_64`, or `Riscv64`. This
-  determines which toolchain factory is used.
+- **`ArchType`**：`Arm`、`Arm64`、`X86`、`X86_64` 或 `Riscv64` 之一。决定使用哪个工具链工厂。
 
-- **`ArchVariant`**: The ISA version, such as `"armv8-2a"` or `"haswell"`.
-  Maps to `-march=` flags.
+- **`ArchVariant`**：ISA 版本，例如 `"armv8-2a"` 或 `"haswell"`。映射为 `-march=` 标志。
 
-- **`CpuVariant`**: The specific CPU micro-architecture, such as
-  `"cortex-a55"` or `"kryo385"`. Maps to `-mcpu=` flags.
+- **`CpuVariant`**：特定的 CPU 微架构（micro-architecture），例如 `"cortex-a55"` 或 `"kryo385"`。映射为 `-mcpu=` 标志。
 
-- **`Abi`**: The list of Application Binary Interfaces supported, such as
-  `["arm64-v8a"]` or `["armeabi-v7a", "armeabi"]`.
+- **`Abi`**：支持的应用程序二进制接口（ABI）列表，例如 `["arm64-v8a"]` 或 `["armeabi-v7a", "armeabi"]`。
 
-- **`ArchFeatures`**: Optional hardware features like `"branchprot"` or
-  `"sse4_2"`.
+- **`ArchFeatures`**：可选的硬件特性，如 `"branchprot"` 或 `"sse4_2"`。
 
-The `ArchType` itself is defined as a simple struct with name and multilib
-classification:
+`ArchType` 本身定义为一个简单的结构体，包含名称和多库（multilib）分类：
 
 ```go
 // build/soong/android/arch.go
@@ -252,7 +195,7 @@ type ArchType struct {
 }
 ```
 
-The five architecture types are registered as package-level variables:
+这五种架构类型作为包级变量注册：
 
 ```go
 // build/soong/android/arch.go
@@ -263,11 +206,7 @@ X86     = newArch("x86", "lib32")
 X86_64  = newArch("x86_64", "lib64")
 ```
 
-When a `BoardConfig.mk` declares `TARGET_ARCH := arm64` and
-`TARGET_ARCH_VARIANT := armv8-2a-dotprod`, Soong constructs an `Arch` struct
-with `ArchType=Arm64`, `ArchVariant="armv8-2a-dotprod"`, and the appropriate
-`CpuVariant` and `ArchFeatures`. This struct is then passed to
-`arm64ToolchainFactory()`, which uses each field to select the right flags.
+当 `BoardConfig.mk` 声明 `TARGET_ARCH := arm64` 和 `TARGET_ARCH_VARIANT := armv8-2a-dotprod` 时，Soong 会构造一个 `Arch` 结构体，其中 `ArchType=Arm64`、`ArchVariant="armv8-2a-dotprod"`，以及适当的 `CpuVariant` 和 `ArchFeatures`。然后这个结构体被传递给 `arm64ToolchainFactory()`，使用每个字段来选择正确的标志。
 
 ```mermaid
 graph LR
@@ -283,10 +222,9 @@ graph LR
     G --> H["toolchainArm64<br/>Cflags: -march=armv8.2-a+dotprod -mcpu=cortex-a55"]
 ```
 
-### 59.1.4 Architecture Hierarchy in the Toolchain
+### 59.1.4 工具链中的架构层次结构（Architecture Hierarchy in the Toolchain）
 
-Each architecture toolchain is assembled from three layers through Go struct
-embedding:
+每种架构工具链通过 Go 结构体嵌入（struct embedding）从三个层次组合而成：
 
 ```mermaid
 classDiagram
@@ -350,19 +288,13 @@ classDiagram
 ```
 
 ---
-
 ## 59.2 ARM64 (AArch64)
 
-ARM64, formally AArch64, is the primary architecture for Android devices.
-Virtually every phone, tablet, and wearable shipping today uses an ARM64
-processor. The AOSP build system supports a wide range of ARM64
-micro-architectures, from the original ARMv8-A through the latest ARMv9.4-A
-extensions.
+ARM64，正式名称为 AArch64，是 Android 设备的主要架构。如今几乎所有手机、平板和可穿戴设备都使用 ARM64 处理器。AOSP 构建系统支持广泛的 ARM64 微架构，从最初的 ARMv8-A 到最新的 ARMv9.4-A 扩展。
 
-**Source file**: `build/soong/cc/config/arm64_device.go`
+**源文件**：`build/soong/cc/config/arm64_device.go`
 
-The ARM64 base flags now include stack-clash protection and the strict
-implicit-declaration check that all LP64 architectures share:
+ARM64 基础标志现在包含堆栈冲突保护（stack-clash protection）以及所有 LP64 架构共享的严格隐式声明检查（strict implicit-declaration check）：
 
 ```go
 // build/soong/cc/config/arm64_device.go
@@ -378,15 +310,11 @@ arm64Cflags = []string{
 }
 ```
 
-The `-fstack-clash-protection` flag closes a class of stack-overflow attacks
-where a large stack allocation jumps clean over the guard page; the compiler
-probes each page as the frame grows so an overflow always faults. The same two
-flags appear verbatim in `riscv64_device.go`.
+`-fstack-clash-protection` 标志可防范一类堆栈溢出攻击：当大型堆栈分配直接跳过保护页面时，编译器会在栈帧增长时探测每个页面，从而确保溢出必然触发错误。同一组两个标志在 `riscv64_device.go` 中也原样出现。
 
-### 59.2.1 Architecture Variants
+### 59.2.1 架构变体
 
-ARM64 supports ten architecture variants, each mapping to a specific `-march=`
-compiler flag:
+ARM64 支持十种架构变体，每种对应特定的 `-march=` 编译器标志：
 
 ```go
 // build/soong/cc/config/arm64_device.go
@@ -404,34 +332,28 @@ arm64ArchVariantCflags = map[string][]string{
 }
 ```
 
-Each variant represents a generation of the ARM architecture specification,
-adding features:
+每种变体代表一代 ARM 架构规范，并添加了相应特性：
 
-| Variant | ARM Spec | Key Additions |
+| 变体 | ARM 规范 | 主要新增特性 |
 |---|---|---|
-| `armv8-a` | ARMv8.0-A | Base 64-bit, NEON, VFPv4, AES, SHA |
-| `armv8-a-branchprot` | ARMv8.0-A + PAC/BTI | Branch protection (see below) |
-| `armv8-2a` | ARMv8.2-A | FP16, statistical profiling |
-| `armv8-2a-dotprod` | ARMv8.2-A + DotProd | INT8 dot product for ML |
-| `armv8-5a` | ARMv8.5-A | MTE, BTI, RNG, FRINTTS |
-| `armv8-7a` | ARMv8.7-A | Enhanced PAC, WFI/WFE with timeout |
-| `armv9-a` | ARMv9.0-A | SVE2, RME, base for new generation |
-| `armv9-2a` | ARMv9.2-A | SME (scalable matrix), ETE tracing |
-| `armv9-3a` | ARMv9.3-A | SME2, extended BFloat16 |
-| `armv9-4a` | ARMv9.4-A | Latest: SVE2.1, GCS |
+| `armv8-a` | ARMv8.0-A | 基础 64 位、NEON、VFPv4、AES、SHA |
+| `armv8-a-branchprot` | ARMv8.0-A + PAC/BTI | 分支保护（见下文） |
+| `armv8-2a` | ARMv8.2-A | FP16、统计性能分析（statistical profiling） |
+| `armv8-2a-dotprod` | ARMv8.2-A + DotProd | 用于机器学习的 INT8 点积 |
+| `armv8-5a` | ARMv8.5-A | MTE、BTI、RNG、FRINTTS |
+| `armv8-7a` | ARMv8.7-A | 增强版 PAC、带超时的 WFI/WFE |
+| `armv9-a` | ARMv9.0-A | SVE2、RME，新一代基础 |
+| `armv9-2a` | ARMv9.2-A | SME（可扩展矩阵）、ETE 跟踪 |
+| `armv9-3a` | ARMv9.3-A | SME2、扩展 BFloat16 |
+| `armv9-4a` | ARMv9.4-A | 最新：SVE2.1、GCS |
 
-The `armv8-a-branchprot` variant is notable: it uses the same `-march=armv8-a`
-flag as plain `armv8-a`, but the build system knows to apply the `branchprot`
-architecture feature, which adds compiler flags for hardware-enforced control
-flow integrity.
+`armv8-a-branchprot` 变体值得注意：它使用与普通 `armv8-a` 相同的 `-march=armv8-a` 标志，但构建系统会额外应用 `branchprot` 架构特性，从而添加用于硬件强制控制流完整性（hardware-enforced control flow integrity）的编译器标志。
 
-### 59.2.2 Branch Protection: PAC and BTI
+### 59.2.2 分支保护：PAC 和 BTI
 
-Pointer Authentication Codes (PAC) and Branch Target Identification (BTI) are
-hardware security features that protect against control-flow hijacking attacks
-like ROP (Return-Oriented Programming) and JOP (Jump-Oriented Programming).
+指针身份验证码（Pointer Authentication Codes, PAC）和分支目标识别（Branch Target Identification, BTI）是硬件安全特性，用于防范 ROP（返回导向编程，Return-Oriented Programming）和 JOP（跳转导向编程，Jump-Oriented Programming）等控制流劫持攻击。
 
-When the `branchprot` feature is enabled, AOSP applies these compiler flags:
+当启用 `branchprot` 特性时，AOSP 会应用以下编译器标志：
 
 ```go
 // build/soong/cc/config/arm64_device.go
@@ -444,21 +366,13 @@ arm64ArchFeatureCflags = map[string][]string{
 }
 ```
 
-The `-mbranch-protection=standard` flag tells Clang to:
+`-mbranch-protection=standard` 标志指示 Clang 执行以下操作：
+1. 使用 PAC 指令（`PACIASP` / `AUTIASP`）对返回地址进行签名
+2. 在函数入口和分支目标处添加 BTI 着陆垫（landing pad）
 
-1. Sign return addresses with PAC instructions (`PACIASP` / `AUTIASP`)
-2. Add BTI landing pads at function entries and branch targets
+故意将 `-fno-stack-protector` 标志与 PAC 搭配使用，因为经过 PAC 签名的返回地址已经能够防范篡改返回地址的堆栈缓冲区溢出——这正是堆栈保护器（stack protector）也同样防御的主要威胁。禁用堆栈保护器可以避免冗余的 canary 检查，从而节省函数入口/出口处的几条指令。
 
-The `-fno-stack-protector` flag is deliberately paired with PAC because
-PAC-signed return addresses already protect against stack buffer overflows that
-corrupt the return address -- the primary threat that stack protectors also
-defend against. Disabling the stack protector avoids the redundant canary check,
-saving a few instructions per function entry/exit.
-
-The `branchprot` feature also drives a matching linker flag. A separate
-`arm64ArchFeatureLdflags` map asks the linker to fail the link if any input
-object lacks BTI marking, so a single non-BTI translation unit cannot silently
-downgrade the whole binary:
+`branchprot` 特性还会驱动相应的链接器标志。一个独立的 `arm64ArchFeatureLdflags` 映射要求链接器在任何输入目标文件缺少 BTI 标记时终止链接，从而防止单个非 BTI 编译单元静默地降低整个二进制的保护级别：
 
 ```go
 // build/soong/cc/config/arm64_device.go
@@ -469,11 +383,7 @@ arm64ArchFeatureLdflags = map[string][]string{
 }
 ```
 
-This turns BTI into an all-or-nothing property of the binary: if every object is
-BTI-clean the resulting library is marked `GNU_PROPERTY_AARCH64_FEATURE_1_BTI`
-and the kernel maps its executable pages with `PROT_BTI`, but if any object is
-unmarked the build breaks rather than producing a binary with the protection
-silently dropped.
+这使 BTI 成为二进制的全有或全无属性：如果每个目标文件都是 BTI 干净的，则生成的库会被标记为 `GNU_PROPERTY_AARCH64_FEATURE_1_BTI`，内核会以 `PROT_BTI` 映射其可执行页面；但如果任何目标文件未标记，构建将失败，而不会产生静默丢弃保护功能的二进制。
 
 ```mermaid
 graph LR
@@ -493,19 +403,13 @@ graph LR
     end
 ```
 
-In the PAC+BTI flow, if an attacker overwrites the saved LR on the stack, the
-`AUTIASP` instruction will fail to authenticate the corrupted pointer, causing a
-fault. The BTI landing pad ensures that indirect branches can only land at
-intended targets.
+在 PAC+BTI 流程中，如果攻击者覆盖了栈上保存的 LR，`AUTIASP` 指令将无法验证损坏的指针，导致异常。BTI 着陆垫确保间接分支只能落在预期目标上。
 
-### 59.2.3 Memory Tagging Extension (MTE)
+### 59.2.3 内存标签扩展（MTE）
 
-ARMv8.5-A introduced the Memory Tagging Extension (MTE), a hardware feature
-that detects memory safety bugs such as use-after-free and buffer overflows.
-AOSP has deep integration with MTE at the bionic level.
+ARMv8.5-A 引入了内存标签扩展（Memory Tagging Extension, MTE），这是一种硬件特性，用于检测释放后使用（use-after-free）和缓冲区溢出（buffer overflow）等内存安全缺陷。AOSP 在 bionic 层与 MTE 深度集成。
 
-The file `bionic/libc/arch-arm64/bionic/note_memtag_heap_async.S` contains
-an ELF note that requests the kernel to enable MTE for heap allocations:
+文件 `bionic/libc/arch-arm64/bionic/note_memtag_heap_async.S` 包含一个 ELF note，请求内核为堆分配启用 MTE：
 
 ```asm
 // bionic/libc/arch-arm64/bionic/note_memtag_heap_async.S
@@ -524,9 +428,7 @@ an ELF note that requests the kernel to enable MTE for heap allocations:
   .p2align 2
 ```
 
-Bionic's ifunc dispatchers also use MTE as a selection criterion, choosing
-MTE-aware implementations when the hardware supports it. From
-`bionic/libc/arch-arm64/ifuncs.cpp`:
+Bionic 的 ifunc 调度器也使用 MTE 作为选择标准：当硬件支持时，会选择 MTE 感知的实现。来自 `bionic/libc/arch-arm64/ifuncs.cpp`：
 
 ```cpp
 // bionic/libc/arch-arm64/ifuncs.cpp
@@ -539,21 +441,13 @@ DEFINE_IFUNC_FOR(memchr) {
 }
 ```
 
-MTE-aware string routines need special handling because the tag bits occupy the
-upper bits of pointers. Regular pointer arithmetic or SIMD-based comparisons
-might accidentally trip over the tag bits unless the code is written to be
-tag-aware.
+MTE 感知的字符串例程需要特殊处理，因为标签位占用指针的高位。除非代码编写为具有标签感知能力，否则常规的指针运算或基于 SIMD 的比较可能会意外地触及标签位。
 
-### 59.2.4 CPU Variant Tuning and big.LITTLE
+### 59.2.4 CPU 变体调优与 big.LITTLE
 
-ARM's big.LITTLE (and later DynamIQ) heterogeneous computing architecture pairs
-high-performance "big" cores (e.g., Cortex-A76) with efficient "LITTLE" cores
-(e.g., Cortex-A55). This creates a scheduling optimization challenge: code
-compiled for the big core's pipeline might stall on the LITTLE core.
+ARM 的 big.LITTLE（以及后来的 DynamIQ）异构计算架构将高性能「大」核（例如 Cortex-A76）与高效「小」核（例如 Cortex-A55）配对。这带来了调度优化挑战：针对大核流水线编译的代码在小核上可能会停顿。
 
-AOSP takes a pragmatic approach -- it tunes code for the LITTLE core, because
-that code runs correctly (and acceptably fast) on both core types, while code
-tuned for the big core might be pathologically slow on the LITTLE core:
+AOSP 采取务实的方法——针对小核进行代码调优，因为调优后的代码在两种核上都能正确运行（且速度可接受），而针对大核调优的代码在小核上可能会异常缓慢：
 
 ```go
 // build/soong/cc/config/arm64_device.go
@@ -569,14 +463,9 @@ tuned for the big core might be pathologically slow on the LITTLE core:
 },
 ```
 
-This is not a mistake in the source code. The comments explain the reasoning:
-the Cortex-A75 (big) and Cortex-A76 (big) variants deliberately use
-`-mcpu=cortex-a55` (LITTLE) because the instruction scheduling for the little
-core is "sensitive to ordering" -- meaning poor scheduling for the little core
-causes significant performance degradation, whereas the big core's
-out-of-order pipeline can compensate for sub-optimal scheduling.
+这不是源代码中的错误。注释解释了原因：Cortex-A75（大核）和 Cortex-A76（大核）变体特意使用 `-mcpu=cortex-a55`（小核），因为小核的指令调度「对顺序敏感」——也就是说，小核上调度不当会导致显著的性能下降，而大核的乱序流水线可以补偿非最优的调度。
 
-The complete set of supported ARM64 CPU variants:
+支持的 ARM64 CPU 变体完整列表：
 
 ```go
 // build/soong/cc/config/arm64_device.go (condensed)
@@ -592,8 +481,7 @@ arm64CpuVariantCflags = map[string][]string{
 }
 ```
 
-The mapping from CPU variant to compile flags is resolved through a two-level
-lookup. First, the variant-to-variable map:
+CPU 变体到编译标志的映射通过两级查找完成。首先，变体到变量的映射：
 
 ```go
 // build/soong/cc/config/arm64_device.go
@@ -611,13 +499,11 @@ arm64CpuVariantCflagsVar = map[string]string{
 }
 ```
 
-Notice how the big cores (A72, A73, A75, A76) all map to their corresponding
-LITTLE core flags (A53 or A55).
+注意大核（A72、A73、A75、A76）如何全部映射到对应小核的标志（A53 或 A55）。
 
-### 59.2.5 Cortex-A53 Erratum Workarounds
+### 59.2.5 Cortex-A53 勘误规避
 
-The Cortex-A53, one of the most widely deployed ARM cores in history, has two
-notable hardware errata that AOSP works around at link time:
+Cortex-A53 是历史上部署最广泛的 ARM 内核之一，存在两个值得注意的硬件勘误，AOSP 在链接时进行规避：
 
 ```go
 // build/soong/cc/config/arm64_device.go
@@ -636,18 +522,11 @@ arm64CpuVariantLdflags = map[string]string{
 }
 ```
 
-**Erratum 843419** causes incorrect execution when certain sequences of ADRP
-instructions appear near page boundaries. The linker flag
-`--fix-cortex-a53-843419` tells LLD to detect these problematic patterns and
-insert veneer code to avoid them. Note that this fix is also applied to A72,
-A73, Kryo, and Exynos cores, because they may be paired with A53 LITTLE cores
-in big.LITTLE configurations.
+**勘误 843419**：当特定序列的 ADRP 指令出现在页面边界附近时，会导致错误执行。链接器标志 `--fix-cortex-a53-843419` 指示 LLD 检测这些有问题的模式并插入 veneer 代码来避免。注意，此修复也应用于 A72、A73、Kryo 和 Exynos 内核，因为它们可能以 big.LITTLE 配置与 A53 小核配对。
 
-### 59.2.6 ARM64 Toolchain Factory
+### 59.2.6 ARM64 工具链工厂
 
-The factory delegates flag assembly to a helper, `arm64ToolchainFlags`, which
-returns the toolchain Cflags and toolchain Ldflags as a pair. Splitting out the
-helper lets the LFI toolchain (section 59.9) reuse the exact same flag logic:
+该工厂将标志组装委托给辅助函数 `arm64ToolchainFlags`，该函数返回工具链 Cflags 和工具链 Ldflags 作为一对。将辅助函数拆分出来，使得 LFI 工具链（第 59.9 节）可以复用完全相同的标志逻辑：
 
 ```go
 // build/soong/cc/config/arm64_device.go
@@ -682,13 +561,9 @@ func arm64ToolchainFlags(arch android.Arch) (string, string) {
 }
 ```
 
-Note that the toolchain Ldflags now fold in both the per-CPU-variant linker
-flags (the Cortex-A53 erratum fix) and the per-feature linker flags (the BTI
-report flag for `branchprot`); they are carried on the toolchain's
-`toolchainLdflags` field and surfaced through `ToolchainLdflags()`, which
-returns a `FlagsWithDeps`.
+注意，工具链 Ldflags 现在同时包含每个 CPU 变体的链接器标志（Cortex-A53 勘误修复）和每个特性的链接器标志（`branchprot` 的 BTI 报告标志）；它们携带在工具链的 `toolchainLdflags` 字段中，并通过 `ToolchainLdflags()` 返回（该函数返回 `FlagsWithDeps`）。
 
-The flags are layered in this order:
+标志按以下顺序分层：
 
 ```mermaid
 graph TB
@@ -700,10 +575,9 @@ graph TB
     F --> G["Final clang invocation"]
 ```
 
-### 59.2.7 Page Size Configuration
+### 59.2.7 页面大小配置
 
-ARM64 supports multiple page sizes (4KB, 16KB, 64KB). The linker flags enforce
-the maximum page size for correct segment alignment:
+ARM64 支持多种页面大小（4KB、16KB、64KB）。链接器标志强制指定最大页面大小，以确保正确的段对齐：
 
 ```go
 // build/soong/cc/config/arm64_device.go
@@ -714,13 +588,9 @@ pctx.VariableFunc("Arm64Ldflags", func(ctx android.PackageVarContext) string {
 })
 ```
 
-`MaxPageSizeSupported()` is the alignment that the linker uses for ELF segment
-boundaries, and it is no longer a hardcoded 4096 on ARM64. As of Android 17 the
-build defaults it to 16384 for arm64 and x86_64 devices, so platform binaries
-are aligned to load correctly on a 16KB-page kernel. Section 59.10 traces that
-default and the bionic-side macro changes that go with it.
+`MaxPageSizeSupported()` 是链接器用于 ELF 段边界的对齐值，在 ARM64 上不再硬编码为 4096。自 Android 17 起，构建系统默认将其设置为 16384（适用于 arm64 和 x86_64 设备），从而使平台二进制文件对齐正确，能够在 16KB 页面内核上加载。第 59.10 节将追溯该默认值以及伴随的 bionic 层宏更改。
 
-The base linker flags also include segment separation for security:
+基础链接器标志还包括用于安全性的段分离：
 
 ```go
 // build/soong/cc/config/arm64_device.go
@@ -731,30 +601,19 @@ arm64Ldflags = []string{
 }
 ```
 
-These flags ensure that code segments, data segments, and read-only segments are
-placed in separate memory pages, preventing accidental (or malicious) execution
-of data or modification of code. The `separate-code` flag in particular is what
-makes execute-only memory (XOM) possible: keeping code out of any page that also
-holds readable data means an attacker who can read process memory cannot read
-the instruction stream back to build a code-reuse payload.
+这些标志确保代码段、数据段和只读段放置在不同的内存页面中，从而防止意外（或恶意）执行数据或修改代码。其中 `separate-code` 标志是实现仅执行内存（XOM）的关键：将代码与任何包含可读数据的页面分离，意味着能够读取进程内存的攻击者无法读取指令流以构建代码复用载荷。
+## 59.3 x86 与 x86_64
 
----
+x86 架构族在 AOSP 中扮演两个主要角色：作为 Chromebook 和嵌入式设备的「目标（target）」，以及作为 Android 模拟器的原生架构。模拟器历史上通过翻译运行 ARM 映像，但原生 x86/x86_64 映像在开发过程中能提供显著更好的性能。
 
-## 59.3 x86 and x86_64
+**源文件**：
 
-The x86 architecture family serves two main roles in AOSP: as the target for
-Chromebook and embedded devices, and as the native architecture for the Android
-Emulator. The emulator historically ran ARM images under translation, but native
-x86/x86_64 images provide dramatically better performance during development.
+- `build/soong/cc/config/x86_device.go`（193 行）
+- `build/soong/cc/config/x86_64_device.go`（200 行）
 
-**Source files**:
+### 59.3.1 x86 架构变体
 
-- `build/soong/cc/config/x86_device.go` (193 lines)
-- `build/soong/cc/config/x86_64_device.go` (200 lines)
-
-### 59.3.1 x86 Architecture Variants
-
-The x86 (32-bit) toolchain supports a wide range of Intel microarchitectures:
+x86（32位）工具链支持广泛的英特尔微架构：
 
 ```go
 // build/soong/cc/config/x86_device.go
@@ -786,7 +645,7 @@ x86ArchVariantCflags = map[string][]string{
 }
 ```
 
-The x86_64 toolchain has the same set of microarchitecture variants:
+x86_64 工具链拥有相同的微架构变体集合：
 
 ```go
 // build/soong/cc/config/x86_64_device.go
@@ -803,23 +662,13 @@ x86_64ArchVariantCflags = map[string][]string{
 }
 ```
 
-The default for x86 is `prescott` (Pentium 4 with SSE3), while x86_64 defaults
-to the baseline `x86-64` instruction set.
+x86 的默认值是 `prescott`（带有 SSE3 的 Pentium 4），而 x86_64 默认使用基线 `x86-64` 指令集。
 
-The `pantherlake` variant is new in Android 17. Panther Lake is Intel's
-mobile-class hybrid design that follows Lunar Lake and Arrow Lake, and adding it
-here lets Soong emit `-march=pantherlake` for boards that declare it as their
-`TARGET_ARCH_VARIANT`. ART recognizes the same variant string in its x86 and
-x86_64 instruction-set-feature tables (`x86_known_variants` in
-`art/runtime/arch/x86/instruction_set_features_x86.cc`), so the JIT and AOT
-compilers can key off `pantherlake` the same way the static toolchain does; see
-Chapter 18 for how ART consumes those feature sets.
+`pantherlake` 变体是 Android 17 中新增的。Panther Lake 是英特尔继 Lunar Lake 和 Arrow Lake 之后的移动级混合设计，在此处添加它可以让 Soong 为声明 `TARGET_ARCH_VARIANT` 为该值的板卡发出 `-march=pantherlake` 参数。ART 在其 x86 和 x86_64 指令集特性表（`art/runtime/arch/x86/instruction_set_features_x86.cc` 中的 `x86_known_variants`）中识别相同的变体字符串，因此 JIT 和 AOT 编译器可以像静态工具链一样利用 `pantherlake`；关于 ART 如何使用这些特性集，请参见第 18 章。
 
-### 59.3.2 SIMD Instruction Sets: SSE and AVX
+### 59.3.2 SIMD 指令集：SSE 和 AVX
 
-The x86 SIMD landscape is more fragmented than ARM's NEON -- instead of a
-single mandatory SIMD extension, x86 has a progression of optional extensions.
-Both the x86 and x86_64 toolchains define feature flags for these:
+x86 的 SIMD 格局比 ARM 的 NEON 更加碎片化——x86 没有单一的强制 SIMD 扩展，而是一系列可选的扩展。x86 和 x86_64 工具链都为这些扩展定义了特性标志：
 
 ```go
 // build/soong/cc/config/x86_64_device.go
@@ -842,16 +691,11 @@ x86_64ArchFeatureCflags = map[string][]string{
 }
 ```
 
-Note the commented-out AVX/AVX2/AVX512 entries. The comment explains the
-reasoning: AVX does not always provide a performance gain. In fact, on some
-Intel processors, AVX instructions cause the CPU to reduce its clock frequency
-("AVX frequency throttling"), which can actually hurt performance for code that
-mixes AVX and non-AVX instructions. Individual libraries can opt into AVX via
-their `Android.bp` files when they know it helps.
+注意被注释掉的 AVX/AVX2/AVX512 条目。注释解释了原因：AVX 并不总能带来性能提升。事实上，在某些英特尔处理器上，AVX 指令会导致 CPU 降低其时钟频率（"AVX 频率节流"），这对于混合使用 AVX 和非 AVX 指令的代码反而可能损害性能。个别库在确认 AVX 有帮助时，可以通过其 `Android.bp` 文件选择启用 AVX。
 
-### 59.3.3 x86-Specific Compiler Flags
+### 59.3.3 x86 专用的编译器标志
 
-The 32-bit x86 toolchain has several unique requirements:
+32 位 x86 工具链有几个独特的需求：
 
 ```go
 // build/soong/cc/config/x86_device.go
@@ -864,13 +708,9 @@ x86Cflags = []string{
 }
 ```
 
-The `-mstackrealign` flag addresses a subtle ABI issue. The i386 System V ABI
-only requires 4-byte stack alignment, but SSE instructions like `movaps` require
-16-byte alignment. When native code is called from JNI (through the Dalvik/ART
-runtime), the stack may not be 16-byte aligned, causing crashes.
-`-mstackrealign` inserts code at function entry to realign the stack.
+`-mstackrealign` 标志解决了一个微妙的 ABI 问题。i386 System V ABI 只要求 4 字节的栈对齐，但像 `movaps` 这样的 SSE 指令需要 16 字节对齐。当原生代码通过 JNI（经由 Dalvik/ART 运行时）被调用时，栈可能没有 16 字节对齐，从而导致崩溃。`-mstackrealign` 在函数入口处插入代码以重新对齐栈。
 
-The x86 toolchain also uses Yasm for assembly:
+x86 工具链还使用 Yasm 进行汇编：
 
 ```go
 // build/soong/cc/config/x86_device.go
@@ -882,9 +722,9 @@ pctx.StaticVariable("X86YasmFlags", "-f elf32 -m x86")
 pctx.StaticVariable("X86_64YasmFlags", "-f elf64 -m amd64")
 ```
 
-### 59.3.4 x86 Toolchain Structure
+### 59.3.4 x86 工具链结构
 
-Both x86 toolchains share the same pattern as ARM64:
+x86 和 x86_64 工具链都共享与 ARM64 相同的模式：
 
 ```go
 // build/soong/cc/config/x86_device.go
@@ -904,8 +744,7 @@ type toolchainX86_64 struct {
 }
 ```
 
-The key difference from ARM64 is the explicit `-m32`/`-m64` toolchain flags
-that control code generation model:
+与 ARM64 的关键区别在于显式的 `-m32`/`-m64` 工具链标志，它们控制代码生成模型：
 
 ```go
 // build/soong/cc/config/x86_device.go
@@ -919,15 +758,11 @@ pctx.StaticVariable("X86_64ToolchainCflags", "-m64")
 pctx.StaticVariable("X86_64ToolchainLdflags", "-m64")
 ```
 
-### 59.3.5 Native Bridge for ARM Compatibility
+### 59.3.5 用于 ARM 兼容性的原生桥接
 
-x86/x86_64 Android devices face a compatibility challenge: the vast majority of
-Android NDK apps are compiled for ARM. To run these apps, AOSP includes the
-Native Bridge infrastructure, which provides transparent binary translation.
+x86/x86_64 Android 设备面临一个兼容性挑战：绝大多数 Android NDK 应用是为 ARM 编译的。为了运行这些应用，AOSP 包含了原生桥接基础设施，它提供透明的二进制翻译。
 
-The Native Bridge mechanism is defined in
-`frameworks/libs/binary_translation/native_bridge/native_bridge.h`, which
-declares the `NativeBridgeCallbacks` interface:
+原生桥接机制定义在 `frameworks/libs/binary_translation/native_bridge/native_bridge.h` 中，该文件声明了 `NativeBridgeCallbacks` 接口：
 
 ```cpp
 // frameworks/libs/binary_translation/native_bridge/native_bridge.h
@@ -946,23 +781,15 @@ struct NativeBridgeCallbacks {
 };
 ```
 
-The Native Bridge works by intercepting library loads: when ART's class loader
-encounters a native library compiled for a foreign architecture, it delegates
-to the native bridge implementation, which translates the foreign code.
+原生桥接通过拦截库加载来工作：当 ART 的类加载器遇到为异种架构编译的原生库时，它会委托给原生桥接实现，由后者翻译异种代码。
 
-Three implementations exist:
+存在三种实现：
 
-- **Berberis** (open source, in `frameworks/libs/binary_translation/`) --
-  Google's reference implementation for translating RISC-V to x86_64
+- **Berberis**（开源的，位于 `frameworks/libs/binary_translation/`）—— Google 用于将 RISC-V 翻译为 x86_64 的参考实现
+- **Houdini**（专有的，来自英特尔）—— 将 ARM/ARM64 翻译为 x86/x86_64
+- **DigitalisX64**（开源的，<https://github.com/DigitalisX64>）—— 基于 Berberis 构建的社区实现，用于支持 ARM64 到 x86_64
 
-- **Houdini** (proprietary, from Intel) -- translates ARM/ARM64 to x86/x86_64
-
-- **DigitalisX64** (open source, <https://github.com/DigitalisX64>) --
-  community implementation built on Berberis to support ARM64 to x86_64
-
-The Emulator uses a different strategy: it runs the ARM system image under
-QEMU-based full system emulation with hardware-accelerated virtualization, so
-native bridge is not involved in the typical emulator workflow.
+模拟器使用不同的策略：它在基于 QEMU 的全系统模拟下运行 ARM 系统映像，并配合硬件加速虚拟化，因此在典型的模拟器工作流中不涉及原生桥接。
 
 ```mermaid
 graph TD
@@ -976,9 +803,9 @@ graph TD
     H --> I["Execute on host x86/x86_64 CPU"]
 ```
 
-### 59.3.6 The Emulator Target
+### 59.3.6 模拟器目标
 
-The default x86_64 generic device configuration targets the emulator:
+默认的 x86_64 通用设备配置以模拟器为目标：
 
 ```makefile
 # device/generic/x86_64/BoardConfig.mk
@@ -991,10 +818,7 @@ TARGET_2ND_ARCH := x86
 TARGET_2ND_ARCH_VARIANT := x86_64
 ```
 
-The `goldmont-without-sha-xsaves` variant deserves special mention: it targets
-Intel Goldmont (Apollo Lake) processors but disables SHA and XSAVES
-instructions. This exists because some Chromebooks and embedded devices use
-Goldmont-based processors that do not implement these optional extensions:
+`goldmont-without-sha-xsaves` 变体值得特别提及：它以英特尔 Goldmont（Apollo Lake）处理器为目标，但禁用了 SHA 和 XSAVES 指令。这是因为某些 Chromebook 和嵌入式设备使用了基于 Goldmont 的处理器，而这些处理器并未实现这些可选扩展：
 
 ```go
 "goldmont-without-sha-xsaves": []string{
@@ -1004,15 +828,11 @@ Goldmont-based processors that do not implement these optional extensions:
 },
 ```
 
-### 59.3.7 ARM 32-bit: The Legacy Secondary Architecture
+### 59.3.7 ARM 32位：遗留的第二架构
 
-ARM 32-bit support in AOSP exists primarily as the secondary architecture for
-ARM64 devices, allowing legacy 32-bit apps to run. The ARM toolchain is the
-most complex of all five architectures because it supports the widest range of
-CPU variants (from ancient Cortex-A7 to modern Cortex-A76 in 32-bit mode) and
-two instruction encodings (ARM and Thumb).
+AOSP 中的 ARM 32位支持主要作为 ARM64 设备的第二架构存在，允许遗留的 32位应用运行。ARM 工具链是所有五个架构中最复杂的，因为它支持最广泛的 CPU 变体（从古老的 Cortex-A7 到现代 Cortex-A76 的 32位模式）和两种指令编码（ARM 和 Thumb）。
 
-The ARM toolchain struct reflects its 32-bit nature:
+ARM 工具链结构反映了其 32位性质：
 
 ```go
 // build/soong/cc/config/arm_device.go
@@ -1024,7 +844,7 @@ type toolchainArm struct {
 }
 ```
 
-The ARM factory function assembles three levels of flags:
+ARM 工厂函数组装了三层标志：
 
 ```go
 // build/soong/cc/config/arm_device.go
@@ -1044,14 +864,11 @@ func armToolchainFactory(arch android.Arch) Toolchain {
 }
 ```
 
-**Layer 1** -- `ArmToolchainCflags`: The `-msoft-float` flag, which is universal
-for all ARM 32-bit Android targets.
+**层 1** —— `ArmToolchainCflags`：`-msoft-float` 标志，这对所有 ARM 32位 Android 目标都是通用的。
 
-**Layer 2** -- Arch variant: One of `armv7-a`, `armv7-a-neon`, `armv8-a`, or
-`armv8-2a`, determining the baseline ISA and FPU configuration.
+**层 2** —— 架构变体：`armv7-a`、`armv7-a-neon`、`armv8-a` 或 `armv8-2a` 之一，决定了基线 ISA 和 FPU 配置。
 
-**Layer 3** -- CPU variant: The specific core tuning, selected from a map that
-includes 18 different variants:
+**层 3** —— CPU 变体：具体的核心调优，从一个包含 18 种不同变体的映射中选择：
 
 ```go
 // build/soong/cc/config/arm_device.go
@@ -1077,7 +894,7 @@ armCpuVariantCflagsVar = map[string]string{
 }
 ```
 
-The Cortex-A8 erratum workaround is also specific to ARM 32-bit:
+Cortex-A8 勘误工作区也是 ARM 32位特有的：
 
 ```go
 // build/soong/cc/config/arm_device.go
@@ -1085,9 +902,7 @@ armFixCortexA8LdFlags   = []string{"-Wl,--fix-cortex-a8"}
 armNoFixCortexA8LdFlags = []string{"-Wl,--no-fix-cortex-a8"}
 ```
 
-The Cortex-A8 has a hardware bug that can cause incorrect execution in certain
-branch-to-branch sequences. This is separate from the Cortex-A53 errata
-handled in the ARM64 toolchain.
+Cortex-A8 存在一个硬件缺陷，可能导致在某些分支到分支的顺序中执行不正确。这与 ARM64 工具链中处理的 Cortex-A53 勘误是分开的。
 
 ```mermaid
 graph TD
@@ -1099,9 +914,9 @@ graph TD
     end
 ```
 
-### 59.3.8 ARM 32-bit Linker Configuration
+### 59.3.8 ARM 32位链接器配置
 
-The ARM 32-bit linker has its own specific flags:
+ARM 32位链接器有其自己的特定标志：
 
 ```go
 // build/soong/cc/config/arm_device.go
@@ -1111,30 +926,16 @@ armLdflags = []string{
 }
 ```
 
-The `-Wl,-m,armelf` flag tells the linker to use the ARM ELF format. The
-`-enable-shrink-wrap=false` flags disable an LLVM optimization that was causing
-incorrect code generation (tracked as bug b/322359235). The same workaround
-appears in the compiler and linker flags, showing how hardware errata and
-compiler bugs create a complex web of workarounds across the toolchain.
-
----
-
+`-Wl,-m,armelf` 标志告诉链接器使用 ARM ELF 格式。`-enable-shrink-wrap=false` 标志禁用了一个导致代码生成错误的 LLVM 优化（追踪为 bug b/322359235）。相同的解决方法出现在编译器和链接器标志中，显示了硬件勘误和编译器错误如何在工具链中产生复杂的解决方法网。
 ## 59.4 RISC-V 64
 
-RISC-V is the newest architecture supported by AOSP, first added in 2022. It
-is an open, royalty-free instruction set architecture that has generated
-significant industry interest. The AOSP RISC-V port is still maturing, as
-evidenced by the smaller configuration file and explicit workarounds for
-incomplete toolchain support.
+RISC-V 是 AOSP 支持的最新架构，于 2022 年首次加入。它是一种开放、免版税的指令集架构（Instruction Set Architecture, ISA），引起了行业的广泛关注。AOSP 的 RISC-V 移植仍在完善中，这从较小的配置文件和针对不完整工具链支持的显式解决方法中可见一斑。
 
-**Source file**: `build/soong/cc/config/riscv64_device.go`
+**源文件**：`build/soong/cc/config/riscv64_device.go`
 
-### 59.4.1 Base ISA and Extensions
+### 59.4.1 基础 ISA 与扩展
 
-The RISC-V configuration specifies a rich set of extensions. As of Android 17
-the baseline shares the same LP64 hardening flags as ARM64
-(`-Werror=implicit-function-declaration` and `-fstack-clash-protection`) and the
-ISA string has grown a vector bit-manipulation extension:
+RISC-V 配置指定了丰富的扩展集。从 Android 17 开始，基线使用了与 ARM64 相同的 LP64 加固标志（`-Werror=implicit-function-declaration` 和 `-fstack-clash-protection`），并且 ISA 字符串增加了向量位操作扩展：
 
 ```go
 // build/soong/cc/config/riscv64_device.go
@@ -1158,30 +959,24 @@ riscv64Cflags = []string{
 }
 ```
 
-The ISA string `-march=rv64gcv_zba_zbb_zbs_zvbb` decodes as follows:
+ISA 字符串 `-march=rv64gcv_zba_zbb_zbs_zvbb` 解码如下：
 
-| Component | Meaning |
-|---|---|
-| `rv64` | 64-bit base integer ISA (RV64I) |
-| `g` | "General" = `IMAFD` (Integer, Multiply, Atomic, Float, Double) |
-| `c` | Compressed instructions (16-bit encodings for common ops) |
-| `v` | Vector extension (RISC-V V 1.0) |
-| `zba` | Address generation instructions (sh1add, sh2add, sh3add) |
-| `zbb` | Basic bit manipulation (clz, ctz, cpop, rev8, etc.) |
-| `zbs` | Single-bit instructions (bset, bclr, binv, bext) |
-| `zvbb` | Vector basic bit manipulation (vector clz/ctz/popcount/rotate) |
+| 组件    | 含义                                                    |
+| ------- | ------------------------------------------------------- |
+| `rv64`  | 64位基础整数 ISA（RV64I）                               |
+| `g`     | "通用" = `IMAFD`（整数、乘法、原子、浮点、双精度浮点） |
+| `c`     | 压缩指令（常用操作的16位编码）                          |
+| `v`     | 向量扩展（RISC-V V 1.0）                               |
+| `zba`   | 地址生成指令（sh1add, sh2add, sh3add）                  |
+| `zbb`   | 基本位操作（clz, ctz, cpop, rev8 等）                  |
+| `zbs`   | 单比特指令（bset, bclr, binv, bext）                   |
+| `zvbb`  | 向量基本位操作（向量 clz/ctz/popcount/rotate）          |
 
-This is a notably modern baseline -- the Vector extension in particular enables
-SIMD-like operations analogous to ARM's NEON or Intel's SSE, but with a
-scalable design that does not hard-code the vector width. The `zvbb` extension
-added in Android 17 brings the same bit-manipulation primitives (count leading
-zeros, population count, rotate) to vector registers, which is useful for
-cryptographic and hashing kernels.
+这是一个相当现代的基线——尤其是向量扩展，它支持类似于 ARM 的 NEON 或 Intel 的 SSE 的 SIMD 类操作，但采用可扩展设计，不硬编码向量宽度。Android 17 新增的 `zvbb` 扩展将相同的位操作原语（前导零计数、种群计数、旋转）引入向量寄存器，这对加密和哈希内核很有用。
 
-### 59.4.2 QEMU and Berberis Workarounds
+### 59.4.2 QEMU 与 Berberis 临时解决方法
 
-The RISC-V configuration contains a revealing TODO comment about the state of
-the ecosystem:
+RISC-V 配置中包含一个揭示生态系统现状的 TODO 注释：
 
 ```go
 // TODO: remove when qemu V works (https://gitlab.com/qemu-project/qemu/-/issues/1976)
@@ -1190,16 +985,11 @@ the ecosystem:
 "-mno-implicit-float",
 ```
 
-This comment reveals the practical challenge of RISC-V development: QEMU's
-Vector extension support is incomplete, and the Berberis binary translator
-(which could translate RISC-V to x86_64 for development) is still maturing.
-The `-mno-implicit-float` flag prevents the compiler from automatically using
-floating-point or vector instructions for non-floating-point operations
-(like structure copies), which works around QEMU V bugs.
+此注释揭示了 RISC-V 开发的实际挑战：QEMU 的向量扩展支持不完整，而 Berberis 二进制翻译器（可用于将 RISC-V 翻译为 x86_64 以进行开发）仍在完善中。`-mno-implicit-float` 标志阻止编译器在非浮点运算（如结构体复制）中自动使用浮点或向量指令，从而绕过了 QEMU V 的错误。
 
-### 59.4.3 Minimal Variant Configuration
+### 59.4.3 最小变体配置
 
-Unlike ARM64 and x86, RISC-V has no CPU variant tuning:
+与 ARM64 和 x86 不同，RISC-V 没有 CPU 变体调优：
 
 ```go
 // build/soong/cc/config/riscv64_device.go
@@ -1207,8 +997,7 @@ riscv64ArchVariantCflags = map[string][]string{}
 riscv64CpuVariantCflags  = map[string][]string{}
 ```
 
-The variant maps are empty, and the factory function only accepts the default
-(empty string) variant:
+变体映射为空，工厂函数仅接受默认（空字符串）变体：
 
 ```go
 // build/soong/cc/config/riscv64_device.go
@@ -1222,13 +1011,11 @@ func riscv64ToolchainFactory(arch android.Arch) Toolchain {
 }
 ```
 
-This simplicity reflects the current state of the RISC-V Android ecosystem:
-there is only one target configuration, and the hardware landscape has not yet
-diversified to the point where micro-architecture-specific tuning is needed.
+这种简洁性反映了 RISC-V Android 生态系统的当前状态：只有一个目标配置，硬件格局尚未多样化到需要微架构特定调优的程度。
 
-### 59.4.4 RISC-V Linker Configuration
+### 59.4.4 RISC-V 链接器配置
 
-The RISC-V linker flags are straightforward:
+RISC-V 链接器标志很直接：
 
 ```go
 // build/soong/cc/config/riscv64_device.go
@@ -1240,17 +1027,11 @@ riscv64Ldflags = []string{
 }
 ```
 
-Note the hardcoded 4KB page size, unlike ARM64 and x86_64, which take their
-maximum page size from the configurable `MaxPageSizeSupported()` (16KB by
-default in Android 17; see section 59.10). RISC-V Android currently only
-supports 4KB pages.
+请注意，与 ARM64 和 x86_64 不同，这里硬编码了 4KB 页面大小，而后两者会从可配置的 `MaxPageSizeSupported()`（Android 17 中默认 16KB；参见 59.10 节）获取其最大页面大小。RISC-V Android 目前仅支持 4KB 页面。
 
-### 59.4.5 Berberis Binary Translation
+### 59.4.5 Berberis 二进制翻译
 
-The `frameworks/libs/binary_translation/` directory contains Berberis, Google's
-open-source binary translation framework. While primarily designed for
-translating guest architectures to x86_64 host systems, Berberis is
-strategically important for RISC-V development:
+`frameworks/libs/binary_translation/` 目录包含 Berberis，这是 Google 的开源二进制翻译框架。虽然主要设计用于将客户架构翻译为 x86_64 主机系统，但 Berberis 对 RISC-V 开发具有战略意义：
 
 ```
 frameworks/libs/binary_translation/
@@ -1268,15 +1049,11 @@ frameworks/libs/binary_translation/
     heavy_optimizer/  - Full optimization path
 ```
 
-The Berberis `enable_riscv64_to_x86_64.mk` file in the top directory reveals
-the primary translation direction: RISC-V 64 guest code running on an x86_64
-host. This allows developers to work with RISC-V Android images on x86_64
-workstations.
+顶层目录中的 Berberis `enable_riscv64_to_x86_64.mk` 文件揭示了主要的翻译方向：在 x86_64 主机上运行 RISC-V 64 客户代码。这使得开发者可以在 x86_64 工作站上处理 RISC-V Android 镜像。
 
-### 59.4.6 ART RISC-V Feature Detection
+### 59.4.6 ART RISC-V 特性检测
 
-The ART runtime has full RISC-V support with its own ISA feature tracking. The
-`Riscv64InstructionSetFeatures` class tracks extensions as a bitmap:
+ART 运行时（Android Runtime）具有完整的 RISC-V 支持，并拥有自己的 ISA 特性跟踪。`Riscv64InstructionSetFeatures` 类以位图形式跟踪扩展：
 
 ```cpp
 // art/runtime/arch/riscv64/instruction_set_features_riscv64.h
@@ -1292,12 +1069,9 @@ class Riscv64InstructionSetFeatures final : public InstructionSetFeatures {
   };
 ```
 
-ART's feature bitmap tracks six extensions (G, C, V, Zba, Zbb, Zbs). Note that
-even though the Soong toolchain now requests `zvbb` at compile time (section
-59.4.1), ART has no `zvbb` bit yet, so the JIT does not key off it; this is a
-small example of the build toolchain leading ART's runtime feature model.
+ART 的特性位图跟踪了六种扩展（G、C、V、Zba、Zbb、Zbs）。请注意，尽管 Soong 工具链现在在编译时要求了 `zvbb`（59.4.1 节），但 ART 尚未设置 `zvbb` 位，因此即时编译器（JIT）不依赖它；这是构建工具链领先于 ART 运行时特性模型的一个小例子。
 
-The feature methods allow ART's JIT compiler to query capabilities:
+特性方法允许 ART 的 JIT 编译器查询能力：
 
 ```cpp
 // art/runtime/arch/riscv64/instruction_set_features_riscv64.h
@@ -1308,8 +1082,7 @@ bool HasZbb() const { return (bits_ & kExtZbb) != 0; }
 bool HasZbs() const { return (bits_ & kExtZbs) != 0; }
 ```
 
-The `FromVariant()` implementation currently only recognizes the `"generic"`
-variant and uses the full basic feature set:
+`FromVariant()` 的实现目前仅识别 `"generic"` 变体，并使用完整的基本特性集：
 
 ```cpp
 // art/runtime/arch/riscv64/instruction_set_features_riscv64.cc
@@ -1331,8 +1104,7 @@ Riscv64FeaturesUniquePtr Riscv64InstructionSetFeatures::FromVariant(
 }
 ```
 
-Feature detection from C preprocessor defines is also implemented, allowing
-the build system to detect extensions at compile time:
+还实现了从 C 预处理宏进行的特性检测，允许构建系统在编译时检测扩展：
 
 ```cpp
 // art/runtime/arch/riscv64/instruction_set_features_riscv64.cc
@@ -1358,8 +1130,7 @@ Riscv64FeaturesUniquePtr Riscv64InstructionSetFeatures::FromCppDefines() {
 }
 ```
 
-Note that the `FromCpuInfo()` and `FromHwcap()` methods are not yet implemented
-for RISC-V:
+需要注意的是，RISC-V 的 `FromCpuInfo()` 和 `FromHwcap()` 方法尚未实现：
 
 ```cpp
 // art/runtime/arch/riscv64/instruction_set_features_riscv64.cc
@@ -1374,26 +1145,23 @@ Riscv64FeaturesUniquePtr Riscv64InstructionSetFeatures::FromHwcap() {
 }
 ```
 
-The `UNIMPLEMENTED(WARNING)` calls indicate that runtime hardware detection is
-not yet complete for RISC-V, which is another marker of the architecture's
-early-adoption status in AOSP.
+`UNIMPLEMENTED(WARNING)` 调用表明 RISC-V 的运行时硬件检测尚未完成，这是该架构在 AOSP 中处于早期采用状态的另一个标志。
 
-### 59.4.7 Comparing RISC-V and ARM64 Feature Tracking
+### 59.4.7 比较 RISC-V 和 ARM64 的特性跟踪
 
-The contrast between RISC-V and ARM64 feature tracking in ART reveals the
-maturity gap:
+ART 中 RISC-V 与 ARM64 特性跟踪的对比揭示了成熟度差距：
 
-| Aspect | ARM64 | RISC-V 64 |
-|---|---|---|
-| CPU variants | 15+ recognized | Only "generic" |
-| Feature flags | 7 (CRC, LSE, FP16, DotProd, SVE, errata) | 6 (G, C, V, Zba, Zbb, Zbs) |
-| FromHwcap() | Fully implemented | UNIMPLEMENTED |
-| FromCpuInfo() | Fully implemented | UNIMPLEMENTED |
-| Errata tracking | A53 835769, A53 843419 | None |
-| Runtime validation | Yes (Pixel 3a workaround) | No |
-| SVE support | Defined but disabled (`kArm64AllowSVE = false`) | N/A |
+| 方面               | ARM64                                     | RISC-V 64                        |
+| ------------------ | ----------------------------------------- | -------------------------------- |
+| CPU 变体           | 15+ 种已识别                             | 仅 "generic"                     |
+| 特性标志           | 7（CRC, LSE, FP16, DotProd, SVE, errata） | 6（G, C, V, Zba, Zbb, Zbs）     |
+| FromHwcap()        | 已完全实现                                | UNIMPLEMENTED                    |
+| FromCpuInfo()      | 已完全实现                                | UNIMPLEMENTED                    |
+| Errata 跟踪        | A53 835769, A53 843419                    | 无                               |
+| 运行时验证         | 是（Pixel 3a 解决方法）                  | 否                               |
+| SVE 支持           | 已定义但禁用（`kArm64AllowSVE = false`） | 不适用                           |
 
-The ARM64 feature header explicitly disables SVE:
+ARM64 特性头文件显式禁用了 SVE：
 
 ```cpp
 // art/runtime/arch/arm64/instruction_set_features_arm64.h
@@ -1401,14 +1169,11 @@ The ARM64 feature header explicitly disables SVE:
 static constexpr bool kArm64AllowSVE = false;
 ```
 
-This means that even though the Soong toolchain supports ARMv9 variants
-(which include SVE2), ART's JIT compiler does not yet generate SVE
-instructions. This is a pragmatic choice -- SVE support requires significant
-changes to the register allocator and instruction selector.
+这意味着即使 Soong 工具链支持 ARMv9 变体（包括 SVE2），ART 的 JIT 编译器也尚未生成 SVE 指令。这是一个务实的选择——支持 SVE 需要对寄存器分配器和指令选择器进行重大更改。
 
-### 59.4.8 ART ARM64 Feature Bitmap
+### 59.4.8 ART ARM64 特性位图
 
-ART stores ARM64 features as a compact bitmap for serialization:
+ART 将 ARM64 特性存储为紧凑的位图以便序列化：
 
 ```cpp
 // art/runtime/arch/arm64/instruction_set_features_arm64.h
@@ -1422,7 +1187,7 @@ enum {
 };
 ```
 
-And the private member variables track each feature:
+私有成员变量跟踪每个特性：
 
 ```cpp
 // art/runtime/arch/arm64/instruction_set_features_arm64.h
@@ -1435,14 +1200,11 @@ const bool has_dotprod_;  // optional in ARMv8.2, mandatory in ARMv8.4
 const bool has_sve_;      // optional in ARMv8.2.
 ```
 
-The JIT compiler uses these feature flags to select instruction patterns.
-For example, when `has_lse_` is true, atomic operations use the single-instruction
-`LDADD`, `SWPAL`, etc., instead of the multi-instruction LL/SC loop
-(`LDAXR` / `STLXR`). This can be 2-3x faster in high-contention scenarios.
+JIT 编译器使用这些特性标志来选择指令模式。例如，当 `has_lse_` 为真时，原子操作使用单指令 `LDADD`、`SWPAL` 等，而不是多指令的 LL/SC 循环（`LDAXR` / `STLXR`）。在高竞争场景下，速度可提升 2-3 倍。
 
-### 59.4.9 RISC-V Device Configuration
+### 59.4.9 RISC-V 设备配置
 
-The ART test device for RISC-V reveals the early-adoption nature of the port:
+ART 用于 RISC-V 的测试设备揭示了该移植的早期采用性质：
 
 ```makefile
 # device/generic/art/riscv64/BoardConfig.mk
@@ -1459,23 +1221,14 @@ TARGET_SUPPORTS_64_BIT_APPS := true
 ALLOW_MISSING_DEPENDENCIES := true
 ```
 
-The `ALLOW_MISSING_DEPENDENCIES := true` line is significant -- it allows the
-build to proceed even when some prebuilt modules do not have RISC-V binaries
-yet. This is a temporary measure while the RISC-V ecosystem catches up.
+`ALLOW_MISSING_DEPENDENCIES := true` 这一行意义重大——它允许构建继续进行，即使某些预构建模块尚没有 RISC-V 二进制文件。这是 RISC-V 生态系统追赶过程中的临时措施。
+## 59.5 多架构构建（Multi-Architecture Builds）
 
----
+现代 Android 设备通常同时支持多种架构（architecture）。一台 64 位 ARM 设备也能运行 32 位 ARM 代码，x86_64 设备也能运行 x86 代码。AOSP 的构建系统通过「多库（multilib）」机制处理这一需求，即为多种架构构建同一个模块。
 
-## 59.5 Multi-Architecture Builds
+### 59.5.1 主架构与次要架构（Primary and Secondary Architectures）
 
-Modern Android devices typically support multiple architectures simultaneously.
-A 64-bit ARM device also runs 32-bit ARM code. An x86_64 device also runs
-x86 code. AOSP's build system handles this through the "multilib" mechanism,
-which builds the same module for multiple architectures.
-
-### 59.5.1 Primary and Secondary Architectures
-
-Device configurations declare a primary architecture and an optional secondary
-architecture using `TARGET_ARCH` and `TARGET_2ND_ARCH`:
+设备配置通过 `TARGET_ARCH` 和 `TARGET_2ND_ARCH` 声明一个主架构（primary architecture）和一个可选的次要架构（secondary architecture）：
 
 ```makefile
 # device/generic/arm64/BoardConfig.mk
@@ -1491,7 +1244,7 @@ TARGET_2ND_CPU_ABI := armeabi-v7a
 TARGET_2ND_CPU_ABI2 := armeabi
 ```
 
-Similarly, for x86_64:
+同样地，对于 x86_64：
 
 ```makefile
 # device/generic/x86_64/BoardConfig.mk
@@ -1517,13 +1270,11 @@ graph LR
     end
 ```
 
-RISC-V currently has no secondary architecture -- it is 64-bit only. There is
-no 32-bit RISC-V Android port.
+RISC-V 目前没有次要架构——它仅支持 64 位。不存在 32 位的 RISC-V Android 移植版本。
 
-### 59.5.2 Zygote Configuration
+### 59.5.2 Zygote 配置
 
-The multilib choice directly affects how Zygote processes are started. AOSP
-includes several Zygote initialization scripts:
+多库选择直接影响 Zygote 进程的启动方式。AOSP 包含多个 Zygote 初始化脚本：
 
 ```makefile
 # build/make/target/product/core_64_bit.mk
@@ -1540,7 +1291,7 @@ TARGET_SUPPORTS_32_BIT_APPS := true
 TARGET_SUPPORTS_64_BIT_APPS := true
 ```
 
-For 64-bit-only devices:
+对于仅 64 位的设备：
 
 ```makefile
 # build/make/target/product/core_64_bit_only.mk
@@ -1555,10 +1306,9 @@ TARGET_SUPPORTS_64_BIT_APPS := true
 TARGET_SUPPORTS_OMX_SERVICE := false
 ```
 
-### 59.5.3 The compile_multilib Property
+### 59.5.3 compile_multilib 属性
 
-In `Android.bp` files, modules use the `compile_multilib` property to control
-which architectures they are built for:
+在 `Android.bp` 文件中，模块使用 `compile_multilib` 属性来控制为哪些架构进行构建：
 
 ```
 cc_library {
@@ -1568,8 +1318,7 @@ cc_library {
 }
 ```
 
-The valid values are decoded by `decodeMultilibTargets()` in
-`build/soong/android/arch.go`:
+有效值由 `build/soong/android/arch.go` 中的 `decodeMultilibTargets()` 函数解析：
 
 ```go
 // build/soong/android/arch.go
@@ -1609,20 +1358,19 @@ func decodeMultilibTargets(multilib string, targets []Target, prefer32 bool) ([]
 }
 ```
 
-| Value | Meaning |
+| 值 | 含义 |
 |---|---|
-| `"both"` | Build for both 32-bit and 64-bit |
-| `"first"` | Build only for the primary architecture |
-| `"32"` | Build only for 32-bit |
-| `"64"` | Build only for 64-bit |
-| `"prefer32"` | Build for 32-bit if available, else 64-bit |
-| `"first_prefer32"` | Like `first` but prefers 32-bit |
-| `"common"` | Architecture-independent (e.g., Java) |
+| `"both"` | 同时为 32 位和 64 位构建 |
+| `"first"` | 仅为主架构构建 |
+| `"32"` | 仅为 32 位构建 |
+| `"64"` | 仅为 64 位构建 |
+| `"prefer32"` | 若可用则构建 32 位，否则构建 64 位 |
+| `"first_prefer32"` | 类似于 `first`，但优先选择 32 位 |
+| `"common"` | 与架构无关（例如 Java） |
 
-### 59.5.4 Architecture-Specific Sources in Android.bp
+### 59.5.4 Android.bp 中与架构相关的源文件
 
-The `arch:` block in `Android.bp` files allows modules to include
-architecture-specific source files, compiler flags, or dependencies:
+`Android.bp` 文件中的 `arch:` 块允许模块包含与架构相关的源文件、编译器标志或依赖项：
 
 ```
 cc_library {
@@ -1650,7 +1398,7 @@ cc_library {
 }
 ```
 
-A real example from bionic shows this pattern at scale:
+来自 bionic 的一个实际示例展示了这种模式的规模化应用：
 
 ```
 // bionic/libc/Android.bp
@@ -1700,10 +1448,9 @@ arch: {
 },
 ```
 
-### 59.5.5 Output Directory Structure
+### 59.5.5 输出目录结构
 
-The multilib mechanism produces output in separate directories. The 32-bit
-secondary architecture outputs go to `obj_<arch>`:
+多库机制将输出放在不同的目录中。32 位次要架构的输出位于 `obj_<arch>`：
 
 ```
 out/target/product/generic_arm64/
@@ -1714,7 +1461,7 @@ out/target/product/generic_arm64/
         lib/          # 32-bit shared libraries
 ```
 
-This is configured in `build/make/core/envsetup.mk`:
+该配置位于 `build/make/core/envsetup.mk` 中：
 
 ```makefile
 # build/make/core/envsetup.mk
@@ -1725,19 +1472,13 @@ $(TARGET_2ND_ARCH_VAR_PREFIX)TARGET_OUT_SHARED_LIBRARIES := \
 ```
 
 ---
+## 59.6 编译器配置（Compiler Configuration）
 
-## 59.6 Compiler Configuration
+AOSP 中的编译器配置集中在 `build/soong/cc/config/global.go`（633 行）中，适用于所有架构。该文件定义了通用的编译标志、警告策略、调试设置和 Clang 工具链路径，这些构成了每个原生构建的基线。
 
-The compiler configuration in AOSP is centralized in
-`build/soong/cc/config/global.go` (633 lines) and applies to all architectures.
-This file defines the common compilation flags, warning policies, debug
-settings, and Clang toolchain paths that form the baseline for every native
-build.
+### 59.6.1 通用全局 CFLAGS（Common Global CFLAGS）
 
-### 59.6.1 Common Global CFLAGS
-
-The `commonGlobalCflags` array defines flags applied to every C/C++ compilation
-in AOSP:
+`commonGlobalCflags` 数组定义了应用于 AOSP 中每个 C/C++ 编译的标签：
 
 ```go
 // build/soong/cc/config/global.go
@@ -1781,35 +1522,23 @@ commonGlobalCflags = []string{
 }
 ```
 
-Several of these deserve explanation:
+其中几个值得解释：
 
-**`-O2`**: The default optimization level for all Android code. Not `-O3`,
-because `-O3` enables aggressive optimizations (like loop unrolling and function
-inlining) that can increase code size, which matters on mobile devices where
-instruction cache pressure affects battery life.
+**`-O2`**：所有 Android 代码的默认优化级别。不是 `-O3`，因为 `-O3` 启用了激进的优化（如循环展开和函数内联），这些优化会增加代码体积，而移动设备上指令缓存压力会影响电池续航。
 
-**`-DANDROID`**: Defines the `ANDROID` preprocessor macro, which is checked by
-thousands of `#ifdef ANDROID` blocks throughout AOSP and third-party code.
+**`-DANDROID`**：定义 `ANDROID` 预处理宏，AOSP 和第三方代码中成千上万的 `#ifdef ANDROID` 块会检查此宏。
 
-**`-DNDEBUG`**: Disables `assert()` in release builds. This is defined globally
-because even debug builds of the platform generally do not want assert failures
-in production code.
+**`-DNDEBUG`**：在发布版构建中禁用 `assert()`。全局定义是因为即使平台的调试版本通常也不希望在产品代码中出现断言失败。
 
-**`-fno-exceptions`**: Disables C++ exceptions globally. The Google C++ style
-guide forbids exceptions, and bionic's C++ support library (libc++) is built
-without exception support on Android.
+**`-fno-exceptions`**：全局禁用 C++ 异常。Google C++ 风格指南禁止异常，并且 bionic 的 C++ 支持库（libc++）是在 Android 上不支持异常的情况下构建的。
 
-**`-fno-strict-aliasing`**: Disables type-based alias analysis optimizations.
-While this could improve performance, the comment explains the trade-off:
-"The performance benefit of enabling them currently does not outweigh the risk
-of hard-to-reproduce bugs."
+**`-fno-strict-aliasing`**：禁用基于类型的别名分析优化。虽然这可能改善性能，但注释解释了权衡：「启用它们带来的性能提升目前无法抵消难以复现错误的风险。」
 
-**`-gz=zstd`**: Compresses debug information with Zstandard, significantly
-reducing build output size without losing debug capability.
+**`-gz=zstd`**：使用 Zstandard 压缩调试信息，显著减少构建输出大小而不损失调试能力。
 
-### 59.6.2 Device-Specific CFLAGS
+### 59.6.2 设备特定 CFLAGS（Device-Specific CFLAGS）
 
-Flags that apply only to device (not host) code:
+仅适用于设备（而非主机）代码的标志：
 
 ```go
 // build/soong/cc/config/global.go
@@ -1832,24 +1561,13 @@ deviceGlobalCflags = []string{
 }
 ```
 
-**`-ffunction-sections` / `-fdata-sections`**: Each function and data object
-gets its own ELF section, enabling the linker to discard unused functions and
-data via `--gc-sections`. This is critical for reducing binary size on mobile.
+**`-ffunction-sections` / `-fdata-sections`**：每个函数和数据对象都有自己的 ELF 节（section），使链接器能够通过 `--gc-sections` 丢弃未使用的函数和数据。这对减少移动设备上的二进制体积至关重要。
 
-**`-fstack-protector-strong`**: Inserts stack canaries in functions that have
-local arrays or take the address of a local variable. The "strong" variant
-protects more functions than `-fstack-protector` but fewer than
-`-fstack-protector-all`, balancing security with performance. The companion
-flag `-fstack-clash-protection` is not in this global list because Clang does
-not support it for 32-bit (ILP32) ARM; instead the LP64 architectures (ARM64,
-RISC-V 64) add it in their per-architecture base cflags, as shown in sections
-59.2 and 59.4.1.
+**`-fstack-protector-strong`**：在具有局部数组或取局部变量地址的函数中插入栈保护金丝雀（stack canaries）。“strong”变体保护的函数比 `-fstack-protector` 多，但比 `-fstack-protector-all` 少，在安全性和性能之间取得平衡。配套标志 `-fstack-clash-protection` 不在此全局列表中，因为 Clang 不支持 32 位（ILP32）ARM；相反，LP64 架构（ARM64、RISC-V 64）在其特定架构的基本 cflags 中添加了该标志，如第 59.2 和 59.4.1 节所示。
 
-**`-D_FORTIFY_SOURCE=3`**: The highest level of compile-time and runtime
-buffer overflow detection. Level 3 extends beyond the basic `memcpy` /
-`strcpy` checks of level 2 to cover more functions and usage patterns.
+**`-D_FORTIFY_SOURCE=3`**：最高级别的编译时和运行时缓冲区溢出检测。级别 3 在第 2 级基本的 `memcpy` / `strcpy` 检查基础上扩展到覆盖更多函数和使用模式。
 
-### 59.6.3 Device Linker Flags
+### 59.6.3 设备链接器标志（Device Linker Flags）
 
 ```go
 // build/soong/cc/config/global.go
@@ -1868,18 +1586,15 @@ deviceGlobalLdflags = slices.Concat([]string{
 }, commonGlobalLdflags)
 ```
 
-The security-relevant flags:
+与安全相关的标志：
 
-- **`-Wl,-z,noexecstack`**: Marks the stack as non-executable (NX bit).
-- **`-Wl,-z,relro`**: Read-only relocations -- makes GOT entries read-only
-  after relocation.
+- **`-Wl,-z,noexecstack`**：将栈标记为不可执行（NX 位）。
+- **`-Wl,-z,relro`**：只读重定位（Read-only relocations）——重定位后将全局偏移表（GOT）表项设为只读。
+- **`-Wl,-z,now`**：立即绑定（Immediate binding）——在加载时而非延迟地解析所有符号，消除了 GOT 表项可写的窗口期。
 
-- **`-Wl,-z,now`**: Immediate binding -- resolves all symbols at load time
-  rather than lazily, eliminating the window where GOT entries are writable.
+这些标志共同构成了针对攻击的纵深防御策略。
 
-Together, these flags form a defense-in-depth strategy against exploitation.
-
-The common linker flags shared between device and host:
+设备和主机共享的通用链接器标志：
 
 ```go
 // build/soong/cc/config/global.go
@@ -1890,17 +1605,13 @@ commonGlobalLdflags = []string{
 }
 ```
 
-**`-fuse-ld=lld`**: Use LLVM's LLD linker instead of GNU ld. LLD is
-significantly faster and is the only linker supported by AOSP.
+**`-fuse-ld=lld`**：使用 LLVM 的 LLD 链接器替代 GNU ld。LLD 显著更快，并且是 AOSP 唯一支持的链接器。
 
-**`-Wl,--icf=safe`**: Identical Code Folding -- merges functions with identical
-machine code to save space. The "safe" mode only folds functions whose address
-is never taken, avoiding subtle bugs.
+**`-Wl,--icf=safe`**：相同代码折叠（Identical Code Folding）——合并具有相同机器码的函数以节省空间。“safe”模式仅折叠其地址从未被取用的函数，避免微妙的错误。
 
-### 59.6.4 Non-Overridable Flags
+### 59.6.4 不可覆盖标志（Non-Overridable Flags）
 
-Some warnings are so important that modules cannot disable them even if they use
-`-Wno-error` or similar flags in their `Android.bp`:
+某些警告非常重要，即使模块在其 `Android.bp` 中使用 `-Wno-error` 或类似标志也无法禁用：
 
 ```go
 // build/soong/cc/config/global.go
@@ -1919,14 +1630,11 @@ noOverrideGlobalCflags = []string{
 }
 ```
 
-These are appended *after* the module's own cflags, so they cannot be
-overridden. The flags target critical safety issues: null dereference, dangling
-pointers, format string bugs, and buffer overflows.
+这些标志在*模块自身的 cflags 之后*追加，因此无法被覆盖。这些标志针对关键安全问题：空指针解引用、悬空指针、格式化字符串错误和缓冲区溢出。
 
-### 59.6.5 The Flag Layering Model
+### 59.6.5 标志分层模型（The Flag Layering Model）
 
-The complete set of flags applied to a compilation command is assembled in
-layers:
+应用于编译命令的完整标志集是按层组装的：
 
 ```mermaid
 graph TB
@@ -1952,9 +1660,9 @@ graph TB
     B --> C --> D --> E --> F --> G
 ```
 
-### 59.6.6 Clang Toolchain Version
+### 59.6.6 Clang 工具链版本（Clang Toolchain Version）
 
-Global.go also manages the Clang compiler version:
+Global.go 还管理着 Clang 编译器版本：
 
 ```go
 // build/soong/cc/config/global.go
@@ -1969,20 +1677,11 @@ ClangDefaultBase = "prebuilts/clang/host"
 ClangDefaultVersion = "clang-r584948"
 ```
 
-AOSP uses C23 (`gnu23`) for C code and C++20 (`gnu++20`) for C++ code.
-The `gnu` prefix means GNU extensions are enabled. The Clang version pinned for
-the trunk branch advanced to `clang-r584948` for Android 17 (the previous
-`ClangDefaultShortVersion` constant is gone; the version is read through getter
-functions that allow per-release overrides). The default still resolves through
-`prebuilts/clang/host` and can be overridden with the `LLVM_PREBUILTS_BASE` and
-related environment variables. The C++ standard version is itself now
-release-configurable: `CppDefaultStdVersion` is the fallback, and
-`ReleaseBuildCppStdVersion()` lets a release configuration bump the standard
-without editing this file.
+AOSP 对 C 代码使用 C23（`gnu23`），对 C++ 代码使用 C++20（`gnu++20`）。`gnu` 前缀表示启用 GNU 扩展。主干分支锁定的 Clang 版本已升级到 Android 17 的 `clang-r584948`（之前的 `ClangDefaultShortVersion` 常量已消失；版本通过允许按发布版本覆盖的 getter 函数读取）。默认值仍通过 `prebuilts/clang/host` 解析，并可通过 `LLVM_PREBUILTS_BASE` 及相关环境变量覆盖。C++ 标准版本本身现在可以通过发布版本配置：`CppDefaultStdVersion` 是回退值，而 `ReleaseBuildCppStdVersion()` 允许发布版本配置在不编辑此文件的情况下提升标准。
 
-### 59.6.7 Auto Variable Initialization
+### 59.6.7 自动变量初始化（Auto Variable Initialization）
 
-A notable security feature is automatic variable initialization:
+一个值得注意的安全特性是自动变量初始化：
 
 ```go
 // build/soong/cc/config/global.go
@@ -1998,14 +1697,11 @@ if ctx.Config().IsEnvTrue("AUTO_ZERO_INITIALIZE") {
 }
 ```
 
-By default, all stack variables are zero-initialized. This eliminates an
-entire class of uninitialized-variable bugs at a small runtime cost. The
-comment references bug b/131390872, which tracked the rollout of this feature.
+默认情况下，所有栈变量都初始化为零。这消除了一整类未初始化变量错误，代价是较小的运行时开销。注释引用了 bug b/131390872，该 bug 追踪了此功能的推广。
 
-### 59.6.8 Sanitizer Runtime Libraries
+### 59.6.8 消毒器运行时库（Sanitizer Runtime Libraries）
 
-The `toolchain.go` file defines helper functions for all the sanitizer runtime
-libraries:
+`toolchain.go` 文件为所有消毒器运行时库定义了辅助函数：
 
 ```go
 // build/soong/cc/config/toolchain.go
@@ -2029,15 +1725,11 @@ func LibFuzzerRuntimeLibrary() string {
 }
 ```
 
-These functions return library names like `libclang_rt.asan`, which are then
-resolved to architecture-specific binaries using the
-`LibclangRuntimeLibraryArch()` method from each toolchain (e.g., `"aarch64"` for
-ARM64, `"i686"` for x86).
+这些函数返回如 `libclang_rt.asan` 这样的库名称，然后使用每个工具链的 `LibclangRuntimeLibraryArch()` 方法（例如，ARM64 为 `"aarch64"`，x86 为 `"i686"`）解析为架构特定的二进制文件。
 
-### 59.6.9 External Code Flags
+### 59.6.9 外部代码标志（External Code Flags）
 
-Third-party code (anything under `external/`, most of `vendor/`, and most of
-`hardware/`) gets relaxed warning treatment:
+第三方代码（`external/` 下的所有内容、`vendor/` 的大部分以及 `hardware/` 的大部分）会得到宽松的警告处理：
 
 ```go
 // build/soong/cc/config/global.go
@@ -2057,7 +1749,7 @@ extraExternalCflags = []string{
 }
 ```
 
-And the non-overridable flags for external code are even more permissive:
+而外部代码的不可覆盖标志甚至更加宽松：
 
 ```go
 // build/soong/cc/config/global.go
@@ -2077,16 +1769,11 @@ noOverrideExternalGlobalCflags = []string{
 }
 ```
 
-The `-fcommon` flag (marked with bug b/151457797) is particularly notable.
-Modern C compilers default to `-fno-common`, which makes tentative definitions
-of global variables into strong symbols. Many legacy C libraries rely on the
-old behavior where tentative definitions are "common" symbols that can be
-merged across translation units. Without `-fcommon`, these libraries fail to
-link.
+`-fcommon` 标志（标记有 bug b/151457797）尤其值得注意。现代 C 编译器默认使用 `-fno-common`，这会使全局变量的试探性定义变成强符号。许多遗留 C 库依赖旧行为，其中试探性定义是可以跨编译单元合并的“公共”符号。如果没有 `-fcommon`，这些库将无法链接。
 
-### 59.6.10 Illegal Flags
+### 59.6.10 非法标志（Illegal Flags）
 
-AOSP bans certain compiler flags entirely:
+AOSP 完全禁止某些编译器标志：
 
 ```go
 // build/soong/cc/config/global.go
@@ -2100,14 +1787,11 @@ IllegalFlags = []string{
 }
 ```
 
-The `-w` flag suppresses all warnings, which would undermine the entire
-warning infrastructure. `-Wno-all` and `-Wno-everything` have the same
-effect. `-pedantic` flags are banned because they trigger thousands of
-warnings from legitimate GNU extension usage throughout AOSP.
+`-w` 标志会抑制所有警告，这将破坏整个警告基础设施。`-Wno-all` 和 `-Wno-everything` 具有相同效果。`-pedantic` 标志被禁止，因为它们会触发 AOSP 中大量合法 GNU 扩展使用产生的数千条警告。
 
-### 59.6.11 Language Standard Versions
+### 59.6.11 语言标准版本（Language Standard Versions）
 
-AOSP specifies modern language standards:
+AOSP 指定了现代语言标准：
 
 ```go
 // build/soong/cc/config/global.go
@@ -2117,20 +1801,13 @@ ExperimentalCStdVersion   = "gnu2y"
 ExperimentalCppStdVersion = "gnu++2b"
 ```
 
-- **C23** (`gnu23`): The latest C standard (ISO/IEC 9899:2024), with GNU
-  extensions. This enables features like `typeof`, `auto`, `constexpr`, and
-  improved `_Static_assert`.
+- **C23**（`gnu23`）：最新的 C 标准（ISO/IEC 9899:2024），带有 GNU 扩展。这启用了 `typeof`、`auto`、`constexpr` 和改进的 `_Static_assert` 等功能。
+- **C++20**（`gnu++20`）：启用了概念（concepts）、范围（ranges）、协程（coroutines）、模块（modules）、三路比较（three-way comparison）和许多其他主要的 C++ 特性。
+- “实验性”版本（`gnu2y`、`gnu++2b`）针对下一个标准修订版，用于选择使用前沿功能的模块。
 
-- **C++20** (`gnu++20`): Enables concepts, ranges, coroutines, modules,
-  three-way comparison, and many other major C++ features.
+### 59.6.12 Clang 未知标志过滤器（Clang Unknown Flags Filter）
 
-- The "experimental" versions (`gnu2y`, `gnu++2b`) target the next standard
-  revision and are used for modules that opt into bleeding-edge features.
-
-### 59.6.12 Clang Unknown Flags Filter
-
-The `clang.go` file maintains a list of GCC flags that Clang does not
-understand, which must be filtered out when processing legacy build files:
+`clang.go` 文件维护了一个 Clang 无法理解的 GCC 标志列表，在处理遗留构建文件时必须过滤掉这些标志：
 
 ```go
 // build/soong/cc/config/clang.go
@@ -2155,19 +1832,12 @@ var ClangUnknownCflags = sorted([]string{
 })
 ```
 
-This list is a historical artifact -- AOSP used to support GCC compilation, and
-many third-party projects still reference GCC-specific flags. The filter
-silently removes these rather than causing build failures.
+这个列表是一个历史遗留产物——AOSP 曾经支持 GCC 编译，许多第三方项目仍然引用 GCC 特定的标志。过滤器会静默移除这些标志，而不是导致构建失败。
+## 59.7 通用设备配置
 
----
+AOSP 在 `device/generic/` 下提供了通用设备配置，供参考、测试和模拟器使用。这些配置为每种支持的架构定义了最小可行设置。
 
-## 59.7 Generic Device Configurations
-
-AOSP provides generic device configurations under `device/generic/` for
-reference, testing, and emulator use. These configurations define the minimum
-viable settings for each supported architecture.
-
-### 59.7.1 Directory Structure
+### 59.7.1 目录结构
 
 ```
 device/generic/
@@ -2189,9 +1859,9 @@ device/generic/
     goldfish/         - Legacy emulator
 ```
 
-### 59.7.2 ARM64 Generic Device
+### 59.7.2 ARM64 通用设备
 
-The ARM64 generic device is the most common reference target:
+ARM64 通用设备是最常用的参考目标：
 
 ```makefile
 # device/generic/arm64/BoardConfig.mk
@@ -2207,13 +1877,12 @@ TARGET_2ND_CPU_ABI := armeabi-v7a
 TARGET_2ND_CPU_ABI2 := armeabi
 ```
 
-This configuration establishes a dual-architecture device:
+此配置建立了一个双架构设备：
 
-- **Primary**: ARM64 with the baseline ARMv8-A ISA
-- **Secondary**: 32-bit ARM with NEON, tuned for Cortex-A15
+- **主要**：ARM64，基于 baseline ARMv8-A ISA
+- **次要**：32位 ARM，带 NEON，针对 Cortex-A15 优化
 
-The product configuration inherits the 64-bit core and the common mini
-configuration:
+产品配置继承了 64 位核心和通用迷你配置：
 
 ```makefile
 # device/generic/arm64/mini_arm64.mk
@@ -2224,9 +1893,9 @@ PRODUCT_NAME := mini_arm64
 PRODUCT_DEVICE := arm64
 ```
 
-### 59.7.3 ARM 32-bit Generic Device
+### 59.7.3 ARM 32 位通用设备
 
-The 32-bit ARM device targets the ARMv7-A architecture with NEON:
+32 位 ARM 设备针对带 NEON 的 ARMv7-A 架构：
 
 ```makefile
 # device/generic/armv7-a-neon/BoardConfig.mk
@@ -2237,10 +1906,9 @@ TARGET_CPU_ABI := armeabi-v7a
 TARGET_CPU_ABI2 := armeabi
 ```
 
-This has no secondary architecture -- it is pure 32-bit. The `armeabi`
-secondary ABI provides compatibility with ancient pre-NEON ARM code (ARMv5TE).
+该设备没有次要架构——它是纯 32 位的。`armeabi` 次要 ABI 提供与古老的非 NEON ARM 代码（ARMv5TE）的兼容性。
 
-### 59.7.4 x86_64 Generic Device
+### 59.7.4 x86_64 通用设备
 
 ```makefile
 # device/generic/x86_64/BoardConfig.mk
@@ -2253,11 +1921,9 @@ TARGET_2ND_ARCH := x86
 TARGET_2ND_ARCH_VARIANT := x86_64
 ```
 
-### 59.7.5 ART Test Devices
+### 59.7.5 ART 测试设备
 
-The `device/generic/art/` directory contains specialized configurations for
-testing the ART runtime on different CPU variants. These are not real devices
-but rather build targets that exercise specific ISA features:
+`device/generic/art/` 目录包含用于在不同 CPU 变体上测试 ART 运行时的专用配置。这些不是真实设备，而是用于测试特定 ISA 特性的构建目标：
 
 ```makefile
 # device/generic/art/BoardConfigCommon.mk
@@ -2276,22 +1942,21 @@ TARGET_ARCH_VARIANT := armv8-a
 TARGET_SUPPORTS_64_BIT_APPS := true
 ```
 
-The ART test configurations also include vendor-specific variants:
+ART 测试配置还包括特定于供应商的变体：
 
-| Directory | Configuration | Purpose |
+| 目录 | 配置 | 用途 |
 |---|---|---|
-| `armv8/` | Generic ARMv8-A | Baseline ARM64 testing |
-| `armv8_cortex_a55/` | Cortex-A55 | LITTLE core testing |
-| `armv8_kryo385/` | Kryo 385 | Qualcomm core testing |
-| `arm_krait/` | Krait | Qualcomm 32-bit testing |
-| `arm_v7_v8/` | ARMv7/v8 | Cross-version testing |
-| `riscv64/` | RISC-V 64 | RISC-V ART testing |
-| `silvermont/` | Silvermont | Intel Atom testing |
+| `armv8/` | 通用 ARMv8-A | 基线 ARM64 测试 |
+| `armv8_cortex_a55/` | Cortex-A55 | LITTLE 核心测试 |
+| `armv8_kryo385/` | Kryo 385 | 高通核心测试 |
+| `arm_krait/` | Krait | 高通 32 位测试 |
+| `arm_v7_v8/` | ARMv7/v8 | 跨版本测试 |
+| `riscv64/` | RISC-V 64 | RISC-V ART 测试 |
+| `silvermont/` | Silvermont | 英特尔 Atom 测试 |
 
-### 59.7.6 Android Automotive (Car)
+### 59.7.6 Android 汽车（Car）
 
-The `device/generic/car/` directory demonstrates multi-architecture automotive
-targets:
+`device/generic/car/` 目录演示了多架构汽车目标：
 
 ```
 device/generic/car/
@@ -2308,22 +1973,18 @@ device/generic/car/
 
 ### 59.7.7 Trusty TEE
 
-The Trusty Trusted Execution Environment provides a secure world that runs
-alongside Android:
+Trusty 可信执行环境提供了一个与 Android 并行的安全世界：
 
 ```makefile
 # device/generic/trusty/qemu_trusty_arm64.mk
 # (Trusty configuration for ARM64 QEMU)
 ```
 
-Trusty runs as a separate OS in ARM TrustZone (or equivalent secure monitor
-mode), and its build system must produce code for the secure world that is
-compatible with the normal world's architecture.
+Trusty 作为一个独立的操作系统运行在 ARM TrustZone（或等效的安全监控模式）中，其构建系统必须生成与普通世界架构兼容的安全世界代码。
 
-### 59.7.8 The AOSP Product Build
+### 59.7.8 AOSP 产品构建
 
-The full AOSP product combines a generic device with system, vendor, and
-product image configurations:
+完整的 AOSP 产品将一个通用设备与系统、供应商和产品镜像配置相结合：
 
 ```makefile
 # build/make/target/product/aosp_arm64.mk
@@ -2338,25 +1999,16 @@ PRODUCT_MODEL := AOSP on ARM64
 PRODUCT_NO_BIONIC_PAGE_SIZE_MACRO := true
 ```
 
-The `PRODUCT_NO_BIONIC_PAGE_SIZE_MACRO := true` flag prevents bionic from
-exposing a fixed `PAGE_SIZE` macro, so code must read the page size at runtime
-instead of assuming 4096 at compile time. This matters because Android 17
-defaults the ARM64 and x86_64 ELF segment alignment to 16KB (section 59.10), and
-a binary that hardcoded `PAGE_SIZE == 4096` would misbehave on a 16KB-page
-kernel. Larger pages reduce TLB pressure and page-fault overhead at the cost of
-some memory fragmentation.
+`PRODUCT_NO_BIONIC_PAGE_SIZE_MACRO := true` 标志阻止 bionic 暴露固定的 `PAGE_SIZE` 宏，因此代码必须在运行时读取页面大小，而不是在编译时假设为 4096。这一点很重要，因为 Android 17 将 ARM64 和 x86_64 ELF 段对齐默认设置为 16KB（第 59.10 节），而硬编码 `PAGE_SIZE == 4096` 的二进制文件在 16KB 页面的内核上会出问题。更大的页面会减少 TLB 压力和缺页开销，但代价是增加一些内存碎片。
 
 ---
+## 59.8 架构特定代码模式
 
-## 59.8 Architecture-Specific Code Patterns
+在整个 AOSP 中，多个主要组件包含针对每个支持架构手工优化的汇编代码。本节研究在 bionic、ART 和其他性能关键子系统中使用的模式。
 
-Across AOSP, several major components contain hand-tuned assembly code for each
-supported architecture. This section examines the patterns used in bionic, ART,
-and other performance-critical subsystems.
+### 59.8.1 Bionic：架构目录
 
-### 59.8.1 Bionic: Architecture Directories
-
-Bionic organizes architecture-specific code in `arch-<arch>/` subdirectories:
+Bionic 在 `arch-<arch>/` 子目录中组织架构特定代码：
 
 ```
 bionic/libc/
@@ -2385,12 +2037,9 @@ bionic/libc/
         string/       - RISC-V string functions (SiFive contributed)
 ```
 
-### 59.8.2 Bionic: The ifunc Dispatch Pattern (ARM64)
+### 59.8.2 Bionic：ifunc 调度模式（ARM64）
 
-ARM64 bionic uses the GNU indirect function (ifunc) mechanism to select the
-best implementation of common functions at runtime. The ifunc resolver runs
-during dynamic linking and chooses an implementation based on hardware
-capabilities:
+ARM64 bionic 使用 GNU 间接函数（ifunc）机制在运行时选择通用函数的最佳实现。ifunc 解析器在动态链接期间运行，并根据硬件能力选择实现：
 
 ```cpp
 // bionic/libc/arch-arm64/ifuncs.cpp
@@ -2405,7 +2054,7 @@ static inline bool __bionic_is_oryon(unsigned long hwcap) {
 }
 ```
 
-The `memcpy` ifunc resolver demonstrates the multi-level dispatch:
+`memcpy` ifunc 解析器展示了多级调度：
 
 ```cpp
 // bionic/libc/arch-arm64/ifuncs.cpp
@@ -2422,14 +2071,12 @@ DEFINE_IFUNC_FOR(memcpy) {
 }
 ```
 
-The priority order is:
+优先级顺序为：
 
-1. **MOPS** (Memory Copy and Memory Set instructions, ARMv8.8-A) -- hardware
-   `memcpy` instructions
-
-2. **Oryon** -- Qualcomm's custom core with non-temporal store optimizations
-3. **ASIMD** (Advanced SIMD, a.k.a. NEON) -- vectorized copy
-4. **Fallback** -- scalar implementation
+1. **MOPS**（内存复制和内存设置指令，ARMv8.8-A）—— 硬件 `memcpy` 指令
+2. **Oryon** —— 高通定制核心，具有非临时存储优化
+3. **ASIMD**（高级 SIMD，即 NEON）—— 向量化复制
+4. **回退** —— 标量实现
 
 ```mermaid
 graph TD
@@ -2442,9 +2089,7 @@ graph TD
     F -->|No| H["__memcpy_aarch64<br/>(Scalar fallback)"]
 ```
 
-The same pattern applies to `memmove`, `memset`, `strlen`, `strchr`, and other
-hot string functions. MTE-aware variants are selected when `HWCAP2_MTE` is
-present:
+同样的模式适用于 `memmove`、`memset`、`strlen`、`strchr` 和其他热路径字符串函数。当存在 `HWCAP2_MTE` 时，会选择 MTE 感知变体：
 
 ```cpp
 // bionic/libc/arch-arm64/ifuncs.cpp
@@ -2470,12 +2115,9 @@ DEFINE_IFUNC_FOR(strchr) {
 }
 ```
 
-### 59.8.3 Bionic: ARM 32-bit CPU-Variant String Functions
+### 59.8.3 Bionic：ARM 32 位 CPU 变体字符串函数
 
-ARM 32-bit bionic takes a different approach: instead of runtime ifunc dispatch,
-it compiles multiple CPU-variant-specific implementations and selects at build
-time based on the device's `TARGET_CPU_VARIANT`. The source tree contains
-separate directories for each CPU variant:
+ARM 32 位 bionic 采用不同的方法：不是运行时 ifunc 调度，而是编译多个特定 CPU 变体的实现，并在构建时根据设备的 `TARGET_CPU_VARIANT` 进行选择。源码树包含每个 CPU 变体的独立目录：
 
 ```
 arch-arm/cortex-a7/string/memcpy.S    - Tuned for A7's in-order pipeline
@@ -2487,14 +2129,11 @@ arch-arm/krait/string/memcpy.S        - Tuned for Qualcomm Krait
 arch-arm/kryo/string/memcpy.S         - Tuned for Qualcomm Kryo
 ```
 
-Each `memcpy.S` contains different hand-written assembly that exploits the
-target core's pipeline characteristics -- prefetch distances, store buffer
-depths, cache line sizes, and NEON instruction scheduling.
+每个 `memcpy.S` 包含不同的手写汇编代码，利用目标核心的流水线特性——预取距离、存储缓冲区深度、缓存行大小和 NEON 指令调度。
 
-### 59.8.4 Bionic: RISC-V String Functions with Vector Extension
+### 59.8.4 Bionic：带向量扩展的 RISC-V 字符串函数
 
-The RISC-V string implementations in bionic were contributed by SiFive and use
-the RISC-V Vector extension:
+bionic 中的 RISC-V 字符串实现由 SiFive 贡献，并使用 RISC-V 向量扩展：
 
 ```
 bionic/libc/arch-riscv64/string/
@@ -2503,25 +2142,21 @@ bionic/libc/arch-riscv64/string/
     strlen.S    strncat.S   strncmp.S   strncpy.S    strnlen.S
 ```
 
-The copyright headers in these files attribute them to both "The Android Open
-Source Project" and "SiFive, Inc." -- SiFive is a leading RISC-V chip designer
-that contributed these optimized implementations.
+这些文件的版权头将它们归属于「The Android Open Source Project」和「SiFive, Inc.」。SiFive 是一家领先的 RISC-V 芯片设计公司，贡献了这些优化实现。
 
-### 59.8.5 Bionic: Low-Level Architecture Functions
+### 59.8.5 Bionic：底层架构函数
 
-Every architecture must implement a set of core low-level functions in assembly.
-These cannot be written in C because they manipulate the stack, registers, or
-execution context in ways that C cannot express:
+每个架构都必须用汇编实现一组核心底层函数。这些函数无法用 C 编写，因为它们以 C 无法表达的方式操作堆栈、寄存器或执行上下文：
 
-| Function | Purpose | Why Assembly? |
+| 函数 | 用途 | 为什么用汇编？ |
 |---|---|---|
-| `__bionic_clone.S` | `clone()` syscall wrapper | Must set up child stack and call entry point |
-| `_exit_with_stack_teardown.S` | Thread exit | Must deallocate own stack while running |
-| `setjmp.S` / `longjmp.S` | Non-local jumps | Must save/restore all callee-saved registers |
-| `syscall.S` | Raw syscall interface | Must move args to syscall registers |
-| `vfork.S` | `vfork()` implementation | Must not clobber parent's stack frame |
+| `__bionic_clone.S` | `clone()` 系统调用包装器 | 必须设置子堆栈并调用入口点 |
+| `_exit_with_stack_teardown.S` | 线程退出 | 必须在运行时释放自己的堆栈 |
+| `setjmp.S` / `longjmp.S` | 非局部跳转 | 必须保存/恢复所有被调用者保存的寄存器 |
+| `syscall.S` | 原始系统调用接口 | 必须将参数移动到系统调用寄存器 |
+| `vfork.S` | `vfork()` 实现 | 不能破坏父堆栈帧 |
 
-The ARM64 `setjmp.S` shows the register-level detail required:
+ARM64 的 `setjmp.S` 展示了所需的寄存器级细节：
 
 ```asm
 // bionic/libc/arch-arm64/bionic/setjmp.S
@@ -2543,15 +2178,12 @@ The ARM64 `setjmp.S` shows the register-level detail required:
 // 25     reserved        reserved entries (room to grow)
 ```
 
-### 59.8.6 Bionic: MTE Integration
+### 59.8.6 Bionic：MTE 集成
 
-ARM64 bionic includes ELF notes that control MTE behavior. Two variants exist:
+ARM64 bionic 包含控制 MTE 行为的 ELF 注释。存在两个变体：
 
-- `note_memtag_heap_async.S` -- Requests asynchronous MTE checking (lower
-  overhead, delayed error reporting)
-
-- `note_memtag_heap_sync.S` -- Requests synchronous MTE checking (higher
-  overhead, immediate error reporting)
+- `note_memtag_heap_async.S` —— 请求异步 MTE 检查（较低开销，延迟错误报告）
+- `note_memtag_heap_sync.S` —— 请求同步 MTE 检查（较高开销，立即错误报告）
 
 ```asm
 // bionic/libc/arch-arm64/bionic/note_memtag_heap_async.S
@@ -2569,15 +2201,11 @@ ARM64 bionic includes ELF notes that control MTE behavior. Two variants exist:
 3:
 ```
 
-These notes are linked into binaries that opt into MTE. The dynamic linker
-reads them and configures the process's memory tagging mode before the main
-program runs.
+这些注释被链接到选择 MTE 的二进制文件中。动态链接器读取它们并在主程序运行前配置进程的内存标记模式。
 
-### 59.8.7 ART Runtime: Architecture-Specific Entrypoints
+### 59.8.7 ART 运行时：架构特定入口点
 
-The Android Runtime (ART) contains extensive architecture-specific code for JIT
-compilation, garbage collection, and JNI transitions. Each architecture has a
-complete set of entrypoint files:
+Android 运行时（ART）包含大量架构特定代码，用于 JIT 编译、垃圾回收和 JNI 转换。每个架构都有一套完整的入口点文件：
 
 ```
 art/runtime/arch/arm64/
@@ -2594,7 +2222,7 @@ art/runtime/arch/arm64/
     thread_arm64.cc                  - Thread-local storage access
 ```
 
-The same structure is replicated for every architecture:
+每个架构都复制了相同的结构：
 
 ```
 art/runtime/arch/
@@ -2605,10 +2233,9 @@ art/runtime/arch/
     riscv64/ - RISC-V 64 entrypoints
 ```
 
-### 59.8.8 ART: Instruction Set Feature Detection
+### 59.8.8 ART：指令集特性检测
 
-ART's `instruction_set_features.cc` dispatches feature detection to
-architecture-specific implementations:
+ART 的 `instruction_set_features.cc` 将特性检测分派给架构特定实现：
 
 ```cpp
 // art/runtime/arch/instruction_set_features.cc
@@ -2631,8 +2258,7 @@ std::unique_ptr<const InstructionSetFeatures> InstructionSetFeatures::FromVarian
 }
 ```
 
-The ARM64 feature detection (`instruction_set_features_arm64.cc`) is
-particularly detailed, tracking specific CPU errata and optional ISA extensions:
+ARM64 特性检测 (`instruction_set_features_arm64.cc`) 特别详细，跟踪特定的 CPU 勘误和可选的 ISA 扩展：
 
 ```cpp
 // art/runtime/arch/arm64/instruction_set_features_arm64.cc
@@ -2659,13 +2285,9 @@ static const char* arm64_variants_with_dotprod[] = {
 };
 ```
 
-These feature lists are used by the ART JIT compiler to decide which
-instructions to emit. For example, if `has_lse` is true, the JIT can emit LSE
-(Large System Extensions) atomic instructions instead of the slower LL/SC
-(Load-Linked/Store-Conditional) loop sequences.
+这些特性列表被 ART JIT 编译器用于决定发出哪些指令。例如，如果 `has_lse` 为 true，JIT 可以发出 LSE（大型系统扩展）原子指令，而不是更慢的 LL/SC（加载链接/条件存储）循环序列。
 
-ART also validates the compile-time feature assumptions against runtime
-hardware capabilities using `FromVariantAndHwcap()`:
+ART 还使用 `FromVariantAndHwcap()` 根据运行时硬件能力验证编译时特性假设：
 
 ```cpp
 // art/runtime/arch/instruction_set_features.cc (line 55-80)
@@ -2690,16 +2312,11 @@ std::unique_ptr<const InstructionSetFeatures> InstructionSetFeatures::FromVarian
 }
 ```
 
-The comment about Pixel 3a is instructive -- it shows that even Google's own
-devices can have incorrect `TARGET_CPU_VARIANT` settings, making runtime
-validation essential.
+关于 Pixel 3a 的注释很有启发性——它表明即使是 Google 自己的设备也可能有错误的 `TARGET_CPU_VARIANT` 设置，因此运行时验证至关重要。
 
-### 59.8.9 ART: Quick Entrypoints
+### 59.8.9 ART：快速入口点
 
-The `quick_entrypoints_arm64.S` file contains the assembly routines that bridge
-managed (Java/Kotlin) code with the ART runtime. These are some of the most
-performance-critical code in Android. The file begins with callee-save frame
-setup macros:
+`quick_entrypoints_arm64.S` 文件包含桥接托管代码（Java/Kotlin）与 ART 运行时的汇编例程。这些是 Android 中一些性能最关键的代码。文件以被调用者保存帧设置宏开始：
 
 ```asm
 // art/runtime/arch/arm64/quick_entrypoints_arm64.S (line 45-60)
@@ -2714,16 +2331,11 @@ setup macros:
 .endm
 ```
 
-These macros manage the transition between managed code (which uses ART's
-calling convention) and native code (which uses the platform ABI). The
-`THREAD_TOP_QUICK_FRAME_OFFSET` references the thread-local storage where ART
-tracks the current managed stack frame -- essential for garbage collection, stack
-walking, and exception handling.
+这些宏管理托管代码（使用 ART 调用约定）与原生代码（使用平台 ABI）之间的转换。`THREAD_TOP_QUICK_FRAME_OFFSET` 引用了 ART 跟踪当前托管栈帧的线程局部存储——这对于垃圾回收、栈遍历和异常处理至关重要。
 
-### 59.8.10 ART: Multiple Feature Detection Strategies
+### 59.8.10 ART：多种特性检测策略
 
-ART implements six different strategies for detecting CPU features, reflecting
-the reality that no single detection method is reliable across all devices:
+ART 实现了六种不同的 CPU 特性检测策略，反映了没有单一检测方法在所有设备上都可靠的现实：
 
 ```cpp
 // art/runtime/arch/arm64/instruction_set_features_arm64.h (line 35-55)
@@ -2752,15 +2364,11 @@ static Arm64FeaturesUniquePtr FromCpuFeatures();
 Arm64FeaturesUniquePtr IntersectWithHwcap() const;
 ```
 
-The preferred approach on ARM64 is `FromVariantAndHwcap()`, which first creates
-features from the build-time variant string, then validates them against
-runtime hardware capabilities. This two-step process catches cases like the
-Pixel 3a, where the device incorrectly reports its CPU variant.
+在 ARM64 上首选的方法是 `FromVariantAndHwcap()`，它首先从构建时变体字符串创建特性，然后根据运行时硬件能力进行验证。这个两步过程捕捉到像 Pixel 3a 这样设备错误报告其 CPU 变体的案例。
 
-For RISC-V, only `FromVariant()` and `FromCppDefines()` are currently
-functional -- the hardware detection paths remain as stubs.
+对于 RISC-V，目前只有 `FromVariant()` 和 `FromCppDefines()` 可用——硬件检测路径仍为桩代码。
 
-### 59.8.11 Architecture-Specific Build Patterns Summary
+### 59.8.11 架构特定构建模式总结
 
 ```mermaid
 graph TB
@@ -2801,28 +2409,17 @@ graph TB
     G --> H["Selected function pointer<br/>in .got"]
 ```
 
-The three-level optimization strategy:
+三级优化策略：
 
-1. **Architecture selection** (build time): The `arch:` block in `Android.bp`
-   selects completely different source files per architecture. This is for code
-   that is fundamentally different between architectures (syscall wrappers,
-   setjmp, thread creation).
+1. **架构选择**（构建时）：`Android.bp` 中的 `arch:` 块为每个架构选择完全不同的源文件。这适用于架构之间根本不同的代码（系统调用包装器、setjmp、线程创建）。
 
-2. **CPU variant selection** (build time): For ARM 32-bit, separate hand-tuned
-   implementations exist for each major CPU variant. The build system compiles
-   all of them into the same binary, with the appropriate one selected by the
-   ifunc mechanism or by the linker based on device configuration.
+2. **CPU 变体选择**（构建时）：对于 ARM 32 位，每个主要 CPU 变体都有独立的手工调整实现。构建系统将它们全部编译到同一个二进制文件中，通过 ifunc 机制或根据设备配置由链接器选择适当的实现。
 
-3. **Runtime hardware detection** (load time): ARM64's ifunc resolvers check
-   `hwcap` bits at library load time to select the best implementation for the
-   actual hardware. This handles cases where the exact CPU model was not known
-   at build time, or where a single binary must run on multiple hardware
-   generations.
+3. **运行时硬件检测**（加载时）：ARM64 的 ifunc 解析器在库加载时检查 `hwcap` 位，为实际硬件选择最佳实现。这处理了构建时未知确切 CPU 模型的情况，或者单个二进制文件必须在多个硬件代际上运行的情况。
 
-### 59.8.12 The ARM 32-bit Instruction Set: ARM vs. Thumb
+### 59.8.12 ARM 32 位指令集：ARM 与 Thumb
 
-ARM 32-bit has a unique feature among AOSP architectures: two instruction
-encodings. The ARM toolchain supports switching between them:
+ARM 32 位在 AOSP 架构中有一个独特特性：两种指令编码。ARM 工具链支持在它们之间切换：
 
 ```go
 // build/soong/cc/config/arm_device.go
@@ -2834,7 +2431,7 @@ armThumbCflags = []string{
 }
 ```
 
-The toolchain's `InstructionSetFlags()` method selects between them:
+工具链的 `InstructionSetFlags()` 方法在两者之间选择：
 
 ```go
 // build/soong/cc/config/arm_device.go
@@ -2850,20 +2447,13 @@ func (t *toolchainArm) InstructionSetFlags(isa string) (string, error) {
 }
 ```
 
-**Thumb mode** (the default) uses 16-bit instruction encoding with `-Os`
-(optimize for size). This reduces code size significantly -- critical for the
-32-bit secondary architecture that exists primarily for compatibility.
+**Thumb 模式**（默认）使用 16 位指令编码和 `-Os`（优化大小）。这显著减少了代码大小——对于主要作为兼容性存在的 32 位辅助架构至关重要。
 
-**ARM mode** uses 32-bit instruction encoding. Modules can opt into ARM mode via
-the `instruction_set: "arm"` property in their `Android.bp` when they need the
-full 32-bit instruction set (e.g., for hand-tuned assembly that uses
-instructions not available in Thumb).
+**ARM 模式**使用 32 位指令编码。当模块需要完整的 32 位指令集（例如，使用 Thumb 中不可用的指令的手工调整汇编）时，可以通过在 `Android.bp` 中设置 `instruction_set: "arm"` 属性选择 ARM 模式。
 
-### 59.8.13 The ARM 32-bit Soft Float and NEON
+### 59.8.13 ARM 32 位软浮点和 NEON
 
-ARM 32-bit Android uses soft-float ABI (`-mfloat-abi=softfp`), meaning
-floating-point values are passed in integer registers at function call
-boundaries, even though the hardware FPU is used for computation:
+ARM 32 位 Android 使用软浮点 ABI（`-mfloat-abi=softfp`），这意味着浮点值在函数调用边界通过整数寄存器传递，尽管硬件 FPU 用于计算：
 
 ```go
 // build/soong/cc/config/arm_device.go
@@ -2891,19 +2481,17 @@ armArchVariantCflags = map[string][]string{
 }
 ```
 
-The `-mfpu=` flag specifies the FPU type:
+`-mfpu=` 标志指定 FPU 类型：
 
-- `vfpv3-d16`: Basic VFP with 16 double-precision registers (no NEON)
-- `neon`: Full NEON SIMD unit
-- `neon-fp-armv8`: NEON with ARMv8 floating-point extensions
+- `vfpv3-d16`：基本 VFP，带 16 个双精度寄存器（无 NEON）
+- `neon`：完整 NEON SIMD 单元
+- `neon-fp-armv8`：带 ARMv8 浮点扩展的 NEON
 
-The `armv7-a-neon` variant is the most commonly used for modern 32-bit devices,
-as it enables NEON SIMD optimizations.
+`armv7-a-neon` 变体是现代 32 位设备最常用的，因为它启用了 NEON SIMD 优化。
 
-### 59.8.14 Bionic Strip Configuration Per Architecture
+### 59.8.14 每个架构的 Bionic Strip 配置
 
-Even the way binaries are stripped varies by architecture. Bionic's
-`Android.bp` configures different strip behavior for each architecture:
+即使是二进制文件的剥离方式也因架构而异。Bionic 的 `Android.bp` 为每个架构配置了不同的剥离行为：
 
 ```
 // bionic/libc/Android.bp
@@ -2940,15 +2528,11 @@ arch: {
 },
 ```
 
-ARM 32-bit is the only architecture that needs `keep_symbols_and_debug_frame`.
-This is because ARM 32-bit uses a different unwinding mechanism (EXIDX tables in
-the `.ARM.exidx` section) that is incomplete in some cases, so the
-`.debug_frame` section must be preserved as a fallback. All other architectures
-use DWARF-based unwinding and only need the symbol table kept.
+ARM 32 位是唯一需要 `keep_symbols_and_debug_frame` 的架构。这是因为 ARM 32 位使用不同的展开机制（`.ARM.exidx` 节中的 EXIDX 表），该机制在某些情况下不完整，因此必须保留 `.debug_frame` 节作为回退。所有其他架构都使用基于 DWARF 的展开，只需保留符号表。
 
-### 59.8.15 Page Size Macro Handling
+### 59.8.15 页面大小宏处理
 
-The bionic page size macro handling is architecture-aware:
+bionic 的页面大小宏处理是架构感知的：
 
 ```go
 // build/soong/cc/config/arm64_device.go
@@ -2963,7 +2547,7 @@ pctx.VariableFunc("Arm64Cflags", func(ctx android.PackageVarContext) string {
 })
 ```
 
-The same pattern exists for x86_64:
+x86_64 存在相同的模式：
 
 ```go
 // build/soong/cc/config/x86_64_device.go
@@ -2978,25 +2562,18 @@ pctx.VariableFunc("X86_64Cflags", func(ctx android.PackageVarContext) string {
 })
 ```
 
-This is related to the ongoing effort to support 16KB pages on ARM64. The
-`PAGE_SIZE` macro in `<unistd.h>` traditionally returns 4096, but this is
-incorrect on devices running 16KB kernels. The
-`__BIONIC_NO_PAGE_SIZE_MACRO` flag causes bionic to not define `PAGE_SIZE` at
-all, forcing code to call `getpagesize()` or `sysconf(_SC_PAGE_SIZE)` at
-runtime. The `__BIONIC_DEPRECATED_PAGE_SIZE_MACRO` flag keeps the macro but
-marks it as deprecated, producing warnings when code uses it.
+这与支持 ARM64 上 16KB 页面的持续努力有关。`<unistd.h>` 中的 `PAGE_SIZE` 宏传统上返回 4096，但在运行 16KB 内核的设备上这是错误的。`__BIONIC_NO_PAGE_SIZE_MACRO` 标志导致 bionic 完全不定义 `PAGE_SIZE`，强制代码在运行时调用 `getpagesize()` 或 `sysconf(_SC_PAGE_SIZE)`。`__BIONIC_DEPRECATED_PAGE_SIZE_MACRO` 标志保留宏但将其标记为已弃用，当代码使用它时产生警告。
 
-Product configurations opt into this behavior:
+产品配置选择此行为：
 
 ```makefile
 # build/make/target/product/aosp_arm64.mk
 PRODUCT_NO_BIONIC_PAGE_SIZE_MACRO := true
 ```
 
-### 59.8.16 ARM 32-bit LPAE Workaround
+### 59.8.16 ARM 32 位 LPAE 变通方案
 
-Several ARM 32-bit CPU variants require a manual define to advertise Large
-Physical Address Extensions (LPAE) support:
+几个 ARM 32 位 CPU 变体需要一个手动定义来公布大型物理地址扩展（LPAE）支持：
 
 ```go
 // build/soong/cc/config/arm_device.go
@@ -3011,38 +2588,20 @@ Physical Address Extensions (LPAE) support:
 },
 ```
 
-This is a long-standing workaround (Bug 27340895) where Clang does not
-automatically define `__ARM_FEATURE_LPAE` for processors that support it. Code
-that uses the LPAE-specific `ldrd`/`strd` instructions (64-bit atomic
-load/store) relies on this macro to detect hardware support.
+这是一个长期存在的变通方案（Bug 27340895），Clang 不会为支持它的处理器自动定义 `__ARM_FEATURE_LPAE`。使用 LPAE 特定 `ldrd`/`strd` 指令（64 位原子加载/存储）的代码依赖此宏来检测硬件支持。
 
 ---
+## 59.9 LFI 工具链：ARM64 上的轻量级故障隔离（Lightweight Fault Isolation）
 
-## 59.9 The LFI Toolchain: Lightweight Fault Isolation on ARM64
+Android 17 新增了第六个工具链，但它并非对应新的 CPU 架构。它是一个为轻量级故障隔离（Lightweight Fault Isolation, LFI）构建的 ARM64 变体，LFI 是一种进程内沙箱，将不受信任的原生代码限制在地址空间的受限区域内，而无需单独的进程或硬件域切换。该工具链与按架构的设备配置位于同一文件中：
 
-Android 17 adds a sixth toolchain that does not correspond to a new CPU
-architecture at all. It is an ARM64 variant built for Lightweight Fault
-Isolation (LFI), an in-process sandbox that confines untrusted native code to a
-restricted region of the address space without a separate process or hardware
-domain crossing. The toolchain lives in its own file alongside the per-arch
-device configs:
+**源文件**: `build/soong/cc/config/arm64_lfi_device.go`
 
-**Source file**: `build/soong/cc/config/arm64_lfi_device.go`
+### 59.9.1 为什么需要单独的工具链
 
-### 59.9.1 Why a Separate Toolchain
+第 59.1.1 节展示了 `toolchainFactories` 不仅按操作系统和架构进行键控，还按一个布尔型的 LFI 标志进行键控，并且 `registerLFIToolchainFactory` 填充了 `true` 槽位。原因在于 LFI 是一种代码生成属性：沙箱代码必须使用不同的目标（target）和受限的指令选择进行编译，以便 LFI 重写器/验证器（rewriter/verifier）能够证明其停留在沙箱内。该决策必须在解析工具链时做出，这发生在早期且完全由目标的架构驱动，因此 LFI 被建模为并行的工具链，而不是附加到普通工具链上的标志。
 
-Section 59.1.1 showed that `toolchainFactories` is keyed not just by OS and
-architecture but by a boolean LFI flag, and that `registerLFIToolchainFactory`
-fills the `true` slot. The reason is that LFI is a code-generation property:
-sandboxed code must be compiled with a different target and a constrained
-instruction selection so that the LFI rewriter/verifier can prove it stays
-inside its sandbox. That decision has to be made when the toolchain is resolved,
-which happens early and is driven purely by the target's arch, so LFI is modeled
-as a parallel toolchain rather than a flag bolted onto the normal one.
-
-On the `android.Target` side this shows up as a dedicated `LFI bool` field, an
-`AndroidLFITarget` that is prepended to a module's target list when the module
-opts in, and a distinct `lfi_` variation name produced by the arch mutator:
+在 `android.Target` 端，这体现为一个专门的 `LFI bool` 字段、一个 `AndroidLFITarget`（当模块选择加入时，它会前置到模块的目标列表中）以及一个由架构修改器（arch mutator）生成的独特的 `lfi_` 变体名称：
 
 ```go
 // build/soong/android/arch.go
@@ -3066,12 +2625,9 @@ func (target Target) ArchVariation() string {
 }
 ```
 
-### 59.9.2 The LFI ARM64 Toolchain
+### 59.9.2 LFI ARM64 工具链
 
-The LFI toolchain reuses ARM64's flag-assembly helper but pins the architecture
-to a fixed configuration. The factory ignores whatever variant the board
-declares and forces `armv8-a` with the Cortex-A53 tuning and the `branchprot`
-feature, because that is the only configuration the LFI compiler supports today:
+LFI 工具链重用了 ARM64 的标志汇编辅助函数，但将架构固定为一种配置。工厂忽略板卡声明中的任何变体，强制使用带有 Cortex-A53 调优和 `branchprot` 特性的 `armv8-a`，因为这是 LFI 编译器目前支持的唯一配置：
 
 ```go
 // build/soong/cc/config/arm64_lfi_device.go
@@ -3096,16 +2652,9 @@ func init() {
 }
 ```
 
-Calling `arm64ToolchainFlags` (the helper extracted from the ordinary ARM64
-factory in section 59.2.6) means the LFI toolchain inherits the exact same
-PAC/BTI flags and Cortex-A53 erratum fixes as the normal build, which is why
-that helper was split out.
+调用 `arm64ToolchainFlags`（即第 59.2.6 节中从普通 ARM64 工厂提取的辅助函数）意味着 LFI 工具链继承了与普通构建完全相同的 PAC/BTI 标志和 Cortex-A53 勘误修复，这也是该辅助函数被拆分出来的原因。
 
-The toolchain type itself differs from the ordinary ARM64 toolchain in two
-telling ways. First, its Clang triple is a custom one that the LFI back end
-recognizes; second, it embeds `toolchainLFI` (from
-`build/soong/cc/config/lfi.go`) rather than `toolchainBionic`, so it links with
-no CRT objects and reports `Lfi()` as true:
+该工具链类型本身与普通 ARM64 工具链在两个显著方面有所不同。首先，它的 Clang 三元组（triple）是 LFI 后端识别的自定义三元组；其次，它嵌入了 `toolchainLFI`（来自 `build/soong/cc/config/lfi.go`）而不是 `toolchainBionic`，因此它链接时没有 CRT 对象，并且报告 `Lfi()` 为 true：
 
 ```go
 // build/soong/cc/config/arm64_lfi_device.go
@@ -3128,13 +2677,7 @@ type toolchainLFI struct {
 func (toolchainLFI) Lfi() bool { return true }
 ```
 
-The `aarch64_lfi-` triple steers the compiler into the sandbox-friendly code
-model, and `-mno-outline-atomics` keeps atomic operations inline (the
-out-of-line atomic helpers would call into runtime support outside the sandbox).
-This is the concrete payoff of the `Lfi()` method added to the `Toolchain`
-interface in section 59.1.2: ordinary bionic toolchains return `false`, and only
-this toolchain returns `true`, so the rest of the build can branch on whether it
-is producing sandboxed code.
+`aarch64_lfi-` 三元组引导编译器进入沙箱友好的代码模型，而 `-mno-outline-atomics` 保持原子操作内联（因为外联的原子辅助函数会调用沙箱外的运行时支持）。这是第 59.1.2 节中添加到 `Toolchain` 接口的 `Lfi()` 方法的具体实现：普通 bionic 工具链返回 `false`，只有此工具链返回 `true`，因此构建系统的其余部分可以根据是否生成沙箱代码进行分支。
 
 ```mermaid
 graph TD
@@ -3145,19 +2688,13 @@ graph TD
     E --> F["arm64ToolchainFlags() (shared with normal ARM64)"]
     F --> G["toolchainLFIArm64<br/>triple: aarch64_lfi-unknown-linux-android30<br/>no CRT, Lfi() == true"]
 ```
+## 59.10 默认启用 16KB 页面大小
 
-## 59.10 16KB Page Size by Default
+对架构支持最具影响力的 17 项变更，在单个 `-march=` 标志中无迹可寻：平台现在默认将 64 位二进制文件对齐到 16KB 页面大小。ARM64 长期以来一直支持 4KB、16KB 和 64KB 页面，但直到最近，AOSP 发布的二进制文件仍以 4KB 页面为对齐基准，而 16KB 页面的内核无法加载它们。Android 17 反其道而行之，改变了这一默认行为。
 
-The most consequential 17 change for architecture support is invisible in any
-single `-march=` flag: the platform now aligns 64-bit binaries for a 16KB page
-size by default. ARM64 has long allowed 4KB, 16KB, and 64KB pages, but until
-recently AOSP shipped binaries aligned for 4KB pages, which a 16KB-page kernel
-cannot load. Android 17 flips the default the other way.
+### 59.10.1 构建端的默认配置
 
-### 59.10.1 The Build-Side Default
-
-`TARGET_MAX_PAGE_SIZE_SUPPORTED` controls the alignment of ELF segments, and its
-default is computed in `build/make/core/config.mk`:
+`TARGET_MAX_PAGE_SIZE_SUPPORTED` 控制 ELF 段的对齐方式，其默认值在 `build/make/core/config.mk` 中计算得出：
 
 ```makefile
 # build/make/core/config.mk
@@ -3178,36 +2715,18 @@ else
 endif
 ```
 
-The default is 16384 (16KB) unless something opts out: a low-memory device, a
-vendor still on an older VSR API level, or a 32-bit / RISC-V target (only arm64
-and x86_64 support pages larger than 4KB here). This value flows straight into
-the per-architecture linker flags as `MaxPageSizeSupported()`, which section
-59.2.7 showed feeding the ARM64 `-Wl,-z,max-page-size=` flag; the x86_64
-toolchain consumes it the same way. RISC-V keeps a hardcoded 4096
-(section 59.4.4).
+除非有特殊情况选择退出，否则默认值为 16384（16KB）：例如低内存设备、仍使用较旧 VSR API 级别（VSR API level）的供应商，或是 32 位 / RISC-V 目标（这里只有 arm64 和 x86_64 支持大于 4KB 的页面）。该值会以 `MaxPageSizeSupported()` 的形式直接传入每个架构的链接器标志中，正如第 59.2.7 节所述，它驱动了 ARM64 的 `-Wl,-z,max-page-size=` 标志；x86_64 工具链也以相同方式使用该值。RISC-V 则保持硬编码的 4096（参见第 59.4.4 节）。
 
-### 59.10.2 The Bionic-Side Macro
+### 59.10.2 Bionic 端的宏
 
-Aligning segments for 16KB pages is only half the story. Code that hardcoded
-`PAGE_SIZE` as a compile-time constant of 4096 would compute wrong buffer sizes
-and `mmap` alignments on a 16KB kernel. Bionic addresses this with the
-page-size macro controls described in section 59.8.15:
-`-D__BIONIC_NO_PAGE_SIZE_MACRO` removes the `PAGE_SIZE` constant entirely so code
-must call `getpagesize()` or `sysconf(_SC_PAGE_SIZE)` at runtime, while
-`-D__BIONIC_DEPRECATED_PAGE_SIZE_MACRO` keeps the macro but flags its use. The
-generic AOSP arm64 product turns on the strict form:
+将段对齐到 16KB 页面只是故事的一半。那些将 `PAGE_SIZE` 硬编码为编译时常量 4096 的代码，在 16KB 页面的内核上会计算出错误的缓冲区（buffer）大小和 `mmap` 对齐方式。Bionic 通过第 59.8.15 节描述的页面大小宏控制来解决这个问题：`-D__BIONIC_NO_PAGE_SIZE_MACRO` 会完全移除 `PAGE_SIZE` 常量，因此代码必须在运行时调用 `getpagesize()` 或 `sysconf(_SC_PAGE_SIZE)`；而 `-D__BIONIC_DEPRECATED_PAGE_SIZE_MACRO` 则保留该宏，但会标记其使用。通用的 AOSP arm64 产品启用了严格形式：
 
 ```makefile
 # build/make/target/product/aosp_arm64.mk
 PRODUCT_NO_BIONIC_PAGE_SIZE_MACRO := true
 ```
 
-`PRODUCT_NO_BIONIC_PAGE_SIZE_MACRO` is read by Soong as `NoBionicPageSizeMacro()`
-and selects which of the two macros each LP64 architecture base-cflags function
-appends (the `Arm64Cflags` and `X86_64Cflags` `VariableFunc`s in sections 59.2
-and 59.8.15). The net effect for Android 17: platform binaries are 16KB-aligned,
-and the C library refuses to let new platform code assume a fixed page size, so
-the same image runs correctly on both 4KB and 16KB kernels.
+`PRODUCT_NO_BIONIC_PAGE_SIZE_MACRO` 由 Soong 读取为 `NoBionicPageSizeMacro()`，并选择每个 LP64 架构的基本 cflags 函数（base-cflags function）追加的是两个宏中的哪一个（参见第 59.2 节和第 59.8.15 节中的 `Arm64Cflags` 和 `X86_64Cflags` `VariableFunc`）。对于 Android 17 的净效果是：平台二进制文件以 16KB 对齐，且 C 库拒绝让新的平台代码假定固定的页面大小，因此同一个镜像可以在 4KB 和 16KB 的内核上正确运行。
 
 ```mermaid
 graph TD
@@ -3222,13 +2741,11 @@ graph TD
 ```
 
 ---
+## 59.11 动手实践
 
-## 59.11 Try It
+### 练习 1：检查设备的架构标志
 
-### Exercise 1: Inspect Architecture Flags for Your Device
-
-Look up the `BoardConfig.mk` for your device (or a reference device) and trace
-the compiler flags:
+查找你设备的 `BoardConfig.mk`（或参考设备），并追踪编译器标志：
 
 ```bash
 # 1. Find the architecture configuration
@@ -3244,23 +2761,23 @@ grep -A 3 '"cortex-a55"' build/soong/cc/config/arm64_device.go
 head -60 build/soong/cc/config/global.go
 ```
 
-**Questions to answer**:
+**待回答问题**：
 
-- What `-march=` flag is used for your device?
-- Is the Cortex-A53 erratum 843419 fix applied?
-- What security features does your device enable (PAC/BTI, MTE)?
+- 你的设备使用了哪个 `-march=` 标志？
+- 是否应用了 Cortex-A53 勘误 843419 补丁？
+- 你的设备启用了哪些安全特性（PAC/BTI、MTE）？
 
-### Exercise 2: Add a New Architecture Variant
+### 练习 2：添加新的架构变种
 
-To add a hypothetical new ARM64 variant (e.g., ARMv9.5-A):
+要添加一个假设的新的 ARM64 变种（例如 ARMv9.5-A）：
 
-1. Add the variant to `arm64ArchVariantCflags` in `arm64_device.go`:
+1. 在 `arm64_device.go` 的 `arm64ArchVariantCflags` 中添加该变种：
 
 ```go
 "armv9-5a": {"-march=armv9.5-a"},
 ```
 
-2. Create a `BoardConfig.mk` that uses it:
+2. 创建一个使用该变种的 `BoardConfig.mk`：
 
 ```makefile
 TARGET_ARCH := arm64
@@ -3269,16 +2786,16 @@ TARGET_CPU_VARIANT := generic
 TARGET_CPU_ABI := arm64-v8a
 ```
 
-3. Build and verify:
+3. 构建并验证：
 
 ```bash
 # The build system will validate the variant exists
 m libc
 ```
 
-### Exercise 3: Examine ifunc Dispatch
+### 练习 3：检查 ifunc 调度
 
-Study how bionic selects optimized implementations at runtime:
+研究 bionic 如何在运行时选择优化实现：
 
 ```bash
 # 1. Read the ifunc resolver for memcpy
@@ -3292,9 +2809,9 @@ adb shell 'objdump -d /apex/com.android.runtime/lib64/bionic/libc.so' | \
     grep -A 20 '__memcpy_aarch64_simd'
 ```
 
-### Exercise 4: Compare String Functions Across Architectures
+### 练习 4：跨架构比较字符串函数
 
-Compare how `memcpy` is implemented for different architectures:
+比较 `memcpy` 在不同架构上的实现方式：
 
 ```bash
 # ARM 32-bit (multiple CPU-variant implementations)
@@ -3310,15 +2827,15 @@ head -50 bionic/libc/arch-riscv64/string/memcpy.S
 ls bionic/libc/arch-x86_64/string/
 ```
 
-**Questions to answer**:
+**待回答问题**：
 
-- How many distinct `memcpy` implementations exist for ARM 32-bit?
-- What hardware feature does the ARM64 `memcpy` check first?
-- What RISC-V extension does the RISC-V `memcpy` use?
+- ARM 32 位存在多少个不同的 `memcpy` 实现？
+- ARM64 `memcpy` 首先检查哪个硬件特性？
+- RISC-V `memcpy` 使用了哪个 RISC-V 扩展？
 
-### Exercise 5: Build for Multiple Architectures
+### 练习 5：为多个架构构建
 
-Build the same module for different architectures to see the flag differences:
+为不同架构构建同一模块，观察标志差异：
 
 ```bash
 # Build for ARM64
@@ -3334,23 +2851,22 @@ cat out/build-aosp_arm64-userdebug.ninja | grep 'libcutils.*\.o' | head -1
 cat out/build-aosp_x86_64-userdebug.ninja | grep 'libcutils.*\.o' | head -1
 ```
 
-### Exercise 6: Trace the Full Flag Chain
+### 练习 6：追踪完整的标志链
 
-For a specific module, reconstruct the complete list of compiler flags by
-tracing through the Soong source:
+针对特定模块，通过追踪 Soong 源码重建完整的编译器标志列表：
 
-1. Start with `commonGlobalCflags` in `global.go`
-2. Add `deviceGlobalCflags` from `global.go`
-3. Add the architecture-specific `Cflags()` (e.g., `Arm64Cflags`)
-4. Add the `ToolchainCflags()` (arch variant + CPU variant)
-5. Add the module's own `cflags` from its `Android.bp`
-6. Append `noOverrideGlobalCflags` from `global.go`
+1. 从 `global.go` 的 `commonGlobalCflags` 开始
+2. 添加 `global.go` 中的 `deviceGlobalCflags`
+3. 添加架构特定的 `Cflags()`（例如 `Arm64Cflags`）
+4. 添加 `ToolchainCflags()`（架构变种 + CPU 变种）
+5. 从模块的 `Android.bp` 添加其自身的 `cflags`
+6. 追加 `global.go` 中的 `noOverrideGlobalCflags`
 
-Write out the complete flag list and verify it matches what Ninja generates.
+写出完整的标志列表，并验证其与 Ninja 生成的一致。
 
-### Exercise 7: Explore ART Architecture Support
+### 练习 7：探索 ART 架构支持
 
-Examine how ART handles architecture-specific code generation:
+检查 ART 如何处理特定于架构的代码生成：
 
 ```bash
 # 1. List all architecture-specific ART files
@@ -3364,15 +2880,15 @@ cat art/runtime/arch/arm64/instruction_set_features_arm64.cc | head -100
 wc -l art/runtime/arch/*/quick_entrypoints_*.S
 ```
 
-**Questions to answer**:
+**待回答问题**：
 
-- What CPU variants does ART recognize for ARM64?
-- What errata does ART work around for Cortex-A53?
-- Does ART have SVE support enabled for any ARM64 variant?
+- ART 为 ARM64 识别哪些 CPU 变种？
+- ART 为 Cortex-A53 规避了哪些勘误？
+- ART 是否为任何 ARM64 变种启用了 SVE 支持？
 
-### Exercise 8: Investigate RISC-V Readiness
+### 练习 8：调查 RISC-V 就绪程度
 
-Assess the current state of RISC-V support in AOSP:
+评估 AOSP 中 RISC-V 支持的当前状态：
 
 ```bash
 # 1. Check which prebuilt modules are missing for RISC-V
@@ -3388,18 +2904,18 @@ grep 'march=' build/soong/cc/config/riscv64_device.go
 ls frameworks/libs/binary_translation/
 ```
 
-**Questions to answer**:
+**待回答问题**：
 
-- What RISC-V extensions does AOSP require?
-- Why is `-mno-implicit-float` used?
-- What is the page size for RISC-V Android?
-- What translation direction does Berberis support?
+- AOSP 要求哪些 RISC-V 扩展？
+- 为什么使用 `-mno-implicit-float`？
+- RISC-V Android 的页面大小是多少？
+- Berberis 支持哪种转译方向？
 
 ---
 
-### Exercise 9: Create a Minimal Device Configuration
+### 练习 9：创建最小的设备配置
 
-Write a complete `BoardConfig.mk` for a hypothetical RISC-V device:
+为一个假设的 RISC-V 设备编写完整的 `BoardConfig.mk`：
 
 ```makefile
 # device/mycompany/myriscv/BoardConfig.mk
@@ -3421,7 +2937,7 @@ BOARD_USERDATAIMAGE_PARTITION_SIZE := 576716800
 BOARD_FLASH_BLOCK_SIZE := 512
 ```
 
-Then create the product configuration:
+然后创建产品配置：
 
 ```makefile
 # device/mycompany/myriscv/myriscv.mk
@@ -3434,16 +2950,15 @@ PRODUCT_BRAND := MyCompany
 PRODUCT_MODEL := RISC-V Development Board
 ```
 
-**Questions to answer**:
+**待回答问题**：
 
-- Why does RISC-V use `core_64_bit_only.mk` instead of `core_64_bit.mk`?
-- What happens if you set `TARGET_ARCH_VARIANT` to a non-empty value?
-- What Zygote script will be included?
+- 为什么 RISC-V 使用 `core_64_bit_only.mk` 而不是 `core_64_bit.mk`？
+- 如果将 `TARGET_ARCH_VARIANT` 设置为非空值会发生什么？
+- 将包含哪个 Zygote 脚本？
 
-### Exercise 10: Analyze the Complete Flag Chain
+### 练习 10：分析完整的标志链
 
-Using the tools from this chapter, reconstruct the exact compiler invocation
-for a specific file. Choose a simple module like `liblog`:
+使用本章中的工具，重建某个特定文件的精确编译器调用。选择一个简单的模块，如 `liblog`：
 
 ```bash
 # 1. Find the ninja rule for a liblog source file
@@ -3461,71 +2976,46 @@ grep 'liblog.*logging.cpp.*\.o' out/combined-*.ninja | head -1
 #    - global.go noOverrideGlobalCflags
 ```
 
-This exercise demonstrates the practical result of the layered flag system
-described in Section 59.6.5.
+此练习展示了第 59.6.5 节中描述的分层标志系统的实际结果。
 
 ---
+## 概述
 
-## Summary
+Android 的架构支持是一个构建在少量设计原则之上的分层系统：
 
-Android's architecture support is a layered system built on a small set of
-design principles:
+1. **工具链抽象（Toolchain abstraction）**：`toolchain.go` 中的 `Toolchain` 接口将架构细节隐藏在统一 API 背后。五种支持的架构（ARM、ARM64、x86、x86_64、RISC-V 64）各自提供一个工厂，生成配置了正确编译器标志的 `Toolchain` 实现。
 
-1. **Toolchain abstraction**: The `Toolchain` interface in `toolchain.go`
-   hides architecture details behind a uniform API. Each of the five supported
-   architectures (ARM, ARM64, x86, x86_64, RISC-V 64) provides a factory that
-   produces a `Toolchain` implementation configured with the right compiler
-   flags.
+2. **三层标志分层（Three-tier flag layering）**：全局标志（安全、优化、警告）适用于所有代码。架构标志（`-march=`、`-mcpu=`）针对目标 ISA 进行调优。不可覆盖的标志强制实施关键安全警告。
 
-2. **Three-tier flag layering**: Global flags (security, optimization, warnings)
-   apply to all code. Architecture flags (`-march=`, `-mcpu=`) tune for the
-   target ISA. Non-overridable flags enforce critical safety warnings.
+3. **双架构的多库支持（Multilib for dual-architecture）**：`compile_multilib` 属性和 `TARGET_2ND_ARCH` 机制让单个设备能够同时支持 32 位和 64 位代码，这对于 ARM64 过渡至关重要。
 
-3. **Multilib for dual-architecture**: The `compile_multilib` property and
-   `TARGET_2ND_ARCH` mechanism let a single device support both 32-bit and
-   64-bit code, essential for the ARM64 transition.
+4. **架构特定的热路径（Architecture-specific hot paths）**：bionic 和 ART 中性能关键的代码针对每种架构使用汇编手写实现，并具有多达三级的优化选择（架构、CPU 变体、通过 ifunc 的运行时硬件检测）。
 
-4. **Architecture-specific hot paths**: Performance-critical code in bionic and
-   ART is hand-written in assembly for each architecture, with up to three
-   levels of optimization selection (architecture, CPU variant, runtime hardware
-   detection via ifunc).
+5. **务实的大小核调优（Pragmatic big.LITTLE tuning）**：AOSP 并非针对最快核心进行优化，而是针对效率核心进行调优，以避免在异构配置中出现病态减速。
 
-5. **Pragmatic big.LITTLE tuning**: Rather than optimizing for the fastest
-   core, AOSP tunes for the efficiency core to avoid pathological slowdowns
-   in heterogeneous configurations.
+6. **跨架构兼容性的原生桥（Native Bridge for cross-architecture compatibility）**：`NativeBridgeCallbacks` 接口支持二进制翻译（Berberis、Houdini），用于运行非本架构的原生代码。
 
-6. **Native Bridge for cross-architecture compatibility**: The
-   `NativeBridgeCallbacks` interface enables binary translation (Berberis,
-   Houdini) for running foreign-architecture native code.
+7. **并行的 LFI 工具链（A parallel LFI toolchain）**：Android 17 将轻量级故障隔离（Lightweight Fault Isolation）建模为一个独立的 ARM64 工具链（`Lfi()` 返回 true），通过工具链工厂映射中的 `lfi bool` 键解析，复用普通 ARM64 标志逻辑，同时固定一个沙箱友好的目标三元组（target triple）。
 
-7. **A parallel LFI toolchain**: Android 17 models Lightweight Fault Isolation
-   as a separate ARM64 toolchain (`Lfi()` returns true), resolved through an
-   `lfi bool` key in the toolchain factory map, reusing the ordinary ARM64 flag
-   logic while pinning a sandbox-friendly target triple.
+Android 17 还默认将 64 位二进制文件在 arm64 和 x86_64 上对齐到 16KB 页面大小，添加了 Intel `pantherlake` x86/x86_64 变体（在 ART 的特性表中同步），通过 `zvbb` 向量位操作扩展增强了 RISC-V 基线 ISA，并将固定的 Clang 推进到 `clang-r584948`。
 
-Android 17 also defaults 64-bit binaries to a 16KB page-size alignment on arm64
-and x86_64, adds the Intel `pantherlake` x86/x86_64 variant (mirrored in ART's
-feature tables), extends the RISC-V baseline ISA with the `zvbb` vector
-bit-manipulation extension, and advances the pinned Clang to `clang-r584948`.
+下表总结了每种支持架构的特征：
 
-The following table summarizes the characteristics of each supported
-architecture:
-
-| Characteristic | ARM (32-bit) | ARM64 | x86 | x86_64 | RISC-V 64 |
+| 特征 | ARM（32 位） | ARM64 | x86 | x86_64 | RISC-V 64 |
 |---|---|---|---|---|---|
-| Bits | 32 | 64 | 32 | 64 | 64 |
-| Clang Triple | `armv7a-linux-androideabi` | `aarch64-linux-android` | `i686-linux-android` | `x86_64-linux-android` | `riscv64-linux-android` |
-| Arch Variants | 4 | 10 | 15 | 14 | 0 |
-| CPU Variants | 18 | 10 | 0 | 0 | 0 |
+| 位数 | 32 | 64 | 32 | 64 | 64 |
+| Clang 三元组 | `armv7a-linux-androideabi` | `aarch64-linux-android` | `i686-linux-android` | `x86_64-linux-android` | `riscv64-linux-android` |
+| 架构变体 | 4 | 10 | 15 | 14 | 0 |
+| CPU 变体 | 18 | 10 | 0 | 0 | 0 |
 | SIMD | NEON | NEON/SVE | SSE/AVX | SSE/AVX | RVV |
-| Default `-march=` | `armv7-a` | `armv8-a` | `prescott` | `x86-64` | `rv64gcv_zba_zbb_zbs_zvbb` |
-| Instruction Sets | ARM + Thumb | AArch64 | x86 | x86-64 | RV64 + C |
-| Errata Workarounds | Cortex-A8 | Cortex-A53 | None | None | QEMU V |
-| Default max page size | 4KB | 16KB | 4KB | 16KB | 4KB |
-| Float ABI | Soft (`softfp`) | Hard | N/A | N/A | Hard |
-| Yasm Support | No | No | Yes | Yes | No |
-| Secondary Arch For | ARM64 | N/A | x86_64 | N/A | N/A |
-| Toolchain Base | `toolchain32Bit` | `toolchain64Bit` | `toolchain32Bit` | `toolchain64Bit` | `toolchain64Bit` |
+| 默认 `-march=` | `armv7-a` | `armv8-a` | `prescott` | `x86-64` | `rv64gcv_zba_zbb_zbs_zvbb` |
+| 指令集 | ARM + Thumb | AArch64 | x86 | x86-64 | RV64 + C |
+| 勘误规避 | Cortex-A8 | Cortex-A53 | 无 | 无 | QEMU V |
+| 默认最大页面大小 | 4KB | 16KB | 4KB | 16KB | 4KB |
+| 浮点 ABI | 软浮点（`softfp`） | 硬浮点 | 不适用 | 不适用 | 硬浮点 |
+| Yasm 支持 | 否 | 否 | 是 | 是 | 否 |
+| 次要架构用于 | ARM64 | 不适用 | x86_64 | 不适用 | 不适用 |
+| 工具链基础 | `toolchain32Bit` | `toolchain64Bit` | `toolchain32Bit` | `toolchain64Bit` | `toolchain64Bit` |
 
 ```mermaid
 graph TB
@@ -3542,26 +3032,26 @@ graph TB
     end
 ```
 
-The key source files for architecture support are:
+架构支持的关键源文件如下：
 
-| File | Purpose |
+| 文件 | 用途 |
 |---|---|
-| `build/soong/cc/config/arm64_device.go` | ARM64 toolchain configuration |
-| `build/soong/cc/config/arm_device.go` | ARM 32-bit toolchain configuration |
-| `build/soong/cc/config/x86_64_device.go` | x86_64 toolchain configuration |
-| `build/soong/cc/config/x86_device.go` | x86 toolchain configuration |
-| `build/soong/cc/config/riscv64_device.go` | RISC-V 64 toolchain configuration |
-| `build/soong/cc/config/arm64_lfi_device.go` | ARM64 Lightweight Fault Isolation toolchain |
-| `build/soong/cc/config/lfi.go` | LFI toolchain base type |
-| `build/soong/cc/config/global.go` | Global compiler flags, Clang version |
-| `build/soong/cc/config/toolchain.go` | Toolchain interface and factory map |
-| `build/soong/cc/config/clang.go` | Clang-specific flag filtering |
-| `build/soong/cc/config/bionic.go` | Bionic CRT objects and defaults |
-| `build/soong/cc/linker.go` | RELR / packed relocation linker flags |
-| `build/soong/android/arch.go` | Multilib, arch mutators, LFI target |
-| `build/make/core/config.mk` | `TARGET_MAX_PAGE_SIZE_SUPPORTED` default (16KB) |
-| `bionic/libc/arch-arm64/ifuncs.cpp` | ARM64 runtime function dispatch |
-| `art/runtime/arch/instruction_set_features.cc` | ART ISA feature detection |
-| `device/generic/arm64/BoardConfig.mk` | ARM64 reference device config |
-| `build/make/target/product/core_64_bit.mk` | 64-bit product configuration |
-| `frameworks/libs/binary_translation/` | Berberis binary translation |
+| `build/soong/cc/config/arm64_device.go` | ARM64 工具链配置 |
+| `build/soong/cc/config/arm_device.go` | ARM 32 位工具链配置 |
+| `build/soong/cc/config/x86_64_device.go` | x86_64 工具链配置 |
+| `build/soong/cc/config/x86_device.go` | x86 工具链配置 |
+| `build/soong/cc/config/riscv64_device.go` | RISC-V 64 工具链配置 |
+| `build/soong/cc/config/arm64_lfi_device.go` | ARM64 轻量级故障隔离工具链 |
+| `build/soong/cc/config/lfi.go` | LFI 工具链基础类型 |
+| `build/soong/cc/config/global.go` | 全局编译器标志、Clang 版本 |
+| `build/soong/cc/config/toolchain.go` | 工具链接口及其工厂映射 |
+| `build/soong/cc/config/clang.go` | Clang 特定标志过滤 |
+| `build/soong/cc/config/bionic.go` | Bionic CRT 对象和默认值 |
+| `build/soong/cc/linker.go` | RELR / 压缩重定位链接器标志 |
+| `build/soong/android/arch.go` | 多库（Multilib）、架构变更器、LFI 目标 |
+| `build/make/core/config.mk` | `TARGET_MAX_PAGE_SIZE_SUPPORTED` 默认值（16KB） |
+| `bionic/libc/arch-arm64/ifuncs.cpp` | ARM64 运行时函数分发 |
+| `art/runtime/arch/instruction_set_features.cc` | ART ISA 特性检测 |
+| `device/generic/arm64/BoardConfig.mk` | ARM64 参考设备配置 |
+| `build/make/target/product/core_64_bit.mk` | 64 位产品配置 |
+| `frameworks/libs/binary_translation/` | Berberis 二进制翻译 |

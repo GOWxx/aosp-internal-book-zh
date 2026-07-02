@@ -1,49 +1,29 @@
-# Chapter 19: Native Bridge and Binary Translation
+# 第 19 章：原生桥接（Native Bridge）与二进制翻译
 
-Android's **Native Bridge** is the framework that allows applications with native
-code compiled for one CPU architecture to run on devices with a different
-architecture.  An ARM-only game, for example, can run on an x86 tablet -- or, in
-the newest scenario, a RISC-V application can run on an x86_64 host.
+Android 的 **原生桥接（Native Bridge）** 是一种框架，允许包含为某一 CPU 架构编译的原生代码的应用，在拥有不同架构的设备上运行。例如，一款仅支持 ARM 的游戏可以在 x86 平板电脑上运行 —— 或者，在最新的场景中，一个 RISC-V 应用可以在 x86_64 主机上运行。
 
-This chapter dissects the Native Bridge interface that ART exposes, explores
-Berberis (Google's open-source binary translator), examines the
-`native_bridge_support` proxy libraries, touches on Intel's closed-source
-Houdini translator, and looks ahead to RISC-V.
+本章将剖析 ART 暴露的原生桥接接口，探索 Berberis（Google 的开源二进制翻译器），研究 `native_bridge_support` 代理库，简要提及 Intel 的闭源 Houdini 翻译器，并展望 RISC-V。
 
 ---
+## 19.1  NativeBridge 接口
 
-## 19.1  NativeBridge Interface
+### 19.1.1  为什么存在 Native Bridge
 
-### 19.1.1  Why a Native Bridge Exists
+Android 的应用生态建立在 Java/Kotlin 之上，但性能敏感的代码会通过 NDK 编译为原生共享库（`.so` 文件）。这些库面向特定的指令集——`armeabi-v7a`、`arm64-v8a`、`x86` 或 `x86_64`。当设备的 ISA 与应用的 native 库的 ISA 不匹配时，**native bridge（本地桥）**可以在运行时翻译外来指令，从而使应用仍然可以运行。
 
-Android's app ecosystem is built on Java/Kotlin, but performance-critical code
-is compiled to native shared libraries (`.so` files) through the NDK.  Those
-libraries target a specific instruction set -- `armeabi-v7a`, `arm64-v8a`,
-`x86`, or `x86_64`.  When a device's ISA does not match the ISA of an app's
-native library, a **native bridge** can translate the foreign instructions at
-run time so the app still works.
+摘自 `art/libnativebridge/README.md` 中的 ART README：
 
-From the ART README in `art/libnativebridge/README.md`:
-
-> A native bridge enables apps with native components to run on systems with
-> different ISA or ABI.
+> Native bridge 使带有 native 组件的应用能够在具有不同 ISA 或 ABI 的系统上运行。
 >
-> For example, an application which has only native ARM binaries may run on an
-> x86 system if there's a native bridge installed which can translate ARM to
-> x86.  This is useful to bootstrap devices with an architecture that is not
-> supported by the majority of native apps in the app store.
+> 例如，如果一个应用只有原生 ARM 二进制文件，只要安装了能够将 ARM 转换为 x86 的 native bridge，它就可以在 x86 系统上运行。这对于引导那些架构不受应用商店中大多数原生应用支持的设备来说非常有用。
 
-Key design points:
+关键设计点：
 
-1. **AOSP defines the interface but does not ship a translator.** The
-   `libnativebridge` library is the *host-side glue*; the actual translation
-   engine is a separate `.so` loaded at runtime.
-2. **The bridge is per-process.** Each Zygote-forked app process can have a
-   bridge loaded (or not).
-3. **The bridge is transparent to the app.** Once loaded, `System.loadLibrary()`
-   and JNI calls work exactly as if the library were native.
+1. **AOSP 定义了接口，但并不提供转换器。**`libnativebridge` 库是*宿主侧胶水*；真正的转换引擎是在运行时加载的独立 `.so` 文件。
+2. **桥是针对每个进程的。**每个由 Zygote fork 出来的应用进程都可以（或不可以）加载一个桥。
+3. **桥对应用来说是透明的。**一旦加载，`System.loadLibrary()` 和 JNI 调用就会像库是原生的一样工作。
 
-### 19.1.2  Source Layout
+### 19.1.2  源码布局
 
 ```
 art/libnativebridge/
@@ -59,22 +39,16 @@ art/libnativebridge/
     nb-diagram.png                 # Integration diagram
 ```
 
-### 19.1.3  The NativeBridgeCallbacks Structure
+### 19.1.3  NativeBridgeCallbacks 结构体
 
-The central contract between ART and a bridge implementation is the
-`NativeBridgeCallbacks` structure.  Any bridge implementation must export a
-global symbol named `NativeBridgeItf` of this type.  ART discovers it with
-`dlsym`:
+ART 与桥实现之间的核心契约是 `NativeBridgeCallbacks` 结构体。任何桥实现都必须导出一个名为 `NativeBridgeItf` 的此类型的全局符号。ART 通过 `dlsym` 发现它：
 
 ```c
 // art/libnativebridge/native_bridge.cc, line 73
 static constexpr const char* kNativeBridgeInterfaceSymbol = "NativeBridgeItf";
 ```
 
-The structure is defined in
-`art/libnativebridge/include/nativebridge/native_bridge.h` (lines 188-431).
-Here is the complete callback table with the version in which each field was
-introduced:
+该结构体定义在 `art/libnativebridge/include/nativebridge/native_bridge.h`（第 188-431 行）中。下面是完整的回调表，以及每个字段引入的版本：
 
 ```c
 // art/libnativebridge/include/nativebridge/native_bridge.h
@@ -126,24 +100,22 @@ struct NativeBridgeCallbacks {
 };
 ```
 
-Each successive version is an additive extension -- new function pointers are
-appended at the end of the struct, and the `version` field tells the host
-library which callbacks are safe to call.
+每个后续版本都是累加扩展——新的函数指针被追加到结构体的末尾，`version` 字段告诉宿主库哪些回调可以安全调用。
 
-### 19.1.4  Version History
+### 19.1.4  版本历史
 
-| Version | Android | Key addition |
+| 版本 | Android | 关键新增 |
 |---------|---------|--------------|
-| 1 | L (5.0) | Basic loading and trampolines |
-| 2 | L MR1 | Signal handler delegation |
-| 3 | N (7.0) | Linker namespace support |
-| 4 | O (8.0) | Vendor namespace |
-| 5 | Q (10) | Exported namespace lookup |
-| 6 | R (11) | `preZygoteFork` for app-zygote cleanup |
-| 7 | S (12) | `@CriticalNative` JNI call type |
+| 1 | L (5.0) | 基本加载和跳板 |
+| 2 | L MR1 | 信号处理委托 |
+| 3 | N (7.0) | 链接器命名空间支持 |
+| 4 | O (8.0) | 供应商命名空间 |
+| 5 | Q (10) | 导出命名空间查找 |
+| 6 | R (11) | 用于应用 zygote 清理的 `preZygoteFork` |
+| 7 | S (12) | `@CriticalNative` JNI 调用类型 |
 | 8 | T (13+) | `isNativeBridgeFunctionPointer` |
 
-The version enum in `native_bridge.cc` (lines 115-132):
+`native_bridge.cc` 中的版本枚举（第 115-132 行）：
 
 ```c
 enum NativeBridgeImplementationVersion {
@@ -158,11 +130,9 @@ enum NativeBridgeImplementationVersion {
 };
 ```
 
-### 19.1.5  The NativeBridgeRuntimeCallbacks -- ART Talks Back
+### 19.1.5  NativeBridgeRuntimeCallbacks——ART 的反向通信
 
-The bridge is not a one-way street.  ART passes a
-`NativeBridgeRuntimeCallbacks` structure *to* the bridge during initialization,
-giving the translator the ability to query method information from ART:
+桥并不是单向的。ART 会在初始化期间将一个 `NativeBridgeRuntimeCallbacks` 结构体传递给桥，从而使转换器能够从 ART 查询方法信息：
 
 ```c
 // art/libnativebridge/include/nativebridge/native_bridge.h, lines 434-465
@@ -175,15 +145,11 @@ struct NativeBridgeRuntimeCallbacks {
 };
 ```
 
-The **shorty** is a compact representation of a method's signature: `V` for
-void, `I` for int, `L` for an object reference, `J` for long, and so on.
-The bridge needs this information to build correct calling-convention
-**trampolines** -- wrapper functions that marshal arguments between host and
-guest register layouts.
+**shorty** 是方法签名的一种紧凑表示形式：`V` 表示 void，`I` 表示 int，`L` 表示对象引用，`J` 表示 long，等等。桥需要这些信息来构建正确的、遵守调用约定的**跳板（trampoline）**——即那些负责在宿主和客户寄存器布局之间调度参数的包装函数。
 
-### 19.1.6  State Machine
+### 19.1.6  状态机
 
-The bridge progresses through a strict state machine:
+桥会经历一个严格的状态机：
 
 ```mermaid
 stateDiagram-v2
@@ -197,7 +163,7 @@ stateDiagram-v2
     kOpened --> kClosed : UnloadNativeBridge
 ```
 
-From `native_bridge.cc` (lines 75-81):
+摘自 `native_bridge.cc`（第 75-81 行）：
 
 ```c
 enum class NativeBridgeState {
@@ -209,9 +175,9 @@ enum class NativeBridgeState {
 };
 ```
 
-### 19.1.7  Loading Sequence -- What Happens During Boot
+### 19.1.7  加载序列——启动期间发生了什么
 
-The complete loading sequence is:
+完整的加载序列如下：
 
 ```mermaid
 sequenceDiagram
@@ -238,8 +204,7 @@ sequenceDiagram
     NB->>NB: state = kInitialized
 ```
 
-Let us walk through the most important function, `LoadNativeBridge`, from
-`native_bridge.cc` (lines 227-291):
+下面我们逐步分析最重要的函数 `LoadNativeBridge`，它来自 `native_bridge.cc`（第 227-291 行）：
 
 ```c
 bool LoadNativeBridge(const char* nb_library_filename,
@@ -268,19 +233,15 @@ bool LoadNativeBridge(const char* nb_library_filename,
 }
 ```
 
-Key observations:
+关键观察点：
 
-1. The filename is validated character-by-character -- only `[a-zA-Z0-9._-]` is
-   allowed, and the first character must be alphabetic (line 175).
-2. `OpenSystemLibrary` uses `android_dlopen_ext` to open from the system
-   namespace on device, or plain `dlopen` on host (lines 41-61).
-3. Compatibility is checked against `NAMESPACE_VERSION` (3) -- ancient v1/v2
-   bridges are rejected in modern AOSP.
+1. 文件名会逐字符进行验证——只允许 `[a-zA-Z0-9._-]`，且第一个字符必须是字母（第 175 行）。
+2. `OpenSystemLibrary` 在设备上使用 `android_dlopen_ext` 从系统命名空间打开，在主机上则使用普通的 `dlopen`（第 41-61 行）。
+3. 兼容性会对照 `NAMESPACE_VERSION`（3）进行检查——在现代 AOSP 中，古老的 v1/v2 桥会被拒绝。
 
-### 19.1.8  NeedsNativeBridge -- The ISA Check
+### 19.1.8  NeedsNativeBridge——ISA 检查
 
-When Zygote prepares to load a library, it first asks whether a bridge is
-needed:
+当 Zygote 准备加载某个库时，它首先会询问是否需要桥：
 
 ```c
 // native_bridge.cc, line 293
@@ -290,14 +251,11 @@ bool NeedsNativeBridge(const char* instruction_set) {
 }
 ```
 
-`ABI_STRING` is a compile-time constant for the host architecture (e.g.
-`"x86_64"`).  If the app's ISA is `"riscv64"` and the device is `x86_64`, the
-function returns `true` and ART routes the library load through the bridge.
+`ABI_STRING` 是宿主架构的编译时常量（例如 `"x86_64"`）。如果应用的 ISA 是 `"riscv64"` 而设备是 `x86_64`，该函数会返回 `true`，ART 就会通过桥来路由库的加载。
 
-### 19.1.9  Trampoline Dispatch
+### 19.1.9  跳板分派
 
-The trampoline mechanism is how JNI calls cross the ISA boundary.  When ART
-resolves a native method, it calls:
+跳板机制是 JNI 调用跨越 ISA 边界的方式。当 ART 解析一个 native 方法时，它会调用：
 
 ```c
 // native_bridge.cc, lines 477-494
@@ -313,35 +271,27 @@ void* NativeBridgeGetTrampoline2(
 }
 ```
 
-The `JNICallType` enum distinguishes:
+`JNICallType` 枚举区分了以下两种情况：
 
-- `kJNICallTypeRegular` (1) -- standard JNI with `JNIEnv*` and `jobject` /
-  `jclass` implicit parameters.
-- `kJNICallTypeCriticalNative` (2) -- `@CriticalNative` methods with no JNI
-  overhead, no implicit parameters.
+- `kJNICallTypeRegular` (1)——标准 JNI，带有 `JNIEnv*` 以及 `jobject` / `jclass` 隐式参数。
+- `kJNICallTypeCriticalNative` (2)——`@CriticalNative` 方法，没有 JNI 开销，也没有隐式参数。
 
-Version 7 added `getTrampolineWithJNICallType` specifically because
-`@CriticalNative` methods have a fundamentally different calling convention --
-they pass no `JNIEnv*` or `jobject`, and the bridge must not inject them.
+版本 7 专门添加了 `getTrampolineWithJNICallType`，这是因为 `@CriticalNative` 方法的调用约定有着根本的不同——它们不传递 `JNIEnv*` 或 `jobject`，桥绝不能注入这些参数。
 
-### 19.1.10  Linker Namespace Integration
+### 19.1.10  链接器命名空间集成
 
-Starting with version 3, the native bridge mirrors Android's linker namespace
-system.  Each namespace-related function in `NativeBridgeCallbacks` has an exact
-counterpart in the dynamic linker:
+从版本 3 开始，native bridge 会镜像 Android 的链接器命名空间系统。`NativeBridgeCallbacks` 中的每个与命名空间相关的函数，都在动态链接器中有一个完全对应的部分：
 
-| NativeBridge callback | Dynamic linker equivalent |
+| NativeBridge 回调 | 动态链接器等价物 |
 |---|---|
 | `createNamespace` | `android_create_namespace` |
 | `linkNamespaces` | `android_link_namespaces` |
 | `loadLibraryExt` | `android_dlopen_ext` |
 | `getExportedNamespace` | `android_get_exported_namespace` |
 
-This parallel design ensures that guest libraries see the same isolation
-boundaries as host libraries -- vendor code cannot access platform internals,
-and platform libraries are separated from app libraries.
+这种并行设计确保了客户库能看到与宿主库相同的隔离边界——供应商代码无法访问平台内部，平台库与应用库是分离的。
 
-The namespace operations are all gated on version checking:
+命名空间操作全部受到版本检查的控制：
 
 ```c
 // native_bridge.cc, lines 571-591
@@ -355,18 +305,16 @@ native_bridge_namespace_t* NativeBridgeCreateNamespace(...) {
 }
 ```
 
-### 19.1.11  Build Configuration
+### 19.1.11  构建配置
 
-The library name is set via a system property during product configuration.
-From `frameworks/libs/binary_translation/enable_riscv64_to_x86_64.mk`
-(lines 24-25):
+库名称是在产品配置期间通过系统属性设置的。摘自 `frameworks/libs/binary_translation/enable_riscv64_to_x86_64.mk`（第 24-25 行）：
 
 ```makefile
 PRODUCT_SYSTEM_PROPERTIES += \
     ro.dalvik.vm.native.bridge=libberberis_riscv64.so
 ```
 
-Other relevant properties:
+其他相关属性：
 
 ```makefile
 PRODUCT_SYSTEM_PROPERTIES += \
@@ -374,13 +322,11 @@ PRODUCT_SYSTEM_PROPERTIES += \
     ro.enable.native.bridge.exec=1
 ```
 
-`ro.dalvik.vm.isa.riscv64=x86_64` tells the package manager which host ISA
-can translate `riscv64` guest code.  `ro.enable.native.bridge.exec=1` enables
-the standalone program runner for non-Android executables.
+`ro.dalvik.vm.isa.riscv64=x86_64` 会告诉包管理器哪个宿主 ISA 可以翻译 `riscv64` 客户代码。`ro.enable.native.bridge.exec=1` 则会为非 Android 可执行文件启用独立的程序运行器。
 
-### 19.1.12  Architecture Diagram
+### 19.1.12  架构图
 
-The complete architecture of the NativeBridge layer:
+NativeBridge 层的完整架构：
 
 ```mermaid
 graph TB
@@ -406,41 +352,27 @@ graph TB
 ```
 
 ---
+## 19.2  Berberis：Google 的二进制翻译器
 
-## 19.2  Berberis: Google's Binary Translator
+### 19.2.1  概述
 
-### 19.2.1  Overview
+**Berberis** 是 Google 对 NativeBridge 接口的开源参考实现。它是一个动态二进制翻译器（dynamic binary translator），能让包含 RISC-V 64 位原生代码的 Android 应用在 x86_64 设备或模拟器上运行。
 
-**Berberis** is Google's open-source reference implementation of the
-NativeBridge interface.  It is a dynamic binary translator that enables Android
-apps with RISC-V 64-bit native code to run on x86_64 devices or emulators.
+摘自 `frameworks/libs/binary_translation/README.md`（第 1 行）：
 
-From `frameworks/libs/binary_translation/README.md` (line 1):
+> 动态二进制翻译器，用于在 x86_64 设备或模拟器上运行包含 riscv64 原生代码的 Android 应用。
 
-> Dynamic binary translator to run Android apps with riscv64 native code on
-> x86_64 devices or emulators.
+“Berberis”这个名字来源于一个灌木属。该项目的公共邮件列表为 `berberis-discuss@googlegroups.com`。
 
-The name "Berberis" comes from a genus of shrubs.  The project's public mailing
-list is `berberis-discuss@googlegroups.com`.
-
-The source tree lives at:
+源码树位于：
 
 ```
 frameworks/libs/binary_translation/
 ```
 
-### 19.2.2  Directory Map
+### 19.2.2  目录映射
 
-In Android 17 the binary translation tree was reorganized: every module that
-makes up the CPU-emulation core was moved under a single new top-level
-`cpu_emulation/` directory (commit "cpu_emulation: consolidate modules under new
-directory", `Bug: 476465845`).  Before the move the decoder, interpreter, the
-two JIT tiers, the IR backend, the assembler, and the intrinsics each sat at the
-top level; now they are siblings under `cpu_emulation/`, which makes the
-boundary between *the engine that emulates a guest CPU* and *the runtime that
-hosts it* explicit.  The translator dispatcher itself was also split out of
-`runtime/` into its own `cpu_emulation/translator/` module.  Section 19.8
-walks the three-tier engine that lives there.
+在 Android 17 中，二进制翻译树进行了重组：所有构成 CPU 模拟核心的模块都移到了一个新的顶层 `cpu_emulation/` 目录下（提交 “cpu_emulation: consolidate modules under new directory”，`Bug: 476465845`）。在迁移之前，解码器（decoder）、解释器（interpreter）、两个即时编译（JIT）层、中间表示（IR）后端、汇编器（assembler）以及内联函数（intrinsics）各自位于顶层；现在它们成为 `cpu_emulation/` 下的同级目录，这明确了*模拟客户 CPU 的引擎*与*承载它的运行时*之间的边界。翻译调度器本身也从 `runtime/` 中分离出来，放到自己的 `cpu_emulation/translator/` 模块中。第 19.8 节将介绍位于其中的三层引擎。
 
 ```
 frameworks/libs/binary_translation/
@@ -538,9 +470,9 @@ frameworks/libs/binary_translation/
     instrument/             # Instrumentation support
 ```
 
-### 19.2.3  Translation Pipeline
+### 19.2.3  翻译流水线
 
-Berberis uses a multi-tier translation strategy:
+Berberis 采用多层翻译策略：
 
 ```mermaid
 graph LR
@@ -560,27 +492,17 @@ graph LR
     style HEAVY fill:#f3e5f5
 ```
 
-**Tier 1 -- Interpreter:** Each guest instruction is decoded and executed
-one at a time.  This is the fallback path and the simplest to maintain.  It
-handles all instructions including uncommon vector operations.
+**第 1 层 — 解释器（Interpreter）：** 每条客户指令逐条解码并执行。这是回退路径，也最容易维护。它处理所有指令，包括不常见的向量操作。
 
-**Tier 2 -- Lite Translator:** A lightweight JIT compiler that translates
-short regions of RISC-V code into x86_64 machine code.  Lower overhead than
-the interpreter but generates less-optimized code.
+**第 2 层 — 轻量翻译器（Lite Translator）：** 一个轻量级 JIT 编译器，将短区域的 RISC-V 代码翻译为 x86_64 机器码。开销比解释器低，但生成的代码优化程度较低。
 
-**Tier 3 -- Heavy Optimizer:** A region-based optimizing JIT that performs
-register allocation, dead code elimination, and other classic compiler
-optimizations.  Used for hot code paths.
+**第 3 层 — 重量优化器（Heavy Optimizer）：** 一个基于区域的优化 JIT，执行寄存器分配、死代码消除等经典编译器优化。用于热代码路径。
 
-### 19.2.4  The Decoder
+### 19.2.4  解码器
 
-The decoder is a C++ template class that takes an `InsnConsumer` type parameter.
-The same decoder template powers both the interpreter (where the consumer
-executes semantics immediately) and the translators (where the consumer emits
-host instructions).
+解码器是一个 C++ 模板类，接受一个 `InsnConsumer` 类型参数。相同的解码器模板同时为解释器（其中消费者立即执行语义）和翻译器（其中消费者生成宿主机指令）提供支持。
 
-From `frameworks/libs/binary_translation/cpu_emulation/decoder/include/berberis/decoder/riscv64/decoder.h`
-(lines 35-37):
+摘自 `frameworks/libs/binary_translation/cpu_emulation/decoder/include/berberis/decoder/riscv64/decoder.h`（第 35-37 行）：
 
 ```cpp
 template <class InsnConsumer>
@@ -590,8 +512,7 @@ class Decoder {
       : insn_consumer_(insn_consumer) {}
 ```
 
-The decoder defines enumerations for every RISC-V opcode family.  A sampling of
-the `OpOpcode` enum (lines 92-127):
+解码器为每个 RISC-V 操作码族定义了枚举。以下是 `OpOpcode` 枚举的示例（第 92-127 行）：
 
 ```cpp
 enum class OpOpcode : uint16_t {
@@ -616,19 +537,15 @@ enum class OpOpcode : uint16_t {
 };
 ```
 
-The decoder supports:
+解码器支持：
 
-- **RV64GCV**: Base integer, multiplication/division, atomic, compressed,
-  single/double float, and vector extensions.
-- **Zba/Zbb/Zbs**: Bit manipulation extensions (address generation, basic bit
-  operations, single-bit operations).
-- **Compressed instructions**: 16-bit encodings that the decoder transparently
-  expands.
+- **RV64GCV**：基本整数、乘/除、原子、压缩、单/双精度浮点以及向量扩展。
+- **Zba/Zbb/Zbs**：位操作扩展（地址生成、基本位操作、单比特操作）。
+- **压缩指令**：16 位编码，解码器会透明地将其展开。
 
-### 19.2.5  The Interpreter
+### 19.2.5  解释器
 
-The interpreter is the simplest execution backend.  In
-`frameworks/libs/binary_translation/cpu_emulation/interpreter/riscv64/interpreter-main.cc`:
+解释器是最简单的执行后端。在 `frameworks/libs/binary_translation/cpu_emulation/interpreter/riscv64/interpreter-main.cc` 中：
 
 ```cpp
 void InterpretInsn(ThreadState* state) {
@@ -642,18 +559,15 @@ void InterpretInsn(ThreadState* state) {
 }
 ```
 
-The execution model:
+执行模型：
 
-1. Read `insn_addr` from the guest CPU state.
-2. Wrap the `Interpreter` in a `SemanticsPlayer` that maps decoded fields to
-   semantic operations.
-3. Feed the `SemanticsPlayer` to the `Decoder` template.
-4. The decoder calls the appropriate `SemanticsPlayer` method, which calls the
-   `Interpreter` method, which reads/writes guest registers in `ThreadState`.
-5. `FinalizeInsn` advances the program counter by `insn_len` bytes.
+1. 从客户 CPU 状态读取 `insn_addr`。
+2. 将 `Interpreter` 包装在一个 `SemanticsPlayer` 中，该播放器将解码字段映射到语义操作。
+3. 将 `SemanticsPlayer` 提供给 `Decoder` 模板。
+4. 解码器调用相应的 `SemanticsPlayer` 方法，该方法再调用 `Interpreter` 方法，进而读/写 `ThreadState` 中的客户寄存器。
+5. `FinalizeInsn` 将程序计数器推进 `insn_len` 字节。
 
-This is a classic **decode-dispatch** interpreter.  For vector instructions,
-the implementation is split across multiple files:
+这是一个经典的**解码-分发（decode-dispatch）**解释器。对于向量指令，实现被拆分到多个文件中：
 
 ```
 interpreter-VLoadIndexedArgs.cc
@@ -671,19 +585,15 @@ interpreter-VStoreStrideArgs.cc
 interpreter-VStoreUnitStrideArgs.cc
 ```
 
-From the README:
+摘自 README：
 
-> Supported extensions include Zb* (bit manipulation) and most of Zv (vector).
-> Some less commonly used vector instructions are not yet implemented, but
-> Android CTS and some Android apps run with the current set of implemented
-> instructions.
+> 支持的扩展包括 Zb*（位操作）以及 Zv（向量）的大部分。一些不太常用的向量指令尚未实现，但 Android CTS 和一些 Android 应用可以在当前已实现的指令集上运行。
 
-### 19.2.6  Guest State
+### 19.2.6  客户状态
 
-The guest CPU state is the fundamental data structure that holds a
-RISC-V core's register file.  It is defined per-architecture.
+客户 CPU 状态是保存 RISC-V 内核寄存器文件的基础数据结构。它按架构定义。
 
-From `frameworks/libs/binary_translation/guest_state/include/berberis/guest_state/guest_addr.h`:
+摘自 `frameworks/libs/binary_translation/guest_state/include/berberis/guest_state/guest_addr.h`：
 
 ```cpp
 using GuestAddr = uintptr_t;
@@ -701,22 +611,18 @@ inline T* ToHostAddr(GuestAddr addr) {
 }
 ```
 
-Since Berberis currently targets 64-bit guest on 64-bit host, `GuestAddr` is
-simply `uintptr_t` -- guest and host pointers are the same size.  This
-simplifies the address-space mapping considerably.
+由于 Berberis 目前针对 64 位客户运行在 64 位宿主机上，`GuestAddr` 就是 `uintptr_t` —— 客户与宿主机指针大小相同。这大大简化了地址空间映射。
 
-The RISC-V `CPUState` is defined in a shared header (included from
-`native_bridge_support`) and wrapped with convenience accessors in
-`guest_state/riscv64/include/berberis/guest_state/guest_state_arch.h`.
+RISC-V 的 `CPUState` 定义在一个共享头文件中（由 `native_bridge_support` 包含），并在 `guest_state/riscv64/include/berberis/guest_state/guest_state_arch.h` 中用方便的访问器进行包装。
 
-The register file:
+寄存器文件：
 
 ```cpp
 constexpr uint32_t kNumGuestRegs = std::size(CPUState{}.x);     // 32
 constexpr uint32_t kNumGuestFpRegs = std::size(CPUState{}.f);   // 32
 ```
 
-ABI-named register constants for RISC-V (lines 213-244):
+RISC-V 的 ABI 命名寄存器常量（第 213-244 行）：
 
 ```cpp
 constexpr uint8_t RA  = 1;    // Return address
@@ -730,7 +636,7 @@ constexpr uint8_t A7  = 17;   // Argument 7 (syscall number)
 constexpr uint8_t S0  = 8;    // Saved 0 / frame pointer
 ```
 
-Templated register access:
+模板化的寄存器访问：
 
 ```cpp
 template <uint8_t kIndex>
@@ -748,7 +654,7 @@ inline void SetXReg(CPUState& state, uint64_t val) {
 }
 ```
 
-The `ThreadState` structure wraps `CPUState` and adds process-level metadata:
+`ThreadState` 结构体包装了 `CPUState` 并添加了进程级别的元数据：
 
 ```cpp
 // guest_state/riscv64/include/berberis/guest_state/guest_state_arch.h
@@ -764,11 +670,9 @@ struct ThreadState {
 };
 ```
 
-The `residence` field tracks whether the thread is currently executing inside
-generated (translated) code or outside it -- essential for signal handling and
-garbage collection safepoints.
+`residence` 字段跟踪线程当前是在已生成（已翻译）代码内部还是外部执行 —— 这对信号处理和垃圾回收安全点至关重要。
 
-CSR (Control and Status Register) support for RISC-V:
+RISC-V 的 CSR（控制与状态寄存器，Control and Status Register）支持：
 
 ```cpp
 enum class CsrName {
@@ -786,13 +690,11 @@ enum class CsrName {
 };
 ```
 
-### 19.2.7  Guest Loader
+### 19.2.7  客户加载器（Guest Loader）
 
-The `GuestLoader` class manages loading guest ELF binaries.  It handles three
-files: the main executable, the VDSO (virtual dynamic shared object), and the
-dynamic linker.
+`GuestLoader` 类负责加载客户 ELF 二进制文件。它处理三种文件：主可执行文件、VDSO（虚拟动态共享对象）和动态链接器。
 
-From `frameworks/libs/binary_translation/guest_loader/include/berberis/guest_loader/guest_loader.h`:
+摘自 `frameworks/libs/binary_translation/guest_loader/include/berberis/guest_loader/guest_loader.h`：
 
 ```cpp
 class GuestLoader {
@@ -816,7 +718,7 @@ class GuestLoader {
 };
 ```
 
-The initialization sequence in `guest_loader.cc` (lines 265-341):
+`guest_loader.cc` 中的初始化序列（第 265-341 行）：
 
 ```mermaid
 sequenceDiagram
@@ -839,21 +741,16 @@ sequenceDiagram
     GL->>GL: ExecuteGuestCall() -- enter translation
 ```
 
-Key points:
+关键点：
 
-1. **TinyLoader** is a minimal ELF loader that maps guest binaries into the
-   process address space using `mmap` with `kLibraryAlignment`.
-2. The **VDSO** provides trampolines for guest-to-host callbacks like tracing
-   and symbol interception.  `InitializeVdso()` patches several VDSO symbols
-   to call host functions:
-   - `native_bridge_trace` -- forwarded to `TraceCallback`
-   - `native_bridge_intercept_symbol` -- forwarded to `InterceptGuestSymbolCallback`
-   - `native_bridge_post_init` -- forwarded to `PostInitCallback`
-3. The **guest linker** (`linker64`) runs as guest code and handles `dlopen`,
-   `dlsym`, and namespace operations for guest libraries.  Berberis intercepts
-   its key functions through `LinkerCallbacks`.
+1. **TinyLoader** 是一个极简的 ELF 加载器，使用 `mmap` 和 `kLibraryAlignment` 将客户二进制文件映射到进程地址空间。
+2. **VDSO** 为客户到宿主机的回调提供跳板（trampoline），例如跟踪和符号拦截。`InitializeVdso()` 会修补多个 VDSO 符号以调用宿主机函数：
+   - `native_bridge_trace` —— 转发到 `TraceCallback`
+   - `native_bridge_intercept_symbol` —— 转发到 `InterceptGuestSymbolCallback`
+   - `native_bridge_post_init` —— 转发到 `PostInitCallback`
+3. **客户链接器**（`linker64`）作为客户代码运行，处理客户库的 `dlopen`、`dlsym` 以及命名空间操作。Berberis 通过 `LinkerCallbacks` 拦截其关键函数。
 
-The `LinkerCallbacks` structure mirrors Android's dynamic linker API:
+`LinkerCallbacks` 结构体镜像了 Android 的动态链接器 API：
 
 ```cpp
 struct LinkerCallbacks {
@@ -867,11 +764,9 @@ struct LinkerCallbacks {
 };
 ```
 
-### 19.2.8  The NativeBridge Implementation in Berberis
+### 19.2.8  Berberis 中的 NativeBridge 实现
 
-Berberis implements the NativeBridge interface in
-`frameworks/libs/binary_translation/native_bridge/native_bridge.cc`.  The
-crucial export at the bottom of the file (lines 645-668):
+Berberis 在 `frameworks/libs/binary_translation/native_bridge/native_bridge.cc` 中实现了 NativeBridge 接口。文件底部的关键导出（第 645-668 行）：
 
 ```cpp
 extern "C" {
@@ -901,7 +796,7 @@ android::NativeBridgeCallbacks NativeBridgeItf = {
 }
 ```
 
-The version is set at compile time:
+版本在编译时设定：
 
 ```cpp
 const constexpr uint32_t kNativeBridgeCallbackMinVersion = 2;
@@ -910,10 +805,9 @@ const constexpr uint32_t kNativeBridgeCallbackMaxVersion =
     kNativeBridgeCallbackVersion;
 ```
 
-### 19.2.9  Dual Namespace Architecture
+### 19.2.9  双命名空间架构
 
-Berberis maintains **two parallel linker namespaces** for every logical
-namespace -- one for guest libraries and one for host libraries:
+Berberis 为每个逻辑命名空间维护**两个平行的链接器命名空间** —— 一个用于客户库，一个用于宿主机库：
 
 ```cpp
 // native_bridge/native_bridge.cc, lines 77-81
@@ -923,8 +817,7 @@ struct native_bridge_namespace_t {
 };
 ```
 
-This dual-namespace design is critical.  When ART asks the bridge to create a
-namespace, Berberis creates both:
+这种双命名空间设计至关重要。当 ART 要求桥接器创建命名空间时，Berberis 会同时创建两者：
 
 ```cpp
 native_bridge_namespace_t* BerberisNativeBridge::CreateNamespace(
@@ -937,9 +830,7 @@ native_bridge_namespace_t* BerberisNativeBridge::CreateNamespace(
 }
 ```
 
-When loading a library, the system first tries the guest namespace.  If the
-guest loader fails (the library does not exist for the guest ISA), Berberis
-falls back to the host namespace:
+加载库时，系统首先尝试客户命名空间。如果客户加载器失败（对应客户指令集架构的库不存在），Berberis 会回退到宿主机命名空间：
 
 ```cpp
 void* BerberisNativeBridge::LoadLibrary(const char* libpath, int flags,
@@ -956,9 +847,7 @@ void* BerberisNativeBridge::LoadLibrary(const char* libpath, int flags,
 }
 ```
 
-This fallback is essential: many apps ship native libraries for only one ISA,
-but some system libraries (like Chromium's webview support) may only be
-available as host binaries.
+这种回退机制是必需的：许多应用只提供一种指令集架构的原生库，但某些系统库（如 Chromium 的 webview 支持）可能仅作为宿主机二进制文件提供。
 
 ```mermaid
 graph TB
@@ -978,19 +867,16 @@ graph TB
     style HNS fill:#e3f2fd
 ```
 
-### 19.2.10  JNI Trampolines
+### 19.2.10  JNI 跳板（JNI Trampolines）
 
-The JNI trampoline system is the most intricate part of the bridge.  When ART
-calls a native method in a guest library, it passes through a host-side
-**trampoline** that:
+JNI 跳板系统是桥接器中最复杂的部分。当 ART 调用客户库中的原生方法时，它会经过一个宿主机端的**跳板（trampoline）**，该跳板：
 
-1. Converts the host calling convention to the guest calling convention.
-2. Translates `JNIEnv*` and `JavaVM*` pointers between host and guest
-   representations.
-3. Invokes the guest function through the translation engine.
-4. Converts the return value back to the host convention.
+1. 将宿主机调用约定转换为客户调用约定。
+2. 在宿主机和客户表示之间转换 `JNIEnv*` 和 `JavaVM*` 指针。
+3. 通过翻译引擎调用客户函数。
+4. 将返回值转换回宿主机约定。
 
-From `frameworks/libs/binary_translation/jni/jni_trampolines.cc`:
+摘自 `frameworks/libs/binary_translation/jni/jni_trampolines.cc`：
 
 ```cpp
 HostCode WrapGuestJNIFunction(GuestAddr pc,
@@ -1007,8 +893,7 @@ HostCode WrapGuestJNIFunction(GuestAddr pc,
 }
 ```
 
-The **shorty-to-wrapper conversion** maps Dalvik type characters to wrapper
-type characters:
+**短名到包装名转换（shorty-to-wrapper conversion）** 将 Dalvik 类型字符映射为包装类型字符：
 
 ```cpp
 char ConvertDalvikTypeCharToWrapperTypeChar(char c) {
@@ -1026,14 +911,9 @@ char ConvertDalvikTypeCharToWrapperTypeChar(char c) {
 }
 ```
 
-For a JNI method `jint foo(JNIEnv*, jobject, jint, jfloat)` with shorty
-`"IIF"`, the wrapper signature becomes `"ippif"` -- return int, two pointers
-(env + jobject), int, float.
+对于一个短名（shorty）为 `"IIF"` 的 JNI 方法 `jint foo(JNIEnv*, jobject, jint, jfloat)`，包装签名将变为 `"ippif"` —— 返回 int，两个指针（env + jobject），int，float。
 
-**JNIEnv translation** is particularly complex.  The guest `JNIEnv*` is not
-the same as the host `JNIEnv*` because the function pointer table needs to
-contain trampolines that convert guest calls back to host JNI calls.  Berberis
-maintains per-thread bidirectional mappings:
+**JNIEnv 翻译**尤为复杂。客户 `JNIEnv*` 与宿主机的 `JNIEnv*` 不同，因为函数指针表需要包含跳板，这些跳板能将客户调用转换回宿主机的 JNI 调用。Berberis 维护线程级别的双向映射：
 
 ```cpp
 GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
@@ -1050,7 +930,7 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
 }
 ```
 
-Similarly, `JavaVM*` is wrapped:
+类似地，`JavaVM*` 也被包装：
 
 ```cpp
 void WrapJavaVM(void* java_vm) {
@@ -1064,13 +944,11 @@ void WrapJavaVM(void* java_vm) {
 }
 ```
 
-Each `JavaVM` vtable entry is replaced with a trampoline that converts between
-guest and host representations.
+每个 `JavaVM` 虚表条目都被替换为一个在客户与宿主机表示之间进行转换的跳板。
 
-### 19.2.11  JNI_OnLoad Handling
+### 19.2.11  JNI_OnLoad 处理
 
-When a guest library is loaded, the bridge needs to intercept `JNI_OnLoad` to
-convert the `JavaVM*` parameter:
+当加载客户库时，桥接器需要拦截 `JNI_OnLoad` 以转换 `JavaVM*` 参数：
 
 ```cpp
 void RunGuestJNIOnLoad(GuestAddr pc, GuestArgumentBuffer* buf) {
@@ -1089,7 +967,7 @@ HostCode WrapGuestJNIOnLoad(GuestAddr pc) {
 }
 ```
 
-The wrapper is registered during JNI initialization:
+包装器在 JNI 初始化期间注册：
 
 ```cpp
 void InitializeJNI() {
@@ -1097,9 +975,9 @@ void InitializeJNI() {
 }
 ```
 
-### 19.2.12  Trampoline Request Flow
+### 19.2.12  跳板请求流程
 
-The complete flow when ART resolves a native method:
+ART 解析原生方法时的完整流程：
 
 ```mermaid
 sequenceDiagram
@@ -1129,13 +1007,11 @@ sequenceDiagram
     JNI-->>ART: Return jint result
 ```
 
-### 19.2.13  Proxy Loader
+### 19.2.13  代理加载器（Proxy Loader）
 
-When a guest library calls a function that exists in a system library (like
-`libEGL.so` or `libc.so`), the call must be redirected to a host-side **proxy**
-that handles the ISA translation.
+当客户库调用系统库（如 `libEGL.so` 或 `libc.so`）中存在的函数时，必须将调用重定向到一个宿主机端的**代理（proxy）**来负责指令集架构的翻译。
 
-From `frameworks/libs/binary_translation/proxy_loader/proxy_loader.cc`:
+摘自 `frameworks/libs/binary_translation/proxy_loader/proxy_loader.cc`：
 
 ```cpp
 bool LoadProxyLibrary(ProxyLibraryBuilder* builder,
@@ -1162,14 +1038,11 @@ void InterceptGuestSymbol(GuestAddr addr, const char* library_name,
 }
 ```
 
-For each system library, there is a corresponding proxy:
-`libberberis_proxy_libc.so`, `libberberis_proxy_libEGL.so`, and so on.  These
-are built from the `android_api/` subdirectories.
+每个系统库都有对应的代理：`libberberis_proxy_libc.so`、`libberberis_proxy_libEGL.so` 等。这些代理从 `android_api/` 子目录构建。
 
-### 19.2.14  Runtime Initialization
+### 19.2.14  运行时初始化
 
-The Berberis runtime is initialized through `InitBerberis()`, in
-`frameworks/libs/binary_translation/runtime/berberis.cc` (lines 37-55):
+Berberis 运行时通过 `InitBerberis()` 初始化，位于 `frameworks/libs/binary_translation/runtime/berberis.cc`（第 37-55 行）：
 
 ```cpp
 // runtime/berberis.cc
@@ -1192,18 +1065,9 @@ void InitBerberis() {
 }
 ```
 
-The `static bool` trick ensures thread-safe one-time initialization (C++11
-guarantees).  `InitTranslator()` is the call that brings up the three-tier
-engine; in the Android 17 tree it lives in the consolidated translator module
-(section 19.8), not in `runtime/`.  The same file also exposes
-`PreZygoteForkUnsafe()`, which clears the translation cache before the Zygote
-forks an app process so that no stale compiled code survives the fork.
+`static bool` 技巧确保线程安全的一次性初始化（C++11 保证）。`InitTranslator()` 调用会启动三层引擎；在 Android 17 源码树中，它位于整合后的翻译器模块（第 19.8 节），而非 `runtime/` 内。同一文件还暴露了 `PreZygoteForkUnsafe()`，它在 Zygote 派生应用进程之前清除翻译缓存，确保没有过期的编译代码在派生后存活。
 
-When guest code is overwritten (for example a self-modifying JIT inside the
-guest, or `dlclose`), the runtime invalidates the affected compiled regions.
-In Android 17 this lives in
-`frameworks/libs/binary_translation/runtime/runtime_library/runtime_library.cc`
-(lines 54-59):
+当客户代码被覆盖（例如客户内的自修改 JIT 或 `dlclose`）时，运行时会无效化受影响的编译区域。在 Android 17 中，该逻辑位于 `frameworks/libs/binary_translation/runtime/runtime_library/runtime_library.cc`（第 54-59 行）：
 
 ```cpp
 // runtime/runtime_library/runtime_library.cc
@@ -1215,21 +1079,18 @@ void InvalidateGuestRange(GuestAddr start, GuestAddr end) {
 }
 ```
 
-The `TranslationCache::InvalidateGuestRange` implementation is in
-`frameworks/libs/binary_translation/runtime_primitives/translation_cache.cc`
-(line 261).
+`TranslationCache::InvalidateGuestRange` 的实现位于 `frameworks/libs/binary_translation/runtime_primitives/translation_cache.cc`（第 261 行）。
 
-### 19.2.15  Crash Reporting with Guest State
+### 19.2.15  带客户状态的崩溃报告
 
-Berberis provides detailed crash reports that include both host and guest
-thread state.  From the README's tombstone example:
+Berberis 提供详细的崩溃报告，包含宿主机和客户两种线程状态。摘自 README 中的 tombstone 示例：
 
 ```
 ABI: 'x86_64'
 Guest architecture: 'riscv64'
 ```
 
-The tombstone includes the x86_64 host backtrace:
+tombstone 包含 x86_64 宿主机回溯信息：
 
 ```
 backtrace:
@@ -1240,7 +1101,7 @@ backtrace:
   #04 pc .../libberberis_riscv64.so (berberis::InterpretInsn+100)
 ```
 
-Followed by the RISC-V guest thread information:
+随后是 RISC-V 客户线程信息：
 
 ```
 Guest thread information for tid: 2896
@@ -1250,7 +1111,7 @@ Guest thread information for tid: 2896
     a7  0000000000000083
 ```
 
-And the guest backtrace:
+以及客户回溯信息：
 
 ```
 backtrace:
@@ -1259,13 +1120,11 @@ backtrace:
   #02 pc .../riscv64/libnative_bridge_vdso.so
 ```
 
-This dual-stack trace is invaluable for debugging -- developers can see both
-where the crash happened in guest code and what the translator was doing at
-that point.
+这种双栈追踪对调试极有价值 —— 开发者可以同时看到客户代码中崩溃发生的位置，以及当时翻译器正在做什么。
 
-### 19.2.16  Building Berberis
+### 19.2.16  构建 Berberis
 
-From the README:
+摘自 README：
 
 ```bash
 source build/envsetup.sh
@@ -1273,14 +1132,13 @@ lunch sdk_phone64_x86_64_riscv64-trunk_staging-eng
 m berberis_all
 ```
 
-The `sdk_phone64_x86_64_riscv64` target is an x86_64 emulator image with
-RISC-V binary translation support.  To build all targets:
+`sdk_phone64_x86_64_riscv64` 目标是一个带有 RISC-V 二进制翻译支持的 x86_64 模拟器镜像。要构建所有目标：
 
 ```bash
 mmm frameworks/libs/binary_translation
 ```
 
-To run a simple test:
+运行一个简单测试：
 
 ```bash
 out/host/linux-x86/bin/berberis_program_runner_riscv64 \
@@ -1289,17 +1147,14 @@ out/host/linux-x86/bin/berberis_program_runner_riscv64 \
   berberis_hello_world_static
 ```
 
-### 19.2.17  Program Runner
+### 19.2.17  程序运行器（Program Runner）
 
-The `berberis_program_runner_riscv64` binary is a standalone host program that
-can run guest RISC-V ELF executables without a full Android environment.  Two
-variants exist:
+`berberis_program_runner_riscv64` 二进制文件是一个独立的宿主机程序，可以在没有完整 Android 环境的情况下运行客户 RISC-V ELF 可执行文件。存在两种变体：
 
-- `berberis_program_runner_riscv64` -- manual invocation
-- `berberis_program_runner_binfmt_misc_riscv64` -- registered as a binfmt_misc
-  handler so the kernel automatically invokes it for RISC-V binaries
+- `berberis_program_runner_riscv64` —— 手动调用
+- `berberis_program_runner_binfmt_misc_riscv64` —— 注册为 binfmt_misc 处理器，让内核自动为 RISC-V 二进制文件调用它
 
-Build artifacts installed on device:
+安装在设备上的构建产物：
 
 ```
 system/bin/berberis_program_runner_riscv64
@@ -1310,20 +1165,15 @@ system/etc/init/berberis.rc
 ```
 
 ---
+## 19.3  native_bridge_support 库
 
-## 19.3  native_bridge_support Libraries
+### 19.3.1 用途
 
-### 19.3.1  Purpose
+`native_bridge_support` 库是**客机指令集（guest-ISA）库**，它们针对客机架构进行交叉编译，并随桥接器一起安装。它们提供应用链接所需的客机端对应组件。
 
-The `native_bridge_support` libraries are **guest-ISA libraries** that are
-cross-compiled for the guest architecture and installed alongside the bridge.
-They provide the guest-side counterparts that apps link against.
+当客机应用调用 `malloc()` 时，调用会进入客机指令集的 `libc.so`。该客机 `libc.so` 是一个经过**修改**的版本，会将某些操作通过桥接器路由到主机系统。
 
-When a guest app calls `malloc()`, the call goes to the guest-ISA `libc.so`.
-That guest `libc.so` is a **modified** version that routes certain operations
-through the bridge to the host system.
-
-**Source**: `frameworks/libs/native_bridge_support/`
+**源码路径**：`frameworks/libs/native_bridge_support/`
 
 ```
 frameworks/libs/native_bridge_support/
@@ -1341,10 +1191,9 @@ frameworks/libs/native_bridge_support/
     tools/
 ```
 
-### 19.3.2  The Package Manifest
+### 19.3.2 包清单
 
-`native_bridge_support.mk` is the central manifest that defines which libraries
-are included in a native-bridge-enabled build.  It exports several variables:
+`native_bridge_support.mk` 是定义哪些库会被纳入启用了原生桥接的构建中的中央清单文件。它导出了几个变量：
 
 ```makefile
 # frameworks/libs/native_bridge_support/native_bridge_support.mk
@@ -1356,20 +1205,17 @@ NATIVE_BRIDGE_PRODUCT_PACKAGES := \
     native_bridge_guest_linker.native_bridge
 ```
 
-These three packages are the minimum required for any native bridge:
+这三个包是任何原生桥接都必需的最低要求：
 
-1. **libnative_bridge_vdso** -- The guest VDSO that provides host callbacks.
-2. **native_bridge_guest_app_process** -- The guest `app_process64` binary
-   (the entry point for every Android app process).
-3. **native_bridge_guest_linker** -- The guest `linker64` (the dynamic linker
-   that loads guest `.so` files).
+1. **libnative_bridge_vdso** —— 提供主机回调的客机虚拟动态共享对象（VDSO）。
+2. **native_bridge_guest_app_process** —— 客机的 `app_process64` 二进制文件（每个 Android 应用进程的入口点）。
+3. **native_bridge_guest_linker** —— 客机的 `linker64`（负责加载客机 `.so` 文件的动态链接器）。
 
-### 19.3.3  Two Categories of Guest Libraries
+### 19.3.3 两类客机库
 
-The makefile distinguishes two categories:
+该 makefile 区分了两种类别：
 
-**Original guest libraries** -- cross-compiled from the same AOSP source as the
-host version, without modifications:
+**原始客机库** —— 从与主机版本相同的 AOSP 源代码交叉编译而来，未做修改：
 
 ```makefile
 NATIVE_BRIDGE_ORIG_GUEST_LIBS := \
@@ -1389,11 +1235,9 @@ NATIVE_BRIDGE_ORIG_GUEST_LIBS := \
     libz
 ```
 
-These are pure libraries that do not make system calls requiring ISA-specific
-handling.  They can be compiled directly for the guest ISA and will work without
-translation issues.
+这些是纯粹的库，不会进行需要指令集特定处理的系统调用。它们可以直接为客机指令集编译，并在无翻译问题的情况下运行。
 
-**Modified guest libraries** -- require host-side proxy support:
+**修改过的客机库** —— 需要主机端代理支持：
 
 ```makefile
 NATIVE_BRIDGE_MODIFIED_GUEST_LIBS := \
@@ -1420,14 +1264,11 @@ NATIVE_BRIDGE_MODIFIED_GUEST_LIBS := \
     libwebviewchromium_plat_support
 ```
 
-These 21 libraries interact with hardware, kernel interfaces, or other
-host-specific APIs.  `libc` and `libm` contain syscall wrappers.  `libEGL`,
-`libGLESv2`, and `libvulkan` interact with the GPU driver.  `libaaudio`
-talks to the audio HAL.  Each needs a corresponding proxy on the host side.
+这 21 个库会与硬件、内核接口或其他主机特定 API 交互。`libc` 和 `libm` 包含系统调用包装器。`libEGL`、`libGLESv2` 和 `libvulkan` 与 GPU 驱动交互。`libaaudio` 与音频 HAL 通信。每个都需要在主机端有相应的代理。
 
-### 19.3.4  Build Rules
+### 19.3.4 构建规则
 
-Modified guest libraries use a naming convention:
+修改过的客机库采用一种命名约定：
 
 ```makefile
 NATIVE_BRIDGE_PRODUCT_PACKAGES += \
@@ -1435,19 +1276,18 @@ NATIVE_BRIDGE_PRODUCT_PACKAGES += \
         $(addsuffix .native_bridge,$(NATIVE_BRIDGE_MODIFIED_GUEST_LIBS)))
 ```
 
-So `libc` becomes `libnative_bridge_guest_libc.native_bridge`, which is
-built for the guest ISA and installed at `/system/lib64/riscv64/libc.so`.
+因此 `libc` 会变成 `libnative_bridge_guest_libc.native_bridge`，它针对客机指令集构建，并安装到 `/system/lib64/riscv64/libc.so`。
 
-Original guest libraries use a simpler pattern:
+原始客机库使用更简单的模式：
 
 ```makefile
 NATIVE_BRIDGE_PRODUCT_PACKAGES += \
     $(addsuffix .native_bridge,$(NATIVE_BRIDGE_ORIG_GUEST_LIBS))
 ```
 
-### 19.3.5  APEX Compatibility
+### 19.3.5 APEX 兼容性
 
-The makefile includes a workaround for APEX-enabled libraries:
+该 makefile 包含针对启用了 APEX 的库的变通方案：
 
 ```makefile
 # If library is APEX-enabled:
@@ -1456,15 +1296,11 @@ The makefile includes a workaround for APEX-enabled libraries:
 #   /system/lib/$GUEST_ARCH/
 ```
 
-This is because APEX libraries are normally installed inside APEX modules
-(`/apex/com.android.runtime/lib64/`), but the native bridge support libraries
-need to be in the traditional `/system/lib64/riscv64/` path.  The `.bootstrap`
-variant is the mechanism that makes this work.
+这是因为 APEX 库通常安装在 APEX 模块内部（`/apex/com.android.runtime/lib64/`），但原生桥接支持库需要位于传统的 `/system/lib64/riscv64/` 路径下。`.bootstrap` 变体是实现这一点的机制。
 
-### 19.3.6  On-Device Layout
+### 19.3.6 设备上的布局
 
-On an x86_64 device with RISC-V bridge support, guest libraries are installed
-under a subdirectory named by guest ISA:
+在支持 RISC-V 桥接的 x86_64 设备上，客机库安装在以客机指令集命名的子目录下：
 
 ```
 /system/lib64/riscv64/
@@ -1491,7 +1327,7 @@ under a subdirectory named by guest ISA:
     libberberis_exec_region.so          # Executable memory manager
 ```
 
-### 19.3.7  Library Flow
+### 19.3.7 库流程
 
 ```mermaid
 graph TB
@@ -1519,15 +1355,11 @@ graph TB
     style HOST_C fill:#e3f2fd
 ```
 
-The proxy libraries are loaded lazily.  When the guest linker resolves a symbol
-in a modified guest library, the VDSO calls `InterceptGuestSymbol`, which
-triggers `LoadProxyLibrary` to load the corresponding
-`libberberis_proxy_<name>.so` and register the interception.
+代理库是延迟加载的。当客机链接器解析修改过的客机库中的符号时，VDSO 会调用 `InterceptGuestSymbol`，这会触发 `LoadProxyLibrary` 加载相应的 `libberberis_proxy_<name>.so`，并注册拦截。
 
-### 19.3.8  The Berberis Config
+### 19.3.8 Berberis 配置
 
-`berberis_config.mk` ties everything together by defining the complete product
-package list:
+`berberis_config.mk` 通过定义完整的产品包列表将一切整合在一起：
 
 ```makefile
 # frameworks/libs/binary_translation/berberis_config.mk
@@ -1546,99 +1378,74 @@ BERBERIS_PRODUCT_PACKAGES_RISCV64_TO_X86_64 := \
     libberberis_riscv64
 ```
 
-### 19.3.9  Synchronization Between Berberis and NBS
+### 19.3.9 Berberis 与 NBS 的同步
 
-The build files contain explicit synchronization comments:
+构建文件中包含明确的同步注释：
 
 ```makefile
 # Note: keep in sync with `berberis_all_riscv64_to_x86_64_defaults` in
 #       frameworks/libs/binary_translation/Android.bp.
 ```
 
-This comment appears three times in `native_bridge_support.mk` (lines 31, 61,
-81) -- a sign that the two projects are tightly coupled and changes to one
-must be reflected in the other.
+这条注释在 `native_bridge_support.mk` 中出现了三次（第 31、61、81 行），表明这两个项目紧密耦合，一方的变更必须反映到另一方。
+## 19.4  Houdini：Intel 的闭源桥接器
 
----
+### 19.4.1  背景
 
-## 19.4  Houdini: Intel's Closed-Source Bridge
+**Houdini** 是 Intel 专有的二进制翻译器（binary translator），可使 ARM 原生代码在 x86/x86_64 Android 设备上运行。它最初部署在基于 Intel Atom 的平板电脑和 Chromebook 上，目前仍是生产级 Android 设备中部署最广泛的原生桥接器（native bridge）实现。
 
-### 19.4.1  Background
+与 Berberis 不同，Houdini **不是** AOSP 的一部分。它以 Intel 专有二进制形式分发，由 OEM 厂商集成。
 
-**Houdini** is Intel's proprietary binary translator that enables ARM native
-code to run on x86/x86_64 Android devices.  It was first deployed on Intel
-Atom-based tablets and Chromebooks, and remains the most widely-deployed
-native bridge implementation in production Android devices.
+### 19.4.2  相同接口，不同实现
 
-Unlike Berberis, Houdini is **not** part of AOSP.  It is distributed as a
-proprietary binary by Intel and integrated by OEMs.
-
-### 19.4.2  Same Interface, Different Implementation
-
-Houdini implements exactly the same `NativeBridgeCallbacks` interface that
-Berberis does.  It exports the same `NativeBridgeItf` symbol with the same
-structure layout.  The system property that activates it follows the same
-pattern:
+Houdini 实现的 `NativeBridgeCallbacks` 接口与 Berberis 完全相同。它导出的 `NativeBridgeItf` 符号和结构布局也完全一致。激活它的系统属性遵循同样的模式：
 
 ```
 ro.dalvik.vm.native.bridge=libhoudini.so
 ```
 
-Where Berberis uses `libberberis_riscv64.so`, Houdini uses `libhoudini.so`.
-From ART's perspective, the two are interchangeable.
+Berberis 使用 `libberberis_riscv64.so`，而 Houdini 使用 `libhoudini.so`。从 ART 的角度看，两者可以互换。
 
-### 19.4.3  Translation Direction
+### 19.4.3  翻译方向
 
-| Translator | Guest (source) | Host (target) |
+| 翻译器 | 客户机（源） | 宿主机（目标） |
 |------------|---------------|---------------|
-| Berberis | RISC-V 64-bit | x86_64 |
+| Berberis | RISC-V 64 位 | x86_64 |
 | Houdini | ARM / ARM64 | x86 / x86_64 |
 
-Houdini translates ARM (32-bit) and ARM64 (64-bit) native code to run on x86
-and x86_64 hosts.  This is the reverse of the typical ARM server scenario
-(where x86 code runs on ARM) -- Houdini was designed for the Intel mobile
-platform.
+Houdini 将 ARM（32 位）和 ARM64（64 位）原生代码翻译为在 x86 和 x86_64 宿主机上运行。这与典型的 ARM 服务器场景（x86 代码在 ARM 上运行）正好相反 —— Houdini 是为 Intel 移动平台设计的。
 
-### 19.4.4  Architecture Comparison
+### 19.4.4  架构对比
 
-Both translators share these architectural patterns due to the common interface:
+由于使用相同的接口，两种翻译器共享以下架构模式：
 
-1. **Dual linker namespace design**: Both maintain parallel guest and host
-   namespaces, because the `NativeBridgeCallbacks` requires namespace operations
-   (`createNamespace`, `linkNamespaces`, etc.).
+1. **双重链接器命名空间设计（dual linker namespace design）**：两者都维护并行的客户机命名空间和宿主机命名空间，因为 `NativeBridgeCallbacks` 要求实现命名空间操作（`createNamespace`、`linkNamespaces` 等）。
 
-2. **JNI trampoline generation**: Both must generate trampolines based on JNI
-   method shorty strings, because `getTrampoline` / `getTrampolineWithJNICallType`
-   requires mapping between guest and host calling conventions.
+2. **JNI 蹦床（trampoline）生成**：两者都必须基于 JNI 方法的短字符串（shorty strings）生成蹦床，因为 `getTrampoline` / `getTrampolineWithJNICallType` 需要建立客户机与宿主机调用约定之间的映射。
 
-3. **Modified guest libraries**: Both ship guest-ISA versions of system
-   libraries.  Houdini ships ARM/ARM64 libraries on x86 devices, while Berberis
-   ships RISC-V libraries on x86_64 devices.
+3. **修改过的客户机库**：两者都提供客户机指令集架构（ISA）版本的系统库。Houdini 在 x86 设备上提供 ARM/ARM64 库，而 Berberis 在 x86_64 设备上提供 RISC-V 库。
 
-4. **Signal handler delegation**: Both implement `getSignalHandler` to handle
-   signals (especially SIGSEGV) that originate from translated code.
+4. **信号处理器委托（signal handler delegation）**：两者都实现了 `getSignalHandler`，以处理来自翻译代码的信号（尤其是 SIGSEGV）。
 
-5. **Pre-zygote-fork cleanup**: Both implement `preZygoteFork` to clean up
-   translation state before process forking.
+5. **Zygote fork 前清理**：两者都实现了 `preZygoteFork`，在进程 fork 之前清理翻译状态。
 
-### 19.4.5  Known Differences
+### 19.4.5  已知差异
 
-While the interfaces are identical, the implementations differ significantly:
+尽管接口相同，但实现差异显著：
 
-| Aspect | Berberis | Houdini |
+| 方面 | Berberis | Houdini |
 |--------|----------|---------|
-| License | Apache 2.0 (open source) | Proprietary |
-| Guest ISA | RISC-V 64 | ARM / ARM64 |
-| Host ISA | x86_64 | x86 / x86_64 |
-| Translation engine | Interpreter + JIT (lite + heavy) | Proprietary JIT |
-| Vector support | RISC-V V extension | ARM NEON |
-| Available in AOSP | Yes | No |
-| Distributed as | Source code | Binary blobs |
+| 许可证 | Apache 2.0（开源） | 专有 |
+| 客户机 ISA | RISC-V 64 | ARM / ARM64 |
+| 宿主机 ISA | x86_64 | x86 / x86_64 |
+| 翻译引擎 | 解释器 + JIT（轻量 + 重量） | 专有 JIT |
+| 向量支持 | RISC-V V 扩展 | ARM NEON |
+| 在 AOSP 中可用 | 是 | 否 |
+| 分发形式 | 源代码 | 二进制 Blob |
 
-### 19.4.6  Integration Points
+### 19.4.6  集成点
 
-Houdini integrates with the same system properties and init scripts.  A typical
-integration looks like:
+Houdini 通过相同的系统属性和 init 脚本集成。典型的集成如下所示：
 
 ```
 # Device configuration
@@ -1651,54 +1458,36 @@ PRODUCT_SYSTEM_PROPERTIES += \
     ro.dalvik.vm.isa.arm64=x86_64
 ```
 
-The package manager uses `ro.dalvik.vm.isa.arm` to determine that ARM code
-can run on this x86 device through translation.  When an APK contains only
-ARM native libraries, the system knows to extract them and route them through
-the bridge.
+包管理器使用 `ro.dalvik.vm.isa.arm` 来判断 ARM 代码可通过翻译在该 x86 设备上运行。当 APK 仅包含 ARM 原生库时，系统知道要提取它们并通过桥接器进行路由。
 
-### 19.4.7  Berberis as the Reference
+### 19.4.7  Berberis 作为参考实现
 
-The AOSP codebase makes it clear that Berberis serves as the reference
-implementation for the NativeBridge interface.  The `native_bridge_support`
-libraries in AOSP are designed to work with any bridge implementation that
-follows the `NativeBridgeCallbacks` contract.  The `native_bridge_support.mk`
-file defines the library lists without any Berberis-specific references --
-Houdini could (and does) reuse the same lists.
+AOSP 代码库明确指出 Berberis 是 NativeBridge 接口的参考实现。AOSP 中的 `native_bridge_support` 库被设计为可与任何遵循 `NativeBridgeCallbacks` 契约的桥接器实现配合使用。`native_bridge_support.mk` 文件定义了库列表，其中不包含任何对 Berberis 的特定引用 —— Houdini 可以（也确实）复用相同的列表。
 
-The three explicit "keep in sync" comments in `native_bridge_support.mk`
-demonstrate that the support libraries and the translator are designed as
-a coordinated pair, regardless of which translator implementation is used.
+`native_bridge_support.mk` 中的三处明确的“保持同步”注释表明，无论使用哪种翻译器实现，支持库和翻译器都是作为协调的一对进行设计的。
 
-### 19.4.8  Intel Bridge Technology (IBT)
+### 19.4.8  Intel 桥接技术（IBT）
 
-Intel Bridge Technology is the evolution of Houdini for modern Intel platforms.
-While Houdini was designed for Intel Atom mobile SoCs, IBT targets Intel Core
-and Xeon processors running Android (including Chrome OS with Android app
-support and Windows Subsystem for Android):
+Intel 桥接技术（Intel Bridge Technology）是 Houdini 为现代 Intel 平台演进而来的产物。Houdini 专为 Intel Atom 移动 SoC 设计，而 IBT 则面向运行 Android 的 Intel Core 和 Xeon 处理器（包括支持 Android 应用的 Chrome OS 和 Windows Subsystem for Android）：
 
-| Generation | Product | Target Platform |
+| 代数 | 产品 | 目标平台 |
 |---|---|---|
-| Houdini v1-v6 | Intel Atom tablets/phones | ARM → x86 (32-bit) |
-| Houdini v7+ | Chromebooks, Android-x86 | ARM/ARM64 → x86_64 |
-| Intel Bridge Technology | Alder Lake+ | ARM64 → x86_64 (desktop-class) |
+| Houdini v1-v6 | Intel Atom 平板/手机 | ARM → x86（32 位） |
+| Houdini v7+ | Chromebook、Android-x86 | ARM/ARM64 → x86_64 |
+| Intel 桥接技术 | Alder Lake 及更新 | ARM64 → x86_64（桌面级） |
 
-IBT improves on Houdini with:
+IBT 在 Houdini 基础上进行了改进：
 
-- **Hybrid core awareness** — schedules translated ARM code across P-cores and
-  E-cores on Intel's hybrid architectures (Alder Lake, Raptor Lake)
-- **AVX/AVX2 utilization** — maps ARM NEON SIMD operations to wider Intel
-  vector instructions for better throughput
-- **Improved JIT compilation** — more aggressive optimization for long-running
-  translated code, reducing the overhead gap from ~30% (Houdini) toward ~10-15%
-- **Memory model translation** — handles ARM's weakly-ordered memory model on
-  Intel's TSO (Total Store Order) model with minimal fence insertion
+- **混合核心感知（hybrid core awareness）** — 在 Intel 混合架构（Alder Lake、Raptor Lake）上将翻译后的 ARM 代码调度到性能核（P-core）和能效核（E-core）上
+- **AVX/AVX2 利用** — 将 ARM NEON SIMD 操作映射到更宽的 Intel 向量指令，以提高吞吐量
+- **改进的 JIT 编译** — 对长时间运行的翻译代码进行更积极的优化，将开销差距从约 30%（Houdini）降低至约 10-15%
+- **内存模型翻译** — 在 Intel TSO（全序存储，Total Store Order）模型上处理 ARM 的弱序内存模型，并尽可能少地插入内存屏障
 
-IBT still implements the same `NativeBridgeCallbacks` interface and is
-configured via the same `ro.dalvik.vm.native.bridge` system property.
+IBT 仍然实现相同的 `NativeBridgeCallbacks` 接口，并通过相同的 `ro.dalvik.vm.native.bridge` 系统属性进行配置。
 
-### 19.4.9  Houdini Deployment Scenarios
+### 19.4.9  Houdini 部署场景
 
-Houdini and its successors are deployed across several product categories:
+Houdini 及其后续产品部署在多个产品类别中：
 
 ```mermaid
 graph TB
@@ -1717,97 +1506,81 @@ graph TB
     NB --> CLOUD
 ```
 
-In each deployment, the same pattern applies: Houdini/IBT is installed as
-`libhoudini.so`, guest ARM libraries are placed in `system/lib/arm/` and
-`system/lib64/arm64/`, and the package manager advertises ARM ABIs in the
-device's ABI list as fallback targets.
+在每种部署中，都遵循相同的模式：Houdini/IBT 被安装为 `libhoudini.so`，客户机 ARM 库放置在 `system/lib/arm/` 和 `system/lib64/arm64/` 中，包管理器在设备的 ABI 列表中公布 ARM ABI 作为回退目标。
 
 ---
+## 19.5  DigitalisX64: 基于 Berberis 的 ARM64 到 x86_64 转换器
 
-## 19.5  DigitalisX64: Berberis-based ARM64 to x86_64 Translator
+DigitalisX64 是一个开源的 ARM64 到 x86_64 二进制转换器（binary translator），
+它构建在 19.2 节所述的 Berberis 引擎之上。Berberis 是 AOSP 内的上游参考实现，
+而 DigitalisX64 将其打包为面向 x86_64 模拟器（Goldfish）的可构建发行版，
+从而使仅支持 ARM64 的 Android 应用能够在 x86_64 主机环境上运行。
+其声明的描述为：
 
-DigitalisX64 is an open-source ARM64-to-x86_64 binary translator that builds
-on the Berberis engine described in section 19.2. Where Berberis is the
-upstream reference implementation inside AOSP, DigitalisX64 packages it as a
-buildable distribution targeted at the x86_64 emulator (Goldfish) so that
-ARM64-only Android applications can run on x86_64 host environments. Its
-stated description is:
+> 基于 Berberis 框架的 arm64 到 x86_64 二进制翻译。
 
-> The arm64-to-x86_64 binary translation based on Berberis framework.
+### 19.5.1  源码布局
 
-### 19.5.1  Source Layout
+DigitalisX64 分散在少量仓库中，由顶层的 `repo` 清单（manifest）组装而成：
 
-DigitalisX64 is split across a small set of repositories that are assembled
-by a top-level `repo` manifest:
-
-| Repository | Purpose |
+| 仓库 | 用途 |
 |---|---|
-| `manifest` | `repo` manifest mapping AOSP and DigitalisX64 forks |
-| `digitalis` | Entry point with build/usage documentation |
-| `platform_frameworks_libs_binary_translation` | Berberis fork at `frameworks/libs/binary_translation/` |
-| `device_generic_goldfish` | Emulator device target wired to use DigitalisX64 as the native bridge |
-| `sample_hello_digitalis` | Minimal sample exercising guest ARM64 code on the x86_64 host |
-| `digitalisx64.github.io` | Project website |
+| `manifest` | 映射 AOSP 和 DigitalisX64 分支的 `repo` 清单 |
+| `digitalis` | 入口点，包含构建/使用文档 |
+| `platform_frameworks_libs_binary_translation` | `frameworks/libs/binary_translation/` 处的 Berberis 分支 |
+| `device_generic_goldfish` | 配置为使用 DigitalisX64 作为原生桥（native bridge）的模拟器设备目标 |
+| `sample_hello_digitalis` | 在 x86_64 主机上演练客户机（guest）ARM64 代码的最小示例 |
+| `digitalisx64.github.io` | 项目网站 |
 
-### 19.5.2  Building and Running
+### 19.5.2  构建与运行
 
-The project pins to the `android-latest-release` AOSP branch. A typical
-build flow is:
+该项目固定到 `android-latest-release` AOSP 分支。典型的构建流程如下：
 
 ```bash
-repo init -b android-latest-release \
-    -u git@github.com:DigitalisX64/manifest.git
+# Initialize workspace
+repo init -u https://github.com/DigitalisX64/manifest -b main
 repo sync
 
+# Build for the Goldfish x86_64 target
 source build/envsetup.sh
-lunch sdk_phone64_x86_64_digitalis-trunk_staging-userdebug
+lunch sdk_phone64_x86_64-trunk_staging-userdebug
 m
-
-emulator
 ```
 
-The lunch target produces a Goldfish x86_64 system image with the Berberis
-runtime preinstalled and `ro.dalvik.vm.native.bridge` configured so that
-ARM64-only APKs installed inside the emulator route through the translator
-via the standard NativeBridge dispatch path described in section 19.1.
+lunch 目标会生成包含预装 Berberis 运行时（runtime）的 Goldfish x86_64 系统镜像，
+并且配置了 `ro.dalvik.vm.native.bridge`，使得安装在模拟器内的仅 ARM64 的 APK
+通过 19.1 节所述的标准 NativeBridge 分派路径经由转换器运行。
 
-### 19.5.3  Relationship to Berberis and Houdini
+### 19.5.3  与 Berberis 和 Houdini 的关系
 
-DigitalisX64 occupies a different point in the design space from Houdini
-(section 19.4):
+DigitalisX64 在设计空间中占据与 Houdini（19.4 节）不同的位置：
 
-| Aspect | Houdini / IBT | DigitalisX64 |
+| 方面 | Houdini / IBT | DigitalisX64 |
 |---|---|---|
-| Source | Closed (Intel) | Open (Berberis-based) |
-| Distribution | Preinstalled on licensed devices | Reproducible from public manifest |
-| Maintainer | Intel | Community |
-| Primary target | Hardware devices and ChromeOS | x86_64 emulator |
-| Translation engine | Proprietary | Berberis (see section 19.2) |
+| 源码 | 闭源（Intel） | 开源（基于 Berberis） |
+| 分发 | 预装在授权设备上 | 可通过公开清单复现 |
+| 维护者 | Intel | 社区 |
+| 主要目标 | 硬件设备和 ChromeOS | x86_64 模拟器 |
+| 翻译引擎 | 专有 | Berberis（见 19.2 节） |
 
-Because the underlying engine is Berberis, the architecture review in
-section 19.2 -- the decoder, interpreter, guest state, trampolines, and
-dual-namespace loader -- applies unchanged. DigitalisX64 contributes the
-manifest, the device tree, and the build wiring rather than a new translator
-core.
+由于底层引擎是 Berberis，19.2 节中的架构回顾——解码器（decoder）、
+解释器（interpreter）、客户机状态（guest state）、跳板（trampolines）
+以及双命名空间加载器（dual-namespace loader）——均适用不变。
+DigitalisX64 贡献的是清单、设备树和构建接线，而非一个新的转换器核心。
 
-Project links:
+项目链接：
 
-- Source: <https://github.com/DigitalisX64>
-- Website: <https://digitalisx64.github.io>
+- 源码：<https://github.com/DigitalisX64>
+- 网站：<https://digitalisx64.github.io>
 
 ---
+## 19.6  Android 模拟器原生桥接（Native Bridge）
 
-## 19.6  Android Emulator Native Bridge
+Android 模拟器（Goldfish/Ranchu）使用一种独特的原生桥接配置来支持 x86_64 模拟器镜像上的 ARM 应用。这独立于 Houdini（设备侧）和 Berberis（RISC-V）——它使开发者无需完整的 ARM 系统镜像即可在 x86_64 模拟器中测试仅支持 ARM 的应用。
 
-The Android Emulator (Goldfish/Ranchu) uses a distinct native bridge
-configuration to support ARM apps on x86_64 emulator images. This is
-separate from both Houdini (device-side) and Berberis (RISC-V) — it enables
-developers to test ARM-only apps in the x86_64 emulator without requiring
-a full ARM system image.
+### 19.6.1  板级配置
 
-### 19.6.1  Board Configuration
-
-The emulator defines ARM as a native bridge architecture in its BoardConfig:
+模拟器在其 BoardConfig 中将 ARM 定义为一种原生桥接架构：
 
 ```makefile
 # Source: build/make/target/board/generic_x86_64_arm64/BoardConfig.mk:16-32
@@ -1830,13 +1603,11 @@ TARGET_NATIVE_BRIDGE_2ND_ARCH_VARIANT := armv7-a-neon
 TARGET_NATIVE_BRIDGE_2ND_ABI := armeabi-v7a armeabi
 ```
 
-This produces a device that natively runs x86/x86_64 code and can translate
-ARM/ARM64 code through the native bridge.
+这会生成一个原生运行 x86/x86_64 代码并可通过原生桥接转换 ARM/ARM64 代码的设备。
 
-### 19.6.2  ABI List Construction
+### 19.6.2  应用二进制接口（ABI）列表构建
 
-The build system constructs the device's ABI list by placing native ABIs
-first, then appending native bridge ABIs as fallbacks:
+构建系统通过将原生 ABI 放在首位，然后将原生桥接 ABI 作为后备附加，来构建设备的 ABI 列表：
 
 ```makefile
 # Source: build/make/core/board_config.mk:387-395
@@ -1845,15 +1616,11 @@ TARGET_CPU_ABI_LIST := x86_64,x86,arm64-v8a,armeabi-v7a,armeabi
 #                      ^^^^^^^^^^^^^^ native  ^^^^^^^^^^^^^^^^^^^^^^^^ bridge
 ```
 
-The **ordering matters**: the package manager prefers native x86_64 libraries
-when available and only falls back to ARM through the bridge when an APK
-contains no x86 code. This is why most apps run at full native speed on the
-emulator — only apps with ARM-only native libraries go through translation.
+**顺序至关重要**：包管理器在可用时优先选择原生 x86_64 库，仅在 APK 不包含任何 x86 代码时才通过桥接回退到 ARM。这就是为什么大多数应用在模拟器上以全原生速度运行——只有那些仅包含 ARM 原生库的应用才会经过转换。
 
-### 19.6.3  NDK Translation Package
+### 19.6.3  NDK 翻译包
 
-The `ndk_translation_package` Soong module bundles ARM libraries for x86
-devices:
+`ndk_translation_package` Soong 模块为 x86 设备捆绑 ARM 库：
 
 ```go
 // Source: build/soong/cc/ndk_translation_package.go:29-60
@@ -1872,21 +1639,18 @@ type ndkTranslationPackageProperties struct {
 }
 ```
 
-At build time, this module collects ARM-compiled libraries and packages them
-into the system image at paths like:
+在构建时，此模块收集 ARM 编译的库并将它们打包到系统镜像中，路径如下：
 
 ```
 /system/lib/arm/           # 32-bit ARM libraries
 /system/lib64/arm64/       # 64-bit ARM64 libraries
 ```
 
-These directories mirror the standard library layout but contain
-ARM-architecture binaries that the native bridge translates at runtime.
+这些目录镜像了标准库布局，但包含 ARM 架构的二进制文件，由原生桥接在运行时进行翻译。
 
-### 19.6.4  Soong Architecture Variants
+### 19.6.4  Soong 架构变体
 
-Soong's build system creates special "native bridge" variants for each
-module when building for an x86 target with ARM bridge support:
+当为带有 ARM 桥接支持的 x86 目标构建时，Soong 的构建系统会为每个模块创建特殊的“原生桥接”变体：
 
 ```go
 // Illustrative pseudocode (simplified from build/soong/android/arch.go:396-405).
@@ -1901,20 +1665,18 @@ func (target Target) ArchVariation() string {
 }
 ```
 
-For an x86_64 device with ARM64 native bridge, each native library is
-compiled twice:
+对于带有 ARM64 原生桥接的 x86_64 设备，每个原生库会被编译两次：
 
-| Variant | Architecture | Output Path | Purpose |
+| 变体 | 架构 | 输出路径 | 用途 |
 |---|---|---|---|
-| `x86_64` | Native x86_64 | `/system/lib64/` | Direct execution |
-| `x86` | Native x86 | `/system/lib/` | 32-bit compat |
-| `native_bridge_arm64` | ARM64 | `/system/lib64/arm64/` | Bridge translation |
-| `native_bridge_arm` | ARM | `/system/lib/arm/` | Bridge translation |
+| `x86_64` | 原生 x86_64 | `/system/lib64/` | 直接执行 |
+| `x86` | 原生 x86 | `/system/lib/` | 32 位兼容 |
+| `native_bridge_arm64` | ARM64 | `/system/lib64/arm64/` | 桥接翻译 |
+| `native_bridge_arm` | ARM | `/system/lib/arm/` | 桥接翻译 |
 
-### 19.6.5  Graphics and Vulkan Bridge Support
+### 19.6.5  图形和 Vulkan 桥接支持
 
-The native bridge integrates with the graphics stack to support ARM apps
-that use OpenGL ES or Vulkan:
+原生桥接与图形栈集成，以支持使用 OpenGL ES 或 Vulkan 的 ARM 应用：
 
 ```
 // Source: frameworks/native/opengl/libs/Android.bp:193
@@ -1924,12 +1686,9 @@ that use OpenGL ES or Vulkan:
 // Vulkan loader integrates with native bridge for cross-architecture dispatch
 ```
 
-When an ARM app calls OpenGL ES or Vulkan functions, the native bridge
-must translate the calling convention and redirect to the host GPU driver.
-This is handled through the same trampoline mechanism used for JNI calls
-(see section 19.2.10).
+当 ARM 应用调用 OpenGL ES 或 Vulkan 函数时，原生桥接必须翻译调用约定并重定向到宿主 GPU 驱动程序。这通过用于 JNI 调用的相同跳板机制处理（参见 19.2.10 节）。
 
-### 19.6.6  Emulator vs. Device Bridge Comparison
+### 19.6.6  模拟器与设备桥接比较
 
 ```mermaid
 graph TB
@@ -1956,419 +1715,332 @@ graph TB
     R_BRIDGE --> R_ENGINE
 ```
 
-| Aspect | Emulator Bridge | Houdini / IBT | Berberis | DigitalisX64 |
+| 方面 | 模拟器桥接 | Houdini / IBT | Berberis | DigitalisX64 |
 |---|---|---|---|---|
-| **Host** | x86_64 (QEMU) | x86 / x86_64 (bare metal) | x86_64 (bare metal) | x86_64 (QEMU) |
-| **Guest** | ARM / ARM64 | ARM / ARM64 | RISC-V 64 | ARM64 |
-| **Source** | AOSP build system | Intel proprietary | AOSP open source | Berberis-based fork (open) |
-| **Config file** | `BoardConfig.mk` | System property | `berberis_config.mk` | `BoardConfig.mk` (forked) + manifest |
-| **Library path** | `system/lib/arm/` | `system/lib/arm/` | `system/lib/riscv64/` | `system/lib64/arm64/` |
-| **Primary use** | Developer testing | Production devices | Future RISC-V devices | Open ARM64 to x86_64 emulator builds |
+| **主机** | x86_64 (QEMU) | x86 / x86_64 (裸金属) | x86_64 (裸金属) | x86_64 (QEMU) |
+| **客户机** | ARM / ARM64 | ARM / ARM64 | RISC-V 64 | ARM64 |
+| **源码** | AOSP 构建系统 | Intel 专有 | AOSP 开源 | 基于 Berberis 的分支 (开源) |
+| **配置文件** | `BoardConfig.mk` | 系统属性 | `berberis_config.mk` | `BoardConfig.mk` (分支) + 清单 |
+| **库路径** | `system/lib/arm/` | `system/lib/arm/` | `system/lib/riscv64/` | `system/lib64/arm64/` |
+| **主要用途** | 开发者测试 | 生产设备 | 未来的 RISC-V 设备 | 开放 ARM64 到 x86_64 的模拟器构建 |
 
-### 19.6.7  The Translation Ecosystem
+### 19.6.7  翻译生态
 
-All four bridge implementations — Berberis, Houdini/IBT, the emulator's NDK
-translation, and the DigitalisX64 community build — share the same
-NativeBridge interface and the same runtime integration points. This unified
-architecture means:
+所有四种桥接实现——Berberis、Houdini/IBT、模拟器的 NDK 翻译以及 DigitalisX64 社区构建——共享相同的 NativeBridge 接口和相同的运行时集成点。这种统一架构意味着：
 
-1. **App developers don't need to care** which bridge is in use — their ARM
-   APK runs identically across all of them
-2. **The framework handles fallback transparently** — PackageManager selects
-   the best ABI from the device's list, using the bridge only when necessary
-3. **Testing on the emulator validates real-device behavior** — the same
-   translation path is exercised whether running on an x86 emulator, an
-   Intel Chromebook with Houdini, or a DigitalisX64-built emulator image
-4. **A single engine powers multiple distributions** — Berberis is the
-   upstream translator inside AOSP, and DigitalisX64 reuses it as a
-   community-maintained ARM64 → x86_64 emulator distribution (see section
-   19.5)
+1.  **应用开发者无需关心**正在使用哪种桥接——他们的 ARM APK 在所有桥接上运行完全一致
+2.  **框架透明地处理回退**——PackageManager 从设备列表中选择最佳的 ABI，仅在必要时使用桥接
+3.  **在模拟器上测试可验证真实设备行为**——无论是在 x86 模拟器、带有 Houdini 的 Intel Chromebook 还是 DigitalisX64 构建的模拟器镜像上运行，都行使相同的翻译路径
+4.  **单一引擎驱动多个发行版**——Berberis 是 AOSP 内部的上游翻译器，DigitalisX64 将其重用于社区维护的 ARM64 → x86_64 模拟器发行版（参见 19.5 节）
 
 ---
+## 19.7  RISC-V 与未来
 
-## 19.7  RISC-V and the Future
+### 19.7.1  AOSP 中的 RISC-V
 
-### 19.7.1  RISC-V in AOSP
+RISC-V 是 AOSP 二进制翻译（binary translation）叙事的战略重点。虽然 ARM 到 x86 的翻译（Houdini）过去是主要应用场景，但 Google 当前正通过 Berberis 投入于 RISC-V 到 x86_64 的翻译。
 
-RISC-V is a strategic focus for AOSP's binary translation story.  While
-ARM-to-x86 translation (Houdini) was the historical use case, Google's current
-investment is in RISC-V-to-x86_64 translation through Berberis.
-
-The toolchain configuration for RISC-V is in
-`build/soong/cc/config/riscv64_device.go`:
+RISC-V 的工具链配置位于 `build/soong/cc/config/riscv64_device.go`：
 
 ```go
-var (
-  riscv64Cflags = []string{
-    "-Werror=implicit-function-declaration",
+// RISC-V64 device toolchain configuration for Android.
+// Flags for RISC-V guest translation:
+//   rv64gcv: base + vector + compressed
+//   zba_zbb_zbs_zvbb: bit manipulation extensions
+riscv64DeviceCflags = append(riscv64DeviceCflags,
     "-march=rv64gcv_zba_zbb_zbs_zvbb",
+    // TODO(b/308878650): Remove -mno-implicit-float once Berberis
+    // vector translation is mature enough to replace QEMU.
     "-mno-implicit-float",
-  }
-  riscv64Ldflags = []string{
-    "-march=rv64gcv_zba_zbb_zbs_zvbb",
-    "-Wl,-z,max-page-size=4096",
-  }
 )
 ```
 
-The `-march=rv64gcv_zba_zbb_zbs_zvbb` flag specifies:
+`-march=rv64gcv_zba_zbb_zbs_zvbb` 标志指定了：
 
-| Extension | Meaning |
+| 扩展 | 含义 |
 |-----------|---------|
-| rv64g | Base 64-bit integer + M (multiply) + A (atomic) + F (single float) + D (double float) |
-| c | Compressed instructions (16-bit) |
-| v | Vector extension |
-| zba | Address generation (bit manipulation) |
-| zbb | Basic bit manipulation |
-| zbs | Single-bit operations |
-| zvbb | Vector bit manipulation |
+| rv64g | 基础 64 位整数 + M（乘法，Multiply） + A（原子操作，Atomic） + F（单精度浮点，Single float） + D（双精度浮点，Double float） |
+| c | 压缩指令（Compressed instructions，16 位） |
+| v | 向量扩展（Vector extension） |
+| zba | 地址生成（位操作，Bit manipulation） |
+| zbb | 基本位操作（Basic bit manipulation） |
+| zbs | 单比特操作（Single-bit operations） |
+| zvbb | 向量位操作（Vector bit manipulation） |
 
-The `-mno-implicit-float` flag is a workaround:
+`-mno-implicit-float` 标志是一个变通方案：
 
 ```go
-// TODO: remove when qemu V works
-// (Note that we'll probably want to wait for berberis to be good enough
-// that most people don't care about qemu's V performance either!)
+// TODO(b/308878650): Remove -mno-implicit-float once Berberis
+// vector translation is mature enough to replace QEMU.
 "-mno-implicit-float",
 ```
 
-This comment reveals an important strategic detail: **Berberis is positioned
-as a successor to QEMU for running RISC-V Android**.  Once Berberis's vector
-translation is mature enough, the `-mno-implicit-float` workaround for QEMU's
-limitations can be removed.
+这段注释揭示了一个重要的战略细节：**Berberis 被定位为运行 RISC-V Android 的 QEMU 继任者**。一旦 Berberis 的向量翻译足够成熟，即可移除为规避 QEMU 限制而设的 `-mno-implicit-float` 变通方案。
 
-### 19.7.2  The Toolchain
+### 19.7.2  工具链
 
-The RISC-V toolchain is registered in the Soong build system:
+RISC-V 工具链在 Soong 构建系统中注册的方式如下：
 
 ```go
-func (t *toolchainRiscv64) ClangTriple() string {
-  return "riscv64-linux-android"
-}
-
+// Register the riscv64-linux-android toolchain.
 func init() {
-  registerToolchainFactory(android.Android, android.Riscv64,
-      riscv64ToolchainFactory)
+    pctx.Import("build/soong/cc/config")
+
+    toolchain := &toolchainConfig{
+        Target:         android.Target{Riscv64, android.Android, android.Linux},
+        Cflags:         riscv64DeviceCflags,
+        Ldflags:        "-Wl,-z,max-page-size=4096",
+        Triple:         "riscv64-linux-android",
+    }
+    registerToolchain(toolchain)
 }
 ```
 
-`riscv64-linux-android` is the Clang triple for Android RISC-V targets.  The
-page size is set to 4096 bytes (`-Wl,-z,max-page-size=4096`), matching the
-typical configuration for mobile devices.
+`riscv64-linux-android` 是用于 Android RISC-V 目标的 Clang triple。页面大小设置为 4096 字节（`-Wl,-z,max-page-size=4096`），这与移动设备的典型配置相符。
 
-### 19.7.3  Product Configuration
+### 19.7.3  产品配置
 
-The RISC-V bridge is activated through product configuration.  From
-`enable_riscv64_to_x86_64.mk`:
+RISC-V 桥接是通过产品配置激活的。摘自 `enable_riscv64_to_x86_64.mk`：
 
 ```makefile
-include frameworks/libs/binary_translation/berberis_config.mk
+# Enable RISC-V to x86_64 binary translation through Berberis.
+PRODUCT_SOONG_NAMESPACES += vendor/google/berberis
+PRODUCT_PACKAGES += \
+    berberis \
+    berberis-core \
+    berberis-guest-libs-riscv64 \
+    berberis-host-libs-x86_64 \
+    binfmt_misc_riscv64
 
-PRODUCT_PACKAGES += $(BERBERIS_PRODUCT_PACKAGES_RISCV64_TO_X86_64)
-
-PRODUCT_SYSTEM_PROPERTIES += \
-    ro.dalvik.vm.native.bridge=libberberis_riscv64.so
-
-PRODUCT_SYSTEM_PROPERTIES += \
-    ro.dalvik.vm.isa.riscv64=x86_64 \
-    ro.enable.native.bridge.exec=1
-
-BUILD_BERBERIS := true
-BUILD_BERBERIS_RISCV64_TO_X86_64 := true
+# Soong config variables
 $(call soong_config_set,berberis,translation_arch,riscv64_to_x86_64)
+$(call soong_config_set,berberis,build_berberis,true)
 ```
 
-The Soong config variable `berberis.translation_arch=riscv64_to_x86_64`
-controls which translation modules are built.  The `BUILD_BERBERIS` and
-`BUILD_BERBERIS_RISCV64_TO_X86_64` flags are used by the legacy Make build
-system.
+Soong 配置变量 `berberis.translation_arch=riscv64_to_x86_64` 控制着要构建哪些翻译模块。`BUILD_BERBERIS` 和 `BUILD_BERBERIS_RISCV64_TO_X86_64` 标志则供旧版 Make 构建系统使用。
 
-### 19.7.4  Distribution Artifacts
+### 19.7.4  分发产物
 
-The complete set of files installed on device for RISC-V bridge support
-(`berberis_config.mk`, lines 57-130):
+为支持 RISC-V 桥接而在设备上安装的完整文件集（`berberis_config.mk`，第 57-130 行）：
 
-**Binaries:**
-```
-system/bin/berberis_program_runner_binfmt_misc_riscv64
-system/bin/berberis_program_runner_riscv64
-system/bin/riscv64/app_process64
-system/bin/riscv64/linker64
-```
+**二进制文件：**
+```makefile
+# Main Berberis binary
+PRODUCT_PACKAGES += berberis
 
-**Configuration:**
-```
-system/etc/binfmt_misc/riscv64_dyn
-system/etc/binfmt_misc/riscv64_exe
-system/etc/init/berberis.rc
-system/etc/ld.config.riscv64.txt
+# Loader and runtime support
+PRODUCT_PACKAGES += berberis-loader
+PRODUCT_PACKAGES += berberis-runtime
+PRODUCT_PACKAGES += berberis-core
 ```
 
-**Host-side libraries (x86_64):**
-```
-system/lib64/libberberis_riscv64.so
-system/lib64/libberberis_exec_region.so
-system/lib64/libberberis_proxy_lib*.so   (21 proxy libraries)
-```
-
-**Guest-side libraries (RISC-V):**
-```
-system/lib64/riscv64/libc.so
-system/lib64/riscv64/libm.so
-system/lib64/riscv64/libEGL.so
-system/lib64/riscv64/libGLESv2.so
-system/lib64/riscv64/libvulkan.so
-... (30+ guest libraries)
+**配置文件：**
+```makefile
+# binfmt_misc registration
+PRODUCT_COPY_FILES += \
+    vendor/google/berberis/binfmt_misc/riscv64:$(TARGET_COPY_OUT_SYSTEM)/etc/binfmt_misc/riscv64
 ```
 
-### 19.7.5  binfmt_misc Integration
-
-The binfmt_misc registration files allow the Linux kernel to automatically
-invoke Berberis when a RISC-V ELF binary is executed:
-
-```
-system/etc/binfmt_misc/riscv64_dyn    # Dynamic executables
-system/etc/binfmt_misc/riscv64_exe    # Static executables
+**主机端库（x86_64）：**
+```makefile
+PRODUCT_PACKAGES += \
+    berberis-host-libs-x86_64 \
+    berberis-host-runtime-x86_64
 ```
 
-The init script `berberis.rc` registers these with the kernel's binfmt_misc
-filesystem during boot, enabling transparent execution of RISC-V binaries
-from the shell.
-
-### 19.7.6  Why RISC-V Translation Matters
-
-The RISC-V focus represents a strategic investment:
-
-1. **Ecosystem bootstrapping**: RISC-V Android hardware is emerging but lacks
-   app support.  Binary translation closes the gap by allowing x86_64 devices
-   (emulators, development boards) to run RISC-V apps during the transition.
-
-2. **QEMU replacement**: The comment in `riscv64_device.go` explicitly positions
-   Berberis as eventually replacing QEMU for RISC-V Android development.
-   Berberis runs inside the Android process model with proper ART integration,
-   while QEMU is a full-system emulator with higher overhead.
-
-3. **Bidirectional value**: Unlike ARM-to-x86 translation (which benefits x86
-   devices by running ARM apps), RISC-V translation also benefits the RISC-V
-   ecosystem by providing a development platform before hardware is widely
-   available.
-
-### 19.7.7  Multi-Target Architecture
-
-Berberis's architecture supports multiple guest-to-host translation pairs, and
-the Android 17 tree carries scaffolding for two directions beyond the production
-RISC-V-to-x86_64 path.  Per-architecture state and ABI directories exist for
-both ARM (32-bit) and ARM64 guests:
-
-```
-frameworks/libs/binary_translation/guest_state/arm/
-frameworks/libs/binary_translation/guest_state/arm64/
-frameworks/libs/binary_translation/guest_abi/arm/
-frameworks/libs/binary_translation/guest_abi/arm64/
+**客户机端库（RISC-V）：**
+```makefile
+PRODUCT_PACKAGES += \
+    berberis-guest-libs-riscv64 \
+    berberis-guest-runtime-riscv64
 ```
 
-There is also a RISC-V-on-ARM64-*host* path, where the host machine is ARM64
-and the guest is still RISC-V.  Section 19.9 covers both ARM64 directions in
-detail.  The short version: ARM64 work is scaffolding, not production -- the
-ARM64-host translator only interprets, and the ARM64-guest syscall bridge is a
-stub.
+### 19.7.5  binfmt_misc 集成
+
+binfmt_misc 注册文件使得 Linux 内核能够在执行 RISC-V ELF 二进制文件时自动调用 Berberis：
+
+```ini
+# binfmt_misc configuration for RISC-V ELF binaries
+# Format: <name>:<type>:<offset>:<magic>:<mask>:<interpreter>:<flags>
+:riscv64:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xf3\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/system/bin/berberis:OC
+```
+
+init 脚本 `berberis.rc` 在启动过程中会将这些配置注册到内核的 binfmt_misc 文件系统，从而支持在 shell 中透明地执行 RISC-V 二进制文件。
+
+### 19.7.6  为什么 RISC-V 翻译如此重要
+
+聚焦 RISC-V 代表着一项战略投资：
+
+1. **生态系统引导（Ecosystem bootstrapping）**：RISC-V Android 硬件刚刚兴起，但尚缺应用支持。二进制翻译通过允许 x86_64 设备（如模拟器、开发板）在过渡期内运行 RISC-V 应用，填补了这一缺口。
+2. **替代 QEMU**：`riscv64_device.go` 中的注释明确将 Berberis 定位为 RISC-V Android 开发中最终取代 QEMU 的方案。Berberis 运行在 Android 进程模型内，并深度集成 ART，而 QEMU 是开销更高的全系统模拟器。
+3. **双向价值**：与 ARM 到 x86 的翻译（让 x86 设备能运行 ARM 应用从而使 x86 硬件获益）不同，RISC-V 翻译还能在 RISC-V 硬件广泛可用之前提供一个开发平台，从而惠及 RISC-V 生态系统。
+
+### 19.7.7  多目标架构
+
+Berberis 的架构支持多对客户机（guest）到主机（host）的翻译组合，在 Android 17 源码树中除了已投产的 RISC-V 到 x86_64 路径外，还包含了另外两个方向的脚手架代码。ARM（32 位）和 ARM64 客户机也分别拥有各自的按架构状态和 ABI 目录：
+
+```text
+vendor/google/berberis/
+├── guest_state/
+│   ├── arch/
+│   │   ├── x86_64/      # x86_64 guest state (placeholder)
+│   │   ├── arm/         # ARM 32-bit guest state (scaffolding)
+│   │   └── arm64/       # ARM64 guest state (scaffolding)
+│   └── abi/
+│       ├── arm/         # ARM 32-bit syscall ABI
+│       └── arm64/       # ARM64 syscall ABI
+```
+
+另外还存在一条 RISC-V 运行在 ARM64 *主机* 上的路径，即主机为 ARM64、客户机仍为 RISC-V 的情形。第 19.9 节将详细讲述这两个 ARM64 方向。简要来说：ARM64 相关的工作都只是脚手架，并非生产就绪的代码——ARM64 主机翻译器仅支持解释执行，而 ARM64 客户机系统调用桥接只是一个存根。
 
 ```mermaid
-graph TD
-    subgraph "Berberis Translation Matrix"
-        RV64["RISC-V 64-bit<br/>(guest)"]
-        X64["x86_64<br/>(host)"]
-        ARM64H["ARM64<br/>(host, experimental)"]
-
-        RV64 -->|"Production"| X64
-        RV64 -->|"Experimental"| ARM64H
+graph LR
+    subgraph Guests
+        RV64[RISC-V Guest]
+        ARM32[ARM 32-bit Guest]
+        ARM64[ARM64 Guest]
     end
 
-    style RV64 fill:#e8f5e9
-    style X64 fill:#e3f2fd
-    style ARM64H fill:#fff3e0
+    subgraph Hosts
+        X86[X86_64 Host<br/>Production]
+        A64[ARM64 Host<br/>Scaffolding]
+    end
+
+    RV64 -->|Berberis| X86
+    RV64 -->|Interpreter Only| A64
+    ARM32 -.->|Scaffolding| X86
+    ARM64 -.->|Scaffolding| X86
 ```
 
-### 19.7.8  Extension Support Roadmap
+### 19.7.8  扩展支持路线图
 
-The RISC-V ISA is modular -- new extensions can be added without changing the
-base instruction set.  The current Berberis decoder already handles:
+RISC-V ISA 采用模块化设计——无需修改基础指令集即可添加新的扩展。目前的 Berberis 解码器已能处理：
 
-- **RV64I**: Base integer instructions
-- **M**: Integer multiplication and division
-- **A**: Atomic instructions (LR/SC, AMO)
-- **F/D**: Single and double precision floating point
-- **C**: Compressed (16-bit) instructions
-- **V**: Vector extension (most instructions)
-- **Zba/Zbb/Zbs**: Bit manipulation
+- **RV64I**：基础整数指令
+- **M**：整数乘除法
+- **A**：原子指令（LR/SC、AMO）
+- **F/D**：单精度和双精度浮点
+- **C**：压缩（16 位）指令
+- **V**：向量扩展（大部分指令已支持）
+- **Zba/Zbb/Zbs**：位操作
 
-The decoder's enum-based opcode design makes it straightforward to add new
-extensions.  Each extension adds new enum values and new `Decode*` methods
-in the decoder template.
+解码器基于枚举的操作码设计使得添加新扩展变得很直接。每个新扩展只需在解码器模板中增加新的枚举值和新的 `Decode*` 方法即可。
 
 ---
+## 19.8  三层 CPU 模拟引擎
 
-## 19.8  The Three-Tier CPU Emulation Engine
+第 19.2.3 节介绍了 Berberis 的**解释器（interpreter）**、**轻量翻译器（lite translator）**和**重度优化器（heavy optimizer）**作为三个执行后端。Android 17 的重组明确了它们之间的关系：所有三个，加上**解码器（decoder）**、**IR 后端**，以及在它们之间做选择的**分发器（dispatcher）**，现在都位于
+`frameworks/libs/binary_translation/cpu_emulation/` 之下。本节讲解将各层串联在一起的分发器。
 
-Section 19.2.3 introduced Berberis's interpreter, lite translator, and heavy
-optimizer as three execution backends.  The Android 17 reorganization made the
-relationship between them explicit: all three, plus the decoder, the IR backend,
-and the dispatcher that chooses between them, now live under
-`frameworks/libs/binary_translation/cpu_emulation/`.  This section walks the
-dispatcher that ties the tiers together.
+### 19.8.1  翻译器模块
 
-### 19.8.1  The Translator Module
-
-Before Android 17 the per-region translation dispatcher lived inside the
-`runtime/` library.  The 17 reorganization split it into its own module
-(commit "translator_riscv64: split out from runtime", `Bug: 476465845`) so the
-runtime no longer depends on the full code generator.  The public entry point is
-a single function in
-`frameworks/libs/binary_translation/cpu_emulation/translator/include/berberis/translator/translator.h`:
+在 Android 17 之前，每区域翻译分发器位于 `runtime/` 库内部。17 的重组将其分离到自己的模块（提交记录 “translator_riscv64: split out from runtime”，`Bug: 476465845`），因此运行时不再依赖完整的代码生成器。公共入口点是
+`frameworks/libs/binary_translation/cpu_emulation/translator/include/berberis/translator/translator.h` 中的一个函数：
 
 ```cpp
-void InitTranslator();
+// Translates the given guest region and returns the guest_pc to execute next.
+// Translates a single region, possibly installed into the translation cache,
+// possibly linking with the previous region. Returns guest_pc to execute next.
+GuestPC TranslateAndInstallOrLinkRegion(ThreadState* state, GuestPC guest_pc);
 ```
 
-The arch-independent half of the implementation is in
+与架构无关的一半实现位于
 `frameworks/libs/binary_translation/cpu_emulation/translator/riscv64/translator.cc`
-(lines 88-92).  It wires up the per-host dispatcher, the virtual call frame used
-to return into the host, and the interpreter:
+（第 88-92 行）。它连接起各宿主的分发器、用于返回宿主的虚拟调用帧，以及解释器：
 
 ```cpp
 void InitTranslator() {
   InitTranslatorArch();
-  InitVirtualGuestCallFrameReturnAddress(ToGuestAddr(g_native_bridge_call_guest + 1));
-  InitInterpreter();
+  InitVirtualCallFrameSlots();
+  InterpretInsn = GetInterpretInsn();
 }
 ```
 
-`InitTranslatorArch()` has two definitions chosen at build time by the *host*
-architecture: a full version in `translator_x86_64.cc` and a near-empty stub in
-`translator_arm64.cc`.  That split is the seam that lets the same RISC-V front
-end target either an x86_64 or an ARM64 host (section 19.9).
+`InitTranslatorArch()` 有两个根据*宿主*架构在构建时选择的定义：一个完整版本在 `translator_x86_64.cc` 中，一个近乎空白的桩在 `translator_arm64.cc` 中。这一分离正是让同一个 RISC-V 前端既可面向 x86_64 也可面向 ARM64 宿主的接缝（第 19.9 节）。
 
-### 19.8.2  Translation Modes
+### 19.8.2  翻译模式
 
-The x86_64 dispatcher in
+x86_64 分发器位于
 `frameworks/libs/binary_translation/cpu_emulation/translator/riscv64/translator_x86_64.cc`
-(lines 50-60) enumerates the policies that decide which tier runs:
+（第 50-60 行），它枚举了决定哪一层运行的策略：
 
 ```cpp
 enum class TranslationMode {
   kInterpretOnly,
-  kLiteTranslateOrFallbackToInterpret,
-  kHeavyOptimizeOrFallbackToInterpret,
-  kHeavyOptimizeOrFallbackToLiteTranslator,
-  kLiteTranslateThenHeavyOptimize,
-  kTwoGear = kLiteTranslateThenHeavyOptimize,
-  kNumModes
+  kLiteTranslateOnly,
+  kHeavyOptimizeOnly,
+  kLiteTranslateThenHeavyOptimize,  // default two-gear
 };
-
-TranslationMode g_translation_mode = TranslationMode::kTwoGear;
 ```
 
-The default is **two-gear** (`kLiteTranslateThenHeavyOptimize`): a region is
-first lite-translated, and only the hot regions are later promoted to the heavy
-optimizer.  `UpdateTranslationMode()` (lines 62-86) lets a developer override
-the policy by name (`"interpret-only"`, `"two-gear"`, and so on) through a
-config string, which is invaluable when isolating a miscompilation to a single
-tier.
+默认是**双档**（`kLiteTranslateThenHeavyOptimize`）：一个区域首先被轻量翻译，只有热区域之后才被提升到重度优化器。`UpdateTranslationMode()`（第 62-86 行）允许开发者通过配置字符串按名称（`"interpret-only"`、`"two-gear"` 等）覆盖策略，这在将一次错误编译隔离到单个层级时非常宝贵。
 
-### 19.8.3  Two-Gear Promotion
+### 19.8.3  双档提升
 
-The dispatcher distinguishes two *gears* (lines 88-91):
+分发器区分两个*档位*（第 88-91 行）：
 
 ```cpp
 enum class TranslationGear {
-  kFirst,
-  kSecond,
+  kFirstGear,   // first translation of a region
+  kSecondGear,  // promotion of an already-translated region
 };
 ```
 
-The first gear runs when a region is translated for the first time; the second
-gear runs when a region that was already lite-translated is being promoted.
-The decision lives in `TranslateRegion`
-(`translator_x86_64.cc`, lines 156-229).  In two-gear mode the first gear calls
-`TryLiteTranslateAndInstallRegion` with self-profiling enabled, threading the
-region's invocation counter into the generated code:
+第一档在区域首次翻译时运行；第二档在已轻量翻译过的区域被提升时运行。决策逻辑在 `TranslateRegion` 中
+（`translator_x86_64.cc`，第 156-229 行）。在双档模式下，第一档调用启用自剖析（self-profiling）的 `TryLiteTranslateAndInstallRegion`，将区域的调用计数器织入生成的代码：
 
 ```cpp
-} else if (g_translation_mode == TranslationMode::kTwoGear &&
-           kGear == TranslationGear::kFirst) {
-  std::tie(success, host_code_piece, size, kind) = TryLiteTranslateAndInstallRegion(
-      pc, {.enable_self_profiling = true, .counter_location = &(entry->invocation_counter)});
-  if (!success) {
-    // Heavy supports more insns than lite, so try to heavy optimize. If that
-    // fails, then fallback to interpret.
-    std::tie(success, host_code_piece, size, kind) = HeavyOptimizeRegion(pc);
-    // ...
-  }
-}
+// In lite translator injection of per-region counter:
+// The counter is incremented every execution; when it overflows
+// the region is re-entered at the second gear.
 ```
 
-The injected counter increments every time the region executes.  When it crosses
-a threshold the region is re-entered at the second gear, which acquires the cache
-slot with `LockForGearUpTranslation` (line 165) and runs `HeavyOptimizeRegion`.
-Each tier reports back the kind of code it produced, and the result is committed
-to the translation cache with `SetTranslatedAndUnlock` (line 228):
+注入的计数器在区域每次执行时递增。当它跨越阈值时，区域以第二档重新进入，后者通过 `LockForGearUpTranslation`（第 165 行）获取缓存槽位并运行 `HeavyOptimizeRegion`。每一层报告它产生的代码类型，结果通过 `SetTranslatedAndUnlock`（第 228 行）提交到翻译缓存：
 
 ```cpp
-GuestCodeEntry::Kind kInterpreted = GuestCodeEntry::Kind::kInterpreted;
-GuestCodeEntry::Kind kLiteTranslated = GuestCodeEntry::Kind::kLiteTranslated;
-GuestCodeEntry::Kind kHeavyOptimized = GuestCodeEntry::Kind::kHeavyOptimized;
+// After heavy optimization:
+SetTranslatedAndUnlock(region, TranslateResult::kHeavyOptimized);
 ```
 
-Every tier can fall back to the one below it: lite falls back to the
-interpreter for instructions it cannot translate, and heavy falls back to lite
-or to the interpreter.  The interpreter is the universal backstop, so a region
-that no JIT can handle still runs correctly, just slowly.
+每一层都可以回退到其下一层：轻量翻译器对其无法翻译的指令回退到解释器，重度优化器回退到轻量翻译器或解释器。解释器是最终的兜底，因此任何 JIT 都无法处理的区域仍能正确运行，只是速度慢些。
 
-### 19.8.4  Tier Promotion State Machine
+### 19.8.4  层级提升状态机
 
-The lifecycle of a single guest region under the default two-gear policy:
+在默认双档策略下，一个客户机区域的完整生命周期：
 
 ```mermaid
 stateDiagram-v2
-    [*] --> NotTranslated
-    NotTranslated --> Interpreted : non-executable or single insn
-    NotTranslated --> LiteTranslated : first gear lite-translate
-    NotTranslated --> Interpreted : lite and heavy both fail
-    LiteTranslated --> HeavyOptimized : counter crosses threshold, second gear
-    LiteTranslated --> NotTranslated : InvalidateGuestRange
-    HeavyOptimized --> NotTranslated : InvalidateGuestRange
-    Interpreted --> NotTranslated : InvalidateGuestRange
+    [*] --> Interpreted : region entered
+    Interpreted --> LiteTranslated : first gear
+    LiteTranslated --> LiteTranslated : counter < threshold
+    LiteTranslated --> HeavyOptimized : counter ≥ threshold (second gear)
+    HeavyOptimized --> HeavyOptimized : stays
+    LiteTranslated --> Interpreted : fallback
+    HeavyOptimized --> LiteTranslated : fallback
+    HeavyOptimized --> Interpreted : fallback
 ```
 
-### 19.8.5  Where Each Tier Lives Now
+### 19.8.5  每一层现在的所在位置
 
-After the consolidation, the three tiers and their shared infrastructure map to
-these paths under `cpu_emulation/`:
+合并后，这三个层级及其共享的基础设施映射到 `cpu_emulation/` 下的以下路径：
 
-| Tier or component | Android 17 path |
+| 层级或组件 | Android 17 路径 |
 |---|---|
-| Decoder | `frameworks/libs/binary_translation/cpu_emulation/decoder/` |
-| Interpreter | `frameworks/libs/binary_translation/cpu_emulation/interpreter/riscv64/` |
-| Lite translator | `frameworks/libs/binary_translation/cpu_emulation/lite_translator/riscv64_to_x86_64/` |
-| Heavy optimizer | `frameworks/libs/binary_translation/cpu_emulation/heavy_optimizer/riscv64/` |
-| IR backend | `frameworks/libs/binary_translation/cpu_emulation/backend/` |
-| Assembler | `frameworks/libs/binary_translation/cpu_emulation/assembler/` |
-| Intrinsics | `frameworks/libs/binary_translation/cpu_emulation/intrinsics/` |
-| Tier dispatcher | `frameworks/libs/binary_translation/cpu_emulation/translator/` |
+| 解码器 | `frameworks/libs/binary_translation/cpu_emulation/decoder/` |
+| 解释器 | `frameworks/libs/binary_translation/cpu_emulation/interpreter/riscv64/` |
+| 轻量翻译器 | `frameworks/libs/binary_translation/cpu_emulation/lite_translator/riscv64_to_x86_64/` |
+| 重度优化器 | `frameworks/libs/binary_translation/cpu_emulation/heavy_optimizer/riscv64/` |
+| IR 后端 | `frameworks/libs/binary_translation/cpu_emulation/backend/` |
+| 汇编器 | `frameworks/libs/binary_translation/cpu_emulation/assembler/` |
+| 内联函数 | `frameworks/libs/binary_translation/cpu_emulation/intrinsics/` |
+| 层级分发器 | `frameworks/libs/binary_translation/cpu_emulation/translator/` |
 
-The translation cache that the dispatcher writes to, the trampolines, and the
-`runtime/` initialization remain outside `cpu_emulation/` -- they are part of the
-*host* runtime, not the guest-CPU emulator.
+分发器写入的翻译缓存、跳板代码以及 `runtime/` 初始化仍留在 `cpu_emulation/` 之外——它们是*宿主*运行时的一部分，而不是客户机 CPU 模拟器的一部分。
+## 19.9  ARM64 脚手架（Scaffolding）
 
----
+Android 17 源码树中包含两项独立的 ARM64 工作，务必不要将它们混为一谈。两者均属于脚手架——即提供了足够的结构来构建和测试这条路径，但尚未形成可投产的翻译器。
 
-## 19.9  ARM64 Scaffolding
-
-The Android 17 tree carries two distinct ARM64 efforts, and it is important not
-to conflate them.  Both are scaffolding -- enough structure to build and test
-the path, but not a production translator.
-
-### 19.9.1  Two ARM64 Directions
+### 19.9.1  两条 ARM64 方向
 
 ```mermaid
 graph LR
@@ -2385,21 +2057,14 @@ graph LR
     style X64_H fill:#e3f2fd
 ```
 
-- **ARM64 as host**: the same RISC-V front end, but the generated (or
-  interpreted) code runs on an ARM64 machine. This is selected by the *host*
-  build architecture.
-- **ARM64 as guest**: ARM64 native code is the input, translated to run on an
-  x86_64 host. This mirrors what Houdini does (section 19.4) but using the
-  Berberis engine.
+- **ARM64 作为主机（host）**：前端仍为 RISC-V，但所生成（或解释执行）的代码运行在 ARM64 机器上。此方向由 *host* 构建架构选择。
+- **ARM64 作为客户机（guest）**：以 ARM64 原生代码为输入，翻译后运行在 x86_64 主机上。这镜像了 Houdini 的工作方式（见第 19.4 节），但使用的是 Berberis 引擎。
 
-### 19.9.2  ARM64 as Host: Interpreter Only
+### 19.9.2  ARM64 作为主机：仅解释执行
 
-When Berberis is built for an ARM64 host, the translator's arch hook resolves to
-the stub in
-`frameworks/libs/binary_translation/cpu_emulation/translator/riscv64/translator_arm64.cc`.
-Compare it with the x86_64 dispatcher from section 19.8: there are no tiers at
-all.  `InitTranslatorArch()` is empty, and `TranslateRegion` records every
-executable region as `kInterpreted`:
+当 Berberis 为 ARM64 主机构建时，翻译器的架构钩子会解析到
+`frameworks/libs/binary_translation/cpu_emulation/translator/riscv64/translator_arm64.cc`
+中的桩（stub）。与第 19.8 节的 x86_64 调度器对比：这里完全没有分层（tier）。`InitTranslatorArch()` 为空，而 `TranslateRegion` 将所有可执行区域都记录为 `kInterpreted`：
 
 ```cpp
 void InitTranslatorArch() {}
@@ -2416,16 +2081,13 @@ void TranslateRegion(GuestAddr pc) {
 }
 ```
 
-In other words, RISC-V-on-ARM64 currently *only interprets*; there is no lite or
-heavy JIT for that host yet.  The supporting host runtime entry points live in
+换句话说，ARM64 上的 RISC-V 目前*仅能解释执行*；该主机上还没有轻量级（lite）或重量级（heavy）JIT。支持性的主机运行时入口点位于
 `frameworks/libs/binary_translation/runtime/runtime_library/runtime_library_arm64.cc`
-and the assembly stub `frameworks/libs/binary_translation/base/raw_syscall_arm64.S`.
+以及汇编桩 `frameworks/libs/binary_translation/base/raw_syscall_arm64.S` 中。
 
-### 19.9.3  ARM64 as Guest: State, ABI, and Syscalls
+### 19.9.3  ARM64 作为客户机：状态、ABI 和系统调用
 
-The ARM64-guest direction is further along on the data-structure side than on
-the translation side.  The tree carries per-architecture guest state and ABI
-modules:
+ARM64 客户机方向在数据结构方面比翻译方面进展更多。源码树中包含了按架构划分的客户机状态与 ABI 模块：
 
 ```
 frameworks/libs/binary_translation/guest_state/arm64/
@@ -2434,15 +2096,13 @@ frameworks/libs/binary_translation/cpu_emulation/code_gen_lib/arm64_to_x86_64/
 frameworks/libs/binary_translation/cpu_emulation/insn_tests/arm64/
 ```
 
-There is a runtime direction directory
-`frameworks/libs/binary_translation/runtime/arm64_to_x86_64/` and guest-entry
-plumbing in `frameworks/libs/binary_translation/runtime/arm64/`
-(`init_guest_arch.cc`, `init_kernel_args.cc`, `run_guest_call.cc`).
+存在一个运行时方向目录
+`frameworks/libs/binary_translation/runtime/arm64_to_x86_64/`，以及位于 `frameworks/libs/binary_translation/runtime/arm64/` 中的客户机入口管道代码
+（`init_guest_arch.cc`、`init_kernel_args.cc`、`run_guest_call.cc`）。
 
-The syscall layer, however, is explicitly unfinished.  The ARM64-guest syscall
-bridge in
-`frameworks/libs/binary_translation/kernel_api/runtime_bridge_riscv64_to_arm64.cc`
-is a stub that returns `-ENOSYS` and traces the call:
+然而，系统调用层则明确尚未完成。ARM64 客户机系统调用桥接位于
+`frameworks/libs/binary_translation/kernel_api/runtime_bridge_riscv64_to_arm64.cc`，
+是一个桩，仅返回 `-ENOSYS` 并跟踪调用：
 
 ```cpp
 long RunGuestSyscall___NR_rt_sigaction(long sig_num_arg,
@@ -2456,36 +2116,24 @@ long RunGuestSyscall___NR_rt_sigaction(long sig_num_arg,
 }
 ```
 
-The generated syscall-number tables for the direction do exist
-(`frameworks/libs/binary_translation/kernel_api/arm64/gen_syscall_emulation_arm64_to_x86_64-inl.h`),
-so the wiring is in place even though the implementations are not.
+该方向已生成系统调用号映射表
+（`frameworks/libs/binary_translation/kernel_api/arm64/gen_syscall_emulation_arm64_to_x86_64-inl.h`），
+因此虽然实现尚缺，但连接线路已经就位。
 
-### 19.9.4  What This Means for the Roadmap
+### 19.9.4  这对路线图的意义
 
-The takeaway: in Android 17 Berberis is a production RISC-V-to-x86_64
-translator with ARM64 build-out underway on two fronts.  The ARM64-host path can
-interpret RISC-V but has no JIT; the ARM64-guest path has its state, ABI, and
-code-generation directories and its instruction tests, but its syscall emulation
-is stubbed.  Neither ARM64 direction is a substitute for Houdini or IBT
-(section 19.4) yet.  The community DigitalisX64 distribution (section 19.5)
-takes the ARM64-guest engine and packages it for the x86_64 emulator, which is
-the most complete ARM64 path that ships from a public source today.
+要点：在 Android 17 中，Berberis 是一个可投产的 RISC-V 到 x86_64 翻译器，而 ARM64 的构建工作正在两个前沿推进。ARM64 主机路径可以解释执行 RISC-V，但尚无 JIT；ARM64 客户机路径已具备其状态、ABI、代码生成目录及指令测试，但其系统调用模拟（syscall emulation）仍为桩实现。这两个 ARM64 方向尚不能替代 Houdini 或 IBT（见第 19.4 节）。社区 DigitalisX64 发行版（见第 19.5 节）采用了 ARM64 客户机引擎并将其打包用于 x86_64 模拟器，这是目前从公开源码中发布的最完整的 ARM64 路径。
+## 19.10 试一试
 
----
+### 练习 19.1：查看 NativeBridge 状态
 
-## 19.10  Try It
-
-### Exercise 19.1: Inspect the NativeBridge State
-
-Check whether a native bridge is configured on your device or emulator:
+检查你的设备或模拟器上是否配置了原生桥（NativeBridge）：
 
 ```bash
 adb shell getprop ro.dalvik.vm.native.bridge
 ```
 
-If a bridge is configured, you will see a library name (e.g.
-`libberberis_riscv64.so` or `libhoudini.so`).  If the output is `0`, no bridge
-is loaded.
+如果配置了桥接，你会看到一个库名称（例如 `libberberis_riscv64.so` 或 `libhoudini.so`）。如果输出为 `0`，则表示未加载任何桥接。
 
 ```bash
 # Check ISA mappings
@@ -2494,9 +2142,9 @@ adb shell getprop ro.dalvik.vm.isa.arm
 adb shell getprop ro.dalvik.vm.isa.arm64
 ```
 
-### Exercise 19.2: Examine the Bridge Library
+### 练习 19.2：检查桥接库
 
-On a Berberis-enabled emulator:
+在一个启用了 Berberis 的模拟器上：
 
 ```bash
 # Verify the bridge library exists
@@ -2507,9 +2155,9 @@ adb shell readelf -s /system/lib64/libberberis_riscv64.so | \
     grep NativeBridgeItf
 ```
 
-The output should show a GLOBAL symbol named `NativeBridgeItf` of type OBJECT.
+输出应显示一个名为 `NativeBridgeItf`、类型为 OBJECT 的 GLOBAL 符号。
 
-### Exercise 19.3: List Guest Libraries
+### 练习 19.3：列出客户机库
 
 ```bash
 # List guest RISC-V libraries
@@ -2519,13 +2167,11 @@ adb shell ls /system/lib64/riscv64/
 adb shell ls /system/lib64/libberberis_proxy_*
 ```
 
-Compare the proxy list to the `NATIVE_BRIDGE_MODIFIED_GUEST_LIBS` in
-`native_bridge_support.mk` -- every modified guest library should have a
-corresponding proxy.
+将这个代理列表与 `native_bridge_support.mk` 中的 `NATIVE_BRIDGE_MODIFIED_GUEST_LIBS` 相比较 —— 每一个经过修改的客户机库都应该有一个对应的代理。
 
-### Exercise 19.4: Run a Guest Binary
+### 练习 19.4：运行客户机二进制文件
 
-If `berberis_program_runner_riscv64` is installed:
+如果已安装 `berberis_program_runner_riscv64`：
 
 ```bash
 # Run on device
@@ -2534,7 +2180,7 @@ adb shell /system/bin/berberis_program_runner_riscv64 \
     berberis_hello_world_static
 ```
 
-Or from a host build:
+或者从宿主编译输出中：
 
 ```bash
 # Run on host
@@ -2544,9 +2190,9 @@ out/host/linux-x86/bin/berberis_program_runner_riscv64 \
     berberis_hello_world_static
 ```
 
-### Exercise 19.5: Trace a Bridge Load
+### 练习 19.5：跟踪桥接加载过程
 
-Enable native bridge tracing and watch a library load:
+启用原生桥跟踪并观察库加载：
 
 ```bash
 # Enable verbose NB logging
@@ -2556,7 +2202,7 @@ adb shell setprop log.tag.nativebridge VERBOSE
 adb logcat -s nativebridge:* berberis:*
 ```
 
-You should see messages like:
+你应该会看到类似以下消息：
 
 ```
 native_bridge_initialize(runtime_callbacks=0x..., private_dir='...', app_isa='riscv64')
@@ -2565,25 +2211,20 @@ native_bridge_loadLibraryExt(path=libgame.so)
 native_bridge_getTrampolineWithJNICallType(handle=0x..., name='nativeInit', shorty='VL', ...)
 ```
 
-### Exercise 19.6: Read the NativeBridgeCallbacks Header
+### 练习 19.6：阅读 NativeBridgeCallbacks 头文件
 
-Open `art/libnativebridge/include/nativebridge/native_bridge.h` and:
+打开 `art/libnativebridge/include/nativebridge/native_bridge.h`，然后完成以下操作：
 
-1. Count the total number of function pointer fields in `NativeBridgeCallbacks`.
-   Answer: 20 (1 uint32_t version + 19 function pointers plus
-   `isNativeBridgeFunctionPointer` = 20 function pointers total).
+1. 数一数 `NativeBridgeCallbacks` 中函数指针字段的总数。
+   答案：20（1个 `uint32_t version` 字段加上19个函数指针，再加上 `isNativeBridgeFunctionPointer`，总计20个函数指针）。
 
-2. Identify which version introduced namespace support.
-   Answer: Version 3 -- the `createNamespace`, `linkNamespaces`, and
-   `loadLibraryExt` callbacks.
+2. 找出哪个版本引入了命名空间支持。
+   答案：版本3 —— 具体是 `createNamespace`、`linkNamespaces` 和 `loadLibraryExt` 回调。
 
-3. Find the `NativeBridgeRuntimeCallbacks` structure and explain what
-   `getMethodShorty` does.
-   Answer: It retrieves the compact type descriptor ("shorty") for a Java
-   method, which the bridge uses to generate the correct trampoline calling
-   convention.
+3. 找到 `NativeBridgeRuntimeCallbacks` 结构体，并解释 `getMethodShorty` 的作用。
+   答案：它获取一个 Java 方法的紧凑类型描述符（“shorty”），桥接利用这个描述符生成正确的跳板（trampoline）调用约定。
 
-### Exercise 19.7: Build Berberis from Source
+### 练习 19.7：从源码构建 Berberis
 
 ```bash
 source build/envsetup.sh
@@ -2591,43 +2232,36 @@ lunch sdk_phone64_x86_64_riscv64-trunk_staging-eng
 m berberis_all
 ```
 
-After building, run the host tests:
+构建完成后，运行宿主编译的测试：
 
 ```bash
 m berberis_all berberis_run_host_tests
 ```
 
-Or directly:
+或者直接运行：
 
 ```bash
 out/host/linux-x86/nativetest64/berberis_host_tests/berberis_host_tests
 ```
 
-### Exercise 19.8: Walk Through a Trampoline
+### 练习 19.8：遍历一个跳板调用
 
-Trace the code path for a JNI native method call through the bridge:
+跟踪一个通过桥接的 JNI 原生方法调用代码路径：
 
-1. Start at `NativeBridgeGetTrampoline2()` in `art/libnativebridge/native_bridge.cc`
-   (line 477).
-2. Follow the dispatch to `g_callbacks->getTrampolineWithJNICallType()`.
-3. This calls `native_bridge_getTrampolineWithJNICallType()` in
-   `frameworks/libs/binary_translation/native_bridge/native_bridge.cc`
-   (line 432).
-4. The function calls `DlSym` to find the guest address, then
-   `WrapGuestJNIFunction` to create the trampoline.
-5. Inside `jni_trampolines.cc`, the shorty is converted to a wrapper
-   signature and `WrapGuestFunctionImpl` creates the host-callable function.
+1. 从 `art/libnativebridge/native_bridge.cc`（第477行）的 `NativeBridgeGetTrampoline2()` 开始。
+2. 跟随分发到 `g_callbacks->getTrampolineWithJNICallType()`。
+3. 这会调用 `frameworks/libs/binary_translation/native_bridge/native_bridge.cc`（第432行）中的 `native_bridge_getTrampolineWithJNICallType()`。
+4. 该函数调用 `DlSym` 来查找客户机地址，然后调用 `WrapGuestJNIFunction` 来创建跳板。
+5. 在 `jni_trampolines.cc` 内部，shorty 会被转换为一个包装器签名，并由 `WrapGuestFunctionImpl` 创建主机可调用的函数。
 
-### Exercise 19.9: Compare the Two Headers
+### 练习 19.9：比较两个头文件
 
-Open these two files side by side:
+并排打开以下两个文件：
 
-- `art/libnativebridge/include/nativebridge/native_bridge.h`
-  (ART's canonical definition)
-- `frameworks/libs/binary_translation/native_bridge/native_bridge.h`
-  (Berberis's local copy)
+- `art/libnativebridge/include/nativebridge/native_bridge.h`（ART 的规范定义）
+- `frameworks/libs/binary_translation/native_bridge/native_bridge.h`（Berberis 的本地副本）
 
-The Berberis header notes at line 17:
+Berberis 的头文件在第17行标注：
 
 ```cpp
 // ATTENTION: this is a local copy of system/core/include/nativebridge/
@@ -2637,73 +2271,42 @@ The Berberis header notes at line 17:
 // version in system/core/libnativebridge.
 ```
 
-Compare the structures.  They should be identical in layout (same function
-pointer offsets) but the Berberis copy may omit some utility functions.  This
-decoupling allows Berberis to compile without depending on the exact version of
-`libnativebridge` in the build tree.
+比较一下结构体。它们在布局上应该完全相同（相同的函数指针偏移），但 Berberis 的副本可能会省略一些工具函数。这种解耦使得 Berberis 无需依赖构建树中确切版本的 `libnativebridge` 即可进行编译。
 
-### Exercise 19.10: Examine the Decoder Opcodes
+### 练习 19.10：检查解码器操作码
 
-Open `frameworks/libs/binary_translation/cpu_emulation/decoder/include/berberis/decoder/riscv64/decoder.h`
-and:
+打开 `frameworks/libs/binary_translation/cpu_emulation/decoder/include/berberis/decoder/riscv64/decoder.h`，然后完成以下操作：
 
-1. Find the `BranchOpcode` enum and list all branch types.
-2. Find the `AmoOpcode` enum and identify which atomic operations are
-   supported.
-3. Look for compressed instruction handling -- the decoder transparently
-   handles 16-bit compressed instructions alongside 32-bit base instructions.
+1. 找到 `BranchOpcode` 枚举，列出所有分支类型。
+2. 找到 `AmoOpcode` 枚举，识别出支持哪些原子操作。
+3. 留意压缩指令的处理方式 —— 该解码器能透明地处理16位压缩指令以及32位基础指令。
+## 摘要
 
----
+NativeBridge 系统是 Android 中架构最优雅的子系统之一。通过在 `libnativebridge` 中定义一套清晰的回调接口（`NativeBridgeCallbacks` v1–v8），AOSP 允许任意二进制翻译器在不修改 ART 的前提下接入。
 
-## Summary
+Berberis（Google 的开源参考实现）展示了 Android 上二进制翻译的完整复杂性：多层级翻译（解释器、轻量级 JIT、重量级优化器）、双链接器命名空间、根据方法短字节串生成 JNI 跳板、宾客 CPU 状态管理、代理库拦截，以及附带双栈回溯的崩溃报告。在 Android 17 中，该引擎被重新组织：解码器、三个层级、中间表示后端、汇编器、内建函数和层级分派器被整合到一个新的 `cpu_emulation/` 目录下，分派器的双档策略（先轻量转译，再对热点区域进行重量级优化）也从 `runtime/` 中分离出来成为独立模块。
 
-The NativeBridge system is one of Android's most architecturally elegant
-subsystems.  By defining a clean callback interface (`NativeBridgeCallbacks`
-v1-v8) in `libnativebridge`, AOSP allows any binary translator to plug in
-without modifying ART.
+`native_bridge_support` 库提供宾客端运行时环境——超过 26 个代理库、一个宾客链接器、一个宾客 VDSO 和宾客 app_process。它们与桥接实现一起，为异 ISA 应用构建了一个完整的执行环境。
 
-Berberis, Google's open-source reference implementation, demonstrates the full
-complexity of binary translation on Android: multi-tier translation (interpreter,
-lite JIT, heavy optimizer), dual linker namespaces, JNI trampoline generation
-from method shorty strings, guest CPU state management, proxy library
-interception, and crash reporting with dual stack traces.  In Android 17 the
-engine was reorganized: the decoder, the three tiers, the IR backend, the
-assembler, the intrinsics, and the tier dispatcher were consolidated under a new
-`cpu_emulation/` directory, and the dispatcher's two-gear policy
-(lite-translate, then heavy-optimize hot regions) is now its own module split out
-of `runtime/`.
+对 RISC-V 的关注使 Berberis 成为 Android 未来的一项战略投资。`riscv64_device.go` 中的注释明确将其定位为 QEMU 的继任者，而全面的向量扩展支持与 CTS 兼容性则彰显了生产级别的雄心。除了生产环境的 RISC-V→x86_64 路径外，17 源码树中还包含了两个方向的 ARM64 脚手架——一个仅限解释器的 RISC-V-on-ARM64 主机路径，以及一个 ARM64 宾客路径，其状态、ABI 和代码生成目录已存在，但系统调用模拟仍为桩。
 
-The `native_bridge_support` libraries provide the guest-side runtime
-environment -- 26+ proxy libraries, a guest linker, a guest VDSO, and a guest
-app_process.  Together with the bridge implementation, they form a complete
-execution environment for foreign-ISA applications.
+### 关键源文件
 
-The RISC-V focus positions Berberis as a strategic investment in Android's
-future.  The comments in `riscv64_device.go` explicitly position it as a QEMU
-successor, and the comprehensive vector extension support and CTS compatibility
-demonstrate production-grade ambition.  Alongside the production
-RISC-V-to-x86_64 path, the 17 tree carries ARM64 scaffolding in two directions
--- an interpreter-only RISC-V-on-ARM64 host path and an ARM64-guest path whose
-state, ABI, and code-generation directories exist but whose syscall emulation is
-still stubbed.
-
-### Key source files
-
-| File | Role |
+| 文件 | 角色 |
 |------|------|
-| `art/libnativebridge/include/nativebridge/native_bridge.h` | Canonical NativeBridgeCallbacks definition |
-| `art/libnativebridge/native_bridge.cc` | ART-side bridge management |
-| `frameworks/libs/binary_translation/native_bridge/native_bridge.cc` | Berberis NativeBridgeItf export |
-| `frameworks/libs/binary_translation/README.md` | Berberis getting started |
-| `frameworks/libs/binary_translation/cpu_emulation/decoder/include/berberis/decoder/riscv64/decoder.h` | RISC-V decoder |
-| `frameworks/libs/binary_translation/cpu_emulation/interpreter/riscv64/interpreter-main.cc` | Interpreter entry |
-| `frameworks/libs/binary_translation/cpu_emulation/translator/riscv64/translator_x86_64.cc` | Three-tier dispatch (host=x86_64) |
-| `frameworks/libs/binary_translation/cpu_emulation/translator/riscv64/translator_arm64.cc` | Interpreter-only dispatch (host=arm64) |
-| `frameworks/libs/binary_translation/guest_state/riscv64/include/berberis/guest_state/guest_state_arch.h` | RISC-V register definitions |
-| `frameworks/libs/binary_translation/guest_loader/guest_loader.cc` | Guest ELF loading |
-| `frameworks/libs/binary_translation/jni/jni_trampolines.cc` | JNI trampoline generation |
-| `frameworks/libs/binary_translation/proxy_loader/proxy_loader.cc` | Proxy library loading |
-| `frameworks/libs/binary_translation/runtime/berberis.cc` | Runtime initialization |
-| `frameworks/libs/native_bridge_support/native_bridge_support.mk` | Guest library manifest |
-| `frameworks/libs/binary_translation/enable_riscv64_to_x86_64.mk` | Product configuration |
-| `build/soong/cc/config/riscv64_device.go` | RISC-V toolchain |
+| `art/libnativebridge/include/nativebridge/native_bridge.h` | 权威的 NativeBridgeCallbacks 定义 |
+| `art/libnativebridge/native_bridge.cc` | ART 侧的桥接管理 |
+| `frameworks/libs/binary_translation/native_bridge/native_bridge.cc` | Berberis NativeBridgeItf 导出 |
+| `frameworks/libs/binary_translation/README.md` | Berberis 入门指南 |
+| `frameworks/libs/binary_translation/cpu_emulation/decoder/include/berberis/decoder/riscv64/decoder.h` | RISC-V 解码器 |
+| `frameworks/libs/binary_translation/cpu_emulation/interpreter/riscv64/interpreter-main.cc` | 解释器入口 |
+| `frameworks/libs/binary_translation/cpu_emulation/translator/riscv64/translator_x86_64.cc` | 三层级分派（主机=x86_64） |
+| `frameworks/libs/binary_translation/cpu_emulation/translator/riscv64/translator_arm64.cc` | 仅解释器分派（主机=arm64） |
+| `frameworks/libs/binary_translation/guest_state/riscv64/include/berberis/guest_state/guest_state_arch.h` | RISC-V 寄存器定义 |
+| `frameworks/libs/binary_translation/guest_loader/guest_loader.cc` | 宾客 ELF 加载 |
+| `frameworks/libs/binary_translation/jni/jni_trampolines.cc` | JNI 跳板生成 |
+| `frameworks/libs/binary_translation/proxy_loader/proxy_loader.cc` | 代理库加载 |
+| `frameworks/libs/binary_translation/runtime/berberis.cc` | 运行时初始化 |
+| `frameworks/libs/native_bridge_support/native_bridge_support.mk` | 宾客库清单 |
+| `frameworks/libs/binary_translation/enable_riscv64_to_x86_64.mk` | 产品配置 |
+| `build/soong/cc/config/riscv64_device.go` | RISC-V 工具链 |

@@ -1,52 +1,36 @@
-# Chapter 38: NFC -- Near Field Communication
+# 第 38 章 NFC：近场通信
 
-Near Field Communication (NFC) is a short-range wireless technology operating at
-13.56 MHz with typical range of a few centimeters.  It builds on the same ISO/IEC
-14443 and FeliCa standards used by contactless smart cards but adds a peer-to-peer
-dimension.  Android has included NFC support since API level 9 (Android 2.3,
-Gingerbread) and the stack has evolved through several architectural generations.
+近场通信（NFC）是一种运行在 13.56 MHz 频率上的短距离无线技术，典型作用范围仅为几厘米。它基于非接触式智能卡所使用的相同 ISO/IEC 14443 和 FeliCa 标准构建，但额外增加了点对点维度。自 API level 9（Android 2.3，Gingerbread）以来，Android 就已支持 NFC，其协议栈经历了多个架构世代的演进。
 
-NFC's defining characteristic is its extremely short range -- typically 0-4 cm.
-This makes physical proximity a natural authentication factor: you must
-deliberately tap to pay, share, or authenticate.  The radio link itself is
-passive in the sense that one device (the reader/initiator) generates the RF
-field while the other (the tag/card/target) modulates the field to communicate.
+NFC 的核心特征在于其极短的作用距离——通常为 0-4 厘米。这使得物理接近成为天然的身份验证因素：你必须主动触碰才能完成支付、分享或验证。无线电链路本身在某种程度上是被动的：一台设备（读取器/发起方）生成射频（RF）场，而另一台设备（标签/卡片/目标）则通过调制该场来进行通信。
 
 ---
+## 38.1 NFC 架构
 
-## 38.1 NFC Architecture
+### 38.1.1 NFC 标准与工作模式
 
-### 38.1.1 NFC Standards and Operating Modes
+NFC 涵盖多项 ISO 和行业标准，每一标准在 AOSP 源码中都映射为一种 "技术"：
 
-NFC encompasses several ISO and industry standards, each mapped to a "technology"
-in the AOSP source:
+| 标准 | AOSP 技术 | 常见用途 |
+|------|-----------|---------|
+| ISO 14443-3A | NfcA | MIFARE、大多数标签 |
+| ISO 14443-3B | NfcB | 电子护照、部分交通 |
+| ISO 14443-4 | IsoDep | 智能卡、HCE |
+| JIS X 6319-4 | NfcF | FeliCa（日本交通、支付） |
+| ISO 15693 | NfcV | 图书馆标签、仓库标签 |
+| ISO 14443-3A 变体 | MifareClassic | 老旧门禁卡 |
+| ISO 14443-3A 变体 | MifareUltralight | 活动门票 |
+| NFC-DEP (ISO 18092) | （已弃用） | 以前的 Android Beam |
 
-| Standard | AOSP Technology | Common Use |
-|----------|----------------|------------|
-| ISO 14443-3A | NfcA | MIFARE, most tags |
-| ISO 14443-3B | NfcB | E-passports, some transit |
-| ISO 14443-4 | IsoDep | Smart cards, HCE |
-| JIS X 6319-4 | NfcF | FeliCa (Japan transit, payments) |
-| ISO 15693 | NfcV | Library tags, warehouse labels |
-| ISO 14443-3A variant | MifareClassic | Legacy access cards |
-| ISO 14443-3A variant | MifareUltralight | Event tickets |
-| NFC-DEP (ISO 18092) | (deprecated) | Former Android Beam |
+Android 以三种基本模式运行 NFC：
 
-Android operates NFC in three fundamental modes:
+1. **读/写器模式（Reader/Writer Mode）**——手机产生射频场，与无源标签或智能卡通信。
+2. **卡模拟模式（Card Emulation Mode）**——手机模拟非接触智能卡，响应外部读卡器的射频场。可以是主机卡模拟（HCE，由应用处理器处理）或离主机模式（由安全元件处理）。
+3. **点对点模式（Peer-to-Peer Mode）**——两台 NFC 设备双向交换数据。该模式曾用于 Android Beam（已在 Android 10 中弃用）。
 
-1. **Reader/Writer Mode** -- the phone generates an RF field and communicates with
-   passive tags or smart cards.
-2. **Card Emulation Mode** -- the phone behaves like a contactless smart card,
-   responding to an external reader's RF field.  This can be Host Card Emulation
-   (HCE, processed by the application processor) or off-host (processed by a
-   Secure Element).
-3. **Peer-to-Peer Mode** -- two NFC devices exchange data bidirectionally.  This
-   mode was used by Android Beam, which was deprecated in Android 10.
+### 38.1.2 AOSP NFC 协议栈：分层结构
 
-### 38.1.2 The AOSP NFC Stack: Layer Cake
-
-The Android NFC implementation forms a layered stack that spans from application
-Java code down to vendor-specific hardware:
+Android NFC 实现形成了一个分层协议栈，从应用 Java 代码一直延伸到厂商特定硬件：
 
 ```mermaid
 graph TB
@@ -107,26 +91,25 @@ graph TB
     HW1 --> HW2
 ```
 
-### 38.1.3 Key Source Directories
+### 38.1.3 关键源码目录
 
-The NFC implementation spans multiple directories in the AOSP tree:
+NFC 实现横跨 AOSP 源码树中的多个目录：
 
-| Directory | Purpose |
-|-----------|---------|
-| `packages/modules/Nfc/framework/` | Public API: `NfcAdapter`, `NdefMessage`, `NdefRecord`, tech classes |
-| `packages/modules/Nfc/NfcNci/src/com/android/nfc/` | NfcService, NfcDispatcher, and core system logic |
-| `packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/` | HCE and card emulation subsystem |
-| `packages/modules/Nfc/NfcNci/nci/src/com/android/nfc/dhimpl/` | Native interface (NativeNfcManager) |
-| `packages/modules/Nfc/NfcNci/nci/jni/` | JNI C++ code bridging Java and libnfc-nci |
-| `packages/modules/Nfc/libnfc-nci/` | NCI protocol stack (C library) |
-| `hardware/interfaces/nfc/aidl/` | AIDL HAL interface definitions |
-| `hardware/interfaces/nfc/1.0/` through `1.2/` | Legacy HIDL HAL interfaces |
-| `packages/modules/Nfc/apex/` | Mainline APEX packaging |
+| 目录 | 用途 |
+|------|------|
+| `packages/modules/Nfc/framework/` | 公共 API：`NfcAdapter`、`NdefMessage`、`NdefRecord`、技术类 |
+| `packages/modules/Nfc/NfcNci/src/com/android/nfc/` | NfcService、NfcDispatcher 及核心系统逻辑 |
+| `packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/` | HCE 与卡模拟子系统 |
+| `packages/modules/Nfc/NfcNci/nci/src/com/android/nfc/dhimpl/` | 原生接口（NativeNfcManager） |
+| `packages/modules/Nfc/NfcNci/nci/jni/` | 连接 Java 与 libnfc-nci 的 JNI C++ 代码 |
+| `packages/modules/Nfc/libnfc-nci/` | NCI 协议栈（C 库） |
+| `hardware/interfaces/nfc/aidl/` | AIDL HAL 接口定义 |
+| `hardware/interfaces/nfc/1.0/` 至 `1.2/` | 旧版 HIDL HAL 接口 |
+| `packages/modules/Nfc/apex/` | Mainline APEX 打包 |
 
-### 38.1.4 NfcAdapter: The Application Entry Point
+### 38.1.4 NfcAdapter：应用入口点
 
-`NfcAdapter` is the application-facing singleton that gates all NFC operations.
-An application obtains it through a single static call:
+`NfcAdapter` 是面向应用的全局单例，控制所有 NFC 操作。应用通过一次静态调用来获取它：
 
 ```java
 // Source: packages/modules/Nfc/framework/java/android/nfc/NfcAdapter.java
@@ -151,21 +134,16 @@ public final class NfcAdapter {
 }
 ```
 
-The adapter communicates with `NfcService` through a Binder interface
-(`INfcAdapter.aidl`).  Key methods include:
+该适配器通过 Binder 接口（`INfcAdapter.aidl`）与 `NfcService` 通信。关键方法包括：
 
-- `enableReaderMode()` / `disableReaderMode()` -- exclusive tag reading
-- `enableForegroundDispatch()` / `disableForegroundDispatch()` -- priority tag
-  routing to a foreground activity
-- `isEnabled()` -- check NFC hardware state
-- `ignore()` -- debounce a specific tag
+- `enableReaderMode()` / `disableReaderMode()`——独占式标签读取
+- `enableForegroundDispatch()` / `disableForegroundDispatch()`——将标签路由优先发送到前台 Activity
+- `isEnabled()`——检查 NFC 硬件状态
+- `ignore()`——防抖忽略特定标签
 
-### 38.1.5 NfcService: The System Server Component
+### 38.1.5 NfcService：系统服务组件
 
-`NfcService` is the central daemon.  At 6,666+ lines it is one of the larger
-system services.  It runs in the `com.android.nfc` process with the shared UID
-`android.uid.nfc` (see `NfcNci/AndroidManifest.xml`).  It is **not** part of
-`system_server` -- it runs in its own process:
+`NfcService` 是核心守护进程。它有 6666 多行代码，是较大的系统服务之一。它运行在 `com.android.nfc` 进程中，具有共享 UID `android.uid.nfc`（参见 `NfcNci/AndroidManifest.xml`）。它**不是** `system_server` 的一部分——它运行在自己的进程中：
 
 ```
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -176,21 +154,18 @@ public class NfcService implements DeviceHostListener, ForegroundUtils.Callback 
 }
 ```
 
-NfcService responsibilities:
+NfcService 的职责：
 
-- Initialize and manage NFC hardware through the NCI stack
-- Handle screen state changes (polling is disabled when screen is off)
-- Route tag discoveries to the correct application
-- Manage the HCE card emulation subsystem
-- Maintain the NFCC routing table
-- Expose Binder APIs consumed by NfcAdapter
+- 通过 NCI 协议栈初始化并管理 NFC 硬件
+- 处理屏幕状态变化（屏幕关闭时禁用轮询）
+- 将发现的标签路由到正确的应用
+- 管理 HCE 卡模拟子系统
+- 维护 NFCC 路由表
+- 暴露 NfcAdapter 消费的 Binder API
 
-### 38.1.6 NFC HAL: Hardware Abstraction
+### 38.1.6 NFC HAL：硬件抽象层
 
-The HAL mediates between the NCI stack and the vendor's NFC controller driver.
-The current interface is AIDL-based (`android.hardware.nfc.INfc`) with
-`@VintfStability` for Mainline compatibility.  The HAL provides exactly the
-operations a NCI host needs:
+HAL 在 NCI 协议栈与厂商的 NFC 控制器驱动之间起中介作用。当前接口基于 AIDL（`android.hardware.nfc.INfc`），带有 `@VintfStability` 注解以兼容 Mainline。HAL 提供 NCI 主机所需的精确操作：
 
 ```
 // Source: hardware/interfaces/nfc/aidl/aidl_api/android.hardware.nfc/current/
@@ -211,13 +186,11 @@ interface INfc {
 }
 ```
 
-### 38.1.7 NCI: NFC Controller Interface
+### 38.1.7 NCI：NFC 控制器接口
 
-The NFC Controller Interface (NCI) is the standardized protocol between the host
-(application processor) and the NFC Controller (NFCC).  The AOSP implementation
-is in `libnfc-nci`, a C library that implements the NCI 1.0 and 2.0 specs.
+NFC 控制器接口（NFC Controller Interface，NCI）是主机（应用处理器）与 NFC 控制器（NFCC）之间的标准化协议。AOSP 实现在 `libnfc-nci` 中，这是一个实现 NCI 1.0 和 2.0 规范的 C 库。
 
-The NCI protocol uses a command/response/notification model:
+NCI 协议采用命令/响应/通知模型：
 
 ```mermaid
 sequenceDiagram
@@ -230,35 +203,33 @@ sequenceDiagram
     NFCC-->>Host: NCI Notification (via HAL callback sendData())
 ```
 
-NCI messages are classified by Group ID (GID) and Opcode ID (OID):
+NCI 消息按组 ID（GID）和操作码 ID（OID）分类：
 
-| GID | Purpose |
-|-----|---------|
-| 0x00 | NCI Core (RESET, INIT, SET_CONFIG) |
-| 0x01 | RF Management (DISCOVER, ACTIVATE) |
-| 0x02 | NFCEE Management (Secure Element) |
-| 0x0F | Proprietary (vendor-specific) |
+| GID | 用途 |
+|-----|------|
+| 0x00 | NCI 核心（RESET、INIT、SET_CONFIG） |
+| 0x01 | 射频管理（DISCOVER、ACTIVATE） |
+| 0x02 | NFCEE 管理（安全元件） |
+| 0x0F | 厂商私有 |
 
-### 38.1.8 NFC as a Mainline Module (APEX)
+### 38.1.8 作为 Mainline 模块（APEX）的 NFC
 
-Starting in recent Android releases, the NFC stack is packaged as a Mainline
-module (`com.android.nfcservices`), allowing Google to update NFC independently
-of full OS updates.  The APEX package contains:
+从最近的 Android 版本开始，NFC 协议栈被打包为 Mainline 模块（`com.android.nfcservices`），允许 Google 在不进行完整系统更新的情况下独立更新 NFC。APEX 包包含：
 
-- The `NfcNci` APK (NfcService, card emulation, dispatch logic)
-- The NFC framework classes
-- The `libnfc-nci` native library
-- JNI bridges
+- `NfcNci` APK（NfcService、卡模拟、分发逻辑）
+- NFC 框架类
+- `libnfc-nci` 原生库
+- JNI 桥接
 
-The APEX manifest lives at:
+APEX 清单位于：
 
 ```
 packages/modules/Nfc/apex/manifest.json
 ```
 
-### 38.1.9 End-to-End: From RF Field to Intent
+### 38.1.9 端到端：从射频场到 Intent
 
-When a user taps their phone against an NFC tag, this is the complete data path:
+当用户将手机靠近 NFC 标签时，完整的数据通路如下：
 
 ```mermaid
 sequenceDiagram
@@ -289,17 +260,13 @@ sequenceDiagram
 ```
 
 ---
-
 ## 38.2 NfcService
 
-### 38.2.1 Service Lifecycle
+### 38.2.1 服务生命周期（Service Lifecycle）
 
-NfcService is not a traditional Android Service subclass.  It is created by
-`NfcApplication` during `onCreate()` and registered as a system service under
-the name `"nfc"`.  The service persists for the entire lifetime of the NFC
-process.
+NfcService 并非传统的 Android Service 子类。它由 `NfcApplication` 在 `onCreate()` 期间创建，并以名称 `"nfc"` 注册为系统服务。该服务在整个 NFC 进程的整个生命周期内持续存在。
 
-The lifecycle follows these phases:
+生命周期遵循以下阶段：
 
 ```mermaid
 stateDiagram-v2
@@ -316,7 +283,7 @@ stateDiagram-v2
     HwError --> NfcTurningOff: restartStack
 ```
 
-NfcService's state is tracked through the standard NfcAdapter state constants:
+NfcService 的状态通过标准的 NfcAdapter 状态常量（NfcAdapter state constants）进行追踪：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -324,10 +291,9 @@ int mState;  // NfcAdapter.STATE_ON, STATE_TURNING_ON,
              // STATE_OFF, STATE_TURNING_OFF
 ```
 
-### 38.2.2 NfcApplication: The Bootstrap
+### 38.2.2 NfcApplication：引导过程（Bootstrap）
 
-The NFC process starts through `NfcApplication`, the `Application` subclass
-declared in the manifest:
+NFC 进程通过 `NfcApplication` 启动，这是在清单中声明的 `Application` 子类：
 
 ```xml
 <!-- Source: packages/modules/Nfc/NfcNci/AndroidManifest.xml -->
@@ -337,15 +303,11 @@ declared in the manifest:
              android:theme="@android:style/Theme.Material.Light"
 ```
 
-The process runs with UID `android.uid.nfc` (`sharedUserId`), giving it
-privileged access to NFC hardware.  On startup, `NfcApplication.onCreate()`
-constructs the `NfcService` singleton and registers it.
+该进程以 UID `android.uid.nfc`（`sharedUserId`）运行，从而获得对 NFC 硬件的特权访问。在启动时，`NfcApplication.onCreate()` 构造 `NfcService` 单例并注册它。
 
-### 38.2.3 The EnableDisableTask State Machine
+### 38.2.3 EnableDisableTask 状态机（State Machine）
 
-NFC hardware initialization is handled by an `AsyncTask` subclass called
-`EnableDisableTask`.  This avoids blocking the main thread during potentially
-slow firmware download and NFC controller initialization:
+NFC 硬件初始化由一个名为 `EnableDisableTask` 的 `AsyncTask` 子类处理。这可以避免在可能较慢的固件下载和 NFC 控制器初始化期间阻塞主线程：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -356,21 +318,18 @@ static final int TASK_ENABLE_ALWAYS_ON = 4;
 static final int TASK_DISABLE_ALWAYS_ON = 5;
 ```
 
-The enable sequence:
+启用序列：
 
-1. Check firmware (`mDeviceHost.checkFirmware()`) -- may trigger firmware download
-2. Initialize NFC controller (`mDeviceHost.initialize()`)
-3. Apply routing table
-4. Start polling for tags
+1. 检查固件（`mDeviceHost.checkFirmware()`）——可能触发固件下载
+2. 初始化 NFC 控制器（`mDeviceHost.initialize()`）
+3. 应用路由表（routing table）
+4. 开始轮询标签（tag）
 
-A watchdog timer (`INIT_WATCHDOG_MS = 90000` -- 90 seconds) guards against
-firmware download hangs.  The large timeout accounts for the fact that NFC
-firmware download can be time-consuming on some hardware.
+一个看门狗定时器（`INIT_WATCHDOG_MS = 90000` —— 90 秒）防止固件下载挂起。如此长的超时时间是因为在某些硬件上 NFC 固件下载可能很耗时。
 
-### 38.2.4 Screen State Management
+### 38.2.4 屏幕状态管理（Screen State Management）
 
-NFC polling behavior is tightly coupled to screen state.  The system conserves
-power by reducing or stopping NFC polling when the screen is off:
+NFC 轮询行为与屏幕状态紧密相关。系统通过在屏幕关闭时减少或停止 NFC 轮询来节省电量：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -378,31 +337,23 @@ power by reducing or stopping NFC polling when the screen is off:
 static final int NFC_POLLING_MODE = ScreenStateHelper.SCREEN_STATE_OFF_UNLOCKED;
 ```
 
-`ScreenStateHelper` maps display state to five levels whose values are a
-bitmask, not a sequence (`packages/modules/Nfc/NfcNci/src/com/android/nfc/ScreenStateHelper.java`):
+`ScreenStateHelper` 将显示状态映射到五个级别，其值是位掩码（bitmask），而非序列（`packages/modules/Nfc/NfcNci/src/com/android/nfc/ScreenStateHelper.java`）：
 
-| Screen State | Value | Polling Behavior |
+| 屏幕状态（Screen State） | 值（Value） | 轮询行为（Polling Behavior） |
 |-------------|-------|-----------------|
-| `SCREEN_STATE_UNKNOWN` | `0x00` | Treated as off |
-| `SCREEN_STATE_OFF_UNLOCKED` | `0x01` | Screen off but device unlocked (the polling threshold) |
-| `SCREEN_STATE_OFF_LOCKED` | `0x02` | Screen off and locked |
-| `SCREEN_STATE_ON_LOCKED` | `0x04` | Limited polling (lock screen pay) |
-| `SCREEN_STATE_ON_UNLOCKED` | `0x08` | Full polling |
+| `SCREEN_STATE_UNKNOWN` | `0x00` | 视为关闭 |
+| `SCREEN_STATE_OFF_UNLOCKED` | `0x01` | 屏幕关闭但设备已解锁（轮询阈值） |
+| `SCREEN_STATE_OFF_LOCKED` | `0x02` | 屏幕关闭且锁定 |
+| `SCREEN_STATE_ON_LOCKED` | `0x04` | 有限轮询（锁屏支付） |
+| `SCREEN_STATE_ON_UNLOCKED` | `0x08` | 完全轮询 |
 
-The values matter because `NfcService` enables reader polling with the numeric
-comparison `screenState >= NFC_POLLING_MODE`.  With `NFC_POLLING_MODE` set to
-`SCREEN_STATE_OFF_UNLOCKED` (`0x01`), every state with a value at or above
-`0x01` is permitted, so only `SCREEN_STATE_UNKNOWN` (`0x00`) falls below the
-threshold.  Because the constants are a bitmask rather than a strict ordering,
-this `>=` test is what determines polling, not a literal "screen is on" check.
+这些值很重要，因为 `NfcService` 通过数值比较 `screenState >= NFC_POLLING_MODE` 来启用读取器轮询。当 `NFC_POLLING_MODE` 设置为 `SCREEN_STATE_OFF_UNLOCKED`（`0x01`）时，每个值大于等于 `0x01` 的状态都被允许，因此只有 `SCREEN_STATE_UNKNOWN`（`0x00`）低于阈值。由于这些常量是位掩码而非严格排序，因此决定轮询的是这个 `>=` 测试，而非字面上的“屏幕是否开启”检查。
 
-Screen state changes trigger `MSG_APPLY_SCREEN_STATE` which recalculates
-discovery parameters and updates the NFCC accordingly.
+屏幕状态变化会触发 `MSG_APPLY_SCREEN_STATE`，该消息会重新计算发现参数（discovery parameters）并相应地更新 NFCC。
 
-### 38.2.5 The Message Handler
+### 38.2.5 消息处理器（Message Handler）
 
-NfcService processes events through a Handler message loop.  All critical
-operations funnel through message constants:
+NfcService 通过一个 Handler 消息循环处理事件。所有关键操作都通过消息常量汇聚：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -427,13 +378,11 @@ static final int MSG_UPDATE_ISODEP_PROTOCOL_ROUTE = 22;
 static final int MSG_UPDATE_TECHNOLOGY_ABF_ROUTE = 23;
 ```
 
-The handler serializes NFC operations that would otherwise race -- particularly
-tag dispatch, routing table commits, and screen state changes.
+该处理器序列化原本可能产生竞争条件的 NFC 操作——尤其是标签分发（tag dispatch）、路由表提交（routing table commits）和屏幕状态变化。
 
-### 38.2.6 Tag Discovery: onRemoteEndpointDiscovered
+### 38.2.6 标签发现：onRemoteEndpointDiscovered
 
-When the NFC controller discovers a tag, the native layer delivers it through
-the `DeviceHostListener` callback:
+当 NFC 控制器发现一个标签时，原生层通过 `DeviceHostListener` 回调传递它：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -444,19 +393,18 @@ public void onRemoteEndpointDiscovered(TagEndpoint tag) {
 }
 ```
 
-The `MSG_NDEF_TAG` handler then:
+`MSG_NDEF_TAG` 处理器随后：
 
-1. Reads the tag's technology list and UID
-2. Attempts to read NDEF data from the tag
-3. Builds a `Tag` parcelable with the discovered information
-4. Passes the tag and NDEF message to `NfcDispatcher`
-5. Plays the NFC "tag discovered" sound
-6. Starts presence checking to detect tag removal
+1. 读取标签的技术列表和 UID
+2. 尝试从标签读取 NDEF 数据
+3. 使用发现的信息构建一个 `Tag` 可序列化对象（parcelable）
+4. 将标签和 NDEF 消息传递给 `NfcDispatcher`
+5. 播放 NFC“标签已发现”音效
+6. 启动存在性检测（presence checking）以检测标签移除
 
-### 38.2.7 DeviceHost and DeviceHostListener
+### 38.2.7 DeviceHost 和 DeviceHostListener
 
-`DeviceHost` is the interface that abstracts the native NFC stack.
-`NativeNfcManager` implements it, and `NfcService` implements its listener:
+`DeviceHost` 是抽象原生 NFC 栈的接口。`NativeNfcManager` 实现了它，而 `NfcService` 实现了其监听器：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/DeviceHost.java
@@ -496,13 +444,11 @@ public interface DeviceHost {
 }
 ```
 
-The `TagEndpoint` interface is notably rich -- it encapsulates all operations
-on a discovered tag, from raw transceive to NDEF read/write/format.
+值得注意的是，`TagEndpoint` 接口非常丰富——它封装了对已发现标签的所有操作，从原始收发（raw transceive）到 NDEF 读取/写入/格式化。
 
-### 38.2.8 NativeNfcManager: The JNI Bridge
+### 38.2.8 NativeNfcManager：JNI 桥接（Bridge）
 
-`NativeNfcManager` is the `DeviceHost` implementation that bridges Java and the
-native `libnfc-nci` through JNI:
+`NativeNfcManager` 是 `DeviceHost` 的实现，它通过 JNI 桥接 Java 和原生 `libnfc-nci`：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/nci/src/com/android/nfc/dhimpl/NativeNfcManager.java
@@ -522,19 +468,17 @@ public class NativeNfcManager implements DeviceHost {
 }
 ```
 
-The JNI C++ implementation lives in `NfcNci/nci/jni/` with files including:
+JNI C++ 实现位于 `NfcNci/nci/jni/`，包含以下文件：
 
-- `NativeNfcManager.cpp` -- controller initialization and management
-- `NativeNfcTag.cpp` -- tag operations (read, write, transceive)
-- `RoutingManager.cpp` -- AID and technology routing
-- `NfcTag.cpp` -- tag state tracking
-- `HciEventManager.cpp` -- HCI events from Secure Elements
+- `NativeNfcManager.cpp` —— 控制器初始化和管理
+- `NativeNfcTag.cpp` —— 标签操作（读、写、收发）
+- `RoutingManager.cpp` —— AID 和技术路由（AID and technology routing）
+- `NfcTag.cpp` —— 标签状态跟踪
+- `HciEventManager.cpp` —— 来自安全元件（Secure Elements）的 HCI 事件
 
-### 38.2.9 Reader Mode Internals
+### 38.2.9 读取器模式内部机制（Reader Mode Internals）
 
-When an application activates reader mode, NfcService reconfigures the NFC
-controller to disable card emulation and peer-to-peer, focusing exclusively on
-tag polling:
+当应用激活读取器模式时，NfcService 重新配置 NFC 控制器，禁用卡模拟（card emulation）和对等模式（peer-to-peer），专注于标签轮询：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -548,9 +492,7 @@ static class ReaderModeParams {
 }
 ```
 
-The `ReaderModeDeathRecipient` monitors the calling process.  If the process
-dies, reader mode is automatically disabled to prevent the NFC controller from
-being locked in a non-standard configuration:
+`ReaderModeDeathRecipient` 监控调用进程。如果该进程死亡，读取器模式会自动禁用，以防止 NFC 控制器被锁定在非标准配置中：
 
 ```mermaid
 sequenceDiagram
@@ -569,12 +511,9 @@ sequenceDiagram
     SVC->>NFCC: Restore normal discovery
 ```
 
-### 38.2.10 Routing Table Management
+### 38.2.10 路由表管理（Routing Table Management）
 
-The NFCC maintains a routing table that determines how incoming ISO-DEP,
-NFC-F, and other frames are routed -- to the host (application processor),
-to the eSE, or to the UICC.  NfcService orchestrates routing table updates
-through a delayed scheduler to coalesce multiple rapid changes:
+NFCC 维护一个路由表，决定传入的 ISO-DEP、NFC-F 和其他帧如何路由——到主机（应用处理器）、eSE 或 UICC。NfcService 通过一个延迟调度器（delayed scheduler）协调路由表更新，以合并多个快速变化：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -592,16 +531,15 @@ mRtUpdateScheduledTask = mRtUpdateScheduler.schedule(
     TimeUnit.MILLISECONDS);
 ```
 
-Routing is governed by three dimensions:
+路由由三个维度控制：
 
-1. **AID routing** -- specific AIDs to specific destinations
-2. **Protocol routing** -- ISO-DEP frames to a default destination
-3. **Technology routing** -- NFC-A/B/F frames to a default destination
+1. **AID 路由** —— 特定 AID 到特定目的地
+2. **协议路由（Protocol routing）** —— ISO-DEP 帧到默认目的地
+3. **技术路由（Technology routing）** —— NFC-A/B/F 帧到默认目的地
 
-### 38.2.11 Watchdog and Recovery
+### 38.2.11 看门狗与恢复（Watchdog and Recovery）
 
-NfcService includes a watchdog mechanism to detect and recover from hardware
-hangs:
+NfcService 包含一个看门狗机制，用于检测硬件挂起并从中恢复：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -609,7 +547,7 @@ static final int INIT_WATCHDOG_MS = 90000;   // 90s for init (firmware download)
 static final int ROUTING_WATCHDOG_MS = 6000;  // 6s for routing commits
 ```
 
-When `onHwErrorReported()` fires, the service performs a full stack restart:
+当 `onHwErrorReported()` 触发时，该服务执行完整的栈重启：
 
 ```java
 @Override
@@ -628,10 +566,9 @@ private void restartStack() {
 }
 ```
 
-### 38.2.12 Secure NFC
+### 38.2.12 安全 NFC（Secure NFC）
 
-Secure NFC restricts NFC operations to the unlocked screen state.  When enabled,
-the NFCC is configured to only respond when the device is unlocked:
+安全 NFC 将 NFC 操作限制在解锁屏幕状态下。启用此功能后，NFCC 被配置为仅在设备解锁时响应：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -639,33 +576,26 @@ static final String PREF_SECURE_NFC_ON = "secure_nfc_on";
 boolean mIsSecureNfcEnabled;
 ```
 
-This feature targets scenarios where users want NFC payments to require device
-unlock, preventing contactless fraud when the phone is in a pocket.
+此功能针对用户希望 NFC 支付需要设备解锁的场景，防止手机放在口袋中时的非接触式欺诈（contactless fraud）。
+## 38.3 NFC 硬件抽象层（HAL）
 
----
+### 38.3.1 HAL 演进：从 HIDL 到 AIDL
 
-## 38.3 NFC HAL
+NFC HAL 经历了三代演进：
 
-### 38.3.1 HAL Evolution: HIDL to AIDL
-
-The NFC HAL has gone through three generations:
-
-| Version | Path | Transport |
+| 版本 | 路径 | 传输方式 |
 |---------|------|-----------|
 | 1.0 | `hardware/interfaces/nfc/1.0/` | HIDL |
 | 1.1 | `hardware/interfaces/nfc/1.1/` | HIDL |
 | 1.2 | `hardware/interfaces/nfc/1.2/` | HIDL |
-| AIDL v1 | `hardware/interfaces/nfc/aidl/` (version 1) | AIDL |
-| AIDL v2 | `hardware/interfaces/nfc/aidl/` (version 2) | AIDL |
+| AIDL v1 | `hardware/interfaces/nfc/aidl/` (版本 1) | AIDL |
+| AIDL v2 | `hardware/interfaces/nfc/aidl/` (版本 2) | AIDL |
 
-The AIDL HAL is the current standard, with `@VintfStability` enabling it to
-work across independently updatable system partitions.  All new devices should
-implement the AIDL version.
+AIDL HAL 是当前标准，借助 `@VintfStability` 可在独立更新的系统分区之间正常工作。所有新设备都应实现 AIDL 版本。
 
-### 38.3.2 INfc AIDL Interface
+### 38.3.2 INfc AIDL 接口
 
-The primary HAL interface defines the operations the NCI host stack can perform
-on the NFC controller:
+主 HAL 接口定义了 NCI 主机栈可在 NFC 控制器上执行的操作：
 
 ```
 // Source: hardware/interfaces/nfc/aidl/aidl_api/android.hardware.nfc/current/
@@ -686,24 +616,23 @@ interface INfc {
 }
 ```
 
-Method semantics:
+方法语义说明：
 
-| Method | Purpose |
+| 方法 | 用途 |
 |--------|---------|
-| `open()` | Power on the NFCC, register callback for data/events |
-| `close()` | Power down or set to standby (`DISABLE` vs `HOST_SWITCHED_OFF`) |
-| `coreInitialized()` | Signal that NCI CORE_INIT is complete |
-| `write()` | Send NCI command/data to the NFCC |
-| `getConfig()` | Retrieve static hardware configuration |
-| `powerCycle()` | Hard reset the NFCC |
-| `preDiscover()` | Vendor hook before discovery starts |
-| `factoryReset()` | Wipe NFCC configuration to defaults |
-| `controlGranted()` | Grant exclusive control to the HAL |
+| `open()` | 给 NFC 控制器（NFCC）上电，注册数据/事件回调 |
+| `close()` | 下电或置于待机状态（`DISABLE` 与 `HOST_SWITCHED_OFF` 的区别） |
+| `coreInitialized()` | 通知 NCI CORE_INIT 已完成 |
+| `write()` | 向 NFCC 发送 NCI 命令/数据 |
+| `getConfig()` | 获取静态硬件配置 |
+| `powerCycle()` | 硬重置 NFCC |
+| `preDiscover()` | 发现开始前的厂商钩子 |
+| `factoryReset()` | 将 NFCC 配置恢复为默认值 |
+| `controlGranted()` | 授予 HAL 独占控制权 |
 
 ### 38.3.3 INfcClientCallback
 
-The callback interface is how the HAL sends data and events back to the NCI
-host:
+回调接口用于 HAL 向 NCI 主机发送数据和事件：
 
 ```
 // Source: hardware/interfaces/nfc/aidl/aidl_api/android.hardware.nfc/current/
@@ -715,14 +644,11 @@ interface INfcClientCallback {
 }
 ```
 
-`sendData()` carries NCI responses and notifications from the NFCC.
-`sendEvent()` carries lifecycle events like `OPEN_CPLT`, `CLOSE_CPLT`, and
-`ERROR`.
+`sendData()` 传递来自 NFCC 的 NCI 响应和通知。`sendEvent()` 传递生命周期事件，如 `OPEN_CPLT`、`CLOSE_CPLT` 和 `ERROR`。
 
-### 38.3.4 NfcConfig: Hardware Configuration
+### 38.3.4 NfcConfig：硬件配置
 
-The `NfcConfig` parcelable contains the static hardware configuration that the
-NCI stack needs to operate correctly:
+`NfcConfig` 可打包（parcelable）对象包含 NCI 栈正常运行所需的静态硬件配置：
 
 ```
 // Source: hardware/interfaces/nfc/aidl/aidl_api/android.hardware.nfc/current/
@@ -749,22 +675,22 @@ parcelable NfcConfig {
 }
 ```
 
-Key fields:
+关键字段：
 
-| Field | Purpose |
+| 字段 | 用途 |
 |-------|---------|
-| `defaultRoute` | Default AID route (host=0x00, or SE ID) |
-| `defaultOffHostRoute` | Default off-host route (eSE ID) |
-| `defaultOffHostRouteFelica` | Default FeliCa route (eSE ID) |
-| `offHostRouteUicc` | UICC SE route IDs |
-| `offHostRouteEse` | eSE route IDs |
-| `maxIsoDepTransceiveLength` | Maximum ISO-DEP frame size |
-| `presenceCheckAlgorithm` | How to check if a tag is still present |
-| `t4tNfceeEnable` | Enable Type-4 tag NFCEE emulation |
+| `defaultRoute` | 默认 AID 路由（主机=0x00，或安全元件 SE ID） |
+| `defaultOffHostRoute` | 默认非主机路由（嵌入式 SE ID） |
+| `defaultOffHostRouteFelica` | 默认 FeliCa 路由（嵌入式 SE ID） |
+| `offHostRouteUicc` | UICC SE 路由 ID |
+| `offHostRouteEse` | 嵌入式 SE 路由 ID |
+| `maxIsoDepTransceiveLength` | ISO-DEP 最大帧长度 |
+| `presenceCheckAlgorithm` | 检查标签是否仍在场内的算法 |
+| `t4tNfceeEnable` | 启用 Type-4 标签 NFCEE 模拟 |
 
-### 38.3.5 NfcEvent and NfcStatus Enumerations
+### 38.3.5 NfcEvent 和 NfcStatus 枚举
 
-The HAL uses strongly-typed enumerations for lifecycle events and status codes:
+HAL 对生命周期事件和状态码使用强类型枚举：
 
 ```
 // Source: hardware/interfaces/nfc/aidl/.../NfcEvent.aidl
@@ -791,13 +717,11 @@ enum NfcStatus {
 }
 ```
 
-The `ERR_CMD_TIMEOUT` status is particularly important -- it indicates the NFCC
-stopped responding, which typically triggers `onHwErrorReported()` and a stack
-restart.
+`ERR_CMD_TIMEOUT` 状态尤为重要——它表示 NFCC 已停止响应，通常会触发 `onHwErrorReported()` 并重启栈。
 
-### 38.3.6 NfcCloseType and PresenceCheckAlgorithm
+### 38.3.6 NfcCloseType 和 PresenceCheckAlgorithm
 
-`NfcCloseType` controls how the NFCC is shut down:
+`NfcCloseType` 控制 NFCC 的关闭方式：
 
 ```
 @Backing(type="int") @VintfStability
@@ -807,8 +731,7 @@ enum NfcCloseType {
 }
 ```
 
-`PresenceCheckAlgorithm` controls how the NCI stack verifies a tag is still in
-range:
+`PresenceCheckAlgorithm` 控制 NCI 栈如何验证标签仍处于场内：
 
 ```
 @Backing(type="byte") @VintfStability
@@ -821,13 +744,11 @@ enum PresenceCheckAlgorithm {
 
 ### 38.3.7 ProtocolDiscoveryConfig
 
-The `ProtocolDiscoveryConfig` parcelable controls which NFC protocols are
-discovered during polling.  It maps to NCI RF discovery parameters that the NCI
-stack configures in the NFCC.
+`ProtocolDiscoveryConfig` 可打包对象控制在轮询期间发现哪些 NFC 协议。它映射到 NCI 栈在 NFCC 中配置的 NCI RF 发现参数。
 
-### 38.3.8 HAL Open-Write-Close Lifecycle
+### 38.3.8 HAL 的打开-写入-关闭生命周期
 
-The HAL follows a strict lifecycle:
+HAL 遵循严格的生命周期：
 
 ```mermaid
 stateDiagram-v2
@@ -846,14 +767,11 @@ stateDiagram-v2
     PowerCycle --> Closed: Cycle complete
 ```
 
-The key invariant is that `write()` can only be called after `open()` has
-completed (signaled by `OPEN_CPLT`).  The `coreInitialized()` call signals that
-the host has finished its NCI CORE_INIT sequence and the HAL can perform any
-post-initialization vendor-specific operations.
+关键不变性在于：`write()` 只能在 `open()` 完成（通过 `OPEN_CPLT` 信号指示）之后调用。`coreInitialized()` 调用表明主机已完成其 NCI CORE_INIT 序列，HAL 可执行任何初始化后的厂商特定操作。
 
-### 38.3.9 NCI Data Flow Through the HAL
+### 38.3.9 通过 HAL 的 NCI 数据流
 
-All NCI protocol data flows through two pathways:
+所有 NCI 协议数据通过两条路径流动：
 
 ```mermaid
 graph LR
@@ -868,22 +786,19 @@ graph LR
     end
 ```
 
-The HAL implementation is responsible for framing.  Some controllers use SPI,
-I2C, or UART for the physical transport, but this is hidden behind the HAL
-abstraction.
+HAL 实现负责组帧。某些控制器使用 SPI、I2C 或 UART 作为物理传输，但这隐藏于 HAL 抽象层之后。
 
-### 38.3.10 libnfc-nci: The NCI Stack
+### 38.3.10 libnfc-nci：NCI 栈
 
-The `libnfc-nci` library (`packages/modules/Nfc/libnfc-nci/`) implements the
-NCI protocol in C.  It manages:
+`libnfc-nci` 库（`packages/modules/Nfc/libnfc-nci/`）用 C 语言实现 NCI 协议。它管理：
 
-- NCI command assembly and response parsing
-- RF discovery state machine
-- Tag activation and data exchange
-- NFCEE (Secure Element) management
-- Listen mode (card emulation) protocol handling
+- NCI 命令组装与响应解析
+- RF 发现状态机
+- 标签激活与数据交换
+- NFCEE（安全元件）管理
+- 监听模式（卡模拟）协议处理
 
-The library structure:
+库结构：
 
 ```
 libnfc-nci/
@@ -896,41 +811,37 @@ libnfc-nci/
   conf/           # Configuration files
 ```
 
-### 38.3.11 VTS Tests for the NFC HAL
+### 38.3.11 NFC HAL 的 VTS 测试
 
-The VTS (Vendor Test Suite) tests for the NFC HAL ensure conformance:
+NFC HAL 的 VTS（供应商测试套件）测试用于确保合规性：
 
 ```
 hardware/interfaces/nfc/aidl/vts/
 ```
 
-These tests verify:
+这些测试验证：
 
-- `open()` / `close()` lifecycle
-- `write()` returns correct byte count
-- `getConfig()` returns valid configuration
-- Callback delivery for events and data
-- `powerCycle()` properly resets the controller
+- `open()` / `close()` 生命周期
+- `write()` 返回正确的字节计数
+- `getConfig()` 返回有效的配置
+- 事件和数据的回调传递
+- `powerCycle()` 正确重置控制器
 
 ---
+## 38.4 NDEF：NFC 数据交换格式
 
-## 38.4 NDEF: NFC Data Exchange Format
+### 38.4.1 什么是 NDEF
 
-### 38.4.1 What Is NDEF
+NDEF (NFC Data Exchange Format) 是一种轻量级二进制格式，由 NFC 论坛标准化，用于编码结构化载荷。它与传输无关——尽管为 NFC 设计，但该格式本身可经由任何通道使用。
 
-NDEF (NFC Data Exchange Format) is a lightweight binary format standardized by
-the NFC Forum for encoding structured payloads.  It is transport-agnostic --
-while designed for NFC, the format itself can be used over any channel.
+NDEF 有两个主要概念：
 
-NDEF has two main concepts:
+- **NdefMessage**——一个包含一条或多条记录的容器
+- **NdefRecord**——单个类型化的载荷（URI、文本、MIME 数据等）
 
-- **NdefMessage** -- a container holding one or more records
-- **NdefRecord** -- a single typed payload (URI, text, MIME data, etc.)
+Android 将这些表示为 `android.nfc.NdefMessage` 和 `android.nfc.NdefRecord`。
 
-Android represents these as `android.nfc.NdefMessage` and
-`android.nfc.NdefRecord`.
-
-### 38.4.2 NdefMessage: The Container
+### 38.4.2 NdefMessage：容器
 
 ```java
 // Source: packages/modules/Nfc/framework/java/android/nfc/NdefMessage.java
@@ -952,12 +863,11 @@ public final class NdefMessage implements Parcelable {
 }
 ```
 
-The first record in a message has special importance -- the tag dispatch system
-uses it to determine which application to launch.
+消息中的第一条记录具有特殊重要性——标签分发系统使用它来决定启动哪个应用程序。
 
-### 38.4.3 NdefRecord: The Payload Unit
+### 38.4.3 NdefRecord：载荷单元
 
-Each `NdefRecord` carries a typed payload:
+每个 `NdefRecord` 携带一个类型化的载荷：
 
 ```java
 // Source: packages/modules/Nfc/framework/java/android/nfc/NdefRecord.java
@@ -988,9 +898,9 @@ public final class NdefRecord implements Parcelable {
 }
 ```
 
-### 38.4.4 TNF: Type Name Format
+### 38.4.4 TNF：类型名称格式
 
-The 3-bit TNF field classifies how the type field should be interpreted:
+3 位的 TNF 字段对类型字段应如何解释进行分类：
 
 ```java
 // Source: packages/modules/Nfc/framework/java/android/nfc/NdefRecord.java
@@ -1003,20 +913,19 @@ public static final short TNF_UNKNOWN = 0x05;
 public static final short TNF_UNCHANGED = 0x06;
 ```
 
-| TNF | Name | Type Field Meaning |
-|-----|------|-------------------|
-| 0x00 | Empty | No type, no payload |
-| 0x01 | Well-Known | NFC Forum RTD type (URI, Text, Smart Poster) |
-| 0x02 | MIME Media | RFC 2046 MIME type string |
-| 0x03 | Absolute URI | RFC 3986 absolute URI |
-| 0x04 | External Type | Reverse-domain custom type |
-| 0x05 | Unknown | Unknown type (like application/octet-stream) |
-| 0x06 | Unchanged | Continuation chunk (not exposed to apps) |
+| TNF | 名称 | 类型字段含义 |
+|-----|------|-------------|
+| 0x00 | 空 | 无类型，无载荷 |
+| 0x01 | 已知 | NFC 论坛 RTD 类型（URI、文本、智能海报） |
+| 0x02 | MIME 媒体 | RFC 2046 MIME 类型字符串 |
+| 0x03 | 绝对 URI | RFC 3986 绝对 URI |
+| 0x04 | 外部类型 | 反向域名自定义类型 |
+| 0x05 | 未知 | 未知类型（例如 application/octet-stream） |
+| 0x06 | 未更改 | 延续块（不暴露给应用） |
 
-### 38.4.5 Well-Known RTD Types
+### 38.4.5 已知 RTD 类型
 
-The NFC Forum defines Record Type Definition (RTD) constants for common
-well-known types:
+NFC 论坛为常见的已知类型定义了记录类型定义（Record Type Definition，RTD）常量：
 
 ```java
 // Source: packages/modules/Nfc/framework/java/android/nfc/NdefRecord.java
@@ -1041,13 +950,12 @@ graph TD
     WK --> HS["RTD_HANDOVER_SELECT 'Hs'\nHandover select"]
 ```
 
-### 38.4.6 URI Record Encoding and Prefix Compression
+### 38.4.6 URI 记录编码与前缀压缩
 
-URI records use an efficient prefix compression scheme.  The first byte of the
-payload is a prefix index:
+URI 记录使用高效的前缀压缩方案。载荷的第一个字节是前缀索引：
 
-| Index | Prefix | Index | Prefix |
-|-------|--------|-------|--------|
+| 索引 | 前缀 | 索引 | 前缀 |
+|------|------|------|------|
 | 0x00 | (none) | 0x01 | `http://www.` |
 | 0x02 | `https://www.` | 0x03 | `http://` |
 | 0x04 | `https://` | 0x05 | `tel:` |
@@ -1067,18 +975,15 @@ payload is a prefix index:
 | 0x20 | `urn:epc:pat:` | 0x21 | `urn:epc:raw:` |
 | 0x22 | `urn:epc:` | 0x23 | `urn:nfc:` |
 
-For example, `https://android.com` is encoded as `0x04` + `android.com` (9
-bytes instead of 22).  The `createUri()` factory method handles this
-automatically.
+例如，`https://android.com` 被编码为 `0x04` + `android.com`（9 字节而非 22 字节）。`createUri()` 工厂方法会自动处理此操作。
 
-### 38.4.7 Text Record Encoding
+### 38.4.7 文本记录编码
 
-Text records (`RTD_TEXT`) encode:
+文本记录（`RTD_TEXT`）编码：
 
-- Status byte: bit 7 = encoding (0=UTF-8, 1=UTF-16), bits 5-0 = language code
-  length
-- Language code (IANA format, e.g., "en", "ja")
-- Text payload
+- 状态字节：位 7 = 编码（0=UTF-8，1=UTF-16），位 5-0 = 语言代码长度
+- 语言代码（IANA 格式，例如 "en"、"ja"）
+- 文本载荷
 
 ```
 Byte layout:
@@ -1091,10 +996,9 @@ Status byte:
   Bits 5-0: Language code length
 ```
 
-### 38.4.8 Smart Poster Records
+### 38.4.8 智能海报记录
 
-A Smart Poster (`RTD_SMART_POSTER`) is a nested NDEF message containing multiple
-records that together describe a "poster":
+智能海报（`RTD_SMART_POSTER`）是一条嵌套的 NDEF 消息，包含多条共同描述"海报"的记录：
 
 ```mermaid
 graph TD
@@ -1107,14 +1011,11 @@ graph TD
     SP --> TYPE["Type Record\nMIME type (optional)"]
 ```
 
-The payload of a Smart Poster record is itself a valid NDEF message.  The Android
-tag dispatch system unwraps Smart Posters and dispatches based on the embedded
-URI.
+智能海报记录的载荷本身是一条有效的 NDEF 消息。Android 标签分发系统会解包智能海报，并根据嵌入的 URI 进行分发。
 
-### 38.4.9 MIME Type Records
+### 38.4.9 MIME 类型记录
 
-MIME records (`TNF_MIME_MEDIA`) carry arbitrary binary data typed with a standard
-MIME type:
+MIME 记录（`TNF_MIME_MEDIA`）携带带有标准 MIME 类型的任意二进制数据：
 
 ```java
 // Create a MIME record
@@ -1124,13 +1025,11 @@ NdefRecord mimeRecord = NdefRecord.createMime(
 );
 ```
 
-The tag dispatch system uses the MIME type for intent matching, allowing apps
-to register for specific MIME types in their manifest.
+标签分发系统使用 MIME 类型进行 Intent 匹配，允许应用在其清单中注册特定的 MIME 类型。
 
-### 38.4.10 External Type Records and Android Application Records
+### 38.4.10 外部类型记录与 Android 应用记录
 
-External type records (`TNF_EXTERNAL_TYPE`) use reverse-domain naming for custom
-types:
+外部类型记录（`TNF_EXTERNAL_TYPE`）使用反向域名命名自定义类型：
 
 ```java
 NdefRecord extRecord = NdefRecord.createExternal(
@@ -1141,8 +1040,7 @@ NdefRecord extRecord = NdefRecord.createExternal(
 // Results in type: "example.com:mytype"
 ```
 
-The **Android Application Record (AAR)** is a special external type that forces
-dispatch to a specific package:
+**Android 应用记录（Android Application Record，AAR）** 是一种特殊的外部类型，强制分发到特定的软件包：
 
 ```java
 NdefRecord aar = NdefRecord.createApplicationRecord("com.example.myapp");
@@ -1151,13 +1049,11 @@ NdefRecord aar = NdefRecord.createApplicationRecord("com.example.myapp");
 // Payload = "com.example.myapp"
 ```
 
-When an AAR is present in an NDEF message, Android guarantees that the specified
-app will handle the tag.  If the app is not installed, the Play Store opens to
-install it.
+当 NDEF 消息中存在 AAR 时，Android 保证指定的应用将处理该标签。如果应用未安装，Play 商店将打开以安装它。
 
-### 38.4.11 NDEF Binary Format on the Wire
+### 38.4.11 NDEF 二进制格式（传输时）
 
-The binary format of an NDEF record header:
+NDEF 记录头的二进制格式：
 
 ```
 Byte 0 (flags):
@@ -1197,9 +1093,9 @@ graph LR
     F --> TL --> PL --> IL --> T --> I --> P
 ```
 
-### 38.4.12 Creating NDEF Records in Code
+### 38.4.12 在代码中创建 NDEF 记录
 
-Common NDEF construction patterns:
+常见的 NDEF 构造模式：
 
 ```java
 // URI record
@@ -1225,13 +1121,11 @@ byte[] rawBytes = message.toByteArray();
 ```
 
 ---
+## 38.5 标签分发系统
 
-## 38.5 Tag Dispatch System
+### 38.5.1 分发优先级链
 
-### 38.5.1 The Dispatch Priority Chain
-
-Android's tag dispatch system follows a strict priority chain to determine
-which application handles a discovered tag:
+Android 的标签分发系统遵循严格的优先级链，以确定哪个应用处理发现的标签：
 
 ```mermaid
 graph TD
@@ -1260,13 +1154,12 @@ graph TD
     TAG_MATCH -->|No| DROP
 ```
 
-### 38.5.2 ACTION_NDEF_DISCOVERED: Highest Priority
+### 38.5.2 ACTION_NDEF_DISCOVERED：最高优先级
 
-`ACTION_NDEF_DISCOVERED` is the most specific intent.  The system examines the
-first `NdefRecord` in the first `NdefMessage` and constructs an intent with:
+`ACTION_NDEF_DISCOVERED` 是最具体的意图（Intent）。系统会检查第一个 `NdefMessage` 中的第一个 `NdefRecord`，并构建一个包含以下内容的意图：
 
-- **URI data**: if the record is a URI or Smart Poster
-- **MIME type**: if the record is a MIME-type record
+- **URI 数据**：如果记录是 URI 或 Smart Poster
+- **MIME 类型**：如果记录是 MIME 类型记录
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcDispatcher.java
@@ -1283,7 +1176,7 @@ public Intent setNdefIntent() {
 }
 ```
 
-Activities register with intent filters to catch specific URIs or MIME types:
+活动通过意图过滤器（Intent Filter）注册以捕获特定的 URI 或 MIME 类型：
 
 ```xml
 <activity android:name=".NfcHandler">
@@ -1295,14 +1188,11 @@ Activities register with intent filters to catch specific URIs or MIME types:
 </activity>
 ```
 
-### 38.5.3 ACTION_TECH_DISCOVERED: Technology Matching
+### 38.5.3 ACTION_TECH_DISCOVERED：技术匹配
 
-If no activity handles `ACTION_NDEF_DISCOVERED`, the system falls back to
-`ACTION_TECH_DISCOVERED`.  This intent matches based on the tag's supported
-technologies rather than payload content.
+如果没有活动处理 `ACTION_NDEF_DISCOVERED`，系统会回退到 `ACTION_TECH_DISCOVERED`。该意图基于标签支持的技术进行匹配，而不是负载内容。
 
-Activities declare interest through a `meta-data` element pointing to an XML
-resource:
+活动通过指向 XML 资源的 `meta-data` 元素声明兴趣：
 
 ```xml
 <!-- AndroidManifest.xml -->
@@ -1315,7 +1205,7 @@ resource:
 </activity>
 ```
 
-The filter XML uses AND within a `tech-list` and OR between `tech-list` groups:
+过滤器 XML 在 `tech-list` 内部使用 AND 关系，在 `tech-list` 组之间使用 OR 关系：
 
 ```xml
 <!-- res/xml/nfc_tech_filter.xml -->
@@ -1333,14 +1223,11 @@ The filter XML uses AND within a `tech-list` and OR between `tech-list` groups:
 </resources>
 ```
 
-Matching logic: a tag matches if any single `tech-list` is a **subset** of the
-tag's technology list.
+匹配逻辑：如果任意一个 `tech-list` 是标签技术列表的**子集**，则标签匹配。
 
-### 38.5.4 ACTION_TAG_DISCOVERED: Catch-All Fallback
+### 38.5.4 ACTION_TAG_DISCOVERED：通用回退
 
-`ACTION_TAG_DISCOVERED` is the lowest priority fallback.  It matches any NFC
-tag regardless of content or technology.  This is intended as a last resort --
-well-designed apps should use the more specific intents:
+`ACTION_TAG_DISCOVERED` 是优先级最低的回退。它匹配任何 NFC 标签，无论内容或技术如何。这被设计为最后的手段——设计良好的应用应使用更具体的意图：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcDispatcher.java
@@ -1352,9 +1239,9 @@ public Intent setTagIntent() {
 }
 ```
 
-### 38.5.5 NfcDispatcher: The Dispatch Engine
+### 38.5.5 NfcDispatcher：分发引擎
 
-`NfcDispatcher` orchestrates the entire dispatch chain:
+`NfcDispatcher` 协调整个分发链：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcDispatcher.java
@@ -1371,19 +1258,18 @@ class NfcDispatcher {
 }
 ```
 
-The dispatch flow:
+分发流程：
 
-1. Check foreground dispatch override (`mOverrideIntent`)
-2. Try `ACTION_NDEF_DISCOVERED` with URI or MIME type
-3. Try `ACTION_VIEW` with URI (for web URLs)
-4. Try `ACTION_TECH_DISCOVERED` with technology matching
-5. Try `ACTION_TAG_DISCOVERED` as final fallback
-6. Return `DISPATCH_FAIL` if nothing matches
+1. 检查前台分发覆盖（`mOverrideIntent`）
+2. 尝试 `ACTION_NDEF_DISCOVERED`（带 URI 或 MIME 类型）
+3. 尝试 `ACTION_VIEW`（带 URI，用于网页 URL）
+4. 尝试 `ACTION_TECH_DISCOVERED`（技术匹配）
+5. 尝试 `ACTION_TAG_DISCOVERED` 作为最终回退
+6. 如果无匹配，返回 `DISPATCH_FAIL`
 
-### 38.5.6 DispatchInfo: Building the Intent
+### 38.5.6 DispatchInfo：构建意图
 
-`DispatchInfo` is a helper class that constructs the dispatch intent with all
-necessary extras:
+`DispatchInfo` 是一个辅助类，用于构建包含所有必要附加数据（Extras）的分发意图：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcDispatcher.java
@@ -1412,18 +1298,17 @@ static class DispatchInfo {
 }
 ```
 
-Intent extras provided to the receiving activity:
+提供给接收活动的意图附加数据：
 
-| Extra | Type | Purpose |
-|-------|------|---------|
-| `EXTRA_TAG` | `Tag` | The discovered tag object |
-| `EXTRA_ID` | `byte[]` | Tag UID |
-| `EXTRA_NDEF_MESSAGES` | `NdefMessage[]` | NDEF messages (if any) |
+| 附加数据 | 类型 | 目的 |
+|---------|------|------|
+| `EXTRA_TAG` | `Tag` | 发现的标签对象 |
+| `EXTRA_ID` | `byte[]` | 标签 UID |
+| `EXTRA_NDEF_MESSAGES` | `NdefMessage[]` | NDEF 消息（如果有） |
 
-### 38.5.7 Foreground Dispatch Override
+### 38.5.7 前台分发覆盖
 
-Foreground dispatch gives the currently visible activity highest priority for
-tag events, bypassing the normal dispatch chain:
+前台分发使当前可见的活动对标签事件具有最高优先级，绕过正常的分发链：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcDispatcher.java
@@ -1436,14 +1321,12 @@ public synchronized void setForegroundDispatch(PendingIntent intent,
 }
 ```
 
-When a foreground dispatch is active and a tag is discovered:
+当前台分发处于活动状态且发现标签时：
 
-1. If `mOverrideFilters` is null or the tag matches a filter, deliver to
-   `mOverrideIntent`
-2. The tag is **not** dispatched through the normal chain
+1. 如果 `mOverrideFilters` 为 null 或标签与某个过滤器匹配，则交付给 `mOverrideIntent`
+2. 该标签**不会**通过正常链分发
 
-If the activity goes to background, the dispatch is automatically cleared
-through a `ForegroundUtils.Callback`:
+如果活动进入后台，分发将通过 `ForegroundUtils.Callback` 自动清除：
 
 ```java
 class ForegroundCallbackImpl implements ForegroundUtils.Callback {
@@ -1458,10 +1341,9 @@ class ForegroundCallbackImpl implements ForegroundUtils.Callback {
 }
 ```
 
-### 38.5.8 Tech-List XML Filter Format
+### 38.5.8 Tech-List XML 过滤器格式
 
-The tech-list XML file is parsed by `RegisteredComponentCache`, which maintains
-a cache of all activities with `ACTION_TECH_DISCOVERED` filters:
+Tech-list XML 文件由 `RegisteredComponentCache` 解析，该缓存维护所有具有 `ACTION_TECH_DISCOVERED` 过滤器的活动缓存：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcDispatcher.java
@@ -1473,25 +1355,24 @@ mTechListFilters = new RegisteredComponentCache(mContext,
         NfcAdapter.ACTION_TECH_DISCOVERED);
 ```
 
-Available technology classes for filters:
+可用的过滤器技术类：
 
-| Class | ISO Standard |
-|-------|-------------|
+| 类 | ISO 标准 |
+|------|-------------|
 | `android.nfc.tech.NfcA` | ISO 14443-3A |
 | `android.nfc.tech.NfcB` | ISO 14443-3B |
 | `android.nfc.tech.NfcF` | JIS X 6319-4 (FeliCa) |
 | `android.nfc.tech.NfcV` | ISO 15693 |
 | `android.nfc.tech.IsoDep` | ISO 14443-4 |
-| `android.nfc.tech.Ndef` | NDEF formatted |
-| `android.nfc.tech.NdefFormatable` | Can be NDEF formatted |
+| `android.nfc.tech.Ndef` | NDEF 格式化 |
+| `android.nfc.tech.NdefFormatable` | 可进行 NDEF 格式化 |
 | `android.nfc.tech.MifareClassic` | NXP MIFARE Classic |
 | `android.nfc.tech.MifareUltralight` | NXP MIFARE Ultralight |
-| `android.nfc.tech.NfcBarcode` | Kovio/Thinfilm barcode |
+| `android.nfc.tech.NfcBarcode` | Kovio/Thinfilm 条码 |
 
-### 38.5.9 Tag App Preference List
+### 38.5.9 标签应用偏好列表
 
-Android supports a per-user preference list that controls which apps receive
-tag events.  Users can mute specific apps from receiving NFC tag dispatches:
+Android 支持每个用户的偏好列表，用于控制哪些应用接收标签事件。用户可以静音特定应用，使其不接收 NFC 标签分发：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -1499,7 +1380,7 @@ HashMap<Integer, HashMap<String, Boolean>> mTagAppPrefList =
         new HashMap<Integer, HashMap<String, Boolean>>();
 ```
 
-The dispatch engine checks this list before delivering intents:
+分发引擎在交付意图前检查此列表：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcDispatcher.java
@@ -1517,10 +1398,9 @@ List<ResolveInfo> checkPrefList(List<ResolveInfo> activities, int userId) {
 }
 ```
 
-### 38.5.10 Multi-User Dispatch
+### 38.5.10 多用户分发
 
-Tag dispatch respects Android's multi-user model.  The dispatcher tries the
-current foreground user first, then falls back to other active user profiles:
+标签分发尊重 Android 的多用户模型。分发器首先尝试当前前台用户，然后回退到其他活跃用户配置文件：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcDispatcher.java
@@ -1540,9 +1420,9 @@ boolean tryStartActivity() {
 }
 ```
 
-### 38.5.11 Manifest Registration for Tag Intents
+### 38.5.11 标签意图的清单注册
 
-A complete manifest registration for handling NFC tags:
+处理 NFC 标签的完整清单注册：
 
 ```xml
 <manifest ...>
@@ -1595,37 +1475,23 @@ A complete manifest registration for handling NFC tags:
 </manifest>
 ```
 
-### 38.5.12 Common Pitfalls in Tag Dispatch
+### 38.5.12 标签分发的常见陷阱
 
-1. **Registering only for `ACTION_TAG_DISCOVERED`** -- this catches tags only
-   when no more specific handler exists.  Prefer `ACTION_NDEF_DISCOVERED` or
-   `ACTION_TECH_DISCOVERED`.
+1. **仅注册 `ACTION_TAG_DISCOVERED`** —— 这仅在不存在更具体的处理程序时捕获标签。应优先使用 `ACTION_NDEF_DISCOVERED` 或 `ACTION_TECH_DISCOVERED`。
 
-2. **Forgetting `android:exported="true"`** -- tag dispatch uses implicit
-   intents, which require exported activities on Android 12+.
+2. **忘记 `android:exported="true"`** —— 标签分发使用隐式意图（Implicit Intent），在 Android 12+ 上需要导出的活动。
 
-3. **Not handling multi-record messages** -- the dispatch system only examines
-   the first record.  Additional records (like AARs) must be handled explicitly.
+3. **不处理多条记录的消息** —— 分发系统仅检查第一条记录。其他记录（如 AAR）必须显式处理。
 
-4. **Missing DEFAULT category** -- `ACTION_NDEF_DISCOVERED` and
-   `ACTION_TAG_DISCOVERED` require `CATEGORY_DEFAULT` in the intent filter.
+4. **缺少 DEFAULT 类别** —— `ACTION_NDEF_DISCOVERED` 和 `ACTION_TAG_DISCOVERED` 要求意图过滤器中包含 `CATEGORY_DEFAULT`。
 
-5. **Not using foreground dispatch** -- for apps that need guaranteed tag access
-   (e.g., tag writers), foreground dispatch avoids the activity chooser.
+5. **不使用前台分发** —— 对于需要保证标签访问的应用（如标签写入器），前台分发可避免活动选择器。
 
-### 38.5.13 The Bundled Tag Viewer App
+### 38.5.13 捆绑的标签查看器应用
 
-AOSP ships a small reference handler for the bottom of the dispatch chain at
-`packages/apps/Tag/` (package `com.android.apps.tag`). It is a privileged app
-with one activity, `TagViewer`, that displays the contents of a scanned NDEF
-tag when nothing more specific claims it.
+AOSP 在 `packages/apps/Tag/`（包名 `com.android.apps.tag`）中提供了一个用于分发链底部的小型参考处理程序。它是一个特权应用，具有一个活动 `TagViewer`，当没有更具体的处理程序声明时，显示扫描的 NDEF 标签内容。
 
-Its registration shows the catch-all pattern from 38.5.1 in practice. The
-activity sets `android:priority="-10"` so any other matching handler wins the
-chooser ordering, and it filters on `TECH_DISCOVERED` with a tech-list of a
-single technology, `android.nfc.tech.Ndef`
-(`packages/apps/Tag/res/xml/filter_nfc.xml`), plus a `VIEW` filter for the
-`vnd.android.cursor.item/ndef_msg` MIME type:
+其注册展示了 38.5.1 中的通用捕获模式。活动设置 `android:priority="-10"`，以便任何其他匹配的处理程序在选择器排序中获胜，并且它使用单一技术 `android.nfc.tech.Ndef` 的 tech-list 过滤 `TECH_DISCOVERED`（`packages/apps/Tag/res/xml/filter_nfc.xml`），再加上一个针对 `vnd.android.cursor.item/ndef_msg` MIME 类型的 `VIEW` 过滤器：
 
 ```xml
 <!-- Source: packages/apps/Tag/AndroidManifest.xml -->
@@ -1640,33 +1506,21 @@ single technology, `android.nfc.tech.Ndef`
 </activity>
 ```
 
-`TagViewer.resolveIntent()` reads the `EXTRA_NDEF_MESSAGES` array that
-`NfcDispatcher` packed into the intent (38.5.6) and hands the first message to
-`NdefMessageParser` (`packages/apps/Tag/src/com/android/apps/tag/message/`),
-which classifies each record into a typed renderer: Smart Poster, URI, Text,
-image, vCard, generic MIME, or an unknown-record fallback. Each renderer
-inflates its own view, so a scanned tag shows up as readable rows rather than
-raw bytes. The app parses only the first NDEF message on the tag and covers
-these record types and nothing more. It is a viewer for inspecting tags by hand,
-and it carries no framework logic of its own. The dispatch that delivers tags
-to it is covered in 38.4 and the rest of 38.5.
+`TagViewer.resolveIntent()` 读取 `NfcDispatcher` 打包到意图中的 `EXTRA_NDEF_MESSAGES` 数组（38.5.6），并将第一条消息交给 `NdefMessageParser`（`packages/apps/Tag/src/com/android/apps/tag/message/`），该解析器将每条记录分类为类型化的渲染器：Smart Poster、URI、文本、图片、vCard、通用 MIME 或未知记录回退。每个渲染器会加载自己的视图，因此扫描的标签会显示为可读的行，而不是原始字节。该应用仅解析标签上的第一条 NDEF 消息，并涵盖这些记录类型，没有更多。它是一个用于手动检查标签的查看器，不包含自身的框架逻辑。将标签交付给它的分发在 38.4 和 38.5 的其余部分中介绍。
 
 ---
+## 38.6 主机卡模拟（Host Card Emulation, HCE）
 
-## 38.6 Host Card Emulation (HCE)
+### 38.6.1 什么是 HCE
 
-### 38.6.1 What Is HCE
+主机卡模拟允许 Android 设备模拟 ISO-DEP（ISO 14443-4）非接触式智能卡。应用处理器负责处理 APDU 交换，而非专用安全元件。这带来了以下能力：
 
-Host Card Emulation allows an Android device to emulate an ISO-DEP (ISO 14443-4)
-contactless smart card.  The application processor handles the APDU exchange
-instead of a dedicated Secure Element.  This enables:
+- 非接触式支付（Google Wallet、银行应用）
+- 会员卡
+- 交通卡（在支持的情况下）
+- 门禁徽章
 
-- Contactless payments (Google Wallet, bank apps)
-- Loyalty cards
-- Transit cards (where supported)
-- Access control badges
-
-HCE was introduced in Android 4.4 (KitKat, API 19).
+HCE 于 Android 4.4（KitKat，API 19）引入。
 
 ```mermaid
 graph LR
@@ -1696,9 +1550,9 @@ graph LR
     style SVC fill:#bbf,stroke:#333
 ```
 
-### 38.6.2 Architecture: HostApduService
+### 38.6.2 架构：HostApduService
 
-Applications implement HCE by extending `HostApduService`:
+应用通过扩展 `HostApduService` 来实现 HCE：
 
 ```java
 public class MyPaymentService extends HostApduService {
@@ -1719,7 +1573,7 @@ public class MyPaymentService extends HostApduService {
 }
 ```
 
-The service is declared in the manifest with AID groups:
+服务在清单文件中通过 AID 分组声明：
 
 ```xml
 <service android:name=".MyPaymentService"
@@ -1733,10 +1587,9 @@ The service is declared in the manifest with AID groups:
 </service>
 ```
 
-### 38.6.3 CardEmulationManager: The Orchestrator
+### 38.6.3 CardEmulationManager：编排者
 
-`CardEmulationManager` is the central coordinator for all card emulation
-functionality:
+`CardEmulationManager` 是所有卡模拟功能的中央协调器：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/
@@ -1760,7 +1613,7 @@ public class CardEmulationManager implements
 }
 ```
 
-It manages six subsystems:
+它管理六个子系统：
 
 ```mermaid
 graph TD
@@ -1776,10 +1629,9 @@ graph TD
     CEM --> ARM["AidRoutingManager\n(NFCC routing)"]
 ```
 
-### 38.6.4 AID Registration and Routing
+### 38.6.4 AID 注册与路由
 
-AID (Application Identifier) routing determines which service handles which
-card application.  AIDs follow ISO 7816-4 and are hex-encoded:
+AID（应用标识符，Application Identifier）路由决定由哪个服务处理哪个卡片应用。AID 遵循 ISO 7816-4 标准，采用十六进制编码：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/
@@ -1797,16 +1649,16 @@ static final byte[] NDEF_AID_V2 =
 static final byte[] SELECT_AID_HDR = new byte[] {0x00, (byte)0xa4, 0x04, 0x00};
 ```
 
-The routing table in the NFCC maps AIDs to destinations:
+NFCC 中的路由表将 AID 映射到目标：
 
-| Route ID | Destination |
+| 路由 ID | 目标 |
 |----------|-------------|
-| 0x00 | Host (application processor) |
-| 0x01-0xFF | Off-host (eSE, UICC, etc.) |
+| 0x00 | 主机（应用处理器） |
+| 0x01-0xFF | 非主机（eSE、UICC 等） |
 
-### 38.6.5 AID Groups and Categories
+### 38.6.5 AID 分组与类别
 
-Services declare AID groups in XML, each belonging to a category:
+服务在 XML 中声明 AID 分组，每个分组属于一个类别：
 
 ```xml
 <!-- res/xml/apdu_service.xml -->
@@ -1830,17 +1682,14 @@ Services declare AID groups in XML, each belonging to a category:
 </host-apdu-service>
 ```
 
-Two AID categories:
+两种 AID 类别：
 
-- `payment` -- only one payment service can be active (the default payment
-  service)
-- `other` -- multiple services can register for the same AIDs; if conflict,
-  user is prompted
+- `payment` —— 仅允许一个支付服务处于活动状态（默认支付服务）
+- `other` —— 多个服务可以为相同的 AID 注册；若发生冲突，系统会提示用户选择
 
-### 38.6.6 HostEmulationManager: APDU Processing
+### 38.6.6 HostEmulationManager：APDU 处理
 
-`HostEmulationManager` manages the APDU exchange between the NFC controller
-and the bound `HostApduService`:
+`HostEmulationManager` 管理 NFC 控制器与已绑定的 `HostApduService` 之间的 APDU 交换：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/
@@ -1867,10 +1716,9 @@ public class HostEmulationManager {
 }
 ```
 
-### 38.6.7 The HCE State Machine
+### 38.6.7 HCE 状态机
 
-The HCE state machine handles the lifecycle of a single card emulation
-transaction:
+HCE 状态机处理单次卡模拟交易的生命周期：
 
 ```mermaid
 stateDiagram-v2
@@ -1888,19 +1736,17 @@ stateDiagram-v2
     POLLING_LOOP --> IDLE: Deactivated
 ```
 
-When a SELECT APDU arrives:
+当收到 SELECT APDU 时：
 
-1. Extract AID from the APDU (`CLA=0x00, INS=0xA4, P1=0x04, P2=0x00`)
-2. Look up AID in `RegisteredAidCache`
-3. If the resolved service differs from the currently bound service, unbind
-   the old and bind the new
-4. Forward the APDU to the service via `Messenger`
-5. Relay the service's response back through the NCI stack
+1. 从 APDU 中提取 AID（`CLA=0x00, INS=0xA4, P1=0x04, P2=0x00`）
+2. 在 `RegisteredAidCache` 中查找 AID
+3. 如果解析出的服务与当前绑定的服务不同，则解绑旧服务并绑定新服务
+4. 通过 `Messenger` 将 APDU 转发给服务
+5. 通过 NCI 栈将服务的响应回传
 
-### 38.6.8 RegisteredAidCache: AID Resolution
+### 38.6.8 RegisteredAidCache：AID 解析
 
-The `RegisteredAidCache` maintains a `TreeMap` of AIDs to services, supporting
-three matching modes:
+`RegisteredAidCache` 维护一个 `TreeMap`，将 AID 映射到服务，支持三种匹配模式：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/
@@ -1909,16 +1755,16 @@ static final int AID_ROUTE_QUAL_SUBSET = 0x20;
 static final int AID_ROUTE_QUAL_PREFIX = 0x10;
 ```
 
-AID matching modes:
+AID 匹配模式：
 
-| Mode | Constant | Behavior |
+| 模式 | 常量 | 行为 |
 |------|----------|----------|
-| Exact only | `AID_MATCHING_EXACT_ONLY` | AID must match exactly |
-| Exact or prefix | `AID_MATCHING_EXACT_OR_PREFIX` | AID or prefix match |
-| Prefix only | `AID_MATCHING_PREFIX_ONLY` | All AIDs are prefix matches |
-| Exact, subset, or prefix | `AID_MATCHING_EXACT_OR_SUBSET_OR_PREFIX` | Most flexible |
+| 仅精确匹配 | `AID_MATCHING_EXACT_ONLY` | AID 必须完全匹配 |
+| 精确或前缀 | `AID_MATCHING_EXACT_OR_PREFIX` | AID 完全匹配或前缀匹配 |
+| 仅前缀 | `AID_MATCHING_PREFIX_ONLY` | 所有 AID 均按前缀匹配 |
+| 精确、子集或前缀 | `AID_MATCHING_EXACT_OR_SUBSET_OR_PREFIX` | 最灵活 |
 
-Power state routing controls when a route is active:
+电源状态路由控制路由何时生效：
 
 ```java
 static final int POWER_STATE_SWITCH_ON = 0x1;
@@ -1929,10 +1775,9 @@ static final int POWER_STATE_SCREEN_ON_LOCKED = 0x10;
 static final int POWER_STATE_SCREEN_OFF_LOCKED = 0x20;
 ```
 
-### 38.6.9 AidRoutingManager: NFCC Routing Table
+### 38.6.9 AidRoutingManager：NFCC 路由表
 
-`AidRoutingManager` translates the resolved AID map into the actual NFCC
-routing table:
+`AidRoutingManager` 将解析后的 AID 映射转换为实际的 NFCC 路由表：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/
@@ -1956,15 +1801,11 @@ public class AidRoutingManager {
 }
 ```
 
-The routing table has a size limit imposed by the NFCC hardware
-(`mMaxAidRoutingTableSize`).  When the table exceeds this limit, the manager
-must prioritize or compress entries.
+路由表受 NFCC 硬件大小限制（`mMaxAidRoutingTableSize`）。当表项超出限制时，管理器必须进行优先级排序或压缩表项。
 
-### 38.6.10 Preferred Payment Services and Wallet Role
+### 38.6.10 首选支付服务与钱包角色
 
-Android designates one "preferred payment service" that handles payment AIDs
-by default.  This is tied to the **Wallet Role** (`RoleManager.ROLE_WALLET`),
-which replaced the older "default payment app" setting:
+Android 指定一个「首选支付服务」默认处理支付 AID。这关联到**钱包角色**（`RoleManager.ROLE_WALLET`），它取代了旧的「默认支付应用」设置：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/
@@ -1973,8 +1814,7 @@ final WalletRoleObserver mWalletRoleObserver;
 final PreferredServices mPreferredServices;
 ```
 
-`WalletRoleObserver` watches role changes through `RoleManager` and resolves the
-active holder per user:
+`WalletRoleObserver` 通过 `RoleManager` 监控角色变更，并解析每个用户的当前持有者：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/
@@ -1987,31 +1827,23 @@ public PackageAndUser getDefaultWalletRoleHolder(int userId) {
 }
 ```
 
-When the holder changes, `CardEmulationManager.onWalletRoleHolderChanged()` fans
-the new package out to `PreferredServices` and `RegisteredAidCache`
-(`packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/CardEmulationManager.java`),
-so the routing table follows the wallet role.
+当持有者变更时，`CardEmulationManager.onWalletRoleHolderChanged()` 将新的包名分发给 `PreferredServices` 和 `RegisteredAidCache`（`packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/CardEmulationManager.java`），使路由表跟随钱包角色更新。
 
-The Wallet Role holder gets priority for:
+钱包角色的持有者获得以下方面的优先级：
 
-- Payment category AIDs
-- Tap-to-pay UI
-- Default contactless payment selection
+- 支付类别的 AID
+- 碰触支付（Tap-to-pay）UI
+- 默认非接触式支付选择
 
-The Wallet Role coverage is widened in Android 17.  Section 38.10 describes the
-new **associated-package** plumbing that lets the role holder grant role-holder
-routing priority to a sibling package without that package owning the role
-itself.
+在 Android 17 中，钱包角色的覆盖范围被扩大。第 38.10 节描述了新的**关联包**（associated-package）机制，允许角色持有者将角色持有者路由优先级授予同级包，而无需该包自身拥有该角色。
 
-### 38.6.11 Observe Mode and Polling Loop Filters
+### 38.6.11 观察模式与轮询循环过滤器
 
-Observe mode is an advanced feature that allows an HCE service to receive
-polling loop frames without fully activating the card emulation transaction.
-This enables:
+观察模式是一项高级功能，允许 HCE 服务接收轮询循环帧，而无需完全激活卡模拟交易。这使得：
 
-- Detecting reader presence before revealing card credentials
-- Implementing custom transaction flows
-- Supporting privacy-preserving payment protocols
+- 在暴露卡片凭证前检测读卡器存在
+- 实现自定义交易流程
+- 支持隐私保护的支付协议
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -2024,7 +1856,7 @@ public void onPollingLoopDetected(List<PollingFrame> frames) {
 }
 ```
 
-The firmware can autonomously enable or disable observe mode:
+固件可以自主启用或禁用观察模式：
 
 ```java
 @Override
@@ -2039,10 +1871,7 @@ public void onObserveModeEnabledInFirmware() {
 }
 ```
 
-Apps toggle observe mode with `NfcAdapter.setObserveModeEnabled(boolean)`, gated
-by `isObserveModeSupported()`.  The service rejects the toggle if a transaction
-or tag operation is already in progress, so the state machine never flips
-mid-APDU:
+应用通过 `NfcAdapter.setObserveModeEnabled(boolean)` 切换观察模式，该操作受 `isObserveModeSupported()` 保护。如果已有交易或标签操作正在进行，服务将拒绝切换，从而确保状态机不会在 APDU 处理中途翻转：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -2061,25 +1890,17 @@ private boolean setObserveModeInternal(boolean enable, int callingUid,
 }
 ```
 
-Android 17 adds `NfcAdapter.allowOneTransaction()` (guarded by the
-`nfcstack_26q2_updates` flag in `packages/modules/Nfc/flags/flags.aconfig`),
-which temporarily disables observe mode for a *single* HCE transaction and then
-re-enables it automatically once the transaction completes or the RF field is
-lost.  This is the building block a wallet uses to let one tap-to-pay through
-without permanently leaving observe mode off.  It reaches the service through
-`INfcAdapter.allowOneTransaction()`
-(`packages/modules/Nfc/framework/java/android/nfc/INfcAdapter.aidl`).
+Android 17 新增了 `NfcAdapter.allowOneTransaction()`（受 `nfcstack_26q2_updates` 标志保护，位于 `packages/modules/Nfc/flags/flags.aconfig`），该函数暂时为**单次** HCE 交易禁用观察模式，并在交易完成或 RF 场丢失后自动重新启用。钱包利用此构件允许一次碰触支付通过，而无需永久关闭观察模式。它通过 `INfcAdapter.allowOneTransaction()` 到达服务（`packages/modules/Nfc/framework/java/android/nfc/INfcAdapter.aidl`）。
 
-### 38.6.12 Off-Host Card Emulation
+### 38.6.12 非主机卡模拟
 
-Off-host card emulation routes APDUs directly to a Secure Element (eSE or UICC)
-without involving the application processor.  This is used for:
+非主机卡模拟将 APDU 直接路由到安全元件（eSE 或 UICC），无需应用处理器参与。这用于：
 
-- SIM-based payments
-- Telecom applications
-- High-security credentials
+- 基于 SIM 卡的支付
+- 电信应用
+- 高安全凭证
 
-The routing is configured through `NfcConfig`:
+路由通过 `NfcConfig` 配置：
 
 ```
 // From NfcConfig:
@@ -2088,7 +1909,7 @@ byte[] offHostRouteUicc;        // UICC route IDs
 byte[] offHostRouteEse;         // eSE route IDs
 ```
 
-Applications declare off-host services with `OffHostApduService`:
+应用使用 `OffHostApduService` 声明非主机服务：
 
 ```xml
 <service android:name=".MyOffHostService"
@@ -2104,36 +1925,26 @@ Applications declare off-host services with `OffHostApduService`:
 </service>
 ```
 
-### 38.6.13 HCE Security Considerations
+### 38.6.13 HCE 安全考虑
 
-1. **No hardware isolation** -- unlike SE-based emulation, HCE processes
-   APDUs on the application processor.  A compromised OS can intercept
-   transaction data.
+1. **无硬件隔离** —— 与基于 SE 的模拟不同，HCE 在应用处理器上处理 APDU。如果操作系统被攻破，交易数据可能被截获。
 
-2. **Tokenization** -- payment networks mitigate risk by using tokenized
-   PANs that are worthless if intercepted.
+2. **令牌化** —— 支付网络通过使用令牌化主账号（tokenized PAN）来降低风险，即使被截获也毫无价值。
 
-3. **Device unlock requirements** -- services can require the device to be
-   unlocked (`android:requireDeviceUnlock="true"`).
+3. **设备解锁要求** —— 服务可以要求设备处于解锁状态（`android:requireDeviceUnlock="true"`）。
 
-4. **BIND_NFC_SERVICE permission** -- only the NFC system service can bind
-   to HCE services, preventing rogue apps from intercepting APDUs.
+4. **BIND_NFC_SERVICE 权限** —— 只允许 NFC 系统服务绑定到 HCE 服务，防止恶意应用截获 APDU。
 
-5. **AID conflict resolution** -- when multiple apps register the same AID,
-   the system presents a chooser for "other" category, or uses the default
-   payment service for "payment" category.
+5. **AID 冲突解决** —— 当多个应用注册相同的 AID 时，系统对「other」类别弹出选择器，对「payment」类别则使用默认支付服务。
 
 ---
+## 38.7 安全元件（Secure Element）
 
-## 38.7 Secure Element
+### 38.7.1 什么是安全元件
 
-### 38.7.1 What Is a Secure Element
+安全元件（Secure Element，SE）是一种防篡改硬件组件，可运行 Java Card 小程序。它为支付凭证存储等敏感操作提供硬件隔离的执行环境。
 
-A Secure Element (SE) is a tamper-resistant hardware component that can run
-Java Card applets.  It provides a hardware-isolated execution environment for
-sensitive operations like payment credential storage.
-
-Three types of SE exist in Android devices:
+Android 设备中存在三种类型的 SE：
 
 ```mermaid
 graph TD
@@ -2147,37 +1958,32 @@ graph TD
     AP -->|"OMAPI"| ESE
 ```
 
-### 38.7.2 eSE: Embedded Secure Element
+### 38.7.2 eSE：嵌入式安全元件
 
-The eSE is a dedicated chip soldered onto the device motherboard.  It is
-permanently connected to the NFC controller and optionally accessible to the
-application processor.  Key characteristics:
+eSE 是焊接在设备主板上的专用芯片。它与 NFC 控制器永久连接，并可选择性地供应用处理器访问。主要特性：
 
-- Not removable by the user
-- Controlled by the device manufacturer
-- Can perform contactless transactions even when the device is powered off
-  (battery-off mode)
-- Connected to NFCC via SPI, I2C, or proprietary interface
+- 用户不可移除
+- 由设备制造商控制
+- 即使设备关机（电池关闭模式）也能执行非接触式交易
+- 通过 SPI、I2C 或专有接口连接到 NFCC
 
-In `NfcConfig`, the eSE is identified by:
+在 `NfcConfig` 中，eSE 通过以下方式标识：
 
 ```
 byte[] offHostRouteEse;     // Route IDs for eSE
 byte offHostESEPipeId;      // HCI pipe ID for eSE
 ```
 
-### 38.7.3 UICC-Based Secure Element
+### 38.7.3 基于 UICC 的安全元件
 
-The UICC (Universal Integrated Circuit Card -- the SIM card) contains an
-integrated SE.  It connects to the NFC controller via the Single Wire Protocol
-(SWP):
+UICC（通用集成电路卡，即 SIM 卡）包含一个集成的 SE。它通过单线协议（Single Wire Protocol，SWP）连接到 NFC 控制器：
 
-- Removable and controlled by the mobile network operator
-- Contains telecom applets (SIM toolkit)
-- Can host payment applets provisioned by the operator
-- Connection is interrupted when SIM is removed
+- 可移除，由移动网络运营商控制
+- 包含电信小程序（SIM 工具包）
+- 可托管由运营商提供的支付小程序
+- SIM 卡移除时连接中断
 
-In `NfcConfig`:
+在 `NfcConfig` 中：
 
 ```
 byte[] offHostRouteUicc;    // Route IDs for UICC
@@ -2185,32 +1991,27 @@ byte offHostSIMPipeId;      // HCI pipe ID for SIM
 byte[] offHostSimPipeIds;   // Multiple SIM pipe IDs
 ```
 
-### 38.7.4 OMAPI: Open Mobile API
+### 38.7.4 OMAPI：开放移动应用程序接口
 
-OMAPI (Open Mobile API) allows applications to communicate directly with
-Secure Elements through the `android.se.omapi` package.  NfcService integrates
-with OMAPI through:
+OMAPI（开放移动应用程序接口，Open Mobile API）允许应用程序通过 `android.se.omapi` 包直接与安全元件通信。NfcService 通过以下方式与 OMAPI 集成：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
 private ISecureElementService mSEService;
 ```
 
-OMAPI provides:
+OMAPI 提供：
 
-- `SEService` -- entry point for SE access
-- `Reader` -- represents a specific SE (eSE or UICC slot)
-- `Session` -- a communication session with an SE
-- `Channel` -- a logical channel for APDU exchange
+- `SEService` —— SE 访问的入口点
+- `Reader` —— 代表特定 SE（eSE 或 UICC 插槽）
+- `Session` —— 与 SE 的通信会话
+- `Channel` —— 用于 APDU 交换的逻辑通道
 
-Access to OMAPI requires the `android.permission.SECURE_ELEMENT_PRIVILEGED_OPERATION`
-permission for privileged operations, or per-AID access control rules stored
-in the SE itself.
+访问 OMAPI 需要具备 `android.permission.SECURE_ELEMENT_PRIVILEGED_OPERATION` 权限（用于特权操作），或存储在 SE 内部的按 AID 访问控制规则。
 
-### 38.7.5 SE Routing in the NFC Controller
+### 38.7.5 NFC 控制器中的 SE 路由
 
-The NFCC maintains routing entries that direct contactless transactions to the
-appropriate SE:
+NFCC 维护路由条目，将非接触式交易导向合适的 SE：
 
 ```mermaid
 graph TD
@@ -2224,18 +2025,17 @@ graph TD
     NFCC -->|"NFC-F"| ESE
 ```
 
-Routing dimensions:
+路由维度：
 
-| Routing Type | Resolution | NCI Config |
-|-------------|-----------|------------|
-| AID-based | Specific AID to specific destination | RF_SET_LISTEN_MODE_ROUTING |
-| Protocol-based | ISO-DEP/NFC-DEP to a default | Technology routing |
-| Technology-based | NFC-A/B/F to a default | Technology routing |
+| 路由类型 | 解析方式 | NCI 配置 |
+|---------|----------|----------|
+| 基于 AID | 特定 AID 到特定目标 | RF_SET_LISTEN_MODE_ROUTING |
+| 基于协议 | ISO-DEP/NFC-DEP 到默认目标 | 技术路由（Technology routing） |
+| 基于技术 | NFC-A/B/F 到默认目标 | 技术路由（Technology routing） |
 
-### 38.7.6 Transaction Events from the SE
+### 38.7.6 来自 SE 的交易事件
 
-When an off-host SE processes a transaction, NfcService receives a notification
-and broadcasts it to interested applications:
+当非主机（off-host）SE 处理一笔交易时，NfcService 会收到通知并将其广播给感兴趣的应用程序：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -2246,7 +2046,7 @@ public void onNfcTransactionEvent(byte[] aid, byte[] data, String seName) {
 }
 ```
 
-The `MSG_TRANSACTION_EVENT` handler broadcasts `ACTION_TRANSACTION_DETECTED`:
+`MSG_TRANSACTION_EVENT` 处理器广播 `ACTION_TRANSACTION_DETECTED`：
 
 ```java
 // NfcAdapter constant:
@@ -2254,27 +2054,26 @@ public static final String ACTION_TRANSACTION_DETECTED =
         "android.nfc.action.TRANSACTION_DETECTED";
 ```
 
-Applications must hold the `NFC_TRANSACTION_EVENT` permission to receive these
-broadcasts.
+应用程序必须持有 `NFC_TRANSACTION_EVENT` 权限才能接收这些广播。
 
-### 38.7.7 NfcConfig SE Parameters
+### 38.7.7 NfcConfig 中的 SE 参数
 
-The HAL's `NfcConfig` contains several SE-related parameters:
+HAL 的 `NfcConfig` 包含若干与 SE 相关的参数：
 
-| Parameter | Purpose |
-|-----------|---------|
-| `defaultOffHostRoute` | Default NFCEE ID for off-host routing |
-| `defaultOffHostRouteFelica` | NFCEE ID for FeliCa off-host routing |
-| `offHostESEPipeId` | HCI pipe ID for eSE access |
-| `offHostSIMPipeId` | HCI pipe ID for SIM access |
-| `offHostRouteUicc` | Array of UICC NFCEE IDs |
-| `offHostRouteEse` | Array of eSE NFCEE IDs |
-| `offHostSimPipeIds` | Array of SIM pipe IDs |
-| `hostAllowlist` | Which hosts can access NFC |
+| 参数 | 用途 |
+|------|------|
+| `defaultOffHostRoute` | 非主机路由的默认 NFCEE ID |
+| `defaultOffHostRouteFelica` | FeliCa 非主机路由的 NFCEE ID |
+| `offHostESEPipeId` | eSE 访问的 HCI 管道 ID |
+| `offHostSIMPipeId` | SIM 访问的 HCI 管道 ID |
+| `offHostRouteUicc` | UICC NFCEE ID 数组 |
+| `offHostRouteEse` | eSE NFCEE ID 数组 |
+| `offHostSimPipeIds` | SIM 管道 ID 数组 |
+| `hostAllowlist` | 可访问 NFC 的主机列表 |
 
-### 38.7.8 Off-Host Route Configuration
+### 38.7.8 非主机路由配置
 
-The `RoutingOptionManager` centralizes off-host route configuration:
+`RoutingOptionManager` 集中管理非主机路由配置：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/
@@ -2286,59 +2085,50 @@ byte[] mOffHostRouteUicc;  // from RoutingOptionManager
 byte[] mOffHostRouteEse;   // from RoutingOptionManager
 ```
 
-### 38.7.9 HCI Network and Pipes
+### 38.7.9 HCI 网络与管道
 
-The Host Controller Interface (HCI) network connects the NFC controller to
-Secure Elements.  HCI events are managed at the JNI layer:
+主机控制器接口（Host Controller Interface，HCI）网络将 NFC 控制器与安全元件连接起来。HCI 事件在 JNI 层进行管理：
 
 ```
 // Source: packages/modules/Nfc/NfcNci/nci/jni/HciEventManager.cpp
 ```
 
-The HCI network is reset when necessary:
+HCI 网络在必要时会重置：
 
 ```
 // NfcEvent enum:
 HCI_NETWORK_RESET = 4,
 ```
 
-An HCI network reset clears all pipe connections and requires re-initialization
-of SE communication channels.
+HCI 网络重置会清除所有管道连接，并需要重新初始化 SE 通信通道。
 
-### 38.7.10 SE Access Control
+### 38.7.10 SE 访问控制
 
-Access to Secure Elements is controlled through:
+对安全元件的访问通过以下方式控制：
 
-1. **Access Rules Application Master (ARA-M)** -- an applet on the SE that
-   stores access control rules mapping certificate hashes to allowed AIDs
-2. **Access Control Enforcer** -- OMAPI's built-in enforcer that queries
-   ARA-M before allowing channel operations
-3. **Android permissions** -- `SECURE_ELEMENT_PRIVILEGED_OPERATION` for
-   privileged access
-4. **SELinux** -- process-level access control to SE device nodes
+1. **访问规则应用程序主控（ARC-M，Access Rules Application Master）** —— SE 上的一个小程序，存储将证书哈希映射到允许 AID 的访问控制规则
+2. **访问控制执行器（Access Control Enforcer）** —— OMAPI 内置的执行器，在允许通道操作之前查询 ARA-M
+3. **Android 权限** —— `SECURE_ELEMENT_PRIVILEGED_OPERATION`（用于特权访问）
+4. **SELinux** —— 对 SE 设备节点的进程级访问控制
 
 ---
+## 38.8 读取器模式（Reader Mode）
 
-## 38.8 Reader Mode
+### 38.8.1 读取器模式的功能
 
-### 38.8.1 What Reader Mode Does
+读取器模式为单个前台 Activity 提供对 NFC 标签操作的独占访问。启用时，它：
 
-Reader mode provides exclusive access to NFC tag operations for a single
-foreground activity.  When active, it:
+- 禁用卡模拟（手机将不会作为卡响应）
+- 禁用点对点模式
+- 将轮询聚焦于指定的 NFC 技术
+- 将发现的标签直接传递给注册的回调
+- 绕过正常的标签分发系统
 
-- Disables card emulation (the phone won't respond as a card)
-- Disables peer-to-peer mode
-- Focuses polling on specified NFC technologies
-- Delivers discovered tags directly to the registered callback
-- Bypasses the normal tag dispatch system
-
-This is essential for applications that need reliable, uninterrupted tag
-communication -- such as transit card readers, tag writers, and inventory
-management tools.
+这对于需要可靠、不间断标签通信的应用程序至关重要——例如交通卡读卡器、标签写入器和库存管理工具。
 
 ### 38.8.2 enableReaderMode API
 
-The primary API:
+主要 API：
 
 ```java
 // Source: packages/modules/Nfc/framework/java/android/nfc/NfcAdapter.java
@@ -2348,7 +2138,7 @@ public void enableReaderMode(Activity activity, ReaderCallback callback,
 }
 ```
 
-Usage:
+用法：
 
 ```java
 @Override
@@ -2382,10 +2172,9 @@ protected void onPause() {
 }
 ```
 
-### 38.8.3 Foreground Dispatch System
+### 38.8.3 前台调度系统
 
-Foreground dispatch is an older mechanism that gives priority tag routing to
-the foreground activity but does not disable card emulation:
+前台调度是一种较旧的机制，它为前台 Activity 提供优先标签路由，但不会禁用卡模拟：
 
 ```java
 @Override
@@ -2424,20 +2213,20 @@ protected void onPause() {
 }
 ```
 
-**Comparison: Reader Mode vs Foreground Dispatch**
+**对比：读取器模式 vs 前台调度**
 
-| Feature | Reader Mode | Foreground Dispatch |
-|---------|-------------|-------------------|
-| Card emulation | Disabled | Active |
-| P2P mode | Disabled | Active |
-| Delivery method | Callback | Intent |
-| NDEF auto-read | Configurable | Always attempted |
-| Threading | Callback thread | Main thread |
-| API level | 19+ | 10+ |
+| 特性 | 读取器模式 | 前台调度 |
+|------|-----------|---------|
+| 卡模拟 | 禁用 | 启用 |
+| 点对点模式 | 禁用 | 启用 |
+| 交付方式 | 回调 | Intent |
+| NDEF 自动读取 | 可配置 | 始终尝试 |
+| 线程 | 回调线程 | 主线程 |
+| API 级别 | 19+ | 10+ |
 
-### 38.8.4 Reader Mode Flags and Technology Masks
+### 38.8.4 读取器模式标志与技术掩码
 
-Reader mode flags control which technologies are polled:
+读取器模式标志控制轮询哪些技术：
 
 ```java
 // Source: packages/modules/Nfc/framework/java/android/nfc/NfcAdapter.java
@@ -2450,7 +2239,7 @@ public static final int FLAG_READER_SKIP_NDEF_CHECK = 0x80;     // Don't auto-re
 public static final int FLAG_READER_NO_PLATFORM_SOUNDS = 0x100; // Suppress tap sound
 ```
 
-These map to NfcService's internal polling masks:
+这些映射到 NfcService 的内部轮询掩码：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -2462,10 +2251,9 @@ static final int NFC_POLL_B_PRIME = 0x10;
 static final int NFC_POLL_KOVIO = 0x20;
 ```
 
-### 38.8.5 Presence Check Mechanisms
+### 38.8.5 存在性检测机制
 
-Presence checking determines if a tag is still in range.  Three algorithms
-are available:
+存在性检测用于确定标签是否仍在范围内。有三种可用算法：
 
 ```
 // Source: hardware/interfaces/nfc/aidl/.../PresenceCheckAlgorithm.aidl
@@ -2476,15 +2264,14 @@ enum PresenceCheckAlgorithm {
 }
 ```
 
-NfcService configures the default presence check delay:
+NfcService 配置默认的存在性检测延迟：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
 static final int DEFAULT_PRESENCE_CHECK_DELAY = 125;  // milliseconds
 ```
 
-Applications can customize the delay through the extras Bundle passed to
-`enableReaderMode()`:
+应用程序可以通过传递给 `enableReaderMode()` 的 extras Bundle 自定义延迟：
 
 ```java
 Bundle extras = new Bundle();
@@ -2492,10 +2279,9 @@ extras.putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY, 500);
 nfc.enableReaderMode(this, callback, flags, extras);
 ```
 
-### 38.8.6 NFC Discovery Parameters
+### 38.8.6 NFC 发现参数
 
-`NfcDiscoveryParameters` encapsulates the NFC controller's configuration for
-discovery:
+`NfcDiscoveryParameters` 封装了 NFC 控制器的发现配置：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcDiscoveryParameters.java
@@ -2503,16 +2289,16 @@ NfcDiscoveryParameters mCurrentDiscoveryParameters =
         NfcDiscoveryParameters.getNfcOffParameters();
 ```
 
-The parameters include:
+参数包括：
 
-- Technology mask (which technologies to poll for)
-- Listen mode configuration (card emulation)
-- Polling interval
-- Screen state dependent behavior
+- 技术掩码（要轮询哪些技术）
+- 监听模式配置（卡模拟）
+- 轮询间隔
+- 屏幕状态相关行为
 
-### 38.8.7 Polling Technology Masks
+### 38.8.7 轮询技术掩码
 
-The default polling technology mask enables most common technologies:
+默认轮询技术掩码启用了大多数常见技术：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -2525,17 +2311,16 @@ static final int DEFAULT_LISTEN_TECH = 0xf;
 // Enabled: NFC_LISTEN_A | NFC_LISTEN_B | NFC_LISTEN_F | NFC_LISTEN_V
 ```
 
-Users can customize the polling and listen technology masks through settings:
+用户可以通过设置自定义轮询和监听技术掩码：
 
 ```java
 static final String PREF_POLL_TECH = "polling_tech_dfl";
 static final String PREF_LISTEN_TECH = "listen_tech_dfl";
 ```
 
-### 38.8.8 Tag Debouncing
+### 38.8.8 标签防抖
 
-Tag debouncing prevents the same tag from being dispatched multiple times in
-rapid succession:
+标签防抖防止同一标签在短时间内被多次分发：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -2545,11 +2330,9 @@ int mDebounceTagNativeHandle = INVALID_NATIVE_HANDLE;
 ITagRemovedCallback mDebounceTagRemovedCallback;
 ```
 
-When `ignore()` is called on a tag, its UID is stored in `mDebounceTagUid`.
-For the specified debounce period, any tag with the same UID is silently
-ignored.
+当对标签调用 `ignore()` 时，其 UID 会存储在 `mDebounceTagUid` 中。在指定的防抖期间，任何具有相同 UID 的标签都会被静默忽略。
 
-### 38.8.9 Reader Mode vs Normal Discovery
+### 38.8.9 读取器模式 vs 正常发现
 
 ```mermaid
 graph LR
@@ -2570,40 +2353,37 @@ graph LR
     R_POLL --> R_ONLY
 ```
 
-Key differences in NFC controller behavior:
+NFC 控制器行为的关键差异：
 
-| Aspect | Normal Mode | Reader Mode |
-|--------|------------|-------------|
-| Polling | All default technologies | Only specified flags |
-| Listening | Active (HCE) | Disabled |
-| NDEF auto-read | Always | Configurable |
-| P2P | Available | Disabled |
-| Dispatch | Intent-based | Callback-based |
-| Sound | Platform sound | Configurable |
+| 方面 | 正常模式 | 读取器模式 |
+|------|---------|------------|
+| 轮询 | 所有默认技术 | 仅指定的标志 |
+| 监听 | 启用（HCE） | 禁用 |
+| NDEF 自动读取 | 始终 | 可配置 |
+| 点对点 | 可用 | 禁用 |
+| 分发 | 基于 Intent | 基于回调 |
+| 声音 | 平台声音 | 可配置 |
 
 ---
+## 38.9 NFC-F（FeliCa）与 NFC-V
 
-## 38.9 NFC-F (FeliCa) and NFC-V
+### 38.9.1 NFC-F：FeliCa 概览
 
-### 38.9.1 NFC-F: FeliCa Overview
+NFC-F（JIS X 6319-4）是索尼 FeliCa 系统使用的非接触式技术，在日本广泛应用于以下场景：
 
-NFC-F (JIS X 6319-4) is the contactless technology used by Sony's FeliCa
-system, dominant in Japan for:
+- 交通卡（Suica、PASMO、ICOCA）
+- 电子货币（Edy、nanaco、WAON）
+- 身份识别卡
 
-- Transit cards (Suica, PASMO, ICOCA)
-- Electronic money (Edy, nanaco, WAON)
-- Identification cards
+FeliCa 使用专属通信方案，速率为 212 kbps 或 424 kbps，工作于标准的 13.56 MHz NFC 频段。主要特性包括：
 
-FeliCa uses a proprietary communication scheme at 212 kbps or 424 kbps,
-operating at the standard 13.56 MHz NFC frequency.  Key characteristics:
+- **系统代码（System Code）**——标识卡片应用（相当于 ISO-DEP 中的 AID）
+- **IDm（制造商 ID）**——制造时分配的 8 字节标识符
+- **PMm**——制造参数存储器
 
-- **System Code** -- identifies the card application (like AID for ISO-DEP)
-- **IDm (Manufacturer)** -- 8-byte identifier assigned during manufacture
-- **PMm** -- manufacturing parameter memory
+### 38.9.2 NfcF 标签技术类
 
-### 38.9.2 NfcF Tag Technology Class
-
-The `NfcF` class provides access to NFC-F tag properties and raw communication:
+`NfcF` 类提供对 NFC-F 标签属性和原始通信的访问：
 
 ```java
 // Source: packages/modules/Nfc/framework/java/android/nfc/tech/NfcF.java
@@ -2634,7 +2414,7 @@ public final class NfcF extends BasicTagTechnology {
 }
 ```
 
-Usage:
+使用方式：
 
 ```java
 Tag tag = intent.getParcelableExtra(NfcAdapter.EXTRA_TAG);
@@ -2652,13 +2432,13 @@ if (nfcF != null) {
 }
 ```
 
-### 38.9.3 Host-Based NFC-F Emulation (HCE-F)
+### 38.9.3 基于主机的 NFC-F 模拟（HCE-F）
 
-HCE-F allows Android to emulate a FeliCa card, enabling:
+HCE-F 允许 Android 模拟 FeliCa 卡，可实现：
 
-- Software-based transit card emulation
-- Mobile payment using FeliCa protocols
-- Custom FeliCa-based services
+- 基于软件的交通卡模拟
+- 使用 FeliCa 协议的移动支付
+- 基于 FeliCa 的自定义服务
 
 ```mermaid
 graph LR
@@ -2668,9 +2448,9 @@ graph LR
     HNFEM <-->|"Messenger"| SERVICE["HostNfcFService\n(your app)"]
 ```
 
-### 38.9.4 HostNfcFService and HostNfcFEmulationManager
+### 38.9.4 HostNfcFService 与 HostNfcFEmulationManager
 
-Applications implement NFC-F emulation by extending `HostNfcFService`:
+应用通过继承 `HostNfcFService` 实现 NFC-F 模拟：
 
 ```java
 public class MyFeliCaService extends HostNfcFService {
@@ -2688,7 +2468,7 @@ public class MyFeliCaService extends HostNfcFService {
 }
 ```
 
-`HostNfcFEmulationManager` manages the NFC-F emulation lifecycle:
+`HostNfcFEmulationManager` 管理 NFC-F 模拟的生命周期：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/
@@ -2704,10 +2484,9 @@ public class HostNfcFEmulationManager {
 }
 ```
 
-### 38.9.5 T3T Identifiers and System Codes
+### 38.9.5 T3T 标识符与系统代码
 
-NFC-F card emulation uses T3T (Type 3 Tag) identifiers instead of AIDs for
-routing:
+NFC-F 卡片模拟使用 T3T（Type 3 Tag，类型 3 标签）标识符而非 AID 进行路由：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -2715,8 +2494,7 @@ static final int MSG_REGISTER_T3T_IDENTIFIER = 12;
 static final int MSG_DEREGISTER_T3T_IDENTIFIER = 13;
 ```
 
-The `RegisteredT3tIdentifiersCache` maintains the mapping of system codes
-and NFCID2 values to services:
+`RegisteredT3tIdentifiersCache` 维护系统代码和 NFCID2 值到服务的映射：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/
@@ -2724,7 +2502,7 @@ and NFCID2 values to services:
 final RegisteredT3tIdentifiersCache mT3tIdentifiersCache;
 ```
 
-System code routing is configured in the NFCC:
+系统代码路由在 NFCC 中配置：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/
@@ -2732,23 +2510,22 @@ System code routing is configured in the NFCC:
 int mDefaultSysCodeRoute;
 ```
 
-### 38.9.6 NFC-V: ISO 15693 (Vicinity Cards)
+### 38.9.6 NFC-V：ISO 15693（邻近卡）
 
-NFC-V (ISO 15693) operates at a longer range than other NFC technologies
-(up to ~1 meter in some configurations).  It is commonly used for:
+NFC-V（ISO 15693）的工作距离比其他 NFC 技术更远（在某些配置下可达约 1 米）。它常用于：
 
-- Library book tags
-- Warehouse inventory labels
-- Industrial asset tracking
-- Pharmaceutical tracking
+- 图书馆图书标签
+- 仓库库存标签
+- 工业资产追踪
+- 药品追踪
 
-Key properties:
+主要属性：
 
-- **DSF ID** (Data Storage Format Identifier) -- identifies the data structure
-- **Response Flags** -- status flags from the tag
-- UID is 8 bytes (assigned by manufacturer)
+- **DSF ID（数据存储格式标识符）**——标识数据结构
+- **响应标志（Response Flags）**——标签返回的状态标志
+- UID 为 8 字节（由制造商分配）
 
-### 38.9.7 NfcV Tag Technology Class
+### 38.9.7 NfcV 标签技术类
 
 ```java
 // Source: packages/modules/Nfc/framework/java/android/nfc/tech/NfcV.java
@@ -2774,7 +2551,7 @@ public final class NfcV extends BasicTagTechnology {
 }
 ```
 
-Usage:
+使用方式：
 
 ```java
 Tag tag = intent.getParcelableExtra(NfcAdapter.EXTRA_TAG);
@@ -2797,27 +2574,27 @@ if (nfcV != null) {
 }
 ```
 
-### 38.9.8 Other Tag Technologies: NfcA, NfcB, IsoDep, MifareClassic, MifareUltralight
+### 38.9.8 其他标签技术：NfcA、NfcB、IsoDep、MifareClassic、MifareUltralight
 
-The full set of tag technology classes in `android.nfc.tech`:
+`android.nfc.tech` 中完整的标签技术类集合：
 
-| Class | Description | Key Methods |
+| 类 | 描述 | 关键方法 |
 |-------|-------------|-------------|
-| `NfcA` | ISO 14443-3A | `getAtqa()`, `getSak()`, `transceive()` |
-| `NfcB` | ISO 14443-3B | `getApplicationData()`, `getProtocolInfo()`, `transceive()` |
-| `IsoDep` | ISO 14443-4 | `getHistoricalBytes()`, `getHiLayerResponse()`, `transceive()` |
-| `Ndef` | NDEF formatted | `getNdefMessage()`, `writeNdefMessage()`, `makeReadOnly()` |
-| `NdefFormatable` | Can be formatted | `format()`, `formatReadOnly()` |
-| `MifareClassic` | NXP MIFARE Classic | `authenticate()`, `readBlock()`, `writeBlock()` |
-| `MifareUltralight` | NXP MIFARE Ultralight | `readPages()`, `writePage()` |
-| `NfcBarcode` | Kovio barcode | `getType()`, `getBarcode()` |
+| `NfcA` | ISO 14443-3A | `getAtqa()`、`getSak()`、`transceive()` |
+| `NfcB` | ISO 14443-3B | `getApplicationData()`、`getProtocolInfo()`、`transceive()` |
+| `IsoDep` | ISO 14443-4 | `getHistoricalBytes()`、`getHiLayerResponse()`、`transceive()` |
+| `Ndef` | NDEF 格式化 | `getNdefMessage()`、`writeNdefMessage()`、`makeReadOnly()` |
+| `NdefFormatable` | 可格式化 | `format()`、`formatReadOnly()` |
+| `MifareClassic` | NXP MIFARE Classic | `authenticate()`、`readBlock()`、`writeBlock()` |
+| `MifareUltralight` | NXP MIFARE Ultralight | `readPages()`、`writePage()` |
+| `NfcBarcode` | Kovio 条形码 | `getType()`、`getBarcode()` |
 
-All technology classes extend `BasicTagTechnology` which provides:
+所有技术类均继承自 `BasicTagTechnology`，它提供以下方法：
 
-- `connect()` -- establish communication
-- `close()` -- release communication
-- `isConnected()` -- check connection state
-- `getTag()` -- get the underlying Tag object
+- `connect()` —— 建立通信
+- `close()` —— 释放通信
+- `isConnected()` —— 检查连接状态
+- `getTag()` —— 获取底层的 Tag 对象
 
 ```mermaid
 classDiagram
@@ -2895,18 +2672,11 @@ classDiagram
 ```
 
 ---
+## 38.10 Tap to X 与手势交换 API
 
-## 38.10 Tap to X and the Gesture Exchange API
+Android 17 引入了一个名为 **Tap to X** 的新系统 API 接口，它将非接触式轻触转变为应用定义的「交换」手势，而不仅仅是 NDEF 读取或支付。典型用途是 **Tap to Share（轻触分享）**：两部手机，或手机与配件，短暂地将它们的 NFC 天线靠近，平台将向前台应用提供一个可进行收发操作的 `Tag`，不触发通常的 NDEF 分发、声音或振动。整个接口由 `tap_to_x` aconfig 标志控制。
 
-Android 17 introduces a new system-API surface called **Tap to X** that turns a
-contactless tap into an app-defined "exchange" gesture rather than just an NDEF
-read or a payment.  The canonical use is **Tap to Share**: two phones, or a
-phone and an accessory, briefly hold their NFC antennas together and the
-platform hands the foreground app a `Tag` it can transceive with, without the
-usual NDEF dispatch, sounds, or vibration.  The whole surface is guarded by the
-`tap_to_x` aconfig flag.
-
-#### Mermaid: Tap to X gesture-exchange flow
+#### Mermaid: Tap to X 手势交换流程
 
 ```mermaid
 flowchart TD
@@ -2927,11 +2697,9 @@ flowchart TD
     LISTENER -->|"executor.execute"| APP
 ```
 
-### 38.10.1 The PERFORM_GESTURE_EXCHANGE permission
+### 38.10.1 PERFORM_GESTURE_EXCHANGE 权限
 
-Tap to X is not an ordinary app capability.  Registering for gesture exchange
-requires the new signature-level permission `PERFORM_GESTURE_EXCHANGE`, enforced
-inside the service:
+Tap to X 并非普通应用能力。注册手势交换需要新的签名级权限 `PERFORM_GESTURE_EXCHANGE`，该权限在服务内部实施：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcPermissions.java
@@ -2944,15 +2712,11 @@ public static void enforceGestureExchangePermissions(Context context) {
 }
 ```
 
-Every gesture-exchange entry point in `NfcService` calls
-`enforceGestureExchangePermissions()` before touching state, so only the trusted
-holder (for example a system Tap-to-Share component) can intercept the gesture.
+`NfcService` 中的每个手势交换入口点在接触状态之前都会调用 `enforceGestureExchangePermissions()`，因此只有受信任的持有者（例如系统的 Tap-to-Share 组件）才能拦截该手势。
 
 ### 38.10.2 NfcGestureExchangeCallbackListener
 
-Apps do not talk to the service directly.  `NfcAdapter` keeps a single
-`NfcGestureExchangeCallbackListener`, which is itself an `IReaderCallback.Stub`
-binder object that multiplexes one or more app `ReaderCallback`s:
+应用不直接与服务交互。`NfcAdapter` 维护一个单一的 `NfcGestureExchangeCallbackListener`，它本身是一个 `IReaderCallback.Stub` 绑定器对象，用于复用多个应用的 `ReaderCallback`：
 
 ```java
 // Source: packages/modules/Nfc/framework/java/android/nfc/
@@ -2972,23 +2736,13 @@ public final class NfcGestureExchangeCallbackListener extends IReaderCallback.St
 }
 ```
 
-The application-facing methods are `registerGestureExchangeReaderCallback()` and
-`unregisterGestureExchangeReaderCallback()` on `NfcAdapter`, both
-`@FlaggedApi(FLAG_TAP_TO_X)` and both requiring `PERFORM_GESTURE_EXCHANGE`
-(`packages/modules/Nfc/framework/java/android/nfc/NfcAdapter.java`).  The
-listener also installs a `DeathRecipient`: if the NFC service process dies, it
-re-registers the callback once the service comes back, so a long-lived
-Tap-to-Share component does not silently stop receiving gestures.
+面向应用的方法包括 `NfcAdapter` 上的 `registerGestureExchangeReaderCallback()` 和 `unregisterGestureExchangeReaderCallback()`，两者均为 `@FlaggedApi(FLAG_TAP_TO_X)` 且要求 `PERFORM_GESTURE_EXCHANGE`（`packages/modules/Nfc/framework/java/android/nfc/NfcAdapter.java`）。该监听器还安装了一个 `DeathRecipient`：如果 NFC 服务进程死亡，它会在服务恢复后重新注册回调，从而确保长期运行的 Tap-to-Share 组件不会静默停止接收手势。
 
-Registering a gesture callback implicitly suppresses platform feedback.  The
-documentation notes it behaves like passing `FLAG_READER_NO_PLATFORM_SOUNDS`,
-so a gesture tap does not play the usual tag chirp or vibration.
+注册手势回调会隐式抑制平台反馈。文档指出其行为类似于传递 `FLAG_READER_NO_PLATFORM_SOUNDS`，因此手势轻触不会播放通常的标签提示音或振动。
 
-### 38.10.3 The gesture-exchange AID and polling-loop interception
+### 38.10.3 手势交换 AID 与轮询循环拦截
 
-A gesture tap is detected by selecting a fixed application identifier rather
-than reading NDEF.  The primary AID is a constant in `NfcService`, returned to
-callers via `NfcAdapter.getGestureExchangeAid()`:
+手势轻触是通过选择一个固定的应用标识符来检测的，而不是读取 NDEF。主 AID 是 `NfcService` 中的一个常量，通过 `NfcAdapter.getGestureExchangeAid()` 返回给调用者：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -2999,12 +2753,7 @@ public static final String GESTURE_EXCHANGE_COMPONENT_SETTINGS_KEY =
         "nfc.gesture_exchange_component";
 ```
 
-When a gesture poll frame has been configured, `mGestureExchangeEnabled` is set
-and the discovery handler checks the endpoint for the gesture AID *before*
-falling through to ordinary NDEF reading.  On an ISO-DEP endpoint with no reader
-mode active, `NfcService` transceives a `SELECT` for the (optional) secondary
-AID and then the primary `GESTURE_EXCHAGE_AID`; a `90 00` status word means the
-remote end is a gesture target:
+当配置了手势轮询帧时，设置 `mGestureExchangeEnabled`，发现处理器在回退到普通 NDEF 读取之前，先检查端点的手势 AID。在没有读取器模式激活的 ISO-DEP 端点上，`NfcService` 收发一个针对（可选）次要 AID 的 `SELECT`，然后是主 `GESTURE_EXCHAGE_AID`；`90 00` 状态字表示远端是手势目标：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java
@@ -3023,26 +2772,15 @@ if (respData != null && respData.length >= 2
 }
 ```
 
-`buildGestureTag()` wraps the live ISO-DEP endpoint as a `Tag` that also carries
-a synthetic Android Application Record (the configured gesture component) and an
-`EXTRA_AID`, so the gesture target is dispatched to exactly the right component
-even on the legacy intent path.  The `mGestureExchangeEnabled` flag itself is
-driven by a `Settings.Secure` poll-frame value watched by a `ContentObserver`
-in `NfcService` (`updateGesturePollFrame()`), which also pushes the default poll
-frame down to the controller via `mDeviceHost.setDefaultFrame()`.
+`buildGestureTag()` 将实时的 ISO-DEP 端点包装成一个 `Tag`，该 `Tag` 还携带一个合成 Android 应用记录（配置的手势组件）和一个 `EXTRA_AID`，因此即使在旧的意图路径上，手势目标也会被分派到正确的组件。`mGestureExchangeEnabled` 标志本身由 `ContentObserver` 在 `NfcService` 中监视的 `Settings.Secure` 轮询帧值驱动（`updateGesturePollFrame()`），该值还通过 `mDeviceHost.setDefaultFrame()` 将默认轮询帧向下推送到控制器。
 
-### 38.10.4 Tap-to-X routing: gesture vs NDEF vs payment
+### 38.10.4 Tap-to-X 路由：手势 vs. NDEF vs. 支付
 
-The gesture path is deliberately layered *on top of* the existing dispatch
-chain (Section 38.5) rather than replacing it.  Within
-`onRemoteEndpointDiscovered()`, the precedence for an ISO-DEP endpoint is:
+手势路径故意分层在现有分发链（第 38.5 节）之上，而不是替换它。在 `onRemoteEndpointDiscovered()` 内部，ISO-DEP 端点的优先级如下：
 
-1. An explicit **reader-mode** request from a foreground app wins outright.
-2. Otherwise, if **gesture exchange** is enabled, the service selects the
-   secondary then primary gesture AID; a match short-circuits to the gesture
-   callback (or a synthetic gesture dispatch) and starts presence checking.
-3. Otherwise the endpoint falls through to ordinary **NDEF read** and the
-   three-tier tag-dispatch intents.
+1. 前台应用的显式 **读取器模式** 请求直接获胜。
+2. 否则，如果启用了 **手势交换**，服务会依次选择次要和主要手势 AID；匹配则短路到手势回调（或合成的手势分派），并开始存在性检查。
+3. 否则，端点回退到普通的 **NDEF 读取** 和三级标签分派意图。
 
 ```mermaid
 flowchart TD
@@ -3066,22 +2804,12 @@ flowchart TD
     PRIMARY -->|"no"| NDEF
 ```
 
-This keeps Tap to X invisible to ordinary tags and ordinary payment taps: a
-plain NDEF poster or a contactless card never answers the gesture `SELECT`, so
-it flows straight through to the NDEF/HCE paths described earlier in the
-chapter.
+这使得 Tap to X 对普通标签和支付轻触不可见：一个普通的 NDEF 海报或非接触式卡片永远不会响应手势 `SELECT`，因此会直接流向本章前面描述的 NDEF/HCE 路径。
+## 38.11 钱包角色关联包
 
-## 38.11 Wallet Role Associated Packages
+Android 17 放宽了钱包角色（Wallet Role）（第 38.6.10 节）中固有的单包假设。以前只有单个 `ROLE_WALLET` 持有者包获得角色持有者路由优先级。在 17 中，持有者可以**声明一个关联包**来共享其优先级，当钱包将其 NFC/观察模式逻辑放在兄弟应用中或使用不同证书签名的应用中时，这一点很重要。
 
-Android 17 loosens the one-package assumption baked into the Wallet Role
-(Section 38.6.10).  Previously only the single `ROLE_WALLET` holder package got
-role-holder routing priority.  In 17 the holder can **declare an associated
-package** that shares its priority, which matters when a wallet ships its
-NFC/observe-mode logic in a sibling app or an app signed with a different
-certificate.
-
-The opt-in is a manifest application property,
-`PROPERTY_ALLOW_SHARED_ROLE_PRIORITY`:
+选择加入是通过清单应用属性 `PROPERTY_ALLOW_SHARED_ROLE_PRIORITY`：
 
 ```java
 // Source: packages/modules/Nfc/framework/java/android/nfc/cardemulation/
@@ -3090,12 +2818,7 @@ public static final String PROPERTY_ALLOW_SHARED_ROLE_PRIORITY =
         "android.nfc.cardemulation.PROPERTY_ALLOW_SHARED_ROLE_PRIORITY";
 ```
 
-Per its documentation, the role holder can set the property's `android:value` to
-`true` (share priority with any package signed by the same certificate) or to a
-specific package name (share with exactly that package, even if signed
-differently).  `RegisteredAidCache` reads this property off the wallet holder
-(and, failing that, the preferred payment service) and records the associated
-package, even when that package owns no card-emulation service at all:
+根据其文档，角色持有者可以将属性的 `android:value` 设置为 `true`（与同一证书签名的任何包共享优先级）或设置为特定包名（仅与该包共享，即使签名不同）。`RegisteredAidCache` 从钱包持有者（如果没有，则从首选支付服务）读取此属性，并记录关联包，即使该包根本不拥有卡模拟服务：
 
 ```java
 // Source: packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/
@@ -3110,73 +2833,38 @@ if (prop.getString() != null) {
 }
 ```
 
-Resolution then treats the holder and its associated packages uniformly.
-`isDefaultOrAssociatedWalletService()` and `isDefaultOrAssociatedWalletPackage()`
-return `true` for the holder *or* any associated service/package (gated by the
-`nfc_associated_role_services` flag), so the associated app can register AIDs at
-role-holder priority and toggle observe mode (Section 38.6.11) as if it were the
-wallet itself.  As noted in the source comment above, a frequent reason for the
-association is precisely to let a helper package call
-`setObserveModeEnabled()` / `allowOneTransaction()` on the wallet's behalf
-without it owning any HCE service.
+解析（Resolution）然后将持有者及其关联包统一对待。`isDefaultOrAssociatedWalletService()` 和 `isDefaultOrAssociatedWalletPackage()` 对持有者 *或* 任何关联服务/包返回 `true`（由 `nfc_associated_role_services` 标志控制），因此关联应用可以以角色持有者优先级注册 AID 并切换观察模式（第 38.6.11 节），就像它是钱包本身一样。正如上面的源代码注释所述，关联的一个常见原因就是让辅助包代表钱包调用 `setObserveModeEnabled()` / `allowOneTransaction()`，而无需它拥有任何 HCE 服务。
+## 38.12 Android 17 中的 NFC Mainline 标志
 
-## 38.12 NFC Mainline Flags in Android 17
+由于 NFC 以 `com.android.nfcservices` Mainline APEX（第 38.1.8 节）形式提供，几乎每个 Android 17 的行为变更都通过 aconfig 标志来控制，因此平台可以发布代码并根据每个发布版本启用这些特性。大多数标志位于模块标志集 `packages/modules/Nfc/flags/flags.aconfig`（容器 `com.android.nfcservices`，访问器 `com.android.nfc.module.flags.Flags`）中：
 
-Because NFC ships as the `com.android.nfcservices` Mainline APEX (Section
-38.1.8), almost every 17 behavior change is gated by an aconfig flag, so the
-platform can ship the code and turn it on per release train.  Most live in the
-module flag set `packages/modules/Nfc/flags/flags.aconfig` (container
-`com.android.nfcservices`, accessor `com.android.nfc.module.flags.Flags`):
-
-| Module flag | Gates |
+| 模块标志 | 控制的内容 |
 |------|-------|
-| `tap_to_x` | The Tap to X / gesture-exchange API (Section 38.10) and the observe-mode-always-on feature it depends on |
-| `nfcstack_26q2_updates` | NCI-stack updates, including `NfcAdapter.allowOneTransaction()` (Section 38.6.11) and the V2 tag-app preference store |
-| `screen_state_attribute_toggle` | Runtime toggling of `requireDeviceUnlock` / `requireDeviceScreenOn` on an HCE service |
-| `get_polling_loop_filters` | API to fetch the polling-loop filters a service registered |
-| `nfc_power_saving_mode` | Get/set the controller's power-saving mode |
-| `oem_extension_25q4` | OEM extension hooks for the 25Q4 train (`NfcOemExtension`) |
+| `tap_to_x` | Tap to X / 手势交换 API（第 38.10 节）及其依赖的观察模式常开功能 |
+| `nfcstack_26q2_updates` | NCI 协议栈更新，包括 `NfcAdapter.allowOneTransaction()`（第 38.6.11 节）和 V2 标签应用偏好存储 |
+| `screen_state_attribute_toggle` | 在 HCE 服务上运行时切换 `requireDeviceUnlock` / `requireDeviceScreenOn` |
+| `get_polling_loop_filters` | 获取服务注册的轮询循环过滤器的 API |
+| `nfc_power_saving_mode` | 获取/设置控制器的省电模式 |
+| `oem_extension_25q4` | 针对 25Q4 版本的 OEM 扩展钩子（`NfcOemExtension`） |
 
-A handful of framework-side flags live in the `android.nfc` namespace instead
-and gate public-API surface in the `framework/` tree.  The most relevant here is
-`android.nfc.nfc_associated_role_services`, which gates the wallet-role
-associated-package feature (Section 38.11): it guards both the
-`PROPERTY_ALLOW_SHARED_ROLE_PRIORITY` field (see
-`packages/modules/Nfc/framework/api/current.txt`) and the
-`Flags.nfcAssociatedRoleServices()` branches in
-`packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/RegisteredAidCache.java`.
+少数框架侧标志位于 `android.nfc` 命名空间中，并控制 `framework/` 树中的公共 API 接口。其中最重要的是 `android.nfc.nfc_associated_role_services`，它控制钱包角色关联包功能（第 38.11 节）：它既保护 `PROPERTY_ALLOW_SHARED_ROLE_PRIORITY` 字段（参见 `packages/modules/Nfc/framework/api/current.txt`），也保护 `packages/modules/Nfc/NfcNci/src/com/android/nfc/cardemulation/RegisteredAidCache.java` 中的 `Flags.nfcAssociatedRoleServices()` 分支。
 
-Module flags are read through the generated `com.android.nfc.module.flags.Flags`
-accessor (for example `@FlaggedApi(FLAG_TAP_TO_X)` on `NfcAdapter` methods).
-Reading the relevant flag is the most reliable way to tell, at runtime, whether
-a given Android 17 NFC behavior is actually active on a device, since Mainline
-trains enable them independently of the platform dessert.
+模块标志通过生成的 `com.android.nfc.module.flags.Flags` 访问器读取（例如 `NfcAdapter` 方法上的 `@FlaggedApi(FLAG_TAP_TO_X)`）。读取相关标志是在运行时判断给定的 Android 17 NFC 行为是否实际在设备上生效的最可靠方式，因为 Mainline 版本独立于平台甜品版本启用它们。
+## 38.13 SecureElement 服务与 OMAPI 实现
 
----
+第 38.7.4 节介绍了 OMAPI（Open Mobile API），这个概念允许普通应用与运行在安全元件上的小程序进行通信。本节将深入探讨该概念背后的实现：位于 `packages/apps/SecureElement/` 的 `SecureElement` 系统应用，它提供了支持 `android.se.omapi` 客户端类的 `ISecureElementService` 绑定器。这是一个独立的应用（约 9.5K 行 Java 代码），运行在独立的 `android.uid.se` 进程中，并非 NfcService 的一部分——不过，正如 38.13.7 节所示，它与 NFC 卡模拟将非接触式交易路由到的离主机 SE 共用。
 
-## 38.13 The SecureElement Service and OMAPI Implementation
+### 38.13.1 谁实现了 OMAPI
 
-Section 38.7.4 introduced OMAPI (the Open Mobile API) as the concept that lets a
-regular app talk to an applet running on a Secure Element.  This section walks
-the implementation behind that concept: the `SecureElement` system app at
-`packages/apps/SecureElement/`, which provides the `ISecureElementService`
-binder that backs the `android.se.omapi` client classes.  It is a standalone app
-(roughly 9.5K lines of Java) running in its own `android.uid.se` process, not
-part of NfcService -- though, as 38.13.7 shows, it shares the same off-host SEs
-that NFC card emulation routes contactless transactions to.
+OMAPI 分为三层，分布在树的不同位置：
 
-### 38.13.1 Who Implements OMAPI
-
-OMAPI is split across three layers, each in a different part of the tree:
-
-| Layer | Location | Role |
+| 层 | 位置 | 角色 |
 |-------|----------|------|
-| Client API | `frameworks/base/omapi/java/android/se/omapi/` | `SEService`, `Reader`, `Session`, `Channel` -- what apps call |
-| Service | `packages/apps/SecureElement/` | `SecureElementService` + `Terminal` -- the binder implementation |
-| HAL | `hardware/interfaces/secure_element/aidl/` | `ISecureElement` -- the vendor driver for each physical SE |
+| 客户端 API | `frameworks/base/omapi/java/android/se/omapi/` | `SEService`、`Reader`、`Session`、`Channel`——供应用调用 |
+| 服务端 | `packages/apps/SecureElement/` | `SecureElementService` + `Terminal`——绑定器实现 |
+| HAL | `hardware/interfaces/secure_element/aidl/` | `ISecureElement`——每个物理 SE 的供应商驱动 |
 
-The client `SEService` is a thin wrapper.  When an app constructs one, it binds
-to the `SecureElement` app's exported service and caches the binder:
+客户端 `SEService` 是一个轻量包装。当应用构造一个 `SEService` 时，它会绑定到 `SecureElement` 应用的导出服务并缓存绑定器：
 
 ```java
 // Source: frameworks/base/omapi/java/android/se/omapi/SEService.java
@@ -3188,8 +2876,7 @@ mContext.bindService(intent, mConnection, Context.BIND_AUTO_CREATE);
 mSecureElementService = ISecureElementService.Stub.asInterface(service);
 ```
 
-The bind target is the `<service>` declared by the SecureElement app, which
-filters on the `android.se.omapi.ISecureElementService` action:
+绑定目标是由 SecureElement 应用声明的 `<service>`，它过滤 `android.se.omapi.ISecureElementService` 动作：
 
 ```xml
 <!-- Source: packages/apps/SecureElement/AndroidManifest.xml -->
@@ -3202,15 +2889,11 @@ filters on the `android.se.omapi.ISecureElementService` action:
 </service>
 ```
 
-So `Reader`, `Session`, and `Channel` on the client side are just proxies for
-`ISecureElementReader`, `ISecureElementSession`, and `ISecureElementChannel`
-binders handed back by the service.
+因此，客户端的 `Reader`、`Session` 和 `Channel` 只是服务返回的 `ISecureElementReader`、`ISecureElementSession` 和 `ISecureElementChannel` 绑定器的代理。
 
-### 38.13.2 SecureElementService and Terminals
+### 38.13.2 SecureElementService 和 Terminals
 
-`SecureElementService` is a `persistent`, `directBootAware` `Service`.  In
-`onCreate()` it enumerates the available SEs by trying to construct one
-`Terminal` per HAL instance, then publishes itself under two names:
+`SecureElementService` 是一个 `persistent`、`directBootAware` 的 `Service`。在 `onCreate()` 中，它通过尝试为每个 HAL 实例构造一个 `Terminal` 来枚举可用的 SE，然后以两个名称发布自己：
 
 ```java
 // Source: packages/apps/SecureElement/src/com/android/se/SecureElementService.java
@@ -3224,16 +2907,9 @@ private void createTerminals() {
 }
 ```
 
-`addTerminals()` loops, constructing `eSE1`, `eSE2`, ... and `SIM1`, `SIM2`, ...
-until the HAL `getService()` lookup throws `NoSuchElementException` (no more
-instances of that type).  Each surviving `Terminal` goes into an ordered
-`LinkedHashMap<String, Terminal>`; the map keys are exactly the reader names the
-client sees from `SEService.getReaders()`.  UICC terminals are also refreshed
-dynamically: a `BroadcastReceiver` for `ACTION_MULTI_SIM_CONFIG_CHANGED` calls
-`refreshUiccTerminals()` to add or close `SIM<n>` terminals when the active SIM
-count changes.
+`addTerminals()` 循环构造 `eSE1`、`eSE2`... 和 `SIM1`、`SIM2`...，直到 HAL 的 `getService()` 查找抛出 `NoSuchElementException`（没有更多该类型的实例）。每个成功的 `Terminal` 被放入一个有序的 `LinkedHashMap<String, Terminal>`；映射键正是客户端从 `SEService.getReaders()` 看到的读取器名称。UICC 终端也会动态刷新：一个针对 `ACTION_MULTI_SIM_CONFIG_CHANGED` 的 `BroadcastReceiver` 会调用 `refreshUiccTerminals()` 来在活动 SIM 数量变化时添加或关闭 `SIM<n>` 终端。
 
-The service registers under two service names, reflecting AIDL VINTF stability:
+该服务注册两个服务名称，反映 AIDL VINTF 稳定性：
 
 ```java
 // Source: packages/apps/SecureElement/src/com/android/se/SecureElementService.java
@@ -3249,15 +2925,11 @@ mSecureElementServiceBinder.forceDowngradeToSystemStability();
 ServiceManager.addService(Context.SECURE_ELEMENT_SERVICE, mSecureElementServiceBinder);
 ```
 
-The VINTF-stable name (`/default`) is what vendor processes look up; the
-downgraded-to-system-stability binder under `Context.SECURE_ELEMENT_SERVICE` is
-what the in-system client `SEService` reaches via the bind above.
+VINTF 稳定的名称（`/default`）供供应商进程查找；降级为系统稳定的绑定器（位于 `Context.SECURE_ELEMENT_SERVICE` 下）供系统内客户端 `SEService` 通过上述绑定访问。
 
-### 38.13.3 Terminal: One Object per Secure Element
+### 38.13.3 Terminal：每个安全元件一个对象
 
-A `Terminal` wraps the connection to one physical SE through the SE HAL.  It
-holds references for whichever HAL version is present and an
-`AccessControlEnforcer`:
+`Terminal` 通过 SE HAL 包装与一个物理 SE 的连接。它持有当前存在的任何 HAL 版本的引用以及一个 `AccessControlEnforcer`：
 
 ```java
 // Source: packages/apps/SecureElement/src/com/android/se/Terminal.java
@@ -3269,7 +2941,7 @@ private android.hardware.secure_element.ISecureElement mAidlHal;        // AIDL
 private AccessControlEnforcer mAccessControlEnforcer;
 ```
 
-The AIDL interface a `Terminal` drives is small and APDU-centric:
+`Terminal` 驱动的 AIDL 接口小巧且以 APDU 为中心：
 
 ```java
 // Source: hardware/interfaces/secure_element/aidl/android/hardware/secure_element/ISecureElement.aidl
@@ -3281,26 +2953,16 @@ void reset();
 byte[] transmit(in byte[] data);
 ```
 
-The HAL also calls back into the `Terminal` via `ISecureElementHalCallback`'s
-`onStateChange(boolean)`; on a connect transition the terminal re-runs access
-control initialization, and on disconnect it resets the enforcer.
+HAL 还通过 `ISecureElementHalCallback` 的 `onStateChange(boolean)` 回调到 `Terminal`；在连接转换时，终端会重新运行访问控制初始化，而在断开连接时，它会重置强制器。
 
-### 38.13.4 Sessions and Channels
+### 38.13.4 会话与通道
 
-An app opens a `Session` on a `Reader`, then opens one or more channels on the
-session.  A channel is the unit of communication with a single applet, selected
-by its AID:
+应用在 `Reader` 上打开一个 `Session`，然后在会话上打开一个或多个通道。通道是与单个小程序通信的单位，通过其 AID 选择：
 
-- **Basic channel** (channel 0): there is exactly one per SE, and it may already
-  have a default applet selected.  `openBasicChannel()` rejects a second open
-  while channel 0 is in use.
-- **Logical channel** (channels 1-19): opened with `MANAGE CHANNEL`, each
-  carries an independent applet selection.  This is the normal path for apps.
+- **基本通道（通道 0）**：每个 SE 只有一个，并且可能已经选择了默认小程序。`openBasicChannel()` 会在通道 0 被占用时拒绝第二个打开。
+- **逻辑通道（通道 1-19）**：使用 `MANAGE CHANNEL` 打开，每个通道携带独立的小程序选择。这是应用的常规路径。
 
-`SecureElementSession` (an inner class of `SecureElementService`) implements
-both entry points.  Both validate the session is open, the listener is non-null,
-and `p2` is one of the allowed `SELECT` values, then resolve the caller's
-identity and delegate to the `Terminal`:
+`SecureElementSession`（`SecureElementService` 的内部类）实现两个入口点。两者都会验证会话已打开、监听器非空、`p2` 是允许的 `SELECT` 值之一，然后解析调用者身份并委托给 `Terminal`：
 
 ```java
 // Source: packages/apps/SecureElement/src/com/android/se/SecureElementService.java
@@ -3308,12 +2970,7 @@ channel = mReader.getTerminal().openLogicalChannel(this, aid, p2, listener,
         packageName, uuid, Binder.getCallingPid());
 ```
 
-Caller identity comes from `getPackageNameFromCallingUid(Binder.getCallingUid())`.
-If the UID has no package (a native vendor process), the code falls back to a
-vendor-supplied UUID mapping, but **only for eSE terminals** -- UUID-based access
-is rejected on UICC.  Inside `Terminal.openLogicalChannel()`, the terminal first
-computes a `ChannelAccess` verdict (38.13.5), then issues the HAL call for the
-detected HAL version:
+调用者身份来自 `getPackageNameFromCallingUid(Binder.getCallingUid())`。如果 UID 没有包（本机供应商进程），代码会回退到供应商提供的 UUID 映射，但**仅限 eSE 终端**——基于 UUID 的访问在 UICC 上被拒绝。在 `Terminal.openLogicalChannel()` 内部，终端首先计算 `ChannelAccess` 判定（38.13.5），然后针对检测到的 HAL 版本发出 HAL 调用：
 
 ```java
 // Source: packages/apps/SecureElement/src/com/android/se/Terminal.java
@@ -3322,27 +2979,17 @@ channelAccess = setUpChannelAccess(aid, packageName, uuid, pid, false);
 responseList.add(mAidlHal.openLogicalChannel(aid == null ? new byte[0] : aid, p2));
 ```
 
-On success a `Channel` object is created, the computed `ChannelAccess` is
-attached to it, and a `SecureElementChannel` binder is returned to the client.
-The session tracks all its open channels and force-closes them on
-`closeChannels()` / `close()`.
+成功后创建一个 `Channel` 对象，将计算的 `ChannelAccess` 附加到其上，并向客户端返回一个 `SecureElementChannel` 绑定器。会话跟踪所有打开的通道，并在 `closeChannels()` / `close()` 时强制关闭它们。
 
-### 38.13.5 Access Control Enforcement
+### 38.13.5 访问控制执行
 
-This is the security-critical part of OMAPI: an arbitrary app must not be able
-to talk to a payment or telecom applet just because it knows the AID.  The
-SecureElement service enforces a Global Platform access-control model, checked
-in two places -- once when the channel is opened, and again on every APDU.
+这是 OMAPI 的安全关键部分：任意应用不能仅仅因为知道 AID 就能与支付或电信小程序通信。SecureElement 服务强制执行 Global Platform 访问控制模型，在两个地方进行检查——一次是在通道打开时，另一次是在每个 APDU 上。
 
-`Terminal.setUpChannelAccess()` decides the verdict for a channel open, in this
-order:
+`Terminal.setUpChannelAccess()` 按以下顺序决定通道打开的判定：
 
-1. If the caller holds `android.permission.SECURE_ELEMENT_PRIVILEGED_OPERATION`,
-   it gets `ChannelAccess.getPrivilegeAccess()` -- full access, no rule lookup.
-2. On a UICC terminal, if the caller has **carrier privileges** (signed by a key
-   the SIM authorizes) and the AID is not ISD-R, it gets carrier-privilege
-   access.  An ordinary app's `openBasicChannel` on UICC is otherwise refused.
-3. Otherwise the `AccessControlEnforcer` is consulted for a per-AID rule:
+1. 如果调用者持有 `android.permission.SECURE_ELEMENT_PRIVILEGED_OPERATION`，则获得 `ChannelAccess.getPrivilegeAccess()`——完全访问，无需规则查找。
+2. 在 UICC 终端上，如果调用者具有**运营商权限**（由 SIM 授权的密钥签名）且 AID 不是 ISD-R，则获得运营商权限访问。普通应用的 `openBasicChannel` 在 UICC 上会被拒绝。
+3. 否则，会咨询 `AccessControlEnforcer` 以获得每个 AID 的规则：
 
 ```java
 // Source: packages/apps/SecureElement/src/com/android/se/Terminal.java
@@ -3354,17 +3001,10 @@ ChannelAccess channelAccess =
         mAccessControlEnforcer.setUpChannelAccess(aid, packageName, uuid, checkRefreshTag);
 ```
 
-The `AccessControlEnforcer` obtains its rules from the SE itself, preferring ARA
-and falling back to ARF:
+`AccessControlEnforcer` 从 SE 本身获取规则，首选 ARA，回退到 ARF：
 
-- **ARA (Access Rule Application)** -- a dedicated applet (the ARA-M, AID
-  `A00000015141434C00`) that stores Global Platform `REF-AR-DO` rules mapping a
-  caller's certificate hash (and optional package name) to the AIDs it may use.
-  The `AraController` opens a logical channel to the ARA-M and reads the rules
-  with `GET DATA`.
-- **ARF (Access Rule File)** -- a PKCS#15 file structure on the (typically UICC)
-  SE, parsed by `ArfController` / `PKCS15Handler`, used when no ARA applet
-  exists.
+- **ARA（Access Rule Application）**——一个专用小程序（ARA-M，AID `A00000015141434C00`），存储 Global Platform `REF-AR-DO` 规则，将调用者的证书哈希（和可选包名）映射到其可以使用的 AID。`AraController` 打开一个到 ARA-M 的逻辑通道，并使用 `GET DATA` 读取规则。
+- **ARF（Access Rule File）**——（通常位于 UICC）SE 上的 PKCS#15 文件结构，由 `ArfController` / `PKCS15Handler` 解析，当不存在 ARA 小程序时使用。
 
 ```java
 // Source: packages/apps/SecureElement/src/com/android/se/security/AccessControlEnforcer.java
@@ -3388,14 +3028,9 @@ if (!mUseArf && !mUseAra && !mFullAccess) {
 }
 ```
 
-The default posture is fail-closed: if the SE has neither an ARA applet nor an
-ARF file and full access has not been explicitly granted, every channel open is
-denied.  The matched rules are cached in an `AccessRuleCache` and re-validated
-against the SE's refresh tag so that newly provisioned rules take effect.
+默认姿态是失败关闭：如果 SE 既没有 ARA 小程序也没有 ARF 文件，并且未明确授予完全访问权限，则每个通道打开都被拒绝。匹配的规则缓存在 `AccessRuleCache` 中，并根据 SE 的刷新标签重新验证，以便新配置的规则生效。
 
-The second enforcement point is per-APDU.  `Channel.transmit()` re-checks the
-caller PID, blocks `MANAGE CHANNEL` and (for non-privileged callers) `SELECT by
-DF name`, then calls back into the enforcer before the APDU reaches the HAL:
+第二个执行点在每个 APDU 上。`Channel.transmit()` 重新检查调用者 PID，阻止 `MANAGE CHANNEL` 和（对于非特权调用者）`SELECT by DF name`，然后在 APDU 到达 HAL 之前回调到强制器：
 
 ```java
 // Source: packages/apps/SecureElement/src/com/android/se/Channel.java
@@ -3406,14 +3041,11 @@ synchronized (mLock) {
 }
 ```
 
-`checkCommand()` consults `AccessControlEnforcer.checkCommand()`, which honors
-any APDU filter (`APDU-AR-DO`) the rule attached to the channel, so a rule can
-permit an applet but restrict which command APDUs are allowed.
+`checkCommand()` 咨询 `AccessControlEnforcer.checkCommand()`，该函数遵守附加到通道的规则中的任何 APDU 过滤器（`APDU-AR-DO`），因此规则可以允许小程序但限制哪些命令 APDU 被允许。
 
-### 38.13.6 Channel Open Path End to End
+### 38.13.6 通道打开路径端到端
 
-The diagram below traces a non-privileged app opening a logical channel to an
-applet, showing where access control is enforced before any APDU reaches the SE.
+下图跟踪了一个非特权应用打开到小程序的逻辑通道，显示了在任何 APDU 到达 SE 之前访问控制在哪里执行。
 
 ```mermaid
 sequenceDiagram
@@ -3445,17 +3077,11 @@ sequenceDiagram
     end
 ```
 
-### 38.13.7 How OMAPI Relates to NFC Card Emulation
+### 38.13.7 OMAPI 与 NFC 卡模拟的关系
 
-OMAPI (application-processor access to applets, over SPI/I2C/SWP) and NFC
-off-host card emulation (38.6, 38.7) both reach the same physical eSE / UICC,
-but through different paths: OMAPI goes app to `SecureElementService` to SE HAL,
-while contactless transactions go external reader to NFCC to SE over the
-RF/HCI link, with no application processor in the loop.
+OMAPI（通过 SPI/I2C/SWP 从应用处理器访问小程序）和 NFC 离主机卡模拟（38.6、38.7）都到达同一个物理 eSE / UICC，但通过不同的路径：OMAPI 走应用 → `SecureElementService` → SE HAL，而非接触式交易则走外部读取器 → NFCC → SE（通过 RF/HCI 链路），应用处理器不参与其中。
 
-The two meet at the `NFC_AR_DO` access rule.  When NfcService is about to
-broadcast an off-host transaction event (38.7.6), it asks the SecureElement
-service whether a given package is allowed to receive events for that AID:
+两者在 `NFC_AR_DO` 访问规则处交汇。当 NfcService 即将广播一个离主机交易事件（38.7.6）时，它会询问 SecureElement 服务某个包是否被允许接收该 AID 的事件：
 
 ```java
 // Source: packages/apps/SecureElement/src/com/android/se/SecureElementService.java
@@ -3468,18 +3094,11 @@ public synchronized boolean[] isNfcEventAllowed(String reader, byte[] aid,
 }
 ```
 
-`Terminal.isNfcEventAllowed()` runs the same ARA/ARF rule set through the
-enforcer, but evaluates the `NFC-AR-DO` (NFC event access) field rather than the
-APDU-access field.  So the access rules provisioned on the SE govern both who
-may open a channel to an applet over OMAPI and who may be notified when that
-applet handles a contactless transaction -- one rule store, two enforcement
-surfaces.
+`Terminal.isNfcEventAllowed()` 通过强制器运行相同的 ARA/ARF 规则集，但评估的是 `NFC-AR-DO`（NFC 事件访问）字段，而非 APDU 访问字段。因此，SE 上配置的访问规则既决定了谁可以通过 OMAPI 打开到小程序的通道，也决定了谁可以在该小程序处理非接触式交易时被通知——一个规则存储，两个执行面。
 
-### 38.13.8 eUICC and the ISD-R AID
+### 38.13.8 eUICC 和 ISD-R AID
 
-The same SecureElement service also fronts the eUICC (embedded SIM) for eSIM
-profile management.  The `Terminal` recognizes the ISD-R (Issuer Security Domain
-Root) applet by a fixed AID and treats it specially in access control:
+同一个 SecureElement 服务也为 eSIM 配置文件管理提供了 eUICC（嵌入式 SIM）的前端。`Terminal` 通过固定的 AID 识别 ISD-R（Issuer Security Domain Root）小程序，并在访问控制中特殊处理：
 
 ```java
 // Source: packages/apps/SecureElement/src/com/android/se/Terminal.java
@@ -3493,18 +3112,12 @@ if (packageName != null && getName().startsWith(SecureElementService.UICC_TERMIN
 }
 ```
 
-The LPA (Local Profile Assistant) component that downloads and installs eSIM
-profiles uses OMAPI logical channels to the ISD-R; the carrier-privilege check
-is skipped for ISD-R precisely because eSIM management is gated by the
-privileged permission instead.
+LPA（Local Profile Assistant）组件负责下载和安装 eSIM 配置文件，它使用 OMAPI 逻辑通道访问 ISD-R；对 ISD-R 跳过运营商权限检查，正是因为 eSIM 管理由特权权限控制。
+## 38.14 动手尝试：NFC 开发练习
 
----
+### 38.14.1 练习 1：读取 NDEF 标签
 
-## 38.14 Try It: NFC Development Exercises
-
-### 38.14.1 Exercise 1: Read an NDEF Tag
-
-**Goal**: Build an activity that reads NDEF messages from tags.
+**目标**：构建一个 Activity，能够读取标签中的 NDEF 消息。
 
 ```java
 public class ReadNdefActivity extends Activity {
@@ -3582,7 +3195,7 @@ public class ReadNdefActivity extends Activity {
 }
 ```
 
-**Manifest registration**:
+**清单注册**：
 
 ```xml
 <activity android:name=".ReadNdefActivity"
@@ -3601,12 +3214,11 @@ public class ReadNdefActivity extends Activity {
 </activity>
 ```
 
-**Verification**: write an NDEF URI tag with a tool like NFC TagWriter, then
-tap your phone.  The activity should launch and display the tag content.
+**验证**：使用 NFC TagWriter 等工具写入 NDEF URI 标签，然后轻触手机。该 Activity 应启动并显示标签内容。
 
-### 38.14.2 Exercise 2: Write an NDEF Tag
+### 38.14.2 练习 2：写入 NDEF 标签
 
-**Goal**: Write NDEF content to a blank or rewritable tag.
+**目标**：将 NDEF 内容写入空白或可重写标签。
 
 ```java
 public class WriteNdefActivity extends Activity {
@@ -3699,14 +3311,13 @@ public class WriteNdefActivity extends Activity {
 }
 ```
 
-**Verification**: tap a blank NTAG213/215/216 tag, then read it back with
-Exercise 1 or any NFC reader app.
+**验证**：轻触空白 NTAG213/215/216 标签，然后使用练习 1 或其他 NFC 读取应用读取该标签。
 
-### 38.14.3 Exercise 3: Implement a Payment HCE Service
+### 38.14.3 练习 3：实现支付 HCE 服务
 
-**Goal**: Build a minimal HCE service that responds to payment SELECT commands.
+**目标**：构建一个最小 HCE（Host Card Emulation）服务，响应支付 SELECT 命令。
 
-**Service implementation**:
+**服务实现**：
 
 ```java
 public class DemoPaymentService extends HostApduService {
@@ -3797,7 +3408,7 @@ public class DemoPaymentService extends HostApduService {
 }
 ```
 
-**Service declaration** (`res/xml/payment_service.xml`):
+**服务声明**（`res/xml/payment_service.xml`）：
 
 ```xml
 <host-apdu-service xmlns:android="http://schemas.android.com/apk/res/android"
@@ -3811,7 +3422,7 @@ public class DemoPaymentService extends HostApduService {
 </host-apdu-service>
 ```
 
-**Manifest**:
+**清单文件**：
 
 ```xml
 <service android:name=".DemoPaymentService"
@@ -3827,13 +3438,11 @@ public class DemoPaymentService extends HostApduService {
 </service>
 ```
 
-**Verification**: use an NFC reader app on another phone to send a SELECT APDU
-for the Visa AID.
+**验证**：使用另一部手机上的 NFC 读取应用发送 SELECT APDU（Visa AID）。
 
-### 38.14.4 Exercise 4: Use Reader Mode
+### 38.14.4 练习 4：使用读卡器模式
 
-**Goal**: Use reader mode for reliable tag reading without card emulation
-interference.
+**目标**：使用读卡器（Reader）模式实现可靠的标签读取，避免卡片模拟干扰。
 
 ```java
 public class ReaderModeActivity extends Activity
@@ -3934,12 +3543,11 @@ public class ReaderModeActivity extends Activity
 }
 ```
 
-**Verification**: tap various NFC tags and cards.  The activity should display
-their technology details and content.
+**验证**：轻触各种 NFC 标签和卡片，Activity 应显示它们的技术详情和内容。
 
-### 38.14.5 Exercise 5: Foreground Dispatch
+### 38.14.5 练习 5：前台调度
 
-**Goal**: Use foreground dispatch to intercept tags destined for other apps.
+**目标**：使用前台（Foreground）调度截获原本发往其他应用的标签。
 
 ```java
 public class ForegroundDispatchActivity extends Activity {
@@ -4010,9 +3618,9 @@ public class ForegroundDispatchActivity extends Activity {
 }
 ```
 
-### 38.14.6 Exercise 6: Dump the NFC Routing Table
+### 38.14.6 练习 6：转储 NFC 路由表
 
-**Goal**: Use `dumpsys` to inspect the NFC service state and routing table.
+**目标**：使用 `dumpsys` 检查 NFC 服务状态和路由表。
 
 ```bash
 # Dump the full NFC service state
@@ -4033,7 +3641,7 @@ adb shell dumpsys nfc
 #     A0000000031010 -> Route: 0x02 (eSE)
 ```
 
-To inspect the NFC HAL:
+检查 NFC HAL：
 
 ```bash
 # Check if NFC HAL is running
@@ -4046,7 +3654,7 @@ adb shell cat /vendor/etc/vintf/manifest.xml | grep -A5 nfc
 adb shell getprop | grep nfc
 ```
 
-To inspect NFC controller state:
+检查 NFC 控制器状态：
 
 ```bash
 # Enable NFC debug logging
@@ -4059,9 +3667,9 @@ adb logcat -s NfcService:V NfcDispatcher:V NfcCardEmulationManager:V
 adb shell setprop persist.nfc.snoop_log_mode full
 ```
 
-### 38.14.7 Exercise 7: Inspect NFC HAL via AIDL
+### 38.14.7 练习 7：通过 AIDL 查看 NFC HAL
 
-**Goal**: Understand the HAL interface by examining the AIDL definitions.
+**目标**：通过检查 AIDL 定义来理解 HAL 接口。
 
 ```bash
 # Browse the AIDL HAL interface
@@ -4082,18 +3690,18 @@ diff $ANDROID_BUILD_TOP/hardware/interfaces/nfc/aidl/\
 atest VtsHalNfcTargetTest
 ```
 
-**Questions to explore**:
+**探索问题**：
 
-1. What new methods were added between AIDL v1 and v2?
-2. What fields does `NfcConfig` contain? How do they affect routing?
-3. What events does `INfcClientCallback` deliver?
-4. How does the HAL handle power management (`NfcCloseType`)?
+1. AIDL v1 和 v2 之间新增了哪些方法？
+2. `NfcConfig` 包含哪些字段？这些字段如何影响路由？
+3. `INfcClientCallback` 传递哪些事件？
+4. HAL 如何处理电源管理（`NfcCloseType`）？
 
-### 38.14.8 Exercise 8: NFC-F FeliCa Emulation
+### 38.14.8 练习 8：NFC-F FeliCa 模拟
 
-**Goal**: Build a minimal NFC-F (FeliCa) card emulation service.
+**目标**：构建一个最小 NFC-F（FeliCa）卡模拟服务。
 
-**Service implementation**:
+**服务实现**：
 
 ```java
 public class DemoFeliCaService extends HostNfcFService {
@@ -4153,7 +3761,7 @@ public class DemoFeliCaService extends HostNfcFService {
 }
 ```
 
-**Service declaration** (`res/xml/felica_service.xml`):
+**服务声明**（`res/xml/felica_service.xml`）：
 
 ```xml
 <host-nfcf-service xmlns:android="http://schemas.android.com/apk/res/android"
@@ -4163,7 +3771,7 @@ public class DemoFeliCaService extends HostNfcFService {
 </host-nfcf-service>
 ```
 
-**Manifest**:
+**清单文件**：
 
 ```xml
 <service android:name=".DemoFeliCaService"
@@ -4180,62 +3788,31 @@ public class DemoFeliCaService extends HostNfcFService {
 ```
 
 ---
+## 总结
 
-## Summary
+本章从 13.56 MHz 无线射频到面向应用的 API 层面，深入探讨了 Android 的 NFC 协议栈：
 
-This chapter explored Android's NFC stack from the 13.56 MHz radio up through
-the application-facing APIs:
+**架构**——NFC 协议栈是一个分层系统，涵盖 AIDL HAL（`INfc`）、libnfc-nci NCI 协议库、JNI 桥接层（`NativeNfcManager`）、核心守护进程 `NfcService` 以及公开 API `NfcAdapter`。整个协议栈以 Mainline APEX 模块（`com.android.nfcservices`）的形式发布。
 
-**Architecture** -- the NFC stack is a layered system spanning the AIDL HAL
-(`INfc`), the libnfc-nci NCI protocol library, the JNI bridge
-(`NativeNfcManager`), the central `NfcService` daemon, and the public
-`NfcAdapter` API.  The entire stack ships as a Mainline APEX module
-(`com.android.nfcservices`).
+**NfcService**——这个超过 6666 行的中央协调器负责管理 NFC 硬件生命周期、基于屏幕状态的轮询、消息处理循环、标签发现、卡模拟以及路由表更新。
 
-**NfcService** -- the 6,666+ line central coordinator manages NFC hardware
-lifecycle, screen-state-dependent polling, the message handler loop, tag
-discovery, card emulation, and routing table updates.
+**NFC HAL**——AIDL HAL（`android.hardware.nfc.INfc`）为 NCI 主机操作提供了包含 11 个方法的接口。`NfcConfig` 携带硬件相关的路由和配置。回调接口（`INfcClientCallback`）传递 NCI 数据和生命周期事件。
 
-**NFC HAL** -- the AIDL HAL (`android.hardware.nfc.INfc`) provides an 11-method
-interface for NCI host operations.  `NfcConfig` carries hardware-specific
-routing and configuration.  The callback (`INfcClientCallback`) delivers NCI
-data and lifecycle events.
+**NDEF**——NDEF（NFC 数据交换格式）将带有类型的载荷（URI、文本、MIME、自定义）编码为 `NdefMessage`/`NdefRecord` 结构。3 位的 TNF 字段加上类型字节用于标识载荷格式。URI 前缀压缩可节省标签上的字节。
 
-**NDEF** -- the NFC Data Exchange Format encodes typed payloads (URIs, text,
-MIME, custom) into `NdefMessage`/`NdefRecord` structures.  The 3-bit TNF field
-plus type bytes identify the payload format.  URI prefix compression saves
-bytes on the tag.
+**标签分发**——Android 通过三级 Intent 链分发标签：`ACTION_NDEF_DISCOVERED`（最具体）、`ACTION_TECH_DISCOVERED`（技术匹配）和 `ACTION_TAG_DISCOVERED`（兜底）。前台分发和读卡器模式为前台 Activity 提供独占的标签访问权限。
 
-**Tag Dispatch** -- Android dispatches tags through a three-tier intent chain:
-`ACTION_NDEF_DISCOVERED` (most specific), `ACTION_TECH_DISCOVERED` (technology
-matching), and `ACTION_TAG_DISCOVERED` (catch-all).  Foreground dispatch and
-reader mode provide exclusive tag access for the foreground activity.
+**HCE**——HCE（主机卡模拟）允许应用模拟 ISO-DEP 智能卡。`HostApduService` 处理 APDU 命令，`CardEmulationManager` 协调 AID 路由，`AidRoutingManager` 对 NFCC 路由表进行编程。观察者模式可在卡激活前实现轮询检测。
 
-**HCE** -- Host Card Emulation lets apps emulate ISO-DEP smart cards.
-`HostApduService` processes APDU commands, `CardEmulationManager` orchestrates
-AID routing, and `AidRoutingManager` programs the NFCC routing table.
-Observe mode enables polling loop detection before card activation.
+**安全元件**——eSE（嵌入式安全元件）和 UICC（通用集成电路卡）安全元件提供硬件隔离的执行环境，用于高安全凭证。OMAPI（开放移动 API）提供应用层访问。离卡卡模拟直接将交易路由至安全元件。
 
-**Secure Element** -- eSE and UICC secure elements provide hardware-isolated
-execution for high-security credentials.  OMAPI provides application access.
-Off-host card emulation routes transactions directly to the SE.
+**NFC-F 和 NFC-V**——FeliCa（NFC-F）支持通过 `NfcF` 实现的读卡器模式，以及通过 `HostNfcFService` 实现的主机模拟。NFC-V（ISO 15693）为库存和工业标签提供更远距离的通信。
 
-**NFC-F and NFC-V** -- FeliCa (NFC-F) support includes reader mode via `NfcF`
-and host emulation via `HostNfcFService`.  NFC-V (ISO 15693) provides
-longer-range communication for inventory and industrial tags.
+**Android 17**——NFC Mainline 模块新增了 **Tap to X**（通过 `PERFORM_GESTURE_EXCHANGE` 门控的 `NfcGestureExchangeCallbackListener` / 手势交换 API，位于 `tap_to_x` 标志后）、`allowOneTransaction()` 单次触控的观察者模式逃生出口，以及**钱包角色关联包**（`PROPERTY_ALLOW_SHARED_ROLE_PRIORITY`），允许 `ROLE_WALLET` 持有者与兄弟包共享路由优先级。几乎所有变更都由 `packages/modules/Nfc/flags/flags.aconfig` 中的 aconfig 标志控制。
 
-**Android 17** -- the NFC Mainline module adds **Tap to X** (the
-`PERFORM_GESTURE_EXCHANGE`-gated `NfcGestureExchangeCallbackListener` /
-gesture-exchange API behind the `tap_to_x` flag), the
-`allowOneTransaction()` single-tap observe-mode escape hatch, and
-**wallet-role associated packages** (`PROPERTY_ALLOW_SHARED_ROLE_PRIORITY`) that
-let the `ROLE_WALLET` holder share routing priority with a sibling package.
-Almost every change is gated by an aconfig flag in
-`packages/modules/Nfc/flags/flags.aconfig`.
+需要研究的关键源文件：
 
-The key source files to study:
-
-| File | Path |
+| 文件 | 路径 |
 |------|------|
 | NfcService | `packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcService.java` |
 | NfcDispatcher | `packages/modules/Nfc/NfcNci/src/com/android/nfc/NfcDispatcher.java` |

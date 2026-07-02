@@ -1,49 +1,28 @@
-# Chapter 56: Virtualization Framework
+# 第56章：虚拟化框架
 
-Android Virtualization Framework (AVF) brings hardware-backed virtual machines to Android
-devices, enabling confidential computing workloads that are isolated even from the host
-operating system. Built on pKVM (protected KVM), crosvm, and Microdroid, AVF creates a
-complete ecosystem for running trusted code within protected virtual machines (pVMs).
-This chapter examines every layer of the stack -- from the EL2 hypervisor through the
-VM firmware, the Rust-based virtual machine monitor, the lightweight guest OS, and the
-userspace service architecture that ties it all together.
+Android 虚拟化框架（Android Virtualization Framework，AVF）为 Android 设备引入硬件支持的虚拟机，支持机密计算工作负载，即使与宿主操作系统隔离也能正常运行。AVF 基于 pKVM（protected KVM）、crosvm 和 Microdroid 构建，创建了一个完整的生态系统，用于在受保护虚拟机（protected virtual machines，pVMs）中运行受信任的代码。本章将剖析该栈的每一层——从 EL2 虚拟机监视器、虚拟机固件、基于 Rust 的虚拟机监控器、轻量级客户操作系统，到将它们整合在一起的用户空间服务架构。
 
 ---
+## 56.1 Android 虚拟化框架（AVF）
 
-## 56.1 Android Virtualization Framework (AVF)
+### 56.1.1 概述与动机
 
-### 56.1.1 Overview and Motivation
+Android 虚拟化框架提供了超越传统 Android 应用沙箱的安全且私密的执行环境。应用沙箱通过 Linux 内核提供进程级隔离，而 AVF 则通过 CPU 虚拟化扩展提供硬件强制的隔离。即使 Android 主机内核被攻破，受保护虚拟机（pVM）的内存也无法被访问。
 
-The Android Virtualization Framework provides secure and private execution environments
-that go beyond the traditional Android app sandbox. While the app sandbox provides
-process-level isolation enforced by the Linux kernel, AVF provides hardware-enforced
-isolation through CPU virtualization extensions. A protected VM's memory is inaccessible
-even to a compromised Android host kernel.
+该框架的 `packages/modules/Virtualization/README.md` 文件中标明了核心价值主张：
 
-The framework's README at `packages/modules/Virtualization/README.md` states the core
-value proposition:
+> Android 虚拟化框架（AVF）为执行代码提供了安全且私密的执行环境。AVF 非常适合需要比 Android 应用沙箱更强的隔离保证的安全导向用例。
 
-> Android Virtualization Framework (AVF) provides secure and private execution
-> environments for executing code. AVF is ideal for security-oriented use cases that
-> require stronger isolation assurances over those offered by Android's app sandbox.
+AVF 针对以下几个关键用例：
 
-AVF targets several critical use cases:
+1. **机密计算** —— 运行机器学习模型或敏感算法，代码和数据不得被主机观测。
+2. **可信编译** —— `composd` 服务使用 AVF 在虚拟机内编译 ART 工件（artifacts），确保编译器本身未被篡改。
+3. **远程密钥部署** —— RKP 虚拟机在一个由远程服务器认证的隔离环境中处理加密密钥操作。
+4. **隔离服务** —— 需要对其执行环境提供强保证的第三方工作负载。
 
-1. **Confidential computation** -- Running machine learning models or sensitive algorithms
-   where the code and data must not be observable by the host.
+### 56.1.2 高层架构
 
-2. **Trusted compilation** -- The `composd` service uses AVF to compile ART artifacts
-   inside a VM, ensuring the compiler itself has not been tampered with.
-
-3. **Remote Key Provisioning** -- The RKP VM handles cryptographic key operations in an
-   isolated environment attested by a remote server.
-
-4. **Isolated services** -- Third-party workloads that require strong guarantees about
-   their execution environment.
-
-### 56.1.2 High-Level Architecture
-
-AVF is structured as a layered system with clear boundaries between components:
+AVF 被构建为一个分层系统，各组件之间有清晰的边界：
 
 ```mermaid
 graph TB
@@ -80,20 +59,19 @@ graph TB
     MICRODROID -->|"runs"| PAYLOAD
 ```
 
-### 56.1.3 The com.android.virt APEX
+### 56.1.3 com.android.virt APEX
 
-AVF is delivered as the `com.android.virt` APEX module, making it updatable
-independently of the main Android platform. The APEX contains:
+AVF 以 `com.android.virt` APEX 模块的形式交付，使其能够独立于主 Android 平台进行更新。该 APEX 包含：
 
-- The `vm` command-line tool
-- The `VirtualizationService` and `virtmgr` daemons
-- The Microdroid kernel and system images
-- The `pvmfw.bin` firmware binary
-- The `crosvm` binary
-- Java and native client libraries
-- The `composd` compilation orchestration daemon
+- `vm` 命令行工具
+- `VirtualizationService` 和 `virtmgr` 守护进程
+- Microdroid 内核和系统镜像
+- `pvmfw.bin` 固件二进制文件
+- `crosvm` 二进制文件
+- Java 和原生客户端库
+- `composd` 编译编排守护进程
 
-To install the APEX from source:
+从源码安装该 APEX：
 
 ```sh
 banchan com.android.virt aosp_arm64
@@ -102,20 +80,20 @@ adb install out/dist/com.android.virt.apex
 adb reboot
 ```
 
-### 56.1.4 Protected vs Non-Protected VMs
+### 56.1.4 非保护虚拟机与保护虚拟机
 
-AVF supports two VM modes:
+AVF 支持两种虚拟机模式：
 
-| Property | Non-Protected VM | Protected VM (pVM) |
+| 属性 | 非保护虚拟机 | 保护虚拟机（pVM） |
 |---|---|---|
-| Memory isolation | Standard KVM isolation | pKVM-enforced: host cannot access guest memory |
-| Firmware | No pvmfw | pvmfw validates guest before boot |
-| DICE chain | Not available | Full DICE chain from ROM to payload |
-| Remote attestation | Not supported | Supported via RKP VM |
-| Cuttlefish support | Yes | No (requires hardware pKVM) |
-| Debug support | Full | Limited (controlled by debug policy) |
+| 内存隔离 | 标准 KVM 隔离 | pKVM 强制：主机无法访问客户机内存 |
+| 固件 | 无 pvmfw | pvmfw 在启动前验证客户机 |
+| DICE 链 | 不可用 | 从 ROM 到负载的完整 DICE 链 |
+| 远程认证 | 不支持 | 通过 RKP 虚拟机支持 |
+| Cuttlefish 支持 | 是 | 否（需要硬件 pKVM） |
+| 调试支持 | 完整 | 有限（由调试策略控制） |
 
-The `vm info` command reports which modes a device supports:
+`vm info` 命令会报告设备支持哪些模式：
 
 ```
 Both protected and non-protected VMs are supported.
@@ -123,8 +101,7 @@ Hypervisor version: 1.0
 /dev/kvm exists.
 ```
 
-From `packages/modules/Virtualization/android/vm/src/main.rs`, the info command
-implementation queries device capabilities:
+根据 `packages/modules/Virtualization/android/vm/src/main.rs`，info 命令的实现查询设备能力：
 
 ```rust
 fn command_info(service: &dyn IVirtualizationService) -> Result<(), Error> {
@@ -140,18 +117,17 @@ fn command_info(service: &dyn IVirtualizationService) -> Result<(), Error> {
 }
 ```
 
-### 56.1.5 Supported Devices
+### 56.1.5 支持的设备
 
-As documented in `packages/modules/Virtualization/docs/getting_started.md`, AVF
-supports:
+如 `packages/modules/Virtualization/docs/getting_started.md` 所述，AVF 支持：
 
-- **Pixel 7 / 7 Pro** (`aosp_panther`, `aosp_cheetah`) -- pKVM enabled by default
-- **Pixel 6 / 6 Pro** (`aosp_oriole`, `aosp_raven`) -- pKVM requires explicit enable
+- **Pixel 7 / 7 Pro** (`aosp_panther`, `aosp_cheetah`) —— pKVM 默认启用
+- **Pixel 6 / 6 Pro** (`aosp_oriole`, `aosp_raven`) —— pKVM 需要显式启用
 - **Pixel Fold** (`aosp_felix`)
 - **Pixel Tablet** (`aosp_tangorpro`)
-- **Cuttlefish** (`aosp_cf_x86_64_phone`) -- Non-protected VMs only
+- **Cuttlefish** (`aosp_cf_x86_64_phone`) —— 仅非保护虚拟机
 
-For Pixel 6 devices, pKVM must be explicitly enabled:
+对于 Pixel 6 设备，pKVM 必须显式启用：
 
 ```shell
 adb reboot bootloader
@@ -160,11 +136,9 @@ fastboot oem pkvm enable
 fastboot reboot
 ```
 
-### 56.1.6 DICE Attestation Chain
+### 56.1.6 DICE 认证链
 
-The Device Identifier Composition Engine (DICE) provides a cryptographic chain of trust
-from device ROM through each boot stage to the running VM payload. Each stage measures
-the next, creating a certificate chain that can prove the VM's identity.
+设备标识符组合引擎（DICE）提供了从设备 ROM 到每个启动阶段再到运行中的虚拟机负载的密码学信任链。每个阶段度量下一个阶段，形成一条可以证明虚拟机身份的证书链。
 
 ```mermaid
 graph LR
@@ -182,19 +156,13 @@ graph LR
     style PAYLOAD fill:#96f,stroke:#333
 ```
 
-As described in `packages/modules/Virtualization/docs/pvm_dice_chain.md`:
+正如 `packages/modules/Virtualization/docs/pvm_dice_chain.md` 中所述：
 
-> A VM DICE chain is a cryptographically linked certificates chain that captures
-> measurements of the VM's entire execution environment.
+> 虚拟机 DICE 链是一组密码学链接的证书链，捕获了虚拟机整个执行环境的度量。
 >
-> This chain should be rooted in the device's ROM and encompass all components
-> involved in the VM's loading and boot process.
+> 该链应植根于设备的 ROM，并涵盖虚拟机加载和启动过程中涉及的所有组件。
 
-Vendors construct the chain from ROM to ABL, then hand it off to pvmfw. The
-handover format is CBOR-encoded. Illustrative CDDL for the three fields (the
-labels below are descriptive, not source identifiers; the Rust side parses this
-as `BccHandover` and walks it via `DiceChainInfo` / `DiceChainEntry` in
-`packages/modules/Virtualization/guest/pvmfw/src/dice/chain.rs`):
+厂商从 ROM 到 ABL 构建该链，然后将其传递给 pvmfw。交接格式为 CBOR 编码。下列为这三个字段的说明性 CDDL（以下标识符是描述性的，并非源码标识符；Rust 端将其解析为 `BccHandover`，并通过 `packages/modules/Virtualization/guest/pvmfw/src/dice/chain.rs` 中的 `DiceChainInfo` / `DiceChainEntry` 遍历）：
 
 ```
 DiceHandover = {
@@ -204,22 +172,17 @@ DiceHandover = {
 }
 ```
 
-The CDI (Compound Device Identifier) values serve two purposes:
+CDI（复合设备标识符）值服务于两个目的：
 
-- **CDI_Attest** -- Used to derive the attestation key pair for identity proofs
-- **CDI_Seal** -- Used to derive sealing keys for encrypting persistent data
+- **CDI_Attest** —— 用于导出身份证明的认证密钥对
+- **CDI_Seal** —— 用于导出加密持久数据的密封密钥
 
-### 56.1.7 Remote Attestation
+### 56.1.7 远程认证
 
-VM remote attestation allows a pVM to prove its trustworthiness to a third party. The
-mechanism involves two stages as described in
-`packages/modules/Virtualization/docs/vm_remote_attestation.md`:
+虚拟机远程认证允许 pVM 向第三方证明其可信度。如 `packages/modules/Virtualization/docs/vm_remote_attestation.md` 所述，该机制涉及两个阶段：
 
-1. **RKP VM attestation** -- The lightweight RKP VM is attested against the remote
-   RKP server, which validates the DICE chain is rooted in a genuine device.
-
-2. **pVM attestation** -- The now-trusted RKP VM validates the DICE chain of client
-   pVMs, confirming they are running expected code in a genuine VM environment.
+1. **RKP 虚拟机认证** —— 轻量级 RKP 虚拟机针对远程 RKP 服务器进行认证，该服务器验证 DICE 链是否植根于真实设备。
+2. **pVM 认证** —— 现在已受信任的 RKP 虚拟机验证客户端 pVM 的 DICE 链，确认它们在真实的虚拟机环境中运行预期的代码。
 
 ```mermaid
 sequenceDiagram
@@ -239,8 +202,7 @@ sequenceDiagram
     RKP_VM-->>pVM: Signed attestation certificate + private key
 ```
 
-The output of successful attestation includes a leaf certificate with a custom OID
-extension (`1.3.6.1.4.1.11129.2.1.29.1`) that describes the VM payload:
+成功认证的输出包含一张带有自定义 OID 扩展（`1.3.6.1.4.1.11129.2.1.29.1`）的叶子证书，该扩展描述了虚拟机负载：
 
 ```
 AttestationExtension ::= SEQUENCE {
@@ -250,9 +212,9 @@ AttestationExtension ::= SEQUENCE {
 }
 ```
 
-### 56.1.8 Source Repository Structure
+### 56.1.8 源码仓库结构
 
-The AVF repository at `packages/modules/Virtualization/` is organized as:
+位于 `packages/modules/Virtualization/` 的 AVF 仓库组织如下：
 
 ```
 packages/modules/Virtualization/
@@ -282,16 +244,11 @@ packages/modules/Virtualization/
 ```
 
 ---
+## 56.2 pKVM 虚拟机监控器（pKVM Hypervisor）
 
-## 56.2 pKVM Hypervisor
+### 56.2.1 架构概述
 
-### 56.2.1 Architecture Overview
-
-pKVM (protected KVM) is a lightweight hypervisor that runs at ARM Exception Level 2
-(EL2). It extends the standard Linux KVM to provide memory isolation guarantees that
-hold even if the host kernel is compromised. Unlike traditional hypervisors, pKVM is
-designed to have a minimal trusted computing base (TCB) -- it does not manage devices
-or schedule VMs; instead, it focuses exclusively on memory access control.
+pKVM（protected KVM）是一款轻量级虚拟机监控器（hypervisor），运行于 ARM 异常级别 2（EL2）。它扩展了标准 Linux KVM，提供了即使在主机内核被攻破时依然有效的内存隔离保证。与传统虚拟机监控器不同，pKVM 旨在拥有最小的可信计算基（TCB）——它不管理设备或调度虚拟机（VM），而是专注于内存访问控制。
 
 ```mermaid
 graph TB
@@ -330,52 +287,42 @@ graph TB
     GUEST_OS --> PAYLOAD_PROC
 ```
 
-### 56.2.2 Memory Isolation Model
+### 56.2.2 内存隔离模型
 
-The fundamental security property of pKVM is that a protected VM's memory is
-inaccessible to the host. This is enforced through ARM Stage-2 page tables controlled
-exclusively by the EL2 hypervisor:
+pKVM 的基本安全特性是保护虚拟机（protected VM）的内存对主机不可访问。这通过由 EL2 虚拟机监控器独占控制的 ARM 阶段 2（Stage-2）页表来实施：
 
-1. **Host memory** -- Mapped in the host's Stage-2 tables, unmapped from all guest
-   Stage-2 tables.
+1. **主机内存**——映射在主机的 Stage-2 页表中，从所有客户机（guest）的 Stage-2 页表中取消映射。
+2. **客户机内存**——映射在客户机的 Stage-2 页表中，从主机的 Stage-2 页表中取消映射。主机不能读取、写入或执行客户机内存。
+3. **共享内存**——显式共享的区域，同时映射在主机和客户机的 Stage-2 页表中。用于 virtio 通信。
 
-2. **Guest memory** -- Mapped in the guest's Stage-2 tables, unmapped from the host's
-   Stage-2 tables. The host cannot read, write, or execute guest memory.
+这一设计意味着，即使是主机上的内核级漏洞利用也无法读取 pVM（保护虚拟机）的私有内存。虚拟机监控器会拦截并验证所有内存映射操作。
 
-3. **Shared memory** -- Explicitly shared regions mapped in both host and guest Stage-2
-   tables. Used for virtio communication.
+### 56.2.3 pKVM 虚拟机监控器接口
 
-This design means that even a kernel-level exploit on the host cannot read a pVM's
-private memory. The hypervisor intercepts and validates all memory mapping operations.
+pvmfw 文档位于 `packages/modules/Virtualization/guest/pvmfw/README.md`，其中规定了可供客户机使用的虚拟机监控器调用：
 
-### 56.2.3 pKVM Hypervisor Interface
+**内存管理：**
 
-The pvmfw documentation at `packages/modules/Virtualization/guest/pvmfw/README.md`
-specifies the hypervisor calls available to guests:
+- `MEMINFO`（函数 ID `0xc6000002`）——查询内存颗粒信息
+- `MEM_SHARE`（函数 ID `0xc6000003`）——与主机共享内存区域
+- `MEM_UNSHARE`（函数 ID `0xc6000004`）——撤销主机对共享区域的访问
 
-**Memory management:**
+**MMIO 防护：**
 
-- `MEMINFO` (function ID `0xc6000002`) -- Query memory granule information
-- `MEM_SHARE` (function ID `0xc6000003`) -- Share a memory region with the host
-- `MEM_UNSHARE` (function ID `0xc6000004`) -- Revoke host access to a shared region
+- `MMIO_GUARD_INFO`（函数 ID `0xc6000005`）——查询 MMIO 防护信息
+- `MMIO_GUARD_ENROLL`（函数 ID `0xc6000006`）——启用 MMIO 防护
+- `MMIO_GUARD_MAP`（函数 ID `0xc6000007`）——映射 MMIO 区域
+- `MMIO_GUARD_UNMAP`（函数 ID `0xc6000008`）——取消映射 MMIO 区域
 
-**MMIO guard:**
+**标准 ARM 接口：**
 
-- `MMIO_GUARD_INFO` (function ID `0xc6000005`) -- Query MMIO guard information
-- `MMIO_GUARD_ENROLL` (function ID `0xc6000006`) -- Enable MMIO guarding
-- `MMIO_GUARD_MAP` (function ID `0xc6000007`) -- Map an MMIO region
-- `MMIO_GUARD_UNMAP` (function ID `0xc6000008`) -- Unmap an MMIO region
+- ARM SMCCC v1.1——调用约定
+- PSCI v1.0——电源状态协调（复位、关机）
+- TRNG v1.0——真随机数生成
 
-**Standard ARM interfaces:**
+### 56.2.4 阶段 2 页表管理
 
-- ARM SMCCC v1.1 -- Calling convention
-- PSCI v1.0 -- Power state coordination (reset, shutdown)
-- TRNG v1.0 -- True random number generation
-
-### 56.2.4 Stage-2 Page Table Management
-
-When pKVM starts a protected VM, it creates a dedicated set of Stage-2 page tables.
-The key operations are:
+当 pKVM 启动一个保护虚拟机时，它会创建一组专用的 Stage-2 页表。关键操作如下：
 
 ```mermaid
 sequenceDiagram
@@ -395,11 +342,9 @@ sequenceDiagram
     Note over pKVM,S2: Shared region for virtio transport
 ```
 
-### 56.2.5 pvmfw Loading by pKVM
+### 56.2.5 pKVM 加载 pvmfw
 
-When the VMM requests a protected VM, pKVM loads pvmfw from a protected memory region
-into the guest's address space. This region was prepared by the Android Bootloader (ABL)
-and is described via a device tree reserved memory node:
+当 VMM（虚拟机监视器）请求一个保护虚拟机时，pKVM 将 pvmfw 从受保护内存区域加载到客户机的地址空间中。该区域由 Android 引导加载程序（ABL）准备，并通过设备树预留内存节点描述：
 
 ```
 reserved-memory {
@@ -411,19 +356,16 @@ reserved-memory {
 }
 ```
 
-Key points about pvmfw loading:
+关于 pvmfw 加载的要点：
 
-1. The hypervisor does not interpret pvmfw -- it only protects and loads the pre-prepared
-   binary.
+1. 虚拟机监控器不解释 pvmfw——它仅保护并加载预先准备好的二进制文件。
+2. pvmfw 二进制文件在客户机地址空间中必须 4KiB 对齐。
+3. 配置数据附加到 pvmfw，并包含在同一受保护区域中。
+4. 一旦加载，pvmfw 成为虚拟机（VM）的入口点，在任何客户机代码之前执行。
 
-2. The pvmfw binary must be 4KiB-aligned in guest address space.
-3. Configuration data is appended to pvmfw and included in the same protected region.
-4. Once loaded, pvmfw becomes the entry point of the VM, executing before any guest code.
+### 56.2.6 内存共享协议
 
-### 56.2.6 Memory Sharing Protocol
-
-For virtio communication, guest memory must be explicitly shared with the host. The
-sharing protocol uses hypercalls:
+对于 virtio 通信，客户机内存必须显式地与主机共享。共享协议使用超级调用（hypercall）：
 
 ```mermaid
 sequenceDiagram
@@ -444,47 +386,35 @@ sequenceDiagram
     Note over Guest,Host: Host can no longer access the page
 ```
 
-The guest is responsible for ensuring that sensitive data is never placed in shared
-memory regions. The pvmfw firmware handles initial memory sharing for the virtio
-transport before handing off to the guest kernel.
+客户机负责确保敏感数据永远不会放置在共享内存区域中。pvmfw 固件在将控制权移交给客户机内核之前，为 virtio 传输处理初始内存共享。
 
-### 56.2.7 MMIO Guard
+### 56.2.7 MMIO 防护
 
-The MMIO Guard mechanism prevents the guest from accessing arbitrary MMIO regions.
-This is important because in a virtual machine, MMIO access is typically trapped by
-the hypervisor and forwarded to the VMM. A malicious VMM could present fake device
-responses. With MMIO Guard:
+MMIO 防护机制防止客户机访问任意的 MMIO 区域。这很重要，因为在虚拟机中，MMIO 访问通常会被虚拟机监控器捕获并转发给 VMM。恶意的 VMM 可能会呈现虚假的设备响应。启用 MMIO 防护后：
 
-1. The guest must explicitly enroll in MMIO guarding (`MMIO_GUARD_ENROLL`).
-2. Only mapped MMIO regions (`MMIO_GUARD_MAP`) generate traps to the VMM.
-3. Access to unmapped MMIO regions triggers an abort rather than a trap.
+1. 客户机必须显式注册 MMIO 防护（`MMIO_GUARD_ENROLL`）。
+2. 只有已映射的 MMIO 区域（`MMIO_GUARD_MAP`）才会向 VMM 生成捕获。
+3. 对未映射 MMIO 区域的访问会触发中止，而不是捕获。
 
-This limits the attack surface from a potentially compromised VMM.
+这限制了来自可能被攻破的 VMM 的攻击面。
+## 56.3 crosvm：虚拟机监视器
 
----
+### 56.3.1 概述
 
-## 56.3 crosvm: The Virtual Machine Monitor
+crosvm 是一个基于 Rust 的虚拟机监视器（VMM），最初源于 ChromiumOS，后被 Android 用于 AVF。它管理虚拟机的生命周期，提供虚拟硬件设备，并充当主机内核与客户机之间的接口。
 
-### 56.3.1 Overview
+`external/crosvm/ARCHITECTURE.md` 文档描述了其核心设计原则：
 
-crosvm is a Rust-based Virtual Machine Monitor (VMM) that originated in ChromiumOS
-and was adopted by Android for AVF. It manages the lifecycle of virtual machines,
-providing virtual hardware devices and acting as the interface between the host kernel
-and the guest.
-
-The `external/crosvm/ARCHITECTURE.md` document describes the core design principles:
-
-> The principle characteristics of crosvm are:
+> crosvm 的主要特性是：
 >
-> - A process per virtual device, made using fork on Linux
-> - Each process is sandboxed using minijail
-> - Support for several CPU architectures, operating systems, and hypervisors
-> - Written in Rust for security and safety
+> - 每个虚拟设备一个进程，通过 Linux 上的 fork 实现
+> - 每个进程使用 minijail 进行沙箱化
+> - 支持多种 CPU 架构、操作系统和虚拟机监控器
+> - 使用 Rust 编写，确保安全性和可靠性
 
-### 56.3.2 Startup Sequence
+### 56.3.2 启动序列
 
-A crosvm VM session follows a well-defined startup sequence, as documented in
-`external/crosvm/ARCHITECTURE.md`:
+crosvm 虚拟机会话遵循一个定义明确的启动序列，记录在 `external/crosvm/ARCHITECTURE.md` 中：
 
 ```mermaid
 graph TB
@@ -499,7 +429,7 @@ graph TB
     I --> J["Run until shutdown"]
 ```
 
-From `external/crosvm/src/main.rs`, the top-level `run_vm` function:
+从 `external/crosvm/src/main.rs` 中的顶层 `run_vm` 函数：
 
 ```rust
 fn run_vm(cmd: RunCommand, log_config: LogConfig) -> Result<CommandStatus> {
@@ -516,10 +446,9 @@ fn run_vm(cmd: RunCommand, log_config: LogConfig) -> Result<CommandStatus> {
 }
 ```
 
-### 56.3.3 Exit States
+### 56.3.3 退出状态
 
-crosvm defines specific exit codes that distinguish between different VM termination
-conditions, as defined in `external/crosvm/src/main.rs`:
+crosvm 定义了特定的退出码，用于区分不同的虚拟机终止条件，定义在 `external/crosvm/src/main.rs` 中：
 
 ```rust
 #[repr(i32)]
@@ -539,26 +468,25 @@ enum CommandStatus {
 }
 ```
 
-These exit codes allow `virtmgr` to determine why a VM terminated and report the
-appropriate death reason to the VM owner.
+这些退出码使 `virtmgr` 能够确定虚拟机终止的原因，并向虚拟机所有者报告相应的死亡原因。
 
-### 56.3.4 Architecture Support
+### 56.3.4 架构支持
 
-crosvm supports three CPU architectures, each with dedicated modules:
+crosvm 支持三种 CPU 架构，每种架构都有专用的模块：
 
-| Architecture | Source Directory | Key Components |
+| 架构 | 源代码目录 | 关键组件 |
 |---|---|---|
-| AArch64 | `external/crosvm/aarch64/src/` | FDT generation, GIC setup, PSCI |
-| x86_64 | `external/crosvm/x86_64/src/` | ACPI tables, CPUID, GDT, boot params |
-| RISC-V 64 | `external/crosvm/riscv64/src/` | FDT generation, SBI interface |
+| AArch64 | `external/crosvm/aarch64/src/` | FDT 生成、GIC 设置、PSCI |
+| x86_64 | `external/crosvm/x86_64/src/` | ACPI 表、CPUID、GDT、启动参数 |
+| RISC-V 64 | `external/crosvm/riscv64/src/` | FDT 生成、SBI 接口 |
 
-Each architecture implements the `Arch` trait with these key methods:
+每种架构都实现了 `Arch` trait，包含以下关键方法：
 
-- `build_vm()` -- Create architecture-specific VM configuration
-- `assign_pci_addresses()` -- Assign PCI bus addresses
-- `generate_pci_root()` -- Build the PCI device tree
+- `build_vm()` —— 创建架构特定的虚拟机配置
+- `assign_pci_addresses()` —— 分配 PCI 总线地址
+- `generate_pci_root()` —— 构建 PCI 设备树
 
-The x86_64 module contains additional components not needed on ARM:
+x86_64 模块包含 ARM 上不需要的额外组件：
 
 ```
 external/crosvm/x86_64/src/
@@ -573,10 +501,9 @@ external/crosvm/x86_64/src/
     mpspec.rs      # Multiprocessor specification
 ```
 
-### 56.3.5 Process-Per-Device Sandboxing
+### 56.3.5 每设备进程沙箱化
 
-The most distinctive architectural feature of crosvm is its process-per-device model.
-Each virtual device runs in a separate forked process, sandboxed using minijail:
+crosvm 最突出的架构特性是其每设备进程模型。每个虚拟设备运行在独立的 fork 进程中，并使用 minijail 进行沙箱化：
 
 ```mermaid
 graph TB
@@ -604,19 +531,13 @@ graph TB
     VCPU2 -->|"Bus lookup"| MAIN
 ```
 
-As described in the architecture documentation:
+如架构文档所述：
 
-> During the device creation routine, each device will be created and then wrapped in
-> a `ProxyDevice` which will internally `fork` (but not `exec`) and minijail the
-> device, while dropping it for the main process. The only interaction that the device
-> is capable of having with the main process is via the proxied trait methods of
-> `BusDevice`, shared memory mappings such as the guest memory, and file descriptors
-> that were specifically allowed by that device's security policy.
+> 在设备创建例程期间，每个设备将被创建，然后包装在 `ProxyDevice` 中，该设备将在内部 `fork`（但不 `exec`）并使用 minijail 对设备进行沙箱化，同时为主进程释放该设备。设备能与主进程进行的唯一交互是通过代理的 `BusDevice` trait 方法、共享内存映射（如客户机内存）以及该设备安全策略明确允许的文件描述符。
 
-### 56.3.6 Minijail Sandboxing
+### 56.3.6 Minijail 沙箱化
 
-Each device process is sandboxed using minijail with Linux namespaces and seccomp
-filters. Seccomp policies are architecture-specific:
+每个设备进程使用 minijail 进行沙箱化，利用了 Linux 命名空间和 seccomp 过滤器。Seccomp 策略是架构特定的：
 
 ```
 external/crosvm/jail/seccomp/
@@ -625,17 +546,13 @@ external/crosvm/jail/seccomp/
     riscv64/           # RISC-V seccomp policies
 ```
 
-Each device has its own seccomp policy file that whitelists only the syscalls it
-needs. The policy files include a common base (`common_device.policy`) and add
-device-specific syscalls.
+每个设备都有自己的 seccomp 策略文件，仅白名单列出其所需的系统调用。策略文件包含一个公共基础（`common_device.policy`）并添加设备特定的系统调用。
 
-The sandboxing provides defense in depth: even if a malicious guest compromises a
-virtual device process, the attacker is confined to a minimal syscall set within
-an isolated namespace.
+沙箱化提供了纵深防御：即使恶意客户机攻破了虚拟设备进程，攻击者也只能在隔离的命名空间内使用极少的系统调用。
 
-### 56.3.7 Hypervisor Abstraction Layer
+### 56.3.7 虚拟机监控器抽象层
 
-crosvm supports multiple hypervisor backends through an abstraction layer:
+crosvm 通过一个抽象层支持多种虚拟机监控器后端：
 
 ```
 external/crosvm/hypervisor/src/
@@ -648,8 +565,7 @@ external/crosvm/hypervisor/src/
     whpx/           # Windows Hypervisor Platform
 ```
 
-On Android, the primary backend is KVM (including pKVM for protected VMs). The
-hypervisor module in `external/crosvm/hypervisor/src/` provides:
+在 Android 上，主要后端是 KVM（包括用于受保护虚拟机的 pKVM）。`external/crosvm/hypervisor/src/` 中的虚拟机监控器模块提供了：
 
 ```
 hypervisor/src/
@@ -659,9 +575,9 @@ hypervisor/src/
     caps.rs         # Capability detection
 ```
 
-### 56.3.8 Device Model
+### 56.3.8 设备模型
 
-The crosvm device model is built on a hierarchy of traits:
+crosvm 设备模型构建在 traits 的层次结构之上：
 
 ```mermaid
 classDiagram
@@ -700,82 +616,62 @@ classDiagram
     BusDevice <|.. ProxyDevice : "proxies via fork"
 ```
 
-As the ARCHITECTURE.md explains:
+如 ARCHITECTURE.md 所述：
 
-> The root of the crosvm device model is the `Bus` structure and its friend the
-> `BusDevice` trait. The `Bus` structure is a virtual computer bus used to emulate
-> the memory-mapped I/O bus and also I/O ports for x86 VMs.
+> crosvm 设备模型的根是 `Bus` 结构及其同伴 `BusDevice` trait。`Bus` 结构是一个虚拟计算机总线，用于模拟内存映射 I/O 总线以及 x86 虚拟机的 I/O 端口。
 
-The virtio device implementations include:
+virtio 设备实现包括：
 
-| Device | Source File | Purpose |
+| 设备 | 源文件 | 用途 |
 |---|---|---|
-| Block | `devices/src/virtio/block/` | Disk I/O |
-| Net | `devices/src/virtio/net.rs` | Network I/O |
-| Console | `devices/src/virtio/console/` | Serial console |
-| RNG | `devices/src/virtio/rng.rs` | Random number generation |
-| Vsock | `devices/src/virtio/vsock/` | Host-guest socket communication |
-| Balloon | `devices/src/virtio/balloon.rs` | Memory ballooning |
-| SCSI | `devices/src/virtio/scsi/` | SCSI device emulation |
-| Sound | `devices/src/virtio/snd/` | Audio device |
-| GPU | `devices/src/virtio/gpu/` | Graphics rendering |
-| IOMMU | `devices/src/virtio/iommu.rs` | I/O memory management |
-| Pmem | `devices/src/virtio/pmem.rs` | Persistent memory |
-| Filesystem | `devices/src/virtio/fs/` | Shared filesystem (virtio-fs) |
-| TPM | `devices/src/virtio/tpm.rs` | Trusted Platform Module |
+| Block | `devices/src/virtio/block/` | 磁盘 I/O |
+| Net | `devices/src/virtio/net.rs` | 网络 I/O |
+| Console | `devices/src/virtio/console/` | 串行控制台 |
+| RNG | `devices/src/virtio/rng.rs` | 随机数生成 |
+| Vsock | `devices/src/virtio/vsock/` | 主机-客户机套接字通信 |
+| Balloon | `devices/src/virtio/balloon.rs` | 内存气球 |
+| SCSI | `devices/src/virtio/scsi/` | SCSI 设备模拟 |
+| Sound | `devices/src/virtio/snd/` | 音频设备 |
+| GPU | `devices/src/virtio/gpu/` | 图形渲染 |
+| IOMMU | `devices/src/virtio/iommu.rs` | I/O 内存管理 |
+| Pmem | `devices/src/virtio/pmem.rs` | 持久内存 |
+| Filesystem | `devices/src/virtio/fs/` | 共享文件系统（virtio-fs） |
+| TPM | `devices/src/virtio/tpm.rs` | 可信平台模块 |
 
-### 56.3.9 GuestMemory Architecture
+### 56.3.9 GuestMemory 架构
 
-Guest memory management is a critical subsystem. The ARCHITECTURE.md describes
-five related types:
+客户机内存管理是一个关键子系统。ARCHITECTURE.md 描述了五种相关类型：
 
-- **`GuestMemory`** -- Reference to all guest memory. Can be cloned, but the
-  underlying memory is always the same. Implemented using `MemoryMapping` and
-  `SharedMemory`. For non-protected VMs, it is mapped into host address space
-  but is non-contiguous.
+- **`GuestMemory`** —— 对所有客户机内存的引用。可以克隆，但底层内存始终相同。使用 `MemoryMapping` 和 `SharedMemory` 实现。对于非受保护虚拟机，它映射到主机地址空间，但非连续。
 
-- **`SharedMemory`** -- Wraps a `memfd`. Can be mapped using `MemoryMapping`.
-  Cannot be cloned.
+- **`SharedMemory`** —— 封装一个 `memfd`。可以使用 `MemoryMapping` 映射。不可克隆。
 
-- **`VolatileMemory`** -- Trait for generic access to non-contiguous memory.
-  `GuestMemory` implements this trait.
+- **`VolatileMemory`** —— 用于通用访问非连续内存的 trait。`GuestMemory` 实现了此 trait。
 
-- **`VolatileSlice`** -- Analogous to a Rust slice but with asynchronously
-  changing data. Useful for scatter-gather table entries.
+- **`VolatileSlice`** —— 类似于 Rust 切片，但数据可异步更改。对于散聚表条目很有用。
 
-- **`MemoryMapping`** -- Safe wrapper around `mmap`/`munmap`. Provides RAII
-  semantics. Access via Rust references is forbidden; use `VolatileSlice`.
+- **`MemoryMapping`** —— 对 `mmap`/`munmap` 的安全封装。提供 RAII 语义。禁止通过 Rust 引用访问；请使用 `VolatileSlice`。
 
-For protected VMs, guest memory is NOT mapped into host address space -- the
-pKVM hypervisor prevents this. Shared memory regions for virtio transport are
-the exception.
+对于受保护虚拟机，客户机内存不映射到主机地址空间 —— pKVM 虚拟机监控器阻止了这一点。用于 virtio 传输的共享内存区域是例外。
 
-### 56.3.10 VM Control Sockets
+### 56.3.10 虚拟机控制套接字
 
-crosvm uses Unix domain sockets for inter-process communication between the
-main process and device processes. From the architecture doc:
+crosvm 使用 Unix 域套接字在主进程与设备进程之间进行进程间通信。来自架构文档：
 
-> For the operations that devices need to perform on the global VM state, such
-> as mapping into guest memory address space, there are the VM control sockets.
-> There are a few kinds, split by the type of request and response that the
-> socket will process. This also provides basic security privilege separation
-> in case a device becomes compromised by a malicious guest.
+> 对于设备需要对全局虚拟机状态执行的操作，例如映射到客户机内存地址空间，有虚拟机控制套接字。套接字会根据处理的请求和响应类型分为几种。这还在设备被恶意客户机攻破时提供了基本的安全权限分离。
 
-The control socket types handle:
+控制套接字类型处理：
 
-- Memory mapping requests
-- MSI route allocation
-- Guest memory registration/deregistration
-- VM state changes (pause, resume, reset)
+- 内存映射请求
+- MSI 路由分配
+- 客户机内存注册/注销
+- 虚拟机状态更改（暂停、恢复、重置）
 
-External control is available via the `--socket` argument, accessed through
-the `crosvm_control` library or CLI subcommands like `crosvm stop`.
+外部控制可通过 `--socket` 参数进行，通过 `crosvm_control` 库或 CLI 子命令（如 `crosvm stop`）访问。
 
-### 56.3.11 WaitContext Event Loop
+### 56.3.11 WaitContext 事件循环
 
-Most crosvm threads use a `WaitContext` for their event loop. This is a
-cross-platform abstraction over `epoll` (Linux) and `WaitForMultipleObjects`
-(Windows):
+大多数 crosvm 线程使用 `WaitContext` 作为其事件循环。这是对 `epoll`（Linux）和 `WaitForMultipleObjects`（Windows）的跨平台抽象：
 
 ```rust
 // Conceptual event loop (simplified)
@@ -803,10 +699,9 @@ loop {
 }
 ```
 
-### 56.3.12 Code Organization
+### 56.3.12 代码组织
 
-The crosvm codebase is organized into Rust crates, as documented in
-`external/crosvm/ARCHITECTURE.md`:
+crosvm 代码库以 Rust crate 的形式组织，记录在 `external/crosvm/ARCHITECTURE.md` 中：
 
 ```
 external/crosvm/
@@ -834,51 +729,45 @@ external/crosvm/
 ```
 
 ---
-
 ## 56.4 Microdroid
 
-### 56.4.1 Overview
+### 56.4.1 概述
 
-Microdroid is a minimal Android distribution designed specifically for running inside
-AVF virtual machines. As described in `packages/modules/Virtualization/build/microdroid/README.md`:
+Microdroid 是一个最小化的 Android 发行版，专门设计用于在 AVF（Android Virtualization Framework）虚拟机内运行。如 `packages/modules/Virtualization/build/microdroid/README.md` 所述：
 
-> Microdroid is a (very) lightweight version of Android that is intended to run on
-> on-device virtual machines. It is built from the same source code as the regular
-> Android, but it is much smaller; no system server, no HALs, no GUI, etc. It is
-> intended to host headless & native workloads only.
+> Microdroid 是 Android 的一个（非常）轻量级版本，旨在运行在设备端虚拟机上。它由与常规 Android 相同的源代码构建，但体积小得多；没有系统服务、没有硬件抽象层（HALs）、没有 GUI 等。它仅用于承载无头（headless）和原生工作负载。
 
-### 56.4.2 What Microdroid Removes
+### 56.4.2 Microdroid 移除了什么
 
-Compared to full Android, Microdroid strips away nearly everything:
+与完整版 Android 相比，Microdroid 几乎移除了所有组件：
 
-| Component | Full Android | Microdroid |
+| 组件 | 完整版 Android | Microdroid |
 |---|---|---|
-| System Server | Yes | No |
-| Hardware Abstraction Layers | Full suite | None |
-| GUI/SurfaceFlinger | Yes | No |
-| Package Manager | Yes | No |
-| Telephony | Yes | No |
-| Bluetooth | Yes | No |
-| WiFi stack | Yes | No |
-| Camera | Yes | No |
-| Audio service | Yes | No |
-| SELinux policy | Full | Minimal |
-| Init scripts | Hundreds | One (init.rc) |
+| 系统服务（System Server） | 有 | 无 |
+| 硬件抽象层（Hardware Abstraction Layers） | 全套 | 无 |
+| 图形用户界面（GUI）/SurfaceFlinger | 有 | 无 |
+| 包管理服务（Package Manager） | 有 | 无 |
+| 电话（Telephony） | 有 | 无 |
+| 蓝牙（Bluetooth） | 有 | 无 |
+| WiFi 栈 | 有 | 无 |
+| 相机（Camera） | 有 | 无 |
+| 音频服务（Audio service） | 有 | 无 |
+| 安全增强型 Linux（SELinux）策略 | 完整 | 最小化 |
+| init 脚本 | 数百 | 一个（init.rc） |
 
-What Microdroid retains:
+Microdroid 保留的组件：
 
-- Linux kernel
+- Linux 内核（Linux kernel）
 - Bionic libc
-- Init process (minimal configuration)
-- APEX daemon (in VM mode)
-- `microdroid_manager` (payload orchestration)
-- Tombstoned (crash reporting)
-- Basic filesystem support
+- Init 进程（最小化配置）
+- APEX 守护进程（虚拟机模式）
+- `microdroid_manager`（工作负载编排）
+- Tombstoned（崩溃报告）
+- 基本文件系统支持
 
-### 56.4.3 VM Configuration
+### 56.4.3 虚拟机配置
 
-Microdroid VMs are configured through JSON files. The base configuration from
-`packages/modules/Virtualization/build/microdroid/microdroid.json`:
+Microdroid 虚拟机通过 JSON 文件进行配置。来自 `packages/modules/Virtualization/build/microdroid/microdroid.json` 的基础配置：
 
 ```json
 {
@@ -904,18 +793,16 @@ Microdroid VMs are configured through JSON files. The base configuration from
 }
 ```
 
-The configuration specifies:
+此配置指定：
 
-- **Kernel** -- Path to the Microdroid kernel binary
-- **Disks** -- Disk images including `vbmeta_a` (for verified boot) and `system_a`
-  (the read-only system image, `microdroid.img`)
+- **内核（Kernel）** —— Microdroid 内核二进制文件的路径
+- **磁盘（Disks）** —— 磁盘镜像，包括 `vbmeta_a`（用于验证启动）和 `system_a`（只读系统镜像 `microdroid.img`）
+- **内存（Memory）** —— 默认分配 256 MiB
+- **控制台（Console）** —— `hvc0` 用于 virtio 控制台 I/O
 
-- **Memory** -- 256 MiB default allocation
-- **Console** -- `hvc0` for virtio console I/O
+### 56.4.4 启动过程
 
-### 56.4.4 Boot Process
-
-The Microdroid boot process is tightly controlled:
+Microdroid 的启动过程受到严格控制：
 
 ```mermaid
 sequenceDiagram
@@ -951,8 +838,7 @@ sequenceDiagram
     PAYLOAD->>PAYLOAD: AVmPayload_main()
 ```
 
-The init.rc from `packages/modules/Virtualization/build/microdroid/init.rc` reveals
-the boot orchestration:
+来自 `packages/modules/Virtualization/build/microdroid/init.rc` 的 init.rc 揭示了启动编排：
 
 ```
 on init
@@ -971,51 +857,41 @@ on init
     setprop apex_config.done true
 ```
 
-### 56.4.5 Filesystem Layout
+### 56.4.5 文件系统布局
 
-Microdroid uses a minimal filesystem layout from
-`packages/modules/Virtualization/build/microdroid/fstab.microdroid`:
+Microdroid 使用来自 `packages/modules/Virtualization/build/microdroid/fstab.microdroid` 的最小化文件系统布局：
 
 ```
 /dev/block/by-name/system /system erofs noatime,ro wait,slotselect,avb=vbmeta,first_stage_mount
 /dev/block/by-name/microdroid-vendor /vendor ext4 noatime,ro,errors=panic wait,first_stage_mount,avb_hashtree_digest=/proc/device-tree/avf/vendor_hashtree_descriptor_root_digest
 ```
 
-Key filesystem characteristics:
+关键文件系统特性：
 
-- **Root** -- Read-only, remounted after post-fs
-- **/system** -- Read-only `erofs`, verified boot via AVB (`avb=vbmeta`)
-- **/vendor** -- Optional, verified via hashtree digest
-- **/data** -- tmpfs (128 MiB), ephemeral
-- **/mnt/apk** -- Mount point for payload APK
-- **/mnt/encryptedstore** -- Encrypted persistent storage
+- **根（Root）** —— 只读，在 post-fs 后重新挂载
+- **/system** —— 只读 `erofs`，通过 AVB（Android Verified Boot）验证启动（`avb=vbmeta`）
+- **/vendor** —— 可选，通过哈希树摘要（hashtree digest）验证
+- **/data** —— tmpfs（128 MiB），临时
+- **/mnt/apk** —— 工作负载 APK 的挂载点
+- **/mnt/encryptedstore** —— 加密持久存储
 
-### 56.4.6 Vendor Image Support
+### 56.4.6 供应商镜像支持
 
-Microdroid supports optional vendor partitions for device-specific modules. The vendor
-image verification process differs between protected and non-protected VMs:
+Microdroid 支持可选的供应商分区（vendor partition）用于设备特定模块。受保护与非受保护虚拟机的供应商镜像验证过程不同：
 
-**Non-protected VM:**
-The `virtualizationmanager` creates a DTBO containing the vendor hashtree digest
-and passes it to the VM via crosvm. The digest is obtained from the host Android
-device tree under `/avf/reference/`.
+**非受保护虚拟机：**
+`virtualizationmanager` 创建一个包含供应商哈希树摘要的设备树二进制对象覆盖（DTBO），并通过 crosvm 将其传递给虚拟机。该摘要来自宿主机 Android 设备树下的 `/avf/reference/`。
 
-**Protected VM:**
-The VM reference DT included in the pvmfw configuration data is used for additional
-validation. The bootloader appends the vendor hashtree digest into the VM reference
-DT. pvmfw validates that if a matching property is present in the VM's device tree,
-its value exactly matches the reference.
+**受保护虚拟机：**
+包含在 pvmfw（受保护虚拟机固件）配置数据中的虚拟机参考设备树（VM reference DT）用于额外验证。引导加载程序将供应商哈希树摘要追加到虚拟机参考 DT。pvmfw 会验证：如果虚拟机设备树中存在匹配的属性，其值必须与参考值完全一致。
 
-From the Microdroid README:
+来自 Microdroid README：
 
-> For pVM, VM reference DT included in pvmfw config data is additionally used
-> for validating vendor hashtree digest. Bootloader should append vendor hashtree
-> digest into VM reference DT based on fstab.microdroid.
+> 对于受保护虚拟机（pVM），包含在 pvmfw 配置数据中的虚拟机参考 DT 还用于验证供应商哈希树摘要。引导加载程序应基于 fstab.microdroid 将供应商哈希树摘要追加到虚拟机参考 DT。
 
-### 56.4.7 VM Payload API
+### 56.4.7 虚拟机工作负载 API
 
-The VM Payload API provides the interface for code running inside a Microdroid VM.
-It is a C API defined in `packages/modules/Virtualization/libs/libvm_payload/`:
+VM Payload API 提供了在 Microdroid 虚拟机内运行的代码的接口。它是一个 C API，定义在 `packages/modules/Virtualization/libs/libvm_payload/`：
 
 ```c
 // Entry point for VM payload code
@@ -1025,14 +901,14 @@ extern "C" int AVmPayload_main() {
 }
 ```
 
-Available APIs include:
+可用的 API 包括：
 
-- `AVmPayload_requestAttestation()` -- Request remote attestation
-- `AVmPayload_runVsockRpcServer()` -- Host a binder server over vsock
-- Secret derivation and sealing functions
-- NDK subset: libc, logging, NdkBinder
+- `AVmPayload_requestAttestation()` —— 请求远程证明（remote attestation）
+- `AVmPayload_runVsockRpcServer()` —— 通过 vsock 托管 binder 服务器
+- 密钥派生与密封函数
+- NDK 子集：libc、logging、NdkBinder
 
-Building a VM payload requires two build modules:
+构建一个虚拟机工作负载需要两个构建模块：
 
 ```blueprint
 // The payload shared library
@@ -1052,28 +928,26 @@ android_app {
 }
 ```
 
-### 56.4.8 Platform Prerequisites
+### 56.4.8 平台前提条件
 
-Microdroid requires:
+Microdroid 需要满足以下条件：
 
-1. **64-bit target** -- Either x86_64 or arm64. 32-bit is not supported.
-2. **com.android.virt APEX** -- Must be pre-installed on the device.
-3. **KVM support** -- `/dev/kvm` must exist.
-4. **For protected VMs** -- pKVM hypervisor must be active.
+1. **64 位目标** —— x86_64 或 arm64。不支持 32 位。
+2. **com.android.virt APEX** —— 必须预装到设备上。
+3. **KVM 支持** —— `/dev/kvm` 必须存在。
+4. **对于受保护虚拟机** —— pKVM 管理程序（hypervisor）必须处于激活状态。
 
-The APEX can be added to a product by including in the product makefile:
+可以通过在产品构建文件中添加以下内容将 APEX 添加到产品中：
 
 ```makefile
 $(call inherit-product, packages/modules/Virtualization/build/apex/product_packages.mk)
 ```
 
-### 56.4.9 Encrypted Storage
+### 56.4.9 加密存储
 
-Microdroid supports encrypted persistent storage for VMs that need to preserve
-data across reboots. The encrypted store is backed by a file on the host and
-mounted at `/mnt/encryptedstore` inside the VM.
+Microdroid 支持为需要在重启后保留数据的虚拟机提供加密持久存储。加密存储由宿主机上的一个文件支持，并挂载在 VM 内的 `/mnt/encryptedstore`。
 
-From the init.rc:
+来自 init.rc：
 
 ```
 on property:microdroid_manager.encrypted_store.status=mounted
@@ -1085,39 +959,27 @@ on property:microdroid_manager.encrypted_store.status=mounted
     setprop microdroid_manager.encrypted_store.status ready
 ```
 
-The encryption keys are derived from the VM's DICE chain, ensuring that only the
-same VM instance (with the same code and configuration) can decrypt the data.
+加密密钥从虚拟机的设备身份组合引擎（DICE）链派生，确保只有同一虚拟机实例（具有相同的代码和配置）才能解密数据。
+## 56.5 pVM 固件（pVM Firmware）
 
----
+### 56.5.1 目的与威胁模型（Purpose and Threat Model）
 
-## 56.5 pVM Firmware
+pVM 固件（pvmfw）是在受保护虚拟机（protected VM）内部执行的第一个代码。它作为 VM 的信任根（root of trust），在允许任何客户代码运行之前验证客户环境。
 
-### 56.5.1 Purpose and Threat Model
+来自 `packages/modules/Virtualization/guest/pvmfw/README.md`：
 
-The pVM firmware (pvmfw) is the first code that executes inside a protected VM.
-It serves as the root of trust for the VM, validating the guest environment before
-allowing any guest code to run.
+> 由于 pVM 由运行在不可信宿主机（host）上的 VMM 管理，因此其配置的虚拟机也不可信。此外，即使上述隔离允许 pVM 保护其秘密免于宿主机访问，在启动过程中配置这些秘密也无济于事。具体而言，威胁模型禁止宿主机拥有对这些秘密的任何访问权限，从而阻止 VMM 将这些秘密传递给 pVM。
 
-From `packages/modules/Virtualization/guest/pvmfw/README.md`:
+威胁模型假设：
 
-> As pVMs are managed by a VMM running on the untrusted host, the virtual machine
-> it configures can't be trusted either. Furthermore, even though the isolation
-> mentioned above allows pVMs to protect their secrets from the host, it does not
-> help with provisioning them during boot. In particular, the threat model would
-> prohibit the host from ever having access to those secrets, preventing the VMM
-> from passing them to the pVM.
+- 宿主机操作系统可能完全被攻陷
+- VMM（crosvm）可能是恶意的
+- 虚拟机监视器（pKVM）和 pvmfw 本身是可信任的
+- 设备硬件（包括直到 pvmfw 加载的固件）是可信任的
 
-The threat model assumes:
+### 56.5.2 源码架构（Source Architecture）
 
-- The host OS may be fully compromised
-- The VMM (crosvm) may be malicious
-- The hypervisor (pKVM) and pvmfw itself are trusted
-- Device hardware (including firmware up to pvmfw loading) is trusted
-
-### 56.5.2 Source Architecture
-
-The pvmfw source code is at `packages/modules/Virtualization/guest/pvmfw/src/` and
-is a `no_std` Rust binary:
+pvmfw 源码位于 `packages/modules/Virtualization/guest/pvmfw/src/`，是一个 `no_std` Rust 二进制文件：
 
 ```rust
 // packages/modules/Virtualization/guest/pvmfw/src/main.rs
@@ -1139,14 +1001,11 @@ mod memory;
 mod rollback;
 ```
 
-The `no_std` constraint means pvmfw operates without a standard library -- it has
-no heap allocator by default (it uses a configured one), no filesystem, and no
-operating system services. This minimizes the trusted computing base.
+`no_std` 约束意味着 pvmfw 在没有标准库的情况下运行——默认情况下它没有堆分配器（使用配置的分配器）、没有文件系统，也没有操作系统服务。这最小化了可信计算基（trusted computing base）。
 
-### 56.5.3 Entry Point and Boot Flow
+### 56.5.3 入口点与启动流程（Entry Point and Boot Flow）
 
-The entry point in `packages/modules/Virtualization/guest/pvmfw/src/entry.rs` defines
-the boot arguments and initialization sequence:
+位于 `packages/modules/Virtualization/guest/pvmfw/src/entry.rs` 的入口点定义了启动参数和初始化序列：
 
 ```rust
 pub struct BootArgs {
@@ -1161,7 +1020,7 @@ pub struct BootArgs {
 }
 ```
 
-Platform-specific argument parsing handles the differences between AArch64 and x86_64:
+平台特定的参数解析处理了 AArch64 和 x86_64 之间的差异：
 
 ```rust
 pub fn from_vmbase_args(argv: &[usize]) -> Self {
@@ -1185,10 +1044,9 @@ pub fn from_vmbase_args(argv: &[usize]) -> Self {
 }
 ```
 
-### 56.5.4 Main Verification Flow
+### 56.5.4 主验证流程（Main Verification Flow）
 
-The main function in `packages/modules/Virtualization/guest/pvmfw/src/main.rs`
-orchestrates the complete verification process:
+位于 `packages/modules/Virtualization/guest/pvmfw/src/main.rs` 的 `main` 函数编排了整个验证过程：
 
 ```mermaid
 graph TB
@@ -1205,7 +1063,7 @@ graph TB
     UNSHARE --> JUMP["Jump to guest kernel"]
 ```
 
-The core `main` function signature from the source:
+源码中核心的 `main` 函数签名：
 
 ```rust
 fn main<'a>(
@@ -1223,10 +1081,9 @@ fn main<'a>(
 }
 ```
 
-### 56.5.5 Verified Boot
+### 56.5.5 验证启动（Verified Boot）
 
-pvmfw uses Android Verified Boot (AVB) to verify the guest kernel and optional
-ramdisk. The verification uses an embedded public key:
+pvmfw 使用 Android 验证启动（Android Verified Boot，AVB）来验证客户内核和可选的 ramdisk。验证使用了一个嵌入的公钥：
 
 ```rust
 /// Trusted public key, used during verification of the signed kernel & ramdisk.
@@ -1235,7 +1092,7 @@ const PUBLIC_KEY: &[u8] = include_bytes!(
 );
 ```
 
-The verified boot process:
+验证启动流程：
 
 ```rust
 fn perform_verified_boot<'a>(
@@ -1253,10 +1110,9 @@ fn perform_verified_boot<'a>(
 }
 ```
 
-### 56.5.6 DICE Derivation
+### 56.5.6 DICE 派生（DICE Derivation）
 
-After verification, pvmfw derives the next-stage DICE secrets. The DICE module at
-`packages/modules/Virtualization/guest/pvmfw/src/dice/mod.rs` handles this:
+验证完成后，pvmfw 派生出下一阶段的 DICE 秘密。位于 `packages/modules/Virtualization/guest/pvmfw/src/dice/mod.rs` 的 DICE 模块处理此过程：
 
 ```rust
 // DICE Configuration Descriptor keys
@@ -1266,13 +1122,13 @@ const RKP_VM_MARKER_KEY: i64 = -70006;
 const INSTANCE_HASH_KEY: i64 = -71003;
 ```
 
-The derivation process:
+派生过程：
 
-1. Parse the incoming DICE handover (CDIs + certificate chain)
-2. Compute partial DICE inputs from verified boot data
-3. Incorporate the instance hash (for per-VM differentiation)
-4. Perform rollback protection
-5. Derive the next-stage CDIs and certificate
+1. 解析传入的 DICE 移交数据（CDI + 证书链）
+2. 从验证启动数据计算部分 DICE 输入
+3. 合并实例哈希（instance hash）（用于按 VM 区分）
+4. 执行回滚保护（rollback protection）
+5. 派生出下一阶段的 CDI 和证书
 
 ```rust
 fn perform_dice_derivation(
@@ -1299,8 +1155,7 @@ fn perform_dice_derivation(
 }
 ```
 
-The instance-specific salt ensures that different VM instances with identical payloads
-receive different secrets:
+实例特定的盐（instance-specific salt）确保具有相同负载的不同 VM 实例获得不同的秘密：
 
 ```rust
 fn salt_from_instance_id(fdt: &Fdt) -> Result<Option<Hidden>, RebootReason> {
@@ -1318,10 +1173,9 @@ fn salt_from_instance_id(fdt: &Fdt) -> Result<Option<Hidden>, RebootReason> {
 }
 ```
 
-### 56.5.7 Reboot Reasons
+### 56.5.7 重启原因（Reboot Reasons）
 
-pvmfw defines specific reboot reasons that help diagnose boot failures. From
-`packages/modules/Virtualization/guest/pvmfw/src/entry.rs`:
+pvmfw 定义了特定的重启原因，用于诊断启动失败。来自 `packages/modules/Virtualization/guest/pvmfw/src/entry.rs`：
 
 ```rust
 pub enum RebootReason {
@@ -1336,7 +1190,7 @@ pub enum RebootReason {
 }
 ```
 
-Each reason is written to a dedicated console before reboot:
+每个原因在重启前写入专用控制台：
 
 ```rust
 const REBOOT_REASON_CONSOLE: usize = 1;
@@ -1345,11 +1199,9 @@ console_writeln!(REBOOT_REASON_CONSOLE, "{}", reboot_reason.as_avf_reboot_string
 reboot()
 ```
 
-### 56.5.8 Configuration Data Format
+### 56.5.8 配置数据格式（Configuration Data Format）
 
-pvmfw receives configuration data appended to its binary by the bootloader.
-The configuration uses a versioned header format from
-`packages/modules/Virtualization/guest/pvmfw/src/config/mod.rs`:
+pvmfw 接收由引导加载程序附加到其二进制文件末尾的配置数据。配置使用来自 `packages/modules/Virtualization/guest/pvmfw/src/config/mod.rs` 的带版本号头部格式：
 
 ```rust
 #[repr(C, packed)]
@@ -1366,7 +1218,7 @@ struct Header {
 }
 ```
 
-The configuration data memory layout:
+配置数据内存布局：
 
 ```
 +===============================+
@@ -1392,61 +1244,58 @@ The configuration data memory layout:
 +===============================+ <-- TAIL
 ```
 
-### 56.5.9 Configuration Versions
+### 56.5.9 配置版本（Configuration Versions）
 
-The configuration format has evolved across five versions:
+配置格式经历了五个版本的演进：
 
-**Version 1.0:**
+**版本 1.0：**
 
-- Entry 0: DICE chain handover (mandatory)
-- Entry 1: Debug policy DTBO (optional)
+- 条目 0：DICE 链移交（DICE chain handover）（必需）
+- 条目 1：调试策略 DTBO（Debug policy DTBO）（可选）
 
-**Version 1.1:**
+**版本 1.1：**
 
-- Entry 2: VM Device Assignment DTBO (optional, for device passthrough)
+- 条目 2：VM 设备分配 DTBO（VM Device Assignment DTBO）（可选，用于设备直通）
 
-**Version 1.2:**
+**版本 1.2：**
 
-- Entry 3: VM reference DT (optional, for secure property passing)
+- 条目 3：VM 引用设备树（VM reference DT）（可选，用于安全属性传递）
 
-**Version 1.3:**
+**版本 1.3：**
 
-- Entry 4: Reserved memory (optional, for confidential data to specific guests)
+- 条目 4：预留内存（Reserved memory）（可选，用于向特定客户传递机密数据）
 
-**Version 1.4:**
+**版本 1.4：**
 
-- Entry 5: Extra rollback info (`ExtraRollback`, optional)
+- 条目 5：额外回滚信息（Extra rollback info，`ExtraRollback`）（可选）
 
-The `Entry` enum also defines a `TrustedKeys` entry (entry 6) that is not yet
-wired to a config version in `entry_count()`. Each blob is referred to by offset
-and size in the entry array. Missing optional entries are denoted by zero size.
+`Entry` 枚举还定义了一个 `TrustedKeys` 条目（条目 6），但当前未在 `entry_count()` 中连接到任何配置版本。每个 blob 通过条目数组中的偏移量和大小来引用。缺失的可选条目其大小为零。
 
-### 56.5.10 VBMeta Properties
+### 56.5.10 VBMeta 属性（VBMeta Properties）
 
-AVF defines special AVB VBMeta descriptor properties that pvmfw recognizes:
+AVF 定义了 pvmfw 识别的特殊 AVB VBMeta 描述符属性：
 
-- **`com.android.virt.cap`** -- Capabilities list (pipe-separated):
-  - `remote_attest` -- Hard-coded rollback protection index
-  - `secretkeeper_protection` -- Defers rollback protection to guest
-  - `supports_uefi_boot` -- Boots VM as EFI payload (experimental)
-  - `trusty_security_vm` -- Skips rollback protection
-- **`com.android.virt.page_size`** -- Guest page size in KiB (default: 4)
-- **`com.android.virt.name`** -- VM name, used in DICE certificate:
-  - `"rkp_vm"` -- Reserved for Remote Key Provisioning VM
-  - `"desktop-trusty"` -- Reserved for Trusty desktop TEE VM
+- **`com.android.virt.cap`**——能力列表（以管道符 `|` 分隔）：
+  - `remote_attest`——硬编码的回滚保护索引
+  - `secretkeeper_protection`——将回滚保护推迟给客户
+  - `supports_uefi_boot`——以 EFI 负载（EFI payload）形式启动 VM（实验性）
+  - `trusty_security_vm`——跳过回滚保护
+- **`com.android.virt.page_size`**——客户页面大小，单位为 KiB（默认：4）
+- **`com.android.virt.name`**——VM 名称，用于 DICE 证书：
+  - `"rkp_vm"`——保留给远程密钥配置 VM（Remote Key Provisioning VM）
+  - `"desktop-trusty"`——保留给 Trusty 桌面 TEE VM
 
-### 56.5.11 Handover to Guest Kernel
+### 56.5.11 移交给客户内核（Handover to Guest Kernel）
 
-After all verification and derivation is complete, pvmfw prepares the guest
-environment and jumps to the kernel:
+所有验证和派生完成后，pvmfw 准备客户环境并跳转到内核：
 
-1. Unshare all non-essential memory from the host
-2. Unshare all MMIO regions except UART (if debuggable)
-3. Flush preserved memory (DICE handover, reserved memory)
-4. Compute the kernel entry point
-5. Jump to the payload
+1. 取消所有非必要内存与宿主机共享
+2. 取消所有 MMIO 区域与宿主机共享，UART 区域除外（如果可调试）
+3. 刷新保留内存（DICE 移交数据、预留内存）
+4. 计算内核入口点
+5. 跳转到负载
 
-The DICE chain is passed to the guest via a device tree reserved-memory node:
+DICE 链通过设备树预留内存节点传递给客户：
 
 ```
 / {
@@ -1460,22 +1309,20 @@ The DICE chain is passed to the guest via a device tree reserved-memory node:
 };
 ```
 
-### 56.5.12 Memory Layout
+### 56.5.12 内存布局（Memory Layout）
 
-pvmfw operates within a fixed memory layout defined by the crosvm protected VM
-configuration:
+pvmfw 在一个由 crosvm 受保护 VM 配置定义的固定内存布局中运行：
 
-| Address | Size | Purpose |
+| 地址 | 大小 | 用途 |
 |---|---|---|
-| `0x7fc0_0000` | Variable | pvmfw binary + config data |
-| `0x7fe0_0000` | 2 MiB | Scratch memory |
-| `0x3f8` | MMIO | 16550 UART for logging |
-| PCI bus | MMIO | virtio devices |
+| `0x7fc0_0000` | 可变 | pvmfw 二进制文件 + 配置数据 |
+| `0x7fe0_0000` | 2 MiB | 临时内存 |
+| `0x3f8` | MMIO | 用于日志的 16550 UART |
+| PCI 总线 | MMIO | virtio 设备 |
 
-### 56.5.13 Development Workflow
+### 56.5.13 开发工作流程（Development Workflow）
 
-For rapid iteration, pvmfw can be built and pushed without reflashing the
-device partition:
+为了快速迭代，可以在不重新烧写设备分区的情况下构建和推送 pvmfw：
 
 ```shell
 m pvmfw-tool pvmfw_bin
@@ -1494,20 +1341,18 @@ adb shell setprop hypervisor.pvmfw.path /data/local/tmp/pvmfw
 adb shell /apex/com.android.virt/bin/vm run-microdroid --protected
 ```
 
-To run without pvmfw entirely (for debugging early boot issues):
+要完全绕过 pvmfw 运行（用于调试早期启动问题）：
 
 ```shell
 adb shell 'setprop hypervisor.pvmfw.path "none"'
 ```
 
 ---
+## 56.6 虚拟机服务架构
 
-## 56.6 VM Service Architecture
+### 56.6.1 服务概述
 
-### 56.6.1 Service Overview
-
-The AVF userspace service architecture consists of several cooperating components
-that manage VM lifecycle, security, and communication:
+AVF 用户空间服务架构由多个协同组件构成，负责管理虚拟机生命周期、安全性及通信：
 
 ```mermaid
 graph TB
@@ -1546,8 +1391,7 @@ graph TB
 
 ### 56.6.2 VirtualizationService
 
-The `VirtualizationService` is the central daemon that manages global VM resources.
-From `packages/modules/Virtualization/android/virtualizationservice/src/main.rs`:
+`VirtualizationService` 是管理全局虚拟机资源的核心守护进程。来自 `packages/modules/Virtualization/android/virtualizationservice/src/main.rs`：
 
 ```rust
 fn try_main() -> Result<()> {
@@ -1580,17 +1424,15 @@ fn try_main() -> Result<()> {
 }
 ```
 
-The service registers up to three Binder interfaces:
+该服务最多注册三个 Binder 接口：
 
-1. **`android.system.virtualizationservice`** -- The internal API for VM management
-2. **`android.hardware.security.keymint.IRemotelyProvisionedComponent/avf`** --
-   Remote key provisioning (if declared)
+1. **`android.system.virtualizationservice`** —— 虚拟机管理的内部 API
+2. **`android.hardware.security.keymint.IRemotelyProvisionedComponent/avf`** —— 远程密钥预置（若已声明）
+3. **`android.system.virtualizationmaintenance`** —— 虚拟机维护操作
 
-3. **`android.system.virtualizationmaintenance`** -- VM maintenance operations
+### 56.6.3 全局状态管理
 
-### 56.6.3 Global State Management
-
-The `VirtualizationServiceInternal` singleton manages globally-unique resources:
+`VirtualizationServiceInternal` 单例管理全局唯一资源：
 
 ```rust
 pub struct VirtualizationServiceInternal {
@@ -1600,25 +1442,22 @@ pub struct VirtualizationServiceInternal {
 }
 ```
 
-Key managed resources include:
+关键管理资源包括：
 
-- **CID allocation** -- Each VM receives a unique vsock CID in the range 2048-65535:
+- **CID 分配** —— 每个虚拟机获得一个唯一的 vsock CID，范围为 2048-65535：
 
 ```rust
 const GUEST_CID_MIN: Cid = 2048;
 const GUEST_CID_MAX: Cid = 65535;
 ```
 
-- **Temporary directories** -- Per-VM working directories under
-  `/data/misc/virtualizationservice/`
+- **临时目录** —— 每个虚拟机的工作目录位于 `/data/misc/virtualizationservice/` 下
+- **Tombstone 接收器** —— 收集虚拟机的崩溃转储
+- **显示服务** —— 可选显示转发
 
-- **Tombstone receiver** -- Collects crash dumps from VMs
-- **Display service** -- Optional display forwarding
+### 56.6.4 AIDL 接口
 
-### 56.6.4 AIDL Interface
-
-The VirtualizationService exposes a rich AIDL interface. The key types from
-`packages/modules/Virtualization/android/virtmgr/src/aidl.rs`:
+VirtualizationService 暴露了丰富的 AIDL 接口。来自 `packages/modules/Virtualization/android/virtmgr/src/aidl.rs` 中的关键类型：
 
 ```rust
 // VM configuration types
@@ -1638,9 +1477,9 @@ pub use IAuthGraphKeyExchange::IAuthGraphKeyExchange;
 pub use Certificate::Certificate;
 ```
 
-### 56.6.5 VM Lifecycle
+### 56.6.5 虚拟机生命周期
 
-A VM goes through a well-defined lifecycle managed by the service:
+虚拟机经历由服务管理的明确定义的生命周期：
 
 ```mermaid
 stateDiagram-v2
@@ -1656,7 +1495,7 @@ stateDiagram-v2
     DEAD --> [*]
 ```
 
-VM states from the AIDL definition:
+来自 AIDL 定义的虚拟机状态：
 
 ```rust
 fn state_to_str(vm_state: VirtualMachineState) -> &'static str {
@@ -1672,9 +1511,9 @@ fn state_to_str(vm_state: VirtualMachineState) -> &'static str {
 }
 ```
 
-### 56.6.6 VM Creation Flow
+### 56.6.6 虚拟机创建流程
 
-The complete flow of creating and starting a VM:
+创建并启动虚拟机的完整流程：
 
 ```mermaid
 sequenceDiagram
@@ -1717,10 +1556,9 @@ sequenceDiagram
     VM-->>App: onDied()
 ```
 
-### 56.6.7 The vm CLI Tool
+### 56.6.7 vm CLI 工具
 
-The `vm` command-line tool at `packages/modules/Virtualization/android/vm/src/main.rs`
-provides shell access to VM operations:
+位于 `packages/modules/Virtualization/android/vm/src/main.rs` 的 `vm` 命令行工具提供对虚拟机操作的 Shell 访问：
 
 ```rust
 #[derive(Parser)]
@@ -1746,7 +1584,7 @@ enum Opt {
 }
 ```
 
-Common operations:
+常见操作：
 
 ```shell
 # Run Microdroid with default configuration
@@ -1766,11 +1604,11 @@ adb shell /apex/com.android.virt/bin/vm list
 adb shell /apex/com.android.virt/bin/vm info
 ```
 
-### 56.6.8 VM Configuration Types
+### 56.6.8 虚拟机配置类型
 
-Two configuration types are supported:
+支持两种配置类型：
 
-**AppConfig** -- For running payloads from an APK:
+**AppConfig** —— 用于运行 APK 中的负载：
 
 ```rust
 VirtualMachineConfig::AppConfig(VirtualMachineAppConfig {
@@ -1793,7 +1631,7 @@ VirtualMachineConfig::AppConfig(VirtualMachineAppConfig {
 })
 ```
 
-**RawConfig** -- For running custom VM configurations from a JSON file:
+**RawConfig** —— 用于通过 JSON 文件运行自定义虚拟机配置：
 
 ```rust
 let config_file = File::open(&config_path)?;
@@ -1801,10 +1639,9 @@ let vm_config = VmConfig::load(&config_file)?.to_parcelable()?;
 VirtualMachineConfig::RawConfig(vm_config)
 ```
 
-### 56.6.9 composd: Trusted Compilation Service
+### 56.6.9 composd：可信编译服务
 
-The `composd` service orchestrates trusted compilation of ART artifacts inside
-a VM. From `packages/modules/Virtualization/android/composd/src/composd_main.rs`:
+`composd` 服务负责编排虚拟机内 ART 工件的可信编译。来自 `packages/modules/Virtualization/android/composd/src/composd_main.rs`：
 
 ```rust
 fn try_main() -> Result<()> {
@@ -1822,7 +1659,7 @@ fn try_main() -> Result<()> {
 }
 ```
 
-The composd architecture:
+composd 架构：
 
 ```mermaid
 graph LR
@@ -1845,14 +1682,11 @@ graph LR
     COMPOS --> DEX2OAT
 ```
 
-composd uses the VM to run dex2oat compilation in a trusted environment, ensuring
-that the compiled artifacts have not been tampered with. The output is signed with
-a key derived from the VM's DICE chain.
+composd 利用虚拟机在可信环境中运行 dex2oat 编译，确保编译后的工件未被篡改。输出使用从虚拟机 DICE 链派生的密钥进行签名。
 
-### 56.6.10 Shutdown Protocol
+### 56.6.10 关机协议
 
-VM shutdown follows a graceful protocol as defined in
-`packages/modules/Virtualization/docs/shutdown.md`:
+虚拟机关机遵循 `packages/modules/Virtualization/docs/shutdown.md` 中定义的优雅协议：
 
 ```mermaid
 sequenceDiagram
@@ -1885,27 +1719,24 @@ sequenceDiagram
     VS->>VS: SIGKILL to crosvm process
 ```
 
-The graceful shutdown timeout hierarchy:
+优雅关机超时层级：
 
-1. **Payload** receives SIGTERM and should clean up promptly
-2. **init** waits 2 seconds (`ro.build.shutdown_timeout`) before SIGKILL
-3. **VirtualizationService** waits 5 seconds after calling the guest agent,
-   then kills the crosvm process directly
+1. **负载** 收到 SIGTERM，应尽快清理
+2. **init** 等待 2 秒（`ro.build.shutdown_timeout`）后发送 SIGKILL
+3. **VirtualizationService** 调用客户代理后等待 5 秒，然后直接杀死 crosvm 进程
 
 ### 56.6.11 Service VM
 
-The Service VM is a special-purpose VM used for Remote Key Provisioning. From
-`packages/modules/Virtualization/guest/service_vm/README.md`:
+Service VM 是一种用于远程密钥预置的专用虚拟机。来自 `packages/modules/Virtualization/guest/service_vm/README.md`：
 
-> The Service VM is a lightweight, bare-metal virtual machine specifically designed
-> to run various services for other virtual machines.
+> Service VM 是一种轻量级裸机虚拟机，专门设计用于为其他虚拟机运行各种服务。
 
-Key characteristics:
+关键特性：
 
-- Only one instance runs at a time
-- Instance ID remains constant across updates
-- Shares common code with pvmfw via `libvmbase`
-- Processes CBOR-encoded requests over virtio-vsock
+- 同一时间只运行一个实例
+- 实例 ID 在更新后保持不变
+- 通过 `libvmbase` 与 pvmfw 共享公共代码
+- 通过 virtio-vsock 处理 CBOR 编码的请求
 
 ```mermaid
 graph TB
@@ -1931,17 +1762,14 @@ graph TB
     VS -->|"certificate"| CLIENT
 ```
 
-### 56.6.12 Instance ID and CID Management
+### 56.6.12 实例 ID 与 CID 管理
 
-Each VM receives two identifiers:
+每个虚拟机获得两个标识符：
 
-- **Instance ID** -- A 64-byte random identifier that persists across VM reboots.
-  It is stored in a file and incorporated into DICE derivation for consistent secrets.
+- **实例 ID** —— 一个 64 字节的随机标识符，在虚拟机重启后保持不变。它存储于文件中，并入 DICE 推导以保持秘密的一致性。
+- **CID** —— 一个 32 位的 vsock 上下文 ID，从 2048-65535 范围内分配。用于主机与客户机之间的通信。
 
-- **CID** -- A 32-bit vsock Context ID allocated from the range 2048-65535.
-  Used for host-guest communication.
-
-Instance ID allocation from `packages/modules/Virtualization/android/vm/src/run.rs`:
+来自 `packages/modules/Virtualization/android/vm/src/run.rs` 的实例 ID 分配：
 
 ```rust
 let instance_id = {
@@ -1961,27 +1789,20 @@ let instance_id = {
 };
 ```
 
-### 56.6.13 Tombstone Collection
+### 56.6.13 Tombstone 收集
 
-VirtualizationService runs a tombstone receiver that listens for crash dumps
-from VMs over vsock. The receiver port is defined by the AIDL interface:
+VirtualizationService 运行一个 tombstone 接收器，监听虚拟机通过 vsock 发送的崩溃转储。接收器端口由 AIDL 接口定义：
 
 ```rust
 use virtualmachineservice::IVirtualMachineService::VM_TOMBSTONES_SERVICE_PORT;
 ```
 
-When a VM crashes, the tombstoned client in the guest sends the crash dump to
-the host, where it is stored using the standard Android tombstone infrastructure.
-
----
-
-## 56.7 Hardware Capabilities
+虚拟机崩溃时，客户机内的 tombstoned 客户端将崩溃转储发送到主机，主机使用标准 Android tombstone 基础设施进行存储。
+## 56.7 硬件能力（Hardware Capabilities）
 
 ### 56.7.1 IVmCapabilitiesService HAL
 
-The `IVmCapabilitiesService` HAL enables vendor-specific capabilities to be
-granted to VMs. It is defined at
-`hardware/interfaces/virtualization/capabilities_service/aidl/android/hardware/virtualization/capabilities/IVmCapabilitiesService.aidl`:
+`IVmCapabilitiesService` HAL 使得厂商特定的能力（vendor-specific capabilities）可以被授予给虚拟机（VMs）。它定义在 `hardware/interfaces/virtualization/capabilities_service/aidl/android/hardware/virtualization/capabilities/IVmCapabilitiesService.aidl`：
 
 ```java
 @VintfStability
@@ -1996,14 +1817,13 @@ interface IVmCapabilitiesService {
 }
 ```
 
-As described in `hardware/interfaces/virtualization/capabilities_service/README.md`:
+如 `hardware/interfaces/virtualization/capabilities_service/README.md` 所述：
 
-> The IVmCapabilitiesService HAL is used in a flow to grant a pVM a capability to
-> issue vendor-specific SMCs.
+> IVmCapabilitiesService HAL 用于向受保护虚拟机（pVM）授予发出厂商特定 SMC（安全监控器调用，SMC）的能力。
 
-### 56.7.2 Implementation Structure
+### 56.7.2 实现结构（Implementation Structure）
 
-The HAL has three implementations:
+该 HAL 有三种实现：
 
 ```
 hardware/interfaces/virtualization/capabilities_service/
@@ -2013,8 +1833,7 @@ hardware/interfaces/virtualization/capabilities_service/
     vts/         # VTS (Vendor Test Suite) tests
 ```
 
-**Default implementation** at
-`hardware/interfaces/virtualization/capabilities_service/default/src/aidl.rs`:
+**默认实现（Default implementation）** 位于 `hardware/interfaces/virtualization/capabilities_service/default/src/aidl.rs`：
 
 ```rust
 pub struct VmCapabilitiesService {}
@@ -2032,8 +1851,7 @@ impl IVmCapabilitiesService for VmCapabilitiesService {
 }
 ```
 
-**No-op implementation** at
-`hardware/interfaces/virtualization/capabilities_service/noop/src/aidl.rs`:
+**空操作实现（No-op implementation）** 位于 `hardware/interfaces/virtualization/capabilities_service/noop/src/aidl.rs`：
 
 ```rust
 pub struct NoOpVmCapabilitiesService {}
@@ -2050,10 +1868,9 @@ impl IVmCapabilitiesService for NoOpVmCapabilitiesService {
 }
 ```
 
-### 56.7.3 Service Registration
+### 56.7.3 服务注册（Service Registration）
 
-The default service registers as a lazy Binder service from
-`hardware/interfaces/virtualization/capabilities_service/default/src/main.rs`:
+默认服务从 `hardware/interfaces/virtualization/capabilities_service/default/src/main.rs` 注册为惰性 Binder 服务：
 
 ```rust
 const SERVICE_NAME: &str =
@@ -2079,10 +1896,9 @@ fn try_main() -> Result<()> {
 }
 ```
 
-### 56.7.4 TEE Service Access Flow
+### 56.7.4 TEE 服务访问流程（TEE Service Access Flow）
 
-The capability grant flow allows VMs to issue vendor-specific SMC (Secure
-Monitor Call) instructions to communicate with trusted execution environments:
+能力授予流程允许虚拟机发出厂商特定的 SMC（安全监控器调用）指令，以与可信执行环境（Trusted Execution Environment，TEE）通信：
 
 ```mermaid
 sequenceDiagram
@@ -2110,31 +1926,28 @@ sequenceDiagram
     end
 ```
 
-### 56.7.5 Device Assignment
+### 56.7.5 设备分配（Device Assignment）
 
-AVF supports hardware device assignment using VFIO-platform. This allows a VM
-to have direct access to physical hardware devices without host intervention.
+AVF 支持使用 VFIO 平台（VFIO-platform）进行硬件设备分配。这使得虚拟机可以在没有宿主机干预的情况下直接访问物理硬件设备。
 
-From `packages/modules/Virtualization/docs/device_assignment.md`:
+来自 `packages/modules/Virtualization/docs/device_assignment.md`：
 
-> Device assignment allows a VM to have direct access to HW without host/hyp
-> intervention. AVF uses `vfio-platform` for device assignment, and host kernel
-> support is required.
+> 设备分配允许虚拟机在没有宿主机/系统管理程序干预的情况下直接访问硬件。AVF 使用 `vfio-platform` 进行设备分配，且需要宿主机内核支持。
 
-The device assignment flow requires:
+设备分配流程需要：
 
-1. A VM DTBO describing assignable devices
-2. Physical device nodes with IOMMU references
-3. VFIO-platform kernel driver support
+1. 一个描述可分配设备的虚拟机 DTBO
+2. 具有 IOMMU 引用的物理设备节点
+3. VFIO 平台内核驱动支持
 
-The `vm` CLI supports device assignment through the `--devices` flag:
+`vm` CLI 通过 `--devices` 标志支持设备分配：
 
 ```shell
 adb shell /apex/com.android.virt/bin/vm run-microdroid \
     --devices /sys/bus/platform/devices/example-device
 ```
 
-Device presence is checked by the `vm info` command:
+设备存在性由 `vm info` 命令检查：
 
 ```rust
 if Path::new("/dev/vfio/vfio").exists() {
@@ -2145,10 +1958,9 @@ if Path::new("/sys/bus/platform/drivers/vfio-platform").exists() {
 }
 ```
 
-### 56.7.6 Hypervisor Properties
+### 56.7.6 管理程序属性（Hypervisor Properties）
 
-AVF queries hypervisor capabilities through system properties, managed by the
-`hypervisor_props` library:
+AVF 通过系统属性查询管理程序（hypervisor）能力，由 `hypervisor_props` 库管理：
 
 ```rust
 let non_protected_vm_supported = hypervisor_props::is_vm_supported()?;
@@ -2158,25 +1970,21 @@ if let Some(version) = hypervisor_props::version()? {
 }
 ```
 
-Key system properties:
+关键系统属性：
 
-- `ro.boot.hypervisor.vm.supported` -- Whether non-protected VMs are supported
-- `ro.boot.hypervisor.protected_vm.supported` -- Whether pVMs are supported
-- `ro.boot.hypervisor.version` -- Hypervisor version string
-- `hypervisor.pvmfw.path` -- Override path for pvmfw binary
+- `ro.boot.hypervisor.vm.supported` —— 是否支持非保护虚拟机
+- `ro.boot.hypervisor.protected_vm.supported` —— 是否支持 pVM
+- `ro.boot.hypervisor.version` —— 管理程序版本字符串
+- `hypervisor.pvmfw.path` —— pvmfw 二进制文件的覆盖路径
 
 ---
+## 56.8 回滚保护（Rollback Protection）
 
-## 56.8 Rollback Protection
+### 56.8.1 概述
 
-### 56.8.1 Overview
+回滚保护（Rollback Protection）可防止攻击者运行旧版本且存在漏洞的 VM 载荷，并访问已预置给新版本的机密信息。pvmfw 根据虚拟机类型和平台能力，实现了多种回滚保护策略。
 
-Rollback protection prevents an attacker from running an older, vulnerable version
-of a VM payload and accessing secrets that were provisioned to a newer version.
-pvmfw implements multiple rollback protection strategies, selected based on the
-VM type and platform capabilities.
-
-From `packages/modules/Virtualization/guest/pvmfw/src/rollback.rs`:
+来自 `packages/modules/Virtualization/guest/pvmfw/src/rollback.rs`：
 
 ```rust
 pub fn perform_rollback_protection(
@@ -2203,7 +2011,7 @@ pub fn perform_rollback_protection(
 }
 ```
 
-### 56.8.2 Rollback Protection Strategies
+### 56.8.2 回滚保护策略
 
 ```mermaid
 graph TB
@@ -2221,7 +2029,7 @@ graph TB
     NEW --> DONE
 ```
 
-**Fixed Rollback Protection** -- For well-known system VMs with specific identity:
+**固定回滚保护（Fixed Rollback Protection）** ——针对具有特定标识的已知系统虚拟机：
 
 ```rust
 enum FixedRollbackCriterion {
@@ -2234,7 +2042,7 @@ enum FixedRollbackCriterion {
 }
 ```
 
-The RKP VM uses rollback index + public key verification:
+RKP VM 使用回滚索引（rollback index）+ 公钥验证：
 
 ```rust
 match verified_boot_data.name.as_deref()? {
@@ -2250,8 +2058,7 @@ match verified_boot_data.name.as_deref()? {
 }
 ```
 
-**Deferred Rollback Protection** -- The guest handles its own rollback protection
-through Secretkeeper. pvmfw only validates that the rollback index is positive:
+**延迟回滚保护（Deferred Rollback Protection）** ——客户机通过 Secretkeeper 自行处理回滚保护。pvmfw 仅验证回滚索引为正数：
 
 ```rust
 fn perform_deferred_rollback_protection(
@@ -2267,9 +2074,7 @@ fn perform_deferred_rollback_protection(
 }
 ```
 
-**Legacy Rollback Protection** -- Uses the instance.img block device to store
-recorded DICE measurements. On subsequent boots, pvmfw compares current
-measurements against the recorded entry:
+**传统回滚保护（Legacy Rollback Protection）** ——使用 instance.img 块设备存储记录的 DICE 测量值。在后续启动时，pvmfw 将当前测量值与记录条目进行比较：
 
 ```rust
 fn ensure_dice_measurements_match_entry(
@@ -2289,14 +2094,11 @@ fn ensure_dice_measurements_match_entry(
 ```
 
 ---
+## 56.9 配置数据深度解析
 
-## 56.9 Configuration Data Deep Dive
+### 56.9.1 配置解析器实现
 
-### 56.9.1 Config Parser Implementation
-
-The pvmfw configuration parser at
-`packages/modules/Virtualization/guest/pvmfw/src/config/mod.rs` implements rigorous
-validation of the configuration data appended by the bootloader:
+位于 `packages/modules/Virtualization/guest/pvmfw/src/config/mod.rs` 的 pvmfw 配置解析器，对引导加载程序附加的配置数据进行严格验证：
 
 ```rust
 impl Header {
@@ -2309,17 +2111,17 @@ impl Header {
 }
 ```
 
-The parser validates:
+该解析器验证以下内容：
 
-1. Magic number (`0x666d7670` = "pvmf" in little-endian)
-2. Version compatibility
-3. Total size fits within the reserved region
-4. All entry offsets and sizes are within bounds
-5. Entries are in order (no overlapping)
+1. 魔术数字（`0x666d7670` = 小端序下的 "pvmf"）
+2. 版本兼容性
+3. 总大小是否适合预留区域
+4. 所有条目偏移量和大小是否在范围内
+5. 条目是否按顺序排列（无重叠）
 
-### 56.9.2 Entry Types
+### 56.9.2 条目类型
 
-The configuration entries are defined as an enum with a count sentinel:
+配置条目定义为一个带计数哨兵的枚举：
 
 ```rust
 #[derive(Clone, Copy, Debug)]
@@ -2335,7 +2137,7 @@ pub enum Entry {
 }
 ```
 
-The entries structure that main receives:
+main 接收的条目结构：
 
 ```rust
 #[derive(Default)]
@@ -2348,14 +2150,11 @@ pub struct Entries<'a> {
 }
 ```
 
-Note the careful ownership: mutable references are used for entries that contain
-secrets (DICE handover, reserved memory) so they can be zeroized after use.
-Read-only references are used for entries that only need inspection.
+请注意细致的所有权管理：对于包含机密信息（DICE 移交、预留内存）的条目使用可变引用，以便使用后归零。对于仅需检查的条目则使用只读引用。
 
-### 56.9.3 Version Negotiation
+### 56.9.3 版本协商
 
-The parser handles forward compatibility by treating unknown minor versions
-as the latest known version:
+解析器通过将未知次版本视为已知的最新版本，实现前向兼容：
 
 ```rust
 pub fn entry_count(&self) -> Result<usize> {
@@ -2376,13 +2175,11 @@ pub fn entry_count(&self) -> Result<usize> {
 }
 ```
 
-This means a config with an unknown 1.x minor version is parsed as the latest
-known version (currently 1.4), with any new entries beyond the known set
-silently ignored. Major version changes (2.x) would be rejected.
+这意味着，未知的 1.x 次版本配置会被解析为已知的最新版本（当前为 1.4），超出已知集合的新条目会被静默忽略。主版本变更（2.x）会被拒绝。
 
-### 56.9.4 Error Handling
+### 56.9.4 错误处理
 
-The config module defines precise error variants for each failure mode:
+配置模块为每种故障模式定义了精确的错误变体：
 
 ```rust
 pub enum Error {
@@ -2397,9 +2194,7 @@ pub enum Error {
 }
 ```
 
-Each error produces a clear diagnostic message. The `InvalidMagic` error has
-special handling -- it triggers the legacy DICE handover path for backward
-compatibility with Android T:
+每个错误都会生成清晰的诊断信息。`InvalidMagic` 错误具有特殊处理——它会触发旧的 DICE 移交路径，以实现与 Android T 的向后兼容：
 
 ```rust
 match config::Config::new(data) {
@@ -2416,16 +2211,13 @@ match config::Config::new(data) {
 ```
 
 ---
+## 56.10 pvmfw 中的设备树处理
 
-## 56.10 Device Tree Handling in pvmfw
+### 56.10.1 FDT 净化的处理
 
-### 56.10.1 FDT Sanitization
+VMM 提供的设备树是不可信的，必须在使用前进行净化处理。pvmfw 采用基于模板的方法，从已知良好的 FDT 模板开始，并选择性地从不可信的 FDT 中复制经过验证的属性。
 
-The device tree provided by the VMM is untrusted and must be sanitized before use.
-pvmfw uses a template-based approach, starting from a known-good FDT template and
-selectively copying validated properties from the untrusted FDT.
-
-From `packages/modules/Virtualization/guest/pvmfw/src/fdt.rs`:
+取自 `packages/modules/Virtualization/guest/pvmfw/src/fdt.rs`：
 
 ```rust
 // Architecture-specific FDT templates
@@ -2440,7 +2232,7 @@ const FDT_TEMPLATE: &Fdt = unsafe {
 };
 ```
 
-The FDT validation catches several error conditions:
+FDT 验证会捕获以下几种错误情况：
 
 ```rust
 pub enum FdtValidationError {
@@ -2453,19 +2245,19 @@ pub enum FdtValidationError {
 }
 ```
 
-### 56.10.2 Device Tree Modification for Next Stage
+### 56.10.2 面向下一阶段的设备树修改
 
-After sanitization, pvmfw modifies the FDT to pass information to the guest kernel:
+在净化处理之后，pvmfw 会修改 FDT，以将信息传递给 Guest 内核：
 
-1. **DICE chain** -- Added as a `/reserved-memory/dice` node with
+1. **DICE 链（DICE chain）** —— 添加为 `/reserved-memory/dice` 节点，其中包含
    `compatible = "google,open-dice"`
 
-2. **KASLR seed** -- Random seed for kernel address space layout randomization
-3. **Boot parameters** -- Debug level, instance status
-4. **Reserved memory** -- Confidential data regions
-5. **Device assignment info** -- If device passthrough is configured
+2. **KASLR 种子（KASLR seed）** —— 用于内核地址空间布局随机化的随机种子
+3. **启动参数（Boot parameters）** —— 调试级别、实例状态
+4. **保留内存（Reserved memory）** —— 机密数据区域
+5. **设备分配信息（Device assignment info）** —— 如果配置了设备透传
 
-The reserved-memory DICE node format:
+保留内存 DICE 节点格式：
 
 ```
 / {
@@ -2482,55 +2274,42 @@ The reserved-memory DICE node format:
 };
 ```
 
-### 56.10.3 Security Boundary at the FDT
+### 56.10.3 FDT 处的安全边界
 
-The FDT represents a critical security boundary. The VMM constructs the FDT to
-describe the virtual platform, but in the protected VM threat model, the VMM is
-untrusted. pvmfw must therefore:
+FDT 代表了一个关键的安全边界。VMM 构建 FDT 来描述虚拟平台，但在受保护虚拟机（protected VM）威胁模型中，VMM 是不可信的。因此，pvmfw 必须：
 
-- **Never trust** device addresses or sizes from the untrusted FDT without validation
-- **Never trust** the number of CPUs or memory layout without bounds checking
-- **Validate** that properties critical to security (like the DICE chain location)
-  are correctly formed
+- **绝不信任**：未经验证就信任来自不可信 FDT 的设备地址或大小
+- **绝不信任**：未经边界检查就信任 CPU 数量或内存布局
+- **验证**：对安全性至关重要的属性（如 DICE 链位置）格式是否正确
 
-- **Replace** the untrusted FDT with a sanitized version before handing off to the
-  guest kernel
+- **替换**：在将控制权移交给 Guest 内核之前，用净化后的版本替换不可信的 FDT
 
-This is why pvmfw starts from a template FDT rather than modifying the VMM-provided
-one in place -- it ensures the guest receives a device tree that only contains
-known-safe contents.
+这就是为什么 pvmfw 从模板 FDT 开始，而不是直接修改 VMM 提供的 FDT——它确保 Guest 接收到的设备树只包含已知安全的内容。
 
 ---
+## 56.11 vmbase：通用虚拟机基础库（Common VM Base Library）
 
-## 56.11 vmbase: Common VM Base Library
+### 56.11.1 用途
 
-### 56.11.1 Purpose
+位于 `packages/modules/Virtualization/libs/libvmbase/` 的 `vmbase` 库为在 crosvm 虚拟机中运行的裸机 Rust 二进制程序提供共享的低层级基础设施。pvmfw 和服务虚拟机均基于 vmbase 构建。
 
-The `vmbase` library at `packages/modules/Virtualization/libs/libvmbase/` provides
-shared low-level infrastructure for bare-metal Rust binaries running in crosvm VMs.
-Both pvmfw and the Service VM build upon vmbase.
+摘自 vmbase 的 README：
 
-From the vmbase README:
+> 此目录包含一个 Rust crate 和静态库，可用于编写 `no_std` Rust 二进制程序，以便在 crosvm（通过 VirtualizationService）下的 aarch64 虚拟机中运行，例如用作 pVM 固件、虚拟机引导加载程序或内核。
 
-> This directory contains a Rust crate and static library which can be used to write
-> `no_std` Rust binaries to run in an aarch64 VM under crosvm (via the
-> VirtualizationService), such as for pVM firmware, a VM bootloader or kernel.
+### 56.11.2 提供的基础设施
 
-### 56.11.2 Provided Infrastructure
+vmbase 提供：
 
-vmbase provides:
+- **入口点（Entry point）** —— 初始化具有恒等映射（identity mapping）的 MMU，启用缓存，准备镜像，并分配栈
+- **异常向量表（Exception vector）** —— 调用用户定义的异常处理程序
+- **UART 驱动** —— 通过 `println!` 在 MMIO 地址 `0x3f8` 处进行控制台日志输出
+- **电源管理** —— 通过 PSCI 调用实现 `shutdown()` 和 `reboot()`
+- **堆分配** —— 为 `no_std` 二进制程序提供可配置的堆
+- **页表操作** —— 内存管理单元设置
+- **PSCI 调用** —— 电源状态协调接口（Power State Coordination Interface）封装
 
-- **Entry point** -- Initializes the MMU with identity mapping, enables cache,
-  prepares the image, and allocates a stack
-
-- **Exception vector** -- Calls user-defined exception handlers
-- **UART driver** -- Console logging via `println!` at MMIO address `0x3f8`
-- **Power management** -- `shutdown()` and `reboot()` via PSCI calls
-- **Heap allocation** -- Configurable heap for `no_std` binaries
-- **Page table manipulation** -- Memory management unit setup
-- **PSCI calls** -- Power State Coordination Interface wrappers
-
-### 56.11.3 Source Organization
+### 56.11.3 源码组织
 
 ```
 packages/modules/Virtualization/libs/libvmbase/
@@ -2558,9 +2337,9 @@ packages/modules/Virtualization/libs/libvmbase/
     virtio.rs          # VirtIO abstractions
 ```
 
-### 56.11.4 Using vmbase for Custom Binaries
+### 56.11.4 使用 vmbase 构建自定义二进制程序
 
-A minimal vmbase binary requires:
+一个最小的 vmbase 二进制程序需要：
 
 ```rust
 #![no_main]
@@ -2577,8 +2356,7 @@ pub fn main(arg0: u64, arg1: u64, arg2: u64, arg3: u64) {
 }
 ```
 
-The build system uses a combination of `rust_ffi_static` and `cc_binary` rules
-with custom linker scripts:
+构建系统结合使用 `rust_ffi_static` 和 `cc_binary` 规则，并配合自定义链接脚本：
 
 ```soong
 rust_ffi_static {
@@ -2590,15 +2368,15 @@ rust_ffi_static {
 }
 ```
 
-The entry point macro wraps the user function with:
+入口点宏通过以下步骤包装用户函数：
 
-1. Console driver initialization (UART at `0x3f8`)
-2. Stack setup
-3. PSCI `SYSTEM_OFF` call on return
+1. 控制台驱动初始化（UART 位于 `0x3f8`）
+2. 栈设置
+3. 返回时调用 PSCI `SYSTEM_OFF`
 
-### 56.11.5 Memory Management in vmbase
+### 56.11.5 vmbase 中的内存管理
 
-The `memory.rs` module in pvmfw uses vmbase's memory tracking:
+pvmfw 中的 `memory.rs` 模块使用 vmbase 的内存跟踪功能：
 
 ```rust
 pub(crate) struct MemorySlices<'a> {
@@ -2610,7 +2388,7 @@ pub(crate) struct MemorySlices<'a> {
 }
 ```
 
-Memory regions are mapped with explicit read-only or read-write permissions:
+内存区域以显式的只读或读写权限进行映射：
 
 ```rust
 fn map_data_slice_mut<'a>(addr: usize, size: usize)
@@ -2642,24 +2420,16 @@ fn map_data_slice<'a>(addr: usize, size: usize)
 }
 ```
 
-This separation ensures that code regions (kernel image) are mapped read-only
-while data regions (FDT, ramdisk) are mapped read-write as needed.
+这种分离确保了代码区域（内核镜像）被映射为只读，而数据区域（FDT、ramdisk）则根据需要映射为读写。
+## 56.12 设备分配详解
 
----
+### 56.12.1 架构
 
-## 56.12 Device Assignment in Detail
+设备分配（Device assignment，也称设备直通）允许虚拟机（VM）直接访问物理硬件设备，而数据路径无需宿主机/虚拟机监控器（host/hypervisor）介入。AVF 为此使用 VFIO-平台（VFIO-platform）。
 
-### 56.12.1 Architecture
+来自 `packages/modules/Virtualization/docs/device_assignment.md`：
 
-Device assignment (also called device passthrough) allows a VM to directly access
-physical hardware devices without host/hypervisor intervention on the data path.
-AVF uses VFIO-platform for this purpose.
-
-From `packages/modules/Virtualization/docs/device_assignment.md`:
-
-> Device assignment allows a VM to have direct access to HW without host/hyp
-> intervention. AVF uses `vfio-platform` for device assignment, and host kernel
-> support is required.
+> 设备分配允许 VM 在没有宿主机/虚拟机监控器干预的情况下直接访问硬件。AVF 使用 `vfio-platform` 进行设备分配，且需要宿主机内核支持。
 
 ```mermaid
 graph TB
@@ -2689,12 +2459,11 @@ graph TB
     DA -->|"validate DTBO"| S2
 ```
 
-### 56.12.2 VM DTBO Structure
+### 56.12.2 VM DTBO 结构
 
-The VM Device Tree Blob Overlay (DTBO) describes assignable devices. It has two
-sections:
+虚拟机设备树覆盖层（Device Tree Blob Overlay，DTBO）描述了可分配设备。它包含两部分：
 
-**Overlayable devices** (applied to VM DT):
+**可覆盖设备**（应用于 VM 设备树）：
 ```dts
 // Devices visible to the VM
 &{/} {
@@ -2706,7 +2475,7 @@ sections:
 };
 ```
 
-**Physical device descriptions** (not applied, used for verification):
+**物理设备描述**（不应用，用于验证）：
 ```dts
 /host {
     // Physical IOMMU
@@ -2724,11 +2493,9 @@ sections:
 };
 ```
 
-### 56.12.3 pvmfw Device Assignment Validation
+### 56.12.3 pvmfw 设备分配验证
 
-The pvmfw device assignment module at
-`packages/modules/Virtualization/guest/pvmfw/src/device_assignment.rs` validates
-the DTBO against the physical platform:
+pvmfw 设备分配模块位于 `packages/modules/Virtualization/guest/pvmfw/src/device_assignment.rs`，它针对物理平台验证 DTBO：
 
 ```rust
 pub enum DeviceAssignmentError {
@@ -2753,18 +2520,16 @@ pub enum DeviceAssignmentError {
 }
 ```
 
-The validation ensures:
+验证确保：
 
-1. Physical register addresses match what the hypervisor reports
-2. IOMMU tokens are valid and consistent
-3. Device nodes reference valid overlayable targets
-4. No duplicate IOMMU or device entries exist
+1. 物理寄存器地址与虚拟机监控器报告的一致
+2. IOMMU 令牌（token）有效且一致
+3. 设备节点引用有效的可覆盖目标
+4. 不存在重复的 IOMMU 或设备条目
 
-### 56.12.4 IOMMU Token Verification
+### 56.12.4 IOMMU 令牌验证
 
-Each IOMMU in the VM DTBO carries a token -- a hypervisor-specific 64-bit value
-that uniquely identifies a physical IOMMU. pvmfw validates these tokens against
-what the hypervisor reports:
+VM DTBO 中的每个 IOMMU 都携带一个令牌——一个由虚拟机监控器指定的 64 位值，用于唯一标识物理 IOMMU。pvmfw 根据虚拟机监控器报告的内容验证这些令牌：
 
 ```mermaid
 sequenceDiagram
@@ -2788,23 +2553,20 @@ sequenceDiagram
 ```
 
 ---
+## 56.13 crosvm 中的异步 I/O
 
-## 56.13 Async I/O in crosvm
+### 56.13.1 cros_async 运行时
 
-### 56.13.1 cros_async Runtime
+crosvm 包含自己的异步运行时（`cros_async`），它提供了两个执行器后端：
 
-crosvm includes its own async runtime (`cros_async`) that provides two executor
-backends:
+- **io_uring** — 使用 Linux io_uring 实现高性能异步 I/O
+- **epoll** — 回退到基于 epoll 的轮询
 
-- **io_uring** -- Uses Linux io_uring for high-performance asynchronous I/O
-- **epoll** -- Falls back to epoll-based polling
+来自 `external/crosvm/ARCHITECTURE.md` 中的代码组织：
 
-From the code organization in `external/crosvm/ARCHITECTURE.md`:
+> `cros_async` — 用于 async/await 编程的运行时。该 crate 提供了一个基于 `io_uring` 的 `Future` 执行器和一个基于 `epoll` 的执行器。
 
-> `cros_async` - Runtime for async/await programming. This crate provides a
-> `Future` executor based on `io_uring` and one based on `epoll`.
-
-The executor type can be configured at VM startup:
+执行器类型可以在虚拟机启动时配置：
 
 ```rust
 if let Some(async_executor) = cfg.async_executor {
@@ -2813,10 +2575,9 @@ if let Some(async_executor) = cfg.async_executor {
 }
 ```
 
-### 56.13.2 Virtio Queue Processing
+### 56.13.2 Virtio 队列处理
 
-Each virtio device's worker thread uses the async runtime for queue processing.
-The general pattern (simplified from the architecture doc):
+每个 virtio 设备的工作线程使用异步运行时进行队列处理。通用的模式（简化自架构文档）：
 
 ```rust
 // Worker thread for a virtio device (conceptual)
@@ -2839,11 +2600,9 @@ async fn process_queue(
 }
 ```
 
-### 56.13.3 VirtIO Transport
+### 56.13.3 VirtIO 传输
 
-For protected VMs, the virtio transport operates over shared memory regions.
-The guest must explicitly share the memory used for virtio rings with the host
-using pKVM hypercalls:
+对于受保护的虚拟机，virtio 传输通过共享内存区域进行。客户机必须使用 pKVM 超级调用（hypercall）明确地与宿主机共享用于 virtio 环（ring）的内存：
 
 ```mermaid
 graph LR
@@ -2866,13 +2625,11 @@ graph LR
 ```
 
 ---
+## 56.14 网络与显示支持
 
-## 56.14 Network and Display Support
+### 56.14.1 网络支持
 
-### 56.14.1 Network Support
-
-AVF provides optional network support for VMs through the `vmnic` and
-`vmtethering` services. Network capability is gated behind a feature flag:
+AVF 通过 `vmnic` 和 `vmtethering` 服务为虚拟机（VM）提供可选的网络支持。网络功能由功能标志控制：
 
 ```rust
 // From vm CLI configuration
@@ -2881,20 +2638,17 @@ AVF provides optional network support for VMs through the `vmnic` and
 network_supported: bool,
 ```
 
-When enabled, the VM configuration includes:
+启用后，虚拟机配置包含以下内容：
 
 ```rust
 custom_config.networkSupported = config.common.network_supported();
 ```
 
-The network stack uses virtio-net for guest-host communication, with the
-`VmTethering` service handling NAT/tethering on the host side.
+网络栈使用 virtio-net 进行客户机-主机通信，并通过 `VmTethering` 服务在主机端处理 NAT/网络共享（NAT/tethering）。
 
-### 56.14.2 Display Support
+### 56.14.2 显示支持
 
-The `TerminalApp` at `packages/modules/Virtualization/android/TerminalApp/`
-provides a terminal interface for VM interaction. Display forwarding uses
-the `display_service` registered with VirtualizationService:
+位于 `packages/modules/Virtualization/android/TerminalApp/` 的 `TerminalApp` 提供了一个终端界面，用于与虚拟机交互。显示转发使用注册在 VirtualizationService 中的 `display_service`：
 
 ```rust
 pub struct VirtualizationServiceInternal {
@@ -2905,17 +2659,13 @@ pub struct VirtualizationServiceInternal {
 ```
 
 ---
+## 56.15 使用图形加速运行 Linux
 
-## 56.15 Running Linux with Graphics Acceleration
+Android 的虚拟化框架（AVF，Android's Virtualization Framework）支持在虚拟机中运行完整的 Linux 发行版（Debian），并具备硬件加速图形能力。这提供了桌面级 Linux 体验——包括 GUI 应用程序、浏览器和开发工具——与 Android 应用在同一设备上并行运行。
 
-Android's Virtualization Framework (AVF) supports running full Linux
-distributions (Debian) inside VMs with hardware-accelerated graphics. This
-enables a desktop Linux experience — including GUI applications, browsers,
-and development tools — running alongside Android apps on the same device.
+### 56.15.1 架构概述
 
-### 56.15.1 Architecture Overview
-
-The Linux VM stack combines several components:
+Linux 虚拟机栈整合了多个组件：
 
 ```mermaid
 graph TB
@@ -2954,12 +2704,11 @@ graph TB
     KERN <--> VBLK
 ```
 
-### 56.15.2 TerminalApp: The Linux VM Frontend
+### 56.15.2 TerminalApp：Linux 虚拟机前端
 
-The TerminalApp at `packages/modules/Virtualization/android/TerminalApp/`
-is the Android-side UI for Linux VMs. It manages the full lifecycle:
+位于 `packages/modules/Virtualization/android/TerminalApp/` 的 TerminalApp 是面向 Linux 虚拟机的 Android 侧用户界面。它管理完整的生命周期：
 
-#### VM Launch Flow
+#### 虚拟机启动流程
 
 ```mermaid
 sequenceDiagram
@@ -2988,9 +2737,9 @@ sequenceDiagram
 // Launches Debian VM with display, audio, input, and network
 ```
 
-#### Display Configuration
+#### 显示配置
 
-The VM display adapts to the Android device's screen:
+虚拟机显示适配 Android 设备的屏幕：
 
 ```kotlin
 // Source: packages/modules/Virtualization/android/TerminalApp/java/.../VmLauncherService.kt:622
@@ -3002,19 +2751,18 @@ data class DisplayInfo(
 ) : Parcelable
 ```
 
-### 56.15.3 Graphics Acceleration Modes
+### 56.15.3 图形加速模式
 
-The Linux VM supports two GPU rendering modes:
+Linux 虚拟机支持两种 GPU 渲染模式：
 
-| Mode | Backend | Rendering | Performance | Use Case |
+| 模式 | 后端 | 渲染方式 | 性能 | 应用场景 |
 |---|---|---|---|---|
-| **Gfxstream** | `gfxstream` | Host GPU via Vulkan | Near-native | Devices with GPU support |
-| **Lavapipe** | `2d` | Software (CPU-based) | Slow but universal | Fallback / testing |
+| **Gfxstream** | `gfxstream` | 通过 Vulkan 使用宿主机 GPU | 接近原生 | 支持 GPU 的设备 |
+| **Lavapipe** | `2d` | 软件渲染（基于 CPU） | 较慢但通用 | 回退 / 测试 |
 
-#### Gfxstream Configuration
+#### Gfxstream 配置
 
-When hardware GPU acceleration is available, the VM uses gfxstream to forward
-Vulkan commands from the guest to the host GPU:
+当硬件 GPU 加速可用时，虚拟机使用 gfxstream 将 Vulkan 命令从客户机转发到宿主机 GPU：
 
 ```kotlin
 // Source: packages/modules/Virtualization/android/TerminalApp/java/.../VmLauncherService.kt:355
@@ -3031,7 +2779,7 @@ if (isGfxstreamEnabled()) {
 }
 ```
 
-The GPU configuration supports these parameters:
+GPU 配置支持以下参数：
 
 ```java
 // Source: packages/modules/Virtualization/.../VirtualMachineCustomImageConfig.java:911
@@ -3047,10 +2795,9 @@ class GpuConfig {
 }
 ```
 
-#### Graphics Acceleration Selection
+#### 图形加速选择
 
-The `GraphicsManager` lets users choose between hardware and software
-rendering:
+`GraphicsManager` 允许用户在硬件渲染和软件渲染之间选择：
 
 ```kotlin
 // Source: packages/modules/Virtualization/android/TerminalApp/java/.../GraphicsManager.kt
@@ -3058,7 +2805,7 @@ rendering:
 // Persists selection in SharedPreferences
 ```
 
-Device manufacturers enable gfxstream by overriding the resource:
+设备制造商通过覆盖资源来启用 gfxstream：
 
 ```xml
 <!-- Source: packages/modules/Virtualization/android/TerminalApp/res/values/config.xml:20 -->
@@ -3066,10 +2813,9 @@ Device manufacturers enable gfxstream by overriding the resource:
 <!-- Device overlay sets to true when host GPU supports gfxstream -->
 ```
 
-### 56.15.4 Display Forwarding Pipeline
+### 56.15.4 显示转发管线
 
-The display pipeline bridges the Linux guest's framebuffer to an Android
-`SurfaceView`:
+显示管线将 Linux 客户机的帧缓冲区桥接到 Android 的 `SurfaceView`：
 
 ```mermaid
 graph LR
@@ -3099,7 +2845,7 @@ graph LR
 
 #### ICrosvmAndroidDisplayService AIDL
 
-The crosvm GPU backend communicates with Android through a Binder interface:
+crosvm GPU 后端通过 Binder 接口与 Android 通信：
 
 ```java
 // Source: packages/modules/Virtualization/libs/android_display_backend/aidl/
@@ -3113,8 +2859,7 @@ interface ICrosvmAndroidDisplayService {
 }
 ```
 
-The display backend manages two surfaces — **MAIN** for the desktop and
-**CURSOR** for the mouse pointer:
+显示后端管理两个 Surface——**MAIN** 用于桌面，**CURSOR** 用于鼠标指针：
 
 ```kotlin
 // Source: packages/modules/Virtualization/android/TerminalApp/java/.../DisplayProvider.kt
@@ -3122,9 +2867,9 @@ The display backend manages two surfaces — **MAIN** for the desktop and
 // Cursor position streamed via socket (8-byte x,y coordinates per update)
 ```
 
-#### Android Display Backend (C++)
+#### Android 显示后端（C++）
 
-The native backend interfaces with Android's graphics stack:
+原生后端与 Android 的图形栈交互：
 
 ```cpp
 // Source: packages/modules/Virtualization/libs/android_display_backend/
@@ -3137,12 +2882,11 @@ class AndroidDisplaySurface {
 };
 ```
 
-### 56.15.5 Input Forwarding
+### 56.15.5 输入转发
 
-Android input events (touch, keyboard, mouse, trackpad) are forwarded to the
-Linux guest as evdev events:
+Android 输入事件（触摸、键盘、鼠标、触控板）作为 evdev 事件转发到 Linux 客户机：
 
-#### Key Code Translation
+#### 按键码转换
 
 ```kotlin
 // Source: packages/modules/Virtualization/android/TerminalApp/java/
@@ -3155,9 +2899,9 @@ Linux guest as evdev events:
 // Special handling for SHIFT+key combinations
 ```
 
-#### Input Mode Detection
+#### 输入模式检测
 
-The `InputForwarder` automatically adapts to the input device:
+`InputForwarder` 自动适配输入设备：
 
 ```kotlin
 // Source: packages/modules/Virtualization/android/TerminalApp/java/
@@ -3167,13 +2911,11 @@ The `InputForwarder` automatically adapts to the input device:
 // Trackpad → separate mouse input path
 ```
 
-Touch coordinates are scaled from the Android SurfaceView dimensions to the
-VM's configured display resolution.
+触摸坐标从 Android SurfaceView 的尺寸缩放为虚拟机配置的显示分辨率。
 
-### 56.15.6 Debian VM Configuration
+### 56.15.6 Debian 虚拟机配置
 
-Linux VMs are configured via a JSON file that maps to
-`VirtualMachineCustomImageConfig`:
+Linux 虚拟机通过一个 JSON 文件配置，该文件映射到 `VirtualMachineCustomImageConfig`：
 
 ```json
 // Source: packages/modules/Virtualization/build/debian/vm_config.json
@@ -3201,9 +2943,9 @@ Linux VMs are configured via a JSON file that maps to
 }
 ```
 
-#### Debian Image Building
+#### Debian 镜像构建
 
-The build system creates Debian VM images from scratch:
+构建系统从零开始创建 Debian 虚拟机镜像：
 
 ```
 packages/modules/Virtualization/build/debian/
@@ -3216,15 +2958,13 @@ packages/modules/Virtualization/build/debian/
 └── vm_config.json           # VM configuration template
 ```
 
-Supported architectures: **amd64**, **arm64**, **ppc64el**, **riscv64**
+支持的架构：**amd64**、**arm64**、**ppc64el**、**riscv64**
 
-The resulting image includes a Linux kernel, initrd, and a writable root
-partition with Debian userspace. The VM uses `cpu_topology: "match_host"`
-to expose the device's actual CPU topology to the guest.
+生成的镜像包含 Linux 内核、initrd 和带有 Debian 用户空间的可写根分区。虚拟机使用 `cpu_topology: "match_host"` 将设备的实际 CPU 拓扑暴露给客户机。
 
-### 56.15.7 Feature Flags
+### 56.15.7 功能标志
 
-Linux VM GUI support is gated behind aconfig feature flags:
+Linux 虚拟机 GUI 支持由 aconfig 功能标志控制：
 
 ```
 // Source: packages/modules/Virtualization/build/avf_flags.aconfig:14-18
@@ -3244,45 +2984,39 @@ flag {
 }
 ```
 
-When `terminal_gui_support` is disabled, the TerminalApp falls back to a
-text-only terminal (ttyd over WebView) instead of the full graphical display.
+当 `terminal_gui_support` 被禁用时，TerminalApp 会回退到纯文本终端（通过 WebView 使用 ttyd），而不是完整的图形显示。
 
-### 56.15.8 Virtio GPU Capabilities
+### 56.15.8 Virtio GPU 能力
 
-The crosvm virtio-gpu implementation supports multiple capability sets that
-determine how the guest GPU driver communicates:
+crosvm 的 virtio-gpu 实现支持多组能力集，这些能力集决定了客户机 GPU 驱动的通信方式：
 
 ```rust
 // Source: external/crosvm/devices/src/virtio/gpu/protocol.rs:423
 VIRTIO_GPU_CAPSET_CROSS_DOMAIN = 0x5  // Cross-domain buffer sharing
 ```
 
-| Capability | Purpose |
+| 能力 | 用途 |
 |---|---|
-| VIRGL | Virgl3D — OpenGL command forwarding |
-| GFXSTREAM | Gfxstream — Vulkan/GLES command forwarding |
-| CROSS_DOMAIN | Cross-domain buffer sharing (host ↔ guest) |
+| VIRGL | Virgl3D——OpenGL 命令转发 |
+| GFXSTREAM | Gfxstream——Vulkan/GLES 命令转发 |
+| CROSS_DOMAIN | 跨域缓冲区共享（宿主机 ↔ 客户机） |
 
-Feature flags on the virtio-gpu device:
+virtio-gpu 设备上的功能标志：
 
-| Feature | Description |
+| 特性 | 描述 |
 |---|---|
-| `RESOURCE_BLOB` | Blob memory resources (zero-copy buffers) |
-| `FENCE_PASSING` | Synchronization fence forwarding |
-| `CONTEXT_INIT` | Context initialization with capability selection |
-| `RESOURCE_UUID` | UUID-based buffer identification |
+| `RESOURCE_BLOB` | Blob 内存资源（零拷贝缓冲区） |
+| `FENCE_PASSING` | 同步栅栏转发 |
+| `CONTEXT_INIT` | 带能力选择的上下文初始化 |
+| `RESOURCE_UUID` | 基于 UUID 的缓冲区标识 |
 
-The cross-domain capability enables direct sharing of AHardwareBuffers between
-the Android host and the Linux guest, allowing the guest's display output to
-appear in Android's SurfaceFlinger composition without extra copies.
+跨域能力支持 Android 宿主机与 Linux 客户机之间直接共享 AHardwareBuffer，使得客户机的显示输出能够在 Android 的 SurfaceFlinger 合成中显示，而无需额外的拷贝操作。
 
-### 56.15.9 Use Cases
+### 56.15.9 使用场景
 
-#### Desktop Linux on Android Devices
+#### Android 设备上的桌面 Linux
 
-The primary use case is running a full Linux desktop environment on Android
-tablets and foldables. Developers can use familiar Linux tools (VS Code,
-terminal, compilers) alongside Android apps:
+主要使用场景是在 Android 平板和折叠屏设备上运行完整的 Linux 桌面环境。开发者可以同时使用熟悉的 Linux 工具（VS Code、终端、编译器）和 Android 应用：
 
 ```mermaid
 graph LR
@@ -3293,25 +3027,20 @@ graph LR
     end
 ```
 
-#### Development Environment
+#### 开发环境
 
-Running native Linux development tools on Android hardware without dual-boot
-or external machines — compilers, IDEs, container runtimes, and databases run
-in the isolated VM with near-native performance via gfxstream GPU acceleration.
+在 Android 硬件上运行原生 Linux 开发工具，无需双启动或外部设备——编译器、IDE、容器运行时和数据库在隔离的虚拟机中运行，通过 gfxstream GPU 加速获得接近原生的性能。
 
-#### Secure Isolation
+#### 安全隔离
 
-The Linux VM runs under pKVM's Stage-2 page table protection (see section
-56.2), ensuring that a compromised guest cannot access Android's memory or
-vice versa. This provides stronger isolation than containers.
+Linux 虚拟机在 pKVM 的阶段2页表保护下运行（参见第56.2节），确保受损的客户机无法访问 Android 的内存，反之亦然。这提供了比容器更强的隔离性。
 
 ---
+## 56.16 安全性分析
 
-## 56.16 Security Analysis
+### 56.16.1 信任边界
 
-### 56.16.1 Trust Boundaries
-
-AVF defines clear trust boundaries between components:
+AVF 在组件之间定义了清晰的信任边界：
 
 ```mermaid
 graph TB
@@ -3344,80 +3073,73 @@ graph TB
     CROSVM_HOST -.->|"cannot access\nguest secrets"| PVMFW
 ```
 
-### 56.16.2 Attack Surface Analysis
+### 56.16.2 攻击面分析
 
-**Host-to-guest attacks (mitigated by pKVM):**
+**宿主机到访客（Guest）的攻击（由 pKVM 缓解）：**
 
-- Direct memory access: Blocked by Stage-2 page tables
-- DMA attacks: Blocked by IOMMU and MMIO guard
-- Side channels: Partially mitigated by cache/TLB isolation
+- 直接内存访问：通过 Stage-2 页表阻止
+- DMA 攻击：通过 IOMMU 和 MMIO 防护阻止
+- 侧信道攻击：通过缓存/TLB 隔离部分缓解
 
-**VMM-to-guest attacks (mitigated by pvmfw):**
+**虚拟机监视器（VMM）到访客的攻击（由 pvmfw 缓解）：**
 
-- Malicious device tree: Sanitized by pvmfw using template FDT
-- Fake devices: MMIO guard limits accessible devices
-- Rollback attacks: Multiple RBP strategies prevent secret reuse
+- 恶意设备树：由 pvmfw 使用模板 FDT 进行清理
+- 伪造设备：MMIO 防护限制可访问的设备
+- 回滚攻击：多重 RBP 策略防止密钥复用
 
-**Guest-to-host attacks (mitigated by crosvm sandboxing):**
+**访客到宿主机的攻击（由 crosvm 沙箱缓解）：**
 
-- Device escape: Process-per-device with seccomp + namespaces
-- Virtio attacks: Each device has minimal syscall allowlist
-- Resource exhaustion: Memory limits, CPU quotas
+- 设备逃逸：采用 seccomp + 命名空间的每进程设备隔离
+- Virtio 攻击：每个设备拥有最小化的系统调用白名单
+- 资源耗尽：内存限制、CPU 配额
 
-### 56.16.3 Rust Safety Guarantees
+### 56.16.3 Rust 安全性保证
 
-Both pvmfw and crosvm are written in Rust, providing:
+pvmfw 和 crosvm 均使用 Rust 编写，提供：
 
-- **Memory safety** -- No buffer overflows, use-after-free, or double-free
-- **Thread safety** -- Data races prevented at compile time
-- **No undefined behavior** -- Except in explicitly marked `unsafe` blocks
-- **Zero-cost abstractions** -- Safety without runtime overhead
+- **内存安全** —— 无缓冲区溢出、释放后使用或双重释放
+- **线程安全** —— 在编译时防止数据竞争
+- **无未定义行为** —— 除非在显式标记的 `unsafe` 块中
+- **零成本抽象** —— 安全性无需运行时开销
 
-The pvmfw codebase uses `#![no_std]` to minimize the trusted computing base,
-and `unsafe` blocks are limited to:
+pvmfw 代码库使用 `#![no_std]` 以最小化可信计算基，`unsafe` 块仅限于：
 
-- Hardware register access
-- Assembly instructions (HVC calls, memory barriers)
-- Raw pointer manipulation for FDT parsing
-- Inter-stage memory handoff
+- 硬件寄存器访问
+- 汇编指令（HVC 调用、内存屏障）
+- 用于 FDT 解析的裸指针操作
+- 阶段间内存交接
 
-### 56.16.4 DICE Chain Integrity
+### 56.16.4 DICE 链完整性
 
-The DICE chain provides cryptographic binding between boot stages. Key
-derivation follows the Open DICE specification:
+DICE 链在引导阶段之间提供密码学绑定。密钥派生遵循 Open DICE 规范：
 
 ```
 CDI_Attest_pub, CDI_Attest_priv = KDF_ASYM(KDF(CDI_Attest))
 ```
 
-Requirements from `packages/modules/Virtualization/docs/pvm_dice_chain.md`:
+来自 `packages/modules/Virtualization/docs/pvm_dice_chain.md` 的要求：
 
-> - KDF: You must use HKDF-SHA-512, as specified in RFC 5869.
-> - KDF_ASYM: You must use one of the following supported algorithms:
+> - KDF：必须使用 RFC 5869 中指定的 HKDF-SHA-512。
+> - KDF_ASYM：必须使用以下支持的算法之一：
 >   * Ed25519
->   * ECDSA with NIST P-256 (RFC 6979)
->   * ECDSA with NIST P-384 (RFC 6979)
+>   * 带 NIST P-256 的 ECDSA（RFC 6979）
+>   * 带 NIST P-384 的 ECDSA（RFC 6979）
 
-Any mismatch in key derivation between the vendor's bootloader and pvmfw
-breaks the certificate chain, causing remote attestation, Secretkeeper, and
-Trusted HAL authentication to fail.
+供应商引导加载程序与 pvmfw 之间密钥派生的任何不匹配都会破坏证书链，导致远程证明、Secretkeeper 和 Trusted HAL 认证失败。
+## 56.17 性能考量
 
----
+### 56.17.1 内存开销
 
-## 56.17 Performance Considerations
+每个 VM 需要：
 
-### 56.17.1 Memory Overhead
+- **Microdroid 基础** -- 至少约 256 MiB（可配置）
+- **pvmfw** -- 约 256 KiB 堆空间 + 48 KiB 栈空间
+- **crosvm 开销** -- 每个设备进程的内存
+- **页表** -- 客户机的 Stage-2 页表
 
-Each VM requires:
+### 56.17.2 大页（Huge Pages）
 
-- **Microdroid base** -- ~256 MiB minimum (configurable)
-- **pvmfw** -- ~256 KiB heap + 48 KiB stack
-- **crosvm overhead** -- Per-device process memory
-- **Page tables** -- Stage-2 tables for the guest
-
-### 56.17.2 Huge Pages
-
-AVF supports transparent huge pages (THP) for improved memory performance:
+AVF 支持透明大页（Transparent Huge Pages，THP）以提升内存性能：
 
 ```rust
 /// Ask the kernel for transparent huge-pages (THP). This is only a hint
@@ -3427,9 +3149,9 @@ AVF supports transparent huge pages (THP) for improved memory performance:
 hugepages: bool,
 ```
 
-### 56.17.3 CPU Topology
+### 56.17.3 CPU 拓扑（CPU Topology）
 
-The `--cpu-topology` option controls vCPU allocation:
+`--cpu-topology` 选项控制 vCPU 分配：
 
 ```rust
 fn parse_cpu_topology(s: &str) -> Result<CpuTopology, String> {
@@ -3446,12 +3168,11 @@ fn parse_cpu_topology(s: &str) -> Result<CpuTopology, String> {
 }
 ```
 
-`match_host` mirrors the host's CPU topology in the guest, which is essential
-for performance-sensitive workloads and correct NUMA behavior.
+`match_host` 在客户机中镜像主机的 CPU 拓扑，这对性能敏感的工作负载和正确的 NUMA 行为至关重要。
 
-### 56.17.4 I/O Performance Tuning
+### 56.17.4 I/O 性能调优
 
-Microdroid applies several I/O optimizations in init.rc:
+Microdroid 在 init.rc 中应用了若干 I/O 优化：
 
 ```
 # Disable proactive compaction
@@ -3464,33 +3185,15 @@ write /proc/sys/vm/swappiness 100
 write /proc/sys/vm/watermark_scale_factor 600
 ```
 
-### 56.17.5 Memory and Storage Ballooning: Coexisting with Android
+### 56.17.5 内存与存储气球（Ballooning）：与 Android 共存
 
-A full Debian desktop (Section 56.15) is memory- and disk-hungry, and it runs on a phone
-that also has to keep Android responsive. The technique that lets the two share a fixed
-budget is **ballooning** -- and it is worth being clear that this is a *standard
-virtualization concept*, not a new Android subsystem. A virtio **balloon** is a driver
-inside the guest that the host can *inflate* (the guest allocates pages and hands them back
-to the host, shrinking what the guest can use) or *deflate* (the host returns memory to the
-guest). crosvm implements the device in `devices/src/virtio/balloon.rs`; **storage
-ballooning** is the same idea applied to the sparse disk image. Neither is novel to Android.
+完整的 Debian 桌面（第 56.15 节）既消耗内存也消耗磁盘，而它运行的手机还必须保持 Android 的响应速度。让两者共享固定预算的技术是**气球（ballooning）**——需要明确的是，这是一个*标准的虚拟化概念*，并非新的 Android 子系统。virtio **气球**是客户机内部的驱动程序，宿主机可以*充气*（客户机分配页面并将其交还给宿主机，从而缩减客户机可用空间）或*放气*（宿主机将内存归还给客户机）。crosvm 在 `devices/src/virtio/balloon.rs` 中实现了该设备；**存储气球**是将相同思想应用于稀疏磁盘映像。这两者在 Android 中都不是新事物。
 
-What Android contributes is the *policy* that drives the balloon from the app lifecycle, so
-the Linux VM gives resources back the moment it is not in use:
+Android 贡献的是*策略*，它根据应用生命周期驱动气球，从而让 Linux VM 在未被使用的那一刻立即归还资源：
 
-- **`MemBalloonController`** (`android/TerminalApp/.../MemBalloonController.kt`) is a lifecycle
-  observer on the Terminal app. On `onResume` it deflates the balloon to 0 -- "give maximum
-  available memory to the virtual machine" -- so a foreground Linux desktop runs with full
-  RAM. On `onStop` (backgrounded) it progressively inflates from `INITIAL_PERCENT` toward
-  `MAX_PERCENT` in `INFLATION_STEP_PERCENT` steps via `vm.setMemoryBalloonByPercent()`,
-  handing RAM back to Android.
-- **`StorageBalloonWorker`** does the analogous job for disk, gated by the
-  `terminal_storage_balloon` flag ("Enable storage ballooning for sparse disk support"); the
-  VM config also carries `auto_memory_balloon`.
-- **`IGuestAgent.trimAsync()`** -- a method on the `IGuestAgent` interface (Section 56.30; the
-  interface moved to the `virtualizationcommon` package in 17 but `trimAsync` itself predates it)
-  -- lets the host additionally ask the guest to *trim* its own memory
-  (drop caches, reclaim) under Android memory pressure, on top of the coarse balloon.
+- **`MemBalloonController`**（`android/TerminalApp/.../MemBalloonController.kt`）是 Terminal 应用的生命周期观察者。在 `onResume` 时，它将气球放气至 0——“为虚拟机提供最大可用内存”——这样前台运行的 Linux 桌面就能使用全部 RAM。在 `onStop`（后台运行）时，它通过 `vm.setMemoryBalloonByPercent()` 逐步从 `INITIAL_PERCENT` 向 `MAX_PERCENT` 充气，步长为 `INFLATION_STEP_PERCENT`，从而将 RAM 归还给 Android。
+- **`StorageBalloonWorker`** 对磁盘执行类似的任务，受 `terminal_storage_balloon` 标志控制（“启用存储气球以支持稀疏磁盘”）；VM 配置中也包含 `auto_memory_balloon`。
+- **`IGuestAgent.trimAsync()`** — `IGuestAgent` 接口上的一个方法（第 56.30 节；该接口在 17 版本中移到了 `virtualizationcommon` 包，但 `trimAsync` 本身在更早之前就已存在）— 允许宿主机在 Android 内存压力下，在粗略气球的基础上额外请求客户机*修剪*其自身内存（丢弃缓存、回收内存）。
 
 ```mermaid
 graph TD
@@ -3505,24 +3208,16 @@ graph TD
     style HOST fill:#2196F3,color:#fff
 ```
 
-Together with huge pages (56.17.2) and the I/O tuning above, ballooning is what makes a
-heavyweight guest OS a cooperative citizen rather than a memory hog -- the performance side
-of the pKVM-hosted OS-convergence story.
+结合大页（56.17.2）和上述 I/O 调优，气球技术使得重量级客户操作系统成为合作的好伙伴而非内存霸占者——这正是 pKVM 托管 OS 融合故事的性能侧面。
+## 56.18 Vsock 通信
 
----
+### 56.18.1 概述
 
-## 56.18 Vsock Communication
+AVF 使用 vsock（虚拟机套接字，Virtual Machine Sockets）实现宿主机与客户机 VM 之间的通信。Vsock 提供了类似于 TCP/UDP 的套接字接口，但运行在无需网络配置的虚拟传输层上。
 
-### 56.18.1 Overview
+### 56.18.2 CID 分配
 
-AVF uses vsock (Virtual Machine Sockets) for communication between the host and
-guest VMs. Vsock provides a socket interface similar to TCP/UDP but operates
-over a virtual transport that does not require network configuration.
-
-### 56.18.2 CID Assignment
-
-Each VM receives a unique CID (Context ID) for vsock addressing. The
-VirtualizationService manages CID allocation:
+每个 VM 会获得一个唯一的 CID（上下文 ID，Context ID）用于 vsock 寻址。VirtualizationService 负责管理 CID 分配：
 
 ```rust
 const GUEST_CID_MIN: Cid = 2048;
@@ -3530,16 +3225,16 @@ const GUEST_CID_MAX: Cid = 65535;
 const SYSPROP_LAST_CID: &str = "virtualizationservice.state.last_cid";
 ```
 
-Special CID values:
+特殊 CID 值：
 
-- `VMADDR_CID_HYPERVISOR` (0) -- The hypervisor
-- `VMADDR_CID_LOCAL` (1) -- Local loopback
-- `VMADDR_CID_HOST` (2) -- The host
-- 2048-65535 -- Guest VMs managed by VirtualizationService
+- `VMADDR_CID_HYPERVISOR` (0) — 虚拟机监控器（Hypervisor）
+- `VMADDR_CID_LOCAL` (1) — 本地回环（Local loopback）
+- `VMADDR_CID_HOST` (2) — 宿主机（Host）
+- 2048-65535 — 由 VirtualizationService 管理的客户机 VM
 
-### 56.18.3 Communication Channels
+### 56.18.3 通信通道
 
-AVF uses vsock for several internal communication channels:
+AVF 使用 vsock 建立多个内部通信通道：
 
 ```mermaid
 graph LR
@@ -3561,9 +3256,9 @@ graph LR
     MM <-->|"vsock: tombstones"| VS
 ```
 
-### 56.18.4 Binder Over Vsock
+### 56.18.4 基于 Vsock 的 Binder
 
-The VM Payload API allows hosting Binder RPC servers over vsock:
+VM 负载 API（VM Payload API）允许通过 vsock 托管 Binder RPC 服务器：
 
 ```c
 // Host a Binder server in the VM, accessible from the host
@@ -3574,18 +3269,14 @@ void AVmPayload_runVsockRpcServer(
     void* param);
 ```
 
-This enables structured RPC communication between the host app and VM payload
-without requiring a network stack.
+这使得宿主机应用与 VM 负载之间能够在无需网络协议栈的情况下进行结构化的 RPC 通信。
 
 ---
+## 56.19 加密存储
 
-## 56.19 Encrypted Storage
+### 56.19.1 架构
 
-### 56.19.1 Architecture
-
-Microdroid provides encrypted persistent storage for VMs that need to retain
-data across reboots. The storage is backed by a host-side file but encrypted
-with keys derived from the VM's DICE chain.
+Microdroid 为需要在重启间保留数据的虚拟机（VM）提供加密持久存储。该存储由主机侧的文件支持，但使用从 VM 的 DICE 链派生的密钥进行加密。
 
 ```mermaid
 graph TB
@@ -3609,17 +3300,16 @@ graph TB
     MM -->|"derive key\nfrom DICE CDI_Seal"| DM_CRYPT
 ```
 
-### 56.19.2 Key Derivation
+### 56.19.2 密钥派生
 
-The encryption key is derived from the VM's `CDI_Seal` value, which is part of
-the DICE chain. This ensures that:
+加密密钥从 VM 的 `CDI_Seal` 值（DICE 链的一部分）派生而来。这确保了：
 
-1. Only the same VM (same code, same configuration) can decrypt the data
-2. A different VM instance cannot access another instance's data
-3. A rolled-back VM version cannot access data from a newer version
-4. The host cannot decrypt the data (it never sees the key)
+1. 只有同一个 VM（相同的代码、相同的配置）才能解密数据
+2. 不同的 VM 实例无法访问其他实例的数据
+3. 回滚后的 VM 版本无法访问新版本的数据
+4. 主机无法解密数据（它从未看到密钥）
 
-### 56.19.3 Storage Lifecycle
+### 56.19.3 存储生命周期
 
 ```mermaid
 sequenceDiagram
@@ -3644,9 +3334,9 @@ sequenceDiagram
     Note over MM,FS: Payload can now use /mnt/encryptedstore
 ```
 
-### 56.19.4 Storage Size Management
+### 56.19.4 存储大小管理
 
-Storage can be pre-allocated or resized:
+存储可以预先分配或调整大小：
 
 ```rust
 let storage = if let Some(ref path) = config.storage {
@@ -3666,23 +3356,18 @@ let storage = if let Some(ref path) = config.storage {
 };
 ```
 
-Default size is 10 MiB, configurable via `--storage-size`.
+默认大小为 10 MiB，可通过 `--storage-size` 配置。
 
 ---
+## 56.20 可更新虚拟机与密钥保管者（Secretkeeper）
 
-## 56.20 Updatable VMs and Secretkeeper
+### 56.20.1 更新问题
 
-### 56.20.1 The Update Problem
+当虚拟机的代码更新时，DICE（Dynamic Identity Composition Engine）链会发生变化，因为代码测量值不同。这意味着 CDI（Composite Device Identifier）值会改变，任何用旧 CDI 加密的数据都无法被新版本解密。
 
-When a VM's code is updated, the DICE chain changes because the code measurements
-are different. This means the CDI values change, and any data encrypted with the
-old CDI cannot be decrypted by the new version.
+### 56.20.2 密钥保管者（Secretkeeper）协议
 
-### 56.20.2 Secretkeeper Protocol
-
-Secretkeeper solves this by providing a secure key-value store that persists
-across VM updates. The VM stores its secrets in Secretkeeper rather than
-encrypting them directly with DICE-derived keys.
+密钥保管者（Secretkeeper）通过提供一种安全的键值存储来解决这个问题，该存储在虚拟机更新后仍然存在。虚拟机将其秘密存储在 Secretkeeper 中，而不是直接用 DICE 派生密钥加密。
 
 ```mermaid
 sequenceDiagram
@@ -3703,7 +3388,7 @@ sequenceDiagram
     VM_v2->>VM_v2: Decrypt persistent data with data_key
 ```
 
-The pvmfw integration handles Secretkeeper-capable VMs:
+pvmfw（Protected VM Firmware）集成负责处理支持 Secretkeeper 的虚拟机：
 
 ```rust
 if verified_boot_data.has_capability(Capability::SecretkeeperProtection) {
@@ -3712,37 +3397,31 @@ if verified_boot_data.has_capability(Capability::SecretkeeperProtection) {
 }
 ```
 
-### 56.20.3 VM Reference DT for Secretkeeper
+### 56.20.3 用于 Secretkeeper 的虚拟机参考设备树（VM Reference DT）
 
-The VM reference DT (pvmfw config version 1.2) provides a mechanism to securely
-pass the Secretkeeper public key to VMs:
+虚拟机参考设备树（pvmfw 配置版本 1.2）提供了一种机制，用于安全地将 Secretkeeper 公钥传递给虚拟机：
 
-> Use-cases of VM reference DT include:
+> 虚拟机参考设备树的用例包括：
 >
-> - Passing the public key of the Secretkeeper HAL implementation to each VM.
-> - Passing the vendor hashtree digest to run Microdroid with verified vendor image.
+> - 将 Secretkeeper 硬件抽象层（HAL）实现的公钥传递给每个虚拟机。
+> - 传递厂商哈希树摘要（vendor hashtree digest），以运行经过验证的厂商映像（verified vendor image）的 Microdroid。
 
-The bootloader adds the Secretkeeper public key to the host device tree under
-`/avf/reference/`, and pvmfw validates that if the same property appears in the
-VM's device tree, its value matches the reference.
+引导加载程序（bootloader）将 Secretkeeper 公钥添加到主机设备树（host device tree）的 `/avf/reference/` 下，pvmfw 会验证：如果在虚拟机的设备树中出现相同属性，其值必须与参考值匹配。
 
 ---
+## 56.21 早期虚拟机（Boot-Time VMs）
 
-## 56.21 Early VM (Boot-Time VMs)
+### 56.21.1 概念
 
-### 56.21.1 Concept
+AVF 支持在设备启动期间、完整 Android 用户空间可用之前启动的早期虚拟机（early VMs）。相关文档位于 `packages/modules/Virtualization/docs/early_vm.md`。
 
-AVF supports early VMs that start during device boot, before the full Android
-userspace is available. These are documented in
-`packages/modules/Virtualization/docs/early_vm.md`.
+早期虚拟机用于：
 
-Early VMs are used for:
+- 必须从首次启动就可用的安全关键服务
+- 需要在 Android init 完成之前启动的 TEE（可信执行环境）服务
+- 需要可信执行环境的硬件初始化
 
-- Security-critical services that must be available from first boot
-- TEE services that need to start before Android init completes
-- Hardware initialization that requires a trusted execution environment
-
-### 56.21.2 Boot Sequence Integration
+### 56.21.2 启动顺序集成
 
 ```mermaid
 graph TB
@@ -3753,17 +3432,13 @@ graph TB
     INIT --> VS["VirtualizationService"]
     VS --> REGULAR_VM["Regular VM Start"]
 ```
+## 56.22 深入调试
 
----
+### 56.22.1 调试策略
 
-## 56.22 Debugging Deep Dive
+调试策略（Debug Policy）控制受保护虚拟机（Protected VM）可用的调试功能。它作为 DTBO 在 pvmfw 配置数据（条目 1）中传递。
 
-### 56.22.1 Debug Policy
-
-The debug policy controls what debugging features are available for protected VMs.
-It is passed as a DTBO in the pvmfw configuration data (entry 1).
-
-The debug policy is only applied when the DICE chain indicates debug mode:
+调试策略（Debug Policy）仅在 DICE 链指示调试模式时应用：
 
 ```rust
 // The bootloader should never pass us a debug policy when the boot is secure
@@ -3773,9 +3448,9 @@ if debug_policy.is_some() && !dice_debug_mode {
 }
 ```
 
-### 56.22.2 Debug Levels
+### 56.22.2 调试级别
 
-The `vm` CLI supports two debug levels:
+`vm` CLI 支持两个调试级别：
 
 ```rust
 fn parse_debug_level(s: &str) -> Result<DebugLevel, String> {
@@ -3787,13 +3462,12 @@ fn parse_debug_level(s: &str) -> Result<DebugLevel, String> {
 }
 ```
 
-- **`none`** -- Production mode. No console output, no logging, no ADB.
-- **`full`** -- Debug mode. Console output, logging, ADB access in Microdroid.
+- **`none`** -- 生产模式（Production mode）。无控制台输出，无日志记录，无 ADB。
+- **`full`** -- 调试模式（Debug mode）。有控制台输出、日志记录，并在 Microdroid 中可访问 ADB。
 
-### 56.22.3 Early Console (earlycon)
+### 56.22.3 早期控制台
 
-For debugging early boot issues, earlycon can be enabled to get kernel output
-before the normal console driver initializes:
+为调试早期启动问题，可启用早期控制台（earlycon）以在正常控制台驱动初始化前获取内核输出：
 
 ```rust
 if config.debug.enable_earlycon() {
@@ -3809,17 +3483,16 @@ if config.debug.enable_earlycon() {
 }
 ```
 
-For protected VMs, pvmfw controls UART access. Debuggable payloads keep UART
-mapped after pvmfw hands off:
+对于受保护虚拟机（Protected VM），pvmfw 控制 UART 访问。可调试的有效负载（Payload）在 pvmfw 移交后保持 UART 映射：
 
 ```rust
 // Keep UART MMIO_GUARD-ed for debuggable payloads, to enable earlycon.
 let keep_uart = cfg!(debuggable_vms_improvements) && debuggable_payload;
 ```
 
-### 56.22.4 GDB Debugging
+### 56.22.4 GDB 调试
 
-crosvm supports GDB remote debugging of the guest kernel:
+crosvm 支持对客户机内核（Guest Kernel）进行 GDB 远程调试：
 
 ```rust
 /// Port at which crosvm will start a gdb server to debug guest kernel.
@@ -3828,7 +3501,7 @@ crosvm supports GDB remote debugging of the guest kernel:
 gdb: Option<NonZeroU16>,
 ```
 
-Usage:
+用法：
 
 ```shell
 # Start VM with GDB server
@@ -3842,21 +3515,20 @@ adb forward tcp:1234 tcp:1234
 gdb-multiarch vmlinux -ex "target remote :1234"
 ```
 
-### 56.22.5 Device Tree Dump
+### 56.22.5 设备树转储
 
-The `--dump-device-tree` option captures the VM's device tree for inspection:
+`--dump-device-tree` 选项捕获虚拟机的设备树（Device Tree）以进行检查：
 
 ```rust
 #[arg(long)]
 dump_device_tree: Option<PathBuf>,
 ```
 
-This is useful for debugging device assignment issues or verifying the
-sanitized FDT that pvmfw produces.
+这对于调试设备分配问题或验证 pvmfw 生成的已清理 FDT（Flattened Device Tree）非常有用。
 
-### 56.22.6 VM Callback Debugging
+### 56.22.6 虚拟机回调调试
 
-The `vm` CLI implements callbacks that print VM lifecycle events:
+`vm` CLI 实现了用于打印虚拟机生命周期事件的回调（Callback）：
 
 ```rust
 struct Callback {}
@@ -3881,36 +3553,33 @@ impl vmclient::VmCallback for Callback {
 ```
 
 ---
+## 56.23 测试基础设施
 
-## 56.23 Testing Infrastructure
+### 56.23.1 测试套件
 
-### 56.23.1 Test Suites
+AVF 包含多个测试套件：
 
-AVF includes several test suites:
-
-| Test Suite | Purpose |
+| 测试套件 | 用途 |
 |---|---|
-| `MicrodroidHostTestCases` | Host-side integration tests |
-| `MicrodroidTestApp` | In-VM test application |
-| `MicrodroidTests` | DICE chain validation, boot verification |
-| pvmfw unit tests | Firmware-level unit tests |
-| crosvm e2e tests | End-to-end VM tests |
-| VTS tests | Vendor test suite for HAL compliance |
+| `MicrodroidHostTestCases` | 宿主机侧集成测试 |
+| `MicrodroidTestApp` | VM 内部测试应用 |
+| `MicrodroidTests` | DICE 链条验证、启动验证 |
+| pvmfw 单元测试 | 固件级单元测试 |
+| crosvm e2e 测试 | 端到端 VM 测试 |
+| VTS 测试 | 针对 HAL 合规性的厂商测试套件 |
 
-### 56.23.2 DICE Chain Validation Test
+### 56.23.2 DICE 链条验证测试
 
-The `protectedVmHasValidDiceChain` test verifies:
+`protectedVmHasValidDiceChain` 测试验证以下内容：
 
-1. All DICE chain fields conform to the Android Profile for DICE
-2. The chain is a valid certificate chain where each certificate's subject
-   public key verifies the next certificate's signature
+1. 所有 DICE 链条字段符合 Android DICE 配置文件
+2. 该链条是一个有效的证书链条，其中每个证书的主体公钥验证下一个证书的签名
 
-From `packages/modules/Virtualization/docs/pvm_dice_chain.md`:
+来自 `packages/modules/Virtualization/docs/pvm_dice_chain.md`：
 
-> The test retrieves the DICE chain from within a Microdroid VM in protected mode
-> and checks the following properties using the hwtrust library.
+> 该测试从受保护模式下的 Microdroid VM 内部获取 DICE 链条，并使用 hwtrust 库检查以下属性。
 
-### 56.23.3 Running Specific Tests
+### 56.23.3 运行特定测试
 
 ```shell
 # Run all Microdroid host tests
@@ -3926,9 +3595,9 @@ atest MicrodroidHostTestCases -v
 atest VtsHalVirtualizationCapabilitiesTargetTest
 ```
 
-### 56.23.4 Test VM Configuration
+### 56.23.4 测试 VM 配置
 
-Tests use the `EmptyPayloadApp` as a baseline VM payload:
+测试使用 `EmptyPayloadApp` 作为基线 VM 负载：
 
 ```rust
 fn find_empty_payload_apk_path() -> Result<PathBuf, Error> {
@@ -3946,35 +3615,33 @@ fn find_empty_payload_apk_path() -> Result<PathBuf, Error> {
 ```
 
 ---
+## 56.24 构建系统集成
 
-## 56.24 Build System Integration
+### 56.24.1 APEX 构建
 
-### 56.24.1 APEX Build
-
-The `com.android.virt` APEX is built using the `banchan` build target:
+`com.android.virt` APEX 使用 `banchan` 构建目标进行构建：
 
 ```shell
 banchan com.android.virt aosp_arm64
 UNBUNDLED_BUILD_SDKS_FROM_SOURCE=true m apps_only dist
 ```
 
-### 56.24.2 Microdroid Image Build
+### 56.24.2 Microdroid 镜像构建
 
-The Microdroid system image is built as part of the APEX. The build configuration
-files are at `packages/modules/Virtualization/build/microdroid/`:
+Microdroid 系统镜像作为 APEX 的一部分构建。构建配置文件位于 `packages/modules/Virtualization/build/microdroid/`：
 
-- `microdroid.json` -- VM configuration template
-- `init.rc` -- Init process configuration
-- `fstab.microdroid` -- Filesystem mount table
-- `build.prop` -- System properties
-- `cgroups.json` -- Cgroup configuration
-- `bootconfig.*` -- Architecture-specific boot configs
-- `microdroid_manifest.xml` -- Android manifest
-- `microdroid_group` / `microdroid_passwd` -- User/group definitions
+- `microdroid.json` —— VM 配置模板
+- `init.rc` —— Init 进程配置
+- `fstab.microdroid` —— 文件系统挂载表
+- `build.prop` —— 系统属性
+- `cgroups.json` —— Cgroup 配置
+- `bootconfig.*` —— 架构特定的引导配置
+- `microdroid_manifest.xml` —— Android 清单
+- `microdroid_group` / `microdroid_passwd` —— 用户/组定义
 
-### 56.24.3 pvmfw Build
+### 56.24.3 pvmfw 构建
 
-pvmfw is built as a bare-metal binary using the vmbase infrastructure:
+pvmfw 使用 vmbase 基础设施构建为裸机二进制文件：
 
 ```
 packages/modules/Virtualization/guest/pvmfw/
@@ -3986,18 +3653,17 @@ packages/modules/Virtualization/guest/pvmfw/
     testdata/        # Test data
 ```
 
-The build produces `pvmfw.bin`, which is included in the APEX and optionally
-written to a dedicated `pvmfw` partition on the device.
+构建生成 `pvmfw.bin`，它包含在 APEX 中，并可选地写入设备上的专用 `pvmfw` 分区。
 
-### 56.24.4 Product Configuration
+### 56.24.4 产品配置
 
-To enable AVF in a product, add to the product makefile:
+要在产品中启用 AVF，请将以下内容添加到产品 Makefile：
 
 ```makefile
 $(call inherit-product, packages/modules/Virtualization/build/apex/product_packages.mk)
 ```
 
-For devices with protected VM support, additional configuration may be needed:
+对于支持受保护 VM 的设备，可能需要额外配置：
 
 ```makefile
 PRODUCT_BUILD_PVMFW_IMAGE := true
@@ -4005,13 +3671,11 @@ PRODUCT_AVF_REMOTE_ATTESTATION_DISABLED := false
 ```
 
 ---
+## 56.25 特性标志与条件编译
 
-## 56.25 Feature Flags and Conditional Compilation
+### 56.25.1 pvmfw 中的 Cargo 特性标志
 
-### 56.25.1 Cargo Feature Flags in pvmfw
-
-pvmfw uses Rust `cfg` attributes to conditionally compile features based on the
-target platform:
+pvmfw 使用 Rust 的 `cfg` 属性来根据目标平台有条件地编译特性：
 
 ```rust
 // instance.img-based rollback protection
@@ -4036,10 +3700,9 @@ let bytes_for_next = if cfg!(dice_changes) {
 };
 ```
 
-### 56.25.2 Build-Time Feature Flags in the vm CLI
+### 56.25.2 vm CLI 中的构建时特性标志
 
-The `vm` CLI uses `cfg` blocks to gate features that may not be available on
-all platforms:
+`vm` 命令行工具使用 `cfg` 块来控制可能并非在所有平台上都可用的特性：
 
 ```rust
 // Network support
@@ -4073,8 +3736,7 @@ enable_earlycon: bool,
 host_services: Vec<String>,
 ```
 
-Each feature flag is accompanied by a runtime accessor that returns a default
-value when the feature is not compiled in:
+每个特性标志都附带一个运行时访问器，当该特性未被编译时，会返回默认值：
 
 ```rust
 impl CommonConfig {
@@ -4090,10 +3752,9 @@ impl CommonConfig {
 }
 ```
 
-### 56.25.3 VirtualizationService Feature Flags
+### 56.25.3 VirtualizationService 特性标志
 
-The VirtualizationService uses `cfg` for the LLPVM (Long-Lived Protected VM)
-maintenance service:
+VirtualizationService 对 LLPVM（长期运行的保护虚拟机）维护服务使用了 `cfg`：
 
 ```rust
 if cfg!(llpvm_changes) {
@@ -4105,9 +3766,9 @@ if cfg!(llpvm_changes) {
 }
 ```
 
-### 56.25.4 crosvm Feature Flags
+### 56.25.4 crosvm 特性标志
 
-crosvm uses Cargo features extensively to control optional components:
+crosvm 广泛使用 Cargo 特性来控制可选组件：
 
 ```rust
 #[cfg(feature = "composite-disk")]
@@ -4136,31 +3797,24 @@ use vm_control::client::do_net_add;
 static ALLOCATOR: scudo::GlobalScudoAllocator = scudo::GlobalScudoAllocator;
 ```
 
-For Android builds, the `scudo` allocator is enabled for hardened memory
-allocation, and GPU/audio features are typically disabled since Microdroid
-VMs are headless.
+对于 Android 构建，会启用 `scudo` 分配器以强化内存分配，而 GPU/音频特性通常被禁用，因为 Microdroid VM 是无外设的。
+## 56.26 与其他虚拟化解决方案的比较
 
----
+### 56.26.1 AVF 与传统 Hypervisor（虚拟机监控器）对比
 
-## 56.26 Comparison with Other Virtualization Solutions
-
-### 56.26.1 AVF vs Traditional Hypervisors
-
-| Aspect | AVF/pKVM | Type-1 Hypervisor (e.g., Xen) | Type-2 (e.g., QEMU/KVM) |
+| 方面 | AVF/pKVM | 类型 1 虚拟机监控器（例如 Xen） | 类型 2（例如 QEMU/KVM） |
 |---|---|---|---|
-| TCB size | Minimal (pKVM at EL2) | Large (full hypervisor) | Very large (host OS + QEMU) |
-| Host trust | Untrusted (for pVMs) | Partially trusted | Fully trusted |
-| Memory isolation | Stage-2 enforced | Stage-2 enforced | Stage-2 enforced |
-| DICE attestation | Built-in | Not standard | Not standard |
-| Device model | crosvm (Rust, sandboxed) | Various | QEMU (C, monolithic) |
-| Guest OS | Microdroid (minimal Android) | Any | Any |
-| Primary use case | Confidential mobile compute | Server virtualization | Desktop/server VMs |
+| TCB 规模 | 最小（pKVM 运行于 EL2） | 大（完整虚拟机监控器） | 非常大（宿主机操作系统 + QEMU） |
+| 宿主机信任度 | 不可信（针对 pVM） | 部分可信 | 完全可信 |
+| 内存隔离 | 第二阶段强制隔离 | 第二阶段强制隔离 | 第二阶段强制隔离 |
+| DICE 远程证明 | 内置支持 | 非标准 | 非标准 |
+| 设备模型 | crosvm（Rust 语言，沙箱化） | 多种 | QEMU（C 语言，单体架构） |
+| 客户操作系统 | Microdroid（最小化 Android） | 任意 | 任意 |
+| 主要用例 | 移动端机密计算 | 服务器虚拟化 | 桌面/服务器虚拟机 |
 
-### 56.26.2 AVF vs ARM CCA
+### 56.26.2 AVF 与 ARM CCA（机密计算架构）对比
 
-ARM Confidential Compute Architecture (CCA) introduces Realms as a hardware
-feature for confidential computing. pKVM is designed to be compatible with
-CCA where available:
+ARM 机密计算架构（ARM Confidential Compute Architecture，CCA）将 Realm（领域）作为机密计算的硬件特性引入。pKVM 旨在与 CCA 兼容（在支持的环境中）：
 
 ```mermaid
 graph TB
@@ -4177,48 +3831,24 @@ graph TB
     end
 ```
 
-The pvmfw README acknowledges this forward compatibility:
+pvmfw 的 README 文档中承认了这种向前兼容性：
 
-> The pVM concept is not Google-exclusive. Partner-defined VMs (SoC/OEM) meeting
-> isolation/memory access restrictions are also pVMs.
+> pVM 概念并非 Google 独有。满足隔离/内存访问限制的合作伙伴定义的虚拟机（SoC/OEM）同样属于 pVM。
+## 56.27 AVF 多租户（Multitenancy）
 
----
+在 Android 16 中，一个 Microdroid VM 托管一个由单个应用拥有的单个负载（payload）。Android 17（即 26Q2 版本）增加了多租户功能，允许多个互不信任的负载共享一个虚拟机，同时彼此保持隔离。当一个机密工作负载想要组合来自多个所有者的代码（例如，一个 APK 负载加上一个平台 APEX），而不必为每个负载分别运行在其自己的 VM 中而承担每次 VM 启动、内存和证明（attestation）成本时，这一点就至关重要。
 
-## 56.27 AVF Multitenancy
+### 56.27.1 签名的租户配置（The Signed TenancyConfig）
 
-Through Android 16, a Microdroid VM hosted a single payload owned by a single
-app. Android 17 (the 26Q2 release) adds multitenancy, letting several mutually
-distrusting payloads share one VM while remaining isolated from each other. This
-matters when a confidential workload wants to compose code from multiple owners
-(for example, an APK payload plus a platform APEX) without paying the per-VM
-boot, memory, and attestation cost of running each in its own VM.
+信任模型是「由 VM 所有者对可信共居的签名声明」。VM 所有者编写一条 `TenancyConfig`，其中列出了允许进入 VM 的每个租户（tenant），任何未在该配置中描述的负载都将被 pVM 实例拒绝。来自 `packages/modules/Virtualization/docs/multitenancy.md`：
 
-### 56.27.1 The Signed TenancyConfig
+> 我们引入 TenancyConfig，它是由 VM 所有者对可信共居作出的签名声明。这本质上是对每个允许进入 VM 的租户的描述；任何未在此配置中描述的其他负载都应由 pVM 实例丢弃。此配置将由用例所有者签名，并反映在 pVM 证书（DICE 链）中。
 
-The trust model is a *signed declaration of trusted cohabitation by the VM
-owner*. The VM owner authors a `TenancyConfig` that names every tenant allowed
-into the VM, and any payload not described there is rejected by the pVM
-instance. From `packages/modules/Virtualization/docs/multitenancy.md`:
+具体来说，`TenancyConfig` 是嵌入在 APK 中的负载配置 JSON 文件，通常通过 `VirtualMachineConfig#setPayloadConfigPath` 设置。由于该配置是已签名负载的一部分，它会被度量到 DICE 链（第 56.1.6 节）中，因此被准入的租户集合成为 VM 可验证身份的一部分，而不是不可信主机可以篡改的内容。
 
-> We introduce TenancyConfig, which is a signed declaration of trusted
-> cohabitation by the VM owner. This essentially is a description of each of the
-> tenants that will be allowed in the VM, any other payload not described in
-> this should be discarded by pVM instance. This config will be signed by the
-> use case owner & is reflected in the pVM certificates (DICE chains).
+### 56.27.2 租户配置模式（Tenant Configuration Schema）
 
-Concretely the `TenancyConfig` is the payload config JSON file embedded in the
-APK, typically set with `VirtualMachineConfig#setPayloadConfigPath`. Because the
-config is part of the signed payload, it is measured into the DICE chain
-(Section 56.1.6), so the set of admitted tenants becomes part of the VM's
-verifiable identity rather than something the untrusted host can tamper with.
-
-### 56.27.2 Tenant Configuration Schema
-
-The config schema lives in
-`packages/modules/Virtualization/libs/libmicrodroid_payload_metadata/config/src/lib.rs`.
-The top-level `VmPayloadConfig` gains a `tenants: Vec<TenantConfig>` field
-(line 45). Each `TenantConfig` is an enum tagged by the `package` field as either
-an APK or an APEX tenant (lines 151-158):
+配置模式位于 `packages/modules/Virtualization/libs/libmicrodroid_payload_metadata/config/src/lib.rs`。顶层结构体 `VmPayloadConfig` 增加了一个 `tenants: Vec<TenantConfig>` 字段（第 45 行）。每个 `TenantConfig` 是一个枚举，由 `package` 字段标记为 APK 租户或 APEX 租户（第 151-158 行）：
 
 ```rust
 #[serde(tag = "package")]
@@ -4230,7 +3860,7 @@ pub enum TenantConfig {
 }
 ```
 
-Both variants carry a `TenantConfiguration` (lines 203-222):
+两种变体都携带一个 `TenantConfiguration`（第 203-222 行）：
 
 ```rust
 pub struct TenantConfiguration {
@@ -4243,8 +3873,7 @@ pub struct TenantConfiguration {
 }
 ```
 
-The `expected_authority` is a per-build-type map (lines 162-172) so the same
-config works across `dev-keys`, `test-keys`, and `release-keys` builds:
+`expected_authority` 是一个按构建类型（build type）划分的映射（第 162-172 行），这样同一个配置可以跨越 `dev-keys`、`test-keys` 和 `release-keys` 构建工作：
 
 ```rust
 pub struct ExpectedAuthority {
@@ -4254,13 +3883,9 @@ pub struct ExpectedAuthority {
 }
 ```
 
-At runtime `ExpectedAuthority::resolve_authority()` (lines 182-198) reads the
-`ro.build.tags` system property and selects the matching authority string,
-falling back to the `release-keys` value when the tag is absent. The authority
-is the hex-encoded SHA-512 hash of the signing certificate (for an APK tenant)
-or of the signing public key (for an APEX tenant).
+在运行时，`ExpectedAuthority::resolve_authority()`（第 182-198 行）会读取 `ro.build.tags` 系统属性，并选择匹配的权威（authority）字符串，当该标签不存在时则回退到 `release-keys` 的值。权威值是签名证书（对于 APK 租户）或签名公钥（对于 APEX 租户）的十六进制编码 SHA-512 哈希。
 
-The following diagram shows how the signed config shapes a multitenant VM.
+下图展示了签名配置如何塑造一个多租户 VM。
 
 ```mermaid
 graph TB
@@ -4275,106 +3900,46 @@ graph TB
     CHECK -->|"no"| REJECT["Payload rejected"]
 ```
 
-### 56.27.3 Tenant Validation in microdroid_manager
+### 56.27.3 microdroid_manager 中的租户验证（Tenant Validation）
 
-Validation runs inside the guest, in `microdroid_manager`, at
-`packages/modules/Virtualization/guest/microdroid_manager/src/tenant_config.rs`.
-The `validate_tenants_against_tenant_config()` function (lines 32-119) enforces
-four invariants, documented at the top of the file:
+验证在客户机（guest）内部的 `microdroid_manager` 中运行，代码位于 `packages/modules/Virtualization/guest/microdroid_manager/src/tenant_config.rs`。`validate_tenants_against_tenant_config()` 函数（第 32-119 行）强制了四个不变条件（invariants），在文件顶部有文档记录：
 
-1. The provided tenant APKs and APEXes must exactly match the set described in
-   the config, compared by package name (lines 42-68). A count mismatch fails
-   with `PayloadInvalidConfig`.
-2. Tenant ordering in the config is irrelevant; lookup is by name through
-   `HashMap`s built at lines 37-40.
-3. The tenant's `rollback_index` (or `version_code` when no rollback index is
-   present) must be at least `min_version` (lines 101-107), defeating rollback
-   to a vulnerable build.
-4. The signing authority must match `expected_authority`. For an APK the
-   authority is `hex::encode(&apk_data.cert_hash)` (line 96); for an APEX it is
-   `hex::encode(Sha512::hash(&apex_data.public_key))` (line 84). An empty
-   expected authority is treated as "any" and skips the check (line 110).
+1. 提供的租户 APK 和 APEX 必须与配置中描述的集合完全匹配，通过包名进行比较（第 42-68 行）。计数不匹配则会失败并返回 `PayloadInvalidConfig`。
+2. 配置中的租户排序无关紧要；通过第 37-40 行构建的 `HashMap` 按名称查找。
+3. 租户的 `rollback_index`（如果没有回滚索引，则使用 `version_code`）必须至少为 `min_version`（第 101-107 行），以防止回滚到存在漏洞的构建版本。
+4. 签名权威必须与 `expected_authority` 匹配。对于 APK，权威值为 `hex::encode(&apk_data.cert_hash)`（第 96 行）；对于 APEX，则为 `hex::encode(Sha512::hash(&apex_data.public_key))`（第 84 行）。空的期望权威被视为「任意」并跳过检查（第 110 行）。
 
-Because `expected_authority` is now mandatory in the schema (a deserialization
-test enforces this), a tenant cannot be admitted without pinning its signer.
-The comment at lines 217-218 explains why: Microdroid does not persist authority
-data in the replay-protected instance spec, so the authority must travel with
-the signed config on every boot.
+由于 `expected_authority` 现在在模式中是必填的（一个反序列化测试强制执行此要求），因此没有锁定其签名者就无法准入租户。第 217-218 行的注释解释了原因：Microdroid 不会将权威数据持久化存储在防回放的实例规格（instance spec）中，因此权威必须随着每次启动时的签名配置一起传递。
 
-A concrete Android 17 consumer of this multitenant pVM model is **AiSeal**, the
-platform's sealed environment for on-device AI host payloads. Its in-VM native
-host service lives at `frameworks/native/services/aisealhostservice/`, which
-loads a `VmPayloadConfig` plus an `AiSealPayloadConfig` of tenants whose
-`exported_services` are reached from the host over vsock
-(`aisealhostservice/src/config.rs`, `aisealhostservice/src/main.rs`). The VM is
-protected by default but gated by the `service.aiseal.protected_vm` property
-(`AISEAL_PROTECTED_VM_FLAG` in `config.rs`, default `true`), which can select a
-non-protected VM where a protected VM is unavailable (such as on Cuttlefish,
-Section 56.1.5). The AiSeal framework and API surface,
-along with its per-user key handling, are covered in Chapter 51.
+Android 17 中此多租户 pVM 模型的一个具体使用者是 **AiSeal**，即平台用于设备端 AI 主机负载的密封环境。其 VM 内的原生主机服务位于 `frameworks/native/services/aisealhostservice/`，它会加载一个 `VmPayloadConfig` 以及一个包含多个租户的 `AiSealPayloadConfig`，这些租户的 `exported_services` 通过 vsock 从主机访问（`aisealhostservice/src/config.rs`、`aisealhostservice/src/main.rs`）。该 VM 默认受保护，但受 `service.aiseal.protected_vm` 属性（`config.rs` 中的 `AISEAL_PROTECTED_VM_FLAG`，默认为 `true`）的门控，该属性可以选择一个非保护 VM（当保护 VM 不可用时，例如在 Cuttlefish 上，见第 56.1.5 节）。AiSeal 框架和 API 表面，以及其按用户处理密钥的方式，将在第 51 章中介绍。
+## 56.28 Trusty 作为保护虚拟机
 
-## 56.28 Trusty as a Protected VM
+Android 17 允许参考可信执行环境操作系统 Trusty 以 pVM 形式运行，而不仅限于 TrustZone 安全世界。「Trusty pVM」是一个由 AVF 管理的保护虚拟机（Protected VM, pVM），运行 Trusty 内核及其内置可信应用，并通过 pKVM 与主机隔离，与 Microdroid 完全相同。其设计文档位于 `packages/modules/Virtualization/guest/trusty/docs/trusty_vm.md`。
 
-Android 17 lets Trusty, the reference Trusted Execution Environment OS, run as a
-pVM rather than only in TrustZone's secure world. A "Trusty pVM" is a protected
-VM managed by AVF that runs the Trusty kernel plus its built-in Trusted
-Applications, isolated from the host by pKVM exactly like Microdroid. The design
-is documented in `packages/modules/Virtualization/guest/trusty/docs/trusty_vm.md`.
+### 56.28.1 为何在 pVM 中运行 TEE
 
-### 56.28.1 Why Run a TEE in a pVM
+将 TEE 工作负载迁移到 pVM 中，可为其提供 pKVM 强制的内存边界和基于 DICE 的身份标识，同时无需消耗稀缺的安全世界资源。为适应 AVF 环境，Trusty 内核扩展了多项能力（trusty_vm.md，第 10-35 行）：
 
-Moving a TEE workload into a pVM gives it a pKVM-enforced memory boundary and a
-DICE-based identity without consuming scarce secure-world resources. To work in
-the AVF environment, the Trusty kernel was extended with several capabilities
-(trusty_vm.md, lines 10-35):
+- **基于 PCI 的 Virtio-vsock**，用于主机与 VM 之间的通信。
+- **基于 FF-A 的 virtio-msg 之上的 Virtio-vsock**，这是一个通道，允许 Trusty pVM 通过 Arm 固件框架（Firmware Framework for Arm, FF-A）与 TrustZone 安全分区通信。FF-A 内存共享使主机内核不介入通信缓冲区，从而抵抗主机信息泄露攻击。
+- **设备树解析**，包括携带 DICE 链的 pvmfw 内存区域，为 pVM 提供可验证的身份。
+- **PSCI** 用于 CPU 开关管理，以及 **ARM TRNG** 用于熵源。
 
-- **Virtio-vsock over PCI** for host-to-VM communication.
-- **Virtio-vsock over virtio-msg over FF-A**, a channel that lets the Trusty pVM
-  talk to TrustZone Secure Partitions through the Firmware Framework for Arm
-  (FF-A). FF-A memory sharing keeps the host kernel out of the communication
-  buffers, so the channel resists host information-disclosure attacks.
-- **Device tree parsing**, including the pvmfw memory region that carries the
-  DICE chain that gives the pVM a verifiable identity.
-- **PSCI** for CPU on/off management and **ARM TRNG** for entropy.
+### 56.28.2 构建与签名 Trusty 载荷
 
-### 56.28.2 Building and Signing the Trusty Payload
+Trusty pVM 镜像是一个已签名的单一 ELF 文件：Trusty 内核及其所有 TA 均内置其中，因为 Trusty pVM 目前尚不支持动态加载 TA（trusty_vm.md，第 228-231 行）。该镜像由一系列 Soong 规则生成（trusty_vm.md，第 37-121 行）：
 
-A Trusty pVM image is a single signed ELF: the Trusty kernel and all its TAs are
-baked in, because Trusty pVMs do not yet load TAs dynamically (trusty_vm.md,
-lines 228-231). The image is produced by a chain of Soong rules
-(trusty_vm.md, lines 37-121):
+1. 一个 `genrule`（例如 `trusty_security_vm_arm64.bin`）将 Trusty 编译为原始二进制文件。
+2. 一个 `avb_add_hash_footer` 规则（`trusty_security_vm_signed_bin`）对其进行签名并添加 pvmfw 尾部。关键参数：`private_key`（AOSP 中使用 `:avb_testkey_rsa4096`，生产环境需重新签名）、`partition_name: "boot"`（作为 AVB 域分隔符）、用于可重现构建的固定公开 `salt`、由 `platform_security_patch_timestamp` 设置的 `rollback_index`，以及携带 `com.android.virt.cap` 和 `com.android.virt.name` 的 `props`。
+3. 一个 `cc_genrule`/`cc_object`/`cc_binary` 链将已签名的 blob 包装成 crosvm 可加载的 ELF 文件，并通过 `prebuilt_etc` 安装为 `trusty_security_vm.elf`。
 
-1. A `genrule` (for example `trusty_security_vm_arm64.bin`) compiles Trusty into
-   a raw binary.
-2. An `avb_add_hash_footer` rule (`trusty_security_vm_signed_bin`) signs it and
-   adds the pvmfw footer. Key arguments: `private_key` (`:avb_testkey_rsa4096`
-   in AOSP, re-signed for production), `partition_name: "boot"` as the AVB
-   domain separator, a fixed public `salt` for reproducible builds,
-   `rollback_index` set from `platform_security_patch_timestamp`, and `props`
-   carrying `com.android.virt.cap` and `com.android.virt.name`.
-3. A `cc_genrule`/`cc_object`/`cc_binary` chain wraps the signed blob in an ELF
-   that crosvm can load, installed via `prebuilt_etc` as `trusty_security_vm.elf`.
+`com.android.virt.name` 属性是签名中唯一由 AVF 管理的值。如 trusty_vm.md 所述（第 96-101 行），这可以防止恶意主机利用同一密钥签名的两个 Trusty VM 在基于 DICE 的身份验证中互相冒充。
 
-The `com.android.virt.name` property is the only AVF-managed value inside the
-signature. As trusty_vm.md notes (lines 96-101), this prevents a malicious host
-from making two Trusty VMs signed by the same key impersonate each other for
-DICE-based authentication.
+### 56.28.3 启动器及其 CLI
 
-### 56.28.3 The Launcher and Its CLI
+pVM 由 `trusty_security_vm_launcher` 二进制文件启动，该文件位于 `packages/modules/Virtualization/guest/trusty/security_vm/launcher`，是一个 Rust 服务，通常在设备启动时通过 `.rc` 文件调用。其参数解析位于 `.../launcher/src/main.rs`，构建的 `VmConfig` 以及 `run_vm()` 入口点在 `.../launcher/src/lib.rs`（`vm_launcher` crate，结构体在第 35 行，`run_vm` 在第 74 行）。
 
-The pVM is started by the `trusty_security_vm_launcher` binary at
-`packages/modules/Virtualization/guest/trusty/security_vm/launcher`, a Rust
-service usually invoked from an `.rc` file at device boot. Its argument parsing
-lives in `.../launcher/src/main.rs`, and the `VmConfig` it builds plus the
-`run_vm()` entry point are in `.../launcher/src/lib.rs` (the `vm_launcher`
-crate, struct at line 35, `run_vm` at line 74).
-
-The CLI flags (main.rs, lines 35-83) include `--kernel` (the signed ELF),
-`--protected`, `--name`, `--memory-size-mib`, `--rpc-services-config` (repeatable),
-`--cpu-topology` (`one-cpu` or `match-host`), `--vm-instance-id`, and
-`--allow-ffa`. The FF-A flag is special: when set, the launcher converts it into
-a single TEE service request, the `guest_ffa_tee_service` constant defined at
-main.rs line 33 (lines 138-141):
+CLI 标志（main.rs，第 35-83 行）包括 `--kernel`（已签名的 ELF）、`--protected`、`--name`、`--memory-size-mib`、`--rpc-services-config`（可重复）、`--cpu-topology`（`one-cpu` 或 `match-host`）、`--vm-instance-id` 和 `--allow-ffa`。FF-A 标志特殊：设置后，启动器将其转换为单个 TEE 服务请求，即定义在 main.rs 第 33 行的 `guest_ffa_tee_service` 常量（第 138-141 行）：
 
 ```rust
 let tee_services = match args.allow_ffa {
@@ -4383,7 +3948,7 @@ let tee_services = match args.allow_ffa {
 };
 ```
 
-The following diagram shows the Trusty pVM launch and service-exposure flow.
+下图展示了 Trusty pVM 启动和服务暴露流程。
 
 ```mermaid
 sequenceDiagram
@@ -4402,73 +3967,31 @@ sequenceDiagram
     Client->>Trusty: "BinderRPC over vsock"
 ```
 
-Because `--allow-ffa` requires `CAP_IPC_OWNER`, the FF-A-enabled launcher
-currently runs as `user root` in its `.rc` file; non-FF-A Trusty pVMs run as
-`user system` (trusty_vm.md, lines 166-177). This root requirement is a known
-temporary measure tracked for refinement.
+由于 `--allow-ffa` 需要 `CAP_IPC_OWNER` 权限，启用 FF-A 的启动器当前在其 `.rc` 文件中以 `user root` 运行；非 FF-A 的 Trusty pVM 以 `user system` 运行（trusty_vm.md，第 166-177 行）。此 root 要求是已知的临时措施，有待后续优化。
 
-### 56.28.4 Instance Identity, RPC Services, and Early Boot
+### 56.28.4 实例身份、RPC 服务与早期启动
 
-A Trusty pVM uses a statically defined 64-byte instance ID built by
-`gen_instance_id_for_vm_with_trusted_hal.py` from a JSON config such as
-`.../launcher/security_vm_instance_id_config.json` (trusty_vm.md, lines 181-220).
-For the security VM the config marks it persistent
-(`"is_vm_persistent": true`), pins it to the `"system"` partition, and assigns a
-fixed `vm_primary_uuid`. The host always supplies the instance ID, which is only
-one input to the DICE chain, never a security guarantee on its own.
+Trusty pVM 使用一个静态定义的 64 字节实例 ID，由 `gen_instance_id_for_vm_with_trusted_hal.py` 根据 JSON 配置文件（例如 `.../launcher/security_vm_instance_id_config.json`）生成（trusty_vm.md，第 181-220 行）。对于安全 VM，该配置将其标记为持久化（`"is_vm_persistent": true`），固定到 `"system"` 分区，并分配一个固定的 `vm_primary_uuid`。主机始终提供实例 ID，但这只是 DICE 链的一个输入，本身并非安全保证。
 
-The launcher acts as an accessor for the AIDL services the pVM implements over
-BinderRPC. Each service is described in a `--rpc-services-config` JSON entry
-with `port`, `accessor_name`, and `internal_rpc_service_name`
-(main.rs `RpcServiceConfig`, lines 178-183), and the matching `IAccessor`
-instances are declared in the `.rc` file so host processes can discover them.
-`register_accessor_service()` (main.rs, lines 192-206) calls
-`createAccessorBinder` and registers the result in the service manager.
+启动器作为 pVM 通过 BinderRPC 实现的 AIDL 服务的访问器。每个服务在 `--rpc-services-config` JSON 条目中描述，包含 `port`、`accessor_name` 和 `internal_rpc_service_name`（main.rs 中的 `RpcServiceConfig`，第 178-183 行），并在 `.rc` 文件中声明对应的 `IAccessor` 实例，以便主机进程发现它们。`register_accessor_service()`（main.rs，第 192-206 行）调用 `createAccessorBinder` 并将结果注册到服务管理器中。
 
-Security VMs that must run before `/data` is mounted use early boot: they take a
-fixed CID from the early-VM range and are mapped to their launcher by an
-`early_vms.xml` installed under `/system_ext/etc/avf/`, served by
-`early_virtmgr` (trusty_vm.md, lines 291-310; see also Section 56.6.11).
+必须在 `/data` 挂载前运行的安全 VM 使用早期启动：它们从早期 VM 范围获取固定 CID，并通过安装在 `/system_ext/etc/avf/` 下的 `early_vms.xml` 映射到其启动器，由 `early_virtmgr` 提供服务（trusty_vm.md，第 291-310 行；另请参阅第 56.6.11 节）。
+## 56.29 受保护虚拟机（pVM）的 TEE 服务访问
 
-## 56.29 TEE Service Access for pVMs
+上述 Trusty FF-A 通道是 Android 17 一个更通用机制的一个实例：受保护虚拟机（pVM）预先声明它们可能访问的可信执行环境（TEE）服务。宿主机不能静默授予 pVM 安全世界访问权限；访问受 SELinux 控制，并且对于 vendor 服务，还受硬件抽象层（HAL）控制。
 
-The Trusty FF-A channel above is one instance of a more general Android 17
-mechanism: protected VMs declaring, up front, which Trusted Execution
-Environment services they may reach. The host cannot grant a pVM secure-world
-access silently; access is gated by SELinux and, for vendor services, by a HAL.
+### 56.29.1 在配置上声明 TEE 服务
 
-### 56.29.1 Declaring TEE Services on the Config
+TEE 服务通过 VM raw config 请求。AIDL 字段是 `String[] teeServices`，位于 `packages/modules/Virtualization/android/virtualizationservice/aidl/android/system/virtualizationservice/VirtualMachineRawConfig.aidl`（第 141 行），镜像于 `VirtualMachineAppConfig.aidl`（第 149 行）。Native 客户端通过 Android 17 引入的 libavf LLNDK 中的 `AVirtualMachineRawConfig_addTeeService` 来填充该字段，该函数声明在 `packages/modules/Virtualization/libs/libavf/include/android/virtualization.h`（第 238-239 行，`__INTRODUCED_IN(37)`）并在 `.../libs/libavf/src/lib.rs`（第 326-339 行）中实现，它验证 UTF-8 字符串并将其推送到 `config.teeServices`。头文件记录了约束条件：
 
-TEE services are requested through the VM raw config. The AIDL field is
-`String[] teeServices` in
-`packages/modules/Virtualization/android/virtualizationservice/aidl/android/system/virtualizationservice/VirtualMachineRawConfig.aidl`
-(line 141), mirrored in `VirtualMachineAppConfig.aidl` (line 149). Native
-clients populate it through the libavf LLNDK introduced in Android 17,
-`AVirtualMachineRawConfig_addTeeService`, declared at
-`packages/modules/Virtualization/libs/libavf/include/android/virtualization.h`
-(lines 238-239, `__INTRODUCED_IN(37)`) and implemented in
-`.../libs/libavf/src/lib.rs` (lines 326-339), which validates the UTF-8 string
-and pushes it onto `config.teeServices`. The header documents the constraints:
+> TEE 服务仅支持受保护虚拟机。尝试为具有 TEE 服务的非受保护虚拟机创建 `AVirtualMachine_createRaw` 将失败。
+> ... 供应商定义的 TEE 服务必须以 `vendor.` 为前缀。
 
-> TEE services are only supported for protected VMs. Attempting to create a
-> non-protected VM with TEE service will fail `AVirtualMachine_createRaw`.
-> ... Vendor defined TEE services must be prefixed with `vendor.`.
+服务名称必须与某个 `tee_service_contexts` SELinux 文件（例如 `/system/etc/selinux/plat_tee_service_contexts` 或 vendor 等效文件）中的标签匹配，这使得 TEE 服务名称成为策略控制的能力，而非自由格式的字符串。
 
-The service name must match a label in one of the `tee_service_contexts`
-SELinux files (for example `/system/etc/selinux/plat_tee_service_contexts` or a
-vendor equivalent), which is what makes a TEE service name a policy-controlled
-capability rather than a free-form string.
+### 56.29.2 SELinux 门控与 Vendor HAL 移交
 
-### 56.29.2 SELinux Gating and the Vendor HAL Handover
-
-When a VM is created, `virtmgr` enforces the policy. In
-`packages/modules/Virtualization/android/virtmgr/src/virtualmachine.rs`
-(lines 704-726) it first refuses TEE services on a non-protected VM, then calls
-`check_tee_service_permission(&caller_secontext, &config.teeServices)`. That
-function, in `.../virtmgr/src/selinux.rs` (lines 231-242), resolves each service
-name to its SELinux context through `TeeServiceSelinuxBackend` (which wraps
-`selinux_android_tee_service_context_handle`, lines 125-142) and checks the
-caller against it with the `tee_service` class and `use` permission:
+当虚拟机被创建时，`virtmgr` 实施策略。在 `packages/modules/Virtualization/android/virtmgr/src/virtualmachine.rs`（第 704-726 行）中，它首先拒绝非受保护虚拟机上的 TEE 服务，然后调用 `check_tee_service_permission(&caller_secontext, &config.teeServices)`。该函数位于 `.../virtmgr/src/selinux.rs`（第 231-242 行），通过 `TeeServiceSelinuxBackend`（封装了 `selinux_android_tee_service_context_handle`，第 125-142 行）将每个服务名称解析为其 SELinux 上下文，并使用 `tee_service` 类和 `use` 权限检查调用者：
 
 ```rust
 for tee_service in tee_services {
@@ -4478,33 +4001,14 @@ for tee_service in tee_services {
 }
 ```
 
-Built-in services and `vendor.`-prefixed services then diverge. The only
-built-in service is `guest_ffa_tee_service`, which crosvm turns into an
-`--ffa=auto` argument (`.../virtmgr/src/crosvm.rs`, lines 1176-1189) — this is
-the Trusty FF-A path from Section 56.28. Vendor services require the
-`IVmCapabilitiesService` HAL (Section 56.7.1): `virtmgr` separates them out
-(virtualmachine.rs, lines 714-719) and refuses to start if the HAL is absent
-(lines 721-726). When vendor services are present the VM is started suspended
-(`start_suspended: !vendor_tee_services.is_empty()`, line 817); `virtmgr` then
-calls `grantAccessToVendorTeeServices(vm_pfd, vendor_tee_services)` on the HAL
-(`handle_vendor_tee_services_internal`, lines 1504-1516) and only resumes the VM
-afterward with `resume_full()` (line 1519). This is the concrete plumbing behind
-the capability-grant sequence already shown in Section 56.7.4.
+然后，内置服务和以 `vendor.` 为前缀的服务分叉。唯一的内置服务是 `guest_ffa_tee_service`，crosvm 将其转换为 `--ffa=auto` 参数（`.../virtmgr/src/crosvm.rs`，第 1176-1189 行）—— 这是第 56.28 节中的 Trusty FF-A 路径。Vendor 服务需要 `IVmCapabilitiesService` HAL（第 56.7.1 节）：`virtmgr` 将它们分离出来（virtualmachine.rs，第 714-719 行），如果 HAL 不存在则拒绝启动（第 721-726 行）。当存在 vendor 服务时，虚拟机以挂起状态启动（`start_suspended: !vendor_tee_services.is_empty()`，第 817 行）；然后 `virtmgr` 在 HAL 上调用 `grantAccessToVendorTeeServices(vm_pfd, vendor_tee_services)`（`handle_vendor_tee_services_internal`，第 1504-1516 行），之后才通过 `resume_full()`（第 1519 行）恢复虚拟机。这是第 56.7.4 节中已经展示的能力授予序列的具体实现。
+## 56.30 客户机内的 Linux 虚拟机管理
 
-## 56.30 In-Guest Linux VM Management
+第 56.15 节中的图形加速 Linux 虚拟机需要在客户机内运行一个小型代理，以便宿主机能够管理客户机的生命周期。Android 17 新增了 `linux_vm_manager`，这是一个宿主机工具集的 Rust 二进制文件，在 Debian 客户机*内部*运行，并通过 vsock 向宿主机暴露管理接口。其源代码位于 `packages/modules/Virtualization/guest/linux_vm_manager/`。
 
-The graphics-accelerated Linux VM of Section 56.15 needs a small in-guest agent
-so the host can manage the guest's lifecycle. Android 17 adds
-`linux_vm_manager`, a host-tools Rust binary that runs *inside* the Debian guest
-and exposes management interfaces back to the host over vsock. Its source is at
-`packages/modules/Virtualization/guest/linux_vm_manager/`.
+### 56.30.1 通过 vsock 回连宿主机
 
-### 56.30.1 Connecting Back to the Host over vsock
-
-On startup (`.../linux_vm_manager/src/main.rs`) the manager dials the host's
-`IVirtualMachineService` over an RPC-binder vsock connection. It reads its own
-CID with `vsock::get_local_cid()` and connects to `VMADDR_CID_HOST`
-(`get_vms_rpc_binder`, lines 31-40):
+启动时（`.../linux_vm_manager/src/main.rs`），管理器通过 RPC-binder vsock 连接拨号宿主机端的 `IVirtualMachineService`。它使用 `vsock::get_local_cid()` 读取自身的 CID，并连接到 `VMADDR_CID_HOST`（`get_vms_rpc_binder`，第 31-40 行）：
 
 ```rust
 let port = vsock::get_local_cid().context("Could not determine local CID")?;
@@ -4513,20 +4017,11 @@ session.set_max_incoming_threads(1);
 session.setup_vsock_client(VMADDR_CID_HOST, port)
 ```
 
-It then stands up a `DebianService` RPC server and registers an in-guest
-`GuestAgent` with the host via `service.registerGuestAgent(&guest_agent)`
-(main.rs, lines 53-61). The manager is deliberately not a static executable —
-its `Android.bp` warns that `static_executable: true` would crash the binder
-runtime with `SIGSEGV` — and it pulls in helper crates already used elsewhere in
-AVF (`forwarder_guest_launcher`, `shutdown_runner`, `storage_balloon_agent`) so
-the guest can forward ports, balloon storage, and power off cleanly.
+随后，它启动一个 `DebianService` RPC 服务，并通过 `service.registerGuestAgent(&guest_agent)`（main.rs，第 53-61 行）向宿主机注册一个客户机内的 `GuestAgent`。管理器故意不作为静态可执行文件——其 `Android.bp` 中警告说 `static_executable: true` 会导致 binder 运行时因 `SIGSEGV` 崩溃——并且它引入了 AVF 中其他位置已使用的辅助 crate（`forwarder_guest_launcher`、`shutdown_runner`、`storage_balloon_agent`），以便客户机能够转发端口、调整存储气球并正常关机。
 
-### 56.30.2 The IGuestAgent Interface
+### 56.30.2 IGuestAgent 接口
 
-The agent implements `IGuestAgent`, defined in
-`packages/modules/Virtualization/android/virtualizationservice/aidl/android/system/virtualizationcommon/IGuestAgent.aidl`.
-The Linux VM manager's implementation in `.../linux_vm_manager/src/guest_agent.rs`
-(lines 32-39) currently wires up the graceful-shutdown path:
+该代理实现了 `IGuestAgent`，定义在 `packages/modules/Virtualization/android/virtualizationservice/aidl/android/system/virtualizationcommon/IGuestAgent.aidl` 中。Linux 虚拟机管理器的实现在 `.../linux_vm_manager/src/guest_agent.rs`（第 32-39 行）中，当前连接了优雅关机路径：
 
 ```rust
 impl IGuestAgent for GuestAgent {
@@ -4536,20 +4031,9 @@ impl IGuestAgent for GuestAgent {
 }
 ```
 
-`registerGuestAgent` is method 1 of `IVirtualMachineService`
-(`.../aidl/android/system/virtualmachineservice/IVirtualMachineService.aidl`,
-line 37); the host surfaces the registered agent through
-`IVirtualMachine.getGuestAgent()` and notifies callbacks via
-`IVirtualMachineCallback.onGuestAgentRegistered(cid, guestAgent)`. The host then
-drives the guest by calling `IGuestAgent` methods such as `shutdownAsync()`,
-`trimAsync()`, and the user lifecycle hooks (`userUnlocked`, `userLocked`,
-`userRemoved`) over the same vsock binder channel. Note that
-`linux_vm_manager` builds against the `_non_microdroid` AIDL variants
-(`android.system.virtualmachineservice_non_microdroid`,
-`android.system.virtualizationcommon_non_microdroid`), reflecting that it runs in
-a full Linux guest rather than in Microdroid.
+`registerGuestAgent` 是 `IVirtualMachineService` 的方法 1（`.../aidl/android/system/virtualmachineservice/IVirtualMachineService.aidl`，第 37 行）；宿主机通过 `IVirtualMachine.getGuestAgent()` 暴露已注册的代理，并通过 `IVirtualMachineCallback.onGuestAgentRegistered(cid, guestAgent)` 通知回调。然后宿主机通过调用 `IGuestAgent` 的方法（如 `shutdownAsync()`、`trimAsync()` 以及用户生命周期钩子 `userUnlocked`、`userLocked`、`userRemoved`）驱动客户机，这些调用通过相同的 vsock binder 通道进行。注意，`linux_vm_manager` 是针对 `_non_microdroid` 的 AIDL 变体（`android.system.virtualmachineservice_non_microdroid`、`android.system.virtualizationcommon_non_microdroid`）构建的，这反映了它在完整的 Linux 客户机（而非 Microdroid）中运行。
 
-The following diagram shows the in-guest agent talking back to the host.
+下图展示了客户机内代理与宿主机之间的通信。
 
 ```mermaid
 graph LR
@@ -4569,12 +4053,11 @@ graph LR
     LVM --> GA
     LVM --> DS
 ```
+## 56.31 动手尝试
 
-## 56.31 Try It
+### 56.31.1 检查设备支持
 
-### 56.31.1 Checking Device Support
-
-First, verify that your device supports virtualization:
+首先，验证你的设备是否支持虚拟化：
 
 ```shell
 # Check for KVM support
@@ -4584,7 +4067,7 @@ adb shell ls -la /dev/kvm
 adb shell /apex/com.android.virt/bin/vm info
 ```
 
-Expected output on a supported device:
+在支持的设备上预期输出：
 
 ```
 Both protected and non-protected VMs are supported.
@@ -4597,9 +4080,9 @@ Available OS list: ["microdroid"]
 Debug policy: none
 ```
 
-### 56.31.2 Running a Microdroid VM
+### 56.31.2 运行一个 Microdroid 虚拟机
 
-The simplest way to run a VM is using the shell helper script:
+最简单的方式是使用 shell 辅助脚本来运行 VM：
 
 ```shell
 # Run a non-protected Microdroid VM
@@ -4610,7 +4093,7 @@ packages/modules/Virtualization/android/vm/vm_shell.sh \
     start-microdroid --auto-connect -- --protected
 ```
 
-Or directly with the `vm` tool:
+或者直接使用 `vm` 工具：
 
 ```shell
 # Run Microdroid directly
@@ -4624,11 +4107,11 @@ adb shell /apex/com.android.virt/bin/vm run-microdroid \
     --log /data/local/tmp/virt/log.txt
 ```
 
-### 56.31.3 Building a Payload App
+### 56.31.3 构建负载应用
 
-Create a minimal VM payload:
+创建一个最小的 VM 负载：
 
-**Native payload (C++):**
+**原生负载（C++）：**
 
 ```cpp
 // my_payload.cpp
@@ -4641,7 +4124,7 @@ extern "C" int AVmPayload_main() {
 }
 ```
 
-**Build rules (Android.bp):**
+**构建规则（Android.bp）：**
 
 ```blueprint
 cc_library_shared {
@@ -4660,7 +4143,7 @@ android_app {
 }
 ```
 
-**Run the payload:**
+**运行负载：**
 
 ```shell
 # Build and install
@@ -4682,9 +4165,9 @@ adb shell /apex/com.android.virt/bin/vm run-app \
     --payload-binary-name MyMicrodroidPayload.so
 ```
 
-### 56.31.4 Java API Usage
+### 56.31.4 Java API 使用
 
-For programmatic VM management from an Android app:
+从 Android 应用进行编程式 VM 管理：
 
 ```java
 // Create VM configuration
@@ -4722,9 +4205,9 @@ vm.setCallback(executor, new VirtualMachineCallback() {
 vm.run();
 ```
 
-### 56.31.5 Running Tests
+### 56.31.5 运行测试
 
-AVF includes comprehensive test suites:
+AVF 包含全面的测试套件：
 
 ```shell
 # Run the main Microdroid host tests
@@ -4737,9 +4220,9 @@ atest MicrodroidTestApp
 atest MicrodroidTests#protectedVmHasValidDiceChain
 ```
 
-### 56.31.6 Debugging VMs
+### 56.31.6 调试 VM
 
-**Console output:**
+**控制台输出：**
 
 ```shell
 # Direct console to a file
@@ -4750,7 +4233,7 @@ adb shell /apex/com.android.virt/bin/vm run-microdroid \
 adb shell cat /data/local/tmp/console.txt
 ```
 
-**GDB debugging:**
+**GDB 调试：**
 
 ```shell
 # Start VM with GDB server
@@ -4762,7 +4245,7 @@ adb forward tcp:1234 tcp:1234
 gdb-multiarch -ex "target remote :1234"
 ```
 
-**Early console (earlycon):**
+**早期控制台（earlycon）：**
 
 ```shell
 # Enable earlycon for early boot debugging
@@ -4770,13 +4253,13 @@ adb shell /apex/com.android.virt/bin/vm run-microdroid \
     --debug full --enable-earlycon
 ```
 
-**Listing running VMs:**
+**列出运行中的 VM：**
 
 ```shell
 adb shell /apex/com.android.virt/bin/vm list
 ```
 
-**Device tree dump:**
+**设备树转储：**
 
 ```shell
 # Dump the VM's device tree for inspection
@@ -4784,9 +4267,9 @@ adb shell /apex/com.android.virt/bin/vm run-microdroid \
     --dump-device-tree /data/local/tmp/vm_dt.dtb
 ```
 
-### 56.31.7 Custom VM Configuration
+### 56.31.7 自定义 VM 配置
 
-For advanced use cases, you can create a custom VM configuration:
+对于高级用例，你可以创建自定义 VM 配置：
 
 ```json
 {
@@ -4811,16 +4294,16 @@ For advanced use cases, you can create a custom VM configuration:
 }
 ```
 
-Run with:
+使用以下命令运行：
 
 ```shell
 adb push my_vm_config.json /data/local/tmp/
 adb shell /apex/com.android.virt/bin/vm run /data/local/tmp/my_vm_config.json
 ```
 
-### 56.31.8 Inspecting AVF Components
+### 56.31.8 检查 AVF 组件
 
-**APEX contents:**
+**APEX 内容：**
 
 ```shell
 # List what's inside the AVF APEX
@@ -4833,7 +4316,7 @@ adb shell ls -la /apex/com.android.virt/etc/pvmfw.bin
 adb shell ls -la /apex/com.android.virt/etc/fs/
 ```
 
-**System properties:**
+**系统属性：**
 
 ```shell
 # Check hypervisor status
@@ -4847,9 +4330,9 @@ adb shell /apex/com.android.virt/bin/vm check-feature-enabled vendor_modules
 adb shell /apex/com.android.virt/bin/vm check-feature-enabled device_assignment
 ```
 
-### 56.31.9 Building AVF from Source
+### 56.31.9 从源码构建 AVF
 
-To build the complete AVF stack from AOSP source:
+要从 AOSP 源码构建完整的 AVF 栈：
 
 ```shell
 # Set up build environment
@@ -4868,30 +4351,29 @@ adb install out/dist/com.android.virt.apex
 adb reboot
 ```
 
-### 56.31.10 Troubleshooting
+### 56.31.10 故障排除
 
-**VM fails to start:**
+**VM 启动失败：**
 
-- Check `/dev/kvm` exists: `adb shell ls -la /dev/kvm`
-- Verify APEX is installed: `adb shell pm list packages | grep virt`
-- Check logcat: `adb logcat -s VirtualizationService:* virtmgr:* crosvm:*`
+- 检查 `/dev/kvm` 是否存在：`adb shell ls -la /dev/kvm`
+- 验证 APEX 是否已安装：`adb shell pm list packages | grep virt`
+- 检查 logcat：`adb logcat -s VirtualizationService:* virtmgr:* crosvm:*`
 
-**Protected VM fails:**
+**受保护 VM 失败：**
 
-- Verify pKVM is enabled: `adb shell getprop ro.boot.hypervisor.protected_vm.supported`
-- Check pvmfw path: `adb shell getprop hypervisor.pvmfw.path`
-- Check pvmfw reboot reasons in console output
+- 验证 pKVM 是否启用：`adb shell getprop ro.boot.hypervisor.protected_vm.supported`
+- 检查 pvmfw 路径：`adb shell getprop hypervisor.pvmfw.path`
+- 检查控制台输出中的 pvmfw 重启原因
 
-**Performance issues:**
+**性能问题：**
 
-- Use `--hugepages` for transparent huge pages support
-- Use `--cpu-topology match_host` to match host CPU topology
-- Use `--boost-uclamp` for benchmarking stability
+- 使用 `--hugepages` 支持透明大页
+- 使用 `--cpu-topology match_host` 匹配主机 CPU 拓扑
+- 使用 `--boost-uclamp` 保证基准测试稳定性
 
-### 56.31.11 Remote Attestation Demo
+### 56.31.11 远程证明演示
 
-The `VmAttestationDemoApp` at `packages/modules/Virtualization/android/VmAttestationDemoApp/`
-demonstrates how a pVM payload can request remote attestation:
+`packages/modules/Virtualization/android/VmAttestationDemoApp/` 下的 `VmAttestationDemoApp` 演示了 pVM 负载如何请求远程证明：
 
 ```cpp
 // Inside VM payload
@@ -4918,7 +4400,7 @@ extern "C" int AVmPayload_main() {
 }
 ```
 
-The attestation flow within the device:
+设备内部的证明流程：
 
 ```mermaid
 sequenceDiagram
@@ -4942,44 +4424,36 @@ sequenceDiagram
 ```
 
 ---
+## 概述
 
-## Summary
+Android 虚拟化框架（Android Virtualization Framework）代表了 Android 安全架构中的根本性转变，将硬件支持的机密计算（hardware-backed confidential computing）引入移动设备。各个关键组件协同工作，构建了一个完整的虚拟化生态系统：
 
-The Android Virtualization Framework represents a fundamental shift in Android's
-security architecture, bringing hardware-backed confidential computing to mobile
-devices. The key components work together to create a complete virtualization
-ecosystem:
+- **受保护的内核虚拟机（pKVM）** 在异常等级2（EL2）提供基础的内存隔离保障
+- **受保护虚拟机固件（pvmfw）** 在每个受保护虚拟机（protected VM）中建立信任根（root of trust）
+- **crosvm** 以按设备进行沙箱（per-device sandboxing）的方式管理虚拟机
+- **Microdroid** 为虚拟机负载（VM payloads）提供极简的 Android 运行时
+- **虚拟化服务（VirtualizationService）** 从用户空间编排整个生命周期
+- **DICE 认证（DICE attestation）** 提供从只读存储器（ROM）到负载的加密信任链
 
-- **pKVM** at EL2 provides the foundational memory isolation guarantee
-- **pvmfw** establishes the root of trust within each protected VM
-- **crosvm** manages the virtual machine with per-device sandboxing
-- **Microdroid** provides a minimal Android runtime for VM payloads
-- **VirtualizationService** orchestrates the entire lifecycle from userspace
-- **DICE attestation** provides a cryptographic chain of trust from ROM to payload
+该框架采用纵深防御（defense in depth）设计：即使宿主机内核被攻破，受保护虚拟机的机密依然安全。crosvm 与 pvmfw 均采用 Rust 实现，在最关键的安全组件中提供了内存安全保证。
 
-The framework is designed with defense in depth: even if the host kernel is
-compromised, a protected VM's secrets remain safe. The Rust implementation of
-both crosvm and pvmfw provides memory safety guarantees in the most
-security-critical components.
+### 关键源码路径
 
-### Key Source Paths
-
-| Component | Path |
+| 组件 | 路径 |
 |---|---|
-| AVF Module | `packages/modules/Virtualization/` |
+| AVF 模块 | `packages/modules/Virtualization/` |
 | VirtualizationService | `packages/modules/Virtualization/android/virtualizationservice/` |
 | virtmgr | `packages/modules/Virtualization/android/virtmgr/` |
 | vm CLI | `packages/modules/Virtualization/android/vm/` |
 | composd | `packages/modules/Virtualization/android/composd/` |
 | pvmfw | `packages/modules/Virtualization/guest/pvmfw/` |
-| Service VM | `packages/modules/Virtualization/guest/service_vm/` |
-| Microdroid build | `packages/modules/Virtualization/build/microdroid/` |
-| VM Payload API | `packages/modules/Virtualization/libs/libvm_payload/` |
+| 服务虚拟机（Service VM） | `packages/modules/Virtualization/guest/service_vm/` |
+| Microdroid 构建 | `packages/modules/Virtualization/build/microdroid/` |
+| 虚拟机负载 API（VM Payload API） | `packages/modules/Virtualization/libs/libvm_payload/` |
 | Java API | `packages/modules/Virtualization/libs/framework-virtualization/` |
 | crosvm | `external/crosvm/` |
-| VM Capabilities HAL | `hardware/interfaces/virtualization/capabilities_service/` |
-| DICE chain docs | `packages/modules/Virtualization/docs/pvm_dice_chain.md` |
-| Remote attestation docs | `packages/modules/Virtualization/docs/vm_remote_attestation.md` |
-| Shutdown docs | `packages/modules/Virtualization/docs/shutdown.md` |
-| Device assignment docs | `packages/modules/Virtualization/docs/device_assignment.md` |
-
+| 虚拟机能力硬件抽象层（VM Capabilities HAL） | `hardware/interfaces/virtualization/capabilities_service/` |
+| DICE 链文档 | `packages/modules/Virtualization/docs/pvm_dice_chain.md` |
+| 远程认证文档 | `packages/modules/Virtualization/docs/vm_remote_attestation.md` |
+| 关闭文档 | `packages/modules/Virtualization/docs/shutdown.md` |
+| 设备分配文档 | `packages/modules/Virtualization/docs/device_assignment.md` |

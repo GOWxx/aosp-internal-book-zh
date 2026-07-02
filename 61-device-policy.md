@@ -1,39 +1,22 @@
-# Chapter 61: Device Policy and Android Enterprise
+# 第61章：设备策略与Android企业版
 
-Android Enterprise is the umbrella term for the collection of APIs,
-infrastructure components, and management modes that allow organizations to
-manage Android devices at scale.  At its core lies the **Device Policy
-Framework** -- a system-server subsystem centered on `DevicePolicyManagerService`
-(DPMS) that translates high-level enterprise intentions ("require a six-digit
-PIN", "block the camera in the work profile") into concrete, enforced changes
-across the Android stack.  This chapter traces every major path through the real
-AOSP source code, from the XML metadata that declares an admin component, through
-the 25,000-line DPMS implementation, into the policy-engine resolution layer and
-out to the individual subsystem enforcers that make each policy stick.
+Android Enterprise 是 API、基础设施组件和管理模式的统称，使组织能够大规模管理 Android 设备。其核心是「**设备策略框架（Device Policy Framework）**」——一个以 `DevicePolicyManagerService`（DPMS）为中心的系统服务器子系统，它将高层的企业意图（例如“要求六位数字 PIN”、“在工作资料中禁用相机”）转化为整个 Android 技术栈中具体、强制执行的变更。本章将追踪真实 AOSP 源代码中的每一条主要路径，从声明管理员组件的 XML 元数据开始，经过 25,000 行的 DPMS 实现，进入策略引擎解析层，再到各个子系统执行器，使每个策略生效。
 
 ---
+## 61.1 企业架构
 
-## 61.1  Enterprise Architecture
+### 61.1.1 问题空间
 
-### 61.1.1  The Problem Space
+企业移动管理（Enterprise Mobility Management，EMM）必须协调两个对立的需求：
 
-Enterprise mobility management (EMM) must reconcile two opposing requirements:
+1. **企业管控**——组织需要强制执行安全策略、部署应用、推送配置、在设备丢失时擦除数据以及审计活动。
+2. **用户隐私**——员工不希望雇主看到个人照片、阅读个人消息，或在下班后追踪其位置。
 
-1. **Corporate control** -- the organization needs to enforce security policies,
-   deploy apps, push configurations, wipe data on loss, and audit activity.
+Android Enterprise 通过用户空间隔离（工作资料）、权限层级（设备所有者 vs. 资料所有者）以及细粒度策略 API（现代 AOSP 中超过 250 个可独立控制的策略）的组合来解决这一矛盾。
 
-2. **User privacy** -- employees do not want their employer to see personal
-   photos, read personal messages, or track their location after hours.
+### 61.1.2 管理模式
 
-Android Enterprise solves this tension through a combination of user-space
-isolation (work profiles), privilege tiers (Device Owner vs. Profile Owner),
-and fine-grained policy APIs (over 250 individually controllable policies in
-modern AOSP).
-
-### 61.1.2  Management Modes
-
-Android defines four primary management modes, each offering different
-trade-offs between IT control and user freedom:
+Android 定义了四种主要管理模式，每种模式在 IT 控制与用户自由之间提供了不同的权衡：
 
 ```
 Management Mode       | Device Ownership | Profile Ownership | Typical Scenario
@@ -73,12 +56,9 @@ graph TB
     end
 ```
 
-### 61.1.3  Device Owner (DO)
+### 61.1.3 设备所有者（Device Owner）
 
-A Device Owner is a Device Policy Client (DPC) app that has full management
-authority over the entire device.  It is provisioned during the initial setup
-wizard (or via `adb` for development).  In source terms, a Device Owner is
-tracked in:
+设备所有者（Device Owner，DO）是一种设备策略客户端（Device Policy Client，DPC）应用，拥有对整个设备的完全管理权限。它在初始设置向导期间（或通过 `adb` 用于开发）进行配置。在源码层面，设备所有者通过以下方式追踪：
 
 ```
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/Owners.java
@@ -90,19 +70,14 @@ class Owners {
 }
 ```
 
-Key characteristics:
+关键特征：
 
-- **Singleton**: exactly one Device Owner may exist per device.
-- **Provisioning**: set during the out-of-box experience (OOBE) via NFC bump,
-  QR code, zero-touch enrollment, or `adb shell dpm set-device-owner`.
+- **单例**：每台设备只能存在一个设备所有者。
+- **配置**：在开箱即用体验（Out-of-Box Experience，OOBE）期间通过 NFC 碰触、二维码、零接触注册或 `adb shell dpm set-device-owner` 设置。
+- **作用范围**：可以设置全局策略（Wi-Fi、时区、系统更新策略、出厂重置保护）以及每个用户的策略。
+- **无法移除**：一旦设置，设备所有者只能通过出厂重置（或 DO 自身调用 `clearDeviceOwnerApp()`）来移除。
 
-- **Scope**: can set global policies (Wi-Fi, time zone, system update policy,
-  factory reset protection) and per-user policies.
-
-- **Cannot be removed**: once set, the Device Owner can only be removed by a
-  factory reset (or the DO itself calling `clearDeviceOwnerApp()`).
-
-The DPMS tracks management modes through stats logging constants:
+DPMS 通过统计记录常量追踪管理模式：
 
 ```
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -115,19 +90,16 @@ import static com.android.server.devicepolicy.DevicePolicyStatsLog
     .DEVICE_POLICY_MANAGEMENT_MODE__MANAGEMENT_MODE__PROFILE_OWNER;
 ```
 
-### 61.1.4  Profile Owner (PO)
+### 61.1.4 资料所有者（Profile Owner）
 
-A Profile Owner manages a single Android user (typically a managed profile).
-Unlike a Device Owner, multiple Profile Owners can coexist on a device (one
-per user).  The `Owners` class stores them in a `SparseArray`:
+资料所有者（Profile Owner，PO）管理单个 Android 用户（通常是托管资料）。与设备所有者不同，一台设备上可以共存多个资料所有者（每个用户一个）。`Owners` 类将它们存储在 `SparseArray` 中：
 
 ```
 // Owners.java (within OwnersData)
 // mData.mProfileOwners is SparseArray<OwnerInfo> keyed by userId
 ```
 
-When the `Owners` class loads configuration from disk, it pushes owner
-information to multiple subsystems:
+当 `Owners` 类从磁盘加载配置时，会将所有者信息推送至多个子系统：
 
 ```java
 // Owners.java, load()
@@ -144,14 +116,11 @@ void load() {
 }
 ```
 
-### 61.1.5  COPE (Corporate-Owned, Personally-Enabled)
+### 61.1.5 COPE（企业自有、个人可用）
 
-COPE is a hybrid mode introduced in Android 11.  The device is corporate-owned
-(a Device Owner exists), but the user also has a personal profile.  A Profile
-Owner runs in the work profile, and the Device Owner can impose certain
-restrictions on the personal side.
+COPE 是 Android 11 引入的一种混合模式。设备为企业所有（存在设备所有者），但用户也有个人资料。资料所有者在工作资料中运行，设备所有者可以对个人侧施加某些限制。
 
-The COPE relationship is encoded in the provisioning parameters:
+COPE 关系通过配置参数进行编码：
 
 ```java
 // frameworks/base/core/java/android/app/admin/ManagedProfileProvisioningParams.java
@@ -162,7 +131,7 @@ public final class ManagedProfileProvisioningParams implements Parcelable {
 }
 ```
 
-The owner type tracking in `UserManagerInternal` distinguishes the three cases:
+`UserManagerInternal` 中的所有者类型追踪区分了三种情况：
 
 ```java
 // Referenced by DevicePolicyManagerService.java
@@ -172,14 +141,11 @@ import static com.android.server.pm.UserManagerInternal
     .OWNER_TYPE_PROFILE_OWNER_OF_ORGANIZATION_OWNED_DEVICE;
 ```
 
-### 61.1.6  BYOD (Bring Your Own Device)
+### 61.1.6 BYOD（自带设备）
 
-In BYOD mode, the device belongs to the employee.  Only a work profile is
-created, and the Profile Owner manages only that profile.  The IT admin has no
-control over the personal side.  This is the most privacy-respecting
-management mode.
+在 BYOD 模式下，设备属于员工。仅创建工作资料，资料所有者仅管理该资料。IT 管理员对个人侧没有任何控制权。这是最尊重隐私的管理模式。
 
-### 61.1.7  Management Mode Decision Flow
+### 61.1.7 管理模式决策流程
 
 ```mermaid
 flowchart TD
@@ -204,10 +170,9 @@ flowchart TD
     style LEGACY fill:#fbb,stroke:#333,stroke-width:2px
 ```
 
-### 61.1.8  Management Modes in Detail: Policy Scope Matrix
+### 61.1.8 管理模式详解：策略作用范围矩阵
 
-The following matrix shows which DPM APIs are available under each management
-mode.  Understanding these scopes is essential when building a DPC.
+以下矩阵展示了每种管理模式下可用的 DPM API。理解这些作用范围对于构建 DPC 至关重要。
 
 ```
 API Category             | DO   | PO (BYOD) | PO (COPE) | Legacy Admin
@@ -230,10 +195,9 @@ App restrictions         | Yes  | Work only | Work only | No
 USB data signaling       | Yes  | No        | No        | No
 ```
 
-### 61.1.9  Android Enterprise Feature Evolution
+### 61.1.9 Android 企业功能演进
 
-Android Enterprise capabilities have evolved significantly across platform
-versions:
+Android 企业的能力在平台版本间显著演进：
 
 ```
 Android Version | Key Enterprise Features
@@ -253,19 +217,11 @@ Android Version | Key Enterprise Features
 17              | Advanced Protection coexistence, multi-user managed provisioning
 ```
 
-Android 16 added a tri-state content-protection policy
-(`setContentProtectionPolicy`) and the `system:` authority prefix that lets
-trusted platform services act as policy-engine admins. Android 17 builds on
-that foundation: the new Advanced Protection Mode (AAPM) service drives several
-device policies (MTE, USB, install-unknown-sources) as a *system admin*, and a
-new multi-user managed-device provisioning flow lands properly for headless
-deployments. Both are covered in detail in section 61.8.
+Android 16 新增了三态内容保护策略（`setContentProtectionPolicy`）以及 `system:` 权限前缀，允许可信平台服务充当策略引擎管理员。Android 17 在此基础之上进一步构建：新增的高级保护模式（Advanced Protection Mode，AAPM）服务以「系统管理员（system admin）」身份驱动多项设备策略（MTE、USB、安装未知来源应用），并且为无头部署场景妥善落地了新的多用户托管设备配置流程。两者均在 61.8 节中详细讨论。
 
-### 61.1.10  Headless System User Mode
+### 61.1.10 无头系统用户模式
 
-Modern Android supports headless system user mode, particularly relevant for
-automotive and multi-user scenarios.  The `DeviceAdminInfo` class defines
-three headless modes:
+现代 Android 支持无头系统用户模式，尤其适用于汽车和多用户场景。`DeviceAdminInfo` 类定义了三种无头模式：
 
 ```java
 // frameworks/base/core/java/android/app/admin/DeviceAdminInfo.java
@@ -274,22 +230,14 @@ public static final int HEADLESS_DEVICE_OWNER_MODE_AFFILIATED = 1;
 public static final int HEADLESS_DEVICE_OWNER_MODE_SINGLE_USER = 2;
 ```
 
-In affiliated mode, a Profile Owner is automatically added to all users
-other than the system user (where the Device Owner runs).  In single-user
-mode, the Device Owner is provisioned into the first secondary user, and
-creation of additional secondary users is blocked.
+在关联模式下，资料所有者会被自动添加到系统用户（设备所有者运行的用户）之外的所有用户中。在单用户模式下，设备所有者被配置到第一个次要用户中，并且阻止创建其他次要用户。
 
 ---
+## 61.2 DevicePolicyManagerService
 
-## 61.2  DevicePolicyManagerService
+### 61.2.1 概览与类层次结构
 
-### 61.2.1  Overview and Class Hierarchy
-
-`DevicePolicyManagerService` is one of the largest system services in AOSP,
-weighing in at roughly 24,000 lines on the Android 17 tree
-(`frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyManagerService.java`).
-It implements the `IDevicePolicyManager` AIDL interface and runs inside the
-system server process.
+`DevicePolicyManagerService` 是 AOSP 中最大的系统服务之一，在 Android 17 源码树中约有 24,000 行代码（位于 `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyManagerService.java`）。它实现了 `IDevicePolicyManager` AIDL 接口，并在 system server 进程中运行。
 
 ```mermaid
 classDiagram
@@ -352,22 +300,21 @@ classDiagram
     DevicePolicyManagerService --> ActiveAdmin
 ```
 
-Source file locations:
+源文件位置：
 
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
-| AIDL interface | `frameworks/base/core/java/android/app/admin/IDevicePolicyManager.aidl` |
-| Client API | `frameworks/base/core/java/android/app/admin/DevicePolicyManager.java` |
-| Service impl | `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyManagerService.java` |
-| Policy engine | `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyEngine.java` |
-| Owner tracking | `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/Owners.java` |
-| Admin state | `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/ActiveAdmin.java` |
-| Per-user data | `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyData.java` |
+| AIDL 接口 | `frameworks/base/core/java/android/app/admin/IDevicePolicyManager.aidl` |
+| 客户端 API | `frameworks/base/core/java/android/app/admin/DevicePolicyManager.java` |
+| 服务实现 | `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyManagerService.java` |
+| 策略引擎 | `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyEngine.java` |
+| 所有者追踪 | `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/Owners.java` |
+| 管理员状态 | `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/ActiveAdmin.java` |
+| 每用户数据 | `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyData.java` |
 
-### 61.2.2  DPMS Internal Architecture
+### 61.2.2 DPMS 内部架构
 
-Before diving into boot, it helps to see the internal components of DPMS
-and how they relate:
+在深入启动流程之前，先了解 DPMS 的内部组件及其相互关系会有所帮助：
 
 ```mermaid
 graph TB
@@ -420,14 +367,11 @@ graph TB
     CORE --> DSCACHE
 ```
 
-The separation into these components reflects years of refactoring.  The
-original DPMS was a single monolithic class; the engine, monitors, and
-helpers were extracted to improve maintainability and testability.
+组件分离是多年重构的结果。最初的 DPMS 是一个单体类；引擎、监视器和辅助模块被提取出来，以提高可维护性和可测试性。
 
-### 61.2.3  Service Registration and Boot
+### 61.2.3 服务注册与启动
 
-DPMS is registered as a system service by `SystemServer`.  Its boot lifecycle
-follows the standard `SystemService` phases:
+DPMS 由 `SystemServer` 注册为系统服务。其启动生命周期遵循标准的 `SystemService` 阶段：
 
 ```mermaid
 sequenceDiagram
@@ -452,8 +396,7 @@ sequenceDiagram
     DPMS->>DPMS: ensureDeviceOwnerUserStarted()
 ```
 
-Upon `PHASE_BOOT_COMPLETED`, the service handles any delayed factory resets
-and ensures the Device Owner user is started:
+在 `PHASE_BOOT_COMPLETED` 阶段，服务处理任何延迟的恢复出厂设置，并确保设备所有者用户已启动：
 
 ```java
 // DevicePolicyManagerService.java, onBootPhase()
@@ -465,10 +408,9 @@ case SystemService.PHASE_BOOT_COMPLETED:
     break;
 ```
 
-### 61.2.4  The Admin Component Model
+### 61.2.4 管理组件模型
 
-An admin component is a `BroadcastReceiver` subclass that extends
-`DeviceAdminReceiver`.  The system discovers it through manifest declarations:
+管理组件是一个继承自 `DeviceAdminReceiver` 的 `BroadcastReceiver` 子类。系统通过清单声明发现它：
 
 ```xml
 <!-- Example: DPC app's AndroidManifest.xml -->
@@ -484,7 +426,7 @@ An admin component is a `BroadcastReceiver` subclass that extends
 </receiver>
 ```
 
-The referenced XML resource declares which policies the admin requires:
+引用的 XML 资源声明了管理员所需的策略：
 
 ```xml
 <!-- res/xml/device_admin.xml -->
@@ -502,7 +444,7 @@ The referenced XML resource declares which policies the admin requires:
 </device-admin>
 ```
 
-These policy tags map directly to constants in `DeviceAdminInfo`:
+这些策略标签直接映射到 `DeviceAdminInfo` 中的常量：
 
 ```java
 // frameworks/base/core/java/android/app/admin/DeviceAdminInfo.java
@@ -518,11 +460,9 @@ public static final int USES_POLICY_DISABLE_CAMERA = 8;
 public static final int USES_POLICY_DISABLE_KEYGUARD_FEATURES = 9;
 ```
 
-### 61.2.5  ActiveAdmin: Per-Admin State
+### 61.2.5 ActiveAdmin：每管理员状态
 
-When an admin component is activated (either as a device admin, profile owner,
-or device owner), DPMS creates an `ActiveAdmin` object that stores the complete
-policy state for that admin:
+当管理组件被激活（作为设备管理员、配置文件所有者或设备所有者）时，DPMS 会创建一个 `ActiveAdmin` 对象，用于存储该管理员的完整策略状态：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/ActiveAdmin.java
@@ -543,8 +483,7 @@ class ActiveAdmin {
 }
 ```
 
-The `ActiveAdmin` class contains serialization tags for persisting every
-policy field to XML:
+`ActiveAdmin` 类包含序列化标签，用于将每个策略字段持久化到 XML：
 
 ```java
 // ActiveAdmin.java
@@ -564,10 +503,9 @@ private static final String TAG_MIN_PASSWORD_LENGTH = "min-password-length";
 // ... many more
 ```
 
-### 61.2.6  DevicePolicyData: Per-User State
+### 61.2.6 DevicePolicyData：每用户状态
 
-Beyond individual admin state, DPMS maintains per-user data in
-`DevicePolicyData`:
+除了单个管理员状态之外，DPMS 还在 `DevicePolicyData` 中维护每用户数据：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -587,27 +525,24 @@ class DevicePolicyData {
 }
 ```
 
-Per-user data includes:
+每用户数据包括：
 
-- **Lock task mode configuration** (allowed packages, features).
-- **Accepted CA certificates** installed by the admin.
-- **Affiliation IDs** used to determine if users are affiliated.
-- **Factory reset tracking** (pending flags, reason).
-- **Password token handle** for escrow tokens.
+- **锁定任务模式配置**（允许的包、功能）。
+- **管理员安装的受信任 CA 证书**。
+- **关联 ID**，用于判断用户是否关联。
+- **恢复出厂设置跟踪**（待处理标志、原因）。
+- **密码令牌句柄**，用于托管令牌。
 
-The data is persisted to XML files in each user's system directory:
+数据持久化到每个用户系统目录下的 XML 文件中：
 
 ```
 /data/system/users/<userId>/device_policies.xml
 /data/system/device_owner_2.xml
 ```
 
-### 61.2.7  The DevicePolicyEngine: Multi-Admin Policy Resolution
+### 61.2.7 DevicePolicyEngine：多管理员策略解析
 
-Starting in Android 14, AOSP introduced the `DevicePolicyEngine` to handle
-scenarios where multiple management admins set conflicting policies.  This is
-critical for the coexistence of Device Owner, Profile Owner, and role-based
-admins.
+从 Android 14 开始，AOSP 引入了 `DevicePolicyEngine` 来处理多个管理管理员设置冲突策略的场景。这对于设备所有者、配置文件所有者和基于角色的管理员的共存至关重要。
 
 ```mermaid
 graph LR
@@ -631,7 +566,7 @@ graph LR
     RESOLVE --> RESULT
 ```
 
-The engine stores policies at two scopes:
+引擎在两个作用域中存储策略：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -647,10 +582,9 @@ final class DevicePolicyEngine {
 }
 ```
 
-### 61.2.8  Resolution Mechanisms
+### 61.2.8 解析机制
 
-Each policy definition declares a resolution mechanism that determines how
-conflicting values from multiple admins are reconciled:
+每个策略定义声明了一个解析机制，用于确定来自多个管理员的冲突值如何协调：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -664,23 +598,19 @@ private static final MostRestrictive<Boolean> TRUE_MORE_RESTRICTIVE =
         List.of(new BooleanPolicyValue(true), new BooleanPolicyValue(false)));
 ```
 
-Every resolution mechanism subclasses the abstract `ResolutionMechanism<V>`.
-The Android 17 tree ships seven concrete mechanisms (all in the
-`com.android.server.devicepolicy` package), with `LeastRecent` and `ListUnion`
-added in this release:
+每个解析机制都继承自抽象类 `ResolutionMechanism<V>`。Android 17 源码树提供了七种具体机制（全部位于 `com.android.server.devicepolicy` 包中），其中 `LeastRecent` 和 `ListUnion` 是此版本新增的：
 
-| Mechanism | Source file | Description | Example Policy |
+| 机制 | 源文件 | 描述 | 示例策略 |
 |-----------|-------------|-------------|----------------|
-| `MostRestrictive<V>` | `MostRestrictive.java` | The most restrictive value (per a declared ordering) wins | Camera disable, screen capture disable |
-| `TopPriority<V>` | `TopPriority.java` | Highest-priority admin (per an authority priority list) wins | Lock task, persistent preferred activity |
-| `MostRecent<V>` | `MostRecent.java` | The most recently set value wins | Per-admin settings without a strict ordering |
-| `LeastRecent<V>` | `LeastRecent.java` | The earliest set value wins (new in 17) | First-writer-wins policies |
-| `PackageSetUnion` | `PackageSetUnion.java` | Union of all admins' package sets | User-control disabled packages |
-| `ListUnion<T>` | `ListUnion.java` | Union of all admins' list values (new in 17) | Permitted-input-method style lists |
-| `FlagUnion` | `FlagUnion.java` | Bitwise OR of all admins' integer flags | Keyguard feature disable flags |
+| `MostRestrictive<V>` | `MostRestrictive.java` | 根据声明的顺序，最严格的策略值生效 | 禁止使用相机、禁止截屏 |
+| `TopPriority<V>` | `TopPriority.java` | 最高优先级的管理员（根据权限优先级列表）生效 | 锁定任务、持久首选 Activity |
+| `MostRecent<V>` | `MostRecent.java` | 最近设置的值生效 | 没有严格顺序的每管理员设置 |
+| `LeastRecent<V>` | `LeastRecent.java` | 最早设置的值生效（17 版新增） | 先写者胜出的策略 |
+| `PackageSetUnion` | `PackageSetUnion.java` | 所有管理员包集合的并集 | 用户控制禁用的包 |
+| `ListUnion<T>` | `ListUnion.java` | 所有管理员列表值的并集（17 版新增） | 允许的输入法样式列表 |
+| `FlagUnion` | `FlagUnion.java` | 所有管理员整型标志的按位或 | 锁屏功能禁用标志 |
 
-Example: Security logging is resolved with `TRUE_MORE_RESTRICTIVE`, meaning
-if any admin enables security logging, it stays enabled:
+示例：安全日志记录使用 `TRUE_MORE_RESTRICTIVE` 解析，即如果任何管理员启用了安全日志记录，则保持启用状态：
 
 ```java
 // PolicyDefinition.java
@@ -692,9 +622,9 @@ static PolicyDefinition<Boolean> SECURITY_LOGGING = new PolicyDefinition<>(
     new BooleanPolicySerializer());
 ```
 
-### 61.2.9  Policy Flags
+### 61.2.9 策略标志
 
-Each `PolicyDefinition` carries flags that control its scope and behavior:
+每个 `PolicyDefinition` 都带有控制其作用域和行为的标志：
 
 ```java
 // PolicyDefinition.java
@@ -708,21 +638,17 @@ static final int POLICY_FLAG_SKIP_ENFORCEMENT_IF_UNCHANGED = 1 << 5;
 private static final int POLICY_FLAG_PACKAGE_POLICY = 1 << 6;
 ```
 
-- **GLOBAL_ONLY**: the policy applies device-wide (e.g., auto time zone).
-- **LOCAL_ONLY**: the policy applies per-user (e.g., permission grants).
-- **INHERITABLE**: child profiles inherit the policy from their parent.
-- **NON_COEXISTABLE**: admin values are kept separate (e.g., app restrictions).
-- **USER_RESTRICTION**: marks user-restriction policies for special handling.
-- **SKIP_ENFORCEMENT_IF_UNCHANGED**: skips the enforcer callback when the
-  resolved value did not change, avoiding redundant downstream work.
-- **PACKAGE_POLICY**: marks policies keyed by a package identifier so the
-  engine can clean them up when the package is removed.
+- **GLOBAL_ONLY**：策略适用于整个设备（例如自动时区）。
+- **LOCAL_ONLY**：策略适用于每个用户（例如权限授予）。
+- **INHERITABLE**：子配置文件从父配置文件继承策略。
+- **NON_COEXISTABLE**：管理员的值保持独立（例如应用限制）。
+- **USER_RESTRICTION**：标记用户限制策略以进行特殊处理。
+- **SKIP_ENFORCEMENT_IF_UNCHANGED**：当解析后的值未发生变化时，跳过强制执行回调，避免冗余的下游工作。
+- **PACKAGE_POLICY**：标记以包标识符为键的策略，以便在删除包时引擎可以清理它们。
 
-### 61.2.10  EnforcingAdmin: Admin Identity in the Policy Engine
+### 61.2.10 EnforcingAdmin：策略引擎中的管理员身份
 
-The `EnforcingAdmin` class models the identity of an admin within the policy
-engine.  On the Android 17 tree it recognizes four authority kinds, encoded as
-constant strings (or string prefixes):
+`EnforcingAdmin` 类在策略引擎中建模管理员的身份。在 Android 17 源码树中，它识别四种权限类型，编码为常量字符串（或字符串前缀）：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -740,12 +666,7 @@ public final class EnforcingAdmin {
 }
 ```
 
-The earlier `DevicePolicyEngine` design keyed admins by `<packageName, userId>`;
-Android 16/17 refactored that into a sealed `AdminKey` hierarchy
-(`AdminKey.Package`, `AdminKey.Legacy`, `AdminKey.System`) so that an
-enterprise/role admin, a legacy device admin, and a system admin can never
-collide even when they share a package name.  Static factory methods build the
-appropriate identity for each authority:
+早期的 `DevicePolicyEngine` 设计使用 `<packageName, userId>` 作为管理员的键；Android 16/17 将其重构为密封的 `AdminKey` 层次结构（`AdminKey.Package`、`AdminKey.Legacy`、`AdminKey.System`），这样企业/角色管理员、旧版设备管理员和系统管理员即使共享包名也不会冲突。静态工厂方法为每种权限构建适当的身份：
 
 ```java
 static EnforcingAdmin createEnterpriseEnforcingAdmin(
@@ -772,23 +693,11 @@ static EnforcingAdmin createSystemEnforcingAdmin(String systemEntity) {
 }
 ```
 
-The fourth factory, `createRoleEnforcingAdmin`, takes only a package name and
-user (no `ComponentName`) and resolves the package's held roles into a set of
-`role:<roleName>` authorities.  The `SYSTEM_AUTHORITY_PREFIX` (`"system:"`) and
-`createSystemEnforcingAdmin` path are the load-bearing addition that lets
-trusted platform services -- most notably Advanced Protection Mode (section
-61.8.28) -- set device policies through the same engine that DPCs use, without
-being a DPC.  Parsing of a persisted authority string back into an
-`android.app.admin.Authority` instance lives in `getParcelableAuthority`, which
-maps `"enterprise"` to `DpcAuthority`, `"device_admin"` to
-`DeviceAdminAuthority`, a `role:` prefix to `RoleAuthority`, and a `system:`
-prefix to `SystemAuthority`.
+第四个工厂方法 `createRoleEnforcingAdmin` 只接受包名和用户（无 `ComponentName`），并将包持有的角色解析为一组 `role:<roleName>` 权限。`SYSTEM_AUTHORITY_PREFIX`（`"system:"`）和 `createSystemEnforcingAdmin` 路径是关键的补充，允许受信任的平台服务——最著名的是「高级保护模式」（第 61.8.28 节）——通过 DPC 使用的同一引擎设置设备策略，而无需成为 DPC。将持久化的权限字符串解析回 `android.app.admin.Authority` 实例的逻辑位于 `getParcelableAuthority` 中，它将 `"enterprise"` 映射到 `DpcAuthority`，`"device_admin"` 映射到 `DeviceAdminAuthority`，`role:` 前缀映射到 `RoleAuthority`，`system:` 前缀映射到 `SystemAuthority`。
 
-### 61.2.11  Permission Model for Policy APIs
+### 61.2.11 策略 API 的权限模型
 
-Starting in Android 13, many DPM APIs transitioned from requiring a specific
-admin `ComponentName` to using fine-grained permissions.  The DPMS imports
-dozens of `MANAGE_DEVICE_POLICY_*` permissions:
+从 Android 13 开始，许多 DPM API 从要求特定的管理员 `ComponentName` 过渡到使用细粒度权限。DPMS 导入了几十个 `MANAGE_DEVICE_POLICY_*` 权限：
 
 ```java
 // DevicePolicyManagerService.java (lines 19-49)
@@ -809,13 +718,11 @@ import static android.Manifest.permission.MANAGE_DEVICE_POLICY_WIPE_DATA;
 // ... and many more
 ```
 
-This allows non-DPC apps (such as role holders) to manage specific policies
-without being a full Device Owner or Profile Owner.
+这使得非 DPC 应用（例如角色持有者）可以管理特定策略，而无需成为完全意义上的设备所有者或配置文件所有者。
 
-### 61.2.12  Delegation: Sharing Admin Capabilities
+### 61.2.12 委托：共享管理能力
 
-A Device Owner or Profile Owner can delegate specific management capabilities
-to other apps without granting them full admin status:
+设备所有者或配置文件所有者可以将特定的管理能力委托给其他应用，而无需授予它们完整的管理员状态：
 
 ```java
 // DevicePolicyManager.java
@@ -834,7 +741,7 @@ public static final String DELEGATION_PERMISSION_GRANT = "delegation-permission-
 public static final String DELEGATION_SECURITY_LOGGING = "delegation-security-logging";
 ```
 
-Delegated apps receive the `DelegatedAdminReceiver` callbacks:
+被委托的应用会收到 `DelegatedAdminReceiver` 回调：
 
 ```java
 // frameworks/base/core/java/android/app/admin/DelegatedAdminReceiver.java
@@ -844,12 +751,11 @@ public class DelegatedAdminReceiver extends BroadcastReceiver {
 }
 ```
 
-### 61.2.13  Policy Persistence and XML Format
+### 61.2.13 策略持久化与 XML 格式
 
-DPMS persists all policy state to XML files.  Understanding the XML format
-is essential for debugging and for reading the `dumpsys device_policy` output.
+DPMS 将所有策略状态持久化到 XML 文件中。理解 XML 格式对于调试和阅读 `dumpsys device_policy` 输出至关重要。
 
-**Device Owner file** (`/data/system/device_owner_2.xml`):
+**设备所有者文件**（`/data/system/device_owner_2.xml`）：
 
 ```xml
 <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
@@ -863,7 +769,7 @@ is essential for debugging and for reading the `dumpsys device_policy` output.
 </root>
 ```
 
-**Per-user policy file** (`/data/system/users/<userId>/device_policies.xml`):
+**每用户策略文件**（`/data/system/users/<userId>/device_policies.xml`）：
 
 ```xml
 <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
@@ -888,23 +794,22 @@ is essential for debugging and for reading the `dumpsys device_policy` output.
 </policies>
 ```
 
-Key attributes in the policy XML:
+策略 XML 中的关键属性：
 
-| XML Tag | Description |
+| XML 标签 | 描述 |
 |---------|-------------|
-| `password-quality` | Password quality level (hex-encoded constant) |
-| `min-password-length` | Minimum password length |
-| `max-time-to-unlock` | Maximum idle time before lock (milliseconds) |
-| `max-failed-password-wipe` | Wipe after N failed attempts |
-| `disable-camera` | Camera disabled flag |
-| `disable-keyguard-features` | Bitmask of disabled keyguard features |
-| `lock-task-component` | Allowed lock task packages |
-| `affiliation-id` | Enterprise affiliation identifier |
+| `password-quality` | 密码质量级别（十六进制编码的常量） |
+| `min-password-length` | 最小密码长度 |
+| `max-time-to-unlock` | 锁定前最长空闲时间（毫秒） |
+| `max-failed-password-wipe` | 失败尝试 N 次后擦除 |
+| `disable-camera` | 相机禁用的标志 |
+| `disable-keyguard-features` | 禁用的锁屏功能位掩码 |
+| `lock-task-component` | 允许的锁定任务包 |
+| `affiliation-id` | 企业关联标识符 |
 
-### 61.2.14  Caller Identity and Permission Checking
+### 61.2.14 调用者身份与权限检查
 
-Every DPM API call goes through rigorous caller identity verification.
-The `CallerIdentity` class captures the calling context:
+每个 DPM API 调用都经过严格的调用者身份验证。`CallerIdentity` 类捕获调用上下文：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -914,7 +819,7 @@ The `CallerIdentity` class captures the calling context:
 // the required MANAGE_DEVICE_POLICY_* permission
 ```
 
-The typical permission check flow:
+典型的权限检查流程：
 
 ```mermaid
 flowchart TD
@@ -940,9 +845,9 @@ flowchart TD
     CHECK5 -- No --> DENY
 ```
 
-### 61.2.15  Thread Safety and Locking
+### 61.2.15 线程安全与锁定
 
-DPMS uses a global lock object for synchronization:
+DPMS 使用全局锁对象进行同步：
 
 ```java
 // DevicePolicyManagerService.java
@@ -950,13 +855,11 @@ DPMS uses a global lock object for synchronization:
 // Many methods are synchronized on this lock to ensure consistency
 ```
 
-The `Owners` class uses its own lock (`mData`) to protect ownership data.
-The `DevicePolicyEngine` uses `mLock` for policy state.  Care must be taken
-to avoid deadlocks when acquiring multiple locks.
+`Owners` 类使用自己的锁（`mData`）保护所有者数据。`DevicePolicyEngine` 使用 `mLock` 保护策略状态。在获取多个锁时必须注意避免死锁。
 
-### 61.2.16  Policy Enforcement Flow
+### 61.2.16 策略强制执行流程
 
-When an admin calls a DPM API, the request flows through several layers:
+当管理员调用 DPM API 时，请求会经过多个层次：
 
 ```mermaid
 sequenceDiagram
@@ -984,11 +887,9 @@ sequenceDiagram
     DPMS-->>DPC: return
 ```
 
-### 61.2.17  Binder Caches
+### 61.2.17 Binder 缓存
 
-DPMS uses `IpcDataCache` to avoid repeated Binder calls for frequently
-queried policy states.  The `DevicePolicyCacheImpl` class provides an
-in-process cache for common queries:
+DPMS 使用 `IpcDataCache` 来避免对频繁查询的策略状态进行重复的 Binder 调用。`DevicePolicyCacheImpl` 类为常见查询提供进程内缓存：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -996,7 +897,7 @@ in-process cache for common queries:
 // Caches: screen capture disabled, camera disabled, password complexity, etc.
 ```
 
-When ownership changes, the cache is explicitly invalidated:
+当所有权发生变化时，缓存会被显式失效：
 
 ```java
 // Owners.java
@@ -1006,23 +907,20 @@ private void pushToDevicePolicyManager() {
 ```
 
 ---
+## 61.3 工作配置文件
 
-## 61.3  Work Profiles
+### 61.3.1 概念模型
 
-### 61.3.1  Conceptual Model
+工作配置文件是一种 Android 托管配置文件——一个与个人配置文件在同一设备上运行的独立用户空间。它拥有自己的：
 
-A work profile is an Android managed profile -- a separate user space that
-runs on the same device as the personal profile.  It has its own:
+- 应用实例（应用的独立副本）
+- 数据目录（`/data/user/<profileUserId>/`）
+- 联系人数据库
+- 日历存储
+- 通知栏区域
+- 独立的加密密钥（使用基于文件的加密）
 
-- App instances (separate copies of apps)
-- Data directory (`/data/user/<profileUserId>/`)
-- Contacts database
-- Calendar storage
-- Notification shade section
-- Separate encryption keys (with File-Based Encryption)
-
-The work profile appears to the user as a "Work" tab in the launcher and a
-briefcase badge on work app icons.
+工作配置文件在用户的视角中显示为启动器中的“工作”标签，以及工作应用图标上的公文包徽章。
 
 ```mermaid
 graph TB
@@ -1048,10 +946,9 @@ graph TB
     end
 ```
 
-### 61.3.2  Managed Profile Creation
+### 61.3.2 托管配置文件创建
 
-Work profiles are created through the `DevicePolicyManager` API.  The
-primary entry point is `createAndProvisionManagedProfile()`:
+工作配置文件通过 `DevicePolicyManager` API 创建。主要入口点是 `createAndProvisionManagedProfile()`：
 
 ```java
 // DevicePolicyManager.java
@@ -1061,7 +958,7 @@ public UserHandle createAndProvisionManagedProfile(
     throws ProvisioningException { ... }
 ```
 
-The provisioning parameters control the profile setup:
+配置参数控制配置文件的设置：
 
 ```java
 // ManagedProfileProvisioningParams.java
@@ -1077,7 +974,7 @@ public final class ManagedProfileProvisioningParams implements Parcelable {
 }
 ```
 
-On the server side, DPMS orchestrates the creation:
+在服务端，DPMS 协调创建过程：
 
 ```mermaid
 sequenceDiagram
@@ -1108,8 +1005,7 @@ sequenceDiagram
     DPMS-->>DPC: return UserHandle of new profile
 ```
 
-The DPMS implementation validates numerous preconditions before creating
-the profile:
+DPMS 实现验证许多前置条件，然后才创建配置文件：
 
 ```java
 // DevicePolicyManagerService.java, createAndProvisionManagedProfile()
@@ -1123,10 +1019,9 @@ public UserHandle createAndProvisionManagedProfile(
 }
 ```
 
-### 61.3.3  Profile Provisioning Preconditions
+### 61.3.3 配置文件配置前置条件
 
-DPMS checks extensive preconditions before allowing profile creation.  The
-status codes reveal what can go wrong:
+DPMS 在允许创建配置文件之前检查广泛的前置条件。状态码揭示了可能出现的问题：
 
 ```java
 // DevicePolicyManager.java
@@ -1141,10 +1036,9 @@ public static final int STATUS_NOT_SYSTEM_USER = 9;
 // ... and more
 ```
 
-### 61.3.4  Cross-Profile Intent Filters
+### 61.3.4 跨配置文件 Intent 过滤器
 
-Cross-profile intent filters control which intents can be resolved across
-the work/personal boundary.  The DPC configures them through:
+跨配置文件 Intent 过滤器控制哪些 Intent 可以在工作/个人边界之间解析。DPC 通过以下方式配置它们：
 
 ```java
 // DevicePolicyManager.java
@@ -1157,11 +1051,9 @@ public void addCrossProfileIntentFilter(
     @Nullable ComponentName admin, IntentFilter filter, int flags) { ... }
 ```
 
-When a personal app fires an intent that matches a cross-profile filter,
-the system resolves it in the work profile (or vice versa, depending on
-the flags).
+当个人应用触发一个匹配跨配置文件过滤器的 Intent 时，系统会在工作配置文件中进行解析（或者反之，取决于标志位）。
 
-Common cross-profile intent filter scenarios:
+常见的跨配置文件 Intent 过滤器场景：
 
 ```mermaid
 graph LR
@@ -1185,8 +1077,7 @@ graph LR
     W_BROWSER --> F2 --> BROWSER
 ```
 
-The `PolicyDefinition` for cross-profile widgets illustrates the engine
-integration:
+跨配置文件小部件的 `PolicyDefinition` 说明了引擎集成：
 
 ```java
 // PolicyDefinition.java (referenced via ActiveAdmin)
@@ -1194,13 +1085,11 @@ private static final String TAG_CROSS_PROFILE_WIDGET_PROVIDERS =
     "cross-profile-widget-providers";
 ```
 
-### 61.3.5  Work Mode Toggle
+### 61.3.5 工作模式切换
 
-Users can turn the work profile on and off.  When the work profile is
-paused, all work apps are suspended, notifications are hidden, and
-work data is inaccessible.
+用户可以打开和关闭工作配置文件。当工作配置文件暂停时，所有工作应用被挂起，通知被隐藏，工作数据不可访问。
 
-The system broadcasts specific intents when the profile state changes:
+当配置文件状态改变时，系统广播特定的 Intent：
 
 ```java
 // DevicePolicyManagerService.java
@@ -1208,8 +1097,7 @@ import static android.content.Intent.ACTION_MANAGED_PROFILE_AVAILABLE;
 import static android.content.Intent.ACTION_MANAGED_PROFILE_UNAVAILABLE;
 ```
 
-The DPMS tracks the profile state and can suspend personal apps if the
-work profile has been off for too long (COPE mode):
+DPMS 跟踪配置文件状态，并且如果工作配置文件关闭时间过长，可以暂停个人应用（COPE 模式）：
 
 ```java
 // ActiveAdmin.java
@@ -1218,12 +1106,9 @@ private static final String TAG_PROFILE_MAXIMUM_TIME_OFF = "profile-max-time-off
 private static final String TAG_PROFILE_OFF_DEADLINE = "profile-off-deadline";
 ```
 
-### 61.3.6  Personal Apps Suspension (COPE)
+### 61.3.6 个人应用暂停（COPE）
 
-In organization-owned scenarios, the Profile Owner can suspend personal
-apps if the work profile has been turned off beyond a configured deadline.
-The `PersonalAppsSuspensionHelper` determines which personal apps to
-suspend:
+在组织拥有的场景中，如果工作配置文件关闭超过配置的截止时间，配置文件所有者可以暂停个人应用。`PersonalAppsSuspensionHelper` 决定哪些个人应用需要暂停：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -1237,7 +1122,7 @@ public final class PersonalAppsSuspensionHelper {
 }
 ```
 
-The suspension states are tracked in `DevicePolicyManager`:
+暂停状态在 `DevicePolicyManager` 中跟踪：
 
 ```java
 // DevicePolicyManager.java
@@ -1246,9 +1131,9 @@ public static final int PERSONAL_APPS_SUSPENDED_EXPLICITLY = 1;
 public static final int PERSONAL_APPS_SUSPENDED_PROFILE_TIMEOUT = 2;
 ```
 
-### 61.3.7  Work Profile Data Isolation
+### 61.3.7 工作配置文件数据隔离
 
-The work profile achieves data isolation through multiple mechanisms:
+工作配置文件通过多种机制实现数据隔离：
 
 ```mermaid
 graph TB
@@ -1279,24 +1164,15 @@ graph TB
     FBE --> FS_W
 ```
 
-Each isolation boundary is enforced independently:
+每个隔离边界独立实施：
 
-1. **File system**: each user gets its own directory under `/data/user/`.
-   With File-Based Encryption (FBE), each user's credential-encrypted (CE)
-   storage has its own key.  When the work profile is locked, the CE key is
-   evicted, making work data inaccessible.
+1. **文件系统**：每个用户在 `/data/user/` 下都有自己的目录。使用基于文件的加密（FBE）时，每个用户的凭据加密（CE）存储都有自己的密钥。当工作配置文件被锁定时，CE 密钥被驱逐，使工作数据不可访问。
 
-2. **Content providers**: the framework routes queries to the correct user's
-   content provider instance.  A personal app querying `content://contacts`
-   sees only personal contacts unless cross-profile access is explicitly
-   granted.
+2. **内容提供者**：框架将查询路由到正确用户的内容提供者实例。个人应用查询 `content://contacts` 时只能看到个人联系人，除非明确授予跨配置文件访问权限。
 
-3. **Package visibility**: by default, apps in one profile cannot see apps
-   in another profile.  The `PackageManager` filters results based on the
-   calling user.
+3. **包可见性**：默认情况下，一个配置文件中的应用不能看到另一个配置文件中的应用。`PackageManager` 根据调用用户过滤结果。
 
-4. **Network**: the work profile can have its own VPN, proxy, and network
-   preferences.  The DPMS configures these through `ConnectivityManager`:
+4. **网络**：工作配置文件可以拥有自己的 VPN、代理和网络偏好。DPMS 通过 `ConnectivityManager` 配置它们：
 
 ```java
 // DevicePolicyManagerService.java
@@ -1308,10 +1184,9 @@ import static android.net.ConnectivityManager
     .PROFILE_NETWORK_PREFERENCE_ENTERPRISE_NO_FALLBACK;
 ```
 
-### 61.3.8  Work Profile Managed Subscriptions
+### 61.3.8 工作配置文件托管订阅
 
-On devices with eSIM support, the work profile can have its own managed
-subscription:
+在支持 eSIM 的设备上，工作配置文件可以拥有自己的托管订阅：
 
 ```java
 // frameworks/base/core/java/android/app/admin/ManagedSubscriptionsPolicy.java
@@ -1320,24 +1195,20 @@ public final class ManagedSubscriptionsPolicy implements Parcelable {
 }
 ```
 
-### 61.3.9  Keep Profiles Running
+### 61.3.9 保持配置文件运行
 
-A relatively new feature allows profiles to keep running even when they
-are in the "quiet" state:
+一项相对较新的功能允许配置文件即使在“安静”状态下也保持运行：
 
 ```java
 // DevicePolicyData.java
 private static final String TAG_KEEP_PROFILES_RUNNING = "keep-profiles-running";
 ```
 
-This is important for scenarios where work apps need to receive push
-notifications or sync data even when the work profile is "paused" from the
-user's perspective.
+这对于工作应用需要在用户将工作配置文件“暂停”时仍能接收推送通知或同步数据的场景非常重要。
 
-### 61.3.10  Work Profile Telephony
+### 61.3.10 工作配置文件电话功能
 
-Work profiles have implications for telephony.  When the work profile is
-paused, the DPMS can show notifications about missed work calls:
+工作配置文件对电话功能有影响。当工作配置文件暂停时，DPMS 可以显示关于错过的未接工作电话的通知：
 
 ```java
 // DevicePolicyManagerService.java (referenced string resources)
@@ -1349,10 +1220,9 @@ import static android.app.admin.DevicePolicyResources.Strings.Core
     .WORK_PROFILE_TELEPHONY_PAUSED_TURN_ON_BUTTON;
 ```
 
-### 61.3.11  Work Profile Deletion
+### 61.3.11 工作配置文件删除
 
-When a work profile is deleted (either by the user, the admin, or due to
-policy violations), the DPMS sends appropriate notifications:
+当工作配置文件被删除（由用户、管理员或因策略违规）时，DPMS 发送适当的通知：
 
 ```java
 // Referenced string resources
@@ -1367,13 +1237,11 @@ import static android.app.admin.DevicePolicyResources.Strings.Core
 ```
 
 ---
+## 61.4 设备管理（Device Administration）
 
-## 61.4  Device Administration
+### 61.4.1 设备管理接收器（DeviceAdminReceiver）：管理回调接口
 
-### 61.4.1  DeviceAdminReceiver: The Admin Callback Interface
-
-`DeviceAdminReceiver` is the base class for all device admin components.  It
-extends `BroadcastReceiver` and provides callback methods for policy events:
+`DeviceAdminReceiver` 是所有设备管理组件（Device Admin Component）的基类。它继承了 `BroadcastReceiver`，并为策略事件（Policy Event）提供回调方法：
 
 ```java
 // frameworks/base/core/java/android/app/admin/DeviceAdminReceiver.java
@@ -1422,9 +1290,9 @@ classDiagram
     BroadcastReceiver <|-- DeviceAdminReceiver
 ```
 
-### 61.4.2  Admin Lifecycle
+### 61.4.2 管理生命周期（Admin Lifecycle）
 
-The admin lifecycle follows a specific sequence:
+管理的生命周期遵循特定的顺序：
 
 ```mermaid
 stateDiagram-v2
@@ -1443,12 +1311,11 @@ stateDiagram-v2
     ProfileOwner --> Active : clearProfileOwner
 ```
 
-### 61.4.3  Password Policies
+### 61.4.3 密码策略（Password Policies）
 
-Password policies are among the most commonly used device admin capabilities.
-Android supports two approaches:
+密码策略是设备管理（Device Administration）最常用的能力之一。Android 支持两种方法：
 
-**Legacy quality-based approach** (deprecated but still supported):
+**传统的基于品质的方法（已弃用但仍支持）：**
 
 ```java
 // DevicePolicyManager.java
@@ -1462,7 +1329,7 @@ public static final int PASSWORD_QUALITY_ALPHANUMERIC = 0x50000;
 public static final int PASSWORD_QUALITY_COMPLEX = 0x60000;
 ```
 
-**Modern complexity-based approach** (recommended):
+**现代的基于复杂度的方法（推荐）：**
 
 ```java
 // DevicePolicyManager.java
@@ -1472,15 +1339,15 @@ public static final int PASSWORD_COMPLEXITY_MEDIUM = 0x30000;
 public static final int PASSWORD_COMPLEXITY_HIGH = 0x50000;
 ```
 
-The complexity bands map to concrete requirements:
+复杂度等级（Complexity Band）映射到具体的要求：
 
-| Complexity | PIN | Pattern | Password |
-|-----------|-----|---------|----------|
-| LOW | 4+ digits | any | 4+ chars |
-| MEDIUM | 4+ digits, no repeating/ordered | any | 4+ chars |
-| HIGH | 8+ digits, no repeating/ordered | N/A | 6+ chars with letter+digit |
+| 复杂度 | PIN | 图案 | 密码 |
+|--------|-----|------|------|
+| 低（LOW） | 4位及以上数字 | 任意 | 4个及以上字符 |
+| 中（MEDIUM） | 4位及以上数字，无重复/有序 | 任意 | 4个及以上字符 |
+| 高（HIGH） | 8位及以上数字，无重复/有序 | 不适用 | 6个及以上字符，包含字母+数字 |
 
-The `ActiveAdmin` class stores the password policy in a dedicated object:
+`ActiveAdmin` 类将密码策略存储在一个专用对象中：
 
 ```java
 // ActiveAdmin.java
@@ -1489,9 +1356,9 @@ PasswordPolicy passwordPolicy = new PasswordPolicy();
 // letters, numeric, symbols, nonletter, history length
 ```
 
-### 61.4.4  Password Expiration
+### 61.4.4 密码过期（Password Expiration）
 
-Admins can force periodic password changes:
+管理员可以强制要求定期更改密码：
 
 ```java
 // ActiveAdmin.java
@@ -1499,26 +1366,22 @@ private static final String TAG_PASSWORD_EXPIRATION_DATE = "password-expiration-
 private static final String TAG_PASSWORD_EXPIRATION_TIMEOUT = "password-expiration-timeout";
 ```
 
-When a password expires, the `ACTION_PASSWORD_EXPIRING` broadcast is sent
-to the admin.  The admin can then prompt the user to change their password.
+当密码过期时，会向管理员发送 `ACTION_PASSWORD_EXPIRING` 广播。管理员随后可以提示用户更改密码。
 
-### 61.4.5  Maximum Failed Password Attempts
+### 61.4.5 最大失败密码尝试次数（Maximum Failed Password Attempts）
 
-Admins can configure automatic data wipe after too many failed unlock
-attempts:
+管理员可以配置在多次解锁尝试失败后自动擦除数据：
 
 ```java
 // ActiveAdmin.java
 private static final String TAG_MAX_FAILED_PASSWORD_WIPE = "max-failed-password-wipe";
 ```
 
-When the threshold is exceeded, DPMS either wipes the work profile (for
-a Profile Owner) or factory-resets the device (for a Device Owner).
+当超过阈值时，DPMS 会擦除工作资料（对于 Profile Owner）或恢复出厂设置（对于 Device Owner）。
 
-### 61.4.6  Device Lock
+### 61.4.6 设备锁定（Device Lock）
 
-The `USES_POLICY_FORCE_LOCK` policy allows an admin to immediately lock the
-device or set a maximum idle time before automatic lock:
+`USES_POLICY_FORCE_LOCK` 策略允许管理员立即锁定设备，或设置在自动锁定前的最大空闲时间：
 
 ```java
 // DeviceAdminInfo.java
@@ -1531,7 +1394,7 @@ private static final String TAG_MAX_TIME_TO_UNLOCK = "max-time-to-unlock";
 private static final String TAG_STRONG_AUTH_UNLOCK_TIMEOUT = "strong-auth-unlock-timeout";
 ```
 
-When `lockNow()` is called, DPMS triggers strong authentication:
+当调用 `lockNow()` 时，DPMS 会触发强身份验证（Strong Authentication）：
 
 ```java
 // DevicePolicyManagerService.java (referenced constants)
@@ -1539,9 +1402,9 @@ import static com.android.internal.widget.LockPatternUtils.StrongAuthTracker
     .STRONG_AUTH_REQUIRED_AFTER_DPM_LOCK_NOW;
 ```
 
-### 61.4.7  Encryption Policy
+### 61.4.7 加密策略（Encryption Policy）
 
-Admins can require storage encryption:
+管理员可以要求存储加密：
 
 ```java
 // DeviceAdminInfo.java
@@ -1551,7 +1414,7 @@ public static final int USES_ENCRYPTED_STORAGE = 7;
 private static final String TAG_ENCRYPTION_REQUESTED = "encryption-requested";
 ```
 
-The DPMS queries encryption status through `DevicePolicyManager` constants:
+DPMS 通过 `DevicePolicyManager` 常量查询加密状态：
 
 ```java
 // DevicePolicyManager.java
@@ -1559,10 +1422,9 @@ public static final int ENCRYPTION_STATUS_ACTIVE_PER_USER = 5;
 // Indicates file-based encryption is active
 ```
 
-### 61.4.8  Camera Disable Policy
+### 61.4.8 摄像头禁用策略（Camera Disable Policy）
 
-The camera disable policy is a boolean policy that can be set per-user or
-globally:
+摄像头禁用策略是一个布尔策略，可以按用户或全局设置：
 
 ```java
 // DeviceAdminInfo.java
@@ -1572,8 +1434,7 @@ public static final int USES_POLICY_DISABLE_CAMERA = 8;
 private static final String TAG_DISABLE_CAMERA = "disable-camera";
 ```
 
-In the policy engine, camera disable uses the `TRUE_MORE_RESTRICTIVE`
-resolution -- if any admin disables the camera, it stays disabled:
+在策略引擎中，摄像头禁用使用 `TRUE_MORE_RESTRICTIVE` 解析规则——如果任何管理员禁用了摄像头，则保持禁用状态：
 
 ```mermaid
 graph TD
@@ -1584,18 +1445,18 @@ graph TD
     CACHE --> CAMERA[CameraService checks cache]
 ```
 
-### 61.4.9  Screen Capture Disable
+### 61.4.9 屏幕截取禁用（Screen Capture Disable）
 
-Similar to camera disable, screen capture can be disabled per-user:
+与摄像头禁用类似，屏幕截取可以按用户禁用：
 
 ```java
 // ActiveAdmin.java
 private static final String TAG_DISABLE_SCREEN_CAPTURE = "disable-screen-capture";
 ```
 
-### 61.4.10  Keyguard Feature Disable
+### 61.4.10 锁屏功能禁用（Keyguard Feature Disable）
 
-Admins can selectively disable keyguard features:
+管理员可以有选择地禁用锁屏功能：
 
 ```java
 // DeviceAdminInfo.java
@@ -1609,16 +1470,16 @@ public static final int LOCK_TASK_FEATURE_GLOBAL_ACTIONS = ...;
 public static final int LOCK_TASK_FEATURE_HOME = ...;
 ```
 
-The `KEYGUARD_DISABLED_FEATURES` policy is handled specially in the engine:
+`KEYGUARD_DISABLED_FEATURES` 策略在引擎中有特殊处理：
 
 ```java
 // PolicyDefinition.java (referenced)
 static final PolicyDefinition<Integer> KEYGUARD_DISABLED_FEATURES = ...;
 ```
 
-### 61.4.11  Factory Reset (Wipe)
+### 61.4.11 恢复出厂设置（Factory Reset / Wipe）
 
-The most drastic admin action is wiping the device:
+最极端的管理操作是擦除设备：
 
 ```java
 // DeviceAdminInfo.java
@@ -1631,14 +1492,14 @@ public static final int WIPE_EUICC = 0x0004;
 public static final int WIPE_SILENTLY = 0x0008;
 ```
 
-The DPMS implementation delegates to a `FactoryResetter`:
+DPMS 的实现委托给了 `FactoryResetter`：
 
 ```java
 // DevicePolicyManagerService.java (Injector inner class)
 .build().factoryReset();
 ```
 
-Factory reset can be delayed if the system is not fully booted:
+如果系统未完全启动，恢复出厂设置可以延迟执行：
 
 ```java
 // DevicePolicyData.java
@@ -1648,10 +1509,9 @@ public static final int FACTORY_RESET_FLAG_WIPE_EUICC = 4;
 public static final int FACTORY_RESET_FLAG_WIPE_FACTORY_RESET_PROTECTION = 8;
 ```
 
-### 61.4.12  Factory Reset Protection (FRP)
+### 61.4.12 恢复出厂设置保护（Factory Reset Protection, FRP）
 
-FRP prevents unauthorized factory resets.  The admin can configure which
-accounts are allowed to unlock after a factory reset:
+FRP 防止未经授权的恢复出厂设置。管理员可以配置哪些账户被允许在恢复出厂设置后解锁：
 
 ```java
 // frameworks/base/core/java/android/app/admin/FactoryResetProtectionPolicy.java
@@ -1660,9 +1520,9 @@ public final class FactoryResetProtectionPolicy implements Parcelable {
 }
 ```
 
-### 61.4.13  Account Management
+### 61.4.13 账户管理（Account Management）
 
-Admins can control which account types can be added or removed:
+管理员可以控制哪些账户类型可以被添加或移除：
 
 ```java
 // ActiveAdmin.java
@@ -1670,9 +1530,9 @@ private static final String TAG_DISABLE_ACCOUNT_MANAGEMENT = "disable-account-ma
 private static final String TAG_ACCOUNT_TYPE = "account-type";
 ```
 
-### 61.4.14  VPN Policy
+### 61.4.14 VPN 策略（VPN Policy）
 
-Admins can enforce always-on VPN with lockdown mode:
+管理员可以强制启用始终开启的 VPN（Always-on VPN），并支持封闭模式（Lockdown Mode）：
 
 ```mermaid
 graph LR
@@ -1694,15 +1554,15 @@ graph LR
     FW --> |"Block non-VPN<br/>traffic"| CONN
 ```
 
-When lockdown mode is enabled:
+当封闭模式启用时：
 
-- All network traffic is blocked until the VPN connects.
-- If the VPN disconnects, traffic is blocked again.
-- Certain system-level traffic (captive portal detection) may be exempted.
+- 所有网络流量会被阻止，直到 VPN 连接成功。
+- 如果 VPN 断开连接，流量会再次被阻止。
+- 某些系统级流量（如 Captive Portal 检测）可能被豁免。
 
-### 61.4.15  Permitted Services Control
+### 61.4.15 允许的服务控制（Permitted Services Control）
 
-Admins can restrict which accessibility services and input methods are allowed:
+管理员可以限制允许的辅助功能服务（Accessibility Service）和输入法（Input Method）：
 
 ```java
 // ActiveAdmin.java
@@ -1713,13 +1573,11 @@ private static final String TAG_PERMITTED_NOTIFICATION_LISTENERS =
     "permitted-notification-listeners";
 ```
 
-This ensures that only approved accessibility services and keyboards are
-used in the managed environment, preventing data leakage through malicious
-input methods or accessibility services.
+这可确保在受管环境中仅使用经过批准的辅助功能服务和键盘，防止通过恶意输入法或辅助功能服务造成数据泄露。
 
-### 61.4.16  Metered Data Control
+### 61.4.16 按流量计费的数据控制（Metered Data Control）
 
-Admins can prevent specific apps from using metered (cellular) data:
+管理员可以阻止特定应用使用按流量计费的数据（蜂窝数据）：
 
 ```java
 // ActiveAdmin.java
@@ -1727,9 +1585,9 @@ private static final String TAG_METERED_DATA_DISABLED_PACKAGES =
     "metered_data_disabled_packages";
 ```
 
-### 61.4.17  Trust Agent Management
+### 61.4.17 信任代理管理（Trust Agent Management）
 
-Admins can control trust agents (Smart Lock features):
+管理员可以控制信任代理（Smart Lock 功能）：
 
 ```java
 // ActiveAdmin.java
@@ -1740,9 +1598,9 @@ private static final String TAG_TRUST_AGENT_COMPONENT_OPTIONS =
 private static final String TAG_TRUST_AGENT_COMPONENT = "component";
 ```
 
-### 61.4.18  Nearby Streaming Policies
+### 61.4.18 附近流式传输策略（Nearby Streaming Policies）
 
-Admins can control nearby streaming of notifications and apps:
+管理员可以控制附近的通知和应用流式传输：
 
 ```java
 // ActiveAdmin.java
@@ -1752,9 +1610,9 @@ private static final String TAG_NEARBY_APP_STREAMING_POLICY =
     "nearby-app-streaming-policy";
 ```
 
-### 61.4.19  Organization Identity
+### 61.4.19 组织标识（Organization Identity）
 
-The admin can set organization name and color for branding:
+管理员可以设置组织名称和颜色用于品牌显示：
 
 ```java
 // ActiveAdmin.java
@@ -1762,12 +1620,11 @@ private static final String TAG_ORGANIZATION_COLOR = "organization-color";
 private static final String TAG_ORGANIZATION_NAME = "organization-name";
 ```
 
-The organization name appears in Settings and in notifications related to
-the managed profile.
+组织名称会显示在“设置”以及与管理资料相关的通知中。
 
-### 61.4.20  Support Messages
+### 61.4.20 支持消息（Support Messages）
 
-Admins can set short and long support messages displayed to users:
+管理员可以设置向用户显示的短消息和长消息：
 
 ```java
 // ActiveAdmin.java
@@ -1775,13 +1632,11 @@ private static final String TAG_SHORT_SUPPORT_MESSAGE = "short-support-message";
 private static final String TAG_LONG_SUPPORT_MESSAGE = "long-support-message";
 ```
 
-The short message appears in the Settings app next to the admin entry.
-The long message provides detailed information about the management policies.
+短消息会显示在“设置”应用中管理条目旁边。长消息提供有关管理策略的详细信息。
 
-### 61.4.21  Session Messages (Multi-User)
+### 61.4.21 会话消息（Session Messages，多用户）
 
-For multi-user devices (e.g., shared tablets), admins can set session
-start/end messages:
+对于多用户设备（例如共享平板），管理员可以设置会话开始/结束消息：
 
 ```java
 // ActiveAdmin.java
@@ -1789,10 +1644,9 @@ private static final String TAG_START_USER_SESSION_MESSAGE = "start_user_session
 private static final String TAG_END_USER_SESSION_MESSAGE = "end_user_session_message";
 ```
 
-### 61.4.22  User Restrictions
+### 61.4.22 用户限制（User Restrictions）
 
-Beyond the specific policy APIs, Device Owners and Profile Owners can set
-user restrictions that limit device functionality:
+除了特定的策略 API 之外，设备所有者（Device Owner）和资料所有者（Profile Owner）可以设置限制设备功能的用户限制：
 
 ```java
 // ActiveAdmin.java
@@ -1802,7 +1656,7 @@ private static final String TAG_DEFAULT_ENABLED_USER_RESTRICTIONS =
 private static final String TAG_RESTRICTION = "restriction";
 ```
 
-Common user restrictions include:
+常见的用户限制包括：
 
 ```
 UserManager.DISALLOW_INSTALL_APPS
@@ -1823,7 +1677,7 @@ UserManager.DISALLOW_SMS
 UserManager.DISALLOW_CELLULAR_2G
 ```
 
-The policy engine handles user restrictions specially:
+策略引擎会特殊处理用户限制：
 
 ```java
 // PolicyDefinition.java
@@ -1833,10 +1687,9 @@ private static final int POLICY_FLAG_USER_RESTRICTION_POLICY = 1 << 4;
 //  policies and this is the way we can identify them."
 ```
 
-### 61.4.23  Lock Task Mode
+### 61.4.23 锁定任务模式（Lock Task Mode）
 
-Lock task mode pins the device to specific apps, useful for kiosks and
-single-purpose devices:
+锁定任务模式将设备固定到特定应用，适用于信息亭（Kiosk）和单一用途设备：
 
 ```java
 // DevicePolicyManager.java
@@ -1850,7 +1703,7 @@ public static final int LOCK_TASK_FEATURE_QUICK_SETTINGS = ...;
 public static final int LOCK_TASK_FEATURE_SYSTEM_INFO = ...;
 ```
 
-The policy definition uses `TopPriority` resolution:
+策略定义使用 `TopPriority` 解析规则：
 
 ```java
 // PolicyDefinition.java
@@ -1866,14 +1719,11 @@ static PolicyDefinition<LockTaskPolicy> LOCK_TASK = new PolicyDefinition<>(
 ```
 
 ---
+## 61.5 受管配置（Managed Configurations）
 
-## 61.5  Managed Configurations
+### 61.5.1 应用限制框架（App Restrictions Framework）
 
-### 61.5.1  App Restrictions Framework
-
-Managed configurations (also called app restrictions) allow an admin to
-push key-value configuration to managed apps.  This is the primary mechanism
-for configuring work apps without user interaction.
+受管配置（Managed Configurations，也称为应用限制）允许管理员将键值配置推送到受管应用。这是无需用户交互即可配置工作应用的主要机制。
 
 ```mermaid
 sequenceDiagram
@@ -1894,10 +1744,9 @@ sequenceDiagram
     DPMS-->>APP: Bundle with restrictions
 ```
 
-### 61.5.2  Restriction Types
+### 61.5.2 限制类型（Restriction Types）
 
-The restrictions are communicated as a `Bundle` containing typed key-value
-pairs.  Apps declare their supported restrictions in an XML resource:
+限制通过包含类型化键值对的 `Bundle` 进行传递。应用在 XML 资源中声明其支持的限制：
 
 ```xml
 <!-- res/xml/app_restrictions.xml -->
@@ -1921,33 +1770,32 @@ pairs.  Apps declare their supported restrictions in an XML resource:
 </restrictions>
 ```
 
-Supported restriction types:
+支持的限制类型：
 
-| Type | XML Value | Java Type |
-|------|-----------|-----------|
-| Boolean | `bool` | `boolean` |
-| String | `string` | `String` |
-| Integer | `integer` | `int` |
-| Multi-select | `multi-select` | `String[]` |
-| Choice | `choice` | `String` |
-| Bundle | `bundle` | `Bundle` (nested) |
-| Bundle array | `bundle_array` | `Parcelable[]` |
+| 类型（Type） | XML 值（XML Value） | Java 类型（Java Type） |
+|--------------|-------------------|-------------------|
+| 布尔（Boolean） | `bool` | `boolean` |
+| 字符串（String） | `string` | `String` |
+| 整数（Integer） | `integer` | `int` |
+| 多选（Multi-select） | `multi-select` | `String[]` |
+| 选择（Choice） | `choice` | `String` |
+| Bundle（Bundle） | `bundle` | `Bundle`（嵌套） |
+| Bundle 数组（Bundle array） | `bundle_array` | `Parcelable[]` |
 
-### 61.5.3  Delegation of App Restrictions
+### 61.5.3 应用限制的委托（Delegation of App Restrictions）
 
-The app-restrictions capability can be delegated:
+应用限制能力可以被委托：
 
 ```java
 // DevicePolicyManager.java
 public static final String DELEGATION_APP_RESTRICTIONS = "delegation-app-restrictions";
 ```
 
-This allows an EMM agent to delegate configuration management to a
-purpose-built configuration app.
+这使得 EMM 代理可以将配置管理委托给专门构建的配置应用。
 
-### 61.5.4  RestrictionsManager
+### 61.5.4 RestrictionsManager
 
-Apps retrieve their managed configurations through `RestrictionsManager`:
+应用通过 `RestrictionsManager` 检索其受管配置：
 
 ```java
 // android.content.RestrictionsManager
@@ -1955,8 +1803,7 @@ public Bundle getApplicationRestrictions() { ... }
 public List<RestrictionEntry> getManifestRestrictions(String packageName) { ... }
 ```
 
-The `RestrictionsReceiver` allows apps to receive asynchronous restriction
-updates:
+`RestrictionsReceiver` 允许应用接收异步限制更新：
 
 ```java
 // frameworks/base/core/java/android/service/restrictions/RestrictionsReceiver.java
@@ -1964,10 +1811,9 @@ updates:
 import android.service.restrictions.RestrictionsReceiver;
 ```
 
-### 61.5.5  Policy Engine Treatment
+### 61.5.5 策略引擎处理（Policy Engine Treatment）
 
-App restrictions use the `NON_COEXISTABLE_POLICY` flag, meaning each admin's
-restrictions are stored independently rather than being merged:
+应用限制使用 `NON_COEXISTABLE_POLICY` 标志，这意味着每个管理员的限制会独立存储，而非合并：
 
 ```java
 // PolicyDefinition.java
@@ -1978,7 +1824,7 @@ restrictions are stored independently rather than being merged:
 //  queried independent of each other."
 ```
 
-### 61.5.6  Managed Configurations Architecture
+### 61.5.6 受管配置架构（Managed Configurations Architecture）
 
 ```mermaid
 graph TB
@@ -2012,11 +1858,11 @@ graph TB
     APP_XML --> |"Declare supported<br/>restrictions"| CONSOLE
 ```
 
-### 61.5.7  Managed App Config for Common Use Cases
+### 61.5.7 常见用例的受管应用配置（Managed App Config for Common Use Cases）
 
-Common managed configuration patterns:
+常见的受管配置模式：
 
-**VPN Configuration**:
+**VPN 配置**：
 ```xml
 <restriction android:key="vpn_server" android:restrictionType="string" />
 <restriction android:key="vpn_protocol" android:restrictionType="choice"
@@ -2024,27 +1870,25 @@ Common managed configuration patterns:
     android:entryValues="@array/vpn_protocol_values" />
 ```
 
-**Email Configuration**:
+**电子邮件配置**：
 ```xml
 <restriction android:key="email_server" android:restrictionType="string" />
 <restriction android:key="email_port" android:restrictionType="integer" />
 <restriction android:key="use_ssl" android:restrictionType="bool" />
 ```
 
-**Wi-Fi Configuration** (via DPC):
+**Wi-Fi 配置**（通过 DPC）：
 ```xml
 <restriction android:key="wifi_ssid" android:restrictionType="string" />
 <restriction android:key="wifi_security_type" android:restrictionType="choice" />
 ```
 
 ---
+## 61.6  COPE 与完全托管设备
 
-## 61.6  COPE and Fully Managed Devices
+### 61.6.1  完全托管设备配置
 
-### 61.6.1  Fully Managed Device Provisioning
-
-A fully managed device is provisioned during the initial setup through
-`provisionFullyManagedDevice()`:
+完全托管设备在初始设置期间通过 `provisionFullyManagedDevice()` 进行配置：
 
 ```java
 // frameworks/base/core/java/android/app/admin/FullyManagedDeviceProvisioningParams.java
@@ -2061,9 +1905,9 @@ public final class FullyManagedDeviceProvisioningParams implements Parcelable {
 }
 ```
 
-### 61.6.2  Provisioning Methods
+### 61.6.2  配置方法
 
-Android supports multiple provisioning entry points:
+Android 支持多种配置入口：
 
 ```mermaid
 graph TB
@@ -2091,7 +1935,7 @@ graph TB
     MP --> DPMS_PROV
 ```
 
-The provisioning intents:
+配置意图（intents）：
 
 ```java
 // DevicePolicyManager.java
@@ -2103,39 +1947,36 @@ public static final String ACTION_PROVISION_MANAGED_USER
     = "android.app.action.PROVISION_MANAGED_USER";
 ```
 
-### 61.6.3  Device Owner Capabilities
+### 61.6.3  设备所有者能力
 
-A Device Owner has the broadest set of capabilities:
+设备所有者（Device Owner）拥有最广泛的能力集：
 
-| Category | Capabilities |
-|----------|-------------|
-| **Network** | Set global proxy, configure Wi-Fi, set VPN, configure private DNS |
-| **Security** | Enable security logging, enable network logging, generate attestation keys |
-| **Apps** | Install/uninstall apps silently, hide apps, suspend apps, block uninstall |
-| **System** | Set system update policy, reboot device, set time/timezone |
-| **Users** | Create/remove users, switch users, set affiliation IDs |
-| **Hardware** | Disable camera, disable screen capture, disable USB data |
-| **Telephony** | Configure APNs, manage subscriptions |
-| **Identity** | Set organization name, set device owner lock screen info |
+| 类别 | 能力 |
+|------|------|
+| **网络** | 设置全局代理、配置 Wi-Fi、设置 VPN、配置私有 DNS |
+| **安全** | 启用安全日志记录、启用网络日志记录、生成认证密钥 |
+| **应用** | 静默安装/卸载应用、隐藏应用、暂停应用、阻止卸载 |
+| **系统** | 设置系统更新策略、重启设备、设置时间/时区 |
+| **用户** | 创建/删除用户、切换用户、设置关联 ID |
+| **硬件** | 禁用摄像头、禁用屏幕截图、禁用 USB 数据 |
+| **电话** | 配置 APN、管理订阅 |
+| **身份** | 设置组织名称、设置设备所有者锁屏信息 |
 
-### 61.6.4  COPE Architecture
+### 61.6.4  COPE 架构
 
-COPE combines Device Owner authority on the personal side with Profile Owner
-authority in the work profile.  The key distinction is the
-`mOrganizationOwnedProvisioning` flag:
+COPE 将个人侧的设备所有者（Device Owner）权限与工作资料中的配置文件所有者（Profile Owner）权限相结合。关键区别在于 `mOrganizationOwnedProvisioning` 标志：
 
 ```java
 // ManagedProfileProvisioningParams.java
 private final boolean mOrganizationOwnedProvisioning;
 ```
 
-When this flag is true, the Profile Owner gains additional capabilities over
-the personal profile:
+当此标志为 true 时，配置文件所有者获得对个人资料的额外能力：
 
-1. **Suspend personal apps** when the work profile is off too long.
-2. **Enforce password policies** on the device-level lock screen.
-3. **Control network logging** for the entire device.
-4. **Query device identifiers** (IMEI, serial number).
+1. **暂停个人应用**：当工作资料关闭时间过长时。
+2. **强制密码策略**：在设备级锁屏上。
+3. **控制网络日志记录**：针对整个设备。
+4. **查询设备标识符**（IMEI、序列号）。
 
 ```mermaid
 graph TB
@@ -2158,7 +1999,7 @@ graph TB
     end
 ```
 
-### 61.6.5  COPE vs. Fully Managed Comparison
+### 61.6.5  COPE 与完全托管对比
 
 ```
 Feature                  | Fully Managed | COPE
@@ -2172,10 +2013,9 @@ Factory reset control    | Full          | Via FRP
 Personal app suspension  | N/A           | Yes (if work off too long)
 ```
 
-### 61.6.6  Financed Devices
+### 61.6.6  分期设备
 
-Android also supports a "financed device" mode for devices under a financing
-agreement:
+Android 还支持分期协议下的「分期设备（financed device）」模式：
 
 ```java
 // DevicePolicyManager.java
@@ -2183,8 +2023,7 @@ public static final int DEVICE_OWNER_TYPE_DEFAULT = 0;
 public static final int DEVICE_OWNER_TYPE_FINANCED = 1;
 ```
 
-Financed device controllers use the `ROLE_SYSTEM_FINANCED_DEVICE_CONTROLLER`
-role and have specific priority in policy resolution:
+分期设备控制器使用 `ROLE_SYSTEM_FINANCED_DEVICE_CONTROLLER` 角色，并在策略解析中具有特定优先级：
 
 ```java
 // PolicyDefinition.java (example: Lock task)
@@ -2193,9 +2032,9 @@ new TopPriority<>(List.of(
     EnforcingAdmin.DPC_AUTHORITY))
 ```
 
-### 61.6.7  System Update Policy
+### 61.6.7  系统更新策略
 
-Device Owners can control how system updates are applied:
+设备所有者可以控制系统更新的应用方式：
 
 ```java
 // Referenced in Owners.java
@@ -2203,12 +2042,12 @@ import android.app.admin.SystemUpdatePolicy;
 import android.app.admin.SystemUpdateInfo;
 ```
 
-Four update strategies:
+四种更新策略：
 
-- **Automatic** -- install updates as soon as available.
-- **Windowed** -- install during a configured maintenance window.
-- **Postpone** -- postpone updates for up to 30 days.
-- **Freeze periods** -- block updates entirely during specified date ranges.
+- **自动**：一旦可用立即安装更新。
+- **窗口化**：在配置的维护窗口期间安装。
+- **推迟**：最多推迟 30 天。
+- **冻结期**：在指定日期范围内完全阻止更新。
 
 ```java
 // DevicePolicyManager.java
@@ -2216,28 +2055,21 @@ Four update strategies:
 import android.app.admin.FreezePeriod;
 ```
 
-### 61.6.8  Always-On VPN
+### 61.6.8  始终开启的 VPN
 
-Device and profile owners can enforce always-on VPN:
+设备和配置文件所有者可以强制始终开启的 VPN：
 
 ```java
 // ActiveAdmin.java
 private static final String TAG_ALWAYS_ON_VPN_PACKAGE = "vpn-package";
 ```
 
-When always-on VPN is configured, network traffic is blocked until the VPN
-connects (lockdown mode).
+配置始终开启的 VPN 后，网络流量将被阻止，直到 VPN 连接（锁定模式）。
+## 61.7  跨配置文件通信（Cross-Profile Communication）
 
----
+### 61.7.1  跨配置文件边界（The Cross-Profile Boundary）
 
-## 61.7  Cross-Profile Communication
-
-### 61.7.1  The Cross-Profile Boundary
-
-The work/personal boundary is one of Android Enterprise's most important
-security features.  By default, apps in one profile cannot see or interact
-with apps or data in another profile.  Cross-profile communication must be
-explicitly enabled through several mechanisms.
+工作/个人边界是 Android Enterprise 最重要的安全特性之一。默认情况下，一个配置文件中的应用无法查看或与另一个配置文件中的应用或数据进行交互。跨配置文件通信必须通过多种机制显式启用。
 
 ```mermaid
 graph TB
@@ -2266,9 +2098,9 @@ graph TB
     P_CALENDAR <--> CPCP <--> W_CALENDAR
 ```
 
-### 61.7.2  Cross-Profile Intent Filters
+### 61.7.2  跨配置文件 Intent 过滤器（Cross-Profile Intent Filters）
 
-The DPC controls which intents cross the profile boundary:
+DPC（设备策略控制器）控制哪些 Intent 可以跨配置文件边界：
 
 ```java
 // DevicePolicyManager.java
@@ -2281,7 +2113,7 @@ public void clearCrossProfileIntentFilters(
     @Nullable ComponentName admin) { ... }
 ```
 
-The flags control direction:
+这些标志控制方向：
 
 ```java
 // DevicePolicyManager.java
@@ -2292,19 +2124,17 @@ public static final int FLAG_MANAGED_CAN_ACCESS_PARENT = 0x0002;
 // Work apps can resolve intents to personal apps
 ```
 
-### 61.7.3  Default Cross-Profile Intent Filters
+### 61.7.3  默认跨配置文件 Intent 过滤器（Default Cross-Profile Intent Filters）
 
-The system provides default cross-profile intent filters for essential
-functionality even before the DPC configures any.  These typically include:
+即使 DPC 未进行任何配置，系统也会为基本功能提供默认的跨配置文件 Intent 过滤器。这些通常包括：
 
-- **Phone calls**: allowing the personal dialer to show work contacts.
-- **Web URLs**: allowing link navigation across profiles.
-- **Settings**: allowing access to device settings from either profile.
+- **电话呼叫（Phone calls）**：允许个人拨号器显示工作联系人。
+- **网页 URL（Web URLs）**：允许跨配置文件进行链接导航。
+- **设置（Settings）**：允许从任一配置文件访问设备设置。
 
 ### 61.7.4  CrossProfileApps API
 
-The `CrossProfileApps` class provides a higher-level API for cross-profile
-interaction:
+`CrossProfileApps` 类为跨配置文件交互提供了更高级别的 API：
 
 ```java
 // frameworks/base/core/java/android/content/pm/CrossProfileApps.java
@@ -2326,9 +2156,9 @@ public class CrossProfileApps {
 }
 ```
 
-### 61.7.5  Cross-Profile App Manifest Declaration
+### 61.7.5  跨配置文件应用清单声明（Cross-Profile App Manifest Declaration）
 
-Apps that want to interact across profiles declare this in their manifest:
+希望跨配置文件交互的应用在其清单文件中进行声明：
 
 ```xml
 <manifest>
@@ -2339,10 +2169,9 @@ Apps that want to interact across profiles declare this in their manifest:
 </manifest>
 ```
 
-### 61.7.6  Work Contacts in Personal Apps
+### 61.7.6  个人应用中的工作联系人（Work Contacts in Personal Apps）
 
-One of the most visible cross-profile features is showing work contacts
-in the personal phone app.  This is controlled by multiple policies:
+最明显的跨配置文件特性之一是在个人电话应用中显示工作联系人。这由多个策略控制：
 
 ```java
 // ActiveAdmin.java
@@ -2352,11 +2181,11 @@ private static final String TAG_DISABLE_BLUETOOTH_CONTACT_SHARING =
     "disable-bt-contacts-sharing";
 ```
 
-The admin can independently control:
+管理员可以独立控制：
 
-1. **Caller ID** across profiles (showing work contact names for incoming calls).
-2. **Contact search** across profiles (finding work contacts from personal apps).
-3. **Bluetooth contact sharing** (sharing work contacts via Bluetooth with car kits).
+1. **跨配置文件的来电显示（Caller ID）**（显示来电的工作联系人名称）。
+2. **跨配置文件的联系人搜索（Contact search）**（从个人应用查找工作联系人）。
+3. **蓝牙联系人共享（Bluetooth contact sharing）**（通过蓝牙与车载套件共享工作联系人）。
 
 ```mermaid
 graph LR
@@ -2383,9 +2212,9 @@ graph LR
     BCS -->|"if allowed"| WC
 ```
 
-### 61.7.7  Cross-Profile Calendar
+### 61.7.7  跨配置文件日历（Cross-Profile Calendar）
 
-The admin can allow personal calendar apps to see work calendar events:
+管理员可以允许个人日历应用查看工作日历事件：
 
 ```java
 // ActiveAdmin.java
@@ -2395,10 +2224,9 @@ private static final String TAG_CROSS_PROFILE_CALENDAR_PACKAGES_NULL =
     "cross-profile-calendar-packages-null";
 ```
 
-### 61.7.8  Cross-Profile Widget Providers
+### 61.7.8  跨配置文件微件提供程序（Cross-Profile Widget Providers）
 
-Widget providers can be allowed to show work widgets on the personal
-launcher:
+可以允许微件提供程序在个人启动器上显示工作微件：
 
 ```java
 // ActiveAdmin.java
@@ -2407,26 +2235,25 @@ private static final String TAG_CROSS_PROFILE_WIDGET_PROVIDERS =
 private static final String TAG_PROVIDER = "provider";
 ```
 
-The policy engine defines this as a specific policy:
+策略引擎将其定义为特定策略：
 
 ```java
 // PolicyDefinition.java (referenced)
 static final PolicyDefinition<...> CROSS_PROFILE_WIDGET_PROVIDER = ...;
 ```
 
-### 61.7.9  Cross-Profile Packages
+### 61.7.9  跨配置文件软件包（Cross-Profile Packages）
 
-Admins can configure a set of packages allowed for cross-profile communication:
+管理员可以配置一组允许用于跨配置文件通信的软件包：
 
 ```java
 // ActiveAdmin.java
 private static final String TAG_CROSS_PROFILE_PACKAGES = "cross-profile-packages";
 ```
 
-### 61.7.10  Connected Work and Personal Apps
+### 61.7.10  连接的工作与个人应用（Connected Work and Personal Apps）
 
-The `crossProfile` manifest attribute enables "connected" apps that work
-across both profiles:
+`crossProfile` 清单属性启用跨两个配置文件工作的“连接”应用：
 
 ```xml
 <!-- App manifest -->
@@ -2440,20 +2267,15 @@ across both profiles:
 </application>
 ```
 
-When an app declares `crossProfile="true"`, it gains several capabilities:
+当应用声明 `crossProfile="true"` 时，它将获得若干能力：
 
-1. It can receive the `CAN_INTERACT_ACROSS_PROFILES_CHANGED` broadcast
-   in manifest receivers (not just dynamically registered ones).
+1. 它可以在清单接收器中接收 `CAN_INTERACT_ACROSS_PROFILES_CHANGED` 广播（而不仅仅是动态注册的）。
+2. 系统可能会提示用户授予应用跨配置文件交互权限。
+3. 该应用可以使用 `CrossProfileApps.canInteractAcrossProfiles()` 检查当前是否拥有权限。
 
-2. The system may prompt the user to grant cross-profile interaction
-   permission to the app.
+### 61.7.11  跨配置文件数据共享模式（Cross-Profile Data Sharing Patterns）
 
-3. The app can use `CrossProfileApps.canInteractAcrossProfiles()` to check
-   whether it currently has permission.
-
-### 61.7.11  Cross-Profile Data Sharing Patterns
-
-Several patterns exist for sharing data across profiles:
+存在几种跨配置文件共享数据的模式：
 
 ```mermaid
 graph TB
@@ -2476,32 +2298,29 @@ graph TB
     end
 ```
 
-Each pattern has different security implications:
+每种模式具有不同的安全含义：
 
-| Pattern | Control Level | Use Case |
+| 模式（Pattern） | 控制级别（Control Level） | 用例（Use Case） |
 |---------|--------------|----------|
-| Intent-based | Admin configures filters | Opening links, sharing content |
-| Provider-based | Admin + system control | Contacts, calendar lookup |
-| Direct start | App + user + admin consent | Switching between personal/work instances |
-| Clipboard | Admin-controlled | Copy-paste across profiles |
+| 基于 Intent（Intent-based） | 管理员配置过滤器 | 打开链接、共享内容 |
+| 基于 Provider（Provider-based） | 管理员 + 系统控制 | 联系人、日历查找 |
+| 直接启动（Direct start） | 应用 + 用户 + 管理员同意 | 在个人实例和工作实例间切换 |
+| 剪贴板（Clipboard） | 管理员控制 | 跨配置文件复制粘贴 |
 
-### 61.7.12  Cross-Profile Content Provider Access
+### 61.7.12  跨配置文件内容提供程序访问（Cross-Profile Content Provider Access）
 
-The system provides special URIs for cross-profile provider access.
-For contacts, the `ContactsContract.Directory` class provides:
+系统为跨配置文件提供程序访问提供了特殊 URI。对于联系人，`ContactsContract.Directory` 类提供：
 
 ```java
 // DevicePolicyManager.java imports
 import android.provider.ContactsContract.Directory;
 ```
 
-Directories with the `ENTERPRISE` flag indicate work contacts available
-to the personal profile.  The system enforces access based on the admin's
-caller ID and contact search policies.
+带有 `ENTERPRISE` 标志的目录表示可供个人配置文件使用的工作联系人。系统根据管理员的来电显示和联系人搜索策略实施访问控制。
 
-### 61.7.13  Profile Interaction Flow
+### 61.7.13  配置文件交互流程（Profile Interaction Flow）
 
-The complete flow when a personal app tries to interact with a work app:
+个人应用尝试与工作应用交互时的完整流程：
 
 ```mermaid
 sequenceDiagram
@@ -2532,13 +2351,11 @@ sequenceDiagram
 ```
 
 ---
+## 61.8 合规性与安全性（Compliance and Security）
 
-## 61.8  Compliance and Security
+### 61.8.1 安全日志（Security Logging）
 
-### 61.8.1  Security Logging
-
-Security logging captures security-relevant events on the device.  The
-`SecurityLogMonitor` class manages the log buffer:
+安全日志用于捕获设备上的安全相关事件。`SecurityLogMonitor` 类管理日志缓冲区：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -2580,20 +2397,20 @@ graph LR
     DPC_SEC -->|"retrieveSecurityLogs()"| BUFFER
 ```
 
-Security events include:
+安全事件包括：
 
-- ADB connection/disconnection
-- App process start
-- Keyguard dismissed/secured
-- Media mount/unmount
-- OS startup/shutdown
-- Password changes/failures
-- Certificate installs
-- Key generation events
+- ADB 连接/断开连接
+- 应用进程启动
+- 锁屏解除/锁定
+- 媒体挂载/卸载
+- 操作系统启动/关闭
+- 密码更改/失败
+- 证书安装
+- 密钥生成事件
 
-### 61.8.2  Audit Logging
+### 61.8.2 审计日志（Audit Logging）
 
-In addition to security logging, Android supports audit logging:
+除安全日志外，Android 还支持审计日志：
 
 ```java
 // PolicyDefinition.java
@@ -2605,10 +2422,7 @@ static PolicyDefinition<Boolean> AUDIT_LOGGING = new PolicyDefinition<>(
     new BooleanPolicySerializer());
 ```
 
-On the client side, `DevicePolicyManager` exposes audit logging through
-`setAuditLogEnabled(boolean)` / `isAuditLogEnabled()` and a streaming callback
-registered via `setAuditLogEventCallback(...)`.  The callback is delivered over
-the `IAuditLogEventsCallback` AIDL interface:
+在客户端，`DevicePolicyManager` 通过 `setAuditLogEnabled(boolean)` / `isAuditLogEnabled()` 以及通过 `setAuditLogEventCallback(...)` 注册的流式回调来暴露审计日志。该回调通过 `IAuditLogEventsCallback` AIDL 接口传递：
 
 ```java
 // frameworks/base/core/java/android/app/admin/DevicePolicyManager.java
@@ -2620,16 +2434,11 @@ public void setAuditLogEventCallback(Executor executor,
 }
 ```
 
-Unlike legacy security logging -- which batches events and notifies the admin
-only when a buffer fills -- audit logging streams `SecurityEvent`s to the
-registered callback as they are produced, which is what makes it usable for
-near-real-time compliance monitoring. The corresponding server methods are
-`setAuditLogEnabled(String callerPackage, boolean enabled)` and
-`isAuditLogEnabled(String callerPackage)` on `IDevicePolicyManager`.
+与传统的安全日志（批处理事件并在缓冲区满时通知管理员）不同，审计日志在 `SecurityEvent` 生成时立即将其流式传输到已注册的回调，这使得它可用于近实时合规性监控。相应的服务器方法是 `IDevicePolicyManager` 上的 `setAuditLogEnabled(String callerPackage, boolean enabled)` 和 `isAuditLogEnabled(String callerPackage)`。
 
-### 61.8.3  Network Logging
+### 61.8.3 网络日志（Network Logging）
 
-Network logging captures DNS queries and TCP connections:
+网络日志用于捕获 DNS 查询和 TCP 连接：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -2642,8 +2451,7 @@ final class NetworkLogger {
 }
 ```
 
-The `NetworkLogger` registers a `INetdEventCallback` to intercept network
-events:
+`NetworkLogger` 注册一个 `INetdEventCallback` 来拦截网络事件：
 
 ```java
 // NetworkLogger.java
@@ -2668,7 +2476,7 @@ private final INetdEventCallback mNetdEventCallback = new BaseNetdEventCallback(
 };
 ```
 
-The network logging handler batches events:
+网络日志处理程序将事件进行批处理：
 
 ```java
 // NetworkLoggingHandler.java
@@ -2696,10 +2504,9 @@ sequenceDiagram
     DPMS-->>DPC: List<NetworkEvent>
 ```
 
-### 61.8.4  Device Attestation
+### 61.8.4 设备认证（Device Attestation）
 
-Device attestation allows the DPC to prove device identity to a remote
-server using hardware-backed keys:
+设备认证允许设备策略控制器（DPC）使用基于硬件的密钥向远程服务器证明设备身份：
 
 ```java
 // DevicePolicyManager.java
@@ -2710,7 +2517,7 @@ public static final int ID_TYPE_MEID = 8;         // MEID
 public static final int ID_TYPE_INDIVIDUAL_ATTESTATION = 16; // Device-unique key
 ```
 
-The attestation flow:
+认证流程：
 
 ```mermaid
 sequenceDiagram
@@ -2736,15 +2543,11 @@ sequenceDiagram
     SRV-->>DPC: Device verified
 ```
 
-The generated key pair includes an attestation certificate chain that
-can be verified against Google's root CA.  The attestation extension
-contains device properties (OS version, patch level, boot state,
-device IDs).
+生成的密钥对包含一个可以对照 Google 根证书颁发机构（root CA）验证的认证证书链。认证扩展包含设备属性（操作系统版本、补丁级别、启动状态、设备 ID）。
 
-### 61.8.5  Attestation Certificate Chain Structure
+### 61.8.5 认证证书链结构（Attestation Certificate Chain Structure）
 
-The attestation certificate chain has a specific structure that remote
-servers verify:
+认证证书链具有特定的结构，远程服务器会验证该结构：
 
 ```mermaid
 graph TB
@@ -2776,29 +2579,29 @@ graph TB
     KEY --> EXT_APP
 ```
 
-The attestation extension (OID 1.3.6.1.4.1.11129.2.1.17) contains:
+认证扩展（OID 1.3.6.1.4.1.11129.2.1.17）包含：
 
-| Field | Description |
+| 字段 | 说明 |
 |-------|-------------|
-| `attestationVersion` | Attestation format version |
-| `attestationSecurityLevel` | TEE or StrongBox |
-| `keymasterVersion` | KeyMaster/KeyMint version |
-| `keymasterSecurityLevel` | Execution environment |
-| `attestationChallenge` | Server-provided challenge (nonce) |
-| `uniqueId` | Device-unique ID (if requested) |
-| `softwareEnforced` | Software-enforced key properties |
-| `teeEnforced` | Hardware-enforced key properties |
+| `attestationVersion` | 认证格式版本 |
+| `attestationSecurityLevel` | 可信执行环境（TEE）或 StrongBox |
+| `keymasterVersion` | KeyMaster/KeyMint 版本 |
+| `keymasterSecurityLevel` | 执行环境 |
+| `attestationChallenge` | 服务器提供的挑战（一次性随机数 nonce） |
+| `uniqueId` | 设备唯一标识（如果请求） |
+| `softwareEnforced` | 软件强制密钥属性 |
+| `teeEnforced` | 硬件强制密钥属性 |
 
-Within `teeEnforced`, the server can verify:
+在 `teeEnforced` 中，服务器可以验证：
 
-- `osVersion` -- exact Android version
-- `osPatchLevel` -- security patch level
-- `rootOfTrust` -- verified boot state, public key, device locked state
-- `attestationApplicationId` -- signing certificate of requesting app
+- `osVersion` —— 确切的 Android 版本
+- `osPatchLevel` —— 安全补丁级别
+- `rootOfTrust` —— 已验证的启动状态、公钥、设备锁定状态
+- `attestationApplicationId` —— 请求应用的签名证书
 
-### 61.8.6  Certificate Management
+### 61.8.6 证书管理（Certificate Management）
 
-The DPC can install CA certificates and client certificates:
+设备策略控制器（DPC）可以安装证书颁发机构（CA）证书和客户端证书：
 
 ```java
 // DevicePolicyManager.java (delegation)
@@ -2806,7 +2609,7 @@ public static final String DELEGATION_CERT_INSTALL = "delegation-cert-install";
 public static final String DELEGATION_CERT_SELECTION = "delegation-cert-selection";
 ```
 
-The `CertificateMonitor` tracks admin-installed certificates:
+`CertificateMonitor` 跟踪管理员安装的证书：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -2814,9 +2617,9 @@ The `CertificateMonitor` tracks admin-installed certificates:
 // Monitors CA certificates installed by the admin
 ```
 
-### 61.8.7  Password Compliance Checking
+### 61.8.7 密码合规性检查（Password Compliance Checking）
 
-The DPC can check if the current password meets requirements:
+设备策略控制器（DPC）可以检查当前密码是否符合要求：
 
 ```java
 // DevicePolicyManager.java
@@ -2828,7 +2631,7 @@ public static final String EXTRA_PASSWORD_COMPLEXITY =
     "android.app.extra.PASSWORD_COMPLEXITY";
 ```
 
-The compliance action:
+合规性操作：
 
 ```java
 // DevicePolicyManager.java
@@ -2836,10 +2639,9 @@ public static final String ACTION_CHECK_POLICY_COMPLIANCE
     = "android.app.action.CHECK_POLICY_COMPLIANCE";
 ```
 
-### 61.8.8  Compliance Acknowledgement
+### 61.8.8 合规性确认（Compliance Acknowledgement）
 
-Starting in Android 12, the system requires DPCs to acknowledge compliance
-status:
+从 Android 12 开始，系统要求设备策略控制器（DPC）确认合规状态：
 
 ```java
 // DeviceAdminReceiver.java
@@ -2847,10 +2649,9 @@ public static final String ACTION_COMPLIANCE_ACKNOWLEDGEMENT_REQUIRED
     = "android.app.action.COMPLIANCE_ACKNOWLEDGEMENT_REQUIRED";
 ```
 
-### 61.8.9  Security Patching Verification
+### 61.8.9 安全补丁验证（Security Patching Verification）
 
-The DPC can query the device's security patch level and enforce minimum
-levels.  The DPMS imports system update query permissions:
+设备策略控制器（DPC）可以查询设备的安全补丁级别并强制执行最低级别。设备策略管理器服务（DPMS）导入系统更新查询权限：
 
 ```java
 // DevicePolicyManagerService.java
@@ -2858,9 +2659,9 @@ import static android.Manifest.permission
     .MANAGE_DEVICE_POLICY_QUERY_SYSTEM_UPDATES;
 ```
 
-### 61.8.10  USB Data Signaling Control
+### 61.8.10 USB 数据信号控制（USB Data Signaling Control）
 
-For high-security environments, USB data can be disabled:
+对于高安全环境，可以禁用 USB 数据：
 
 ```java
 // DevicePolicyManagerService.java
@@ -2868,9 +2669,9 @@ import static android.Manifest.permission
     .MANAGE_DEVICE_POLICY_USB_DATA_SIGNALLING;
 ```
 
-### 61.8.11  Memory Tagging Extension (MTE)
+### 61.8.11 内存标记扩展（Memory Tagging Extension，MTE）
 
-On supported hardware, the DPC can enable MTE for enhanced memory safety:
+在支持的硬件上，设备策略控制器（DPC）可以启用 MTE 以增强内存安全性：
 
 ```java
 // DevicePolicyManagerService.java
@@ -2880,10 +2681,9 @@ import static android.Manifest.permission.MANAGE_DEVICE_POLICY_MTE;
 import static android.app.admin.DevicePolicyIdentifiers.MEMORY_TAGGING_POLICY;
 ```
 
-### 61.8.12  Content Protection
+### 61.8.12 内容保护（Content Protection）
 
-The DPC can control content protection through a tri-state policy.  The
-`DevicePolicyManager` constants are:
+设备策略控制器（DPC）可以通过三态策略控制内容保护。`DevicePolicyManager` 常量如下：
 
 ```java
 // frameworks/base/core/java/android/app/admin/DevicePolicyManager.java
@@ -2892,17 +2692,11 @@ public static final int CONTENT_PROTECTION_DISABLED = 1;
 public static final int CONTENT_PROTECTION_ENABLED = 2;
 ```
 
-`setContentProtectionPolicy`/`getContentProtectionPolicy` are routed through the
-policy engine under `DevicePolicyIdentifiers.CONTENT_PROTECTION_POLICY`
-(`"contentProtection"`), and the client API is gated by
-`MANAGE_DEVICE_POLICY_CONTENT_PROTECTION`.  The default state,
-`CONTENT_PROTECTION_NOT_CONTROLLED_BY_POLICY`, leaves the device's own content
-protection setting untouched, distinguishing "no opinion" from an explicit
-disable.
+`setContentProtectionPolicy`/`getContentProtectionPolicy` 通过策略引擎路由，策略标识符为 `DevicePolicyIdentifiers.CONTENT_PROTECTION_POLICY`（`"contentProtection"`），客户端 API 受 `MANAGE_DEVICE_POLICY_CONTENT_PROTECTION` 权限控制。默认状态 `CONTENT_PROTECTION_NOT_CONTROLLED_BY_POLICY` 保持设备自身的内容保护设置不变，将"无意见"与显式禁用区分开。
 
-### 61.8.13  Stolen Device State
+### 61.8.13 设备被盗状态（Stolen Device State）
 
-Android supports a device theft API:
+Android 支持设备防盗 API：
 
 ```java
 // DevicePolicyManager.java (flags)
@@ -2912,9 +2706,9 @@ import static android.app.admin.flags.Flags.FLAG_DEVICE_THEFT_API_ENABLED;
 import static android.Manifest.permission.QUERY_DEVICE_STOLEN_STATE;
 ```
 
-### 61.8.14  Device Policy State
+### 61.8.14 设备策略状态（Device Policy State）
 
-The DPC can query the complete device policy state:
+设备策略控制器（DPC）可以查询完整的设备策略状态：
 
 ```java
 // frameworks/base/core/java/android/app/admin/DevicePolicyState.java
@@ -2923,10 +2717,9 @@ public final class DevicePolicyState implements Parcelable {
 }
 ```
 
-### 61.8.15  Enterprise-Specific ID
+### 61.8.15 企业专用标识符（Enterprise-Specific ID）
 
-For privacy-preserving device identification, Android generates
-enterprise-specific IDs:
+为了保护隐私的设备标识，Android 生成企业专用标识符：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -2935,9 +2728,9 @@ enterprise-specific IDs:
 // hardware identifiers
 ```
 
-### 61.8.16  Remote Bugreport
+### 61.8.16 远程 Bug 报告（Remote Bugreport）
 
-The DPC can request a bug report from the device:
+设备策略控制器（DPC）可以请求从设备获取 Bug 报告：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -2948,9 +2741,9 @@ The DPC can request a bug report from the device:
 private static final String TAG_LAST_BUG_REPORT_REQUEST = "last-bug-report-request";
 ```
 
-### 61.8.17  Wi-Fi SSID Policy
+### 61.8.17 Wi-Fi 服务集标识（SSID）策略
 
-Admins can control which Wi-Fi networks the device can connect to:
+管理员可以控制设备可以连接哪些 Wi-Fi 网络：
 
 ```java
 // ActiveAdmin.java references WifiSsidPolicy
@@ -2961,12 +2754,11 @@ import static android.app.admin.WifiSsidPolicy.WIFI_SSID_POLICY_TYPE_ALLOWLIST;
 import static android.app.admin.WifiSsidPolicy.WIFI_SSID_POLICY_TYPE_DENYLIST;
 ```
 
-In allowlist mode, only specified SSIDs can be connected to.  In denylist
-mode, specified SSIDs are blocked.
+在允许列表模式下，只能连接指定的 SSID。在拒绝列表模式下，指定的 SSID 被阻止。
 
-### 61.8.18  Private DNS Policy
+### 61.8.18 私有域名系统（DNS）策略
 
-The admin can configure private DNS (DNS-over-TLS) settings:
+管理员可以配置私有 DNS（基于 TLS 的 DNS，DNS-over-TLS）设置：
 
 ```java
 // DevicePolicyManager.java
@@ -2979,21 +2771,20 @@ public static final int PRIVATE_DNS_SET_NO_ERROR = 0;
 public static final int PRIVATE_DNS_SET_ERROR_FAILURE_SETTING = 1;
 ```
 
-### 61.8.19  Preferential Network Service
+### 61.8.19 优先网络服务（Preferential Network Service）
 
-For enterprise scenarios requiring dedicated network paths:
+对于需要专用网络路径的企业场景：
 
 ```java
 // Referenced in ActiveAdmin
 import android.app.admin.PreferentialNetworkServiceConfig;
 ```
 
-This allows the admin to configure enterprise network preferences, ensuring
-work traffic uses specific network slices or enterprise APNs.
+这允许管理员配置企业网络偏好，确保工作流量使用特定的网络切片或企业接入点名称（APN）。
 
-### 61.8.20  APN Configuration (Telephony)
+### 61.8.20 APN 配置（Telephony）
 
-Device Owners can manage APN (Access Point Name) settings:
+设备所有者可以管理接入点名称（APN）设置：
 
 ```java
 // DevicePolicyManagerService.java
@@ -3003,9 +2794,9 @@ import static android.provider.Telephony.Carriers.ENFORCE_MANAGED_URI;
 import static android.provider.Telephony.Carriers.INVALID_APN_ID;
 ```
 
-### 61.8.21  Package Policy
+### 61.8.21 包策略（Package Policy）
 
-Admins can control which packages are allowed for specific purposes:
+管理员可以控制哪些包允许用于特定目的：
 
 ```java
 // Referenced in DevicePolicyManager
@@ -3014,32 +2805,29 @@ import android.app.admin.PackagePolicy;
 // capabilities (e.g., cross-profile intent handling)
 ```
 
-### 61.8.22  Ephemeral Users
+### 61.8.22 临时用户（Ephemeral Users）
 
-Device Owners can force ephemeral user creation, ensuring all user data
-is deleted when the user logs out:
+设备所有者可以强制创建临时用户，确保用户注销时所有用户数据被删除：
 
 ```java
 // ActiveAdmin.java
 private static final String TAG_FORCE_EPHEMERAL_USERS = "force_ephemeral_users";
 ```
 
-This is particularly useful for shared devices in education or retail
-environments.
+这在教育或零售环境中的共享设备上特别有用。
 
-### 61.8.23  Protected Packages
+### 61.8.23 受保护包（Protected Packages）
 
-The admin can protect specific packages from user interference:
+管理员可以保护特定包免受用户干扰：
 
 ```java
 // DevicePolicyData.java
 private static final String TAG_PROTECTED_PACKAGES = "protected-packages";
 ```
 
-### 61.8.24  Bypass Role Qualifications
+### 61.8.24 绕过角色资格（Bypass Role Qualifications）
 
-In some enterprise scenarios, the admin needs to grant roles to packages
-that do not meet the normal qualification criteria:
+在某些企业场景中，管理员需要将角色授予不符合正常资格标准的包：
 
 ```java
 // DevicePolicyData.java
@@ -3047,22 +2835,20 @@ private static final String TAG_BYPASS_ROLE_QUALIFICATIONS =
     "bypass-role-qualifications";
 ```
 
-### 61.8.25  Secondary Lock Screen
+### 61.8.25 二次锁屏（Secondary Lock Screen）
 
-The admin can enable a secondary lock screen:
+管理员可以启用二次锁屏：
 
 ```java
 // DevicePolicyData.java
 private static final String TAG_SECONDARY_LOCK_SCREEN = "secondary-lock-screen";
 ```
 
-This allows the DPC to implement an additional lock screen (e.g., for
-compliance verification) that appears before or after the standard lock
-screen.
+这允许设备策略控制器（DPC）实现一个额外的锁屏（例如用于合规性验证），该锁屏出现在标准锁屏之前或之后。
 
-### 61.8.26  App Exemptions
+### 61.8.26 应用豁免（App Exemptions）
 
-Admins can exempt specific apps from various system restrictions:
+管理员可以豁免特定应用免受各种系统限制：
 
 ```java
 // DevicePolicyManager.java
@@ -3073,11 +2859,9 @@ public static final int EXEMPT_FROM_POWER_RESTRICTIONS = ...;
 public static final int EXEMPT_FROM_SUSPENSION = ...;
 ```
 
-These exemptions ensure that critical enterprise apps (like VPN clients
-or management agents) continue to function even under battery optimization
-or suspension policies.
+这些豁免确保关键的企业应用（如 VPN 客户端或管理代理）即使在电量优化或挂起策略下也能继续运行。
 
-### 61.8.27  Complete Compliance Architecture
+### 61.8.27 完整合规性架构（Complete Compliance Architecture）
 
 ```mermaid
 graph TB
@@ -3121,17 +2905,11 @@ graph TB
     ATTEST --> |"Attestation result"| SRV_ATTEST
 ```
 
-### 61.8.28  Advanced Protection Mode as a System Admin
+### 61.8.28 作为系统管理员的高级保护模式（Advanced Protection Mode as a System Admin）
 
-Android 16 introduced, and Android 17 expands, **Advanced Protection Mode
-(AAPM)** -- a single user-facing toggle (Settings) that turns on a hardened
-profile of security features at once.  Architecturally the interesting part is
-*how* it enforces those features: AAPM is **not** part of DPMS and is **not** a
-DPC.  It is a standalone system service that drives a handful of existing device
-policies as a *system admin* through the same policy engine described in section
-61.2.
+Android 16 引入了，Android 17 扩展了**高级保护模式（Advanced Protection Mode，AAPM）** —— 一个面向用户的单一开关（设置），可以同时开启一组强化的安全功能。从架构上看，有趣的部分是它*如何*执行这些功能：AAPM **不是**设备策略管理器服务（DPMS）的一部分，也**不是**设备策略控制器（DPC）。它是一个独立的系统服务，通过第 61.2 节描述的策略引擎，以*系统管理员*的身份驱动一些现有的设备策略。
 
-The service and its client API live outside the devicepolicy package:
+该服务及其客户端 API 位于 devicepolicy 包之外：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/security/advancedprotection/
@@ -3142,9 +2920,7 @@ public static final String ADVANCED_PROTECTION_SYSTEM_ENTITY =
         "android.security.advancedprotection";
 ```
 
-Each hardened capability is a "feature hook" under
-`services/core/java/com/android/server/security/advancedprotection/features/`,
-keyed by a stable feature id from `AdvancedProtectionManager`:
+每个强化能力都是一个位于 `services/core/java/com/android/server/security/advancedprotection/features/` 下的“功能钩子”（feature hook），由 `AdvancedProtectionManager` 中的稳定功能标识符（feature id）键控：
 
 ```java
 // AdvancedProtectionManager.java
@@ -3157,9 +2933,7 @@ public static final int FEATURE_ID_DISALLOW_INSECURE_WIFI_AUTOJOIN = 5;
 public static final int FEATURE_ID_RESTRICT_NON_TOOL_A11Y_SERVICES = 6;
 ```
 
-The bridge into device policy is what ties this chapter together.
-`MemoryTaggingExtensionHook`, for example, calls the *system* overload of
-`setMtePolicy` rather than the public `ComponentName` one:
+连接到设备策略的桥梁将本章联系在一起。例如，`MemoryTaggingExtensionHook` 调用的是 `setMtePolicy` 的*系统*重载，而不是公共的 `ComponentName` 重载：
 
 ```java
 // services/core/java/com/android/server/security/advancedprotection/features/
@@ -3167,21 +2941,9 @@ The bridge into device policy is what ties this chapter together.
 mDevicePolicyManager.setMtePolicy(ADVANCED_PROTECTION_SYSTEM_ENTITY, mtePolicy);
 ```
 
-That overload (`DevicePolicyManager.setMtePolicy(String systemEntity, int
-policy)`) calls `IDevicePolicyManager.setMtePolicyBySystem(systemEntity,
-policy)`, and DPMS records the value against a
-`createSystemEnforcingAdmin(ADVANCED_PROTECTION_SYSTEM_ENTITY)` identity -- the
-`system:` authority from section 61.2.10.  Because AAPM's MTE preference enters
-the engine as just another admin's value, it coexists with any DPC's MTE policy
-under the normal resolution rules instead of fighting it.
+该重载（`DevicePolicyManager.setMtePolicy(String systemEntity, int policy)`）调用 `IDevicePolicyManager.setMtePolicyBySystem(systemEntity, policy)`，设备策略管理器服务（DPMS）将该值记录在针对 `createSystemEnforcingAdmin(ADVANCED_PROTECTION_SYSTEM_ENTITY)` 身份（即第 61.2.10 节的 `system:` 权限）下。因为 AAPM 的 MTE 偏好以另一个管理员的值的形式进入引擎，所以它能够与任何设备策略控制器（DPC）的 MTE 策略共存，遵循正常的解析规则，而不是与之冲突。
 
-Four concrete hooks (each `extends AdvancedProtectionHook`) ship in the 17 tree:
-`MemoryTaggingExtensionHook`, `DisallowInstallUnknownSourcesAdvancedProtectionHook`,
-`DisallowCellular2GAdvancedProtectionHook`, and `UsbDataAdvancedProtectionHook`.
-Three of them route through DPMS as the `system:` admin, but by two different DPM
-calls.  MTE uses `setMtePolicy(ADVANCED_PROTECTION_SYSTEM_ENTITY, ...)` as shown
-above; the install-unknown-sources and 2G hooks instead pin a *global* user
-restriction from the system entity, e.g.
+四个具体的钩子（每个都 `extends AdvancedProtectionHook`）在 Android 17 树中提供：`MemoryTaggingExtensionHook`、`DisallowInstallUnknownSourcesAdvancedProtectionHook`、`DisallowCellular2GAdvancedProtectionHook` 和 `UsbDataAdvancedProtectionHook`。其中三个通过设备策略管理器服务（DPMS）以 `system:` 管理员身份路由，但通过两个不同的设备策略管理器（DPM）调用。MTE 使用如上所示的 `setMtePolicy(ADVANCED_PROTECTION_SYSTEM_ENTITY, ...)`；而禁止安装未知来源和 2G 钩子则将系统实体的*全局*用户限制（user restriction）固定下来，例如：
 
 ```java
 // DisallowInstallUnknownSourcesAdvancedProtectionHook.java
@@ -3190,15 +2952,7 @@ mDevicePolicyManager.addUserRestrictionGlobally(ADVANCED_PROTECTION_SYSTEM_ENTIT
 // DisallowCellular2GAdvancedProtectionHook.java -> ...DISALLOW_CELLULAR_2G
 ```
 
-`addUserRestrictionGlobally(systemEntity, ...)` still lands in DPMS (it records
-the restriction against the same system `EnforcingAdmin`), so the user-restriction
-sits in the policy engine alongside any DPC's value rather than being written
-straight into `UserManager`.  The USB hook is the odd one out: it does **not** set
-a user restriction at all.  On enable it toggles USB *data signaling* via
-`setUsbDataSignalIfPossible(...)`, gated on the keyguard state (it disables the
-data line only while the device is locked and re-enables it on unlock, by way of
-`IUsbManagerInternal.enableUsbDataSignal`).  There is no `DISALLOW_USB`
-`UserManager` constant; `FEATURE_ID_DISALLOW_USB` is only the hook's feature id.
+`addUserRestrictionGlobally(systemEntity, ...)` 仍然落在设备策略管理器服务（DPMS）中（它针对同一个系统 `EnforcingAdmin` 记录该限制），因此该用户限制与任何设备策略控制器（DPC）的值一起放置在策略引擎中，而不是直接写入 `UserManager`。USB 钩子则是一个特例：它**不**设置用户限制。启用时，它通过 `setUsbDataSignalIfPossible(...)` 切换 USB *数据信号*，受锁屏状态门控（仅在设备锁定时禁用数据线，并在解锁时重新启用，通过 `IUsbManagerInternal.enableUsbDataSignal` 实现）。不存在 `DISALLOW_USB` 的 `UserManager` 常量；`FEATURE_ID_DISALLOW_USB` 仅仅是该钩子的功能标识符。
 
 ```mermaid
 graph LR
@@ -3223,17 +2977,11 @@ graph LR
     DPMS --> ENGINE["DevicePolicyEngine<br/>(MostRestrictive resolve)"]
 ```
 
-A subtle but important rule: a DPC cannot silently undo AAPM.  Because the user
-opted into Advanced Protection, several of these features are resolved with the
-restrictive value pinned by the system admin, so an enterprise admin's "allow"
-cannot relax a protection the user explicitly enabled.
+一个微妙但重要的规则：设备策略控制器（DPC）不能悄悄地撤销 AAPM。因为用户选择了高级保护，这些功能中的几个将使用系统管理员固定的限制值进行解析，因此企业管理员的“允许”无法放松用户明确启用的保护。
 
-### 61.8.29  Multi-User Managed Device Provisioning
+### 61.8.29 多用户受管设备预配置（Multi-User Managed Device Provisioning）
 
-Headless system user mode (section 61.1.10) needs a provisioning flow that does
-not assume the Device Owner runs as the human-facing user.  Android 17 lands the
-**multi-user managed device** provisioning path for exactly this case.  The new
-client surface in `DevicePolicyManager` is:
+无头系统用户模式（第 61.1.10 节）需要一个不假定设备所有者（Device Owner）以面向用户身份运行的预配置流程。Android 17 针对这种情况实现了**多用户受管设备**预配置路径。`DevicePolicyManager` 中新的客户端接口如下：
 
 ```java
 // frameworks/base/core/java/android/app/admin/DevicePolicyManager.java
@@ -3249,25 +2997,13 @@ public static final int RESULT_MULTIUSER_MANAGED_DEVICE_PROVISIONED = 124;
 public void startMultiuserManagedDeviceProvisioning();
 ```
 
-The parameter objects backing the flow are the `Multiuser*ProvisioningParams`
-family in `frameworks/base/core/java/android/app/admin/`
-(`MultiuserManagedDeviceProvisioningParams.java`,
-`MultiuserManagedUserProvisioningParams.java`, and their `*Transport.aidl`
-parcelable forms), and completion is reported through
-`MultiuserDeviceProvisioningCompletion.java`.  The older
-`MultiUserDeviceProvisioningParams` is being deprecated in favor of these.
+支持该流程的参数对象是 `frameworks/base/core/java/android/app/admin/` 中的 `Multiuser*ProvisioningParams` 系列（`MultiuserManagedDeviceProvisioningParams.java`、`MultiuserManagedUserProvisioningParams.java` 及其 `*Transport.aidl` 可序列化形式），完成状态通过 `MultiuserDeviceProvisioningCompletion.java` 报告。旧的 `MultiUserDeviceProvisioningParams` 正在被弃用，转而使用这些新参数。
 
-Conceptually this separates "provision the device" from "provision a managed
-user on that device": the Device Owner is established against the headless
-system user, and managed users are then provisioned with their own owner state.
-This is the provisioning counterpart to `HEADLESS_DEVICE_OWNER_MODE_SINGLE_USER`
-and `HEADLESS_DEVICE_OWNER_MODE_AFFILIATED` from `DeviceAdminInfo`.
+从概念上讲，这将“预配置设备”与“在该设备上预配置受管用户”分离开来：设备所有者（Device Owner）针对无头系统用户建立，然后受管用户使用其自己的所有者状态进行预配置。这是对 `DeviceAdminInfo` 中 `HEADLESS_DEVICE_OWNER_MODE_SINGLE_USER` 和 `HEADLESS_DEVICE_OWNER_MODE_AFFILIATED` 的预配置对应部分。
 
-### 61.8.30  Policy Schema Versioning and Migration
+### 61.8.30 策略模式版本控制与迁移（Policy Schema Versioning and Migration）
 
-Because the policy engine persists resolved state to disk (section 61.2.13), the
-on-disk schema is versioned so that an OTA can migrate older XML forward.  DPMS
-pins the current schema version:
+由于策略引擎将已解析的状态持久化到磁盘（第 61.2.13 节），磁盘上的模式是有版本号的，以便 OTA（空中升级）能够将旧的 XML 向前迁移。设备策略管理器服务（DPMS）固定了当前模式版本：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -3277,23 +3013,11 @@ static final int DPMS_VERSION = 6;
 upgrader.upgradePolicy(DPMS_VERSION);
 ```
 
-`PolicyVersionUpgrader.upgradePolicy(int)` walks a chain of `if (currentVersion
-== N)` steps from the persisted version up to `DPMS_VERSION`, rewriting policies
-and bumping the stored version at each step (for example, the version 5 -> 6 step
-flips the default of a boolean policy, so loading a version-5 file initializes
-the field to the old default before re-persisting at version 6).  A separate
-`PolicyMigrator.migrateV1PoliciesToDevicePolicyEngineLocked()` handles the
-one-time migration of pre-engine (Android 13 and earlier) policies -- permitted
-input methods, account-management-disabled, and similar -- into the
-`DevicePolicyEngine` representation.  Both run inside the DPMS lock during boot,
-which is why a first boot after a major upgrade does a small amount of policy
-bookkeeping before management APIs become fully live.
+`PolicyVersionUpgrader.upgradePolicy(int)` 从持久化版本到 `DPMS_VERSION` 遍历一系列 `if (currentVersion == N)` 步骤，重写策略并在每一步递增存储的版本（例如，版本 5 到 6 的步骤翻转了一个布尔策略的默认值，因此加载版本 5 文件时会先以旧默认值初始化该字段，然后再以版本 6 重新持久化）。一个单独的 `PolicyMigrator.migrateV1PoliciesToDevicePolicyEngineLocked()` 处理从引擎前（Android 13 及更早）策略——允许的输入法、已禁用的账户管理等——到 `DevicePolicyEngine` 表示的一次性迁移。两者都在启动期间在设备策略管理器服务（DPMS）锁内运行，这就是为什么在重大升级后的首次启动会在管理 API 完全可用之前执行少量策略簿记工作的原因。
 
-### 61.8.31  Enterprise RCS Archival
+### 61.8.31 企业 RCS 归档（Enterprise RCS Archival）
 
-A smaller Android 17 addition is enterprise control over which app receives
-archived RCS messages.  `RcsArchivalAppTracker` tracks the single granted
-archival package per user:
+Android 17 的一个较小补充是企业控制哪个应用接收归档的富通信服务（RCS）消息。`RcsArchivalAppTracker` 跟踪每个用户唯一获得授权的归档包：
 
 ```java
 // frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
@@ -3303,20 +3027,14 @@ archival package per user:
 // Mapping: userId -> currently granted archival package name
 ```
 
-It exists so that, on a managed device, the messaging-archival capability can be
-delegated to a designated app (for compliance retention) and revoked cleanly
-when that app changes, rather than being a free-for-all grant.
+它的存在是为了使在受管设备上，消息归档能力可以委托给一个指定的应用（用于合规性保留），并在该应用更改时干净地撤销，而不是自由授予。
+## 61.9 试试看
 
----
+本节提供动手练习，帮助您使用 AOSP 源码和 Android 开发工具探索设备策略框架（Device Policy framework）。
 
-## 61.9  Try It
+### 61.9.1 练习 1：检查 DPMS 源码
 
-This section provides hands-on exercises to explore the Device Policy
-framework using the AOSP source code and Android development tools.
-
-### 61.9.1  Exercise 1: Inspect the DPMS Source
-
-Examine the scale of the Device Policy Manager Service:
+检查设备策略管理器服务（Device Policy Manager Service）的规模：
 
 ```bash
 # Count lines in the main service file
@@ -3336,7 +3054,7 @@ grep "MANAGE_DEVICE_POLICY_" \
     | wc -l
 ```
 
-### 61.9.2  Exercise 2: Explore the DPM Client API
+### 61.9.2 练习 2：探索 DPM 客户端 API
 
 ```bash
 # Count public API methods in DevicePolicyManager
@@ -3357,11 +3075,11 @@ grep "ACTION_PROVISION" \
     frameworks/base/core/java/android/app/admin/DevicePolicyManager.java
 ```
 
-### 61.9.3  Exercise 3: Build a Minimal Device Admin
+### 61.9.3 练习 3：构建最小化设备管理应用
 
-Create a minimal device admin app to understand the admin component lifecycle.
+创建一个最小化设备管理应用，以理解管理组件生命周期。
 
-**Step 1: Create the admin receiver**
+**步骤 1：创建管理接收器**
 
 ```java
 // MyDeviceAdminReceiver.java
@@ -3406,7 +3124,7 @@ public class MyDeviceAdminReceiver extends DeviceAdminReceiver {
 }
 ```
 
-**Step 2: Create the admin policies XML**
+**步骤 2：创建管理策略 XML**
 
 ```xml
 <!-- res/xml/device_admin.xml -->
@@ -3421,7 +3139,7 @@ public class MyDeviceAdminReceiver extends DeviceAdminReceiver {
 </device-admin>
 ```
 
-**Step 3: Declare in manifest**
+**步骤 3：在清单文件中声明**
 
 ```xml
 <receiver
@@ -3437,7 +3155,7 @@ public class MyDeviceAdminReceiver extends DeviceAdminReceiver {
 </receiver>
 ```
 
-**Step 4: Create a management activity**
+**步骤 4：创建管理活动**
 
 ```java
 // AdminActivity.java
@@ -3483,9 +3201,9 @@ public class AdminActivity extends Activity {
 }
 ```
 
-### 61.9.4  Exercise 4: Set Up a Test Device Owner
+### 61.9.4 练习 4：设置测试设备所有者
 
-Use ADB to explore device owner functionality on an emulator:
+使用 ADB 在模拟器上探索设备所有者功能：
 
 ```bash
 # Start a fresh emulator (factory reset state)
@@ -3505,7 +3223,7 @@ adb shell cat /data/system/device_owner_2.xml
 adb shell cat /data/system/users/0/device_policies.xml
 ```
 
-### 61.9.5  Exercise 5: Create and Inspect a Work Profile
+### 61.9.5 练习 5：创建并检查工作资料
 
 ```bash
 # On an emulator with the DPC test app installed:
@@ -3532,7 +3250,7 @@ adb shell am broadcast -a android.intent.action.MANAGED_PROFILE_UNAVAILABLE \
     --user 0
 ```
 
-### 61.9.6  Exercise 6: Explore Managed Configurations
+### 61.9.6 练习 6：探索受管理配置
 
 ```bash
 # Set app restrictions for a package in the work profile
@@ -3548,9 +3266,9 @@ adb shell dumpsys device_policy | grep -A 20 "Active Admins"
 adb shell dumpsys device_policy | grep -A 10 "application-restrictions"
 ```
 
-### 61.9.7  Exercise 7: Examine Policy Engine Resolution
+### 61.9.7 练习 7：检查策略引擎解析
 
-Study how the policy engine resolves conflicting policies:
+研究策略引擎如何解析冲突策略：
 
 ```bash
 # Find all resolution mechanisms in the source
@@ -3568,7 +3286,7 @@ grep "static.*CompletableFuture" \
     | head -20
 ```
 
-### 61.9.8  Exercise 8: Security and Network Logging
+### 61.9.8 练习 8：安全与网络日志
 
 ```bash
 # Enable security logging (requires device owner)
@@ -3589,10 +3307,9 @@ wc -l frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy
 wc -l frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/NetworkLogger.java
 ```
 
-### 61.9.9  Exercise 9: Trace a Policy Call Through the Stack
+### 61.9.9 练习 9：追踪策略调用栈
 
-Follow the `setCameraDisabled()` call from the client API through to
-enforcement:
+追踪 `setCameraDisabled()` 从客户端 API 到实施的调用过程：
 
 ```bash
 # 1. Find the client-side method
@@ -3620,11 +3337,11 @@ grep -rn "DevicePolicyCache\|isCameraDisabled\|CAMERA_DISABLED" \
     frameworks/base/services/core/ --include="*.java" | head -10
 ```
 
-### 61.9.10  Exercise 10: Build a Complete DPC with Managed Config
+### 61.9.10 练习 10：构建具备受管理配置的完整 DPC
 
-Create a DPC that demonstrates managed configurations:
+创建一个演示受管理配置的 DPC：
 
-**Step 1: Create the managed app's restriction schema**
+**步骤 1：创建受管理应用的限制模式**
 
 ```xml
 <!-- managed-app/res/xml/app_restrictions.xml -->
@@ -3656,7 +3373,7 @@ Create a DPC that demonstrates managed configurations:
 </restrictions>
 ```
 
-**Step 2: Create the DPC that pushes config**
+**步骤 2：创建推送配置的 DPC**
 
 ```java
 // DPC: pushing restrictions to a managed app
@@ -3675,7 +3392,7 @@ public void configureApp(ComponentName admin) {
 }
 ```
 
-**Step 3: Managed app reads restrictions**
+**步骤 3：受管理应用读取限制**
 
 ```java
 // Managed app: reading restrictions
@@ -3706,9 +3423,9 @@ private void registerForChanges() {
 }
 ```
 
-### 61.9.11  Exercise 11: Explore the Ownership Transfer API
+### 61.9.11 练习 11：探索所有权转移 API
 
-Device and profile ownership can be transferred between DPC apps:
+设备和资料所有权可以在 DPC 应用之间转移：
 
 ```java
 // DevicePolicyManager API
@@ -3727,7 +3444,7 @@ cat frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/T
     | head -30
 ```
 
-The `TransferOwnershipMetadataManager` tracks admin types during transfer:
+`TransferOwnershipMetadataManager` 在转移过程中追踪管理类型：
 
 ```java
 // TransferOwnershipMetadataManager.java
@@ -3735,9 +3452,9 @@ static final String ADMIN_TYPE_DEVICE_OWNER = "device-owner";
 static final String ADMIN_TYPE_PROFILE_OWNER = "profile-owner";
 ```
 
-### 61.9.12  Exercise 12: ADB Device Policy Commands
+### 61.9.12 练习 12：ADB 设备策略命令
 
-The DPMS provides a shell command interface:
+DPMS 提供 shell 命令接口：
 
 ```bash
 # List all available dpm commands
@@ -3761,16 +3478,16 @@ adb shell dumpsys device_policy
 # - Security/Network logging status
 ```
 
-The shell command handler is implemented in:
+shell 命令处理程序实现于：
 
 ```
 frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/
     DevicePolicyManagerServiceShellCommand.java
 ```
 
-### 61.9.13  Exercise 13: Cross-Profile Communication
+### 61.9.13 练习 13：跨资料通信
 
-Test cross-profile intent resolution:
+测试跨资料 Intent 解析：
 
 ```bash
 # Verify the work profile exists
@@ -3788,7 +3505,7 @@ adb shell am start -a android.intent.action.VIEW \
 adb shell dumpsys activity activities | grep -B 2 -A 5 "example.com"
 ```
 
-Programmatically configure cross-profile intent filters:
+通过编程方式配置跨资料 Intent 过滤器：
 
 ```java
 // In the DPC, add a cross-profile filter for web browsing
@@ -3810,7 +3527,7 @@ dpm.addCrossProfileIntentFilter(admin, filter,
     DevicePolicyManager.FLAG_MANAGED_CAN_ACCESS_PARENT);
 ```
 
-### 61.9.14  Exercise 14: Implement Password Complexity Enforcement
+### 61.9.14 练习 14：实现密码复杂度强制
 
 ```java
 // DPC: enforcing password complexity
@@ -3842,7 +3559,7 @@ public void enforcePasswordPolicy(ComponentName admin) {
 }
 ```
 
-### 61.9.15  Exercise 15: Device Attestation Verification
+### 61.9.15 练习 15：设备证明验证
 
 ```java
 // DPC: generate an attested key pair
@@ -3882,10 +3599,9 @@ private byte[] generateServerChallenge() {
 }
 ```
 
-### 61.9.16  Exercise 16: Work Profile with Managed Config End-to-End
+### 61.9.16 练习 16：具备受管理配置的工作资料端到端流程
 
-This exercise combines profile creation, app installation, and managed
-configuration in a complete flow:
+本练习将资料创建、应用安装和受管理配置整合到一个完整流程中：
 
 ```java
 // Step 1: Create work profile
@@ -3937,70 +3653,43 @@ private void configureWorkProfile(UserHandle workProfile) {
 }
 ```
 
-### 61.9.17  Key Source Files Reference
+### 61.9.17 关键源文件参考
 
-For further exploration, here are the critical source files:
+为便于进一步探索，以下是关键源文件：
 
-| File | Purpose |
-|------|---------|
-| `frameworks/base/core/java/android/app/admin/DevicePolicyManager.java` | Client API (18,700+ lines) |
-| `frameworks/base/core/java/android/app/admin/DeviceAdminReceiver.java` | Admin callback interface |
-| `frameworks/base/core/java/android/app/admin/DeviceAdminInfo.java` | Admin metadata parsing |
-| `frameworks/base/core/java/android/app/admin/IDevicePolicyManager.aidl` | Binder interface |
-| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyManagerService.java` | Service implementation (25,000+ lines) |
-| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyEngine.java` | Multi-admin policy resolution |
-| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/PolicyDefinition.java` | Policy definitions and resolution mechanisms |
-| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/ActiveAdmin.java` | Per-admin policy state |
-| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/Owners.java` | DO/PO tracking |
-| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyData.java` | Per-user policy data |
-| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/EnforcingAdmin.java` | Admin identity in policy engine |
-| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/SecurityLogMonitor.java` | Security event logging |
-| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/NetworkLogger.java` | Network event logging |
-| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/CertificateMonitor.java` | CA cert monitoring |
-| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/PersonalAppsSuspensionHelper.java` | COPE personal app suspension |
-| `frameworks/base/core/java/android/app/admin/ManagedProfileProvisioningParams.java` | Work profile provisioning params |
-| `frameworks/base/core/java/android/app/admin/FullyManagedDeviceProvisioningParams.java` | Full management provisioning params |
-| `frameworks/base/core/java/android/content/pm/CrossProfileApps.java` | Cross-profile interaction API |
-| `frameworks/base/core/java/android/app/admin/FactoryResetProtectionPolicy.java` | FRP configuration |
+| 文件 | 用途 |
+|------|------|
+| `frameworks/base/core/java/android/app/admin/DevicePolicyManager.java` | 客户端 API（18,700+ 行） |
+| `frameworks/base/core/java/android/app/admin/DeviceAdminReceiver.java` | 管理回调接口 |
+| `frameworks/base/core/java/android/app/admin/DeviceAdminInfo.java` | 管理元数据解析 |
+| `frameworks/base/core/java/android/app/admin/IDevicePolicyManager.aidl` | Binder 接口 |
+| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyManagerService.java` | 服务实现（25,000+ 行） |
+| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyEngine.java` | 多管理员策略解析 |
+| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/PolicyDefinition.java` | 策略定义与解析机制 |
+| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/ActiveAdmin.java` | 每个管理员的策略状态 |
+| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/Owners.java` | DO/PO 追踪 |
+| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/DevicePolicyData.java` | 每个用户的策略数据 |
+| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/EnforcingAdmin.java` | 策略引擎中的管理员身份 |
+| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/SecurityLogMonitor.java` | 安全事件日志 |
+| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/NetworkLogger.java` | 网络事件日志 |
+| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/CertificateMonitor.java` | CA 证书监控 |
+| `frameworks/base/services/devicepolicy/java/com/android/server/devicepolicy/PersonalAppsSuspensionHelper.java` | COPE 个人应用暂停 |
+| `frameworks/base/core/java/android/app/admin/ManagedProfileProvisioningParams.java` | 工作资料预配参数 |
+| `frameworks/base/core/java/android/app/admin/FullyManagedDeviceProvisioningParams.java` | 完全管理设备预配参数 |
+| `frameworks/base/core/java/android/content/pm/CrossProfileApps.java` | 跨资料交互 API |
+| `frameworks/base/core/java/android/app/admin/FactoryResetProtectionPolicy.java` | FRP 配置 |
+## 总结
 
----
+Android Enterprise 框架是 AOSP 中最复杂的子系统之一，仅核心服务与客户端 API 就横跨超过 40,000 行代码。以下是关键架构洞察：
 
-## Summary
+1. **管理模式**（「完全托管（Fully Managed）」、「工作资料/BYOD（Work Profile/BYOD）」、「企业自有设备（COPE）」）提供了从完全 IT 控制到最大用户隐私的广泛选择。管理模式在预配时确定，从根本上决定了哪些策略可以实施。
 
-The Android Enterprise framework is one of the most complex subsystems in AOSP,
-spanning over 40,000 lines of code just in the core service and client API.
-Here are the key architectural insights:
+2. **DevicePolicyManagerService** 是核心策略代理。它约有 24,000 行代码，是 AOSP 中规模最大的系统服务之一。该服务验证调用者权限，委派给策略引擎进行决策，将带版本号的状态持久化至 XML（在 Android 17 中 `DPMS_VERSION = 6`），并通知各子系统策略变更。
 
-1. **Management modes** (Fully Managed, Work Profile/BYOD, COPE) offer a
-   spectrum from complete IT control to maximum user privacy.  The mode is
-   determined at provisioning time and fundamentally shapes what policies can
-   be enforced.
+3. **DevicePolicyEngine**（于 Android 14 引入）带来了正式的多管理员策略决议。Android 17 提供了七种决议策略——`MostRestrictive`、`TopPriority`、`MostRecent`、`LeastRecent`、`PackageSetUnion`、`ListUnion` 和 `FlagUnion`——以及四类管理员权限类型（`enterprise`、`device_admin`、`role:` 和新引入的 `system:`）。这使得 DPC 管理员、基于角色的管理员、旧版设备管理员以及可信系统服务（如高级保护模式）能够在同一策略上共存。
 
-2. **DevicePolicyManagerService** is the central policy broker.  At roughly
-   24,000 lines, it is one of AOSP's largest system services.  It validates
-   caller permissions, delegates to the policy engine for resolution, persists
-   versioned state to XML (`DPMS_VERSION = 6` in Android 17), and notifies
-   subsystems of policy changes.
+4. **工作资料**利用了 Android 的多用户基础设施，为工作数据创建一个加密隔离的容器。通过意图过滤器、提供方访问策略以及 `CrossProfileApps` API，跨资料通信受到严格管控。
 
-3. **The DevicePolicyEngine** (introduced in Android 14) brings formal
-   multi-admin policy resolution.  Android 17 ships seven resolution strategies
-   -- `MostRestrictive`, `TopPriority`, `MostRecent`, `LeastRecent`,
-   `PackageSetUnion`, `ListUnion`, and `FlagUnion` -- and four admin authority
-   kinds (`enterprise`, `device_admin`, `role:`, and the newer `system:`).  This
-   lets DPC admins, role-based admins, legacy device admins, and trusted system
-   services such as Advanced Protection Mode coexist on the same policies.
+5. **安全基础设施**包括安全日志记录（通过 logd 的事件）、网络日志记录（通过 netd 的 DNS 和 TCP 事件）、硬件支持的设备认证、证书管理以及合规性检查——所有这些旨在为企业提供关于设备状态的可验证保证。
 
-4. **Work profiles** leverage Android's multi-user infrastructure to create
-   a cryptographically separate container for work data.  Cross-profile
-   communication is tightly controlled through intent filters, provider
-   access policies, and the `CrossProfileApps` API.
-
-5. **Security infrastructure** includes security logging (events from logd),
-   network logging (DNS and TCP events via netd), hardware-backed device
-   attestation, certificate management, and compliance checking -- all
-   designed to give enterprises verifiable assurance about device state.
-
-6. **The permission model** has evolved from requiring a specific admin
-   `ComponentName` to fine-grained `MANAGE_DEVICE_POLICY_*` permissions,
-   enabling non-DPC apps to participate in device management through roles
-   and delegation.
+6. **权限模型**已从要求特定的管理员 `ComponentName` 演变为细粒度的 `MANAGE_DEVICE_POLICY_*` 权限，使非 DPC 应用能够通过角色和委托参与设备管理。

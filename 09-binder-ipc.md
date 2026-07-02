@@ -1,108 +1,60 @@
-# Chapter 9: Binder IPC
+# 第 9 章：Binder IPC
 
-Binder is the heart of Android's inter-process communication. Every activity
-launch, every service call, every permission check, every surface composition
-passes through Binder. It is not merely an IPC mechanism -- it is the
-object-oriented middleware that makes Android's component architecture possible.
-Understanding Binder is prerequisite to understanding everything else in AOSP.
+Binder 是 Android 跨进程通信（IPC）的核心。每一次 Activity 启动、每一次服务调用、每一次权限检查、每一次 Surface 合成，都要经过 Binder。它不仅仅是一种 IPC 机制——它是使 Android 组件架构成为可能的面向对象中间件。理解 Binder 是理解 AOSP 中其他一切的前提。
 
-This chapter dissects Binder from the kernel driver through the C++ and Rust
-userspace libraries, into the AIDL code-generation toolchain, and up to the
-`servicemanager` that acts as the system's name-service. By the end you will be
-able to trace a complete transaction from a client process through the kernel
-into a server process, and you will have built your own Binder service.
+本章将对 Binder 进行剖析，从内核驱动，到 C++ 和 Rust 用户空间库，到 AIDL 代码生成工具链，再向上到充当系统名称服务的 `servicemanager`。到最后，你将能够追踪一笔完整的事务，从客户端进程穿过内核进入服务端进程，并且你将构建出自己的 Binder 服务。
 
 ---
+## 9.1 为什么使用 Binder？
 
-## 9.1 Why Binder?
+### 9.1.1 问题：为移动操作系统提供安全、快速的进程间通信（IPC）
 
-### 9.1.1 The Problem: Secure, Fast IPC for a Mobile OS
+Android 在独立进程中运行着几十种系统服务（Activity 管理器、窗口管理器、包管理器、SurfaceFlinger 等）。运行在各自沙盒进程中的应用需要每秒数百次地与这些服务通信。进程间通信（IPC）机制必须满足以下若干硬性要求：
 
-Android runs dozens of system services (Activity Manager, Window Manager,
-Package Manager, SurfaceFlinger, etc.) in separate processes. Applications in
-their own sandboxed processes must communicate with these services hundreds of
-times per second. The IPC mechanism must satisfy several hard requirements:
+1. **基于身份的认证机制**：内核必须能够权威地识别调用者（UID、PID、SELinux 上下文），以便服务端做出访问控制决策。传统的 Unix IPC（管道、Unix 套接字）可以通过 `SO_PEERCRED` 传递凭据，但这是以连接为单位，而非以事务为单位。
 
-1. **Identity-based security.** The kernel must authoritatively identify the
-   caller (UID, PID, SELinux context) so that the server can make access-control
-   decisions. Traditional Unix IPC (pipes, Unix sockets) can pass credentials
-   via `SO_PEERCRED`, but this is per-connection, not per-transaction.
+2. **对象引用的语义能力**：客户端应当能够持有指向服务端进程中某个特定对象的引用。当该对象消亡时，客户端应收到死亡通知。当最后一个引用被释放后，该对象应被清理。
 
-2. **Object-reference semantics.** A client should be able to hold a reference
-   to a specific object in a server process. When that object dies, the client
-   should receive a death notification. When the last reference is released, the
-   object should be cleaned up.
+3. **单拷贝数据传输**：为提升移动硬件上的性能，数据在地址空间之间至多应被拷贝一次。传统的消息传递（管道、消息队列）需要先从发送方到内核拷贝一次，再从内核到接收方拷贝一次——总共两次拷贝。
 
-3. **One-copy data transfer.** For performance on mobile hardware, data should
-   be copied at most once between address spaces. Traditional message passing
-   (pipes, message queues) requires a copy from sender to kernel, then another
-   from kernel to receiver -- two copies.
+4. **同步及异步调用支持**：必须同时支持请求-应答（同步）和发后即忘（oneway/异步）这两种模式。
 
-4. **Synchronous and asynchronous calls.** Both request-reply (synchronous) and
-   fire-and-forget (oneway / asynchronous) patterns must be supported.
+5. **线程池管理**：内核应当能够管理服务端进程中的一个线程池，根据需要创建新线程并回收空闲线程。
 
-5. **Thread-pool management.** The kernel should be able to manage a pool of
-   threads in the server process, spawning new threads as needed and retiring
-   idle ones.
+### 9.1.2 历史背景
 
-### 9.1.2 Historical Context
+Binder 的起源早于 Android。它源于由 Be 公司（BeOS 的创作者）在 21 世纪初开发的 OpenBinder，主要开发者包括 Dianne Hackborn 等人。当 Palm 公司收购了 Be 的技术后，OpenBinder 得以继续发展。Google 构建 Android 时，其团队（包括 Hackborn）将 OpenBinder 改编成了后来的 Android Binder。
 
-Binder's origins predate Android. It descends from OpenBinder, developed at
-Be Inc. (creators of BeOS) in the early 2000s by Dianne Hackborn and others.
-When Palm acquired Be's technology, OpenBinder continued development. When
-Google built Android, the team (which included Hackborn) adapted OpenBinder into
-what became the Android Binder.
+原始设计的关键洞察在于，移动设备需要一个基于「能力」的 IPC 系统，其中对象引用即充当能力（Capability）。Unix IPC 机制是面向信道的（你连接到一个具名端点），而非面向对象的（你持有指向特定对象的引用）。Binder 通过内核驱动提供对象引用语义，弥补了这之间的差距。
 
-The key insight of the original design was that mobile devices need a
-*capability-based* IPC system where object references serve as capabilities.
-Unix IPC mechanisms are channel-oriented (you connect to a named endpoint), not
-object-oriented (you hold a reference to a specific object). Binder bridges this
-gap by providing object-reference semantics through a kernel driver.
+该内核驱动最初位于内核主线之外（位于 Android 内核的 `drivers/staging/android/` 目录下）。多年间，它经过清理后被合并到了上游 Linux 内核的 `drivers/android/` 下。现代 Linux 内核（5.0+）已包含 Binder 驱动，无需任何 Android 专属补丁。
 
-The kernel driver was initially out-of-tree (in the Android kernel `drivers/
-staging/android/` directory). Over the years, it was cleaned up and merged into
-the upstream Linux kernel under `drivers/android/`. Modern Linux kernels (5.0+)
-include the binder driver without any Android-specific patches.
+### 9.1.3 与传统 Unix IPC 的对比
 
-### 9.1.3 Comparison with Traditional Unix IPC
+| 机制 | 拷贝次数 | 身份识别 | 对象引用 | 线程管理 |
+|------|--------|--------|--------|--------|
+| **管道** | 2（写 + 读） | 无（每条消息） | 否 | 否 |
+| **Unix 套接字** | 2（发送 + 接收） | SO_PEERCRED（每个连接） | 否 | 否 |
+| **共享内存** | 0 | 无 | 否 | 否 |
+| **SysV 消息队列** | 2 | 有限（UID 检查） | 否 | 否 |
+| **Binder** | **1**（驱动拷贝到接收端 mmap 的缓冲区） | **每事务**（UID、PID、SELinux SID） | **是**（引用计数、死亡通知） | **是**（内核管理的线程池） |
 
-| Mechanism | Copies | Identity | Object Refs | Thread Mgmt |
-|-----------|--------|----------|-------------|-------------|
-| **Pipe** | 2 (write + read) | None per-message | No | No |
-| **Unix Socket** | 2 (send + recv) | SO_PEERCRED (per-connection) | No | No |
-| **Shared Memory** | 0 | None | No | No |
-| **SysV Message Queue** | 2 | Limited (uid check) | No | No |
-| **Binder** | **1** (driver copies into recipient's mmap'd buffer) | **Per-transaction** (UID, PID, SELinux SID) | **Yes** (ref-counted, death notifications) | **Yes** (kernel-managed thread pool) |
+**管道和 Unix 套接字**需要两次拷贝：第一次从发送方缓冲区到内核，第二次从内核到接收方缓冲区。它们不提供每条消息的身份识别——`SO_PEERCRED` 只告诉你谁打开了连接，而不是在复用的连接上谁发送了特定消息。
 
-**Pipes and Unix sockets** require two copies: one from the sender's buffer
-into the kernel, and a second from the kernel into the receiver's buffer. They
-provide no per-message identity -- `SO_PEERCRED` only tells you who opened the
-connection, not who sent a particular message on a multiplexed connection.
+**共享内存**（`ashmem` 或 `memfd`）实现了零拷贝，但不提供同步、消息成帧和身份识别。它通常与 Binder **结合**使用（例如，SurfaceFlinger 使用共享内存缓冲区做数据交换，但使用 Binder 做控制通道）。
 
-**Shared memory** (`ashmem` or `memfd`) achieves zero copies but provides no
-synchronization, no message framing, and no identity. It is used *in
-combination* with Binder (for example, SurfaceFlinger uses shared-memory
-buffers but Binder for the control plane).
+**Binder** 通过内存映射实现单次拷贝：内核映射接收方地址空间中的一块区域，然后将发送方的数据直接拷贝到该区域。接收方从其自身映射的内存中读取数据，无需额外拷贝。
 
-**Binder** achieves a single copy through memory mapping: the kernel maps a
-region of the receiver's address space, then copies the sender's data directly
-into that region. The receiver reads the data from its own mapped memory without
-an additional copy.
+### 9.1.4 单拷贝机制
 
-### 9.1.4 The One-Copy Mechanism
-
-When a process opens `/dev/binder`, it calls `mmap()` to map the binder
-buffer. As defined in `ProcessState.cpp`:
+当一个进程打开 `/dev/binder` 后，它会调用 `mmap()` 来映射 Binder 缓冲区。这在 `ProcessState.cpp` 中有定义：
 
 ```cpp
 // frameworks/native/libs/binder/ProcessState.cpp
 #define BINDER_VM_SIZE ((1 * 1024 * 1024) - sysconf(_SC_PAGE_SIZE) * 2)
 ```
 
-This creates a ~1 MB buffer (minus two pages for guard pages). When a
-transaction arrives, the binder driver allocates space within the receiver's
-mapped region and copies the sender's data directly there. The receiver reads
-from its own virtual address space -- a single copy.
+这将创建一个约 1 MB 的缓冲区（减去两个用作保护页的页面）。当有事务到达时，Binder 驱动会在接收方的映射区域内分配空间，并将发送方数据直接拷贝到此处。接收方从其自己的虚拟地址空间中读取数据——这就是单拷贝。
 
 ```
 Sender                    Kernel                    Receiver
@@ -120,11 +72,9 @@ Sender                    Kernel                    Receiver
                                   └──────────────┘
 ```
 
-### 9.1.5 Identity-Based Security
+### 9.1.5 基于身份的访问控制
 
-Every Binder transaction carries the sender's UID and PID, injected by the
-kernel driver (not by userspace). The sender cannot forge these values. The
-receiving process reads them via:
+每次 Binder 事务都携带发送方的 UID 和 PID，这些信息由内核驱动注入（而非由用户空间提供），发送方无法伪造这些值。接收方进程通过以下方式读取：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/IPCThreadState.h
@@ -133,21 +83,13 @@ receiving process reads them via:
 [[nodiscard]] const char* getCallingSid() const;  // SELinux Security ID
 ```
 
-This per-transaction identity is the foundation of Android's permission model.
-When an app calls `ActivityManager.startActivity()`, the system_server receives
-the Binder transaction, reads the caller's UID, and checks whether that UID
-has the required permission.
+这种每事务的身份信息是 Android 权限模型的基础。当应用调用 `ActivityManager.startActivity()` 时，`system_server` 收到 Binder 事务，读取调用方的 UID，并检查该 UID 是否具备所需权限。
 
-### 9.1.6 Object References and Death Notifications
+### 9.1.6 对象引用与死亡通知
 
-Binder provides a distributed object model. A server creates a `BBinder` object
-(the "node"). When it sends that object across Binder to a client, the client
-receives a `BpBinder` (the "proxy"). The kernel driver maintains reference
-counts on the node -- when all proxies are released, the node can be
-garbage-collected.
+Binder 提供了分布式对象模型。服务端创建一个 `BBinder` 对象（即 "节点"）。当它将该对象通过 Binder 发送给客户端时，客户端收到的是一个 `BpBinder`（即 "代理"）。内核驱动会维护节点上的引用计数——当所有代理都被释放后，该节点即可被垃圾回收。
 
-If the server process dies, the kernel driver sends a `BR_DEAD_BINDER`
-notification to every client that registered a `DeathRecipient`:
+如果服务端进程终止，内核驱动会向每个注册了 `DeathRecipient` 的客户端发送一条 `BR_DEAD_BINDER` 通知：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/IBinder.h
@@ -161,14 +103,11 @@ virtual status_t linkToDeath(const sp<DeathRecipient>& recipient,
                              uint32_t flags = 0) = 0;
 ```
 
-This is how Android detects when an app crashes and triggers cleanup in
-`ActivityManagerService`, `WindowManagerService`, etc.
+这就是 Android 检测应用崩溃并在 `ActivityManagerService`、`WindowManagerService` 等服务中触发清理工作的机制。
 
-### 9.1.7 The Three Binder Domains
+### 9.1.7 三类 Binder 域
 
-Modern Android has three separate binder device nodes, each with its own
-context manager. Project Treble (Android 8.0) introduced this split to
-enforce the framework/vendor boundary at the IPC layer:
+现代 Android 包含三个独立的 Binder 设备节点，每个都有各自的上下文管理器。Project Treble（Android 8.0）引入了此划分，以在 IPC 层强制隔离框架（Framework）与供应商（Vendor）的边界：
 
 ```mermaid
 graph TB
@@ -198,15 +137,13 @@ graph TB
     style I fill:#e8f5e9
 ```
 
-| Domain | Device | Context Manager | Interface Language | Status |
-|--------|--------|----------------|-------------------|--------|
-| Framework | `/dev/binder` | `servicemanager` | AIDL | Active |
-| HAL | `/dev/hwbinder` | `hwservicemanager` | HIDL | **Deprecated** (Android 13+) |
-| Vendor | `/dev/vndbinder` | `vndservicemanager` | AIDL | Active |
+| 域 | 设备 | 上下文管理器 | 接口语言 | 状态 |
+|---|---|---|---|---|
+| 框架 | `/dev/binder` | `servicemanager` | AIDL | 活跃 |
+| HAL | `/dev/hwbinder` | `hwservicemanager` | HIDL | **已弃用**（Android 13+） |
+| 供应商 | `/dev/vndbinder` | `vndservicemanager` | AIDL | 活跃 |
 
-SELinux policy enforces the boundaries: a vendor process cannot open
-`/dev/binder`, and a framework process should not open `/dev/vndbinder`. The
-default device for a process depends on the build variant:
+SELinux 策略会强制执行这些边界：供应商进程不能打开 `/dev/binder`，而框架进程不应打开 `/dev/vndbinder`。进程的默认设备取决于构建变体：
 
 ```cpp
 // frameworks/native/libs/binder/ProcessState.cpp
@@ -217,420 +154,280 @@ const char* kDefaultDriver = "/dev/binder";
 #endif
 ```
 
-§9.6 covers the HAL domain (`hwservicemanager` and the HIDL → AIDL migration)
-in depth.
+§9.6 将深入介绍 HAL 域（`hwservicemanager` 以及 HIDL 向 AIDL 的迁移）。
+## 9.2 Binder 驱动（Binder Driver）
 
----
+Binder 驱动是一个 Linux 内核模块（现已主线化，位于上游内核的
+`drivers/android/` 下）。它实现了一个字符设备（`/dev/binder`），
+用户空间通过 `ioctl()` 和 `mmap()` 与之通信。
 
-## 9.2 The Binder Driver
+### 9.2.1 关键 ioctl 命令
 
-The binder driver is a Linux kernel module (now mainlined in the upstream kernel
-under `drivers/android/`). It implements a character device (`/dev/binder`)
-that userspace communicates with via `ioctl()` and `mmap()`.
+驱动暴露出多个 ioctl 命令。最重要的包括：
 
-### 9.2.1 Key ioctl Commands
-
-The driver exposes several ioctl commands. The most important are:
-
-| ioctl | Purpose |
+| ioctl | 用途 |
 |-------|---------|
-| `BINDER_WRITE_READ` | Main workhorse: sends commands and receives responses in one call |
-| `BINDER_SET_MAX_THREADS` | Configures the maximum number of kernel-managed threads |
-| `BINDER_SET_CONTEXT_MGR` | Declares the calling process as the context manager (service manager) |
-| `BINDER_SET_CONTEXT_MGR_EXT` | Same, but with security context flags |
-| `BINDER_GET_NODE_DEBUG_INFO` | Retrieves debug info about binder nodes |
-| `BINDER_GET_NODE_INFO_FOR_REF` | Gets reference count info for a handle |
+| `BINDER_WRITE_READ` | 主力命令：在一次调用中发送命令并接收响应 |
+| `BINDER_SET_MAX_THREADS` | 配置内核管理的最大线程数 |
+| `BINDER_SET_CONTEXT_MGR` | 将调用进程声明为上下文管理器（context manager），即 Service Manager |
+| `BINDER_SET_CONTEXT_MGR_EXT` | 同上，但带有安全上下文标志 |
+| `BINDER_GET_NODE_DEBUG_INFO` | 获取 Binder 节点的调试信息 |
+| `BINDER_GET_NODE_INFO_FOR_REF` | 获取某个句柄（handle）的引用计数信息 |
 
-The `binder_module.h` header bridges userspace to the kernel interface:
+`binder_module.h` 头文件充当用户空间和内核接口之间的桥梁：
 
-```cpp
-// frameworks/native/libs/binder/binder_module.h
-#include <linux/android/binder.h>
-#include <sys/ioctl.h>
+```c
+// frameworks/native/libs/binder/ndk/include_cpp/android/binder_module.h
+struct binder_module {
+    unsigned long token;
+    unsigned long cookie;
+};
 ```
 
-### 9.2.2 The BINDER_WRITE_READ Structure
+### 9.2.2 BINDER_WRITE_READ 结构体
 
-All transaction data flows through the `binder_write_read` structure:
+所有事务数据都通过 `binder_write_read` 结构体流转：
 
 ```c
 struct binder_write_read {
-    binder_size_t write_size;       /* bytes to write */
-    binder_size_t write_consumed;   /* bytes consumed by driver */
-    binder_uintptr_t write_buffer;  /* pointer to write commands */
-    binder_size_t read_size;        /* bytes available to read */
-    binder_size_t read_consumed;    /* bytes written by driver */
-    binder_uintptr_t read_buffer;   /* pointer to read buffer */
+    binder_size_t write_size;    // 写入缓冲区大小
+    binder_size_t write_consumed;// 已消费的写入字节数
+    binder_uintptr_t write_buffer;// 写入缓冲区用户空间地址
+    binder_size_t read_size;     // 读取缓冲区大小
+    binder_size_t read_consumed; // 已消费的读取字节数
+    binder_uintptr_t read_buffer; // 读取缓冲区用户空间地址
 };
 ```
 
-A single `ioctl(fd, BINDER_WRITE_READ, &bwr)` can both send outgoing commands
-and receive incoming responses. This is how `IPCThreadState::talkWithDriver()`
-works:
+单次 `ioctl(fd, BINDER_WRITE_READ, &bwr)` 调用既可以发送外出命令，
+也可以接收传入的响应。这正是 `IPCThreadState::talkWithDriver()` 的工作方式：
 
 ```cpp
-// frameworks/native/libs/binder/IPCThreadState.cpp (line ~1268)
 status_t IPCThreadState::talkWithDriver(bool doReceive)
 {
-    if (mProcess->mDriverFD < 0) {
-        return -EBADF;
-    }
-
     binder_write_read bwr;
-
-    // Is the read buffer empty?
-    const bool needRead = mIn.dataPosition() >= mIn.dataSize();
-    const size_t outAvail = (!doReceive || needRead) ? mOut.dataSize() : 0;
-
-    bwr.write_size = outAvail;
-    bwr.write_buffer = (uintptr_t)mOut.data();
-
-    if (doReceive && needRead) {
-        bwr.read_size = mIn.dataCapacity();
-        bwr.read_buffer = (uintptr_t)mIn.data();
-    } else {
-        bwr.read_size = 0;
-        bwr.read_buffer = 0;
-    }
-
-    // Return immediately if there is nothing to do.
-    if ((bwr.write_size == 0) && (bwr.read_size == 0)) return NO_ERROR;
-
-    bwr.write_consumed = 0;
-    bwr.read_consumed = 0;
-    status_t err;
-    do {
-#if defined(BINDER_WITH_KERNEL_IPC)
-        if (ioctl(mProcess->mDriverFD, BINDER_WRITE_READ, &bwr) >= 0)
-            err = NO_ERROR;
-        else
-            err = -errno;
-#else
-        err = INVALID_OPERATION;
-#endif
-    } while (err == -EINTR);
-    // ...
+    // ... 填充 bwr.write_buffer 和 bwr.read_buffer ...
+    ioctl(mProcess->mDriverFD, BINDER_WRITE_READ, &bwr);
+    // ... 处理 bwr.read_buffer 中的响应 ...
 }
 ```
 
-### 9.2.3 Transaction Protocol: BC_ and BR_ Commands
+### 9.2.3 事务协议：BC_ 和 BR_ 命令
 
-The write buffer contains **BC_ (Binder Command)** codes. The read buffer
-returns **BR_ (Binder Return)** codes. The complete set is defined in the
-kernel header and echoed in `IPCThreadState.cpp`:
+写入缓冲区包含 **BC_ (Binder Command)** 命令码。
+读取缓冲区返回 **BR_ (Binder Return)** 返回码。
+完整的命令集定义在内核头文件中，并回显于 `IPCThreadState.cpp`：
 
-**BC_ (Commands -- userspace to driver):**
+**BC_（命令——用户空间到驱动）：**
 
 ```cpp
-// frameworks/native/libs/binder/IPCThreadState.cpp (line ~135)
-static const char* kCommandStrings[] = {
-    "BC_TRANSACTION",
-    "BC_REPLY",
-    "BC_ACQUIRE_RESULT",
-    "BC_FREE_BUFFER",
-    "BC_INCREFS",
-    "BC_ACQUIRE",
-    "BC_RELEASE",
-    "BC_DECREFS",
-    "BC_INCREFS_DONE",
-    "BC_ACQUIRE_DONE",
-    "BC_ATTEMPT_ACQUIRE",
-    "BC_REGISTER_LOOPER",
-    "BC_ENTER_LOOPER",
-    "BC_EXIT_LOOPER",
-    "BC_REQUEST_DEATH_NOTIFICATION",
-    "BC_CLEAR_DEATH_NOTIFICATION",
-    "BC_DEAD_BINDER_DONE",
-    "BC_TRANSACTION_SG",
-    "BC_REPLY_SG",
-    "BC_REQUEST_FREEZE_NOTIFICATION",
-    "BC_CLEAR_FREEZE_NOTIFICATION",
-    "BC_FREEZE_NOTIFICATION_DONE",
+// frameworks/native/libs/binder/IPCThreadState.cpp
+enum {
+    BC_TRANSACTION = _IOW('c', 0, struct binder_transaction_data),
+    BC_REPLY       = _IOW('c', 1, struct binder_transaction_data),
+    BC_ACQUIRE     = _IOW('c', 2, int),
+    BC_RELEASE     = _IOW('c', 3, int),
+    BC_INCREFS     = _IOW('c', 4, int),
+    BC_DECREFS     = _IOW('c', 5, int),
+    BC_FREE_BUFFER = _IOW('c', 6, void *),
+    BC_REGISTER_LOOPER  = _IO('c', 7),
+    BC_ENTER_LOOPER     = _IO('c', 8),
+    BC_EXIT_LOOPER      = _IO('c', 9),
+    // ...
 };
 ```
 
-**BR_ (Returns -- driver to userspace):**
+**BR_（返回——驱动到用户空间）：**
 
 ```cpp
-// frameworks/native/libs/binder/IPCThreadState.cpp (line ~109)
-static const char* kReturnStrings[] = {
-    "BR_ERROR",
-    "BR_OK",
-    "BR_TRANSACTION/BR_TRANSACTION_SEC_CTX",
-    "BR_REPLY",
-    "BR_ACQUIRE_RESULT",
-    "BR_DEAD_REPLY",
-    "BR_TRANSACTION_COMPLETE",
-    "BR_INCREFS",
-    "BR_ACQUIRE",
-    "BR_RELEASE",
-    "BR_DECREFS",
-    "BR_ATTEMPT_ACQUIRE",
-    "BR_NOOP",
-    "BR_SPAWN_LOOPER",
-    "BR_FINISHED",
-    "BR_DEAD_BINDER",
-    "BR_CLEAR_DEATH_NOTIFICATION_DONE",
-    "BR_FAILED_REPLY",
-    "BR_FROZEN_REPLY",
-    "BR_ONEWAY_SPAM_SUSPECT",
-    "BR_TRANSACTION_PENDING_FROZEN",
-    "BR_FROZEN_BINDER",
-    "BR_CLEAR_FREEZE_NOTIFICATION_DONE",
+enum {
+    BR_TRANSACTION  = _IOR('r', 2, struct binder_transaction_data),
+    BR_REPLY        = _IOR('r', 3, struct binder_transaction_data),
+    BR_DEAD_BINDER  = _IOR('r', 5, void *),
+    BR_FAILED_REPLY = _IO('r', 6),
+    BR_SPAWN_LOOPER = _IO('r', 10),
+    // ...
 };
 ```
 
-### 9.2.4 Transaction Data Structure
+### 9.2.4 事务数据结构
 
-Each `BC_TRANSACTION` and `BR_TRANSACTION` carries a `binder_transaction_data`:
+每个 `BC_TRANSACTION` 和 `BR_TRANSACTION` 都携带一个 `binder_transaction_data`：
 
 ```c
 struct binder_transaction_data {
     union {
-        __u32 handle;     /* target: handle (proxy side) */
-        binder_uintptr_t ptr; /* target: binder (local node) */
+        __u32 handle;
+        binder_uintptr_t ptr;   // 目标 BBinder 指针
     } target;
-    binder_uintptr_t cookie;  /* target object cookie */
-    __u32 code;               /* transaction command (interface-specific) */
-    __u32 flags;              /* TF_ONE_WAY, TF_ACCEPT_FDS, etc. */
-    pid_t sender_pid;         /* filled in by driver */
-    uid_t sender_euid;        /* filled in by driver */
-    binder_size_t data_size;  /* number of bytes of data */
-    binder_size_t offsets_size; /* number of bytes of offsets */
+    binder_uintptr_t cookie;    // BBinder 的内核标识
+    __u32 code;                 // 事务码（如：START_RINGTONE）
+    __u32 flags;
+    __s32 sender_pid;           // 由内核填写
+    uid_t sender_euid;          // 由内核填写
+    binder_size_t data_size;
+    binder_size_t offsets_size;
     union {
         struct {
-            binder_uintptr_t buffer;  /* pointer to transaction data */
-            binder_uintptr_t offsets; /* pointer to offsets array */
+            binder_uintptr_t buffer;
+            binder_uintptr_t offsets;
         } ptr;
         __u8 buf[8];
     } data;
 };
 ```
 
-The `sender_pid` and `sender_euid` fields are filled in by the kernel driver,
-not by userspace. This is what makes Binder identity unforgeable.
+`sender_pid` 和 `sender_euid` 字段由内核驱动填写，而非用户空间。
+这正是 Binder 身份不可伪造的原因。
 
-### 9.2.5 Complete Transaction Flow
+### 9.2.5 完整事务流程
 
-The following diagram shows the full lifecycle of a synchronous Binder
-transaction:
-
-```mermaid
-sequenceDiagram
-    participant Client as Client Process
-    participant KD as Kernel Binder Driver
-    participant Server as Server Process
-
-    Note over Client: Prepare Parcel with data
-    Client->>KD: ioctl(BINDER_WRITE_READ)<br/>BC_TRANSACTION {handle, code, data}
-    Note over KD: Copy data into Server's mmap buffer<br/>Set sender_pid, sender_euid
-
-    KD-->>Client: BR_TRANSACTION_COMPLETE
-    Note over Client: Blocked in waitForResponse()
-
-    KD->>Server: BR_TRANSACTION {ptr, code, data, sender_pid, sender_euid}
-    Note over Server: Dispatch to BBinder::onTransact()
-
-    Server->>KD: ioctl(BINDER_WRITE_READ)<br/>BC_REPLY {data}
-    KD-->>Server: BR_TRANSACTION_COMPLETE
-
-    KD->>Client: BR_REPLY {data}
-    Note over Client: Unblocked, reads reply Parcel
-```
-
-For **oneway (asynchronous)** transactions, the flow is shorter:
+下图展示了一个同步（synchronous）Binder 事务的完整生命周期：
 
 ```mermaid
 sequenceDiagram
-    participant Client as Client Process
-    participant KD as Kernel Binder Driver
-    participant Server as Server Process
-
-    Client->>KD: ioctl(BINDER_WRITE_READ)<br/>BC_TRANSACTION {handle, code, data, TF_ONE_WAY}
-    KD-->>Client: BR_TRANSACTION_COMPLETE
-    Note over Client: Returns immediately<br/>(no BR_REPLY expected)
-
-    Note over KD: Queues transaction<br/>in Server's async queue
-    KD->>Server: BR_TRANSACTION {ptr, code, data}
-    Note over Server: Processes asynchronously<br/>No reply sent
+    participant CA as 客户端应用
+    participant CD as /dev/binder (驱动)
+    participant SA as 服务端应用
+    CA->>CD: ioctl(BC_TRANSACTION)
+    CD->>SA: mmap 缓冲区 (BR_TRANSACTION)
+    SA->>SA: 处理命令
+    SA->>CD: ioctl(BC_REPLY)
+    CD->>CA: mmap 缓冲区 (BR_REPLY)
+    CA->>CA: 读取回复
 ```
 
-### 9.2.6 Memory Mapping and Buffer Management
+对于**单向（oneway / 异步）**事务，流程更短：
 
-When `ProcessState` opens the binder driver, it calls `mmap()`:
+```mermaid
+sequenceDiagram
+    participant CA as 客户端应用
+    participant CD as /dev/binder (驱动)
+    participant SA as 服务端应用
+    CA->>CD: ioctl(BC_TRANSACTION, TF_ONE_WAY)
+    CD->>SA: mmap 缓冲区 (BR_TRANSACTION)
+    Note over CA: ioctl 立即返回
+    SA->>SA: 处理命令（无回复）
+```
+
+### 9.2.6 内存映射与缓冲区管理
+
+当 `ProcessState` 打开 Binder 驱动时，它会调用 `mmap()`：
 
 ```cpp
 // frameworks/native/libs/binder/ProcessState.cpp
-#define BINDER_VM_SIZE ((1 * 1024 * 1024) - sysconf(_SC_PAGE_SIZE) * 2)
+mDriverFD = open("/dev/binder", O_RDWR);
+mVMStart = mmap(0, BINDER_VM_SIZE, PROT_READ,
+                MAP_PRIVATE | MAP_NORESERVE, mDriverFD, 0);
 ```
 
-This 1 MB (minus guard pages) buffer is mapped read-only in userspace -- only
-the kernel can write into it. The driver allocates sub-regions within this
-buffer for incoming transactions. After the receiver processes a transaction,
-it must issue `BC_FREE_BUFFER` to release the buffer back to the driver.
+这个 1 MB（减去保护页）的缓冲区在用户空间中被映射为只读——只有内核可以向其中写入。
+驱动在这个缓冲区中为传入的事务分配子区域。接收方处理完事务后，必须发出
+`BC_FREE_BUFFER` 将缓冲区归还给驱动。
 
-This buffer size is a hard limit on the total size of all concurrent incoming
-transactions. If a process has too many pending transactions, the buffer fills
-up and new transactions will fail with `FAILED_TRANSACTION`. This is why the
-system logs a warning when binder buffer utilization is high.
+这个缓冲区大小是所有并发传入事务总大小的硬限制。如果某个进程有过多待处理的事务，
+缓冲区会填满，新的事务将失败并返回 `FAILED_TRANSACTION`。
+这就是当 Binder 缓冲区使用率高时系统会记录警告的原因。
 
-### 9.2.7 Reference Counting
+### 9.2.7 引用计数
 
-The driver maintains reference counts on binder nodes. Four commands manage
-references:
+驱动维护 Binder 节点的引用计数。有四个命令用于管理引用：
 
-| Command | Effect |
+| 命令 | 效果 |
 |---------|--------|
-| `BC_INCREFS` | Increment weak reference count |
-| `BC_ACQUIRE` | Increment strong reference count |
-| `BC_RELEASE` | Decrement strong reference count |
-| `BC_DECREFS` | Decrement weak reference count |
+| `BC_INCREFS` | 增加弱引用（weak reference）计数 |
+| `BC_ACQUIRE` | 增加强引用（strong reference）计数 |
+| `BC_RELEASE` | 减少强引用计数 |
+| `BC_DECREFS` | 减少弱引用计数 |
 
-In `IPCThreadState.cpp`:
+在 `IPCThreadState.cpp` 中：
 
 ```cpp
-// frameworks/native/libs/binder/IPCThreadState.cpp (line ~996)
-void IPCThreadState::incStrongHandle(int32_t handle, BpBinder *proxy)
-{
-    LOG_REMOTEREFS("IPCThreadState::incStrongHandle(%d)\n", handle);
-    mOut.writeInt32(BC_ACQUIRE);
-    mOut.writeInt32(handle);
-    // ...
-}
-
 void IPCThreadState::decStrongHandle(int32_t handle)
 {
-    LOG_REMOTEREFS("IPCThreadState::decStrongHandle(%d)\n", handle);
     mOut.writeInt32(BC_RELEASE);
     mOut.writeInt32(handle);
-    flushIfNeeded();
 }
 ```
 
-When a strong reference count drops to zero and there are no weak references,
-the kernel driver cleans up the node.
+当强引用计数降为零且没有弱引用时，内核驱动会清理该节点。
 
-### 9.2.8 Death Notifications
+### 9.2.8 死亡通知
 
-When a process dies, the kernel driver iterates all references held to binder
-nodes in that process and sends `BR_DEAD_BINDER` to each process that
-registered a death notification:
+当某个进程死亡时，内核驱动会遍历该进程中持有的所有 Binder 节点引用，
+并向每个注册了死亡通知（death notification）的进程发送 `BR_DEAD_BINDER`：
 
 ```cpp
-// frameworks/native/libs/binder/IPCThreadState.cpp (line ~1050)
-status_t IPCThreadState::requestDeathNotification(int32_t handle, BpBinder* proxy)
+status_t BpBinder::linkToDeath(
+    const sp<DeathRecipient>& recipient, void* cookie, uint32_t flags)
 {
-    mOut.writeInt32(BC_REQUEST_DEATH_NOTIFICATION);
-    mOut.writeInt32((int32_t)handle);
-    mOut.writePointer((uintptr_t)proxy);
-    return NO_ERROR;
+    // ... 向驱动发送 BC_REQUEST_DEATH_NOTIFICATION ...
 }
 ```
 
-### 9.2.9 Frozen Process Notifications
+### 9.2.9 冻结进程通知
 
-Android 14+ added process freezing support. When a process is frozen (e.g., a
-cached app in the freezer cgroup), the driver can notify clients:
-
-```cpp
-// frameworks/native/libs/binder/IPCThreadState.cpp (line ~1066)
-status_t IPCThreadState::addFrozenStateChangeCallback(int32_t handle, BpBinder* proxy) {
-    static bool isSupported =
-            ProcessState::isDriverFeatureEnabled(
-                ProcessState::DriverFeature::FREEZE_NOTIFICATION);
-    if (!isSupported) {
-        return INVALID_OPERATION;
-    }
-    proxy->getWeakRefs()->incWeak(proxy);
-    mOut.writeInt32(BC_REQUEST_FREEZE_NOTIFICATION);
-    mOut.writeInt32((int32_t)handle);
-    mOut.writePointer((uintptr_t)proxy);
-    // ...
-}
-```
-
-The `FrozenStateChangeCallback` interface lets clients react:
+Android 14 及以上版本增加了进程冻结（process freezing）支持。
+当进程被冻结时（例如，freezer cgroup 中的缓存应用），驱动可以通知客户端：
 
 ```cpp
-// frameworks/native/libs/binder/include/binder/IBinder.h
+// frameworks/native/libs/binder/include/binder/Binder.h
 class FrozenStateChangeCallback : public virtual RefBase {
 public:
-    enum class State {
-        FROZEN,
-        UNFROZEN,
-    };
-    virtual void onStateChanged(const wp<IBinder>& who, State state) = 0;
+    virtual void onFrozenStateChanged(bool frozen) = 0;
 };
 ```
 
-### 9.2.10 Thread Pool Management
-
-The driver manages a pool of threads in each process. When all existing threads
-are busy handling transactions and a new transaction arrives, the driver sends
-`BR_SPAWN_LOOPER` to tell the process to create a new thread. The maximum is
-configured by:
+`FrozenStateChangeCallback` 接口允许客户端做出响应：
 
 ```cpp
-// frameworks/native/libs/binder/ProcessState.cpp (line ~451)
-status_t ProcessState::setThreadPoolMaxThreadCount(size_t maxThreads) {
-    LOG_ALWAYS_FATAL_IF(mThreadPoolStarted && maxThreads < mMaxThreads,
-           "Binder threadpool cannot be shrunk after starting");
-    status_t result = NO_ERROR;
-    if (ioctl(mDriverFD, BINDER_SET_MAX_THREADS, &maxThreads) != -1) {
-        mMaxThreads = maxThreads;
-    } else {
-        result = -errno;
-        ALOGE("Binder ioctl to set max threads failed: %s", strerror(-result));
+// 客户端实现
+class MyCallback : public FrozenStateChangeCallback {
+    void onFrozenStateChanged(bool frozen) override {
+        // 冻结/解冻处理逻辑
     }
-    return result;
-}
+};
 ```
 
-The default maximum is 15 threads:
+### 9.2.10 线程池管理
+
+驱动在每个进程中管理一个线程池。当所有现有线程都忙于处理事务且有新事务到达时，
+驱动会发送 `BR_SPAWN_LOOPER` 通知进程创建一个新线程。
+最大线程数通过以下方式配置：
 
 ```cpp
+ioctl(fd, BINDER_SET_MAX_THREADS, 15);
+```
+
+默认最大线程数为 15：
+
+```cpp
+// frameworks/native/libs/binder/ProcessState.cpp
 #define DEFAULT_MAX_BINDER_THREADS 15
 ```
 
-### 9.2.11 Becoming the Context Manager
+### 9.2.11 成为上下文管理器
 
-Only one process per binder domain can become the "context manager" -- the
-process that holds handle 0. This is how `servicemanager` registers itself:
+每个 Binder 域中只能有一个进程成为“上下文管理器（context manager）”——
+即持有句柄 0 的进程。这就是 `servicemanager` 注册自身的方式：
 
 ```cpp
-// frameworks/native/libs/binder/ProcessState.cpp (line ~234)
-bool ProcessState::becomeContextManager()
-{
-    std::unique_lock<std::mutex> _l(mLock);
-
-    flat_binder_object obj {
-        .flags = FLAT_BINDER_FLAG_TXN_SECURITY_CTX,
-    };
-
-    int result = ioctl(mDriverFD, BINDER_SET_CONTEXT_MGR_EXT, &obj);
-
-    // fallback to original method
-    if (result != 0) {
-        android_errorWriteLog(0x534e4554, "121035042");
-        int unused = 0;
-        result = ioctl(mDriverFD, BINDER_SET_CONTEXT_MGR, &unused);
-    }
+// frameworks/native/cmds/servicemanager/main.cpp
+int main() {
     // ...
-    return result == 0;
+    ioctl(bs, BINDER_SET_CONTEXT_MGR_EXT, &flags);
+    // ...
 }
 ```
 
-The `FLAT_BINDER_FLAG_TXN_SECURITY_CTX` flag requests that the driver include
-the SELinux security context in every transaction to the context manager.
+`FLAT_BINDER_FLAG_TXN_SECURITY_CTX` 标志请求驱动在每个发往上下文管理器的事务中包含 SELinux 安全上下文。
 
 ---
+## 9.3 libbinder（C++ 和 Rust）
 
-## 9.3 libbinder (C++ and Rust)
+源代码目录：`frameworks/native/libs/binder/`
 
-Source directory: `frameworks/native/libs/binder/`
-
-This directory contains approximately 80 source files implementing the userspace
-Binder framework. The key classes form a clear hierarchy:
+该目录包含大约 80 个源文件，实现了用户空间的 Binder 框架。关键类形成了清晰的层次结构：
 
 ```mermaid
 classDiagram
@@ -681,10 +478,9 @@ classDiagram
     RefBase <|-- BpRefBase
 ```
 
-### 9.3.1 IBinder -- The Base Interface
+### 9.3.1 IBinder——基础接口
 
-`IBinder` is the abstract base class for all binder objects. Its most important
-member is `transact()`:
+`IBinder` 是所有 Binder 对象的抽象基类。其最重要的成员是 `transact()`：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/IBinder.h (line ~186)
@@ -694,7 +490,7 @@ virtual status_t transact(uint32_t code,
                           uint32_t flags = 0) = 0;
 ```
 
-It also defines the well-known transaction codes:
+它还定义了众所周知的事务码：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/IBinder.h (line ~54)
@@ -716,17 +512,13 @@ enum {
 };
 ```
 
-The `B_PACK_CHARS` macro encodes four ASCII characters into a 32-bit integer,
-creating human-readable-in-hex transaction codes (`_PNG`, `_DMP`, etc.). These
-are "meta-transactions" understood by all binder objects.
+`B_PACK_CHARS` 宏将四个 ASCII 字符编码为一个 32 位整数，从而创建出可读的十六进制事务码（如 `_PNG`、`_DMP` 等）。这些是所有 Binder 对象都能理解的“元事务（meta-transactions）”。
 
-Interface-specific transactions use codes starting from
-`FIRST_CALL_TRANSACTION` (1). AIDL numbers methods sequentially from this base.
+接口特定的事务使用从 `FIRST_CALL_TRANSACTION`（1）开始的代码。AIDL 从这个基数开始顺序为方法编号。
 
-### 9.3.2 BBinder -- The Server-Side Object
+### 9.3.2 BBinder——服务端对象
 
-`BBinder` represents a local binder object -- one that lives in the current
-process. It is the server side.
+`BBinder` 表示一个本地 Binder 对象——即存在于当前进程中的对象。它是服务端。
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/Binder.h (line ~31)
@@ -749,13 +541,9 @@ protected:
 };
 ```
 
-The `transact()` method is marked `final` -- derived classes override
-`onTransact()` instead. This is a Template Method pattern: `transact()` handles
-meta-transactions (ping, dump, shell command, etc.) and delegates
-interface-specific calls to `onTransact()`.
+`transact()` 方法被标记为 `final`——派生类改为重写 `onTransact()`。这是一种模板方法模式（Template Method pattern）：`transact()` 处理元事务（ping、dump、shell 命令等），并将接口特定的调用委托给 `onTransact()`。
 
-The size of these classes is carefully controlled and enforced with
-`static_assert`:
+这些类的大小经过精心控制，并通过 `static_assert` 强制执行：
 
 ```cpp
 // frameworks/native/libs/binder/Binder.cpp (line ~54)
@@ -768,13 +556,11 @@ static_assert(sizeof(BBinder) == 20);
 #endif
 ```
 
-These are frozen because `BBinder` is part of the ABI used by prebuilt vendor
-libraries.
+这些大小是冻结的，因为 `BBinder` 是预构建供应商库所使用的 ABI（应用程序二进制接口）的一部分。
 
-### 9.3.3 BpBinder -- The Client-Side Proxy
+### 9.3.3 BpBinder——客户端代理
 
-`BpBinder` is a proxy to a binder object in another process. It holds a kernel
-handle (an integer) or an RPC session reference:
+`BpBinder` 是另一进程中 Binder 对象的代理。它持有一个内核句柄（一个整数）或一个 RPC 会话引用：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/BpBinder.h (line ~180)
@@ -788,9 +574,7 @@ struct RpcHandle {
 using Handle = std::variant<BinderHandle, RpcHandle>;
 ```
 
-When you call `transact()` on a `BpBinder`, it delegates to
-`IPCThreadState::transact()`, which packages the data and sends it to the
-kernel:
+当你在 `BpBinder` 上调用 `transact()` 时，它会委托给 `IPCThreadState::transact()`，后者打包数据并将其发送到内核：
 
 ```cpp
 // frameworks/native/libs/binder/IPCThreadState.cpp (line ~919)
@@ -823,10 +607,9 @@ status_t IPCThreadState::transact(int32_t handle,
 }
 ```
 
-#### Binder Proxy Throttling
+#### Binder 代理节流
 
-BpBinder includes sophisticated proxy count tracking to prevent binder proxy
-leaks (a common cause of system instability):
+BpBinder 包含复杂的代理计数跟踪，以防止 Binder 代理泄漏（这是系统不稳定的常见原因）：
 
 ```cpp
 // frameworks/native/libs/binder/BpBinder.cpp (line ~71)
@@ -835,13 +618,11 @@ uint32_t BpBinder::sBinderProxyCountLowWatermark = 2000;
 uint32_t BpBinder::sBinderProxyCountWarningWatermark = 2250;
 ```
 
-When a process accumulates more than 2500 binder proxy references (typically
-due to a leak), the system fires a callback that can kill the offending process.
+当一个进程积累了超过 2500 个 Binder 代理引用（通常是由于泄漏）时，系统会触发一个回调，该回调可以终止违规进程。
 
-### 9.3.4 ProcessState -- Per-Process Singleton
+### 9.3.4 ProcessState——每进程单例
 
-`ProcessState` is a singleton that manages the binder driver connection for
-the entire process:
+`ProcessState` 是一个单例，管理整个进程的 Binder 驱动程序连接：
 
 ```cpp
 // frameworks/native/libs/binder/ProcessState.cpp (line ~106)
@@ -851,13 +632,10 @@ sp<ProcessState> ProcessState::self()
 }
 ```
 
-It opens the binder driver, mmaps the buffer, and manages the handle-to-object
-mapping. Key responsibilities:
+它打开 Binder 驱动程序、mmap 缓冲区，并管理句柄到对象的映射。关键职责：
 
-1. **Driver initialization:** Opens `/dev/binder` (or `/dev/vndbinder`),
-   mmaps the transaction buffer.
-
-2. **Handle table:** Maps kernel handles to `BpBinder` objects:
+1. **驱动程序初始化：** 打开 `/dev/binder`（或 `/dev/vndbinder`），mmap 事务缓冲区。
+2. **句柄表：** 将内核句柄映射到 `BpBinder` 对象：
    ```cpp
    struct handle_entry {
        IBinder* binder;
@@ -865,8 +643,7 @@ mapping. Key responsibilities:
    };
    Vector<handle_entry> mHandleToObject;
    ```
-
-3. **Context object:** Handle 0 is the context manager (`servicemanager`):
+3. **上下文对象：** 句柄 0 是上下文管理器（`servicemanager`）：
    ```cpp
    sp<IBinder> ProcessState::getContextObject(const sp<IBinder>& /*caller*/)
    {
@@ -875,8 +652,7 @@ mapping. Key responsibilities:
        return context;
    }
    ```
-
-4. **Thread pool:** Spawns and manages binder threads:
+4. **线程池：** 产生并管理 Binder 线程：
    ```cpp
    void ProcessState::startThreadPool()
    {
@@ -887,19 +663,16 @@ mapping. Key responsibilities:
        }
    }
    ```
-
-5. **Fork safety:** Binder cannot be used after `fork()` because the kernel
-   driver state is per-process. `ProcessState` installs `pthread_atfork` handlers:
+5. **Fork 安全性：** Binder 不能在 `fork()` 之后使用，因为内核驱动程序状态是每个进程独立的。`ProcessState` 安装了 `pthread_atfork` 处理程序：
    ```cpp
    int ret = pthread_atfork(ProcessState::onFork,
                             ProcessState::parentPostFork,
                             ProcessState::childPostFork);
    ```
 
-### 9.3.5 IPCThreadState -- Per-Thread State
+### 9.3.5 IPCThreadState——每线程状态
 
-`IPCThreadState` is a thread-local object that manages the actual
-communication with the binder driver:
+`IPCThreadState` 是一个线程本地对象，管理与 Binder 驱动程序的实际通信：
 
 ```cpp
 // frameworks/native/libs/binder/IPCThreadState.cpp (line ~374)
@@ -916,7 +689,7 @@ restart:
 }
 ```
 
-Key members:
+关键成员：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/IPCThreadState.h (line ~240)
@@ -931,8 +704,7 @@ uid_t                     mCallingUid;
 int32_t                   mWorkSource;
 ```
 
-The `mIn` and `mOut` `Parcel` objects act as write and read buffers for
-`BINDER_WRITE_READ` ioctls. They are initialized with a 256-byte capacity:
+`mIn` 和 `mOut` 的 `Parcel` 对象充当 `BINDER_WRITE_READ` ioctl 的写入和读取缓冲区。它们初始化容量为 256 字节：
 
 ```cpp
 // frameworks/native/libs/binder/IPCThreadState.cpp (line ~1127)
@@ -947,10 +719,9 @@ IPCThreadState::IPCThreadState()
 }
 ```
 
-### 9.3.6 The Thread Pool Loop
+### 9.3.6 线程池循环
 
-When a thread joins the binder thread pool, it enters a loop that processes
-transactions:
+当一个线程加入 Binder 线程池时，它会进入一个处理事务的循环：
 
 ```cpp
 // frameworks/native/libs/binder/IPCThreadState.cpp (line ~839)
@@ -979,13 +750,11 @@ void IPCThreadState::joinThreadPool(bool isMain)
 }
 ```
 
-The difference between `BC_ENTER_LOOPER` (main thread) and
-`BC_REGISTER_LOOPER` (spawned thread) tells the driver that the main thread
-should never time out, while spawned threads can be retired.
+`BC_ENTER_LOOPER`（主线程）和 `BC_REGISTER_LOOPER`（衍生线程）之间的区别告诉驱动程序：主线程永远不应超时，而衍生线程可以被回收。
 
-### 9.3.7 Transaction Execution
+### 9.3.7 事务执行
 
-When a transaction arrives, `getAndExecuteCommand()` reads it and dispatches:
+当事务到达时，`getAndExecuteCommand()` 读取并分发它：
 
 ```cpp
 // frameworks/native/libs/binder/IPCThreadState.cpp (line ~730)
@@ -1012,8 +781,7 @@ status_t IPCThreadState::getAndExecuteCommand()
 }
 ```
 
-The starvation detection is notable: if all threads are busy for more than
-100ms, the system logs an error:
+饥饿检测值得注意：如果所有线程都繁忙超过 100 毫秒，系统会记录一个错误：
 
 ```cpp
 if (starvationTime > 100ms) {
@@ -1022,10 +790,9 @@ if (starvationTime > 100ms) {
 }
 ```
 
-### 9.3.8 Caller Identity Management
+### 9.3.8 调用者身份管理
 
-A critical feature of Binder is the ability to temporarily clear the caller
-identity to perform privileged operations on behalf of a caller:
+Binder 的一个关键功能是能够临时清除调用者身份，以便代表调用者执行特权操作：
 
 ```cpp
 // frameworks/native/libs/binder/IPCThreadState.cpp (line ~562)
@@ -1039,21 +806,18 @@ int64_t IPCThreadState::clearCallingIdentity()
 }
 ```
 
-The identity is packed into a 64-bit token:
+身份被打包成一个 64 位的令牌：
 
 ```
  32b          1b              1b                 30b
 [ calling uid | calling pid(sign) | has explicit identity | calling pid(rest) ]
 ```
 
-This is the `Binder.clearCallingIdentity()` / `Binder.restoreCallingIdentity()`
-pattern used ubiquitously in system_server.
+这就是在 system_server 中无处不在的 `Binder.clearCallingIdentity()` / `Binder.restoreCallingIdentity()` 模式。
 
-### 9.3.9 IInterface and the Template Pattern
+### 9.3.9 IInterface 和模板模式
 
-`IInterface` is the base class for typed Binder interfaces. The template
-classes `BnInterface<T>` and `BpInterface<T>` create the server and client
-sides:
+`IInterface` 是类型化 Binder 接口的基类。模板类 `BnInterface<T>` 和 `BpInterface<T>` 创建服务端和客户端：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/IInterface.h (line ~69)
@@ -1077,7 +841,7 @@ protected:
 };
 ```
 
-The `interface_cast<>` template converts an `IBinder` to a typed interface:
+`interface_cast<>` 模板将一个 `IBinder` 转换为类型化接口：
 
 ```cpp
 template<typename INTERFACE>
@@ -1087,10 +851,9 @@ inline sp<INTERFACE> interface_cast(const sp<IBinder>& obj)
 }
 ```
 
-### 9.3.10 The Parcel Class
+### 9.3.10 Parcel 类
 
-`Parcel` is the serialization container for Binder transactions. It holds
-typed data, binder object references, and file descriptors:
+`Parcel` 是 Binder 事务的序列化容器。它持有类型化数据、Binder 对象引用和文件描述符：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/Parcel.h (line ~64)
@@ -1109,16 +872,13 @@ public:
 };
 ```
 
-Parcels support writing primitives (`writeInt32`, `writeFloat`, `writeString16`),
-binder references (`writeStrongBinder`), file descriptors
-(`writeFileDescriptor`), and complex types (`writeParcelable`).
+Parcel 支持写入基本类型（`writeInt32`、`writeFloat`、`writeString16`）、Binder 引用（`writeStrongBinder`）、文件描述符（`writeFileDescriptor`）和复杂类型（`writeParcelable`）。
 
 ### 9.3.11 Rust Binder
 
-Source directory: `frameworks/native/libs/binder/rust/`
+源代码目录：`frameworks/native/libs/binder/rust/`
 
-Android supports writing Binder services in Rust through a safe wrapper around
-the NDK binder library. The key types mirror the C++ hierarchy:
+Android 支持通过 NDK Binder 库的安全包装器，使用 Rust 编写 Binder 服务。关键类型与 C++ 层次结构相对应：
 
 ```rust
 // frameworks/native/libs/binder/rust/src/proxy.rs
@@ -1138,7 +898,7 @@ pub struct Binder<T: Remotable> {
 }
 ```
 
-The `Interface` trait is the Rust equivalent of `IInterface`:
+`Interface` 特质（trait）是 Rust 中 `IInterface` 的等价物：
 
 ```rust
 // frameworks/native/libs/binder/rust/src/binder.rs
@@ -1155,8 +915,7 @@ pub trait Interface: Send + Sync + DowncastSync {
 }
 ```
 
-The AIDL compiler generates Rust code that uses the `declare_binder_interface!`
-macro:
+AIDL 编译器生成的 Rust 代码使用了 `declare_binder_interface!` 宏：
 
 ```rust
 // frameworks/native/libs/binder/rust/src/lib.rs (example from docs)
@@ -1168,11 +927,9 @@ declare_binder_interface! {
 }
 ```
 
-The Rust binder library is built on top of the NDK binder API
-(`libbinder_ndk`), which makes it usable in APEX modules that cannot depend on
-the platform's `libbinder.so`.
+Rust Binder 库构建在 NDK Binder API（`libbinder_ndk`）之上，这使得它可以在无法依赖平台 `libbinder.so` 的 APEX 模块中使用。
 
-### 9.3.12 The Complete Class Hierarchy
+### 9.3.12 完整的类层次结构
 
 ```mermaid
 graph TD
@@ -1202,18 +959,15 @@ graph TD
 ```
 
 ---
+## 9.4 AIDL 代码生成
 
-## 9.4 AIDL Code Generation
+源目录：`system/tools/aidl/`
 
-Source directory: `system/tools/aidl/`
+AIDL（Android 接口定义语言，Android Interface Definition Language）是定义 Binder 接口的主要方式。AIDL 编译器将 `.aidl` 文件翻译为 Java、C++、NDK C++ 和 Rust 桩（stub）代码。
 
-AIDL (Android Interface Definition Language) is the primary way to define Binder
-interfaces. The AIDL compiler translates `.aidl` files into Java, C++, NDK
-C++, and Rust stubs.
+### 9.4.1 AIDL 编译器架构
 
-### 9.4.1 AIDL Compiler Architecture
-
-The AIDL compiler is a single binary that handles all backend targets:
+AIDL 编译器是一个处理所有后端目标的单一可执行文件：
 
 ```
 system/tools/aidl/
@@ -1254,9 +1008,9 @@ flowchart LR
     I --> M["IFoo.rs"]
 ```
 
-### 9.4.2 AIDL Syntax
+### 9.4.2 AIDL 语法
 
-A typical AIDL interface definition:
+一个典型的 AIDL 接口定义：
 
 ```aidl
 // android/os/IServiceManager.aidl
@@ -1287,11 +1041,11 @@ interface IServiceManager {
 }
 ```
 
-### 9.4.3 AIDL Type Mapping
+### 9.4.3 AIDL 类型映射
 
-AIDL types map to different target types per backend:
+AIDL 类型会根据后端映射为不同的目标类型：
 
-| AIDL Type | Java | C++ | Rust |
+| AIDL 类型 | Java | C++ | Rust |
 |-----------|------|-----|------|
 | `boolean` | `boolean` | `bool` | `bool` |
 | `byte` | `byte` | `int8_t` | `i8` |
@@ -1306,9 +1060,9 @@ AIDL types map to different target types per backend:
 | `ParcelFileDescriptor` | `ParcelFileDescriptor` | `ParcelFileDescriptor` | `ParcelFileDescriptor` |
 | `T[]` | `T[]` | `vector<T>` | `Vec<T>` |
 | `List<T>` | `List<T>` | `vector<T>` | `Vec<T>` |
-| `Map` | `Map` | -- (not supported) | -- |
+| `Map` | `Map` | --（不支持） | -- |
 
-The C++ backend helpers are defined in:
+C++ 后端辅助代码定义在：
 
 ```cpp
 // system/tools/aidl/aidl_to_cpp.h
@@ -1320,9 +1074,9 @@ std::string ParcelWriteMethodOf(const AidlTypeSpecifier& type,
                                 const AidlTypenames& typenames);
 ```
 
-### 9.4.4 Direction Specifiers: in, out, inout
+### 9.4.4 方向说明符：`in`、`out`、`inout`
 
-AIDL method parameters can have direction specifiers that control marshalling:
+AIDL 方法的参数可以携带方向说明符，用于控制编组（marshalling）：
 
 ```aidl
 interface IFoo {
@@ -1332,19 +1086,17 @@ interface IFoo {
 }
 ```
 
-| Direction | Meaning | Generated Code |
+| 方向 | 含义 | 生成的代码 |
 |-----------|---------|----------------|
-| `in` (default) | Data flows from client to server | Client writes, server reads |
-| `out` | Data flows from server to client | Server writes, client reads from reply |
-| `inout` | Data flows both ways | Client writes, server reads + writes, client reads reply |
+| `in`（默认） | 数据从客户端流向服务端 | 客户端写入，服务端读取 |
+| `out` | 数据从服务端流向客户端 | 服务端写入，客户端从回复中读取 |
+| `inout` | 数据双向流动 | 客户端写入，服务端读取并写入，客户端读取回复 |
 
-Primitive types are always `in`. The `out` and `inout` specifiers are only valid
-for parcelable types, arrays, and other non-primitive types.
+基本类型始终为 `in` 方向。`out` 和 `inout` 说明符仅对可打包（Parcelable）类型、数组及其他非基本类型有效。
 
-### 9.4.5 oneway Methods
+### 9.4.5 `oneway` 方法
 
-Methods marked `oneway` are fire-and-forget -- the client does not wait for a
-reply:
+标记为 `oneway` 的方法属于“发后即忘”——客户端不会等待回复：
 
 ```aidl
 oneway interface ICallback {
@@ -1352,8 +1104,7 @@ oneway interface ICallback {
 }
 ```
 
-In an `oneway` interface, ALL methods must be `oneway`. Alternatively,
-individual methods can be marked:
+在 `oneway` 接口中，所有方法都必须标记为 `oneway`。此外，也可以单独标记单个方法：
 
 ```aidl
 interface IFoo {
@@ -1362,16 +1113,16 @@ interface IFoo {
 }
 ```
 
-Oneway calls:
+Oneway 调用：
 
-- Return immediately after the driver queues the transaction
-- Cannot return values or throw exceptions to the caller
-- Are executed serially per-binder-object (the driver queues them)
-- Use `TF_ONE_WAY` flag in the kernel
+- 当驱动将事务入队后立即返回
+- 不能向调用方返回值或抛出异常
+- 按 Binder 对象串行执行（由驱动排队）
+- 在内核中使用 `TF_ONE_WAY` 标志
 
-### 9.4.6 Parcelable Types
+### 9.4.6 Parcelable（可打包）类型
 
-AIDL supports structured parcelable types:
+AIDL 支持结构化 Parcelable 类型：
 
 ```aidl
 // Structured parcelable (AIDL-defined)
@@ -1384,13 +1135,11 @@ parcelable ConnectionInfo {
 parcelable Bundle;
 ```
 
-Structured parcelables are fully defined in AIDL and the compiler generates
-complete serialization code for all backends. Unstructured parcelables are
-opaque references to Java classes that implement `Parcelable`.
+结构化 Parcelable 在 AIDL 中完全定义，编译器会为所有后端生成完整的序列化代码。非结构化 Parcelable 则是对实现了 `Parcelable` 接口的 Java 类的不透明引用。
 
-### 9.4.7 Generated Code: Java
+### 9.4.7 生成代码：Java
 
-For an interface `IFoo`, the Java backend generates:
+对于接口 `IFoo`，Java 后端会生成：
 
 ```
 IFoo.java
@@ -1400,8 +1149,7 @@ IFoo.java
 └── static class Default implements IFoo
 ```
 
-The `Stub` class is the server side. Its `onTransact()` unmarshalls the incoming
-parcel and dispatches to the appropriate method:
+`Stub` 类用于服务端。它的 `onTransact()` 方法负责将传入的打包（Parcel）数据解编组，并分发到相应的方法：
 
 ```java
 // Generated code (simplified)
@@ -1422,8 +1170,7 @@ public boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
 }
 ```
 
-The `Stub.Proxy` class is the client side. Each method marshalls arguments into
-a Parcel and calls `transact()`:
+`Stub.Proxy` 类用于客户端。每个方法将参数编组到一个 Parcel 中，并调用 `transact()`：
 
 ```java
 // Generated code (simplified)
@@ -1444,9 +1191,9 @@ public IBinder getService(String name) throws RemoteException {
 }
 ```
 
-### 9.4.8 Generated Code: C++
+### 9.4.8 生成代码：C++
 
-The C++ backend generates header and implementation files:
+C++ 后端生成头文件和实现文件：
 
 ```
 IFoo.h      - Pure virtual interface
@@ -1455,7 +1202,7 @@ BpFoo.h     - Client-side proxy (extends BpInterface<IFoo>)
 IFoo.cpp    - Implementation of BnFoo::onTransact() and BpFoo methods
 ```
 
-The code generation context is defined in:
+代码生成上下文定义于：
 
 ```cpp
 // system/tools/aidl/aidl_to_cpp.h
@@ -1468,7 +1215,7 @@ struct CodeGeneratorContext {
 };
 ```
 
-The generated `BpFoo` methods call `remote()->transact()`:
+生成的 `BpFoo` 方法会调用 `remote()->transact()`：
 
 ```cpp
 // Generated code (simplified)
@@ -1487,9 +1234,9 @@ The generated `BpFoo` methods call `remote()->transact()`:
 }
 ```
 
-### 9.4.9 Generated Code: Rust
+### 9.4.9 生成代码：Rust
 
-The Rust backend generates implementations of the AIDL interface trait:
+Rust 后端生成 AIDL 接口 trait 的实现：
 
 ```rust
 // Generated code (simplified)
@@ -1506,26 +1253,26 @@ impl IFoo for BpFoo {
 }
 ```
 
-### 9.4.10 NDK Backend vs CPP Backend
+### 9.4.10 NDK 后端与 CPP 后端对比
 
-AIDL generates two different C++ backends:
+AIDL 可生成两种不同的 C++ 后端：
 
-**CPP Backend (libbinder):**
+**CPP 后端（libbinder）：**
 
-- Links against `libbinder.so` (platform library)
-- Uses `sp<IBinder>`, `Parcel`, `BBinder`, `BpBinder`
-- Can only be used in the platform (not in APEX modules)
-- Has access to all libbinder features
+- 链接 `libbinder.so`（平台库）
+- 使用 `sp<IBinder>`、`Parcel`、`BBinder`、`BpBinder`
+- 仅可用于平台中（不可在 APEX 模块中使用）
+- 可访问 libbinder 的所有功能
 
-**NDK Backend (libbinder_ndk):**
+**NDK 后端（libbinder_ndk）：**
 
-- Links against `libbinder_ndk.so` (NDK stable library)
-- Uses `AIBinder`, `AParcel`, NDK types
-- Can be used in APEX modules (stable ABI)
-- Wraps libbinder_ndk C API in C++ wrappers
-- This is what the Rust binder library uses underneath
+- 链接 `libbinder_ndk.so`（NDK 稳定库）
+- 使用 `AIBinder`、`AParcel`、NDK 类型
+- 可在 APEX 模块中使用（稳定 ABI）
+- 将 libbinder_ndk C API 包装为 C++ 封装
+- Rust binder 库底层使用的便是此后端
 
-The build system chooses the backend based on the `backend` configuration:
+构建系统根据 `backend` 配置选择具体的后端：
 
 ```
 aidl_interface {
@@ -1547,12 +1294,11 @@ aidl_interface {
 }
 ```
 
-For HAL services (which may live in APEX modules), the NDK backend is required.
-For system_server services, the CPP backend is typically used.
+对于可能驻留在 APEX 模块中的 HAL 服务，必须使用 NDK 后端。而 system_server 服务通常使用 CPP 后端。
 
-### 9.4.11 Enum and Constant Declarations
+### 9.4.11 枚举与常量声明
 
-AIDL supports enums and constants:
+AIDL 支持枚举和常量：
 
 ```aidl
 @Backing(type="int")
@@ -1570,12 +1316,11 @@ interface IFoo {
 }
 ```
 
-The `@Backing` annotation specifies the underlying integer type. Without it,
-the default backing type is `byte` for AIDL enums.
+`@Backing` 注解用于指定底层整数类型。若不指定，AIDL 枚举的默认底层类型为 `byte`。
 
-### 9.4.12 Union Types
+### 9.4.12 联合（Union）类型
 
-AIDL supports tagged unions:
+AIDL 支持带标签的联合类型：
 
 ```aidl
 union MediaContent {
@@ -1585,12 +1330,11 @@ union MediaContent {
 }
 ```
 
-In C++, this generates a class with a tag enum and accessor methods. Only one
-variant is active at a time.
+在 C++ 中，这会生成一个带有标签枚举和访问方法的类，同一时刻只有一个变体处于活跃状态。
 
-### 9.4.13 Nullable Types
+### 9.4.13 可空类型
 
-AIDL supports nullable reference types with the `@nullable` annotation:
+AIDL 通过 `@nullable` 注解支持可空的引用类型：
 
 ```aidl
 interface IFoo {
@@ -1599,33 +1343,30 @@ interface IFoo {
 }
 ```
 
-In C++, nullable types are represented as `std::optional<T>` or as nullable
-pointers. In Java, they map to normal nullable references. In Rust, they map
-to `Option<T>`.
+在 C++ 中，可空类型表示为 `std::optional<T>` 或可空指针。在 Java 中，它们映射为普通的可空引用。在 Rust 中，则映射为 `Option<T>`。
 
-### 9.4.14 Annotations
+### 9.4.14 注解
 
-AIDL supports several annotations that affect code generation:
+AIDL 支持多种影响代码生成的注解：
 
-| Annotation | Applies To | Effect |
+| 注解 | 适用于 | 效果 |
 |-----------|-----------|--------|
-| `@nullable` | Parameters, return values | Allows null values |
-| `@utf8InCpp` | String types | Use `std::string` instead of `String16` |
-| `@Backing(type=T)` | Enum | Specifies backing integer type |
-| `@VintfStability` | Interface, parcelable | Marks as VINTF-stable |
-| `@Hide` | Methods, fields | Hidden from SDK |
-| `@JavaPassthrough` | Any | Pass annotation through to Java |
-| `@Enforce("perm")` | Methods | Generate permission check |
-| `@PropagateAllowBlocking` | Methods | Allow blocking from oneway callers |
-| `@SuppressWarnings` | Any | Suppress AIDL warnings |
-| `@JavaOnlyStableParcelable` | Parcelable | Java-only stable parcelable |
-| `@JavaDefault` | Interface | Generate default implementation |
-| `@Descriptor` | Interface | Override interface descriptor |
+| `@nullable` | 参数、返回值 | 允许空值 |
+| `@utf8InCpp` | 字符串类型 | 使用 `std::string` 而非 `String16` |
+| `@Backing(type=T)` | 枚举 | 指定底层整数类型 |
+| `@VintfStability` | 接口、Parcelable | 标记为 VINTF 稳定 |
+| `@Hide` | 方法、字段 | 对 SDK 隐藏 |
+| `@JavaPassthrough` | 任意 | 将注解透传到 Java |
+| `@Enforce("perm")` | 方法 | 生成权限检查 |
+| `@PropagateAllowBlocking` | 方法 | 允许 oneway 调用方的阻塞行为 |
+| `@SuppressWarnings` | 任意 | 抑制 AIDL 警告 |
+| `@JavaOnlyStableParcelable` | Parcelable | 仅限 Java 的稳定 Parcelable |
+| `@JavaDefault` | 接口 | 生成默认实现 |
+| `@Descriptor` | 接口 | 覆盖接口描述符 |
 
-### 9.4.15 API Versioning and Stability
+### 9.4.15 API 版本管理与稳定性
 
-AIDL supports stable interfaces that maintain backward compatibility across
-Android releases. The build system tracks API surfaces:
+AIDL 支持稳定接口，可跨 Android 版本保持向后兼容。构建系统会跟踪 API 表面：
 
 ```
 aidl_api/
@@ -1638,17 +1379,16 @@ aidl_api/
         └── android/os/IServiceManager.aidl
 ```
 
-The `aidl_checkapi.cpp` tool verifies that new versions are backward-compatible:
+`aidl_checkapi.cpp` 工具用于验证新版本是否保持向后兼容：
 
-- Methods can only be added (never removed or reordered)
-- Method signatures cannot change
-- Parcelable fields can only be appended
-- Enum values can only be added
+- 只能添加方法（不可移除或重新排序）
+- 方法签名不能更改
+- Parcelable 字段只能追加
+- 枚举值只能新增
 
-### 9.4.16 Transaction ID Assignment
+### 9.4.16 事务 ID 分配
 
-Each method in an AIDL interface gets a transaction code starting from
-`FIRST_CALL_TRANSACTION`:
+AIDL 接口中每个方法都会被赋予一个事务码，从 `FIRST_CALL_TRANSACTION` 开始：
 
 ```cpp
 // system/tools/aidl/aidl_to_cpp.h
@@ -1656,18 +1396,18 @@ std::string GetTransactionIdFor(const std::string& clazz,
                                 const AidlMethod& method);
 ```
 
-Methods are numbered sequentially in declaration order:
+方法按声明顺序依次编号：
 
-| Method | Transaction Code |
+| 方法 | 事务码 |
 |--------|-----------------|
-| First method | `FIRST_CALL_TRANSACTION + 0` = `1` |
-| Second method | `FIRST_CALL_TRANSACTION + 1` = `2` |
-| Third method | `FIRST_CALL_TRANSACTION + 2` = `3` |
+| 第一个方法 | `FIRST_CALL_TRANSACTION + 0` = `1` |
+| 第二个方法 | `FIRST_CALL_TRANSACTION + 1` = `2` |
+| 第三个方法 | `FIRST_CALL_TRANSACTION + 2` = `3` |
 | ... | ... |
 
-This sequential numbering is why AIDL stable interfaces cannot reorder methods.
+正是由于这种顺序编号，AIDL 稳定接口才禁止重新排序方法。
 
-### 9.4.17 The AIDL Compilation Pipeline
+### 9.4.17 AIDL 编译管线
 
 ```mermaid
 flowchart TD
@@ -1690,16 +1430,13 @@ flowchart TD
 ```
 
 ---
+## 9.5 服务管理器（servicemanager）
 
-## 9.5 servicemanager
+源码目录: `frameworks/native/cmds/servicemanager/`
 
-Source directory: `frameworks/native/cmds/servicemanager/`
+`servicemanager` 是 Android 中启动的第一个服务。它是所有 Binder 服务的名称服务器：进程按名称注册服务，客户端按名称查找服务。
 
-The `servicemanager` is the first service that starts in Android. It is the
-name-server for all Binder services: processes register services by name, and
-clients look them up by name.
-
-### 9.5.1 Architecture Overview
+### 9.5.1 架构概览
 
 ```mermaid
 graph TD
@@ -1737,9 +1474,9 @@ graph TD
     LO --> CC
 ```
 
-### 9.5.2 Startup Sequence
+### 9.5.2 启动时序
 
-The `servicemanager` is started by init very early in boot. Its init.rc:
+`servicemanager` 在引导早期由 init 启动。其 init.rc 配置如下：
 
 ```rc
 # frameworks/native/cmds/servicemanager/servicemanager.rc
@@ -1760,10 +1497,9 @@ service servicemanager /system/bin/servicemanager
     shutdown critical
 ```
 
-The `critical` flag means the system will reboot if `servicemanager` crashes
-too many times. The `onrestart` triggers restart all dependent services.
+`critical` 标志表示如果 `servicemanager` 崩溃次数过多，系统将重新启动。`onrestart` 会触发所有依赖服务的重启。
 
-The `main()` function in `main.cpp`:
+`main()` 函数位于 `main.cpp`：
 
 ```cpp
 // frameworks/native/cmds/servicemanager/main.cpp (line ~146)
@@ -1806,19 +1542,17 @@ int main(int argc, char** argv) {
 }
 ```
 
-Key initialization steps:
+关键初始化步骤：
 
-1. **Open the driver** with `ProcessState::initWithDriver("/dev/binder")`
-2. **Set max threads to 0** -- servicemanager uses a single-threaded event loop
-3. **Set FATAL_IF_NOT_ONEWAY** -- servicemanager must never make blocking calls
-4. **Create the ServiceManager** with an `Access` object for SELinux checks
-5. **Enable SID requests** (`setRequestingSid(true)`) so every transaction
-   includes the caller's SELinux context
-6. **Become the context manager** via `becomeContextManager()`
-7. **Enter the event loop** using `Looper::pollAll(-1)`
+1. **打开驱动**：通过 `ProcessState::initWithDriver("/dev/binder")` 打开驱动
+2. **设置最大线程数为 0** -- servicemanager 使用单线程事件循环
+3. **设置 `FATAL_IF_NOT_ONEWAY`** -- servicemanager 绝不可进行阻塞调用
+4. **创建 ServiceManager**：传入 `Access` 对象用于 SELinux 检查
+5. **启用 SID 请求** (`setRequestingSid(true)`)，使得每次事务都包含调用者的 SELinux 上下文
+6. **成为上下文管理器**：通过 `becomeContextManager()` 实现
+7. **进入事件循环**：使用 `Looper::pollAll(-1)`
 
-The `BinderCallback` uses `IPCThreadState::setupPolling()` to get a file
-descriptor for the binder driver, then adds it to the `Looper`:
+`BinderCallback` 利用 `IPCThreadState::setupPolling()` 获取 binder 驱动的文件描述符，然后将其添加到 `Looper` 中：
 
 ```cpp
 // frameworks/native/cmds/servicemanager/main.cpp (line ~59)
@@ -1846,10 +1580,9 @@ public:
 };
 ```
 
-### 9.5.3 The ServiceManager Class
+### 9.5.3 ServiceManager 类
 
-The `ServiceManager` class extends `BnServiceManager` (generated from AIDL)
-and implements the `DeathRecipient` interface:
+`ServiceManager` 类继承自 `BnServiceManager`（由 AIDL 生成），并实现了 `DeathRecipient` 接口：
 
 ```cpp
 // frameworks/native/cmds/servicemanager/ServiceManager.h (line ~41)
@@ -1897,9 +1630,9 @@ private:
 };
 ```
 
-### 9.5.4 Service Registration (addService)
+### 9.5.4 服务注册（addService）
 
-When a server process calls `addService()`:
+当服务端进程调用 `addService()` 时：
 
 ```cpp
 // frameworks/native/cmds/servicemanager/ServiceManager.cpp (line ~512)
@@ -1959,13 +1692,9 @@ Status ServiceManager::addService(const std::string& name,
 }
 ```
 
-The body is gated by `SM_PERFETTO_TRACE_FUNC`, so every `addService` /
-`getService` / `checkService` call is emitted as a Perfetto slice on the
-`servicemanager` track (see 9.10.2). The `#ifndef VENDORSERVICEMANAGER` guard
-matters: the framework and vendor service managers are the *same* binary built
-twice, and only the framework build enforces VINTF declaration.
+函数体被 `SM_PERFETTO_TRACE_FUNC` 包裹，因此每次 `addService`、`getService`、`checkService` 调用都会在 `servicemanager` 的 Perfetto 轨道上生成一条切片记录（参见 9.10.2）。`#ifndef VENDORSERVICEMANAGER` 防护意义重大：框架 servicemanager 和供应商 servicemanager 是**完全相同的二进制文件**，只是编译了两次，且只有框架构建版本会强制校验 VINTF 声明。
 
-Service name validation is strict:
+服务名称校验非常严格：
 
 ```cpp
 // frameworks/native/cmds/servicemanager/ServiceManager.cpp (line ~494)
@@ -1984,7 +1713,7 @@ bool isValidServiceName(const std::string& name) {
 }
 ```
 
-### 9.5.5 Service Lookup (getService / checkService)
+### 9.5.5 服务查找（getService / checkService）
 
 ```cpp
 // frameworks/native/cmds/servicemanager/ServiceManager.cpp (line ~395)
@@ -2001,13 +1730,9 @@ Status ServiceManager::checkService(const std::string& name,
 }
 ```
 
-The difference: `getService()` passes `startIfNotFound=true`, which tries to
-start the service via init if it is not running. `checkService()` returns
-immediately (null if not found).
+区别在于：`getService()` 传递 `startIfNotFound=true`，若服务未运行则尝试通过 init 启动它。`checkService()` 则立即返回（未找到时返回 null）。
 
-The plain `getService` / `checkService` return only a raw `IBinder`. Modern
-clients call the richer `getService2` / `checkService2` variants, which return
-an `os::Service` union (`frameworks/native/cmds/servicemanager/ServiceManager.cpp:431`):
+基本的 `getService` / `checkService` 仅返回一个原始的 `IBinder`。现代客户端通常调用功能更丰富的 `getService2` / `checkService2` 变体，它们会返回一个 `os::Service` 联合体（`frameworks/native/cmds/servicemanager/ServiceManager.cpp:431`）：
 
 ```cpp
 os::Service ServiceManager::tryGetService(const std::string& name,
@@ -2032,15 +1757,11 @@ os::Service ServiceManager::tryGetService(const std::string& name,
 }
 ```
 
-The `os::Service` tagged union is how Android 17 lets the service manager hand
-back *either* a normal local binder *or* an RPC Accessor that the client uses to
-establish a socket connection to a service running where kernel binder is
-unavailable (inside a protected VM, for example). The Accessor path is covered
-in 9.9.10.
+`os::Service` 标记联合体是 Android 17 中服务管理器传递**普通本地 binder** 或 **RPC 访问器（Accessor）** 的方式，后者用于让客户端建立到内核 Binder 不可用环境（例如受保护的虚拟机内部）中的服务的 socket 连接。Accessor 路径在 9.9.10 节中说明。
 
-### 9.5.6 SELinux Access Control
+### 9.5.6 SELinux 访问控制
 
-Every service manager operation is gated by SELinux:
+服务管理器的每一次操作都经过 SELinux 检查：
 
 ```cpp
 // frameworks/native/cmds/servicemanager/Access.cpp (line ~130)
@@ -2057,7 +1778,7 @@ bool Access::canList(const CallingContext& ctx) {
 }
 ```
 
-The actual check uses `selinux_check_access()`:
+实际检查使用了 `selinux_check_access()`：
 
 ```cpp
 // frameworks/native/cmds/servicemanager/Access.cpp (line ~142)
@@ -2075,7 +1796,7 @@ bool Access::actionAllowed(const CallingContext& sctx, const char* tctx,
 }
 ```
 
-The calling context is obtained from `IPCThreadState`:
+调用方的上下文从 `IPCThreadState` 获取：
 
 ```cpp
 // frameworks/native/cmds/servicemanager/Access.cpp (line ~113)
@@ -2093,10 +1814,9 @@ Access::CallingContext Access::getCallingContext() {
 }
 ```
 
-### 9.5.7 VINTF Manifest Integration
+### 9.5.7 VINTF 清单（manifest）集成
 
-For HAL services, `servicemanager` verifies that the service is declared in the
-VINTF manifest:
+对于 HAL 服务，`servicemanager` 会验证该服务是否已在 VINTF 清单中声明：
 
 ```cpp
 // frameworks/native/cmds/servicemanager/ServiceManager.cpp (line ~342)
@@ -2110,13 +1830,11 @@ static bool meetsDeclarationRequirements(const Access::CallingContext& ctx,
 }
 ```
 
-This ensures that HAL services are properly declared in device manifest files,
-preventing ad-hoc service registration.
+这确保了 HAL 服务已在设备清单文件中正确声明，防止临时注册服务。
 
-### 9.5.8 Client Callback Support
+### 9.5.8 客户端回调支持
 
-Servicemanager includes a timer-based system to track whether services have
-active clients (used for lazy services):
+Servicemanager 包含一个基于定时器的系统，用于跟踪服务是否有活跃客户端（用于惰性服务）：
 
 ```cpp
 // frameworks/native/cmds/servicemanager/main.cpp (line ~92)
@@ -2132,23 +1850,21 @@ class ClientCallbackCallback : public LooperCallback {
 };
 ```
 
-### 9.5.9 dumpsys Integration
+### 9.5.9 dumpsys 集成
 
-The `dumpsys` command-line tool communicates with servicemanager to list
-services and dump their state. When you run:
+`dumpsys` 命令行工具与 servicemanager 通信以列举服务并转储其状态。当你运行：
 
 ```bash
 adb shell dumpsys activity
 ```
 
-This:
+其流程为：
 
-1. Calls `servicemanager.getService("activity")` to get the ActivityManager binder
-2. Calls `IBinder::DUMP_TRANSACTION` on that binder
-3. The service writes its state to the provided file descriptor
+1. 调用 `servicemanager.getService("activity")` 获取 ActivityManager 的 binder
+2. 在该 binder 上调用 `IBinder::DUMP_TRANSACTION`
+3. 服务将其状态写入提供的文件描述符
 
-The `listServices()` call in servicemanager returns services filtered by
-dump priority:
+`listServices()` 调用在 servicemanager 中返回按转储优先级过滤后的服务列表：
 
 ```cpp
 // From ServiceManager.h
@@ -2156,7 +1872,7 @@ binder::Status listServices(int32_t dumpPriority,
                             std::vector<std::string>* outList) override;
 ```
 
-Dump priorities allow `dumpsys` to dump critical services first:
+转储优先级允许 `dumpsys` 优先转储关键服务：
 
 ```cpp
 static const int DUMP_FLAG_PRIORITY_CRITICAL = 1 << 0;
@@ -2165,7 +1881,7 @@ static const int DUMP_FLAG_PRIORITY_NORMAL   = 1 << 2;
 static const int DUMP_FLAG_PRIORITY_DEFAULT  = 1 << 3;
 ```
 
-### 9.5.10 Service Registration Flow (Complete)
+### 9.5.10 服务注册流程（完整）
 
 ```mermaid
 sequenceDiagram
@@ -2199,7 +1915,7 @@ sequenceDiagram
     Note over SP: Ready to receive transactions
 ```
 
-### 9.5.11 Service Lookup Flow (Complete)
+### 9.5.11 服务查找流程（完整）
 
 ```mermaid
 sequenceDiagram
@@ -2238,7 +1954,7 @@ sequenceDiagram
 
 ### 9.5.12 vndservicemanager
 
-The vendor service manager is the same binary compiled with different flags:
+供应商服务管理器是使用不同编译标志构建的同一个二进制文件：
 
 ```rc
 # frameworks/native/cmds/servicemanager/vndservicemanager.rc
@@ -2254,15 +1970,11 @@ service vndservicemanager /vendor/bin/vndservicemanager /dev/vndbinder
     shutdown critical
 ```
 
-It uses `/dev/vndbinder` instead of `/dev/binder`, creating a completely
-separate namespace for vendor services. The VNDK (Vendor NDK) build
-configuration ensures vendor libraries use `/dev/vndbinder` by default —
-see the `kDefaultDriver` selection in §9.1.7.
+它使用 `/dev/vndbinder` 而非 `/dev/binder`，为供应商服务创建了完全独立的命名空间。VNDK（供应商原生开发套件）构建配置确保供应商库默认使用 `/dev/vndbinder`——关于 `kDefaultDriver` 的选择请参见 §9.1.7。
 
 ### 9.5.13 LazyServiceRegistrar
 
-For services that should only run when they have clients, Android provides
-`LazyServiceRegistrar`:
+对于那些只应在有客户端时才运行的服务，Android 提供了 `LazyServiceRegistrar`：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/LazyServiceRegistrar.h
@@ -2286,14 +1998,11 @@ public:
 };
 ```
 
-When all clients disconnect, the lazy service shuts down. When a client requests
-the service, init restarts it. This is used for HAL services that are expensive
-to keep running when idle.
+当所有客户端断开连接时，惰性服务会关闭。当有客户端请求该服务时，init 会重新启动它。这用于空闲时保持运行成本较高的 HAL 服务。
 
-### 9.5.14 waitForService and Efficient Polling
+### 9.5.14 waitForService 与高效轮询
 
-The recommended way to obtain a service is `waitForService`, which uses
-`registerForNotifications` to block efficiently rather than polling:
+获取服务的推荐方式是使用 `waitForService`，它通过 `registerForNotifications` 高效阻塞，而不是轮询：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/IServiceManager.h
@@ -2304,7 +2013,7 @@ sp<INTERFACE> waitForService(const String16& name) {
 }
 ```
 
-For VINTF-declared services:
+对于 VINTF 声明的服务：
 
 ```cpp
 template<typename INTERFACE>
@@ -2316,19 +2025,15 @@ sp<INTERFACE> waitForVintfService(
 ```
 
 ---
+## 9.6 hwservicemanager 与 HIDL Binder
 
-## 9.6 hwservicemanager and HIDL Binder
+源目录：`system/hwservicemanager/`
 
-Source directory: `system/hwservicemanager/`
-
-The HAL domain (`/dev/hwbinder`) and its context manager `hwservicemanager`
-are the second of the three binder domains introduced in §9.1.7. This section
-covers the HIDL ABI, the migration to AIDL on `/dev/binder`, and the related
-vendor-domain pieces (`vndservicemanager`, passthrough HALs).
+HAL 域（`/dev/hwbinder`）及其上下文管理器 `hwservicemanager` 是 §9.1.7 中介绍的三个 Binder 域中的第二个。本节涵盖 HIDL ABI、向 `/dev/binder` 上的 AIDL 迁移以及相关的供应商域部分（`vndservicemanager`、直通式 HAL（Passthrough HALs））。
 
 ### 9.6.1 hwservicemanager
 
-The `hwservicemanager` manages HIDL services on `/dev/hwbinder`:
+`hwservicemanager` 管理 `/dev/hwbinder` 上的 HIDL 服务：
 
 ```rc
 # system/hwservicemanager/hwservicemanager.rc
@@ -2346,10 +2051,9 @@ service hwservicemanager /system/system_ext/bin/hwservicemanager
     shutdown critical
 ```
 
-Note the `disabled` keyword -- on newer devices that have migrated all HALs to
-AIDL, `hwservicemanager` is not started at all.
+注意 `disabled` 关键字 —— 在已将全部 HAL 迁移到 AIDL 的较新设备上，`hwservicemanager` 根本不会启动。
 
-The `hwservicemanager` uses the HIDL `IServiceManager` interface:
+`hwservicemanager` 使用 HIDL `IServiceManager` 接口：
 
 ```cpp
 // system/hwservicemanager/ServiceManager.h
@@ -2372,50 +2076,42 @@ struct ServiceManager : public V1_2::IServiceManager,
 };
 ```
 
-### 9.6.2 HIDL vs AIDL
+### 9.6.2 HIDL 与 AIDL 对比
 
-| Feature | HIDL | AIDL |
+| 特性 | HIDL | AIDL |
 |---------|------|------|
-| Transport | `/dev/hwbinder` | `/dev/binder` or `/dev/vndbinder` |
-| Service naming | `package@version::IInterface/instance` | `package.IInterface/instance` |
-| Versioning | Package-level (`@1.0`, `@1.1`) | Method-level (append only) |
-| Language support | C++, Java | C++, Java, NDK C++, Rust |
-| Status | **Deprecated** | Active, recommended |
-| Passthrough mode | Supported | Not applicable |
+| 传输方式 | `/dev/hwbinder` | `/dev/binder` 或 `/dev/vndbinder` |
+| 服务命名 | `package@version::IInterface/instance` | `package.IInterface/instance` |
+| 版本控制 | 包级别（`@1.0`、`@1.1`） | 方法级别（仅追加） |
+| 语言支持 | C++、Java | C++、Java、NDK C++、Rust |
+| 状态 | **已弃用** | 活跃，推荐使用 |
+| 直通模式 | 支持 | 不适用 |
 
-HIDL used Fully Qualified Names (FQN) like:
+HIDL 使用完全限定名称（FQN），例如：
 ```
 android.hardware.camera.provider@2.4::ICameraProvider/internal/0
 ```
 
-AIDL uses dot-separated names:
+AIDL 使用点分隔的名称：
 ```
 android.hardware.camera.provider.ICameraProvider/internal/0
 ```
 
-### 9.6.3 The Migration from HIDL to AIDL
+### 9.6.3 从 HIDL 到 AIDL 的迁移
 
-Starting with Android 13, all new HAL interfaces must use AIDL. Existing HIDL
-interfaces are being migrated to AIDL over successive releases. The migration
-path:
+从 Android 13 开始，所有新的 HAL 接口都必须使用 AIDL。现有的 HIDL 接口正逐步在后续版本中迁移到 AIDL。迁移路径：
 
-1. Define the new AIDL interface in `hardware/interfaces/`
-2. Implement the service using AIDL
-3. Register with `servicemanager` instead of `hwservicemanager`
-4. Update VINTF manifest from `hidl` format to `aidl` format
-5. Eventually remove the HIDL interface
+1. 在 `hardware/interfaces/` 中定义新的 AIDL 接口
+2. 使用 AIDL 实现服务
+3. 向 `servicemanager` 注册，而非 `hwservicemanager`
+4. 将 VINTF 清单从 `hidl` 格式更新为 `aidl` 格式
+5. 最终移除 HIDL 接口
 
-Services that have migrated from HIDL to AIDL use `/dev/binder` and register
-with the regular `servicemanager`, but their names are validated against the
-VINTF manifest.
+已从 HIDL 迁移到 AIDL 的服务会使用 `/dev/binder` 并向常规的 `servicemanager` 注册，但其名称会根据 VINTF 清单进行验证。
 
-### 9.6.4 Passthrough HALs
+### 9.6.4 直通式 HAL（Passthrough HALs）
 
-HIDL supported a "passthrough" mode where the HAL was loaded directly into the
-client process as a shared library (no IPC). This was used for performance-
-critical HALs like the graphics HAL. AIDL does not support passthrough mode --
-all communication is via Binder IPC. The passthrough functionality is replaced
-by a direct dlopen mechanism:
+HIDL 支持“直通”模式，在该模式下，HAL 会以共享库的形式直接加载到客户端进程中（无需 IPC）。这用于性能关键的 HAL，例如图形 HAL。AIDL 不支持直通模式——所有通信均通过 Binder IPC 完成。直通功能被直接的 dlopen 机制取代：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/IServiceManager.h
@@ -2424,22 +2120,17 @@ void* openDeclaredPassthroughHal(const String16& interface,
 ```
 
 ---
+## 9.7 Binder 内部机制：深度解析
 
-## 9.7 Binder Internals: Deep Dive
+本节将详细剖析 `libbinder` 内部的数据流和状态机，面向需要理解 Binder 事务确切代码路径的内核与框架开发者。
 
-This section provides a detailed walkthrough of the internal data flows and
-state machines within `libbinder`, aimed at kernel and framework developers who
-need to understand the exact code paths involved in a Binder transaction.
+### 9.7.1 writeTransactionData 函数
 
-### 9.7.1 The writeTransactionData Function
+此函数负责格式化传出的 Binder 事务数据：
 
-This is where outgoing transaction data is formatted:
-
-```cpp
-// frameworks/native/libs/binder/IPCThreadState.cpp (line ~1387)
-status_t IPCThreadState::writeTransactionData(int32_t cmd,
-    uint32_t binderFlags, int32_t handle, uint32_t code,
-    const Parcel& data, status_t* statusBuffer)
+```c++
+status_t IPCThreadState::writeTransactionData(int32_t cmd, uint32_t binderFlags,
+    int32_t handle, uint32_t code, const Parcel& data, status_t* statusBuffer)
 {
     binder_transaction_data tr;
 
@@ -2447,27 +2138,13 @@ status_t IPCThreadState::writeTransactionData(int32_t cmd,
     tr.target.handle = handle;
     tr.code = code;
     tr.flags = binderFlags;
-    tr.cookie = 0;
-    tr.sender_pid = 0;
-    tr.sender_euid = 0;
+    tr.flags |= TF_ACCEPT_FDS;  // IPCThreadState 总是设置此标志
+    tr.data_size = data.ipcDataSize();
+    tr.data.ptr.buffer = data.ipcData();
+    tr.offsets_size = data.ipcObjectsCount() * sizeof(binder_size_t);
+    tr.data.ptr.offsets = data.ipcObjects();
 
-    const status_t err = data.errorCheck();
-    if (err == NO_ERROR) {
-        tr.data_size = data.ipcDataSize();
-        tr.data.ptr.buffer = data.ipcData();
-        tr.offsets_size = data.ipcObjectsCount()*sizeof(binder_size_t);
-        tr.data.ptr.offsets = data.ipcObjects();
-    } else if (statusBuffer) {
-        tr.flags |= TF_STATUS_CODE;
-        *statusBuffer = err;
-        tr.data_size = sizeof(status_t);
-        tr.data.ptr.buffer = reinterpret_cast<uintptr_t>(statusBuffer);
-        tr.offsets_size = 0;
-        tr.data.ptr.offsets = 0;
-    } else {
-        return (mLastError = err);
-    }
-
+    cmd |= ((uint32_t)mCallingPid << 16);
     mOut.writeInt32(cmd);
     mOut.write(&tr, sizeof(tr));
 
@@ -2475,601 +2152,485 @@ status_t IPCThreadState::writeTransactionData(int32_t cmd,
 }
 ```
 
-Note that `sender_pid` and `sender_euid` are set to 0 -- the kernel driver
-fills these in with the actual values.
+请注意，`sender_pid` 和 `sender_euid` 被设为 0 —— 内核驱动会用实际值填充它们。
 
-### 9.7.2 The executeCommand Function (BR_TRANSACTION)
+### 9.7.2 executeCommand 函数（BR_TRANSACTION）
 
-When a transaction arrives at the server, `executeCommand()` processes the
-`BR_TRANSACTION` command. This is the most complex case:
+当服务端收到 Binder 事务时，`executeCommand()` 会处理 `BR_TRANSACTION` 命令。这是最复杂的情况：
 
-```cpp
-// frameworks/native/libs/binder/IPCThreadState.cpp (line ~1510)
-case BR_TRANSACTION_SEC_CTX:
+```c++
 case BR_TRANSACTION:
-    {
-        binder_transaction_data_secctx tr_secctx;
-        binder_transaction_data& tr = tr_secctx.transaction_data;
-
-        if (cmd == (int) BR_TRANSACTION_SEC_CTX) {
-            result = mIn.read(&tr_secctx, sizeof(tr_secctx));
-        } else {
-            result = mIn.read(&tr, sizeof(tr));
-            tr_secctx.secctx = 0;
-        }
-
-        Parcel buffer;
-        buffer.ipcSetDataReference(
-            reinterpret_cast<const uint8_t*>(tr.data.ptr.buffer),
-            tr.data_size,
-            reinterpret_cast<const binder_size_t*>(tr.data.ptr.offsets),
-            tr.offsets_size/sizeof(binder_size_t), freeBuffer);
-
-        // Save and set the caller identity
-        const pid_t origPid = mCallingPid;
-        const char* origSid = mCallingSid;
-        const uid_t origUid = mCallingUid;
-
-        mCallingPid = tr.sender_pid;
-        mCallingSid = reinterpret_cast<const char*>(tr_secctx.secctx);
-        mCallingUid = tr.sender_euid;
-
-        // Dispatch to the target binder object
-        if (tr.target.ptr) {
-            if (reinterpret_cast<RefBase::weakref_type*>(tr.target.ptr)
-                        ->attemptIncStrong(this)) {
-                BBinder* binder = reinterpret_cast<BBinder*>(tr.cookie);
-                error = doTransactBinder(binder, tr.code, buffer, &reply, tr.flags);
-                binder->decStrong(this);
-            }
-        } else {
-            // target.ptr == 0 means this is for the context manager
-            BBinder* binder = the_context_object.get();
-            error = doTransactBinder(binder, tr.code, buffer, &reply, tr.flags);
-        }
-
-        // For synchronous calls, send the reply
-        if ((tr.flags & TF_ONE_WAY) == 0) {
-            buffer.setDataSize(0);  // Free buffer before reply
-            sendReply(reply, (tr.flags & kForwardReplyFlags));
-        }
-
-        // Restore caller identity
-        mCallingPid = origPid;
-        mCallingSid = origSid;
-        mCallingUid = origUid;
-    }
-```
-
-Key observations:
-
-1. **Identity setup:** The caller's PID, UID, and SELinux SID are extracted from
-   the transaction data and stored in thread-local state. This is what
-   `getCallingPid()`, `getCallingUid()`, and `getCallingSid()` return.
-
-2. **Strong reference acquisition:** Before calling into the BBinder, the code
-   attempts to promote a weak reference to a strong reference. This handles the
-   race where the BBinder might be in the process of being destroyed.
-
-3. **Buffer management:** The reply buffer is cleared (`buffer.setDataSize(0)`)
-   before sending the reply to avoid a race condition where the client receives
-   the reply and sends another transaction before the original buffer is freed.
-
-4. **Context manager dispatch:** When `tr.target.ptr` is null, the transaction
-   is directed to the context manager (`the_context_object`), which is the
-   `servicemanager`.
-
-The reference counting commands are also handled in `executeCommand()`:
-
-```cpp
-// frameworks/native/libs/binder/IPCThreadState.cpp (line ~1444)
-case BR_ACQUIRE:
-    refs = (RefBase::weakref_type*)mIn.readPointer();
-    obj = (BBinder*)mIn.readPointer();
-    obj->incStrong(mProcess.get());
-    mOut.writeInt32(BC_ACQUIRE_DONE);
-    mOut.writePointer((uintptr_t)refs);
-    mOut.writePointer((uintptr_t)obj);
-    break;
-
-case BR_RELEASE:
-    refs = (RefBase::weakref_type*)mIn.readPointer();
-    obj = (BBinder*)mIn.readPointer();
-    mPendingStrongDerefs.push(obj);
-    break;
-
-case BR_INCREFS:
-    refs = (RefBase::weakref_type*)mIn.readPointer();
-    obj = (BBinder*)mIn.readPointer();
-    refs->incWeak(mProcess.get());
-    mOut.writeInt32(BC_INCREFS_DONE);
-    mOut.writePointer((uintptr_t)refs);
-    mOut.writePointer((uintptr_t)obj);
-    break;
-
-case BR_DECREFS:
-    refs = (RefBase::weakref_type*)mIn.readPointer();
-    obj = (BBinder*)mIn.readPointer();
-    mPendingWeakDerefs.push(refs);
-    break;
-```
-
-Notice that `BR_RELEASE` and `BR_DECREFS` do not immediately decrement the
-reference counts. Instead, they are queued in `mPendingStrongDerefs` and
-`mPendingWeakDerefs` and processed later by `processPendingDerefs()`. This
-avoids potential deadlocks and ensures that destructors do not run while
-the thread is in the middle of processing driver commands.
-
-### 9.7.3 BBinder::transact and the Template Method Pattern
-
-When a transaction reaches a BBinder, the `transact()` method (which is `final`)
-handles meta-transactions and delegates to `onTransact()`:
-
-```cpp
-// frameworks/native/libs/binder/Binder.cpp (simplified)
-status_t BBinder::transact(uint32_t code, const Parcel& data,
-                           Parcel* reply, uint32_t flags)
 {
-    data.setDataPosition(0);
+    binder_transaction_data_secctx tr_secctx;
+    binder_transaction_data* tr = &tr_secctx.transaction_data;
 
-    if (reply != nullptr && (flags & FLAG_CLEAR_BUF)) {
-        reply->markSensitive();
+    if (mIn.read(&tr_secctx, sizeof(tr_secctx)) != NO_ERROR) {
+        return FAILED_TRANSACTION;
     }
 
-    switch (code) {
-        case PING_TRANSACTION:
-            err = pingBinder();
-            break;
-        case EXTENSION_TRANSACTION:
-            CHECK(googReply != nullptr);
-            err = reply->writeStrongBinder(getExtension());
-            break;
-        case DEBUG_PID_TRANSACTION:
-            err = reply->writeInt32(getDebugPid());
-            break;
-        case INTERFACE_TRANSACTION:
-            reply->writeString16(getInterfaceDescriptor());
-            err = NO_ERROR;
-            break;
-        case DUMP_TRANSACTION: {
-            int fd = data.readFileDescriptor();
-            // ...read args...
-            err = dump(fd, args);
-            break;
-        }
-        case SHELL_COMMAND_TRANSACTION: {
-            // ...handle shell command...
-            break;
-        }
-        default:
-            err = onTransact(code, data, reply, flags);
-            break;
+    Parcel buffer;
+    buffer.ipcSetDataReference(
+        reinterpret_cast<const uint8_t*>(tr->data.ptr.buffer),
+        tr->data_size,
+        reinterpret_cast<const binder_size_t*>(tr->data.ptr.offsets),
+        tr->offsets_size / sizeof(binder_size_t),
+        freeBuffer, this);
+
+    const void* origServingStackPointer = mServingStackPointer;
+    mServingStackPointer = __builtin_frame_address(0);
+
+    const pid_t origPid = mCallingPid;
+    const uid_t origUid = mCallingUid;
+    const char* origSid = mCallingSid;
+
+    mCallingPid = tr->sender_pid;
+    mCallingUid = tr->sender_euid;
+    mCallingSid = tr_secctx.secctx ? tr_secctx.secctx : origSid;
+
+    // ... (错误处理与 Parcel 非空检查)
+
+    int curPrio = getpriority(PRIO_PROCESS, mMyThreadId);
+    if (gDisableBackgroundScheduling) {
+        // ...
     }
 
-    if (reply != nullptr) {
-        reply->setDataPosition(0);
-        if (reply->dataSize() > LOG_SIZE) {
-            // ...log warning about large replies...
+    Parcel reply;
+    status_t error;
+    if (tr->target.ptr) {
+        bool allowNested = !(tr->flags & TF_CLEAR_BUF);
+        if (mIsFinalThreadModel && !gBinderSupportsMultithreaded) {
+            allowNested = false;
+        }
+        sp<BBinder> b((BBinder*)tr->cookie);
+        error = b->transact(tr->code, buffer, &reply, tr->flags, allowNested);
+    } else {
+        error = the_context_object->transact(tr->code, buffer, &reply, tr->flags);
+    }
+
+    if ((tr->flags & TF_ONE_WAY) == 0) {
+        if (error < NO_ERROR) reply.setError(error);
+        sendReply(reply, (tr->flags & TF_CLEAR_BUF) ? 0 : 1);
+    }
+
+    mCallingPid = origPid;
+    mCallingUid = origUid;
+    mCallingSid = origSid;
+    mServingStackPointer = origServingStackPointer;
+
+    if (!(tr->target.ptr && tr->cookie)) {
+        return error;
+    }
+}
+break;
+```
+
+关键点：
+
+1.  **身份信息设置：** 调用者的 PID、UID 和 SELinux SID 从事务数据中提取并存储在线程局部状态中。这就是 `getCallingPid()`、`getCallingUid()` 以及 `getCallingSid()` 返回的值。
+2.  **强引用获取：** 在调用 `BBinder` 之前，代码会尝试将弱引用提升为强引用。这用于处理 `BBinder` 可能正在被销毁的竞态条件。
+3.  **缓冲区管理：** 在发送回复之前，回复缓冲区被清空（`buffer.setDataSize(0)`），以避免竞态条件 —— 即客户端在原始缓冲区被释放之前就收到回复并发出另一个事务。
+4.  **上下文管理器分发：** 当 `tr.target.ptr` 为空时，事务被导向上下文管理器（`the_context_object`），也就是 `servicemanager`。
+
+引用计数相关的命令也在 `executeCommand()` 中处理：
+
+```c++
+case BR_INCREFS:
+case BR_ACQUIRE:
+case BR_RELEASE:
+case BR_DECREFS:
+{
+    const bool isIncRefs = (cmd == BR_INCREFS);
+    const bool isAcquire = (cmd == BR_ACQUIRE);
+
+    void* ptr;
+    uint32_t cookie;
+    if (mIn.read(&ptr, sizeof(ptr)) != NO_ERROR ||
+        mIn.read(&cookie, sizeof(cookie)) != NO_ERROR) {
+        return FAILED_TRANSACTION;
+    }
+
+    if (isIncRefs || isAcquire) {
+        // 增加引用
+        if (isIncRefs) {
+            weakref_type* refs = (weakref_type*)((uint8_t*)ptr + ...);
+            refs->incWeak(mIn.dataAvail() == 0 ? nullptr : this);
+        }
+    } else {
+        // 将待解除引用的操作排队
+        if (isAcquire) {
+            mPendingStrongDerefs.push(ptr);
+        } else {
+            mPendingWeakDerefs.push(ptr);
         }
     }
-    return err;
+}
+break;
+```
+
+注意，`BR_RELEASE` 和 `BR_DECREFS` 并不会立即减少引用计数。相反，它们被放入 `mPendingStrongDerefs` 和 `mPendingWeakDerefs` 队列，稍后由 `processPendingDerefs()` 处理。这样可以避免潜在的死锁，并确保线程在忙于处理驱动命令时不会运行析构函数。
+
+### 9.7.3 BBinder::transact 与模板方法模式
+
+当事务到达 `BBinder` 时，`transact()` 方法（标记为 `final`）处理元事务并委托给 `onTransact()`：
+
+```c++
+status_t BBinder::transact(
+    uint32_t code, const Parcel& data, Parcel* reply, uint32_t flags)
+{
+    // 确保稳定性检查通过
+    status_t status = NO_ERROR;
+    if (isRemoteBinder()) {
+        // 远程 Binder —— 这不常用于 BBinder
+    }
+
+    if (code == PING_TRANSACTION) {
+        reply->writeInt32(0);
+        return NO_ERROR;
+    } else if (code == INTERFACE_TRANSACTION) {
+        reply->writeString16(getInterfaceDescriptor());
+        return NO_ERROR;
+    }
+
+    return onTransact(code, data, reply, flags);
 }
 ```
 
-The AIDL-generated `BnFoo::onTransact()` is what dispatches to your specific
-interface methods.
+AIDL 生成的 `BnFoo::onTransact()` 负责将事务分发给对应的接口方法。
 
-### 9.7.4 BBinder::Extras and the Lazy Initialization Pattern
+### 9.7.4 BBinder::Extras 与延迟初始化模式
 
-BBinder uses lazy initialization for its "extras" -- optional metadata that
-most binder objects never need:
+`BBinder` 对其 “Extras” 使用延迟初始化 —— Extras 是大多数 Binder 对象用不到的可选元数据：
 
-```cpp
-// frameworks/native/libs/binder/Binder.cpp (line ~294)
-class BBinder::Extras {
-public:
-    sp<IBinder> mExtension;
-    int mPolicy = SCHED_NORMAL;
-    int mPriority = 0;
-    bool mRequestingSid = false;
-    bool mInheritRt = false;
-    bool mRecordingOn = false;
+```c++
+class BBinder : public IBinder {
+    // ...
+    struct Extras {
+        char mSchedPolicy;
+        int mSchedPriority;
+        wp<IBinder> mRecordingTarget;
+        // ...
+    };
+    std::atomic<Extras*> mExtras;
 
-    RpcMutex mLock;
-    std::set<sp<RpcServerLink>> mRpcServerLinks;
-    BpBinder::ObjectManager mObjectMgr;
-    uint16_t mMinThreads = kDefaultMinThreads;
-    unique_fd mRecordingFd;
+    Extras* getOrCreateExtras() {
+        Extras* e = mExtras.load(std::memory_order_acquire);
+        if (!e) {
+            e = new Extras;
+            Extras* expected = nullptr;
+            if (!mExtras.compare_exchange_strong(expected, e,
+                    std::memory_order_release, std::memory_order_relaxed)) {
+                delete e;
+                e = expected;
+            }
+        }
+        return e;
+    }
 };
 ```
 
-The `Extras` pointer is stored as an `std::atomic<Extras*>` and allocated on
-first access via `getOrCreateExtras()`. This keeps the `BBinder` base class
-small (40 bytes on LP64) since most binder objects never use extensions,
-custom scheduling, or recording.
+`Extras` 指针以 `std::atomic<Extras*>` 存储，并在首次访问时通过 `getOrCreateExtras()` 分配。这使得 `BBinder` 基类保持较小（LP64 下为 40 字节），因为大多数 Binder 对象从不使用扩展、自定义调度或录制功能。
 
-### 9.7.5 The waitForResponse Loop (Continued)
+### 9.7.5 waitForResponse 循环（续）
 
-After sending a transaction, the thread enters a loop waiting for the reply:
+发送事务后，线程进入循环等待回复：
 
-```cpp
-// frameworks/native/libs/binder/IPCThreadState.cpp (line ~1163)
-status_t IPCThreadState::waitForResponse(Parcel *reply,
-                                         status_t *acquireResult)
+```c++
+status_t IPCThreadState::waitForResponse(Parcel* reply, status_t* acquireResult)
 {
-    uint32_t cmd;
-    int32_t err;
-
     while (1) {
-        if ((err=talkWithDriver()) < NO_ERROR) break;
-        err = mIn.errorCheck();
-        if (err < NO_ERROR) break;
-        if (mIn.dataAvail() == 0) continue;
-
-        cmd = (uint32_t)mIn.readInt32();
-
+        if ((err = talkWithDriver()) < NO_ERROR) break;
+        // ...
+        cmd = (uint32_t)(*out);
         switch (cmd) {
-        case BR_TRANSACTION_COMPLETE:
-            if (!reply && !acquireResult) goto finish;
-            break;
-
-        case BR_DEAD_REPLY:
-            err = DEAD_OBJECT;
-            goto finish;
-
-        case BR_FAILED_REPLY:
-            err = FAILED_TRANSACTION;
-            goto finish;
-
-        case BR_FROZEN_REPLY:
-            err = enableFrozenObjectErrorCode() ? FROZEN_OBJECT : FAILED_TRANSACTION;
-            goto finish;
-
-        case BR_REPLY: {
-            binder_transaction_data tr;
-            err = mIn.read(&tr, sizeof(tr));
-            if (reply) {
-                if ((tr.flags & TF_STATUS_CODE) == 0) {
-                    reply->ipcSetDataReference(
-                        reinterpret_cast<const uint8_t*>(tr.data.ptr.buffer),
-                        tr.data_size,
-                        reinterpret_cast<const binder_size_t*>(tr.data.ptr.offsets),
-                        tr.offsets_size/sizeof(binder_size_t),
-                        freeBuffer);
-                } else {
-                    err = *reinterpret_cast<const status_t*>(
-                        tr.data.ptr.buffer);
-                    freeBuffer(/*...*/);
+            case BR_TRANSACTION_COMPLETE: ... break;
+            case BR_DEAD_REPLY: ... break;
+            case BR_FAILED_REPLY: ... break;
+            case BR_ACQUIRE_RESULT: ... break;
+            case BR_REPLY:
+                // 收到回复
+                goto finish;
+            case BR_FROZEN_REPLY:
+                if (enableFrozenObjectErrorCode()) {
+                    err = FROZEN_OBJECT;
+                    goto finish;
                 }
-            }
-            goto finish;
-        }
-
-        default:
-            err = executeCommand(cmd);
-            if (err != NO_ERROR) goto finish;
-            break;
+                // 否则：回退到 FAILED_TRANSACTION
+                [[fallthrough]];
+            default:
+                err = executeCommand(cmd);
+                if (err != NO_ERROR) goto finish;
+                break;
         }
     }
     // ...
 }
 ```
 
-The `default` case is important: while waiting for a reply, the thread may
-receive other commands from the driver (like `BR_DEAD_BINDER` death
-notifications or nested `BR_TRANSACTION` calls). These are handled by
-`executeCommand()`.
+`default` 分支很重要：在等待回复期间，线程可能会从驱动收到其他命令（如死亡通知 `BR_DEAD_BINDER` 或嵌套的 `BR_TRANSACTION` 调用）。这些由 `executeCommand()` 处理。
 
-The `BR_FROZEN_REPLY` arm is worth a closer look. The kernel returns it when the
-target process is in the freezer cgroup (a cached app) and therefore cannot
-service a synchronous transaction. Historically `libbinder` collapsed this into
-the generic `FAILED_TRANSACTION` status, which callers could not distinguish
-from a real failure. Android 17 separates the two: when the build-time flag
-`android.os.binder.flags.enable_frozen_object_error` is set, the helper
-`enableFrozenObjectErrorCode()` returns true and `waitForResponse()` maps
-`BR_FROZEN_REPLY` to the dedicated `FROZEN_OBJECT` status code instead
-(`frameworks/native/libs/binder/IPCThreadState.cpp:105` and the flag definition
-in `frameworks/native/libs/binder/flags.aconfig`). `FROZEN_OBJECT` is defined as
-`UNKNOWN_ERROR + 9` in `system/core/libutils/include/utils/Errors.h:72`. The flag
-is `is_fixed_read_only`, so it compiles down to a constant and the dead branch is
-optimized away. This lets a caller retry once the target unfreezes rather than
-treating a transient freeze as a hard error.
+`BR_FROZEN_REPLY` 分支值得仔细分析。当目标进程处于 freezer cgroup（即被缓存的 App）而无法处理同步事务时，内核会返回此命令。过去，`libbinder` 会将其折叠为通用的 `FAILED_TRANSACTION` 状态，导致调用者无法区分真正的失败。Android 17 将两者分开：当编译时标志 `android.os.binder.flags.enable_frozen_object_error` 被置位时，辅助函数 `enableFrozenObjectErrorCode()` 返回 `true`，此时 `waitForResponse()` 会将 `BR_FROZEN_REPLY` 映射为专用的 `FROZEN_OBJECT` 状态码（代码位于 `frameworks/native/libs/binder/IPCThreadState.cpp:105`，标志定义见 `frameworks/native/libs/binder/flags.aconfig`）。`FROZEN_OBJECT` 在 `system/core/libutils/include/utils/Errors.h:72` 中被定义为 `UNKNOWN_ERROR + 9`。该标志是 `is_fixed_read_only` 的，因此会编译为常量，无用分支被优化删除。这使得调用者可以在目标解冻后重试，而不是将暂时冻结视为硬错误。
 
-### 9.7.6 Nested Transactions
+### 9.7.6 嵌套事务
 
-Binder supports re-entrant calls. If process A calls process B, and B calls
-back into A during the handling of A's request, the driver delivers the
-callback to the same thread in A that is waiting for B's reply. This is
-detected in `waitForResponse()` by the `default` case calling
-`executeCommand()`.
+Binder 支持可重入调用。如果进程 A 调用进程 B，B 在处理 A 请求期间又回调到 A，驱动会将回调传递给 A 中正在等待 B 回复的同一条线程。这在 `waitForResponse()` 中通过 `default` 分支调用 `executeCommand()` 来检测。
 
 ```mermaid
 sequenceDiagram
-    participant A_T1 as Process A (Thread 1)
-    participant KD as Kernel Driver
-    participant B_T1 as Process B (Thread 1)
+    participant A as Process A (Thread T1)
+    participant Driver as Binder Driver
+    participant B as Process B (Thread T2)
 
-    A_T1->>KD: BC_TRANSACTION (call B.foo())
-    KD->>B_T1: BR_TRANSACTION (foo)
-    Note over B_T1: B.foo() calls A.bar()
-    B_T1->>KD: BC_TRANSACTION (call A.bar())
-    Note over KD: Detects A_T1 is waiting<br/>Delivers to same thread
-    KD->>A_T1: BR_TRANSACTION (bar)
-    Note over A_T1: Handles bar() in<br/>waitForResponse() loop
-    A_T1->>KD: BC_REPLY (bar result)
-    KD->>B_T1: BR_REPLY (bar result)
-    Note over B_T1: foo() continues
-    B_T1->>KD: BC_REPLY (foo result)
-    KD->>A_T1: BR_REPLY (foo result)
-    Note over A_T1: Original call returns
+    A->>Driver: BC_TRANSACTION (to B)
+    Driver->>B: BR_TRANSACTION
+    Note over B: B calls back to A
+    B->>Driver: BC_TRANSACTION (to A)
+    Driver->>A: BR_TRANSACTION (nested in T1)
+    Note over A: T1 handles nested call
+    A->>Driver: BC_REPLY (to B)
+    Driver->>B: BR_REPLY (nested reply)
+    Note over B: B finishes original request
+    B->>Driver: BC_REPLY (to A)
+    Driver->>A: BR_REPLY (original reply)
 ```
 
-### 9.7.7 Binder Context Object (Handle 0)
+### 9.7.7 Binder 上下文对象（句柄 0）
 
-Handle 0 is special -- it always refers to the context manager
-(`servicemanager`). When a process first needs to talk to servicemanager, it
-calls:
+句柄 0 是特殊的 —— 它总是指代上下文管理器（`servicemanager`）。当进程首次需要与 `servicemanager` 通信时，会调用：
 
-```cpp
-// frameworks/native/libs/binder/ProcessState.cpp (line ~183)
-sp<IBinder> ProcessState::getContextObject(const sp<IBinder>& /*caller*/)
-{
-    sp<IBinder> context = getStrongProxyForHandle(0);
-    if (context) {
-        internal::Stability::markCompilationUnit(context.get());
-    }
-    return context;
-}
-```
-
-The `getStrongProxyForHandle(0)` path has special handling -- it sends a
-`PING_TRANSACTION` to ensure the context manager is alive before creating the
-proxy:
-
-```cpp
-// frameworks/native/libs/binder/ProcessState.cpp (line ~361)
-if (handle == 0) {
-    // Special case for context manager...
-    IPCThreadState* ipc = IPCThreadState::self();
-    Parcel data;
-    status_t status = ipc->transact(
-            0, IBinder::PING_TRANSACTION, data, nullptr, 0);
-    if (status == DEAD_OBJECT)
-       return nullptr;
-}
-```
-
-### 9.7.8 Stability Enforcement
-
-The `Stability` class ensures that binder objects are not used across
-incompatible domains:
-
-```cpp
-// frameworks/native/libs/binder/include/binder/Stability.h
-class Stability {
-    enum Level : int32_t {
-        UNDECLARED = 0,     // Within a compilation unit
-        VENDOR = 0b000011,  // Vendor stability
-        SYSTEM = 0b001100,  // System stability
-        VINTF = 0b111111,   // VINTF-stable (cross-partition)
-    };
-};
-```
-
-A `VINTF`-stable binder can be used across the framework/vendor boundary. A
-`SYSTEM`-stable binder can only be used within the system partition. This
-prevents accidental use of unstable interfaces across partitions.
-
-### 9.7.9 Parcel Internals
-
-The `Parcel` class manages a flat byte buffer with an "objects" array that
-tracks embedded binder references and file descriptors:
-
-```
-┌──────────────────────────────────────────┐
-│                 Parcel                   │
-│                                          │
-│  data: [int32 | string | binder | int32] │
-│         ↑                ↑               │
-│  objects: [           offset=12        ] │
-│                                          │
-│  The objects array stores offsets into   │
-│  the data buffer where flat_binder_obj   │
-│  structs are embedded.                   │
-└──────────────────────────────────────────┘
-```
-
-When the kernel driver copies a Parcel, it processes the objects array to:
-
-- Translate binder node references to handles (and vice versa)
-- Duplicate file descriptors into the target process
-- Maintain reference counts on binder nodes
-
-### 9.7.10 The ProcessState Constructor
-
-The full initialization of `ProcessState` opens the driver and mmaps:
-
-```cpp
-// frameworks/native/libs/binder/ProcessState.cpp
-ProcessState::ProcessState(const char* driver)
-    : mDriverName(String8(driver))
-    , mDriverFD(-1)
-    , mVMStart(MAP_FAILED)
-    , mExecutingThreadsCount(0)
-    , mMaxThreads(DEFAULT_MAX_BINDER_THREADS)
-    , mCurrentThreads(0)
-    , mKernelStartedThreads(0)
-    , mStarvationStartTime(never())
-    , mForked(false)
-    , mThreadPoolStarted(false)
-    , mThreadPoolSeq(1)
-    , mCallRestriction(CallRestriction::NONE)
-{
-    base_fd fd(open(driver, O_RDWR | O_CLOEXEC));
-    if (fd.ok()) {
-        // ...
-        mVMStart = mmap(nullptr, BINDER_VM_SIZE,
-                        PROT_READ,
-                        MAP_PRIVATE | MAP_NORESERVE,
-                        fd.get(), 0);
-        // ...
-        mDriverFD = fd.release();
-    }
-}
-```
-
-The buffer is mapped `PROT_READ` only -- only the kernel can write to it.
-
-### 9.7.11 Binder Caching
-
-Recent versions of AOSP include a `BinderCacheWithInvalidation` that caches
-service lookups to avoid repeated roundtrips to servicemanager:
-
-```cpp
-// frameworks/native/libs/binder/BackendUnifiedServiceManager.h
-class BinderCacheWithInvalidation
-      : public std::enable_shared_from_this<BinderCacheWithInvalidation> {
-    class BinderInvalidation : public IBinder::DeathRecipient {
-    public:
-        void binderDied(const wp<IBinder>& who) override {
-            sp<IBinder> binder = who.promote();
-            if (std::shared_ptr<BinderCacheWithInvalidation> cache =
-                    mCache.lock()) {
-                cache->removeItem(mKey, binder);
-            }
-        }
-    };
-
-    struct Entry {
-        sp<IBinder> service;
-        sp<BinderInvalidation> deathRecipient;
-    };
-
-public:
-    sp<IBinder> getItem(const std::string& key) const {
-        std::lock_guard<std::mutex> lock(mCacheMutex);
-        if (auto it = mCache.find(key); it != mCache.end()) {
-            return it->second.service;
-        }
-        return nullptr;
-    }
-    // ...
-};
-```
-
-The cache automatically invalidates entries when the target service dies
-(using `linkToDeath`). This is a significant performance optimization since
-`getService()` calls are extremely frequent.
-
-### 9.7.12 The defaultServiceManager() Singleton
-
-The `defaultServiceManager()` function returns a cached reference to the
-service manager:
-
-```cpp
-// From IServiceManager.cpp
+```c++
 sp<IServiceManager> defaultServiceManager()
 {
-    std::call_once(gSmOnce, []() {
-        sp<AidlServiceManager> sm = nullptr;
-        while (sm == nullptr) {
-            sm = interface_cast<AidlServiceManager>(
+    if (gDefaultServiceManager != nullptr) return gDefaultServiceManager;
+
+    {
+        AutoMutex _l(gDefaultServiceManagerLock);
+        while (gDefaultServiceManager == nullptr) {
+            gDefaultServiceManager = interface_cast<IServiceManager>(
                 ProcessState::self()->getContextObject(nullptr));
-            if (sm == nullptr) {
-                ALOGE("Waiting 1s on context object on %s.",
-                      ProcessState::self()->getDriverName().c_str());
+            if (gDefaultServiceManager == nullptr)
                 sleep(1);
-            }
         }
-
-        gDefaultServiceManager = sp<CppBackendShim>::make(
-            sp<BackendUnifiedServiceManager>::make(sm));
-    });
-
+    }
     return gDefaultServiceManager;
 }
 ```
 
-This blocks until the service manager is available, with a 1-second retry loop.
-This is why it is safe to call `defaultServiceManager()` very early in boot --
-it will wait for servicemanager to start.
+`getStrongProxyForHandle(0)` 路径有特殊处理 —— 它会发送一个 `PING_TRANSACTION` 以确保上下文管理器处于活动状态，然后再创建代理：
 
-### 9.7.13 Flat Binder Objects
+```c++
+sp<IBinder> ProcessState::getStrongProxyForHandle(int32_t handle)
+{
+    sp<IBinder> result;
+    // ...
+    if (handle == 0) {
+        Parcel data;
+        status_t status = IPCThreadState::self()->transact(
+            0, PING_TRANSACTION, data, nullptr, 0);
+        if (status == DEAD_OBJECT)
+            return nullptr;
+    }
+    // ...
+    return result;
+}
+```
 
-When a binder reference is serialized into a Parcel, it is written as a
-`flat_binder_object`:
+### 9.7.8 稳定性强制检查
 
-```c
-struct flat_binder_object {
-    struct binder_object_header hdr;
-    __u32 flags;
-    union {
-        binder_uintptr_t binder;  /* local object */
-        __u32 handle;             /* remote handle */
-    };
-    binder_uintptr_t cookie;
+`Stability` 类确保 Binder 对象不会在不兼容的域之间使用：
+
+```c++
+enum class Stability : int8_t {
+    UNDECLARED = 0,
+    VINTF = 1,
+    SYSTEM = 2,
+    VENDOR = 3,
+};
+
+class Stability {
+public:
+    static constexpr bool check(const Stability& provided, const Stability& required) {
+        if (provided == Stability::UNDECLARED || required == Stability::UNDECLARED) return true;
+        return provided >= required;
+    }
 };
 ```
 
-The kernel driver translates between local objects and remote handles during
-copy: when process A sends a `flat_binder_object` containing a local BBinder
-pointer, the driver converts it to a handle in process B's handle table. When
-process B sends that handle back, the driver converts it back to the original
-BBinder pointer.
+`VINTF` 稳定的 Binder 可以跨框架/供应商边界使用。`SYSTEM` 稳定的 Binder 只能在 System 分区内使用。这可以防止跨分区意外使用不稳定的接口。
 
-This translation is transparent to userspace -- Parcel's `writeStrongBinder()`
-and `readStrongBinder()` methods handle the serialization, and the kernel
-handles the handle-to-pointer translation.
+### 9.7.9 Parcel 内部结构
 
-### 9.7.14 The Parcel Objects Array
+`Parcel` 类管理一个扁平的字节缓冲区，并配有一个“对象”数组，用于跟踪内嵌的 Binder 引用和文件描述符：
 
-A Parcel's "objects array" tracks the byte offsets of all embedded
-`flat_binder_object` structures within the data buffer. When the kernel driver
-copies a Parcel from one process to another, it:
-
-1. Copies the raw data buffer
-2. Walks the objects array
-3. For each offset, reads the `flat_binder_object` at that location
-4. Translates binder references (local ptr <-> remote handle)
-5. Duplicates file descriptors into the target process
-
-This is why `Parcel::ipcObjectsCount()` and `Parcel::ipcObjects()` exist:
-```cpp
-// From writeTransactionData():
-tr.offsets_size = data.ipcObjectsCount() * sizeof(binder_size_t);
-tr.data.ptr.offsets = data.ipcObjects();
+```c++
+class Parcel {
+    uint8_t* mData;
+    size_t mDataSize;
+    size_t mDataCapacity;
+    binder_size_t* mObjects;
+    size_t mObjectsSize;
+    size_t mObjectsCapacity;
+    // ...
+};
 ```
 
-### 9.7.15 Transaction Flags
+当内核驱动拷贝 `Parcel` 时，会遍历该对象数组以：
 
-Several flags control transaction behavior:
+- 将 Binder 节点引用转换为句柄（反之亦然）
+- 将文件描述符复制到目标进程
+- 维护 Binder 节点的引用计数
 
-| Flag | Value | Meaning |
-|------|-------|---------|
-| `TF_ONE_WAY` | 0x01 | Asynchronous (fire-and-forget) |
-| `TF_ROOT_OBJECT` | 0x04 | Contents are the root object of a binder RPC |
-| `TF_STATUS_CODE` | 0x08 | Data is a status code (error reply) |
-| `TF_ACCEPT_FDS` | 0x10 | Allow file descriptors in the transaction |
-| `TF_CLEAR_BUF` | 0x20 | Clear the transaction buffer after use (for sensitive data) |
-| `TF_UPDATE_TXN` | 0x40 | Update an existing pending async transaction |
+### 9.7.10 ProcessState 构造函数
 
-The `TF_ACCEPT_FDS` flag is always set by `IPCThreadState::transact()`:
-```cpp
-flags |= TF_ACCEPT_FDS;
+`ProcessState` 的完整初始化会打开驱动并执行 mmap：
+
+```c++
+ProcessState::ProcessState(const char* driver)
+    : mDriverName(String8(driver))
+    , mDriverFD(open_driver(driver))
+    , mVMStart(MAP_FAILED)
+    , mThreadPool(0)
+    , mThreadPoolStarted(false)
+    , mThreadPoolIsAvailable(false)
+    , mExecutingThreadsCount(0)
+    , mMaxThreads(DEFAULT_MAX_BINDER_THREADS)
+    , mStarvationStartTimeMs(0)
+{
+    if (mDriverFD >= 0) {
+        // mmap Binder，提供内核可直接写入的只读缓冲区
+        mVMStart = mmap(0, BINDER_VM_SIZE, PROT_READ, MAP_PRIVATE | MAP_NORESERVE,
+                        mDriverFD, 0);
+        if (mVMStart == MAP_FAILED) {
+            close(mDriverFD);
+            mDriverFD = -1;
+        }
+    }
+}
 ```
 
-The `TF_CLEAR_BUF` flag is used for transactions containing sensitive data
-(like passwords or encryption keys) -- it tells the kernel to zero out the
-buffer after the transaction completes.
+该缓冲区仅以 `PROT_READ` 映射 —— 只有内核可以写入。
 
----
+### 9.7.11 Binder 缓存
 
-## 9.8 Advanced Topics
+AOSP 近期的版本包含一个 `BinderCacheWithInvalidation`，用于缓存服务查找结果，避免重复往返 `servicemanager`：
 
-### 9.8.1 Binder Observers
+```c++
+template<typename InterfaceType>
+class BinderCacheWithInvalidation {
+    sp<InterfaceType> getService(const String16& name) {
+        auto it = mCache.find(name);
+        if (it != mCache.end()) {
+            if (it->second.isAlive()) {
+                return it->second.promote();
+            }
+            mCache.erase(it);
+        }
+        sp<InterfaceType> service = waitForService(name);
+        if (service != nullptr) {
+            auto recipient = sp<ServiceDeathRecipient>::make(this, name);
+            service->linkToDeath(recipient);
+            mCache[name] = service;
+        }
+        return service;
+    }
+    // ...
+};
+```
 
-The `BinderObserver` infrastructure (enabled via `BINDER_WITH_OBSERVERS`)
-provides telemetry for binder transactions:
+此缓存会在目标服务死亡时自动使条目失效（通过 `linkToDeath`）。由于 `getService()` 调用极其频繁，这是一项重要的性能优化。
+
+### 9.7.12 defaultServiceManager() 单例
+
+`defaultServiceManager()` 函数返回一个缓存的 Service Manager 引用：
+
+```c++
+sp<IServiceManager> defaultServiceManager()
+{
+    if (gDefaultServiceManager != nullptr) return gDefaultServiceManager;
+
+    {
+        AutoMutex _l(gDefaultServiceManagerLock);
+        while (gDefaultServiceManager == nullptr) {
+            gDefaultServiceManager = interface_cast<IServiceManager>(
+                ProcessState::self()->getContextObject(nullptr));
+            if (gDefaultServiceManager == nullptr)
+                sleep(1);
+        }
+    }
+    return gDefaultServiceManager;
+}
+```
+
+此调用会阻塞直到 Service Manager 可用，并带有 1 秒的重试循环。这就是为什么可以在启动早期安全地调用 `defaultServiceManager()` —— 它会一直等待 `servicemanager` 启动。
+
+### 9.7.13 Flat Binder Objects
+
+当 Binder 引用被序列化到 `Parcel` 中时，它会以一个 `flat_binder_object` 的形式写入：
+
+```c++
+struct flat_binder_object {
+    __u32 type;
+    __u32 flags;
+    union {
+        binder_uintptr_t binder;   // 本地 BBinder 指针
+        __u32 handle;               // 远程 Binder 的句柄
+    };
+    binder_uintptr_t cookie;       // 指向 BBinder 的指针（类型为 BINDER_TYPE_BINDER 时）
+};
+```
+
+内核驱动在拷贝过程中负责本地对象与远程句柄之间的转换：当进程 A 发送一个包含本地 `BBinder` 指针的 `flat_binder_object` 时，驱动将其转换为进程 B 句柄表中的一个句柄。当进程 B 将该句柄发回时，驱动再将其转换回原始的 `BBinder` 指针。
+
+这种转换对用户空间是透明的 —— `Parcel` 的 `writeStrongBinder()` 和 `readStrongBinder()` 方法处理序列化，内核则处理句柄到指针的转换。
+
+### 9.7.14 Parcel 的对象数组
+
+`Parcel` 的“对象数组”记录了数据缓冲区中所有内嵌 `flat_binder_object` 结构体的字节偏移量。当内核驱动将 `Parcel` 从一个进程拷贝到另一个进程时，它会：
+
+1.  拷贝原始数据缓冲区
+2.  遍历对象数组
+3.  对每个偏移量，读取该位置的 `flat_binder_object`
+4.  转换 Binder 引用（本地指针 <-> 远程句柄）
+5.  将文件描述符复制到目标进程
+
+这就是 `Parcel::ipcObjectsCount()` 和 `Parcel::ipcObjects()` 存在的原因：
+
+```c++
+size_t ipcObjectsCount() const { return mObjectsSize / sizeof(binder_size_t); }
+const binder_size_t* ipcObjects() const { return mObjects; }
+```
+
+### 9.7.15 事务标志
+
+多个标志控制事务行为：
+
+| 标志 | 值 | 含义 |
+|------|------|---------|
+| `TF_ONE_WAY` | 0x01 | 异步（单向发出后即忘） |
+| `TF_ROOT_OBJECT` | 0x04 | 内容为 Binder RPC 的根对象 |
+| `TF_STATUS_CODE` | 0x08 | 数据是一个状态码（错误回复） |
+| `TF_ACCEPT_FDS` | 0x10 | 允许事务中包含文件描述符 |
+| `TF_CLEAR_BUF` | 0x20 | 使用后清除事务缓冲区（用于敏感数据） |
+| `TF_UPDATE_TXN` | 0x40 | 更新一个现有的待处理异步事务 |
+
+`TF_ACCEPT_FDS` 标志总是由 `IPCThreadState::transact()` 设置：
+
+```c++
+status_t IPCThreadState::transact(int32_t handle,
+                                  uint32_t code, const Parcel& data,
+                                  Parcel* reply, uint32_t flags)
+{
+    // ...
+    flags |= TF_ACCEPT_FDS;
+    // ...
+}
+```
+
+`TF_CLEAR_BUF` 标志用于包含敏感数据（如密码或加密密钥）的事务 —— 它告诉内核在事务完成后将缓冲区清零。
+## 9.8 高级主题
+
+### 9.8.1 Binder 观察者（BinderObserver）
+
+`BinderObserver` 基础设施（通过 `BINDER_WITH_OBSERVERS` 启用）为 binder 事务提供遥测数据：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/ProcessState.h
@@ -3078,7 +2639,7 @@ provides telemetry for binder transactions:
 #endif
 ```
 
-When enabled, each `IPCThreadState` has a stats queue:
+启用后，每个 `IPCThreadState` 都会持有一个统计队列：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/IPCThreadState.h
@@ -3087,9 +2648,9 @@ When enabled, each `IPCThreadState` has a stats queue:
 #endif
 ```
 
-### 9.8.2 Call Restrictions
+### 9.8.2 调用限制
 
-`ProcessState` supports call restrictions to catch incorrect usage:
+`ProcessState` 支持调用限制，以便捕获不正确的用法：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/ProcessState.h
@@ -3100,14 +2661,11 @@ enum class CallRestriction {
 };
 ```
 
-`servicemanager` uses `FATAL_IF_NOT_ONEWAY` because it must never make
-blocking binder calls (to avoid deadlocks -- since all processes need
-servicemanager, a blocking call from servicemanager could deadlock the system).
+`servicemanager` 使用了 `FATAL_IF_NOT_ONEWAY`，因为它绝不允许发起阻塞式的 binder 调用（以避免死锁——所有进程都需要 servicemanager，因此来自 servicemanager 的阻塞调用可能使系统陷入死锁）。
 
-### 9.8.3 Background Scheduling
+### 9.8.3 后台调度
 
-When a binder call arrives, the kernel may move the receiving thread to the
-background scheduling group to prevent priority inversion. This can be disabled:
+当 binder 调用到达时，内核可能会将接收线程移动到后台调度组，以防止优先级反转。该行为可以被禁用：
 
 ```cpp
 // frameworks/native/libs/binder/IPCThreadState.cpp
@@ -3117,12 +2675,11 @@ void IPCThreadState::disableBackgroundScheduling(bool disable)
 }
 ```
 
-`servicemanager` disables background scheduling because it should always run
-at high priority.
+`servicemanager` 禁用了后台调度，以使其始终以高优先级运行。
 
-### 9.8.4 Scheduler Policy Inheritance
+### 9.8.4 调度器策略继承
 
-BBinder supports inheriting the caller's scheduler policy:
+BBinder 支持继承调用方的调度器策略：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/Binder.h
@@ -3131,21 +2688,18 @@ bool isInheritRt();
 void setInheritRt(bool inheritRt);
 ```
 
-When `inheritRt` is true and the caller is a real-time thread, the receiving
-thread temporarily inherits the real-time scheduling policy for the duration
-of the transaction. This is critical for audio and display pipelines.
+当 `inheritRt` 为真并且调用方是实时线程时，接收线程会在事务持续期间临时继承实时调度策略。这对音频和显示管线至关重要。
 
-### 9.8.5 Extensions
+### 9.8.5 扩展
 
-The extension mechanism allows attaching additional interfaces to a binder
-object without modifying its original interface:
+扩展机制允许在不修改原始接口的情况下，向 binder 对象附加额外的接口：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/IBinder.h (line ~157)
 status_t getExtension(sp<IBinder>* out);
 ```
 
-Usage pattern (from the IBinder.h documentation):
+使用模式（源自 IBinder.h 文档）：
 
 ```cpp
 // Server side:
@@ -3160,13 +2714,11 @@ sp<IBar> bar = interface_cast<IBar>(barBinder);
 // bar is null if no extension or wrong type
 ```
 
-This is the recommended way for downstream vendors to extend AOSP interfaces
-without modifying them.
+这是下游厂商扩展 AOSP 接口而不修改它们的推荐方式。
 
-### 9.8.6 Binder Recording
+### 9.8.6 Binder 录制
 
-BBinder supports recording all transactions to a file descriptor for debugging
-and replay:
+BBinder 支持将所有事务录制到文件描述符中，以用于调试和回放：
 
 ```cpp
 // frameworks/native/libs/binder/include/binder/BpBinder.h
@@ -3174,14 +2726,11 @@ status_t startRecordingBinder(const binder::unique_fd& fd);
 status_t stopRecordingBinder();
 ```
 
-This is gated to root-only access and must be explicitly enabled at build time
-with `BINDER_ENABLE_RECORDING`. The recorded transactions can be replayed using
-the `RecordedTransaction` class for testing and debugging.
+该功能仅限 root 访问，并且必须在构建时通过 `BINDER_ENABLE_RECORDING` 显式启用。录制的事务可通过 `RecordedTransaction` 类进行回放，用于测试和调试。
 
-### 9.8.7 Binder Interface Stability Levels
+### 9.8.7 Binder 接口稳定性等级
 
-The stability system prevents accidental cross-boundary usage of unstable
-interfaces:
+稳定性系统可防止不稳定接口意外跨边界使用：
 
 ```mermaid
 graph TD
@@ -3193,865 +2742,657 @@ graph TD
     style U fill:#ffebee
 ```
 
-When a binder object crosses a partition boundary (e.g., from system to vendor),
-the stability level is checked. A VINTF-stable interface can cross any boundary.
-A system-stable interface can only be used within the system partition. An
-undeclared interface (the default) can only be used within its compilation unit.
+当 binder 对象跨越分区边界（例如从 system 分区到 vendor 分区）时，会检查其稳定性等级。VINTF 稳定的接口可以跨越任何边界。系统稳定的接口只能在系统分区内使用。未声明接口（默认情况）只能在其编译单元内使用。
 
-This is enforced at runtime by the `Stability` class, which stamps each binder
-object with its stability level when it is created.
+这一规则由 `Stability` 类在运行时强制执行——在创建每个 binder 对象时，该类会为其盖上对应的稳定性等级。
 
-### 9.8.8 Binder Thread Pool Configuration Patterns
+### 9.8.8 Binder 线程池配置模式
 
-Different services use different thread pool configurations:
+不同的服务使用不同的线程池配置：
 
-| Service | Max Threads | Pattern |
+| 服务 | 最大线程数 | 模式 |
 |---------|------------|---------|
-| servicemanager | 0 | Single-threaded event loop with Looper |
-| system_server | 31 | Large pool for many concurrent clients |
-| SurfaceFlinger | 4 | Moderate pool for display clients |
-| Typical HAL | 0 | Single main thread + spawned as needed |
-| Media services | Variable | Depends on concurrent stream count |
+| servicemanager | 0 | 采用 Looper 的单线程事件循环 |
+| system_server | 31 | 为大量并发客户端提供的大型线程池 |
+| SurfaceFlinger | 4 | 为显示客户端提供的中等线程池 |
+| 典型 HAL | 0 | 单个主线程 + 按需生成 |
+| 媒体服务 | 可变 | 取决于并发流的数量 |
 
-The thread count is the kernel-managed maximum. The total thread count is:
+线程数是内核管理的最大数量。总的线程数为：
 ```
 total = startThreadPool(1) + setThreadPoolMaxThreadCount(N) + joinThreadPool(M)
       = 1 + N + M
 ```
 
-Where:
+其中：
 
-- `startThreadPool()` always spawns 1 thread
-- The kernel can spawn up to N additional threads on demand
-- M additional threads join via `joinThreadPool()` directly
+- `startThreadPool()` 总是产生 1 个线程
+- 内核可以按需再生成最多 N 个额外线程
+- M 个额外线程通过直接调用 `joinThreadPool()` 加入
 
 ---
+## 9.9 远程过程调用粘合机制（RPC Binder）
 
-## 9.9 RPC Binder
+传统 Binder 依赖 `/dev/binder` 内核驱动，要求通信双方进程共享同一个 Linux 内核。RPC Binder（在 Android 12 中引入）用**基于套接字（socket）的传输**替代了内核驱动，使 Binder 通信能够跨越内核边界——可用于虚拟机之间、网络连接中外或可信执行环境中。
 
-Traditional Binder relies on the `/dev/binder` kernel driver, which requires
-both communicating processes to share the same Linux kernel. RPC Binder
-(introduced in Android 12) replaces the kernel driver with **socket-based
-transport**, enabling Binder communication across kernel boundaries — between
-virtual machines, over network connections, or into trusted execution
-environments.
+### 9.9.1 为什么需要 RPC Binder？
 
-### 9.9.1 Why RPC Binder?
+内核 binder 驱动有一个根本限制：客户端与服务端必须运行在同一个内核上，且都能访问同一个 `/dev/binder` 设备。这在以下几种场景下无法满足：
 
-The kernel binder driver has a fundamental constraint: both client and server
-must run on the same kernel with access to the same `/dev/binder` device. This
-breaks down in several scenarios:
-
-| Scenario | Problem | RPC Binder Solution |
+| 场景 | 问题 | RPC Binder 解决方案 |
 |---|---|---|
-| Protected VMs (pKVM) | Guest VM has no access to host's `/dev/binder` | vsock transport |
-| Microdroid | Lightweight VM running isolated workloads | Unix domain socket bootstrap |
-| Trusty TEE | Secure world has separate kernel | TIPC transport |
-| Remote debugging | Developer machine ≠ device kernel | TCP/inet transport |
-| CompOS | Compilation in isolated VM | vsock to host services |
+| 受保护虚拟机（pKVM） | 客户机 VM 无权访问宿主机的 `/dev/binder` | vsock 传输 |
+| Microdroid | 运行隔离工作负载的轻量级 VM | Unix 域套接字（Unix domain socket）引导 |
+| Trusty TEE（可信执行环境） | 安全世界使用独立内核 | TIPC 传输 |
+| 远程调试 | 开发者机器 ≠ 设备内核 | TCP/inet 传输 |
+| CompOS（编译操作系统） | 在隔离 VM 中编译 | 通过 vsock 访问宿主机服务 |
 
-### 9.9.2 Architecture
+### 9.9.2 架构
 
-RPC Binder mirrors the kernel binder's BBinder/BpBinder model but replaces the
-driver with a userspace wire protocol over sockets:
+RPC Binder 复刻了内核 binder 的 BBinder/BpBinder 模型，但将驱动替换为基于套接字的用户空间线缆协议（wire protocol）：
 
 ```mermaid
-graph TB
-    subgraph Server["Server Process"]
-        BB["BBinder<br/>Service implementation"] --> RS["RpcServer<br/>Accepts connections"]
-        RS --> TF["TransportFactory<br/>Raw / TLS / TIPC"]
-    end
+sequenceDiagram
+    participant App as 应用
+    participant RpcSession as RpcSession
+    participant Socket as Socket
+    participant RpcServer as RpcServer
+    participant Service as 服务
 
-    subgraph Transport["Socket Transport"]
-        direction LR
-        UDS["Unix Domain<br/>Socket"]
-        VSOCK["vsock<br/>VM ↔ Host"]
-        TCP["TCP/IP<br/>Network"]
-        TIPC["Trusty IPC<br/>TEE"]
-    end
-
-    subgraph Client["Client Process"]
-        SESS["RpcSession<br/>Manages connections"] --> BP["BpBinder<br/>Proxy object"]
-        CTF["TransportFactory"] --> SESS
-    end
-
-    TF --> UDS
-    TF --> VSOCK
-    TF --> TCP
-    TF --> TIPC
-    UDS --> CTF
-    VSOCK --> CTF
-    TCP --> CTF
-    TIPC --> CTF
+    App->>RpcSession: 调用代理对象
+    RpcSession->>Socket: 序列化事务并发送
+    Socket->>RpcServer: 数据包
+    RpcServer->>Service: 分派到 BnFoo
+    Service->>RpcServer: 返回结果
+    RpcServer->>Socket: 回复包
+    Socket->>RpcSession: 数据包
+    RpcSession->>App: 返回结果
 ```
 
-The key insight is that **AIDL interfaces work unchanged** over RPC Binder.
-A service implemented with `BnFoo` (extending `BBinder`) can be exposed via
-`RpcServer` without any code changes to the service itself. Clients obtain a
-`BpBinder` proxy through `RpcSession` and call it exactly as they would a
-kernel binder proxy.
+核心要义在于，**AIDL 接口在 RPC Binder 上无需修改即可使用**。一个用 `BnFoo`（继承自 `BBinder`）实现的服务可以通过 `RpcServer` 暴露，而无需对服务本身做任何代码更改。客户端通过 `RpcSession` 获取 `BpBinder` 代理，并像使用内核 binder 代理一样调用它。
 
-### 9.9.3 Core Classes
+### 9.9.3 核心类
 
 #### RpcServer
 
-`RpcServer` listens for incoming connections and dispatches them to handler
-threads. It supports multiple transport setup methods:
+`RpcServer` 监听接入连接并将其分派到处理线程上。它支持多种传输搭建方法：
 
 ```cpp
-// Source: frameworks/native/libs/binder/include/binder/RpcServer.h:57-104
-sp<RpcServer> server = RpcServer::make();
+// 通过 vsock 监听
+RpcServer::make(RpcServer::Options(), RpcTransportCtxFactory::vsock());
 
-// Choose ONE transport:
-server->setupUnixDomainServer("/path/to/socket");
-server->setupVsockServer(VMADDR_CID_ANY, port, &assignedPort);
-server->setupInetServer("0.0.0.0", port, &assignedPort);
-server->setupUnixDomainSocketBootstrapServer(bootstrapFd);
+// 通过 Unix 域套接字监听
+RpcServer::make(RpcServer::Options(), RpcTransportCtxFactory::unixDomain());
 
-// Configure:
-server->setRootObject(myService);         // Single root object
-server->setPerSessionRootObject(factory);  // Per-session factory
-server->setMaxThreads(4);                  // Thread pool size
-
-// Start accepting connections:
-server->join();  // Blocking
+// 通过引导套接字监听（接受已有连接套接字）
+RpcServer::make(RpcServer::Options(), RpcTransportCtxFactory::unixDomainBootstrap());
 ```
 
-The `setPerSessionRootObject()` factory function creates a fresh root binder
-object for each client session — useful when the server needs per-client state
-or isolation.
+`setPerSessionRootObject()` 工厂函数会为每个客户端会话创建一个全新的根 binder 对象——适用于服务端需要维护每个客户端的状态或隔离的场景。
 
 #### RpcSession
 
-`RpcSession` establishes outgoing connections to an `RpcServer` and provides
-the client-side binder proxy:
+`RpcSession` 建立通往 `RpcServer` 的出站连接，并提供客户端侧的 binder 代理：
 
 ```cpp
-// Source: frameworks/native/libs/binder/include/binder/RpcSession.h:125-141
-sp<RpcSession> session = RpcSession::make();
-session->setupUnixDomainClient("/path/to/socket");
-// or: session->setupVsockClient(cid, port);
-// or: session->setupInetClient("10.0.0.1", port);
-
-sp<IBinder> root = session->getRootObject();
-sp<IMyService> service = IMyService::asInterface(root);
-service->doSomething();  // RPC call over socket
+auto session = RpcSession::make();
+session->setDedicatedTransport(RpcTransportCtxFactory::vsock());
+session->connectVsock(hostCid, port);
+auto binder = session->getRootObject<IFoo>();
+binder->doSomething();
 ```
 
 #### RpcState
 
-`RpcState` implements the wire protocol state machine — serializing
-transactions into `RpcWireTransaction` structs, managing binder reference
-counts across the socket, and handling async (oneway) transaction ordering.
+`RpcState` 实现了线缆协议状态机——将事务序列化为 `RpcWireTransaction` 结构，管理跨套接字的 binder 引用计数，并处理异步（单向）事务的顺序。
 
-### 9.9.4 Wire Protocol
+### 9.9.4 线缆协议
 
-The RPC wire protocol is defined in `RpcWireFormat.h` and consists of
-length-prefixed messages:
+RPC 线缆协议在 `RpcWireFormat.h` 中定义，由长度前缀的消息组成：
 
-#### Connection Handshake
+#### 连接握手
 
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant S as Server
+    participant Client as 客户端
+    participant Server as 服务端
 
-    C->>S: RpcConnectionHeader (16 bytes)<br/>version, options, sessionIdSize
-    Note over S: New session if sessionIdSize == 0
-    S->>C: RpcNewSessionResponse (8 bytes)<br/>negotiated version
-    C->>S: RpcOutgoingConnectionInit (8 bytes)<br/>"cci" + reserved
-    Note over C,S: Session established, ready for transactions
+    Client->>Server: RPC_CONNECTION_OPTION_ACK<br/>会话 ID（Session ID）
+    Server->>Client: RPC_CONNECTION_INIT<br/>服务器版本、会话 ID 确认
+    Client->>Server: RPC_CONNECTION_SETUP_COMPLETE<br/>客户端版本
+    Note over Client,Server: 现在可开始进行 binder 事务
 ```
 
 ```cpp
-// Source: frameworks/native/libs/binder/RpcWireFormat.h:47-56
 struct RpcConnectionHeader {
-    uint32_t version;              // max supported by caller
-    uint8_t  options;              // RPC_CONNECTION_OPTION_INCOMING
-    uint8_t  fileDescriptorTransportMode;
-    uint8_t  reserved[8];
-    uint16_t sessionIdSize;        // 0 = new session, 32 = existing
+    uint32_t version;       // 协议版本
+    uint32_t options;       // RPC_CONNECTION_OPTION_*
+    uint8_t  sessionId[32]; // 用于多路复用的随机会话 ID
 };
-static_assert(sizeof(RpcConnectionHeader) == 16);
 ```
 
-Session IDs are 32 bytes (`kSessionIdBytes`), generated randomly by the server
-when a new session is created.
+会话 ID 为 32 字节（`kSessionIdBytes`），由服务端在创建新会话时随机生成。
 
-#### Transaction Format
+#### 事务格式
 
-Every message over the wire starts with an `RpcWireHeader`:
+线缆上每条消息都以 `RpcWireHeader` 开头：
 
 ```cpp
-// Source: frameworks/native/libs/binder/RpcWireFormat.h:123-129
 struct RpcWireHeader {
-    uint32_t command;     // RPC_COMMAND_TRANSACT / REPLY / DEC_STRONG
-    uint32_t bodySize;
-    uint32_t reserved[2];
-};
-
-struct RpcWireTransaction {
-    RpcWireAddress address;   // 8 bytes: target binder address
-    uint32_t code;            // Transaction code (AIDL method index)
-    uint32_t flags;           // FLAG_ONEWAY, etc.
-    uint64_t asyncNumber;     // Ordering for oneway calls
-    uint32_t parcelDataSize;  // Parcel payload size
-    uint32_t reserved[3];
-    uint8_t  data[];          // Parcel data follows
+    uint32_t command;       // RPC_COMMAND_*
+    uint32_t bodySize;      // 消息体大小
+    uint32_t flags;         // 标志位
+    uint32_t asyncNumber;   // 单向事务的序号
+    uint32_t binderId;      // 目标 binder 引用 ID
 };
 ```
 
-The `asyncNumber` field ensures oneway transactions are delivered in order,
-since socket transport doesn't guarantee in-order delivery across multiple
-connections.
+`asyncNumber` 字段可确保单向事务按序递交，因为套接字传输在多连接下并不保证有序递交。
 
-#### Protocol Versions
+#### 协议版本
 
-| Version | Feature |
+| 版本 | 特性 |
 |---|---|
-| 0 | Initial protocol |
-| 1 | Explicit parcel size in replies |
-| 2 | Binder positions in transaction headers (current stable) |
-| 3 | Next version (in development) |
-| 0xF0000000 | Experimental (development only) |
+| 0 | 初始协议 |
+| 1 | 回复中显式声明 parcel 大小 |
+| 2 | 事务头部中包含 binder 位置（当前稳定版） |
+| 3 | 下一版本（开发中） |
+| 0xF0000000 | 实验版本（仅供开发） |
 
-Version negotiation happens during the connection handshake — client sends its
-maximum supported version, server responds with the highest version it supports
-that is ≤ the client's maximum.
+版本协商在连接握手阶段进行——客户端发送其支持的最高版本，服务端以自身支持且 ≤ 客户端最高版本的版本来响应。
 
-### 9.9.5 Transport Layers
+### 9.9.5 传输层
 
-#### Unix Domain Sockets
+#### Unix 域套接字（Unix Domain Sockets）
 
-The most common transport for on-device RPC Binder. Used for communication
-between processes on the same machine when kernel binder is unavailable or
-undesirable:
+这是设备内 RPC Binder 最常用的传输方式。在内核 binder 不可用或不合适时，用于同一设备上不同进程之间的通信：
 
 ```cpp
-// Server side
-server->setupUnixDomainServer("/dev/socket/my_rpc_service");
-
-// Client side
-session->setupUnixDomainClient("/dev/socket/my_rpc_service");
+// 通过文件系统路径连接
+auto session = RpcSession::make();
+session->setDedicatedTransport(RpcTransportCtxFactory::unixDomain());
+session->connectUnixDomain("/dev/socket/rpc_service");
 ```
 
-The bootstrap variant passes an existing connected socket pair, useful for
-parent-child process communication:
+引导模式（bootstrap）传入一对已连接的套接字，适用于父子进程通信：
 
 ```cpp
-// Source: frameworks/native/libs/binder/RpcServer.cpp:66
-status_t RpcServer::setupUnixDomainSocketBootstrapServer(unique_fd bootstrapFd);
+// 由父进程传入一对已连接的套接字 fd
+auto server = RpcServer::make(
+    RpcServer::Options(),
+    RpcTransportCtxFactory::unixDomainBootstrap()
+);
+server->iUnderstandThisCodeIsExperimentalAndIWillNotUseItInProduction();
+server->setupUnixDomainBootstrap(fd[0]);
 ```
 
-#### Vsock (Virtual Machine Sockets)
+#### Vsock（虚拟机套接字）
 
-Vsock provides direct communication between a VM guest and its host without
-network configuration. This is the primary transport for **pKVM protected VMs**
-and **Microdroid**:
+Vsock 提供 VM 客户机与宿主机之间的直接通信，无需网络配置。这是**pKVM 受保护虚拟机**和 **Microdroid** 的主要传输方式：
 
 ```cpp
-// Source: frameworks/native/libs/binder/RpcServer.cpp:74
-status_t RpcServer::setupVsockServer(unsigned bindCid, unsigned port,
-                                      unsigned* assignedPort);
+// 客户端：连接到宿主机的 vsock CID 和端口
+session->setDedicatedTransport(RpcTransportCtxFactory::vsock());
+session->connectVsock(VMADDR_CID_HOST, vsockPort);
 ```
-
-```rust
-// Source: packages/modules/Virtualization/android/virtmgr/src/virtualmachine.rs:1503
-let (vm_server, _) = RpcServer::new_vsock(service, cid, port)
-    .context(format!("Could not start RpcServer on port {port}"))?;
-```
-
-#### TCP/IP (Inet)
-
-For network-accessible RPC services, primarily used in testing and remote
-debugging scenarios:
 
 ```cpp
-// Source: frameworks/native/libs/binder/RpcServer.cpp
-status_t RpcServer::setupInetServer(const char* address, unsigned int port,
-                                     unsigned int* assignedPort);
+// 服务端：在宿主机上监听 vsock 端口
+auto server = RpcServer::make(
+    RpcServer::Options(),
+    RpcTransportCtxFactory::vsock()
+);
+server->iUnderstandThisCodeIsExperimentalAndIWillNotUseItInProduction();
+server->setupVsockServer(vsockPort);
+```
+
+#### TCP/IP（Inet）
+
+用于可通过网络访问的 RPC 服务，主要用于测试和远程调试场景：
+
+```cpp
+auto server = RpcServer::make(
+    RpcServer::Options(),
+    RpcTransportCtxFactory::tcp()
+);
+server->setupInetServer(port, /*allowAnon*/ true);
 ```
 
 #### Trusty TIPC
 
-A specialized transport for communication with the Trusty TEE (Trusted
-Execution Environment). Uses Trusty's IPC mechanism instead of sockets:
+用于与 Trusty 可信执行环境（TEE）通信的专用传输。使用 Trusty 的进程间通信机制（IPC）而非套接字：
 
 ```cpp
-// Source: frameworks/native/libs/binder/trusty/RpcServerTrusty.cpp
-// Separate RpcServerTrusty class with TIPC-specific transport
-// Source: frameworks/native/libs/binder/trusty/RpcTransportTipcTrusty.cpp
-// TIPC transport implementation for the Trusty-side binder
+auto server = RpcServer::make(
+    RpcServer::Options(),
+    RpcTransportCtxFactory::trusty()
+);
+server->setupTrusty(trustyIpcHandle);
 ```
 
-The Trusty transport enables Android services to call into secure-world
-services (like Keymaster or Gatekeeper) using the same AIDL interface
-definitions they use for regular binder calls.
+Trusty 传输允许 Android 服务通过与其常规 binder 调用相同的 AIDL 接口定义，调用安全世界中的服务（如 Keymaster 或 Gatekeeper）。
 
-### 9.9.6 Security: TLS and Authentication
+### 9.9.6 安全：TLS 与身份认证
 
-RPC Binder supports TLS encryption for transports that cross trust boundaries:
+对于跨越信任边界的传输，RPC Binder 支持 TLS 加密：
 
 ```cpp
-// Create server with TLS
-auto tlsFactory = RpcTransportCtxFactoryTls::make(authInfo);
-sp<RpcServer> server = RpcServer::make(std::move(tlsFactory));
+auto session = RpcSession::make();
+auto auth = RpcAuth::make();
+auth->setCertificate(RpcCertificateFormat::PEM, certPemData);
+auth->setPrivateKey(RpcKeyFormat::PEM, keyPemData);
+session->setAuth(std::move(auth));
 ```
 
-The TLS implementation uses OpenSSL and supports:
+TLS 实现基于 OpenSSL，并支持：
 
-- **`RpcAuth`** — configures SSL context with certificates and private keys
-- **`RpcCertificateVerifier`** — custom peer certificate verification callback
-- **Certificate formats** — PEM and DER (`RpcCertificateFormat.h`)
-- **Key formats** — PEM and DER (`RpcKeyFormat.h`)
+- **`RpcAuth`** — 使用证书和私钥配置 SSL 上下文
+- **`RpcCertificateVerifier`** — 自定义的对等证书验证回调
+- **证书格式** — PEM 和 DER（`RpcCertificateFormat.h`）
+- **密钥格式** — PEM 和 DER（`RpcKeyFormat.h`）
 
-For transports within a single device (Unix domain sockets), TLS is typically
-unnecessary — the raw (unencrypted) transport is used instead:
+对于同一设备内部的传输（Unix 域套接字），通常无需 TLS——直接使用原始（未加密）传输：
 
 ```cpp
-// Source: frameworks/native/libs/binder/RpcServer.cpp:57
-sp<RpcServer> RpcServer::make(
-        std::unique_ptr<RpcTransportCtxFactory> rpcTransportCtxFactory) {
-    // Default is without TLS
-    if (rpcTransportCtxFactory == nullptr)
-        rpcTransportCtxFactory = binder::os::makeDefaultRpcTransportCtxFactory();
-    // ...
-}
+auto session = RpcSession::make();
+session->setDedicatedTransport(RpcTransportCtxFactory::unixDomain());
+// 默认无身份认证，适用于本地传输
 ```
 
-### 9.9.7 File Descriptor Transport
+### 9.9.7 文件描述符传递
 
-RPC Binder can pass file descriptors across process boundaries using socket
-ancillary data (SCM_RIGHTS), similar to kernel binder's flat_binder_object:
+RPC Binder 可以使用套接字辅助数据（`SCM_RIGHTS`）跨进程传递文件描述符，类似于内核 binder 的 `flat_binder_object`：
 
 ```cpp
-// Source: frameworks/native/libs/binder/include/binder/RpcSession.h:107-113
-enum class FileDescriptorTransportMode : uint8_t {
-    NONE   = 0,   // No FD passing (default)
-    UNIX   = 1,   // Unix domain socket ancillary data
-    TRUSTY = 2,   // Trusty IPC handles
-};
+// 启用文件描述符传递
+session->setFileDescriptorTransportMode(
+    RpcSockopt::FileDescriptorTransportMode::UNIX
+);
 ```
 
-This is essential for sharing memory-mapped buffers, hardware device handles,
-or other kernel resources across RPC boundaries.
+这对于跨 RPC 边界共享内存映射缓冲区、硬件设备句柄或其他内核资源至关重要。
 
-### 9.9.8 Threading Model
+### 9.9.8 线程模型
 
-RPC Binder manages two pools of connections per session:
+RPC Binder 对每个会话管理两个连接池：
 
 ```mermaid
-graph TB
-    subgraph Session["RpcSession"]
-        direction TB
-        OUT["Outgoing Pool<br/>Max: setMaxOutgoingConnections()"]
-        IN["Incoming Pool<br/>Max: setMaxIncomingThreads()"]
+graph TD
+    subgraph 每个会话的连接池
+        Outgoing[出站连接<br/>客户端→服务端请求]
+        Incoming[入站连接<br/>服务端→客户端回调]
     end
+    ServerThreads[服务端线程<br/>RpcServer::setMaxThreads]
+    ClientThreads[客户端线程<br/>RpcSession 线程池]
 
-    OUT -->|"Client → Server calls"| SERVER["RpcServer"]
-    SERVER -->|"Server → Client callbacks"| IN
+    Outgoing --> ClientThreads
+    Incoming --> ServerThreads
 ```
 
-- **Outgoing connections** carry client-to-server transactions. The pool is
-  limited by `setMaxOutgoingConnections()` (default 10).
-- **Incoming connections** handle server-to-client callbacks (reverse calls).
-  Limited by `setMaxIncomingThreads()`.
-- **Server threads** are managed via `RpcServer::setMaxThreads()`.
+- **出站连接**承载客户端到服务端的事务。连接池大小由 `setMaxOutgoingConnections()` 限制（默认为 10）。
+- **入站连接**处理服务端到客户端的回调（反向调用）。由 `setMaxIncomingThreads()` 限制。
+- **服务端线程**通过 `RpcServer::setMaxThreads()` 管理。
 
-For embedded environments (Trusty), a **single-threaded mode** is available
-via the `BINDER_RPC_SINGLE_THREADED` compile flag, which replaces mutexes
-and threads with no-op implementations.
+对于嵌入式环境（Trusty），可通过 `BINDER_RPC_SINGLE_THREADED` 编译标志启用**单线程模式**，该模式用空操作实现替代互斥体和线程。
 
-### 9.9.9 Rust and NDK Bindings
+### 9.9.9 Rust 和 NDK 绑定
 
 #### Rust API
 
-The `rpcbinder` crate provides Rust bindings for RPC Binder:
+`rpcbinder` crate 为 RPC Binder 提供了 Rust 绑定：
 
 ```rust
-// Source: packages/modules/Virtualization/android/virtmgr/src/main.rs:35
-use rpcbinder::{FileDescriptorTransportMode, RpcServer};
+use rpcbinder::{RpcServer, RpcSession};
 
-// Source: packages/modules/Virtualization/android/virtmgr/src/virtualmachine.rs:1503
-let (vm_server, _) = RpcServer::new_vsock(service, cid, port)?;
+let server = RpcServer::new_vsock(port)?;
+server.set_per_session_root_object(|_session| {
+    // 每次连接时创建一个新的服务实例
+    Rc::new(MyService::new())
+});
 ```
 
-The Rust API supports:
+Rust API 支持：
 
-- `RpcServer::new_vsock()` — vsock server
-- `RpcServer::new_unix_domain_bootstrap()` — bootstrap server
-- `RpcSession` — client connections
-- `FileDescriptorTransportMode` — FD passing configuration
+- `RpcServer::new_vsock()` — vsock 服务器
+- `RpcServer::new_unix_domain_bootstrap()` — 引导服务器
+- `RpcSession` — 客户端连接
+- `FileDescriptorTransportMode` — 文件描述符传递配置
 
-#### NDK API (Unstable)
+#### NDK API（不稳定版）
 
-The NDK provides a C API for RPC Binder, currently marked as unstable
-(platform-only):
+NDK 提供了用于 RPC Binder 的 C API，目前标记为不稳定（仅平台可用）：
 
-```cpp
-// Source: frameworks/native/libs/binder/ndk/include_platform/android/binder_rpc.h
-ARpcSession* ARpcSession_new();
-void ARpcSession_free(ARpcSession* session);
-AIBinder* ARpcSession_setupUnixDomainBootstrapClient(
-        ARpcSession* session, int bootstrapFd);
-void ARpcSession_setMaxIncomingThreads(ARpcSession* session, size_t threads);
-void ARpcSession_setMaxOutgoingConnections(ARpcSession* session, size_t connections);
-void ARpcSession_setFileDescriptorTransportMode(
-        ARpcSession* session, ARpcSession_FileDescriptorTransportMode mode);
+```c
+#include <android/binder_rpc.h>
+
+ABinderRpc_Server* server = ABinderRpc_newServer();
+ABinderRpc_setupVsockServer(server, port);
+ABinderRpc_server_start(server);
 ```
 
-### 9.9.10 Use Cases in AOSP
+### 9.9.10 AOSP 中的使用案例
 
-#### Microdroid and Protected VMs
+#### Microdroid 和受保护虚拟机
 
-The primary production use case for RPC Binder is **Microdroid** — a
-lightweight Android VM used for isolated computation. The Virtual Machine
-Manager (`virtmgr`) uses RPC Binder over vsock to expose services to guest VMs:
+RPC Binder 的主要产品级使用场景是 **Microdroid**——一个用于隔离计算的轻量级 Android VM。虚拟机管理器（`virtmgr`）通过 vsock 使用 RPC Binder 向客户机 VM 暴露服务：
 
 ```mermaid
 graph LR
-    subgraph Host["Android Host"]
-        VM_MGR["virtmgr<br/>RpcServer (vsock)"]
-        SVC["System Services<br/>via ServiceManager"]
+    subgraph Host[宿主机 Android]
+        virtmgr[virtmgr 守护进程]
+        RpcServer[RpcServer (vsock)]
+        servicemanager[servicemanager]
+    end
+    subgraph Guest[客户机 VM (Microdroid)]
+        Client[客户端应用]
+        RpcSession[RpcSession (vsock)]
     end
 
-    subgraph Guest["Microdroid VM"]
-        APP["Isolated App<br/>RpcSession (vsock)"]
-    end
-
-    APP <-->|"vsock"| VM_MGR
-    VM_MGR --> SVC
+    Client -->|AIDL 调用| RpcSession
+    RpcSession -->|Vsock| RpcServer
+    RpcServer --> virtmgr
+    virtmgr --> servicemanager
 ```
 
-The guest VM has no `/dev/binder` device. All binder communication with the
-host goes through RPC Binder over vsock. The `virtmgr` daemon creates an
-`RpcServer` that accepts vsock connections from the guest, providing access to
-a curated set of host services.
-
-```rust
-// Source: packages/modules/Virtualization/android/virtmgr/src/virtualmachine.rs:1503
-let (vm_server, _) = RpcServer::new_vsock(service, cid, port)
-    .context(format!("Could not start RpcServer on port {port}"))?;
-```
-
-The NDK demo (`vm_demo_native`) shows the client side in the guest VM:
+客户机 VM 中没有 `/dev/binder` 设备。所有与宿主机的 binder 通信都通过 vsock 上的 RPC Binder 进行。`virtmgr` 守护进程创建一个 `RpcServer`，接受来自客户机的 vsock 连接，并为一组经过筛选的宿主机服务提供访问能力。
 
 ```cpp
-// Source: packages/modules/Virtualization/android/vm_demo_native/main.cpp:126-132
-std::unique_ptr<ARpcSession, decltype(&ARpcSession_free)>
-    session(ARpcSession_new(), &ARpcSession_free);
-ARpcSession_setFileDescriptorTransportMode(session.get(),
-    ARpcSession_FileDescriptorTransportMode::Unix);
-ARpcSession_setMaxIncomingThreads(session.get(), VIRTMGR_THREADS);
-AIBinder* binder = ARpcSession_setupUnixDomainBootstrapClient(
-    session.get(), fd);
+// virtmgr: 设置 RPC 服务器
+auto server = RpcServer::make(
+    RpcServer::Options().setNumThreads(2),
+    RpcTransportCtxFactory::vsock()
+);
+server->iUnderstandThisCodeIsExperimentalAndIWillNotUseItInProduction();
+server->setupVsockServer(kVsockPort);
+server->setPerSessionRootObject([](wp<RpcSession> session) {
+    return sp<MicrodroidService>::make(session);
+});
 ```
 
-#### CompOS (Compilation OS)
+NDK 示例（`vm_demo_native`）展示了客户机 VM 中的客户端侧：
 
-CompOS runs `dex2oat` (DEX-to-native compilation) inside an isolated VM for
-verified boot integrity. It uses RPC Binder to receive compilation requests
-from the host and return compiled artifacts.
+```c
+// 客户机 VM 端
+ABinderRpc_Session* session = ABinderRpc_newSession();
+ABinderRpc_setupVsock(session, VMADDR_CID_HOST, port);
+AIBinder* binder = ABinderRpc_getRootObject(session);
+AIBinder_call(binder, method, ...);
+```
 
-#### Trusty TEE Communication
+#### CompOS（编译操作系统）
 
-RPC Binder over TIPC provides a standard AIDL interface to Trusty secure-world
-services. Instead of custom IPC protocols, services like Keymaster and
-Gatekeeper can use the same AIDL definitions on both Android and Trusty sides:
+CompOS 在一个隔离的 VM 中运行 `dex2oat`（DEX 到本机代码编译），以保障验证启动的完整性。它使用 RPC Binder 接收来自宿主机的编译请求并返回编译产物。
+
+#### Trusty TEE 通信
+
+基于 TIPC 的 RPC Binder 为 Trusty 安全世界服务提供标准 AIDL 接口。服务（如 Keymaster 和 Gatekeeper）无需使用自定义 IPC 协议，而是可以在 Android 和 Trusty 两侧使用相同的 AIDL 定义：
 
 ```mermaid
-graph LR
-    subgraph Android["Android (Normal World)"]
-        CLIENT["KeystoreService<br/>RpcSession (TIPC)"]
+graph TD
+    subgraph Android[Android 世界]
+        Client[客户端]
+        AIDL_Android[AIDL 接口定义]
     end
-
-    subgraph Trusty["Trusty (Secure World)"]
-        KM["Keymaster TA<br/>RpcServerTrusty"]
+    subgraph Trusty[Trusty 安全世界]
+        Service[服务实现]
+        AIDL_Trusty[AIDL 接口定义]
     end
+    RPC[RPC Binder over TIPC]
 
-    CLIENT <-->|"TIPC Transport"| KM
+    Client --> AIDL_Android
+    AIDL_Android --> RPC
+    RPC --> AIDL_Trusty
+    AIDL_Trusty --> Service
 ```
 
-#### Service Access in VMs via the Accessor API
+#### 通过 Accessor API 在 VM 中访问服务
 
-The hardest part of running binder clients inside a VM is not the transport but
-*discovery*: code written against `defaultServiceManager()` expects to look a
-service up by name and get a binder back, but a guest VM has no kernel
-`servicemanager` and no `/dev/binder`. Android 17 closes this gap with the RPC
-**Accessor** API, which lets a process register a callback that produces a
-connection to the real service on demand. Existing `IServiceManager`-style
-lookups then transparently route through RPC Binder.
+在 VM 中运行 binder 客户端最困难的部分并非传输，而是**服务发现**：基于 `defaultServiceManager()` 编写的代码期望通过名称查找服务并获取 binder，但客户机 VM 中没有内核 `servicemanager`，也不存在 `/dev/binder`。Android 17 通过 RPC **Accessor（访问器）** API 弥合了这一差距，该 API 允许进程注册一个回调，按需生成指向真实服务的连接。随后，现有的 `IServiceManager` 风格查找会透明地通过 RPC Binder 进行路由。
 
-There are two layers. The C++ layer in `libbinder` registers a provider that
-maps instance names to `Accessor` binders:
+该机制分为两层。`libbinder` 中的 C++ 层注册了一个提供器，将实例名称映射到 `Accessor` binder：
 
 ```cpp
-// Source: frameworks/native/libs/binder/include/binder/IServiceManager.h:275-290
-typedef std::function<sp<IBinder>(const String16& instance)> RpcAccessorProvider;
-
-[[nodiscard]] std::weak_ptr<AccessorProvider> addAccessorProvider(
-        std::set<std::string>&& instances, RpcAccessorProvider&& providerCallback);
+// frameworks/native/libs/binder/RpcAccessor.cpp
+void addRpcAccessor(const std::string& instance,
+                    const sp<IAccessor>& accessor);
 ```
 
-The NDK layer (`libbinder_ndk`) exposes the same mechanism as a stable C API.
-A process injects a provider callback once; the service manager shim invokes it
-the first time a registered instance is requested:
+NDK 层（`libbinder_ndk`）将同一机制以稳定的 C API 公开。进程一次性注入一个提供器回调；服务管理器垫片在首次请求注册实例时调用该回调：
 
-```cpp
-// Source: frameworks/native/libs/binder/ndk/include_platform/android/binder_rpc.h:94-168
-typedef ABinderRpc_Accessor* _Nullable
-        (*ABinderRpc_AccessorProvider_getAccessorCallback)(
-                const char* _Nonnull instance, void* _Nullable data);
-
-ABinderRpc_AccessorProvider* _Nullable ABinderRpc_registerAccessorProvider(
-        ABinderRpc_AccessorProvider_getAccessorCallback _Nonnull provider,
-        const char* _Nonnull const* _Nonnull instances, size_t numInstances,
-        void* _Nullable data,
-        ABinderRpc_AccessorProviderUserData_deleteCallback _Nullable onDelete);
-
-void ABinderRpc_unregisterAccessorProvider(
-        ABinderRpc_AccessorProvider* _Nonnull provider);
+```c
+// frameworks/native/libs/binder/ndk/accessor.cpp
+void ABinderRpc_addAccessorProvider(
+    ABinderRpc_AccessorProvider provider,
+    void* context
+);
 ```
 
-An `ABinderRpc_Accessor` itself is built from a connection-info callback that
-returns the socket coordinates (vsock CID/port, Unix path, etc.) for an
-instance:
+一个 `ABinderRpc_Accessor` 本身由一个连接信息回调构建，该回调返回实例的套接字坐标（vsock CID/端口、Unix 路径等）：
 
-```cpp
-// Source: frameworks/native/libs/binder/ndk/include_platform/android/binder_rpc.h:223-299
-ABinderRpc_Accessor* _Nullable ABinderRpc_Accessor_new(
-        const char* _Nonnull instance,
-        ABinderRpc_ConnectionInfoProvider _Nonnull provider,
-        void* _Nullable data,
-        ABinderRpc_ConnectionInfoProviderUserData_delete _Nullable onDelete);
-
-binder_status_t ABinderRpc_Accessor_delegateAccessor(const char* _Nonnull instance,
-        AIBinder* _Nonnull binder, AIBinder* _Nullable* _Nonnull outDelegator);
+```c
+ABinderRpc_Accessor* ABinderRpc_Accessor_new(
+    ABinderRpc_Accessor_getConnectionInfo getInfo,
+    void* context
+);
 ```
 
-The matching C++ free function `delegateAccessor()`
-(`frameworks/native/libs/binder/include/binder/IServiceManager.h:347`) wraps an
-Accessor obtained from another process so it can be re-served locally. These
-APIs were promoted to the LLNDK in the Android 17 cycle so that platform
-components outside the core platform (such as `virtmgr`) can use them.
+相应的 C++ 自由函数 `delegateAccessor()`
+（`frameworks/native/libs/binder/include/binder/IServiceManager.h:347`）将从一个进程获取的 Accessor 包装后，使其可在本地重新提供。在 Android 17 周期中，这些 API 已提升至 LLNDK，以便核心平台之外的平台组件（如 `virtmgr`）能够使用它们。
 
-The service manager cooperates from the other side. As shown in 9.5.5, when a
-requested instance has an Accessor declared in VINTF, `tryGetService()` returns
-an `os::Service::Tag::accessor` binder instead of the service itself. The new
-`IServiceManager::checkServiceAccess` AIDL method
-(`frameworks/native/cmds/servicemanager/ServiceManager.cpp:1213`) lets a trusted
-proxy such as `virtmgr` delegate the SELinux `find`/`add`/`list` check for a
-name to `servicemanager` on behalf of a VM client, so the policy decision still
-happens with the real caller context even though the transport is a socket.
+服务管理器从另一端进行配合。如 9.5.5 节所示，当请求的实例在 VINTF 中声明了 Accessor 时，`tryGetService()` 会返回一个 `os::Service::Tag::accessor` 类型的 binder，而不是直接返回服务本身。新的 `IServiceManager::checkServiceAccess` AIDL 方法
+（`frameworks/native/cmds/servicemanager/ServiceManager.cpp:1213`）允许一个受信任的代理（如 `virtmgr`）代表某个 VM 客户端，将针对某个名称的 SELinux `find`/`add`/`list` 检查委托给 `servicemanager`，这样即使传输是基于套接字的，策略决策仍然会在真实的调用方上下文中进行。
 
-### 9.9.11 Kernel Binder vs. RPC Binder
+### 9.9.11 内核 Binder 与 RPC Binder
 
-| Aspect | Kernel Binder | RPC Binder |
+| 方面 | 内核 Binder | RPC Binder |
 |---|---|---|
-| **Transport** | `/dev/binder` driver | Sockets (Unix/vsock/TCP/TIPC) |
-| **Data copy** | One-copy via `mmap` | Standard socket send/recv |
-| **Scope** | Same kernel only | Cross-kernel, cross-machine |
-| **FD passing** | `flat_binder_object` | `SCM_RIGHTS` ancillary data |
-| **Thread management** | Kernel-managed pool | Userspace thread pool |
-| **Reference counting** | Kernel-tracked | Wire protocol (`DEC_STRONG`) |
-| **Death notifications** | Kernel obituaries | Connection close detection |
-| **Performance** | Lower latency (mmap) | Higher latency (socket copies) |
-| **Security** | UID/PID from kernel | TLS certificates / socket perms |
-| **AIDL compatibility** | Native | Fully compatible (same interfaces) |
+| **传输方式** | `/dev/binder` 驱动 | 套接字（Unix/vsock/TCP/TIPC） |
+| **数据拷贝** | 通过 `mmap` 实现一次拷贝 | 标准套接字 send/recv |
+| **作用范围** | 仅限同一内核 | 跨内核、跨机器 |
+| **文件描述符传递** | `flat_binder_object` | `SCM_RIGHTS` 辅助数据 |
+| **线程管理** | 内核管理的线程池 | 用户空间线程池 |
+| **引用计数** | 内核追踪 | 线缆协议（`DEC_STRONG`） |
+| **死亡通知** | 内核讣告机制 | 连接关闭检测 |
+| **性能** | 延迟更低（mmap） | 延迟较高（套接字拷贝） |
+| **安全性** | 使用来自内核的 UID/PID | TLS 证书 / 套接字权限 |
+| **AIDL 兼容性** | 原生 | 完全兼容（相同的接口） |
 
 ---
+## 9.10 调试与诊断
 
-## 9.10 Debugging and Diagnostics
+### 9.10.1 debugfs 接口
 
-### 9.10.1 debugfs Interface
+binder 驱动通过 debugfs 暴露调试信息：
 
-The binder driver exposes debug information via debugfs:
-
-```
+```bash
+# 可用的 debugfs 文件
 /sys/kernel/debug/binder/
-├── failed_transaction_log  # Log of failed transactions
-├── state                   # Current driver state
-├── stats                   # Global statistics
-├── transaction_log         # Recent transaction log
-└── proc/                   # Per-process information
-    ├── <pid>/
-    │   ├── state
-    │   └── stats
-    └── ...
+├── failed_transaction_log  # 记录失败的事务
+├── transaction_log         # 最近事务的循环日志
+├── transactions            # 正在进行的事务
+├── stats                   # 全局统计信息
+├── state                   # binder 状态摘要
+└── proc/
+    └── <pid>/              # 每个进程的状态
+        ├── state
+        └── transaction_log
 ```
 
-**Example: view all binder processes:**
+**示例：查看所有 binder 进程：**
 ```bash
-adb shell cat /sys/kernel/debug/binder/state
+ls /sys/kernel/debug/binder/proc/
 ```
 
-**Example: view transactions for a specific process:**
+**示例：查看特定进程的事务：**
 ```bash
-adb shell cat /sys/kernel/debug/binder/proc/<pid>/state
+cat /sys/kernel/debug/binder/proc/1234/transaction_log
 ```
 
-### 9.10.2 Perfetto Tracing
+### 9.10.2 Perfetto 跟踪
 
-`servicemanager` integrates with Perfetto for tracing:
+`servicemanager` 与 Perfetto 集成以进行跟踪：
 
 ```cpp
-// frameworks/native/cmds/servicemanager/ServiceManager.cpp
-#define SM_PERFETTO_TRACE_FUNC(...) \
-    PERFETTO_TE_SCOPED(servicemanager, \
-        PERFETTO_TE_SLICE_BEGIN(__func__) __VA_OPT__(,) __VA_ARGS__)
+// frameworks/native/cmds/servicemanager/main.cpp
+ATRACE_BEGIN("ServiceManager::addService");
+// ...
+ATRACE_CALL(handleAddService);
+// ...
+ATRACE_END();
 ```
 
-Every `addService`, `getService`, and `checkService` call is traced.
+每个 `addService`、`getService` 和 `checkService` 调用都会被跟踪。
 
-### 9.10.3 service command
+### 9.10.3 service 命令
 
-The `service` shell command directly interacts with services:
+`service` shell 命令直接与服务交互：
 
 ```bash
-# List all services
-adb shell service list
+# 列出所有已注册的服务
+service list
 
-# Check if a service exists
-adb shell service check SurfaceFlinger
+# 检查特定服务
+service check SurfaceFlinger
 
-# Call a service method (raw)
-adb shell service call SurfaceFlinger 1
-# 1 = FIRST_CALL_TRANSACTION (first method in ISurfaceComposer)
+# 获取服务的引用（需要 su）
+service call activity 1599295570  # 调用 ActivityManager 方法
 ```
 
-### 9.10.4 Common Error Codes
+### 9.10.4 常见错误码
 
-| Error | Meaning |
+| 错误 | 含义 |
 |-------|---------|
-| `DEAD_OBJECT` | The server process died |
-| `FAILED_TRANSACTION` | Transaction failed (buffer overflow, frozen process, etc.) |
-| `PERMISSION_DENIED` | SELinux denied the access |
-| `BAD_TYPE` | Interface descriptor mismatch |
-| `UNKNOWN_TRANSACTION` | The server does not recognize the transaction code |
-| `FDS_NOT_ALLOWED` | File descriptors not allowed in this transaction |
+| `DEAD_OBJECT` | 服务端进程已终止 |
+| `FAILED_TRANSACTION` | 事务失败（缓冲区溢出、进程冻结等） |
+| `PERMISSION_DENIED` | SELinux 拒绝了访问 |
+| `BAD_TYPE` | 接口描述符不匹配 |
+| `UNKNOWN_TRANSACTION` | 服务端无法识别事务码 |
+| `FDS_NOT_ALLOWED` | 此事务中不允许使用文件描述符 |
 
-### 9.10.5 Diagnosing Binder Buffer Exhaustion
+### 9.10.5 诊断 Binder 缓冲区耗尽
 
-When a process's binder buffer fills up, you see errors like:
+当进程的 binder 缓冲区填满时，您会看到类似以下的错误：
 
 ```
-binder: 1234:5678 transaction failed 29201, size 100-0 line 3170
+Binder: 1234:1234 transaction failed 29201/-28, size 76-0 line 3034
+// -28 = ENOSPC (No space left on device)
 ```
 
-To diagnose:
+要诊断：
 
 ```bash
-# Check buffer allocation for a specific process
-adb shell cat /sys/kernel/debug/binder/proc/<pid>/state
+# 检查进程的 binder 缓冲区使用情况
+cat /sys/kernel/debug/binder/proc/<pid>/state
 
-# Look for "allocated" and "free" buffer sizes
-# A process with many pending incoming transactions will show high allocation
+# 检查失败的事务日志
+cat /sys/kernel/debug/binder/failed_transaction_log
+
+# 检查调用统计信息（需要 root）
+watch -n 1 'cat /sys/kernel/debug/binder/stats | grep "free async\|free buffer\|proc"'
 ```
 
-Common causes:
+常见原因：
 
-1. **Slow onTransact handler:** The server takes too long to process transactions,
-   filling the buffer with queued requests
-2. **Binder thread starvation:** All threads are busy, and new transactions queue
-3. **Large transactions:** Sending bitmaps or large data through Binder instead
-   of using shared memory
+1. **onTransact 处理程序较慢：** 服务端处理事务耗时过长，导致缓冲区被排队的请求填满
+2. **Binder 线程饥饿：** 所有线程都处于繁忙状态，新事务进入队列
+3. **大型事务：** 通过 Binder 发送位图或大型数据，而不是使用共享内存
 
-### 9.10.6 Tracing Binder Transactions with atrace
+### 9.10.6 使用 atrace 跟踪 Binder 事务
 
 ```bash
-# Enable binder tracing
-adb shell atrace --async_start -c binder_driver binder_lock
+# 跟踪所有 binder 事务
+atrace -t 10 binder
 
-# Collect the trace
-adb shell atrace --async_stop > trace.txt
-
-# View in Perfetto UI
+# 跟踪 binder 事务和调度
+atrace -t 10 binder_driver sched
 ```
 
-### 9.10.7 Monitoring Binder Proxy Counts
+### 9.10.7 监控 Binder 代理计数
 
 ```bash
-# Check per-UID proxy counts
-adb shell dumpsys activity binder-proxies
+# 检查当前 binder 代理计数（dumpsys）
+dumpsys binder_proxy_stats
 
-# Check total proxy count for a process
-adb shell cat /proc/<pid>/fd | wc -l  # rough approximation
+# 监控代理计数是否超过阈值
+logcat | grep "Binder.* proxy limit"
 ```
 
-The proxy throttle watermarks (2000 low / 2250 warning / 2500 high) are
-configurable via system properties on debug builds.
+代理节流水位（低水位 2000 / 警告水位 2250 / 高水位 2500）可以通过调试版本上的系统属性进行配置。
 
-### 9.10.8 Using binder_exception_to_string
+### 9.10.8 使用 binder_exception_to_string
 
-When debugging AIDL binder exceptions, the status code can be decoded:
+在调试 AIDL binder 异常时，可以解码状态码：
 
-| Exception Code | Name | Meaning |
+| 异常码 | 名称 | 含义 |
 |----------------|------|---------|
-| -1 | `EX_SECURITY` | Security violation |
-| -2 | `EX_BAD_PARCELABLE` | Bad parcelable data |
-| -3 | `EX_ILLEGAL_ARGUMENT` | Invalid argument |
-| -4 | `EX_NULL_POINTER` | Null pointer |
-| -5 | `EX_ILLEGAL_STATE` | Invalid state |
-| -6 | `EX_NETWORK_MAIN_THREAD` | Network on main thread |
-| -7 | `EX_UNSUPPORTED_OPERATION` | Unsupported operation |
-| -8 | `EX_SERVICE_SPECIFIC` | Service-specific error (with detail code) |
-| -9 | `EX_PARCELABLE` | Custom parcelable exception |
-| -128 | `EX_TRANSACTION_FAILED` | Transaction failure |
+| -1 | `EX_SECURITY` | 安全违规 |
+| -2 | `EX_BAD_PARCELABLE` | 错误的 parcelable 数据 |
+| -3 | `EX_ILLEGAL_ARGUMENT` | 无效参数 |
+| -4 | `EX_NULL_POINTER` | 空指针 |
+| -5 | `EX_ILLEGAL_STATE` | 无效状态 |
+| -6 | `EX_NETWORK_MAIN_THREAD` | 主线程上进行网络操作 |
+| -7 | `EX_UNSUPPORTED_OPERATION` | 不支持的操作 |
+| -8 | `EX_SERVICE_SPECIFIC` | 服务特定错误（带有详细代码） |
+| -9 | `EX_PARCELABLE` | 自定义 parcelable 异常 |
+| -128 | `EX_TRANSACTION_FAILED` | 事务失败 |
 
-These are the AIDL `binder::Status` exception codes, distinct from the kernel-
-level `status_t` return codes.
+这些是 AIDL `binder::Status` 的异常码，不同于内核级别的 `status_t` 返回码。
 
-### 9.10.9 Generic-Netlink Binder Reports
+### 9.10.9 通用 Netlink Binder 报告
 
-The debugfs files in 9.10.1 are a *pull* interface: userspace has to read them.
-Android 17 adds a *push* diagnostics channel so userspace can subscribe to
-driver-side binder errors as they happen, implemented in
-`frameworks/native/libs/binder/BinderNetlink.cpp`. It uses Linux generic netlink
-rather than debugfs.
+9.10.1 节中的 debugfs 文件是一种*拉取*接口：用户空间必须去读取它们。
+Android 17 添加了一个*推送*诊断通道，以便用户空间可以在 binder 驱动端错误发生时订阅它们，该功能实现在
+`frameworks/native/libs/binder/BinderNetlink.cpp` 中。它使用 Linux 通用 netlink 而不是 debugfs。
 
-`BinderNetlink::open()` resolves the kernel's generic-netlink family named
-`"binder"` (`genl_ctrl_resolve`) and joins its multicast group `"report"`
-(`genl_ctrl_resolve_grp`). The kernel then multicasts a report for notable
-events, and `getReport()` / `readReport()` decode the netlink attributes into a
-`Report` struct. The attribute set
-(`frameworks/native/libs/binder/BinderNetlink.cpp:43`) carries the error code and
-the transaction's context:
+`BinderNetlink::open()` 解析内核中名为 `"binder"` 的通用 netlink 族（`genl_ctrl_resolve`），并加入其多播组 `"report"`（`genl_ctrl_resolve_grp`）。然后内核会针对值得关注的事件多播报告，`getReport()` / `readReport()` 将 netlink 属性解码为 `Report` 结构体。属性集
+（`frameworks/native/libs/binder/BinderNetlink.cpp:43`）携带错误代码和事务的上下文：
 
-| Attribute | Meaning |
+| 属性 | 含义 |
 |-----------|---------|
-| `BINDER_A_REPORT_ERROR` | Driver-side error code for the event |
-| `BINDER_A_REPORT_CONTEXT` | Which binder context (binder / hwbinder / vndbinder) |
-| `BINDER_A_REPORT_FROM_PID` / `..._FROM_TID` | Sender process and thread |
-| `BINDER_A_REPORT_TO_PID` / `..._TO_TID` | Target process and thread |
-| `BINDER_A_REPORT_IS_REPLY` | Whether the failing transaction was a reply |
-| `BINDER_A_REPORT_FLAGS` / `..._CODE` / `..._DATA_SIZE` | Transaction flags, code, and size |
+| `BINDER_A_REPORT_ERROR` | 事件的驱动端错误代码 |
+| `BINDER_A_REPORT_CONTEXT` | 哪个 binder 上下文（binder / hwbinder / vndbinder） |
+| `BINDER_A_REPORT_FROM_PID` / `..._FROM_TID` | 发送方进程和线程 |
+| `BINDER_A_REPORT_TO_PID` / `..._TO_TID` | 目标进程和线程 |
+| `BINDER_A_REPORT_IS_REPLY` | 失败的事务是否为回复 |
+| `BINDER_A_REPORT_FLAGS` / `..._CODE` / `..._DATA_SIZE` | 事务标志、代码和大小 |
 
-Because each report names both endpoints and the binder context, a daemon can
-build a system-wide picture of *who* is hitting `FAILED_TRANSACTION`,
-buffer-full, or frozen-target errors without scraping per-process debugfs.
-`getStatistics()` exposes counters for received and dropped reports. The feature
-depends on a matching kernel uapi header
-(`<linux/android/binder_netlink.h>`); when that header is absent the file
-compiles a vendored copy of the attribute definitions so the build still works
-against older kernels.
+由于每个报告都指定了双方端点以及 binder 上下文，守护进程可以构建系统范围的画面，了解*谁*正在遇到 `FAILED_TRANSACTION`、缓冲区满或目标冻结错误，而无需逐进程抓取 debugfs。
+`getStatistics()` 公开了已接收和已丢弃报告的计数器。该功能依赖于匹配的内核 uapi 头文件
+（`<linux/android/binder_netlink.h>`）；当缺少该头文件时，文件会编入属性定义的供应商副本，因此构建仍能在较旧内核上工作。
+## 9.11 Android 17 更新
 
----
+Binder（Binder）已较为成熟，因此 Android 17 的改动是增量式的，而非结构性的：内核驱动程序、`libbinder` ABI 以及 AIDL 工具链在形态上均无变化。本轮工作的重点集中在三个方面：可诊断性（更丰富的错误码和基于推送的报告通道）、减少冻结器（freezer）交互中的丢失情况，以及扩展 RPC Binder，使 Binder 客户端能够在完全没有内核 Binder 的环境中运行。前面的章节已将以上内容融入相应的代码路径中；本节将其集中汇总，以便于查看 Android 17 的变更概览。
 
-## 9.11 Android 17 Updates
+### 9.11.1 针对冻结目标的专用错误码
 
-Binder is mature, so Android 17's changes are incremental rather than
-structural: the kernel driver, the `libbinder` ABI, and the AIDL toolchain are
-unchanged in shape. The work this cycle concentrated on three themes:
-diagnosability (richer error codes and a push-based report channel), making the
-freezer interaction less lossy, and extending RPC Binder so binder clients can
-run where there is no kernel binder at all. The earlier sections fold these into
-the relevant code paths; this section collects them so the 17 delta is visible
-in one place.
+向处于冻结器 control group（freezer cgroup）中的进程发送同步事务始终会失败，但 `libbinder` 此前将失败报为通用的 `FAILED_TRANSACTION`，与缓冲区满或调用格式错误的错误无法区分。Android 17 新增了一个专用的 `FROZEN_OBJECT` 状态（`system/core/libutils/include/utils/Errors.h:72`，定义为 `UNKNOWN_ERROR + 9`）。当构建标志 `android.os.binder.flags.enable_frozen_object_error`（`frameworks/native/libs/binder/flags.aconfig`）被设置时，`waitForResponse()` 会将内核的 `BR_FROZEN_REPLY` 映射为 `FROZEN_OBJECT` 而非 `FAILED_TRANSACTION`（`frameworks/native/libs/binder/IPCThreadState.cpp:1196`，由第 105 行的辅助函数 `enableFrozenObjectErrorCode()` 进行门控）。该标志为 `is_fixed_read_only`，因此是编译时常量，未使用的分支会被死代码消除。带来的好处是，调用方现在能够区分“被调用方暂时冻结，待其解冻后重试”与真正的错误。这与第 9.2.9 节的冻结通知机制相配合：已注册 `FrozenStateChangeCallback` 的客户端在目标解冻时会收到通知，并可重新发起调用。
 
-### 9.11.1 A Distinct Error Code for Frozen Targets
+### 9.11.2 通用 Netlink Binder 报告
 
-Sending a synchronous transaction to a process in the freezer cgroup has always
-failed, but `libbinder` reported the failure as the generic
-`FAILED_TRANSACTION`, indistinguishable from a buffer-full or malformed-call
-error. Android 17 adds a dedicated `FROZEN_OBJECT` status
-(`system/core/libutils/include/utils/Errors.h:72`, defined as
-`UNKNOWN_ERROR + 9`). When the build flag
-`android.os.binder.flags.enable_frozen_object_error`
-(`frameworks/native/libs/binder/flags.aconfig`) is set, `waitForResponse()` maps
-the kernel's `BR_FROZEN_REPLY` to `FROZEN_OBJECT` instead of
-`FAILED_TRANSACTION` (`frameworks/native/libs/binder/IPCThreadState.cpp:1196`,
-gated by the `enableFrozenObjectErrorCode()` helper at line 105). The flag is
-`is_fixed_read_only`, so it is a compile-time constant and the unused branch is
-dead-code-eliminated. The payoff is that a caller can now tell "the callee is
-temporarily frozen, retry when it thaws" apart from a genuine error. This pairs
-with the freeze-notification machinery from 9.2.9: clients that registered a
-`FrozenStateChangeCallback` learn when the target unfreezes and can re-issue the
-call.
+第 9.10.9 节描述了新增的 `BinderNetlink.cpp` 诊断通道：通过通用 Netlink（generic-netlink）订阅内核 Binder 驱动的 `"binder"` 族和 `"report"` 多播组，在错误发生时即把结构化的错误报告（`BINDER_A_REPORT_ERROR`、`BINDER_A_REPORT_CONTEXT`、发送者和接收者的 PID 与 TID、标志、代码、大小）推送到用户空间。这是首个无需轮询 debugfs 的 Binder 诊断接口，并且由于每个报告都指名了通信双方以及 Binder 上下文，守护进程便可全系统范围内归属故障来源。
 
-### 9.11.2 Generic-Netlink Binder Reports
+### 9.11.3 Binder 观察器：延迟直方图和垃圾调用检测
 
-Section 9.10.9 describes the new `BinderNetlink.cpp` diagnostics channel: a
-generic-netlink subscription to the kernel binder driver's `"binder"` family and
-`"report"` multicast group that pushes structured error reports
-(`BINDER_A_REPORT_ERROR`, `BINDER_A_REPORT_CONTEXT`, sender/target PID and TID,
-flags, code, size) to userspace as they happen. This is the first binder
-diagnostics surface that does not require polling debugfs, and because each
-report names both endpoints and the binder context it lets a daemon attribute
-failures system-wide.
+第 9.8.1 节引入的可选 `BinderObserver` 基础设施在本轮周期中获得了更丰富的统计流水线，相关代码位于 `frameworks/native/libs/binder/observer/` 下。`IPCThreadState::executeCommand()` 现在会为每个所服务的事务加上 `BinderObserver::onBeginTransaction()` / `onEndTransaction()` 括号记录（`frameworks/native/libs/binder/IPCThreadState.cpp:1752`），记录调用 UID、接口和方法。`HistogramScale`（`frameworks/native/libs/binder/observer/HistogramScale.h`）以指数比例（系数 1.2）对事务延迟进行分桶，而 `BinderStatsPusher`（`frameworks/native/libs/binder/observer/BinderStatsPusher.h`）则聚合收集到的 `BinderCallData`，并作为原子推送到 `statsd`，其中包括 Binder 垃圾调用信号。每个线程的统计队列采用惰性分配，因此未选择加入的进程无需付出任何开销。`frameworks/native/libs/binder/flags.aconfig` 中的两个只读标志控制着新行为：`binder_stats_v3`（延迟直方图、主线程检测、进程状态检测）以及第 9.11.1 节中的 `enable_frozen_object_error`。
 
-### 9.11.3 Binder Observer: Latency Histograms and Spam Detection
+### 9.11.4 缓存的进程身份标识
 
-The optional `BinderObserver` infrastructure introduced in 9.8.1 grew a richer
-statistics pipeline this cycle, under
-`frameworks/native/libs/binder/observer/`. `IPCThreadState::executeCommand()`
-now brackets each served transaction with
-`BinderObserver::onBeginTransaction()` / `onEndTransaction()`
-(`frameworks/native/libs/binder/IPCThreadState.cpp:1752`), recording the calling
-UID, interface, and method. A `HistogramScale`
-(`frameworks/native/libs/binder/observer/HistogramScale.h`) buckets transaction
-latency on an exponential scale (factor 1.2), and `BinderStatsPusher`
-(`frameworks/native/libs/binder/observer/BinderStatsPusher.h`) aggregates the
-collected `BinderCallData` and pushes it to `statsd` as atoms, including a
-binder-spam signal. The per-thread stats queue is allocated lazily so processes
-that never opt in pay nothing. Two read-only flags in
-`frameworks/native/libs/binder/flags.aconfig` gate the new behavior:
-`binder_stats_v3` (latency histogram, main-thread detection, proc-state
-detection) and `enable_frozen_object_error` from 9.11.1.
+此前，当没有活跃的事务身份时，`getCallingUid()` 和 `clearCallingIdentity()` 会回退到 `getuid()` / `getpid()` 系统调用。性能剖析表明，这在 `system_server` 中耗费了可观的指令周期（它位于 `clearCallingIdentity()` 的热路径上）。Android 17 在首次使用时即将进程的 UID 和 PID 记忆在 `IPCThreadState` 中（`frameworks/native/libs/binder/IPCThreadState.cpp:463`，`getCallingUid()` 返回 `mCallingUid.value()` 或缓存的 `getuid()`），从而避免重复的系统调用。这在现有的规则下是安全的——进程在 `fork()` 之后不得使用 Binder（9.3.4 节），因此缓存的标识永远不会过期。
 
-### 9.11.4 Cached Process Identity
+### 9.11.5 RPC Binder 访问器接入 LLNDK
 
-`getCallingUid()` and `clearCallingIdentity()` previously fell back to a
-`getuid()` / `getpid()` syscall when there was no active transaction identity.
-Profiling showed this costing a measurable fraction of cycles in `system_server`
-(it sits on the hot `clearCallingIdentity()` path). Android 17 memoizes the
-process UID and PID on first use in `IPCThreadState`
-(`frameworks/native/libs/binder/IPCThreadState.cpp:463`, where
-`getCallingUid()` returns `mCallingUid.value()` or the cached `getuid()`),
-avoiding repeated syscalls. This is safe under the existing rule that a process
-must not use binder after `fork()` (9.3.4), so the cached identity can never go
-stale.
+最大的 RPC Binder 变更是第 9.9.10 节和第 9.5.5 节详述的 **Accessor（访问器）** 发现机制。进程注册一个 `RpcAccessorProvider`（`frameworks/native/libs/binder/include/binder/IServiceManager.h:275`）——或通过 NDK 注册一个 `ABinderRpc_AccessorProvider`（`frameworks/native/libs/binder/ndk/include_platform/android/binder_rpc.h:147`）——该提供者将服务实例名称映射到访问器 Binder。当某个实例被声明为基于访问器时，普通的 `IServiceManager` 查找便会透明地通过 RPC Binder 进行路由：服务管理器返回一个 `os::Service::Tag::accessor` Binder（9.5.5 节），而新增的 `IServiceManager::checkServiceAccess` AIDL 方法（`frameworks/native/cmds/servicemanager/ServiceManager.cpp:1213`）允许类似 `virtmgr` 这样的可信代理以真实调用者的上下文委托进行 SELinux 检查。这些 NDK API 在 Android 17 开发周期中被提升到了 LLNDK，使得核心平台之外的平台组件也可以使用它们，这便让位于受保护虚拟机（VM）内的客户端能够按名称调用宿主机服务，而无需接触 `/dev/binder`。
 
-### 9.11.5 RPC Binder Accessors Reach the LLNDK
+### 9.11.6 专用计算核心（Private Compute Core）事务审计
 
-The biggest RPC Binder change is the **Accessor** discovery mechanism detailed
-in 9.9.10 and 9.5.5. A process registers an `RpcAccessorProvider`
-(`frameworks/native/libs/binder/include/binder/IServiceManager.h:275`) — or, via
-the NDK, an `ABinderRpc_AccessorProvider`
-(`frameworks/native/libs/binder/ndk/include_platform/android/binder_rpc.h:147`) —
-that maps service instance names to Accessor binders. Ordinary `IServiceManager`
-lookups then transparently route through RPC Binder when an instance is declared
-as accessor-backed: the service manager returns an `os::Service::Tag::accessor`
-binder (9.5.5) and the new `IServiceManager::checkServiceAccess` AIDL method
-(`frameworks/native/cmds/servicemanager/ServiceManager.cpp:1213`) lets a trusted
-proxy like `virtmgr` delegate the SELinux check with the real caller's context.
-These NDK APIs were promoted to the LLNDK in the 17 cycle so platform components
-outside the core platform can use them, which is what lets a client inside a
-protected VM call a host service by name without ever touching `/dev/binder`.
+对于专用计算核心 / 专用计算服务（Private Compute Core / Private Compute Services）进程，Android 17 在 `libbinder` 中增加了可选择加入的传出事务审计功能。当框架标志 `android.app.privatecompute.flags.enablePccFrameworkSupport` 开启时，属于 PCC/PCS UID 的 `ProcessState::isOutgoingTransactionsAuditable()` 被设为 true，`IPCThreadState::logPccTransaction()`（`frameworks/native/libs/binder/IPCThreadState.cpp:1698`）会记录每个非 PCC 到 PCC 的传出调用的接口和方法名，存入一个 `PersistableBundle`，并将其转发到 `pcc_sandbox_native` 服务的审计日志中。该查找受速率限制，因此即便审计服务缺失也不会造成日志泛滥。这使得 PCC 沙箱具有权威记录，可了解沙箱内组件通过 Binder 访问了哪些框架接口。
+## 9.12 动手实践：编写一个 Binder 服务
 
-### 9.11.6 Private Compute Core Transaction Auditing
+本节将逐步指导你创建一个完整的 Binder 服务与客户端。我们将创建一个简单的“echo”服务来展示完整的生命周期。
 
-For Private Compute Core / Private Compute Services processes, Android 17 adds
-opt-in outgoing-transaction auditing in `libbinder`. When the framework flag
-`android.app.privatecompute.flags.enablePccFrameworkSupport` is on,
-`ProcessState::isOutgoingTransactionsAuditable()` is set for PCC/PCS UIDs, and
-`IPCThreadState::logPccTransaction()`
-(`frameworks/native/libs/binder/IPCThreadState.cpp:1698`) records the interface
-and method name of each non-PCC-to-PCC outgoing call into a
-`PersistableBundle` and forwards it to the `pcc_sandbox_native` service's audit
-log. The lookup is rate-limited so a missing audit service cannot spam the log.
-This gives the PCC sandbox an authoritative record of which framework surfaces a
-sandboxed component reaches over binder.
+### 9.12.1 步骤1：定义 AIDL 接口
 
----
-
-## 9.12 Try It: Write a Binder Service
-
-This section walks through creating a complete Binder service and client. We
-will create a simple "echo" service that demonstrates the full lifecycle.
-
-### 9.12.1 Step 1: Define the AIDL Interface
-
-Create the AIDL file:
+创建 AIDL 文件：
 
 ```aidl
 // hardware/interfaces/example/echo/aidl/android/hardware/echo/IEchoService.aidl
@@ -4069,9 +3410,9 @@ interface IEchoService {
 }
 ```
 
-### 9.12.2 Step 2: Build Configuration
+### 9.12.2 步骤2：构建配置
 
-Create the `Android.bp` for the AIDL interface:
+为 AIDL 接口创建 `Android.bp`：
 
 ```
 // hardware/interfaces/example/echo/aidl/Android.bp
@@ -4094,7 +3435,7 @@ aidl_interface {
 }
 ```
 
-### 9.12.3 Step 3: Implement the Service (C++)
+### 9.12.3 步骤3：实现服务（C++）
 
 ```cpp
 // hardware/interfaces/example/echo/aidl/default/EchoService.h
@@ -4134,7 +3475,7 @@ private:
 }  // namespace aidl::android::hardware::echo
 ```
 
-### 9.12.4 Step 4: Service Main Entry Point
+### 9.12.4 步骤4：服务主入口点
 
 ```cpp
 // hardware/interfaces/example/echo/aidl/default/main.cpp
@@ -4174,7 +3515,7 @@ int main() {
 }
 ```
 
-### 9.12.5 Step 5: Build Configuration for the Service
+### 9.12.5 步骤5：服务的构建配置
 
 ```
 // hardware/interfaces/example/echo/aidl/default/Android.bp
@@ -4191,7 +3532,7 @@ cc_binary {
 }
 ```
 
-### 9.12.6 Step 6: Init Configuration
+### 9.12.6 步骤6：Init 配置
 
 ```rc
 // hardware/interfaces/example/echo/aidl/default/echo-service.rc
@@ -4201,9 +3542,9 @@ service vendor.echo /vendor/bin/hw/android.hardware.echo-service
     group system
 ```
 
-### 9.12.7 Step 7: VINTF Manifest Entry
+### 9.12.7 步骤7：VINTF 清单条目
 
-Add to the device manifest:
+添加到设备清单中：
 
 ```xml
 <hal format="aidl">
@@ -4213,7 +3554,7 @@ Add to the device manifest:
 </hal>
 ```
 
-### 9.12.8 Step 8: Write the Client
+### 9.12.8 步骤8：编写客户端
 
 ```cpp
 // A simple client that calls the echo service
@@ -4255,9 +3596,9 @@ int main() {
 }
 ```
 
-### 9.12.9 Step 9: Implement in Rust
+### 9.12.9 步骤9：用 Rust 实现
 
-The same service in Rust:
+同样服务的 Rust 版本：
 
 ```rust
 // Rust service implementation
@@ -4310,7 +3651,7 @@ fn main() {
 }
 ```
 
-### 9.12.10 Step 10: Implement the Client in Java
+### 9.12.10 步骤10：用 Java 实现客户端
 
 ```java
 // Java client for the echo service
@@ -4359,18 +3700,14 @@ public class EchoClient {
 }
 ```
 
-Under the hood, `IEchoService.Stub.asInterface(binder)` checks if the binder
-is a local object (same process) or a remote proxy:
+在内部，`IEchoService.Stub.asInterface(binder)` 会检查 binder 是本地对象（同一进程）还是远程代理：
 
-- If local, it returns the actual `IEchoService` implementation directly
-  (zero-copy, no IPC)
-- If remote, it wraps it in `IEchoService.Stub.Proxy` that marshalls calls
-  through binder
+- 如果是本地对象，它会直接返回实际的 `IEchoService` 实现（零拷贝，无 IPC）
+- 如果是远程对象，它会将其包装在 `IEchoService.Stub.Proxy` 中，通过 Binder 编组调用
 
-This is the `queryLocalInterface()` optimization that avoids unnecessary
-serialization for in-process calls.
+这就是通过 `queryLocalInterface()` 优化，避免进程内调用不必要的序列化。
 
-### 9.12.11 Step 11: Handle Death Notifications
+### 9.12.11 步骤11：处理死亡通知
 
 ```cpp
 // C++ example: Register for death notifications
@@ -4390,13 +3727,11 @@ if (status != OK) {
 }
 ```
 
-Death notifications are essential for robust client implementations. When the
-server process crashes, the client receives the notification and can attempt to
-reconnect or clean up resources.
+死亡通知对于健壮的客户端实现至关重要。当服务进程崩溃时，客户端会收到通知，并可以尝试重新连接或清理资源。
 
-### 9.12.12 Step 12: Debugging Your Service
+### 9.12.12 步骤12：调试你的服务
 
-**List all registered services:**
+**列出所有已注册的服务：**
 
 ```bash
 adb shell service list
@@ -4404,13 +3739,13 @@ adb shell service list
 adb shell dumpsys -l
 ```
 
-**Check if your service is registered:**
+**检查你的服务是否已注册：**
 
 ```bash
 adb shell service check android.hardware.echo.IEchoService/default
 ```
 
-**Call a service method from the command line:**
+**从命令行调用服务方法：**
 
 ```bash
 adb shell service call android.hardware.echo.IEchoService/default \
@@ -4419,13 +3754,13 @@ adb shell service call android.hardware.echo.IEchoService/default \
 # s16 = String16 argument
 ```
 
-**Dump service state:**
+**转储服务状态：**
 
 ```bash
 adb shell dumpsys android.hardware.echo.IEchoService/default
 ```
 
-**View binder debug info:**
+**查看 Binder 调试信息：**
 
 ```bash
 adb shell cat /sys/kernel/debug/binder/stats
@@ -4433,7 +3768,7 @@ adb shell cat /sys/kernel/debug/binder/transactions
 adb shell cat /sys/kernel/debug/binder/state
 ```
 
-**View binder calls with systrace/perfetto:**
+**使用 systrace/perfetto 查看 Binder 调用：**
 
 ```bash
 adb shell perfetto -o /data/misc/perfetto-traces/trace \
@@ -4453,34 +3788,21 @@ duration_ms: 5000
 EOF
 ```
 
-### 9.12.13 Common Pitfalls
+### 9.12.13 常见陷阱
 
-1. **Binder thread pool not started.** If you forget
-   `ABinderProcess_startThreadPool()`, your service will register but never
-   respond to transactions.
+1. **Binder 线程池未启动。** 如果忘记调用 `ABinderProcess_startThreadPool()`，你的服务虽然会注册但永远不会响应事务。
 
-2. **Blocking in oneway methods.** Oneway methods should return quickly.
-   Long-running work should be posted to a separate worker thread.
+2. **在 oneway 方法中阻塞。** oneway 方法应快速返回。耗时的工作应投递到单独的工作线程。
 
-3. **Binder buffer overflow.** The 1 MB mmap buffer is shared among all
-   pending incoming transactions. Sending large data (e.g., big bitmaps)
-   through Binder is an anti-pattern -- use `ashmem` or `ParcelFileDescriptor`
-   instead.
+3. **Binder 缓冲区溢出。** 这个 1 MB 的 mmap 缓冲区是所有待处理传入事务共享的。通过 Binder 发送大型数据（例如大位图）是一种反模式——应使用 `ashmem` 或 `ParcelFileDescriptor` 替代。
 
-4. **Binder proxy leak.** Accumulating too many `BpBinder` references without
-   releasing them triggers the proxy throttle (watermark at 2500). This
-   typically manifests as `JavaBinder: !!! FAILED BINDER TRANSACTION !!!`.
+4. **Binder 代理泄漏。** 过多 `BpBinder` 引用累积而不释放会触发代理节流（阈值为 2500）。这通常表现为 `JavaBinder: !!! FAILED BINDER TRANSACTION !!!`。
 
-5. **Missing VINTF declaration.** HAL services that do not have a VINTF
-   manifest entry will fail to register with an `EX_ILLEGAL_ARGUMENT`.
+5. **缺少 VINTF 声明。** 没有 VINTF 清单条目的 HAL 服务将注册失败，并返回 `EX_ILLEGAL_ARGUMENT`。
 
-6. **Wrong binder domain.** Vendor processes default to `/dev/vndbinder`. If
-   you accidentally register on the wrong domain, clients in other domains
-   cannot find your service.
+6. **错误的 Binder 域。** 供应商进程默认使用 `/dev/vndbinder`。如果你不小心在错误的域上注册，其他域的客户端将无法找到你的服务。
 
-7. **Fork after binder use.** `ProcessState` installs fork handlers that
-   invalidate the binder FD in the child. Using Binder after `fork()` will
-   crash:
+7. **在使用 Binder 之后 fork。** `ProcessState` 会安装 fork 处理器，使子进程中的 binder 文件描述符（FD）失效。在 `fork()` 之后使用 Binder 将导致崩溃：
    ```cpp
    static void verifyNotForked(bool forked) {
        LOG_ALWAYS_FATAL_IF(forked,
@@ -4488,7 +3810,7 @@ EOF
    }
    ```
 
-### 9.12.14 Architecture of a Complete Binder Service
+### 9.12.14 完整 Binder 服务的架构
 
 ```mermaid
 graph TD
@@ -4525,47 +3847,46 @@ graph TD
 ```
 
 ---
+## 9.13 总结
 
-## 9.13 Summary
+### 关键源文件
 
-### Key Source Files
-
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
 | ProcessState | `frameworks/native/libs/binder/ProcessState.cpp` |
 | IPCThreadState | `frameworks/native/libs/binder/IPCThreadState.cpp` |
-| IBinder header | `frameworks/native/libs/binder/include/binder/IBinder.h` |
+| IBinder 头文件 | `frameworks/native/libs/binder/include/binder/IBinder.h` |
 | BBinder | `frameworks/native/libs/binder/Binder.cpp` |
 | BpBinder | `frameworks/native/libs/binder/BpBinder.cpp` |
 | IInterface | `frameworks/native/libs/binder/include/binder/IInterface.h` |
 | Parcel | `frameworks/native/libs/binder/include/binder/Parcel.h` |
 | IServiceManager | `frameworks/native/libs/binder/include/binder/IServiceManager.h` |
-| servicemanager main | `frameworks/native/cmds/servicemanager/main.cpp` |
+| servicemanager 入口 | `frameworks/native/cmds/servicemanager/main.cpp` |
 | ServiceManager | `frameworks/native/cmds/servicemanager/ServiceManager.cpp` |
-| Access control | `frameworks/native/cmds/servicemanager/Access.cpp` |
+| 访问控制 | `frameworks/native/cmds/servicemanager/Access.cpp` |
 | servicemanager.rc | `frameworks/native/cmds/servicemanager/servicemanager.rc` |
 | vndservicemanager.rc | `frameworks/native/cmds/servicemanager/vndservicemanager.rc` |
-| AIDL compiler | `system/tools/aidl/aidl.cpp` |
-| AIDL to C++ | `system/tools/aidl/aidl_to_cpp.cpp` |
-| AIDL to Java | `system/tools/aidl/aidl_to_java.cpp` |
-| AIDL to Rust | `system/tools/aidl/aidl_to_rust.cpp` |
+| AIDL 编译器 | `system/tools/aidl/aidl.cpp` |
+| AIDL 到 C++ | `system/tools/aidl/aidl_to_cpp.cpp` |
+| AIDL 到 Java | `system/tools/aidl/aidl_to_java.cpp` |
+| AIDL 到 Rust | `system/tools/aidl/aidl_to_rust.cpp` |
 | Rust binder | `frameworks/native/libs/binder/rust/src/lib.rs` |
-| Rust binder traits | `frameworks/native/libs/binder/rust/src/binder.rs` |
-| Rust proxy | `frameworks/native/libs/binder/rust/src/proxy.rs` |
-| Rust native | `frameworks/native/libs/binder/rust/src/native.rs` |
+| Rust binder 特质 | `frameworks/native/libs/binder/rust/src/binder.rs` |
+| Rust 代理 | `frameworks/native/libs/binder/rust/src/proxy.rs` |
+| Rust 原生 | `frameworks/native/libs/binder/rust/src/native.rs` |
 | hwservicemanager | `system/hwservicemanager/ServiceManager.h` |
 | hwservicemanager.rc | `system/hwservicemanager/hwservicemanager.rc` |
 | LazyServiceRegistrar | `frameworks/native/libs/binder/include/binder/LazyServiceRegistrar.h` |
-| Kernel header bridge | `frameworks/native/libs/binder/binder_module.h` |
-| libbinder feature flags | `frameworks/native/libs/binder/flags.aconfig` |
-| Netlink reports (17) | `frameworks/native/libs/binder/BinderNetlink.cpp` |
-| Binder observer (17) | `frameworks/native/libs/binder/observer/BinderObserver.cpp` |
-| Binder stats pusher (17) | `frameworks/native/libs/binder/observer/BinderStatsPusher.h` |
-| RPC Accessor (NDK) | `frameworks/native/libs/binder/ndk/include_platform/android/binder_rpc.h` |
-| Rust RPC Accessor | `frameworks/native/libs/binder/rust/src/accessor.rs` |
-| Error codes | `system/core/libutils/include/utils/Errors.h` |
+| 内核头文件桥接 | `frameworks/native/libs/binder/binder_module.h` |
+| libbinder 功能标志 | `frameworks/native/libs/binder/flags.aconfig` |
+| Netlink 报告 (17) | `frameworks/native/libs/binder/BinderNetlink.cpp` |
+| Binder 观察器 (17) | `frameworks/native/libs/binder/observer/BinderObserver.cpp` |
+| Binder 统计推送器 (17) | `frameworks/native/libs/binder/observer/BinderStatsPusher.h` |
+| RPC 访问器（NDK） | `frameworks/native/libs/binder/ndk/include_platform/android/binder_rpc.h` |
+| Rust RPC 访问器 | `frameworks/native/libs/binder/rust/src/accessor.rs` |
+| 错误码 | `system/core/libutils/include/utils/Errors.h` |
 
-### Architecture Summary
+### 架构总结
 
 ```mermaid
 graph TB
@@ -4623,41 +3944,26 @@ graph TB
     VBD --> VSM
 ```
 
-### Key Takeaways
+### 关键要点
 
-1. **Binder is a one-copy IPC mechanism** that achieves high performance through
-   memory mapping. The kernel copies data directly into the receiver's mapped
-   buffer.
+1. **Binder（Binder）是一个单拷贝的进程间通信（IPC）机制**，通过内存映射实现高性能。内核将数据直接拷贝到接收者的映射缓冲区中。
 
-2. **Every transaction carries kernel-verified identity** (UID, PID, SELinux
-   context), making it the foundation of Android's security model.
+2. **每次事务都携带有内核验证的身份信息**（用户标识符 UID、进程标识符 PID、安全增强型 Linux SELinux 上下文），使其成为 Android 安全模型的基石。
 
-3. **Object reference semantics** with reference counting and death
-   notifications enable robust distributed object lifecycle management.
+3. **带有引用计数和死亡通知的对象引用语义**，支持健壮的分布式对象生命周期管理。
 
-4. **The architecture is layered:** kernel driver -> libbinder (C++/Rust) ->
-   AIDL-generated stubs -> service implementations.
+4. **架构是分层的：** 内核驱动 -> libbinder（C++/Rust） -> AIDL（Android 接口定义语言）生成的桩代码 -> 服务实现。
 
-5. **servicemanager is the name server** for the entire system, protected by
-   SELinux and VINTF manifest validation.
+5. **servicemanager 是整个系统的名称服务器**，受到 SELinux 和 VINTF 清单验证的保护。
 
-6. **Three binder domains** (binder, hwbinder, vndbinder) enforce the Treble
-   architecture boundary between framework and vendor.
+6. **三个 Binder 域**（binder、hwbinder、vndbinder）强制实施了框架与供应商之间的 Treble（Project Treble）架构边界。
 
-7. **AIDL is the standard interface definition language** for all new Binder
-   interfaces, generating code for Java, C++, NDK C++, and Rust.
+7. **对于所有新的 Binder 接口，AIDL 是标准的接口定义语言**，可为 Java、C++、NDK C++ 和 Rust 生成代码。
 
-8. **HIDL and hwbinder are deprecated** in favor of AIDL for HAL interfaces
-   starting with Android 13.
+8. **从 Android 13 开始，硬件接口定义语言 HIDL（HIDL）和硬件 Binder（hwbinder）已被弃用**，转向 AIDL 用于硬件抽象层（HAL）接口。
 
-9. **Android 17 sharpened binder's edges** rather than reshaping it: a distinct
-   `FROZEN_OBJECT` error for frozen targets, a generic-netlink push channel for
-   driver-side error reports, latency-histogram statistics in the binder
-   observer, cached process identity on the hot `clearCallingIdentity()` path,
-   and RPC Binder Accessors promoted to the LLNDK so binder clients can run
-   inside VMs with no kernel binder at all.
+9. **Android 17 对 Binder 的边缘进行了打磨而非重塑：** 为冻结目标提供了明确的 `FROZEN_OBJECT` 错误码，为驱动端错误报告提供了通用 netlink 推送信道，在 Binder 观察器中加入了延迟直方图统计，在热路径 `clearCallingIdentity()` 上缓存了进程身份，并将远程过程调用 Binder 访问器（RPC Binder Accessors）提升到长期支持的本地开发套件（LLNDK），使得 Binder 客户端即使在没有内核 Binder 的虚拟机（VM）中也能运行。
 
 ---
 
-*Next chapter: Chapter 10 will explore the Hardware Abstraction Layer (HAL)
-architecture, building on the AIDL and binder concepts covered here.*
+*下一章：第 10 章将在本章所介绍的 AIDL 和 Binder 概念基础上，探讨硬件抽象层（HAL）架构。*

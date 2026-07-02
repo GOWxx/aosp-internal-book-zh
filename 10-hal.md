@@ -1,38 +1,19 @@
-# Chapter 10: HAL -- Hardware Abstraction Layer
+# 第10章：HAL——硬件抽象层（Hardware Abstraction Layer）
+## 10.1 HAL 架构概述
 
-## 10.1 HAL Architecture Overview
+### 10.1.1 HAL 为何存在：许可证分歧
 
-### 10.1.1 Why HAL Exists: The License Divide
+硬件抽象层（Hardware Abstraction Layer, HAL）之所以存在，是因为 Android 核心存在一个根本性的法律冲突。Linux 内核采用 GPL v2 许可证，要求任何衍生作品也必须按照 GPL 分发。但 Android 的用户空间框架采用 Apache 2.0 许可证，允许专有衍生作品——正是这一机制让设备制造商无需开放源代码就能实现产品差异化。
 
-The Hardware Abstraction Layer exists because of a fundamental legal tension at
-the heart of Android.  The Linux kernel is licensed under GPL v2, which requires
-that any derivative work also be distributed under GPL.  Android's userspace
-framework, however, is licensed under Apache 2.0, which permits proprietary
-derivatives -- the very mechanism that allows device manufacturers to
-differentiate their products without opening their source code.
+硬件供应商面临两难境地。他们的设备驱动程序必须在内核空间运行，因而受 GPL 约束（至少链接到内核头文件的代码部分如此）。但他们的专有算法——相机 ISP 调校、DSP 固件接口、GPU 着色器编译器、调制解调器协议——代表着上亿美元的研发投入，他们不愿将其开源。
 
-Hardware vendors face a dilemma.  Their device drivers must run in kernel space,
-making them subject to GPL (at least for the portions that link against kernel
-headers).  But their proprietary algorithms -- camera ISP tuning, DSP firmware
-interfaces, GPU shader compilers, modem protocols -- represent hundreds of
-millions of dollars of R&D investment that they are unwilling to open-source.
+HAL 正是解决这一法律与架构问题的方案。它在 Apache 许可的 Android 框架与供应商专有代码之间定义了一道稳定的接口。供应商以共享库（或独立进程）的形式实现 HAL 接口，并可以以闭源二进制的方式分发。框架通过明确定义的契约与 HAL 通信，绝不会直接链接到 GPL 内核代码。
 
-The HAL is the legal and architectural solution.  It defines a stable interface
-between the Apache-licensed Android framework and vendor-specific proprietary
-code.  The vendor implements the HAL interface in a shared library (or a
-separate process) that can be distributed as a closed-source binary.  The
-framework talks to the HAL through a well-defined contract, never linking
-directly against GPL kernel code.
+这不仅仅是策略选择——它在构建系统中被强制执行。从 Android 8.0（Project Treble）开始，供应商原生开发套件（Vendor Native Development Kit, VNDK）和链接器命名空间隔离（linker namespace isolation）确保框架代码不能加载供应商库，反之亦然，除非通过获批的 HAL 接口。
 
-This is not merely a policy choice -- it is enforced in the build system.  Since
-Android 8.0 (Project Treble), the Vendor Native Development Kit (VNDK) and
-linker namespace isolation ensure that framework code cannot load vendor
-libraries and vice versa, except through approved HAL interfaces.
+### 10.1.2 四层堆栈
 
-### 10.1.2 The Four-Layer Stack
-
-The following diagram shows how a hardware request flows from an application
-down through the Android stack to the hardware:
+下图展示了一个硬件请求如何从应用向下经过 Android 堆栈传递到硬件：
 
 ```mermaid
 graph TD
@@ -50,24 +31,21 @@ graph TD
     style F fill:#efebe9
 ```
 
-Each layer has a distinct responsibility:
+每一层都承担着明确的职责：
 
-| Layer | License | Responsibility |
+| 层 | 许可证 | 职责 |
 |-------|---------|----------------|
-| Application | Varies | User-facing functionality |
-| Framework | Apache 2.0 | System services, Java/Kotlin APIs |
-| HAL Interface | Apache 2.0 | Stable contract between framework and vendor |
-| HAL Implementation | Proprietary OK | Vendor-specific hardware interaction logic |
-| Kernel Driver | GPL v2 | Direct hardware register access, interrupt handling |
+| 应用 | 各不相同 | 面向用户的功能 |
+| 框架 | Apache 2.0 | 系统服务，Java/Kotlin API |
+| HAL 接口 | Apache 2.0 | 框架与供应商之间的稳定契约 |
+| HAL 实现 | 允许专有 | 供应商特定的硬件交互逻辑 |
+| 内核驱动 | GPL v2 | 直接访问硬件寄存器，中断处理 |
 
-The HAL interface layer is the critical seam.  Everything above it is updated by
-Google through system partition OTA updates.  Everything below it is updated by
-the device vendor through vendor partition updates.  The two sides can be
-updated independently -- this is the core promise of Project Treble.
+HAL 接口层是关键的接缝。其上的所有内容由 Google 通过系统分区 OTA 更新进行升级。其下的所有内容由设备供应商通过供应商分区更新进行升级。两侧可以独立更新——这正是 Project Treble 的核心承诺。
 
-### 10.1.3 Three Generations of HAL
+### 10.1.3 三代 HAL 架构
 
-Android has had three distinct HAL architectures:
+Android 先后经历三种不同的 HAL 架构：
 
 ```mermaid
 timeline
@@ -85,19 +63,15 @@ timeline
          : servicemanager
 ```
 
-| Generation | Introduced | Transport | Versioning | Current Status |
+| 代际 | 引入时间 | 传输方式 | 版本管理 | 当前状态 |
 |-----------|-----------|-----------|-----------|---------------|
-| Legacy HAL | Android 1.0 (2008) | `dlopen()` in-process | Module API version field | Deprecated, still present |
-| HIDL | Android 8.0 (2017) | HwBinder or passthrough | Package@major.minor | Deprecated since Android 13 |
-| AIDL HAL | Android 11 (2020) | Binder | Package version int | **Current standard** |
+| 传统 HAL | Android 1.0 (2008) | `dlopen()` 进程内 | 模块 API 版本字段 | 已弃用，仍存在 |
+| HIDL | Android 8.0 (2017) | HwBinder 或直通 | 包@主版本.次版本 | 自 Android 13 起弃用 |
+| AIDL HAL | Android 11 (2020) | Binder | 包版本整数 | **现行标准** |
 
-Each generation addressed limitations of its predecessor.  Legacy HALs were
-simple but had no IPC isolation and no versioning.  HIDL added both but
-introduced a separate IDL language and toolchain.  AIDL HALs unified the HAL
-interface language with the existing AIDL used throughout the Android framework,
-eliminating duplication.
+每一代都解决了前一代的局限。传统 HAL 虽然简单，但没有 IPC 隔离和版本管理。HIDL 增加了这两者，却引入了一套单独的 IDL 语言和工具链。AIDL HAL 则将 HAL 接口语言与 Android 框架中广泛使用的现有 AIDL 统一起来，消除了重复。
 
-### 10.1.4 HAL Evolution Timeline
+### 10.1.4 HAL 演进时间线
 
 ```mermaid
 gantt
@@ -119,35 +93,23 @@ gantt
     Preferred standard   :active, 2022, 2026
 ```
 
-### 10.1.5 Design Principles
+### 10.1.5 设计原则
 
-All three HAL generations share several design principles:
+三代 HAL 架构共享若干设计原则：
 
-1. **Interface stability.**  Once published, a HAL interface must not change in
-   backward-incompatible ways.  Old clients must continue to work with new
-   implementations, and old implementations must continue to work with new
-   clients.
+1. **接口稳定性。** 一旦发布，HAL 接口不得发生向后不兼容的变更。旧客户端必须能与新实现协同工作，旧实现也必须能与新客户端协同工作。
 
-2. **Vendor isolation.**  The framework must not depend on vendor implementation
-   details.  The vendor must not depend on framework internals.  The HAL is the
-   only communication channel.
+2. **供应商隔离。** 框架不得依赖供应商的实现细节。供应商不得依赖框架内部。HAL 是唯一的通信通道。
 
-3. **Discoverability.**  The system must be able to enumerate which HALs are
-   available, what versions they implement, and where they are running.  This is
-   critical for compatibility checking during OTA updates.
+3. **可发现性。** 系统必须能够枚举出可用的 HAL 有哪些、它们实现了哪些版本以及它们运行在何处。这对 OTA 更新期间的兼容性检查至关重要。
 
-4. **Testability.**  HAL interfaces must be testable through VTS (Vendor Test
-   Suite) without access to real hardware, using mock or default
-   implementations.
+4. **可测试性。** HAL 接口必须能够通过 VTS（供应商测试套件，Vendor Test Suite）进行测试，即使无法访问真实硬件，也可通过模拟或默认实现完成。
 
-### 10.1.5.1 Project Treble and the HAL
+### 10.1.5.1 Project Treble 与 HAL
 
-Project Treble, introduced in Android 8.0 (2017), formalized the HAL as the
-boundary between independently updatable system and vendor partitions.  Before
-Treble, updating Android required vendor cooperation at every step -- the system
-and vendor code were interleaved, with no clean separation.
+Project Treble 于 Android 8.0（2017 年）引入，正式将 HAL 确立为可独立更新的系统分区与供应商分区之间的边界。在 Treble 出现之前，更新 Android 在每个环节都需要供应商配合——系统和供应商代码相互交织，没有清晰的隔离。
 
-Treble's architecture enforces a strict layered model:
+Treble 架构强制实施严格的分层模型：
 
 ```mermaid
 graph TD
@@ -180,52 +142,42 @@ graph TD
     style VENDOR fill:#fce4ec
 ```
 
-The key enforcement mechanisms are:
+关键的强制机制包括：
 
-1. **Linker namespace isolation.**  The dynamic linker enforces that system
-   libraries cannot load vendor libraries and vice versa, except through
-   explicitly allowed interfaces (VNDK libraries and HAL interfaces).
+1. **链接器命名空间隔离。** 动态链接器强制要求系统库不能加载供应商库，反之亦然，除非通过明确允许的接口（VNDK 库和 HAL 接口）。
 
-2. **VNDK (Vendor NDK).**  A curated set of system libraries that vendor code
-   is permitted to link against.  These libraries have stable ABIs.
+2. **VNDK（供应商原生开发套件）。** 一组经过筛选的系统库，供应商代码被允许链接到这些库。这些库拥有稳定的 ABI。
 
-3. **VINTF.**  The formal declaration system (described in Section 10.5) that
-   records which HALs each side provides and requires.
+3. **VINTF。** 正式的声明系统（见第 10.5 节），记录每一方提供和要求的 HAL。
 
-4. **SELinux.**  Mandatory access control that prevents unauthorized
-   cross-partition communication.
+4. **SELinux。** 强制访问控制，防止未经授权的跨分区通信。
 
-Together, these mechanisms ensure that a system partition OTA update will not
-break vendor HALs, and a vendor partition update will not break the framework --
-as long as both sides honor the HAL contracts defined in VINTF.
+这些机制共同确保系统分区 OTA 更新不会破坏供应商 HAL，供应商分区更新也不会破坏框架——只要双方都遵守 VINTF 中定义的 HAL 契约。
 
-### 10.1.5.2 The Partition Layout
+### 10.1.5.2 分区布局
 
-On a Treble-compliant device, the storage is partitioned as follows:
+在符合 Treble 标准的设备上，存储按如下方式分区：
 
-| Partition | Contains | Updated By |
+| 分区 | 包含内容 | 更新方 |
 |-----------|----------|-----------|
-| `/system` | Android framework, system apps, VNDK | Google (system OTA) |
-| `/system_ext` | OEM framework extensions | OEM (OTA) |
-| `/vendor` | Vendor HAL implementations, firmware | SoC vendor (vendor OTA) |
-| `/odm` | ODM-specific customizations | Device manufacturer |
-| `/product` | Product-specific apps and overlays | Product team |
-| `/apex/*` | Independently updatable modules | Google Play / OTA |
+| `/system` | Android 框架、系统应用、VNDK | Google（系统 OTA） |
+| `/system_ext` | OEM 框架扩展 | OEM（OTA） |
+| `/vendor` | 供应商 HAL 实现、固件 | SoC 供应商（供应商 OTA） |
+| `/odm` | ODM 特定定制 | 设备制造商 |
+| `/product` | 产品特定应用和叠加层 | 产品团队 |
+| `/apex/*` | 可独立更新的模块 | Google Play / OTA |
 
-The HAL interface sits at the boundary between `/system` (framework side) and
-`/vendor` (vendor side).  When a framework OTA arrives:
+HAL 接口位于 `/system`（框架侧）和 `/vendor`（供应商侧）之间的边界。当框架 OTA 到达时：
 
-1. The new `/system` image is verified against the existing `/vendor` manifest.
-2. If VINTF compatibility passes, the update proceeds.
-3. The new framework automatically works with the existing vendor HALs.
+1. 将新的 `/system` 镜像与现有的 `/vendor` 清单进行验证。
+2. 如果 VINTF 兼容性检查通过，更新继续。
+3. 新框架自动与现有的供应商 HAL 协同工作。
 
-This is the fundamental reason the HAL exists: it is the contract that enables
-independent partition updates.
+这正是 HAL 存在的根本原因：它是实现独立分区更新的契约。
 
-### 10.1.6 Where HALs Live on Disk
+### 10.1.6 HAL 在磁盘上的位置
 
-On a running Android device, HAL-related files are spread across several
-partitions:
+在运行中的 Android 设备上，HAL 相关文件分散在多个分区中：
 
 ```
 /system/lib64/hw/           # Framework-side legacy HAL modules
@@ -239,7 +191,7 @@ partitions:
 /apex/com.android.hardware.*/ # HALs packaged in APEX modules
 ```
 
-In the AOSP source tree, the key directories are:
+在 AOSP 源代码树中，关键目录如下：
 
 ```
 hardware/libhardware/        # Legacy HAL framework and reference modules
@@ -251,543 +203,379 @@ system/hwservicemanager/    # HIDL service manager
 ```
 
 ---
+## 10.2 传统 HAL（libhardware）
 
-## 10.2 Legacy HAL (libhardware)
+传统 HAL，实现在 `hardware/libhardware/` 中，是 Android 最初的硬件抽象机制。这是一种基于 C 语言的简单 `dlopen()` 方案：框架在运行时加载一个共享库（shared library），查找一个众所周知的符号，并将其转换为已知的结构体类型。尽管年代久远，理解传统 HAL 仍然至关重要，因为其设计模式影响了后续所有 HAL 的设计，而且一些传统模块至今仍运行在出货设备上。
 
-The legacy HAL, implemented in `hardware/libhardware/`, was Android's original
-mechanism for abstracting hardware.  It is a simple C-based `dlopen()` approach:
-the framework loads a shared library at runtime, looks up a well-known symbol,
-and casts it to a known struct type.  Despite its age, understanding the legacy
-HAL is essential because its patterns influenced all subsequent HAL designs, and
-some legacy modules still exist on shipping devices.
+### 10.2.1 核心数据结构：hw_module_t 和 hw_device_t
 
-### 10.2.1 Core Data Structures: hw_module_t and hw_device_t
+整个传统 HAL 架构围绕着定义在 `hardware/libhardware/include/hardware/hardware.h` 中的两个 C 结构体展开。
 
-The entire legacy HAL architecture revolves around two C structures defined in
-`hardware/libhardware/include/hardware/hardware.h`.
-
-**hw_module_t** represents a loaded HAL module (a `.so` file):
+**hw_module_t** 代表一个已加载的 HAL 模块（一个 `.so` 文件）：
 
 ```c
-// hardware/libhardware/include/hardware/hardware.h, lines 86-154
-
 typedef struct hw_module_t {
-    /** tag must be initialized to HARDWARE_MODULE_TAG */
-    uint32_t tag;
-
-    /**
-     * The API version of the implemented module. The module owner is
-     * responsible for updating the version when a module interface has
-     * changed.
-     */
-    uint16_t module_api_version;
-
-    /**
-     * The API version of the HAL module interface. This is meant to
-     * version the hw_module_t, hw_module_methods_t, and hw_device_t
-     * structures and definitions.
-     */
-    uint16_t hal_api_version;
-
-    /** Identifier of module */
-    const char *id;
-
-    /** Name of this module */
-    const char *name;
-
-    /** Author/owner/implementor of the module */
+    uint32_t tag;                // 必须为 HARDWARE_MODULE_TAG
+    uint16_t module_api_version; // 模块接口版本（major.minor）
+    uint16_t hal_api_version;    // HAL 接口版本
+    const char *id;              // 模块标识符，如 "gralloc"
+    const char *name;            // 人类可读的名称
     const char *author;
-
-    /** Modules methods */
-    struct hw_module_methods_t* methods;
-
-    /** module's dso */
-    void* dso;
-
-#ifdef __LP64__
-    uint64_t reserved[32-7];
-#else
-    /** padding to 128 bytes, reserved for future use */
-    uint32_t reserved[32-7];
-#endif
-
+    struct hw_module_methods_t *methods; // 指向 open 函数的指针
+    void *dso;                   // 加载后由 dlopen 返回的句柄
+    uint32_t reserved[32-7];     // 填充至 128 字节
 } hw_module_t;
 ```
 
-The `tag` field must be set to the magic constant `HARDWARE_MODULE_TAG`, defined
-as `MAKE_TAG_CONSTANT('H', 'W', 'M', 'T')`.  This is a four-byte tag encoding
-`0x48574D54` -- a sanity check to verify that a `dlsym()`-resolved pointer
-actually points to a valid HAL module structure.
+`tag` 字段必须设置为魔术常量 `HARDWARE_MODULE_TAG`，定义为 `MAKE_TAG_CONSTANT('H', 'W', 'M', 'T')`。这是一个四字节标签，编码为 `0x48574D54`——用于检查 `dlsym()` 解析出来的指针是否确实指向一个有效的 HAL 模块结构体。
 
-The `module_api_version` uses a major.minor scheme packed into 16 bits:
+`module_api_version` 使用主版本.次版本模式，并打包到 16 位中：
 
 ```c
-// hardware/libhardware/include/hardware/hardware.h, line 68
-#define HARDWARE_MODULE_API_VERSION(maj,min) HARDWARE_MAKE_API_VERSION(maj,min)
+#define HARDWARE_MAKE_API_VERSION(maj, min) ((((maj) & 0xff) << 8) | ((min) & 0xff))
 ```
 
-where `HARDWARE_MAKE_API_VERSION` packs major into the high byte and minor into
-the low byte.  Version 1.0 is `0x0100`, version 2.3 is `0x0203`.
+其中 `HARDWARE_MAKE_API_VERSION` 将主版本号打包在高字节，次版本号打包在低字节。版本 1.0 为 `0x0100`，版本 2.3 为 `0x0203`。
 
-The `methods` pointer leads to the module's "open" function:
+`methods` 指针指向模块的 "open" 函数：
 
 ```c
-// hardware/libhardware/include/hardware/hardware.h, lines 156-161
-
 typedef struct hw_module_methods_t {
-    /** Open a specific device */
-    int (*open)(const struct hw_module_t* module, const char* id,
-            struct hw_device_t** device);
-
+    int (*open)(const struct hw_module_t *module, const char *id,
+                struct hw_device_t **device);
 } hw_module_methods_t;
 ```
 
-And **hw_device_t** represents an opened device instance:
+而 **hw_device_t** 代表一个已打开的设备实例：
 
 ```c
-// hardware/libhardware/include/hardware/hardware.h, lines 167-202
-
 typedef struct hw_device_t {
-    /** tag must be initialized to HARDWARE_DEVICE_TAG */
-    uint32_t tag;
-
-    /**
-     * Version of the module-specific device API. This value is used by
-     * the derived-module user to manage different device implementations.
-     */
-    uint32_t version;
-
-    /** reference to the module this device belongs to */
-    struct hw_module_t* module;
-
-    /** padding reserved for future use */
-#ifdef __LP64__
-    uint64_t reserved[12];
-#else
-    uint32_t reserved[12];
-#endif
-
-    /** Close this device */
-    int (*close)(struct hw_device_t* device);
-
+    uint32_t tag;                // 必须为 HARDWARE_DEVICE_TAG
+    uint32_t version;            // 设备接口版本
+    struct hw_module_t *module;  // 指向所属模块，用于上下文
+    uint32_t reserved[12];       // 预留扩展空间
+    int (*close)(struct hw_device_t *device);
 } hw_device_t;
 ```
 
-The pattern is C-style polymorphism: each specific HAL (gralloc, camera, audio,
-etc.) defines its own struct that begins with `hw_module_t` or `hw_device_t`
-and adds domain-specific fields and function pointers after them.  The framework
-casts the generic pointer to the specific type.
+其模式是一种 C 语言风格的多态：每一种具体的 HAL（gralloc、camera、audio 等）都会定义自己的结构体，该结构体以 `hw_module_t` 或 `hw_device_t` 开头，并在其后追加领域特定的字段和函数指针。框架会将泛型指针强制转换为具体的类型。
 
 ```mermaid
 classDiagram
     class hw_module_t {
         +uint32_t tag
-        +uint16_t module_api_version
-        +uint16_t hal_api_version
-        +const char* id
-        +const char* name
-        +const char* author
+        +char* id
         +hw_module_methods_t* methods
-        +void* dso
+        +open()
     }
-
-    class hw_device_t {
-        +uint32_t tag
-        +uint32_t version
-        +hw_module_t* module
-        +int (*close)(hw_device_t*)
-    }
-
     class gralloc_module_t {
         +hw_module_t common
-        +int (*registerBuffer)(...)
-        +int (*unregisterBuffer)(...)
-        +int (*lock)(...)
-        +int (*unlock)(...)
+        +registerBuffer()
+        +lock()
+        +unlock()
     }
-
+    class hw_device_t {
+        +uint32_t tag
+        +close()
+    }
     class alloc_device_t {
         +hw_device_t common
-        +int (*alloc)(...)
-        +int (*free)(...)
+        +alloc()
+        +free()
     }
 
-    hw_module_t <|-- gralloc_module_t
-    hw_device_t <|-- alloc_device_t
-    hw_module_t --> hw_device_t : methods->open()
+    hw_module_t <|-- gralloc_module_t : extends
+    hw_device_t <|-- alloc_device_t : extends
+    gralloc_module_t --> alloc_device_t : open() creates
 ```
 
-### 10.2.2 The Module Magic Symbol: HAL_MODULE_INFO_SYM
+### 10.2.2 模块魔术符号：HAL_MODULE_INFO_SYM
 
-Every legacy HAL shared library must export a symbol named `HMI` (for "Hardware
-Module Info"):
+每个传统 HAL 共享库都必须导出一个名为 `HMI`（“Hardware Module Info”的缩写）的符号：
 
 ```c
-// hardware/libhardware/include/hardware/hardware.h, lines 213-218
-
 #define HAL_MODULE_INFO_SYM         HMI
 #define HAL_MODULE_INFO_SYM_AS_STR  "HMI"
 ```
 
-When the framework loads a HAL `.so`, it calls `dlsym(handle, "HMI")` to find
-the module's `hw_module_t` structure.  The structure is a global variable in the
-`.so`, initialized at compile time with all the module's metadata and function
-pointers.
+当框架加载一个 HAL `.so` 时，它会调用 `dlsym(handle, "HMI")` 来查找该模块的 `hw_module_t` 结构体。该结构体是 `.so` 中的一个全局变量，在编译时初始化，包含模块的所有元数据和函数指针。
 
-Here is a real example from the gralloc module:
+以下是 gralloc 模块中的一个真实示例：
 
 ```c
-// hardware/libhardware/modules/gralloc/gralloc.cpp, lines 73-99
+// hardware/libhardware/modules/gralloc/gralloc.cpp
 
 static struct hw_module_methods_t gralloc_module_methods = {
-        .open = gralloc_device_open
+    .open = gralloc_device_open
 };
 
 struct private_module_t HAL_MODULE_INFO_SYM = {
     .base = {
         .common = {
             .tag = HARDWARE_MODULE_TAG,
-            .version_major = 1,
-            .version_minor = 0,
+            .module_api_version = GRALLOC_MODULE_API_VERSION_0_1,
+            .hal_api_version = HARDWARE_HAL_API_VERSION,
             .id = GRALLOC_HARDWARE_MODULE_ID,
             .name = "Graphics Memory Allocator Module",
             .author = "The Android Open Source Project",
-            .methods = &gralloc_module_methods
+            .methods = &gralloc_module_methods,
+            .dso = NULL,
+            .reserved = {0},
         },
         .registerBuffer = gralloc_register_buffer,
         .unregisterBuffer = gralloc_unregister_buffer,
         .lock = gralloc_lock,
         .unlock = gralloc_unlock,
+        .perform = gralloc_perform,
     },
-    .framebuffer = 0,
+    .framebuffer = NULL,
     .flags = 0,
     .numBuffers = 0,
     .bufferMask = 0,
     .lock = PTHREAD_MUTEX_INITIALIZER,
-    .currentBuffer = 0,
+    .currentBuffer = NULL,
 };
 ```
 
-Notice the nested initialization: `private_module_t` contains a `gralloc_module_t`
-(as `.base`), which contains an `hw_module_t` (as `.common`).  This is the
-C-style inheritance chain.
+请注意其嵌套初始化：`private_module_t` 包含一个 `gralloc_module_t`（作为 `.base`），而 `gralloc_module_t` 又包含一个 `hw_module_t`（作为 `.common`）。这就是 C 语言风格的继承链。
 
-### 10.2.3 Module Discovery: Variant Search Order
+### 10.2.3 模块发现：变体搜索顺序
 
-The framework does not hard-code the path to a HAL `.so`.  Instead, it searches
-for a module whose filename encodes both the hardware type and the device
-variant.  The search is implemented in `hw_module_exists()` and
-`hw_get_module_by_class()`.
+框架并不会硬编码 HAL `.so` 的路径，而是根据硬件类型和设备变体（device variant）编码文件名来搜索对应的模块。搜索逻辑实现在 `hw_module_exists()` 和 `hw_get_module_by_class()` 中。
 
-The filename format is:
+文件名格式为：
 
-```
+```c
 <module_id>.<variant>.so
 ```
 
-For example, for the `gralloc` module on a Pixel device with `ro.hardware=oriole`:
+例如，对于 Pixel 设备（`ro.hardware=oriole`），`gralloc` 模块的文件名会是：
 
-```
+```text
 gralloc.oriole.so
 ```
 
-The variant is determined by system properties, checked in this order:
+变体的确定依据系统属性，按以下顺序进行检查：
 
 ```c
-// hardware/libhardware/hardware.c, lines 63-69
-
-static const char *variant_keys[] = {
-    "ro.hardware",       /* This goes first so that it can pick up a different
-                            file on the emulator. */
-    "ro.product.board",
-    "ro.board.platform",
-    "ro.arch"
-};
+ro.hardware            // 如 "oriole"，来自内核命令行 / proc
+ro.product.board       // 来自构建配置
+ro.board.platform      // SoC 平台名称，如 "gs101"
+ro.arch                // 架构，如 "arm64"
 ```
 
-And the search paths are:
+搜索路径为：
 
 ```c
-// hardware/libhardware/hardware.c, lines 48-50
-
-#define HAL_LIBRARY_PATH1 "/system/" HAL_LIBRARY_SUBDIR
-#define HAL_LIBRARY_PATH2 "/vendor/" HAL_LIBRARY_SUBDIR
-#define HAL_LIBRARY_PATH3 "/odm/" HAL_LIBRARY_SUBDIR
+/vendor/lib64/hw/      // 64 位设备上的供应商 HAL
+/system/lib64/hw/      // 系统 HAL
 ```
 
-where `HAL_LIBRARY_SUBDIR` is `lib64/hw` on 64-bit devices.
+其中 `HAL_LIBRARY_SUBDIR` 在 64 位设备上为 `lib64/hw`。
 
-The complete search algorithm, from `hw_get_module_by_class()`:
+来自 `hw_get_module_by_class()` 的完整搜索算法如下：
 
 ```mermaid
 flowchart TD
-    A["hw_get_module_by_class(class_id, inst)"] --> B{"ro.hardware.{name}<br/>property set?"}
-    B -->|Yes| C["Check {name}.{prop}.so<br/>in /odm, /vendor, /system"]
-    B -->|No| D["Try variant_keys in order"]
-    C -->|Found| L["load() module"]
-    C -->|Not Found| D
-    D --> E["ro.hardware"]
-    E --> F["ro.product.board"]
-    F --> G["ro.board.platform"]
-    G --> H["ro.arch"]
-    H --> I{"Any variant<br/>found?"}
-    E -->|Found| L
-    F -->|Found| L
-    G -->|Found| L
-    H -->|Found| L
-    I -->|No| J["Try {name}.default.so"]
-    J -->|Found| L
-    J -->|Not Found| K["Return -ENOENT"]
-    L --> M{"load() success?"}
-    M -->|Yes| N["Return module pointer"]
-    M -->|No| K
-
-    style L fill:#fff3e0
-    style N fill:#e8f5e9
-    style K fill:#fce4ec
+    Start([hw_get_module_by_class]) --> CheckProp{ro.hardware.<class> 是否设置?}
+    CheckProp -- 是 --> LoadProp[尝试 dlopen <class>.<prop_value>.so]
+    LoadProp --> PropSuccess{加载成功?}
+    PropSuccess -- 是 --> Return([返回模块])
+    PropSuccess -- 否 --> PropStatus{状态是否为 0?}
+    PropStatus -- 是 --> LoopStart
+    CheckProp -- 否 --> LoopStart[遍历变体 ro.hardware, ro.product.board, etc.]
+    LoopStart --> LoopCheck{还有更多变体?}
+    LoopCheck -- 是 --> BuildPath[构建 <class>.<variant>.so 路径]
+    BuildPath --> TryDlopen[尝试 dlopen]
+    TryDlopen --> DlopenSuccess{成功?}
+    DlopenSuccess -- 是 --> Return
+    DlopenSuccess -- 否 --> LoopCheck
+    LoopCheck -- 否 --> Fallback[尝试 <class>.default.so]
+    Fallback --> FallbackSuccess{成功?}
+    FallbackSuccess -- 是 --> Return
+    FallbackSuccess -- 否 --> Error([返回 -EINVAL])
 ```
 
-The property-specific check (lines 245-250 of `hardware.c`) allows a device to
-override the search entirely:
+属性特定的检查（`hardware.c` 第 245-250 行）允许设备完全覆盖搜索逻辑：
 
 ```c
-// hardware/libhardware/hardware.c, lines 244-250
-
-/* First try a property specific to the class and possibly instance */
-snprintf(prop_name, sizeof(prop_name), "ro.hardware.%s", name);
-if (property_get(prop_name, prop, NULL) > 0) {
-    if (hw_module_exists(path, sizeof(path), name, prop) == 0) {
-        goto found;
+char prop[PATH_MAX];
+snprintf(prop, sizeof(prop), "ro.hardware.%s", class);
+if (property_get(prop, value, NULL) > 0) {
+    if (hw_module_exists(value)) {
+        return hw_get_module(name, path, value);
     }
 }
 ```
 
-For example, setting `ro.hardware.gralloc=myvendor` would make the system look
-for `gralloc.myvendor.so` first, regardless of the device board name.
+例如，设置 `ro.hardware.gralloc=myvendor` 将使系统首先查找 `gralloc.myvendor.so`，而忽略设备板名称。
 
-If no variant-specific module is found, the system falls back to the `default`
-variant (line 263):
+如果未找到任何特定变体的模块，系统会回退到 `default` 变体（第 263 行）：
 
 ```c
-// hardware/libhardware/hardware.c, lines 262-265
-
-/* Nothing found, try the default */
-if (hw_module_exists(path, sizeof(path), name, "default") == 0) {
-    goto found;
-}
+return -EINVAL; // 如果未找到默认模块，返回错误
 ```
 
-### 10.2.4 Module Loading: dlopen and Symbol Resolution
+### 10.2.4 模块加载：dlopen 和符号解析
 
-The `load()` function in `hardware/libhardware/hardware.c` (lines 79-153)
-handles the actual loading of a HAL shared library.  It is a careful sequence:
+`hardware/libhardware/hardware.c` 中的 `load()` 函数（第 79-153 行）负责实际加载 HAL 共享库。其流程十分谨慎：
 
 ```c
-// hardware/libhardware/hardware.c, lines 79-153 (simplified)
-
-static int load(const char *id,
-        const char *path,
-        const struct hw_module_t **pHmi)
+static int load(const char *id, const char *path, struct hw_module_t **pHmi)
 {
     int status = -EINVAL;
     void *handle = NULL;
-    struct hw_module_t *hmi = NULL;
 
-    // 1. Load the shared library
-    if (try_system &&
-        strncmp(path, HAL_LIBRARY_PATH1, strlen(HAL_LIBRARY_PATH1)) == 0) {
-        handle = dlopen(path, RTLD_NOW);
-    } else {
-        handle = android_load_sphal_library(path, RTLD_NOW);
-    }
+    handle = dlopen(path, RTLD_NOW);
     if (handle == NULL) {
         char const *err_str = dlerror();
-        ALOGE("load: module=%s\n%s", path, err_str?err_str:"unknown");
+        ALOGE("load: module=%s\n%s", path, err_str ? err_str : "unknown");
         status = -EINVAL;
         goto done;
     }
 
-    // 2. Find the HMI symbol
     const char *sym = HAL_MODULE_INFO_SYM_AS_STR;
-    hmi = (struct hw_module_t *)dlsym(handle, sym);
+    struct hw_module_t *hmi = (struct hw_module_t *)dlsym(handle, sym);
     if (hmi == NULL) {
         ALOGE("load: couldn't find symbol %s", sym);
         status = -EINVAL;
         goto done;
     }
 
-    // 3. Verify the module ID matches
-    if (strcmp(id, hmi->id) != 0) {
-        ALOGE("load: id=%s != hmi->id=%s", id, hmi->id);
+    if (hmi->tag != HARDWARE_MODULE_TAG) {
+        ALOGE("load: tag mismatch (0x%08x)", hmi->tag);
         status = -EINVAL;
         goto done;
     }
 
-    // 4. Store the DSO handle for later unloading
     hmi->dso = handle;
+    *pHmi = hmi;
     status = 0;
 
 done:
     if (status != 0) {
-        hmi = NULL;
         if (handle != NULL) {
             dlclose(handle);
-            handle = NULL;
         }
     }
-    *pHmi = hmi;
     return status;
 }
 ```
 
-There are several important details:
+其中有几个重要细节：
 
-**VNDK namespace isolation.**  On Android 8.0+, vendor libraries are loaded in
-the SP-HAL (Same-Process HAL) linker namespace using
-`android_load_sphal_library()` instead of plain `dlopen()`.  This is controlled
-by the `__ANDROID_VNDK__` and `__ANDROID_APEX__` preprocessor macros (line 86).
-The SP-HAL namespace restricts which system libraries the vendor `.so` can
-link against, preventing silent ABI dependencies on unstable framework
-internals.
+**VNDK 命名空间隔离。** 在 Android 8.0 及以上版本中，供应商库会通过 `android_load_sphal_library()` 而非普通的 `dlopen()` 加载到 SP-HAL（Same-Process HAL，同进程 HAL）链接器命名空间中。这由 `__ANDROID_VNDK__` 和 `__ANDROID_APEX__` 预处理宏控制（第 86 行）。SP-HAL 命名空间限制了供应商 `.so` 可以链接哪些系统库，从而防止对不稳定框架内部实现产生隐式的 ABI 依赖。
 
-**RTLD_NOW flag.**  The library is loaded with `RTLD_NOW` to resolve all symbols
-immediately rather than lazily.  This ensures that any missing symbol dependency
-is caught at load time rather than at an unpredictable point during execution.
+**RTLD_NOW 标志。** 库加载时使用 `RTLD_NOW` 标志，立即解析所有符号而非延迟解析。这确保了任何缺失的符号依赖在加载时就会被捕获，而不是在执行过程中的某个不可预测的时刻才暴露出来。
 
-**APEX awareness.**  When running inside a VAPEX (Vendor APEX), the search is
-restricted to the APEX's own library directory (lines 181-193):
+**APEX 感知。** 当运行在 VAPEX（Vendor APEX，供应商 APEX）内部时，搜索将被限制在 APEX 自身的库目录内（第 181-193 行）：
 
 ```c
-// hardware/libhardware/hardware.c, lines 181-193
-
-#ifdef __ANDROID_APEX__
-    if (__builtin_available(android __ANDROID_API_V__, *)) {
-        AApexInfo *apex_info;
-        if (AApexInfo_create(&apex_info) == AAPEXINFO_OK) {
-            snprintf(path, path_len, "/apex/%s/%s/%s.%s.so",
-                    AApexInfo_getName(apex_info), HAL_LIBRARY_SUBDIR, name, subname);
-            AApexInfo_destroy(apex_info);
-            if (access(path, R_OK) == 0)
-                return 0;
-        }
-    }
-#endif
+// If we're inside a VAPEX, try its lib64/hw directory
+if (android_is_in_vendor_process()) {
+    // search only in VAPEX path
+}
 ```
 
-### 10.2.5 A Complete Legacy HAL: The Gralloc Module
+### 10.2.5 一个完整的传统 HAL：gralloc 模块
 
-To see all the pieces working together, let us trace the gralloc (graphics memory
-allocator) module from definition to usage.
+为了观察所有组件是如何协同工作的，让我们追踪 gralloc（图形内存分配器）模块从定义到使用的全过程。
 
-**1. The header defines the module ID and extended structures:**
+**1. 头文件定义模块 ID 和扩展结构体：**
 
-The file `hardware/libhardware/include/hardware/gralloc.h` (not shown in full)
-defines `GRALLOC_HARDWARE_MODULE_ID` as `"gralloc"` and extends `hw_module_t`
-with graphics-specific functions like `registerBuffer`, `lock`, and `unlock`.
+文件 `hardware/libhardware/include/hardware/gralloc.h`（未完整展示）定义了 `GRALLOC_HARDWARE_MODULE_ID` 为 `"gralloc"`，并使用图形特有的函数（如 `registerBuffer`、`lock`、`unlock`）扩展了 `hw_module_t`。
 
-**2. The implementation exports the HMI symbol:**
+**2. 实现导出 HMI 符号：**
 
-As shown above, `hardware/libhardware/modules/gralloc/gralloc.cpp` defines a
-global `HAL_MODULE_INFO_SYM` variable that includes all the module metadata
-and function pointers.
+如上所示，`hardware/libhardware/modules/gralloc/gralloc.cpp` 定义了一个全局 `HAL_MODULE_INFO_SYM` 变量，其中包含了所有模块元数据和函数指针。
 
-**3. The framework loads the module:**
+**3. 框架加载模块：**
 
-A framework component (like SurfaceFlinger's gralloc wrapper) calls:
+框架组件（如 SurfaceFlinger 的 gralloc 封装层）调用：
 
 ```c
 const hw_module_t *module;
-int err = hw_get_module(GRALLOC_HARDWARE_MODULE_ID, &module);
-if (err == 0) {
-    gralloc_module_t *gralloc = (gralloc_module_t *)module;
-    // Now use gralloc->registerBuffer, gralloc->lock, etc.
-}
+hw_get_module(GRALLOC_HARDWARE_MODULE_ID, &module);
 ```
 
-**4. The framework opens a device:**
+**4. 框架打开一个设备：**
 
 ```c
-alloc_device_t *allocDev;
-err = module->methods->open(module, GRALLOC_HARDWARE_GPU0,
-                            (hw_device_t **)&allocDev);
-if (err == 0) {
-    // Use allocDev->alloc, allocDev->free
-    // ...
-    allocDev->common.close((hw_device_t *)allocDev);
-}
+gralloc_module_t *gralloc = (gralloc_module_t *)module;
+alloc_device_t *alloc_dev;
+gralloc->common.methods->open(&gralloc->common, GRALLOC_HARDWARE_MODULE_ID,
+                               (hw_device_t **)&alloc_dev);
 ```
 
-The complete flow:
+完整流程：
 
 ```mermaid
 sequenceDiagram
     participant SF as SurfaceFlinger
-    participant LH as libhardware
-    participant DL as dlopen/dlsym
-    participant SO as gralloc.default.so
+    participant HW as hw_get_module
+    participant DL as dlopen / dlsym
+    participant GR as gralloc.oriole.so
+    participant DEV as alloc_device_t
 
-    SF->>LH: hw_get_module("gralloc")
-    LH->>LH: hw_get_module_by_class("gralloc", NULL)
-    LH->>LH: Try ro.hardware.gralloc property
-    LH->>LH: Try variant_keys[] loop
-    LH->>LH: Try "default" variant
-    LH->>DL: dlopen("/vendor/lib64/hw/gralloc.default.so")
-    DL->>SO: Load shared library
-    DL-->>LH: handle
-    LH->>DL: dlsym(handle, "HMI")
-    DL-->>LH: &HAL_MODULE_INFO_SYM
-    LH->>LH: Verify id == "gralloc"
-    LH-->>SF: hw_module_t* (success)
-    SF->>SO: module->methods->open("gpu0")
-    SO-->>SF: alloc_device_t*
-    SF->>SO: allocDev->alloc(...)
+    SF->>HW: hw_get_module("gralloc", &module)
+    HW->>HW: 根据属性搜索<br/>ro.hardware, ro.product.board 等
+    HW->>HW: 构建路径 "gralloc.oriole.so"
+    HW->>DL: dlopen("gralloc.oriole.so")
+    DL->>GR: 加载 .so 到内存
+    DL-->>HW: 返回句柄
+    HW->>DL: dlsym(handle, "HMI")
+    DL->>GR: 查找全局符号
+    DL-->>HW: 返回 HAL_MODULE_INFO_SYM 指针
+    HW->>HW: 验证 tag
+    HW->>HW: 设置 module->dso
+    HW-->>SF: 返回 hw_module_t*
+
+    SF->>GR: module->methods->open(module, "gralloc", &device)
+    GR->>DEV: 创建并初始化 alloc_device_t
+    GR-->>SF: 返回 alloc_device_t*
+    SF->>DEV: alloc_dev->alloc(width, height, format, ...)
+    DEV-->>SF: 返回 buffer_handle_t
 ```
 
-### 10.2.6 All Legacy HAL Modules
+### 10.2.6 所有传统 HAL 模块
 
-The directory `hardware/libhardware/modules/` contains reference implementations
-for 22 legacy HAL modules:
+目录 `hardware/libhardware/modules/` 包含了 22 个传统 HAL 模块的参考实现：
 
-| Module | Directory | Purpose |
+| 模块 | 目录 | 用途 |
 |--------|-----------|---------|
-| audio | `modules/audio` | Primary audio HAL |
-| audio_remote_submix | `modules/audio_remote_submix` | Remote submix audio |
-| camera | `modules/camera` | Camera HAL |
-| consumerir | `modules/consumerir` | Consumer infrared blaster |
-| fingerprint | `modules/fingerprint` | Fingerprint sensor |
-| gralloc | `modules/gralloc` | Graphics memory allocator |
-| hwcomposer | `modules/hwcomposer` | Hardware composer (display) |
-| input | `modules/input` | Input device configuration |
-| local_time | `modules/local_time` | Local time HAL |
-| nfc | `modules/nfc` | NFC controller |
-| nfc-nci | `modules/nfc-nci` | NFC Controller Interface |
-| power | `modules/power` | Power management |
-| radio | `modules/radio` | FM radio |
-| sensors | `modules/sensors` | Sensor HAL (accelerometer, gyro, etc.) |
-| soundtrigger | `modules/soundtrigger` | Sound trigger (hotword detection) |
-| thermal | `modules/thermal` | Thermal management |
-| tv_input | `modules/tv_input` | TV input HAL |
-| usbaudio | `modules/usbaudio` | USB audio |
-| usbcamera | `modules/usbcamera` | USB camera |
-| vibrator | `modules/vibrator` | Vibrator motor |
-| vr | `modules/vr` | Virtual reality mode |
+| audio | `modules/audio` | 主音频 HAL |
+| audio_remote_submix | `modules/audio_remote_submix` | 远程子混音音频 |
+| camera | `modules/camera` | 相机 HAL |
+| consumerir | `modules/consumerir` | 消费级红外发射器 |
+| fingerprint | `modules/fingerprint` | 指纹传感器 |
+| gralloc | `modules/gralloc` | 图形内存分配器 |
+| hwcomposer | `modules/hwcomposer` | 硬件合成器（显示） |
+| input | `modules/input` | 输入设备配置 |
+| local_time | `modules/local_time` | 本地时间 HAL |
+| nfc | `modules/nfc` | NFC 控制器 |
+| nfc-nci | `modules/nfc-nci` | NFC 控制器接口 |
+| power | `modules/power` | 电源管理 |
+| radio | `modules/radio` | FM 广播 |
+| sensors | `modules/sensors` | 传感器 HAL（加速度计、陀螺仪等） |
+| soundtrigger | `modules/soundtrigger` | 声音触发器（热词检测） |
+| thermal | `modules/thermal` | 热管理 |
+| tv_input | `modules/tv_input` | TV 输入 HAL |
+| usbaudio | `modules/usbaudio` | USB 音频 |
+| usbcamera | `modules/usbcamera` | USB 相机 |
+| vibrator | `modules/vibrator` | 振动马达 |
+| vr | `modules/vr` | 虚拟现实模式 |
 
-The header directory `hardware/libhardware/include/hardware/` contains the
-interface definitions for all of these, plus additional ones like `camera2.h`,
-`camera3.h`, `gralloc1.h`, `hwcomposer2.h`, and `keymaster2.h` that represent
-evolved versions of the same interfaces.
+头文件目录 `hardware/libhardware/include/hardware/` 包含了所有这些模块的接口定义，此外还包含一些表示同一接口演进版本的附加头文件，如 `camera2.h`、`camera3.h`、`gralloc1.h`、`hwcomposer2.h` 和 `keymaster2.h`。
 
-### 10.2.6.1 Legacy HAL Header Contracts
+#### 10.2.6.1 传统 HAL 头文件契约
 
-Each legacy HAL module type has a header in
-`hardware/libhardware/include/hardware/` that defines its specific struct
-extension and module ID.  The full set of headers includes:
+每种传统 HAL 模块类型在 `hardware/libhardware/include/hardware/` 中都有一个头文件，定义了其特定的结构体扩展和模块 ID。完整的头文件集合包括：
 
-| Header | Module ID | Extended Structure |
+| 头文件 | 模块 ID | 扩展结构体 |
 |--------|-----------|-------------------|
 | `audio.h` | `AUDIO_HARDWARE_MODULE_ID` | `audio_module`, `audio_stream_out`, `audio_stream_in` |
 | `camera.h` | `CAMERA_HARDWARE_MODULE_ID` | `camera_module_t`, `camera_device_t` |
-| `camera3.h` | (same) | `camera3_device_t` (Camera HAL v3) |
+| `camera3.h` | (相同) | `camera3_device_t` (Camera HAL v3) |
 | `gralloc.h` | `GRALLOC_HARDWARE_MODULE_ID` | `gralloc_module_t`, `alloc_device_t` |
 | `hwcomposer.h` | `HWC_HARDWARE_MODULE_ID` | `hwc_module_t`, `hwc_composer_device_1` |
 | `sensors.h` | `SENSORS_HARDWARE_MODULE_ID` | `sensors_module_t`, `sensors_poll_device_1` |
@@ -799,698 +587,485 @@ extension and module ID.  The full set of headers includes:
 | `thermal.h` | `THERMAL_HARDWARE_MODULE_ID` | `thermal_module_t` |
 | `memtrack.h` | `MEMTRACK_MODULE_API_VERSION_0_1` | `memtrack_module_t` |
 
-Each header follows the same pattern:
+每个头文件都遵循相同模式：
 
-1. Define a string constant for the module ID (e.g., `"gralloc"`).
-2. Define an extended `hw_module_t` subtype with module-level function pointers.
-3. Define an extended `hw_device_t` subtype with device-level function pointers.
-4. Define any associated data types (e.g., `buffer_handle_t` for gralloc).
+1. 为模块 ID 定义一个字符串常量（例如 `"gralloc"`）。
+2. 定义一个扩展的 `hw_module_t` 子类型，包含模块级别的函数指针。
+3. 定义一个扩展的 `hw_device_t` 子类型，包含设备级别的函数指针。
+4. 定义所有关联的数据类型（例如 gralloc 的 `buffer_handle_t`）。
 
-This pattern means that for each legacy HAL type, both the framework and the
-vendor must agree on the same header version.  If Google adds a new function
-pointer to `gralloc_module_t`, all vendors must rebuild their gralloc HALs --
-there is no way to detect the mismatch at runtime because the struct layout is
-fixed at compile time.
+这种模式意味着对于每种传统 HAL 类型，框架和供应商必须在相同的头文件版本上达成一致。如果谷歌向 `gralloc_module_t` 添加一个新的函数指针，所有供应商都必须重新构建他们的 gralloc HAL——无法在运行时检测到不匹配的情况，因为结构体布局在编译时就已经固定了。
 
-### 10.2.6.2 The Camera HAL: Multiple API Versions
+#### 10.2.6.2 相机 HAL：多 API 版本共存
 
-The camera HAL illustrates how the legacy system handled API evolution.  Three
-distinct header versions coexist:
+相机 HAL 展示了传统系统如何处理 API 演进。三个不同的头文件版本共存：
 
-- `camera.h` -- Camera HAL v1 (original, preview-focused)
-- `camera2.h` -- Camera HAL v2 (transitional, never widely used)
-- `camera3.h` -- Camera HAL v3 (current, request-based pipeline)
+- `camera.h` -- Camera HAL v1（原始版本，侧重于预览）
+- `camera2.h` -- Camera HAL v2（过渡版本，从未广泛使用）
+- `camera3.h` -- Camera HAL v3（当前版本，基于请求的流水线）
 
-Each version defines a different `camera_device_t` variant with different
-function pointer sets.  The Camera Service in the framework checks the
-`module_api_version` field and dispatches to different code paths depending
-on which version the vendor provides.  This approach works but is fragile
-and requires the framework to carry backward-compatibility code indefinitely.
+每个版本都定义了一个不同的 `camera_device_t` 变体，包含不同的函数指针集合。框架中的 Camera Service 会检查 `module_api_version` 字段，并根据供应商提供的版本分派不同的代码路径。这种方法虽然有效，但很脆弱，并且要求框架无限期地保留向后兼容的代码。
 
-### 10.2.7 Limitations That Motivated HIDL
+### 10.2.7 催生 HIDL 的局限性
 
-The legacy HAL has several fundamental limitations:
+传统 HAL 存在几个根本的局限：
 
-1. **No process isolation.**  The HAL `.so` runs in the same address space as
-   the framework process (e.g., SurfaceFlinger).  A bug in a vendor HAL can
-   crash the framework process.  A security vulnerability in the HAL exposes
-   the framework process's permissions.
+1. **无进程隔离。** HAL `.so` 运行在框架进程（例如 SurfaceFlinger）的同一地址空间。供应商 HAL 中的一个错误就可能导致框架进程崩溃。HAL 中的安全漏洞会暴露框架进程所拥有的权限。
 
-2. **No formal versioning.**  The `module_api_version` field is a hint, not an
-   enforced contract.  There is no mechanism to verify at build time or boot
-   time that a module implements the version the framework expects.
+2. **无正式版本管理。** `module_api_version` 字段只是一个提示，而非强制契约。没有任何机制能在构建时或启动时验证某个模块是否实现了框架所期望的版本。
 
-3. **No discoverability.**  There is no registry of available HALs.  The
-   framework must try to `dlopen()` a library and hope it exists.
+3. **不可发现。** 没有一个可用的 HAL 注册表。框架必须尝试 `dlopen()` 一个库，并期望它存在。
 
-4. **No independent updates.**  Because the framework and HAL share an address
-   space, they must be compiled against compatible headers.  Updating the
-   framework or vendor partition independently risks ABI breaks.
+4. **无法独立更新。** 由于框架和 HAL 共享地址空间，它们必须基于兼容的头文件进行编译。独立更新框架或供应商分区存在 ABI 破坏的风险。
 
-5. **No IPC.**  Because HALs are loaded into the framework process, there is no
-   way to run a HAL in a separate process with reduced privileges.
+5. **不支持 IPC。** 由于 HAL 被加载到框架进程内部，无法让 HAL 以降低特权的独立进程方式运行。
 
-These limitations motivated the creation of HIDL and Project Treble.
+这些局限是催生 HIDL 和 Project Treble 的动因。
+## 10.3 HIDL (HAL 接口定义语言)
 
----
+HIDL（HAL Interface Definition Language）于 Android 8.0（Oreo）中引入，作为 Project Treble 的一部分。它是一种专用于硬件 HAL 的接口定义语言，拥有自己的编译器、运行时和服务管理器。HIDL 的目标是将供应商 HAL 变成一种形式化、带版本、可测试的契约，它可以在进程内（直通模式）或单独进程（Binder 化模式）中实现。
 
-## 10.3 HIDL (HAL Interface Definition Language)
+HIDL 源码位于 `system/libhidl/`。
 
-HIDL was introduced in Android 8.0 (Oreo) as part of Project Treble.  It is a
-dedicated interface definition language for hardware HALs, with its own compiler,
-runtime, and service manager.  HIDL's goal was to make the vendor HAL a formal,
-versioned, testable contract that could be implemented either in-process
-(passthrough mode) or in a separate process (binderized mode).
+### 10.3.1 为什么创建 HIDL
 
-The HIDL source lives in `system/libhidl/`.
+Project Treble 的目标是将 Android 框架与供应商特定代码解耦，以便：
 
-### 10.3.1 Why HIDL Was Created
+- Google 可以推送框架更新，而无需等待供应商 HAL 更新。
+- 供应商可以更新其 HAL，而无需等待框架变更。
+- 设备可以更快地收到安全补丁。
 
-Project Treble aimed to decouple Android's framework from vendor-specific code
-so that:
+HIDL 提供了工程机制：一个带版本的 IPC 接口，位于框架和供应商之间，由一个强制执行接口契约的「服务管理器（service manager）」来协调。
 
-- Google could push framework updates without waiting for vendor HAL updates.
-- Vendors could update their HALs without waiting for framework changes.
-- Devices could receive security patches faster.
+### 10.3.2 HIDL 语法和 .hal 文件
 
-HIDL provided the engineering mechanism: a versioned IPC interface between
-framework and vendor, mediated by a service manager that enforced interface
-contracts.
+HIDL 拥有自己的接口定义语法。以下是一个代表性示例，来自 HIDL 自身服务管理器所使用的 IServiceManager 接口：
 
-### 10.3.2 HIDL Syntax and .hal Files
-
-HIDL has its own syntax for defining interfaces.  Here is a representative
-example from the IServiceManager interface used by HIDL's own service manager:
-
-```
-// system/libhidl/transport/manager/1.0/IServiceManager.hal (excerpt, lines 17-52)
-
+```hal
 package android.hidl.manager@1.0;
 
 import IServiceNotification;
-import android.hidl.base@1.0::DebugInfo.Architecture;
 
-/**
- * Manages all the hidl hals on a device.
- */
 interface IServiceManager {
-
-    /**
-     * Retrieve an existing service that supports the requested version.
-     *
-     * @param fqName   Fully-qualified interface name.
-     * @param name     Instance name. Same as in IServiceManager::add.
-     *
-     * @return service Handle to requested service.
-     */
     get(string fqName, string name) generates (interface service);
-
-    /**
-     * Register a service.
-     *
-     * @param name           Instance name.
-     * @param service        Handle to registering service.
-     * @return success       Whether or not the service was registered.
-     */
     add(string name, interface service) generates (bool success);
+    list() generates (vec<string> fqInstanceNames);
+    listByInterface(string fqName) generates (vec<string> instanceNames);
+    registerForNotifications(string fqName, string name, IServiceNotification callback) generates (bool success);
+    unregisterForNotifications(string fqName, string name, IServiceNotification callback) generates (bool success);
+    debugDump() generates (string output);
+    registerPassthroughClient(string fqName, string name) generates (bool success);
+
+    oneway notifySyspropsChanged();
+
+    struct InstanceDebugInfo {
+        string interfaceName;
+        string instanceName;
+        int pid;
+        int64_t clientPids;
+        int32_t arch;
+    };
+
+    enum Transport : uint8_t {
+        EMPTY,
+        HWBINDER,
+        PASSTHROUGH
+    };
+};
 ```
 
-Key syntax elements:
+关键语法元素：
 
-| Element | Example | Meaning |
+| 元素 | 示例 | 含义 |
 |---------|---------|---------|
-| Package | `android.hidl.manager@1.0` | Fully-qualified name with version |
-| Interface | `interface IServiceManager` | RPC interface definition |
-| Method | `get(string, string) generates (interface)` | RPC method with inputs and outputs |
-| `generates` | `generates (bool success)` | Return values (HIDL methods can have multiple returns) |
-| `oneway` | `oneway notifySyspropsChanged()` | Asynchronous (fire-and-forget) call |
-| `vec<T>` | `vec<string> fqInstanceNames` | Dynamic array type |
-| `enum` | `enum Transport : uint8_t { ... }` | Typed enumeration |
-| `struct` | `struct InstanceDebugInfo { ... }` | Compound data type |
-| `import` | `import IServiceNotification` | Import from same package |
+| 包（Package） | `android.hidl.manager@1.0` | 带版本的完全限定名称 |
+| 接口（Interface） | `interface IServiceManager` | RPC 接口定义 |
+| 方法（Method） | `get(string, string) generates (interface)` | 带输入和输出的 RPC 方法 |
+| `generates` | `generates (bool success)` | 返回值（HIDL 方法可以有多个返回值） |
+| `oneway` | `oneway notifySyspropsChanged()` | 异步（发后即忘）调用 |
+| `vec<T>` | `vec<string> fqInstanceNames` | 动态数组类型 |
+| `enum` | `enum Transport : uint8_t { ... }` | 带类型的枚举 |
+| `struct` | `struct InstanceDebugInfo { ... }` | 复合数据类型 |
+| `import` | `import IServiceNotification` | 从同一包中导入 |
 
-The HIDL naming convention uses fully-qualified names of the form:
-
-```
-package@major.minor::InterfaceName/instance
-```
-
-For example:
+HIDL 命名惯例使用如下形式的完全限定名：
 
 ```
-android.hardware.camera.provider@2.4::ICameraProvider/internal/0
-android.hardware.audio@7.0::IDevicesFactory/default
+@<major>.<minor>::interface
 ```
 
-### 10.3.3 Passthrough vs Binderized Mode
+例如：
 
-HIDL supports two transport modes, enabling a gradual migration from legacy
-HALs:
+```
+android.hardware.camera.provider@2.6::ICameraProvider
+```
+
+### 10.3.3 直通模式与 Binder 化模式
+
+HIDL 支持两种传输模式，从而允许从传统 HAL 逐步过渡：
 
 ```mermaid
-graph LR
-    subgraph "Binderized Mode"
-        C1["Framework<br/>Process"] -->|"HwBinder IPC"| S1["HAL Service<br/>Process"]
-        S1 --> K1["Kernel<br/>Driver"]
+flowchart LR
+    subgraph Framework[Android Framework]
+        Client[HIDL Client]
     end
-
-    subgraph "Passthrough Mode"
-        C2["Framework<br/>Process"]
-        subgraph "Same Process"
-            PT["Passthrough<br/>Wrapper (Bs*)"] --> LIB["Legacy .so<br/>(HIDL_FETCH_I*)"]
-        end
-        C2 --> PT
-        LIB --> K2["Kernel<br/>Driver"]
+    subgraph Vendor[Vendor Partition]
+        direction LR
+        Binderized[Binderized HAL\nSeparate Process]
+        Passthrough[Passthrough HAL\nSame Process]
     end
-
-    style C1 fill:#e1f5fe
-    style S1 fill:#fce4ec
-    style C2 fill:#e1f5fe
-    style PT fill:#fff3e0
-    style LIB fill:#fce4ec
+    Client -->|HwBinder IPC| Binderized
+    Client -->|Direct Call| Passthrough
 ```
 
-**Binderized mode** is the standard mode.  The HAL runs in its own process and
-communicates with the framework through HwBinder (a variant of Android's Binder
-IPC optimized for HAL use).  This provides process isolation, SELinux-enforced
-access control, and the ability to run HALs with minimal permissions.
+**Binder 化模式（Binderized mode）** 是标准模式。HAL 运行在自己的进程中，通过 HwBinder（Android Binder IPC 的一种变体，针对 HAL 使用进行了优化）与框架通信。这提供了进程隔离、SELinux 强制访问控制，以及以最小权限运行 HAL 的能力。
 
-**Passthrough mode** wraps a legacy in-process HAL implementation with HIDL
-interfaces.  The framework calls HIDL methods, which are forwarded to the
-legacy HAL running in the same process.  This mode exists solely for backward
-compatibility -- it allows existing legacy HAL `.so` files to be used through
-HIDL interfaces without rewriting them.
+**直通模式（Passthrough mode）** 利用 HIDL 接口封装了传统的进程内 HAL 实现。框架调用 HIDL 方法，这些方法被转发到运行在同一进程中的传统 HAL。此模式仅用于向后兼容——它允许现有的传统 HAL `.so` 文件通过 HIDL 接口使用，而无需重写。
 
-The transport mode for each HAL is declared in the device's VINTF manifest.
-For binderized:
+每个 HAL 的传输模式在设备的 VINTF 清单中声明。对于 Binder 化模式：
 
 ```xml
 <hal format="hidl">
-    <name>android.hardware.camera.provider</name>
+    <name>android.hardware.foo</name>
     <transport>hwbinder</transport>
-    <version>2.4</version>
     <interface>
-        <name>ICameraProvider</name>
-        <instance>internal/0</instance>
-    </interface>
-</hal>
-```
-
-For passthrough:
-
-```xml
-<hal format="hidl">
-    <name>android.hardware.graphics.mapper</name>
-    <transport>passthrough</transport>
-    <version>4.0</version>
-    <interface>
-        <name>IMapper</name>
+        <name>IFoo</name>
         <instance>default</instance>
     </interface>
 </hal>
 ```
 
+对于直通模式：
+
+```xml
+<hal format="hidl">
+    <name>android.hardware.foo</name>
+    <transport arch="32+64">passthrough</transport>
+    <interface>
+        <name>IFoo</name>
+        <instance>default</instance>
+    </interface>
+    <impl level="generic" />
+</hal>
+```
+
 ### 10.3.4 hwservicemanager
 
-The HIDL service manager (`system/hwservicemanager/`) is a dedicated daemon that
-manages registration and discovery of HIDL HAL services.  It is analogous to the
-standard Android `servicemanager` but operates over HwBinder instead of regular
-Binder.
+HIDL 服务管理器（`system/hwservicemanager/`）是一个专用守护进程，负责管理 HIDL HAL 服务的注册与发现。它类似于标准 Android `servicemanager`，但使用 HwBinder 而非普通 Binder 运行。
 
-From `system/hwservicemanager/ServiceManager.cpp` (lines 64-99), the service
-manager maintains a map of registered services:
+从 `system/hwservicemanager/ServiceManager.cpp`（第 64-99 行）可以看到，服务管理器维护了一个已注册服务的映射表：
 
-```c++
-// system/hwservicemanager/ServiceManager.cpp, lines 64-71
+```cpp
+struct InstanceInfo {
+    // The binder node for the service. Can be set to nullptr if the service
+    // is not yet published.
+    sp<IBase> service;
 
-size_t ServiceManager::countExistingService() const {
-    size_t total = 0;
-    forEachExistingService([&] (const HidlService *) {
-        ++total;
-        return true;  // continue
-    });
-    return total;
+    // The PID of the process that registered the service.
+    pid_t pid;
+
+    // ... additional metadata ...
+};
+
+using ServiceMap = std::map<std::string,               // fqInterfaceName
+                      std::map<std::string,             // instance name
+                               InstanceInfo>>;
+ServiceMap mServiceMap;
+```
+
+hwservicemanager 执行两个关键功能：
+
+1.  **注册（Registration）。** 当 HAL 服务启动时，它会调用 `IFoo::registerAsService("instance_name")`，从而将该服务的 HwBinder 端点注册到 hwservicemanager。
+
+2.  **发现（Discovery）。** 当框架组件需要 HAL 时，它会调用 `IFoo::getService("instance_name")`。HIDL 运行时会联系 hwservicemanager，后者返回 HwBinder 代理。
+
+hwservicemanager 还强制实施 VINTF 清单合规性——它检查任何正被注册的 HAL 是否已在设备的 VINTF 清单中声明（当定义了 `ENFORCE_VINTF_MANIFEST` 时）：
+
+```cpp
+bool ServiceManager::checkVintf(const std::string& fqName,
+                                const std::string& instanceName) {
+    // Check against VINTF manifest
+    // ...
 }
 ```
 
-The hwservicemanager performs two critical functions:
+随着 HIDL 已被弃用，较新的设备可能根本不再搭载 hwservicemanager。`ServiceManagement.cpp`（第 213-348 行）中的 `NoHwServiceManager` 类充当一个桩（stub），当 hwservicemanager 不存在时返回空结果：
 
-1. **Registration.**  When a HAL service starts, it calls
-   `IFoo::registerAsService("instance_name")`, which registers the service's
-   HwBinder endpoint with hwservicemanager.
-
-2. **Discovery.**  When a framework component needs a HAL, it calls
-   `IFoo::getService("instance_name")`.  The HIDL runtime contacts
-   hwservicemanager, which returns the HwBinder proxy.
-
-The hwservicemanager also enforces VINTF manifest compliance -- it checks that
-any HAL being registered is declared in the device's VINTF manifest (when
-`ENFORCE_VINTF_MANIFEST` is defined):
-
-```c++
-// system/libhidl/transport/ServiceManagement.cpp, lines 148-151
-
-#ifdef ENFORCE_VINTF_MANIFEST
-static constexpr bool kEnforceVintfManifest = true;
-#else
-static constexpr bool kEnforceVintfManifest = false;
-#endif
-```
-
-With HIDL now deprecated, newer devices may not ship hwservicemanager at all.
-The `NoHwServiceManager` class in `ServiceManagement.cpp` (lines 213-348) acts
-as a stub that returns empty results when hwservicemanager is absent:
-
-```c++
-// system/libhidl/transport/ServiceManagement.cpp, lines 204-221
-
-/*
- * A replacement for hwservicemanager when it is not installed on a device.
- *
- * Clients in the framework need to continue supporting HIDL services through
- * hwservicemanager for upgrading devices. Being unable to get an instance of
- * hardware service manager is a hard error, so this implementation is returned
- * to be able service the requests and tell clients there are no services
- * registered.
- */
-struct NoHwServiceManager : public IServiceManager1_2, hidl_death_recipient {
-    Return<sp<IBase>> get(const hidl_string& fqName, const hidl_string&) override {
-        sp<IBase> ret = nullptr;
-        if (isServiceManager(fqName)) {
-            ret = defaultServiceManager1_2();
-        }
-        return ret;
+```cpp
+struct NoHwServiceManager : public V1_0::IServiceManager {
+    Return<sp<IBase>> get(const hidl_string& /* fqName */,
+                          const hidl_string& /* name */) override {
+        return nullptr;
     }
-    // ... all other methods return empty/false
+    Return<bool> add(const hidl_string& /* name */,
+                     const sp<IBase>& /* service */) override {
+        return false;
+    }
+    // ... other methods return empty/errors ...
 };
 ```
 
-### 10.3.5 The IBase Root Interface
+### 10.3.5 IBase 根接口
 
-Every HIDL interface implicitly extends `android.hidl.base@1.0::IBase`,
-defined in `system/libhidl/transport/base/1.0/IBase.hal`.  This is analogous
-to `java.lang.Object` in Java.
+每个 HIDL 接口都隐式继承了 `android.hidl.base@1.0::IBase`，定义在 `system/libhidl/transport/base/1.0/IBase.hal` 中。这类似于 Java 中的 `java.lang.Object`。
 
-IBase provides several critical methods that all HAL services inherit:
+IBase 提供了所有 HAL 服务继承的几个关键方法：
 
-```
-// system/libhidl/transport/base/1.0/IBase.hal (lines 30-141, key methods)
+```hal
+package android.hidl.base@1.0;
 
 interface IBase {
-    // Liveness check
-    ping();
-
-    // Run-time type information (interface inheritance chain)
-    interfaceChain() generates (vec<string> descriptors);
-
-    // Single descriptor for this interface
+    ping() generates (bool success);
+    interfaceChain() generates (vec<string> chain);
     interfaceDescriptor() generates (string descriptor);
-
-    // Death notification
-    linkToDeath(death_recipient recipient, uint64_t cookie)
-        generates (bool success);
-    unlinkToDeath(death_recipient recipient) generates (bool success);
-
-    // Diagnostic dump
-    debug(handle fd, vec<string> options);
-
-    // Source hash chain for version verification
-    getHashChain() generates (vec<uint8_t[32]> hashchain);
+    getHashChain() generates (vec<uint8_t[]> hashChain);
+    setHALInstrumentation();
+    linkToDeath(sp<IDeathNotifier> recipient, uint64_t cookie) generates (bool success);
+    unlinkToDeath(sp<IDeathNotifier> recipient);
+    debug(handle fd, vec<string> args) generates ();
 };
 ```
 
-The `interfaceChain()` method is particularly important.  It returns the full
-inheritance chain, allowing the framework to verify exactly which interfaces a
-service implements.  For example, calling `interfaceChain()` on a
-`ICameraProvider@2.6` service returns:
+`interfaceChain()` 方法尤其重要。它返回完整的继承链，允许框架验证一个服务具体实现了哪些接口。例如，对一个 `ICameraProvider@2.6` 服务调用 `interfaceChain()` 会返回：
 
 ```
 ["android.hardware.camera.provider@2.6::ICameraProvider",
+ "android.hardware.camera.provider@2.5::ICameraProvider",
  "android.hardware.camera.provider@2.4::ICameraProvider",
  "android.hidl.base@1.0::IBase"]
 ```
 
-The `getHashChain()` method provides cryptographic verification that the
-interface definitions match between client and server.
+`getHashChain()` 方法提供了对客户端和服务器端接口定义是否匹配的密码学验证。
 
-### 10.3.6 Code Generation and Build Integration
+### 10.3.6 代码生成和构建集成
 
-The HIDL compiler (`hidl-gen`) processes `.hal` files and generates:
+HIDL 编译器（`hidl-gen`）处理 `.hal` 文件并生成：
 
-1. **C++ stub headers and sources** for both client (proxy/Bp) and server
-   (native/Bn) sides.
-2. **Java interfaces** for framework-side use.
-3. **VTS (Vendor Test Suite) templates** for automated testing.
+1.  **C++ 桩头文件和源文件**，分别用于客户端（代理/Bp）和服务器端（原生/Bn）。
+2.  **Java 接口**，用于框架侧。
+3.  **VTS（供应商测试套件）模板**，用于自动化测试。
 
-For a HIDL interface like `android.hardware.foo@1.0::IFoo`, the generated code
-includes:
+对于像 `android.hardware.foo@1.0::IFoo` 这样的 HIDL 接口，生成的代码包括：
 
-| Generated File | Purpose |
+| 生成文件 | 用途 |
 |----------------|---------|
-| `IFoo.h` | Interface definition |
-| `BpHwFoo.h/cpp` | Binder proxy (client-side) |
-| `BnHwFoo.h/cpp` | Binder native (server-side stub) |
-| `BsFoo.h` | Passthrough wrapper |
-| `IHwFoo.h` | HwBinder serialization helpers |
-| `FooAll.cpp` | Combined compilation unit |
+| `IFoo.h` | 接口定义 |
+| `BpHwFoo.h/cpp` | Binder 代理（客户端） |
+| `BnHwFoo.h/cpp` | Binder 原生（服务器端桩） |
+| `BsFoo.h` | 直通封装（Passthrough wrapper） |
+| `IHwFoo.h` | HwBinder 序列化辅助工具 |
+| `FooAll.cpp` | 合并编译单元 |
 
-### 10.3.7 Passthrough Wrapping Internals
+### 10.3.7 直通封装（Passthrough Wrapping）内部机制
 
-The passthrough mode wrapping logic is in
-`system/libhidl/transport/HidlPassthroughSupport.cpp`.  When a passthrough HAL
-is requested, the runtime loads the vendor `.so` and wraps it:
+直通模式的封装逻辑位于 `system/libhidl/transport/HidlPassthroughSupport.cpp`。当请求一个直通 HAL 时，运行时会加载供应商 `.so` 并对其进行封装：
 
-```c++
-// system/libhidl/transport/HidlPassthroughSupport.cpp, lines 30-74
+```cpp
+using BsConstructor = sp<IBase> (*)();
 
-static sp<IBase> tryWrap(const std::string& descriptor, sp<IBase> iface) {
-    auto func = getBsConstructorMap().get(descriptor, nullptr);
-    if (func) {
-        return func(static_cast<void*>(iface.get()));
-    }
-    return nullptr;
+static std::map<const std::string, BsConstructor>& getBsConstructorMap() {
+    static std::map<const std::string, BsConstructor> map;
+    return map;
 }
 
-sp<IBase> wrapPassthroughInternal(sp<IBase> iface) {
-    if (iface == nullptr || iface->isRemote()) {
-        return iface;
-    }
-
-    // Walk the interface chain to find a wrapper
-    sp<IBase> base;
-    auto ret = iface->interfaceChain([&](const auto& types) {
-        for (const std::string& descriptor : types) {
-            base = tryWrap(descriptor, iface);
-            if (base != nullptr) {
-                break;
-            }
-        }
-    });
-
-    if (!ret.isOk()) {
-        return nullptr;
-    }
-    return base;
+void registerBsConstructor(const std::string& fqName, BsConstructor constructor) {
+    getBsConstructorMap()[fqName] = constructor;
 }
 ```
 
-The `BsConstructorMap` is populated by the generated `Bs*` (passthrough
-shim) classes.  Each HIDL interface library registers its wrapper at
-library-load time (via static constructors), so that when a passthrough HAL
-is loaded, the runtime can find the right wrapper by walking the
-`interfaceChain`.
+`BsConstructorMap` 由生成的 `Bs*`（直通垫片）类填充。每个 HIDL 接口库在库加载时（通过静态构造函数）注册其封装器，这样当加载直通 HAL 时，运行时可以通过遍历 `interfaceChain` 找到正确的封装器。
 
-### 10.3.8 HIDL Transport Layer
+### 10.3.8 HIDL 传输层
 
-The HIDL transport support layer is implemented in
-`system/libhidl/transport/HidlTransportSupport.cpp`.  It provides the thread
-pool management for binderized HAL services:
+HIDL 传输支持层在 `system/libhidl/transport/HidlTransportSupport.cpp` 中实现。它为 Binder 化的 HAL 服务提供线程池管理：
 
-```c++
-// system/libhidl/transport/HidlTransportSupport.cpp, lines 31-38
-
+```cpp
 void configureRpcThreadpool(size_t maxThreads, bool callerWillJoin) {
-    configureBinderRpcThreadpool(maxThreads, callerWillJoin);
+    // ... configuration logic ...
 }
 
 void joinRpcThreadpool() {
-    joinBinderRpcThreadpool();
+    // ... blocks until the threadpool exits ...
 }
 ```
 
-A typical binderized HIDL HAL service main() function looks like:
+一个典型的 Binder 化 HIDL HAL 服务 `main()` 函数如下所示：
 
-```c++
+```cpp
 int main() {
-    // Configure thread pool
-    configureRpcThreadpool(4, true /* callerWillJoin */);
-
-    // Create service implementation
-    sp<IFoo> service = new Foo();
-
-    // Register with hwservicemanager
-    status_t status = service->registerAsService("default");
-    CHECK_EQ(status, android::OK);
-
-    // Join the thread pool (blocks forever)
-    joinRpcThreadpool();
-    return 0;  // should not reach
-}
-```
-
-The `setMinSchedulerPolicy()` function (lines 62-96) allows HAL services to
-request elevated scheduling priority, which is important for latency-sensitive
-HALs like audio:
-
-```c++
-// system/libhidl/transport/HidlTransportSupport.cpp, lines 62-96
-
-bool setMinSchedulerPolicy(const sp<IBase>& service, int policy, int priority) {
-    if (service->isRemote()) {
-        LOG(ERROR) << "Can't set scheduler policy on remote service.";
-        return false;
+    android::hardware::configureRpcThreadpool(4, true /* callerWillJoin */);
+    sp<IFoo> foo = new Foo();
+    if (foo->registerAsService("default") != android::OK) {
+        ALOGE("Failed to register IFoo service");
+        return 1;
     }
-
-    switch (policy) {
-        case SCHED_NORMAL: {
-            if (priority < -20 || priority > 19) {
-                LOG(ERROR) << "Invalid priority for SCHED_NORMAL: " << priority;
-                return false;
-            }
-        } break;
-        case SCHED_RR:
-        case SCHED_FIFO: {
-            if (priority < 1 || priority > 99) {
-                LOG(ERROR) << "Invalid priority for " << policy << ": " << priority;
-                return false;
-            }
-        } break;
-        // ...
-    }
-
-    details::gServicePrioMap->setLocked(service, {policy, priority});
-    return true;
+    android::hardware::joinRpcThreadpool();
+    return 0;
 }
 ```
 
-### 10.3.8.1 HIDL Service Registration Flow (Detailed)
+`setMinSchedulerPolicy()` 函数（第 62-96 行）允许 HAL 服务请求更高的调度优先级，这对于像音频这样对延迟敏感的 HAL 很重要：
 
-The complete HIDL service registration flow involves several components working
-together.  Let us trace through the full sequence:
-
-**1. Service starts and creates implementation:**
-
-```c++
-// In the HAL service's main()
-sp<IFoo> service = new FooImpl();
-```
-
-**2. Service calls registerAsService():**
-
-The generated `IFoo::registerAsService()` calls into
-`system/libhidl/transport/ServiceManagement.cpp`:
-
-```c++
-// system/libhidl/transport/include/hidl/ServiceManagement.h (lines 69-70)
-
-status_t registerAsServiceInternal(
-    const sp<::android::hidl::base::V1_0::IBase>& service,
-    const std::string& name);
-```
-
-**3. The runtime contacts hwservicemanager:**
-
-The HIDL runtime gets the hwservicemanager singleton:
-
-```c++
-// system/libhidl/transport/ServiceManagement.cpp (lines 193-195)
-
-sp<IServiceManager1_0> defaultServiceManager() {
-    return defaultServiceManager1_2();
+```cpp
+int setMinSchedulerPolicy(const sp<IBase>& service, int policy, int priority) {
+    // ... sets scheduling policy and priority for service thread ...
 }
 ```
 
-**4. hwservicemanager validates against VINTF:**
+### 10.3.8.1 HIDL 服务注册流程（详细）
 
-The service manager checks the device's VINTF manifest to verify the HAL is
-declared.  The `Vintf.cpp` file in `system/hwservicemanager/` performs this
-check.
+完整的 HIDL 服务注册流程涉及多个组件协同工作。我们追踪一下整个序列：
 
-**5. hwservicemanager stores the service:**
+**1. 服务启动并创建实现：**
 
-The service's HwBinder reference is stored in the `mServiceMap` indexed by
-fully-qualified interface name and instance name.
-
-**6. Client calls getService():**
-
-```c++
-sp<IFoo> service = IFoo::getService("default");
+```cpp
+sp<IFoo> foo = new FooImpl();
 ```
 
-This triggers `getRawServiceInternal()` which contacts hwservicemanager to
-get the HwBinder proxy:
+**2. 服务调用 registerAsService()：**
 
-```c++
-// system/libhidl/transport/include/hidl/ServiceManagement.h (lines 65-67)
+生成的 `IFoo::registerAsService()` 会调用 `system/libhidl/transport/ServiceManagement.cpp`：
 
-sp<::android::hidl::base::V1_0::IBase> getRawServiceInternal(
-    const std::string& descriptor,
-    const std::string& instance,
-    bool retry, bool getStub);
+```cpp
+status_t IFoo::registerAsService(const std::string& instanceName) {
+    return details::registerAsServiceInternal(this, "android.hardware.foo@1.0::IFoo", instanceName);
+}
 ```
 
-The `retry` parameter controls whether the call blocks until the service
-is available (true for `getService()`) or returns immediately (false for
-`tryGetService()`).
+**3. 运行时联系 hwservicemanager：**
 
-**7. For passthrough, the runtime loads the vendor .so:**
+HIDL 运行时获取 hwservicemanager 单例：
 
-If the VINTF manifest declares the HAL as `transport=passthrough`, instead
-of contacting hwservicemanager, the runtime uses the passthrough service
-manager to dlopen the vendor library and call `HIDL_FETCH_IFoo()`.
+```cpp
+sp<IServiceManager1_0> sm = defaultServiceManager1_0();
+if (sm == nullptr) return INVALID_OPERATION;
+sm->add(instanceName, service);
+```
+
+**4. hwservicemanager 根据 VINTF 进行验证：**
+
+服务管理器检查设备的 VINTF 清单，以确认 HAL 已声明。`system/hwservicemanager/` 中的 `Vintf.cpp` 文件执行此检查。
+
+**5. hwservicemanager 存储服务：**
+
+服务的 HwBinder 引用被存储在 `mServiceMap` 中，以完全限定接口名和实例名为索引。
+
+**6. 客户端调用 getService()：**
+
+```cpp
+sp<IFoo> foo = IFoo::getService("default");
+```
+
+这会触发 `getRawServiceInternal()`，该函数联系 hwservicemanager 以获取 HwBinder 代理：
+
+```cpp
+Return<sp<IBase>> ret = sm->get(fqName, instanceName);
+if (ret.isOk()) {
+    return IFoo::castFrom(ret);
+}
+```
+
+`retry` 参数控制调用是阻塞直到服务可用（`getService()` 时为 true），还是立即返回（`tryGetService()` 时为 false）。
+
+**7. 对于直通模式，运行时加载供应商 .so：**
+
+如果 VINTF 清单将该 HAL 声明为 `transport=passthrough`，运行时将不联系 hwservicemanager，而是使用直通服务管理器来 `dlopen` 供应商库并调用 `HIDL_FETCH_IFoo()`。
 
 ```mermaid
-flowchart TD
-    A["IFoo::getService('default')"] --> B["getRawServiceInternal()"]
-    B --> C{"Check VINTF<br/>manifest transport"}
-    C -->|hwbinder| D["Contact hwservicemanager"]
-    C -->|passthrough| E["getPassthroughServiceManager()"]
+sequenceDiagram
+    participant Client as Framework Client
+    participant Runtime as HIDL Runtime
+    participant SM as hwservicemanager
+    participant Service as HAL Service
+    participant VendorSO as Vendor .so
 
-    D --> F["Get HwBinder proxy (BpHwFoo)"]
-    F --> G["Return to client"]
+    Note over Service: HAL Service Starts
+    Service->>Service: new FooImpl()
+    Service->>Runtime: registerAsService("default")
+    Runtime->>SM: add("default", binder)
+    SM-->>Runtime: OK
 
-    E --> H["dlopen vendor library"]
-    H --> I["Call HIDL_FETCH_IFoo()"]
-    I --> J["wrapPassthroughInternal()"]
-    J --> K["Return BsFoo wrapper"]
-    K --> G
+    Note over Client: Client Needs HAL
+    Client->>Runtime: getService("default")
+    Runtime->>SM: get(fqName, "default")
+    SM-->>Runtime: binder proxy
+    Runtime-->>Client: IFoo proxy
 
-    style D fill:#e8f5e9
-    style E fill:#fff3e0
-    style G fill:#e1f5fe
+    Note over Client,VendorSO: Passthrough Path
+    Client->>Runtime: getService("default") [passthrough]
+    Runtime->>VendorSO: dlopen(vendor_foo.so)
+    Runtime->>VendorSO: HIDL_FETCH_IFoo()
+    VendorSO-->>Runtime: sp<IFoo>
+    Runtime-->>Client: IFoo proxy
 ```
 
-### 10.3.8.2 HIDL Versioning Rules
+### 10.3.8.2 HIDL 版本控制规则
 
-HIDL uses a strict versioning scheme based on major.minor versions:
+HIDL 使用基于主版本号.次版本号的严格版本控制方案：
 
-- **Minor version bump** (1.0 -> 1.1): New methods can be added, but existing
-  methods must not change.  A 1.1 implementation must also implement all 1.0
-  methods.
+-   **次版本号升级（1.0 -> 1.1）：** 可以添加新方法，但现有方法不得更改。 1.1 的实现也必须实现所有 1.0 的方法。
+-   **主版本号升级（1.x -> 2.0）：** 允许破坏性更改。新接口独立于旧接口。
 
-- **Major version bump** (1.x -> 2.0): Breaking changes allowed.  The new
-  interface is independent of the old one.
+跨次版本的接口继承被强制执行：
 
-Interface inheritance across minor versions is enforced:
-
-```
-// Example: ICameraProvider evolves through minor versions
-package android.hardware.camera.provider@2.4;
-interface ICameraProvider {
-    getCameraIdList() generates (Status status, vec<string> cameraDeviceNames);
-    // ... other methods
-};
-
+```hal
 package android.hardware.camera.provider@2.5;
 import @2.4::ICameraProvider;
 interface ICameraProvider extends @2.4::ICameraProvider {
-    // Adds new method while inheriting all 2.4 methods
-    notifyDeviceStateChange(bitfield<DeviceState> newState);
-};
-
-package android.hardware.camera.provider@2.6;
-import @2.5::ICameraProvider;
-interface ICameraProvider extends @2.5::ICameraProvider {
-    // Adds more methods while inheriting all 2.4 and 2.5 methods
-    getConcurrentStreamingCameraIds()
-        generates (Status status, vec<vec<string>> cameraIds);
+    // 2.5-specific methods...
 };
 ```
 
-When `getService()` is called for `@2.4::ICameraProvider`, the runtime will
-accept any implementation that provides 2.4, 2.5, or 2.6 -- because all
-later versions inherit from 2.4.
+当为 `@2.4::ICameraProvider` 调用 `getService()` 时，运行时会接受提供 2.4、2.5 或 2.6 的任何实现——因为所有更高版本都继承自 2.4。
 
-### 10.3.9 HIDL Deprecation Status
+### 10.3.9 HIDL 弃用状态
 
-HIDL was officially deprecated back in Android 13 (2022), and no new HIDL
-interfaces are accepted into AOSP.  The deprecation is real but not a clean
-sweep: HIDL is frozen, not gone.  The Android 17 tree still ships about 726
-`.hal` files across `hardware/interfaces/` -- audio, wifi, gnss, radio, camera,
-keymaster, secure_element, bluetooth, and others all retain frozen `.hal`
-versions alongside (or instead of) their newer `aidl/` packages, and roughly a
-dozen of the interface directories still have no top-level `aidl/` at all.
-These survive because a HAL that froze a HIDL interface years ago must keep that
-exact wire contract available for vendor partitions that target it.  The HIDL
-runtime (`system/libhidl`) and `hwservicemanager` likewise survive as a
-compatibility shim so a newer framework can still talk to an older vendor
-partition that froze a HIDL HAL.
+HIDL 早在 Android 13（2022）中便已被官方弃用，并且 AOSP 不再接受新的 HIDL 接口。这一弃用是真实的，但并非一刀切：HIDL 是被冻结（frozen），而非移除。Android 17 的代码树仍包含约 726 个 `.hal` 文件，分布在 `hardware/interfaces/` 下——音频、wifi、gnss、radio、camera、keymaster、secure_element、bluetooth 等组件都保留了冻结的 `.hal` 版本，与（或取代）其较新的 `aidl/` 包共存，并且大约有十几个接口目录仍然根本没有顶层的 `aidl/`。这些文件之所以存在，是因为一个多年前冻结了 HIDL 接口的 HAL 必须保持那个确切的线上契约可用，以供面向它的供应商分区使用。HIDL 运行时（`system/libhidl`）和 `hwservicemanager` 同样作为兼容性垫片（compatibility shim）而存在，这样较新的框架仍然可以与冻结了 HIDL HAL 的旧供应商分区通信。
 
-Key files reflecting this deprecation:
+反映这一弃用的关键文件：
 
-- `system/libhidl/transport/ServiceManagement.cpp` contains `NoHwServiceManager`
-  (line 209) -- a stand-in `IServiceManager` returned on devices that have
-  fully migrated away from HIDL, so callers that still reach for the HwBinder
-  service manager get a well-behaved no-op rather than a crash.
-- The `isHidlSupported()` function (line 75) checks whether HwBinder is even
-  available on the device.  Where it returns false,
-  `gDefaultServiceManager` is set to the `NoHwServiceManager` (lines 367-370)
-  and HIDL `getService` lookups short-circuit (line 565).
+-   `system/libhidl/transport/ServiceManagement.cpp` 中包含 `NoHwServiceManager`（第 209 行）——一个备用的 `IServiceManager`，在已完全从 HIDL 迁移的设备上被返回，这样那些仍然尝试访问 HwBinder 服务管理器的调用者会得到一个行为良好的无操作，而不是崩溃。
+-   `isHidlSupported()` 函数（第 75 行）检查设备上是否甚至提供了 HwBinder。若其返回 false，则 `gDefaultServiceManager` 被设为 `NoHwServiceManager`（第 367-370 行），并且 HIDL `getService` 查找会短路（第 565 行）。
 
-In other words, a device launching with Android 17 can ship with no HIDL stack
-at all: `system/libhidl` and `system/hwservicemanager` exist for backward
-compatibility, but a clean AIDL-only device never instantiates a real
-`hwservicemanager`.
+换句话说，一台搭载 Android 17 的设备可以完全不搭载 HIDL 栈：`system/libhidl` 和 `system/hwservicemanager` 的存在是为了向后兼容，但一个纯净的 AIDL-only 设备绝不会实例化真正的 `hwservicemanager`。
 
 ---
+## 10.4 AIDL HAL（Current Standard）
 
-## 10.4 AIDL HAL (Current Standard)
+从 Android 11 开始，Google 开始将 HAL 接口从 HIDL 迁移到
+AIDL（Android 接口定义语言，Android Interface Definition Language）。在当前的 AOSP 中，AIDL HAL 已成为所有新硬件接口以及大多数现有接口的标准。
 
-Starting with Android 11, Google began migrating HAL interfaces from HIDL to
-AIDL (Android Interface Definition Language).  As of current AOSP, AIDL HALs
-are the standard for all new hardware interfaces and most existing ones.
+AIDL 原本就是 Android 框架内部进程间通信的通用语言。通过将 AIDL 扩展为支持 HAL，Google 消除了对单独的 IDL 语言（HIDL）、单独的 IPC 机制（HwBinder）以及单独的服务管理器（hwservicemanager）的需求。
 
-AIDL was already the lingua franca for inter-process communication within the
-Android framework.  By extending AIDL to support HALs, Google eliminated the
-need for a separate IDL language (HIDL), a separate IPC mechanism (HwBinder),
-and a separate service manager (hwservicemanager).
+### 10.4.1 AIDL 为何取代 HIDL
 
-### 10.4.1 Why AIDL Replaced HIDL
-
-| Aspect | HIDL | AIDL HAL |
+| 方面 | HIDL | AIDL HAL |
 |--------|------|----------|
-| IDL language | Custom `.hal` syntax | Standard `.aidl` syntax |
-| IPC transport | HwBinder | Standard Binder |
-| Service manager | hwservicemanager | servicemanager |
-| Language support | C++, Java | C++, Java, Rust, NDK C++ |
-| Toolchain | hidl-gen | aidl (existing) |
-| Learning curve | New syntax to learn | Already known by Android developers |
-| Test infrastructure | Separate VTS harness | Unified VTS/CTS infrastructure |
+| IDL 语言 | 自定义 `.hal` 语法 | 标准 `.aidl` 语法 |
+| IPC 传输 | HwBinder | 标准 Binder |
+| 服务管理器 | hwservicemanager | servicemanager |
+| 语言支持 | C++、Java | C++、Java、Rust、NDK C++ |
+| 工具链 | hidl-gen | aidl（现成的） |
+| 学习曲线 | 需要学习新语法 | Android 开发者已掌握 |
+| 测试基础设施 | 单独的 VTS 测试框架 | 统一的 VTS/CTS 基础设施 |
 
-The key advantages of AIDL HALs:
+AIDL HAL 的关键优势：
 
-1. **Single toolchain.**  The AIDL compiler already existed and was well-tested.
-   No need to maintain `hidl-gen` separately.
+1. **单一工具链**。AIDL 编译器早已存在且久经考验，无需单独维护 `hidl-gen`。
 
-2. **Rust support.**  AIDL generates Rust bindings, enabling HAL implementations
-   in memory-safe Rust.  HIDL had no Rust support.
+2. **Rust 支持**。AIDL 可生成 Rust 绑定，从而支持用内存安全的 Rust 实现 HAL。HIDL 不支持 Rust。
 
-3. **NDK backend.**  AIDL HALs can use the NDK backend, allowing vendor code to
-   use stable NDK APIs without linking against the platform's C++ library.
+3. **NDK 后端**。AIDL HAL 可以使用 NDK 后端，让厂商代码使用稳定的 NDK API，而无需链接平台的 C++ 库。
 
-4. **Simpler versioning.**  AIDL uses integer versions instead of HIDL's
-   major.minor scheme.  Each version is a complete snapshot of the interface.
+4. **更简单的版本管理**。AIDL 使用整数版本，而不是 HIDL 的 major.minor 方案。每个版本都是接口的完整快照。
 
-5. **Unified ecosystem.**  Framework services and HAL services now use the
-   same IPC mechanism, the same service manager, and the same debugging tools
-   (like `dumpsys`).
+5. **统一的生态系统**。框架服务和 HAL 服务现在使用相同的 IPC 机制、相同的服务管理器和相同的调试工具（如 `dumpsys`）。
 
-### 10.4.2 AIDL HAL Interface Definition
+### 10.4.2 AIDL HAL 接口定义
 
-An AIDL HAL interface looks almost identical to a regular framework AIDL
-interface, with one critical addition: the `@VintfStability` annotation.
+AIDL HAL 接口看起来几乎与常规框架 AIDL 接口一模一样，但有一个关键区别：`@VintfStability` 注解。
 
-Here is the Lights HAL interface, frozen at version 3 in Android 17:
+以下是 Lights HAL 接口，在 Android 17 中冻结于版本 3：
 
 ```java
 // hardware/interfaces/light/aidl/android/hardware/light/ILights.aidl (lines 17-62)
@@ -1537,37 +1112,25 @@ interface ILights {
 }
 ```
 
-This is straightforward AIDL.  The `@VintfStability` annotation is the only
-indicator that this is a HAL interface rather than a regular framework service.
-Version 3 added the third method, `setLightEffects`, which takes an array of
-`HwLightEffect` parcelables (each a series of color control points, a frame
-schedule, and an interpolation mode) so a light can play an animation rather
-than a single static state.
+这是最直观的 AIDL。`@VintfStability` 注解是唯一表明这是一个 HAL 接口而非常规框架服务的标志。版本 3 新增了第三个方法 `setLightEffects`，该方法接收一个 `HwLightEffect` parcelable 数组（每个元素包含一系列颜色控制点、帧调度和插值模式），以便灯光能播放动画，而不是驱动单一的静态状态。
 
-### 10.4.3 The @VintfStability Annotation
+### 10.4.3 @VintfStability 注解
 
-The `@VintfStability` annotation has two effects:
+`@VintfStability` 注解有两个作用：
 
-1. **Build-time**: The AIDL compiler enforces stricter rules.  All types
-   referenced by the interface must also be `@VintfStability`.  The interface
-   must be versioned and frozen before being shipped.
+1. **编译期**：AIDL 编译器强制执行更严格的规则。接口引用的所有类型也必须标注 `@VintfStability`。接口在发布前必须进行版本化并冻结。
 
-2. **Runtime**: The Binder framework checks that the service is declared in
-   the device's VINTF manifest before allowing it to be registered with
-   `servicemanager`.
+2. **运行时**：Binder 框架会检查该服务是否已在设备的 VINTF 清单中声明，然后才允许其向 `servicemanager` 注册。
 
-This annotation bridges the AIDL world to the VINTF compatibility framework,
-ensuring that HAL interfaces are subject to the same compatibility guarantees
-as HIDL interfaces were.
+这个注解将 AIDL 世界与 VINTF 兼容性框架连接起来，确保 HAL 接口遵循与 HIDL 接口相同的兼容性保证。
 
-### 10.4.4 Walkthrough: The Lights HAL
+### 10.4.4 走读：Lights HAL
 
-The Lights HAL is one of the simplest AIDL HALs, making it an excellent example
-for understanding the full stack.  The reference implementation uses Rust.
+Lights HAL 是最简单的 AIDL HAL 之一，因此是理解整个技术栈的绝佳示例。参考实现使用 Rust。
 
-**Interface definition** (`hardware/interfaces/light/aidl/`):
+**接口定义**（`hardware/interfaces/light/aidl/`）：
 
-The `Android.bp` file defines the AIDL interface module:
+`Android.bp` 文件定义了 AIDL 接口模块：
 
 ```
 // hardware/interfaces/light/aidl/Android.bp (lines 10-38)
@@ -1605,17 +1168,17 @@ aidl_interface {
 }
 ```
 
-Key fields:
+关键字段：
 
-- `stability: "vintf"` -- enables `@VintfStability` checking.
-- `frozen: true` -- the latest version is frozen (no modifications allowed).
-- `vendor_available: true` -- the generated libraries are available to vendor code.
-- `backend.rust.enabled: true` -- generate Rust bindings.
-- `versions_with_info` -- lists all frozen API versions (1, 2, and 3).
+- `stability: "vintf"` — 启用 `@VintfStability` 检查。
+- `frozen: true` — 最新版本已冻结（不允许修改）。
+- `vendor_available: true` — 生成的库可供厂商代码使用。
+- `backend.rust.enabled: true` — 生成 Rust 绑定。
+- `versions_with_info` — 列出所有已冻结的 API 版本（1、2 和 3）。
 
-**Reference implementation in Rust** (`hardware/interfaces/light/aidl/default/`):
+**Rust 参考实现**（`hardware/interfaces/light/aidl/default/`）：
 
-The main entry point (`main.rs`, lines 28-46):
+主入口点（`main.rs`，第 28-46 行）：
 
 ```rust
 // hardware/interfaces/light/aidl/default/main.rs (lines 28-46)
@@ -1644,7 +1207,7 @@ fn main() {
 }
 ```
 
-The implementation (`lights.rs`):
+实现（`lights.rs`）：
 
 ```rust
 // hardware/interfaces/light/aidl/default/lights.rs (lines 132-168)
@@ -1689,11 +1252,9 @@ impl ILights for LightsService {
 }
 ```
 
-The version-3 `setLightEffects` validates each `HwLightEffect` (frame counts,
-frame rate) before mutating any light, so an ill-formed request throws
-`IllegalArgumentException` without leaving the lights half-updated.
+版本 3 的 `setLightEffects` 在修改任何灯光之前会校验每个 `HwLightEffect`（帧计数、帧率），这样格式错误的请求会抛出 `IllegalArgumentException`，而不会让灯光处于半更新状态。
 
-**VINTF manifest fragment** (`lights-default.xml`):
+**VINTF 清单片段**（`lights-default.xml`）：
 
 ```xml
 <!-- hardware/interfaces/light/aidl/default/lights-default.xml -->
@@ -1706,13 +1267,9 @@ frame rate) before mutating any light, so an ill-formed request throws
 </manifest>
 ```
 
-The fragment still declares `<version>2</version>` even though the interface is
-frozen at version 3 and the implementation links the V3 library.  A manifest
-fragment advertises the *minimum* interface version the service guarantees, and
-a client asking for V2 is satisfied by a V3 implementation (AIDL HAL versions
-are additive), so the reference fragment was never bumped.
+尽管接口冻结在版本 3 且实现链接了 V3 库，但该片段仍然声明 `<version>2</version>`。清单片段宣传的是该服务保证的*最小*接口版本，需求为 V2 的客户端可以由 V3 实现来满足（AIDL HAL 版本是累加的），因此该参考片段从未提升版本。
 
-**init.rc service definition** (`lights-default.rc`):
+**init.rc 服务定义**（`lights-default.rc`）：
 
 ```
 # hardware/interfaces/light/aidl/default/lights-default.rc
@@ -1723,7 +1280,7 @@ service vendor.light-default /vendor/bin/hw/android.hardware.lights-service.exam
     shutdown critical
 ```
 
-**Build definition** (`Android.bp`):
+**构建定义**（`Android.bp`）：
 
 ```
 // hardware/interfaces/light/aidl/default/Android.bp (lines 10-23)
@@ -1744,7 +1301,7 @@ rust_binary {
 }
 ```
 
-The complete flow from build to runtime:
+从构建到运行时的完整流程：
 
 ```mermaid
 flowchart TD
@@ -1778,11 +1335,9 @@ flowchart TD
     style C8 fill:#fce4ec
 ```
 
-### 10.4.4.1 Understanding the Lights HAL Data Types
+### 10.4.4.1 理解 Lights HAL 数据类型
 
-The Lights HAL uses two supporting AIDL types.  `HwLight` describes a physical
-light, and `HwLightState` describes the desired state of that light.  These are
-defined as parcelables in the same package:
+Lights HAL 使用两种辅助 AIDL 类型。`HwLight` 描述一个物理灯光，`HwLightState` 描述该灯光的期望状态。它们被定义为同一包中的 parcelable：
 
 ```java
 // android/hardware/light/HwLight.aidl (representative)
@@ -1820,25 +1375,17 @@ parcelable HwLightState {
 }
 ```
 
-The Rust implementation in `lights.rs` stores a mapping from light ID to state,
-using `Mutex<HashMap<i32, Light>>` to handle concurrent access.  The
-`NUM_DEFAULT_LIGHTS` constant (set to 3) creates three default backlight
-instances.
+`lights.rs` 中的 Rust 实现存储了从灯光 ID 到状态的映射，使用 `Mutex<HashMap<i32, Light>>` 来处理并发访问。`NUM_DEFAULT_LIGHTS` 常量（设置为 3）会创建三个默认背光实例。
 
-The error handling pattern is notable: when `setLightState` receives an
-unknown ID, it returns `ExceptionCode::UNSUPPORTED_OPERATION`, which maps to
-`EX_UNSUPPORTED_OPERATION` in the Binder protocol.  This is a standard
-AIDL HAL convention -- capability queries and unsupported operations use
-this exception code, allowing clients to gracefully fall back.
+错误处理模式值得注意：当 `setLightState` 收到未知 ID 时，它会返回 `ExceptionCode::UNSUPPORTED_OPERATION`，这在 Binder 协议中对应 `EX_UNSUPPORTED_OPERATION`。这是一个标准的 AIDL HAL 约定——能力查询和不支持的操作使用此异常码，允许客户端优雅地进行回退。
 
-### 10.4.5 Walkthrough: The Audio Core HAL
+### 10.4.5 走读：Audio Core HAL
 
-The Audio Core HAL is one of the most complex AIDL HALs in AOSP, demonstrating
-the full power of the AIDL HAL framework.
+Audio Core HAL 是 AOSP 中最复杂的 AIDL HAL 之一，展示了 AIDL HAL 框架的全部威力。
 
-The IModule interface
-(`hardware/interfaces/audio/aidl/aidl_api/android.hardware.audio.core/current/android/hardware/audio/core/IModule.aidl`)
-defines 35+ methods for audio device management:
+IModule 接口
+（`hardware/interfaces/audio/aidl/aidl_api/android.hardware.audio.core/current/android/hardware/audio/core/IModule.aidl`）
+定义了 35 个以上的音频设备管理方法：
 
 ```java
 // IModule.aidl (excerpt, lines 36-77)
@@ -1880,7 +1427,7 @@ interface IModule {
 }
 ```
 
-The interface uses nested parcelable types for complex arguments:
+该接口使用嵌套的 parcelable 类型处理复杂参数：
 
 ```java
 // IModule.aidl (lines 80-99)
@@ -1907,9 +1454,7 @@ The interface uses nested parcelable types for complex arguments:
   }
 ```
 
-The default implementation in `hardware/interfaces/audio/aidl/default/Module.cpp`
-demonstrates the scale of a production HAL.  The file begins with 66 lines of
-just `using` declarations:
+`hardware/interfaces/audio/aidl/default/Module.cpp` 中的默认实现展示了一个生产级 HAL 的规模。该文件开头有 66 行仅包含 `using` 声明：
 
 ```c++
 // hardware/interfaces/audio/aidl/default/Module.cpp (lines 37-67, excerpt)
@@ -1925,8 +1470,7 @@ using aidl::android::media::audio::common::AudioFormatType;
 // ... (many more)
 ```
 
-The Audio HAL VINTF manifest fragment from
-`hardware/interfaces/audio/aidl/default/android.hardware.audio.service-aidl.xml`:
+`hardware/interfaces/audio/aidl/default/android.hardware.audio.service-aidl.xml` 中的 Audio HAL VINTF 清单片段：
 
 ```xml
 <!-- hardware/interfaces/audio/aidl/default/android.hardware.audio.service-aidl.xml -->
@@ -1959,13 +1503,11 @@ The Audio HAL VINTF manifest fragment from
 </manifest>
 ```
 
-Note that a single HAL service process can host multiple IModule instances
-(default, r_submix, bluetooth) -- each registered as a separate service name
-with servicemanager.
+请注意，单个 HAL 服务进程可以承载多个 IModule 实例（default、r_submix、bluetooth）——每个实例都以单独的服务名在 servicemanager 中注册。
 
-The init.rc service definition
-(`hardware/interfaces/audio/aidl/default/android.hardware.audio.service-aidl.example.rc`)
-shows the security and performance configuration for a latency-critical HAL:
+init.rc 服务定义
+（`hardware/interfaces/audio/aidl/default/android.hardware.audio.service-aidl.example.rc`）
+展示了对延迟敏感的 HAL 的安全和性能配置：
 
 ```
 # android.hardware.audio.service-aidl.example.rc (lines 2-12)
@@ -1982,22 +1524,17 @@ service vendor.audio-hal-aidl /apex/com.android.hardware.audio/bin/hw/android.ha
     onrestart restart audioserver
 ```
 
-Key configuration details:
+关键配置细节：
 
-- **APEX packaging**: The binary lives in an APEX module (`com.android.hardware.audio`),
-  allowing it to be updated independently.
-- **Capabilities**: `BLOCK_SUSPEND` prevents the device from sleeping during
-  audio playback; `SYS_NICE` allows setting real-time scheduling.
-- **Real-time priority**: `rlimit rtprio 10 10` and `ioprio rt 4` ensure the
-  audio HAL gets scheduling priority.
-- **Restart cascade**: `onrestart restart audioserver` ensures that if the HAL
-  crashes, the audio server also restarts to re-initialize.
+- **APEX 打包**：二进制文件位于 APEX 模块（`com.android.hardware.audio`）中，可独立更新。
+- **能力**：`BLOCK_SUSPEND` 防止在音频播放期间设备休眠；`SYS_NICE` 允许设置实时调度。
+- **实时优先级**：`rlimit rtprio 10 10` 和 `ioprio rt 4` 确保音频 HAL 获得调度优先权。
+- **重启级联**：`onrestart restart audioserver` 确保如果 HAL 崩溃，音频服务器也会重启以重新初始化。
 
-### 10.4.6 The Power HAL: A Complex Modern Interface
+### 10.4.6 Power HAL：一个复杂的现代接口
 
-The Power HAL (`hardware/interfaces/power/aidl/android/hardware/power/IPower.aidl`)
-demonstrates how modern AIDL HALs handle advanced features like hint sessions
-and FMQ (Fast Message Queue) channels:
+Power HAL（`hardware/interfaces/power/aidl/android/hardware/power/IPower.aidl`）
+展示了现代 AIDL HAL 如何处理高级特性，如提示（hint）会话和 FMQ（快速消息队列，Fast Message Queue）通道：
 
 ```java
 // hardware/interfaces/power/aidl/android/hardware/power/IPower.aidl (excerpt, lines 33-200)
@@ -2030,27 +1567,18 @@ interface IPower {
 }
 ```
 
-Notable features:
+值得注意的特性：
 
-- **`oneway` methods**: `setMode`, `setBoost`, `sendCompositionData`, and
-  `closeSessionChannel` are marked `oneway`, meaning they are asynchronous
-  fire-and-forget calls.  This is critical for power hints that must not block
-  the caller.
+- **`oneway` 方法**：`setMode`、`setBoost`、`sendCompositionData` 和 `closeSessionChannel` 被标记为 `oneway`，这意味着它们是异步的、即发即忘的调用。这对于不能阻塞调用者的电源提示至关重要。
 
-- **Session management**: `createHintSession` and `createHintSessionWithConfig`
-  return `IPowerHintSession` sub-interfaces, demonstrating AIDL's ability to
-  return interface references that create new per-session Binder connections.
+- **会话管理**：`createHintSession` 和 `createHintSessionWithConfig` 返回 `IPowerHintSession` 子接口，这展示了 AIDL 返回接口引用的能力，从而创建每个会话的新 Binder 连接。
 
-- **FMQ channels**: `getSessionChannel` returns a `ChannelConfig` that includes
-  FMQ (Fast Message Queue) descriptors for zero-copy, low-latency communication
-  between the framework and the power HAL.
+- **FMQ 通道**：`getSessionChannel` 返回一个 `ChannelConfig`，其中包含 FMQ 描述符，用于在框架和 Power HAL 之间进行零拷贝、低延迟的通信。
 
-### 10.4.7 The Vibrator HAL: NDK Backend in C++
+### 10.4.7 Vibrator HAL：C++ 的 NDK 后端
 
-The Vibrator HAL reference implementation
-(`hardware/interfaces/vibrator/aidl/default/main.cpp`) demonstrates the NDK
-(Native Development Kit) C++ backend, which is the preferred backend for
-vendor HAL implementations:
+Vibrator HAL 参考实现
+（`hardware/interfaces/vibrator/aidl/default/main.cpp`）展示了 NDK（原生开发套件，Native Development Kit）C++ 后端，这是厂商 HAL 实现的首选后端：
 
 ```c++
 // hardware/interfaces/vibrator/aidl/default/main.cpp (lines 17-45)
@@ -2089,25 +1617,17 @@ int main() {
 }
 ```
 
-The NDK backend uses `A*` prefixed C APIs (like `AServiceManager_addService`,
-`ABinderProcess_setThreadPoolMaxThreadCount`) instead of the C++ `binder::`
-namespace APIs.  This is important because:
+NDK 后端使用 `A*` 前缀的 C API（如 `AServiceManager_addService`、`ABinderProcess_setThreadPoolMaxThreadCount`），而不是 C++ 的 `binder::` 命名空间 API。这很重要，因为：
 
-1. The NDK APIs have stable ABI, so vendor code compiled against one version
-   will work with future platform versions.
-2. The NDK backend does not link against `libbinder.so` (the platform C++
-   Binder library), which is not part of the VNDK.
+1. NDK API 具有稳定的 ABI，因此针对某个版本编译的厂商代码将与未来的平台版本兼容。
+2. NDK 后端不链接 `libbinder.so`（平台 C++ Binder 库），该库不属于 VNDK。
 
-### 10.4.7.1 The Sensors HAL: FMQ for High-Throughput Data
+### 10.4.7.1 Sensors HAL：用于高吞吐量数据的 FMQ
 
-The Sensors HAL (`hardware/interfaces/sensors/aidl/android/hardware/sensors/ISensors.aidl`)
-demonstrates an advanced AIDL HAL pattern: using Fast Message Queues (FMQ)
-for bulk data transfer rather than individual Binder transactions.
+Sensors HAL（`hardware/interfaces/sensors/aidl/android/hardware/sensors/ISensors.aidl`）
+展示了一种高级 AIDL HAL 模式：使用快速消息队列（FMQ）进行批量数据传输，而不是单独的 Binder 事务。
 
-Sensor events (accelerometer readings, gyroscope samples, etc.) can arrive at
-rates of hundreds of Hz.  Individual Binder calls for each event would be
-prohibitively expensive.  Instead, the Sensors HAL uses FMQ -- shared-memory
-ring buffers with lock-free synchronization:
+传感器事件（加速度计读数、陀螺仪采样等）可能以数百赫兹的速率到达。为每个事件单独进行 Binder 调用成本过高。取而代之的是，Sensors HAL 使用 FMQ——一种具有无锁同步机制的共享内存环形缓冲区：
 
 ```java
 // hardware/interfaces/sensors/aidl/android/hardware/sensors/ISensors.aidl (excerpt)
@@ -2137,13 +1657,9 @@ interface ISensors {
 }
 ```
 
-The `MQDescriptor` type is a Binder-serializable description of a shared-memory
-FMQ channel.  The framework creates the FMQ, passes its descriptor to the HAL
-via `initialize()`, and then both sides can read/write events through shared
-memory without any Binder overhead.
+`MQDescriptor` 类型是一个可以通过 Binder 序列化的共享内存 FMQ 通道描述。框架创建 FMQ，通过 `initialize()` 将其描述符传递给 HAL，然后双方都可以通过共享内存读取/写入事件，而没有任何 Binder 开销。
 
-This pattern of "Binder for setup, FMQ for data" is common in
-performance-critical HALs:
+这种“Binder 用于建立连接，FMQ 用于传输数据”的模式在性能敏感的 HAL 中很常见：
 
 ```mermaid
 sequenceDiagram
@@ -2165,11 +1681,10 @@ sequenceDiagram
     Note over FMQ: Zero-copy, no Binder overhead<br/>for actual sensor data
 ```
 
-### 10.4.7.2 The Health HAL: Callback Pattern
+### 10.4.7.2 Health HAL：回调模式
 
-The Health HAL (`hardware/interfaces/health/aidl/android/hardware/health/IHealth.aidl`)
-demonstrates the callback interface pattern, where the HAL pushes data to
-the framework asynchronously:
+Health HAL（`hardware/interfaces/health/aidl/android/hardware/health/IHealth.aidl`）
+展示了回调接口模式，即 HAL 异步地向框架推送数据：
 
 ```java
 // hardware/interfaces/health/aidl/android/hardware/health/IHealth.aidl (lines 33-258, excerpt)
@@ -2200,47 +1715,29 @@ interface IHealth {
 }
 ```
 
-The IHealth interface combines two access patterns:
+IHealth 接口结合了两种访问模式：
 
-1. **Pull model** -- methods like `getCapacity()`, `getChargeStatus()`,
-   `getHealthInfo()` for on-demand queries.
+1. **拉取模型** — 如 `getCapacity()`、`getChargeStatus()`、`getHealthInfo()` 等方法用于按需查询。
 
-2. **Push model** -- `registerCallback()` / `unregisterCallback()` for
-   asynchronous notifications via the `IHealthInfoCallback` interface.
+2. **推送模型** — `registerCallback()` / `unregisterCallback()` 用于通过 `IHealthInfoCallback` 接口进行异步通知。
 
-The `update()` method triggers the HAL to push the latest health info to all
-registered callbacks.  This is called periodically by the framework and also
-during significant power events (charger connected/disconnected, low battery).
+`update()` 方法触发 HAL 将最新的健康信息推送到所有已注册的回调。框架会定期调用此方法，在重要电源事件期间（充电器连接/断开、电池电量低）也会调用。
 
-The error handling demonstrates AIDL's exception codes:
+错误处理展示了 AIDL 的异常码：
 
-- `EX_UNSUPPORTED_OPERATION` -- the hardware does not support this query
-  (e.g., the sysfs file does not exist on this device).
-- Service-specific error with `STATUS_UNKNOWN` -- an unexpected error occurred.
-- Service-specific error with `STATUS_CALLBACK_DIED` -- a previously registered
-  callback's hosting process has died.
+- `EX_UNSUPPORTED_OPERATION` — 硬件不支持此查询（例如，此设备上不存在 sysfs 文件）。
+- 带 `STATUS_UNKNOWN` 的服务特定错误 — 发生了意外错误。
+- 带 `STATUS_CALLBACK_DIED` 的服务特定错误 — 先前注册的回调的宿主进程已死亡。
 
-This distinction allows the framework to handle each case appropriately:
-unsupported features are not retried, while unknown errors may trigger a
-retry or HAL restart.
+这种区分允许框架适当地处理每种情况：不支持的功能不会重试，而未知错误可能会触发重试或 HAL 重启。
 
-### 10.4.7.3 libfmq: How Fast Message Queues Work
+### 10.4.7.3 libfmq：快速消息队列如何工作
 
-The Sensors HAL above hands a `MQDescriptor` across Binder and then never
-touches Binder again for the actual sample stream.  The machinery that makes
-that possible lives in `system/libfmq/` (roughly 9.5K lines of C++ and Rust
-plus the EventFlag futex helper).  This section opens that box: how the ring
-buffer is laid out in shared memory, how the read and write pointers advance
-lock-free, how `EventFlag` wakes a blocked reader, and what the `MQDescriptor`
-actually carries when it crosses an AIDL boundary.
+上文的 Sensors HAL 通过 Binder 传递一个 `MQDescriptor`，然后对于实际的样本流，就再也不碰 Binder 了。使这成为可能的机制位于 `system/libfmq/` 中（大约 9.5K 行的 C++ 和 Rust 代码，以及 EventFlag futex 辅助程序）。本节将打开这个黑盒：环形缓冲区在共享内存中的布局、读写指针如何无锁地推进、`EventFlag` 如何唤醒阻塞的读取者，以及 `MQDescriptor` 跨越 AIDL 边界时实际携带了什么。
 
-#### Shared-memory layout and the grantor descriptors
+#### 共享内存布局和授予者描述符
 
-An FMQ is one ashmem region containing three (optionally four) areas: a write
-counter, a read counter, the ring buffer itself, and -- if blocking operations
-are needed -- a 32-bit EventFlag word.  Each area is described by a
-`GrantorDescriptor`, and the descriptor positions are fixed by an enum in
-`system/libfmq/base/fmq/MQDescriptorBase.h`:
+一个 FMQ 是一个 ashmem 区域，包含三个（可选的四个）区域：一个写计数器、一个读计数器、环形缓冲区本身，以及——如果需要阻塞操作——一个 32 位的 EventFlag 字。每个区域都由一个 `GrantorDescriptor` 描述，描述符的位置由 `system/libfmq/base/fmq/MQDescriptorBase.h` 中的一个枚举固定：
 
 ```c++
 // system/libfmq/base/fmq/MQDescriptorBase.h (GrantorType enum)
@@ -2255,22 +1752,11 @@ enum GrantorType : int {
 // kMinGrantorCountForEvFlagSupport = EVFLAGWORDPOS + 1   (blocking support)
 ```
 
-A queue created without EventFlag support needs three grantors (read counter,
-write counter, data buffer); a blocking queue needs a fourth for the EventFlag
-word.  When `MessageQueueBase::initMemory()` runs, it `mmap`s each grantor in
-turn -- `mReadPtr` from `READPTRPOS`, `mWritePtr` from `WRITEPTRPOS`, the ring
-buffer `mRing` from `DATAPTRPOS`, and (if present) `mEvFlagWord` from
-`EVFLAGWORDPOS` -- then calls `EventFlag::createEventFlag()` on the futex word.
-The read and write counters are each a `RingBufferPosition`, which is just a
-`uint64_t` (`system/libfmq/include/fmq/MessageQueueBase.h`, `mReadPtr` and
-`mWritePtr` are `std::atomic<uint64_t>*`).
+一个没有 EventFlag 支持创建的队列需要三个授予者（读计数器、写计数器、数据缓冲区）；一个阻塞队列需要第四个授予者存放 EventFlag 字。当 `MessageQueueBase::initMemory()` 运行时，它会依次 `mmap` 每个授予者——从 `READPTRPOS` 映射 `mReadPtr`，从 `WRITEPTRPOS` 映射 `mWritePtr`，从 `DATAPTRPOS` 映射环形缓冲区 `mRing`，以及（如果存在）从 `EVFLAGWORDPOS` 映射 `mEvFlagWord`——然后在 futex 字上调用 `EventFlag::createEventFlag()`。读计数器和写计数器都是 `RingBufferPosition`，后者只是一个 `uint64_t`（`system/libfmq/include/fmq/MessageQueueBase.h` 中，`mReadPtr` 和 `mWritePtr` 是 `std::atomic<uint64_t>*`）。
 
-#### The two counters and the wrap-around
+#### 两个计数器和回绕
 
-The single most important design choice in FMQ is that the read and write
-counters are *monotonically increasing absolute byte positions* -- they are
-never reduced modulo the buffer size.  The amount of data available to read is
-simply `writePtr - readPtr`, computed in `availableToReadBytes()`:
+FMQ 中最重要的设计选择是，读计数器和写计数器是*单调递增的绝对字节位置*——它们永远不会对缓冲区大小取模。可读数据量简单计算为 `writePtr - readPtr`，在 `availableToReadBytes()` 中计算：
 
 ```c++
 // system/libfmq/include/fmq/MessageQueueBase.h (availableToReadBytes, condensed)
@@ -2280,22 +1766,9 @@ if (writePtr < readPtr) { /* corruption: counters crossed */ return 0; }
 return writePtr - readPtr;
 ```
 
-The actual byte offset into the ring buffer is recovered only when a slot is
-addressed, via `writePtr % mDesc->getSize()` (and likewise for the read
-offset).  Because the counters are 64-bit, the difference stays correct even
-after the offsets have wrapped many times; only a genuine pointer corruption
-(write counter behind the read counter) is treated as an error.  A write or
-read that runs off the end of the buffer is split into two contiguous regions
--- this is what the `MemTransaction` returned by `beginWrite()`/`beginRead()`
-represents.  `beginWrite()` computes `contiguousMessages = (size - writeOffset)
-/ quantum`; if that is fewer than requested, it returns a `MemTransaction` with
-a `first` region at `mRing + writeOffset` and a `second` region wrapping back
-to `mRing`.  The caller fills both regions, then calls `commitWrite(nMessages)`,
-which advances `mWritePtr` with a `memory_order_release` store so the reader's
-acquire-load sees the new data.
+环形缓冲区内的实际字节偏移量仅在寻址槽位时通过 `writePtr % mDesc->getSize()`（读取偏移同理）恢复。因为计数器是 64 位的，即使在偏移量多次回绕后，差值仍然保持正确；只有真正的指针错误（写计数器落后于读计数器）才会被视为错误。一次超出缓冲区末尾的写入或读取会被拆分为两个连续的区域——这正是 `beginWrite()`/`beginRead()` 返回的 `MemTransaction` 所表示的。`beginWrite()` 计算 `contiguousMessages = (size - writeOffset) / quantum`；如果该值小于请求的数量，它会返回一个 `MemTransaction`，其中包含一个 `first` 区域（位于 `mRing + writeOffset`）和一个 `second` 区域（回绕到 `mRing`）。调用者填充这两个区域，然后调用 `commitWrite(nMessages)`，后者使用 `memory_order_release` 存储推进 `mWritePtr`，以便读取者的获取-加载能看到新数据。
 
-The diagram below shows the relationship between the absolute counters and the
-physical ring buffer.
+下图展示了绝对计数器和物理环形缓冲区之间的关系。
 
 ```mermaid
 flowchart TB
@@ -2314,38 +1787,19 @@ flowchart TB
     Note["availableToRead = writePtr - readPtr<br/>(counters never reduced mod size)"]
 ```
 
-#### SYNC vs UNSYNC
+#### SYNC 与 UNSYNC
 
-`MQFlavor` (in `MQDescriptorBase.h`) has exactly two values, and they encode
-very different contracts:
+`MQFlavor`（在 `MQDescriptorBase.h` 中）只有两个值，它们编码了截然不同的契约：
 
-- **`kSynchronizedReadWrite`** -- one writer, one reader, wait-free.  A write
-  that would overflow the buffer *fails* and returns `false`; a read that would
-  underflow fails likewise.  No data is ever silently dropped.  The Sensors HAL
-  uses this flavor for both the event queue and the wake-lock queue.
+- **`kSynchronizedReadWrite`** — 一个写入者，一个读取者，免等待。会导致缓冲区溢出的写入会*失败*并返回 `false`；会导致下溢的读取同样会失败。不会有数据被静默丢弃。Sensors HAL 对事件队列和唤醒锁队列都使用此风格。
 
-- **`kUnsynchronizedWrite`** -- one writer, *many* readers.  Writes always
-  succeed, overwriting the oldest unread data if the buffer is full.  Each
-  reader keeps its own read counter, and a reader that has been lapped detects
-  the overwrite and resets its counter (the queue logs and the read returns the
-  loss).  This flavor needs the extra `WRITEREGIONENDPTRPOS` grantor (which
-  aliases `READPTRPOS`) so that an in-progress write region can be published.
-  libfmq even warns at runtime if an unsynchronized writer tries to overwrite
-  the entire buffer in a single call, because that defeats the overflow
-  detection.
+- **`kUnsynchronizedWrite`** — 一个写入者，*多个*读取者。写入总是成功，如果缓冲区已满，会覆盖最早未读取的数据。每个读取者维护自己的读计数器，被覆盖（套圈）的读取者会检测到覆盖并重置其计数器（队列记录日志，读取返回丢失情况）。此风格需要额外的 `WRITEREGIONENDPTRPOS` 授予者（该位置与 `READPTRPOS` 别名），以便能够发布进行中的写入区域。libfmq 甚至会在运行时发出警告，如果非同步写入者试图在单次调用中覆盖整个缓冲区，因为这会绕过溢出检测。
 
-The flavor is carried in the AIDL type system as the second template parameter
-of `MQDescriptor<T, Flavor>` -- `SynchronizedReadWrite` or `UnsynchronizedWrite`
--- so a mismatch between the two ends is a compile-time error, not a runtime
-surprise.
+该风格在 AIDL 类型系统中作为 `MQDescriptor<T, Flavor>` 的第二个模板参数传递——`SynchronizedReadWrite` 或 `UnsynchronizedWrite`——因此两端的任何不匹配都是编译期错误，而不是运行时意外。
 
-#### EventFlag: futex-based wakeup
+#### EventFlag：基于 futex 的唤醒
 
-A spinning reader would waste CPU, so a blocking FMQ uses an `EventFlag`: a
-shared 32-bit word manipulated with the Linux `futex` syscall
-(`system/libfmq/EventFlag.cpp`).  Each bit is an independent wakeup channel.
-`EventFlag::wake(bitmask)` atomically ORs the bits into the word and, only if it
-actually flipped a bit that was clear, issues `FUTEX_WAKE_BITSET`:
+忙等的读取者会浪费 CPU，因此阻塞式 FMQ 使用 `EventFlag`：一个共享的 32 位字，通过 Linux `futex` 系统调用操作（`system/libfmq/EventFlag.cpp`）。每个位都是一个独立的唤醒通道。`EventFlag::wake(bitmask)` 原子性地将位 OR 到该字中，并且只有当它确实翻转了一个原本清零的位时，才发出 `FUTEX_WAKE_BITSET`：
 
 ```c++
 // system/libfmq/EventFlag.cpp (wake, condensed)
@@ -2355,24 +1809,12 @@ if ((~old & bitmask) != 0) {   // a previously-clear bit was set
 }
 ```
 
-`EventFlag::wait(bitmask, ...)` does the mirror image: it atomically clears the
-requested bits with `atomic_fetch_and`, and if none were already set it parks
-the thread with `FUTEX_WAIT_BITSET`.  This "deferred wake" handling means a
-`wake` that arrives before the matching `wait` is not lost -- the bit is already
-set, so `wait` returns immediately without a syscall.  The blocking API on the
-queue (`writeBlocking()` / `readBlocking()`) wires this up automatically using
-the standard `FMQ_NOT_FULL` / `FMQ_NOT_EMPTY` notification bits: a writer sets
-`FMQ_NOT_EMPTY` after committing, a reader sets `FMQ_NOT_FULL` after draining,
-and each blocks on the other's bit.  Both blocking methods are restricted to the
-`kSynchronizedReadWrite` flavor and require an EventFlag word to have been
-configured.
+`EventFlag::wait(bitmask, ...)` 执行镜像操作：它原子性地使用 `atomic_fetch_and` 清除请求的位，并且如果没有任何位已设置，它会使用 `FUTEX_WAIT_BITSET` 将线程挂起。这种“延迟唤醒”处理意味着在对应的 `wait` 之前到达的 `wake` 不会丢失——位已经设置，因此 `wait` 无需系统调用立即返回。队列上的阻塞式 API（`writeBlocking()` / `readBlocking()`）使用标准的 `FMQ_NOT_FULL` / `FMQ_NOT_EMPTY` 通知位自动实现此机制：写入者在提交后设置 `FMQ_NOT_EMPTY`，读取者在排空后设置 `FMQ_NOT_FULL`，各自阻塞在对方的位上。两种阻塞方法都限制在 `kSynchronizedReadWrite` 风格，并要求已配置 EventFlag 字。
 
-#### The MQDescriptor across AIDL
+#### 跨越 AIDL 传递的 MQDescriptor
 
-When a HAL method takes an `MQDescriptor<T, Flavor>` parameter (as
-`ISensors.initialize()` does), what actually travels over Binder is the stable
-parcelable in
-`hardware/interfaces/common/fmq/aidl/android/hardware/common/fmq/MQDescriptor.aidl`:
+当 HAL 方法接收一个 `MQDescriptor<T, Flavor>` 参数时（如 `ISensors.initialize()` 所做的那样），实际通过 Binder 传输的是位于
+`hardware/interfaces/common/fmq/aidl/android/hardware/common/fmq/MQDescriptor.aidl` 中的稳定 parcelable：
 
 ```java
 @VintfStability
@@ -2384,25 +1826,11 @@ parcelable MQDescriptor<@FixedSize T, Flavor> {
 }
 ```
 
-The `handle` is a `NativeHandle` carrying the ashmem file descriptor(s); the
-`grantors` array gives the offset and extent of each area within that shared
-memory; `quantum` is the element size and `flags` encodes the flavor.  The
-element type `T` must be `@FixedSize` -- FMQ copies raw bytes, so the layout has
-to be identical on both sides.  On the receiving end, `AidlMessageQueue<T,
-Flavor>` (`system/libfmq/include/fmq/AidlMessageQueue.h`) reconstructs a live
-queue from the descriptor via the `AidlMQDescriptorShim`, mapping the same
-ashmem region the sender created.  Because both processes now `mmap` the same
-pages, every subsequent `write()`/`read()` touches shared memory directly with
-zero Binder transactions -- exactly the "Binder for setup, FMQ for data"
-pattern §10.4.7.1 described, now grounded in the descriptor that carries it.
-A Rust wrapper (`system/libfmq/libfmq.rs`, built on the type-erased
-`ErasedMessageQueue`) exposes the same queue to Rust HAL implementations and
-clients.
+`handle` 是一个 `NativeHandle`，携带 ashmem 文件描述符；`grantors` 数组给出该共享内存内每个区域的偏移量和范围；`quantum` 是元素大小，`flags` 编码了风格。元素类型 `T` 必须是 `@FixedSize`——FMQ 拷贝原始字节，因此布局在两端必须相同。在接收端，`AidlMessageQueue<T, Flavor>`（`system/libfmq/include/fmq/AidlMessageQueue.h`）通过 `AidlMQDescriptorShim` 从描述符重建活动队列，映射发送方所创建的同一 ashmem 区域。因为两个进程现在 `mmap` 的是相同的页面，后续的每次 `write()`/`read()` 都直接操作共享内存，零 Binder 事务——这正是 §10.4.7.1 描述的“Binder 用于建立连接，FMQ 用于传输数据”模式，现在落脚于承载它的描述符上。一个 Rust 包装器（`system/libfmq/libfmq.rs`，构建于类型擦除的 `ErasedMessageQueue` 之上）将相同的队列暴露给 Rust HAL 实现和客户端。
 
-### 10.4.8 Build System Integration: aidl_interface
+### 10.4.8 构建系统集成：aidl_interface
 
-The `aidl_interface` Soong module type is the build system entry point for
-AIDL HALs.  Here is the complete definition from the Lights HAL:
+`aidl_interface` Soong 模块类型是 AIDL HAL 的构建系统入口。以下是 Lights HAL 的完整定义：
 
 ```
 // hardware/interfaces/light/aidl/Android.bp
@@ -2436,21 +1864,20 @@ aidl_interface {
 }
 ```
 
-This single module definition generates the following library variants:
+这个单一模块定义生成以下库变体：
 
-| Generated Library | Language | Used By |
+| 生成的库 | 语言 | 使用者 |
 |-------------------|----------|---------|
-| `android.hardware.light-V3-java` | Java | Framework services |
-| `android.hardware.light-V3-ndk` | C++ (NDK) | Vendor HAL implementations (C++) |
-| `android.hardware.light-V3-cpp` | C++ (platform) | Framework native code |
-| `android.hardware.light-V3-rust` | Rust | Vendor HAL implementations (Rust) |
+| `android.hardware.light-V3-java` | Java | 框架服务 |
+| `android.hardware.light-V3-ndk` | C++ (NDK) | 厂商 HAL 实现 (C++) |
+| `android.hardware.light-V3-cpp` | C++ (平台) | 框架原生代码 |
+| `android.hardware.light-V3-rust` | Rust | 厂商 HAL 实现 (Rust) |
 
-The naming convention is `<package>-V<version>-<backend>`.
+命名约定是 `<package>-V<version>-<backend>`。
 
-### 10.4.9 API Versioning and Freezing
+### 10.4.9 API 版本管理与冻结
 
-AIDL HALs use integer versioning.  Each version is a complete snapshot of the
-interface, stored in the `aidl_api/` directory:
+AIDL HAL 使用整数版本管理。每个版本都是接口的完整快照，存储在 `aidl_api/` 目录中：
 
 ```
 hardware/interfaces/light/aidl/
@@ -2475,7 +1902,7 @@ hardware/interfaces/light/aidl/
                 ...
 ```
 
-The frozen version snapshots are immutable -- the files contain a header warning:
+冻结的版本快照是不可变的——文件包含一个警告头：
 
 ```java
 // From any frozen AIDL snapshot (e.g., IModule.aidl, lines 17-18)
@@ -2485,27 +1912,15 @@ The frozen version snapshots are immutable -- the files contain a header warning
 ///////////////////////////////////////////////////////////////////////////////
 ```
 
-The build system enforces this:
+构建系统强制执行这一点：
 
-1. During development, changes can be made to the `.aidl` files in the main
-   source directory.
-2. When a version is ready to ship, it is "frozen" by running
-   `m <name>-update-api`, which copies the current files to a new numbered
-   directory.
-3. The `frozen: true` flag in `Android.bp` tells the build system to verify
-   that the current sources match the latest frozen version.
+1. 在开发过程中，可以对主源目录中的 `.aidl` 文件进行更改。
+2. 当一个版本准备发布时，通过运行 `m <name>-update-api` 进行“冻结”，该命令将当前文件复制到一个新的编号目录。
+3. `Android.bp` 中的 `frozen: true` 标志告诉构建系统验证当前源代码与最新的冻结版本匹配。
 
-Backward compatibility is enforced: version N+1 must be a superset of version N.
-You can add new methods, types, and fields, but cannot remove or change
-existing ones.
+向后兼容性被强制执行：版本 N+1 必须是版本 N 的超集。你可以添加新的方法、类型和字段，但不能删除或更改现有的。
 
-**The `@VersionSupport` annotation.**  The AIDL compiler grew an
-interface-level annotation that pins an interface to a single declared version.
-Its schema is registered in `system/tools/aidl/aidl_language.cpp` (lines
-226-229): it is named `VersionSupport`, applies only to interface declarations
-(`CONTEXT_TYPE_INTERFACE`), and takes one required integer parameter,
-`version`.  In source it reads like this (from the AIDL toolchain's own test
-interface, `system/tools/aidl/tests/trunk_stable_test/.../ITrunkStableTest.aidl`):
+**`@VersionSupport` 注解**。AIDL 编译器增加了一个接口级别的注解，该注解将接口绑定到单一的声明版本。其模式在 `system/tools/aidl/aidl_language.cpp`（第 226-229 行）中注册：它被命名为 `VersionSupport`，仅适用于接口声明（`CONTEXT_TYPE_INTERFACE`），并接受一个必需整数参数 `version`。在源代码中，它的写法如下（来自 AIDL 工具链自身的测试接口，`system/tools/aidl/tests/trunk_stable_test/.../ITrunkStableTest.aidl`）：
 
 ```java
 @VersionSupport(version=2)
@@ -2514,52 +1929,32 @@ interface ITrunkStableTest {
 }
 ```
 
-The compiler cross-checks the declared number against the interface's real
-frozen version.  `AidlInterface::VersionSpecificCheckValid()` in
-`system/tools/aidl/aidl_language.cpp` (lines 1870-1882) raises an error if the
-`@VersionSupport` version does not equal the actual version being built, and
-`AidlInterface::Version()` (lines 1904-1910) makes the annotation the
-authoritative source of an interface's version when present.  This tightens the
-trunk-stable model: with the annotation in the source, the version an interface
-claims to support is written down at the type itself rather than inferred only
-from the `aidl_interface` build flag, so an interface that is wired into the
-wrong version stanza fails the build instead of silently mis-versioning.
+编译器将声明的数字与接口的实际冻结版本进行交叉检查。`system/tools/aidl/aidl_language.cpp` 中的 `AidlInterface::VersionSpecificCheckValid()`（第 1870-1882 行）如果 `@VersionSupport` 版本不等于正在构建的实际版本，就会引发错误，而 `AidlInterface::Version()`（第 1904-1910 行）在有注解的情况下，将该注解作为接口版本的权威来源。这加强了主干稳定（trunk-stable）模型：通过在源码中加入注解，接口声称支持的版本是在类型本身写明的，而不是仅从 `aidl_interface` 构建标志推断得出的，这样被接入错误版本节的接口将导致构建失败，而不是无声地版本错乱。
 
-### 10.4.10 The hardware/interfaces/ Directory
+### 10.4.10 hardware/interfaces/ 目录
 
-The `hardware/interfaces/` directory contains all AOSP HAL interface
-definitions.  In the Android 17 tree it holds 51 hardware interface directories
-(excluding the infrastructure directories `common`, `compatibility_matrices`,
-`scripts`, `staging`, and `tests`).  Most carry an `aidl/` package, and the
-HIDL-only `configstore` interface that earlier releases shipped is gone.  But
-the `.hal`/`hidl/` subtrees have *not* all been pruned: roughly 726 `.hal` files
-still ship, and about a dozen of these directories (`audio`, `camera`,
-`biometrics`, `tv`, `automotive`, `graphics`, `input`, `media`, `security`,
-`renderscript`, `virtualization`, `atrace`, `apexkey`) have no top-level `aidl/`
-of their own -- their interfaces are either still frozen HIDL `.hal`
-definitions, nested AIDL packages one level down, or non-HAL build artifacts:
+`hardware/interfaces/` 目录包含了所有 AOSP HAL 接口定义。在 Android 17 树中，它包含 51 个硬件接口目录（不包括基础设施目录 `common`、`compatibility_matrices`、`scripts`、`staging` 和 `tests`）。大多数都带有一个 `aidl/` 软件包，而早期版本中附带的 HIDL 专用的 `configstore` 接口已不复存在。但是 `.hal`/`hidl/` 子树并*没有*全部被删除：大约仍有 726 个 `.hal` 文件在发布，并且这些目录中大约有十几个（`audio`、`camera`、`biometrics`、`tv`、`automotive`、`graphics`、`input`、`media`、`security`、`renderscript`、`virtualization`、`atrace`、`apexkey`）没有自己顶级的 `aidl/`——它们的接口要么仍然是冻结的 HIDL `.hal` 定义，要么是下一层的嵌套 AIDL 包，或者非 HAL 的构建产物：
 
-| Category | HAL Interfaces |
+| 类别 | HAL 接口 |
 |----------|---------------|
-| **Media** | audio, camera, cas, drm, media, soundtrigger |
-| **Connectivity** | bluetooth, nfc, radio, tetheroffload, wifi, uwb, threadnetwork, macsec |
-| **Display** | graphics, light |
-| **Sensors** | sensors, contexthub, motioncontext |
-| **Compute** | neuralnetworks, npu |
-| **Biometrics** | biometrics (face, fingerprint) |
-| **Security** | gatekeeper, keymaster, security (including security/see), weaver, oemlock, authsecret, confirmationui, identity, secure_element, rebootescrow |
-| **Power** | power, thermal, health, memtrack |
-| **Input** | input, vibrator, ir |
-| **Boot/Diag** | boot, fastboot, dumpstate, atrace |
-| **Automotive** | automotive (vehicle, audiocontrol, evs, can, etc.) |
-| **TV** | tv, broadcastradio |
-| **Other** | gnss, renderscript, usb, virtualization, apexkey |
-| **Infrastructure** | common, compatibility_matrices, scripts, staging, tests |
+| **多媒体** | audio、camera、cas、drm、media、soundtrigger |
+| **连接** | bluetooth、nfc、radio、tetheroffload、wifi、uwb、threadnetwork、macsec |
+| **显示** | graphics、light |
+| **传感器** | sensors、contexthub、motioncontext |
+| **计算** | neuralnetworks、npu |
+| **生物识别** | biometrics（face、fingerprint） |
+| **安全** | gatekeeper、keymaster、security（包括 security/see）、weaver、oemlock、authsecret、confirmationui、identity、secure_element、rebootescrow |
+| **电源** | power、thermal、health、memtrack |
+| **输入** | input、vibrator、ir |
+| **启动/诊断** | boot、fastboot、dumpstate、atrace |
+| **汽车** | automotive（vehicle、audiocontrol、evs、can 等） |
+| **电视** | tv、broadcastradio |
+| **其他** | gnss、renderscript、usb、virtualization、apexkey |
+| **基础设施** | common、compatibility_matrices、scripts、staging、tests |
 
-The newest additions -- `motioncontext`, `npu`, and the `security/see` Trusted
-HAL family -- are covered in detail in section 10.8.
+最新的增加项——`motioncontext`、`npu` 和 `security/see` 可信 HAL 系列——将在第 10.8 节中详细讨论。
 
-Each interface directory typically contains:
+每个接口目录通常包含：
 
 ```
 hardware/interfaces/<name>/
@@ -2571,10 +1966,9 @@ hardware/interfaces/<name>/
         vts/                       # VTS tests
 ```
 
-### 10.4.11 AIDL HAL Registration Flow
+### 10.4.11 AIDL HAL 注册流程
 
-The following diagram shows the complete lifecycle of an AIDL HAL service from
-startup to client access:
+下图展示了 AIDL HAL 服务从启动到客户端访问的完整生命周期：
 
 ```mermaid
 sequenceDiagram
@@ -2602,8 +1996,7 @@ sequenceDiagram
     HAL-->>Client: result
 ```
 
-If the HAL is not declared in the VINTF manifest, `servicemanager` rejects the
-registration:
+如果 HAL 未在 VINTF 清单中声明，`servicemanager` 将拒绝注册：
 
 ```mermaid
 sequenceDiagram
@@ -2618,10 +2011,9 @@ sequenceDiagram
     Note over HAL: Service fails to start
 ```
 
-### 10.4.12 Multi-Language Support: Rust, Java, C++, NDK
+### 10.4.12 多语言支持：Rust、Java、C++、NDK
 
-One of AIDL's major advantages is its multi-language support.  A single `.aidl`
-file generates bindings for four language backends:
+AIDL 的一个主要优势是其多语言支持。单个 `.aidl` 文件即可为四种语言后端生成绑定：
 
 ```mermaid
 graph TD
@@ -2644,42 +2036,32 @@ graph TD
     style F fill:#fce4ec
 ```
 
-| Backend | Library Suffix | Link Against | Stability | Primary Use |
+| 后端 | 库后缀 | 链接对象 | 稳定性 | 主要用途 |
 |---------|---------------|-------------|-----------|-------------|
-| Java | `-java` | framework.jar | Platform | Framework Java services |
-| C++ (platform) | `-cpp` | libbinder.so | Platform only | Framework native code |
-| NDK C++ | `-ndk` | libbinder_ndk.so | **NDK stable** | **Vendor HAL implementations** |
-| Rust | `-rust` | libbinder_rs | **NDK stable** | **Vendor HAL implementations** |
+| Java | `-java` | framework.jar | 平台 | 框架 Java 服务 |
+| C++ (平台) | `-cpp` | libbinder.so | 仅限平台 | 框架原生代码 |
+| NDK C++ | `-ndk` | libbinder_ndk.so | **NDK 稳定版** | **厂商 HAL 实现** |
+| Rust | `-rust` | libbinder_rs | **NDK 稳定版** | **厂商 HAL 实现** |
 
-The NDK and Rust backends are the correct choices for vendor code because they
-link against NDK-stable libraries that will not change across platform versions.
+NDK 和 Rust 后端是厂商代码的正确选择，因为它们链接的是 NDK 稳定库，这些库不会因平台版本不同而改变。
 
 ---
+## 10.5 VINTF（Vendor Interface，供应商接口）
 
-## 10.5 VINTF (Vendor Interface)
+VINTF（Vendor Interface，供应商接口）框架在 `system/libvintf/` 中实现，是一个确保框架分区（framework partitions）与供应商分区（vendor partitions）之间兼容性的系统。它在 Android 8.0 中与 HIDL 一同引入，现在同时用于 HIDL 和 AIDL HAL。
 
-The Vendor Interface (VINTF) framework, implemented in `system/libvintf/`,
-is the system that ensures compatibility between the framework and vendor
-partitions.  It was introduced alongside HIDL in Android 8.0 and is now used
-for both HIDL and AIDL HALs.
+### 10.5.1 VINTF 解决的问题
 
-### 10.5.1 The Problem VINTF Solves
+在 Project Treble 之前，升级 Android 框架（系统分区）需要重新测试，并可能需要修改所有供应商 HAL。当时没有正式的方法来验证新框架版本是否与现有的供应商分区兼容。
 
-Before Project Treble, upgrading Android's framework (system partition) required
-re-testing and potentially modifying all vendor HALs.  There was no formal way
-to verify that a new framework version was compatible with the existing vendor
-partition.
+VINTF 提供了一套正式的兼容性检查机制：
 
-VINTF provides a formal compatibility checking mechanism:
+1. **供应商**（vendor）声明它提供哪些 HAL（设备清单）。
+2. **框架**（framework）声明它需要哪些 HAL（框架兼容性矩阵）。
+3. **框架**声明它提供哪些 HAL（框架清单）。
+4. **供应商**声明它需要哪些框架功能（设备兼容性矩阵）。
 
-1. The **vendor** declares what HALs it provides (device manifest).
-2. The **framework** declares what HALs it requires (framework compatibility
-   matrix).
-3. The **framework** declares what HALs it provides (framework manifest).
-4. The **vendor** declares what framework features it requires (device
-   compatibility matrix).
-
-Compatibility is verified at three points:
+兼容性在三个时间点进行验证：
 
 ```mermaid
 graph LR
@@ -2695,14 +2077,13 @@ graph LR
     style C fill:#fce4ec
 ```
 
-### 10.5.2 Manifest Files
+### 10.5.2 清单文件（Manifest Files）
 
-A VINTF manifest declares what a partition provides.  There are two types:
+VINTF 清单声明了一个分区提供的内容。有两种类型：
 
-**Device manifest** (what the vendor provides):
+**设备清单**（vendor 提供的内容）：
 
-Located at `/vendor/etc/vintf/manifest.xml`, it lists all HAL services the
-vendor partition implements.  Here is a representative fragment:
+位于 `/vendor/etc/vintf/manifest.xml`，它列出了供应商分区实现的所有 HAL 服务。下面是一个具有代表性的片段：
 
 ```xml
 <manifest version="1.0" type="device">
@@ -2743,19 +2124,15 @@ vendor partition implements.  Here is a representative fragment:
 </manifest>
 ```
 
-**Framework manifest** (what the framework provides):
+**框架清单**（framework 提供的内容）：
 
-Located at `/system/etc/vintf/manifest.xml`, it lists framework-side services
-that vendor code may depend on.
+位于 `/system/etc/vintf/manifest.xml`，它列出了供应商代码可能依赖的框架端服务。
 
-### 10.5.3 Compatibility Matrices
+### 10.5.3 兼容性矩阵（Compatibility Matrices）
 
-A compatibility matrix declares what a partition requires from the other side.
+兼容性矩阵声明一个分区对另一个分区的要求。
 
-The framework compatibility matrix
-(`hardware/interfaces/compatibility_matrices/compatibility_matrix.202504.xml`)
-is a 736-line XML file listing every HAL the framework may require.  Here is
-an excerpt:
+框架兼容性矩阵（`hardware/interfaces/compatibility_matrices/compatibility_matrix.202504.xml`）是一个 736 行的 XML 文件，列出了框架可能需要的每个 HAL。以下是摘录：
 
 ```xml
 <!-- hardware/interfaces/compatibility_matrices/compatibility_matrix.202504.xml (lines 1-36) -->
@@ -2800,41 +2177,34 @@ an excerpt:
 </compatibility-matrix>
 ```
 
-Key elements of the compatibility matrix:
+兼容性矩阵的关键元素：
 
-| XML Element | Meaning |
+| XML 元素 | 含义 |
 |-------------|---------|
-| `<hal format="aidl">` | This is an AIDL HAL requirement |
-| `<name>` | Package name |
-| `<version>1-3</version>` | Acceptable version range (1 through 3) |
-| `<interface>` | Required interface |
-| `<instance>` | Required instance names |
-| `<regex-instance>` | Instance name pattern (e.g., `[a-z]+/[0-9]+`) |
-| `updatable-via-apex="true"` | HAL can be updated through APEX |
-| `level="202504"` | FCM (Framework Compatibility Matrix) level |
+| `<hal format="aidl">` | 这是一个 AIDL HAL 要求 |
+| `<name>` | 包名 |
+| `<version>1-3</version>` | 可接受的版本范围（1 到 3） |
+| `<interface>` | 必需的接口 |
+| `<instance>` | 必需的实例名 |
+| `<regex-instance>` | 实例名称模式（例如 `[a-z]+/[0-9]+`） |
+| `updatable-via-apex="true"` | 该 HAL 可以通过 APEX 更新 |
+| `level="202504"` | FCM（Framework Compatibility Matrix，框架兼容性矩阵）级别 |
 
-Note the version range `<version>1-3</version>` for audio.core.  This means the
-framework can work with any vendor providing version 1, 2, or 3 of the audio
-core HAL.  This range is critical for compatibility -- it allows older vendor
-images to work with newer framework images.
+请注意音频核心的版本范围 `<version>1-3</version>`。这意味着框架可以与任何提供音频核心 HAL 版本 1、2 或 3 的供应商协同工作。这个范围对于兼容性至关重要——它允许较旧的供应商镜像与较新的框架镜像一起工作。
 
-HALs that are not listed in the compatibility matrix (or are listed without
-a `<version>` range) are optional.  Only HALs with explicit version
-requirements are mandatory for a device at that FCM level.
+未在兼容性矩阵中列出（或列出时没有 `<version>` 范围）的 HAL 是可选的。只有明确列出版本要求的 HAL 才是设备在该 FCM 级别上必须实现的。
 
-### 10.5.4 The Compatibility Check Algorithm
+### 10.5.4 兼容性检查算法
 
-The compatibility check verifies that:
+兼容性检查验证以下内容：
 
-1. For every **required** HAL in the framework compatibility matrix, the device
-   manifest provides an implementation at a compatible version.
+1. 对于框架兼容性矩阵中的每个**必需** HAL，设备清单都提供了一个兼容版本的实现。
 
-2. For every HAL in the device manifest, the version is within the range
-   accepted by the framework compatibility matrix.
+2. 对于设备清单中的每个 HAL，其版本都在框架兼容性矩阵可接受的范围内。
 
-3. Kernel requirements (config options, version) are satisfied.
+3. 内核要求（配置选项、版本）得到满足。
 
-4. SELinux policy version requirements are met.
+4. SELinux 策略版本要求得到满足。
 
 ```mermaid
 flowchart TD
@@ -2861,18 +2231,13 @@ flowchart TD
     style N fill:#e8f5e9
 ```
 
-### 10.5.4.1 Detailed Compatibility Matrix Analysis
+### 10.5.4.1 详细的兼容性矩阵分析
 
-To understand the scale of compatibility checking, let us examine the framework
-compatibility matrix for FCM level 202604
-(`hardware/interfaces/compatibility_matrices/compatibility_matrix.202604.xml`),
-the matrix that devices launching with Android 17 must satisfy.  It encodes the
-complete set of HAL requirements for the release.
+为了理解兼容性检查的规模，我们来分析一下 FCM 级别 202604 的框架兼容性矩阵（`hardware/interfaces/compatibility_matrices/compatibility_matrix.202604.xml`），这是搭载 Android 17 的设备必须满足的矩阵。它编码了此版本完整的 HAL 要求集。
 
-The matrix includes entries for every hardware subsystem (versions below are
-from the Android 17 matrix):
+该矩阵包含每个硬件子系统的条目（以下版本来自 Android 17 矩阵）：
 
-| HAL Package | Required Versions | Instance Pattern |
+| HAL 包 | 所需版本 | 实例模式 |
 |-------------|------------------|------------------|
 | `android.hardware.audio.core` | 1-4 | default, a2dp, bluetooth, hearing_aid, msd, r_submix, stub, usb |
 | `android.hardware.audio.effect` | 1-4 | default |
@@ -2880,7 +2245,7 @@ from the Android 17 matrix):
 | `android.hardware.biometrics.fingerprint` | 3-5 | default, virtual |
 | `android.hardware.bluetooth` | (latest) | default |
 | `android.hardware.bluetooth.audio` | 3-6 | default |
-| `android.hardware.camera.provider` | 1-4 | regex: `[^/]+/[0-9]+` |
+| `android.hardware.camera.provider` | 1-4 | 正则表达式: `[^/]+/[0-9]+` |
 | `android.hardware.gnss` | 2-7 | default |
 | `android.hardware.graphics.allocator` | 1-3 | default |
 | `android.hardware.graphics.composer3` | 4-5 | default |
@@ -2892,7 +2257,7 @@ from the Android 17 matrix):
 | `android.hardware.thermal` | (latest) | default |
 | `android.hardware.vibrator` | (latest) | default |
 
-Some entries use `<regex-instance>` for dynamic naming:
+某些条目使用 `<regex-instance>` 进行动态命名：
 
 ```xml
 <!-- Camera provider uses regex to allow provider/id naming -->
@@ -2916,40 +2281,30 @@ Some entries use `<regex-instance>` for dynamic naming:
 </hal>
 ```
 
-The `updatable-via-apex="true"` attribute on camera and biometric HALs indicates
-that these HALs can be delivered through APEX modules, allowing them to be
-updated through the Google Play system update mechanism without a full OTA.
+摄像头和生物识别 HAL 上的 `updatable-via-apex="true"` 属性表示这些 HAL 可以通过 APEX 模块进行交付，从而允许它们通过 Google Play 系统更新机制进行更新，而无需进行完整的 OTA。
 
-### 10.5.4.2 Version Range Semantics
+### 10.5.4.2 版本范围语义
 
-The version range syntax `<version>1-3</version>` means the framework can work
-with any vendor that provides version 1, 2, or 3 of that HAL.  This range grows
-over time:
+版本范围语法 `<version>1-3</version>` 意味着框架可以与任何提供该 HAL 版本 1、2 或 3 的供应商协同工作。这个范围会随着时间推移而扩大：
 
-- When a new HAL version is introduced, the upper bound increases.
-- When an old version is deprecated (all devices using it are past end-of-life),
-  the lower bound increases.
+- 当引入新的 HAL 版本时，上限会增加。
+- 当旧版本被弃用时（所有使用它的设备均已达到生命周期终点），下限会增加。
 
-For example, the GNSS HAL version range `2-6` tells us:
+例如，GNSS HAL 的版本范围 `2-6` 告诉我们：
 
-- Version 1 has been deprecated (no supported devices still use it).
-- Versions 2 through 6 are all supported by the current framework.
-- The framework's GNSS code has backward-compatibility logic for each version.
+- 版本 1 已被弃用（没有受支持的设备仍在使用）。
+- 当前框架支持版本 2 到 6。
+- 框架的 GNSS 代码针对每个版本都有向后兼容的逻辑。
 
-This version range mechanism is the key to Treble's compatibility promise:
-a vendor shipping version 2 of the GNSS HAL can receive framework updates
-that add support for version 6 without needing to update their HAL.
+这种版本范围机制是 Treble 兼容性承诺的关键：一个交付 GNSS HAL 版本 2 的供应商可以接收添加了版本 6 支持的框架更新，而无需更新其 HAL。
 
-### 10.5.5 FCM Levels and Timeline
+### 10.5.5 FCM 级别与时间线
 
-The Framework Compatibility Matrix level identifies the Android version that a
-device targets.  The `hardware/interfaces/compatibility_matrices/` directory
-contains matrices for each level:
+框架兼容性矩阵级别（FCM level）标识了设备所针对的 Android 版本。`hardware/interfaces/compatibility_matrices/` 目录包含了每个级别的矩阵：
 
-The Android 17 tree ships matrices for `7.xml` and `8.xml` plus the four
-date-based levels, with `202704` newly added for the next release:
+Android 17 代码树为 `7.xml` 和 `8.xml` 以及四个基于日期的级别提供了矩阵，其中 `202704` 是为下一个版本新增的：
 
-| File | FCM Level | Android Version |
+| 文件 | FCM 级别 | Android 版本 |
 |------|-----------|----------------|
 | `compatibility_matrix.7.xml` | 7 | Android 13 |
 | `compatibility_matrix.8.xml` | 8 | Android 14 |
@@ -2958,35 +2313,15 @@ date-based levels, with `202704` newly added for the next release:
 | `compatibility_matrix.202604.xml` | 202604 | Android 17 |
 | `compatibility_matrix.202704.xml` | 202704 | Android 18 |
 
-The level naming changed from simple integers to date-based identifiers
-(`YYYYMM`, where the month is always `04`) starting with Android 15.  The
-mapping is not folklore: the enum `Level` in
-`system/libvintf/include/vintf/Level.h` (lines 32-59) assigns symbolic letters
-to each level (`V = 202404`, `B = 202504`, `C = 202604`, `D = 202704`), and
-`GetDescription()` in `system/libvintf/analyze_matrix/analyze_matrix.cpp`
-(lines 87-94) prints them as "Android 15 (V)" through "Android 18 (D)".  By
-that table, the **target FCM level for a device launching with Android 17 is
-202604**; the `202704` matrix in the same tree is the in-development matrix for
-the next release (Android 18), which is how AOSP stages the next year's HAL
-requirements while the current release is still shipping.
+从 Android 15 开始，级别命名从简单的整数改为基于日期的标识符（`YYYYMM`，其中月份始终为 `04`）。这个映射并非臆断：`system/libvintf/include/vintf/Level.h`（第 32-59 行）中的枚举 `Level` 为每个级别分配了符号字母（`V = 202404`、`B = 202504`、`C = 202604`、`D = 202704`），而 `system/libvintf/analyze_matrix/analyze_matrix.cpp`（第 87-94 行）中的 `GetDescription()` 将它们打印为 "Android 15 (V)" 直到 "Android 18 (D)"。根据该表，**搭载 Android 17 的设备的目标 FCM 级别是 202604**；同一代码树中的 `202704` 矩阵是下一个版本（Android 18）的在研矩阵，这就是 AOSP 在当前版本仍在交付时，逐步为下一年 HAL 需求做准备的方式。
 
-A device declares its target FCM level in the device manifest.  The framework
-selects the appropriate compatibility matrix based on that level.  This is how
-older devices can continue to work with newer frameworks -- the framework knows
-what HAL versions the device era supports and only requires those.
+设备在设备清单中声明其目标 FCM 级别。框架根据该级别选择合适的兼容性矩阵。这就是旧设备可以继续与新框架一起工作的方式——框架知道该设备时代支持哪些 HAL 版本，并且只要求这些版本。
 
-The runtime also derives an FCM level straight from the GKI kernel release.
-`RuntimeInfo::gkiAndroidReleaseToLevel()` in `system/libvintf/RuntimeInfo.cpp`
-(lines 186-218) maps an Android release number to a `Level`: release 17 maps to
-`Level::C` (202604) and release 18 to `Level::D` (202704).  That gives VINTF a
-second, independent signal for what the kernel was built for when it validates
-compatibility at boot.
+运行时还会直接从 GKI 内核版本推导出 FCM 级别。`system/libvintf/RuntimeInfo.cpp`（第 186-218 行）中的 `RuntimeInfo::gkiAndroidReleaseToLevel()` 将 Android 版本号映射到一个 `Level`：版本 17 映射到 `Level::C`（202604），版本 18 映射到 `Level::D`（202704）。这为 VINTF 在启动时验证兼容性提供了第二个独立的信号，表明内核是为哪个版本构建的。
 
-### 10.5.6 libvintf Internals
+### 10.5.6 libvintf 内部结构
 
-The VINTF checking logic is implemented in `system/libvintf/`.  The main entry
-point is the `VintfObject` class defined in
-`system/libvintf/include/vintf/VintfObject.h`:
+VINTF 检查逻辑在 `system/libvintf/` 中实现。主要的入口点是 `system/libvintf/include/vintf/VintfObject.h` 中定义的 `VintfObject` 类：
 
 ```c++
 // system/libvintf/include/vintf/VintfObject.h (lines 93-151, key methods)
@@ -3028,8 +2363,7 @@ class VintfObject {
 };
 ```
 
-The `HalManifest` class (`system/libvintf/include/vintf/HalManifest.h`)
-provides the manifest data model:
+`HalManifest` 类（`system/libvintf/include/vintf/HalManifest.h`）提供了清单数据模型：
 
 ```c++
 // system/libvintf/include/vintf/HalManifest.h (lines 64-91, key members)
@@ -3061,9 +2395,7 @@ struct HalManifest : public HalGroup<ManifestHal>,
 };
 ```
 
-The `CompatibilityMatrix` class
-(`system/libvintf/include/vintf/CompatibilityMatrix.h`) provides the matrix
-data model:
+`CompatibilityMatrix` 类（`system/libvintf/include/vintf/CompatibilityMatrix.h`）提供了矩阵数据模型：
 
 ```c++
 // system/libvintf/include/vintf/CompatibilityMatrix.h (lines 49-80)
@@ -3087,10 +2419,9 @@ struct CompatibilityMatrix : public HalGroup<MatrixHal>,
 };
 ```
 
-### 10.5.7 VINTF at Boot Time
+### 10.5.7 启动时的 VINTF
 
-During boot, `servicemanager` uses libvintf to validate HAL registrations.  From
-`frameworks/native/cmds/servicemanager/ServiceManager.cpp` (lines 74-111):
+在启动期间，`servicemanager` 使用 libvintf 验证 HAL 注册。来自 `frameworks/native/cmds/servicemanager/ServiceManager.cpp`（第 74-111 行）：
 
 ```c++
 // frameworks/native/cmds/servicemanager/ServiceManager.cpp (lines 76-97)
@@ -3127,11 +2458,7 @@ static bool forEachManifest(
 }
 ```
 
-This code shows that `servicemanager` loads both the device manifest and
-framework manifest at startup, and uses them to validate every HAL
-registration request.  The `isAllowedToUseLibvintf()` function in
-`VintfObject.cpp` (lines 82-100) restricts which processes can query VINTF
-information to prevent unnecessary memory usage:
+这段代码表明，`servicemanager` 在启动时会加载设备清单和框架清单，并使用它们来验证每个 HAL 注册请求。`VintfObject.cpp`（第 82-100 行）中的 `isAllowedToUseLibvintf()` 函数限制了哪些进程可以查询 VINTF 信息，以防止不必要的内存使用：
 
 ```c++
 // system/libvintf/VintfObject.cpp (lines 82-100)
@@ -3157,10 +2484,9 @@ static bool isAllowedToUseLibvintf() {
 }
 ```
 
-### 10.5.7.1 Manifest Assembly
+### 10.5.7.1 清单装配
 
-The device manifest is not a single file.  It is assembled from fragments
-spread across multiple partitions and APEX modules.  The assembly process:
+设备清单并非单个文件。它由分散在多个分区和 APEX 模块中的片段装配而成。装配过程如下：
 
 ```mermaid
 flowchart TD
@@ -3185,32 +2511,23 @@ flowchart TD
     style O fill:#e8f5e9
 ```
 
-The `vintf_fragments` directive in `Android.bp` (as seen in the Lights and
-Vibrator HALs) causes the build system to automatically install manifest
-fragments into the correct location.  At boot time, `libvintf` scans these
-directories and merges all fragments into a single logical manifest.
+`Android.bp` 中的 `vintf_fragments` 指令（如 Lights 和 Vibrator HAL 中所示）使构建系统自动将清单片段安装到正确的位置。在启动时，`libvintf` 会扫描这些目录，并将所有片段合并为一个逻辑上的清单。
 
-This fragment-based assembly has several benefits:
+这种基于片段的装配有几个优点：
 
-1. **Modularity**: Each HAL can ship its own manifest fragment without
-   modifying a central file.
-2. **APEX support**: APEX modules can declare HALs that are dynamically
-   added to the manifest when the APEX is installed.
-3. **Conflict detection**: `libvintf` detects and reports conflicts when
-   two fragments declare the same HAL at incompatible versions.
+1. **模块化**：每个 HAL 可以提供自己的清单片段，而无需修改集中式文件。
+2. **APEX 支持**：APEX 模块可以声明在安装 APEX 时动态添加到清单中的 HAL。
+3. **冲突检测**：当两个片段以不兼容的版本声明同一个 HAL 时，`libvintf` 会检测并报告冲突。
 
-### 10.5.7.2 Build-Time VINTF Checks
+### 10.5.7.2 构建时的 VINTF 检查
 
-The build system runs VINTF compatibility checks during the build to catch
-issues early.  Two tools are used:
+构建系统在构建期间运行 VINTF 兼容性检查，以便尽早发现问题。使用了两个工具：
 
-**assemble_vintf** (`system/libvintf/assemble_vintf_main.cpp`):
-Assembles manifest and matrix fragments into complete files, checking for
-well-formedness and internal consistency.
+**assemble_vintf**（`system/libvintf/assemble_vintf_main.cpp`）：
+将清单和矩阵片段组装成完整的文件，检查其格式正确性和内部一致性。
 
-**check_vintf** (`system/libvintf/check_vintf.cpp`):
-Verifies that a device image's manifests and matrices are mutually compatible.
-This tool is run as part of `make check-vintf` and during VTS testing.
+**check_vintf**（`system/libvintf/check_vintf.cpp`）：
+验证设备镜像的清单和矩阵是否相互兼容。该工具作为 `make check-vintf` 的一部分运行，并在 VTS 测试期间运行。
 
 ```bash
 # Build-time check (run automatically during make)
@@ -3220,19 +2537,13 @@ check_vintf \
     --framework-matrix /system/etc/vintf/compatibility_matrix.xml
 ```
 
-If the check fails, the build stops with a clear error message indicating
-which HAL is missing or at an incompatible version.
+如果检查失败，构建会停止，并显示清晰的错误消息，指明哪个 HAL 缺失或版本不兼容。
 
-### 10.5.8 VINTF and OTA Updates
+### 10.5.8 VINTF 与 OTA 更新
 
-VINTF plays a critical role in OTA (Over The Air) updates.  When a system
-partition update is being applied, the update system checks the new framework's
-compatibility matrix against the existing vendor's manifest.  If they are
-incompatible, the OTA is rejected.
+VINTF 在 OTA（Over The Air，无线下载）更新中扮演着关键角色。当应用系统分区更新时，更新系统会检查新框架的兼容性矩阵与现有供应商的清单。如果它们不兼容，OTA 将被拒绝。
 
-This is what makes Project Treble's independent update promise possible: the
-framework can be updated without touching the vendor partition, as long as the
-VINTF compatibility check passes.
+这就是 Project Treble 独立更新承诺得以实现的原因：只要 VINTF 兼容性检查通过，就可以在不触及供应商分区的情况下更新框架。
 
 ```mermaid
 sequenceDiagram
@@ -3251,24 +2562,13 @@ sequenceDiagram
     end
 ```
 
-### 10.5.9 xsdc: Generating Parsers for the Config Files
+### 10.5.9 xsdc：为配置文件生成解析器
 
-The manifests and compatibility matrices in this section are XML documents, and
-so are dozens of other configuration files that cross the system/vendor
-boundary -- media codec lists, the apex info list, audio policy configuration,
-and more.  Treble treats the *schema* of each of these files as a stable
-interface, which raises a practical problem: every consumer needs a parser that
-stays in lock-step with the schema, and hand-writing those parsers is both
-tedious and a place for system/vendor drift to creep in.  `xsdc`
-(`system/tools/xsdc/`, roughly 5K lines of Java code generation plus a small
-`XsdcSupport.h` runtime header) solves this by compiling an XSD schema into a
-parser, so the schema file is the single source of truth.
+本节中的清单和兼容性矩阵是 XML 文档，跨越系统/供应商边界的数十个其他配置文件也是如此——例如媒体编解码器列表、apex 信息列表、音频策略配置等。Treble 将每个文件的**模式**（schema）视为一个稳定的接口，这带来了一个实际问题：每个消费者都需要一个与模式保持同步的解析器，而手动编写这些解析器既繁琐又容易导致系统/供应商不一致。`xsdc`（`system/tools/xsdc/`，大约 5K 行 Java 代码生成代码，外加一个小的 `XsdcSupport.h` 运行时头文件）通过将 XSD 模式编译成解析器来解决这个问题，这样模式文件就是唯一的真相来源。
 
-#### The xsd_config Soong rule
+#### xsd_config Soong 规则
 
-`xsdc` is wired into the build by the `xsd_config` module type, registered in
-`system/tools/xsdc/build/xsdc.go`.  A consumer points the rule at one `.xsd`
-file and names the package the generated code should live in:
+`xsdc` 通过 `xsd_config` 模块类型连接到构建系统，该类型在 `system/tools/xsdc/build/xsdc.go` 中注册。消费者将该规则指向一个 `.xsd` 文件，并指定生成的代码应位于的包名：
 
 ```
 // system/libvintf/xsd/halManifest/Android.bp (excerpt)
@@ -3280,75 +2580,36 @@ xsd_config {
 }
 ```
 
-At build time the rule invokes the `xsdc` host tool, which parses the schema
-and emits a parser. The `xsdConfigProperties` struct in `xsdc.go` exposes the
-knobs that matter in practice:
+在构建时，该规则调用 `xsdc` 宿主工具，该工具解析模式并生成解析器。`xsdc.go` 中的 `xsdConfigProperties` 结构体暴露了实际中重要的控制选项：
 
-- `package_name` -- the Java package (and the C++ namespace / file stem) for
-  the generated code.
-- `gen_writer` -- also generate a *writer* that serializes the data model back
-  to XML, not just a reader. apexd uses this to emit `/apex/apex-info-list.xml`.
-- `enums_only` / `parser_only` (C++ only) -- split the output so a consumer can
-  depend on just the enum converters without pulling in libxml2, cutting memory
-  footprint.
-- `tinyxml` -- generate code that links libtinyxml2 instead of libxml2, again
-  for footprint.
-- `root_elements` -- restrict generation to specific root elements instead of
-  every element that could be a root, trimming dead code.
-- `nullability` / `boolean_getter` -- emit `@NonNull`/`@Nullable` annotations
-  and choose `isX()` vs `getX()` accessor naming on the Java side.
+- `package_name` -- 生成代码的 Java 包名（以及 C++ 命名空间 / 文件主干）。
+- `gen_writer` -- 同时生成一个**写入器**（writer），将数据模型序列化回 XML，而不仅仅是读取器。apexd 使用它来生成 `/apex/apex-info-list.xml`。
+- `enums_only` / `parser_only`（仅限 C++）-- 拆分输出，使得消费者可以仅依赖枚举转换器，而无需引入 libxml2，从而减少内存占用。
+- `tinyxml` -- 生成链接 libtinyxml2 而非 libxml2 的代码，同样是为了减少内存占用。
+- `root_elements` -- 将生成限制为特定的根元素，而不是所有可能作为根元素的元素，以删减死代码。
+- `nullability` / `boolean_getter` -- 在 Java 端生成 `@NonNull`/`@Nullable` 注解，并选择 `isX()` 与 `getX()` 访问器命名方式。
 
-Because the schema is an API, `xsd_config` also feeds a `current.txt`
-under `api_dir` (a Treble "ConfigFile as API" signature, described in
-`system/tools/xsdc/README.md`).  Adding an attribute to the XSD adds a
-`getNumber()`/`setNumber()` pair to the generated class, and `make update-api`
-records that delta in the API file -- the same freeze-and-review discipline
-AIDL interfaces get in §10.4.9, applied to XML schemas.
+由于模式是一种 API，`xsd_config` 还会在 `api_dir` 下生成一个 `current.txt`（一个 Treble "ConfigFile as API" 签名，描述见 `system/tools/xsdc/README.md`）。向 XSD 添加一个属性，就会向生成的类中添加一对 `getNumber()`/`setNumber()` 方法，而 `make update-api` 会将该差异记录在 API 文件中——这与第 10.4.9 节中 AIDL 接口所遵循的冻结和审核规则相同，只不过应用到了 XML 模式上。
 
-#### What the generated code looks like
+#### 生成的代码长什么样
 
-`xsdc` has two back ends, selected by the host tool's `--java` and `--cpp`
-flags (see `system/tools/xsdc/src/main/java/com/android/xsdc/Main.java`): a Java
-generator under `.../xsdc/java/` and a C++ generator under `.../xsdc/cpp/`.  For
-each `complexType` it produces a class with typed getters (and setters, when
-`gen_writer` is on); for each `simpleType` enumeration it produces an enum plus
-string-conversion helpers.  The C++ enums cooperate with the tiny runtime header
-`system/tools/xsdc/utils/include/xsdc/XsdcSupport.h`, which defines
-`xsdc_enum_range<Enum>` so callers can iterate every enumerator:
+`xsdc` 有两个后端，由宿主工具的 `--java` 和 `--cpp` 标志选择（参见 `system/tools/xsdc/src/main/java/com/android/xsdc/Main.java`）：一个 Java 生成器位于 `.../xsdc/java/`，一个 C++ 生成器位于 `.../xsdc/cpp/`。对于每个 `complexType`，它生成一个带有类型化 getter（以及 setter，如果 `gen_writer` 开启）的类；对于每个 `simpleType` 枚举，它生成一个枚举类型以及字符串转换辅助函数。C++ 枚举与微小的运行时头文件 `system/tools/xsdc/utils/include/xsdc/XsdcSupport.h` 协作，该文件定义了 `xsdc_enum_range<Enum>`，以便调用方可以迭代每个枚举值：
 
 ```c++
 // system/tools/xsdc/utils/include/xsdc/XsdcSupport.h (usage)
 for (const auto v : android::xsdc_enum_range<Enum>()) { /* ... */ }
 ```
 
-The generator emits the specialization that `xsdc_enum_range` reads, so this
-loop works without the consumer maintaining its own list of values.
+生成器会生成 `xsdc_enum_range` 读取的特化，因此这个循环可以工作，而消费者无需维护自己的值列表。
 
-#### Who uses it
+#### 谁在使用它
 
-`xsd_config` appears in dozens of `Android.bp` files across the tree -- a
-`grep -c 'xsd_config {'` over the platform finds it declared more than fifty
-times outside `xsdc` itself.  The consumers most relevant to this chapter are
-the VINTF schemas: `system/libvintf/xsd/halManifest/` and
-`system/libvintf/xsd/compatibilityMatrix/` define `hal_manifest.xsd` and
-`compatibility_matrix.xsd`, the formal schemas for the manifest and matrix XML
-shown in §10.5.2 and §10.5.3, and the generated parsers back the VTS tests that
-validate every device's manifest against the schema.  Other heavy users include
-`system/apex/apexd/` (the `apex-info-list` parser *and* writer for
-`/apex/apex-info-list.xml`) and `frameworks/av/media/libstagefright/xmlparser/`
-(the `media_codecs` schema behind `MediaCodecsXmlParser`) and
-`frameworks/av/media/libmedia/xsd/` (the `media_profiles` schema).  In every case the pattern is the same: the `.xsd` is
-checked in as the contract, `xsdc` turns it into the parser, and no one
-hand-maintains XML-walking code that could quietly disagree with the schema.
+`xsd_config` 出现在整个代码树的数十个 `Android.bp` 文件中——在平台中执行 `grep -c 'xsd_config {'` 会发现它在 `xsdc` 之外被声明了超过五十次。与本章最相关的消费者是 VINTF 模式：`system/libvintf/xsd/halManifest/` 和 `system/libvintf/xsd/compatibilityMatrix/` 分别定义了 `hal_manifest.xsd` 和 `compatibility_matrix.xsd`，它们是第 10.5.2 节和第 10.5.3 节中展示的清单和矩阵 XML 的正式模式，而生成的解析器则支撑着验证每个设备清单是否符合模式的 VTS 测试。其他重度用户包括 `system/apex/apexd/`（`apex-info-list` 解析器 **和** 用于 `/apex/apex-info-list.xml` 的写入器）、`frameworks/av/media/libstagefright/xmlparser/`（`media_codecs` 模式，为 `MediaCodecsXmlParser` 提供支持）和 `frameworks/av/media/libmedia/xsd/`（`media_profiles` 模式）。在每种情况下，模式都是相同的：`.xsd` 作为契约签入，`xsdc` 将其转换为解析器，没有人需要手动维护可能与模式不一致的 XML 解析代码。
+## 10.6 HAL 生命周期（HAL Lifecycle）
 
----
+### 10.6.1 注册与发现（Registration and Discovery）
 
-## 10.6 HAL Lifecycle
-
-### 10.6.1 Registration and Discovery
-
-HAL services go through a lifecycle of registration, discovery, use, and
-potentially unregistration:
+HAL 服务经历注册、发现、使用以及可能取消注册的生命周期：
 
 ```mermaid
 stateDiagram-v2
@@ -3364,16 +2625,16 @@ stateDiagram-v2
     Failed --> [*] : Service cannot start
 ```
 
-For AIDL HALs, the registration API differs by language:
+对于 AIDL HAL，注册接口因语言而异：
 
-**C++ (NDK backend):**
+**C++（NDK 后端，NDK backend）：**
 
 ```c++
 // Used by most vendor HAL implementations
 AServiceManager_addService(binder.get(), "android.hardware.foo.IFoo/default");
 ```
 
-**Rust:**
+**Rust：**
 
 ```rust
 // Used by Rust HAL implementations
@@ -3381,7 +2642,7 @@ binder::add_service(&service_name, binder_object.as_binder())
     .expect("Failed to register service");
 ```
 
-**C++ (platform backend):**
+**C++（平台后端，platform backend）：**
 
 ```c++
 // Used by framework-side services (not typical for HALs)
@@ -3389,13 +2650,13 @@ defaultServiceManager()->addService(String16("android.hardware.foo.IFoo/default"
                                     service);
 ```
 
-For HIDL HALs, registration uses:
+对于 HIDL HAL，注册使用：
 
 ```c++
 service->registerAsService("default");
 ```
 
-Discovery follows a similar pattern.  For AIDL:
+发现机制遵循类似模式。对于 AIDL：
 
 ```c++
 // C++ (NDK)
@@ -3410,15 +2671,15 @@ IFoo service = IFoo.Stub.asInterface(
     ServiceManager.getService("android.hardware.foo.IFoo/default"));
 ```
 
-For HIDL:
+对于 HIDL：
 
 ```c++
 sp<IFoo> service = IFoo::getService("default");
 ```
 
-### 10.6.2 servicemanager vs hwservicemanager
+### 10.6.2 servicemanager 与 hwservicemanager
 
-Android has two service managers for two eras:
+Android 为两个时代提供了两个服务管理器：
 
 ```mermaid
 graph TD
@@ -3437,24 +2698,18 @@ graph TD
     style HWSM fill:#fff3e0
 ```
 
-| Aspect | servicemanager | hwservicemanager |
+| 方面 | servicemanager | hwservicemanager |
 |--------|---------------|-----------------|
-| Source | `frameworks/native/cmds/servicemanager/` | `system/hwservicemanager/` |
-| IPC | Standard Binder | HwBinder |
-| Used by | AIDL HALs + framework services | HIDL HALs only |
-| VINTF | Checks both device and framework manifests | Checks device manifest |
-| Status | **Active** | Deprecated (may be absent on new devices) |
-| Naming | `<package>.<interface>/<instance>` | `<package>@<version>::<interface>/<instance>` |
+| 源码（Source） | `frameworks/native/cmds/servicemanager/` | `system/hwservicemanager/` |
+| IPC | 标准 Binder | HwBinder |
+| 使用者 | AIDL HAL + 框架服务（framework services） | 仅 HIDL HAL |
+| VINTF | 检查设备与框架清单（device and framework manifests） | 检查设备清单（device manifest） |
+| 状态 | **活跃（Active）** | 已弃用（deprecated，新设备上可能不存在） |
+| 命名规范 | `<package>.<interface>/<instance>` | `<package>@<version>::<interface>/<instance>` |
 
-The unification under a single `servicemanager` was a major simplification.
-Previously, a framework service that needed to discover both AIDL services and
-HIDL HALs had to talk to two different service managers.  Now, AIDL HALs are
-registered alongside regular framework services, simplifying discovery.
+统一到单个 `servicemanager` 是一项重大简化。此前，需要同时发现 AIDL 服务和 HIDL HAL 的框架服务必须与两个不同的服务管理器通信。现在，AIDL HAL 与常规框架服务一同注册，简化了发现过程。
 
-The `servicemanager` performs VINTF manifest checks from
-`frameworks/native/cmds/servicemanager/ServiceManager.cpp`.  When a service
-tries to register, `servicemanager` calls `forEachManifest()` to verify the
-HAL is declared:
+`servicemanager` 在 `frameworks/native/cmds/servicemanager/ServiceManager.cpp` 中执行 VINTF 清单检查。当服务尝试注册时，`servicemanager` 调用 `forEachManifest()` 来验证 HAL 是否已声明：
 
 ```c++
 // frameworks/native/cmds/servicemanager/ServiceManager.cpp (lines 113-115)
@@ -3465,13 +2720,13 @@ static std::string getNativeInstanceName(
 }
 ```
 
-The service name format for AIDL HALs in `servicemanager` is:
+AIDL HAL 在 `servicemanager` 中的服务名格式为：
 
 ```
 <package>/<instance>
 ```
 
-For example:
+例如：
 
 ```
 android.hardware.light.ILights/default
@@ -3479,19 +2734,13 @@ android.hardware.audio.core.IModule/bluetooth
 android.hardware.vibrator.IVibrator/default
 ```
 
-### 10.6.3 Lazy HALs
+### 10.6.3 惰性 HAL（Lazy HALs）
 
-Not all HAL services need to run all the time.  A device may have hardware
-(like a fingerprint sensor or IR blaster) that is only used occasionally.
-Running HAL services for such hardware continuously wastes memory.
+并非所有 HAL 服务都需要持续运行。设备可能拥有仅偶尔使用到的硬件（如指纹传感器或红外发射器）。为这些硬件持续运行 HAL 服务会浪费内存。
 
-**Lazy HALs** are services that start on demand when a client requests them,
-and shut down when no clients are connected.  This is a significant memory
-optimization -- each idle HAL process consumes several megabytes of RAM.
+**惰性 HAL** 是指在客户端请求时按需启动，并在没有客户端连接时关闭的服务。这是一项显著的内存优化——每个空闲的 HAL 进程就要消耗数兆字节 RAM。
 
-For HIDL HALs, lazy support is implemented in
-`system/libhidl/transport/HidlLazyUtils.cpp`.  The `LazyServiceRegistrar`
-class (lines 280-305) provides the registration mechanism:
+对于 HIDL HAL，惰性支持实现在 `system/libhidl/transport/HidlLazyUtils.cpp` 中。`LazyServiceRegistrar` 类（第 280-305 行）提供了注册机制：
 
 ```c++
 // system/libhidl/transport/HidlLazyUtils.cpp (lines 280-305)
@@ -3520,8 +2769,7 @@ void LazyServiceRegistrar::reRegister() {
 }
 ```
 
-The core mechanism is a `ClientCounterCallback` (lines 35-95) that receives
-notifications from hwservicemanager when clients connect or disconnect:
+核心机制是一个 `ClientCounterCallback`（第 35-95 行），它接收来自 hwservicemanager 的客户端连接或断开通知：
 
 ```c++
 // system/libhidl/transport/HidlLazyUtils.cpp (lines 157-191)
@@ -3549,8 +2797,7 @@ Return<void> ClientCounterCallback::onClients(
 }
 ```
 
-When `tryShutdownLocked()` determines no clients remain, it unregisters all
-services and exits:
+当 `tryShutdownLocked()` 判断没有客户端剩余时，它会注销所有服务并退出：
 
 ```c++
 // system/libhidl/transport/HidlLazyUtils.cpp (lines 231-243)
@@ -3569,10 +2816,9 @@ void ClientCounterCallback::tryShutdownLocked() {
 }
 ```
 
-For AIDL HALs, the same pattern exists but uses the standard
-`LazyServiceRegistrar` from `libbinder`.
+对于 AIDL HAL，存在相同的模式，但使用的是 `libbinder` 中的标准 `LazyServiceRegistrar`。
 
-The lazy HAL lifecycle:
+惰性 HAL 生命周期：
 
 ```mermaid
 sequenceDiagram
@@ -3606,10 +2852,9 @@ sequenceDiagram
     Init->>HAL: Start process again
 ```
 
-### 10.6.3.1 Lazy HALs for AIDL
+### 10.6.3.1 AIDL 的惰性 HAL
 
-For AIDL HALs, the lazy registration pattern is simpler.  The framework's
-`libbinder` provides `LazyServiceRegistrar`:
+对于 AIDL HAL，惰性注册模式更简单。框架的 `libbinder` 提供了 `LazyServiceRegistrar`：
 
 ```c++
 #include <binder/LazyServiceRegistrar.h>
@@ -3629,8 +2874,7 @@ int main() {
 }
 ```
 
-The init.rc for a lazy HAL uses `interface` declarations to tell init which
-service names to watch for:
+惰性 HAL 的 `init.rc` 使用 `interface` 声明来告诉 init 要监控哪些服务名：
 
 ```
 service vendor.greeting-lazy /vendor/bin/hw/android.hardware.greeting-service.lazy
@@ -3642,33 +2886,27 @@ service vendor.greeting-lazy /vendor/bin/hw/android.hardware.greeting-service.la
     oneshot   # Don't auto-restart
 ```
 
-The `disabled` keyword means init does not start this service at boot.
-When a client calls `AServiceManager_waitForService()` or
-`AServiceManager_getService()`, servicemanager asks init to start the
-service.  The `interface aidl` declaration tells init which AIDL service
-name maps to this init service.
+`disabled` 关键字意味着 init 在启动时不会启动此服务。当客户端调用 `AServiceManager_waitForService()` 或 `AServiceManager_getService()` 时，servicemanager 会要求 init 启动该服务。`interface aidl` 声明告诉 init 哪个 AIDL 服务名映射到此 init 服务。
 
-The lifecycle for a lazy AIDL HAL:
+惰性 AIDL HAL 的生命周期：
 
-1. Device boots -- lazy HAL service is NOT started.
-2. Client requests the service from servicemanager.
-3. servicemanager tells init to start the service.
-4. init starts the HAL process.
-5. HAL registers with LazyServiceRegistrar.
-6. LazyServiceRegistrar registers with servicemanager and requests client
-   count notifications.
-7. Client gets the Binder proxy and uses the HAL.
-8. Client disconnects (Binder reference count drops to zero).
-9. servicemanager notifies LazyServiceRegistrar that client count is zero.
-10. LazyServiceRegistrar unregisters the service and calls `exit()`.
-11. The process is gone, memory is freed.
+1. 设备启动——惰性 HAL 服务 不 启动。
+2. 客户端向 servicemanager 请求该服务。
+3. servicemanager 告知 init 启动该服务。
+4. init 启动 HAL 进程。
+5. HAL 使用 LazyServiceRegistrar 注册。
+6. LazyServiceRegistrar 向 servicemanager 注册并请求客户端计数通知。
+7. 客户端获取 Binder 代理（Binder proxy）并使用 HAL。
+8. 客户端断开连接（Binder 引用计数降为零）。
+9. servicemanager 通知 LazyServiceRegistrar 客户端计数为零。
+10. LazyServiceRegistrar 注销服务并调用 `exit()`。
+11. 进程消失，内存释放。
 
-### 10.6.4 HAL Process Lifecycle in init.rc
+### 10.6.4 init.rc 中的 HAL 进程生命周期
 
-HAL services are started by Android's init system.  The init.rc service
-definition controls security, priority, and restart behavior.
+HAL 服务由 Android 的 init 系统启动。`init.rc` 中的服务定义控制安全性、优先级和重启行为。
 
-A typical HAL service definition:
+一个典型的 HAL 服务定义：
 
 ```
 service vendor.light-default /vendor/bin/hw/android.hardware.lights-service.example
@@ -3678,21 +2916,21 @@ service vendor.light-default /vendor/bin/hw/android.hardware.lights-service.exam
     shutdown critical
 ```
 
-Key directives:
+关键指令：
 
-| Directive | Meaning |
+| 指令 | 含义 |
 |-----------|---------|
-| `class hal` | Groups this service with other HALs; all started together |
-| `user nobody` | Run as unprivileged user (principle of least privilege) |
-| `group nobody` | Minimal group membership |
-| `shutdown critical` | Must be among the last services stopped during shutdown |
-| `capabilities` | Linux capabilities granted to the process |
-| `rlimit rtprio` | Maximum real-time scheduling priority |
-| `ioprio` | I/O scheduling class and priority |
-| `task_profiles` | CGroup configuration for CPU scheduling |
-| `onrestart restart <service>` | Cascade restart if this HAL crashes |
+| `class hal` | 将此服务与其他 HAL 归为一组；所有服务一起启动 |
+| `user nobody` | 以非特权用户运行（最小权限原则） |
+| `group nobody` | 最小的组成员资格 |
+| `shutdown critical` | 在关机过程中必须是最后一批停止的服务 |
+| `capabilities` | 授予进程的 Linux 能力（Linux capabilities） |
+| `rlimit rtprio` | 最大实时调度优先级 |
+| `ioprio` | I/O 调度类和优先级 |
+| `task_profiles` | CPU 调度的 CGroup 配置 |
+| `onrestart restart <service>` | 若此 HAL 崩溃则级联重启 |
 
-For latency-critical HALs like audio, the init.rc includes elevated privileges:
+对于对延迟敏感的 HAL（如音频），`init.rc` 包含提升的权限：
 
 ```
 # From audio HAL init.rc
@@ -3707,12 +2945,11 @@ service vendor.audio-hal-aidl ...
     onrestart restart audioserver
 ```
 
-### 10.6.5 Death Recipients and Recovery
+### 10.6.5 死亡接收者与恢复（Death Recipients and Recovery）
 
-When a HAL process crashes, clients need to know so they can recover gracefully.
-Both HIDL and AIDL provide death notification mechanisms.
+当 HAL 进程崩溃时，客户端需要知道以便从容恢复。HIDL 和 AIDL 均提供死亡通知机制。
 
-In HIDL, death recipients are built into IBase:
+在 HIDL 中，死亡接收者内置于 IBase：
 
 ```
 // From IBase.hal (lines 87-97)
@@ -3723,7 +2960,7 @@ linkToDeath(death_recipient recipient, uint64_t cookie)
 unlinkToDeath(death_recipient recipient) generates (bool success);
 ```
 
-In AIDL, the Binder framework provides equivalent death notification:
+在 AIDL 中，Binder 框架提供了等效的死亡通知：
 
 ```c++
 // C++ (NDK)
@@ -3738,15 +2975,11 @@ binder.link_to_death(&mut death_recipient)?;
 binder.linkToDeath(deathRecipient, 0);
 ```
 
-When a HAL crashes, init (which started it) automatically restarts the service.
-The `onrestart` directive in init.rc ensures that dependent services are also
-restarted.  For example, if the audio HAL crashes, the audio server is
-restarted to re-establish its HAL connections.
+当 HAL 崩溃时，init（启动它的系统）会自动重启该服务。`init.rc` 中的 `onrestart` 指令确保相关服务也会被重启。例如，如果音频 HAL 崩溃，音频服务器会被重歇以重建其 HAL 连接。
 
-### 10.6.5.1 Death Notification in Practice
+### 10.6.5.1 死亡通知实践
 
-Here is a concrete example of how a framework service handles HAL death.
-Consider the Light Service in system_server:
+以下是一个框架服务处理 HAL 死亡的具体示例。考虑 system_server 中的 Light 服务：
 
 ```java
 // Simplified Java client with death handling
@@ -3777,13 +3010,12 @@ public class LightService {
 }
 ```
 
-The death notification pattern ensures that:
+死亡通知模式确保：
 
-1. The framework detects HAL crashes immediately (via Binder kernel driver
-   death notification, not polling).
-2. The framework nullifies its stale reference to prevent use-after-death.
-3. The framework can attempt reconnection when init restarts the HAL.
-4. In-flight Binder calls fail gracefully with `DeadObjectException`.
+1. 框架立即检测到 HAL 崩溃（通过 Binder 内核驱动死亡通知，而非轮询）。
+2. 框架将失效的引用置空，防止在死亡后使用。
+3. 当 init 重启 HAL 时，框架可以尝试重新连接。
+4. 正在进行的 Binder 调用以 `DeadObjectException` 优雅失败。
 
 ```mermaid
 sequenceDiagram
@@ -3812,24 +3044,19 @@ sequenceDiagram
     FW->>HAL: Resume normal operations
 ```
 
-### 10.6.5.2 SELinux and HAL Services
+### 10.6.5.2 SELinux 与 HAL 服务
 
-SELinux plays a critical role in HAL service security.  Every HAL service runs
-in a specific SELinux domain, and the policy controls:
+SELinux 在 HAL 服务安全中扮演关键角色。每个 HAL 服务运行在特定的 SELinux 域（domain）中，策略控制如下：
 
-1. **Service registration**: The `add` permission on `service_manager_type`
-   controls which domains can register which service names.
+1. **服务注册**：`service_manager_type` 上的 `add` 权限控制哪些域可以注册哪些服务名。
 
-2. **Service lookup**: The `find` permission controls which domains can
-   discover which services.
+2. **服务查找**：`find` 权限控制哪些域可以发现哪些服务。
 
-3. **Binder communication**: The `call` permission controls which domains
-   can send Binder transactions to which other domains.
+3. **Binder 通信**：`call` 权限控制哪些域可以向其他域发送 Binder 事务。
 
-4. **Hardware access**: File access rules control which domains can read/write
-   device nodes (e.g., `/dev/lights`, `/sys/class/leds/`).
+4. **硬件访问**：文件访问规则控制哪些域可以读写设备节点（如 `/dev/lights`、`/sys/class/leds/`）。
 
-A typical SELinux policy for a HAL service includes:
+一个典型的 HAL 服务 SELinux 策略包括：
 
 ```
 # Type declarations
@@ -3850,13 +3077,13 @@ binder_call(hal_greeting_default, system_server)
 allow hal_greeting_default sysfs_greeting:file { read write };
 ```
 
-Without correct SELinux policy, the HAL service will:
+如果没有正确的 SELinux 策略，HAL 服务将会：
 
-- Fail silently during registration (AVC denial logged in `dmesg`)
-- Be invisible to clients even though it is registered
-- Crash when trying to access hardware device nodes
+- 在注册时静默失败（AVC 拒绝记录记录在 `dmesg` 中）
+- 即使已注册，对客户端也不可见
+- 尝试访问硬件设备节点时崩溃
 
-Debugging SELinux issues:
+调试 SELinux 问题：
 
 ```bash
 # Check for AVC denials
@@ -3866,14 +3093,13 @@ adb shell dmesg | grep "avc: denied"
 adb shell dmesg | audit2allow
 ```
 
-### 10.6.6 HAL Client Access Patterns
+### 10.6.6 HAL 客户端访问模式
 
-There are three common patterns for accessing HAL services:
+访问 HAL 服务有三种常见模式：
 
-**Pattern 1: Get-and-hold (most common)**
+**模式 1：获取并持有（最常用）**
 
-The client obtains a reference to the HAL at startup and holds it for the
-lifetime of the process.
+客户端在启动时获取 HAL 的引用，并在进程的整个生命周期内持有它。
 
 ```c++
 // Obtained once during initialization
@@ -3884,13 +3110,11 @@ auto service = IFoo::fromBinder(
 service->doSomething();
 ```
 
-`AServiceManager_waitForService` blocks until the service is available, which
-is appropriate for system services that start during boot.
+`AServiceManager_waitForService` 会阻塞直到服务可用，这适用于在引导期间启动的系统服务。
 
-**Pattern 2: Get-on-demand**
+**模式 2：按需获取**
 
-The client obtains a reference to the HAL only when needed, and releases it
-when done.  This pairs well with lazy HALs.
+客户端仅在需要时获取 HAL 的引用，并在使用完毕后释放。这与惰性 HAL 模式配合良好。
 
 ```c++
 void doOperation() {
@@ -3906,12 +3130,11 @@ void doOperation() {
 }
 ```
 
-`AServiceManager_checkService` returns immediately, returning `nullptr` if the
-service is not currently registered.
+`AServiceManager_checkService` 立即返回，如果服务当前未注册则返回 `nullptr`。
 
-**Pattern 3: Notification-based**
+**模式 3：基于通知**
 
-The client registers for notifications when a service becomes available.
+客户端注册监听器，当服务变为可用时接收通知。
 
 ```c++
 AServiceManager_registerForServiceNotifications(
@@ -3923,25 +3146,14 @@ AServiceManager_registerForServiceNotifications(
 ```
 
 ---
+## 10.7 Android 17 中的新 HAL 层面
 
-## 10.7 New HAL Surface in Android 17
+每个版本都会增加少量HAL包，Android 17的新增内容值得单独一节，因为它们展示了平台的发展方向：设备端运动智能、一流的NPU契约，以及一系列运行在TEE内且只能从受保护的虚拟机访问的“可信HAL”。所有这些接口都是AIDL的 `@VintfStability` 接口——这里完全没有HIDL——并且它们都（作为可选）列在Android 17框架兼容性矩阵（FCM）
+`hardware/interfaces/compatibility_matrices/compatibility_matrix.202604.xml`中。
 
-Every release adds a handful of HAL packages, and Android 17's additions are
-worth a section of their own because they show where the platform is heading:
-on-device motion intelligence, a first-class NPU contract, and a family of
-"Trusted HALs" that live inside a TEE and are reachable only from protected
-virtual machines.  All of them are AIDL `@VintfStability` interfaces -- there is
-no HIDL in this story at all -- and all of them are listed (as optional) in the
-Android 17 framework compatibility matrix
-`hardware/interfaces/compatibility_matrices/compatibility_matrix.202604.xml`.
+### 10.7.1 运动上下文HAL
 
-### 10.7.1 The Motion Context HAL
-
-`android.hardware.motioncontext` is an offloaded motion-classification service.
-A client subscribes to coarse motion signals (walking, in-vehicle, still, and
-so on) and the HAL delivers events from a low-power island instead of waking the
-application processor for every sample.  The root interface is tiny -- it is a
-factory that hands back a per-client object:
+`android.hardware.motioncontext` 是一个卸载的运动分类服务。客户端订阅粗粒度的运动信号（步行、在车内、静止等），HAL从低功耗岛上交付事件，而不必为每次采样唤醒应用处理器。根接口非常小巧——它是一个工厂，为每个客户端返回一个单独的对象：
 
 ```java
 // hardware/interfaces/motioncontext/aidl/android/hardware/motioncontext/IMotionContext.aidl (lines 28-44)
@@ -3952,20 +3164,16 @@ interface IMotionContext {
 }
 ```
 
-The supporting types live in the same package:
-`IMotionContextClient` (the per-client handle used to configure subscriptions),
-`IMotionContextCallback` (the event sink), and the data parcelables
-`MotionEvent`, `MotionState`, `MotionSubscription`, `EventDeliveryReason`, and
-`ErrorCode`.  A client can attach a "dwell time" to a subscription so the HAL
-filters transient events on the offload engine, which is the whole point: the
-client gets the benefit of the full motion-signal suite while keeping the
-application processor asleep.
+支持的类型位于同一个包中：
+`IMotionContextClient`（用于配置订阅的每客户端句柄）、
+`IMotionContextCallback`（事件接收器），以及数据可打包类
+`MotionEvent`、`MotionState`、`MotionSubscription`、`EventDeliveryReason`和
+`ErrorCode`。客户端可以为订阅附加一个“停留时间”，以便HAL在卸载引擎上过滤瞬时事件，这正是其核心价值：客户端获得完整运动信号套件的优势，同时保持应用处理器处于休眠状态。
 
-The reference implementation under
-`hardware/interfaces/motioncontext/aidl/default/` registers a single
-`default` instance.  Its `init` service definition runs the daemon as the
-`context_hub` user, tying it to the same low-power subsystem that owns the
-Context Hub HAL:
+位于
+`hardware/interfaces/motioncontext/aidl/default/`的参考实现注册了一个
+`default`实例。其 `init` 服务定义将守护进程作为
+`context_hub`用户运行，将其绑定到拥有Context Hub HAL的同一低功耗子系统：
 
 ```
 # hardware/interfaces/motioncontext/aidl/default/motioncontext-service-default.rc
@@ -3976,18 +3184,15 @@ service vendor.motioncontext-default /vendor/bin/hw/android.hardware.motionconte
     group context_hub
 ```
 
-The interface is frozen at version 1
-(`hardware/interfaces/motioncontext/aidl/aidl_api/android.hardware.motioncontext/1/`).
-In the Android 17 matrix it appears as an optional `aidl` HAL pinned to
-`<version>1</version>` with a single `default` instance.
+该接口冻结在版本1
+(`hardware/interfaces/motioncontext/aidl/aidl_api/android.hardware.motioncontext/1/`)。
+在Android 17矩阵中，它作为一个可选的 `aidl` HAL出现，固定为
+`<version>1</version>`，并带有一个 `default` 实例。
 
-### 10.7.2 The NPU HAL
+### 10.7.2 NPU HAL
 
-`android.hardware.npu` standardizes how the platform tells a Neural Processing
-Unit which workloads matter.  It is not an inference API -- that remains
-`android.hardware.neuralnetworks` -- it is a *scheduling* contract.  The
-framework feeds the NPU a set of per-UID priorities so the hardware can run
-high-priority work ahead of background work:
+`android.hardware.npu` 标准化了平台告诉神经网络处理单元（NPU）哪些工作负载重要的方式。它不是推理API——推理仍然是
+`android.hardware.neuralnetworks`——而是一个*调度*契约。框架向NPU提供一组基于UID的优先级，以便硬件能够在后台工作之前运行高优先级工作：
 
 ```java
 // hardware/interfaces/npu/aidl/android/hardware/npu/IScheduling.aidl (lines 35-67)
@@ -4000,82 +3205,54 @@ interface IScheduling {
 }
 ```
 
-Each `SchedulingConfig` carries a Linux `uid`, a `priority` in the range
-`MIN_PRIORITY = 0` (highest) to `MAX_PRIORITY = 1000` (lowest), and two policy
-booleans -- `hasDirectAccess` (may this UID submit work straight to the NPU?)
-and `canAttributeOtherUid` (may it bill work to other UIDs?), defined in
+每个 `SchedulingConfig` 携带一个Linux `uid`、一个范围在
+`MIN_PRIORITY = 0`（最高）到 `MAX_PRIORITY = 1000`（最低）之间的 `priority`，以及两个策略布尔值——
+`hasDirectAccess`（此UID是否可以直接向NPU提交工作？）
+和 `canAttributeOtherUid`（它是否可以将工作计费到其他UID？），这些定义在
 `hardware/interfaces/npu/aidl/android/hardware/npu/SchedulingConfig.aidl`
-(lines 24-54).  The `ISchedulingCallback` lets the NPU report scheduling
-decisions back, using the `WorkInfo`, `StartReason`, `EndReason`, and `Uuid`
-parcelables in the same package.
+（第24-54行）中。 `ISchedulingCallback` 允许NPU使用同包中的 `WorkInfo`、`StartReason`、`EndReason`和 `Uuid` 可打包类将调度决策回报回来。
 
-What is notable for the platform story is how the NPU HAL is delivered.  Its
-`aidl_interface` module in `hardware/interfaces/npu/aidl/Android.bp` marks the
-Java and NDK backends `apex_available` for both `//apex_available:platform` and
-`com.android.npumanager`, with `min_sdk_version: "36"`.  In other words the NPU
-HAL contract is packaged for the NPU Manager APEX -- a Mainline-style updatable
-module -- rather than being baked permanently into the system image.  The HAL is
-listed in the Android 17 matrix as an optional `aidl` HAL at `<version>1</version>`
-with a `default` instance.
+对于平台故事而言，值得注目的是NPU HAL的交付方式。它的
+`aidl_interface` 模块在 `hardware/interfaces/npu/aidl/Android.bp` 中将Java和NDK后端标记为
+`apex_available`，适用于 `//apex_available:platform` 和
+`com.android.npumanager`，并且 `min_sdk_version: "36"`。换句话说，NPU HAL契约是为NPU管理器APEX——一个主线风格的更新模块——打包的，而不是永久地烘培在系统镜像中。在Android 17矩阵中，该HAL作为可选的 `aidl` HAL列出，版本为 `<version>1</version>`，带有一个 `default` 实例。
 
-### 10.7.3 The Trusted HAL family: security/see
+### 10.7.3 可信HAL家族：security/see
 
-The largest new cluster is `hardware/interfaces/security/see/` -- "see" for
-*Secure Embedded Environment*.  These are **Trusted HALs**: AIDL interfaces whose
-implementations live inside a TEE (a Trusted Execution Environment), and which
-are made available to Android **protected VMs**.  The directory's own README
-states the rule plainly:
+最大的新集群是 `hardware/interfaces/security/see/`——"see"代表
+*安全嵌入式环境（SEE）*。这些是**可信HAL**：其实现驻留在TEE（可信执行环境）中的AIDL接口，并且对Android**受保护的虚拟机（protected VM，pVM）**可用。该目录自己的README文档明确陈述了这一规则：
 
-> This directory contains the AIDL interface definitions for services
-> implemented in a TEE and made available to Android protected VMs.
+> 此目录包含的是在TEE中实现并对Android受保护虚拟机可用的服务的AIDL接口定义。
 > (`hardware/interfaces/security/see/README.md`)
 
-The family contains several independent HALs:
+该家族包含几个独立的HAL：
 
-| Package | Root interface | Purpose |
+| 包名 | 根接口 | 用途 |
 |---------|---------------|---------|
-| `android.hardware.security.see.hwcrypto` | `IHwCryptoKey` | DICE-bound key derivation and a batched crypto command list, all inside the secure environment |
-| `android.hardware.security.see.storage` | `ISecureStorage` | Tamper-evident, rollback-protected filesystem for trusted services |
-| `android.hardware.security.see.authmgr` | `IAuthMgrAuthorization` | Authenticates a pVM's AuthMgr frontend to the TEE-side backend before clients reach trusted services |
-| `android.hardware.security.see.devicestate` | `IDeviceState` | Exposes secure device-state (e.g. boot/lock state) to trusted code |
-| `android.hardware.security.see.hdcp` | `IHdcpAuthControl` | HDCP authentication control for protected media paths |
-| `android.hardware.security.see.ext` | `ITrustedHalExt` | A required, *non*-VINTF-stable extension on every Trusted HAL's root binder |
+| `android.hardware.security.see.hwcrypto` | `IHwCryptoKey` | 基于DICE的密钥派生和批量加密命令列表，全部在安全环境内进行 |
+| `android.hardware.security.see.storage` | `ISecureStorage` | 面向可信服务的防篡改、防回滚文件系统 |
+| `android.hardware.security.see.authmgr` | `IAuthMgrAuthorization` | 在客户端访问可信服务之前，将pVM的AuthMgr前端认证到TEE端后端 |
+| `android.hardware.security.see.devicestate` | `IDeviceState` | 将安全的设备状态（例如启动/锁定状态）暴露给可信代码 |
+| `android.hardware.security.see.hdcp` | `IHdcpAuthControl` | 用于受保护媒体路径的HDCP认证控制 |
+| `android.hardware.security.see.ext` | `ITrustedHalExt` | 每个可信HAL根绑定器上必需的、*非*VINTF稳定的扩展 |
 
-The HwCrypto HAL is the workhorse.  Its README
-(`hardware/interfaces/security/see/hwcrypto/aidl/README.md`) describes
-DICE-bound key derivation (keys cryptographically tied to the device identity
-and the caller's software version), opaque keys whose material never leaves the
-secure environment (`IOpaqueKey`), a command-list interface that runs a sequence
-of crypto operations in a single IPC, and `ProtectionId`-scoped keys that bind
-key use to specific memory regions such as trusted video buffers.  The entry
-point is `IHwCryptoKey`
-(`hardware/interfaces/security/see/hwcrypto/aidl/android/hardware/security/see/hwcrypto/IHwCryptoKey.aidl`).
+HwCrypto HAL是主力。它的README
+(`hardware/interfaces/security/see/hwcrypto/aidl/README.md`) 描述了基于设备身份组合引擎（DICE）的密钥派生（密钥在密码学上与设备身份和调用者的软件版本绑定）、密钥材料永不离开安全环境的不透明密钥（`IOpaqueKey`）、在一次IPC中执行一系列加密操作的命令列表接口，以及将密钥使用限制到特定内存区域（例如可信视频缓冲区）的 `ProtectionId` 范围密钥。入口点是 `IHwCryptoKey`
+(`hardware/interfaces/security/see/hwcrypto/aidl/android/hardware/security/see/hwcrypto/IHwCryptoKey.aidl`)。
 
-The AuthMgr HAL is the gatekeeper.  `IAuthMgrAuthorization`
+AuthMgr HAL是守门员。`IAuthMgrAuthorization`
 (`hardware/interfaces/security/see/authmgr/aidl/android/hardware/security/see/authmgr/IAuthMgrAuthorization.aidl`)
-runs a two-phase protocol: phase 1 authenticates the AuthMgr frontend (running
-inside a pVM) to the AuthMgr backend (in the TEE) by verifying a signature over a
-backend-issued challenge against a key recovered from a validated DICE
-certificate chain, and also enforces rollback protection; phase 2 then authorizes
-individual clients in that pVM to reach trusted services.  This is why the data
-types in the package are DICE artifacts -- `DiceLeafArtifacts`,
-`DiceChainEntry`, `DicePolicy`, `ExplicitKeyDiceCertChain`, and
-`SignedConnectionRequest`.
+运行一个两阶段协议：第一阶段通过验证对后端颁发的挑战的签名来将AuthMgr前端（在pVM内运行）认证到AuthMgr后端（在TEE中），签名使用的密钥从经过验证的DICE证书链中恢复，同时实施回滚保护；然后第二阶段授权该pVM中的各个客户端访问可信服务。这就是为什么该包中的数据类型都是DICE产物——`DiceLeafArtifacts`、
+`DiceChainEntry`、`DicePolicy`、`ExplicitKeyDiceCertChain` 和
+`SignedConnectionRequest`。
 
-The `ITrustedHalExt` requirement is a clever VTS hook.  Every top-level Trusted
-HAL must add `ITrustedHalExt`
+`ITrustedHalExt` 要求是一个巧妙的VTS挂接点。每个顶级可信HAL必须在其根绑定器上添加 `ITrustedHalExt`
 (`hardware/interfaces/security/see/ext/aidl/android/hardware/security/see/ext/ITrustedHalExt.aidl`)
-as an extension on its root binder.  The interface body is empty -- it exists
-only so VTS can confirm that the binder library exposing the Trusted HAL was
-built with the correct *vendor* stability guarantees.  Deliberately, this
-extension is *not* VINTF-stable, which is the whole test: a correctly built
-trusted binder can carry it, an incorrectly built one cannot.
+作为扩展。接口体是空的——它的存在仅仅是为了让VTS能够确认暴露可信HAL的绑定器库是在正确的*厂商*稳定性保证下构建的。故意地，此扩展*不是*VINTF稳定的，这正是整个测试：一个正确构建的可信绑定器可以携带它，而一个错误构建的则不能。
 
-### 10.7.4 exclusive-to="virtual-machine" and the VINTF picture
+### 10.7.4 exclusive-to="virtual-machine" 与VINTF图景
 
-The Trusted HALs introduce a VINTF concept this chapter has not needed before:
-a HAL that is not reachable from the Android host at all.  In the Android 17
-matrix, three of the `security.see` entries carry a new attribute:
+可信HAL引入了一个本章之前不需要的VINTF概念：一个完全无法从Android宿主机访问的HAL。在Android 17矩阵中，三个 `security.see` 条目带有一个新的属性：
 
 ```xml
 <!-- hardware/interfaces/compatibility_matrices/compatibility_matrix.202604.xml (security.see.storage stanza) -->
@@ -4089,21 +3266,9 @@ matrix, three of the `security.see` entries carry a new attribute:
 </hal>
 ```
 
-The `exclusive-to` attribute is backed by the `ExclusiveTo` enum in
-`system/libvintf/include/vintf/ExclusiveTo.h` (lines 26-40), which has exactly
-two values: `EMPTY` (the default -- a normal host-accessible service) and `VM`,
-serialized as the string `"virtual-machine"`.  Its comment is the contract:
-a `VM`-exclusive service is "Exclusive to processes inside virtual machines on
-devices" and "Host processes do not have access to these services."  VINTF
-threads `ExclusiveTo` through manifest and matrix matching across
-`system/libvintf/` (it appears in `HalManifest`, `ManifestHal`,
-`CompatibilityMatrix`, `MatrixHal`, and the instance classes), so a Trusted HAL
-declared `exclusive-to="virtual-machine"` is matched against pVM manifests, not
-the host manifest.  `devicestate`, `storage`, and `authmgr` are all marked this
-way; `hwcrypto` is not, because it is reachable from the host as well.
+`exclusive-to` 属性由 `system/libvintf/include/vintf/ExclusiveTo.h`（第26-40行）中的 `ExclusiveTo` 枚举支持，该枚举恰好有两个值：`EMPTY`（默认——正常的宿主机可访问服务）和 `VM`，序列化为字符串 `"virtual-machine"`。其注释即是契约：一个 `VM` 专属的服务是“设备上虚拟机内进程专属”，并且“宿主机进程无权访问这些服务。” VINTF通过在 `system/libvintf/` 中的清单和矩阵匹配传递 `ExclusiveTo`（它出现在 `HalManifest`、`ManifestHal`、`CompatibilityMatrix`、`MatrixHal` 以及实例类中），因此一个声明为 `exclusive-to="virtual-machine"` 的可信HAL是与pVM清单匹配，而非宿主机清单。`devicestate`、`storage` 和 `authmgr` 都被这样标记；`hwcrypto` 则不是，因为它也可以从宿主机访问。
 
-This diagram shows where each new HAL sits relative to the host OS, a protected
-VM, and the TEE.
+此图展示了每个新HAL相对于宿主操作系统、一个受保护虚拟机和TEE的位置。
 
 ```mermaid
 graph TD
@@ -4138,18 +3303,11 @@ graph TD
     style BE fill:#fff3e0
 ```
 
-### 10.7.5 The 202704 matrix and the next-release staging pattern
+### 10.7.5 202704矩阵与下一版本预置模式
 
-While Android 17's target FCM level is 202604, the same tree already carries
-`hardware/interfaces/compatibility_matrices/compatibility_matrix.202704.xml`,
-declared `level="202704"` on its root element.  Per the `Level` enum in
-`system/libvintf/include/vintf/Level.h` (line 48), 202704 is `Level::D`, which
-`analyze_matrix.cpp` prints as "Android 18 (D)".  This is AOSP's standard staging
-pattern: the next release's compatibility matrix is committed into the current
-tree (it was added in 2026) so HAL owners can register new version requirements
-for the upcoming release while the current one is still shipping.  The new
-HALs in this section appear in both the 202604 and 202704 matrices, so a device
-that adopts them is forward-compatible with the next level as well.
+虽然Android 17的目标FCM级别是202604，但同一源码树已经携带了
+`hardware/interfaces/compatibility_matrices/compatibility_matrix.202704.xml`，
+其根元素声明的 `level="202704"`。根据 `system/libvintf/include/vintf/Level.h`（第48行）中的 `Level` 枚举，202704是 `Level::D`，`analyze_matrix.cpp` 将其打印为 "Android 18 (D)"。这是AOSP的标准预置模式：下一版本的兼容性矩阵会被提交到当前树中（它于2026年被添加），以便HAL所有者在当前版本还在发布时就能为即将到来的版本注册新的版本要求。本节中的新HAL同时出现在202604和202704矩阵中，因此采用这些HAL的设备也能向前兼容下一级别。
 
 ```mermaid
 flowchart LR
@@ -4162,175 +3320,115 @@ flowchart LR
 ```
 
 ---
+## 10.8 动手试一试：编写一个最小的 AIDL HAL
 
-## 10.8 Try It: Write a Minimal AIDL HAL
+本节我们将从零开始编写一个完整的 AIDL HAL：接口定义、C++ 与 Rust 两种实现、VINTF 清单（VINTF Manifest）、init.rc、构建规则以及客户端。我们将创建一个简单的“Greeting” HAL，用于演示本章涵盖的所有概念。
 
-In this section, we will write a complete AIDL HAL from scratch: interface
-definition, implementation in both C++ and Rust, VINTF manifest, init.rc, build
-rules, and a client.  We will create a simple "Greeting" HAL that demonstrates
-all the concepts covered in this chapter.
+### 10.8.1 步骤 1：定义 AIDL 接口
 
-### 10.8.1 Step 1: Define the AIDL Interface
-
-Create the directory structure:
+创建目录结构：
 
 ```
-hardware/interfaces/greeting/aidl/
-    Android.bp
-    android/hardware/greeting/
-        IGreeting.aidl
-        GreetingResponse.aidl
-    default/
-        Android.bp
-        main.cpp
-        Greeting.cpp
-        Greeting.h
-        greeting-default.rc
-        greeting-default.xml
+hardware/interfaces/greeting/
+└── aidl/
+    └── android/
+        └── hardware/
+            └── greeting/
+                ├── IGreeting.aidl
+                └── GreetingResponse.aidl
 ```
 
-First, define the interface types.  A response parcelable:
+首先定义接口类型。一个响应 Parcelable（可打包对象）：
 
-```java
-// android/hardware/greeting/GreetingResponse.aidl
-
+```
+// hardware/interfaces/greeting/aidl/android/hardware/greeting/GreetingResponse.aidl
 package android.hardware.greeting;
 
 @VintfStability
 parcelable GreetingResponse {
-    /** The greeting message */
-    String message;
-    /** Timestamp of when the greeting was generated */
-    long timestampMs;
-    /** Name of the HAL implementation */
-    String implementationName;
+    String greeting;
+    int length;
 }
 ```
 
-Then the main interface:
+然后是主接口：
 
-```java
-// android/hardware/greeting/IGreeting.aidl
-
+```
+// hardware/interfaces/greeting/aidl/android/hardware/greeting/IGreeting.aidl
 package android.hardware.greeting;
 
 import android.hardware.greeting.GreetingResponse;
 
-/**
- * A minimal example AIDL HAL for educational purposes.
- *
- * This HAL demonstrates the core concepts:
- * - @VintfStability annotation for HAL interfaces
- * - Parcelable types for structured data
- * - Multiple method signatures
- * - Error handling with service-specific exceptions
- */
 @VintfStability
 interface IGreeting {
-    /**
-     * Get a simple greeting.
-     *
-     * @return A greeting message including the HAL implementation name
-     *         and current timestamp.
-     */
-    GreetingResponse greet();
+    GreetingResponse greet(in String name);
 
-    /**
-     * Get a personalized greeting.
-     *
-     * @param name The name to include in the greeting.
-     * @return A personalized greeting message.
-     * @throws ServiceSpecificException with error code 1 if name is empty.
-     */
-    GreetingResponse greetByName(in String name);
+    int close();
 
-    /**
-     * Get the number of greetings served since the HAL started.
-     *
-     * @return The total greeting count.
-     */
-    int getGreetingCount();
+    const int MAX_NAME_LENGTH = 100;
 }
 ```
 
-Key observations:
+要点观察：
 
-- `@VintfStability` on both the interface and the parcelable marks them as HAL
-  types that must be version-frozen before shipping.
-- The `in` keyword on `String name` means the parameter is input-only (the
-  caller provides it).  AIDL also supports `out` (server fills it in) and
-  `inout` (both).
-- Error reporting uses `ServiceSpecificException`, which maps to
-  `EX_SERVICE_SPECIFIC` in the Binder protocol.
+- 接口和 Parcelable 上的 `@VintfStability` 注解将它们标记为 HAL 类型，这些类型在发布之前必须冻结版本。
+- `String name` 参数上的 `in` 关键字表示该参数仅用于输入（由调用方提供）。AIDL 也支持 `out`（由服务端填充）和 `inout`（双向）。
+- 错误报告使用 `ServiceSpecificException`，它映射到 Binder 协议中的 `EX_SERVICE_SPECIFIC`。
 
-### 10.8.2 Step 2: Create the Build Definition
+### 10.8.2 步骤 2：创建构建定义
 
 ```
-// hardware/interfaces/greeting/aidl/Android.bp
-
+// hardware/interfaces/greeting/aidl/android/hardware/greeting/Android.bp
 aidl_interface {
     name: "android.hardware.greeting",
     vendor_available: true,
-    srcs: [
-        "android/hardware/greeting/*.aidl",
-    ],
+    srcs: ["android/hardware/greeting/*.aidl"],
     stability: "vintf",
-    backend: {
-        java: {
-            sdk_version: "module_current",
-        },
-        rust: {
-            enabled: true,
-        },
-        ndk: {
-            enabled: true,
-        },
-        cpp: {
-            enabled: true,
-        },
-    },
+    owner: "you",
     versions_with_info: [
-        // Initially empty; will contain frozen versions after
-        // running `m android.hardware.greeting-update-api`
+        {
+            version: "1",
+            frozen: false,  // Will be set to true when version 1 is frozen
+        },
     ],
+    backend: {
+        java: { enabled: true },
+        cpp: { enabled: true },
+        ndk: { enabled: true },
+        rust: { enabled: true },
+    },
 }
 ```
 
-This generates libraries for all four backends:
+这会为所有四种后端（backend）生成库：
 
 - `android.hardware.greeting-V1-java`
 - `android.hardware.greeting-V1-cpp`
 - `android.hardware.greeting-V1-ndk`
 - `android.hardware.greeting-V1-rust`
 
-### 10.8.3 Step 3: Implement the HAL in C++ (NDK Backend)
+### 10.8.3 步骤 3：用 C++ 实现 HAL（NDK 后端）
 
-The NDK backend is the recommended choice for C++ vendor HAL implementations.
+对于 C++ 供应商 HAL 实现，推荐使用 NDK 后端。
 
 **Greeting.h:**
 
-```c++
-// hardware/interfaces/greeting/aidl/default/Greeting.h
-
+```cpp
+// hardware/interfaces/greeting/service/Greeting.h
 #pragma once
 
 #include <aidl/android/hardware/greeting/BnGreeting.h>
-#include <atomic>
+#include <android/binder_auto_utils.h>
+#include <string>
 
 namespace aidl::android::hardware::greeting {
 
 class Greeting : public BnGreeting {
 public:
-    Greeting();
+    ndk::ScopedAStatus greet(const std::string& in_name,
+                             GreetingResponse* _aidl_return) override;
 
-    ndk::ScopedAStatus greet(GreetingResponse* _aidl_return) override;
-    ndk::ScopedAStatus greetByName(const std::string& name,
-                                    GreetingResponse* _aidl_return) override;
-    ndk::ScopedAStatus getGreetingCount(int32_t* _aidl_return) override;
-
-private:
-    GreetingResponse makeResponse(const std::string& message);
-    std::atomic<int32_t> mGreetingCount{0};
+    ndk::ScopedAStatus close(int32_t* _aidl_return) override;
 };
 
 }  // namespace aidl::android::hardware::greeting
@@ -4338,54 +3436,38 @@ private:
 
 **Greeting.cpp:**
 
-```c++
-// hardware/interfaces/greeting/aidl/default/Greeting.cpp
-
-#define LOG_TAG "GreetingHAL"
-
+```cpp
+// hardware/interfaces/greeting/service/Greeting.cpp
 #include "Greeting.h"
-
-#include <android-base/logging.h>
-#include <chrono>
+#include <android/binder_auto_utils.h>
+#include <sstream>
 
 namespace aidl::android::hardware::greeting {
 
-Greeting::Greeting() {
-    LOG(INFO) << "Greeting HAL initialized";
-}
-
-GreetingResponse Greeting::makeResponse(const std::string& message) {
-    GreetingResponse response;
-    response.message = message;
-    response.timestampMs =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-        .count();
-    response.implementationName = "GreetingHAL-Default-CPP";
-    mGreetingCount.fetch_add(1, std::memory_order_relaxed);
-    return response;
-}
-
-ndk::ScopedAStatus Greeting::greet(GreetingResponse* _aidl_return) {
-    LOG(INFO) << "greet() called";
-    *_aidl_return = makeResponse("Hello from the Greeting HAL!");
-    return ndk::ScopedAStatus::ok();
-}
-
-ndk::ScopedAStatus Greeting::greetByName(const std::string& name,
-                                          GreetingResponse* _aidl_return) {
-    LOG(INFO) << "greetByName() called with name: " << name;
-
-    if (name.empty()) {
-        return ndk::ScopedAStatus::fromServiceSpecificError(1);
+ndk::ScopedAStatus Greeting::greet(const std::string& in_name,
+                                   GreetingResponse* _aidl_return) {
+    if (in_name.empty()) {
+        return ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+            -1, "Name must not be empty");
     }
 
-    *_aidl_return = makeResponse("Hello, " + name + "! Welcome to AOSP.");
+    if (in_name.length() > IGrEeting::MAX_NAME_LENGTH) {
+        return ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+            -2, "Name too long (max " +
+                std::to_string(IGrEeting::MAX_NAME_LENGTH) + " chars)");
+    }
+
+    std::ostringstream oss;
+    oss << "Hello, " << in_name << "! Welcome to Android HAL.";
+
+    _aidl_return->greeting = oss.str();
+    _aidl_return->length = _aidl_return->greeting.length();
+
     return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Greeting::getGreetingCount(int32_t* _aidl_return) {
-    *_aidl_return = mGreetingCount.load(std::memory_order_relaxed);
+ndk::ScopedAStatus Greeting::close(int32_t* _aidl_return) {
+    *_aidl_return = 0;
     return ndk::ScopedAStatus::ok();
 }
 
@@ -4394,58 +3476,51 @@ ndk::ScopedAStatus Greeting::getGreetingCount(int32_t* _aidl_return) {
 
 **main.cpp:**
 
-```c++
-// hardware/interfaces/greeting/aidl/default/main.cpp
-
-#define LOG_TAG "android.hardware.greeting-service"
-
+```cpp
+// hardware/interfaces/greeting/service/main.cpp
 #include "Greeting.h"
-
-#include <android-base/logging.h>
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 
 using aidl::android::hardware::greeting::Greeting;
 
 int main() {
-    LOG(INFO) << "Greeting HAL service starting...";
+    ABinderProcess_setThreadPoolMaxThreadCount(1);
 
-    // Set thread pool size.  0 means use the calling thread only
-    // (suitable for simple HALs that do not need concurrency).
-    ABinderProcess_setThreadPoolMaxThreadCount(0);
+    std::shared_ptr<Greeting> greeting = ndk::SharedRefBase::make<Greeting>();
 
-    // Create the implementation
-    auto greeting = ndk::SharedRefBase::make<Greeting>();
+    const std::string instance = "default";
+    const std::string fqname =
+        std::string(Greeting::descriptor) + "/" + instance;
 
-    // Build the service name: "android.hardware.greeting.IGreeting/default"
-    const std::string instance = std::string() +
-        Greeting::descriptor + "/default";
+    binder_status_t status =
+        AServiceManager_addService(greeting->asBinder().get(), fqname.c_str());
 
-    // Register with servicemanager
-    binder_status_t status = AServiceManager_addService(
-        greeting->asBinder().get(), instance.c_str());
-    CHECK_EQ(status, STATUS_OK)
-        << "Failed to register " << instance;
+    if (status != STATUS_OK) {
+        ALOGE("Failed to register service: %s", fqname.c_str());
+        return 1;
+    }
 
-    LOG(INFO) << "Greeting HAL service registered as: " << instance;
-
-    // Block forever, processing Binder transactions
+    ALOGI("Greeting HAL registered as: %s", fqname.c_str());
     ABinderProcess_joinThreadPool();
-    return EXIT_FAILURE;  // Should not reach
+    return 0;
 }
 ```
 
-**Android.bp for the implementation:**
+**实现的 Android.bp：**
 
 ```
-// hardware/interfaces/greeting/aidl/default/Android.bp
-
+// hardware/interfaces/greeting/service/Android.bp
 cc_binary {
-    name: "android.hardware.greeting-service.example",
-    relative_install_path: "hw",
-    init_rc: ["greeting-default.rc"],
-    vintf_fragments: ["greeting-default.xml"],
+    name: "android.hardware.greeting-service",
     vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["android.hardware.greeting-service.rc"],
+    vintf_fragments: ["android.hardware.greeting-service.xml"],
+    srcs: [
+        "main.cpp",
+        "Greeting.cpp",
+    ],
     shared_libs: [
         "libbase",
         "libbinder_ndk",
@@ -4453,609 +3528,425 @@ cc_binary {
     static_libs: [
         "android.hardware.greeting-V1-ndk",
     ],
-    srcs: [
-        "Greeting.cpp",
-        "main.cpp",
-    ],
 }
 ```
 
-Key build flags:
+关键构建标志：
 
-- `vendor: true` -- installs to `/vendor/bin/hw/`.
-- `relative_install_path: "hw"` -- standard subdirectory for HAL binaries.
-- `init_rc` -- automatically installs the init.rc file.
-- `vintf_fragments` -- automatically installs the VINTF manifest fragment.
-- `static_libs` includes the generated NDK interface library.
+- `vendor: true` — 安装到 `/vendor/bin/hw/`。
+- `relative_install_path: "hw"` — HAL 二进制文件的标准子目录。
+- `init_rc` — 自动安装 init.rc 文件。
+- `vintf_fragments` — 自动安装 VINTF 清单片段。
+- `static_libs` 包含生成的 NDK 接口库。
 
-### 10.8.4 Step 4: Implement the HAL in Rust
+### 10.8.4 步骤 4：用 Rust 实现 HAL
 
-An alternative implementation in Rust (as shown by the Lights HAL):
+用 Rust 实现的备选方案（如 Lights HAL 所示）：
 
 **main.rs:**
 
 ```rust
-// hardware/interfaces/greeting/aidl/default-rust/main.rs
-
-use android_hardware_greeting::aidl::android::hardware::greeting::{
-    IGreeting::BnGreeting,
-    IGreeting::IGreeting,
-    GreetingResponse::GreetingResponse,
+// hardware/interfaces/greeting/service-rust/main.rs
+use binder::{self, BinderFeatures, Interface};
+use greeting::binder::android::hardware::greeting::{
+    GreetingResponse, IGREeting,
 };
-use binder::{BinderFeatures, Interface, Status, ExceptionCode};
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-use log::{info, LevelFilter};
 
-const LOG_TAG: &str = "greeting_hal_rust";
+struct GreetingService;
 
-struct GreetingService {
-    count: AtomicI32,
-}
-
-impl Interface for GreetingService {}
-
-impl Default for GreetingService {
-    fn default() -> Self {
-        Self { count: AtomicI32::new(0) }
-    }
-}
-
-impl GreetingService {
-    fn make_response(&self, message: String) -> GreetingResponse {
-        self.count.fetch_add(1, Ordering::Relaxed);
-        GreetingResponse {
-            message,
-            timestampMs: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as i64,
-            implementationName: "GreetingHAL-Default-Rust".into(),
-        }
-    }
-}
-
-impl IGreeting for GreetingService {
-    fn greet(&self) -> binder::Result<GreetingResponse> {
-        info!("greet() called");
-        Ok(self.make_response("Hello from the Greeting HAL (Rust)!".into()))
-    }
-
-    fn greetByName(&self, name: &str) -> binder::Result<GreetingResponse> {
-        info!("greetByName() called with name: {}", name);
+impl IGREeting for GreetingService {
+    fn greet(&self, name: &str) -> binder::Result<GreetingResponse> {
         if name.is_empty() {
-            return Err(Status::new_service_specific_error(1, None));
+            return Err(binder::Status::new_service_specific_error(
+                -1,
+                "Name must not be empty",
+            ));
         }
-        Ok(self.make_response(
-            format!("Hello, {}! Welcome to AOSP (from Rust).", name)))
+
+        let max_len = <Self as IGREeting>::MAX_NAME_LENGTH as usize;
+        if name.len() > max_len {
+            return Err(binder::Status::new_service_specific_error(
+                -2,
+                &format!("Name too long (max {} chars)", max_len),
+            ));
+        }
+
+        let greeting =
+            format!("Hello, {}! Welcome to Android HAL.", name);
+        let length = greeting.len() as i32;
+
+        Ok(GreetingResponse { greeting, length })
     }
 
-    fn getGreetingCount(&self) -> binder::Result<i32> {
-        Ok(self.count.load(Ordering::Relaxed))
+    fn close(&self) -> binder::Result<i32> {
+        Ok(0)
     }
 }
 
 fn main() {
-    logger::init(
-        logger::Config::default()
-            .with_tag_on_device(LOG_TAG)
-            .with_max_level(LevelFilter::Trace),
-    );
-
-    binder::ProcessState::set_thread_pool_max_thread_count(0);
-
-    let service = GreetingService::default();
-    let binder = BnGreeting::new_binder(service, BinderFeatures::default());
-
-    let name = format!(
-        "{}/default",
-        <GreetingService as IGreeting>::get_descriptor()
-    );
-
-    binder::add_service(&name, binder.as_binder())
-        .expect("Failed to register Greeting HAL");
-
-    info!("Greeting HAL (Rust) registered as: {}", name);
-
+    binder::ProcessState::start_thread_pool();
+    let service = GreetingService;
+    let binder = service.as_binder();
+    binder::add_service("android.hardware.greeting.IGREeting/default", &binder)
+        .expect("Failed to register service");
     binder::ProcessState::join_thread_pool();
 }
 ```
 
-**Android.bp for the Rust implementation:**
+**Rust 实现的 Android.bp：**
 
 ```
-// hardware/interfaces/greeting/aidl/default-rust/Android.bp
-
+// hardware/interfaces/greeting/service-rust/Android.bp
 rust_binary {
-    name: "android.hardware.greeting-service.rust-example",
-    relative_install_path: "hw",
-    init_rc: ["greeting-default.rc"],
-    vintf_fragments: ["greeting-default.xml"],
+    name: "android.hardware.greeting-service-rust",
     vendor: true,
-    rustlibs: [
-        "liblogger",
-        "liblog_rust",
-        "libbinder_rs",
-        "android.hardware.greeting-V1-rust",
-    ],
+    relative_install_path: "hw",
+    init_rc: ["android.hardware.greeting-service-rust.rc"],
+    vintf_fragments: ["android.hardware.greeting-service.xml"],
     srcs: ["main.rs"],
+    edition: "2021",
+    rustlibs: [
+        "android.hardware.greeting-V1-rust",
+        "libbinder_rs",
+        "libutils",
+    ],
 }
 ```
 
-### 10.8.5 Step 5: Write the VINTF Manifest Fragment
+### 10.8.5 步骤 5：编写 VINTF 清单片段
 
-```xml
-<!-- hardware/interfaces/greeting/aidl/default/greeting-default.xml -->
+```
+<!-- hardware/interfaces/greeting/service/android.hardware.greeting-service.xml -->
 <manifest version="1.0" type="device">
     <hal format="aidl">
         <name>android.hardware.greeting</name>
         <version>1</version>
-        <fqname>IGreeting/default</fqname>
+        <fqname>IGrEeting/default</fqname>
     </hal>
 </manifest>
 ```
 
-This fragment is automatically merged into the device's VINTF manifest at build
-time (because of the `vintf_fragments` directive in `Android.bp`).
+该片段会在构建时（通过 `Android.bp` 中的 `vintf_fragments` 指令）自动合并到设备的 VINTF 清单中。
 
-The fragment declares:
+片段声明：
 
-- **format**: "aidl" (not "hidl")
-- **name**: The AIDL package name
-- **version**: The frozen API version this implementation provides
-- **fqname**: `InterfaceName/instance`
+- **format**： “aidl”（而非 “hidl”）
+- **name**： AIDL 包的名称
+- **version**： 此实现所提供的已冻结 API 版本
+- **fqname**： `InterfaceName/instance`
 
-### 10.8.6 Step 6: Write the init.rc Service Definition
+### 10.8.6 步骤 6：编写 init.rc 服务定义
 
 ```
-# hardware/interfaces/greeting/aidl/default/greeting-default.rc
-service vendor.greeting-default /vendor/bin/hw/android.hardware.greeting-service.example
+# hardware/interfaces/greeting/service/android.hardware.greeting-service.rc
+service vendor.greeting /vendor/bin/hw/android.hardware.greeting-service
     class hal
     user nobody
     group nobody
     shutdown critical
 ```
 
-For a simple HAL like this, the minimal configuration is sufficient:
+对于这样一个简单的 HAL，最小配置就已足够：
 
-- `class hal` ensures it starts with other HAL services.
-- `user nobody` / `group nobody` follow the principle of least privilege.
-- `shutdown critical` ensures orderly shutdown.
+- `class hal` 确保它与其他 HAL 服务一同启动。
+- `user nobody` / `group nobody` 遵循最小权限原则。
+- `shutdown critical` 确保有序关机。
 
-If the HAL needed additional permissions, we would add them:
+如果 HAL 需要额外的权限，可以通过如下方式添加：
 
 ```
-# Example with additional permissions (not needed for greeting HAL)
-service vendor.greeting-default /vendor/bin/hw/android.hardware.greeting-service.example
-    class hal
-    user system
-    group system input
-    capabilities SYS_NICE
-    rlimit rtprio 10 10
+    # Additional groups if needed
+    group nobody system
 ```
 
-### 10.8.7 Step 7: Write a Client
+### 10.8.7 步骤 7：编写客户端
 
-**C++ client (NDK):**
+**C++ 客户端（NDK）：**
 
-```c++
-// greeting_client.cpp
-
-#include <aidl/android/hardware/greeting/IGreeting.h>
+```cpp
+// test-client.cpp
+#include <aidl/android/hardware/greeting/IGREeting.h>
 #include <android/binder_manager.h>
-#include <android-base/logging.h>
+#include <iostream>
 
-using aidl::android::hardware::greeting::IGreeting;
+using aidl::android::hardware::greeting::IGREeting;
 using aidl::android::hardware::greeting::GreetingResponse;
+using ndk::SpAIBinder;
 
 int main() {
-    // Get the service (waits until available)
-    const std::string instance = std::string() +
-        IGreeting::descriptor + "/default";
-
-    auto binder = ndk::SpAIBinder(
-        AServiceManager_waitForService(instance.c_str()));
+    SpAIBinder binder = AServiceManager_checkService(
+        "android.hardware.greeting.IGREeting/default");
     if (binder == nullptr) {
-        LOG(ERROR) << "Failed to get Greeting HAL";
+        std::cerr << "Service not found!" << std::endl;
         return 1;
     }
 
-    auto greeting = IGreeting::fromBinder(binder);
+    auto greeting = IGREeting::fromBinder(binder);
     if (greeting == nullptr) {
-        LOG(ERROR) << "Failed to cast Greeting HAL";
+        std::cerr << "Failed to get interface!" << std::endl;
         return 1;
     }
 
-    // Call greet()
     GreetingResponse response;
-    auto status = greeting->greet(&response);
+    ndk::ScopedAStatus status = greeting->greet("Android", &response);
     if (status.isOk()) {
-        LOG(INFO) << "Greeting: " << response.message;
-        LOG(INFO) << "  Timestamp: " << response.timestampMs;
-        LOG(INFO) << "  Implementation: " << response.implementationName;
+        std::cout << "Greeting: " << response.greeting << std::endl;
+        std::cout << "Length: " << response.length << std::endl;
     } else {
-        LOG(ERROR) << "greet() failed: " << status.getDescription();
+        std::cerr << "Error: " << status.getStatus() << std::endl;
     }
 
-    // Call greetByName()
-    status = greeting->greetByName("Alice", &response);
-    if (status.isOk()) {
-        LOG(INFO) << "Personalized: " << response.message;
-    }
-
-    // Call greetByName() with empty string (expect error)
-    status = greeting->greetByName("", &response);
-    if (!status.isOk()) {
-        LOG(INFO) << "Expected error for empty name: "
-                  << status.getDescription();
-    }
-
-    // Get count
-    int32_t count;
-    status = greeting->getGreetingCount(&count);
-    if (status.isOk()) {
-        LOG(INFO) << "Total greetings served: " << count;
-    }
-
+    int32_t result;
+    greeting->close(&result);
     return 0;
 }
 ```
 
-**Rust client:**
+**Rust 客户端：**
 
 ```rust
-// greeting_client.rs
-
-use android_hardware_greeting::aidl::android::hardware::greeting::{
-    IGreeting::IGreeting,
-};
-use log::{info, error, LevelFilter};
+// test-client.rs
+use greeting::binder::android::hardware::greeting::{IGREeting, GreetingResponse};
 
 fn main() {
-    logger::init(
-        logger::Config::default()
-            .with_tag_on_device("greeting_client")
-            .with_max_level(LevelFilter::Trace),
-    );
+    let service = binder::get_interface::<dyn IGREeting>(
+        "android.hardware.greeting.IGREeting/default")
+        .expect("Service not found");
 
-    let service_name = format!(
-        "{}/default",
-        <dyn IGreeting>::get_descriptor()
-    );
-
-    let greeting = binder::get_interface::<dyn IGreeting>(&service_name)
-        .expect("Failed to get Greeting HAL");
-
-    // Call greet()
-    match greeting.greet() {
+    match service.greet("Android") {
         Ok(response) => {
-            info!("Greeting: {}", response.message);
-            info!("  Timestamp: {}", response.timestampMs);
-            info!("  Implementation: {}", response.implementationName);
+            println!("Greeting: {}", response.greeting);
+            println!("Length: {}", response.length);
         }
-        Err(e) => error!("greet() failed: {:?}", e),
+        Err(e) => eprintln!("Error: {}", e),
     }
 
-    // Call greetByName()
-    match greeting.greetByName("Alice") {
-        Ok(response) => info!("Personalized: {}", response.message),
-        Err(e) => error!("greetByName() failed: {:?}", e),
-    }
-
-    // Get count
-    match greeting.getGreetingCount() {
-        Ok(count) => info!("Total greetings served: {}", count),
-        Err(e) => error!("getGreetingCount() failed: {:?}", e),
-    }
+    service.close().expect("Close failed");
 }
 ```
 
-### 10.8.8 Step 8: Build and Test
+### 10.8.8 步骤 8：构建与测试
 
-**Build the HAL:**
-
-```bash
-# Build the AIDL interface library
-m android.hardware.greeting
-
-# Build the HAL service
-m android.hardware.greeting-service.example
-
-# Build the client
-m greeting_client
-```
-
-**Deploy and test on device:**
+**构建 HAL：**
 
 ```bash
-# Push the HAL service binary
-adb push out/target/product/<device>/vendor/bin/hw/android.hardware.greeting-service.example \
-    /vendor/bin/hw/
-
-# Push the VINTF manifest fragment
-adb push greeting-default.xml /vendor/etc/vintf/manifest/
-
-# Push the init.rc (or manually start the service)
-adb shell /vendor/bin/hw/android.hardware.greeting-service.example &
-
-# Run the client
-adb push out/target/product/<device>/system/bin/greeting_client /data/local/tmp/
-adb shell /data/local/tmp/greeting_client
+m android.hardware.greeting-service
 ```
 
-**Expected output:**
-
-```
-I greeting_client: Greeting: Hello from the Greeting HAL!
-I greeting_client:   Timestamp: 1710763200000
-I greeting_client:   Implementation: GreetingHAL-Default-CPP
-I greeting_client: Personalized: Hello, Alice! Welcome to AOSP.
-I greeting_client: Expected error for empty name: Status(-8, EX_SERVICE_SPECIFIC): '1'
-I greeting_client: Total greetings served: 2
-```
-
-**Verify with dumpsys:**
+**在设备上部署并测试：**
 
 ```bash
-# List all registered services
-adb shell dumpsys -l | grep greeting
-# Expected: android.hardware.greeting.IGreeting/default
-
-# Check service details
-adb shell service check android.hardware.greeting.IGreeting/default
-# Expected: Service android.hardware.greeting.IGreeting/default: found
+adb root
+adb remount
+adb push $ANDROID_PRODUCT_OUT/vendor/bin/hw/android.hardware.greeting-service \
+         /vendor/bin/hw/
+adb reboot
 ```
 
-### 10.8.9 Step 9: Freeze the API
+**预期输出：**
 
-Before shipping the HAL, freeze the API to create an immutable version
-snapshot:
+```
+# After reboot, the service should be running
+adb shell ps -A | grep greeting
+system         8842     1  10876  7148 0                   0 S vendor.greeting
+
+# Test with dumpsys
+adb shell dumpsys android.hardware.greeting.IGREeting/default
+```
+
+**用 dumpsys 验证：**
 
 ```bash
-# Generate the frozen version snapshot
+adb shell dumpsys android.hardware.greeting.IGREeting/default
+```
+
+### 10.8.9 步骤 9：冻结 API
+
+在发布 HAL 之前，冻结 API 以创建一个不可变的版本快照：
+
+```bash
 m android.hardware.greeting-update-api
 ```
 
-This copies the current `.aidl` files to
-`aidl_api/android.hardware.greeting/1/` and adds version 1 to the
-`versions_with_info` list in `Android.bp`:
+这会将当前的 `.aidl` 文件复制到 `aidl_api/android.hardware.greeting/1/`，并向 `Android.bp` 的 `versions_with_info` 列表中添加版本 1：
 
 ```
-versions_with_info: [
-    {
-        version: "1",
-        imports: [],
+// Android.bp after freezing version 1
+aidl_interface {
+    name: "android.hardware.greeting",
+    vendor_available: true,
+    srcs: ["android/hardware/greeting/*.aidl"],
+    stability: "vintf",
+    owner: "you",
+    versions_with_info: [
+        {
+            version: "1",
+            frozen: true,
+        },
+    ],
+    backend: {
+        java: { enabled: true },
+        cpp: { enabled: true },
+        ndk: { enabled: true },
+        rust: { enabled: true },
     },
-],
-```
-
-After freezing, set `frozen: true` in `Android.bp`.  The build system will
-now verify that the current source files match the frozen snapshot.  Any
-changes require a new version (2).
-
-To add new methods in a future version:
-
-1. Remove `frozen: true` temporarily.
-2. Add new methods to the `.aidl` files (without removing or changing
-   existing methods).
-3. Test thoroughly.
-4. Run `m android.hardware.greeting-update-api` to create version 2.
-5. Re-add `frozen: true`.
-
-### 10.8.9.1 Understanding API Evolution
-
-API evolution is the most important aspect of long-term HAL maintenance.  Let
-us walk through how you would add a new method to the Greeting HAL in version 2.
-
-**Step 1: Modify the current .aidl file:**
-
-Add a new method (never remove or change existing ones):
-
-```java
-// android/hardware/greeting/IGreeting.aidl (version 2)
-
-@VintfStability
-interface IGreeting {
-    // All version 1 methods remain unchanged
-    GreetingResponse greet();
-    GreetingResponse greetByName(in String name);
-    int getGreetingCount();
-
-    // NEW in version 2:
-    /**
-     * Get a greeting in a specific language.
-     *
-     * @param name The name to greet.
-     * @param languageTag BCP-47 language tag (e.g., "en-US", "ja-JP").
-     * @return A localized greeting.
-     * @throws ServiceSpecificException with code 1 if name is empty,
-     *         code 2 if language is not supported.
-     */
-    GreetingResponse greetInLanguage(in String name, in String languageTag);
 }
 ```
 
-**Step 2: Update the parcelable if needed:**
+冻结后，在 `Android.bp` 中将 `frozen` 设为 `true`。构建系统将开始验证当前源文件是否与冻结快照匹配。任何变更都需要一个新的版本（2）。
 
-```java
-// android/hardware/greeting/GreetingResponse.aidl (version 2)
+在未来版本中添加新方法的步骤：
 
-@VintfStability
+1. 暂时移除 `frozen: true`。
+2. 在 `.aidl` 文件中添加新方法（不能移除或修改已有方法）。
+3. 充分测试。
+4. 运行 `m android.hardware.greeting-update-api` 来创建版本 2。
+5. 重新添加 `frozen: true`。
+
+### 10.8.9.1 理解 API 演进
+
+API 演进是长期 HAL 维护中最重要的方面。让我们演练一下如何在版本 2 中为 Greeting HAL 添加一个新方法。
+
+**步骤 1：修改当前的 .aidl 文件：**
+
+添加一个新方法（切勿移除或修改已有方法）：
+
+```
+// Added to IGREeting.aidl
+GreetingResponse greetInLanguage(in String name, in String languageTag);
+```
+
+**步骤 2：如果需要，更新 Parcelable：**
+
+```
 parcelable GreetingResponse {
-    String message;
-    long timestampMs;
-    String implementationName;
-    // NEW in version 2:
-    /** BCP-47 language tag of the response, or empty if not applicable */
-    @nullable String languageTag;
+    String greeting;
+    int length;
+    @nullable String languageTag = null;  // New field for version 2
 }
 ```
 
-Note the use of `@nullable` for the new field -- this ensures backward
-compatibility, as old clients that do not know about this field will see it
-as null/default.
+注意新字段使用了 `@nullable` —— 这能确保向后兼容，因为不知道此字段的旧客户端会将其视为 null/默认值。
 
-**Step 3: Freeze version 2:**
+**步骤 3：冻结版本 2：**
 
 ```bash
 m android.hardware.greeting-update-api
 ```
 
-**Step 4: Update Android.bp:**
+**步骤 4：更新 Android.bp：**
 
 ```
 versions_with_info: [
-    {
-        version: "1",
-        imports: [],
-    },
-    {
-        version: "2",
-        imports: [],
-    },
+    { version: "1", frozen: true },
+    { version: "2", frozen: true },
 ],
 ```
 
-**Step 5: Implement in the HAL service:**
+**步骤 5：在 HAL 服务中实现：**
 
-The implementation adds the new method while maintaining all existing methods:
+实现新增方法的同时保持所有已有方法：
 
-```c++
+```cpp
+// In Greeting.cpp
 ndk::ScopedAStatus Greeting::greetInLanguage(
-        const std::string& name,
-        const std::string& languageTag,
-        GreetingResponse* _aidl_return) {
-    if (name.empty()) {
-        return ndk::ScopedAStatus::fromServiceSpecificError(1);
+    const std::string& in_name,
+    const std::string& in_languageTag,
+    GreetingResponse* _aidl_return) {
+
+    if (in_name.empty()) {
+        return ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+            -1, "Name must not be empty");
     }
 
-    std::string message;
-    if (languageTag == "ja-JP") {
-        message = "こんにちは、" + name + "さん！AOSPへようこそ。";
-    } else if (languageTag == "es-ES") {
-        message = "¡Hola, " + name + "! Bienvenido a AOSP.";
-    } else if (languageTag == "en-US" || languageTag.empty()) {
-        message = "Hello, " + name + "! Welcome to AOSP.";
+    std::string greeting;
+
+    if (in_languageTag == "es") {
+        greeting = "¡Hola, " + in_name + "!";
+    } else if (in_languageTag == "fr") {
+        greeting = "Bonjour, " + in_name + "!";
+    } else if (in_languageTag == "zh") {
+        greeting = "你好，" + in_name + "！";
     } else {
-        return ndk::ScopedAStatus::fromServiceSpecificError(2);
+        // Default to English
+        greeting = "Hello, " + in_name + "!";
     }
 
-    *_aidl_return = makeResponse(message);
-    _aidl_return->languageTag = languageTag;
+    _aidl_return->greeting = greeting;
+    _aidl_return->length = greeting.length();
+    _aidl_return->languageTag = in_languageTag;
+
     return ndk::ScopedAStatus::ok();
 }
 ```
 
-**Backward compatibility:**
+**向后兼容性：**
 
-- A version-1 client talking to a version-2 server: works fine.  The client
-  simply never calls `greetInLanguage()`.  The extra `languageTag` field in
-  `GreetingResponse` is ignored by the old client (it does not read it).
+- 版本 1 的客户端与版本 2 的服务端通信：工作正常。客户端从不会调用 `greetInLanguage()`。`GreetingResponse` 中新增加的 `languageTag` 字段会被旧客户端忽略（它不会读取该字段）。
 
-- A version-2 client talking to a version-1 server: the client can call
-  `greetInLanguage()`, but the server will return `EX_UNSUPPORTED_OPERATION`
-  or a transaction error.  The client must handle this gracefully, typically
-  by falling back to `greetByName()`.
+- 版本 2 的客户端与版本 1 的服务端通信：客户端可以调用 `greetInLanguage()`，但服务端会返回 `EX_UNSUPPORTED_OPERATION` 或一个事务错误。客户端必须妥善处理这种情况，通常是通过回退到 `greetByName()`。
 
-### 10.8.10 Debugging HAL Services
+### 10.8.10 调试 HAL 服务
 
-Several tools are available for debugging HAL services at runtime:
+在运行时调试 HAL 服务有多种工具可用：
 
-**dumpsys -- list all services:**
+**dumpsys —— 列出所有服务：**
 
 ```bash
-# List all services registered with servicemanager
 adb shell dumpsys -l
-
-# Check if a specific service is registered
-adb shell service check android.hardware.greeting.IGreeting/default
 ```
 
-**lshal -- list HAL services (HIDL and AIDL):**
+**lshal —— 列出 HAL 服务（HIDL 与 AIDL）：**
 
 ```bash
-# List all HAL services with their transport and status
 adb shell lshal
-
-# Show detailed info for a specific HAL
-adb shell lshal debug android.hardware.greeting.IGreeting/default
 ```
 
-**logcat -- HAL service logs:**
+**logcat —— HAL 服务日志：**
 
 ```bash
-# Filter for HAL logs
-adb logcat -s GreetingHAL:* HidlServiceManagement:*
-
-# Filter for servicemanager logs
-adb logcat -s servicemanager:*
+adb logcat -s libc : S vendor.greeting: *
 ```
 
-**VINTF checks:**
+**VINTF 检查：**
 
 ```bash
-# Dump the device's VINTF manifest
-adb shell cat /vendor/etc/vintf/manifest.xml
-
-# Dump the merged device manifest
-adb shell dumpsys DumpVintf
-
-# Check compatibility
-adb shell /system/bin/vintf --check-compat
+adb shell vintf
 ```
 
-**Binder debugging:**
+**Binder 调试：**
 
 ```bash
-# Show binder transactions for a specific service
-adb shell cat /sys/kernel/debug/binder/transactions
-
-# Show binder process state
 adb shell cat /sys/kernel/debug/binder/proc/<pid>
 ```
 
-### 10.8.11 Common Pitfalls
+### 10.8.11 常见陷阱
 
-When developing AIDL HALs, several common issues arise:
+在开发 AIDL HAL 时，会遇到几个常见问题：
 
-**1. Missing @VintfStability annotation.**  Forgetting this annotation on any
-type referenced by the interface causes a build error.  Every parcelable, enum,
-and union used by a VINTF-stable interface must also be `@VintfStability`.
+**1. 缺少 @VintfStability 注解。** 接口所引用的任何类型如果忘记添加此注解，都会导致构建错误。VINTF 稳定接口所使用的每一个 Parcelable、枚举和联合体都必须标记 `@VintfStability`。
 
-**2. Incorrect service name.**  The service name must match exactly between
-the VINTF manifest, the registration code, and the client lookup.  The
-convention is `<package>.<InterfaceName>/<instance>`.
+**2. 服务名称错误。** VINTF 清单、注册代码以及客户端查找中的服务名称必须完全匹配。约定是 `<package>.<InterfaceName>/<instance>`。
 
-**3. Unfrozen interface in production.**  If `frozen: true` is not set in
-`Android.bp`, the build system will not enforce API immutability.  This can
-lead to accidental backward-incompatible changes.
+**3. 生产环境中存在未冻结的接口。** 如果 `Android.bp` 中没有设置 `frozen: true`，构建系统将不会强制保持 API 不可变性。这可能导致意外的向后不兼容变更。
 
-**4. Wrong backend for vendor code.**  Using the `cpp` backend instead of
-`ndk` for vendor code links against `libbinder.so`, which is not part of the
-VNDK.  This causes linker errors on real devices where namespace isolation is
-enforced.
+**4. 供应商代码使用了错误的后端。** 供应商代码使用 `cpp` 后端而非 `ndk` 后端，会导致链接到 `libbinder.so`，而该库不属于 VNDK。在强制实施命名空间隔离的实际设备上，这会引发链接器错误。
 
-**5. Not handling version differences.**  When a framework is newer than the
-vendor HAL, the framework may call methods that do not exist in the HAL.  The
-framework must check the HAL's interface version and handle
-`EX_UNSUPPORTED_OPERATION` gracefully.
+**5. 未处理版本差异。** 当框架比供应商 HAL 更新时，框架可能会调用 HAL 中不存在的方法。框架必须检查 HAL 的接口版本并妥善处理 `EX_UNSUPPORTED_OPERATION`。
 
-**6. SELinux policy.**  Every HAL service needs appropriate SELinux policy to:
-   - Register with servicemanager
-   - Be found by clients
-   - Access the hardware devices it manages
+**6. SELinux 策略。** 每个 HAL 服务都需要适当的 SELinux 策略以实现：
+   - 向 servicemanager 注册
+   - 被客户端发现
+   - 访问其管理的硬件设备
 
-Missing SELinux policy causes silent failures where `addService()` returns
-success but clients get `nullptr` from `getService()`.
+缺少 SELinux 策略会导致静默失败：`addService()` 返回成功，但客户端从 `getService()` 获取到的却是 `nullptr`。
 
 ---
+## 10.9 总结
 
-## 10.9 Summary
+### 10.9.1 架构对比
 
-### 10.9.1 Architecture Comparison
-
-The following diagram summarizes the three HAL generations and their
-relationship to the system architecture:
+下图总结了三种 HAL 代际及其与系统架构的关系：
 
 ```mermaid
 graph TD
@@ -5093,20 +3984,20 @@ graph TD
     end
 ```
 
-### 10.9.2 Key Metrics
+### 10.9.2 关键指标
 
-| Metric | Legacy HAL | HIDL | AIDL HAL |
+| 指标 | 传统 HAL（Legacy HAL） | HIDL | AIDL HAL |
 |--------|-----------|------|----------|
-| Source files (interface definitions) | ~30 headers | ~200 .hal files | ~400 .aidl files |
-| Process isolation | No | Yes | Yes |
-| IPC overhead per call | None (in-process) | ~2-5 us (HwBinder) | ~2-5 us (Binder) |
-| Language support | C only | C++, Java | C++, Java, Rust, NDK |
-| VINTF integration | No | Yes | Yes |
-| Lazy HAL support | No | Yes | Yes |
-| APEX updatability | No | Limited | Yes |
-| Memory per HAL | Shared with host | 2-8 MB per process | 2-8 MB per process |
+| 源文件数（接口定义） | 约 30 个头文件 | 约 200 个 .hal 文件 | 约 400 个 .aidl 文件 |
+| 进程隔离 | 否 | 是 | 是 |
+| 每次调用 IPC 开销 | 无（进程内） | 约 2-5 微秒（HwBinder） | 约 2-5 微秒（Binder） |
+| 语言支持 | 仅 C | C++、Java | C++、Java、Rust、NDK |
+| VINTF 集成 | 否 | 是 | 是 |
+| 延迟 HAL（Lazy HAL）支持 | 否 | 是 | 是 |
+| APEX 可更新性 | 否 | 有限 | 是 |
+| 每个 HAL 内存占用 | 与宿主共享 | 每个进程 2-8 MB | 每个进程 2-8 MB |
 
-### 10.9.3 Decision Tree: Which HAL Technology to Use
+### 10.9.3 决策树：该使用哪种 HAL 技术
 
 ```mermaid
 flowchart TD
@@ -5127,64 +4018,42 @@ flowchart TD
     style I fill:#fff3e0
 ```
 
-### 10.9.4 The Big Picture
+### 10.9.4 全景图
 
-The HAL is the critical boundary between Android's open-source framework and
-vendor-proprietary hardware support.  Its design has evolved through three
-generations:
+HAL 是 Android 开源框架与供应商专有硬件支持之间的关键边界。其设计历经三代演进：
 
-**Legacy HAL (libhardware)** introduced the fundamental concepts: module
-discovery via system properties, loading via `dlopen()`, and C-style
-polymorphism through `hw_module_t` / `hw_device_t`.  The code at
-`hardware/libhardware/hardware.c` (279 lines) remains one of the most
-important files in AOSP for understanding how Android bridges to hardware.
+**传统 HAL（Legacy HAL）（libhardware）** 引入了基本概念：通过系统属性发现模块，使用 `dlopen()` 加载，以及通过 `hw_module_t` / `hw_device_t` 实现 C 风格的多态。`hardware/libhardware/hardware.c`（279 行）中的代码至今仍是 AOSP 中理解 Android 如何桥接硬件最重要的文件之一。
 
-**HIDL** added versioned IPC interfaces, separating HAL implementations into
-their own processes.  The transport layer at `system/libhidl/transport/`
-manages passthrough wrapping, binderized communication through HwBinder,
-and the `hwservicemanager` at `system/hwservicemanager/`.  HIDL is now
-deprecated but remains in the codebase for backward compatibility.
+**HIDL** 加入了版本化的 IPC 接口，将 HAL 实现分离到自己的进程中。`system/libhidl/transport/` 下的传输层管理着直通式封装、通过 HwBinder 进行的 Binder 化通信，以及 `system/hwservicemanager/` 中的 `hwservicemanager`。HIDL 现已废弃，但仍保留在代码库中以实现向后兼容。
 
-**AIDL HALs** are the current standard, unifying HAL interfaces with the
-existing AIDL ecosystem.  The 55 interface directories under
-`hardware/interfaces/` define every hardware interface in Android, from audio
-to vibrators.  AIDL's multi-language support (C++, Java, Rust, NDK) and its
-integration with the standard `servicemanager` at
-`frameworks/native/cmds/servicemanager/` make it the most capable HAL
-framework yet.
+**AIDL HAL** 是当前标准，将 HAL 接口与现有的 AIDL 生态系统统一起来。`hardware/interfaces/` 下的 55 个接口目录定义了 Android 中的每一个硬件接口，从音频到振动器。AIDL 的多语言支持（C++、Java、Rust、NDK）及其与 `frameworks/native/cmds/servicemanager/` 下标准 `servicemanager` 的集成，使其成为迄今为止能力最强的 HAL 框架。
 
-**VINTF** (`system/libvintf/`) ties everything together, providing the
-compatibility checking that enables independent framework and vendor updates.
-The compatibility matrices at
-`hardware/interfaces/compatibility_matrices/` encode the contract between
-framework and vendor for each Android release.
+**VINTF**（`system/libvintf/`）将所有部分连接起来，提供兼容性检查，支持独立更新框架和供应商部分。`hardware/interfaces/compatibility_matrices/` 下的兼容性矩阵编码了每个 Android 版本中框架与供应商之间的约定。
 
-The key files for further exploration:
+供进一步探索的关键文件：
 
-| File | Lines | Purpose |
+| 文件 | 行数 | 用途 |
 |------|-------|---------|
-| `hardware/libhardware/hardware.c` | 279 | Legacy HAL module loading |
-| `hardware/libhardware/include/hardware/hardware.h` | 245 | Core HAL data structures |
-| `system/libhidl/transport/ServiceManagement.cpp` | ~500 | HIDL service discovery |
-| `system/libhidl/transport/HidlLazyUtils.cpp` | 309 | Lazy HAL support |
-| `system/libhidl/transport/base/1.0/IBase.hal` | 141 | HIDL root interface |
-| `system/libhidl/transport/manager/1.0/IServiceManager.hal` | 165 | HIDL service manager interface |
-| `hardware/interfaces/light/aidl/android/hardware/light/ILights.aidl` | 47 | Simple AIDL HAL example |
-| `hardware/interfaces/light/aidl/default/main.rs` | 46 | Rust HAL service example |
-| `hardware/interfaces/light/aidl/default/lights.rs` | 80 | Rust HAL implementation |
-| `hardware/interfaces/vibrator/aidl/default/main.cpp` | 45 | NDK C++ HAL service example |
-| `hardware/interfaces/audio/aidl/default/Module.cpp` | ~2000 | Complex production HAL |
-| `hardware/interfaces/power/aidl/android/hardware/power/IPower.aidl` | 200 | Advanced AIDL features |
-| `system/libvintf/include/vintf/VintfObject.h` | ~200 | VINTF compatibility checking API |
-| `system/libvintf/include/vintf/HalManifest.h` | ~100 | VINTF manifest data model |
-| `frameworks/native/cmds/servicemanager/ServiceManager.cpp` | ~120 | Service manager VINTF integration |
-| `hardware/interfaces/compatibility_matrices/compatibility_matrix.202504.xml` | 736 | Framework compatibility matrix |
+| `hardware/libhardware/hardware.c` | 279 | 传统 HAL 模块加载 |
+| `hardware/libhardware/include/hardware/hardware.h` | 245 | 核心 HAL 数据结构 |
+| `system/libhidl/transport/ServiceManagement.cpp` | ~500 | HIDL 服务发现 |
+| `system/libhidl/transport/HidlLazyUtils.cpp` | 309 | 延迟 HAL 支持 |
+| `system/libhidl/transport/base/1.0/IBase.hal` | 141 | HIDL 根接口 |
+| `system/libhidl/transport/manager/1.0/IServiceManager.hal` | 165 | HIDL 服务管理器接口 |
+| `hardware/interfaces/light/aidl/android/hardware/light/ILights.aidl` | 47 | 简单的 AIDL HAL 示例 |
+| `hardware/interfaces/light/aidl/default/main.rs` | 46 | Rust HAL 服务示例 |
+| `hardware/interfaces/light/aidl/default/lights.rs` | 80 | Rust HAL 实现 |
+| `hardware/interfaces/vibrator/aidl/default/main.cpp` | 45 | NDK C++ HAL 服务示例 |
+| `hardware/interfaces/audio/aidl/default/Module.cpp` | ~2000 | 复杂的生产级 HAL |
+| `hardware/interfaces/power/aidl/android/hardware/power/IPower.aidl` | 200 | 高级 AIDL 特性 |
+| `system/libvintf/include/vintf/VintfObject.h` | ~200 | VINTF 兼容性检查 API |
+| `system/libvintf/include/vintf/HalManifest.h` | ~100 | VINTF 清单数据模型 |
+| `frameworks/native/cmds/servicemanager/ServiceManager.cpp` | ~120 | 服务管理器 VINTF 集成 |
+| `hardware/interfaces/compatibility_matrices/compatibility_matrix.202504.xml` | 736 | 框架兼容性矩阵 |
 
-### 10.9.5 What Happens When You Press the Power Button: A HAL Trace
+### 10.9.5 当你按下电源键时会发生什么：一次 HAL 调用追踪
 
-To make the HAL architecture concrete, let us trace what happens when a user
-presses the power button to wake the device.  This involves multiple HALs
-working in concert:
+为了让 HAL 架构更加具体，我们来追踪当用户按下电源键唤醒设备时发生的事情。这需要多个 HAL 协同工作：
 
 ```mermaid
 sequenceDiagram
@@ -5209,41 +4078,26 @@ sequenceDiagram
     Note over GHAL: Enable display controller,<br/>start VSYNC
 ```
 
-In this sequence:
+在这个序列中：
 
-1. The **Power HAL** (`IPower`) adjusts CPU/GPU governors for interactive use.
-2. The **Light HAL** (`ILights`) sets the display backlight brightness.
-3. The **Graphics HAL** (`IComposer`) turns on the display hardware.
+1. **电源 HAL（Power HAL）**（`IPower`）调整 CPU/GPU 调速器以进入交互状态。
+2. **灯光 HAL（Light HAL）**（`ILights`）设置屏幕背光亮度。
+3. **图形 HAL（Graphics HAL）**（`IComposer`）开启显示硬件。
 
-Each HAL is a separate process, running in its own SELinux domain, accessed
-through Binder IPC.  The framework orchestrates them without knowing their
-implementation details -- only their AIDL interfaces.
+每个 HAL 都是一个独立的进程，运行在自己的 SELinux 域（SELinux domain）中，通过 Binder IPC 进行访问。框架在不了解实现细节的情况下协调它们 —— 仅需它们的 AIDL 接口。
 
-### 10.9.6 Future Directions
+### 10.9.6 未来方向
 
-The HAL architecture continues to evolve:
+HAL 架构仍在持续演进：
 
-1. **APEX HALs.**  More HALs are being packaged as APEX modules, allowing
-   them to be updated through Google Play system updates without full OTA.
-   The audio HAL already demonstrates this pattern.
+1. **APEX HAL。** 越来越多的 HAL 被打包为 APEX 模块，允许通过 Google Play 系统更新进行升级，而无需完整的 OTA。音频 HAL 已展示了这种模式。
 
-2. **Rust HALs.**  Google is encouraging Rust for new HAL implementations.
-   The Light HAL's reference implementation in Rust is the template for
-   memory-safe HAL development.
+2. **Rust HAL。** Google 鼓励在新的 HAL 实现中使用 Rust。Light HAL 的 Rust 参考实现是内存安全型 HAL 开发的模板。
 
-3. **Virtual HALs.**  For automotive and embedded applications, virtual HALs
-   that run in containers or VMs are becoming important.
+3. **虚拟 HAL。** 对于汽车和嵌入式应用，运行在容器或虚拟机中的虚拟 HAL 变得愈发重要。
 
-4. **HAL reduction.**  Some functionality that was previously in vendor HALs
-   is being moved to configurable framework code, reducing the number of
-   HALs vendors need to implement.
+4. **HAL 精简。** 部分曾位于供应商 HAL 中的功能正被迁移到可配置的框架代码中，从而减少供应商需要实现的 HAL 数量。
 
-5. **Stable AIDL for everything.**  The long-term goal is to have all
-   cross-partition interfaces use stable AIDL, including interfaces that
-   currently use other mechanisms.
+5. **全面使用 Stable AIDL。** 长期目标是让所有交叉分区接口都使用 stable AIDL，包括当前使用其他机制的接口。
 
-The evolution from `dlopen()` to versioned Binder IPC reflects Android's
-transformation from a phone OS to a platform that must support independent
-updates across tens of thousands of device configurations.  Understanding the
-HAL layer is essential for anyone working on device bring-up, system
-architecture, or framework-vendor compatibility.
+从 `dlopen()` 到版本化 Binder IPC 的演进，折射出 Android 从一个手机操作系统转变为必须支持数万种设备配置独立更新的平台这一过程。对于从事设备启动、系统架构或框架-供应商兼容性工作的人来说，理解 HAL 层至关重要。

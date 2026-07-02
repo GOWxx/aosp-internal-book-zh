@@ -1,124 +1,43 @@
-# Chapter 43: LFI In-Process Sandbox
+# 第 43 章：LFI 进程内沙箱
 
-Android has always isolated untrusted native code with the heaviest tool it
-owns: a separate process. The software media codecs are the canonical example.
-Because a malformed audio or video frame can drive a buffer overflow in a C
-decoder, AOSP runs the software codecs in their own hardened APEX process
-(`com.android.media.swcodec`), reached over Binder, so that a memory-corruption
-bug in `libopus` or an AAC decoder cannot reach into the app or the media
-server. The isolation is real, but it is not free: every decoded frame crosses a
-process boundary, buffers are shared through ashmem and Binder, and a whole
-process must be spawned, scheduled, and kept warm.
+Android 一直使用其能采取的最重隔离手段——独立进程——来隔离不受信任的原生代码。软件媒体编解码器就是最典型的例子。由于格式错误的音频或视频帧可能会在 C 解码器中引发缓冲区溢出，AOSP 将软件编解码器运行在它们自己经加固的 APEX 进程（`com.android.media.swcodec`）中，并通过 Binder 进行通信。这样一来，`libopus` 或 AAC 解码器中的内存损坏漏洞便无法渗透到应用或媒体服务器中。这种隔离是真实的，但并非没有代价：每个解码后的帧都要跨越进程边界，缓冲区通过 ashmem 和 Binder 共享，而且必须创建、调度并保持整个进程的活跃状态。
 
-Android 17 adds a second, much lighter isolation primitive: **Lightweight Fault
-Isolation (LFI)**. LFI confines an untrusted native library's memory accesses and
-control flow to a reserved region of *its own host process's* address space,
-enforced by machine code that a verifier has proven cannot escape that region.
-The untrusted decoder runs in-process, but it provably cannot read or write
-outside its sandbox, cannot jump to code outside it, and cannot make raw
-syscalls. There is no second process, no Binder hop, and no buffer copy across an
-address-space boundary, yet a memory-safety bug in the decoder stays inside the
-sandbox.
+Android 17 引入了一种更轻量级的隔离原语：**轻量级故障隔离（Lightweight Fault Isolation，LFI）**。LFI 将不受信任的原生库的内存访问和控制流限制在其所在宿主进程地址空间的一个保留区域内，并由验证器证明机器码无法逃逸该区域来强制执行。不受信任的解码器在进程内运行，但被证明无法读写其沙箱之外的内容、无法跳转到沙箱之外的代码、也无法直接发起系统调用。这里没有第二个进程、没有 Binder 跳转、也没有跨地址空间边界的缓冲区拷贝，但解码器中的内存安全缺陷仍被限制在沙箱内部。
 
-The first production consumer is exactly the case that motivated swcodec in the
-first place: a software Opus decoder running inside the media APEX, sandboxed by
-LFI instead of (or alongside) the separate-process model. This chapter explains
-what LFI is and the threat model it serves, the verifier/runtime/binding split
-between the in-tree glue (`system/lfi`) and the external toolchain
-(`external/lfi`), how a sandboxed codec is compiled and loaded, the Soong LFI
-toolchain that builds it, and the security tradeoffs of pulling untrusted code
-back into the process it used to be isolated from.
+第一个面向生产的消费者恰恰是最初促成 swcodec 的场景：一个运行在媒体 APEX 内部的软件 Opus 解码器，由 LFI 代替（或与独立进程模型并行）进行沙箱隔离。本章将解释 LFI 是什么及其所服务的威胁模型、树内胶水层（`system/lfi`）与外部工具链（`external/lfi`）之间的验证器/运行时/绑定分离、沙箱化编解码器的编译与加载方式、用于构建它的 Soong LFI 工具链，以及将不受信任的代码拉回它原本被隔离的进程时所面临的安全性权衡。
+## 43.1 LFI 是什么以及威胁模型
 
----
+### 43.1.1 软件故障隔离的现代化实现
 
-## 43.1 What LFI Is and the Threat Model
+LFI 是一种软件故障隔离（Software-Fault-Isolation，SFI）方案：其核心理念是，如果每个内存访问和每个控制转移都通过*指令本身*限制在一个沙箱区域内，那么你就可以在自己的地址空间中安全地运行不受信任的机器码。经典的 SFI（Google Native Client 及其前身）通过在进行加载、存储或跳转之前对每个地址的高位进行掩码操作来实现这一点，从而使沙箱指针永远无法指向非 2 的幂次方对齐区域之外的内存。LFI 是这一研究方向上的现代化、研究级后继成果；`system/lfi/README.md` 为读者提供了斯坦福 LFI 论文和 LLVM LFI 文档作为背景资料。
 
-### 43.1.1 Software fault isolation, modernized
+其关键特性在于：安全性不依赖于对不受信任代码的信赖。它依赖于平台*确实*信任的两个方面：
 
-LFI is a software-fault-isolation (SFI) scheme: the idea that you can run
-untrusted machine code safely in your own address space if every memory access
-and every control transfer it makes is constrained to a sandbox region by the
-*instructions themselves*. Classic SFI (Google Native Client and its
-predecessors) achieved this by masking the high bits of every address before a
-load, store, or jump, so a sandboxed pointer could never name memory outside a
-power-of-two-aligned region. LFI is the modern, research-grade descendant of that
-line of work; `system/lfi/README.md` points readers at the Stanford LFI paper and
-the LLVM LFI documentation as background.
+1. 一个**编译器流程**，仅生成沙箱安全的指令序列（掩码后的地址、受限制的控制流、一个保存沙箱基址的预留寄存器）；
+2. 一个**验证器**，逐条指令重新检查编译后的二进制文件，并拒绝加载任何可能逃逸的内容——因此即使是恶意或编译错误的库也无法通过这一关卡。
 
-The key property is that safety does not depend on trusting the untrusted code.
-It depends on two things the platform *does* trust:
+由于这一保证在加载时由验证器重新建立，因此威胁模型并不要求信任生成二进制文件的工具链。验证器体积小、可审计，并且是真正的信任根。
 
-1. A **compiler pass** that emits only sandbox-safe instruction sequences (masked
-   addresses, restricted control flow, a reserved register holding the sandbox
-   base), and
-2. A **verifier** that re-checks the finished binary instruction by instruction
-   and refuses to load anything that could escape — so even a malicious or
-   miscompiled library cannot get past the gate.
+### 43.1.2 威胁模型：无需第二个进程的内存安全
 
-Because the guarantee is re-established by the verifier at load time, the threat
-model does not require trusting the toolchain that produced the binary. The
-verifier is small, auditable, and the actual root of trust.
+LFI 保护的对象是**宿主进程**——对于第一个消费者而言，即媒体 swcodec 进程，并由此延伸到它所持有的缓冲区和凭据。对手是一个畸形的媒体比特流，它会在不受信任的 C 解码器内部触发未定义行为（越界读/写、释放后使用、类型混淆）。如果没有 LFI，平台唯一的结构性应对方案是将该解码器放入另一个进程，这样一次损坏错误的爆炸半径仅限于一个牺牲进程。LFI 提供了另一种隔离边界：解码器在进程内运行，但经过验证的机器码确保它只能访问自己的沙箱区域，只能将控制权转移到沙箱内经过验证的目标，并且无法发起任意系统调用——每一个“系统调用”都变成回叫一个可信运行时的调用，由该运行时决定允许哪些操作。
 
-### 43.1.2 The threat model: memory safety without a second process
+LFI *并非*是针对侧信道的机密性边界，也不是针对解码器允许行为中逻辑漏洞的防御手段。它是一个**内存安全**边界：它将“此编解码器存在堆溢出”从过程危害原语转化为一个受控的故障。源码中的如实描述也反映了这一点——`MediaCodecInfo::getSecurityModel()` 将 LFI 路径报告为 `SECURITY_MODEL_MEMORY_SAFE`，区别于 `SECURITY_MODEL_SANDBOXED`（独立进程）模型，而非宣称两者等价（`frameworks/av/media/libmedia/MediaCodecInfo.cpp:199`）。
 
-The asset LFI protects is the **host process** — for the first consumer, the
-media swcodec process and, by extension, the buffers and credentials it holds.
-The adversary is a malformed media bitstream that triggers undefined behavior
-(out-of-bounds read/write, use-after-free, type confusion) inside an untrusted C
-decoder. Without LFI the platform's only structural answer is to put that decoder
-in a different process so the blast radius of a corruption bug is one sacrificial
-process. LFI offers a different containment boundary: the decoder runs in-process,
-but the verified machine code guarantees it can only touch its sandbox region,
-can only transfer control to verified targets inside the sandbox, and cannot
-issue arbitrary syscalls — every "syscall" becomes a call back into a trusted
-runtime that decides what to allow.
+下图对比了针对同一不受信任解码器的两种隔离策略。
 
-What LFI is *not* is a confidentiality boundary against side channels or a
-defense against logic bugs in the decoder's allowed behavior. It is a
-**memory-safety** boundary: it turns "this codec has a heap overflow" from a
-process-compromise primitive into a contained fault. The honest framing in the
-source reflects this — `MediaCodecInfo::getSecurityModel()` reports the LFI path
-as `SECURITY_MODEL_MEMORY_SAFE`, distinct from the `SECURITY_MODEL_SANDBOXED`
-(separate-process) model, rather than claiming the two are equivalent
-(`frameworks/av/media/libmedia/MediaCodecInfo.cpp:199`).
+#### 独立进程沙箱与 LFI 进程内沙箱
 
-The diagram contrasts the two containment strategies for the same untrusted
-decoder.
+__MERMAID_cee6b694
+## 43.2 验证器、运行时与绑定分离
 
-#### Separate-process sandbox versus LFI in-process sandbox
+Android 中的 LFI 分布在两个仓库中，它们扮演着截然不同的角色。位于 `system/lfi` 树内的仓库保存了每个沙盒库所需的「共享胶水代码」。而 `external/lfi` 树则包含了「上游工具链」——即验证器、运行时、绑定生成器以及指令解码器。理解每个组件的作用是后续阅读编解码器集成的关键。
 
-```mermaid
-flowchart TD
-  subgraph classic["Classic: separate-process isolation"]
-    APP1["App / media server process"] -->|"Binder + ashmem buffers"| SWP["com.android.media.swcodec process"]
-    SWP --> DEC1["untrusted decoder<br/>(process boundary contains faults)"]
-  end
-  subgraph lfi["Android 17: LFI in-process isolation"]
-    APP2["Host process (codec / app)"] --> RT["liblfi runtime<br/>(trusted)"]
-    RT --> BOX["LFI sandbox region<br/>(verified machine code)"]
-    BOX --> DEC2["untrusted decoder<br/>(masked loads/stores + control flow)"]
-  end
-```
+### 43.2.1 外部工具链（`external/lfi`）
 
-## 43.2 The Verifier, Runtime, and Binding Split
+`external/lfi` 是一个供应商提供的上游依赖。平台与之集成，但不会修改其内部实现。它包含六个组件，每个组件都是镜像到 AOSP 中的独立上游项目。
 
-LFI in Android is split across two trees that play very different roles. The
-in-tree `system/lfi` repo holds the *shared glue* that every sandboxed library
-needs. The `external/lfi` tree vendors the *upstream toolchain* — the verifier,
-the runtime, the binding generator, and the instruction decoders. Understanding
-which piece does what is the key to reading the codec integration later.
-
-### 43.2.1 The external toolchain (`external/lfi`)
-
-`external/lfi` is a vendored upstream dependency. The platform integrates it; it
-does not modify its internals. There are six components, each a separate upstream
-project mirrored into AOSP.
-
-**`lfi-verifier` (builds the `lfi-verifier` library and the `lfi-verify` host tool).** The verifier is the root of trust. It scans
-a compiled code buffer and decides whether every instruction is sandbox-safe
-before the runtime is ever allowed to execute it. Its public interface is a
-handful of per-architecture entry points in
-`external/lfi/lfi-verifier/src/include/lfiv.h:36-46`:
+**`lfi-verifier`（构建 `lfi-verifier` 库和 `lfi-verify` 主机工具）。** 验证器是信任的根基。它在运行时被允许执行编译后的代码缓冲区之前，会扫描该缓冲区并判断每条指令是否满足沙盒安全要求。其公共接口是位于 `external/lfi/lfi-verifier/src/include/lfiv.h:36-46` 中的少数几个按架构定义的入口点：
 
 ```c
 // external/lfi/lfi-verifier/src/include/lfiv.h:37-46
@@ -132,92 +51,35 @@ bool
 lfiv_verify_riscv64(char *code, size_t size, uintptr_t addr, struct LFIVOptions *opts);
 ```
 
-The `LFIVOptions` struct (`lfiv.h:12-26`) selects the sandbox model. There are two
-box types (`lfiv.h:7-10`): `LFI_BOX_FULL`, which constrains both loads and stores
-(and control flow), and `LFI_BOX_STORES`, a weaker stores-only mode. It can also
-reserve a **context register** (`ctxreg`, `lfiv.h:19-22`) — `x25` on arm64,
-`r15` on x64 — that the sandbox is forbidden to modify and that holds the sandbox
-base. The verifier links against the instruction decoders below to understand the
-bytes it is checking.
+`LFIVOptions` 结构体（`lfiv.h:12-26`）用于选择沙盒模型。有两种盒子类型（`lfiv.h:7-10`）：`LFI_BOX_FULL`，它同时约束加载和存储（及控制流）；以及 `LFI_BOX_STORES`，一种较弱的仅存储模式。它还可以保留一个「上下文寄存器」（`ctxreg`，`lfiv.h:19-22`）——在 arm64 上为 `x25`，在 x64 上为 `r15`——该寄存器禁止沙盒修改，并存储沙盒基地址。验证器通过链接下面的指令解码器来理解它正在检查的字节。
 
-**`lfi-runtime` (builds `liblfi`).** The runtime owns the sandbox at execution
-time. Per `external/lfi/lfi-runtime/README.md`, it splits into a `core` layer that
-reserves virtual address space, maps sandbox memory, and transfers control into
-and out of the sandbox, and a `linux` layer that provides a Linux emulation layer
-(host-call handling) on top of core. The core object model is three structs
-documented in `external/lfi/lfi-runtime/core/include/lfi_core.h:16-28`:
+**`lfi-runtime`（构建 `liblfi`）。** 运行时在程序执行时负责管理沙盒。根据 `external/lfi/lfi-runtime/README.md`，它分为一个 `core` 层（负责预留虚拟地址空间、映射沙盒内存、控制进出沙盒的转移）和一个 `linux` 层（在 `core` 之上提供 Linux 模拟层，即主机调用处理）。核心对象模型由三个结构体组成，在 `external/lfi/lfi-runtime/core/include/lfi_core.h:16-28` 中有说明：
 
-- `LFIEngine` — "tracks a large pool of virtual memory and manages the allocation
-  of sandboxes from this pool."
-- `LFIBox` — "a region of the virtual address space reserved for a sandbox. There
-  is one LFIBox object per sandbox."
-- `LFIContext` — "a sandbox execution context, tracking the sandbox's registers,
-  thread pointer, stack, and a reference to the corresponding LFIBox," with one
-  context per sandbox thread.
+- `LFIEngine` ——“跟踪一个大的虚拟内存池，并管理从该池中分配沙盒。”
+- `LFIBox` ——“为沙盒预留的虚拟地址空间区域。每个沙盒对应一个 `LFIBox` 对象。”
+- `LFIContext` ——“一个沙盒执行上下文，跟踪沙盒的寄存器、线程指针、栈，以及对相应 `LFIBox` 的引用。”每个沙盒线程有一个上下文。
 
-`LFIOptions` (`lfi_core.h:30-64`) carries the box size, a `stores_only` toggle
-that must agree with the verifier, and a deliberately scary `no_verify` flag whose
-comment marks it "(unsafe)" — verification is on by default and turning it off is
-the explicit opt-out.
+`LFIOptions`（`lfi_core.h:30-64`）携带盒子大小、一个必须与验证器一致的 `stores_only` 开关，以及一个故意令人不安的 `no_verify` 标志（其注释标记为“(unsafe)”）——验证默认开启，关闭它则意味着明确选择退出。
 
-**`lfi-bind` (a Go tool).** Sandboxed libraries are not called directly; the host
-calls into them through generated trampolines. `external/lfi/lfi-bind/README.md`
-describes the tool: "it generates routines to initialize the library sandbox, and
-trampolines for calling functions from the library." The workflow (README lines
-20-31) is: compile the library with the LFI compiler to a `.a`; relink it as a
-static-PIE against `boxrt` to produce a `.lfi` sandbox image; run `lfi-bind` over
-that image to emit an init file and a trampolines file; and compile those into the
-host. The generated header also defines the `LFI_CALL(fn, ...)` macro
-(`external/lfi/lfi-bind/embed/lib.h.in:164`) that the host uses to invoke a
-sandboxed function — you will see this macro all over the codec integration.
+**`lfi-bind`（一个 Go 工具）。** 沙盒库不会被直接调用；主机通过生成的中转函数（trampolines）来调用它们。`external/lfi/lfi-bind/README.md` 描述了该工具：“它生成初始化库沙盒的例程，以及调用库中函数的中转函数。”工作流程（README 第 20-31 行）为：使用 LFI 编译器将库编译为 `.a` 文件；将其作为静态-PIE 重新链接到 `boxrt`，生成 `.lfi` 沙盒镜像；对该镜像运行 `lfi-bind`，生成一个初始化文件和一个中转函数文件；然后将这些文件编译到主机中。生成的头部还定义了主机用于调用沙盒函数的 `LFI_CALL(fn, ...)` 宏（`external/lfi/lfi-bind/embed/lib.h.in:164）——你将在编解码器集成中随处可见该宏。
 
-**`rlbox` and `rlbox-lfi`.** RLBox is a general-purpose sandboxing API: the host
-writes `tainted<T>` types so the compiler forces it to validate any value that
-crosses back out of the sandbox. `external/lfi/rlbox-lfi/README.md` describes the
-LFI plug-in as "integration with [the] RLBox sandboxing API to leverage the
-sandboxing from the LFI compiler." In AOSP this is a header-only library
-(`rlbox_lfi_headers`); it is the higher-level alternative to hand-written
-trampolines, available but not yet used by the first codec consumer — the Soong
-`lfi.use_rlbox` property is wired but rejected as "not supported yet"
-(`build/soong/cc/lfi.go:90-91`).
+**`rlbox` 和 `rlbox-lfi`。** RLBox 是一个通用的沙盒 API：主机编写 `tainted<T>` 类型，从而强制编译器验证任何从沙盒传出的值。`external/lfi/rlbox-lfi/README.md` 将 LFI 插件描述为“与 RLBox 沙盒 API 的集成，以利用 LFI 编译器的沙盒功能。”在 AOSP 中，这是一个仅包含头文件的库（`rlbox_lfi_headers`）；它是手动编写中转函数的高级替代方案，虽然可用，但尚未被第一个编解码器使用者采用——Soong 的 `lfi.use_rlbox` 属性已连接，但被拒绝为“尚不支持”（`build/soong/cc/lfi.go:90-91`）。
 
-**`disarm` and `fadec`.** These are the instruction decoders the verifier depends
-on: `disarm` is a fast, zero-dependency AArch64 decoder/encoder, and `fadec` is
-the equivalent for x86-32/64. The verifier uses them to classify each instruction
-it inspects; they carry no LFI policy of their own.
+**`disarm` 和 `fadec`。** 这些是验证器依赖的指令解码器：`disarm` 是一个快速、零依赖的 AArch64 解码器/编码器，`fadec` 是 x86-32/64 的等效解码器。验证器使用它们来分类它所检查的每条指令；它们本身不携带任何 LFI 策略。
 
-### 43.2.2 The in-tree glue (`system/lfi`)
+### 43.2.2 树内胶水代码（`system/lfi`）
 
-`system/lfi` is the small amount of Android-specific code that every sandboxed
-library links against. Per `system/lfi/README.md`, it is "code needed to compile
-LFI in Android that is shared across the various sandboxed libraries," and it has
-three pieces:
+`system/lfi` 是少量的 Android 专用代码，每个沙盒库都会链接到它。根据 `system/lfi/README.md`，它包含“在 Android 中编译 LFI 所需的、并在各个沙盒库之间共享的代码”，由三部分组成：
 
-- **`boxrt`** — "a set of runtime stub functions that get linked with the
-  sandboxed library." This is the code that runs *inside* the sandbox to bootstrap
-  it. Its minimal form (`system/lfi/boxrt/boxrt_minimal.c`) implements `abort`,
-  `lfi_brk`, and `lfi_pause` as raw `svc` syscalls and provides the
-  `_lfi_malloc`/`_lfi_free` family plus the `_lfi_ret` return sequence the
-  trampolines need.
-- **`allocator`** — "a thread-safe minimal allocator that utilizes spinlocks"
-  (`system/lfi/allocator/alloc.c`). The sandbox has no system libc, so it needs its
-  own heap; this implicit-free-list allocator obtains memory through `lfi_brk` and
-  guards it with an atomic spinlock.
-- **`relocator`** — "a minimal loader that does relocations for `-static-pie`
-  that is necessary for lfi-bind" (`system/lfi/relocator/relocate.c` plus the
-  architecture entry stub `system/lfi/relocator/start.S`). Because the sandbox
-  image is a static-PIE, something must apply its `R_*_RELATIVE` relocations on
-  load before any sandbox code runs; the relocator does exactly that and then
-  jumps to the sandbox's `runtime_main`.
+- **`boxrt`** ——“一组运行时桩函数，与沙盒库链接。”这是在沙盒*内部*运行以引导它的代码。其最小形式（`system/lfi/boxrt/boxrt_minimal.c`）将 `abort`、`lfi_brk` 和 `lfi_pause` 实现为原始的 `svc` 系统调用，并提供 `_lfi_malloc`/`_lfi_free` 系列函数以及中转函数所需的 `_lfi_ret` 返回序列。
+- **`allocator`** ——“一个使用自旋锁的线程安全最小分配器”（`system/lfi/allocator/alloc.c`）。沙盒没有系统 libc，因此需要自己的堆；这个隐式空闲链表分配器通过 `lfi_brk` 获取内存，并使用原子自旋锁保护。
+- **`relocator`** ——“一个最小加载器，为 `-static-pie` 执行重定位，这对于 `lfi-bind` 是必需的”（`system/lfi/relocator/relocate.c` 以及架构入口桩 `system/lfi/relocator/start.S`）。由于沙盒镜像是静态-PIE，必须在任何沙盒代码运行之前加载时应用其 `R_*_RELATIVE` 重定位；重定位器正是完成此操作，然后跳转到沙盒的 `runtime_main`。
 
-These three combine into the runtime image baked into the sandbox library. The
-verifier (a trusted host component) and `boxrt`/`allocator`/`relocator` (untrusted
-sandbox-side code) are on opposite sides of the trust boundary even though they
-ship in adjacent repos — the in-sandbox glue is itself verified before it runs.
+这三部分组合成内置于沙盒库中的运行时镜像。验证器（受信任的主机组件）与 `boxrt`/`allocator`/`relocator`（不受信任的沙盒端代码）位于信任边界的两侧，尽管它们位于相邻的仓库中——沙盒内的胶水代码在运行之前也会被验证。
 
-This division of labor is summarized below.
+以下总结了这种分工。
 
-#### Trust boundary across the LFI components
+#### LFI 组件间的信任边界
 
 ```mermaid
 flowchart LR
@@ -237,25 +99,15 @@ flowchart LR
   TRAMP -->|"enter / exit"| RUN
   RUN -->|"maps + runs"| LIB
 ```
+## 43.3 使用 Soong LFI 工具链构建沙盒编解码器
 
-## 43.3 Building a Sandboxed Codec with the Soong LFI Toolchain
+将库编译为安全的机器码是验证器的前提条件，这属于构建系统的任务。Android 17 让 Soong 了解 LFI 交叉工具链，并以模块为单位选择加入。
 
-Compiling a library to safe machine code is the verifier's precondition, and that
-is a build-system job. Android 17 teaches Soong about an LFI cross-toolchain and a
-per-module opt-in.
+### 43.3.1 Soong 中的 LFI 工具链
 
-### 43.3.1 The LFI toolchain in Soong
+Soong 将 LFI 建模为一个与操作系统和架构并列选择的独立工具链。`build/soong/cc/config/toolchain.go` 将其工具链工厂映射的键设为 `[os][arch][lfi]`，其中 `registerLFIToolchainFactory` 注册了 `lfi=true` 槽位，而 `Toolchain` 接口暴露了 `Lfi() bool` 方法，以便 Soong 的其他部分可以查询某个变体是否是为 LFI 构建的。
 
-Soong models LFI as a distinct toolchain selected alongside the OS and
-architecture. `build/soong/cc/config/toolchain.go` keys its toolchain-factory map
-on `[os][arch][lfi]`, with `registerLFIToolchainFactory` registering the `lfi=true`
-slot, and the `Toolchain` interface exposes an `Lfi() bool` method so the rest of
-Soong can ask whether a variant is being built for LFI.
-
-The arm64 LFI toolchain itself lives in
-`build/soong/cc/config/arm64_lfi_device.go`. It is a thin specialization of the
-ordinary arm64 device toolchain with an LFI-specific clang target triple and a
-forced baseline architecture:
+arm64 LFI 工具链本身位于 `build/soong/cc/config/arm64_lfi_device.go`。它是普通 arm64 设备工具链的一个精简特化版本，带有 LFI 特定的 clang 目标三元组和强制的基础架构：
 
 ```go
 // build/soong/cc/config/arm64_lfi_device.go:37-43
@@ -268,27 +120,16 @@ func (t *toolchainLFIArm64) Cflags() string {
 }
 ```
 
-The `aarch64_lfi-...` triple is what drives clang's LFI assembly-rewriting pass —
-the reserved context register and masked memory accesses come from the compiler,
-not from Soong flags. The factory also forces `armv8-a`/`cortex-a53` with
-`branchprot`, because, as the comment notes, "that's all the lfi compiler supports
-for now" (`arm64_lfi_device.go:69-77`). Only arm64 device is registered
-(`arm64_lfi_device.go:85-87`); there is no host or x86 LFI toolchain in 17.
+`aarch64_lfi-...` 三元组驱动 clang 的 LFI 汇编重写阶段——保留的上下文寄存器和掩码内存访问来自编译器，而非 Soong 标志。工厂还强制使用 `armv8-a`/`cortex-a53` 和 `branchprot`，因为如注释所述，“这是目前 LFI 编译器支持的全部” (`arm64_lfi_device.go:69-77`)。仅注册了 arm64 设备 (`arm64_lfi_device.go:85-87`)；17 版本中没有主机或 x86 LFI 工具链。
 
-### 43.3.2 How a module opts in
+### 43.3.2 模块如何选择加入
 
-A `cc` module enables LFI through two cooperating properties parsed in
-`build/soong/cc/lfi.go`:
+`cc` 模块通过两个在 `build/soong/cc/lfi.go` 中解析的协同属性启用 LFI：
 
-- `lfi_supported: true` declares that a module *may* be built in an LFI variant.
-- `lfi: { enabled: true }` (on a binary) actually turns it on. The
-  `LFIProperties` struct (`build/soong/cc/lfi.go:39-45`) also carries
-  `stores_only` and `use_rlbox`, both currently rejected as unsupported
-  (`lfi.go:87-92`).
+- `lfi_supported: true` 声明一个模块 *可能* 以 LFI 变体构建。
+- `lfi: { enabled: true }`（在二进制文件上）实际启用它。`LFIProperties` 结构体（`build/soong/cc/lfi.go:39-45`）还包含 `stores_only` 和 `use_rlbox`，目前均被拒绝为不支持（`lfi.go:87-92`）。
 
-`lfi.begin` (`build/soong/cc/lfi.go:77-97`) gates LFI to arm64 device, non-SDK
-variants only, and enforces the contract that `lfi.enabled` requires
-`lfi_supported: true`:
+`lfi.begin`（`build/soong/cc/lfi.go:77-97`）将 LFI 限制为仅 arm64 设备、非 SDK 变体，并强制执行 `lfi.enabled` 需要 `lfi_supported: true` 的约定：
 
 ```go
 // build/soong/cc/lfi.go:77-85
@@ -303,20 +144,11 @@ func (lfi *Lfi) begin(ctx BaseModuleContext) {
 	}
 ```
 
-Enabling LFI on a binary then propagates down its static-dependency graph: a
-`lfiTransitionMutator` (`build/soong/cc/lfi.go:149-255`) creates an
-`lfi_stores_and_loads` (or `lfi_stores_only`) variant of every static dependency
-of an LFI binary, so the whole transitive closure is recompiled with the LFI
-toolchain. That is why the C library and math library need LFI builds of their
-own: `libc_lfi` (`bionic/libc/Android.bp`) and `libm_lfi`
-(`bionic/libm/Android.bp`) are arm64-only, `nocrt`, `stl: "none"`,
-`lfi_supported: true` static libraries restricted to the swcodec APEX. A sandboxed
-library has no normal libc — it links these LFI-built variants instead.
+在二进制文件上启用 LFI 会沿着其静态依赖图向下传播：一个 `lfiTransitionMutator`（`build/soong/cc/lfi.go:149-255`）为 LFI 二进制文件的每个静态依赖创建一个 `lfi_stores_and_loads`（或 `lfi_stores_only`）变体，因此整个传递闭包都会用 LFI 工具链重新编译。这就是为什么 C 库和数学库需要自己的 LFI 构建：`libc_lfi`（`bionic/libc/Android.bp`）和 `libm_lfi`（`bionic/libm/Android.bp`）是仅 arm64、`nocrt`、`stl: "none"`、`lfi_supported: true` 的静态库，并限制在 swcodec APEX 内。沙盒库没有普通的 libc——它取而代之链接这些 LFI 构建的变体。
 
 ### 43.3.3 `system_lfi_defaults`
 
-`system/lfi/Android.bp` collects the common settings every sandboxed library
-needs into one `cc_defaults`:
+`system/lfi/Android.bp` 将每个沙盒库所需的通用设置收集到一个 `cc_defaults` 中：
 
 ```
 // system/lfi/Android.bp:32-60
@@ -343,17 +175,11 @@ cc_defaults {
 }
 ```
 
-Everything here follows from the sandbox model: `stl: "none"` and
-`system_shared_libs: []` because the sandbox has no normal C++ or system
-libraries; `nocrt: true` because `boxrt`/`relocator` supply startup, not the
-ordinary CRT; `libc_lfi`/`libm_lfi` as the only libraries; arm64-only; and
-`apex_available` restricted to `com.android.media.swcodec`, which both documents
-and enforces that the first production scope is exactly the software codec APEX.
+这里的一切都源于沙盒模型：`stl: "none"` 和 `system_shared_libs: []` 因为沙盒没有普通的 C++ 或系统库；`nocrt: true` 因为 `boxrt`/`relocator` 提供启动代码，而不是普通的 CRT；`libc_lfi`/`libm_lfi` 作为唯一的库；仅 arm64；并且 `apex_available` 限制为 `com.android.media.swcodec`，这既记录了也强制要求第一个生产范围恰好是软件编解码器 APEX。
 
-The end-to-end build pipeline for the Opus sandbox is the chain of all of the
-above.
+Opus 沙盒的端到端构建管道是以上所有环节的链式组合。
 
-#### Build-time pipeline: from libopus source to a verified sandbox library
+#### 构建时管道：从 libopus 源到经过验证的沙盒库
 
 ```mermaid
 flowchart TD
@@ -365,43 +191,23 @@ flowchart TD
   VER -->|"errors=0"| OUT["libopus_lfi sandbox image<br/>(in com.android.media.swcodec)"]
   VER -->|"unsafe instruction"| FAIL["build/load rejected"]
 ```
+## 43.4 加载并运行沙盒编解码器（Sandboxed Codec）
 
-## 43.4 Loading and Running a Sandboxed Codec
+运行时消费者是媒体编解码栈。沙盒编解码器暴露的边界是 `libapexcodecs`；选择进程内 LFI 路径的开关是 `in_process_sw_codec_lfi` aconfig 标志；实际的沙盒解码器是 `C2ApexOpusDec`。
 
-The runtime consumer is the media codec stack. The boundary across which a
-sandboxed codec is exposed is `libapexcodecs`; the switch that selects the
-in-process LFI path is the `in_process_sw_codec_lfi` aconfig flag; and the actual
-sandboxed decoder is `C2ApexOpusDec`.
+### 43.4.1 `libapexcodecs`：C ABI 边界
 
-### 43.4.1 `libapexcodecs`: the C ABI boundary
+`libapexcodecs` 是一个稳定的 C ABI，允许可更新的媒体（swcodec）APEX 向框架暴露 Codec2 软件组件。其头文件（`frameworks/av/media/module/libapexcodecs/include/apex/ApexCodecs.h`）定义了一个不透明的 C 接口——`ApexCodec_ComponentStore`、`ApexCodec_Component` 以及 `ApexCodec_Component_create/start/flush/reset/process`——框架通过 `dlopen` 加载 `libcom.android.media.swcodec.apexcodecs.so` 来延迟加载实现（`frameworks/av/media/codec2/hal/client/ApexCodecsLazy.cpp:104`）。
 
-`libapexcodecs` is a stable C ABI that lets the updatable media (swcodec) APEX
-expose Codec2 software components to the framework. Its header
-(`frameworks/av/media/module/libapexcodecs/include/apex/ApexCodecs.h`) defines an
-opaque C surface — `ApexCodec_ComponentStore`, `ApexCodec_Component`, and
-`ApexCodec_Component_create/start/flush/reset/process` — and the framework loads
-the implementation lazily by `dlopen`ing
-`libcom.android.media.swcodec.apexcodecs.so`
-(`frameworks/av/media/codec2/hal/client/ApexCodecsLazy.cpp:104`).
+对于 LFI 至关重要的，头文件还暴露了一对内存映射挂钩（memory-mapping hooks）。`ApexCodec_GetMapFn` 和 `ApexCodec_GetUnmapFn`（`ApexCodecs.h:275-297`）返回 `mmap`/`munmap` 形状的函数指针，头文件准确解释了它们存在的原因：
 
-Crucially for LFI, the header also exposes a pair of memory-mapping hooks.
-`ApexCodec_GetMapFn` and `ApexCodec_GetUnmapFn`
-(`ApexCodecs.h:275-297`) return `mmap`/`munmap`-shaped function pointers, and the
-header explains exactly why they exist:
+> 当编解码器在沙盒机制（如 LFI，轻量级故障隔离）下运行时，框架使用此接口处理内存缓冲区。在这种情况下，映射需要将地址放置在特定的沙盒区域中，以便沙盒库能够访问该指针。
 
-> This is used by the framework to handle memory buffers when codecs are running
-> under sandboxing mechanisms such as LFI (Lightweight Fault Isolation). In such
-> cases, the mapping needs to have an address in the specific sandboxed region for
-> the sandboxed library to access the pointer.
+沙盒解码器只能访问其盒子内部的地址，因此框架不能将映射在任意主机地址上的缓冲区直接交给它。这些挂钩允许沙盒提供映射，使缓冲区落在盒子内部。
 
-A sandboxed decoder can only touch addresses inside its box, so the framework
-cannot hand it a buffer mapped at an arbitrary host address. These hooks let the
-sandbox supply the mapping so the buffer lands inside the box.
+### 43.4.2 `in_process_sw_codec_lfi` 标志
 
-### 43.4.2 The `in_process_sw_codec_lfi` flag
-
-The whole path is gated by a single aconfig flag
-(`frameworks/av/media/aconfig/codec_fwk.aconfig:152-157`):
+整个路径由一个单一的 aconfig 标志控制（`frameworks/av/media/aconfig/codec_fwk.aconfig:152-157`）：
 
 ```
 flag {
@@ -412,10 +218,7 @@ flag {
 }
 ```
 
-It is read in two places. First, it controls how a codec advertises its security
-model. `MediaCodecInfo::getSecurityModel()` reports an ApexCodecs-owned component
-as memory-safe only when the flag is on
-(`frameworks/av/media/libmedia/MediaCodecInfo.cpp:199-205`):
+该标志在两个地方被读取。首先，它控制编解码器如何通告其安全模型。`MediaCodecInfo::getSecurityModel()` 仅当该标志开启时，才将 ApexCodecs 拥有的组件报告为内存安全（`frameworks/av/media/libmedia/MediaCodecInfo.cpp:199-205`）：
 
 ```cpp
 // frameworks/av/media/libmedia/MediaCodecInfo.cpp:199-205
@@ -429,11 +232,7 @@ int MediaCodecInfo::getSecurityModel() const {
 }
 ```
 
-Second, it selects the buffer-mapping functions. When the flag is on, the codec2
-client swaps the default `::mmap`/`::munmap` for the sandbox-aware mapping
-functions so input buffers are mapped inside the box
-(`frameworks/av/media/codec2/hal/client/client.cpp:1906-1914`, and again for const
-linear blocks at `:2031-2038`):
+其次，它选择缓冲区映射函数。当标志开启时，codec2 客户端将默认的 `::mmap`/`::munmap` 替换为沙盒感知的映射函数，以便输入缓冲区被映射到盒子内部（`frameworks/av/media/codec2/hal/client/client.cpp:1906-1914`，以及常量线性块处 `:2031-2038`）：
 
 ```cpp
 // frameworks/av/media/codec2/hal/client/client.cpp:1906-1914
@@ -449,18 +248,11 @@ if (__builtin_available(android 37, *)) {
 }
 ```
 
-### 43.4.3 `C2ApexOpusDec`: a codec inside the box
+### 43.4.3 `C2ApexOpusDec`：盒子内部的编解码器
 
-`C2ApexOpusDec` (`frameworks/av/media/module/libapexcodecs/C2ApexOpusDec.cpp`) is
-the first decoder wired to run inside an LFI sandbox. The `libopus` functions it
-calls are not linked directly; they are reached through the `lfi-bind`-generated
-`libopus_lfi_bin_box` shim (`#include "libopus_lfi_bin_box.h"`,
-`C2ApexOpusDec.cpp:37`). Three things happen at the integration seam.
+`C2ApexOpusDec`（`frameworks/av/media/module/libapexcodecs/C2ApexOpusDec.cpp`）是第一个被设计为在 LFI 沙盒中运行的解码器。它调用的 `libopus` 函数不是直接链接的，而是通过 `lfi-bind` 生成的 `libopus_lfi_bin_box` 垫片（shim）来访问（`#include "libopus_lfi_bin_box.h"`，`C2ApexOpusDec.cpp:37`）。在集成接口处发生了三件事。
 
-**The sandbox is initialized once.** A `SandboxInitializer` singleton calls the
-generated box-init exactly once, guarded by a mutex
-(`C2ApexOpusDec.cpp:94-103`), and the decoder constructor calls
-`SandboxInitializer::Get().ensure()` (`:176`):
+**沙盒只初始化一次。** 一个 `SandboxInitializer` 单例在被互斥锁保护的情况下，恰好调用一次生成的盒子初始化函数（`C2ApexOpusDec.cpp:94-103`），解码器构造函数调用 `SandboxInitializer::Get().ensure()`（`:176`）：
 
 ```cpp
 // frameworks/av/media/module/libapexcodecs/C2ApexOpusDec.cpp:94-103
@@ -476,11 +268,7 @@ bool ensure() {
 }
 ```
 
-**Memory comes from inside the box.** Allocations that the decoder will touch use
-the sandbox heap, not the host heap. `LfiAlloc` is a RAII wrapper around the
-generated `libopus_lfi_bin_box_malloc`/`_free` (`C2ApexOpusDec.cpp:71-85`), and the
-mapping hooks the framework asked for in §43.4.2 forward to the box's own
-`mmap`/`munmap` (`C2ApexOpusDec.cpp:207-215`):
+**内存来自盒子内部。** 解码器将接触的分配使用沙盒堆，而非主机堆。`LfiAlloc` 是围绕生成的 `libopus_lfi_bin_box_malloc`/`_free` 的 RAII 包装器（`C2ApexOpusDec.cpp:71-85`），框架在 §43.4.2 中请求的映射挂钩则转发到盒子自身的 `mmap`/`munmap`（`C2ApexOpusDec.cpp:207-215`）：
 
 ```cpp
 // frameworks/av/media/module/libapexcodecs/C2ApexOpusDec.cpp:207-215
@@ -493,10 +281,7 @@ int C2ApexOpusDec::Unmap(void *addr, size_t size) {
 }
 ```
 
-**Every codec call crosses the trampoline.** The actual decode work invokes
-`libopus` only through the `LFI_CALL` macro, which routes the call through the
-generated trampoline into the sandbox and back — for example creating the decoder
-(`C2ApexOpusDec.cpp:360`) and decoding a frame (`:478`):
+**每个编解码器调用都经过跳板。** 实际的解码工作仅通过 `LFI_CALL` 宏调用 `libopus`，该宏通过生成的跳板（trampoline）将调用路由到沙盒并返回——例如创建解码器（`C2ApexOpusDec.cpp:360`）和解码一帧（`:478`）：
 
 ```cpp
 // frameworks/av/media/module/libapexcodecs/C2ApexOpusDec.cpp:360, 478
@@ -505,15 +290,11 @@ mDecoder = LFI_CALL(opus_multistream_decoder_create, /* ...args... */);
 int numSamples = LFI_CALL(opus_multistream_decode, /* ...args... */);
 ```
 
-Because the decoder is reached only through `LFI_CALL` and only ever touches
-box-allocated, box-mapped memory, a corruption bug in `opus_multistream_decode`
-can scribble over the sandbox heap but cannot reach the host process's memory —
-and it cannot make a syscall, because the verifier guarantees the only way out is
-back through the runtime's host-call handler.
+由于解码器仅通过 `LFI_CALL` 访问，并且只接触盒子分配、盒子映射的内存，`opus_multiseam_decode` 中的破坏性错误可以污染沙盒堆，但无法触及宿主进程的内存——并且它无法进行系统调用，因为验证器保证唯一的退出路径是通过运行时的宿主调用处理程序返回。
 
-The end-to-end runtime flow is below.
+端到端的运行时流程如下所示。
 
-#### Runtime: decoding a frame through the LFI sandbox
+#### 运行时：通过 LFI 沙盒解码一帧
 
 ```mermaid
 sequenceDiagram
@@ -536,69 +317,35 @@ sequenceDiagram
     RT-->>OD: return value
     OD-->>FW: output buffer
 ```
+## 43.5 安全权衡
 
-## 43.5 Security Tradeoffs
+LFI 改变了隔离问题的形态，而非严格地改善它，其中的权衡值得精确地加以说明。
 
-LFI changes the shape of the isolation problem rather than strictly improving it,
-and the tradeoffs are worth being precise about.
+**你获得的好处。** 解码器在进程内运行，因此无需 Binder 往返调用，也无需为每一帧处理跨进程缓冲区管道——相比独立进程模型，延迟更低、开销更小。内存安全保证不依赖于信任解码器甚至编译器，因为验证器（verifier）会重新检查最终的二进制文件并拒绝任何不安全的内容；该保证的可信计算基（trusted computing base, TCB）是小型验证器加上运行时环境，而非庞大的不可信库。而且边界是细粒度的：每个沙箱化的库都有自己的 `LFIBox`。
 
-**What you gain.** The decoder runs in-process, so there is no Binder round trip
-and no cross-process buffer plumbing for every frame — lower latency and less
-overhead than the separate-process model. The memory-safety guarantee does not
-depend on trusting the decoder or even the compiler, because the verifier
-re-checks the finished binary and rejects anything unsafe; the trusted computing
-base for the guarantee is the small verifier plus the runtime, not the large
-untrusted library. And the boundary is fine-grained: each sandboxed library gets
-its own `LFIBox`.
+**相对于独立进程，你放弃了什么。** 进程边界是一种粗粒度但非常易于理解的屏障：独立的地址空间、独立的凭据、由内核强制执行，并且能防御超出内存安全漏洞的范围。LFI 的保证范围更窄——它仅保证内存安全和控制流约束，由*同一*地址空间中的已验证代码强制执行。它本身无法阻止侧信道泄漏，其正确性依赖于验证器对每条指令形式的判断无误。这正是平台将 LFI 编解码器建模为 `SECURITY_MODEL_MEMORY_SAFE`，而非等同于 `SECURITY_MODEL_SANDBOXED`（`frameworks/av/media/libmedia/MediaCodecInfo.cpp:199`）的原因：两者是不同的保证，以不同模型的形式呈现给调用者。
 
-**What you give up relative to a separate process.** A process boundary is a
-coarse but very well-understood barrier: separate address space, separate
-credentials, kernel-enforced, and effective against more than memory-safety bugs.
-LFI's guarantee is narrower — it is memory safety and control-flow confinement,
-enforced by verified code in the *same* address space. It does not by itself stop
-side-channel leakage, and its correctness rests on the verifier being right about
-every instruction form. That is precisely why the platform models the LFI codec as
-`SECURITY_MODEL_MEMORY_SAFE` and not as the same thing as
-`SECURITY_MODEL_SANDBOXED` (`frameworks/av/media/libmedia/MediaCodecInfo.cpp:199`):
-they are different guarantees, surfaced to callers as different models.
+**为什么在版本 17 中其范围有意保持很小。** 源码中的多个信号表明这是“全新且受限的”：LFI 在 Soong 中仅支持 arm64 设备（`build/soong/cc/lfi.go:79`），`system_lfi_defaults` 仅对 `com.android.media.swcodec` 开放 `apex_available`（`system/lfi/Android.bp:39-41`），整个运行时路径位于 `in_process_sw_codec_lfi` aconfig 标志之后（`frameworks/av/media/aconfig/codec_fwk.aconfig:153`），较弱的仅存储模式（stores-only）和 RLBox 模式会被解析，但被拒绝为“尚未支持”（`build/soong/cc/lfi.go:88-91`）。首个使用者是单个音频解码器。这是引入新隔离原语的保守方式：先在单个受限且可被攻击者触达的组件（软件编解码器，媒体 CVE 的历史源头）上证明其有效性，然后才扩大范围。
 
-**Why the scope is deliberately small in 17.** Several signals in the source say
-"new and constrained": LFI is arm64-device-only in Soong
-(`build/soong/cc/lfi.go:79`), `system_lfi_defaults` is `apex_available` only to
-`com.android.media.swcodec` (`system/lfi/Android.bp:39-41`), the whole runtime path
-is behind the `in_process_sw_codec_lfi` aconfig flag
-(`frameworks/av/media/aconfig/codec_fwk.aconfig:153`), and the weaker
-stores-only and RLBox modes are parsed but rejected as "not supported yet"
-(`build/soong/cc/lfi.go:88-91`). The first consumer is a single audio decoder.
-This is the conservative way to introduce a new isolation primitive: prove it on
-one well-bounded, attacker-reachable component (a software codec, the historic
-source of media CVEs) before widening it.
+诚实的总结是：LFI 并非进程隔离的替代品；它是一种更轻量的第二种工具，在整体额外进程代价过高的情况下，为不可信的原生代码提供内存安全，并由一个携带保证的小型已验证 TCB 来承载。
+## 43.6 动手尝试
 
-The honest summary is that LFI is not a replacement for process isolation; it is a
-second, lighter tool that gives memory safety for untrusted native code where a
-whole extra process would be too expensive, with a small verified TCB carrying the
-guarantee.
+以下命令用于检查 Android 17 源码树和运行中设备上的 LFI 集成情况。请从 `android17-release` 检出的根目录执行源码树命令。
 
-## 43.6 Try It
-
-These commands inspect the LFI integration on an Android 17 source tree and a
-running device. Run the tree commands from the root of an `android17-release`
-checkout.
-
-- See the in-tree glue and its three pieces:
+- 查看树内胶水代码及其三个组成部分：
 
   ```bash
   ls system/lfi system/lfi/boxrt system/lfi/allocator system/lfi/relocator
   cat system/lfi/README.md
   ```
 
-- Read the `cc_defaults` every sandboxed library inherits:
+- 阅读每个沙箱化库所继承的 `cc_defaults`：
 
   ```bash
   sed -n '/cc_defaults/,/^}/p' system/lfi/Android.bp
   ```
 
-- Find the LFI toolchain wiring in Soong and the per-module opt-in:
+- 在 Soong 中查找 LFI 工具链的连接以及每个模块的 opt-in 机制：
 
   ```bash
   grep -rn "Lfi()\|registerLFIToolchainFactory" build/soong/cc/config/
@@ -606,88 +353,61 @@ checkout.
   sed -n '39,97p' build/soong/cc/lfi.go
   ```
 
-- Locate the feature flag and its two read sites:
+- 定位功能标志及其两个读取位置：
 
   ```bash
   grep -n -A4 "in_process_sw_codec_lfi" frameworks/av/media/aconfig/codec_fwk.aconfig
   grep -rn "in_process_sw_codec_lfi" frameworks/av/media/libmedia frameworks/av/media/codec2/hal/client
   ```
 
-- Read the sandbox seam in the Opus decoder (init, alloc, map, `LFI_CALL`):
+- 阅读 Opus 解码器中的沙箱接口（init, alloc, map, `LFI_CALL`）：
 
   ```bash
   grep -n "libopus_lfi_bin_box\|LFI_CALL\|SandboxInitializer" \
       frameworks/av/media/module/libapexcodecs/C2ApexOpusDec.cpp
   ```
 
-- Inspect the external verifier and runtime contracts (integration only):
+- 检查外部验证器和运行时契约（仅集成部分）：
 
   ```bash
   sed -n '1,54p' external/lfi/lfi-verifier/src/include/lfiv.h
   sed -n '16,28p' external/lfi/lfi-runtime/core/include/lfi_core.h
   ```
 
-- On a running Android 17 device, see whether a codec reports the new
-  memory-safe security model and whether the flag is set:
+- 在运行中的 Android 17 设备上，检查编解码器是否报告了新的内存安全安全模型以及标志是否已设置：
 
   ```bash
   adb shell cmd media.codec list 2>/dev/null | grep -i secur
   adb shell device_config get codec_fwk in_process_sw_codec_lfi
   ```
+## 总结
 
-## Summary
+- **LFI（Library Fault Isolation，库故障隔离）是对不受信任原生代码的软件故障隔离。** 它通过经过验证的机器码将库的内存访问和控制流限制在宿主进程的保留区域内，从而在不使用独立进程的情况下提供内存安全边界。Android 17 将其作为第二种更轻量的隔离原语引入，与传统的独立进程沙箱并存。
+- **威胁模型是内存安全，而非完整进程隔离。** 保护对象是宿主进程；攻击者是一个畸形的比特流，破坏不受信任的 C 解码器。平台通过将 LFI 编解码器报告为 `SECURITY_MODEL_MEMORY_SAFE`（独立于独立进程的 `SECURITY_MODEL_SANDBOXED`）来体现这一区别。
+- **验证器、运行时和绑定分布在两个代码树中。** `external/lfi` 包含了工具链——`lfi-verifier`（可信根，拒绝不安全指令）、`lfi-runtime`/`liblfi`（保留/映射沙箱并处理宿主调用）、`lfi-bind`（生成 init + `LFI_CALL` 跳板）、`rlbox`/`rlbox-lfi`（更高级的 API，尚未使用）以及 `disarm`/`fadec` 解码器。`system/lfi` 添加了沙箱内的胶水代码：`boxrt`、自旋锁 `allocator`（分配器）和静态 PIE `relocator`（重定位器）。
+- **Soong 拥有 LFI 交叉工具链。** `aarch64_lfi` 的 clang 三元组驱动重写过程；模块通过 `lfi_supported`/`lfi: { enabled }` 选择加入；转换变异器（transition mutator）重新编译整个静态依赖闭包（因此有 `libc_lfi`/`libm_lfi`）；`system_lfi_defaults` 封装了通用设置，作用域限定于 swcodec APEX 和 arm64。
+- **首个使用者是沙箱化的软件 Opus 解码器。** `libapexcodecs` 是 C ABI 边界；`ApexCodec_GetMapFn`/`GetUnmapFn` 在沙箱内映射缓冲区；`C2ApexOpusDec` 初始化沙箱一次，从沙箱分配和映射内存，并仅通过 `LFI_CALL` 跳板调用 `libopus`——所有这些都由 `in_process_sw_codec_lfi` 标志控制。
+- **取舍在于以更低成本换取更窄的保证。** LFI 通过一个小的已验证可信计算基（TCB）实现进程内内存安全，但它无法替代独立进程通过内核强加的粗粒度屏障；Android 17 特意将其范围限制在一个解码器之后的一个标志下。
 
-- **LFI is software fault isolation for untrusted native code.** It confines a
-  library's memory accesses and control flow to a reserved region of its host
-  process via verified machine code, giving a memory-safety boundary without a
-  separate process. Android 17 adds it as a second, lighter isolation primitive
-  alongside the classic separate-process sandbox.
-- **The threat model is memory safety, not full process isolation.** The asset is
-  the host process; the adversary is a malformed bitstream corrupting an untrusted
-  C decoder. The platform reflects the distinction by reporting the LFI codec as
-  `SECURITY_MODEL_MEMORY_SAFE`, separate from the separate-process
-  `SECURITY_MODEL_SANDBOXED`.
-- **Verifier, runtime, and binding split across two trees.** `external/lfi`
-  vendors the toolchain — `lfi-verifier` (the trusted root that rejects
-  unsafe instructions), `lfi-runtime`/`liblfi` (reserves/maps the box and handles
-  host calls), `lfi-bind` (generates init + `LFI_CALL` trampolines), `rlbox`/
-  `rlbox-lfi` (a higher-level API, not yet used), and the `disarm`/`fadec`
-  decoders. `system/lfi` adds the in-sandbox glue: `boxrt`, a spinlock
-  `allocator`, and a static-PIE `relocator`.
-- **Soong has an LFI cross-toolchain.** An `aarch64_lfi` clang triple drives the
-  rewriting pass; modules opt in with `lfi_supported`/`lfi: { enabled }`; a
-  transition mutator recompiles the whole static-dependency closure (hence
-  `libc_lfi`/`libm_lfi`); and `system_lfi_defaults` packages the common settings,
-  scoped to the swcodec APEX and arm64.
-- **The first consumer is a sandboxed software Opus decoder.** `libapexcodecs`
-  is the C ABI boundary; `ApexCodec_GetMapFn`/`GetUnmapFn` map buffers inside the
-  box; `C2ApexOpusDec` initializes the sandbox once, allocates and maps from the
-  box, and calls `libopus` only through `LFI_CALL` trampolines — all gated by the
-  `in_process_sw_codec_lfi` flag.
-- **The tradeoff is a narrower guarantee for much lower cost.** LFI buys
-  in-process memory safety with a small verified TCB, but it is not a substitute
-  for the coarse, kernel-enforced barrier of a separate process; 17 keeps it
-  deliberately scoped to one decoder behind a flag.
+### 关键源文件参考
 
-### Key Source Files Reference
-
-| File | Purpose |
-|------|---------|
-| `system/lfi/README.md` | Describes the in-tree glue: `boxrt`, `allocator`, `relocator` |
-| `system/lfi/Android.bp` | `system_lfi_defaults` cc_defaults (arm64, nocrt, swcodec-only) |
-| `system/lfi/boxrt/boxrt_minimal.c` | In-sandbox runtime stubs (`abort`, `lfi_brk`, `_lfi_ret`) |
-| `system/lfi/allocator/alloc.c` | Thread-safe spinlock allocator for the sandbox heap |
-| `system/lfi/relocator/relocate.c` | Static-PIE relocation loader for the sandbox image |
-| `external/lfi/lfi-verifier/src/include/lfiv.h` | Verifier API: `lfiv_verify_arm64/x64/riscv64`, box types |
-| `external/lfi/lfi-runtime/core/include/lfi_core.h` | Runtime model: `LFIEngine`, `LFIBox`, `LFIContext`, `LFIOptions` |
-| `external/lfi/lfi-bind/README.md` | Trampoline/init generator; sandboxed-library workflow |
-| `external/lfi/rlbox-lfi/README.md` | RLBox API integrated with the LFI backend |
-| `build/soong/cc/lfi.go` | `lfi_supported`/`lfi.enabled` properties, transition mutator |
-| `build/soong/cc/config/arm64_lfi_device.go` | arm64 LFI toolchain (`aarch64_lfi` clang triple) |
-| `build/soong/cc/config/toolchain.go` | Toolchain `Lfi()` selection and factory registration |
-| `bionic/libc/Android.bp` / `bionic/libm/Android.bp` | `libc_lfi` / `libm_lfi` LFI-built C/math libraries |
-| `frameworks/av/media/aconfig/codec_fwk.aconfig` | `in_process_sw_codec_lfi` feature flag |
-| `frameworks/av/media/module/libapexcodecs/include/apex/ApexCodecs.h` | C ABI boundary; `ApexCodec_GetMapFn`/`GetUnmapFn` for LFI |
-| `frameworks/av/media/module/libapexcodecs/C2ApexOpusDec.cpp` | Sandboxed Opus decoder: init, alloc, map, `LFI_CALL` |
+| 文件 | 用途 |
+|------|------|
+| `system/lfi/README.md` | 描述树内胶水代码：`boxrt`、`allocator`、`relocator` |
+| `system/lfi/Android.bp` | `system_lfi_defaults` cc_defaults（arm64、nocrt、仅 swcodec） |
+| `system/lfi/boxrt/boxrt_minimal.c` | 沙箱内运行时存根（`abort`、`lfi_brk`、`_lfi_ret`） |
+| `system/lfi/allocator/alloc.c` | 沙箱堆的线程安全自旋锁分配器 |
+| `system/lfi/relocator/relocate.c` | 沙箱镜像的静态 PIE 重定位加载器 |
+| `external/lfi/lfi-verifier/src/include/lfiv.h` | 验证器 API：`lfiv_verify_arm64/x64/riscv64`，沙箱类型 |
+| `external/lfi/lfi-runtime/core/include/lfi_core.h` | 运行时模型：`LFIEngine`、`LFIBox`、`LFIContext`、`LFIOptions` |
+| `external/lfi/lfi-bind/README.md` | 跳板/初始化生成器；沙箱化库工作流 |
+| `external/lfi/rlbox-lfi/README.md` | 集成 LFI 后端的 RLBox API |
+| `build/soong/cc/lfi.go` | `lfi_supported`/`lfi.enabled` 属性，转换变异器 |
+| `build/soong/cc/config/arm64_lfi_device.go` | arm64 LFI 工具链（`aarch64_lfi` clang 三元组） |
+| `build/soong/cc/config/toolchain.go` | 工具链 `Lfi()` 选择与工厂注册 |
+| `bionic/libc/Android.bp` / `bionic/libm/Android.bp` | `libc_lfi` / `libm_lfi` LFI 构建的 C/数学库 |
+| `frameworks/av/media/aconfig/codec_fwk.aconfig` | `in_process_sw_codec_lfi` 功能标志 |
+| `frameworks/av/media/module/libapexcodecs/include/apex/ApexCodecs.h` | C ABI 边界；用于 LFI 的 `ApexCodec_GetMapFn`/`GetUnmapFn` |
+| `frameworks/av/media/module/libapexcodecs/C2ApexOpusDec.cpp` | 沙箱化 Opus 解码器：初始化、分配、映射、`LFI_CALL` |
 | `frameworks/av/media/libmedia/MediaCodecInfo.cpp` | `getSecurityModel()` -> `SECURITY_MODEL_MEMORY_SAFE` |
-| `frameworks/av/media/codec2/hal/client/client.cpp` | Flag-gated swap to sandbox-aware buffer mapping |
+| `frameworks/av/media/codec2/hal/client/client.cpp` | 标志开关，切换到沙箱感知的缓冲区映射 |

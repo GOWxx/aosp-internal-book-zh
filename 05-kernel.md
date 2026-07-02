@@ -1,86 +1,50 @@
-# Chapter 5: Kernel
+# 第 5 章：内核
 
-The Linux kernel is the foundation of every Android device. It manages hardware,
-enforces security boundaries, schedules processes, and provides the low-level
-primitives -- such as Binder IPC and shared memory -- on which the entire Android
-framework is built. Yet the kernel running on an Android device is not a stock
-upstream Linux kernel. Over more than fifteen years, Android has accumulated a
-set of kernel modifications, out-of-tree drivers, and configuration requirements
-that distinguish it from any desktop or server Linux distribution.
+Linux 内核是每台 Android 设备的基础。它管理硬件、强制执行安全边界、调度进程，并提供底层原语——例如 Binder IPC（Binder 进程间通信）和共享内存——整个 Android 框架都构建在这些原语之上。然而，运行在 Android 设备上的内核并非原生的上游 Linux 内核。经过超过十五年的发展，Android 积累了一系列内核修改、树外驱动和配置要求，使其有别于任何桌面或服务器 Linux 发行版。
 
-This chapter examines the Android kernel in depth: what Android adds to upstream
-Linux, how the Generic Kernel Image (GKI) architecture reduces fragmentation,
-how individual Android-specific subsystems work at the driver level, how device
-trees describe hardware, how kernel configuration is managed across releases, how
-the kernel integrates into the AOSP build system, and how to debug kernel-level
-problems on real and emulated devices.
+本章深入剖析 Android 内核：Android 对上游 Linux 添加了什么，通用内核映像（Generic Kernel Image，GKI）架构如何减少碎片化，各个 Android 专用子系统在驱动层面如何工作，设备树如何描述硬件，各版本之间的内核配置如何管理，内核如何集成到 AOSP 构建系统中，以及如何调试真实设备和模拟设备上的内核级问题。
 
-Throughout this chapter, we reference real files in the AOSP source tree. Every
-path, config fragment, and module name cited here can be found in that tree. The
-chapter is current as of Android 17, whose Android Common Kernel branch is
-`android17-6.18` (upstream LTS 6.18). Section 5.8 collects the kernel-layer
-changes that landed with Android 17, including the new GKI branch, the maturing
-16 KB page size story, and the relocation of `fs_mgr` and its sibling libraries
-out of `system/core` into the new `system/fs/` tree.
+在本章中，我们会引用 AOSP 源代码树中的真实文件。此处引用的每个路径、配置片段和模块名称均可在该树中找到。本章内容基于 Android 17，其 Android 通用内核分支为 `android17-6.18`（上游 LTS 6.18）。第 5.8 节汇总了随 Android 17 引入的内核层变更，包括新的 GKI 分支、逐步成熟的 16 KB 页面大小方案，以及将 `fs_mgr` 及其相关库从 `system/core` 移至新的 `system/fs/` 树。
+## 5.1 Android 内核与上游 Linux 对比
 
----
+### 5.1.1 并非真正分叉的分叉
 
-## 5.1 Android Kernel vs Upstream Linux
+Android 并没有维护一个永久性的 Linux 内核分叉（Fork）。相反，Google 维护着一组“Android 通用内核（Android Common Kernel，ACK）”分支，这些分支跟踪特定的上游长期支持（Long-Term Support，LTS）版本。每个 ACK 分支都从一个上游 LTS 标签（例如 `6.6`、`6.12`、`6.18`）开始，并添加一组精心筛选的补丁，以提供 Android 特有的功能。Android 17 的分支是 `android17-6.18`，跟踪上游 LTS 6.18。这些补丁可分为以下几类：
 
-### 5.1.1 The Fork That Is Not Really a Fork
+1. **Android 专用驱动**，用于实现核心平台功能（Binder、ashmem、incremental-fs）
+2. **调度器和内存管理变更**，旨在提升移动设备的交互性能
+3. **安全加固**，超出上游默认提供的程度
+4. **厂商钩子基础设施**（追踪事件和受限厂商钩子），允许 SoC 厂商在不修改内核核心代码的前提下定制行为
+5. **测试与调试基础设施**，深度集成于 Android 的测试流水线
 
-Android does not maintain a permanent fork of the Linux kernel. Instead, Google
-maintains a set of "Android Common Kernel" (ACK) branches that track specific
-upstream Long-Term Support (LTS) releases. Each ACK branch starts from an
-upstream LTS tag (e.g., `6.6`, `6.12`, `6.18`) and adds a curated set of patches
-that provide Android-specific functionality. Android 17's branch is
-`android17-6.18`, tracking upstream LTS 6.18. These patches fall into several
-categories:
+目标是尽可能缩小与上游的差异。多年来，许多最初出现在 Android 树中的补丁已被合入上游———唤醒锁（现为 `PM_WAKELOCKS`）、低内存终止器（已被基于 PSI（压力停顿信息，Pressure Stall Information）的用户空间 lmkd 取代）以及 `ashmem`（正逐渐被 `memfd` 取代）都是这种融合的典型例子。
 
-1. **Android-specific drivers** that implement core platform features (Binder,
-   ashmem, incremental-fs)
-2. **Scheduler and memory management changes** that improve interactive
-   performance on mobile devices
-3. **Security hardening** beyond what upstream provides by default
-4. **Vendor hook infrastructure** (trace events and restricted vendor hooks)
-   that allow SoC vendors to customize behavior without modifying core kernel
-   code
-5. **Test and debug infrastructure** integrated with Android's testing pipeline
+### 5.1.2 主要的 Android 内核新增功能
 
-The goal is to minimize the delta from upstream. Many patches that originated in
-the Android tree have been upstreamed over the years -- wakelocks (now
-`PM_WAKELOCKS`), the low memory killer (replaced by PSI-based userspace lmkd),
-and `ashmem` (being superseded by `memfd`) are all examples of this convergence.
+下表总结了 Android 在标准上游内核之上所增加或必须依赖的最关键内核级功能：
 
-### 5.1.2 Major Android Additions
+| 功能 | 内核配置 | 用途 | 状态 |
+|------|---------|------|------|
+| Binder IPC | `CONFIG_ANDROID_BINDER_IPC` | 为所有框架服务提供跨进程通信 | 已激活，必需 |
+| Binderfs | `CONFIG_ANDROID_BINDERFS` | 动态 Binder 设备管理 | 已激活，必需 |
+| Ashmem | `CONFIG_ASHMEM` | 匿名共享内存区域 | 已激活，正向 memfd 过渡 |
+| 唤醒锁 | `CONFIG_PM_WAKELOCKS` | 在关键操作期间阻止系统挂起 | 已激活，必需 |
+| PSI（压力停顿信息） | `CONFIG_PSI` | 为 lmkd 提供内存压力监控 | 已激活，必需 |
+| DMA-BUF 堆 | `CONFIG_DMABUF_HEAPS_SYSTEM` | 图形缓冲区分配（ION 的替代方案） | 已激活 |
+| FUSE 文件系统 | `CONFIG_FUSE_FS` | 用于存储访问的用户态文件系统 | 已激活，必需 |
+| Incremental FS | `CONFIG_INCREMENTAL_FS` | 实现按需的 APK 块加载 | 已激活 |
+| dm-verity | `CONFIG_DM_VERITY` | 系统分区的验证启动 | 已激活，必需 |
+| FS 加密 | `CONFIG_FS_ENCRYPTION` | 针对用户数据的基于文件的加密 | 已激活，必需 |
+| FS verity | `CONFIG_FS_VERITY` | 逐文件的完整性校验 | 已激活，必需 |
+| UID 系统统计 | `CONFIG_UID_SYS_STATS` | 按 UID 的 I/O 与 CPU 用量统计 | 已激活，必需 |
+| CPU 频率时长 | `CONFIG_CPU_FREQ_TIMES` | 按 UID 的 CPU 频率驻留跟踪 | 已激活，必需 |
+| GPU 内存追踪 | `CONFIG_TRACE_GPU_MEM` | GPU 内存分配跟踪 | 已激活，必需 |
 
-The following table summarizes the most significant kernel-level features that
-Android adds or requires beyond a stock upstream kernel:
+这些配置项在 AOSP 源码树 `kernel/configs/` 目录下的 Android 基础配置片段中被标记为必需项。
 
-| Feature | Kernel Config | Purpose | Status |
-|---------|--------------|---------|--------|
-| Binder IPC | `CONFIG_ANDROID_BINDER_IPC` | Cross-process communication for all framework services | Active, required |
-| Binderfs | `CONFIG_ANDROID_BINDERFS` | Dynamic Binder device management | Active, required |
-| Ashmem | `CONFIG_ASHMEM` | Anonymous shared memory regions | Active, transitioning to memfd |
-| Wakelocks | `CONFIG_PM_WAKELOCKS` | Prevent system suspend during critical operations | Active, required |
-| PSI (Pressure Stall Information) | `CONFIG_PSI` | Memory pressure monitoring for lmkd | Active, required |
-| DMA-BUF Heaps | `CONFIG_DMABUF_HEAPS_SYSTEM` | Graphics buffer allocation (ION replacement) | Active |
-| FUSE filesystem | `CONFIG_FUSE_FS` | Userspace filesystem for storage access | Active, required |
-| Incremental FS | `CONFIG_INCREMENTAL_FS` | On-demand APK block loading | Active |
-| dm-verity | `CONFIG_DM_VERITY` | Verified boot for system partitions | Active, required |
-| FS encryption | `CONFIG_FS_ENCRYPTION` | File-based encryption for userdata | Active, required |
-| FS verity | `CONFIG_FS_VERITY` | Per-file integrity verification | Active, required |
-| UID system stats | `CONFIG_UID_SYS_STATS` | Per-UID I/O and CPU accounting | Active, required |
-| CPU freq times | `CONFIG_CPU_FREQ_TIMES` | Per-UID CPU frequency residency tracking | Active, required |
-| GPU memory tracing | `CONFIG_TRACE_GPU_MEM` | GPU memory allocation tracing | Active, required |
+### 5.1.3 架构对比
 
-These config options are declared as mandatory in the Android base configuration
-fragments stored in the `kernel/configs/` directory of the AOSP tree.
-
-### 5.1.3 Architectural Comparison
-
-The following diagram illustrates how the Android kernel differs from an upstream
-Linux kernel in terms of its layered architecture:
+下面的图解展示了 Android 内核在分层架构方面与上游 Linux 内核的差异：
 
 ```mermaid
 graph TB
@@ -120,59 +84,44 @@ graph TB
     style ADB fill:#e1f5fe
 ```
 
-### 5.1.4 The Upstream Convergence Trend
+### 5.1.4 上游融合趋势
 
-Google has been actively working to reduce the delta between the Android Common
-Kernel and upstream Linux. Several historically Android-only features have been
-upstreamed or are in the process:
+Google 一直在积极努力缩小 Android 通用内核与上游 Linux 之间的差异。一些历史上仅为 Android 所独有的功能已经合入上游，或正在合入过程中：
 
-**Already upstreamed or converging:**
+**已合入上游或正在融合的功能：**
 
-- `PM_WAKELOCKS` -- wakelock infrastructure is now part of upstream Linux
-- PSI (Pressure Stall Information) -- originally developed for Android's lmkd,
-  now a standard kernel feature
-- The old in-kernel low memory killer (`CONFIG_ANDROID_LOW_MEMORY_KILLER`) has
-  been removed; Android now uses a userspace daemon (lmkd) that reads PSI events
-- `memfd_create()` is gradually replacing `ashmem` for new code
-- ION allocator has been replaced by the upstream DMA-BUF heap framework
+- `PM_WAKELOCKS` —— 唤醒锁基础设施现已成为上游 Linux 的一部分
+- PSI（压力停顿信息）—— 最初为 Android 的 lmkd 研发，现已成为标准内核功能
+- 旧的内核空间低内存终止器（`CONFIG_ANDROID_LOW_MEMORY_KILLER`）已被移除；Android 现在使用一个读取 PSI 事件的用户态守护进程（lmkd）
+- 对于新代码，`memfd_create()` 正在逐渐取代 `ashmem`
+- ION 分配器已被上游的 DMA-BUF 堆框架替换
 
-**Still Android-specific:**
+**仍为 Android 独有的功能：**
 
-- Binder driver (deeply integrated with Android's IPC model)
-- Incremental FS (specialized for APK streaming)
-- Vendor hooks (trace_android_rvh_* and trace_android_vh_*)
-- UID-based resource accounting (`CONFIG_UID_SYS_STATS`,
-  `CONFIG_CPU_FREQ_TIMES`)
+- Binder 驱动（深度集成于 Android 的 IPC 模型）
+- Incremental FS（专为 APK 流式传输定制）
+- 厂商钩子（trace_android_rvh_* 和 trace_android_vh_*）
+- 基于 UID 的资源统计（`CONFIG_UID_SYS_STATS`、`CONFIG_CPU_FREQ_TIMES`）
 
-The explicit disabling of the old in-kernel low memory killer is visible in the
-base config fragments. In the Android 16 (branch `b`) config for kernel 6.12:
+对旧的内核空间低内存终止器的显式禁用，在基础配置片段中清晰可见。在 Android 16（分支 `b`）针对内核 6.12 的配置中：
 
 ```
 # CONFIG_ANDROID_LOW_MEMORY_KILLER is not set
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base.config`, line 2.
+**来源**：`kernel/configs/b/android-6.12/android-base.config`，第 2 行。
 
-This single line tells the story of a multi-year migration: the kernel's
-in-process OOM killer has been replaced by a sophisticated userspace daemon that
-uses PSI events for more intelligent memory management decisions.
+这一行配置讲述了一个持续多年的迁移故事：内核的进程内 OOM 终止器已被一个复杂的用户态守护进程取而代之，后者利用 PSI 事件做出更智能的内存管理决策。
+## 5.2 GKI（Generic Kernel Image，通用内核映像）
 
----
+### 5.2.1 碎片化问题
 
-## 5.2 GKI (Generic Kernel Image)
+在 GKI 之前，每台 Android 设备都搭载独有的内核。SoC 供应商（Qualcomm、MediaTek、Samsung LSI 等）会取一个 Android Common Kernel 分支，为其 SoC 打上数百个补丁，再传给设备 OEM 厂商；OEM 又会为各自的特定硬件打上更多补丁。结果便形成了一个深度碎片化的生态系统：
 
-### 5.2.1 The Fragmentation Problem
-
-Before GKI, every Android device shipped a unique kernel. SoC vendors (Qualcomm,
-MediaTek, Samsung LSI, etc.) would take an Android Common Kernel branch, apply
-hundreds of patches for their SoC, and pass it to device OEMs who would apply
-yet more patches for their specific hardware. The result was a deeply fragmented
-ecosystem:
-
-- Security patches could not be delivered to kernels without vendor cooperation
-- Each device had a unique kernel binary that could not be updated independently
-- Kernel bugs required fixes to propagate through multiple vendor trees
-- Testing at scale was impossible because no two devices ran the same kernel
+- 没有供应商配合，安全补丁无法下发到内核
+- 每台设备都有无法独立更新的唯一内核二进制文件
+- 内核错误需要修复才能在各家供应商的代码树中传播
+- 大规模测试不可能进行，因为没有两台设备运行相同的内核
 
 ```mermaid
 graph TD
@@ -210,17 +159,13 @@ graph TD
     style D6 fill:#ffcdd2
 ```
 
-### 5.2.2 GKI 2.0 Architecture
+### 5.2.2 GKI 2.0 架构
 
-GKI solves this by splitting the kernel into two parts:
+GKI 通过将内核拆分为两个部分来解决这一问题：
 
-1. **GKI core kernel** -- a single binary built by Google from the Android Common
-   Kernel source. This binary is identical across all devices using the same
-   kernel version.
+1. **GKI 核心内核** —— 由 Google 基于 Android Common Kernel 源码构建的单一二进制文件。该二进制在使用相同内核版本的所有设备上完全一致。
 
-2. **Vendor modules** -- loadable kernel modules (`.ko` files) that contain all
-   SoC-specific and device-specific code. These are built by vendors against a
-   stable Kernel Module Interface (KMI).
+2. **供应商模块** —— 可加载内核模块（`.ko` 文件），包含所有 SoC 相关和特定于设备的代码。这些模块由供应商基于稳定的内核模块接口（KMI，Kernel Module Interface）编译。
 
 ```mermaid
 graph TB
@@ -267,21 +212,16 @@ graph TB
     style VD fill:#e1f5fe
 ```
 
-### 5.2.3 The Kernel Module Interface (KMI)
+### 5.2.3 内核模块接口（KMI）
 
-The KMI is the contract between the GKI core kernel and vendor modules. It
-consists of:
+KMI 是 GKI 核心内核与供应商模块之间的契约，它包含：
 
-1. **A symbol list** -- the set of kernel functions and variables that vendor
-   modules are allowed to call. The size of this list varies by branch as the
-   KMI is curated; for kernel 6.6 it contains approximately 38,840 entries, while
-   the newer 6.18 branch ships a tighter list of roughly 22,961 entries.
+1. **符号列表** —— 允许供应商模块调用的内核函数与变量的集合。此列表的大小会因分支不同而有所变化，因为 KMI 是经过精心整理的；对于 6.6 内核，它约包含 38,840 个条目，而较新的 6.18 分支则提供更紧凑的列表，大约有 22,961 个条目。
 
-    **Source**: `kernel/prebuilts/6.6/arm64/abi_symbollist` (38,840 lines),
-    `kernel/prebuilts/6.18/arm64/abi_symbollist` (22,961 lines)
+    **源文件**：`kernel/prebuilts/6.6/arm64/abi_symbollist`（38,840 行），
+    `kernel/prebuilts/6.18/arm64/abi_symbollist`（22,961 行）
 
-    The symbol list begins with commonly used symbols and is organized into
-    sections:
+    符号列表以常用符号开头，并按节进行组织：
 
     ```
     [abi_symbol_list]
@@ -297,68 +237,50 @@ consists of:
         ...
     ```
 
-2. **An ABI definition** -- a machine-readable description of the types,
-   structures, and function signatures exported by the KMI. For kernel 6.6 this
-   file is approximately 7.8 MB; the 6.18 branch's `abi.stg` is comparable in
-   size (roughly 7.7 MB).
+2. **ABI 定义** —— 一种机器可读的描述，涵盖 KMI 导出的类型、结构体和函数签名。对于 6.6 内核，该文件大小约为 7.8 MB；6.18 分支的 `abi.stg` 大小相当（大约 7.7 MB）。
 
-    **Source**: `kernel/prebuilts/6.6/arm64/abi.stg` (7,819,214 bytes),
-    `kernel/prebuilts/6.18/arm64/abi.stg` (~7.7 MB)
+    **源文件**：`kernel/prebuilts/6.6/arm64/abi.stg`（7,819,214 字节），
+    `kernel/prebuilts/6.18/arm64/abi.stg`（约 7.7 MB）
 
-3. **Module versioning** (`CONFIG_MODVERSIONS=y`) -- CRC checksums are computed
-   for each exported symbol based on its prototype. A module compiled against
-   one version of a symbol cannot be loaded if the symbol's signature has
-   changed.
+3. **模块版本控制**（`CONFIG_MODVERSIONS=y`） —— 基于每个导出符号的原型计算出 CRC 校验和。若某符号的签名发生变更，则基于旧版本编译的模块将无法加载。
 
-The KMI is frozen for each GKI release. Once frozen, Google guarantees that the
-symbol list and ABI will not change in backwards-incompatible ways for the
-lifetime of that kernel branch. This allows vendors to ship module updates
-independently of kernel updates, and vice versa.
+KMI 在每个 GKI 版本中被冻结。一旦冻结，Google 保证在该内核分支的生命周期内，符号列表和 ABI 不会发生向后不兼容的变更。这使得供应商可以独立于内核更新发布模块更新，反之亦然。
 
-### 5.2.4 KMI Symbol Stability Guarantees
+### 5.2.4 KMI 符号稳定性保障
 
-The config option `CONFIG_MODVERSIONS=y` (present in all Android base configs)
-enables compile-time CRC generation for every exported symbol. When a module is
-loaded, the kernel checks that the CRCs in the module match the CRCs in the
-running kernel. If they do not match, the module load fails with an error like:
+配置选项 `CONFIG_MODVERSIONS=y`（存在于所有 Android 基础配置中）会在编译时为每个导出符号生成 CRC。当模块加载时，内核会检查模块中的 CRC 与运行内核中的 CRC 是否匹配。若不匹配，模块加载将失败并给出类似如下的错误：
 
 ```
 disagrees about version of symbol <name>
 ```
 
-This is the enforcement mechanism for KMI stability: even if the symbol name
-exists, a change to its type signature will be detected and rejected.
+这便是 KMI 稳定性的执行机制：即使符号名称存在，其类型签名的变更也会被检测并拒绝。
 
-### 5.2.5 Vendor Hooks
+### 5.2.5 供应商钩子（Vendor Hooks）
 
-Since vendors cannot modify the GKI core kernel, they need a mechanism to
-customize kernel behavior for their SoC. GKI provides this through **vendor
-hooks** -- lightweight tracepoints that vendors can register callbacks for:
+由于供应商无法修改 GKI 核心内核，他们需要一种机制来为其 SoC 定制内核行为。GKI 通过**供应商钩子**提供这一能力 —— 即轻量级的跟踪点（tracepoints），供应商可为其注册回调函数：
 
-- **`android_vh_*`** (vendor hooks) -- standard tracepoints that vendors can
-  attach to. These are safe to call from any context.
-- **`android_rvh_*`** (restricted vendor hooks) -- hooks in performance-critical
-  paths where the callback must meet stricter requirements.
+- **`android_vh_*`**（供应商钩子） —— 供应商可挂载的标准跟踪点。在任何上下文中调用都是安全的。
+- **`android_rvh_*`**（受限供应商钩子） —— 位于性能关键路径中的钩子，其回调必须满足更严格的要求。
 
-The KMI symbol list includes vendor hook registration functions:
+KMI 符号列表中包含了供应商钩子的注册函数：
 
 ```
 android_rvh_probe_register
 ```
 
-**Source**: `kernel/prebuilts/6.6/arm64/abi_symbollist`, line 28
+**源文件**：`kernel/prebuilts/6.6/arm64/abi_symbollist`，第 28 行
 
-Vendor hooks allow SoC vendors to:
+供应商钩子使 SoC 供应商能够：
 
-- Customize the scheduler for their big.LITTLE/DynamIQ CPU topology
-- Add thermal management logic tied to specific sensor hardware
-- Implement custom memory management policies
-- Hook into power management decisions
+- 针对其 big.LITTLE/DynamIQ CPU 拓扑定制调度器
+- 添加与特定传感器硬件绑定的温控管理逻辑
+- 实现定制的内存管理策略
+- 接入电源管理决策
 
-### 5.2.6 GKI Prebuilt Kernels in AOSP
+### 5.2.6 AOSP 中的 GKI 预构建内核
 
-The AOSP tree ships prebuilt GKI kernels for use by the emulator and reference
-devices. These prebuilts include:
+AOSP 源码树附带了供模拟器和参考设备使用的预构建 GKI 内核。这些预构建文件包括：
 
 ```
 kernel/prebuilts/
@@ -406,42 +328,38 @@ kernel/prebuilts/
         x86_64/
 ```
 
-The kernel version string for the 6.18 arm64 prebuilt reveals its lineage:
+6.18 arm64 预构建内核的版本字符串揭示了其来源：
 
 ```
 BOARD_KERNEL_VERSION := 6.18.16-android17-1-gb61cd7ae4209-ab15097451-4k
 ```
 
-**Source**: `kernel/prebuilts/6.18/arm64/kernel_version.mk`
+**源文件**：`kernel/prebuilts/6.18/arm64/kernel_version.mk`
 
-Breaking this down:
+分解如下：
 
-- `6.18.16` -- upstream LTS version 6.18, patch level 16
-- `android17` -- Android 17 ACK branch
-- `1` -- first release from this branch (the branch is new in Android 17)
-- `gb61cd7ae4209` -- git commit hash
-- `ab15097451` -- Android build ID
-- `4k` -- 4 KB page size variant
+- `6.18.16` —— 上游 LTS 版本 6.18，补丁级别 16
+- `android17` —— Android 17 ACK 分支
+- `1` —— 来自该分支的第一个发布版本（该分支在 Android 17 中是新分支）
+- `gb61cd7ae4209` —— git 提交哈希
+- `ab15097451` —— Android 构建 ID
+- `4k` —— 4 KB 页大小变体
 
-The 16 KB page size build under `kernel/prebuilts/6.18/arm64/16k/` carries the
-same lineage without the `-4k` suffix:
+位于 `kernel/prebuilts/6.18/arm64/16k/` 下的 16 KB 页大小构建版本，除没有 `-4k` 后缀外，具有相同的来源：
 
 ```
 BOARD_KERNEL_VERSION := 6.18.16-android17-1-gb61cd7ae4209-ab15097451
 ```
 
-**Source**: `kernel/prebuilts/6.18/arm64/16k/kernel_version.mk`
+**源文件**：`kernel/prebuilts/6.18/arm64/16k/kernel_version.mk`
 
-For comparison, the older Android 15 / kernel 6.6 prebuilt reads
-`6.6.119-android15-8-gf79a8f9ddb6e-ab14880967-4k`, which decodes the same way
-(LTS 6.6 patch level 100, Android 15 ACK branch, eighth release).
+作为对比，较旧的 Android 15 / 内核 6.6 预构建版本字符串为 `6.6.119-android15-8-gf79a8f9ddb6e-ab14880967-4k`，解码方式相同（LTS 6.6 补丁级别 100，Android 15 ACK 分支，第八个发布版本）。
 
-**Source**: `kernel/prebuilts/6.6/arm64/kernel_version.mk`
+**源文件**：`kernel/prebuilts/6.6/arm64/kernel_version.mk`
 
-### 5.2.7 GKI Release Lifecycle
+### 5.2.7 GKI 发布生命周期
 
-Each GKI kernel branch has a defined lifecycle with launch and end-of-life (EOL)
-dates. These are tracked in `kernel/configs/kernel-lifetimes.xml`:
+每个 GKI 内核分支都有明确的发布和终止支持（EOL，End-of-Life）日期。这些信息记录在 `kernel/configs/kernel-lifetimes.xml` 中：
 
 ```xml
 <branch name="android16-6.12"
@@ -465,20 +383,18 @@ dates. These are tracked in `kernel/configs/kernel-lifetimes.xml`:
 </branch>
 ```
 
-**Source**: `kernel/configs/kernel-lifetimes.xml`, lines 157-167
+**源文件**：`kernel/configs/kernel-lifetimes.xml`，第 157-167 行
 
-Key observations from this file:
+从该文件可得出以下关键结论：
 
-- Kernel branches span multiple years (e.g., android14-6.1 runs from 2022 to
-  2029)
-- Each branch has specific LTS releases with their own EOL dates
-- Quarterly GKI releases have a 12-15 month support window
-- Older branches (pre-5.10) are marked as "non-GKI kernel" since GKI was
-  introduced with kernel 5.10 for Android 12
+- 内核分支跨越多年（例如 android14-6.1 从 2022 年运行至 2029 年）
+- 每个分支包含特定的 LTS 发布版本，并有各自的 EOL 日期
+- 季度 GKI 发布版本有 12-15 个月的支持窗口
+- 较旧的分支（5.10 之前）被标记为“非 GKI 内核”，因为 GKI 自 Android 12 起随 5.10 内核引入
 
-The complete lineage of supported kernel versions:
+受支持内核版本的完整谱系：
 
-| Branch | Kernel | Min Android | Launch | EOL |
+| 分支 | 内核 | 最低 Android 版本 | 发布 | EOL |
 |--------|--------|-------------|--------|-----|
 | android12-5.10 | 5.10 | 12 | 2020-12 | 2027-07 |
 | android13-5.15 | 5.15 | 13 | 2021-10 | 2028-07 |
@@ -488,16 +404,11 @@ The complete lineage of supported kernel versions:
 | android16-6.12 | 6.12 | 16 | 2024-11 | 2029-07 |
 | android17-6.18 | 6.18 | 17 | 2025-11 | 2030-07 |
 
-The `android17-6.18` branch is the newest entry. At the time the Android 17
-source tree was cut it was still in its pre-release phase: its entry carries a
-`<no-releases reason="branch in pre-release phase"/>` marker rather than a list
-of individual LTS releases, because no quarterly GKI release had been published
-for it yet. Note also that the Android 11 (`r/`) kernel config fragments were
-removed in this cycle, retiring the oldest still-tracked config directory.
+`android17-6.18` 分支是最新的条目。在 Android 17 源码树切出时，它仍处于预发布阶段：其条目携带 `<no-releases reason="branch in pre-release phase"/>` 标记，而非具体的 LTS 发布列表，因为尚未有其季度 GKI 发布版本。另请注意，Android 11（`r/`）内核配置片段已在本周期移除，这意味着最旧的仍被跟踪的配置目录现已退役。
 
-### 5.2.8 How Vendors Extend Without Forking
+### 5.2.8 供应商如何在不派生代码的前提下进行扩展
 
-Under GKI, the vendor extension model works as follows:
+在 GKI 下，供应商扩展模型的工作方式如下：
 
 ```mermaid
 sequenceDiagram
@@ -523,44 +434,33 @@ sequenceDiagram
     Note over O: Vendor modules continue to work<br/>because KMI is stable
 ```
 
-This separation means:
+这种分离意味着：
 
-- Google can update the kernel for security fixes without vendor involvement
-- Vendors can update their modules without waiting for a kernel update
-- OEMs can mix and match GKI kernel versions with vendor module versions (within
-  the same KMI generation)
+- Google 可以无需供应商参与即可更新内核修复安全问题
+- 供应商可以无需等待内核更新即可更新其模块
+- OEM 可以在同一 KMI 代际内混搭 GKI 内核版本与供应商模块版本
+## 5.3 关键 Android 专用内核特性
 
----
+### 5.3.1 Binder 驱动
 
-## 5.3 Key Android-Specific Kernel Features
+Binder 是 Android 的进程间通信（inter-process communication, IPC）机制。应用与系统服务之间的每一次交互——启动 Activity、绑定 Service、查询 ContentProvider、发送 Intent——都通过 Binder 传递。Binder 驱动是实现这一切的内核组件。
 
-### 5.3.1 Binder Driver
+#### 内核配置
 
-Binder is Android's inter-process communication (IPC) mechanism. Every
-interaction between apps and system services -- launching an Activity, binding a
-Service, querying a ContentProvider, sending an Intent -- flows through Binder.
-The Binder driver is the kernel component that makes this possible.
-
-#### Kernel Configuration
-
-Binder requires two config options in the Android base config:
+Binder 需要在 Android 基础配置中启用两个配置选项：
 
 ```
 CONFIG_ANDROID_BINDER_IPC=y
 CONFIG_ANDROID_BINDERFS=y
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base.config`, lines 18-19
+**来源**：`kernel/configs/b/android-6.12/android-base.config`，第 18–19 行
 
-The `CONFIG_ANDROID_BINDERFS` option enables `binderfs`, a special filesystem
-that allows dynamic creation of Binder device nodes. This replaced the
-traditional approach of creating `/dev/binder`, `/dev/hwbinder`, and
-`/dev/vndbinder` as static device nodes.
+`CONFIG_ANDROID_BINDERFS` 选项启用了 `binderfs`，一种专用文件系统，允许动态创建 Binder 设备节点。这替代了此前将 `/dev/binder`、`/dev/hwbinder` 和 `/dev/vndbinder` 作为静态设备节点创建的传统方式。
 
-#### Transaction Model
+#### 事务模型
 
-The Binder driver implements a synchronous RPC mechanism with the following
-characteristics:
+Binder 驱动实现了一种具有以下特征的同步 RPC 机制：
 
 ```mermaid
 sequenceDiagram
@@ -579,33 +479,19 @@ sequenceDiagram
     BD->>CA: Wake client thread<br/>BR_REPLY
 ```
 
-Key aspects of the transaction model:
+事务模型的关键方面：
 
-1. **Single-copy data transfer**: The Binder driver uses `mmap()` to create a
-   shared memory region in the server process's address space. When a client
-   sends a transaction, the driver copies data directly from the client's
-   user-space buffer into the server's mmap'ed region. This means data is
-   copied only once (client user-space to server kernel-mapped buffer), rather
-   than the two copies required by traditional IPC mechanisms (client to kernel,
-   kernel to server).
+1. **单拷贝数据传输**：Binder 驱动使用 `mmap()` 在服务端进程的地址空间中创建一块共享内存区域。当客户端发送事务时，驱动将数据直接从客户端的用户空间缓冲区拷贝到服务端的 mmap 映射区域。这意味着数据只被拷贝一次（从客户端用户空间到服务端内核映射缓冲区），而不是传统 IPC 机制所需的两次拷贝（客户端到内核，内核到服务端）。
 
-2. **Object translation**: Binder handles (references to remote objects) are
-   translated by the driver as transactions cross process boundaries. The driver
-   maintains a reference-counted mapping of Binder nodes and their proxy
-   handles.
+2. **对象转换**：当事务跨越进程边界时，Binder 句柄（对远程对象的引用）由驱动进行转换。驱动维护着一个基于引用计数的 Binder 节点及其代理句柄的映射关系。
 
-3. **Death notifications**: A process can register for notification when a Binder
-   object in another process dies. The driver tracks these registrations and
-   sends `BR_DEAD_BINDER` notifications when the hosting process exits.
+3. **死亡通知**：进程可以注册在另一个进程中的 Binder 对象终止时的通知。驱动会跟踪这些注册，并在托管进程退出时发送 `BR_DEAD_BINDER` 通知。
 
-4. **Security context propagation**: The driver embeds the caller's PID, UID,
-   and SELinux security context into every transaction, allowing the server to
-   make authorization decisions.
+4. **安全上下文传递**：驱动将调用者的 PID、UID 和 SELinux 安全上下文嵌入到每个事务中，使服务端能够据此做出授权决策。
 
-#### Memory Mapping
+#### 内存映射
 
-Each process that opens the Binder device maps a region of memory using `mmap()`.
-This region is used by the driver to deliver transaction data:
+每个打开 Binder 设备的进程都通过 `mmap()` 映射一块内存区域。驱动使用该区域来投递事务数据：
 
 ```mermaid
 graph LR
@@ -631,24 +517,18 @@ graph LR
     style SMap fill:#c8e6c9
 ```
 
-The default mmap size is 1 MB minus two pages (1,048,576 - 8,192 = 1,040,384
-bytes). This is the maximum amount of data that can be in flight for a single
-process's incoming transactions at any given time.
+默认的 mmap 大小是 1 MB 减去两个页（1,048,576 - 8,192 = 1,040,384 字节）。这是单个进程在任何时刻正在进行中的传入事务所可能传输的最大数据量。
 
-#### Thread Management
+#### 线程管理
 
-The Binder driver manages a thread pool for each process:
+Binder 驱动为每个进程管理一个线程池：
 
-- When a process opens the Binder device, it registers itself with
-  `BINDER_SET_CONTEXT_MGR` (for servicemanager) or starts handling transactions.
-- The driver can request the creation of new threads via `BR_SPAWN_LOOPER` when
-  all existing threads are busy.
-- The maximum thread count is set via `BINDER_SET_MAX_THREADS`.
-- Threads enter the driver via `ioctl(BINDER_WRITE_READ)` and block until a
-  transaction arrives or there is a reply to deliver.
+- 当进程打开 Binder 设备时，它通过 `BINDER_SET_CONTEXT_MGR` 向 servicemanager 注册自己，或开始处理事务。
+- 当所有现有线程都处于忙碌状态时，驱动可以通过 `BR_SPAWN_LOOPER` 请求创建新线程。
+- 最大线程数通过 `BINDER_SET_MAX_THREADS` 设置。
+- 线程通过 `ioctl(BINDER_WRITE_READ)` 进入驱动，并在事务到达或有待发送的回复之前保持阻塞。
 
-The userspace side of Binder thread management is implemented in
-`frameworks/native/libs/binder/IPCThreadState.cpp`:
+Binder 线程管理的用户空间侧实现在 `frameworks/native/libs/binder/IPCThreadState.cpp` 中：
 
 ```cpp
 // frameworks/native/libs/binder/IPCThreadState.cpp
@@ -657,37 +537,27 @@ The userspace side of Binder thread management is implemented in
 #include "binder_module.h"
 ```
 
-**Source**: `frameworks/native/libs/binder/IPCThreadState.cpp`
+**来源**：`frameworks/native/libs/binder/IPCThreadState.cpp`
 
-#### The Three Binder Domains
+#### 三种 Binder 域
 
-Modern Android uses three separate Binder domains, each with its own device
-node, to enforce the Treble architecture separation:
+现代 Android 使用三个独立的 Binder 域，每个域有自己的设备节点，以强化 Treble 架构分离：
 
-| Domain | Device | Purpose | Users |
+| 域 | 设备 | 目的 | 用户 |
 |--------|--------|---------|-------|
-| Framework | `/dev/binder` | App-to-framework IPC | Apps, system_server |
-| Hardware | `/dev/hwbinder` | Framework-to-HAL IPC | system_server, HAL processes |
-| Vendor | `/dev/vndbinder` | Vendor-internal IPC | Vendor processes only |
+| Framework | `/dev/binder` | 应用到框架的 IPC | 应用、system_server |
+| Hardware | `/dev/hwbinder` | 框架到 HAL 的 IPC | system_server、HAL 进程 |
+| Vendor | `/dev/vndbinder` | 厂商内部 IPC | 仅限厂商进程 |
 
-With `binderfs` (`CONFIG_ANDROID_BINDERFS=y`), these device nodes are created
-dynamically by mounting a binderfs filesystem, rather than being statically
-created via `mknod`. This allows containerized Android instances to have their
-own isolated Binder namespaces.
+通过 `binderfs`（`CONFIG_ANDROID_BINDERFS=y`），这些设备节点是通过挂载 binderfs 文件系统动态创建的，而不是通过 `mknod` 静态创建。这使得容器化的 Android 实例可以拥有自己隔离的 Binder 命名空间。
 
-### 5.3.2 DMA-BUF Heap System
+### 5.3.2 DMA-BUF Heap 系统
 
-#### From ION to DMA-BUF Heaps
+#### 从 ION 到 DMA-BUF Heaps
 
-The ION memory allocator was Android's original solution for allocating
-physically contiguous or otherwise specially-constrained memory buffers for use
-by GPUs, cameras, video codecs, and display hardware. ION was an Android-only
-out-of-tree driver that lived in `drivers/staging/android/`.
+ION 内存分配器是 Android 为解决物理连续或具有其他特殊约束的内存缓冲区分配而提出的最初方案，这些缓冲区供 GPU、相机、视频编解码器和显示硬件使用。ION 是一个仅用于 Android 的树外（out-of-tree）驱动，位于 `drivers/staging/android/` 中。
 
-Starting with kernel 5.10, ION has been replaced by the upstream **DMA-BUF heap
-framework**. This framework provides the same functionality -- allocating
-DMA-capable buffers that can be shared between hardware devices and userspace --
-but through a standard, upstream kernel interface.
+从内核 5.10 开始，ION 已被上游的 **DMA-BUF heap 框架**取代。该框架提供了相同的功能——分配可在硬件设备和用户空间之间共享的 DMA 能力缓冲区——但通过一个标准的、上游的内核接口实现。
 
 ```mermaid
 graph TB
@@ -721,51 +591,39 @@ graph TB
     style HEAP_DEV fill:#c8e6c9
 ```
 
-#### How DMA-BUF Heaps Work
+#### DMA-BUF Heaps 的工作方式
 
-1. **Heap registration**: Kernel drivers register heaps with the DMA-BUF heap
-   framework, each appearing as a character device under `/dev/dma_heap/`.
+1. **Heap 注册**：内核驱动向 DMA-BUF heap 框架注册堆，每个堆在 `/dev/dma_heap/` 下表现为一个字符设备。
 
-2. **Allocation**: Userspace opens the appropriate heap device and calls
-   `ioctl(DMA_HEAP_IOCTL_ALLOC)` to allocate a buffer. The returned file
-   descriptor is a DMA-BUF fd.
+2. **分配**：用户空间打开相应的堆设备并调用 `ioctl(DMA_HEAP_IOCTL_ALLOC)` 分配缓冲区。返回的文件描述符即为 DMA-BUF fd。
 
-3. **Sharing**: The DMA-BUF fd can be passed to other processes via Unix domain
-   sockets or Binder. Any process with the fd can map the buffer into its
-   address space or pass it to a hardware device driver.
+3. **共享**：DMA-BUF fd 可以通过 Unix 域套接字或 Binder 传递给其他进程。任何持有该 fd 的进程都可以将缓冲区映射到其地址空间或将其传递给硬件设备驱动。
 
-4. **Zero-copy pipeline**: The GPU, camera, and display can all reference the
-   same physical memory through the DMA-BUF fd, avoiding copies in the graphics
-   pipeline.
+4. **零拷贝管线**：GPU、相机和显示器都可以通过 DMA-BUF fd 引用相同的物理内存，从而避免图形管线中的内存拷贝。
 
-The emulator's goldfish modules include a `system_heap.ko` module that provides
-a DMA-BUF system heap for the virtual device:
+模拟器的 goldfish 模块包含一个 `system_heap.ko` 模块，为虚拟设备提供 DMA-BUF system heap：
 
-**Source**: `prebuilts/qemu-kernel/arm64/6.12/goldfish_modules/system_heap.ko`
+**来源**：`prebuilts/qemu-kernel/arm64/6.12/goldfish_modules/system_heap.ko`
 
-#### Configuration
+#### 配置
 
-The GKI base config requires sync file support, which is the userspace-facing
-interface for DMA-BUF synchronization fences:
+GKI 基础配置要求启用同步文件（sync file）支持，这是面向用户空间的 DMA-BUF 同步栅栏（fence）接口：
 
 ```
 CONFIG_SYNC_FILE=y
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base.config`, line 238
+**来源**：`kernel/configs/b/android-6.12/android-base.config`，第 238 行
 
-### 5.3.3 FUSE Passthrough and Storage Access
+### 5.3.3 FUSE Passthrough 与存储访问
 
-#### The Storage Access Problem
+#### 存储访问问题
 
-Android's storage model has undergone several revisions:
+Android 的存储模型经历了多次修订：
 
-1. **Pre-Android 10**: SDCardFS (a stackable filesystem) provided per-app
-   storage views with different permission sets.
-2. **Android 10+**: SDCardFS was deprecated in favor of FUSE, which runs
-   entirely in userspace via the MediaProvider process.
-3. **Android 12+**: FUSE passthrough was introduced to recover the performance
-   lost by routing all I/O through a userspace daemon.
+1. **Android 10 之前**：SDCardFS（一种可堆叠的文件系统）为每个应用提供具有不同权限集的存储视图。
+2. **Android 10 及更高版本**：SDCardFS 被弃用，转而使用 FUSE，并完全在用户空间通过 MediaProvider 进程运行。
+3. **Android 12 及更高版本**：引入 FUSE passthrough，以恢复因所有 I/O 都经过用户空间守护进程而损失的性能。
 
 ```mermaid
 graph TB
@@ -794,42 +652,32 @@ graph TB
     style MP fill:#fff9c4
 ```
 
-#### How FUSE Passthrough Works
+#### FUSE Passthrough 的工作方式
 
-FUSE passthrough allows the FUSE daemon (MediaProvider) to indicate that certain
-file operations should be handled directly by the kernel, bypassing the FUSE
-userspace daemon for data transfer:
+FUSE passthrough 允许 FUSE 守护进程（MediaProvider）指明某些文件操作应直接由内核处理，从而在数据传输时绕过 FUSE 用户空间守护进程：
 
-1. The app opens a file through the FUSE mount (e.g.,
-   `/storage/emulated/0/Download/photo.jpg`).
-2. The FUSE kernel module sends an `OPEN` request to MediaProvider.
-3. MediaProvider checks permissions and, if authorized, opens the underlying file
-   on the real filesystem and tells the FUSE kernel module to use passthrough for
-   this file.
-4. Subsequent `read()` and `write()` calls from the app go directly from the
-   FUSE kernel module to the lower filesystem, bypassing MediaProvider entirely.
+1. 应用通过 FUSE 挂载点打开一个文件（例如 `/storage/emulated/0/Download/photo.jpg`）。
+2. FUSE 内核模块向 MediaProvider 发送 `OPEN` 请求。
+3. MediaProvider 检查权限，如果获得授权，则在实际文件系统上打开底层文件，并告知 FUSE 内核模块对该文件使用 passthrough。
+4. 之后来自应用的 `read()` 和 `write()` 调用将直接从 FUSE 内核模块转到下层文件系统，完全绕过 MediaProvider。
 
-This provides the security benefits of MediaProvider's permission checking while
-recovering nearly native filesystem performance for actual data I/O.
+这在提供 MediaProvider 权限检查所带来的安全优势的同时，为实际数据 I/O 恢复了近乎原生的文件系统性能。
 
-#### Configuration
+#### 配置
 
-FUSE filesystem support is mandatory in the Android base config:
+Android 基础配置中强制要求 FUSE 文件系统支持：
 
 ```
 CONFIG_FUSE_FS=y
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base.config`, line 69
+**来源**：`kernel/configs/b/android-6.12/android-base.config`，第 69 行
 
 ### 5.3.4 Incremental FS
 
-#### Purpose and Design
+#### 目的与设计
 
-Incremental FS (`incfs`) enables Android to start using an APK before all of its
-data has been downloaded. This is the kernel component that supports Android's
-"Incremental APK Installation" feature, which allows large apps (especially
-games) to launch while still streaming their data.
+Incremental FS（`incfs`）使 Android 能够在 APK 的所有数据下载完成之前就开始使用它。这是支持 Android"增量 APK 安装"功能的内核组件，该功能允许大型应用（尤其是游戏）在仍然流式传输其数据的同时启动。
 
 ```mermaid
 sequenceDiagram
@@ -853,11 +701,9 @@ sequenceDiagram
     end
 ```
 
-#### Kernel Interface
+#### 内核接口
 
-The Incremental FS kernel module exposes its interface through ioctl commands
-defined in the userspace header at
-`system/incremental_delivery/incfs/kernel-headers/linux/incrementalfs.h`:
+Incremental FS 内核模块通过定义在用户空间头文件 `system/incremental_delivery/incfs/kernel-headers/linux/incrementalfs.h` 中的 ioctl 命令来暴露其接口：
 
 ```c
 #define INCFS_NAME "incremental-fs"
@@ -872,18 +718,15 @@ defined in the userspace header at
     _IOR(INCFS_IOCTL_BASE_CODE, 34, struct incfs_get_filled_blocks_args)
 ```
 
-**Source**: `system/incremental_delivery/incfs/kernel-headers/linux/incrementalfs.h`
+**来源**：`system/incremental_delivery/incfs/kernel-headers/linux/incrementalfs.h`
 
-Key design characteristics:
+关键设计特征：
 
-1. **Block-level granularity**: Files are divided into 4 KB blocks. Each block
-   can be independently present or absent.
+1. **块级粒度**：文件被划分为 4 KB 的块。每个块可以独立地存在或不存在。
 
-2. **Demand paging**: When a process reads a block that has not yet been
-   delivered, the kernel blocks the read and signals the userspace data loader
-   (via the `.pending_reads` special file) to fetch that block.
+2. **按需调页（Demand paging）**：当进程读取一个尚未交付的块时，内核会阻塞该读取操作，并通知用户空间数据加载器（通过 `.pending_reads` 特殊文件）去获取该块。
 
-3. **Compression support**: Blocks can be stored compressed using LZ4 or Zstd:
+3. **压缩支持**：块可以使用 LZ4 或 Zstd 进行压缩存储：
    ```c
    enum incfs_compression_alg {
      COMPRESSION_NONE = 0,
@@ -892,22 +735,18 @@ Key design characteristics:
    };
    ```
 
-4. **Integrity verification**: Incremental FS supports per-file hash trees
-   (`INCFS_BLOCK_FLAGS_HASH`) and fs-verity integration
-   (`INCFS_XATTR_VERITY_NAME`) to verify block integrity as blocks arrive.
+4. **完整性验证**：Incremental FS 支持按文件哈希树（`INCFS_BLOCK_FLAGS_HASH`）和 fs-verity 集成（`INCFS_XATTR_VERITY_NAME`），用于在块到达时验证其完整性。
 
-5. **Special files**: The filesystem exposes several special files for
-   monitoring and control:
-   - `.pending_reads` -- read by the data loader to discover which blocks are
-     needed
-   - `.log` -- access log for debugging
-   - `.blocks_written` -- tracks write progress
-   - `.index` -- maps file IDs to inodes
-   - `.incomplete` -- lists files that are not yet fully loaded
+5. **特殊文件**：该文件系统会暴露几个用于监控和控制的特殊文件：
+   - `.pending_reads`——由数据加载器读取，以发现哪些块是需要的
+   - `.log`——用于调试的访问日志
+   - `.blocks_written`——跟踪写入进度
+   - `.index`——将文件 ID 映射到索引节点（inode）
+   - `.incomplete`——列出尚未完全加载的文件
 
-#### Userspace Integration
+#### 用户空间集成
 
-The userspace component lives in `system/incremental_delivery/incfs/`:
+用户空间组件位于 `system/incremental_delivery/incfs/` 中：
 
 ```
 system/incremental_delivery/
@@ -924,71 +763,58 @@ system/incremental_delivery/
     sysprop/                # System properties for incfs
 ```
 
-**Source**: `system/incremental_delivery/incfs/`
+**来源**：`system/incremental_delivery/incfs/`
 
-### 5.3.5 Ashmem and Shared Memory
+### 5.3.5 Ashmem 与共享内存
 
-Android shared memory (ashmem) provides named, reference-counted shared memory
-regions. It is required by the base config:
+Android 共享内存（ashmem）提供基于名称、带引用计数的共享内存区域。它被基础配置所要求：
 
 ```
 CONFIG_ASHMEM=y
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base.config`, line 20
+**来源**：`kernel/configs/b/android-6.12/android-base.config`，第 20 行
 
-Ashmem differs from standard POSIX shared memory (`shm_open`) in several ways:
+Ashmem 与标准 POSIX 共享内存（`shm_open`）在以下几个方面不同：
 
-- Regions can be pinned and unpinned, allowing the kernel to reclaim unpinned
-  pages under memory pressure
-- Regions are reference-counted by file descriptors -- when the last fd is
-  closed, the memory is freed
-- Regions can be sealed (made immutable) for security
+- 区域可以被固定（pin）和解除固定（unpin），允许内核在内存压力下回收已解除固定的页
+- 区域通过文件描述符进行引用计数——当最后一个 fd 关闭时，内存即被释放
+- 区域可以为安全目的而密封（设为不可变）
 
-While ashmem remains required for backward compatibility, new code is encouraged
-to use `memfd_create()`, which is the upstream Linux equivalent and provides
-similar functionality through the standard kernel API.
+虽然 ashmem 因向后兼容仍然是必需的，但建议新代码使用 `memfd_create()`，这是上游 Linux 的等价接口，通过标准内核 API 提供了类似的功能。
 
-### 5.3.6 Wakelocks and Power Management
+### 5.3.6 唤醒锁（Wakelocks）与电源管理
 
-Android's wakelock mechanism prevents the system from entering suspend while
-critical operations are in progress. The kernel component is:
+Android 的 wakelock 机制可在关键操作进行期间阻止系统进入休眠。其内核组件为：
 
 ```
 CONFIG_PM_WAKELOCKS=y
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base.config`, line 210
+**来源**：`kernel/configs/b/android-6.12/android-base.config`，第 210 行
 
-Note that `CONFIG_PM_AUTOSLEEP` is explicitly disabled:
+注意，`CONFIG_PM_AUTOSLEEP` 被显式禁用：
 
 ```
 # CONFIG_PM_AUTOSLEEP is not set
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base.config`, line 12
+**来源**：`kernel/configs/b/android-6.12/android-base.config`，第 12 行
 
-This is because Android manages the sleep/wake cycle from userspace (through
-the PowerManager service) rather than relying on the kernel's autosleep
-mechanism.
+这是因为 Android 从用户空间（通过 PowerManager 服务）管理睡眠/唤醒周期，而不是依赖内核的 autosleep 机制。
 
-The wakelock interface is exposed through:
+Wakelock 接口通过以下路径暴露：
 
-- `/sys/power/wake_lock` -- write a wakelock name to acquire
-- `/sys/power/wake_unlock` -- write a wakelock name to release
+- `/sys/power/wake_lock`——写入 wakelock 名称以获取锁
+- `/sys/power/wake_unlock`——写入 wakelock 名称以释放锁
 
-The userspace PowerManager service (in system_server) uses these interfaces to
-implement Android's opportunistic suspend model, where the system aggressively
-tries to enter suspend unless something holds a wakelock.
+用户空间的 PowerManager 服务（在 system_server 中）利用这些接口来实现 Android 的"机会性休眠"模型，即系统会积极地尝试进入休眠状态，除非有东西持有 wakelock。
 
-### 5.3.7 Low Memory Killer Daemon (lmkd)
+### 5.3.7 低内存杀手守护进程（lmkd）
 
-The in-kernel low memory killer (`CONFIG_ANDROID_LOW_MEMORY_KILLER`) has been
-removed from modern Android kernels. It is replaced by a userspace daemon,
-`lmkd`, that makes more intelligent decisions about which processes to kill
-under memory pressure.
+内核中的低内存杀手（`CONFIG_ANDROID_LOW_MEMORY_KILLER`）已从现代 Android 内核中移除。它被一个用户空间守护进程 `lmkd` 所取代，该守护进程在内存压力下能够做出更智能的进程终止决策。
 
-#### Architecture
+#### 架构
 
 ```mermaid
 graph TB
@@ -1031,13 +857,11 @@ graph TB
     style MEM_CALC fill:#fff9c4
 ```
 
-#### PSI-Based Triggering
+#### 基于 PSI 的触发
 
-lmkd uses the kernel's Pressure Stall Information (PSI) interface to detect
-memory pressure. PSI was developed in close collaboration between Google and the
-kernel community and is now a standard kernel feature.
+lmkd 使用内核的压力停滞信息（Pressure Stall Information, PSI）接口来检测内存压力。PSI 是 Google 与内核社区密切合作开发的，现已成为一项标准的内核特性。
 
-The PSI monitor configuration in lmkd:
+lmkd 中的 PSI 监控配置：
 
 ```c
 #define DEFAULT_PSI_WINDOW_SIZE_MS 1000
@@ -1045,9 +869,9 @@ The PSI monitor configuration in lmkd:
 #define PSI_POLL_PERIOD_LONG_MS 100
 ```
 
-**Source**: `system/memory/lmkd/lmkd.cpp`, lines 122-126
+**来源**：`system/memory/lmkd/lmkd.cpp`，第 122–126 行
 
-The PSI interface is initialized through the libpsi library:
+PSI 接口通过 libpsi 库进行初始化：
 
 ```c
 // system/memory/lmkd/libpsi/psi.cpp
@@ -1059,13 +883,11 @@ int init_psi_monitor(enum psi_stall_type stall_type,
                                  O_WRONLY | O_CLOEXEC));
 ```
 
-**Source**: `system/memory/lmkd/libpsi/psi.cpp`
+**来源**：`system/memory/lmkd/libpsi/psi.cpp`
 
-#### OOM Adjustment Scores
+#### OOM 调节分值
 
-lmkd receives process priority information from ActivityManager in
-system_server. Each process is assigned an OOM adjustment score that reflects
-its importance:
+lmkd 从 system_server 中的 ActivityManager 接收进程优先级信息。每个进程被分配一个反映其重要性的 OOM 调节分值（OOM adjustment score）：
 
 ```c
 #define SYSTEM_ADJ (-900)        // System processes (never kill)
@@ -1073,13 +895,11 @@ its importance:
 #define PREVIOUS_APP_ADJ 700     // Previous foreground app
 ```
 
-**Source**: `system/memory/lmkd/lmkd.cpp`, lines 84-85, 103
+**来源**：`system/memory/lmkd/lmkd.cpp`，第 84–85、103 行
 
-When memory pressure is detected, lmkd kills processes starting from the highest
-OOM adjustment score (least important) and works downward until sufficient memory
-is freed.
+当检测到内存压力时，lmkd 从最高 OOM 调节分值（最不重要）的进程开始终止，并逐步向下推进，直到释放出足够的内存。
 
-#### Key Source Files
+#### 关键源码文件
 
 ```
 system/memory/lmkd/
@@ -1098,26 +918,21 @@ system/memory/lmkd/
     liblmkd_utils.cpp   # Utility functions
 ```
 
-**Source**: `system/memory/lmkd/`
+**来源**：`system/memory/lmkd/`
 
-### 5.3.8 dm-verity and Verified Boot
+### 5.3.8 dm-verity 与验证启动（Verified Boot）
 
-dm-verity is a device-mapper target that provides transparent integrity checking
-of block devices. Android uses it to verify the integrity of system partitions
-during boot:
+dm-verity 是一个设备映射器（device-mapper）目标，提供对块设备的透明完整性检查。Android 使用它在启动期间验证系统分区的完整性：
 
 ```
 CONFIG_DM_VERITY=y
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base.config`, line 60
+**来源**：`kernel/configs/b/android-6.12/android-base.config`，第 60 行
 
-dm-verity works by maintaining a hash tree (Merkle tree) of the entire
-partition. On every read, the driver computes the hash of the data block and
-verifies it against the hash tree. If verification fails, the read returns an
-I/O error.
+dm-verity 通过维护整个分区的哈希树（Merkle 树）来工作。每次读取时，驱动会计算数据块的哈希值，并与哈希树进行比对验证。如果验证失败，读取操作会返回 I/O 错误。
 
-#### How dm-verity's Merkle Tree Works
+#### dm-verity 的 Merkle 树如何工作
 
 ```mermaid
 graph TB
@@ -1162,19 +977,15 @@ graph TB
     style ROOT fill:#ffcdd2
 ```
 
-The root hash is signed by the device OEM's key and verified by the bootloader
-before the kernel is loaded. This creates an unbroken chain of trust from the
-bootloader to every individual data block on the system partition.
+根哈希由设备 OEM 的密钥签名，并在内核加载之前由引导加载程序（bootloader）进行验证。这构建了一条从引导加载程序到系统分区上每个单独数据块的、不可打破的信任链。
 
-dm-verity operates in several modes:
+dm-verity 可以在几种模式下运行：
 
-- **Enforcing** (default): I/O errors on verification failure. The device may
-  restart in recovery mode.
-- **Logging**: Verification failures are logged but reads succeed. Used during
-  development.
-- **EIO**: Returns `EIO` errors on verification failure but continues operation.
+- **强制模式（Enforcing，默认）**：验证失败时返回 I/O 错误。设备可能重启进入恢复模式。
+- **日志模式（Logging）**：验证失败会被记录，但读取操作成功。在开发期间使用。
+- **EIO 模式**：验证失败时返回 `EIO` 错误，但继续运行。
 
-The verified boot chain in Android combines several kernel subsystems:
+Android 中的验证启动链结合了多个内核子系统：
 
 ```mermaid
 graph LR
@@ -1190,7 +1001,7 @@ graph LR
     VERITY -->|"file integrity"| APK
 ```
 
-Related config options for the full verified boot chain:
+完整验证启动链的相关配置选项：
 
 ```
 CONFIG_DM_DEFAULT_KEY=y          # Default key for dm-crypt
@@ -1201,43 +1012,36 @@ CONFIG_FS_VERITY=y               # Per-file integrity (fs-verity)
 CONFIG_BLK_INLINE_ENCRYPTION=y   # Block-level inline encryption
 ```
 
-#### File-Based Encryption (FBE)
+#### 基于文件的加密（File-Based Encryption, FBE）
 
-Android uses file-based encryption rather than full-disk encryption. This allows
-different files to be encrypted with different keys, enabling features like
-Direct Boot (where the device can show the lock screen and receive phone calls
-before the user unlocks the device).
+Android 使用基于文件的加密，而非全盘加密。这使得不同文件可以使用不同的密钥进行加密，从而支持 Direct Boot 等特性（允许设备在用户解锁之前显示锁屏界面并接听电话）。
 
-The encryption configuration is visible in the emulator's fstab:
+在模拟器的 fstab 中可以看到加密配置：
 
 ```
 /dev/block/vdc  /data  ext4  ...  fileencryption=aes-256-xts:aes-256-cts,...
 ```
 
-**Source**: `device/generic/goldfish/board/fstab/arm`
+**来源**：`device/generic/goldfish/board/fstab/arm`
 
-This specifies:
+这里指定了：
 
-- `aes-256-xts` for file content encryption (provides confidentiality)
-- `aes-256-cts` for file name encryption (prevents metadata leakage)
+- `aes-256-xts` 用于文件内容加密（提供机密性）
+- `aes-256-cts` 用于文件名加密（防止元数据泄露）
 
-#### fs-verity: Per-File Integrity
+#### fs-verity：按文件完整性校验
 
-While dm-verity protects entire partitions, fs-verity (`CONFIG_FS_VERITY=y`)
-provides per-file integrity verification. It is used for:
+dm-verity 保护整个分区，而 fs-verity（`CONFIG_FS_VERITY=y`）则提供按文件的完整性验证。它用于：
 
-- Verifying APK files after installation (complementing APK signatures)
-- Protecting system files on writable partitions
-- Ensuring integrity of downloaded content
+- 在安装后验证 APK 文件（补充 APK 签名）
+- 保护可写分区上的系统文件
+- 确保下载内容的完整性
 
-fs-verity uses the same Merkle tree concept as dm-verity but applies it to
-individual files. Once a file has fs-verity enabled, any modification to its
-contents will be detected as a hash mismatch on the next read.
+fs-verity 采用与 dm-verity 相同的 Merkle 树概念，但将其应用于单个文件。一旦文件启用了 fs-verity，对其内容的任何修改都会在下一次读取时被检测为哈希不匹配。
 
-### 5.3.9 eBPF Integration
+### 5.3.9 eBPF 集成
 
-Android uses eBPF (extended Berkeley Packet Filter) extensively for networking,
-monitoring, and security:
+Android 广泛使用 eBPF（扩展伯克利包过滤器，extended Berkeley Packet Filter）进行网络、监控和安全：
 
 ```
 CONFIG_BPF_JIT=y
@@ -1248,22 +1052,22 @@ CONFIG_NET_ACT_BPF=y
 CONFIG_NET_CLS_BPF=y
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base.config`
+**来源**：`kernel/configs/b/android-6.12/android-base.config`
 
-The 6.12 config additionally requires:
+6.12 内核的配置还额外要求：
 
 ```
 CONFIG_BPF_JIT_ALWAYS_ON=y
 ```
 
-eBPF programs are loaded during boot from `/system/etc/bpf/` and are used for:
+eBPF 程序在启动期间从 `/system/etc/bpf/` 加载，并用于：
 
-- Network traffic accounting per UID
-- Network firewall rules
-- CPU frequency tracking
-- Tracing and profiling
+- 按 UID 的网络流量统计
+- 网络防火墙规则
+- CPU 频率跟踪
+- 跟踪与分析
 
-#### eBPF Architecture on Android
+#### Android 上的 eBPF 架构
 
 ```mermaid
 graph TB
@@ -1305,33 +1109,21 @@ graph TB
     style JIT fill:#c8e6c9
 ```
 
-The BPF loader (`bpfloader`) is one of the first services started during boot.
-It loads all `.o` (BPF ELF) files from `/system/etc/bpf/` and pins them into the
-BPF filesystem at `/sys/fs/bpf/`. Other services like `netd` and the tethering
-service then attach to these pinned programs.
+BPF 加载器（`bpfloader`）是启动过程中最早启动的服务之一。它将所有 `.o`（BPF ELF）文件从 `/system/etc/bpf/` 加载到内存，并将它们固定（pin）到 `/sys/fs/bpf/` 下的 BPF 文件系统中。之后，像 `netd` 和 tethering 服务等其他服务会附加到这些固定的程序上。
 
-Key eBPF use cases on Android:
+Android 上关键的 eBPF 使用场景：
 
-1. **Per-UID traffic accounting**: BPF programs attached to cgroup socket hooks
-   count bytes sent and received per UID, enabling the Settings app's data usage
-   display and per-app data limits.
+1. **按 UID 的流量统计**：附加到 cgroup socket 钩子的 BPF 程序按 UID 统计收发的字节数，从而支持"设置"应用的数据用量显示以及按应用的数据限制。
 
-2. **Network firewall**: BPF programs implement the iptables replacement for
-   per-app network access control, providing both better performance and more
-   granular control.
+2. **网络防火墙**：BPF 程序实现了用于按应用网络访问控制的 iptables 替代方案，既提供更好的性能，也提供更精细的控制。
 
-3. **Tethering offload**: BPF programs handle packet forwarding for USB/WiFi
-   tethering, moving the packet processing from userspace (slow) to kernel BPF
-   (fast).
+3. **网络共享卸载（Tethering offload）**：BPF 程序处理 USB/WiFi 网络共享的数据包转发，将数据包处理从用户空间（慢速）移至内核 BPF（快速）。
 
-4. **CPU frequency tracking**: BPF programs attached to scheduler tracepoints
-   track per-UID time spent at each CPU frequency, enabling accurate battery
-   usage attribution.
+4. **CPU 频率跟踪**：附加到调度器跟踪点（tracepoint）的 BPF 程序跟踪每个 UID 在每个 CPU 频率上所花费的时间，从而实现对电池用量的精确归因。
 
-### 5.3.10 SELinux Enforcement
+### 5.3.10 SELinux 强制执行
 
-SELinux (Security-Enhanced Linux) is mandatory on Android and is configured at
-the kernel level:
+SELinux（安全增强 Linux，Security-Enhanced Linux）在 Android 上是强制要求的，并在内核层面进行配置：
 
 ```
 CONFIG_SECURITY=y
@@ -1340,48 +1132,38 @@ CONFIG_SECURITY_SELINUX=y
 CONFIG_DEFAULT_SECURITY_SELINUX=y
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base.config`, lines 224-226, 57
+**来源**：`kernel/configs/b/android-6.12/android-base.config`，第 224–226、57 行
 
-Android runs SELinux in enforcing mode on production devices. Every process,
-file, socket, and kernel object is assigned a security label, and the SELinux
-policy (compiled from `.te` files in the AOSP tree) defines which operations are
-allowed between labeled objects.
+在生产设备上，Android 以强制执行（enforcing）模式运行 SELinux。每个进程、文件、套接字和内核对象都被分配了一个安全标签，而 SELinux 策略（由 AOSP 树中的 `.te` 文件编译而成）则定义了被标记对象之间允许执行哪些操作。
 
-The kernel's SELinux subsystem:
+内核的 SELinux 子系统：
 
-- Labels all kernel objects (inodes, sockets, processes, IPC objects)
-- Intercepts security-relevant system calls via Linux Security Module (LSM) hooks
-- Checks each operation against the loaded policy
-- Denies operations not explicitly allowed
-- Logs denied operations to the audit subsystem (`CONFIG_AUDIT=y`)
+- 标记所有内核对象（索引节点、套接字、进程、IPC 对象）
+- 通过 Linux 安全模块（LSM）钩子拦截与安全相关的系统调用
+- 根据加载的策略检查每个操作
+- 拒绝未被明确允许的操作
+- 将拒绝的操作记录到审计子系统（`CONFIG_AUDIT=y`）
 
-SELinux is the primary mechanism that confines apps to their sandbox, prevents
-privilege escalation, and limits the impact of compromised system services.
+SELinux 是将应用限制在其沙箱内、防止权限提升以及限制受损系统服务影响的主要机制。
 
-### 5.3.11 Seccomp Filter
+### 5.3.11 Seccomp 过滤器
 
-Beyond SELinux, Android uses seccomp-BPF filters to restrict the system calls
-available to each process:
+除了 SELinux，Android 还使用 seccomp-BPF 过滤器来限制每个进程可用的系统调用：
 
 ```
 CONFIG_SECCOMP=y
 CONFIG_SECCOMP_FILTER=y
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base.config`, lines 222-223
+**来源**：`kernel/configs/b/android-6.12/android-base.config`，第 222–223 行
 
-Seccomp filters use BPF programs (not eBPF -- these are classic BPF) to examine
-each system call and its arguments. If a system call is not on the allowlist, the
-process is killed with SIGSYS. This provides defense in depth: even if an
-attacker escapes the SELinux sandbox, they still cannot invoke dangerous system
-calls.
+Seccomp 过滤器使用 BPF 程序（注意并非 eBPF，而是经典 BPF）来检查每个系统调用及其参数。如果某个系统调用不在允许列表中，进程将被 SIGSIG 信号杀死。这提供了纵深防御：即使攻击者逃逸了 SELinux 沙箱，他们仍然无法调用危险的系统调用。
 
-Android's seccomp policies are defined per-architecture and are applied by the
-Zygote process before forking app processes.
+Android 的 seccomp 策略是按架构定义的，并由 Zygote 进程在 fork 出应用进程之前应用。
 
-### 5.3.12 Cgroups and Resource Control
+### 5.3.12 Cgroups 与资源控制
 
-Android uses Linux cgroups (control groups) extensively for resource management:
+Android 广泛使用 Linux cgroups（控制组，control groups）进行资源管理：
 
 ```
 CONFIG_CGROUPS=y
@@ -1391,19 +1173,18 @@ CONFIG_CGROUP_FREEZER=y
 CONFIG_CGROUP_SCHED=y
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base.config`, lines 34-38
+**来源**：`kernel/configs/b/android-6.12/android-base.config`，第 34–38 行
 
-These cgroups serve specific Android purposes:
+这些 cgroup 服务于特定的 Android 目的：
 
-| Cgroup Subsystem | Config | Android Usage |
+| Cgroup 子系统 | 配置选项 | Android 用法 |
 |-----------------|--------|---------------|
-| cpuacct | `CONFIG_CGROUP_CPUACCT` | Per-UID CPU time accounting |
-| freezer | `CONFIG_CGROUP_FREEZER` | Freezing cached/background apps |
-| cpu (sched) | `CONFIG_CGROUP_SCHED` | CPU scheduling priority for app groups |
-| bpf | `CONFIG_CGROUP_BPF` | Per-app network control via BPF |
+| cpuacct | `CONFIG_CGROUP_CPUACCT` | 按 UID 的 CPU 时间统计 |
+| freezer | `CONFIG_CGROUP_FREEZER` | 冻结缓存/后台应用 |
+| cpu (sched) | `CONFIG_CGROUP_SCHED` | 为应用组设置 CPU 调度优先级 |
+| bpf | `CONFIG_CGROUP_BPF` | 基于 BPF 的按应用网络控制 |
 
-The cgroup hierarchy on Android is managed by `init` and the `system_server`
-process. The init script for the emulator shows the top-level cgroup setup:
+Android 上的 cgroup 层级由 `init` 和 `system_server` 进程管理。模拟器的 init 脚本展示了顶层的 cgroup 设置：
 
 ```
 on init
@@ -1413,31 +1194,25 @@ on init
     mkdir /dev/cpuctl/rt
 ```
 
-**Source**: `device/generic/goldfish/init/init.ranchu.rc`, lines 49-52
+**来源**：`device/generic/goldfish/init/init.ranchu.rc`，第 49–52 行
 
-These cgroup directories correspond to Android's process scheduling groups:
+这些 cgroup 目录对应 Android 的进程调度组：
 
-- **top-app**: The foreground application currently visible to the user
-- **foreground**: Processes the user is aware of (e.g., music player)
-- **background**: Processes running in the background
-- **rt**: Real-time priority processes (audio, sensor processing)
+- **top-app**：当前对用户可见的前台应用
+- **foreground**：用户可感知的进程（例如音乐播放器）
+- **background**：在后台运行的进程
+- **rt**：实时优先级进程（音频、传感器处理）
 
 ---
+## 5.4 设备树（Device Tree）与板级支持
 
-## 5.4 Device Tree and Board Support
+### 5.4.1 设备树基础
 
-### 5.4.1 Device Tree Fundamentals
+设备树是一种描述系统硬件拓扑结构的数据结构。在 ARM 和 RISC-V 平台上，引导加载程序（bootloader）会将设备树二进制对象（Device Tree Blob，DTB）传递给内核，内核利用它来发现并配置硬件设备。
 
-The device tree is a data structure that describes the hardware topology of a
-system. On ARM and RISC-V platforms, the bootloader passes a device tree blob
-(DTB) to the kernel, which uses it to discover and configure hardware devices.
+之所以需要设备树，是因为与 x86 系统（使用 ACPI 进行硬件发现）不同，ARM 和 RISC-V 系统并没有一个标准机制供内核探测硬件。设备树填补了这一空白。
 
-The device tree is necessary because, unlike x86 systems (which use ACPI for
-hardware discovery), ARM and RISC-V systems do not have a standard mechanism for
-the kernel to probe hardware. The device tree fills this gap.
-
-The Android base config enforces that at least one hardware description mechanism
-is present:
+Android 基础配置强制要求至少存在一种硬件描述机制：
 
 ```xml
 <!-- CONFIG_ACPI || CONFIG_OF -->
@@ -1455,15 +1230,13 @@ is present:
 </group>
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base-conditional.xml`, lines 148-172
+**来源**：`kernel/configs/b/android-6.12/android-base-conditional.xml`，第 148-172 行
 
-This conditional requirement means: if ACPI is disabled, then Device Tree
-(`CONFIG_OF`) must be enabled, and vice versa. ARM devices use OF (Open
-Firmware / Device Tree); x86 devices typically use ACPI.
+这一条件性要求意味着：如果禁用了 ACPI，就必须启用设备树（`CONFIG_OF`），反之亦然。ARM 设备使用 OF（开放固件 / 设备树）；x86 设备通常使用 ACPI。
 
-### 5.4.2 DTS, DTB, and DTBO
+### 5.4.2 DTS、DTB 与 DTBO
 
-Device tree data flows through several formats:
+设备树数据会经过多种格式的流转：
 
 ```mermaid
 graph LR
@@ -1491,22 +1264,14 @@ graph LR
     DTBO --> BL
 ```
 
-- **DTS** (Device Tree Source): Human-readable text files that describe hardware.
-  They use a tree structure with nodes representing devices and properties
-  describing their configuration.
-- **DTSI** (Device Tree Source Include): Shared definitions included by multiple
-  DTS files. Typically, the SoC definition is in a DTSI, and each board's DTS
-  includes it and adds board-specific nodes.
-- **DTB** (Device Tree Blob): Compiled binary form of a DTS file. This is what
-  the kernel actually parses.
-- **DTBO** (Device Tree Blob Overlay): A compiled overlay that can be applied on
-  top of a base DTB. Overlays allow board-specific customization without
-  modifying the base SoC DTB.
+- **DTS**（Device Tree Source，设备树源文件）：人类可读的文本文件，用于描述硬件。它们采用树形结构，节点代表设备，属性描述其配置。
+- **DTSI**（Device Tree Source Include，设备树源文件包含）：供多个 DTS 文件共用的共享定义。通常，SoC 的定义放在 DTSI 中，各板级的 DTS 将其包含后，再添加特定于板卡的节点。
+- **DTB**（Device Tree Blob，设备树二进制对象）：DTS 文件编译后的二进制形式。这是内核实际解析的对象。
+- **DTBO**（Device Tree Blob Overlay，设备树二进制叠加层）：编译后的叠加层，可以应用到基础 DTB 之上。利用叠加层，就能在不修改基础 SoC DTB 的前提下进行板级定制。
 
-### 5.4.3 Device Tree Overlays (DTBO)
+### 5.4.3 设备树叠加层（DTBO）
 
-Android uses device tree overlays extensively to separate SoC-level and
-board-level hardware descriptions:
+Android 大量使用设备树叠加层，将 SoC 层与板级的硬件描述分开：
 
 ```mermaid
 graph TB
@@ -1535,37 +1300,29 @@ graph TB
     FINAL -->|"Passed to kernel<br/>at boot"| KERNEL["Linux Kernel"]
 ```
 
-The DTBO partition is a standard Android partition that contains one or more
-overlays. During boot, the bootloader reads the base DTB (typically compiled into
-the kernel image or stored in a separate partition), reads the overlays from the
-DTBO partition, applies them using the libufdt library, and passes the merged
-result to the kernel.
+DTBO 分区是一种标准的 Android 分区，其中包含一个或多个叠加层。启动期间，引导加载程序会读取基础 DTB（通常编译进内核映像，或存放在独立分区），从 DTBO 分区读取叠加层，使用 libufdt 库进行合并，再将合并后的结果传递给内核。
 
-### 5.4.4 Emulator (Goldfish) Device Tree
+### 5.4.4 模拟器（Goldfish）设备树
 
-The Android emulator uses device tree to describe its virtual hardware. The
-goldfish virtual device includes a precompiled DTB:
+Android 模拟器使用设备树来描述其虚拟硬件。Goldfish 虚拟设备包含一个预编译的 DTB：
 
-**Source**: `kernel/prebuilts/common-modules/virtual-device/6.6/arm64/fvp-base-revc.dtb`
+**来源**：`kernel/prebuilts/common-modules/virtual-device/6.6/arm64/fvp-base-revc.dtb`
 
-The emulator board configuration in `device/generic/goldfish/` explicitly states
-that it does not include a DTB in the boot image:
+`device/generic/goldfish/` 中的模拟器板卡配置明确指出，启动镜像中不包含 DTB：
 
 ```makefile
 BOARD_INCLUDE_DTB_IN_BOOTIMG := false
 ```
 
-**Source**: `device/generic/goldfish/board/BoardConfigCommon.mk`, line 76
+**来源**：`device/generic/goldfish/board/BoardConfigCommon.mk`，第 76 行
 
-Instead, the emulator's QEMU host provides device information through a
-combination of:
+相反，模拟器的 QEMU 宿主机通过以下组合来提供设备信息：
 
-1. Device tree passed by QEMU to the virtual machine
-2. virtio device discovery for paravirtualized devices
-3. Platform device registration for goldfish-specific virtual hardware
+1. QEMU 传递给虚拟机的设备树
+2. 用于准虚拟化设备（paravirtualized devices）的 virtio 设备发现
+3. 针对 goldfish 特定虚拟硬件的平台设备注册
 
-The emulator's goldfish virtual platform includes these device-specific kernel
-modules:
+模拟器的 goldfish 虚拟平台包含以下特定于设备的 kernel 模块：
 
 ```
 goldfish_address_space.ko  # Virtual address space for host communication
@@ -1574,13 +1331,11 @@ goldfish_pipe.ko           # High-bandwidth host-guest communication pipe
 goldfish_sync.ko           # Synchronization primitives for GPU emulation
 ```
 
-**Source**: `prebuilts/qemu-kernel/arm64/6.12/goldfish_modules/`
+**来源**：`prebuilts/qemu-kernel/arm64/6.12/goldfish_modules/`
 
-### 5.4.5 Virtual Device Modules
+### 5.4.5 虚拟设备模块
 
-Beyond the goldfish-specific modules, the emulator loads a substantial set of
-GKI and virtual device modules. The virtual device common modules for kernel 6.6
-arm64 include 54 modules:
+除了 goldfish 特有的模块，模拟器还会加载大量的 GKI（通用内核映像）模块和虚拟设备模块。针对 kernel 6.6 arm64 的虚拟设备通用模块包含 54 个模块：
 
 ```
 kernel/prebuilts/common-modules/virtual-device/6.6/arm64/
@@ -1599,11 +1354,11 @@ kernel/prebuilts/common-modules/virtual-device/6.6/arm64/
     ...
 ```
 
-**Source**: `kernel/prebuilts/common-modules/virtual-device/6.6/arm64/`
+**来源**：`kernel/prebuilts/common-modules/virtual-device/6.6/arm64/`
 
-### 5.4.6 Device Tree Syntax Reference
+### 5.4.6 设备树语法参考
 
-A simplified example of what a goldfish-style device tree might look like:
+下面是一个简化的 goldfish 风格设备树示例：
 
 ```dts
 /dts-v1/;
@@ -1645,19 +1400,16 @@ A simplified example of what a goldfish-style device tree might look like:
 };
 ```
 
-Key elements:
+关键元素：
 
-- `compatible` strings identify the driver that should bind to each device
-- `reg` properties specify the memory-mapped I/O address and size
-- `interrupts` specify the interrupt number and type
-- The `chosen` node passes kernel command-line arguments
+- `compatible` 字符串标识出应与各设备绑定的驱动程序
+- `reg` 属性指定内存映射 I/O 的地址与大小
+- `interrupts` 指定中断号与类型
+- `chosen` 节点用于传递内核命令行参数
 
-### 5.4.7 Device Tree and Driver Binding
+### 5.4.7 设备树与驱动绑定
 
-The kernel uses the `compatible` property to match device tree nodes to drivers.
-When the kernel encounters a device tree node, it searches through all registered
-platform drivers for one whose `of_match_table` contains a matching `compatible`
-string.
+内核利用 `compatible` 属性将设备树节点与驱动程序进行匹配。当内核遇到某个设备树节点时，会遍历所有已注册的平台驱动（platform driver），寻找 `of_match_table` 中包含匹配 `compatible` 字符串的驱动。
 
 ```mermaid
 sequenceDiagram
@@ -1677,32 +1429,28 @@ sequenceDiagram
     Note over DRV: Driver initializes hardware<br/>using DT properties<br/>(reg, interrupts, clocks, etc.)
 ```
 
-For example, the virtio MMIO transport driver matches the `"virtio,mmio"`
-compatible string. When the device tree contains a `virtio_mmio` node, the
-kernel automatically loads and probes the virtio MMIO driver, which then
-discovers individual virtio devices (network, block, GPU, etc.) through the
-virtio device negotiation protocol.
+例如，virtio MMIO 传输驱动会匹配 `"virtio,mmio"` 这一 compatible 字符串。当设备树中包含 `virtio_mmio` 节点时，内核会自动加载并探测 virtio MMIO 驱动，后者再通过 virtio 设备协商协议，发现各个具体的 virtio 设备（网络、块设备、GPU 等）。
 
-### 5.4.8 Device Tree Properties Reference
+### 5.4.8 设备树属性参考
 
-Common device tree properties used in Android device trees:
+Android 设备树中常见的设备树属性：
 
-| Property | Type | Example | Purpose |
+| 属性 | 类型 | 示例 | 作用 |
 |----------|------|---------|---------|
-| `compatible` | string list | `"arm,armv8"` | Driver matching |
-| `reg` | address, size pairs | `<0x0 0xa003c00 0x0 0x200>` | MMIO registers |
-| `interrupts` | interrupt specifiers | `<0 43 4>` | IRQ configuration |
-| `clocks` | phandle + clock-id | `<&cru CLK_UART0>` | Clock sources |
-| `clock-names` | string list | `"uartclk", "apb_pclk"` | Named clock refs |
-| `status` | string | `"okay"` or `"disabled"` | Enable/disable node |
-| `#address-cells` | u32 | `<2>` | Address width in child nodes |
-| `#size-cells` | u32 | `<2>` | Size width in child nodes |
-| `pinctrl-0` | phandle list | `<&uart0_pins>` | Pin configuration |
-| `dma-ranges` | ranges | `<0x0 0x0 ...>` | DMA address translation |
+| `compatible` | 字符串列表 | `"arm,armv8"` | 驱动匹配 |
+| `reg` | 地址、大小对 | `<0x0 0xa003c00 0x0 0x200>` | MMIO 寄存器 |
+| `interrupts` | 中断标识符 | `<0 43 4>` | IRQ 配置 |
+| `clocks` | phandle + 时钟 ID | `<&cru CLK_UART0>` | 时钟源 |
+| `clock-names` | 字符串列表 | `"uartclk", "apb_pclk"` | 命名时钟引用 |
+| `status` | 字符串 | `"okay"` 或 `"disabled"` | 启用/禁用节点 |
+| `#address-cells` | u32 | `<2>` | 子节点中的地址宽度 |
+| `#size-cells` | u32 | `<2>` | 子节点中的大小宽度 |
+| `pinctrl-0` | phandle 列表 | `<&uart0_pins>` | 引脚配置 |
+| `dma-ranges` | 范围 | `<0x0 0x0 ...>` | DMA 地址转换 |
 
-### 5.4.9 DTBO Partition Format
+### 5.4.9 DTBO 分区格式
 
-The DTBO partition uses a specific binary format defined by Android:
+DTBO 分区采用 Android 定义的特定二进制格式：
 
 ```mermaid
 graph TB
@@ -1724,16 +1472,13 @@ graph TB
     EN -.->|"dt_offset"| DN
 ```
 
-The bootloader selects which overlay(s) to apply based on hardware identifiers
-(board ID, revision, etc.) stored in the entry metadata. This allows a single
-DTBO partition to contain overlays for multiple hardware variants.
+引导加载程序根据入口元数据中存储的硬件标识符（板卡 ID、版本等）选择要应用的叠加层。这样，单个 DTBO 分区就可以同时包含多种硬件变体的叠加层。
 
-### 5.4.10 Testing Device Tree Changes
+### 5.4.10 测试设备树修改
 
-Android provides several ways to validate device tree changes:
+Android 提供了多种验证设备树修改的方法：
 
-1. **dtc (Device Tree Compiler)**: Compile and decompile DTS files for syntax
-   validation:
+1. **dtc（Device Tree Compiler，设备树编译器）**：编译和反编译 DTS 文件，用于语法验证：
    ```bash
    # Compile DTS to DTB
    dtc -I dts -O dtb -o board.dtb board.dts
@@ -1742,31 +1487,23 @@ Android provides several ways to validate device tree changes:
    dtc -I dtb -O dts -o decompiled.dts board.dtb
    ```
 
-2. **fdtdump**: Dump a DTB in human-readable format:
+2. **fdtdump**：以人类可读的格式转储 DTB：
    ```bash
    fdtdump board.dtb
    ```
 
-3. **/proc/device-tree on running device**: The kernel exposes the parsed device
-   tree as a filesystem hierarchy:
+3. **运行设备上的 `/proc/device-tree`**：内核将解析后的设备树暴露为文件系统层次结构：
    ```bash
    adb shell ls /proc/device-tree/
    adb shell cat /proc/device-tree/compatible
    ```
 
-4. **VTS tests**: The Vendor Test Suite includes tests that verify device tree
-   properties match the framework compatibility matrix.
+4. **VTS 测试**：供应商测试套件（VTS）中包含的测试会验证设备树属性是否与框架兼容性矩阵匹配。
+## 5.5 内核配置
 
----
+### 5.5.1 配置架构
 
-## 5.5 Kernel Configuration
-
-### 5.5.1 Configuration Architecture
-
-Android's kernel configuration management is a layered system built on top of
-Linux's standard Kconfig infrastructure. Rather than maintaining a single
-monolithic `defconfig` file, Android uses a set of **configuration fragments**
-that are combined to produce the final kernel configuration.
+Android 的内核配置管理是一个建立在 Linux 标准 Kconfig 基础设施之上的分层系统。Android 并不维护单一的“defconfig”文件，而是使用一组**配置片段（configuration fragments）**，将它们组合起来生成最终的内核配置。
 
 ```mermaid
 graph TB
@@ -1801,10 +1538,9 @@ graph TB
     style BOARD fill:#e1f5fe
 ```
 
-### 5.5.2 The kernel/configs Repository
+### 5.5.2 kernel/configs 仓库
 
-The kernel configuration fragments are stored in `kernel/configs/` with the
-following structure:
+内核配置片段存储在 `kernel/configs/` 中，结构如下：
 
 ```
 kernel/configs/
@@ -1853,28 +1589,17 @@ kernel/configs/
         android-5.10/
 ```
 
-**Source**: `kernel/configs/`
+**来源**：`kernel/configs/`
 
-The directory naming convention uses successive release letters, roughly
-tracking the first letter of the Android dessert codename: `v` for Vanilla Ice
-Cream (Android 15), `b` for Baklava (Android 16), and `c`/`d` for the kernel
-6.18 fragments introduced for Android 17. Android 17 adds new `c/android-6.18`
-and `d/android-6.18` directories (see Section 5.8). At the same time the
-oldest tracked directory, `r/` (the Android 11 fragments), was removed in this
-cycle, so the tree no longer carries pre-android12 config sets.
+目录命名遵循连续的发布字母，大致对应 Android 甜点代号的第一个字母：`v` 代表 Vanilla Ice Cream（Android 15），`b` 代表 Baklava（Android 16），而为 Android 17 引入的内核 6.18 片段则使用 `c` 和 `d` 目录。Android 17 新增了 `c/android-6.18` 和 `d/android-6.18` 目录（参见第 5.8 节）。同时，最早跟踪的 `r/` 目录（Android 11 的片段）在本周期中被移除，因此树中不再包含 Android 12 之前的配置集。
 
-### 5.5.3 Base Configuration Fragment
+### 5.5.3 基础配置片段
 
-The `android-base.config` file contains all kernel configuration options that
-are **mandatory** for Android to function. These are tested as part of VTS
-(Vendor Test Suite) and verified during boot through the VINTF (Vendor Interface)
-compatibility matrix.
+`android-base.config` 文件包含 Android 正常运行所**必须**的所有内核配置选项。这些选项会作为 VTS（供应商测试套件，Vendor Test Suite）的一部分进行测试，并在启动时通过 VINTF（供应商接口兼容性矩阵，Vendor Interface）进行验证。
 
-Examining the Android 16 / kernel 6.12 base config
-(`kernel/configs/b/android-6.12/android-base.config`), we find 261 lines
-organized into:
+查看 Android 16 / 内核 6.12 的基础配置（`kernel/configs/b/android-6.12/android-base.config`），共 261 行，结构如下：
 
-**Explicitly disabled options** (lines 1-15):
+**显式禁用的选项**（第 1-15 行）：
 ```
 # CONFIG_ANDROID_LOW_MEMORY_KILLER is not set
 # CONFIG_ANDROID_PARANOID_NETWORK is not set
@@ -1892,40 +1617,36 @@ organized into:
 # CONFIG_USELIB is not set
 ```
 
-Notable disablements:
+值得注意的禁用项：
 
-- `CONFIG_DEVMEM` -- disables `/dev/mem` for security (prevents raw physical
-  memory access)
-- `CONFIG_MODULE_FORCE_UNLOAD` -- prevents force-unloading modules (stability)
-- `CONFIG_SYSVIPC` -- SysV IPC is not used on Android (Binder replaces it)
-- `CONFIG_USELIB` -- legacy syscall disabled for security
+- `CONFIG_DEVMEM` -- 出于安全考虑禁用 `/dev/mem`（阻止原始物理内存访问）
+- `CONFIG_MODULE_FORCE_UNLOAD` -- 阻止强制卸载模块（稳定性）
+- `CONFIG_SYSVIPC` -- SysV IPC 在 Android 上未被使用（已被 Binder 取代）
+- `CONFIG_USELIB` -- 出于安全考虑禁用旧版系统调用
 
-**Core Android requirements** (lines 16-261):
+**核心 Android 依赖项**（第 16-261 行）：
 
-- IPC: `CONFIG_ANDROID_BINDER_IPC`, `CONFIG_ANDROID_BINDERFS`
-- Memory: `CONFIG_ASHMEM`, `CONFIG_SHMEM`
-- Filesystems: `CONFIG_FUSE_FS`, `CONFIG_FS_ENCRYPTION`, `CONFIG_FS_VERITY`
-- Security: `CONFIG_SECURITY_SELINUX`, `CONFIG_SECCOMP`,
-  `CONFIG_SECCOMP_FILTER`, `CONFIG_STACKPROTECTOR_STRONG`
-- Power: `CONFIG_PM_WAKELOCKS`, `CONFIG_SUSPEND`
-- Networking: extensive netfilter/iptables configuration (80+ options)
-- Monitoring: `CONFIG_PSI`, `CONFIG_UID_SYS_STATS`, `CONFIG_TRACE_GPU_MEM`
-- Build toolchain: `CONFIG_CC_IS_CLANG`, `CONFIG_AS_IS_LLVM`, `CONFIG_LD_IS_LLD`
+- IPC（进程间通信）：`CONFIG_ANDROID_BINDER_IPC`、`CONFIG_ANDROID_BINDERFS`
+- 内存：`CONFIG_ASHMEM`、`CONFIG_SHMEM`
+- 文件系统：`CONFIG_FUSE_FS`、`CONFIG_FS_ENCRYPTION`、`CONFIG_FS_VERITY`
+- 安全：`CONFIG_SECURITY_SELINUX`、`CONFIG_SECCOMP`、`CONFIG_SECCOMP_FILTER`、`CONFIG_STACKPROTECTOR_STRONG`
+- 电源：`CONFIG_PM_WAKELOCKS`、`CONFIG_SUSPEND`
+- 网络：广泛配置 netfilter/iptables（80 多个选项）
+- 监控：`CONFIG_PSI`、`CONFIG_UID_SYS_STATS`、`CONFIG_TRACE_GPU_MEM`
+- 构建工具链：`CONFIG_CC_IS_CLANG`、`CONFIG_AS_IS_LLVM`、`CONFIG_LD_IS_LLD`
 
-### 5.5.4 Conditional Configuration
+### 5.5.4 条件配置
 
-The `android-base-conditional.xml` file expresses requirements that depend on
-the target architecture or other kernel configuration values. For Android 16 /
-kernel 6.12:
+`android-base-conditional.xml` 文件表达了依赖于目标体系结构或其他内核配置值的配置需求。对于 Android 16 / 内核 6.12：
 
-**Minimum LTS version:**
+**最低 LTS 版本：**
 ```xml
 <kernel minlts="6.12.0" />
 ```
 
-**Architecture-specific requirements:**
+**体系结构特定需求：**
 
-For ARM64:
+对于 ARM64：
 ```xml
 <group>
     <conditions>
@@ -1943,20 +1664,17 @@ For ARM64:
 </group>
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base-conditional.xml`,
-lines 27-90
+**来源**：`kernel/configs/b/android-6.12/android-base-conditional.xml`，第 27-90 行
 
-These ARM64-specific requirements include important security features:
+这些 ARM64 特定需求包含重要的安全特性：
 
-- **CFI_CLANG** -- Control Flow Integrity, prevents control-flow hijacking attacks
-- **SHADOW_CALL_STACK** -- uses a separate stack for return addresses, preventing
-  ROP attacks
-- **ARM64_PAN** -- Privileged Access Never, prevents kernel from accidentally
-  accessing user memory
-- **RANDOMIZE_BASE** -- KASLR, randomizes kernel address space layout
-- **KFENCE** -- Kernel Electric Fence, low-overhead memory error detector
+- **CFI_CLANG** -- 控制流完整性，防止控制流劫持攻击
+- **SHADOW_CALL_STACK** -- 使用单独的栈保存返回地址，防止 ROP 攻击
+- **ARM64_PAN** -- 特权访问禁止，防止内核意外访问用户空间内存
+- **RANDOMIZE_BASE** -- KASLR（内核地址空间布局随机化），随机化内核地址空间布局
+- **KFENCE** -- 内核电围栏，低开销的内存错误检测器
 
-For x86:
+对于 x86：
 ```xml
 <group>
     <conditions>
@@ -1971,32 +1689,26 @@ For x86:
 </group>
 ```
 
-x86-specific security requirements include mitigations for Meltdown (PTI) and
-Spectre (Retpoline).
+x86 特定的安全需求包含针对熔断（Meltdown，PTI）和幽灵（Spectre，Retpoline）漏洞的缓解措施。
 
-### 5.5.5 Configuration Differences Across Kernel Versions
+### 5.5.5 不同内核版本间的配置差异
 
-Comparing the Android 15 (v) config for kernel 6.6 with the Android 16 (b)
-config for kernel 6.12 reveals the evolution of Android's kernel requirements:
+比较 Android 15（v）基于内核 6.6 的配置与 Android 16（b）基于内核 6.12 的配置，可以发现 Android 内核需求的演进：
 
-| Config Option | 6.6 (Android 15) | 6.12 (Android 16) | Notes |
+| 配置选项 | 6.6（Android 15） | 6.12（Android 16） | 说明 |
 |--------------|-------------------|---------------------|-------|
-| `CONFIG_BPF_JIT_ALWAYS_ON` | absent | `y` | Mandatory JIT compilation for security |
-| `CONFIG_SCHED_DEBUG` | `y` | absent | Removed from mandatory list |
-| `CONFIG_HID_WACOM` | `y` | absent | Moved to optional |
-| `CONFIG_IP_NF_MATCH_RPFILTER` | absent | `y` | Added reverse-path filter |
+| `CONFIG_BPF_JIT_ALWAYS_ON` | 未包含 | `y` | 为安全强制启用 JIT 编译 |
+| `CONFIG_SCHED_DEBUG` | `y` | 未包含 | 从强制列表中移除 |
+| `CONFIG_HID_WACOM` | `y` | 未包含 | 移至可选 |
+| `CONFIG_IP_NF_MATCH_RPFILTER` | 未包含 | `y` | 添加反向路径过滤 |
 
 ### 5.5.6 kernel-lifetimes.xml
 
-The `kernel-lifetimes.xml` file tracks the support lifecycle for every Android
-kernel branch. It serves as the authoritative source for:
+`kernel-lifetimes.xml` 文件跟踪每个 Android 内核分支的支持生命周期。它是以下信息的权威来源：
 
-1. **Branch names and versions** -- mapping between Android releases and kernel
-   versions
-2. **Launch and EOL dates** -- when each branch was first available and when
-   support ends
-3. **LTS release tracking** -- individual GKI releases with their own launch and
-   EOL dates
+1. **分支名称和版本** -- Android 版本与内核版本的对应关系
+2. **发布与终止支持日期** -- 每个分支的首次可用时间和支持结束时间
+3. **LTS 发布跟踪** -- 各个 GKI 发布及其各自的发布和终止支持日期
 
 ```xml
 <branch name="android15-6.6"
@@ -2015,22 +1727,18 @@ kernel branch. It serves as the authoritative source for:
 </branch>
 ```
 
-**Source**: `kernel/configs/kernel-lifetimes.xml`, lines 137-155
+**来源**：`kernel/configs/kernel-lifetimes.xml`，第 137-155 行
 
-This data is consumed by VTS tests, the framework compatibility matrix checker,
-and the build system to enforce that devices ship with supported kernel versions.
+这些数据被 VTS 测试、框架兼容性矩阵检查器以及构建系统消费，用以强制要求设备搭载受支持的内核版本。
 
 ### 5.5.7 approved-ogki-builds.xml
 
-The `approved-ogki-builds.xml` file lists specific GKI builds that are approved
-for use by OEMs (Original Equipment Manufacturers). "OGKI" stands for OEM GKI --
-it refers to GKI builds that OEMs are explicitly permitted to ship on their
-devices.
+`approved-ogki-builds.xml` 文件列出了已批准供 OEM（原始设备制造商，Original Equipment Manufacturer）使用的特定 GKI 构建。OGKI 代表 OEM GKI —— 它指代 OEM 被明确允许在其设备上搭载的 GKI 构建。
 
-Each entry contains:
+每个条目包含：
 
-- A SHA-256 hash (`id`) that uniquely identifies the build
-- A bug number (`bug`) that links to the approval tracking
+- 唯一标识该构建的 SHA-256 哈希值 (`id`)
+- 链接到审批跟踪的缺陷编号 (`bug`)
 
 ```xml
 <ogki-approved version="1">
@@ -2048,15 +1756,13 @@ Each entry contains:
 </ogki-approved>
 ```
 
-**Source**: `kernel/configs/approved-ogki-builds.xml`
+**来源**：`kernel/configs/approved-ogki-builds.xml`
 
-This approval process ensures that only tested, validated kernel builds are used
-on production devices.
+这一审批流程确保只有经过测试和验证的内核构建才会用于量产设备。
 
-### 5.5.8 TV-Specific Configuration
+### 5.5.8 电视专用配置
 
-Android TV devices have additional kernel configuration requirements. For
-Android 16 / kernel 6.12, there are dedicated TV config fragments:
+Android 电视设备拥有额外的内核配置需求。对于 Android 16 / 内核 6.12，有专用的电视配置片段：
 
 ```
 kernel/configs/b/android-6.12/
@@ -2064,46 +1770,34 @@ kernel/configs/b/android-6.12/
     android-tv-base-conditional.xml
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-tv-base.config`
+**来源**：`kernel/configs/b/android-6.12/android-tv-base.config`
 
-The TV base config is largely identical to the standard base config, reflecting
-Android TV's convergence with the mainline Android platform. The primary
-differences relate to media codec support and CEC (Consumer Electronics Control)
-for HDMI devices.
+电视基础配置与标准基础配置基本一致，这反映了 Android TV 与主线 Android 平台的趋同。主要差异涉及媒体编解码器支持以及用于 HDMI 设备的 CEC（消费类电子控制，Consumer Electronics Control）。
 
-### 5.5.9 Configuration Validation
+### 5.5.9 配置验证
 
-Android validates kernel configurations at multiple stages:
+Android 在多个阶段验证内核配置：
 
-1. **Build time**: The build system checks that the kernel configuration matches
-   the VINTF compatibility matrix.
+1. **构建时**：构建系统检查内核配置是否匹配 VINTF 兼容性矩阵。
 
-2. **VTS (Vendor Test Suite)**: The `VtsKernelConfig` test verifies that the
-   running kernel's configuration includes all required options for the device's
-   launch level.
+2. **VTS（供应商测试套件）**：`VtsKernelConfig` 测试验证运行中的内核配置是否包含该设备启动级别所需的所有选项。
 
-3. **Boot time**: The VINTF framework compares the running kernel's configuration
-   against the framework compatibility matrix and logs warnings or blocks boot if
-   incompatible.
+3. **启动时**：VINTF 框架将运行中的内核配置与框架兼容性矩阵进行比较，若发现不兼容，则记录警告或阻止启动。
 
-The build rules are generated from the config fragments through
-`kernel/configs/build/kernel_config.go`, which processes the `.config` and
-`.xml` files into compatibility matrix format.
+构建规则由 `kernel/configs/build/kernel_config.go` 从配置片段生成，它将 `.config` 和 `.xml` 文件处理为兼容性矩阵格式。
 
-**Source**: `kernel/configs/build/kernel_config.go`
+**来源**：`kernel/configs/build/kernel_config.go`
 
-The `kernel/configs/tools/check_fragments.sh` script can be used to validate
-that config fragments are properly formatted and non-conflicting:
+脚本 `kernel/configs/tools/check_fragments.sh` 可用于验证配置片段是否格式正确且无冲突：
 
-**Source**: `kernel/configs/tools/check_fragments.sh`
+**来源**：`kernel/configs/tools/check_fragments.sh`
 
 ---
+## 5.6 内核构建集成
 
-## 5.6 Kernel Build Integration
+### 5.6.1 两条路径：预构建与源码构建
 
-### 5.6.1 Two Paths: Prebuilt vs Source
-
-The AOSP build system supports two approaches for including the kernel:
+AOSP 构建系统支持两种引入内核的方式：
 
 ```mermaid
 graph TB
@@ -2132,15 +1826,15 @@ graph TB
     style KLEAF fill:#e1f5fe
 ```
 
-#### Prebuilt Kernels (Default for Emulator)
+#### 预构建内核（模拟器的默认方式）
 
-For the emulator and reference builds, AOSP uses prebuilt kernels stored in:
+对于模拟器和参考构建，AOSP 使用存放在以下位置的预构建内核：
 
-1. **GKI prebuilts**: `kernel/prebuilts/{6.1,6.6,6.12}/{arm64,x86_64}/`
-2. **Virtual device modules**: `kernel/prebuilts/common-modules/virtual-device/{6.1,6.6,6.12}/`
-3. **QEMU-specific prebuilts**: `prebuilts/qemu-kernel/{arm64,x86_64}/`
+1. **GKI 预构建件**：`kernel/prebuilts/{6.1,6.6,6.12}/{arm64,x86_64}/`
+2. **虚拟设备模块**：`kernel/prebuilts/common-modules/virtual-device/{6.1,6.6,6.12}/`
+3. **QEMU 专用预构建件**：`prebuilts/qemu-kernel/{arm64,x86_64}/`
 
-The emulator board config selects the kernel version:
+模拟器板级配置会选择内核版本：
 
 ```makefile
 TARGET_KERNEL_USE ?= 6.12
@@ -2148,30 +1842,26 @@ KERNEL_ARTIFACTS_PATH := prebuilts/qemu-kernel/arm64/$(TARGET_KERNEL_USE)
 EMULATOR_KERNEL_FILE := $(KERNEL_ARTIFACTS_PATH)/kernel-$(TARGET_KERNEL_USE)-gz
 ```
 
-**Source**: `device/generic/goldfish/board/kernel/arm64.mk`, lines 20-21, 65
+**源码**：`device/generic/goldfish/board/kernel/arm64.mk`，第 20-21、65 行
 
-Note the `?=` assignment: `TARGET_KERNEL_USE` defaults to 6.12 but can be
-overridden on the command line to test with different kernel versions:
+注意 `?=` 赋值：`TARGET_KERNEL_USE` 默认为 6.12，但可以在命令行中覆盖，以便使用不同内核版本进行测试：
 
 ```bash
 # Build emulator with kernel 6.6 instead of 6.12
 make TARGET_KERNEL_USE=6.6 sdk_phone64_arm64
 ```
 
-#### Building from Source with Kleaf
+#### 使用 Kleaf 从源码构建
 
-For vendor-specific kernels, the preferred build system is Kleaf -- a
-Bazel-based kernel build system. Kleaf was covered in detail in Chapter 2 (Build
-System), but its key integration points with the AOSP build are:
+对于厂商特定内核，推荐使用的构建系统是 Kleaf —— 一个基于 Bazel 的内核构建系统。Kleaf 在第 2 章（构建系统）中已详细介绍，但它与 AOSP 构建的关键集成点包括：
 
-1. Kleaf builds the kernel independently from the platform build
-2. The output (kernel image + modules) is placed in a staging directory
-3. The AOSP platform build picks up the kernel artifacts during image generation
+1. Kleaf 独立于平台构建来编译内核
+2. 输出（内核镜像 + 模块）被放置在一个暂存目录中
+3. AOSP 平台构建在生成镜像时拾取内核构建产物
 
-### 5.6.2 Emulator Kernel Update Process
+### 5.6.2 模拟器内核更新流程
 
-The `prebuilts/qemu-kernel/update_emu_kernels.sh` script documents the process
-for updating the emulator's prebuilt kernels:
+`prebuilts/qemu-kernel/update_emu_kernels.sh` 脚本记录了更新模拟器预构建内核的过程：
 
 ```bash
 #!/bin/bash
@@ -2180,20 +1870,19 @@ KERNEL_VERSION="6.12"
 # ./update_emu_kernel.sh --bug 123 --bid 123456
 ```
 
-**Source**: `prebuilts/qemu-kernel/update_emu_kernels.sh`
+**源码**：`prebuilts/qemu-kernel/update_emu_kernels.sh`
 
-The script:
+该脚本执行以下操作：
 
-1. Takes a build ID (`--bid`) from an internal CI build
-2. Fetches the kernel binary and GKI modules for each architecture
-3. Fetches the goldfish-specific virtual device modules
-4. Places them in the `prebuilts/qemu-kernel/` tree
-5. Records the bug number for tracking
+1. 从内部 CI 构建中获取构建 ID（`--bid`）
+2. 为每种架构获取内核二进制文件和 GKI 模块
+3. 获取 goldfish 特定的虚拟设备模块
+4. 将它们放入 `prebuilts/qemu-kernel/` 目录树中
+5. 记录缺陷编号以便跟踪
 
-### 5.6.3 Module Organization
+### 5.6.3 模块组织
 
-GKI modules are organized into several categories, each delivered through a
-different partition:
+GKI 模块分为几大类，每类通过不同的分区交付：
 
 ```mermaid
 graph TB
@@ -2236,7 +1925,7 @@ graph TB
     style VEN fill:#e1f5fe
 ```
 
-The emulator's arm64 board config defines this categorization explicitly:
+模拟器的 arm64 板级配置明确定义了这种分类：
 
 ```makefile
 # Boot-critical modules loaded from vendor ramdisk
@@ -2265,12 +1954,11 @@ BOARD_VENDOR_KERNEL_MODULES := \
                  $(wildcard $(VIRTUAL_DEVICE_KERNEL_MODULES_PATH)/*.ko))
 ```
 
-**Source**: `device/generic/goldfish/board/kernel/arm64.mk`, lines 27-58
+**源码**：`device/generic/goldfish/board/kernel/arm64.mk`，第 27-58 行
 
-### 5.6.4 Module Blocklisting
+### 5.6.4 模块屏蔽列表
 
-Some modules are included in the prebuilt set but should not be loaded at
-runtime. The emulator maintains a blocklist:
+部分模块包含在预构建集合中，但不应在运行时加载。模拟器维护了一份屏蔽列表：
 
 ```
 blocklist vkms.ko
@@ -2279,17 +1967,14 @@ blocklist vkms.ko
 blocklist snd-aloop.ko
 ```
 
-**Source**: `device/generic/goldfish/board/kernel/kernel_modules.blocklist`
+**源码**：`device/generic/goldfish/board/kernel/kernel_modules.blocklist`
 
-- `vkms.ko` (Virtual Kernel Mode Setting) is blocklisted because the emulator
-  uses `virtio-gpu.ko` instead for display.
-- `snd-aloop.ko` (ALSA loopback) is blocklisted because it conflicts with
-  `virtio_snd.ko`, which provides the actual audio device.
+- `vkms.ko`（虚拟内核模式设置）被屏蔽，因为模拟器使用 `virtio-gpu.ko` 进行显示。
+- `snd-aloop.ko`（ALSA 回环）被屏蔽，因为它与提供实际音频设备的 `virtio_snd.ko` 冲突。
 
-### 5.6.5 Boot Image Generation
+### 5.6.5 启动镜像生成
 
-The boot image (`boot.img`) contains the kernel image, ramdisk, and boot
-parameters. The emulator's board config specifies:
+启动镜像（`boot.img`）包含内核镜像、ramdisk 和启动参数。模拟器的板级配置指定了：
 
 ```makefile
 BOARD_BOOT_HEADER_VERSION := 4
@@ -2298,16 +1983,16 @@ BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE := 0x06000000
 BOARD_RAMDISK_USE_LZ4 := true
 ```
 
-**Source**: `device/generic/goldfish/board/BoardConfigCommon.mk`, lines 76-80
+**源码**：`device/generic/goldfish/board/BoardConfigCommon.mk`，第 76-80 行
 
-Boot image version 4 is the latest format, supporting:
+启动镜像版本 4 是最新的格式，支持：
 
-- Separate vendor boot image (`vendor_boot.img`)
-- Generic ramdisk in `boot.img`
-- Vendor ramdisk in `vendor_boot.img`
-- Boot configuration in a separate `bootconfig` section
+- 分离的厂商启动镜像（`vendor_boot.img`）
+- `boot.img` 中的通用 ramdisk
+- `vendor_boot.img` 中的厂商 ramdisk
+- 单独的 `bootconfig` 区域中的启动配置
 
-The kernel command line is passed via a file rather than the boot image header:
+内核命令行通过文件而非启动镜像头部传递：
 
 ```makefile
 # BOARD_KERNEL_CMDLINE is not supported (b/361341981), use the file below
@@ -2315,28 +2000,25 @@ PRODUCT_COPY_FILES += \
     device/generic/goldfish/board/kernel/arm64_cmdline.txt:kernel_cmdline.txt
 ```
 
-**Source**: `device/generic/goldfish/board/kernel/arm64.mk`, lines 67-69
+**源码**：`device/generic/goldfish/board/kernel/arm64.mk`，第 67-69 行
 
-The arm64 kernel command line is minimal:
+arm64 内核命令行非常精简：
 ```
 8250.nr_uarts=1
 ```
 
-**Source**: `device/generic/goldfish/board/kernel/arm64_cmdline.txt`
+**源码**：`device/generic/goldfish/board/kernel/arm64_cmdline.txt`
 
-The x86_64 command line adds a clocksource specification:
+x86_64 命令行添加了时钟源（clocksource）说明：
 ```
 8250.nr_uarts=1 clocksource=pit
 ```
 
-**Source**: `device/generic/goldfish/board/kernel/x86_64_cmdline.txt`
+**源码**：`device/generic/goldfish/board/kernel/x86_64_cmdline.txt`
 
-### 5.6.6 16K Page Size Support
+### 5.6.6 16K 页面大小支持
 
-Modern Android (16+) supports 16K page size kernels, which provide better TLB
-(Translation Lookaside Buffer) utilization and improved performance for
-memory-intensive workloads. The emulator includes dedicated 16K page size
-configurations:
+现代 Android（16 及以上版本）支持 16K 页面大小内核，可以提供更好的 TLB（翻译后备缓冲器，Translation Lookaside Buffer）利用率，并提升内存密集型工作负载的性能。模拟器包含了专用的 16K 页面大小配置：
 
 ```
 device/generic/goldfish/board/kernel/
@@ -2348,40 +2030,33 @@ device/generic/goldfish/board/kernel/
     x86_64_16k_cmdline.txt
 ```
 
-**Source**: `device/generic/goldfish/board/kernel/`
+**源码**：`device/generic/goldfish/board/kernel/`
 
-The 16K page size variant uses a separate set of prebuilt kernels:
+16K 页面大小变体使用一组单独的预构建内核：
 
 ```makefile
 TARGET_KERNEL_USE := 6.12
 KERNEL_ARTIFACTS_PATH := prebuilts/qemu-kernel/arm64_16k/$(TARGET_KERNEL_USE)
 ```
 
-**Source**: `device/generic/goldfish/board/kernel/arm64_16k.mk`, lines 20-21
+**源码**：`device/generic/goldfish/board/kernel/arm64_16k.mk`，第 20-21 行
 
-The kernel version string for 4K page size builds includes a `-4k` suffix, while
-16K builds would have a `-16k` suffix.
+4K 页面大小构建的内核版本字符串包含 `-4k` 后缀，而 16K 构建则带有 `-16k` 后缀。
 
-### 5.6.7 The GSI (Generic System Image) and Kernel
+### 5.6.7 GSI（通用系统镜像）与内核
 
-The Generic System Image is Google's reference AOSP build that should work on
-any GKI-compliant device. The GSI board configuration reveals how the kernel
-is handled in this context:
+通用系统镜像（Generic System Image）是 Google 的参考 AOSP 构建，应能在任何符合 GKI 规范的设备上运行。GSI 板级配置揭示了在此上下文中内核的处理方式：
 
 ```makefile
 # build/make/target/board/BoardConfigGsiCommon.mk
 TARGET_NO_KERNEL := true
 ```
 
-**Source**: `build/make/target/board/BoardConfigGsiCommon.mk`
+**源码**：`build/make/target/board/BoardConfigGsiCommon.mk`
 
-The `TARGET_NO_KERNEL := true` setting means the GSI does not include a kernel.
-This is intentional: the GSI's system image is designed to be paired with the
-device's existing kernel (which lives in the boot partition). This clean
-separation is what makes it possible to run a GSI on any GKI-compliant device
-without replacing its kernel.
+`TARGET_NO_KERNEL := true` 设置意味着 GSI 不包含内核。这是有意为之：GSI 的系统镜像设计为与设备现有的内核（位于启动分区中）配对使用。正是这种清晰的分离使得可以在任何符合 GKI 规范的设备上运行 GSI，而无需替换其内核。
 
-The GSI also enables system_dlkm for module compatibility:
+GSI 还启用了 system_dlkm 以保证模块兼容性：
 
 ```makefile
 BOARD_USES_SYSTEM_DLKMIMAGE := true
@@ -2389,29 +2064,27 @@ BOARD_SYSTEM_DLKMIMAGE_FILE_SYSTEM_TYPE := ext4
 TARGET_COPY_OUT_SYSTEM_DLKM := system_dlkm
 ```
 
-**Source**: `build/make/target/board/BoardConfigGsiCommon.mk`
+**源码**：`build/make/target/board/BoardConfigGsiCommon.mk`
 
-### 5.6.8 Kernel Versioning in the Build System
+### 5.6.8 构建系统中的内核版本管理
 
-The build system needs to know the kernel version for compatibility checking. For
-prebuilt kernels, this is provided by `kernel_version.mk`:
+构建系统需要知道内核版本以进行兼容性检查。对于预构建内核，版本信息由 `kernel_version.mk` 文件提供：
 
 ```makefile
 BOARD_KERNEL_VERSION := 6.6.119-android15-8-gf79a8f9ddb6e-ab14880967-4k
 ```
 
-**Source**: `kernel/prebuilts/6.6/arm64/kernel_version.mk`
+**源码**：`kernel/prebuilts/6.6/arm64/kernel_version.mk`
 
-The version string components are used by:
+版本字符串的各组成部分被以下系统使用：
 
-- **VINTF compatibility matrix**: Ensures framework and kernel are compatible
-- **VTS tests**: Validates that the kernel meets requirements for the declared
-  Android version
-- **OTA system**: Ensures kernel updates maintain compatibility
+- **VINTF 兼容性矩阵**：确保框架与内核兼容
+- **VTS 测试**：验证内核是否满足所声明 Android 版本的要求
+- **OTA 系统**：确保内核更新保持兼容性
 
-### 5.6.9 Super Partition and Dynamic Partitions
+### 5.6.9 超级分区与动态分区
 
-The emulator uses Android's dynamic partitioning system with a super partition:
+模拟器使用了 Android 的动态分区系统，并配备一个超级分区：
 
 ```makefile
 BOARD_BUILD_SUPER_IMAGE_BY_DEFAULT := true
@@ -2426,9 +2099,9 @@ BOARD_EMULATOR_DYNAMIC_PARTITIONS_PARTITION_LIST := \
     vendor
 ```
 
-**Source**: `device/generic/goldfish/board/BoardConfigCommon.mk`, lines 45-58
+**源码**：`device/generic/goldfish/board/BoardConfigCommon.mk`，第 45-58 行
 
-The `system_dlkm` partition is specifically for GKI kernel modules:
+`system_dlkm` 分区专门用于 GKI 内核模块：
 
 ```makefile
 BOARD_USES_SYSTEM_DLKMIMAGE := true
@@ -2436,21 +2109,16 @@ BOARD_SYSTEM_DLKMIMAGE_FILE_SYSTEM_TYPE := erofs  # we never write here
 TARGET_COPY_OUT_SYSTEM_DLKM := system_dlkm
 ```
 
-**Source**: `device/generic/goldfish/board/BoardConfigCommon.mk`, lines 68-70
+**源码**：`device/generic/goldfish/board/BoardConfigCommon.mk`，第 68-70 行
 
-The comment "we never write here" confirms that `system_dlkm` is a read-only
-partition -- kernel modules are loaded from it but never modified at runtime.
-The use of `erofs` (Enhanced Read-Only File System) further enforces this
-immutability.
+注释 “we never write here” 确认了 `system_dlkm` 是一个只读分区 —— 内核模块从此分区加载，但从不在运行时被修改。使用 `erofs`（增强型只读文件系统，Enhanced Read-Only File System）进一步确保了这种不可变性。
 
 ---
+## 5.7 内核调试（Kernel Debugging）
 
-## 5.7 Kernel Debugging
+### 5.7.1 内核跟踪基础设施（Kernel Tracing Infrastructure）
 
-### 5.7.1 Kernel Tracing Infrastructure
-
-The Linux kernel provides several powerful tracing mechanisms that Android
-integrates with its tooling:
+Linux 内核提供了多种强大的跟踪机制，Android 将其与自身工具链进行集成：
 
 ```mermaid
 graph TB
@@ -2490,25 +2158,22 @@ graph TB
 
 ### 5.7.2 ftrace
 
-ftrace is the kernel's built-in tracing framework. Android requires profiling
-support in the base config:
+ftrace 是内核内置的跟踪框架。Android 要求在基础配置中启用性能分析支持：
 
 ```
 CONFIG_PROFILING=y
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base.config`, line 214
+**来源**：`kernel/configs/b/android-6.12/android-base.config`，第 214 行
 
-ftrace provides:
+ftrace 提供：
 
-- **Function tracing**: Trace every kernel function call (or specific functions)
-- **Function graph tracing**: Trace function entry and exit with timing
-- **Event tracing**: Record specific kernel events (scheduling, I/O, memory
-  allocation, etc.)
-- **Trace markers**: Userspace can write to `/sys/kernel/tracing/trace_marker`
-  to inject events into the kernel trace
+- **函数跟踪（Function tracing）**：跟踪每个内核函数调用（或特定函数）
+- **函数图跟踪（Function graph tracing）**：跟踪函数的进入与退出并记录时序
+- **事件跟踪（Event tracing）**：记录特定的内核事件（如调度、I/O、内存分配等）
+- **跟踪标记（Trace markers）**：用户空间可向 `/sys/kernel/tracing/trace_marker` 写入内容，将事件注入内核跟踪流
 
-Key ftrace virtual files:
+关键的 ftrace 虚拟文件：
 
 ```
 /sys/kernel/tracing/
@@ -2530,9 +2195,9 @@ Key ftrace virtual files:
         f2fs/               # f2fs filesystem events
 ```
 
-#### Using ftrace on Android
+#### 在 Android 上使用 ftrace
 
-To enable function tracing on a running device:
+在运行中的设备上启用函数跟踪：
 
 ```bash
 # Enable tracing
@@ -2551,34 +2216,29 @@ adb shell cat /sys/kernel/tracing/trace
 adb shell "echo 0 > /sys/kernel/tracing/tracing_on"
 ```
 
-### 5.7.3 Tracepoints
+### 5.7.3 跟踪点（Tracepoints）
 
-Tracepoints are static instrumentation points compiled into the kernel. They
-provide structured event data at specific locations in the kernel code. Android
-uses tracepoints extensively for:
+跟踪点是编译进内核的静态插桩点，在内核代码的特定位置提供结构化的 event 数据。Android 广泛使用跟踪点来实现：
 
-- **Scheduler tracing**: `sched_switch`, `sched_wakeup`, `sched_process_exit`
-- **Binder tracing**: `binder_transaction`, `binder_return`, `binder_lock`
-- **Memory tracing**: `mm_page_alloc`, `mm_page_free`, `oom_score_adj_update`
-- **GPU memory tracing**: `gpu_mem_total` (required by `CONFIG_TRACE_GPU_MEM=y`)
-- **Power management**: `cpu_frequency`, `cpu_idle`, `suspend_resume`
+- **调度器跟踪**：`sched_switch`、`sched_wakeup`、`sched_process_exit`
+- **Binder 跟踪**：`binder_transaction`、`binder_return`、`binder_lock`
+- **内存跟踪**：`mm_page_alloc`、`mm_page_free`、`oom_score_adj_update`
+- **GPU 内存跟踪**：`gpu_mem_total`（由 `CONFIG_TRACE_GPU_MEM=y` 要求）
+- **电源管理**：`cpu_frequency`、`cpu_idle`、`suspend_resume`
 
-The `CONFIG_TRACE_GPU_MEM=y` requirement in the Android base config enables
-GPU memory tracking tracepoints:
+Android 基础配置中的 `CONFIG_TRACE_GPU_MEM=y` 要求启用了 GPU 内存跟踪的跟踪点：
 
 ```
 CONFIG_TRACE_GPU_MEM=y
 ```
 
-**Source**: `kernel/configs/b/android-6.12/android-base.config`, line 244
+**来源**：`kernel/configs/b/android-6.12/android-base.config`，第 244 行
 
-### 5.7.4 Integration with Perfetto
+### 5.7.4 与 Perfetto 的集成
 
-Perfetto is Android's system-wide tracing infrastructure (detailed in a later
-chapter). Its kernel integration works through the `traced_probes` daemon, which
-reads ftrace events from the kernel tracing ring buffers.
+Perfetto 是 Android 的全系统跟踪基础设施（将在后续章节详述）。其内核集成通过 `traced_probes` 守护进程工作，该守护进程从内核跟踪环形缓冲区读取 ftrace 事件。
 
-The Perfetto ftrace integration code is at:
+Perfetto ftrace 集成代码位于：
 
 ```
 external/perfetto/src/traced/probes/ftrace/
@@ -2591,18 +2251,17 @@ external/perfetto/src/traced/probes/ftrace/
     atrace_wrapper.cc       # atrace command integration
 ```
 
-**Source**: `external/perfetto/src/traced/probes/ftrace/`
+**来源**：`external/perfetto/src/traced/probes/ftrace/`
 
-Perfetto's ftrace integration:
+Perfetto 的 ftrace 集成流程：
 
-1. Opens `/sys/kernel/tracing/per_cpu/cpuN/trace_pipe_raw` for each CPU
-2. Enables requested tracepoints via
-   `/sys/kernel/tracing/events/<category>/<event>/enable`
-3. Reads binary trace data from the ring buffers
-4. Encodes events into Perfetto's protobuf trace format
-5. Writes the trace to a file or streams it to the Perfetto trace viewer
+1. 为每个 CPU 打开 `/sys/kernel/tracing/per_cpu/cpuN/trace_pipe_raw`
+2. 通过 `/sys/kernel/tracing/events/<category>/<event>/enable` 启用所需的跟踪点
+3. 从环形缓冲区读取二进制跟踪数据
+4. 将事件编码为 Perfetto 的 protobuf 跟踪格式
+5. 将跟踪数据写入文件或流式传输至 Perfetto 跟踪查看器
 
-#### Capturing a Kernel Trace with Perfetto
+#### 使用 Perfetto 捕获内核跟踪
 
 ```bash
 # Record a 10-second trace with scheduler and binder events
@@ -2634,20 +2293,15 @@ adb pull /data/misc/perfetto-traces/trace.perfetto-trace .
 # Open in Perfetto UI: https://ui.perfetto.dev
 ```
 
-### 5.7.5 kprobes and Dynamic Tracing
+### 5.7.5 kprobes 与动态跟踪
 
-kprobes allow instrumenting arbitrary kernel functions at runtime without
-recompiling the kernel. They work by inserting a breakpoint instruction at the
-target address and executing a handler when it is hit.
+kprobes 允许在运行时对任意内核函数进行插桩，无需重新编译内核。其原理是在目标地址插入断点指令，当被命中时执行处理程序。
 
-Android's base config requires `CONFIG_PROFILING=y`, which enables the
-infrastructure needed for kprobes. When combined with eBPF (`CONFIG_BPF_SYSCALL=y`,
-`CONFIG_BPF_JIT=y`), kprobes become a powerful tool for custom kernel
-instrumentation.
+Android 的基础配置要求 `CONFIG_PROFILING=y`，这启用了 kprobes 所需的基础设施。当与 eBPF（`CONFIG_BPF_SYSCALL=y`、`CONFIG_BPF_JIT=y`）结合时，kprobes 便成为一个强大的自定义内核插桩工具。
 
-#### eBPF-Based Kernel Tracing
+#### 基于 eBPF 的内核跟踪
 
-Android's extensive eBPF configuration enables kernel tracing programs:
+Android 广泛的 eBPF 配置启用了内核跟踪程序：
 
 ```bash
 # List loaded BPF programs
@@ -2657,19 +2311,17 @@ adb shell bpftool prog list
 adb shell bpftool map list
 ```
 
-eBPF programs loaded at boot from `/system/etc/bpf/` provide:
+在启动时从 `/system/etc/bpf/` 加载的 eBPF 程序提供：
 
-- Per-UID network traffic accounting
-- Per-UID CPU time tracking
-- Memory event monitoring
+- 每个 UID 的网络流量统计
+- 每个 UID 的 CPU 时间跟踪
+- 内存事件监测
 
-### 5.7.6 Kernel Crash Analysis with debuggerd
+### 5.7.6 使用 debuggerd 进行内核崩溃分析
 
-When a process crashes on Android, `debuggerd` (specifically `crash_dump`)
-captures a tombstone -- a detailed crash report containing register state, stack
-traces, memory maps, and signal information.
+当 Android 上的进程崩溃时，`debuggerd`（具体是 `crash_dump`）会捕获一个 tombstone——一份详细的崩溃报告，包含寄存器状态、堆栈追踪、内存映射以及信号信息。
 
-The crash dump mechanism is implemented at:
+崩溃转储机制的实现位于：
 
 ```
 system/core/debuggerd/
@@ -2684,9 +2336,9 @@ system/core/debuggerd/
     crasher/                # Test crash program
 ```
 
-**Source**: `system/core/debuggerd/`
+**来源**：`system/core/debuggerd/`
 
-#### How debuggerd Works
+#### debuggerd 工作原理
 
 ```mermaid
 sequenceDiagram
@@ -2709,24 +2361,22 @@ sequenceDiagram
     CD->>P: Resume (process will exit)
 ```
 
-#### Kernel Crash Information Sources
+#### 内核崩溃信息来源
 
-debuggerd reads several kernel-provided files to construct the tombstone:
+debuggerd 读取多个内核提供的文件来构建 tombstone：
 
-- `/proc/<pid>/maps` -- memory map of the crashed process
-- `/proc/<pid>/status` -- process status (UID, state, threads)
-- `/proc/<pid>/task/<tid>/status` -- per-thread status
-- `/proc/<pid>/comm` -- process command name
-- `/proc/<pid>/cmdline` -- full command line
-- `/proc/version` -- kernel version string
+- `/proc/<pid>/maps` —— 崩溃进程的内存映射
+- `/proc/<pid>/status` —— 进程状态（UID、状态、线程数）
+- `/proc/<pid>/task/<tid>/status` —— 每个线程的状态
+- `/proc/<pid>/comm` —— 进程命令名
+- `/proc/<pid>/cmdline` —— 完整命令行
+- `/proc/version` —— 内核版本字符串
 
-The kernel's `ptrace()` system call is essential for crash analysis -- it allows
-crash_dump to read the crashed process's registers and memory.
+内核的 `ptrace()` 系统调用对于崩溃分析至关重要——它允许 crash_dump 读取崩溃进程的寄存器和内存。
 
-### 5.7.7 Kernel Log Analysis
+### 5.7.7 内核日志分析
 
-The kernel ring buffer (`dmesg`) is one of the most important debugging tools.
-On Android, kernel messages are also forwarded to `logcat` with the `kernel` tag.
+内核环形缓冲区（`dmesg`）是最重要的调试工具之一。在 Android 上，内核消息还会以 `kernel` 标签转发至 `logcat`。
 
 ```bash
 # Read kernel ring buffer
@@ -2744,24 +2394,23 @@ adb shell dmesg | grep -i "low memory"
 adb shell dmesg | grep -i "oom"
 ```
 
-#### Common Kernel Messages to Watch For
+#### 需要关注的常见内核消息
 
-| Message Pattern | Subsystem | Meaning |
+| 消息模式 | 子系统 | 含义 |
 |----------------|-----------|---------|
-| `binder: ...: ... got transaction` | Binder | Transaction processing |
-| `lowmemorykiller:` | lmkd/OOM | Process killed for memory |
-| `oom_reaper:` | OOM | Kernel OOM reaper active |
-| `CPU: ... MHz` | cpufreq | CPU frequency change |
-| `audit: ` | SELinux | Policy violation |
-| `init: ` | init | Service lifecycle events |
-| `dm_verity: ` | dm-verity | Integrity verification events |
-| `FUSE: ` | FUSE | Filesystem operations |
-| `incfs: ` | Incremental FS | Incremental loading events |
+| `binder: ...: ... got transaction` | Binder | 事务处理 |
+| `lowmemorykiller:` | lmkd/OOM | 因内存不足终止进程 |
+| `oom_reaper:` | OOM | 内核 OOM 回收器活动 |
+| `CPU: ... MHz` | cpufreq | CPU 频率变化 |
+| `audit: ` | SELinux | 策略违规 |
+| `init: ` | init | 服务生命周期事件 |
+| `dm_verity: ` | dm-verity | 完整性验证事件 |
+| `FUSE: ` | FUSE | 文件系统操作 |
+| `incfs: ` | Incremental FS | 增量加载事件 |
 
-#### pstore: Surviving Kernel Panics
+#### pstore：在重启后保留内核崩溃信息
 
-The pstore (persistent store) subsystem saves kernel logs across reboots, which
-is essential for diagnosing kernel panics:
+pstore（persistent store，持久存储）子系统可在重启后保留内核日志，这对于诊断内核恐慌至关重要：
 
 ```mermaid
 graph LR
@@ -2784,9 +2433,7 @@ graph LR
     PSTORE_R --> FILES
 ```
 
-On devices with pstore configured, the last kernel messages before a panic are
-preserved in a reserved memory region. After the device reboots, these messages
-appear as files under `/sys/fs/pstore/`:
+在已配置 pstore 的设备上，发生内核恐慌之前的最后内核消息会保存在一块预留的内存区域中。设备重启后，这些消息会以文件形式出现在 `/sys/fs/pstore/` 下：
 
 ```bash
 # Check for pstore data after a crash
@@ -2800,22 +2447,15 @@ adb shell ls /sys/fs/pstore/
 adb shell cat /sys/fs/pstore/dmesg-ramoops-0
 ```
 
-### 5.7.8 Kernel Panic and Ramdump Analysis
+### 5.7.8 内核恐慌与 Ramdump 分析
 
-When the kernel itself crashes (as opposed to a userspace process), different
-mechanisms apply:
+当内核本身崩溃（区别于用户空间进程）时，适用不同的机制：
 
-1. **Kernel panic logs**: The last kernel messages before a panic are preserved
-   in `pstore` (persistent store), typically backed by a reserved memory region.
-   On the next boot, these messages appear in `/sys/fs/pstore/`.
+1. **内核恐慌日志**：发生内核恐慌前的最后内核消息保存在 `pstore`（持久存储）中，通常由一块预留内存区域支持。下次启动时，这些消息会出现在 `/sys/fs/pstore/` 中。
 
-2. **Ramdumps**: Some SoCs support capturing a full memory dump on kernel panic.
-   These can be analyzed with tools like `crash` or `gdb` using the vmlinux
-   symbol file.
+2. **Ramdump**：某些 SoC 支持在内核恐慌时捕获完整的内存转储，可使用 `crash` 或 `gdb` 等工具配合 vmlinux 符号文件进行分析。
 
-3. **SysRq**: The base config enables the Magic SysRq key (`CONFIG_MAGIC_SYSRQ=y`),
-   which allows triggering kernel debugging actions even when the system appears
-   hung:
+3. **SysRq**：基础配置启用了 Magic SysRq 键（`CONFIG_MAGIC_SYSRQ=y`），即使在系统看似挂起时也可触发内核调试动作：
 
    ```bash
    # Trigger a kernel panic (for testing ramdump capture)
@@ -2828,9 +2468,9 @@ mechanisms apply:
    adb shell "echo m > /proc/sysrq-trigger"
    ```
 
-### 5.7.9 Debugging the Binder Subsystem
+### 5.7.9 调试 Binder 子系统
 
-Binder has its own set of debug interfaces exposed through `debugfs`:
+Binder 通过 `debugfs` 暴露了一系列调试接口：
 
 ```
 /sys/kernel/debug/binder/
@@ -2841,7 +2481,7 @@ Binder has its own set of debug interfaces exposed through `debugfs`:
     failed_reply    # Failed transaction details
 ```
 
-Reading binder state:
+读取 Binder 状态：
 
 ```bash
 # Show binder statistics
@@ -2851,9 +2491,9 @@ adb shell cat /sys/kernel/debug/binder/stats
 adb shell cat /sys/kernel/debug/binder/proc/$(adb shell pidof system_server)
 ```
 
-#### Interpreting Binder Debug Output
+#### 解读 Binder 调试输出
 
-The binder stats file provides valuable information about system IPC health:
+Binder 统计文件提供了系统 IPC 健康状况的重要信息：
 
 ```
 # Example binder stats output structure
@@ -2871,21 +2511,16 @@ proc: 42                       # Number of processes using binder
   free_async_space: 524288
 ```
 
-Key metrics to monitor:
+需要监控的关键指标：
 
-- **High BR_DEAD_BINDER count**: Services are dying frequently; investigate
-  OOM kills or crashes
-- **ready_threads near 0**: Thread pool exhaustion; the process cannot handle
-  more incoming transactions
-- **free_async_space near 0**: Async transaction buffer full; oneway calls
-  will be dropped
-- **BC_TRANSACTION >> BR_REPLY**: Transactions timing out; server processes
-  are overloaded
+- **BR_DEAD_BINDER 计数偏高**：服务频繁死亡；需排查 OOM 终止或崩溃
+- **ready_threads 接近 0**：线程池耗尽；进程无法处理更多传入的事务
+- **free_async_space 接近 0**：异步事务缓冲区已满；单向调用将被丢弃
+- **BC_TRANSACTION >> BR_REPLY**：事务超时；服务端进程过载
 
-### 5.7.10 Thermal and Power Debugging
+### 5.7.10 温控与电源调试
 
-Android's kernel-level power management can be debugged through several
-interfaces:
+Android 内核级的电源管理可通过以下接口进行调试：
 
 ```bash
 # CPU frequency information
@@ -2905,49 +2540,38 @@ adb shell cat /sys/power/wake_lock
 adb shell cat /d/wakeup_sources
 ```
 
-### 5.7.11 Memory Debugging
+### 5.7.11 内存调试
 
-Several kernel features assist with memory debugging:
+以下内核特性有助于内存调试：
 
-1. **KFENCE** (Kernel Electric Fence): Required on ARM64 and x86 by the
-   conditional config. KFENCE detects use-after-free and out-of-bounds access
-   for slab objects using a pool of guard pages.
+1. **KFENCE**（Kernel Electric Fence，内核电子围栏）：条件配置要求 ARM64 和 x86 启用。KFENCE 使用一组保护页检测 slab 对象的释放后使用（use-after-free）和越界访问（out-of-bounds）。
 
-2. **PSI monitoring**: Beyond lmkd, PSI can be read directly:
+2. **PSI 监控**：除了 lmkd，可直接读取 PSI：
    ```bash
    adb shell cat /proc/pressure/memory
    # Output: some avg10=0.00 avg60=0.00 avg300=0.00 total=0
    #         full avg10=0.00 avg60=0.00 avg300=0.00 total=0
    ```
 
-3. **meminfo and vmstat**: Standard kernel memory reporting:
+3. **meminfo 与 vmstat**：标准内核内存报告：
    ```bash
    adb shell cat /proc/meminfo
    adb shell cat /proc/vmstat
    ```
 
-4. **UID sys stats**: Per-application I/O accounting:
+4. **UID 系统统计**：每个应用的 I/O 统计：
    ```bash
    adb shell cat /proc/uid_io/stats
    ```
 
 ---
+## 5.8 Android 17 内核变更
 
-## 5.8 Android 17 Kernel Changes
+Android 17 带来了一些与内核层直接相关的变更。最明显的是基于较新上游 LTS 的新的泛用内核镜像（Generic Kernel Image）分支；最具结构性的是将文件系统管理库（`fs_mgr`、`liblp`、`libsnapshot`、`libdm` 及相关组件）从 `system/core` 迁移至一个独立的 `system/fs/` 树中。本节将这些变更集中在一起，以便本章其余部分在仍然适用于 Android 17 的前提下，继续以稳定的 Android 16 / 内核 6.12 片段作为工作示例。
 
-Android 17 carries several changes that touch the kernel layer directly. The most
-visible is a new Generic Kernel Image branch built on a newer upstream LTS; the
-most structural is the relocation of the filesystem-management libraries
-(`fs_mgr`, `liblp`, `libsnapshot`, `libdm`, and friends) out of `system/core`
-into a dedicated `system/fs/` tree. This section gathers those changes in one
-place so the rest of the chapter can keep using the stable Android 16 / kernel
-6.12 fragments as worked examples while remaining accurate for Android 17.
+### 5.8.1 android17-6.18 GKI 分支
 
-### 5.8.1 The android17-6.18 GKI Branch
-
-Each Android release pairs with one or more Android Common Kernel branches.
-Android 17 introduces `android17-6.18`, tracking upstream LTS 6.18. It is
-registered in the kernel lifecycle data alongside the older branches:
+每个 Android 版本都会与一个或多个 Android 通用内核（Android Common Kernel）分支配对。Android 17 引入了 `android17-6.18`，跟踪上游 LTS 6.18。该分支与较旧的分支一同注册在内核生命周期数据中：
 
 ```xml
 <branch name="android17-6.18"
@@ -2959,48 +2583,35 @@ registered in the kernel lifecycle data alongside the older branches:
 </branch>
 ```
 
-**Source**: `kernel/configs/kernel-lifetimes.xml`, lines 165-167
+**来源**：`kernel/configs/kernel-lifetimes.xml`，第 165–167 行
 
-Two details are worth calling out:
+有两个细节值得注意：
 
-1. **Pre-release status.** Unlike the older branches, `android17-6.18` carries a
-   `<no-releases reason="branch in pre-release phase"/>` marker instead of a list
-   of quarterly LTS releases. At the point the Android 17 tree was cut, no
-   stabilized GKI release had been published for the branch yet, so there were no
-   per-release launch and EOL dates to track.
+1. **预发布状态。** 与较旧的分支不同，`android17-6.18` 带有一个 `<no-releases reason="branch in pre-release phase"/>` 标记，而不是季度 LTS 发布列表。在 Android 17 树被切出的时点，尚未为该分支发布任何稳定的 GKI 发布版本，因此没有按发布版本的启动和失效日期可跟踪。
 
-2. **Minimum LTS.** The matching conditional fragment pins the minimum LTS
-   version for the branch:
+2. **最低 LTS 版本。** 匹配的条件片段将分支的最低 LTS 版本固定为：
 
    ```xml
    <kernel minlts="6.18.0" />
    ```
 
-   **Source**: `kernel/configs/d/android-6.18/android-base-conditional.xml`
+   **来源**：`kernel/configs/d/android-6.18/android-base-conditional.xml`
 
-A GKI prebuilt for the branch ships in the tree. Its version string encodes the
-full lineage:
+该分支的 GKI 预构建版本已随树发布。其版本字符串编码了完整的谱系：
 
 ```
 BOARD_KERNEL_VERSION := 6.18.16-android17-1-gb61cd7ae4209-ab15097451-4k
 ```
 
-**Source**: `kernel/prebuilts/6.18/arm64/kernel_version.mk`
+**来源**：`kernel/prebuilts/6.18/arm64/kernel_version.mk`
 
-This is upstream LTS 6.18 patch level 16, the Android 17 ACK branch, the first
-release from that branch, a git commit hash, an Android build ID, and the 4 KB
-page size variant. The 6.18 prebuilt ships roughly 104 GKI `.ko` modules and a
-trimmed KMI: its `abi_symbollist` holds about 22,961 entries, noticeably smaller
-than the ~38,840 of the 6.6 branch, reflecting Google's continued curation of
-the stable symbol surface.
+这是上游 LTS 6.18 补丁级别 16，Android 17 ACK 分支，该分支的第一个发布版本，一个 git 提交哈希，一个 Android 构建 ID，以及 4 KB 页面大小变体。6.18 预构建版本大约提供了 104 个 GKI `.ko` 模块和一个精简的 KMI：其 `abi_symbollist` 包含约 22,961 个条目，显著小于 6.6 分支约 38,840 个条目，这反映了 Google 对稳定符号表面的持续整理。
 
-**Source**: `kernel/prebuilts/6.18/arm64/abi_symbollist`,
-`kernel/prebuilts/6.18/arm64/abi.stg`
+**来源**：`kernel/prebuilts/6.18/arm64/abi_symbollist`、`kernel/prebuilts/6.18/arm64/abi.stg`
 
-#### New release-letter config directories
+#### 新的 release-letter 配置目录
 
-The kernel config fragments are organized into per-release-letter directories
-(Section 5.5.2). Android 17 adds two new ones for kernel 6.18:
+内核配置片段按 release-letter 目录（第 5.5.2 节）进行组织。Android 17 为内核 6.18 添加了两个新的目录：
 
 ```
 kernel/configs/
@@ -3010,38 +2621,19 @@ kernel/configs/
         android-6.18/      # android-base.config, conditional XML, TV fragments
 ```
 
-**Source**: `kernel/configs/d/android-6.18/`, `kernel/configs/c/android-6.18/`
+**来源**：`kernel/configs/d/android-6.18/`、`kernel/configs/c/android-6.18/`
 
-At the snapshot used for this chapter the `android-base.config` files under
-`c/android-6.18` and `d/android-6.18` are still empty placeholders (the branch's
-requirements are being staged), while the conditional XML already declares
-`minlts="6.18.0"`. Because of that, the substantive config citations in this
-chapter continue to use the fully populated Android 16 / kernel 6.12 fragments
-under `kernel/configs/b/android-6.12/`, which remain in the tree and unchanged.
-In the same cycle the Android 11 fragments under `kernel/configs/r/` were
-removed, retiring the oldest tracked config set.
+在本章使用的快照中，`c/android-6.18` 和 `d/android-6.18` 下的 `android-base.config` 文件仍然是空的占位符（分支的需求正在准备中），而条件 XML 已经声明了 `minlts="6.18.0"`。因此，本章中实质性的配置引用将继续使用 `kernel/configs/b/android-6.12/` 下完全填充的 Android 16 / 内核 6.12 片段，这些片段仍然存在于树中且未更改。在同一个周期中，`kernel/configs/r/` 下的 Android 11 片段被移除，淘汰了最旧的跟踪配置集。
 
-**Source**: `kernel/configs/d/android-6.18/Android.bp`
+**来源**：`kernel/configs/d/android-6.18/Android.bp`
 
-The `Android.bp` for the new directory wires the fragments into Soong with the
-`kernel_config_d_6.18` rule, and (like the other directories) supports a Google
-TV variant selected by the `using_tv_gki` Soong config variable.
+新目录的 `Android.bp` 通过 `kernel_config_d_6.18` 规则将片段连接到 Soong，并且（与其他目录一样）支持通过 `using_tv_gki` Soong 配置变量选择的 Google TV 变体。
 
-The build-system order that pairs the emulator with a kernel version is
-unchanged for Android 17. The goldfish emulator still defaults to the kernel 6.12
-prebuilts under `prebuilts/qemu-kernel/` (`TARGET_KERNEL_USE ?= 6.12` in
-`device/generic/goldfish/board/kernel/arm64.mk`); the 6.18 image lives in the
-GKI prebuilt tree (`kernel/prebuilts/6.18/`) ahead of the emulator switching to
-it. The mechanics in Section 5.6 therefore apply unchanged.
+将模拟器与内核版本配对的构建系统顺序在 Android 17 中没有改变。goldfish 模拟器仍然默认使用 `prebuilts/qemu-kernel/` 下的内核 6.12 预构建版本（`device/generic/goldfish/board/kernel/arm64.mk` 中的 `TARGET_KERNEL_USE ?= 6.12`）；6.18 镜像位于 GKI 预构建树（`kernel/prebuilts/6.18/`）中，等待模拟器切换到它。因此，第 5.6 节中的机制仍然适用。
 
-### 5.8.2 16 KB Page Size Matures
+### 5.8.2 16 KB 页面大小趋于成熟
 
-Section 5.6.6 introduced 16 KB page size kernels. In the Android 17 timeframe the
-16 KB story is no longer an experimental side build: the 6.18 GKI prebuilt ships
-a complete 16 KB variant next to the 4 KB one. Under
-`kernel/prebuilts/6.18/arm64/` there is a `16k/` subtree containing its own
-kernel image and a full set of `.ko` modules, distinct from the 4 KB modules in
-the parent directory.
+第 5.6.6 节介绍了 16 KB 页面大小内核。在 Android 17 时间框架内，16 KB 方案不再是实验性的附属构建：6.18 GKI 预构建版本在 4 KB 版本旁边提供了完整的 16 KB 变体。在 `kernel/prebuilts/6.18/arm64/` 下存在一个 `16k/` 子树，其中包含自己的内核镜像和一套完整的 `.ko` 模块，与父目录中的 4 KB 模块不同。
 
 ```
 kernel/prebuilts/6.18/arm64/
@@ -3052,33 +2644,22 @@ kernel/prebuilts/6.18/arm64/
         *.ko                 # 16 KB modules
 ```
 
-**Source**: `kernel/prebuilts/6.18/arm64/16k/`
+**来源**：`kernel/prebuilts/6.18/arm64/16k/`
 
-The version strings differ only in the page size suffix. The 4 KB build appends
-`-4k`; the 16 KB build omits it:
+版本字符串仅页面大小后缀不同。4 KB 构建附加 `-4k`；16 KB 构建省略它：
 
 ```
 # 4 KB:  6.18.16-android17-1-gb61cd7ae4209-ab15097451-4k
 # 16 KB: 6.18.16-android17-1-gb61cd7ae4209-ab15097451
 ```
 
-**Source**: `kernel/prebuilts/6.18/arm64/16k/kernel_version.mk`
+**来源**：`kernel/prebuilts/6.18/arm64/16k/kernel_version.mk`
 
-On the emulator side, the page size variants remain selected by separate board
-makefiles (`arm64_16k.mk`, `x86_64_16k.mk`) that point at a `*_16k` prebuilt
-path, exactly as described in Section 5.6.6. A device or emulator running the
-16 KB kernel needs all of its loadable modules compiled for 16 KB pages, which is
-why the 6.18 prebuilt ships a parallel `16k/` module set rather than reusing the
-4 KB `.ko` files.
+在模拟器方面，页面大小变体仍然通过指向 `*_16k` 预构建路径的独立板级 makefile（`arm64_16k.mk`、`x86_64_16k.mk`）来选择，正如第 5.6.6 节所述。运行 16 KB 内核的设备或模拟器需要其所有可加载模块都编译为 16 KB 页面，这就是为什么 6.18 预构建版本提供了一套并行的 `16k/` 模块集，而不是重用 4 KB 的 `.ko` 文件。
 
-### 5.8.3 fs_mgr Moves to system/fs
+### 5.8.3 fs_mgr 迁移至 system/fs
 
-Historically the partition- and filesystem-management code lived under
-`system/core`: `fs_mgr` (mounting and fstab handling), `liblp` (logical/dynamic
-partition metadata), `libsnapshot` (snapshot-based, "virtual A/B" OTA),
-`libdm` (a device-mapper wrapper), and supporting libraries such as `libfiemap`,
-`libfs_avb`, `libfstab`, and `libvbmeta`. Android 17 relocates this entire family
-into a new top-level tree, `system/fs/`.
+过去，分区和文件系统管理代码位于 `system/core` 下：`fs_mgr`（挂载和 fstab 处理）、`liblp`（逻辑/动态分区元数据）、`libsnapshot`（基于快照的“虚拟 A/B”OTA）、`libdm`（一个设备映射器包装器），以及如 `libfiemap`、`libfs_avb`、`libfstab` 和 `libvbmeta` 等支持库。Android 17 将整个家族迁移至一个新的顶级树 `system/fs/` 中。
 
 ```
 system/fs/
@@ -3097,63 +2678,36 @@ system/fs/
     casefolding_remover/
 ```
 
-**Source**: `system/fs/fs_mgr/`
+**来源**：`system/fs/fs_mgr/`
 
-The corresponding directories under `system/core` (`system/core/fs_mgr`,
-`system/core/liblp`, `system/core/libsnapshot`, `system/core/libdm`) no longer
-exist in the Android 17 tree. This is a relocation, not a rewrite: the
-`Android.bp` under `system/fs/fs_mgr` still carries the original 2017 copyright
-header and the `system_core_fs_mgr_license` name, and the module names
-(`libfs_mgr`, `liblp`, `libsnapshot`, `libdm`) are unchanged, so consumers that
-depend on those Soong modules build without modification.
+`system/core` 下相应的目录（`system/core/fs_mgr`、`system/core/liblp`、`system/core/libsnapshot`、`system/core/libdm`）在 Android 17 树中不再存在。这是一次迁移，而非重写：`system/fs/fs_mgr` 下的 `Android.bp` 仍然带有原始的 2017 年版权声明和 `system_core_fs_mgr_license` 名称，并且模块名称（`libfs_mgr`、`liblp`、`libsnapshot`、`libdm`）未更改，因此依赖这些 Soong 模块的使用者无需修改即可构建。
 
-**Source**: `system/fs/fs_mgr/Android.bp`
+**来源**：`system/fs/fs_mgr/Android.bp`
 
-Why does this matter for a kernel chapter? Because `fs_mgr` and its siblings sit
-directly on top of the kernel's storage stack:
+这为什么对内核章节很重要？因为 `fs_mgr` 及其同类直接位于内核存储栈之上：
 
-- `fs_mgr` reads the fstab and performs first-stage mounts, including setting up
-  **dm-verity** and **dm-default-key** device-mapper targets discussed in
-  Section 5.3.8.
-- `liblp` manages the **dynamic (logical) partition** metadata inside the super
-  partition (Section 5.6.9).
-- `libsnapshot` implements snapshot-based OTA using the kernel's `dm-snapshot`
-  and userspace snapshot (`dm-user`) mechanisms.
-- `libdm` is the thin userspace wrapper over the kernel device-mapper ioctls that
-  all of the above rely on.
+- `fs_mgr` 读取 fstab 并执行第一阶段挂载，包括设置第 5.3.8 节讨论的 **dm-verity** 和 **dm-default-key** 设备映射器目标。
+- `liblp` 管理超级分区（第 5.6.9 节）内部的**动态（逻辑）分区**元数据。
+- `libsnapshot` 使用内核的 `dm-snapshot` 和用户空间快照（`dm-user`）机制实现基于快照的 OTA（空中下载更新）。
+- `libdm` 是上述所有组件所依赖的内核设备映射器 ioctl 之上的轻量级用户空间包装器。
 
-So the device-mapper and dynamic-partition machinery described throughout this
-chapter is now driven by code under `system/fs/` rather than `system/core/`. When
-following a verified-boot or OTA code path in the Android 17 source, look for it
-under `system/fs/fs_mgr/` (for example, `system/fs/fs_mgr/libsnapshot/` for the
-snapshot/OTA logic and `system/fs/fs_mgr/liblp/` for super-partition metadata).
+因此，本章所描述的整个设备映射器和动态分区机制现在由 `system/fs/` 下的代码驱动，而不是 `system/core/`。在 Android 17 源代码中追踪验证启动或 OTA 代码路径时，请在 `system/fs/fs_mgr/` 下查找（例如，快照/OTA 逻辑在 `system/fs/fs_mgr/libsnapshot/`，超级分区元数据在 `system/fs/fs_mgr/liblp/`）。
 
-### 5.8.4 mmd: Centralized ZRAM and Memory Tuning
+### 5.8.4 mmd：集中化的 ZRAM 和内存调优
 
-Android 17 introduces a new native daemon, **mmd** (the Android Memory Management
-Daemon), under `system/memory/mmd/`. Its job is to centralize ZRAM (compressed
-swap) setup and maintenance, which had previously been scattered across `init`,
-`fs_mgr`, and `system_server`.
+Android 17 引入了一个新的原生守护进程 **mmd**（Android 内存管理守护进程，Android Memory Management Daemon），位于 `system/memory/mmd/`。其职责是集中化 ZRAM（压缩交换）的设置和维护，这些功能之前分散在 `init`、`fs_mgr` 和 `system_server` 中。
 
-**Source**: `system/memory/mmd/README.md`
+**来源**：`system/memory/mmd/README.md`
 
-mmd takes over two responsibilities that touch the kernel directly:
+mmd 承担了两项直接与内核交互的职责：
 
-1. **ZRAM setup.** On boot, `mmd_setup` configures the `zramN` block devices and
-   calls `swapon`, replacing the ad-hoc `swapon_all` path. The configuration
-   (number of devices, compression algorithm, swap priority) is driven by system
-   properties such as `mmd.zram.enabled` and `mmd.zram.comp_algorithm`.
+1. **ZRAM 设置。** 启动时，`mmd_setup` 配置 `zramN` 块设备并调用 `swapon`，取代了临时的 `swapon_all` 路径。配置（设备数量、压缩算法、交换优先级）由系统属性驱动，如 `mmd.zram.enabled` 和 `mmd.zram.comp_algorithm`。
 
-   **Source**: `system/memory/mmd/mmd.rc`
+   **来源**：`system/memory/mmd/mmd.rc`
 
-2. **ZRAM maintenance.** Once running, mmd performs ZRAM writeback and
-   recompression on its own schedule, accepting Binder requests from
-   `system_server` via an `IMmd` AIDL interface rather than having
-   `system_server` poke the kernel's zram sysfs files directly.
+2. **ZRAM 维护。** 一旦运行，mmd 会按照自己的调度执行 ZRAM 写回和重压缩，通过网络接口 `IMmd` AIDL 接受来自 `system_server` 的 Binder 请求，而不是由 `system_server` 直接操作内核的 zram sysfs 文件。
 
-The handoff is visible in the relocated `fs_mgr`: the legacy `swapon_all` path is
-now explicitly deprecated in favor of mmd, and it skips zram setup when mmd is
-configured to own it.
+这一交接在已迁移的 `fs_mgr` 中可见：传统的 `swapon_all` 路径现在明确被弃用，转而推荐 mmd，并且当 mmd 被配置为管理 zram 时，它会跳过 zram 设置。
 
 ```cpp
 // swapon_all is deprecated to setup zram after mmd is launched. swapon_all
@@ -3161,35 +2715,24 @@ configured to own it.
 // mmd is configured to set up zram.
 ```
 
-**Source**: `system/fs/fs_mgr/fs_mgr.cpp` (swapon_all handling)
+**来源**：`system/fs/fs_mgr/fs_mgr.cpp`（swapon_all 处理）
 
-For the emulator, the older flow still applies: `init.ranchu.rc` loads `zram.ko`
-via `modprobe` during early init and writes the zram compression algorithm
-directly (the Section 5.9 exercises reference these lines), so the emulator does
-not yet depend on mmd to bring up swap.
+对于模拟器，旧流程仍然适用：`init.ranchu.rc` 在早期初始化过程中通过 `modprobe` 加载 `zram.ko`，并直接写入 zram 压缩算法（第 5.9 节练习引用了这些行），因此模拟器尚不依赖 mmd 来启用交换。
 
-### 5.8.5 casefolding_remover: A New system/fs Tool
+### 5.8.5 casefolding_remover：一个新的 system/fs 工具
 
-Alongside the relocated `fs_mgr`, the new `system/fs/` tree adds a small Rust
-tool, **casefolding_remover**. It exists to migrate the `/data/media` directory
-between casefolded and non-casefolded layouts when the relevant system property
-configuration changes.
+在迁移后的 `fs_mgr` 旁边，新的 `system/fs/` 树添加了一个小型 Rust 工具 **casefolding_remover**。它的作用是在相关系统属性配置发生变化时，将 `/data/media` 目录在区分大小写和不区分大小写的布局之间进行迁移。
 
-**Source**: `system/fs/casefolding_remover/src/main.rs`
+**来源**：`system/fs/casefolding_remover/src/main.rs`
 
-Case folding is a kernel ext4/f2fs feature (the `FS_CASEFOLD_FL` inode flag) that
-makes a directory perform case-insensitive name lookups, which Android can use
-for external-storage emulation. The tool's job, when the requested casefolding
-state no longer matches what is on disk, is to:
+大小写折叠（Case folding）是一项内核 ext4/f2fs 特性（`FS_CASEFOLD_FL` inode 标志），它使目录执行不区分大小写的名称查找，Android 可将其用于外部存储模拟。当请求的大小写折叠状态与磁盘上的当前状态不匹配时，该工具的任务是：
 
-1. Set the correct casefolding flag on a fresh `/data/media_temp` directory.
-2. Move the original `/data/media` under `/data/media_temp`.
-3. Rename `/data/media_temp` into place as the new `/data/media`.
-4. Start a service that migrates folders back as their encryption keys become
-   available (so it cooperates with file-based encryption and Direct Boot).
+1.  在全新的 `/data/media_temp` 目录上设置正确的大小写折叠标志。
+2.  将原始的 `/data/media` 移至 `/data/media_temp` 下。
+3.  将 `/data/media_temp` 重命名到位，成为新的 `/data/media`。
+4.  启动一个服务，在其加密密钥可用时将文件夹迁移回来（以便与基于文件的加密和 Direct Boot 协同工作）。
 
-It is implemented as a Rust binary plus an `android.os.casefoldingremover` AIDL
-interface, and runs as a one-shot init service:
+它被实现为一个 Rust 二进制文件，并提供一个 `android.os.casefoldingremover` AIDL 接口，并作为一次性 init 服务运行：
 
 ```
 service casefolding_remover /system/bin/casefolding_remover
@@ -3201,38 +2744,33 @@ service casefolding_remover /system/bin/casefolding_remover
     disabled
 ```
 
-**Source**: `system/fs/casefolding_remover/casefolding_remover.rc`
+**来源**：`system/fs/casefolding_remover/casefolding_remover.rc`
 
-The tool's `Android.bp` header still reads `// system/core/casefolding_remover`,
-a leftover from before the directory was placed under `system/fs/`, which is a
-useful reminder that the `system/fs/` consolidation happened late in the cycle.
+该工具的 `Android.bp` 头部仍然为 `// system/core/casefolding_remover`，这是目录放置在 `system/fs/` 下之前遗留的痕迹，这是一个有用的提醒，表明 `system/fs/` 的整合发生在周期的后期。
 
-**Source**: `system/fs/casefolding_remover/Android.bp`
+**来源**：`system/fs/casefolding_remover/Android.bp`
 
-### 5.8.6 Summary of Android 17 Kernel-Layer Changes
+### 5.8.6 Android 17 内核层变更汇总
 
-| Area | Android 16 | Android 17 | Source |
+| 领域 | Android 16 | Android 17 | 来源 |
 |------|------------|------------|--------|
-| GKI branch | `android16-6.12` (LTS 6.12) | adds `android17-6.18` (LTS 6.18) | `kernel/configs/kernel-lifetimes.xml` |
-| Kernel prebuilt | `kernel/prebuilts/6.12/` | adds `kernel/prebuilts/6.18/` (~104 modules) | `kernel/prebuilts/6.18/arm64/` |
-| KMI symbol list | ~38,840 (6.6) | ~22,961 (6.18) | `kernel/prebuilts/6.18/arm64/abi_symbollist` |
-| Config dirs | `b/android-6.12` | adds `c/`, `d/android-6.18`; drops `r/` | `kernel/configs/d/android-6.18/` |
-| 16 KB page size | side build | full 16 KB module set in `6.18/arm64/16k/` | `kernel/prebuilts/6.18/arm64/16k/` |
-| fs_mgr family | `system/core/{fs_mgr,liblp,libsnapshot,libdm}` | moved to `system/fs/fs_mgr/` | `system/fs/fs_mgr/` |
-| ZRAM/swap setup | `init` + `fs_mgr` `swapon_all` | new `mmd` daemon owns ZRAM | `system/memory/mmd/` |
-| New fs tool | n/a | `casefolding_remover` (Rust) | `system/fs/casefolding_remover/` |
+| GKI 分支 | `android16-6.12` (LTS 6.12) | 新增 `android17-6.18` (LTS 6.18) | `kernel/configs/kernel-lifetimes.xml` |
+| 内核预构建 | `kernel/prebuilts/6.12/` | 新增 `kernel/prebuilts/6.18/` (~104 个模块) | `kernel/prebuilts/6.18/arm64/` |
+| KMI 符号列表 | ~38,840 (6.6) | ~22,961 (6.18) | `kernel/prebuilts/6.18/arm64/abi_symbollist` |
+| 配置目录 | `b/android-6.12` | 新增 `c/`、`d/android-6.18`；移除 `r/` | `kernel/configs/d/android-6.18/` |
+| 16 KB 页面大小 | 附属构建 | `6.18/arm64/16k/` 中包含完整的 16 KB 模块集 | `kernel/prebuilts/6.18/arm64/16k/` |
+| fs_mgr 家族 | `system/core/{fs_mgr,liblp,libsnapshot,libdm}` | 移至 `system/fs/fs_mgr/` | `system/fs/fs_mgr/` |
+| ZRAM/swap 设置 | `init` + `fs_mgr` `swapon_all` | 新 `mmd` 守护进程负责 ZRAM | `system/memory/mmd/` |
+| 新 fs 工具 | 无 | `casefolding_remover` (Rust) | `system/fs/casefolding_remover/` |
 
 ---
+## 5.9 试一试：检查模拟器内核
 
-## 5.9 Try It: Examine the Emulator Kernel
+本节提供动手练习，用于探索Android模拟器的内核（kernel）。这些练习假设你已经同步了AOSP源代码树并构建了模拟器镜像（或能够使用预构建镜像）。
 
-This section provides hands-on exercises for exploring the Android emulator's
-kernel. These exercises assume you have an AOSP source tree synced and an
-emulator image built (or the ability to use prebuilt images).
+### 练习1：检查预构建内核
 
-### Exercise 1: Inspect the Prebuilt Kernel
-
-Start by examining the kernel prebuilts in the AOSP tree:
+首先查看AOSP树中的内核预构建文件：
 
 ```bash
 # List the available prebuilt kernel versions
@@ -3251,51 +2789,28 @@ ls kernel/prebuilts/6.6/arm64/*.ko | wc -l
 ls kernel/prebuilts/6.6/arm64/*.ko | head -20
 ```
 
-**What to look for:**
+**要关注的内容：**
 
-- The kernel version string encodes the LTS version, Android release, git
-  commit, build ID, and page size
-- GKI modules cover networking (bluetooth, USB, WiFi), filesystems, crypto,
-  and device drivers
-- The vmlinux file contains full debug symbols for kernel debugging
+- 内核版本字符串编码了LTS（长期支持）版本、Android发布版本、git提交哈希、构建ID和页面大小
+- GKI（Generic Kernel Image，通用内核映像）模块覆盖了网络（bluetooth、USB、WiFi）、文件系统、加密和设备驱动
+- vmlinux文件包含完整的调试符号，用于内核调试
 
-### Exercise 2: Examine the KMI Symbol List
+### 练习2：检查KMI符号列表
 
-The KMI symbol list defines the contract between the GKI kernel and vendor
-modules:
+KMI（Kernel Module Interface，内核模块接口）符号列表定义了GKI内核与供应商（vendor）模块之间的契约：
 
-```bash
-# Count total KMI symbols
-wc -l kernel/prebuilts/6.6/arm64/abi_symbollist
-# Output: 38840
+__CODE_78f0d14d__
 
-# Look at the structure
-head -30 kernel/prebuilts/6.6/arm64/abi_symbollist
+**要关注的内容：**
 
-# Search for binder-related symbols
-grep -i binder kernel/prebuilts/6.6/arm64/abi_symbollist
+- `ANDROID_GKI_*`符号是针对内核结构的Android特定扩展
+- `android_rvh_*`符号是受限的供应商钩子注册函数
+- 符号列表被组织到`[abi_symbol_list]`节中
+- 像`module_layout`这样的常用符号出现在顶部
 
-# Search for Android-specific symbols
-grep android kernel/prebuilts/6.6/arm64/abi_symbollist
+### 练习3：探索虚拟设备模块
 
-# Check the raw symbol list (just names, no sections)
-head -10 kernel/prebuilts/6.6/arm64/abi_symbollist.raw
-# Output: ANDROID_GKI_memcg_stat_item
-#         ANDROID_GKI_node_stat_item
-#         ANDROID_GKI_struct_dwc3
-#         ...
-```
-
-**What to look for:**
-
-- `ANDROID_GKI_*` symbols are Android-specific extensions to kernel structures
-- `android_rvh_*` symbols are restricted vendor hook registration functions
-- The symbol list is organized into `[abi_symbol_list]` sections
-- Commonly used symbols like `module_layout` appear at the top
-
-### Exercise 3: Explore the Virtual Device Modules
-
-The emulator uses a combination of GKI modules and device-specific modules:
+模拟器结合使用GKI模块和设备特定模块：
 
 ```bash
 # List goldfish-specific modules
@@ -3312,19 +2827,16 @@ ls prebuilts/qemu-kernel/arm64/6.12/gki_modules/ | wc -l
 cat device/generic/goldfish/board/kernel/kernel_modules.blocklist
 ```
 
-**What to look for:**
+**要关注的内容：**
 
-- Goldfish modules (`goldfish_*.ko`) are specific to the emulator's virtual
-  hardware
-- Virtio modules (`virtio_*.ko`) implement paravirtualized devices (network,
-  GPU, input, sound)
-- The `system_heap.ko` module provides DMA-BUF allocation
-- Blocklisted modules (`vkms.ko`, `snd-aloop.ko`) would conflict with virtio
-  equivalents
+- Goldfish模块（`goldfish_*.ko`）是模拟器虚拟硬件所特有的
+- Virtio模块（`virtio_*.ko`）实现半虚拟化设备（网络、GPU、输入、声音）
+- `system_heap.ko`模块提供DMA-BUF分配
+- 被列入黑名单的模块（`vkms.ko`、`snd-aloop.ko`）会与virtio对应模块冲突
 
-### Exercise 4: Read the Kernel Configuration
+### 练习4：阅读内核配置
 
-Examine the Android base configuration to understand what the kernel requires:
+检查Android基础配置，了解内核需要什么：
 
 ```bash
 # Read the Android 16 base config for kernel 6.12
@@ -3345,16 +2857,14 @@ diff kernel/configs/v/android-6.6/android-base.config \
      kernel/configs/b/android-6.12/android-base.config
 ```
 
-**What to look for:**
+**要关注的内容：**
 
-- The base config is alphabetically sorted for maintainability
-- Security options (SELinux, seccomp, encryption) are mandatory
-- Networking options (netfilter, iptables) are extensive because Android's
-  firewall depends on them
-- The conditional XML adds architecture-specific security features (CFI, SCS,
-  KFENCE)
+- 基础配置按字母顺序排序，便于维护
+- 安全选项（SELinux、seccomp、加密）是强制性的
+- 网络选项（netfilter、iptables）非常丰富，因为Android的防火墙依赖它们
+- 条件XML添加了架构特定的安全特性（CFI（控制流完整性）、SCS（影子调用栈）、KFENCE（内核电围栏））
 
-### Exercise 5: Examine the Kernel Lifecycle Data
+### 练习5：检查内核生命周期数据
 
 ```bash
 # View kernel branch lifecycles
@@ -3367,18 +2877,16 @@ cat kernel/configs/approved-ogki-builds.xml | head -20
 grep -c "<build" kernel/configs/approved-ogki-builds.xml
 ```
 
-**What to look for:**
+**要关注的内容：**
 
-- Each branch has a defined EOL years in the future (4-6 years of support)
-- LTS releases within a branch have shorter individual lifetimes (12-15 months)
-- The android16-6.12 branch is the newest, with releases starting in 2025
-- The approved-ogki-builds.xml file has far more android15-6.6 entries than
-  android16-6.12, reflecting the maturity difference
+- 每个分支都定义了在未来的EOL（生命周期终结）年份（4-6年支持）
+- 一个分支内的LTS版本有较短的单独生命周期（12-15个月）
+- android16-6.12分支是最新的，从2025年开始发布
+- approved-ogki-builds.xml文件中android15-6.6条目远多于android16-6.12，反映了成熟度差异
 
-### Exercise 6: Extract the Running Emulator's Kernel Config
+### 练习6：提取正在运行的模拟器的内核配置
 
-If you have a running emulator, you can extract the kernel's compiled-in
-configuration:
+如果你有一个正在运行的模拟器，你可以提取编译进内核的配置：
 
 ```bash
 # Start the emulator
@@ -3405,11 +2913,9 @@ adb shell cat /proc/pressure/cpu
 adb shell cat /proc/pressure/io
 ```
 
-The `CONFIG_IKCONFIG=y` and `CONFIG_IKCONFIG_PROC=y` options in the base config
-ensure that the kernel's configuration is always accessible at runtime through
-`/proc/config.gz`. This is invaluable for debugging configuration-related issues.
+基础配置中的`CONFIG_IKCONFIG=y`和`CONFIG_IKCONFIG_PROC=y`选项确保了内核的配置在运行时始终可通过`/proc/config.gz`访问。这对于调试与配置相关的问题非常宝贵。
 
-### Exercise 7: Explore Binder on the Emulator
+### 练习7：在模拟器上探索Binder（Android进程间通信机制）
 
 ```bash
 # Check binder devices
@@ -3426,7 +2932,7 @@ adb shell cat /sys/kernel/tracing/trace_pipe
 # (Open an app while watching to see transactions flow)
 ```
 
-### Exercise 8: Trace Kernel Activity with atrace
+### 练习8：使用atrace（Android跟踪工具）追踪内核活动
 
 ```bash
 # List available trace categories
@@ -3439,16 +2945,16 @@ adb shell atrace -t 5 sched binder -o /data/local/tmp/trace.txt
 adb pull /data/local/tmp/trace.txt
 ```
 
-### Exercise 9: Examine Module Loading at Boot
+### 练习9：检查启动时的模块加载
 
-The emulator's init script shows how modules are loaded during boot:
+模拟器的初始化脚本展示了模块在启动期间是如何加载的：
 
 ```bash
 # Read the emulator's init script
 cat device/generic/goldfish/init/init.ranchu.rc
 ```
 
-Key lines from `init.ranchu.rc`:
+来自`init.ranchu.rc`的关键行：
 
 ```
 on early-init
@@ -3456,15 +2962,15 @@ on early-init
     exec u:r:modprobe:s0 -- /system/bin/modprobe -a -d /system/lib/modules zram.ko
 ```
 
-**Source**: `device/generic/goldfish/init/init.ranchu.rc`, lines 39-40
+**来源**：`device/generic/goldfish/init/init.ranchu.rc`，第39-40行
 
-This shows:
+这表明：
 
-1. The `vendor.dlkm_loader` service loads vendor modules from `vendor_dlkm`
-2. `zram.ko` is loaded from `system_dlkm` via modprobe during early init
-3. The modprobe command runs in the `modprobe` SELinux domain (`u:r:modprobe:s0`)
+1. `vendor.dlkm_loader`服务从`vendor_dlkm`加载供应商模块
+2. 在早期初始化期间，通过modprobe从`system_dlkm`加载`zram.ko`
+3. modprobe命令在`modprobe` SELinux域（`u:r:modprobe:s0`）中运行
 
-The init script also configures zram for swap:
+初始化脚本还配置了用于交换（swap）的zram（压缩内存块）：
 
 ```
 on init
@@ -3472,17 +2978,17 @@ on init
     write /proc/sys/vm/page-cluster 0
 ```
 
-**Source**: `device/generic/goldfish/init/init.ranchu.rc`, lines 43-44
+**来源**：`device/generic/goldfish/init/init.ranchu.rc`，第43-44行
 
-### Exercise 10: Examine the Emulator's Filesystem Layout
+### 练习10：检查模拟器的文件系统布局
 
-The emulator's fstab reveals the partition layout:
+模拟器的fstab揭示了分区布局：
 
 ```bash
 cat device/generic/goldfish/board/fstab/arm
 ```
 
-Key entries:
+关键条目：
 
 ```
 system       /system       erofs   ro    wait,logical,first_stage_mount
@@ -3493,109 +2999,74 @@ system_dlkm  /system_dlkm  erofs   ro    wait,logical,first_stage_mount
 /dev/block/zram0  none     swap    defaults  zramsize=75%
 ```
 
-**Source**: `device/generic/goldfish/board/fstab/arm`
+**来源**：`device/generic/goldfish/board/fstab/arm`
 
-Notable observations:
+值得注意的观察：
 
-- System, vendor, and system_dlkm are mounted read-only (either erofs or ext4)
-- Data partition uses file-based encryption (`fileencryption=aes-256-xts:...`)
-- Data partition has fs-verity enabled (`fsverity`)
-- zram swap uses 75% of RAM as compressed swap space
-- Dynamic partitions use Android's `logical` partition system (in the super
-  partition)
+- 系统（system）、供应商（vendor）和system_dlkm分区以只读方式挂载（使用erofs或ext4）
+- 数据分区（data）使用基于文件的加密（`fileencryption=aes-256-xts:...`）
+- 数据分区启用了fs-verity（`fsverity`）
+- zram交换使用75%的RAM作为压缩交换空间
+- 动态分区使用Android的逻辑分区系统（位于超级分区内）
 
 ---
+## 5.10 总结
 
-## 5.10 Summary
+Android 内核是 Linux 内核经过精心管理的扩展版本，增加了对 Android 特有需求的支持，包括：进程间通信（IPC，Binder）、内存管理（lmkd + PSI）、存储（FUSE 直通、增量文件系统（incremental FS））、安全（dm-verity、基于文件的加密、SELinux）以及电源管理（唤醒锁（wakelocks））。
 
-The Android kernel is a carefully managed extension of the Linux kernel, with
-additions that support Android's unique requirements for IPC (Binder), memory
-management (lmkd + PSI), storage (FUSE passthrough, incremental FS), security
-(dm-verity, file-based encryption, SELinux), and power management (wakelocks).
+GKI 架构代表了 Android 内核管理方式的根本性转变。通过将内核拆分为 Google 构建的核心映像和供应商提供的、拥有稳定接口（KMI）的模块，GKI 实现了：
 
-The GKI architecture represents a fundamental shift in how Android kernels are
-managed. By splitting the kernel into a Google-built core image and
-vendor-supplied modules with a stable interface (KMI), GKI enables:
+- 独立的内核安全更新
+- 减少整个生态系统中的碎片化
+- 更长的内核支持周期（每个分支 4-6 年）
+- 为生产设备提供经过验证和批准的内核构建
 
-- Independent kernel security updates
-- Reduced fragmentation across the ecosystem
-- Longer kernel support lifetimes (4-6 years per branch)
-- Verified, approved kernel builds for production devices
+内核配置系统确保所有 Android 设备均满足一套最低要求，并在构建时、测试时（VTS）和启动时（VINTF 兼容性矩阵）进行验证。生命周期管理系统（`kernel-lifetimes.xml`）提供了哪些内核受支持以及支持期限的透明度。
 
-The kernel configuration system ensures that all Android devices meet a minimum
-set of requirements, verified at build time, test time (VTS), and boot time
-(VINTF compatibility matrix). The lifecycle management system
-(`kernel-lifetimes.xml`) provides transparency about which kernels are supported
-and for how long.
+Android 17 在几个具体方面推进了这一图景，相关内容汇总在第 5.8 节：一个新的 `android17-6.18` GKI 分支（基于上游 LTS 6.18），带有其自有预构建和精简的 KMI；一个完备的 16 KB 页大小构建与 4 KB 构建一同发布；`fs_mgr`/`liblp`/`libsnapshot`/`libdm` 系列从 `system/core` 迁移到新的 `system/fs/` 树中；以及新的 `mmd` 守护进程从 `init` 和 `fs_mgr` 手中接管了 ZRAM 的设置和维护工作。
 
-Android 17 advances this picture in a few concrete ways, collected in Section
-5.8: a new `android17-6.18` GKI branch (upstream LTS 6.18) with its own prebuilt
-and a trimmed KMI; a fully fledged 16 KB page size build shipping next to the
-4 KB one; the relocation of the `fs_mgr`/`liblp`/`libsnapshot`/`libdm` family out
-of `system/core` into the new `system/fs/` tree; and the new `mmd` daemon taking
-over ZRAM setup and maintenance from `init` and `fs_mgr`.
+对于使用 AOSP 的开发者来说，理解内核层对于以下方面至关重要：
 
-For developers working with AOSP, understanding the kernel layer is essential
-for:
+- 调试涉及调度器、内存或 I/O 行为的性能问题
+- 理解安全模型（该模型在内核层面强制执行）
+- 处理需要修改内核模块或设备树的硬件特定功能
+- 为已部署设备维护和更新内核
 
-- Debugging performance issues that involve scheduler, memory, or I/O behavior
-- Understanding the security model (which is enforced at the kernel level)
-- Working with hardware-specific features that require kernel module or device
-  tree changes
-- Maintaining and updating kernels for devices in the field
+第 5.9 节的练习为使用 Android 模拟器进行动手内核探索提供一个起点，该模拟器包含一个功能完备的 GKI 内核，其架构与生产设备相同。
 
-The exercises in section 5.9 provide a starting point for hands-on kernel
-exploration using the Android emulator, which includes a fully functional GKI
-kernel with the same architecture as production devices.
+值得留意的几点：Android 内核是上游 Linux 加上针对性扩展，并且随着原先 Android 独有的功能被上游化，这种差异在不断缩小。GKI 现在是强制性的：从 Android 12 和内核 5.10 开始，每台新设备都搭载基于稳定 KMI 的 GKI 架构，这使得独立的内核更新和减少碎片化成为可能。配置以片段形式存在于 `kernel/configs/` 下，而非整体的 defconfig，并在构建、测试（VTS）和启动（VINTF）时进行验证。安全在每一层都得到执行，从 dm-verity 和基于文件的加密，到 SELinux、seccomp、CFI 和 SCS。调试手段非常丰富，结合了 ftrace、Perfetto、eBPF、debuggerd 和 pstore。而 goldfish 模拟器是一个功能完备的 GKI 目标，运行着与生产硬件相同的架构，这使其成为内核工作的良好平台。
 
-A few points are worth holding onto. The Android kernel is upstream Linux plus
-targeted extensions, and that delta keeps shrinking as former Android-only
-features are upstreamed. GKI is now mandatory: starting with Android 12 and
-kernel 5.10, every new device ships the GKI architecture behind a stable KMI,
-which is what makes independent kernel updates and reduced fragmentation
-possible. Configuration lives in fragments under `kernel/configs/` rather than
-monolithic defconfigs, validated at build, test (VTS), and boot (VINTF) time.
-Security is enforced at every layer, from dm-verity and file-based encryption
-through SELinux, seccomp, CFI, and SCS. The debugging story is rich, combining
-ftrace, Perfetto, eBPF, debuggerd, and pstore. And the goldfish emulator is a
-fully functional GKI target running the same architecture as production
-hardware, which makes it a good platform for kernel work.
+后续几章将基于本材料展开：第 2 章介绍 Kleaf，即基于 Bazel 的内核构建系统；第 4 章介绍内核如何加载以及 init 如何开始；第 10 章介绍依赖内核驱动的 HAL；第 40 章介绍 SELinux 策略、seccomp 过滤器和验证启动链；第 58 章介绍 Perfetto 跟踪、CPU 调度和内存调优。
 
-Several other chapters build on this material: Chapter 2 covers Kleaf, the
-Bazel-based kernel build system; Chapter 4 covers how the kernel is loaded and
-init begins; Chapter 10 covers HALs that depend on kernel drivers; Chapter 40
-covers SELinux policy, seccomp filters, and the verified boot chain; and Chapter
-58 covers Perfetto tracing, CPU scheduling, and memory tuning.
+### 关键文件参考
 
-### Key File Reference
-
-| File / Directory | Purpose |
+| 文件 / 目录 | 用途 |
 |-----------------|---------|
-| `kernel/configs/` | Kernel configuration fragments and lifecycle data |
-| `kernel/configs/b/android-6.12/android-base.config` | Android 16 mandatory kernel config |
-| `kernel/configs/b/android-6.12/android-base-conditional.xml` | Architecture-specific requirements |
-| `kernel/configs/d/android-6.18/` | Android 17 kernel 6.18 config fragments |
-| `kernel/configs/kernel-lifetimes.xml` | Branch support lifecycle (incl. `android17-6.18`) |
-| `kernel/configs/approved-ogki-builds.xml` | Approved OEM GKI builds |
-| `kernel/prebuilts/6.6/arm64/` | GKI 6.6 prebuilt kernel and modules |
-| `kernel/prebuilts/6.6/arm64/abi_symbollist` | KMI symbol list (38,840 symbols) |
-| `kernel/prebuilts/6.18/arm64/` | Android 17 GKI 6.18 prebuilt (4 KB), ~104 modules |
-| `kernel/prebuilts/6.18/arm64/16k/` | Android 17 GKI 6.18 prebuilt (16 KB page size) |
-| `kernel/prebuilts/6.18/arm64/kernel_version.mk` | 6.18 kernel version string |
-| `kernel/prebuilts/common-modules/virtual-device/` | Virtual device kernel modules |
-| `prebuilts/qemu-kernel/arm64/6.12/` | Emulator kernel prebuilts |
-| `device/generic/goldfish/` | Emulator device configuration |
-| `device/generic/goldfish/board/kernel/arm64.mk` | Emulator arm64 kernel config |
-| `device/generic/goldfish/board/BoardConfigCommon.mk` | Emulator board configuration |
-| `device/generic/goldfish/init/init.ranchu.rc` | Emulator init script |
-| `system/memory/lmkd/` | Low Memory Killer Daemon |
-| `system/memory/lmkd/lmkd.cpp` | lmkd main logic |
-| `system/memory/lmkd/libpsi/psi.cpp` | PSI monitor interface |
-| `system/incremental_delivery/incfs/` | Incremental FS userspace library |
-| `system/memory/mmd/` | Memory Management Daemon (ZRAM setup/maintenance, Android 17) |
-| `system/fs/fs_mgr/` | fs_mgr, liblp, libsnapshot, libdm (moved from `system/core` in Android 17) |
-| `system/fs/casefolding_remover/` | `/data/media` casefolding migration tool (Android 17) |
-| `system/core/debuggerd/` | Crash dump handler |
-| `frameworks/native/libs/binder/IPCThreadState.cpp` | Binder userspace IPC |
-| `external/perfetto/src/traced/probes/ftrace/` | Perfetto kernel trace integration |
-| `build/make/target/board/BoardConfigGsiCommon.mk` | GSI board configuration |
+| `kernel/configs/` | 内核配置片段和生命周期数据 |
+| `kernel/configs/b/android-6.12/android-base.config` | Android 16 强制内核配置 |
+| `kernel/configs/b/android-6.12/android-base-conditional.xml` | 架构特定要求 |
+| `kernel/configs/d/android-6.18/` | Android 17 内核 6.18 配置片段 |
+| `kernel/configs/kernel-lifetimes.xml` | 分支支持生命周期（包含 `android17-6.18`） |
+| `kernel/configs/approved-ogki-builds.xml` | 经批准的 OEM GKI 构建 |
+| `kernel/prebuilts/6.6/arm64/` | GKI 6.6 预构建内核和模块 |
+| `kernel/prebuilts/6.6/arm64/abi_symbollist` | KMI 符号列表（38,840 符号） |
+| `kernel/prebuilts/6.18/arm64/` | Android 17 GKI 6.18 预构建（4 KB），约 104 模块 |
+| `kernel/prebuilts/6.18/arm64/16k/` | Android 17 GKI 6.18 预构建（16 KB 页大小） |
+| `kernel/prebuilts/6.18/arm64/kernel_version.mk` | 6.18 内核版本字符串 |
+| `kernel/prebuilts/common-modules/virtual-device/` | 虚拟设备内核模块 |
+| `prebuilts/qemu-kernel/arm64/6.12/` | 模拟器内核预构建 |
+| `device/generic/goldfish/` | 模拟器设备配置 |
+| `device/generic/goldfish/board/kernel/arm64.mk` | 模拟器 arm64 内核配置 |
+| `device/generic/goldfish/board/BoardConfigCommon.mk` | 模拟器板级配置 |
+| `device/generic/goldfish/init/init.ranchu.rc` | 模拟器 init 脚本 |
+| `system/memory/lmkd/` | 低内存杀手守护进程（Low Memory Killer Daemon） |
+| `system/memory/lmkd/lmkd.cpp` | lmkd 主逻辑 |
+| `system/memory/lmkd/libpsi/psi.cpp` | PSI 监视器接口 |
+| `system/incremental_delivery/incfs/` | 增量文件系统用户空间库 |
+| `system/memory/mmd/` | 内存管理守护进程（ZRAM 设置/维护，Android 17） |
+| `system/fs/fs_mgr/` | fs_mgr、liblp、libsnapshot、libdm（Android 17 中从 `system/core` 移出） |
+| `system/fs/casefolding_remover/` | `/data/media` 大小写折叠迁移工具（Android 17） |
+| `system/core/debuggerd/` | 崩溃转储处理程序 |
+| `frameworks/native/libs/binder/IPCThreadState.cpp` | Binder 用户空间 IPC |
+| `external/perfetto/src/traced/probes/ftrace/` | Perfetto 内核跟踪集成 |
+| `build/make/target/board/BoardConfigGsiCommon.mk` | GSI 板级配置 |

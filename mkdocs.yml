@@ -1,6 +1,6 @@
-site_name: "AOSP Internals"
-site_description: "A Developer's Guide to the Android Open Source Project"
-site_url: "https://aospbooks.github.io/aosp-internal-book/"
+site_name: "AOSP 内部原理"
+site_description: "Android 开源项目开发者指南（中文版）"
+site_url: "https://gowxx.github.io/aosp-internal-book-zh/"
 docs_dir: "docs"
 site_dir: "site"
 

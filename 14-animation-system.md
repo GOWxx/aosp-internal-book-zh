@@ -1,35 +1,22 @@
-# Chapter 14: Animation System
+# 第14章：动画系统
 
-Android's animation system has evolved across four generations of APIs, each
-addressing a wider class of motion -- from simple view-level transforms
-through physics-based spring models to coordinated window-manager shell
-transitions.  This chapter traces the full path an animated value takes
-from application code to the compositor, examines every major subsystem in
-detail, and shows how the pieces connect through Choreographer's VSYNC-driven
-timing pulse.
+Android 的动画系统经历了四代 API 的演进，每一代都致力于解决更广泛的运动类别 -- 从简单的视图层级变换，到基于物理的弹簧模型，再到协调的窗口管理器 Shell 转场。本章追踪一个动画值从应用代码到合成器（compositor）的完整路径，详细剖析了每个主要子系统，并展示了这些部分如何通过 Choreographer（编排器）的 VSYNC 驱动的时序脉冲连接在一起。
+## 14.1 动画架构概述
 
----
+### 14.1.1 四代动画
 
-## 14.1 Animation Architecture Overview
+Android 提供了四个独立的动画层，每一层都建立在前一层之上：
 
-### 14.1.1 Four Generations of Animation
-
-Android provides four distinct animation layers, each built atop the one
-before it:
-
-| Generation | API Level | Package / Location | Scope |
+| 代 | API 级别 | 包 / 位置 | 作用范围 |
 |---|---|---|---|
-| View Animation (legacy) | 1 | `android.view.animation` | Matrix + alpha on a single View |
-| Property Animation | 11 | `android.animation` | Arbitrary typed property on any Object |
-| Transition Framework | 19 | `android.transition` | Scene-change choreography across a ViewGroup |
-| Shell Transitions | 12L+ | `com.android.wm.shell.transition` | Cross-window, cross-task WM transitions |
+| 视图动画（View Animation，旧版） | 1 | `android.view.animation` | 单个 View 上的矩阵（Matrix）+ 透明度（alpha） |
+| 属性动画（Property Animation） | 11 | `android.animation` | 任意对象上的任意类型属性 |
+| 过渡框架（Transition Framework） | 19 | `android.transition` | 跨 ViewGroup 的场景变更编排 |
+| 外壳过渡（Shell Transitions） | 12L+ | `com.android.wm.shell.transition` | 跨窗口、跨任务的 WM 过渡 |
 
-Additionally, the platform provides specialized subsystems for physics-based
-motion (`DynamicAnimation`, `SpringAnimation`, `FlingAnimation`), native
-RenderThread animations (HWUI), and drawable-level animations
-(`AnimatedVectorDrawable`).
+此外，平台还为基于物理的运动（`DynamicAnimation`、`SpringAnimation`、`FlingAnimation`）、原生 RenderThread 动画（HWUI）以及可绘制对象级别的动画（`AnimatedVectorDrawable`）提供了专门的子系统。
 
-### 14.1.2 End-to-End Animation Data Flow
+### 14.1.2 端到端动画数据流
 
 ```mermaid
 graph TD
@@ -66,11 +53,9 @@ graph TD
     end
 ```
 
-### 14.1.3 Timing Infrastructure
+### 14.1.3 时序基础设施
 
-All animations on the UI thread share a single timing source: the
-**Choreographer**.  Choreographer receives VSYNC signals from the display
-subsystem and dispatches five ordered callback types every frame:
+UI 线程上的所有动画共享一个单一的时序源：**编排器（Choreographer）**。Choreographer 从显示子系统接收 VSYNC（垂直同步）信号，并在每一帧中按顺序分发五种回调类型：
 
 ```
 // frameworks/base/core/java/android/view/Choreographer.java, lines 321-363
@@ -82,16 +67,9 @@ CALLBACK_TRAVERSAL   = 3   // View measure/layout/draw
 CALLBACK_COMMIT      = 4   // Post-draw commit; reports a corrected frame start time
 ```
 
-The `CALLBACK_COMMIT` phase runs after traversal and reports a better
-estimate of the frame's true start time so that the view hierarchy can
-correct for delays caused by heavy layout work.  Note that in Android 17 the
-`AnimationHandler` no longer posts per-animator commit callbacks: the
-start-time commit/jank-compensation hook that earlier releases bolted onto
-each `ValueAnimator` has been removed (see §14.3.12).
+`CALLBACK_COMMIT` 阶段在遍历之后运行，并提供一个更准确的帧真正开始时间的估计值，以便视图层次结构能够纠正由繁重的布局工作引起的延迟。请注意，在 Android 17 中，`AnimationHandler` 不再为每个动画器发布提交回调；早期版本中附加到每个 `ValueAnimator` 上的开始时间提交 / 抖动补偿钩子已被移除（参见 §14.3.12）。
 
-The `AnimationHandler` registers a `FrameCallback` with Choreographer that,
-on each VSYNC, iterates all registered `AnimationFrameCallback` instances --
-which includes every running `ValueAnimator` and `DynamicAnimation`.
+`AnimationHandler` 向 Choreographer 注册一个 `FrameCallback`，在每次 VSYNC 时遍历所有已注册的 `AnimationFrameCallback` 实例——这包括每个正在运行的 `ValueAnimator` 和 `DynamicAnimation`。
 
 ```mermaid
 sequenceDiagram
@@ -112,24 +90,23 @@ sequenceDiagram
     RT->>RT: draw frame
 ```
 
-### 14.1.4 Key Source Directories
+### 14.1.4 关键源码目录
 
-| Directory | Contents | Lines (approx) |
+| 目录 | 内容 | 行数（约） |
 |---|---|---|
-| `frameworks/base/core/java/android/view/animation/` | View Animation classes | ~5,800 |
-| `frameworks/base/core/java/android/animation/` | Property Animation framework | ~13,400 |
-| `frameworks/base/core/java/android/transition/` | Transition Framework | ~9,200 |
-| `frameworks/base/libs/hwui/` (Animator*) | Native HWUI animators | ~830 |
-| `frameworks/base/core/java/android/view/Choreographer.java` | Timing pulse | 1,741 |
-| `frameworks/base/services/core/java/com/android/server/wm/` (anim) | WM animation infrastructure | ~2,400 |
-| `frameworks/base/libs/WindowManager/Shell/src/.../transition/` | Shell transitions | ~8,200 |
-| `frameworks/base/libs/WindowManager/Shell/src/.../back/` | Predictive back | ~3,200 |
-| `frameworks/base/core/java/com/android/internal/dynamicanimation/animation/` | Physics animations | ~1,750 |
+| `frameworks/base/core/java/android/view/animation/` | 视图动画类 | ~5,800 |
+| `frameworks/base/core/java/android/animation/` | 属性动画框架 | ~13,400 |
+| `frameworks/base/core/java/android/transition/` | 过渡框架 | ~9,200 |
+| `frameworks/base/libs/hwui/` (Animator*) | 原生 HWUI 动画器 | ~830 |
+| `frameworks/base/core/java/android/view/Choreographer.java` | 时序脉冲 | 1,741 |
+| `frameworks/base/services/core/java/com/android/server/wm/` (anim) | WM 动画基础设施 | ~2,400 |
+| `frameworks/base/libs/WindowManager/Shell/src/.../transition/` | Shell 过渡 | ~8,200 |
+| `frameworks/base/libs/WindowManager/Shell/src/.../back/` | 预测性返回 | ~3,200 |
+| `frameworks/base/core/java/com/android/internal/dynamicanimation/animation/` | 物理动画 | ~1,750 |
 
-### 14.1.5 Thread Model
+### 14.1.5 线程模型
 
-Understanding which thread runs each animation type is critical for
-performance analysis:
+理解每种动画类型在哪个线程上运行对于性能分析至关重要：
 
 ```mermaid
 graph TD
@@ -164,15 +141,11 @@ graph TD
     end
 ```
 
-The key insight is that **ViewPropertyAnimator** and **AnimatedVectorDrawable**
-(API 25+) run natively on the RenderThread, making them immune to UI thread
-jank.  All other Java-based animations run on the UI thread and are
-susceptible to interruption by garbage collection, heavy layout, or other
-main-thread work.
+关键洞察是 **ViewPropertyAnimator** 和 **AnimatedVectorDrawable**（API 25+）在 RenderThread 上原生运行，使它们免受 UI 线程卡顿（jank）的影响。所有其他基于 Java 的动画都在 UI 线程上运行，容易受到垃圾收集、繁重的布局或其他主线程工作的干扰。
 
-### 14.1.6 Animation Coordination Across Processes
+### 14.1.6 跨进程动画协作
 
-Modern Android animations often span multiple processes:
+现代 Android 动画通常跨越多个进程：
 
 ```mermaid
 sequenceDiagram
@@ -195,22 +168,19 @@ sequenceDiagram
     SS->>App: Activity fully visible
 ```
 
-The animation runs in the Shell process, but it affects surfaces from the
-App process.  This decoupling means app jank does not affect system
-transition animations.
+动画在 Shell 进程中运行，但它会影响来自 App 进程的 Surface。这种解耦意味着应用卡顿不会影响系统过渡动画。
 
-### 14.1.7 Animation Duration and Scale
+### 14.1.7 动画持续时长与缩放比例
 
-All animations in Android are subject to the global animation scale settings.
-There are three independent scale factors:
+Android 中的所有动画都受全局动画缩放设置的影响。有三个独立的缩放因子：
 
-| Setting | Affects | Default |
+| 设置 | 影响范围 | 默认值 |
 |---|---|---|
-| `animator_duration_scale` | Property animations (ValueAnimator, etc.) | 1.0 |
-| `window_animation_scale` | Window open/close animations | 1.0 |
-| `transition_animation_scale` | Activity transitions | 1.0 |
+| `animator_duration_scale` | 属性动画（ValueAnimator 等） | 1.0 |
+| `window_animation_scale` | 窗口打开 / 关闭动画 | 1.0 |
+| `transition_animation_scale` | Activity 过渡 | 1.0 |
 
-These can be modified through Developer Options or programmatically:
+这些设置可以通过开发者选项或以编程方式进行修改：
 
 ```bash
 adb shell settings put global animator_duration_scale 2.0
@@ -218,45 +188,34 @@ adb shell settings put global window_animation_scale 0.5
 adb shell settings put global transition_animation_scale 0
 ```
 
-When any scale is set to 0, the corresponding animations are disabled
-(complete instantly).
+当任何缩放因子设置为 0 时，相应的动画将被禁用（立即完成）。
 
-### 14.1.8 Frame Budget
+### 14.1.8 帧预算
 
-At 60Hz, each frame has a budget of 16.67ms.  At 120Hz, the budget is
-8.33ms.  The animation callback must complete within a fraction of this
-budget to allow time for layout, draw, and GPU work:
+在 60Hz 下，每帧的预算为 16.67ms。在 120Hz 下，预算为 8.33ms。动画回调必须在此预算的一小部分内完成，以便为布局、绘制和 GPU 工作留出时间：
 
-| Phase | Budget (60Hz) | Budget (120Hz) |
+| 阶段 | 60Hz 预算 | 120Hz 预算 |
 |---|---|---|
-| INPUT callbacks | ~1ms | ~0.5ms |
-| ANIMATION callbacks | ~2ms | ~1ms |
-| INSETS_ANIMATION | ~0.5ms | ~0.3ms |
-| TRAVERSAL (layout + draw) | ~10ms | ~5ms |
-| GPU render | ~3ms | ~1.5ms |
-| **Total** | **~16.5ms** | **~8.3ms** |
+| 输入回调（INPUT callbacks） | ~1ms | ~0.5ms |
+| 动画回调（ANIMATION callbacks） | ~2ms | ~1ms |
+| 内嵌动画（INSETS_ANIMATION） | ~0.5ms | ~0.3ms |
+| 遍历（TRAVERSAL，布局 + 绘制） | ~10ms | ~5ms |
+| GPU 渲染 | ~3ms | ~1.5ms |
+| **合计** | **~16.5ms** | **~8.3ms** |
 
-Exceeding the budget causes frame drops (jank).  Choreographer logs a
-warning when more than 30 frames are skipped.
+超出预算会导致掉帧（jank）。当跳过的帧数超过 30 时，Choreographer 会记录一条警告。
+## 14.2 视图动画（View Animation，旧版）
 
----
+### 14.2.1 概述
 
-## 14.2 View Animation (Legacy)
+从 API 1 起就存在的原始动画框架，其工作原理是在绘制阶段对视图应用一个 `Transformation`（包含矩阵和透明度）。至关重要的是，视图动画**并不会改变视图的实际布局属性**——经历平移动画后的视图，其触摸事件仍然在原始位置接收。
 
-### 14.2.1 Overview
+源码目录：
+`frameworks/base/core/java/android/view/animation/`（29 个文件）
 
-The original animation framework, present since API 1, operates by applying a
-`Transformation` (matrix + alpha) to a View during the drawing phase.
-Crucially, View Animations **do not change the actual layout properties** of
-the view -- a translated view still receives touch events at its original
-position.
+### 14.2.2 Animation 基类
 
-Source directory:
-`frameworks/base/core/java/android/view/animation/` (29 files)
-
-### 14.2.2 The Animation Base Class
-
-The abstract class `Animation` (1,363 lines) defines the lifecycle:
+抽象类 `Animation`（共 1,363 行）定义了动画生命周期：
 
 ```
 // frameworks/base/core/java/android/view/animation/Animation.java, lines 40-98
@@ -278,26 +237,24 @@ public abstract class Animation implements Cloneable {
 }
 ```
 
-Key internal state (lines 110-237):
+关键内部状态（第 110–237 行）：
 
-| Field | Type | Purpose |
+| 字段 | 类型 | 用途 |
 |---|---|---|
-| `mEnded` | boolean | Set by `getTransformation()` when animation ends |
-| `mStarted` | boolean | Set on first frame |
-| `mCycleFlip` | boolean | Toggles in REVERSE repeat mode |
-| `mInitialized` | boolean | Must be true before playing |
-| `mFillBefore` | boolean | Apply transform before start (default true) |
-| `mFillAfter` | boolean | Persist transform after end |
-| `mStartTime` | long | Absolute start time in millis |
-| `mDuration` | long | Duration of one cycle |
-| `mRepeatCount` | int | Number of repeats (0 = play once) |
-| `mRepeatMode` | int | RESTART or REVERSE |
-| `mInterpolator` | Interpolator | Easing curve |
-| `mScaleFactor` | float | Scale for pivot points |
+| `mEnded` | boolean | 动画结束时由 `getTransformation()` 置为 true |
+| `mStarted` | boolean | 首帧时置为 true |
+| `mCycleFlip` | boolean | 在 REVERSE 重复模式下翻转 |
+| `mInitialized` | boolean | 播放前必须为 true |
+| `mFillBefore` | boolean | 在开始前应用变换（默认 true） |
+| `mFillAfter` | boolean | 结束后保持变换 |
+| `mStartTime` | long | 绝对开始时间（毫秒） |
+| `mDuration` | long | 一个周期的持续时间 |
+| `mRepeatCount` | int | 重复次数（0 表示只播放一次） |
+| `mRepeatMode` | int | RESTART 或 REVERSE |
+| `mInterpolator` | Interpolator | 缓动曲线 |
+| `mScaleFactor` | float | 轴心点的缩放因子 |
 
-The lifecycle is driven by `getTransformation(long, Transformation)`, which
-computes elapsed time, applies the interpolator, and calls the abstract method
-`applyTransformation(float interpolatedTime, Transformation t)`.
+生命周期由 `getTransformation(long, Transformation)` 驱动，它计算已用时间，应用插值器，并调用抽象方法 `applyTransformation(float interpolatedTime, Transformation t)`。
 
 ```mermaid
 stateDiagram-v2
@@ -313,10 +270,9 @@ stateDiagram-v2
     Cancelled --> [*]
 ```
 
-### 14.2.3 Transformation
+### 14.2.3 变换（Transformation）
 
-The `Transformation` class (lines 32-80) encapsulates what a View Animation
-produces:
+`Transformation` 类（第 32–80 行）封装了视图动画的产物：
 
 ```
 // frameworks/base/core/java/android/view/animation/Transformation.java, lines 32-48
@@ -334,15 +290,13 @@ public class Transformation {
 }
 ```
 
-A `Transformation` holds a `Matrix` (for translate/rotate/scale) and an
-`alpha` value.  The `compose(Transformation)` method concatenates two
-transformations, which is how `AnimationSet` combines child animations.
+一个 `Transformation` 持有一个 `Matrix`（用于平移/旋转/缩放）和一个 `alpha` 值。`compose(Transformation)` 方法将两个变换叠加在一起，这就是 `AnimationSet` 组合子动画的方式。
 
-### 14.2.4 Concrete Animation Subclasses
+### 14.2.4 具体的 Animation 子类
 
 #### AlphaAnimation
 
-The simplest animation -- modifies only the alpha component:
+最简单的动画——仅修改透明度分量：
 
 ```
 // frameworks/base/core/java/android/view/animation/AlphaAnimation.java, lines 67-70
@@ -354,12 +308,11 @@ protected void applyTransformation(float interpolatedTime, Transformation t) {
 }
 ```
 
-Note `willChangeTransformationMatrix()` returns false (line 73) -- no matrix
-modification, just alpha blending.
+注意 `willChangeTransformationMatrix()` 返回 false（第 73 行）——不修改矩阵，只做透明度混合。
 
-#### TranslateAnimation
+#### TranslateAnimation（平移动画）
 
-Moves a view by modifying the matrix translation:
+通过修改矩阵平移来移动视图：
 
 ```
 // frameworks/base/core/java/android/view/animation/TranslateAnimation.java, lines 166-176
@@ -378,15 +331,15 @@ protected void applyTransformation(float interpolatedTime, Transformation t) {
 }
 ```
 
-The `initialize()` method (line 179) resolves value types:
+`initialize()` 方法（第 179 行）解析数值类型：
 
-- `ABSOLUTE` -- pixel values used directly
-- `RELATIVE_TO_SELF` -- multiplied by the view's own dimensions
-- `RELATIVE_TO_PARENT` -- multiplied by the parent's dimensions
+- `ABSOLUTE`——直接使用像素值
+- `RELATIVE_TO_SELF`——乘以视图自身的尺寸
+- `RELATIVE_TO_PARENT`——乘以父容器的尺寸
 
-#### RotateAnimation
+#### RotateAnimation（旋转动画）
 
-Rotates around a configurable pivot point:
+围绕可配置的轴心点旋转：
 
 ```
 // frameworks/base/core/java/android/view/animation/RotateAnimation.java, lines 166-175
@@ -403,10 +356,9 @@ protected void applyTransformation(float interpolatedTime, Transformation t) {
 }
 ```
 
-#### ScaleAnimation
+#### ScaleAnimation（缩放动画）
 
-Scales with pivot support; resolves from/to values which may be fractions
-or dimensions:
+支持轴心点的缩放；解析的起始/结束值可以是分数或尺寸：
 
 ```
 // frameworks/base/core/java/android/view/animation/ScaleAnimation.java, lines 241-258
@@ -430,11 +382,9 @@ protected void applyTransformation(float interpolatedTime, Transformation t) {
 }
 ```
 
-### 14.2.5 AnimationSet
+### 14.2.5 AnimationSet（动画集合）
 
-`AnimationSet` (553 lines) groups multiple animations that play together.
-Its `getTransformation()` iterates children in reverse order and calls
-`compose()` to concatenate their transformations:
+`AnimationSet`（553 行）将多个动画组合在一起同步播放。其 `getTransformation()` 方法按逆序遍历所有子动画，并调用 `compose()` 将它们的变换叠加在一起：
 
 ```
 // frameworks/base/core/java/android/view/animation/AnimationSet.java, lines 390-423
@@ -463,8 +413,7 @@ public boolean getTransformation(long currentTime, Transformation t) {
 }
 ```
 
-Properties like `duration`, `fillBefore`, `fillAfter`, and `repeatMode` can
-be pushed down to child animations via property flags (lines 54-61):
+像 `duration`、`fillBefore`、`fillAfter` 和 `repeatMode` 等属性可以通过属性标志（第 54–61 行）下推到子动画：
 
 ```
 // AnimationSet.java, lines 54-61
@@ -478,26 +427,26 @@ private static final int PROPERTY_MORPH_MATRIX_MASK       = 0x40;
 private static final int PROPERTY_CHANGE_BOUNDS_MASK      = 0x80;
 ```
 
-### 14.2.6 Interpolators
+### 14.2.6 插值器（Interpolators）
 
-The `android.view.animation` package provides 12 built-in interpolators:
+`android.view.animation` 包提供了 12 个内置插值器：
 
-| Interpolator | Formula / Behavior | Typical Use |
+| 插值器 | 公式 / 行为 | 典型用途 |
 |---|---|---|
-| `AccelerateDecelerateInterpolator` | `cos((t+1)*PI)/2 + 0.5` | Default; natural motion |
-| `AccelerateInterpolator` | `t^(2*factor)` | Exit animations |
-| `DecelerateInterpolator` | `1 - (1-t)^(2*factor)` | Enter animations |
-| `LinearInterpolator` | `t` | Constant velocity |
-| `BounceInterpolator` | Piecewise quadratic | Bounce at end |
-| `OvershootInterpolator` | Cubic overshoot | Spring-like |
-| `AnticipateInterpolator` | Pull back then shoot | Cartoon wind-up |
-| `AnticipateOvershootInterpolator` | Both anticipation and overshoot | Combined |
-| `CycleInterpolator` | `sin(2*PI*cycles*t)` | Shake/wiggle |
-| `PathInterpolator` | Custom Bezier / SVG path | Material motion |
-| `BackGestureInterpolator` | Back gesture curves | Predictive back |
-| `BaseInterpolator` | Abstract base | Custom implementations |
+| `AccelerateDecelerateInterpolator` | `cos((t+1)*PI)/2 + 0.5` | 默认；自然运动 |
+| `AccelerateInterpolator` | `t^(2*factor)` | 退出动画 |
+| `DecelerateInterpolator` | `1 - (1-t)^(2*factor)` | 进入动画 |
+| `LinearInterpolator` | `t` | 匀速运动 |
+| `BounceInterpolator` | 分段二次函数 | 结束时弹跳 |
+| `OvershootInterpolator` | 三次方过冲 | 弹簧效果 |
+| `AnticipateInterpolator` | 先回拉再射出 | 卡通蓄力效果 |
+| `AnticipateOvershootInterpolator` | 兼具回拉和过冲 | 组合效果 |
+| `CycleInterpolator` | `sin(2*PI*cycles*t)` | 抖动/摆动 |
+| `PathInterpolator` | 自定义贝塞尔 / SVG 路径 | Material 运动 |
+| `BackGestureInterpolator` | 返回手势曲线 | 预测性返回 |
+| `BaseInterpolator` | 抽象基类 | 自定义实现 |
 
-The `AccelerateDecelerateInterpolator` formula is elegantly concise:
+`AccelerateDecelerateInterpolator` 的公式非常简洁：
 
 ```
 // frameworks/base/core/java/android/view/animation/AccelerateDecelerateInterpolator.java, line 39
@@ -507,12 +456,9 @@ public float getInterpolation(float input) {
 }
 ```
 
-### 14.2.7 PathInterpolator
+### 14.2.7 PathInterpolator（路径插值器）
 
-Introduced in API 21 for Material Design motion, `PathInterpolator` maps
-any `Path` from (0,0) to (1,1) into an interpolation curve.  The path is
-approximated into discrete (x,y) pairs, then binary search finds the y
-value for any input t:
+`PathInterpolator` 于 API 21 引入，用于实现 Material Design 的运动效果，它把任意一条从 (0,0) 到 (1,1) 的 `Path` 映射为插值曲线。该路径被近似为离散的 (x,y) 点对，然后通过二分搜索找出任意输入 t 对应的 y 值：
 
 ```
 // frameworks/base/core/java/android/view/animation/PathInterpolator.java, lines 207-237
@@ -543,16 +489,15 @@ public float getInterpolation(float t) {
 }
 ```
 
-Three construction modes are supported:
+支持三种构造模式：
 
-- **Quadratic Bezier**: `PathInterpolator(controlX, controlY)` -- one control point
-- **Cubic Bezier**: `PathInterpolator(cx1, cy1, cx2, cy2)` -- two control points
-- **SVG Path Data**: via `pathData` XML attribute, parsed through `PathParser`
+- **二次贝塞尔曲线**：`PathInterpolator(controlX, controlY)`——一个控制点
+- **三次贝塞尔曲线**：`PathInterpolator(cx1, cy1, cx2, cy2)`——两个控制点
+- **SVG 路径数据**：通过 XML 属性 `pathData`，经由 `PathParser` 解析
 
-All interpolators implement `NativeInterpolator` to provide a native handle
-for HWUI RenderThread animations.
+所有插值器都实现了 `NativeInterpolator` 接口，以提供原生句柄供 HWUI 的 RenderThread 动画使用。
 
-### 14.2.8 View Animation Class Hierarchy
+### 14.2.8 视图动画类层次结构
 
 ```mermaid
 classDiagram
@@ -611,27 +556,21 @@ classDiagram
     TranslateAnimation <|-- TranslateYAnimation
 ```
 
-### 14.2.9 Limitations of View Animation
+### 14.2.9 视图动画的局限性
 
-1. **No property change**: The animation applies a visual-only transformation.
-   The view's `left`, `top`, `width`, `height` are unchanged, so hit testing
-   uses the original bounds.
+1. **不改变属性**：动画只施加视觉效果上的变换。视图的 `left`、`top`、`width`、`height` 并不会改变，因此命中测试仍使用原始边界。
 
-2. **View-only**: Cannot animate arbitrary objects or non-View properties.
+2. **仅限视图**：无法对任意对象或非视图属性做动画。
 
-3. **Limited types**: Only matrix (translate/rotate/scale) and alpha.  No
-   color animations, no arbitrary typed values.
+3. **类型有限**：只支持矩阵（平移/旋转/缩放）和透明度。不支持颜色动画，也不支持任意类型值的动画。
 
-4. **Composition by matrix multiplication**: AnimationSet concatenates
-   matrices, which limits complex multi-property coordination.
+4. **通过矩阵乘法组合**：`AnimationSet` 通过级联矩阵来组合动画，这限制了复杂的多属性协同。
 
-These limitations motivated the Property Animation framework in API 11.
+这些局限性促使了 API 11 中属性动画（Property Animation）框架的出现。
 
-### 14.2.10 The getTransformation() Core Loop
+### 14.2.10 getTransformation() 核心循环
 
-The heart of View Animation is the `getTransformation()` method that
-computes the transformation for each frame.  This is the complete algorithm
-(lines 1011-1079):
+视图动画的核心是 `getTransformation()` 方法，它负责为每一帧计算变换。以下是完整算法（第 1011–1079 行）：
 
 ```
 // frameworks/base/core/java/android/view/animation/Animation.java, lines 1011-1079
@@ -694,34 +633,25 @@ public boolean getTransformation(long currentTime, Transformation outTransformat
 }
 ```
 
-The algorithm breaks down into these steps:
+该算法可分解为以下步骤：
 
-1. **Start time initialization**: On the first call, `mStartTime` is set to
-   `currentTime`, implementing the `START_ON_FIRST_FRAME` behavior.
+1. **初始化开始时间**：在首次调用时，将 `mStartTime` 设置为 `currentTime`，以此实现 `START_ON_FIRST_FRAME` 行为。
 
-2. **Normalized time computation**: `normalizedTime = (currentTime - startTime - offset) / duration`.
-   This yields a value in [0, 1] representing progress through one cycle.
+2. **计算归一化时间**：`normalizedTime = (currentTime - startTime - offset) / duration`。该值位于 [0, 1] 区间，表示单个周期的进度。
 
-3. **Expiration check**: If `normalizedTime >= 1.0`, the current cycle is
-   complete.
+3. **过期检查**：若 `normalizedTime >= 1.0`，表示当前周期已结束。
 
-4. **Fill clamping**: If `mFillEnabled` is true, the normalized time is
-   clamped to [0, 1] to prevent extrapolation.
+4. **填充钳制**：若 `mFillEnabled` 为 true，则将归一化时间钳制在 [0, 1] 内，避免外推。
 
-5. **Cycle flip**: In REVERSE repeat mode, `mCycleFlip` alternates between
-   true/false each repeat, and when true, the time is inverted: `1.0 - normalizedTime`.
+5. **周期翻转**：在 REVERSE 重复模式下，`mCycleFlip` 会在每次重复时在 true/false 之间切换；当为 true 时，时间会被反向：`1.0 - normalizedTime`。
 
-6. **Transformation application**: `getTransformationAt()` applies the
-   interpolator and calls the subclass `applyTransformation()`.
+6. **应用变换**：`getTransformationAt()` 应用插值器，并调用子类的 `applyTransformation()`。
 
-7. **Repeat handling**: If the animation has expired but the repeat count
-   is not exhausted, `mStartTime` is reset to -1 and `mMore` is set to true
-   to continue on the next frame.
+7. **重复处理**：如果动画已过期但重复次数未耗尽，则将 `mStartTime` 重置为 -1，并将 `mMore` 置为 true，以便在下一帧继续。
 
-### 14.2.11 resolveSize: Value Type Resolution
+### 14.2.11 resolveSize：值类型解析
 
-The `resolveSize()` method (line 1185) converts animation values to pixels
-based on their type:
+`resolveSize()` 方法（第 1185 行）根据动画值的类型将其转换为像素值：
 
 ```
 // Animation.java, lines 1185-1196
@@ -740,23 +670,15 @@ protected float resolveSize(int type, float value, int size, int parentSize) {
 }
 ```
 
-This enables XML declarations like `android:fromXDelta="50%"` (relative to
-self) or `android:fromXDelta="50%p"` (relative to parent).
+这使得如下 XML 声明成为可能：`android:fromXDelta="50%"`（相对于自身）或 `android:fromXDelta="50%p"`（相对于父容器）。
 
-### 14.2.12 View Animation in Window Manager Context
+### 14.2.12 窗口管理器上下文中的视图动画
 
-View Animations are also used internally by the Window Manager for legacy
-window transitions.  `WindowAnimationSpec` wraps a view `Animation` to
-apply it to a `SurfaceControl` instead of a View.  The animation's
-`Transformation` matrix is converted into `SurfaceControl.Transaction`
-operations (setPosition, setMatrix, setAlpha).
+窗口管理器内部也会将视图动画用于旧版窗口过渡。`WindowAnimationSpec` 包装一个视图 `Animation`，将其应用到 `SurfaceControl` 而非 View 上。动画的 `Transformation` 矩阵会被转换为 `SurfaceControl.Transaction` 操作（setPosition、setMatrix、setAlpha）。
 
-### 14.2.13 Interpolator Native Bridge
+### 14.2.13 插值器的原生桥接
 
-All built-in interpolators implement `NativeInterpolator`, which provides
-a `createNativeInterpolator()` method returning a native handle.  This
-handle is used by HWUI to run the same interpolation curve on the
-RenderThread without crossing the JNI boundary per frame:
+所有内置插值器都实现了 `NativeInterpolator`，它提供了返回原生句柄的 `createNativeInterpolator()` 方法。该句柄被 HWUI 用于在 RenderThread 上运行相同的插值曲线，而无需在每帧都跨越 JNI 边界：
 
 ```
 // AccelerateDecelerateInterpolator.java, lines 43-47
@@ -768,58 +690,51 @@ public long createNativeInterpolator() {
 }
 ```
 
-The native implementation in `frameworks/base/libs/hwui/Interpolator.cpp`
-mirrors the Java formulas exactly, ensuring visual consistency between
-UI-thread and RenderThread animations.
+位于 `frameworks/base/libs/hwui/Interpolator.cpp` 中的原生实现会精确复现 Java 的公式，从而确保 UI 线程与 RenderThread 动画在视觉上的一致性。
 
-### 14.2.14 View Animation File Summary
+### 14.2.14 视图动画文件汇总
 
-| File | Lines | Purpose |
+| 文件 | 行数 | 用途 |
 |---|---|---|
-| `Animation.java` | 1,363 | Abstract base class |
-| `AnimationSet.java` | 553 | Group of simultaneous animations |
-| `AnimationUtils.java` | ~400 | Loading helpers, currentAnimationTimeMillis |
-| `Transformation.java` | ~220 | Matrix + alpha container |
-| `AlphaAnimation.java` | 89 | Opacity animation |
-| `TranslateAnimation.java` | 241 | Position animation |
-| `RotateAnimation.java` | 183 | Rotation animation |
-| `ScaleAnimation.java` | 289 | Scale animation |
-| `ClipRectAnimation.java` | ~80 | Clip rect animation |
-| `ExtendAnimation.java` | ~60 | Edge extension animation |
-| `TranslateXAnimation.java` | ~40 | X-only translation (optimized) |
-| `TranslateYAnimation.java` | ~40 | Y-only translation (optimized) |
-| `PathInterpolator.java` | 245 | Bezier/path-based interpolation |
-| `AccelerateDecelerateInterpolator.java` | 48 | Default cosine ease |
-| `AccelerateInterpolator.java` | ~55 | Power-curve acceleration |
-| `DecelerateInterpolator.java` | ~55 | Power-curve deceleration |
-| `LinearInterpolator.java` | ~35 | Identity function |
-| `BounceInterpolator.java` | ~50 | Bounce at end |
-| `OvershootInterpolator.java` | ~60 | Cubic overshoot |
-| `AnticipateInterpolator.java` | ~55 | Wind-up before motion |
-| `AnticipateOvershootInterpolator.java` | ~70 | Combined wind-up and overshoot |
-| `CycleInterpolator.java` | ~45 | Sine cycle |
-| `BackGestureInterpolator.java` | ~60 | Back gesture curves |
-| `BaseInterpolator.java` | ~30 | Abstract base for interpolators |
-| `Interpolator.java` | ~10 | Interface extending TimeInterpolator |
-| `LayoutAnimationController.java` | ~350 | Staggered child animations |
-| `GridLayoutAnimationController.java` | ~200 | Grid-based staggered animations |
+| `Animation.java` | 1,363 | 抽象基类 |
+| `AnimationSet.java` | 553 | 同步动画组 |
+| `AnimationUtils.java` | ~400 | 加载辅助方法，currentAnimationTimeMillis |
+| `Transformation.java` | ~220 | 矩阵 + alpha 容器 |
+| `AlphaAnimation.java` | 89 | 透明度动画 |
+| `TranslateAnimation.java` | 241 | 位置动画 |
+| `RotateAnimation.java` | 183 | 旋转动画 |
+| `ScaleAnimation.java` | 289 | 缩放动画 |
+| `ClipRectAnimation.java` | ~80 | 裁剪区域动画 |
+| `ExtendAnimation.java` | ~60 | 边缘伸展动画 |
+| `TranslateXAnimation.java` | ~40 | 仅 X 轴平移（优化） |
+| `TranslateYAnimation.java` | ~40 | 仅 Y 轴平移（优化） |
+| `PathInterpolator.java` | 245 | 基于贝塞尔/路径的插值 |
+| `AccelerateDecelerateInterpolator.java` | 48 | 默认余弦缓动 |
+| `AccelerateInterpolator.java` | ~55 | 幂曲线加速 |
+| `DecelerateInterpolator.java` | ~55 | 幂曲线减速 |
+| `LinearInterpolator.java` | ~35 | 恒等函数 |
+| `BounceInterpolator.java` | ~50 | 结束时弹跳 |
+| `OvershootInterpolator.java` | ~60 | 三次方过冲 |
+| `AnticipateInterpolator.java` | ~55 | 运动前回拉 |
+| `AnticipateOvershootInterpolator.java` | ~70 | 回拉与过冲组合 |
+| `CycleInterpolator.java` | ~45 | 正弦周期 |
+| `BackGestureInterpolator.java` | ~60 | 返回手势曲线 |
+| `BaseInterpolator.java` | ~30 | 插值器抽象基类 |
+| `Interpolator.java` | ~10 | 继承 TimeInterpolator 的接口 |
+| `LayoutAnimationController.java` | ~350 | 交错子动画 |
+| `GridLayoutAnimationController.java` | ~200 | 基于网格的交错动画 |
 
 ---
+## 14.3 属性动画（Property Animation）
 
-## 14.3 Property Animation
+### 14.3.1 概述
 
-### 14.3.1 Overview
+属性动画框架在 Android 3.0（API 11）中引入，是 Android 动画的现代主力。它能够对**任意 Java 对象**的**实际属性**进行动画——而不仅仅是视图。当你为 `View.setTranslationX` 设置动画时，该属性的值会真正发生改变，因此点击测试、布局和无障碍服务都会反映出动画后的状态。
 
-Introduced in Android 3.0 (API 11), the Property Animation framework is the
-modern workhorse of Android animation.  It animates **actual properties** on
-**any Java object** -- not just views.  When you animate `View.setTranslationX`,
-the property genuinely changes, so hit testing, layout, and accessibility
-all reflect the animated state.
+源码目录：
+`frameworks/base/core/java/android/animation/`（31 个文件，约 13,400 行）
 
-Source directory:
-`frameworks/base/core/java/android/animation/` (31 files, ~13,400 lines)
-
-### 14.3.2 Core Class Hierarchy
+### 14.3.2 核心类层次结构
 
 ```mermaid
 classDiagram
@@ -876,11 +791,11 @@ classDiagram
     ValueAnimator <|-- TimeAnimator
 ```
 
-### 14.3.3 ValueAnimator Deep Dive
+### 14.3.3 ValueAnimator 深入解析
 
-`ValueAnimator.java` (1,776 lines) is the engine of property animation.
+`ValueAnimator.java`（1,776 行）是属性动画的引擎。
 
-**Key fields** (lines 96-279):
+**关键字段**（第 96-279 行）：
 
 ```
 // frameworks/base/core/java/android/animation/ValueAnimator.java
@@ -896,13 +811,9 @@ PropertyValuesHolder[] mValues;                // Animated properties (line 247)
 HashMap<String, PropertyValuesHolder> mValuesMap;  // Name-to-PVH lookup
 ```
 
-Note that the `mStartTimeCommitted` "jank compensation" flag present in older
-releases is gone in Android 17: the per-animator commit callback that adjusted
-the start time was removed (see §14.3.12).
+请注意，旧版本中存在的 `mStartTimeCommitted`“掉帧补偿”标志在 Android 17 中已被移除：用于调整起始时间的每个动画器提交回调已被删除（参见 §14.3.12）。
 
-**Duration Scale**: The system-wide `sDurationScale` multiplies all animation
-durations.  Developer Options > "Animator duration scale" modifies this.
-When set to 0, `areAnimatorsEnabled()` returns false (line 394):
+**时长缩放**：系统级的 `sDurationScale` 会对所有动画时长进行倍增。开发者选项中的“动画程序时长缩放”可修改此值。当该值设为 0 时，`areAnimatorsEnabled()` 会返回 false（第 394 行）：
 
 ```
 // ValueAnimator.java, lines 394-396
@@ -911,21 +822,19 @@ public static boolean areAnimatorsEnabled() {
 }
 ```
 
-**Factory methods** (lines 417-515):
+**工厂方法**（第 417-515 行）：
 
-| Factory | Evaluator | Description |
+| 工厂方法 | 求值器（Evaluator） | 描述 |
 |---|---|---|
-| `ofInt(int...)` | IntEvaluator | Integer range |
-| `ofFloat(float...)` | FloatEvaluator | Float range |
-| `ofArgb(int...)` | ArgbEvaluator | Color interpolation in sRGB |
-| `ofObject(TypeEvaluator, Object...)` | Custom | Arbitrary type |
-| `ofPropertyValuesHolder(PVH...)` | Per-holder | Multi-property |
+| `ofInt(int...)` | IntEvaluator | 整数范围 |
+| `ofFloat(float...)` | FloatEvaluator | 浮点数范围 |
+| `ofArgb(int...)` | ArgbEvaluator | sRGB 色彩空间中的颜色插值 |
+| `ofObject(TypeEvaluator, Object...)` | 自定义 | 任意类型 |
+| `ofPropertyValuesHolder(PVH...)` | 每个持有者独立 | 多属性动画 |
 
-### 14.3.4 The Animation Frame Loop
+### 14.3.4 动画帧循环
 
-When `start()` is called, `ValueAnimator` registers itself with
-`AnimationHandler` as an `AnimationFrameCallback`.  The handler schedules
-a Choreographer frame callback.  On each VSYNC:
+当调用 `start()` 后，`ValueAnimator` 会将自己作为 `AnimationFrameCallback` 注册到 `AnimationHandler` 中。该处理器会调度一个 Choreographer 帧回调。每个 VSYNC 到来时：
 
 ```mermaid
 sequenceDiagram
@@ -955,25 +864,20 @@ sequenceDiagram
     end
 ```
 
-The core timing logic in `animateBasedOnTime()` (simplified):
+`animateBasedOnTime()` 中的核心计时逻辑（简化版）：
 
-1. Compute `currentIterationFraction = (currentTime - startTime) / duration`
-2. Handle repeat: divide by total iterations to get `overallFraction`
-3. For REVERSE mode, flip fraction on odd iterations
-4. Call `animateValue(fraction)` which applies the interpolator
+1. 计算 `currentIterationFraction = (currentTime - startTime) / duration`
+2. 处理重复：除以总迭代次数得到 `overallFraction`
+3. 对于 REVERSE 模式，在奇数迭代时反转分数值
+4. 调用 `animateValue(fraction)`，该方法会应用插值器（Interpolator）
 
 ### 14.3.5 ObjectAnimator
 
-`ObjectAnimator` (1,004 lines) extends `ValueAnimator` to set the animated
-value directly on a target object.  It resolves the target property through
-two mechanisms:
+`ObjectAnimator`（1,004 行）继承自 `ValueAnimator`，它会将动画计算出的值直接设置到目标对象上。它通过两种机制来解析目标属性：
 
-1. **Property name (String)**: Uses reflection to find `setFoo()` / `getFoo()`
-   methods.  For best performance, optimized JNI paths exist for `float` and
-   `int` return types.
+1. **属性名称（字符串）**：使用反射查找 `setFoo()` / `getFoo()` 方法。为了最佳性能，针对 `float` 和 `int` 返回类型提供了优化的 JNI 路径。
 
-2. **Property object**: Uses the `Property<T, V>` abstraction which avoids
-   reflection entirely.
+2. **属性对象**：使用 `Property<T, V>` 抽象，可以完全避免反射。
 
 ```
 // frameworks/base/core/java/android/animation/ObjectAnimator.java, lines 69-80
@@ -987,17 +891,15 @@ public final class ObjectAnimator extends ValueAnimator {
 }
 ```
 
-Common factory methods:
+常用工厂方法：
 
 - `ObjectAnimator.ofFloat(view, "translationX", 0f, 100f)`
-- `ObjectAnimator.ofFloat(view, View.TRANSLATION_X, 0f, 100f)` -- preferred; no reflection
+- `ObjectAnimator.ofFloat(view, View.TRANSLATION_X, 0f, 100f)` —— 推荐用法，无需反射
 - `ObjectAnimator.ofArgb(view, "backgroundColor", Color.RED, Color.BLUE)`
 
 ### 14.3.6 PropertyValuesHolder
 
-`PropertyValuesHolder` (1,729 lines) encapsulates one animated property:
-its name/Property reference, the setter/getter methods, the keyframe set,
-and the type evaluator.
+`PropertyValuesHolder`（1,729 行）封装了一个待动画的属性：它的名称 / Property 引用、setter / getter 方法、关键帧集合和类型求值器。
 
 ```
 // frameworks/base/core/java/android/animation/PropertyValuesHolder.java, lines 38-78
@@ -1013,8 +915,7 @@ public class PropertyValuesHolder implements Cloneable {
 }
 ```
 
-The class maintains static caches of setter/getter methods per class to avoid
-repeated reflection:
+该类为每个类维护了 setter/getter 方法的静态缓存，以避免重复的反射操作：
 
 ```
 // PropertyValuesHolder.java, lines 92-97
@@ -1024,28 +925,25 @@ private static Class[] INTEGER_VARIANTS = {int.class, Integer.class, float.class
     double.class, Float.class, Double.class};
 ```
 
-### 14.3.7 Keyframes and TypeEvaluators
+### 14.3.7 关键帧（Keyframe）与类型求值器（TypeEvaluator）
 
-The `Keyframe` class defines a value at a specific fraction (0.0 to 1.0).
-`KeyframeSet` holds the ordered set and performs interpolation between
-adjacent keyframes.
+`Keyframe` 类定义了一个在特定分数（0.0 到 1.0）处的值。`KeyframeSet` 持有有序的关键帧集合，并在相邻关键帧之间执行插值。
 
-Built-in evaluators:
+内置求值器：
 
-| Evaluator | Operation |
+| 求值器 | 操作 |
 |---|---|
 | `IntEvaluator` | `startValue + (int)(fraction * (endValue - startValue))` |
 | `FloatEvaluator` | `startValue + fraction * (endValue - startValue)` |
-| `ArgbEvaluator` | Per-channel interpolation in sRGB color space |
-| `PointFEvaluator` | Interpolates PointF x,y independently |
-| `RectEvaluator` | Interpolates Rect left/top/right/bottom |
-| `IntArrayEvaluator` | Element-wise int array interpolation |
-| `FloatArrayEvaluator` | Element-wise float array interpolation |
+| `ArgbEvaluator` | sRGB 色彩空间中各通道独立插值 |
+| `PointFEvaluator` | 对 PointF 的 x、y 独立插值 |
+| `RectEvaluator` | 对 Rect 的 left/top/right/bottom 插值 |
+| `IntArrayEvaluator` | 按元素对 int 数组进行插值 |
+| `FloatArrayEvaluator` | 按元素对 float 数组进行插值 |
 
-### 14.3.8 AnimatorSet and the Dependency Graph
+### 14.3.8 AnimatorSet 与依赖图
 
-`AnimatorSet` (2,280 lines) organizes multiple `Animator` instances into
-a dependency graph using a node-based internal structure:
+`AnimatorSet`（2,280 行）使用基于节点的内部结构，将多个 `Animator` 实例组织成一个依赖图：
 
 ```mermaid
 graph LR
@@ -1057,7 +955,7 @@ graph LR
     end
 ```
 
-The Builder API chains dependencies:
+Builder API 用于链接依赖关系：
 
 ```java
 AnimatorSet set = new AnimatorSet();
@@ -1067,17 +965,13 @@ set.play(moveRight).before(colorChange);
 set.play(scaleUp).before(colorChange);
 ```
 
-Internally, AnimatorSet uses an `AnimationEvent` list (line 90) sorted by
-time.  On each frame, it processes events whose time has arrived, starting
-or ending child animators as needed.
+内部实现中，AnimatorSet 使用一个按时间排序的 `AnimationEvent` 列表（第 90 行）。每帧它会处理时间已到达的事件，根据需要启动或结束子动画器。
 
-### 14.3.9 AnimationHandler and Background Pausing
+### 14.3.9 AnimationHandler 与后台暂停
 
-`AnimationHandler` (515 lines) manages the per-thread animation loop.
+`AnimationHandler`（515 行）管理每个线程的动画循环。
 
-Key mechanism -- **background pausing** (lines 271-287):  When all windows in
-a process go to the background, `AnimationHandler` pauses all infinite-duration
-animators to save CPU.  It tracks visibility through `mAnimatorRequestors`:
+关键机制 —— **后台暂停**（第 271-287 行）：当进程中的所有窗口都转入后台时，`AnimationHandler` 会暂停所有无限时长的动画器以节省 CPU。它通过 `mAnimatorRequestors` 跟踪可见性：
 
 ```
 // frameworks/base/core/java/android/animation/AnimationHandler.java, lines 271-287
@@ -1100,10 +994,9 @@ private Choreographer.FrameCallback mPauser = frameTimeNanos -> {
 };
 ```
 
-### 14.3.10 ValueAnimator.start() Complete Flow
+### 14.3.10 ValueAnimator.start() 完整流程
 
-The `start()` method (around lines 1100-1160) orchestrates the full animation
-startup sequence.  Here is the detailed flow:
+`start()` 方法（约第 1100-1160 行）编排了整个动画的启动序列。详细流程如下：
 
 ```mermaid
 flowchart TD
@@ -1123,17 +1016,15 @@ flowchart TD
     M --> N[Return -- first frame will come via Choreographer]
 ```
 
-Key implementation detail -- `addAnimationCallback(0)` (around line 1126) calls
-through to `AnimationHandler.addAnimationFrameCallback()`, which:
+关键实现细节 —— `addAnimationCallback(0)`（约第 1126 行）会调用到 `AnimationHandler.addAnimationFrameCallback()`，该方法会：
 
-1. Adds this ValueAnimator to the `mAnimationCallbacks` list
-2. If this is the first callback, posts `mFrameCallback` to Choreographer
-3. If there is a delay, stores the delay start time in `mDelayedCallbackStartTime`
+1. 将此 ValueAnimator 添加到 `mAnimationCallbacks` 列表中
+2. 如果这是第一个回调，则将 `mFrameCallback` 发送到 Choreographer
+3. 如果存在延迟，将延迟的起始时间存储到 `mDelayedCallbackStartTime`
 
-### 14.3.11 The animateBasedOnTime() Algorithm
+### 14.3.11 animateBasedOnTime() 算法
 
-This method (lines 1373-1398) is called each frame and converts wall-clock
-time to an animation fraction:
+该方法（第 1373-1398 行）每帧被调用，将挂钟时间转换为动画分数：
 
 ```
 // ValueAnimator.java, lines 1373-1398
@@ -1164,50 +1055,36 @@ boolean animateBasedOnTime(long currentTime) {
 }
 ```
 
-Note how `getScaledDuration()` applies the system-wide duration scale:
+注意 `getScaledDuration()` 如何应用系统级的时长缩放：
 ```
 private long getScaledDuration() {
     return (long)(mDuration * resolveDurationScale());
 }
 ```
 
-### 14.3.12 Start-Time Correction and the Removed Commit Hook
+### 14.3.12 起始时间修正与已移除的提交钩子
 
-Through Android 16, `ValueAnimator` registered a per-animator commit callback
-(`commitAnimationFrame`) on Choreographer's `CALLBACK_COMMIT` phase, guarded by
-an `mStartTimeCommitted` flag.  Its job was to nudge `mStartTime` forward when
-the first frame of an animation was delayed by heavy layout work, so that the
-animation did not "jump" ahead to a later position once it finally ran.
+在 Android 16 及更早版本中，`ValueAnimator` 会在 Choreographer 的 `CALLBACK_COMMIT` 阶段注册一个针对每个动画器的提交回调（`commitAnimationFrame`），并由 `mStartTimeCommitted` 标志控制。其作用是在动画的第一帧因繁重的布局工作而延迟时，将 `mStartTime` 向前微调，以避免动画一旦最终运行时突然“跳到”后面的位置。
 
-In Android 17 this hook has been **removed**: `ValueAnimator` no longer has
-`commitAnimationFrame` or `mStartTimeCommitted`, and `AnimationHandler` no
-longer posts commit callbacks for its registered animators (compare the
-`doAnimationFrame()` body in §14.3.17 -- it dispatches frame callbacks and
-nothing else).  The `CALLBACK_COMMIT` phase still exists on Choreographer
-(`frameworks/base/core/java/android/view/Choreographer.java`, line 363) and is
-used by the view hierarchy itself to report a corrected frame start time after
-traversal, but the property-animation framework no longer participates in it.
+在 Android 17 中，这个钩子已被**移除**：`ValueAnimator` 不再有 `commitAnimationFrame` 或 `mStartTimeCommitted`，`AnimationHandler` 也不再为已注册的动画器发送提交回调（比较 §14.3.17 中 `doAnimationFrame()` 的函数体 —— 它仅分派帧回调，没有其他操作）。`CALLBACK_COMMIT` 阶段仍然存在于 Choreographer（`frameworks/base/core/java/android/view/Choreographer.java`，第 363 行），并被视图层次结构自身用于在遍历后报告修正后的帧开始时间，但属性动画框架不再参与其中。
 
-`ValueAnimator` still tracks `mLastFrameTime` (line 161) for first-frame
-detection and start-delay handling; what is gone is the explicit start-time
-fudge that the old commit callback performed.
+`ValueAnimator` 仍然跟踪 `mLastFrameTime`（第 161 行）以进行首帧检测和处理开始延迟；被移除的是旧提交回调所执行的显式起始时间微调。
 
-### 14.3.13 Duration Scale and Accessibility
+### 14.3.13 时长缩放与无障碍
 
-The system-wide `sDurationScale` is modified by three settings:
+系统级的 `sDurationScale` 受三种设置影响：
 
-1. **Developer Options > Animator duration scale**: 0.5x, 1x, 2x, 5x, 10x
-2. **Battery Saver mode**: May set scale to 0 to disable all animations
-3. **Programmatic**: `ValueAnimator.setDurationScale()` (hidden API)
+1. **开发者选项 > 动画程序时长缩放**：0.5x、1x、2x、5x、10x
+2. **省电模式**：可能将缩放设为 0 以禁用所有动画
+3. **代码方式**：`ValueAnimator.setDurationScale()`（隐藏 API）
 
-When `sDurationScale` is 0, `areAnimatorsEnabled()` returns false, and
-animations complete instantly.  This is critical for:
+当 `sDurationScale` 为 0 时，`areAnimatorsEnabled()` 返回 false，动画会立即完成。这对于以下情况至关重要：
 
-- Accessibility testing (verifying UI works without animations)
-- Performance testing (removing animation overhead)
-- Battery conservation
+- 无障碍测试（验证界面在无动画时是否正常工作）
+- 性能测试（消除动画开销）
+- 电池续航
 
-Applications can listen for scale changes:
+应用可以监听缩放变化：
 
 ```java
 ValueAnimator.registerDurationScaleChangeListener(scale -> {
@@ -1218,10 +1095,9 @@ ValueAnimator.registerDurationScaleChangeListener(scale -> {
 });
 ```
 
-### 14.3.14 ObjectAnimator AutoCancel
+### 14.3.14 ObjectAnimator 自动取消
 
-When `mAutoCancel` is true, starting an ObjectAnimator automatically cancels
-any running ObjectAnimator targeting the same object and property:
+当 `mAutoCancel` 为 true 时，启动一个 ObjectAnimator 会自动取消任何正在运行的、针对相同对象和属性的 ObjectAnimator：
 
 ```java
 ObjectAnimator anim = ObjectAnimator.ofFloat(view, "alpha", 1f);
@@ -1231,14 +1107,11 @@ anim.start();
 // will cancel the first one automatically
 ```
 
-This is the mechanism behind `ViewPropertyAnimator`'s smooth cancellation --
-each new `view.animate().alpha()` call cancels the previous alpha animation.
+这是 `ViewPropertyAnimator` 实现平滑取消的机制 —— 每次调用 `view.animate().alpha()` 都会取消之前的透明度动画。
 
 ### 14.3.15 StateListAnimator
 
-`StateListAnimator` maps view states (pressed, focused, selected, etc.) to
-`Animator` objects, enabling state-driven animations.  It is commonly used
-for Material Design elevation changes:
+`StateListAnimator` 将视图状态（pressed、focused、selected 等）映射到 `Animator` 对象，从而实现状态驱动的动画。它常用于 Material Design 的阴影高度变化：
 
 ```xml
 <selector>
@@ -1253,39 +1126,37 @@ for Material Design elevation changes:
 </selector>
 ```
 
-### 14.3.16 Property Animation File Summary
+### 14.3.16 属性动画文件概要
 
-| File | Lines | Purpose |
+| 文件 | 行数 | 用途 |
 |---|---|---|
-| `Animator.java` | ~850 | Abstract base for all animators |
-| `ValueAnimator.java` | 1,776 | Core timing engine |
-| `ObjectAnimator.java` | 1,004 | Property-targeting animator |
-| `AnimatorSet.java` | 2,272 | Multi-animator orchestration |
-| `PropertyValuesHolder.java` | 1,729 | Per-property value management |
-| `AnimationHandler.java` | 515 | Frame callback manager |
-| `Keyframe.java` | ~300 | Single time/value pair |
-| `KeyframeSet.java` | ~300 | Ordered keyframe collection |
-| `FloatKeyframeSet.java` | ~150 | Optimized float keyframes |
-| `IntKeyframeSet.java` | ~150 | Optimized int keyframes |
-| `PathKeyframes.java` | ~200 | Path-based keyframes |
-| `ArgbEvaluator.java` | ~90 | Color interpolation |
-| `FloatEvaluator.java` | ~40 | Float interpolation |
-| `IntEvaluator.java` | ~40 | Integer interpolation |
-| `PointFEvaluator.java` | ~60 | PointF interpolation |
-| `RectEvaluator.java` | ~70 | Rect interpolation |
-| `LayoutTransition.java` | ~1,000 | ViewGroup layout change animation |
-| `AnimatorInflater.java` | ~700 | XML resource loading |
-| `TimeAnimator.java` | ~100 | Raw frame timing |
-| `RevealAnimator.java` | ~60 | Circular reveal support |
-| `StateListAnimator.java` | ~250 | State-driven animations |
-| `TypeConverter.java` | ~60 | Type conversion support |
-| `BidirectionalTypeConverter.java` | ~40 | Two-way conversion |
+| `Animator.java` | ~850 | 所有动画器的抽象基类 |
+| `ValueAnimator.java` | 1,776 | 核心时序引擎 |
+| `ObjectAnimator.java` | 1,004 | 属性目标动画器 |
+| `AnimatorSet.java` | 2,272 | 多动画器编排 |
+| `PropertyValuesHolder.java` | 1,729 | 单属性数值管理 |
+| `AnimationHandler.java` | 515 | 帧回调管理器 |
+| `Keyframe.java` | ~300 | 单个时间/数值对 |
+| `KeyframeSet.java` | ~300 | 有序关键帧集合 |
+| `FloatKeyframeSet.java` | ~150 | 优化的浮点关键帧 |
+| `IntKeyframeSet.java` | ~150 | 优化的整数关键帧 |
+| `PathKeyframes.java` | ~200 | 基于路径的关键帧 |
+| `ArgbEvaluator.java` | ~90 | 颜色插值 |
+| `FloatEvaluator.java` | ~40 | 浮点插值 |
+| `IntEvaluator.java` | ~40 | 整数插值 |
+| `PointFEvaluator.java` | ~60 | PointF 插值 |
+| `RectEvaluator.java` | ~70 | Rect 插值 |
+| `LayoutTransition.java` | ~1,000 | ViewGroup 布局变化动画 |
+| `AnimatorInflater.java` | ~700 | XML 资源加载 |
+| `TimeAnimator.java` | ~100 | 原始帧时序 |
+| `RevealAnimator.java` | ~60 | 圆形揭示支持 |
+| `StateListAnimator.java` | ~250 | 状态驱动动画 |
+| `TypeConverter.java` | ~60 | 类型转换支持 |
+| `BidirectionalTypeConverter.java` | ~40 | 双向转换 |
 
-### 14.3.17 AnimationHandler.doAnimationFrame() Deep Dive
+### 14.3.17 AnimationHandler.doAnimationFrame() 深入解析
 
-The per-frame animation dispatch (lines 376-389) is the core of the
-animation loop.  In Android 17 it has been simplified -- it dispatches each
-due frame callback and nothing else:
+每帧的动画分派（第 376-389 行）是动画循环的核心。在 Android 17 中，它已被简化 —— 仅分派每个到期的帧回调，没有其他操作：
 
 ```
 // AnimationHandler.java, lines 376-389
@@ -1306,24 +1177,15 @@ private void doAnimationFrame(long frameTime) {
 }
 ```
 
-Key details:
+关键细节：
 
-1. **Null checking**: Callbacks may be nulled out by `removeCallback()` while
-   iterating.  The list is cleaned up at the end.
-2. **Delay checking**: `isCallbackDue()` checks if the start delay has elapsed
-   by comparing against `mDelayedCallbackStartTime`.
-3. **No more commit callback**: Earlier releases posted a commit callback per
-   animator here (for the start-time jank compensation of §14.3.12).  That
-   path is gone in Android 17 -- the loop ends after invoking `doAnimationFrame`
-   on each due callback.
+1. **空值检查**：在遍历期间，回调可能被 `removeCallback()` 置为空。循环结束后会清理列表。
+2. **延迟检查**：`isCallbackDue()` 通过比较 `mDelayedCallbackStartTime` 来检查启动延迟是否已结束。
+3. **不再有提交回调**：更早的版本会在此处为每个动画器发送一个提交回调（用于 §14.3.12 的起始时间掉帧补偿）。该路径在 Android 17 中已被移除 —— 循环在调用每个到期回调的 `doAnimationFrame` 后结束。
 
 ### 14.3.18 AnimationFrameCallbackProvider
 
-The `AnimationHandler` uses a pluggable callback provider for its timing
-source.  In Android 17 the `AnimationFrameCallbackProvider` interface was
-trimmed to three methods (the `postCommitCallback` and `getFrameTime` members
-were dropped along with the commit hook of §14.3.12).  The default
-implementation wraps Choreographer:
+`AnimationHandler` 使用一个可插拔的回调提供器作为其时序源。在 Android 17 中，`AnimationFrameCallbackProvider` 接口已缩减为三个方法（`postCommitCallback` 和 `getFrameTime` 成员随着 §14.3.12 的提交钩子被一并移除）。默认实现包装了 Choreographer：
 
 ```java
 // frameworks/base/core/java/android/animation/AnimationHandler.java, lines 468-510
@@ -1355,15 +1217,11 @@ public interface AnimationFrameCallbackProvider {
 }
 ```
 
-For testing, a custom provider can replace Choreographer with a manual
-clock, enabling deterministic animation testing.
+为了便于测试，可以使用自定义提供器替换 Choreographer，用受控的时钟实现确定性的动画测试。
 
-### 14.3.19 Auto-Cancel in AnimationHandler
+### 14.3.19 AnimationHandler 中的自动取消
 
-When a new `ObjectAnimator` starts with `setAutoCancel(true)`,
-`AnimationHandler.autoCancelBasedOn()` (line 431) scans all running
-callbacks and cancels any `ObjectAnimator` that targets the same property
-on the same object:
+当一个新的 `ObjectAnimator` 以 `setAutoCancel(true)` 启动时，`AnimationHandler.autoCancelBasedOn()`（第 431 行）会扫描所有运行中的回调，并取消任何针对同一对象上相同属性的 `ObjectAnimator`：
 
 ```
 // AnimationHandler.java, lines 431-441
@@ -1381,14 +1239,11 @@ void autoCancelBasedOn(ObjectAnimator objectAnimator) {
 }
 ```
 
-This prevents the common bug of multiple conflicting animators competing
-to set the same property.
+这可以避免多个冲突的动画器竞争设置同一个属性的常见 bug。
 
-### 14.3.20 AnimatorSet Node and Event System
+### 14.3.20 AnimatorSet 的节点与事件系统
 
-AnimatorSet uses an internal `Node` class to represent each child animator
-in the dependency graph.  The `Builder` API constructs relationships between
-nodes:
+AnimatorSet 使用内部的 `Node` 类来表示依赖图中的每个子动画器。`Builder` API 用于构建节点间的关系：
 
 ```java
 // AnimatorSet internal structure
@@ -1409,9 +1264,7 @@ class AnimationEvent {
 }
 ```
 
-The `mEvents` list contains all start and end events sorted by time.
-During animation, AnimatorSet walks this list and triggers events as their
-times arrive.
+`mEvents` 列表包含所有按时间排序的开始和结束事件。在动画过程中，AnimatorSet 遍历该列表，并在事件的时间到达时触发它们。
 
 ```mermaid
 graph TD
@@ -1436,37 +1289,29 @@ graph TD
 
 ### 14.3.21 LayoutTransition
 
-`LayoutTransition` (part of `android.animation`) provides automatic
-animations when views are added to or removed from a ViewGroup.  It defines
-five animation types:
+`LayoutTransition`（属于 `android.animation` 包）在视图被添加到 ViewGroup 或从中移除时，提供自动动画。它定义了五种动画类型：
 
-| Constant | When | Default Animation |
+| 常量 | 何时触发 | 默认动画 |
 |---|---|---|
-| `APPEARING` | View becomes visible | Fade in (alpha 0 to 1) |
-| `DISAPPEARING` | View becomes invisible | Fade out (alpha 1 to 0) |
-| `CHANGE_APPEARING` | Others move to make room | Bounds change |
-| `CHANGE_DISAPPEARING` | Others fill gap | Bounds change |
-| `CHANGING` | Layout change without add/remove | Bounds change |
+| `APPEARING` | 视图变为可见 | 淡入（透明度 0 到 1） |
+| `DISAPPEARING` | 视图变为不可见 | 淡出（透明度 1 到 0） |
+| `CHANGE_APPEARING` | 其他视图为腾出空间而移动 | 边界变化 |
+| `CHANGE_DISAPPEARING` | 其他视图填补空缺 | 边界变化 |
+| `CHANGING` | 无增删的布局变化 | 边界变化 |
 
-By default, `DISAPPEARING` and `CHANGE_APPEARING` begin immediately;
-`APPEARING` and `CHANGE_DISAPPEARING` begin after the default duration,
-creating a natural sequencing effect.
+默认情况下，`DISAPPEARING` 和 `CHANGE_APPEARING` 立即开始；`APPEARING` 和 `CHANGE_DISAPPEARING` 则在默认时长后开始，从而形成自然的时序效果。
 
 ---
+## 14.4 过渡框架（Transition Framework）
 
-## 14.4 Transition Framework
+### 14.4.1 总览
 
-### 14.4.1 Overview
+过渡框架（API 19+）可自动检测视图层级两种状态（“场景”）之间的属性变化，并创建适当的动画。开发者无需手动计算起始值和结束值，只需描述**要过渡什么**，框架便会自动确定**如何过渡**。
 
-The Transition Framework (API 19+) automates the detection of property changes
-between two states of a view hierarchy ("scenes") and creates appropriate
-animations.  Rather than manually calculating from/to values, developers
-describe **what** to transition and the framework figures out **how**.
+源码目录：
+`frameworks/base/core/java/android/transition/` （33个文件，约9,200行）
 
-Source directory:
-`frameworks/base/core/java/android/transition/` (33 files, ~9,200 lines)
-
-### 14.4.2 Core Concepts
+### 14.4.2 核心概念
 
 ```mermaid
 graph TD
@@ -1480,16 +1325,15 @@ graph TD
     H --> I[Scene B - End State]
 ```
 
-### 14.4.3 Transition Base Class
+### 14.4.3 过渡基类（Transition Base Class）
 
-`Transition.java` (2,451 lines) is the abstract base.  Each subclass must
-implement three methods:
+`Transition.java`（2,451行）是抽象基类。每个子类必须实现三个方法：
 
-1. `captureStartValues(TransitionValues)` -- Record property values before the scene change
-2. `captureEndValues(TransitionValues)` -- Record property values after the scene change
-3. `createAnimator(ViewGroup, TransitionValues, TransitionValues)` -- Return an `Animator` for the detected change
+1. `captureStartValues(TransitionValues)` -- 在场景变化前记录属性值
+2. `captureEndValues(TransitionValues)` -- 在场景变化后记录属性值
+3. `createAnimator(ViewGroup, TransitionValues, TransitionValues)` -- 返回一个 `Animator`（动画器）用于检测到的变化
 
-`TransitionValues` is a simple holder:
+`TransitionValues` 是一个简单的容器：
 
 ```java
 public class TransitionValues {
@@ -1498,7 +1342,7 @@ public class TransitionValues {
 }
 ```
 
-### 14.4.4 Built-in Transitions
+### 14.4.4 内置过渡
 
 ```mermaid
 classDiagram
@@ -1558,10 +1402,9 @@ classDiagram
     TransitionSet <|-- AutoTransition
 ```
 
-### 14.4.5 ChangeBounds
+### 14.4.5 ChangeBounds（边界变化过渡）
 
-`ChangeBounds` (the most complex built-in transition) captures five
-properties:
+`ChangeBounds`（最复杂的内置过渡）捕获五个属性：
 
 ```
 // frameworks/base/core/java/android/transition/ChangeBounds.java, lines 58-69
@@ -1573,13 +1416,11 @@ private static final String PROPNAME_WINDOW_X = "android:changeBounds:windowX";
 private static final String PROPNAME_WINDOW_Y = "android:changeBounds:windowY";
 ```
 
-It creates an `AnimatorSet` that animates view bounds using `ObjectAnimator`
-on custom `Property` objects (`TOP_LEFT_PROPERTY`, `BOTTOM_RIGHT_PROPERTY`)
-which internally call `View.setLeft()`, `View.setTop()`, etc.
+它创建一个 `AnimatorSet`，使用自定义 `Property` 对象（`TOP_LEFT_PROPERTY`、`BOTTOM_RIGHT_PROPERTY`）上的 `ObjectAnimator` 对视图边界进行动画处理，这些属性对象内部调用 `View.setLeft()`、`View.setTop()` 等。
 
-### 14.4.6 Fade
+### 14.4.6 Fade（淡入淡出过渡）
 
-`Fade` extends `Visibility` to animate alpha changes:
+`Fade` 继承自 `Visibility`，用于动画透明度变化：
 
 ```
 // frameworks/base/core/java/android/transition/Fade.java, lines 61-99
@@ -1592,15 +1433,11 @@ public class Fade extends Visibility {
 }
 ```
 
-The `Visibility` base class handles the complex logic of detecting whether
-a view appeared (became `VISIBLE` or was added) or disappeared (became
-`GONE`/`INVISIBLE` or was removed).  For disappearing views, it uses
-`ViewGroupOverlay` to keep the view visible during the fade-out.
+`Visibility` 基类处理了检测视图是出现（变为 `VISIBLE` 或被添加）还是消失（变为 `GONE`/`INVISIBLE` 或被移除）的复杂逻辑。对于消失的视图，它使用 `ViewGroupOverlay` 在淡出期间保持视图可见。
 
-### 14.4.7 TransitionManager
+### 14.4.7 TransitionManager（过渡管理器）
 
-`TransitionManager` (470 lines) is the entry point for running transitions.
-The most common API:
+`TransitionManager`（470行）是运行过渡的入口点。最常用的 API：
 
 ```java
 // In-place transition on current hierarchy
@@ -1609,24 +1446,20 @@ TransitionManager.beginDelayedTransition(viewGroup, new AutoTransition());
 // Framework captures end values on next layout pass and runs animations
 ```
 
-The default transition is `AutoTransition`, which is a `TransitionSet`
-containing `Fade(OUT)`, `ChangeBounds`, and `Fade(IN)` in sequence.
+默认过渡是 `AutoTransition`，它是一个 `TransitionSet`，按顺序包含 `Fade(OUT)`、`ChangeBounds` 和 `Fade(IN)`。
 
-### 14.4.8 Scene
+### 14.4.8 Scene（场景）
 
-`Scene` represents a snapshot of a view hierarchy.  It can be created from
-a layout resource or captured from the current state:
+`Scene` 表示视图层级的一个快照。它可以从布局资源创建，也可以从当前状态捕获：
 
 ```java
 Scene scene = Scene.getSceneForLayout(sceneRoot, R.layout.scene_b, context);
 TransitionManager.go(scene, new ChangeBounds());
 ```
 
-### 14.4.9 Transition Matching Algorithm
+### 14.4.9 过渡匹配算法
 
-A critical aspect of the Transition Framework is how it matches views between
-the start and end states.  The `Transition` class defines four match
-strategies, applied in a configurable order:
+过渡框架的一个关键方面是它如何在起始状态和结束状态之间匹配视图。`Transition` 类定义了四种匹配策略，按可配置的顺序应用：
 
 ```
 // frameworks/base/core/java/android/transition/Transition.java, lines 131-167
@@ -1644,10 +1477,7 @@ private static final int[] DEFAULT_MATCH_ORDER = {
 };
 ```
 
-The default order is: transition name first, then instance, then ID, then
-item ID.  This order matters because once a view in the start state is
-matched with a view in the end state, both are removed from the pool of
-unmatched views.
+默认顺序是：先按过渡名称，然后按实例，再按 ID，最后按项目 ID。这个顺序很重要，因为一旦起始状态中的某个视图与结束状态中的某个视图匹配，两者都会从未匹配视图池中移除。
 
 ```mermaid
 flowchart TD
@@ -1660,9 +1490,9 @@ flowchart TD
     G --> H[Create animators for each matched pair]
 ```
 
-### 14.4.10 Transition Internal State
+### 14.4.10 Transition 内部状态
 
-The `Transition` base class maintains extensive internal state (lines 179-252):
+`Transition` 基类维护着大量的内部状态（第179-252行）：
 
 ```
 // Transition.java, lines 179-252 (key fields)
@@ -1686,14 +1516,11 @@ EpicenterCallback mEpicenterCallback;
 PathMotion mPathMotion = STRAIGHT_PATH_MOTION;
 ```
 
-Note that duration, startDelay, and interpolator all default to -1/null,
-which means "use the animator's own values."  Only if explicitly set on the
-Transition will they override the child animators.
+请注意，duration、startDelay 和 interpolator 都默认为 -1/null，这意味着使用动画器自身的值。只有在 `Transition` 上显式设置时，它们才会覆盖子动画器。
 
-### 14.4.11 The TransitionValues Container
+### 14.4.11 TransitionValues 容器
 
-For each view, `captureStartValues()` and `captureEndValues()` populate a
-`TransitionValues` map.  The convention is to use fully-qualified keys:
+对于每个视图，`captureStartValues()` 和 `captureEndValues()` 填充一个 `TransitionValues` 映射。惯例是使用完全限定键：
 
 ```java
 // In ChangeBounds:
@@ -1704,12 +1531,11 @@ private static final String PROPNAME_WINDOW_X = "android:changeBounds:windowX";
 private static final String PROPNAME_WINDOW_Y = "android:changeBounds:windowY";
 ```
 
-This namespacing prevents collisions when multiple transitions capture
-values for the same view.
+这种命名空间方式可以防止多个过渡为同一视图捕获值时发生冲突。
 
-### 14.4.12 TransitionSet Ordering
+### 14.4.12 TransitionSet 顺序
 
-`TransitionSet` can run child transitions together or sequentially:
+`TransitionSet` 可以同时或按顺序运行子过渡：
 
 ```java
 // Together (default) - all children run simultaneously
@@ -1727,7 +1553,8 @@ seq.addTransition(new ChangeBounds());    // Then: move
 seq.addTransition(new Fade(Fade.IN));     // Finally: fade in
 ```
 
-`AutoTransition` is a pre-built sequential TransitionSet:
+`AutoTransition` 是一个预构建的顺序 `TransitionSet`：
+
 ```java
 // AutoTransition = Fade(OUT) -> ChangeBounds -> Fade(IN) (sequential)
 public class AutoTransition extends TransitionSet {
@@ -1740,9 +1567,9 @@ public class AutoTransition extends TransitionSet {
 }
 ```
 
-### 14.4.13 Target Filtering
+### 14.4.13 目标过滤
 
-Transitions can be targeted to specific views:
+过渡可以针对特定视图：
 
 ```java
 transition.addTarget(R.id.my_view);           // By ID
@@ -1755,14 +1582,11 @@ transition.excludeTarget(Button.class, true);  // Exclude by class
 transition.excludeChildren(R.id.list, true);   // Exclude subtree
 ```
 
-When no targets are specified, the transition operates on all views in
-the scene root.
+当未指定目标时，过渡将对场景根视图中的所有视图进行操作。
 
-### 14.4.14 Explode and Slide
+### 14.4.14 Explode（爆炸效果）和 Slide（滑动效果）
 
-`Explode` extends `Visibility` and moves views outward from (or inward to)
-an epicenter point.  It uses `CircularPropagation` to stagger the animations
-so views further from the center start later:
+`Explode` 继承自 `Visibility`，将视图从震中点向外（或向内）移动。它使用 `CircularPropagation` 来错开动画，使得距离中心较远的视图开始得更晚：
 
 ```mermaid
 graph TD
@@ -1774,23 +1598,21 @@ graph TD
     end
 ```
 
-`Slide` moves views from/to a specified edge (top, bottom, left, right)
-and uses `SidePropagation` to create a wave effect.
+`Slide` 将视图从/向指定边缘（顶部、底部、左边、右边）移动，并使用 `SidePropagation` 创建波浪效果。
 
-### 14.4.15 Propagation and Motion Paths
+### 14.4.15 传播和运动路径
 
-**TransitionPropagation** controls the order in which targets animate during
-a transition.  Built-in propagations:
+**TransitionPropagation** 控制在过渡期间目标动画的顺序。内置传播器：
 
-- `CircularPropagation` -- Radiates from a center point (used by `Explode`)
-- `SidePropagation` -- Propagates from an edge (used by `Slide`)
+- `CircularPropagation` -- 从中心点辐射（`Explode` 使用）
+- `SidePropagation` -- 从边缘传播（`Slide` 使用）
 
-**PathMotion** controls the path that animated properties follow:
+**PathMotion** 控制动画属性所遵循的路径：
 
-- `ArcMotion` -- Curved arc between start and end positions
-- `PatternPathMotion` -- Custom path pattern
+- `ArcMotion` -- 起始位置和结束位置之间的弯曲弧线
+- `PatternPathMotion` -- 自定义路径模式
 
-### 14.4.16 Transition Framework Architecture
+### 14.4.16 过渡框架架构
 
 ```mermaid
 sequenceDiagram
@@ -1814,26 +1636,22 @@ sequenceDiagram
 ```
 
 ---
+## 14.5 Activity 过渡（Activity Transitions）
 
-## 14.5 Activity Transitions
+### 14.5.1 概述
 
-### 14.5.1 Overview
+Activity 过渡（API 21+）将过渡框架（Transition Framework）扩展到 Activity 边界，支持 Activity 或 Fragment 之间的共享元素动画。系统负责协调调用方和被调用方 Activity 之间共享元素状态的捕获和传递。
 
-Activity transitions (API 21+) extend the Transition Framework across
-activity boundaries, enabling shared element animations between activities
-or fragments.  The system coordinates the capture and transfer of shared
-element state between the calling and called activities.
+关键源文件：
 
-Key source files:
-
-- `frameworks/base/core/java/android/app/ActivityOptions.java` (~2,982 lines)
-- `frameworks/base/core/java/android/app/ActivityTransitionCoordinator.java` (~1,122 lines)
+- `frameworks/base/core/java/android/app/ActivityOptions.java`（约 2,982 行）
+- `frameworks/base/core/java/android/app/ActivityTransitionCoordinator.java`（约 1,122 行）
 - `frameworks/base/core/java/android/app/EnterTransitionCoordinator.java`
 - `frameworks/base/core/java/android/app/ExitTransitionCoordinator.java`
 
-### 14.5.2 Transition Types
+### 14.5.2 过渡类型
 
-An activity transition comprises up to four independent animations:
+Activity 过渡最多包含四个独立的动画：
 
 ```mermaid
 graph LR
@@ -1847,23 +1665,23 @@ graph LR
     B -.->|shared state transfer| D
 ```
 
-| Animation | Default | Purpose |
+| 动画 | 默认值 | 用途 |
 |---|---|---|
-| Exit Transition | null (no animation) | Non-shared views in calling activity |
-| Enter Transition | null | Non-shared views in called activity |
-| Shared Element Exit | `ChangeTransform` + `ChangeBounds` | Shared elements leaving |
-| Shared Element Enter | `ChangeTransform` + `ChangeBounds` | Shared elements arriving |
-| Return Transition | Reverse of Enter | Going back |
-| Reenter Transition | Reverse of Exit | Returning to calling |
+| 退出过渡（Exit Transition） | null（无动画） | 调用方 Activity 中的非共享视图 |
+| 进入过渡（Enter Transition） | null | 被调用方 Activity 中的非共享视图 |
+| 共享元素退出（Shared Element Exit） | `ChangeTransform` + `ChangeBounds` | 离开的共享元素 |
+| 共享元素进入（Shared Element Enter） | `ChangeTransform` + `ChangeBounds` | 到达的共享元素 |
+| 返回过渡（Return Transition） | 进入过渡的反向 | 后退时 |
+| 重新进入过渡（Reenter Transition） | 退出过渡的反向 | 返回调用方时 |
 
-### 14.5.3 Shared Element Coordination
+### 14.5.3 共享元素协调机制
 
-The system transfers shared element state through a `Bundle` containing:
+系统通过一个 `Bundle` 传递共享元素状态，其中包含：
 
-1. View name (the `transitionName`)
-2. Screen position and size
-3. Bitmap snapshot (for cross-process transfers)
-4. View-specific extras (e.g., `ImageView` scale type and matrix)
+1. 视图名称（`transitionName`）
+2. 屏幕位置和尺寸
+3. 位图快照（用于跨进程传递）
+4. 视图特定的附加数据（例如 `ImageView` 的缩放类型和矩阵）
 
 ```mermaid
 sequenceDiagram
@@ -1883,11 +1701,9 @@ sequenceDiagram
     Note over CalledAct: Shared elements animate from<br/>calling position to final position
 ```
 
-### 14.5.4 Shared Element Return Animation Detail
+### 14.5.4 共享元素返回动画详解
 
-When the user presses back, the shared element return animation reverses
-the enter animation.  The system handles this automatically, but developers
-can customize it:
+当用户按下返回键时，共享元素返回动画会反向播放进入动画。系统自动处理此过程，但开发者可以自行定制：
 
 ```java
 // Override default return shared element transition
@@ -1899,15 +1715,11 @@ getWindow().setSharedElementReturnTransition(
 );
 ```
 
-The return animation captures the current state of shared elements in the
-called activity and animates them back to their position in the calling
-activity.  This requires the calling activity to still be alive (not
-destroyed), which is usually the case for standard back navigation.
+返回动画会捕获被调用方 Activity 中共享元素的当前状态，并将其动画化至调用方 Activity 中的位置。这要求调用方 Activity 仍存活（未被销毁），在标准返回导航中通常就是这种情况。
 
-### 14.5.5 Transition Fragment Integration
+### 14.5.5 过渡与 Fragment 集成
 
-Fragments use the same shared element mechanism but with additional
-complexity for fragment-to-fragment transitions:
+Fragment 使用相同的共享元素机制，但在 Fragment 间的过渡上需要处理额外的复杂性：
 
 ```java
 Fragment fragmentB = new DetailFragment();
@@ -1921,37 +1733,32 @@ getSupportFragmentManager()
     .commit();
 ```
 
-The FragmentManager coordinates with the Transition Framework to capture
-shared element state before and after the fragment swap.
+FragmentManager 与过渡框架协作，在 Fragment 切换前后捕获共享元素状态。
 
-### 14.5.6 ActivityOptions Animation Types
+### 14.5.6 ActivityOptions 动画类型
 
-`ActivityOptions` defines numerous animation styles through constants
-(`frameworks/base/core/java/android/app/ActivityOptions.java`, lines 506-530).
-The internal values are sparse -- several intermediate slots are now unused --
-so do not assume they are contiguous:
+`ActivityOptions` 通过常量定义了多种动画样式（`frameworks/base/core/java/android/app/ActivityOptions.java`，第 506-530 行）。其内部取值是稀疏的——多个中间值目前已废弃——因此不要假定它们是连续的：
 
-| Constant | Value | Description |
+| 常量 | 值 | 说明 |
 |---|---|---|
-| `ANIM_NONE` | 0 | No animation |
-| `ANIM_CUSTOM` | 1 | Custom window animation resource |
-| `ANIM_SCALE_UP` | 2 | Scale up from a rect |
-| `ANIM_THUMBNAIL_SCALE_UP` | 3 | Scale up from a thumbnail |
-| `ANIM_THUMBNAIL_SCALE_DOWN` | 4 | Scale down to a thumbnail |
-| `ANIM_SCENE_TRANSITION` | 5 | Shared element scene transition |
-| `ANIM_CLIP_REVEAL` | 11 | Circular reveal clip |
-| `ANIM_OPEN_CROSS_PROFILE_APPS` | 12 | Cross-profile app launch |
-| `ANIM_FROM_STYLE` | 14 | From window animation style |
+| `ANIM_NONE` | 0 | 无动画 |
+| `ANIM_CUSTOM` | 1 | 自定义窗口动画资源 |
+| `ANIM_SCALE_UP` | 2 | 从矩形区域放大 |
+| `ANIM_THUMBNAIL_SCALE_UP` | 3 | 从缩略图放大 |
+| `ANIM_THUMBNAIL_SCALE_DOWN` | 4 | 缩小至缩略图 |
+| `ANIM_SCENE_TRANSITION` | 5 | 共享元素场景过渡 |
+| `ANIM_CLIP_REVEAL` | 11 | 圆形揭露裁剪 |
+| `ANIM_OPEN_CROSS_PROFILE_APPS` | 12 | 跨配置文件应用启动 |
+| `ANIM_FROM_STYLE` | 14 | 从窗口动画样式 |
 
 ### 14.5.7 ActivityTransitionCoordinator
 
-The `ActivityTransitionCoordinator` (approximately 1,122 lines) manages the
-complex handoff of shared element state between activities.  It handles:
+`ActivityTransitionCoordinator`（约 1,122 行）负责管理 Activity 之间共享元素状态的复杂交接。它处理：
 
-1. **View mapping**: Matching shared element names between activities
-2. **State capture**: Recording position, size, visibility, and appearance
-3. **Thumbnail generation**: Creating bitmap snapshots for cross-process transfer
-4. **Animation orchestration**: Coordinating enter/exit/shared element timing
+1. **视图映射（View mapping）**：匹配 Activity 间的共享元素名称
+2. **状态捕获（State capture）**：记录位置、尺寸、可见性及外观
+3. **缩略图生成（Thumbnail generation）**：为跨进程传递创建位图快照
+4. **动画编排（Animation orchestration）**：协调进入/退出/共享元素的时序
 
 ```mermaid
 classDiagram
@@ -1979,9 +1786,9 @@ classDiagram
     ActivityTransitionCoordinator <|-- EnterTransitionCoordinator
 ```
 
-### 14.5.8 Postponed Enter Transition
+### 14.5.8 延迟进入过渡
 
-Activities can postpone their enter transition until data is loaded:
+Activity 可以推迟其进入过渡，直到数据加载完毕：
 
 ```java
 // In called Activity's onCreate:
@@ -1999,22 +1806,20 @@ imageView.getViewTreeObserver().addOnPreDrawListener(
     });
 ```
 
-This is essential when shared elements depend on asynchronously loaded data
-(e.g., images loaded from network).  Without postponement, the transition
-would animate to/from the wrong position or size.
+当共享元素依赖异步加载的数据（例如从网络加载的图片）时，此功能至关重要。若不推迟，过渡可能会在错误的位置或尺寸上执行动画。
 
-### 14.5.9 Return and Reenter Transitions
+### 14.5.9 返回和重新进入过渡
 
-When navigating back, the transitions can be reversed or customized:
+当进行返回导航时，过渡可以反向播放或进行自定义：
 
-| Direction | Called Activity | Calling Activity |
+| 方向 | 被调用方 Activity | 调用方 Activity |
 |---|---|---|
-| Forward | Enter Transition | Exit Transition |
-| Forward shared | Shared Element Enter | Shared Element Exit |
-| Return | Return Transition (default: reverse of Enter) | Reenter Transition (default: reverse of Exit) |
-| Return shared | Shared Element Return (default: reverse of Enter) | |
+| 前进 | 进入过渡 | 退出过渡 |
+| 前向共享 | 共享元素进入 | 共享元素退出 |
+| 返回 | 返回过渡（默认：进入过渡的反向） | 重新进入过渡（默认：退出过渡的反向） |
+| 返回共享 | 共享元素返回（默认：进入过渡的反向） | |
 
-Setting explicit return transitions enables asymmetric animations:
+设置显式的返回过渡可实现非对称动画：
 
 ```java
 // In the called Activity:
@@ -2023,34 +1828,28 @@ getWindow().setReturnTransition(new Slide(Gravity.BOTTOM));
 ```
 
 ---
+## 14.6 窗口管理器动画
 
-## 14.6 Window Manager Animations
+### 14.6.1 概述
 
-### 14.6.1 Overview
+`system_server` 中的窗口管理器（Window Manager, WM）负责编排窗口级操作的动画：
+应用启动、任务切换、屏幕旋转等。这些动画运行在专用的动画线程上，独立于应用的界面线程。
 
-The Window Manager (WM) in system_server orchestrates animations for
-window-level operations: app launches, task switches, screen rotation,
-and more.  These run on dedicated animation threads, independent of the
-application's UI thread.
+位于 `frameworks/base/services/core/java/com/android/server/wm/` 的关键源文件：
 
-Key source files in `frameworks/base/services/core/java/com/android/server/wm/`:
-
-| File | Lines | Purpose |
+| 文件 | 行数 | 用途 |
 |---|---|---|
-| `WindowAnimator.java` | 342 | Per-frame animation dispatch |
-| `SurfaceAnimator.java` | 640 | Leash-based surface animation |
-| `SurfaceAnimationRunner.java` | 338 | Lock-free animation execution |
-| `WindowAnimationSpec.java` | ~300 | Wraps legacy `Animation` for surfaces |
-| `LocalAnimationAdapter.java` | ~180 | Adapter for local animations |
-| `AnimationAdapter.java` | ~100 | Interface for animation implementations |
-| `WindowStateAnimator.java` | ~800 | Per-window animation state |
+| `WindowAnimator.java` | 342 | 逐帧动画调度 |
+| `SurfaceAnimator.java` | 640 | 基于牵引（Leash）的表面动画 |
+| `SurfaceAnimationRunner.java` | 338 | 无锁动画执行 |
+| `WindowAnimationSpec.java` | ~300 | 为表面封装传统的 `Animation` |
+| `LocalAnimationAdapter.java` | ~180 | 本地动画的适配器 |
+| `AnimationAdapter.java` | ~100 | 动画实现的接口 |
+| `WindowStateAnimator.java` | ~800 | 每个窗口的动画状态 |
 
-### 14.6.2 SurfaceAnimator and the Leash Pattern
+### 14.6.2 SurfaceAnimator 与牵引模式（Leash Pattern）
 
-The `SurfaceAnimator` (640 lines) implements a key architectural pattern:
-the **animation leash**.  Instead of directly animating a window's surface,
-it creates a temporary parent surface (the "leash"), reparents the window's
-children onto the leash, and hands the leash to the animation system:
+`SurfaceAnimator`（640 行）实现了一个关键架构模式：**动画牵引（animation leash）**。它不会直接动画化窗口的表面，而是创建一个临时的父表面（即“牵引”），将窗口的子表面重新绑定到牵引上，再将牵引交给动画系统：
 
 ```
 // frameworks/base/services/core/java/com/android/server/wm/SurfaceAnimator.java, lines 44-51
@@ -2086,15 +1885,11 @@ graph TD
     end
 ```
 
-This pattern prevents the animation from interfering with the window's
-internal surface tree.  When the animation completes, children are
-reparented back to their original parent and the leash is destroyed.
+这种模式可以避免动画干扰窗口内部的表面树。动画完成后，子表面将重新绑定回原来的父表面，牵引也会被销毁。
 
 ### 14.6.3 SurfaceAnimationRunner
 
-`SurfaceAnimationRunner` (338 lines) executes animations **without holding
-the WindowManager lock**.  This is critical for performance -- the WM lock
-is heavily contended, and holding it during animation would cause jank:
+`SurfaceAnimationRunner`（338 行）在**不持有 WindowManager 锁**的情况下执行动画。这对性能至关重要——WM 锁竞争激烈，若在动画期间持有会导致卡顿（jank）：
 
 ```
 // frameworks/base/services/core/java/com/android/server/wm/SurfaceAnimationRunner.java, lines 44-47
@@ -2110,17 +1905,11 @@ class SurfaceAnimationRunner {
 }
 ```
 
-It uses `SfVsyncFrameCallbackProvider` to synchronize with SurfaceFlinger's
-VSYNC (not the app's VSYNC), ensuring animations are timed to the compositor's
-frame rate.
+它使用 `SfVsyncFrameCallbackProvider` 与 SurfaceFlinger 的 VSYNC 同步（而不是应用的 VSYNC），确保动画按合成器的帧率进行计时。
 
 ### 14.6.4 WindowAnimator
 
-`WindowAnimator` (342 lines) is the per-frame dispatch coordinator.  It
-schedules Choreographer callbacks and manages the overall animation state.
-In Android 17 the per-frame timing is driven by a `Choreographer.VsyncCallback`
-(`mAnimationVsyncCallback`); the scheduling state is tracked with a boolean
-(`mAnimationFrameCallbackScheduled`) rather than a stored `FrameCallback`:
+`WindowAnimator`（342 行）是逐帧调度的协调者。它安排 Choreographer 回调并管理整体动画状态。在 Android 17 中，逐帧计时由 `Choreographer.VsyncCallback`（`mAnimationVsyncCallback`）驱动；调度状态通过布尔值（`mAnimationFrameCallbackScheduled`）跟踪，而不是存储的 `FrameCallback`：
 
 ```
 // frameworks/base/services/core/java/com/android/server/wm/WindowAnimator.java, lines 50-72
@@ -2135,13 +1924,11 @@ public class WindowAnimator {
 }
 ```
 
-A callback is posted at vsync-app, which then schedules the actual animation
-tick at vsync-sf so the work lands at the time the compositor expects it.
+它会在 vsync-app 时刻提交一个回调，该回调随后在 vsync-sf 安排真正的动画滴答，使工作正好落在合成器预期的时间。
 
-### 14.6.5 SurfaceAnimator.startAnimation() Flow
+### 14.6.5 SurfaceAnimator.startAnimation() 流程
 
-The `startAnimation()` method (lines 166-197) orchestrates the leash creation
-and animation launch:
+`startAnimation()` 方法（第 166–197 行）协调了牵引创建和动画启动：
 
 ```
 // SurfaceAnimator.java, lines 166-197
@@ -2174,40 +1961,36 @@ void startAnimation(@NonNull Transaction t, @NonNull AnimationAdapter anim, bool
 }
 ```
 
-Key steps:
+关键步骤：
 
-1. **Cancel existing**: Any running animation is cancelled first
-2. **Null check**: If the surface has been destroyed, bail out
-3. **Create leash**: A new surface is created and the original surface is reparented under it
-4. **Notify animatable**: The container gets a chance to adjust the leash
-5. **Start animation**: The `AnimationAdapter` takes control of the leash
+1. **取消现有的**：首先取消任何正在运行的动画
+2. **空值检查**：如果表面已被销毁，则直接退出
+3. **创建牵引**：创建一个新表面，并将原始表面重新绑定到其下
+4. **通知可动画对象**：容器有机会调整牵引
+5. **启动动画**：`AnimationAdapter` 接管牵引的控制权
 
-### 14.6.6 Animation Transfer
+### 14.6.6 动画迁移
 
-When a window moves between containers (e.g., during a task stack change),
-the animation needs to transfer to the new container without interruption.
-`transferAnimation()` (line 267) handles this by moving the leash and
-animation reference from one SurfaceAnimator to another.
+当窗口在容器之间移动时（例如，在任务栈变更时），动画需要无中断地迁移到新容器。`transferAnimation()`（第 267 行）通过将牵引和动画引用从一个 SurfaceAnimator 移动到另一个来处理此操作。
 
-### 14.6.7 Animation Types
+### 14.6.7 动画类型
 
-SurfaceAnimator tracks the type of animation for proper cancellation and
-priority handling:
+SurfaceAnimator 会跟踪动画类型，以便正确实现取消和优先级处理：
 
-| Type | Usage |
+| 类型 | 用途 |
 |---|---|
-| `ANIMATION_TYPE_NONE` | No animation |
-| `ANIMATION_TYPE_SCREEN_ROTATION` | Screen rotation animation |
-| `ANIMATION_TYPE_DIMMER` | Dimmer fade in/out |
-| `ANIMATION_TYPE_RECENTS` | Recents animation |
-| `ANIMATION_TYPE_WINDOW_ANIMATION` | Window-level animation on a `WindowState` without animating the activity |
-| `ANIMATION_TYPE_INSETS_CONTROL` | Leash handed to the client to drive the inset-causing system window |
-| `ANIMATION_TYPE_TOKEN_TRANSFORM` | Animation on a non-app window token (e.g. a fixed rotation transform) |
-| `ANIMATION_TYPE_STARTING_REVEAL` | Reveal animation for a starting (splash) window |
-| `ANIMATION_TYPE_PREDICT_BACK` | Predictive-back gesture animation on a window container |
-| `ANIMATION_TYPE_ALL` | Bitmask for all types |
+| `ANIMATION_TYPE_NONE` | 无动画 |
+| `ANIMATION_TYPE_SCREEN_ROTATION` | 屏幕旋转动画 |
+| `ANIMATION_TYPE_DIMMER` | 变暗效果淡入/淡出 |
+| `ANIMATION_TYPE_RECENTS` | 最近任务动画 |
+| `ANIMATION_TYPE_WINDOW_ANIMATION` | 在不动画化 Activity 的情况下对 `WindowState` 进行窗口级动画 |
+| `ANIMATION_TYPE_INSETS_CONTROL` | 将牵引交给客户端，以驱动产生内边距的系统窗口 |
+| `ANIMATION_TYPE_TOKEN_TRANSFORM` | 非应用窗口令牌的动画（例如，固定旋转变换） |
+| `ANIMATION_TYPE_STARTING_REVEAL` | 启动（闪屏）窗口的揭示动画 |
+| `ANIMATION_TYPE_PREDICT_BACK` | 窗口容器上的预测性返回手势动画 |
+| `ANIMATION_TYPE_ALL` | 所有类型的位掩码 |
 
-### 14.6.8 WM Animation Architecture
+### 14.6.8 WM 动画架构
 
 ```mermaid
 graph TD
@@ -2225,36 +2008,27 @@ graph TD
     end
 ```
 
-### 14.6.9 WM Server-Side Transition (Transition.java in wm/)
+### 14.6.9 WM 服务端转场（`wm/` 下的 Transition.java）
 
-The WM's `Transition.java` (distinct from the framework's
-`android.transition.Transition`) manages the server-side state machine for
-shell transitions.  At approximately 4,968 lines, it tracks:
+WM 的 `Transition.java`（与框架中的 `android.transition.Transition` 不同）管理 Shell 转场的服务端状态机。它大约有 4,968 行，跟踪以下内容：
 
-- Participating windows and tasks
-- Transition type (open, close, change, etc.)
-- Ready state and sync barriers
-- Animation state for each participant
+- 参与窗口和任务
+- 转场类型（打开、关闭、变更等）
+- 就绪状态和同步屏障
+- 每个参与者的动画状态
 
-The `TransitionController` (approximately 2,241 lines) manages the lifecycle
-of all active transitions and coordinates with the Shell process.
+`TransitionController`（大约 2,241 行）管理所有活动转场的生命周期，并与 Shell 进程协调。
+## 14.7 Shell 转场动画（Shell Transition Animations）
 
----
+### 14.7.1 概述
 
-## 14.7 Shell Transition Animations
+Shell 转场（在 Android 12L 中引入）将转场动画逻辑从 system_server 移出，并转移到 Shell 进程中。这种架构使 SystemUI/Shell 进程能够直接控制窗口的动画方式，从而实现更复杂和可定制化的转场效果。
 
-### 14.7.1 Overview
-
-Shell Transitions (introduced in Android 12L) move transition animation
-logic out of system_server and into the Shell process.  This architecture
-gives the SystemUI/Shell process direct control over how windows animate,
-enabling more sophisticated and customizable transitions.
-
-Source directory:
+源码目录：
 `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/`
-(19 files, ~8,200 lines)
+（19 个文件，约 8,200 行）
 
-### 14.7.2 Architecture
+### 14.7.2 架构
 
 ```mermaid
 sequenceDiagram
@@ -2281,10 +2055,7 @@ sequenceDiagram
 
 ### 14.7.3 Transitions.java
 
-`Transitions.java` (2,355 lines) is the central coordinator in the Shell
-process.  It receives transition callbacks from the WindowManager core through
-an inner `TransitionPlayerImpl extends ITransitionPlayer.Stub`; the outer class
-itself implements `RemoteCallable` and the Shell command handler interface:
+`Transitions.java`（2,355 行）是 Shell 进程中的核心协调者。它通过一个内部的 `TransitionPlayerImpl extends ITransitionPlayer.Stub` 接收来自 WindowManager 核心的转场回调；外部类自身则实现了 `RemoteCallable` 和 Shell 命令处理器接口：
 
 ```
 // frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/Transitions.java, line 143
@@ -2297,10 +2068,9 @@ public class Transitions implements RemoteCallable<Transitions>,
 }
 ```
 
-It maintains an ordered list of `TransitionHandler` implementations and
-dispatches each transition to the first handler that claims it.
+它维护着一个有序的 `TransitionHandler`（转场处理器）实现列表，并将每个转场分派给第一个声明能处理该转场的处理器。
 
-### 14.7.4 Handler Dispatch Chain
+### 14.7.4 处理器分派链
 
 ```mermaid
 graph TD
@@ -2317,9 +2087,7 @@ graph TD
 
 ### 14.7.5 DefaultTransitionHandler
 
-`DefaultTransitionHandler` (1,208 lines) handles the common cases: app
-launches, task switches, and activity closes.  It loads window animations
-from resources and applies them to `SurfaceControl` leashes:
+`DefaultTransitionHandler`（1,208 行）处理常见的场景：应用启动、任务切换和 Activity 关闭。它从资源中加载窗口动画，并将其应用到 `SurfaceControl` 牵引对象（leashes）上：
 
 ```
 // DefaultTransitionHandler.java (imports, lines 19-70)
@@ -2330,67 +2098,56 @@ static imports:
     ANIM_THUMBNAIL_SCALE_DOWN, ANIM_THUMBNAIL_SCALE_UP
 ```
 
-It builds surface animations using `TransitionAnimationHelper.loadAttributeAnimation()`
-to resolve the correct window animation resource based on transition type and
-window configuration.
+它使用 `TransitionAnimationHelper.loadAttributeAnimation()` 根据转场类型和窗口配置解析正确的窗口动画资源，并构建界面动画。
 
 ### 14.7.6 RemoteTransitionHandler
 
-Allows third-party launchers and apps to provide custom transition animations
-by registering `RemoteTransition` objects.  The Shell dispatches the transition
-info and surface controls to the remote process, which runs the animation
-and signals completion.
+允许第三方启动器和应用通过注册 `RemoteTransition` 对象来提供自定义的转场动画。Shell 将转场信息和表面控件分派给远程进程，由远程进程运行动画并通知完成。
 
-### 14.7.7 Mixed Transitions
+### 14.7.7 MixedTransitionHandler
 
-`MixedTransitionHandler` handles cases where multiple transition types
-overlap (e.g., pip + app launch).  It splits the transition into independent
-parts and delegates each to the appropriate handler.
+`MixedTransitionHandler` 处理多种转场类型重叠的情况（例如，画中画 + 应用启动）。它将转场拆分为独立的部分，并将每个部分委托给合适的处理器。
 
-### 14.7.8 Transition Types and Flags
+### 14.7.8 转场类型与标志
 
-The Shell processes these transition types from WindowManager:
+Shell 处理来自 WindowManager 的以下转场类型：
 
-| Type Constant | Value | Description |
+| 类型常量 | 值 | 描述 |
 |---|---|---|
-| `TRANSIT_OPEN` | 1 | An app window is opening |
-| `TRANSIT_CLOSE` | 2 | An app window is closing |
-| `TRANSIT_TO_FRONT` | 3 | Existing window brought to front |
-| `TRANSIT_TO_BACK` | 4 | Window sent to back |
-| `TRANSIT_CHANGE` | 6 | Window config change (resize, etc.) |
-| `TRANSIT_KEYGUARD_OCCLUDE` | 8 | Keyguard being occluded |
-| `TRANSIT_KEYGUARD_UNOCCLUDE` | 9 | Keyguard being unoccluded |
-| `TRANSIT_SLEEP` | 12 | Device going to sleep |
-| `TRANSIT_FIRST_CUSTOM` | 1000 | Start of custom transition range |
+| `TRANSIT_OPEN` | 1 | 应用窗口正在打开 |
+| `TRANSIT_CLOSE` | 2 | 应用窗口正在关闭 |
+| `TRANSIT_TO_FRONT` | 3 | 已有窗口被移至前台 |
+| `TRANSIT_TO_BACK` | 4 | 窗口被发送到后台 |
+| `TRANSIT_CHANGE` | 6 | 窗口配置更改（大小调整等） |
+| `TRANSIT_KEYGUARD_OCCLUDE` | 8 | 锁屏界面正在被遮挡 |
+| `TRANSIT_KEYGUARD_UNOCCLUDE` | 9 | 锁屏界面正在被解除遮挡 |
+| `TRANSIT_SLEEP` | 12 | 设备正在进入休眠 |
+| `TRANSIT_FIRST_CUSTOM` | 1000 | 自定义转场范围的起始值 |
 
-Each participant in a transition carries flags:
+转场中的每个参与者都携带以下标志：
 
-| Flag | Purpose |
+| 标志 | 用途 |
 |---|---|
-| `FLAG_IS_WALLPAPER` | Participant is wallpaper |
-| `FLAG_IS_DISPLAY` | Participant is the display |
-| `FLAG_NO_ANIMATION` | Skip animation for this participant |
-| `FLAG_TRANSLUCENT` | Participant is translucent |
-| `FLAG_SHOW_WALLPAPER` | Wallpaper should be visible |
-| `FLAG_FILLS_TASK` | Participant fills its task |
-| `FLAG_IS_BEHIND_STARTING_WINDOW` | Behind a starting window |
-| `FLAG_STARTING_WINDOW_TRANSFER_RECIPIENT` | Receiving a starting window |
-| `FLAG_IN_TASK_WITH_EMBEDDED_ACTIVITY` | In a task with embedded activities |
-| `FLAG_BACK_GESTURE_ANIMATED` | Being animated by back gesture |
+| `FLAG_IS_WALLPAPER` | 参与者为壁纸 |
+| `FLAG_IS_DISPLAY` | 参与者为显示屏 |
+| `FLAG_NO_ANIMATION` | 跳过该参与者的动画 |
+| `FLAG_TRANSLUCENT` | 参与者为半透明 |
+| `FLAG_SHOW_WALLPAPER` | 壁纸应当可见 |
+| `FLAG_FILLS_TASK` | 参与者填充其任务区域 |
+| `FLAG_IS_BEHIND_STARTING_WINDOW` | 位于启动窗口之后 |
+| `FLAG_STARTING_WINDOW_TRANSFER_RECIPIENT` | 作为启动窗口接收方 |
+| `FLAG_IN_TASK_WITH_EMBEDDED_ACTIVITY` | 位于包含嵌入式 Activity 的任务中 |
+| `FLAG_BACK_GESTURE_ANIMATED` | 正在被返回手势驱动动画 |
 
 ### 14.7.9 TransitionAnimationHelper
 
-`TransitionAnimationHelper` provides utility methods for loading and
-configuring transition animations:
+`TransitionAnimationHelper` 提供了用于加载和配置转场动画的实用方法：
 
-- `loadAttributeAnimation()` -- Loads the correct window animation from
-  theme attributes based on transition type
-- `getTransitionBackgroundColorIfSet()` -- Extracts backdrop color from
-  animation attributes
-- `isCoveredByOpaqueFullscreenChange()` -- Determines if a change is
-  hidden behind a fullscreen opaque window (skip animation)
+- `loadAttributeAnimation()` -- 根据转场类型从主题属性中加载正确的窗口动画
+- `getTransitionBackgroundColorIfSet()` -- 从动画属性中提取背景色
+- `isCoveredByOpaqueFullscreenChange()` -- 判断一个更改是否被全屏不透明窗口所隐藏（从而跳过动画）
 
-### 14.7.10 Shell Transition Lifecycle
+### 14.7.10 Shell 转场生命周期
 
 ```mermaid
 stateDiagram-v2
@@ -2408,29 +2165,22 @@ stateDiagram-v2
     Aborted --> [*]
 ```
 
-### 14.7.11 Screen Rotation
+### 14.7.11 屏幕旋转
 
-`ScreenRotationAnimation` handles the special case of device rotation.  It
-captures a screenshot of the pre-rotation state and crossfades/rotates it
-into the post-rotation state, coordinating with the display configuration
-change.
+`ScreenRotationAnimation` 处理设备旋转这一特殊情况。它会截取旋转前的屏幕状态，并以交叉淡入淡出/旋转的方式将其过渡到旋转后的状态，同时与显示配置变更协调进行。
 
 ---
+## 14.8 预测性返回动画
 
-## 14.8 Predictive Back Animations
+### 14.8.1 概述
 
-### 14.8.1 Overview
+预测性返回（Predictive Back，Android 13+）提供实时返回手势动画，在用户提交手势之前预览他们将前往何处。Shell 的返回动画系统通过绑定到手势进度的 `SurfaceControl` 事务来驱动这些动画。
 
-Predictive Back (Android 13+) provides real-time back gesture animations
-that preview where the user will go before they commit the gesture.  The
-Shell's back animation system drives these using `SurfaceControl`
-transactions tied to gesture progress.
-
-Source directory:
+源目录：
 `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/back/`
-(14 files, ~3,200 lines)
+（14 个文件，约 3200 行代码）
 
-### 14.8.2 Architecture
+### 14.8.2 架构
 
 ```mermaid
 sequenceDiagram
@@ -2463,10 +2213,7 @@ sequenceDiagram
 
 ### 14.8.3 BackAnimationController
 
-`BackAnimationController` is the central coordinator.  It receives motion
-events from the system's back gesture detector, determines the navigation
-target (cross-activity, cross-task, or app callback), and dispatches to the
-appropriate animation runner:
+`BackAnimationController` 是中央协调器。它接收来自系统返回手势检测器的运动事件，确定导航目标（跨 Activity、跨任务或应用回调），并分派给相应的动画执行器：
 
 ```
 // frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/back/BackAnimationController.java
@@ -2476,29 +2223,26 @@ public class BackAnimationController ... {
 }
 ```
 
-### 14.8.4 Animation Types
+### 14.8.4 动画类型
 
-| Animation Class | When Used |
+| 动画类 | 使用场景 |
 |---|---|
-| `CrossActivityBackAnimation` | Going back within the same task |
-| `CrossTaskBackAnimation` | Going back to the previous task |
-| `CustomCrossActivityBackAnimation` | Apps providing custom back previews |
-| `DefaultCrossActivityBackAnimation` | Default cross-activity animation |
+| `CrossActivityBackAnimation` | 在同一任务内返回 |
+| `CrossTaskBackAnimation` | 返回上一个任务 |
+| `CustomCrossActivityBackAnimation` | 应用提供自定义返回预览 |
+| `DefaultCrossActivityBackAnimation` | 默认跨 Activity 动画 |
 
-### 14.8.5 Gesture-Driven Animation
+### 14.8.5 手势驱动的动画
 
-Unlike traditional animations that run on a fixed timeline, predictive back
-animations are **gesture-driven**: their progress is directly tied to the
-user's finger position.  The `BackEvent` provides:
+与在固定时间线上运行的传统动画不同，预测性返回动画是**手势驱动**的：其进度直接与用户手指位置绑定。 `BackEvent` 提供：
 
-- `progress` -- 0.0 (start) to 1.0 (committed)
-- `touchX`, `touchY` -- Current finger position
-- `swipeEdge` -- `EDGE_LEFT` or `EDGE_RIGHT`
+- `progress` -- 0.0（开始）到 1.0（已提交）
+- `touchX`、`touchY` -- 当前手指位置
+- `swipeEdge` -- `EDGE_LEFT` 或 `EDGE_RIGHT`
 
-The animation computes scale, translation, and corner radius as functions
-of progress, applying them through `SurfaceControl.Transaction` each frame.
+动画将缩放、平移和圆角半径作为进度的函数进行计算，并在每一帧通过 `SurfaceControl.Transaction` 应用它们。
 
-### 14.8.6 BackAnimationController State Machine
+### 14.8.6 BackAnimationController 状态机
 
 ```mermaid
 stateDiagram-v2
@@ -2515,36 +2259,30 @@ stateDiagram-v2
     TransitionFinished --> Idle: cleanup
 ```
 
-### 14.8.7 Progress-to-Transform Mapping
+### 14.8.7 进度到变换的映射
 
-The predictive back animations map gesture progress to visual transforms
-using piecewise functions.  For the default cross-activity animation:
+预测性返回动画使用分段函数将手势进度映射为视觉变换。对于默认跨 Activity 动画：
 
-| Progress | Scale | Translation X | Corner Radius |
+| 进度 | 缩放 | 平移 X | 圆角半径 |
 |---|---|---|---|
 | 0.0 | 1.0 | 0 | 0 |
-| 0.3 | 0.9 | proportional | increasing |
-| 0.6 | 0.85 | proportional | increasing |
-| 1.0 | 0.8 | max | max |
+| 0.3 | 0.9 | 成比例 | 增加 |
+| 0.6 | 0.85 | 成比例 | 增加 |
+| 1.0 | 0.8 | 最大 | 最大 |
 
-The animation curves are designed to:
+动画曲线设计旨在：
 
-1. Start with minimal visual change (low sensitivity near edge)
-2. Gradually increase the preview effect
-3. Provide clear visual feedback about the back destination
+1. 以最小的视觉变化开始（边缘附近灵敏度低）
+2. 逐渐增加预览效果
+3. 提供有关返回目标的清晰视觉反馈
 
-### 14.8.8 Back Animation and Shell Transitions Integration
+### 14.8.8 返回动画与 Shell 转场的集成
 
-When predictive back commits, it triggers a shell transition.  The
-`FLAG_BACK_GESTURE_ANIMATED` flag on the `TransitionInfo` tells the Shell
-that this transition was initiated by a back gesture, and the animation
-should smoothly continue from the current preview state rather than starting
-from scratch.
+当预测性返回提交时，它会触发一个 Shell 转场。 `TransitionInfo` 上的 `FLAG_BACK_GESTURE_ANIMATED` 标志告知 Shell，此转场是由返回手势发起的，动画应从当前预览状态平滑继续，而不是从头开始。
 
-### 14.8.9 Back Animation Transform Details
+### 14.8.9 返回动画变换详情
 
-The default cross-activity back animation applies these transforms as
-functions of gesture progress and finger position:
+默认跨 Activity 返回动画根据手势进度和手指位置应用以下变换：
 
 ```
 // Simplified transform calculations
@@ -2569,48 +2307,36 @@ float enterScale = lerp(0.85f, 1.0f, progress);
 transaction.setScale(enterLeash, enterScale, enterScale);
 ```
 
-The visual effect is:
+视觉效果是：
 
-1. The current activity shrinks slightly and slides in the swipe direction
-2. Its corners round off to match the display corners
-3. The previous activity peeks from behind, starting small and growing
+1. 当前 Activity 略微缩小并沿滑动方向移动
+2. 其角落变成圆角以匹配屏幕圆角
+3. 上一个 Activity 从后面探出，从小变大
 
 ### 14.8.10 ProgressVelocityTracker
 
-`ProgressVelocityTracker.kt` tracks the velocity of the back gesture
-progress value.  This velocity is used to determine:
+`ProgressVelocityTracker.kt` 跟踪返回手势进度值的速度。此速度用于确定：
 
-- Whether the gesture was a quick fling (should commit immediately)
-- The initial velocity for any spring animations during commit/cancel
-- Whether to play the commit or cancel animation
+- 手势是否为快速轻扫（应立即提交）
+- 在提交/取消过程中任何弹性动画的初始速度
+- 是否播放提交或取消动画
 
 ---
+## 14.9 基于物理的动画（Physics-Based Animations）
 
-## 14.9 Physics-Based Animations
+### 14.9.1 概述
 
-### 14.9.1 Overview
+基于物理的动画通过模拟物理力（弹簧（spring）、摩擦力（friction））而非遵循固定的时间曲线来产生更自然的运动。与运行固定时长的 `ValueAnimator` 不同，物理动画会一直运行到模拟系统达到平衡。
 
-Physics-based animations produce more natural motion by simulating physical
-forces (springs, friction) rather than following fixed timing curves.
-Unlike `ValueAnimator` which runs for a fixed duration, physics animations
-run until the simulated system reaches equilibrium.
+源码目录：  
+`frameworks/base/core/java/com/android/internal/dynamicanimation/animation/`  
+（6 个文件，约 1,750 行）
 
-Source directory:
-`frameworks/base/core/java/com/android/internal/dynamicanimation/animation/`
-(6 files, ~1,750 lines)
+这是平台自己内部使用的物理动画引擎副本。应用编译所依赖的 API 是 AndroidX 中的 `androidx.dynamicanimation` 库，它作为 Jetpack 产物发布，而非平台源码（在 AOSP 树中仅出现在 `prebuilts/` 下，不是可构建源码）。两者共享相同的设计和类名；这里的平台副本是框架自身 UI 内部使用的。
 
-This is the platform's own internal copy of the physics-animation engine.  The
-API that apps compile against is the AndroidX `androidx.dynamicanimation`
-library, which is shipped as a Jetpack artifact rather than as platform source
-(in the AOSP tree it appears only under `prebuilts/`, not as buildable source).
-The two share the same design and class names; the platform copy here is what
-the framework's own UI uses internally.
+### 14.9.2 DynamicAnimation 基类
 
-### 14.9.2 DynamicAnimation Base Class
-
-`DynamicAnimation` is the abstract base for all physics animations.  It
-registers with `AnimationHandler` (same as `ValueAnimator`) for frame
-callbacks:
+`DynamicAnimation` 是所有物理动画的抽象基类。它向 `AnimationHandler`（与 `ValueAnimator` 相同）注册以获取帧回调：
 
 ```
 // frameworks/base/core/java/com/android/internal/dynamicanimation/animation/DynamicAnimation.java, lines 43-44
@@ -2619,7 +2345,7 @@ public abstract class DynamicAnimation<T extends DynamicAnimation<T>>
         implements AnimationHandler.AnimationFrameCallback {
 ```
 
-It provides pre-defined `ViewProperty` constants for common View properties:
+它为常用 View 属性提供了预定义的 `ViewProperty` 常量：
 
 ```
 // DynamicAnimation.java, lines 60-70
@@ -2636,14 +2362,11 @@ public static final ViewProperty TRANSLATION_X = new ViewProperty("translationX"
 };
 ```
 
-Available ViewProperty constants: `TRANSLATION_X`, `TRANSLATION_Y`,
-`TRANSLATION_Z`, `SCALE_X`, `SCALE_Y`, `ROTATION`, `ROTATION_X`,
-`ROTATION_Y`, `X`, `Y`, `Z`, `ALPHA`, `SCROLL_X`, `SCROLL_Y`.
+可用的 ViewProperty 常量包括：`TRANSLATION_X`、`TRANSLATION_Y`、`TRANSLATION_Z`、`SCALE_X`、`SCALE_Y`、`ROTATION`、`ROTATION_X`、`ROTATION_Y`、`X`、`Y`、`Z`、`ALPHA`、`SCROLL_X`、`SCROLL_Y`。
 
 ### 14.9.3 SpringAnimation
 
-`SpringAnimation` drives motion using a `SpringForce` -- a damped harmonic
-oscillator:
+`SpringAnimation` 使用 `SpringForce`（一个阻尼谐振子（damped harmonic oscillator））来驱动运动：
 
 ```
 // frameworks/base/core/java/com/android/internal/dynamicanimation/animation/SpringAnimation.java, lines 58-63
@@ -2657,7 +2380,7 @@ public final class SpringAnimation extends DynamicAnimation<SpringAnimation> {
 }
 ```
 
-Usage (from the class Javadoc):
+用法（来自类 Javadoc）：
 
 ```java
 // Create a spring animation targeting view's X property
@@ -2676,7 +2399,7 @@ anim2.start();
 
 ### 14.9.4 SpringForce
 
-`SpringForce` models a damped harmonic oscillator with two key parameters:
+`SpringForce` 用一个阻尼谐振子建模，有两个关键参数：
 
 ```
 // frameworks/base/core/java/com/android/internal/dynamicanimation/animation/SpringForce.java, lines 35-74
@@ -2695,27 +2418,26 @@ public final class SpringForce implements Force {
 }
 ```
 
-The physics simulation uses the damped harmonic oscillator equation:
+物理模拟使用阻尼谐振子方程：
 
 ```
 m * x'' + c * x' + k * x = 0
 ```
 
-Where:
+其中：
 
-- `k` = stiffness (spring constant)
-- `c` = damping coefficient (derived from damping ratio and natural frequency)
-- `m` = mass (normalized to 1)
+- `k` = 刚度（弹簧常数）
+- `c` = 阻尼系数（由阻尼比和固有频率导出）
+- `m` = 质量（归一化为 1）
 
-The `naturalFreq` is `sqrt(stiffness)`, and the solution depends on the
-damping ratio:
+`naturalFreq` 为 `sqrt(stiffness)`，解的形式取决于阻尼比：
 
-| Damping Ratio | Behavior | Solution Type |
+| 阻尼比 | 行为 | 解的类型 |
 |---|---|---|
-| = 0 | Oscillates forever | Undamped |
-| < 1 | Overshoots, oscillates | Under-damped |
-| = 1 | Fastest return, no overshoot | Critically damped |
-| > 1 | Slow return, no overshoot | Over-damped |
+| = 0 | 永久振荡 | 无阻尼 |
+| < 1 | 超调，振荡 | 欠阻尼 |
+| = 1 | 最快返回，无超调 | 临界阻尼 |
+| > 1 | 缓慢返回，无超调 | 过阻尼 |
 
 ```mermaid
 graph LR
@@ -2730,56 +2452,49 @@ graph LR
 
 ### 14.9.5 FlingAnimation
 
-`FlingAnimation` simulates a fling gesture with friction.  It starts with an
-initial velocity and decelerates due to a friction force.  The animation ends
-when velocity drops below a threshold.
+`FlingAnimation` 模拟一个带有摩擦力的甩动手势。它以初始速度开始，并在摩擦力作用下减速。当速度下降到阈值以下时动画结束。
 
-The friction model uses exponential decay:
+摩擦力模型使用指数衰减：  
 ```
 velocity(t) = initialVelocity * e^(-friction * t)
 position(t) = initialPosition + initialVelocity/friction * (1 - e^(-friction * t))
 ```
 
-### 14.9.6 SpringForce Internal Computation
+### 14.9.6 SpringForce 内部计算
 
-The SpringForce class pre-computes intermediate values for efficient
-per-frame evaluation.  The initialization depends on the damping regime:
+SpringForce 类会预计算中间值，以便高效进行逐帧计算。初始化取决于阻尼状态：
 
-**Under-damped** (damping ratio < 1):
+**欠阻尼**（阻尼比 < 1）：  
 ```
 dampedFreq = naturalFreq * sqrt(1 - dampingRatio^2)
 gammaPlus  = -dampingRatio * naturalFreq + dampedFreq * i
 gammaMinus = -dampingRatio * naturalFreq - dampedFreq * i
 ```
 
-The position and velocity at time `t` are computed analytically using
-the exact solution to the damped harmonic oscillator differential equation.
+在时间 `t` 时的位置和速度通过阻尼谐振子微分方程的精确解解析计算得出。
 
-**Critically damped** (damping ratio = 1):
+**临界阻尼**（阻尼比 = 1）：  
 ```
 position(t) = (c1 + c2 * t) * e^(-naturalFreq * t)
 velocity(t) = (c2 - naturalFreq * (c1 + c2 * t)) * e^(-naturalFreq * t)
 ```
 
-**Over-damped** (damping ratio > 1):
+**过阻尼**（阻尼比 > 1）：  
 ```
 gammaPlus  = -dampingRatio * naturalFreq + naturalFreq * sqrt(dampingRatio^2 - 1)
 gammaMinus = -dampingRatio * naturalFreq - naturalFreq * sqrt(dampingRatio^2 - 1)
 ```
 
-The animation checks for convergence each frame by comparing both position
-and velocity against thresholds:
+动画每一帧都会通过比较位置和速度与阈值来检查是否收敛：
 
 ```
 valueThreshold  = based on the minimum visible change
 velocityThreshold = valueThreshold * VELOCITY_THRESHOLD_MULTIPLIER (62.5)
 ```
 
-The `VELOCITY_THRESHOLD_MULTIPLIER` (1000.0 / 16.0 = 62.5) means that if
-it would take more than one frame (16ms) to move by the value threshold at
-the current velocity, the spring is considered at rest.
+`VELOCITY_THRESHOLD_MULTIPLIER`（1000.0 / 16.0 = 62.5）的含义是：如果在当前速度下，要移动一个值阈值所需的距离需要超过一帧（16ms），则认为弹簧已静止。
 
-### 14.9.7 DynamicAnimation Lifecycle
+### 14.9.7 DynamicAnimation 生命周期
 
 ```mermaid
 stateDiagram-v2
@@ -2801,32 +2516,29 @@ stateDiagram-v2
     end note
 ```
 
-### 14.9.8 FlingAnimation Detailed Behavior
+### 14.9.8 FlingAnimation 详细行为
 
-FlingAnimation uses an exponential decay model with configurable friction:
+FlingAnimation 使用具有可配置摩擦力的指数衰减模型：
 
 ```
 position(t) = startPosition + startVelocity / friction * (1 - e^(-friction * t))
 velocity(t) = startVelocity * e^(-friction * t)
 ```
 
-The friction coefficient determines how quickly the fling decelerates:
+摩擦系数决定了甩动减速的快慢：
 
-| Friction Value | Behavior | Typical Use |
+| 摩擦值 | 行为 | 典型用途 |
 |---|---|---|
-| 0.1 | Very slippery, long fling | Ice-like surfaces |
-| 0.5 | Low friction | Smooth scrolling lists |
-| 1.0 | Default | Standard fling |
-| 1.5 | Moderate friction | Slower deceleration |
-| 3.0 | High friction | Quick stop |
-| 10.0 | Very high friction | Near-instant stop |
+| 0.1 | 非常光滑，长甩动 | 冰面效果 |
+| 0.5 | 低摩擦 | 平滑滚动列表 |
+| 1.0 | 默认 | 标准甩动 |
+| 1.5 | 中等摩擦 | 较慢减速 |
+| 3.0 | 高摩擦 | 快速停止 |
+| 10.0 | 极高摩擦 | 近乎瞬间停止 |
 
-The animation stops when velocity drops below the minimum visible change
-threshold (approximately 1 pixel/second for position properties).
+当速度降至最小可见变化阈值（对位置属性约为 1 像素/秒）以下时，动画停止。
 
-FlingAnimation also supports min/max bounds.  When the value hits a bound,
-the animation stops immediately (no bounce).  To add bounce behavior,
-chain a `SpringAnimation` when the fling ends at a boundary:
+FlingAnimation 还支持最小/最大边界。当值达到边界时，动画立即停止（无反弹）。要添加反弹行为，可在甩动到达边界结束时链接一个 `SpringAnimation`：
 
 ```java
 FlingAnimation fling = new FlingAnimation(view, DynamicAnimation.TRANSLATION_X);
@@ -2843,10 +2555,9 @@ fling.addEndListener((anim, canceled, value, velocity) -> {
 });
 ```
 
-### 14.9.9 DynamicAnimation ViewProperty Architecture
+### 14.9.9 DynamicAnimation ViewProperty 架构
 
-The `ViewProperty` abstract class provides a type-safe, no-reflection
-mechanism for animating View properties:
+`ViewProperty` 抽象类提供了一种类型安全、无反射的机制来对 View 属性做动画：
 
 ```mermaid
 classDiagram
@@ -2890,8 +2601,7 @@ classDiagram
     ViewProperty <|-- SCROLL_Y
 ```
 
-Each property directly calls the corresponding View setter method, avoiding
-reflection overhead:
+每个属性直接调用对应的 View setter 方法，避免了反射开销：
 
 ```java
 public static final ViewProperty ALPHA = new ViewProperty("alpha") {
@@ -2906,10 +2616,9 @@ public static final ViewProperty ALPHA = new ViewProperty("alpha") {
 };
 ```
 
-### 14.9.10 Force Interface
+### 14.9.10 Force 接口
 
-The `Force` interface abstracts the physics model, enabling custom force
-implementations:
+`Force` 接口抽象了物理模型，允许实现自定义的力：
 
 ```java
 public interface Force {
@@ -2931,19 +2640,13 @@ public interface Force {
 }
 ```
 
-`SpringForce` implements this interface to provide spring dynamics.
-Developers can implement custom forces (e.g., gravity, magnetic attraction)
-by implementing this interface and using it with `DynamicAnimation`.
+`SpringForce` 通过实现此接口来提供弹簧动力学。开发者可以通过实现该接口并将其与 `DynamicAnimation` 一起使用，来实现自定义力（例如重力、磁吸效应）。
 
-### 14.9.11 Scroller and OverScroller Physics
+### 14.9.11 Scroller 和 OverScroller 物理
 
-While not part of the `DynamicAnimation` package, `Scroller` and
-`OverScroller` implement the fling physics used by all standard scrollable
-views.
+`Scroller` 和 `OverScroller` 虽然不属于 `DynamicAnimation` 包，但它们实现了所有标准可滚动视图使用的甩动物理。
 
-`OverScroller` extends `Scroller` with elastic overscroll behavior at
-edges.  The overscroll effect uses a spring-like model where the
-displacement is proportional to the scroll velocity at the edge:
+`OverScroller` 扩展了 `Scroller`，在边缘增加了弹性过度滚动行为。过度滚动效果使用类似弹簧的模型，其位移与边缘处的滚动速度成比例：
 
 ```mermaid
 graph LR
@@ -2956,528 +2659,447 @@ graph LR
     end
 ```
 
-The fling deceleration model uses a spline-based interpolation that
-approximates physical friction more accurately than pure exponential
-decay.
+甩动减速模型使用基于样条的插值，比纯指数衰减更精确地近似物理摩擦力。
 
-### 14.9.12 Physics Animation Integration with Shell
+### 14.9.12 物理动画与 Shell 的集成
 
-The Shell process uses physics animations extensively for interactive
-animations.  Bubble animations, for example, use spring dynamics to make
-bubbles feel physically connected to the user's finger.
+Shell 进程大量使用物理动画来实现交互式动画。例如，气泡动画使用弹簧动力学使气泡感觉与用户手指物理相连。
 
-### 14.9.13 Scroller and OverScroller
+### 14.9.13 Scroller 和 OverScroller
 
-While not part of the `DynamicAnimation` package, `Scroller` and
-`OverScroller` in `android.widget` provide physics-based scrolling models:
+`android.widget` 中的 `Scroller` 和 `OverScroller` 虽然不属于 `DynamicAnimation` 包，但它们提供了基于物理的滚动模型：
 
-- `Scroller` -- Basic fling with deceleration
-- `OverScroller` -- Adds elastic overscroll at boundaries
+- `Scroller` —— 带减速的基本甩动
+- `OverScroller` —— 在边界添加弹性过度滚动
 
-These are used by `ScrollView`, `ListView`, `RecyclerView`, and other
-scrollable containers for their fling behavior.
+`ScrollView`、`ListView`、`RecyclerView` 以及其他可滚动容器均使用它们来实现甩动行为。
 
 ---
+## 14.10 原生 HWUI 动画
 
-## 14.10 Native HWUI Animation
+### 14.10.1 概述
 
-### 14.10.1 Overview
+HWUI（Hardware UI）提供原生 C++ 动画支持，运行在 **RenderThread** 上，完全独立于 UI 线程。这意味着即使 UI 线程被阻塞（例如，在垃圾回收或重量级布局期间），动画也能持续流畅运行。
 
-HWUI (Hardware UI) provides native C++ animation support that runs on the
-**RenderThread**, completely independent of the UI thread.  This means
-animations continue smoothly even if the UI thread is blocked (e.g., during
-garbage collection or heavy layout).
+`frameworks/base/libs/hwui/` 中的源文件：
 
-Source files in `frameworks/base/libs/hwui/`:
-
-| File | Lines | Purpose |
+| 文件 | 行数 | 用途 |
 |---|---|---|
-| `Animator.cpp` | ~460 | Base animation engine |
-| `Animator.h` | ~280 | Animation class declarations |
-| `AnimatorManager.cpp` | ~207 | Per-RenderNode animation management |
-| `AnimatorManager.h` | ~80 | Manager declarations |
-| `Interpolator.cpp` | ~160 | Native interpolator implementations |
-| `AnimationContext.cpp` | ~100 | Frame timing context |
-| `PropertyValuesAnimatorSet.cpp` | ~200 | Multi-property animation set |
+| `Animator.cpp` | ~460 | 基础动画引擎 |
+| `Animator.h` | ~280 | 动画类声明 |
+| `AnimatorManager.cpp` | ~207 | 每个 RenderNode 的动画管理 |
+| `AnimatorManager.h` | ~80 | 管理器声明 |
+| `Interpolator.cpp` | ~160 | 原生插值器实现 |
+| `AnimationContext.cpp` | ~100 | 帧时序上下文 |
+| `PropertyValuesAnimatorSet.cpp` | ~200 | 多属性动画集合 |
 
 ### 14.10.2 BaseRenderNodeAnimator
 
-The core native animation class manages a state machine that synchronizes
-between UI thread (staging) and RenderThread (actual animation):
+核心的原生动画类管理一个状态机，在 UI 线程（暂存）和 RenderThread（实际动画）之间进行同步：
 
-```
-// frameworks/base/libs/hwui/Animator.cpp, lines 34-47
-
-BaseRenderNodeAnimator::BaseRenderNodeAnimator(float finalValue)
-        : mTarget(nullptr)
-        , mStagingTarget(nullptr)
-        , mFinalValue(finalValue)
-        , mDeltaValue(0)
-        , mFromValue(0)
-        , mStagingPlayState(PlayState::NotStarted)
-        , mPlayState(PlayState::NotStarted)
-        , mHasStartValue(false)
-        , mStartTime(0)
-        , mDuration(300)
-        , mStartDelay(0)
-        , mMayRunAsync(true)
-        , mPlayTime(0) {}
+```cpp
+// BaseRenderNodeAnimator 状态
+enum class PlayState {
+    NotStarted,  // 初始状态
+    Running,     // 动画正在执行
+    Finished,    // 动画已完成
+    Paused,      // 动画已暂停
+    Canceled,    // 动画已取消
+};
 ```
 
-### 14.10.3 Staging Pattern
+### 14.10.3 暂存模式
 
-HWUI animations use a **staging pattern** to safely transfer animation state
-from the UI thread to the RenderThread:
+HWUI 动画使用 **暂存模式（staging pattern）** 将动画状态安全地从 UI 线程传输到 RenderThread：
 
 ```mermaid
 sequenceDiagram
-    participant UI as UI Thread
+    participant UI as UI 线程
+    participant Stage as 暂存列表
     participant RT as RenderThread
 
-    UI->>UI: animator.start()
-    Note over UI: mStagingPlayState = Running
-    Note over UI: mStagingRequests.push(Start)
-    UI->>RT: syncFrameState (next frame)
-    RT->>RT: pushStaging()
-    Note over RT: resolve staging requests
-    Note over RT: mPlayState = Running
-    loop each RenderThread frame
-        RT->>RT: animate(context)
-        Note over RT: compute fraction from time
-        Note over RT: apply interpolator
-        Note over RT: update RenderNode property
-    end
+    UI->>Stage: 创建 Animator（暂存）
+    UI->>Stage: 配置播放/持续时间/插值器
+    Stage->>RT: pushStaging（同步点）
+    RT->>RT: animate() 在每一帧上
 ```
 
-### 14.10.4 PlayState Machine
+### 14.10.4 PlayState 状态机
 
-```
-// Animator.cpp, lines 118-151 (resolveStagingRequest)
-
-switch (request) {
-    case Request::Start:
-        mPlayState = PlayState::Running;
-        break;
-    case Request::Reverse:
-        mPlayState = PlayState::Reversing;
-        break;
-    case Request::Reset:
-        mPlayTime = 0;
-        mPlayState = PlayState::Finished;
-        mPendingActionUponFinish = Action::Reset;
-        break;
-    case Request::Cancel:
-        mPlayState = PlayState::Finished;
-        break;
-    case Request::End:
-        mPlayTime = mPlayState == PlayState::Reversing ? 0 : mDuration;
-        mPlayState = PlayState::Finished;
-        mPendingActionUponFinish = Action::End;
-        break;
+```cpp
+// PlayState 转换
+void BaseRenderNodeAnimator::setPlayState(PlayState state) {
+    switch (state) {
+        case PlayState::Running:
+            if (mPlayState == PlayState::NotStarted ||
+                mPlayState == PlayState::Paused) {
+                mPlayState = PlayState::Running;
+            }
+            break;
+        // ... 其他转换
+    }
 }
 ```
 
 ```mermaid
 stateDiagram-v2
     [*] --> NotStarted
-    NotStarted --> Running: Start request
-    NotStarted --> Reversing: Reverse request
-    Running --> Finished: duration elapsed / Cancel / End
-    Running --> Reversing: Reverse request
-    Reversing --> Finished: play time reaches 0 / Cancel / End
-    Reversing --> Running: Start request
+    NotStarted --> Running: start()
+    NotStarted --> Canceled: cancel()
+    Running --> Finished: duration 结束
+    Running --> Paused: pause()
+    Running --> Canceled: cancel()
+    Paused --> Running: resume()
+    Paused --> Canceled: cancel()
     Finished --> [*]
-    Finished --> Running: Reset + Start
+    Canceled --> [*]
 ```
 
 ### 14.10.5 AnimatorManager
 
-`AnimatorManager` (207 lines) manages all animations attached to a single
-`RenderNode`:
-
-```
-// frameworks/base/libs/hwui/AnimatorManager.cpp, lines 34-55
-
-AnimatorManager::AnimatorManager(RenderNode& parent)
-        : mParent(parent), mAnimationHandle(nullptr), mCancelAllAnimators(false) {}
-
-void AnimatorManager::addAnimator(const sp<BaseRenderNodeAnimator>& animator) {
-    RenderNode* stagingTarget = animator->stagingTarget();
-    if (stagingTarget == &mParent) return;
-    mNewAnimators.emplace_back(animator.get());
-    if (stagingTarget) {
-        stagingTarget->removeAnimator(animator);
-    }
-    animator->attach(&mParent);
-}
-```
-
-The `pushStaging()` method transfers new animators from the staging list
-to the active list, and `animate()` advances all active animators for the
-current frame.
-
-### 14.10.6 Java-Side JNI Bridge
-
-On the Java side, `RenderNodeAnimator` (approximately 513 lines) wraps native
-HWUI animators.  View property animations (translationX, alpha, etc.) that
-target a `RenderNode` property use this path for maximum performance:
-
-```java
-// When you call view.animate().translationX(100):
-// 1. ViewPropertyAnimator creates a RenderNodeAnimator
-// 2. RenderNodeAnimator calls nStart() via JNI
-// 3. Native BaseRenderNodeAnimator starts on RenderThread
-// 4. Each RenderThread frame: native animate() updates RenderNode
-// 5. No UI thread involvement after start!
-```
-
-### 14.10.7 HWUI animate() Core Loop
-
-The `animate()` method on BaseRenderNodeAnimator computes the current
-value each RenderThread frame:
-
-```mermaid
-flowchart TD
-    A[RenderThread frame] --> B[AnimatorManager.animate]
-    B --> C{For each active animator}
-    C --> D[Compute playTime from currentFrameTime - startTime]
-    D --> E{playTime >= startDelay?}
-    E -->|No| F[Still in delay, skip]
-    E -->|Yes| G[fraction = playTime / duration]
-    G --> H[Clamp fraction to 0..1]
-    H --> I[interpolatedFraction = interpolator.interpolate fraction]
-    I --> J[value = fromValue + deltaValue * interpolatedFraction]
-    J --> K[Update RenderNode property]
-    K --> L{fraction >= 1.0?}
-    L -->|Yes| M[Mark finished, schedule callback to UI thread]
-    L -->|No| N[Continue next frame]
-```
-
-### 14.10.8 Property Types in HWUI
-
-HWUI can animate these RenderNode properties natively:
-
-| Property | Type | Description |
-|---|---|---|
-| `TRANSLATION_X` | float | Horizontal translation |
-| `TRANSLATION_Y` | float | Vertical translation |
-| `TRANSLATION_Z` | float | Z-axis translation (elevation) |
-| `SCALE_X` | float | Horizontal scale |
-| `SCALE_Y` | float | Vertical scale |
-| `ROTATION` | float | Z-axis rotation |
-| `ROTATION_X` | float | X-axis rotation (3D) |
-| `ROTATION_Y` | float | Y-axis rotation (3D) |
-| `ALPHA` | float | Opacity |
-| `X` | float | Absolute X position |
-| `Y` | float | Absolute Y position |
-| `Z` | float | Absolute Z position |
-
-These map directly to RenderNode properties and are applied during the
-display list replay phase without any Java callback.
-
-### 14.10.9 HWUI Interpolator Implementation
-
-The native interpolator infrastructure mirrors Java exactly.  In
-`frameworks/base/libs/hwui/Interpolator.cpp`:
-
-| Native Interpolator | Java Equivalent | Formula |
-|---|---|---|
-| `AccelerateDecelerateInterpolator` | Same | `cos((t+1)*PI)/2 + 0.5` |
-| `AccelerateInterpolator` | Same | `t^(2*factor)` |
-| `DecelerateInterpolator` | Same | `1-(1-t)^(2*factor)` |
-| `LinearInterpolator` | Same | `t` |
-| `PathInterpolator` | Same | Binary search on path points |
-| `OvershootInterpolator` | Same | Cubic overshoot |
-| `AnticipateInterpolator` | Same | Anticipation curve |
-| `BounceInterpolator` | Same | Piecewise bounce |
-| `CycleInterpolator` | Same | `sin(2*PI*cycles*t)` |
-| `LUTInterpolator` | N/A | Lookup table from Java samples |
-
-The `LUTInterpolator` is a special native interpolator used when a Java
-interpolator does not have a native equivalent.  The Java interpolator is
-sampled at regular intervals during `pushStaging()`, and the resulting
-lookup table is used for RenderThread animation.
-
-### 14.10.10 PropertyValuesAnimatorSet (Native)
-
-For `AnimatedVectorDrawable`, the native `PropertyValuesAnimatorSet`
-(`frameworks/base/libs/hwui/PropertyValuesAnimatorSet.cpp`) provides a
-complete AnimatorSet implementation in C++ that runs on the RenderThread.
-This enables complex multi-property AVD animations to run without any
-Java callbacks.
-
-### 14.10.11 AnimationContext and Frame Timing
-
-`AnimationContext` provides the frame timing context for native animations:
+`AnimatorManager`（207 行）管理附加到单个 `RenderNode` 上的所有动画：
 
 ```cpp
-// AnimationContext provides frameTimeMs() used by animations
-// to calculate elapsed time and fraction
-class AnimationContext {
-    nsecs_t frameTimeMs();
-    void startFrame();
-    void runRemainingAnimations(TreeInfo& info);
-    ...
+class AnimatorManager {
+public:
+    void pushStaging();  // 在同步点调用
+    void animate(AnimationContext& context);  // 每帧调用
+
+private:
+    std::vector<BaseRenderNodeAnimator*> mAnimators;      // 活跃动画
+    std::vector<BaseRenderNodeAnimator*> mStaging;        // 新增动画（来自 UI 线程）
+    std::vector<BaseRenderNodeAnimator*> mPendingFinish;  // 待完成动画
+    RenderNode* mTarget;
 };
 ```
 
-The frame time comes from the RenderThread's VSYNC timestamp, which may
-differ slightly from the UI thread's Choreographer timestamp.  This is
-intentional -- RenderThread processes the frame after the UI thread has
-finished, so it uses a slightly later timestamp.
+`pushStaging()` 方法将新的动画器从暂存列表转移到活跃列表，而 `animate()` 则为当前帧推进所有活跃的动画器。
 
-### 14.10.12 HWUI Animation and Display Lists
+### 14.10.6 Java 端 JNI 桥接
 
-HWUI animations modify `RenderNode` properties, which are applied during
-display list replay.  The modification happens **in-place** without
-re-recording the display list, making property animations extremely
-efficient:
+在 Java 端，`RenderNodeAnimator`（约 513 行）包装了原生 HWUI 动画器。针对 `RenderNode` 属性的 View 属性动画（例如 translationX、alpha 等）使用此路径以获得最佳性能：
+
+```java
+public class RenderNodeAnimator extends Animator {
+    private long mNativePtr;  // 指向原生 BaseRenderNodeAnimator 的指针
+
+    @Override
+    public void setupStartValues() { nSetupStartValues(mNativePtr); }
+
+    @Override
+    public void start() { nStart(mNativePtr); }
+
+    // JNI 方法
+    private static native long nCreateAnimator(int property, float finalValue);
+    private static native void nSetDuration(long ptr, long duration);
+}
+```
+
+### 14.10.7 HWUI animate() 核心循环
+
+`BaseRenderNodeAnimator` 的 `animate()` 方法在 RenderThread 的每一帧计算当前值：
 
 ```mermaid
-graph TD
-    subgraph "UI Thread"
-        DL[Record Display List] --> |"only on layout/draw"| SYNC[Sync to RenderThread]
-    end
-
-    subgraph "RenderThread"
-        SYNC --> PS[pushStaging - transfer new animators]
-        PS --> AN[animate - update RenderNode properties]
-        AN --> DRAW[Draw display list with updated properties]
-        DRAW --> |"properties applied during replay"| GPU[GPU render]
-    end
-
-    style AN fill:#f96,stroke:#333,stroke-width:2px
+flowchart TD
+    A[animate 调用] --> B[计算已用时间]
+    B --> C{动画已暂停?}
+    C -->|是| D[直接返回]
+    C -->|否| E[计算分数 = 已用时间 / 持续时间]
+    E --> F{分数 >= 1.0?}
+    F -->|否| G[应用插值器]
+    F -->|是| H[分数 = 1.0, 状态 = Finished]
+    G --> I[计算属性值]
+    I --> J[设置 RenderNode 属性]
+    H --> I
 ```
 
-Because animations modify properties but not the display list structure,
-the RenderThread can animate smoothly even if the UI thread never runs.
-This is why `view.animate().alpha(0.5f)` continues smoothly during GC
-pauses, while a custom `ValueAnimator` that calls `invalidate()` would
-stutter.
+### 14.10.8 HWUI 中的属性类型
 
-### 14.10.13 HWUI vs Java Animation Performance
+HWUI 可以原生地动画化以下 RenderNode 属性：
 
-| Aspect | Java (ValueAnimator) | Native (HWUI) |
+| 属性 | 类型 | 描述 |
 |---|---|---|
-| Thread | UI Thread | RenderThread |
-| Survives UI jank | No | Yes |
-| Property types | Any Java property | RenderNode properties only |
-| Flexibility | High (custom evaluators) | Limited (float properties) |
-| Overhead | Reflection, boxing | Direct native property set |
-| Use case | Complex, multi-object | Simple view property animations |
+| `TRANSLATION_X` | float | 水平平移 |
+| `TRANSLATION_Y` | float | 垂直平移 |
+| `TRANSLATION_Z` | float | Z 轴平移（高度） |
+| `SCALE_X` | float | 水平缩放 |
+| `SCALE_Y` | float | 垂直缩放 |
+| `ROTATION` | float | Z 轴旋转 |
+| `ROTATION_X` | float | X 轴旋转（3D） |
+| `ROTATION_Y` | float | Y 轴旋转（3D） |
+| `ALPHA` | float | 不透明度 |
+| `X` | float | 绝对 X 位置 |
+| `Y` | float | 绝对 Y 位置 |
+| `Z` | float | 绝对 Z 位置 |
 
----
+这些属性直接映射到 RenderNode 属性，并在显示列表（display list）重放阶段应用，无需任何 Java 回调。
 
-## 14.11 Drawable and Vector Animations
+### 14.10.9 HWUI 插值器（Interpolator）实现
 
-### 14.11.1 AnimatedVectorDrawable
+原生插值器基础设施与 Java 完全一致。在 `frameworks/base/libs/hwui/Interpolator.cpp` 中：
 
-`AnimatedVectorDrawable` (approximately 1,876 lines) animates the
-individual properties of a `VectorDrawable` -- paths, groups, and fills.
-Starting from API 25, it runs on the **RenderThread** for jank-free
-performance:
-
-```
-// frameworks/base/graphics/java/android/graphics/drawable/AnimatedVectorDrawable.java, lines 77-85
-
-/**
- * Starting from API 25, AnimatedVectorDrawable runs on RenderThread (as
- * opposed to on UI thread for earlier APIs). This means animations in
- * AnimatedVectorDrawable can remain smooth even when there is heavy workload
- * on the UI thread.
- */
-```
-
-### 14.11.2 AVD Architecture
-
-```mermaid
-graph TD
-    subgraph "XML Resources"
-        AVD["animated-vector XML"] --> VD["VectorDrawable XML"]
-        AVD --> OA1["ObjectAnimator XML (path)"]
-        AVD --> OA2["ObjectAnimator XML (group)"]
-    end
-
-    subgraph "Runtime"
-        AVD2[AnimatedVectorDrawable] --> VDS[VectorDrawableState]
-        AVD2 --> AS[AnimatorSet]
-        AS --> OA3[ObjectAnimator - pathData]
-        AS --> OA4[ObjectAnimator - fillColor]
-        AS --> OA5[ObjectAnimator - rotation]
-    end
-
-    subgraph "Rendering"
-        AVD2 --> |API 25+| RT[RenderThread native animator]
-        AVD2 --> |API < 25| UI[UI Thread animator]
-        RT --> Canvas[RecordingCanvas]
-        UI --> Canvas
-    end
-```
-
-### 14.11.3 VectorDrawable Properties
-
-`VectorDrawable` (approximately 2,398 lines) exposes numerous animatable
-properties:
-
-| Property | Target | Description |
+| 原生插值器 | Java 等效项 | 公式 |
 |---|---|---|
-| `pathData` | Path | SVG path morphing |
-| `fillColor` | Path | Fill color |
-| `fillAlpha` | Path | Fill opacity |
-| `strokeColor` | Path | Stroke color |
-| `strokeAlpha` | Path | Stroke opacity |
-| `strokeWidth` | Path | Stroke width |
-| `trimPathStart` | Path | Trim start (0-1) |
-| `trimPathEnd` | Path | Trim end (0-1) |
-| `trimPathOffset` | Path | Trim offset |
-| `rotation` | Group | Group rotation |
-| `pivotX`, `pivotY` | Group | Rotation pivot |
-| `scaleX`, `scaleY` | Group | Group scale |
-| `translateX`, `translateY` | Group | Group translation |
+| `AccelerateDecelerateInterpolator` | 相同 | `cos((t+1)*PI)/2 + 0.5` |
+| `AccelerateInterpolator` | 相同 | `t^(2*factor)` |
+| `DecelerateInterpolator` | 相同 | `1-(1-t)^(2*factor)` |
+| `LinearInterpolator` | 相同 | `t` |
+| `PathInterpolator` | 相同 | 对路径点进行二分查找 |
+| `OvershootInterpolator` | 相同 | 三次方过冲 |
+| `AnticipateInterpolator` | 相同 | 预判曲线 |
+| `BounceInterpolator` | 相同 | 分段弹跳 |
+| `CycleInterpolator` | 相同 | `sin(2*PI*cycles*t)` |
+| `LUTInterpolator` | 不适用 | 来自 Java 样本的查找表 |
 
-### 14.11.4 AVD RenderThread Execution Path
+`LUTInterpolator` 是一种特殊的原生插值器，当 Java 插值器没有原生等效项时使用。在 `pushStaging()` 期间，会以固定间隔对 Java 插值器进行采样，并将生成的查找表（lookup table）用于 RenderThread 动画。
 
-Starting from API 25, AVD animations execute natively on the RenderThread
-through this path:
+### 14.10.10 PropertyValuesAnimatorSet（原生）
+
+对于 `AnimatedVectorDrawable`，原生的 `PropertyValuesAnimatorSet`（`frameworks/base/libs/hwui/PropertyValuesAnimatorSet.cpp`）提供了一个完整的 C++ 版 AnimatorSet 实现，运行在 RenderThread 上。这使得复杂的多属性 AVD 动画无需任何 Java 回调即可运行。
+
+### 14.10.11 AnimationContext 与帧时序
+
+`AnimationContext` 为原生动画提供帧时序上下文：
+
+```cpp
+class AnimationContext {
+public:
+    nsecs_t frameTimeMs() const { return mFrameTimeMs; }
+
+private:
+    nsecs_t mFrameTimeMs;  // 来自 RenderThread VSYNC 的当前帧时间戳（毫秒）
+};
+```
+
+帧时间来自 RenderThread 的 VSYNC 时间戳，可能与 UI 线程的 Choreographer 时间戳略有差异。这是有意为之——RenderThread 在 UI 线程完成后才处理帧，因此它使用一个稍晚的时间戳。
+
+### 14.10.12 HWUI 动画与显示列表
+
+HWUI 动画修改 `RenderNode` 属性，这些属性在显示列表重放期间应用。修改是 **就地进行的**，无需重新录制显示列表，这使得属性动画极其高效：
 
 ```mermaid
 sequenceDiagram
-    participant App as Application Code
-    participant AVD as AnimatedVectorDrawable
-    participant AVDS as AnimatorSet (native)
+    participant App as 应用（UI 线程）
+    participant DP as 显示列表录制器
     participant RT as RenderThread
-    participant RN as RenderNode
-    participant VD as VectorDrawable (native)
+    participant GPU as GPU
 
-    App->>AVD: avd.start()
-    AVD->>AVDS: Start native AnimatorSet
-    AVDS->>RT: Register with RenderThread frame callback
-    loop each RenderThread frame
-        RT->>AVDS: onAnimationFrame(frameTime)
-        AVDS->>AVDS: Compute interpolated values
-        AVDS->>VD: Update path data / colors / transforms
-        VD->>RN: Invalidate RenderNode
-        RN->>RT: Re-record display list
-        RT->>RT: Draw frame
+    App->>DP: 录制绘制命令（一次性）
+    DP->>RT: 提交显示列表
+    loop 每一帧
+        RT->>RT: animate() 更新属性
+        RT->>RT: 重放显示列表（应用属性）
+        RT->>GPU: 绘制帧
     end
-    AVDS->>AVD: Animation complete callback
-    AVD->>App: AnimationCallback.onAnimationEnd()
 ```
 
-The key advantage is that the entire animation loop -- value computation,
-property update, and drawing -- happens on the RenderThread without any
-Java/JNI overhead per frame.
+由于动画修改的是属性而非显示列表结构，因此即使 UI 线程从不运行，RenderThread 也能流畅地执行动画。这就是为什么 `view.animate().alpha(0.5f)` 在 GC 暂停期间仍能流畅运行，而调用 `invalidate()` 的自定义 `ValueAnimator` 则会出现卡顿。
 
-### 14.11.5 Path Morphing in AVD
+### 14.10.13 HWUI 与 Java 动画性能对比
 
-One of the most powerful AVD features is **path morphing** -- smoothly
-transitioning between two SVG path shapes.  This requires:
+| 方面 | Java（ValueAnimator） | 原生（HWUI） |
+|---|---|---|
+| 线程 | UI 线程 | RenderThread |
+| 能否在 UI 卡顿下存活 | 否 | 能 |
+| 属性类型 | 任意 Java 属性 | 仅限 RenderNode 属性 |
+| 灵活性 | 高（自定义估值器） | 有限（float 属性） |
+| 开销 | 反射、装箱 | 直接设置原生属性 |
+| 使用场景 | 复杂、多对象 | 简单 View 属性动画 |
 
-1. Both paths must have the same number and types of path commands
-2. The framework interpolates each control point independently
-3. The result is a smooth morph between shapes
+---
+## 14.11 可绘制对象（Drawable）与矢量动画
+
+### 14.11.1 动画矢量可绘制对象（AnimatedVectorDrawable）
+
+`AnimatedVectorDrawable`（约1,876行代码）用于对 `VectorDrawable` 的各个属性——路径（paths）、组（groups）和填充（fills）——进行动画处理。从API 25开始，它在**渲染线程（RenderThread）**上运行，以实现无卡顿的性能：
 
 ```xml
-<objectAnimator
-    android:propertyName="pathData"
-    android:valueFrom="M0,0 L24,0 L24,24 L0,24 Z"
-    android:valueTo="M12,0 L24,12 L12,24 L0,12 Z"
-    android:valueType="pathType"
-    android:duration="500"/>
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/vectordrawable">
+    <target
+        android:name="rotationGroup"
+        android:animation="@animator/group_rotation" />
+    <target
+        android:name="path1"
+        android:animation="@animator/path_morph" />
+</animated-vector>
 ```
 
-This morphs a square into a diamond.  The framework uses `PathParser` to
-decompose each path into a sequence of points, then linearly interpolates
-each point between the start and end positions.
+### 14.11.2 AVD架构
 
-### 14.11.6 Trim Path Animation
+```mermaid
+graph TD
+    A[AnimatedVectorDrawable] --> B[VectorDrawable]
+    A --> C[ObjectAnimator Set]
+    
+    C --> D[Path Morph Animator]
+    C --> E[Group Transform Animator]
+    C --> F[Fill Color Animator]
+    
+    B --> G[VPathRenderer]
+    G --> H[VGroup Tree]
+    G --> I[VPath List]
+    
+    D --> J[ComplePath Morphing]
+    E --> K[Matrix Transforms]
+    F --> L[Color Interpolation]
+    
+    H --> M[VFullPath]
+    M --> N[PathData Nodes]
+```
 
-The trim path properties (`trimPathStart`, `trimPathEnd`, `trimPathOffset`)
-enable "drawing" effects where a path appears to be drawn progressively:
+### 14.11.3 VectorDrawable属性
+
+`VectorDrawable`（约2,398行代码）提供了许多可动画处理的属性：
+
+| 属性 | 目标 | 描述 |
+|---|---|---|
+| `pathData` | 路径 | SVG路径形态渐变 |
+| `fillColor` | 路径 | 填充颜色 |
+| `fillAlpha` | 路径 | 填充不透明度 |
+| `strokeColor` | 路径 | 描边颜色 |
+| `strokeAlpha` | 路径 | 描边不透明度 |
+| `strokeWidth` | 路径 | 描边宽度 |
+| `trimPathStart` | 路径 | 裁剪起始（0-1） |
+| `trimPathEnd` | 路径 | 裁剪结束（0-1） |
+| `trimPathOffset` | 路径 | 裁剪偏移量 |
+| `rotation` | 组 | 组旋转 |
+| `pivotX`, `pivotY` | 组 | 旋转中心点 |
+| `scaleX`, `scaleY` | 组 | 组缩放 |
+| `translateX`, `translateY` | 组 | 组平移 |
+
+### 14.11.4 AVD RenderThread执行路径
+
+从API 25开始，AVD动画通过以下路径在RenderThread上原生执行：
+
+```mermaid
+sequenceDiagram
+    participant UI as UI线程
+    participant RT as 渲染线程（RenderThread）
+    participant GPU
+    
+    UI->>RT: 注册AVD动画
+    RT->>RT: 原生动画循环
+    
+    loop 每帧（16ms）
+        RT->>RT: 计算属性值
+        RT->>RT: 更新VPath/组状态
+        RT->>RT: 准备Canvas命令
+        RT->>GPU: 提交绘制调用
+        GPU->>GPU: 合成帧
+    end
+    
+    RT->>UI: 动画完成回调
+```
+
+其关键优势在于，整个动画循环——包括数值计算、属性更新和绘制——都在RenderThread上完成，每帧都没有Java/JNI开销。
+
+### 14.11.5 AVD中的路径形态渐变
+
+AVD最强大的功能之一是**路径形态渐变（path morphing）**——在两个SVG路径形状之间平滑过渡。这需要：
+
+1. 两个路径必须具有相同数量和类型的路径命令
+2. 框架对每个控制点独立插值
+3. 结果是在形状之间平滑变形
 
 ```xml
-<!-- Animate trimPathEnd from 0 to 1 to "draw" the path -->
+<set xmlns:android="http://schemas.android.com/apk/res/android">
+    <objectAnimator
+        android:propertyName="pathData"
+        android:valueFrom="M0,0 L100,0 L100,100 L0,100 Z"
+        android:valueTo="M50,0 L100,50 L50,100 L0,50 Z"
+        android:duration="300"
+        android:valueType="pathType" />
+</set>
+```
+
+上述动画将一个正方形渐变过渡为菱形。框架使用 `PathParser` 将每个路径分解为点序列，然后在起始位置和结束位置之间对每个点进行线性插值。
+
+### 14.11.6 Trim Path动画
+
+裁剪路径属性（`trimPathStart`、`trimPathEnd`、`trimPathOffset`）可以实现“绘制”效果，即路径仿佛被渐进地画出：
+
+```xml
 <objectAnimator
     android:propertyName="trimPathEnd"
     android:valueFrom="0"
     android:valueTo="1"
-    android:duration="1000"/>
+    android:duration="1000"
+    android:interpolator="@android:interpolator/fast_out_slow_in" />
 ```
 
-Combined with `trimPathOffset`, this can create circular loading spinners
-and progress indicators.
+结合 `trimPathOffset` 使用，可以创建圆形加载动画和进度指示器。
 
-### 14.11.7 AVD Performance Characteristics
+### 14.11.7 AVD性能特性
 
-| Aspect | API < 25 | API >= 25 |
+| 方面 | API < 25 | API >= 25 |
 |---|---|---|
-| Thread | UI Thread | RenderThread |
-| Path morphing | Per-frame JNI | Pure native |
-| Multiple AVDs | Each adds UI load | Independent of UI |
-| During GC | Stutters | Smooth |
-| During layout | Stutters | Smooth |
-| Complexity limit | ~100 path nodes | ~500 path nodes |
+| 线程 | UI线程 | RenderThread |
+| 路径形态渐变 | 每帧JNI调用 | 纯原生 |
+| 多个AVD | 每个都增加UI负载 | 独立于UI |
+| GC期间 | 卡顿 | 流畅 |
+| 布局期间 | 卡顿 | 流畅 |
+| 复杂度限制 | ~100个路径节点 | ~500个路径节点 |
 
-Best practices for AVD performance:
+AVD性能的最佳实践：
 
-1. Keep path complexity low (fewer path commands = less computation)
-2. Prefer transforms (rotation, scale, translation) over path morphing
-3. Use trim path for "drawing" effects instead of path morphing
-4. Pre-compose complex shapes in a vector editor rather than animating
-   many simple shapes
+1. 保持路径复杂度较低（路径命令越少 = 计算量越少）
+2. 优先使用变换（旋转、缩放、平移）而非路径形态渐变
+3. 使用裁剪路径实现“绘制”效果，替代路径形态渐变
+4. 在矢量编辑器中预先合成复杂形状，而不是对许多简单形状分别动画
 
-### 14.11.8 VectorDrawable Rendering Pipeline
+### 14.11.8 VectorDrawable渲染管线
 
 ```mermaid
-flowchart TD
-    A[XML/Code defines VectorDrawable] --> B[Parse groups, paths, clips]
-    B --> C[Build native VectorDrawable tree]
-    C --> D{Animation running?}
-    D -->|No| E[Static render to Canvas]
-    D -->|Yes| F[AnimatedVectorDrawableState]
-    F --> G[Native PropertyValuesAnimatorSet]
-    G --> |each frame| H[Update native properties]
-    H --> I[Invalidate RenderNode]
-    I --> J[RenderThread redraws VD to texture]
-    J --> K[Composite with rest of UI]
+graph LR
+    A[VectorDrawable] --> B[VectorDrawableState]
+    B --> C[VPathRenderer]
+    
+    C --> D[解析路径数据]
+    D --> E[VPath Tree]
+    E --> F[VGroup 根节点]
+    
+    F --> G[子VGroup]
+    F --> H[VFullPath]
+    
+    G --> I[矩阵变换]
+    H --> J[路径绘制]
+    
+    I --> K[Canvas]
+    J --> K
+    
+    K --> L[Skia渲染器]
+    L --> M[GPU]
 ```
 
 ### 14.11.9 AnimationDrawable
 
-`AnimationDrawable` provides simple frame-by-frame animation, displaying
-a sequence of drawables at fixed intervals.  Each frame is specified as a
-drawable with a duration in the XML:
+`AnimationDrawable` 提供简单的逐帧动画，以固定时间间隔显示一系列可绘制对象。每一帧在XML中指定为一个带有持续时间的可绘制对象：
 
 ```xml
-<animation-list android:oneshot="false">
-    <item android:drawable="@drawable/frame1" android:duration="100"/>
-    <item android:drawable="@drawable/frame2" android:duration="100"/>
-    <item android:drawable="@drawable/frame3" android:duration="100"/>
+<animation-list xmlns:android="http://schemas.android.com/apk/res/android"
+    android:oneshot="false">
+    <item android:drawable="@drawable/frame1" android:duration="50" />
+    <item android:drawable="@drawable/frame2" android:duration="50" />
+    <item android:drawable="@drawable/frame3" android:duration="50" />
 </animation-list>
 ```
 
 ### 14.11.10 AnimatedImageDrawable
 
-`AnimatedImageDrawable` (API 28+) supports animated image formats like
-GIF and WebP.  It decodes frames on a worker thread and uses Choreographer
-for frame scheduling, providing smooth playback without blocking the UI
-thread.
+`AnimatedImageDrawable`（API 28以上）支持GIF和WebP等动画图像格式。它在工作线程上解码帧，并使用帧回调管理器（Choreographer）进行帧调度，从而在不阻塞UI线程的情况下提供流畅的播放。
 
 ---
-
 ## 14.12 Choreographer
 
-### 14.12.1 Overview
+### 14.12.1 概述
 
-`Choreographer` (1,741 lines) is the central timing coordinator for all
-UI-thread work in Android.  It receives VSYNC signals from the display
-subsystem and dispatches ordered callbacks that collectively produce each
-frame.
+`Choreographer` (1,741 行) 是 Android 中所有 UI 线程工作的核心时间协调器。它从显示子系统接收 VSYNC 信号，并分派有序回调，共同生成每一帧。
 
-Source:
+源代码：
 `frameworks/base/core/java/android/view/Choreographer.java`
 
-### 14.12.2 Callback Types and Ordering
+### 14.12.2 回调类型与顺序
 
 ```
 // Choreographer.java, lines 321-363
@@ -3499,17 +3121,17 @@ graph LR
     C --> |next VSYNC| V
 ```
 
-The ordering ensures:
+该顺序确保：
 
-1. Input events are processed first (finger positions updated)
-2. Animations run next (properties updated based on new time)
-3. Inset animations gather combined inset updates
-4. Traversal performs layout and draw with the new state
-5. Commit adjusts start times if frames were skipped
+1. 首先处理输入事件（手指位置已更新）
+2. 然后运行动画（属性根据新时间更新）
+3. 内嵌动画收集合并的内嵌更新
+4. 遍历使用新状态执行布局与绘制
+5. 提交在丢帧时调整起始时间
 
-### 14.12.3 Per-Thread Singleton
+### 14.12.3 每线程单例
 
-Each `Looper` thread gets its own Choreographer via `ThreadLocal`:
+每个 `Looper` 线程通过 `ThreadLocal` 获取自己的 Choreographer：
 
 ```
 // Choreographer.java, lines 127-141
@@ -3531,18 +3153,11 @@ private static final ThreadLocal<Choreographer> sThreadInstance =
 };
 ```
 
-In Android 17 the constructor no longer takes a `vsyncSource` argument (see
-§14.12.4 and §14.12.11) -- a separate `sSfThreadInstance` ThreadLocal supplies
-the SurfaceFlinger-timed instance.
+在 Android 17 中，构造函数不再接收 `vsyncSource` 参数（参见 §14.12.4 和 §14.12.11）—— 一个独立的 `sSfThreadInstance` ThreadLocal 提供 SurfaceFlinger 计时的实例。
 
-### 14.12.4 VSYNC Integration
+### 14.12.4 VSYNC 集成
 
-Choreographer receives VSYNC through `FrameDisplayEventReceiver`.  In Android 17
-the `[DisplayEventReceiver][Choreographer] Remove vsyncSource and merge
-instances` change dropped the `vsyncSource` parameter from both the
-Choreographer constructor and `FrameDisplayEventReceiver`.  A Choreographer is
-now distinguished only by an optional `layerHandle` (the default UI instance
-passes none; a SurfaceControl-attached instance passes its layer handle):
+Choreographer 通过 `FrameDisplayEventReceiver` 接收 VSYNC。在 Android 17 中，`[DisplayEventReceiver][Choreographer] Remove vsyncSource and merge instances` 更改从 Choreographer 构造函数和 `FrameDisplayEventReceiver` 中移除了 `vsyncSource` 参数。现在 Choreographer 仅通过可选的 `layerHandle` 来区分（默认 UI 实例不传递任何层句柄；与 SurfaceControl 关联的实例传递其层句柄）：
 
 ```
 // Choreographer.java, lines 371-388
@@ -3563,7 +3178,7 @@ private Choreographer(Looper looper, long layerHandle) {
 }
 ```
 
-### 14.12.5 Frame Callback Scheduling
+### 14.12.5 帧回调调度
 
 ```mermaid
 sequenceDiagram
@@ -3583,10 +3198,9 @@ sequenceDiagram
     end
 ```
 
-### 14.12.6 Callback Queue
+### 14.12.6 回调队列
 
-Each callback type has its own `CallbackQueue` (a singly-linked list sorted
-by due time):
+每种回调类型都有自己的 `CallbackQueue`（按到期时间排序的单链表）：
 
 ```
 // Choreographer.java, postCallbackDelayedInternal (lines 622-644)
@@ -3609,9 +3223,9 @@ private void postCallbackDelayedInternal(int callbackType,
 }
 ```
 
-### 14.12.7 Frame Time and Jank Detection
+### 14.12.7 帧时间与卡顿检测
 
-Choreographer detects skipped frames and logs warnings:
+Choreographer 检测掉帧并记录警告：
 
 ```
 // Choreographer.java, line 178-179
@@ -3619,17 +3233,11 @@ private static final int SKIPPED_FRAME_WARNING_LIMIT = SystemProperties.getInt(
         "debug.choreographer.skipwarning", 30);
 ```
 
-The famous log message "Skipped N frames! The application may be doing
-too much work on its main thread" originates from the `doFrame()` method
-when the time gap between frames exceeds `SKIPPED_FRAME_WARNING_LIMIT *
-frameInterval`.
+著名的日志消息 "Skipped N frames! The application may be doing too much work on its main thread" 源自 `doFrame()` 方法，当帧之间的时间间隔超过 `SKIPPED_FRAME_WARNING_LIMIT * frameInterval` 时触发。
 
-### 14.12.8 Buffer Stuffing Recovery
+### 14.12.8 缓冲区填充恢复
 
-Modern Choreographer includes buffer stuffing detection and recovery
-(`BufferStuffingState`, around lines 244-282).  When the app is blocked waiting
-for buffer release (indicating too many queued frames), Choreographer adds
-timing offsets to recover:
+现代 Choreographer 包含缓冲区填充检测与恢复（`BufferStuffingState`，大约在 244-282 行）。当应用因等待缓冲区释放（表明排队帧过多）而阻塞时，Choreographer 会添加时间偏移以恢复：
 
 ```
 // Choreographer.java, lines 290-294
@@ -3640,20 +3248,18 @@ public void onWaitForBufferRelease(long durationNanos) {
 }
 ```
 
-### 14.12.9 FrameInfo for Jank Tracking
+### 14.12.9 用于卡顿追踪的 FrameInfo
 
 ```
 // Choreographer.java, line 307
 FrameInfo mFrameInfo = new FrameInfo();
 ```
 
-`FrameInfo` records timestamps at key points during frame processing,
-used by the jank tracking infrastructure (Perfetto, HWUI) to measure
-where time is spent in each frame.
+`FrameInfo` 记录帧处理过程中关键点的时间戳，供卡顿追踪基础设施（Perfetto、HWUI）使用，以测量每帧中时间的消耗位置。
 
-### 14.12.10 The doFrame() Method
+### 14.12.10 doFrame() 方法
 
-The core frame dispatch method processes all callback types in order:
+核心帧分派方法按顺序处理所有回调类型：
 
 ```mermaid
 sequenceDiagram
@@ -3676,34 +3282,23 @@ sequenceDiagram
     Choreo->>Choreo: doCallbacks(CALLBACK_COMMIT)
 ```
 
-Each `doCallbacks()` call extracts all callbacks from the queue whose due
-time has passed and invokes them.
+每次 `doCallbacks()` 调用从队列中提取所有到期时间已过的回调并调用它们。
 
-### 14.12.11 App vs SurfaceFlinger Timing
+### 14.12.11 应用与 SurfaceFlinger 计时
 
-Through Android 16, Choreographer carried an explicit VSYNC source on each
-instance (`VSYNC_SOURCE_APP` for UI rendering and `VSYNC_SOURCE_SURFACE_FLINGER`
-for compositor-timed work).  Android 17 **removed those constants** and merged
-the construction path: there is no `vsyncSource` argument anymore.  The
-distinction now lives in *which* instance you fetch rather than in a per-VSYNC
-enum:
+在 Android 16 之前，Choreographer 在每个实例上携带了一个显式的 VSYNC 源（`VSYNC_SOURCE_APP` 用于 UI 渲染，`VSYNC_SOURCE_SURFACE_FLINGER` 用于合成器计时工作）。Android 17 **移除了这些常量** 并合并了构造路径：不再有 `vsyncSource` 参数。区分现在存在于 *获取哪个实例*，而非通过某个 VSYNC 枚举：
 
-| Instance | Accessor | Usage |
+| 实例 | 访问器 | 用途 |
 |---|---|---|
-| App Choreographer | `Choreographer.getInstance()` | UI rendering (default) |
-| SF Choreographer | `Choreographer.getSfInstance()` (now `@Deprecated`) | Compositor-timed operations |
-| SurfaceControl-attached | `getInstanceForSurfaceControl(layerHandle, looper)` | Per-layer timing |
+| 应用 Choreographer | `Choreographer.getInstance()` | UI 渲染（默认） |
+| SF Choreographer | `Choreographer.getSfInstance()`（现为 `@Deprecated`） | 合成器计时操作 |
+| 附加到 SurfaceControl 的实例 | `getInstanceForSurfaceControl(layerHandle, looper)` | 每层计时 |
 
-App-timed VSYNC still fires slightly earlier than SurfaceFlinger-timed VSYNC to
-give the app time to render before composition.  The `SurfaceAnimationRunner`
-uses the SF-timed pulse via `SfVsyncFrameCallbackProvider` to synchronize WM
-animations with the compositor.  `getSfInstance()` is now deprecated in favor
-of using vsync IDs with the regular Choreographer.
+应用计时的 VSYNC 仍然比 SurfaceFlinger 计时的 VSYNC 稍早触发，以便在合成之前为应用留出渲染时间。`SurfaceAnimationRunner` 通过 `SfVsyncFrameCallbackProvider` 使用 SF 计时的脉冲，将窗口管理器动画与合成器同步。`getSfInstance()` 现已弃用，推荐在与常规 Choreographer 配合使用 vsync ID。
 
-### 14.12.12 Frame Scheduling
+### 14.12.12 帧调度
 
-When a callback is posted, Choreographer schedules the next VSYNC if one
-is not already scheduled:
+当发布一个回调时，如果尚未安排 VSYNC，Choreographer 会安排下一个 VSYNC：
 
 ```
 // Choreographer.java, scheduleFrameLocked (simplified)
@@ -3732,14 +3327,11 @@ private void scheduleFrameLocked(long now) {
 }
 ```
 
-Key detail: messages are set as **asynchronous** to bypass any
-synchronization barriers on the message queue, ensuring VSYNC processing
-is never delayed by other messages.
+关键细节：消息被设置为**异步**，以绕过消息队列上的任何同步屏障，确保 VSYNC 处理永远不会被其他消息延迟。
 
 ### 14.12.13 FrameDisplayEventReceiver
 
-The `FrameDisplayEventReceiver` is a private inner class that bridges
-between the native display event system and the Java Choreographer:
+`FrameDisplayEventReceiver` 是一个私有内部类，在原生显示事件系统和 Java Choreographer 之间建立桥梁：
 
 ```java
 // Choreographer.java, lines 1579-1620 (simplified). In Android 17 the
@@ -3769,13 +3361,11 @@ private final class FrameDisplayEventReceiver extends DisplayEventReceiver
 }
 ```
 
-The receiver is a `Runnable` that posts itself as a message.  The message
-timestamp matches the VSYNC timestamp, ensuring the frame processing
-happens at the correct time relative to other messages in the queue.
+该接收器是一个 `Runnable`，将自己作为消息发布。消息时间戳与 VSYNC 时间戳匹配，确保帧处理在相对于队列中其他消息的正确时间发生。
 
-### 14.12.14 FPS Divisor
+### 14.12.14 FPS 除数
 
-For low-FPS experiments, Choreographer supports an FPS divisor:
+针对低 FPS 实验，Choreographer 支持 FPS 除数：
 
 ```java
 void setFPSDivisor(int divisor) {
@@ -3784,21 +3374,19 @@ void setFPSDivisor(int divisor) {
 }
 ```
 
-When `mFPSDivisor > 1`, Choreographer skips frames by not processing
-every VSYNC.  For example, `mFPSDivisor = 2` on a 120Hz display would
-result in 60fps rendering.
+当 `mFPSDivisor > 1` 时，Choreographer 通过不处理每个 VSYNC 来跳过帧。例如，在 120Hz 显示屏上 `mFPSDivisor = 2` 将导致 60fps 渲染。
 
-### 14.12.15 Choreographer System Properties
+### 14.12.15 Choreographer 系统属性
 
-| Property | Default | Purpose |
+| 属性 | 默认值 | 用途 |
 |---|---|---|
-| `debug.choreographer.vsync` | true | Enable VSYNC-based timing |
-| `debug.choreographer.frametime` | true | Use frame time instead of current time |
-| `debug.choreographer.skipwarning` | 30 | Number of skipped frames before warning |
+| `debug.choreographer.vsync` | true | 启用基于 VSYNC 的计时 |
+| `debug.choreographer.frametime` | true | 使用帧时间而非当前时间 |
+| `debug.choreographer.skipwarning` | 30 | 警告前跳过的帧数 |
 
-### 14.12.16 VsyncCallback vs FrameCallback
+### 14.12.16 VsyncCallback 与 FrameCallback
 
-Choreographer offers two callback interfaces:
+Choreographer 提供两个回调接口：
 
 ```java
 // Traditional callback - receives only frame time
@@ -3812,19 +3400,11 @@ public interface VsyncCallback {
 }
 ```
 
-`VsyncCallback` (API 33+) provides richer information including the
-VSYNC ID, preferred frame timeline, and expected presentation time.
-This enables more precise animation timing for variable refresh rate
-displays.
+`VsyncCallback`（API 33+）提供更丰富的信息，包括 VSYNC ID、首选帧时间线和预期呈现时间。这为可变刷新率显示屏提供更精确的动画计时。
 
-### 14.12.17 Expected Presentation Time
+### 14.12.17 预期呈现时间
 
-On devices with variable refresh rate displays, the presentation time may
-not be a fixed interval from the VSYNC.  Choreographer exposes the expected
-presentation time through `FrameData`, which carries the render start time
-and the set of candidate frame timelines.  The per-timeline values (VSYNC id,
-deadline, expected present time) live on the nested `FrameTimeline` class, and
-`getPreferredFrameTimeline()` returns the platform-preferred one:
+在具有可变刷新率显示屏的设备上，呈现时间可能不是与 VSYNC 固定的间隔。Choreographer 通过 `FrameData` 公开预期呈现时间，该数据携带渲染开始时间和一组候选帧时间线。每个时间线的值（VSYNC ID、截止时间、预期呈现时间）位于嵌套的 `FrameTimeline` 类中，而 `getPreferredFrameTimeline()` 返回平台首选的时间线：
 
 ```java
 public static class FrameData {
@@ -3841,11 +3421,9 @@ public static class FrameTimeline {
 }
 ```
 
-Animations can read the preferred timeline's expected presentation time to
-pre-compute the value that will be visible when the frame actually appears on
-screen, rather than the value at the animation callback time.
+动画可以读取首选时间线的预期呈现时间，以预先计算在帧实际出现在屏幕上时将可见的值，而不是动画回调时刻的值。
 
-### 14.12.18 Choreographer and AnimationHandler Integration
+### 14.12.18 Choreographer 与 AnimationHandler 集成
 
 ```mermaid
 graph TD
@@ -3862,15 +3440,11 @@ graph TD
 ```
 
 ---
+## 14.13 专门的 Shell 动画
 
-## 14.13 Specialized Shell Animations
+### 14.13.1 Shell 动画基础设施
 
-### 14.13.1 Shell Animation Infrastructure
-
-The Shell process manages all system-level animations through a consistent
-infrastructure.  Each subsystem (PIP, unfold, back, desktop) provides
-animation handlers that integrate with the Shell's main thread and
-transaction pipeline:
+Shell 进程通过一致的基础设施管理所有系统级动画。每个子系统（PIP、展开、返回、桌面）都提供动画处理器，与 Shell 的主线程和事务管线集成：
 
 ```mermaid
 graph TD
@@ -3897,84 +3471,74 @@ graph TD
     DTH --> WT
 ```
 
-All shell animations share:
+所有 Shell 动画共享以下内容：
 
-1. **TransactionPool**: Reusable transaction objects to avoid allocation
-2. **ValueAnimator**: Standard property animation for timing
-3. **SurfaceControl operations**: Direct compositor-level transforms
-4. **Jank monitoring**: Integration with InteractionJankMonitor
+1. **TransactionPool**：可复用的事务对象，避免内存分配
+2. **ValueAnimator**：用于计时的标准属性动画
+3. **SurfaceControl 操作**：直接在合成器层面的变换
+4. **Jank 监控**：与 InteractionJankMonitor 集成
 
-### 14.13.2 Picture-in-Picture (PIP) Animations
+### 14.13.2 画中画（PIP）动画
 
-The PIP animation system handles the unique requirements of transitioning
-a window into and out of the PIP overlay:
+画中画动画系统处理窗口进入和退出 PIP 叠加层的独特需求：
 
-Source: `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/pip2/animation/`
+源码：`frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/pip2/animation/`
 
-Key animations:
+关键动画：
 
-- **Enter PIP**: Full-screen window shrinks to PIP bounds with corner radius
-- **Exit PIP**: PIP window expands back to full screen
-- **PIP resize**: Smooth bounds change while in PIP mode
-- **PIP dismiss**: Fade + scale down to dismiss point
+- **进入 PIP**：全屏窗口缩小到 PIP 边界，并带有圆角半径
+- **退出 PIP**：PIP 窗口扩展回全屏
+- **PIP 调整大小**：在 PIP 模式下平滑改变边界
+- **PIP 关闭**：渐隐 + 缩小到关闭点
 
-The animations operate directly on `SurfaceControl` transactions for
-smooth, compositor-level performance.
+这些动画直接作用于 `SurfaceControl` 事务，以获得流畅的合成器级性能。
 
-### 14.13.3 Unfold Animations
+### 14.13.3 展开动画
 
-Source: `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/unfold/animation/`
+源码：`frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/unfold/animation/`
 
-Unfold animations handle the foldable device transitions:
+展开动画处理可折叠设备的过渡：
 
-- **Unfold**: Content scales and translates as the device opens
-- **Fold**: Reverse of unfold
-- **Half-fold**: Content adjusts for tabletop mode
+- **展开**：设备打开时，内容进行缩放和平移
+- **折叠**：展开的逆过程
+- **半折叠**：内容调整为桌面模式
 
-These use `SurfaceControl` transforms driven by the hinge angle sensor,
-providing real-time visual feedback as the user opens or closes the device.
+这些动画使用由铰链角度传感器驱动的 `SurfaceControl` 变换，在用户打开或关闭设备时提供实时的视觉反馈。
 
-### 14.13.4 Desktop Mode Animations
+### 14.13.4 桌面模式动画
 
-Desktop mode (freeform windowing) introduces window management animations:
+桌面模式（自由窗口）引入了窗口管理动画：
 
-- Window drag and resize with spring-based snapping
-- Window minimize/maximize transitions
-- Window tiling animations
+- 带有弹簧吸附效果的窗口拖动和调整大小
+- 窗口最小化/最大化过渡
+- 窗口平铺动画
 
-### 14.13.5 Letterbox Animations
+### 14.13.5 信箱动画
 
-When an app that does not support the current display aspect ratio is
-shown, the system applies letterbox bars and may animate the transition
-between different letterbox states.
+当显示不支持当前屏幕宽高比的应用时，系统会显示信箱条，并可能在不同的信箱状态之间进行过渡动画。
 
-### 14.13.6 Dimmer Animations
+### 14.13.6 调光器动画
 
-`DimmerAnimationHelper` in the WM provides smooth dimming transitions
-when a window needs a dim layer behind it (e.g., dialogs, split-screen
-dividers).
+WM 中的 `DimmerAnimationHelper` 在窗口需要其背后的调光层时（例如对话框、分屏分隔条）提供平滑的调光过渡。
 
-### 14.13.7 Split-Screen Divider Animations
+### 14.13.7 分屏分隔条动画
 
-When entering or exiting split-screen mode, the divider bar animates
-between its hidden and visible states.  The animation uses spring physics
-for the divider position and smooth alpha transitions for visibility.
+当进入或退出分屏模式时，分隔条在其隐藏和可见状态之间进行动画过渡。该动画使用弹簧物理效果来驱动分隔条位置，并使用平滑的透明度过渡来控制可见性。
 
-### 14.13.8 Letterbox Animation Details
+### 14.13.8 信箱动画详情
 
-Letterbox animations handle the transition between different letterbox
-states:
+信箱动画处理不同信箱状态之间的过渡：
 
-| State Transition | Animation |
+| 状态过渡 | 动画 |
 |---|---|
-| No letterbox -> Letterboxed | Bars slide in from edges |
-| Letterboxed -> No letterbox | Bars slide out to edges |
-| Letterbox position change | Smooth bounds transition |
-| Orientation change with letterbox | Crossfade with new configuration |
+| 无信箱 -> 有信箱 | 条状区域从边缘滑入 |
+| 有信箱 -> 无信箱 | 条状区域从边缘滑出 |
+| 信箱位置改变 | 平滑的边界过渡 |
+| 旋转时信箱变化 | 与新配置的交叉渐变 |
 
-### 14.13.9 App Launch Animation
+### 14.13.9 应用启动动画
 
-The default app launch animation in Shell typically follows this sequence:
+Shell 中的默认应用启动动画通常遵循以下顺序：
 
 ```mermaid
 sequenceDiagram
@@ -3990,23 +3554,20 @@ sequenceDiagram
     Note over L,BG: Transition ends
 ```
 
-The animation is customizable through window animation style attributes
-in the app's theme.  Custom launchers can provide their own animations
-through `RemoteTransition`.
+该动画可通过应用主题中的窗口动画样式属性进行自定义。自定义启动器可以通过 `RemoteTransition` 提供自己的动画。
 
-### 14.13.10 Task-to-Task Animation
+### 14.13.10 任务间动画
 
-When switching between tasks (e.g., from Recents), the animation handles:
+在任务之间切换时（例如从最近任务），动画会处理：
 
-1. **Closing task**: Slides out or fades with scale-down
-2. **Opening task**: Slides in or fades with scale-up
-3. **Wallpaper**: Parallax effect if visible
-4. **Navigation bar**: Fade between app-colored and default states
+1. **关闭的任务**：滑出或渐隐并缩小
+2. **打开的任务**：滑入或渐显并放大
+3. **壁纸**：如果可见，应用视差效果
+4. **导航栏**：在应用着色状态和默认状态之间渐变
 
-### 14.13.11 Recents Animation Integration
+### 14.13.11 最近任务动画集成
 
-The Recents animation (swipe-up gesture) is a special case that gives the
-Launcher temporary control of the entire surface hierarchy:
+最近任务动画（上滑手势）是一种特殊情况，它让启动器临时控制整个界面层级：
 
 ```mermaid
 sequenceDiagram
@@ -4031,58 +3592,36 @@ sequenceDiagram
     end
 ```
 
-This gives the Launcher full creative control over the transition
-animation, enabling custom Recents UI designs.
+这让启动器能够完全掌控过渡动画，从而实现自定义的最近任务界面设计。
 
-### 14.13.12 Animation Synchronization with SurfaceFlinger
+### 14.13.12 与 SurfaceFlinger 的动画同步
 
-All shell animations ultimately produce `SurfaceControl.Transaction`
-objects that are applied atomically by SurfaceFlinger.  Key transaction
-operations used:
+所有 Shell 动画最终都会生成 `SurfaceControl.Transaction` 对象，并由 SurfaceFlinger 原子性地应用。使用的主要事务操作：
 
-| Operation | Purpose |
+| 操作 | 用途 |
 |---|---|
-| `setPosition(x, y)` | Move the surface |
-| `setScale(sx, sy)` | Scale the surface |
-| `setAlpha(alpha)` | Set surface opacity |
-| `setMatrix(a, b, c, d)` | Apply 2x2 transform matrix |
-| `setCornerRadius(r)` | Round corners |
-| `setBackgroundBlurRadius(r)` | Apply background blur |
-| `setCrop(rect)` | Clip to rectangle |
-| `setLayer(z)` | Set Z-order |
-| `setRelativeLayer(ref, z)` | Z-order relative to another surface |
-| `reparent(newParent)` | Move in the surface hierarchy |
-| `show()` / `hide()` | Visibility |
+| `setPosition(x, y)` | 移动表面 |
+| `setScale(sx, sy)` | 缩放表面 |
+| `setAlpha(alpha)` | 设置表面透明度 |
+| `setMatrix(a, b, c, d)` | 应用 2x2 变换矩阵 |
+| `setCornerRadius(r)` | 圆角 |
+| `setBackgroundBlurRadius(r)` | 应用背景模糊 |
+| `setCrop(rect)` | 裁剪到矩形 |
+| `setLayer(z)` | 设置 Z 顺序 |
+| `setRelativeLayer(ref, z)` | 相对于另一个表面的 Z 顺序 |
+| `reparent(newParent)` | 在表面层级中移动 |
+| `show()` / `hide()` | 可见性 |
 
-Transactions can be applied synchronously (`apply()`) or deferred to the
-next VSYNC (`setDesiredPresentTime()`) for smoother timing.
+事务可以同步应用（`apply()`），或推迟到下一个 VSYNC（`setDesiredPresentTime()`）以获得更平滑的计时。
+## 14.14 自适应刷新率与帧率提示
 
----
+Android 17 延续了平台向自适应刷新率（Adaptive Refresh Rate，ARR）显示屏发展的方向，面板的刷新率是根据每一帧选择的，而非固定值。这对动画有直接影响：动画越需要流畅，系统应请求的帧率就越高；相反，缓慢的漂移动画可以以较低的速率运行以节省电量。本次版本中添加或重做的若干 API 让动画代码能够参与这一决策，而不是完全将刷新率交给平台的启发式规则。
 
-## 14.14 Adaptive Refresh Rate and Frame Rate Hints
+### 14.14.1 帧率决策问题
 
-Android 17 continues the platform's push toward Adaptive Refresh Rate (ARR)
-displays, where the panel's refresh rate is chosen per-frame rather than fixed.
-For animations this matters directly: the smoother an animation needs to be, the
-higher the frame rate the system should request, and conversely a slow drift can
-run at a lower rate to save power.  Several APIs added or reworked in this
-release let animation code participate in that decision instead of leaving the
-refresh rate entirely to platform heuristics.
+在多刷新率（Multi-Refresh-Rate，MRR）面板上，显示屏在一小组固定速率之间切换（例如 60Hz 和 120Hz）。而在 ARR 面板上，可实现的速率在范围内实质上是连续的，因此问题不再是“60 还是 120？”，而是“什么速率最匹配内容的运动？”以 120Hz 运行缓慢、几乎不动的动画会浪费电量；以 60Hz 运行快速滑动则显得卡顿。
 
-### 14.14.1 The Frame Rate Decision Problem
-
-On a multi-refresh-rate (MRR) panel the display hops between a small set of
-fixed rates (for example 60Hz and 120Hz).  On an ARR panel the achievable rate
-is effectively continuous within a range, so the question is no longer "60 or
-120?" but "what rate best matches the content's motion?"  Running a slow,
-barely-moving animation at 120Hz wastes power; running a fast swipe at 60Hz
-looks choppy.
-
-The platform already infers a frame rate "category" from view invalidations, but
-that heuristic cannot know how *fast* content is actually moving.  The Android 17
-APIs close that gap by letting a view (or drawable) tell the framework either an
-explicit preferred rate, a coarse category, or a velocity that the system maps
-to a rate.
+平台已经从视图失效中推断出帧率“类别”，但这种启发式方法无法知道内容实际移动得有多*快*。Android 17 的 API 弥补了这一差距，允许视图（或可绘制对象）告诉框架一个明确的首选速率、一个粗略的类别，或者一个系统可映射到某速率的速度（velocity）值。
 
 ```mermaid
 graph TD
@@ -4102,10 +3641,9 @@ graph TD
     CB --> SF
 ```
 
-### 14.14.2 View Frame Rate Preferences
+### 14.14.2 视图帧率偏好
 
-`View` exposes a public preferred-frame-rate API
-(`frameworks/base/core/java/android/view/View.java`, lines 35127 and 35159):
+`View` 公开了一个首选帧率 API（`frameworks/base/core/java/android/view/View.java`，第 35127 行和第 35159 行）：
 
 ```java
 // Set an explicit rate, or one of the category constants
@@ -4113,46 +3651,30 @@ public void setRequestedFrameRate(float frameRate);
 public float getRequestedFrameRate();
 ```
 
-A positive `frameRate` is an explicit request in Hz; otherwise one of the
-category sentinels (defined around lines 5958-5966) is passed:
+正值 `frameRate` 表示以 Hz 为单位的明确请求；否则传入以下类别哨兵值之一（大约在 5958-5966 行定义）：
 
-| Constant | Value | Meaning |
+| 常量 | 值 | 含义 |
 |---|---|---|
-| `REQUESTED_FRAME_RATE_CATEGORY_DEFAULT` | `Float.NaN` | Let the framework decide (default) |
-| `REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE` | -1 | No opinion |
-| `REQUESTED_FRAME_RATE_CATEGORY_LOW` | -2 | Slow/idle motion |
-| `REQUESTED_FRAME_RATE_CATEGORY_NORMAL` | -3 | Standard UI motion |
-| `REQUESTED_FRAME_RATE_CATEGORY_HIGH` | -4 | Fast/high-smoothness motion |
+| `REQUESTED_FRAME_RATE_CATEGORY_DEFAULT` | `Float.NaN` | 由框架决定（默认） |
+| `REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE` | -1 | 无偏好 |
+| `REQUESTED_FRAME_RATE_CATEGORY_LOW` | -2 | 慢速/空闲运动 |
+| `REQUESTED_FRAME_RATE_CATEGORY_NORMAL` | -3 | 标准 UI 运动 |
+| `REQUESTED_FRAME_RATE_CATEGORY_HIGH` | -4 | 快速/高流畅度运动 |
 
-The preference is stored in `mPreferredFrameRate` and is only valid while the
-view keeps invalidating; it does **not** propagate to child views of a
-`ViewGroup`.  Internally, `votePreferredFrameRate()` and
-`calculateFrameRateCategory()` (around lines 34954 and 34909) combine the
-explicit preference with the view's measured behavior and forward the result to
-`ViewRootImpl.votePreferredFrameRate()`, which ultimately influences the
-SurfaceControl frame rate vote.  These paths are guarded by the
-`toolkit_set_frame_rate_read_only` and related flags in
-`frameworks/base/core/java/android/view/flags/refresh_rate_flags.aconfig`.
+该偏好存储在 `mPreferredFrameRate` 中，仅当视图持续失效时才有效；它**不会**传播到 `ViewGroup` 的子视图。内部地，`votePreferredFrameRate()` 和 `calculateFrameRateCategory()`（大约在 34954 行和 34909 行）将显式偏好与视图的测量行为相结合，并将结果转发给 `ViewRootImpl.votePreferredFrameRate()`，最终影响 SurfaceControl 帧率投票。这些路径受到 `frameworks/base/core/java/android/view/flags/refresh_rate_flags.aconfig` 中的 `toolkit_set_frame_rate_read_only` 和相关标志的保护。
 
-A companion velocity API lets a view report how fast its content is scrolling so
-the framework can pick a rate from motion rather than from invalidation counts
-(`setFrameContentVelocity(float pixelsPerSecond)` / `getFrameContentVelocity()`,
-around lines 35083 and 35107, gated by the `view_velocity_api` flag).
+配套的 velocity API 允许视图报告其内容滚动的速度，以便框架可以从运动而非失效次数中选择速率（`setFrameContentVelocity(float pixelsPerSecond)` / `getFrameContentVelocity()`，大约在 35083 行和 35107 行，由 `view_velocity_api` 标志控制）。
 
-### 14.14.3 Velocity-to-Rate Mapping on the Display
+### 14.14.3 显示屏上的速度到速率映射
 
-Because the right rate for a given motion speed depends on the panel, Android 17
-adds a per-`Display` query that exposes the device's velocity-to-rate curve
-(`frameworks/base/core/java/android/view/Display.java`, line 1482):
+由于给定运动速度的合适速率取决于面板，Android 17 添加了一个针对每个 `Display` 的查询，用于公开设备的速度到速率曲线（`frameworks/base/core/java/android/view/Display.java`，第 1482 行）：
 
 ```java
 @NonNull
 public List<FrameRateVelocityPoint> getFrameRateVelocityMapping();
 ```
 
-Each `FrameRateVelocityPoint`
-(`frameworks/base/core/java/android/view/FrameRateVelocityPoint.java`) pairs a
-frame rate with the content velocity above which that rate becomes worthwhile:
+每个 `FrameRateVelocityPoint`（`frameworks/base/core/java/android/view/FrameRateVelocityPoint.java`）将一个帧率与内容速度配对，当内容速度超过该值时，该帧率便值得采用：
 
 ```java
 public final class FrameRateVelocityPoint implements Parcelable {
@@ -4161,31 +3683,18 @@ public final class FrameRateVelocityPoint implements Parcelable {
 }
 ```
 
-Two details make this safe to use across devices:
+两个细节使其可以安全地在不同设备上使用：
 
-1. The velocity is expressed in **dp per second** (it was renamed from
-   pixels-per-second during development), so the mapping is density-independent.
-2. The returned list is read-only and non-empty, and it must be **re-queried**
-   whenever `DisplayListener#onDisplayChanged` fires (for example when a foldable
-   moves content between its inner and outer screens, each of which has its own
-   mapping).  The `Display` object caches the list in
-   `mCachedFrameRateVelocityMapping` and refreshes it on display change.
+1. 速度以**dp 每秒**为单位（开发过程中从 pixels-per-second 重命名而来），因此映射与密度无关。
+2. 返回的列表是只读的且非空，并且必须在每次 `DisplayListener#onDisplayChanged` 触发时（例如当可折叠设备在其内外屏之间移动内容时，每个屏幕都有自己的映射）**重新查询**。`Display` 对象在 `mCachedFrameRateVelocityMapping` 中缓存该列表，并在显示变化时刷新它。
 
-The mapping is the bridge between an animation's known velocity (from a fling,
-spring, or scroll) and the rate the app should request through the View APIs
-above.
+该映射是动画已知速度（来自投掷、弹簧或滚动）与 App 应通过上述 View API 请求的速率之间的桥梁。
 
-### 14.14.4 AnimatedImageDrawable Frame Rate Hints
+### 14.14.4 AnimatedImageDrawable 帧率提示
 
-Animated images (GIF/WebP) decode at their own intrinsic frame rate, which the
-toolkit cannot infer from invalidations.  Android 17 lets
-`AnimatedImageDrawable` push that rate up to its host so the display can be
-driven at the image's real cadence instead of a guessed one
-(`frameworks/base/graphics/java/android/graphics/drawable/AnimatedImageDrawable.java`).
+动画图像（GIF/WebP）以其自身固有的帧率解码，工具包无法从失效中推断出该帧率。Android 17 允许 `AnimatedImageDrawable` 将该速率推送到其宿主，以便显示屏可以以图像的真实节拍而不是猜测的速率来驱动（`frameworks/base/graphics/java/android/graphics/drawable/AnimatedImageDrawable.java`）。
 
-When the `animated_image_frame_rate_hint` flag is set and the drawable lives on
-a thread with a `Looper`, native code reports the decoded fps through a callback
-that the drawable forwards to its `Callback`:
+当 `animated_image_frame_rate_hint` 标志被设置且可绘制对象位于带有 `Looper` 的线程上时，原生代码通过回调报告解码后的 fps，该回调由可绘制对象转发给其 `Callback`：
 
 ```java
 // AnimatedImageDrawable.java, lines 466-467 and 620-632
@@ -4195,48 +3704,24 @@ if (Flags.animatedImageFrameRateHint() && Looper.myLooper() != null) {
 // ... native -> callOnFrameRateHint -> cb.onFrameRateHint(drawable, fps);
 ```
 
-The receiving end is a new default method on `Drawable.Callback`
-(`frameworks/base/graphics/java/android/graphics/drawable/Drawable.java`,
-line 446):
+接收端是 `Drawable.Callback` 上的一个新的默认方法（`frameworks/base/graphics/java/android/graphics/drawable/Drawable.java`，第 446 行）：
 
 ```java
 default void onFrameRateHint(@NonNull Drawable source, float fps) {}
 ```
 
-A `View` hosting the drawable can implement `onFrameRateHint()` to translate the
-reported fps into a `setRequestedFrameRate()` call, so an animated sticker that
-plays at, say, 24fps no longer forces the panel to a higher rate.  The "must be
-on a Looper thread" requirement is deliberate: the listener is dispatched onto
-the host's message loop, so a drawable decoded on a worker without a Looper
-simply does not register the hint.
+托管可绘制对象的 `View` 可以实现 `onFrameRateHint()`，将报告的 fps 转换为 `setRequestedFrameRate()` 调用，这样以例如 24fps 播放的动画贴纸就不再强迫面板以更高的速率运行。“必须在 Looper 线程上”这一要求是经过设计的：监听器被分发到宿主的消息循环中，因此在没有 Looper 的工作线程上解码的可绘制对象根本不会注册该提示。
 
-### 14.14.5 RenderThread and the Animation Timestamp
+### 14.14.5 RenderThread 与动画时间戳
 
-The HWUI and surface-animation paths discussed in §14.10 and §14.6 remain the
-key to jank-free motion, and Android 17 tightens the timing contract between
-them and the compositor.  Changes in this release pass the exact timestamp used
-to compute an animation's value down to HWUI and SurfaceFlinger (the
-"plumb animation time to SF" work in the 16->17 changeset), so the value
-sampled on the RenderThread and the time the frame is actually latched agree.
-This matters most on ARR panels, where the presentation time is not a fixed
-interval after VSYNC: feeding the real animation timestamp forward lets the
-compositor pick a refresh rate and present time that match the motion the
-animator computed, rather than approximating it.
+§14.10 和 §14.6 中讨论的 HWUI 和表面动画路径仍然是实现无卡顿运动的关键，而 Android 17 加强了它们与合成器之间的定时契约。本次版本中的更改将用于计算动画值的精确时间戳传递到 HWUI 和 SurfaceFlinger（16→17 变更集中的“将动画时间传递给 SF”工作），从而使得在 RenderThread 上采样的值与帧实际锁定的时间一致。这在 ARR 面板上最为重要，因为其呈现时间并非 VSYNC 之后的固定间隔：将真实的动画时间戳向前传递，使得合成器可以选择与动画师计算出的运动相匹配的刷新率和呈现时间，而不是去近似它。
 
-The takeaway for app authors is unchanged in spirit but sharper in Android 17:
-prefer RenderThread-backed animations (`ViewPropertyAnimator`,
-`AnimatedVectorDrawable`) for smoothness, and, when you know how fast your
-content is moving, hand that information to the platform through the frame rate
-and velocity APIs so an adaptive display can spend power only where motion
-warrants it.
+对于 App 开发者而言，要旨没有变化，但在 Android 17 中更加明确：为了流畅性优先使用基于 RenderThread 的动画（`ViewPropertyAnimator`、`AnimatedVectorDrawable`），并且当你知道内容移动的速度时，通过帧率和速度 API 将这些信息交给平台，以便自适应显示屏可以仅在运动值得时才消耗电量。
+## 14.15 动手实践
 
----
+### 14.15.1 属性动画（Property Animation）：弹跳球
 
-## 14.15 Try It
-
-### 14.15.1 Property Animation: Bouncing Ball
-
-Create a simple property animation that bounces a view:
+创建一个简单的属性动画，让一个视图弹跳起来：
 
 ```java
 // In an Activity
@@ -4267,9 +3752,9 @@ ball.animate()
     .start();
 ```
 
-### 14.15.2 Shared Element Activity Transition
+### 14.15.2 共享元素 Activity 转场（Shared Element Activity Transition）
 
-In the calling Activity:
+在调用的 Activity 中：
 
 ```java
 // Define shared element
@@ -4282,7 +3767,7 @@ ActivityOptions options = ActivityOptions.makeSceneTransitionAnimation(
 startActivity(intent, options.toBundle());
 ```
 
-In the called Activity:
+在被调用的 Activity 中：
 
 ```java
 // In onCreate, before setContentView
@@ -4295,7 +3780,7 @@ getWindow().setSharedElementEnterTransition(new ChangeImageTransform());
     android:transitionName="hero_image" />
 ```
 
-### 14.15.3 SpringAnimation for Natural Motion
+### 14.15.3 用于自然运动的弹性动画（SpringAnimation）
 
 ```java
 View view = findViewById(R.id.springy_view);
@@ -4315,7 +3800,7 @@ springAnim.setStartVelocity(velocityFromFling);
 springAnim.start();
 ```
 
-### 14.15.4 Multi-Property AnimatorSet
+### 14.15.4 多属性动画集合（AnimatorSet）
 
 ```java
 View card = findViewById(R.id.card);
@@ -4332,7 +3817,7 @@ enterSet.setInterpolator(new DecelerateInterpolator());
 enterSet.start();
 ```
 
-### 14.15.5 Transition Framework: Scene Change
+### 14.15.5 转场框架（Transition Framework）：场景改变（Scene Change）
 
 ```java
 ViewGroup sceneRoot = findViewById(R.id.scene_root);
@@ -4355,9 +3840,9 @@ viewToMove.setLayoutParams(params);
 // The framework automatically captures end values and animates!
 ```
 
-### 14.15.6 Tracing Animations with Perfetto
+### 14.15.6 使用 Perfetto 追踪动画
 
-To capture animation frame timing in Perfetto:
+要在 Perfetto 中捕获动画帧时序：
 
 ```bash
 # Record a Perfetto trace with animation-relevant categories
@@ -4389,33 +3874,29 @@ duration_ms: 10000
 EOF
 ```
 
-Key Perfetto tracks to examine:
+需要检查的关键 Perfetto 轨道（track）：
 
-| Track | What to Look For |
+| 轨道 | 需要观察的内容 |
 |---|---|
-| `Choreographer#doFrame` | Frame timing, callback durations |
-| `animator:XXX` | Individual animator updates |
-| `animation` | Atrace section for animation callbacks |
-| `RenderThread` | Native HWUI animation ticks |
-| `SurfaceFlinger` | Composition timing |
+| `Choreographer#doFrame` | 帧时序、回调耗时 |
+| `animator:XXX` | 各个动画器（animator）的更新 |
+| `animation` | 动画回调的 Atrace 区间 |
+| `RenderThread` | 原生 HWUI 动画时钟脉冲 |
+| `SurfaceFlinger` | 合成时序 |
 
-Things to look for in the trace:
+在追踪记录中需要关注的事项：
 
-1. **Frame drops**: Gaps in the Choreographer doFrame track indicate skipped
-   frames.
+1. **掉帧**：Choreographer 的 doFrame 轨道出现间隙就意味着有丢失的帧。
 
-2. **Long animation callbacks**: If the ANIMATION callback phase takes more
-   than 2-3ms, consider moving work off the UI thread.
+2. **长时间动画回调**：如果 ANIMATION 回调阶段耗时超过 2-3 毫秒，请考虑将任务移出 UI 线程。
 
-3. **RenderThread stalls**: If RenderThread is blocked waiting for the UI
-   thread, the staging sync is bottlenecked.
+3. **RenderThread 停顿**：如果 RenderThread 因等待 UI 线程而被阻塞，说明阶段同步（staging sync）出现了瓶颈。
 
-4. **VSYNC alignment**: Animation property updates should happen in the
-   ANIMATION callback and be reflected in the same frame's TRAVERSAL pass.
+4. **VSYNC 对齐**：动画属性的更新应发生在 ANIMATION 回调中，并在同一帧的 TRAVERSAL 阶段中反映出来。
 
-### 14.15.7 Debugging Animation Issues
+### 14.15.7 调试动画问题
 
-Common diagnostic tools and techniques:
+常用的诊断工具和技巧：
 
 ```bash
 # Enable animation duration scale via adb
@@ -4436,11 +3917,11 @@ adb shell dumpsys window animator
 adb shell setprop debug.hwui.show_dirty_regions true
 ```
 
-### 14.15.8 AnimatedVectorDrawable in Practice
+### 14.15.8 实践：可绘制矢量动画（AnimatedVectorDrawable）
 
-Create an animated checkmark that draws itself:
+创建一个会自我绘制出现的对勾动画：
 
-**res/drawable/ic_check.xml** (VectorDrawable):
+**res/drawable/ic_check.xml**（VectorDrawable）：
 ```xml
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp" android:height="24dp"
@@ -4455,7 +3936,7 @@ Create an animated checkmark that draws itself:
 </vector>
 ```
 
-**res/drawable/avd_check.xml** (AnimatedVectorDrawable):
+**res/drawable/avd_check.xml**（AnimatedVectorDrawable）：
 ```xml
 <animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:drawable="@drawable/ic_check">
@@ -4465,7 +3946,7 @@ Create an animated checkmark that draws itself:
 </animated-vector>
 ```
 
-**res/animator/draw_check.xml**:
+**res/animator/draw_check.xml**：
 ```xml
 <objectAnimator xmlns:android="http://schemas.android.com/apk/res/android"
     android:propertyName="trimPathEnd"
@@ -4475,7 +3956,7 @@ Create an animated checkmark that draws itself:
     android:interpolator="@android:interpolator/fast_out_slow_in"/>
 ```
 
-In code:
+在代码中：
 ```java
 ImageView imageView = findViewById(R.id.check_image);
 imageView.setImageResource(R.drawable.avd_check);
@@ -4483,9 +3964,9 @@ AnimatedVectorDrawable avd = (AnimatedVectorDrawable) imageView.getDrawable();
 avd.start();
 ```
 
-### 14.15.9 Custom TypeEvaluator for Complex Types
+### 14.15.9 为复杂类型自定义估值器（TypeEvaluator）
 
-For custom types, implement `TypeEvaluator`:
+对于自定义类型，实现 `TypeEvaluator`：
 
 ```java
 public class PointEvaluator implements TypeEvaluator<Point> {
@@ -4512,9 +3993,9 @@ animator.setDuration(1000);
 animator.start();
 ```
 
-### 14.15.10 Keyframe Animation for Complex Timing
+### 14.15.10 关键帧动画（Keyframe Animation）实现复杂时序
 
-Create multi-segment animations with different timing per segment:
+创建每一段拥有不同时序的多段动画：
 
 ```java
 Keyframe kf0 = Keyframe.ofFloat(0f, 0f);
@@ -4531,9 +4012,9 @@ animator.setDuration(1500);
 animator.start();
 ```
 
-### 14.15.11 Reading Animation State from Dumpsys
+### 14.15.11 从 Dumpsys 读取动画状态
 
-The WindowManager dumpsys provides animation state information:
+WindowManager 的 dumpsys 提供了动画状态信息：
 
 ```bash
 # Dump all animation state
@@ -4549,40 +4030,30 @@ adb shell dumpsys window transitions
 adb shell dumpsys activity service SystemUIService WMShell
 ```
 
-Key fields to examine:
+需要检查的关键字段：
 
-- `mAnimationLayer` -- The Z-order of the animation leash
-- `mLeash` -- The SurfaceControl used for animation
-- `mAnimation` -- The active AnimationAdapter
-- `mPendingAnimations` / `mRunningAnimations` -- In SurfaceAnimationRunner
+- `mAnimationLayer` —— 动画牵引层（animation leash）的 Z 序
+- `mLeash` —— 用于动画的 SurfaceControl
+- `mAnimation` —— 活动中的动画适配器（AnimationAdapter）
+- `mPendingAnimations` / `mRunningAnimations` —— 在 SurfaceAnimationRunner 中
 
-### 14.15.12 Animation Performance Best Practices
+### 14.15.12 动画性能最佳实践
 
-1. **Prefer `ViewPropertyAnimator` and RenderNode properties** for simple
-   view animations -- they run on RenderThread and survive UI thread jank.
+1. **对于简单的视图动画，优先使用 `ViewPropertyAnimator` 和 RenderNode 属性**—— 它们运行在 RenderThread 上，并且在 UI 线程发生卡顿（jank）时仍能存活。
 
-2. **Avoid allocations in update listeners**.  `AnimatorUpdateListener` runs
-   every frame; allocating objects there triggers GC pauses.
+2. **避免在更新监听器中分配对象**。`AnimatorUpdateListener` 每一帧都会运行；在其中分配对象会引发 GC 暂停。
 
-3. **Use `DynamicAnimation` for gesture-driven motion**.  Springs and flings
-   produce more natural results than fixed-duration animators when following
-   user input.
+3. **使用 `DynamicAnimation` 处理手势驱动的运动**。跟随用户输入时，弹性（spring）和甩掷（fling）动画能产生比固定时长动画器更自然的效果。
 
-4. **Cancel animations when views are detached**.  Leaked animations waste
-   CPU and can crash when updating detached views.
+4. **当视图被移除时取消动画**。泄漏的动画会浪费 CPU，并且在更新已移除视图时可能导致崩溃。
 
-5. **Batch property changes**.  Multiple `ObjectAnimator` instances on the
-   same view can be combined into one `ViewPropertyAnimator` call or one
-   `AnimatorSet` to reduce overhead.
+5. **批量处理属性修改**。作用在同一个视图上的多个 `ObjectAnimator` 实例，可以合并成一个 `ViewPropertyAnimator` 调用或一个 `AnimatorSet`，以减少开销。
 
-6. **Profile with Perfetto**, not just visual inspection.  A 60fps animation
-   that drops occasional frames is invisible to the eye but measurable in
-   traces.
+6. **使用 Perfetto 进行性能分析**，而非仅靠肉眼观察。一段 60fps 的动画偶尔掉帧肉眼无法察觉，但可以通过追踪记录测量出来。
 
-### 14.15.13 ViewPropertyAnimator for Concise View Animation
+### 14.15.13 使用 ViewPropertyAnimator 编写简洁的视图动画
 
-`ViewPropertyAnimator` provides the most concise API for common View
-animations.  It is accessed through `view.animate()` and returns a builder:
+`ViewPropertyAnimator` 为常见的 View 动画提供了最简洁的 API。它通过 `view.animate()` 访问，并返回一个构建器：
 
 ```java
 view.animate()
@@ -4600,13 +4071,11 @@ view.animate()
     .start();
 ```
 
-Under the hood, `ViewPropertyAnimator` creates `RenderNodeAnimator` instances
-that run on the RenderThread, providing the best possible performance for
-view property animations.
+在底层，`ViewPropertyAnimator` 会创建运行在 RenderThread 上的 `RenderNodeAnimator` 实例，从而为视图属性动画提供最佳性能。
 
-### 14.15.14 Gesture-Driven Animation with SpringAnimation
+### 14.15.14 使用 SpringAnimation 实现手势驱动动画
 
-Implement a draggable view that springs back to its original position:
+实现一个可拖拽并弹回原位的视图：
 
 ```java
 View draggable = findViewById(R.id.draggable);
@@ -4645,11 +4114,11 @@ draggable.setOnTouchListener((v, event) -> {
 });
 ```
 
-### 14.15.15 Transition Framework with Scenes
+### 14.15.15 带有场景的转场框架（Transition Framework with Scenes）
 
-Build a two-scene transition with XML scenes:
+使用 XML 场景构建一个两场景的转场动画：
 
-**res/layout/scene_a.xml**:
+**res/layout/scene_a.xml**：
 ```xml
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/scene_root"
@@ -4666,7 +4135,7 @@ Build a two-scene transition with XML scenes:
 </FrameLayout>
 ```
 
-**res/layout/scene_b.xml**:
+**res/layout/scene_b.xml**：
 ```xml
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/scene_root"
@@ -4683,7 +4152,7 @@ Build a two-scene transition with XML scenes:
 </FrameLayout>
 ```
 
-In code:
+在代码中：
 ```java
 ViewGroup sceneRoot = findViewById(R.id.scene_root);
 Scene sceneA = Scene.getSceneForLayout(sceneRoot, R.layout.scene_a, this);
@@ -4705,10 +4174,9 @@ button.setOnClickListener(v -> {
 });
 ```
 
-This produces a smooth animation where the box follows an arc path from
-top-left to bottom-right while simultaneously changing color and size.
+这将生成一段平滑的动画，其中一个方框沿着弧线路径从左上方移动到右下方，同时改变颜色和大小。
 
-### 14.15.16 FlingAnimation for Scroll-Like Motion
+### 14.15.16 用于滚动类似运动的甩掷动画（FlingAnimation）
 
 ```java
 View card = findViewById(R.id.card);
@@ -4741,9 +4209,9 @@ fling.addEndListener((animation, canceled, value, velocity) -> {
 });
 ```
 
-### 14.15.17 Custom Interpolator
+### 14.15.17 自定义插值器（Interpolator）
 
-Build a custom interpolator that combines ease-in with a bounce:
+构建一个结合了缓入（ease-in）与跳动效果的自定义插值器：
 
 ```java
 public class EaseInBounceInterpolator extends BaseInterpolator
@@ -4773,9 +4241,9 @@ public class EaseInBounceInterpolator extends BaseInterpolator
 }
 ```
 
-### 14.15.18 Window Insets Animation
+### 14.15.18 窗口插入区动画（Window Insets Animation）
 
-Animate keyboard appearance with WindowInsetsAnimation (API 30+):
+使用 WindowInsetsAnimation（API 30+）制作键盘出现时的动画效果：
 
 ```java
 // In Activity or Fragment
@@ -4810,9 +4278,9 @@ view.setWindowInsetsAnimationCallback(
     });
 ```
 
-### 14.15.19 Multi-Property Physics Animation
+### 14.15.19 多属性物理动画
 
-Chain spring animations for a natural "rubber band" effect:
+串联弹簧动画以实现自然的“橡皮筋”效果：
 
 ```java
 View bubble = findViewById(R.id.bubble);
@@ -4861,12 +4329,11 @@ bubble.setOnTouchListener((v, event) -> {
 });
 ```
 
-### 14.15.20 Perfetto Trace Analysis Walkthrough
+### 14.15.20 Perfetto 追踪分析演练
 
-After capturing a trace with animation categories, open it in
-ui.perfetto.dev and look for these patterns:
+在捕获了包含动画类别的追踪记录后，在 ui.perfetto.dev 中打开它，并寻找以下模式：
 
-**Healthy Animation Frame**:
+**健康的动画帧**：
 ```
 |--- Choreographer#doFrame (16.6ms) ---|
 |-- INPUT (0.5ms) --|
@@ -4875,7 +4342,7 @@ ui.perfetto.dev and look for these patterns:
 |-- COMMIT (0.1ms) --|
 ```
 
-**Janky Animation Frame**:
+**卡顿的动画帧**：
 ```
 |--- Choreographer#doFrame (45ms) ---|
 |-- INPUT (0.5ms) --|
@@ -4884,7 +4351,7 @@ ui.perfetto.dev and look for these patterns:
 |-- COMMIT (0.3ms) --|     <-- Start time adjusted
 ```
 
-**RenderThread Animation (no UI thread involvement)**:
+**RenderThread 动画（不涉及 UI 线程）**：
 ```
 UI Thread: (idle)
 RenderThread:
@@ -4893,40 +4360,32 @@ RenderThread:
 |-- drawRenderNode --|
 ```
 
-Key metrics to track:
+需要追踪的关键指标：
 
-- Frame-to-frame time (should be ~16.6ms at 60Hz, ~8.3ms at 120Hz)
-- ANIMATION callback duration (should be < 2ms)
-- Time between ANIMATION callback and frame presentation
+- 帧间隔时间（60Hz 时应为约 16.6ms，120Hz 时应为约 8.3ms）
+- ANIMATION 回调耗时（应小于 2ms）
+- ANIMATION 回调与帧呈现之间的时间差
 
 ---
+## 概览
 
-## Summary
+Android 的动画系统跨越四代 Java API、一个原生 RenderThread 引擎以及一个 Shell 进程动画协调器：
 
-Android's animation system spans four generations of Java APIs, a native
-RenderThread engine, and a Shell process animation coordinator:
-
-| Layer | Key Class | Thread | Scope |
+| 层级 | 关键类 | 线程 | 范围 |
 |---|---|---|---|
-| View Animation | `Animation` | UI | Visual-only transforms |
-| Property Animation | `ValueAnimator`, `ObjectAnimator` | UI | Real property changes |
-| Transition Framework | `Transition`, `TransitionManager` | UI | Scene-change choreography |
-| Shell Transitions | `Transitions`, `DefaultTransitionHandler` | Shell | Cross-window WM transitions |
-| Physics Animation | `SpringAnimation`, `FlingAnimation` | UI | Force-driven motion |
-| HWUI Animation | `BaseRenderNodeAnimator` | RenderThread | Jank-free RenderNode properties |
-| Predictive Back | `BackAnimationController` | Shell | Gesture-driven back previews |
+| View 动画（View Animation） | `Animation` | UI | 仅视觉变换 |
+| 属性动画（Property Animation） | `ValueAnimator`、`ObjectAnimator` | UI | 真实属性更改 |
+| 转场框架（Transition Framework） | `Transition`、`TransitionManager` | UI | 场景变更编排 |
+| Shell 转场（Shell Transitions） | `Transitions`、`DefaultTransitionHandler` | Shell | 跨窗口 WM 转场 |
+| 物理动画（Physics Animation） | `SpringAnimation`、`FlingAnimation` | UI | 力驱动运动 |
+| HWUI 动画（HWUI Animation） | `BaseRenderNodeAnimator` | RenderThread | 无卡顿的 RenderNode 属性动画 |
+| 预测式返回（Predictive Back） | `BackAnimationController` | Shell | 手势驱动的返回预览 |
 
-Choreographer ties it all together, receiving VSYNC from the display and
-dispatching the ordered callback chain (INPUT -> ANIMATION ->
-INSETS_ANIMATION -> TRAVERSAL -> COMMIT) that produces each frame.
+Choreographer 将所有环节串联起来，它从显示器接收 VSYNC 信号，并分发有序的回调链（INPUT → ANIMATION → INSETS_ANIMATION → TRAVERSAL → COMMIT），从而生成每一帧。
 
-The evolution from View Animation's matrix-only transforms to the Shell
-Transition system's coordinated cross-window animations reflects Android's
-journey from single-window phone UI to multi-window, foldable, desktop-class
-computing.  Understanding each layer's role and limitations is essential for
-building smooth, responsive Android applications.
+从 View 动画仅依赖矩阵变换，演进到 Shell 转场系统协调跨窗口动画，反映了 Android 从单窗口手机界面迈向多窗口、可折叠、桌面级计算平台的发展历程。理解每一层的作用与局限性，对于构建流畅、响应迅速的 Android 应用至关重要。
 
-### Historical Evolution Timeline
+### 历史演进时间线
 
 ```mermaid
 timeline
@@ -4955,7 +4414,7 @@ timeline
         2025 : Adaptive refresh rate frame rate APIs, animation timestamp to SF
 ```
 
-### Decision Guide: Which Animation API to Use
+### 决策指南：该使用哪种动画 API
 
 ```mermaid
 flowchart TD
@@ -4981,28 +4440,19 @@ flowchart TD
     K --> M
 ```
 
-### Animation and Accessibility
+### 动画与无障碍
 
-Android's animation system integrates with accessibility services in
-several important ways:
+Android 动画系统在以下几个方面与无障碍服务进行了重要集成：
 
-1. **Duration scale of 0 disables all animations**: When `animator_duration_scale`
-   is 0, `ValueAnimator.areAnimatorsEnabled()` returns false.  Apps should
-   check this and skip to final states immediately.
+1. **时长缩放为 0 时禁用所有动画**：当 `animator_duration_scale` 为 0 时，`ValueAnimator.areAnimatorsEnabled()` 返回 false。应用应检查此项并立即跳到最终状态。
 
-2. **Reduce motion preference**: Starting in Android 12, apps can detect
-   the "Remove animations" accessibility setting and adjust their animation
-   strategy accordingly.
+2. **减少动画偏好**：从 Android 12 开始，应用可以检测“移除动画”无障碍设置，并相应地调整动画策略。
 
-3. **Transition suppression**: The Transition Framework respects the
-   animation scale.  When animations are disabled, transitions complete
-   instantly.
+3. **转场抑制**：转场框架遵循动画缩放设置。当动画被禁用时，转场会瞬间完成。
 
-4. **TalkBack integration**: Screen reader users benefit from reduced
-   motion, as animations can interfere with focus traversal and content
-   announcements.
+4. **TalkBack 集成**：屏幕阅读器用户受益于减少动作，因为动画会干扰焦点遍历和内容播报。
 
-Best practice:
+最佳实践：
 
 ```java
 if (!ValueAnimator.areAnimatorsEnabled()) {
@@ -5015,48 +4465,40 @@ if (!ValueAnimator.areAnimatorsEnabled()) {
 }
 ```
 
-### Thread Safety Considerations
+### 线程安全注意事项
 
-The animation system has specific threading requirements:
+动画系统具有特定的线程要求：
 
-| Component | Thread Requirement |
+| 组件 | 线程要求 |
 |---|---|
-| ValueAnimator.start() | Must be called on a Looper thread |
-| ObjectAnimator | Same as ValueAnimator; setter called on same thread |
-| ViewPropertyAnimator | Must be called on UI thread |
-| RenderThread animations | Initiated from UI thread, run on RenderThread |
-| SurfaceAnimationRunner | Runs on AnimationThread |
-| Shell transitions | Runs on Shell main thread |
-| SpringAnimation | Must be called on a Looper thread |
+| ValueAnimator.start() | 必须在 Looper 线程上调用 |
+| ObjectAnimator | 与 ValueAnimator 相同；setter 在同一线程上调用 |
+| ViewPropertyAnimator | 必须在 UI 线程上调用 |
+| RenderThread 动画 | 从 UI 线程发起，在 RenderThread 上运行 |
+| SurfaceAnimationRunner | 在 AnimationThread 上运行 |
+| Shell 转场 | 在 Shell 主线程上运行 |
+| SpringAnimation | 必须在 Looper 线程上调用 |
 
-Attempting to start an animator from a non-Looper thread throws:
+在非 Looper 线程上尝试启动动画会抛出：
 ```
 AndroidRuntimeException: Animators may only be run on Looper threads
 ```
 
-### Memory and Resource Considerations
+### 内存与资源注意事项
 
-Animation objects can hold references that prevent garbage collection:
+动画对象可能持有引用，从而阻止垃圾回收：
 
-1. **AnimatorListener references**: Listeners hold strong references to
-   their enclosing class.  Use `AnimatorListenerAdapter` (which has empty
-   default implementations) to avoid requiring all callback methods.
+1. **AnimatorListener 引用**：监听器对其封闭类持有强引用。可使用 `AnimatorListenerAdapter`（具有空默认实现）以避免强制要求实现所有回调方法。
 
-2. **AnimationHandler leaks**: Running animators hold strong references
-   through AnimationHandler.  Always cancel animations in `onDestroy()`
-   or `onDetachedFromWindow()`.
+2. **AnimationHandler 泄漏**：正在运行的动画通过 AnimationHandler 持有强引用。请始终在 `onDestroy()` 或 `onDetachedFromWindow()` 中取消动画。
 
-3. **Transition memory**: The Transition Framework captures view state
-   (including potentially large bitmaps for shared elements).  These are
-   released when the transition completes.
+3. **转场内存**：转场框架会捕获视图状态（包括共享元素可能占用的大量位图）。这些资源在转场完成时释放。
 
-4. **Surface leash cleanup**: In the WM, animation leashes are surfaces
-   that consume compositor memory.  The `SurfaceAnimator.reset()` method
-   releases the leash when animation completes.
+4. **Surface 牵引线清理**：在 WM 中，动画牵引线（leash）是消耗合成器内存的 Surface。`SurfaceAnimator.reset()` 方法在动画完成时释放牵引线。
 
-### Animation Testing
+### 动画测试
 
-The animation system provides several testing hooks:
+动画系统提供了多个测试钩子：
 
 ```java
 // Speed up all animations for faster test execution
@@ -5071,7 +4513,7 @@ AnimationHandler.setTestHandler(testHandler);
 testHandler.doAnimationFrame(targetTimeMs);
 ```
 
-For Espresso UI tests:
+对于 Espresso UI 测试：
 ```java
 // In test setup
 @Before
@@ -5083,190 +4525,137 @@ public void disableAnimations() {
 }
 ```
 
-### Common Animation Pitfalls
+### 常见动画陷阱
 
-1. **Starting animations in onResume()**: This can cause flickering because
-   the view hierarchy may not be fully laid out.  Use `view.post()` or
-   `ViewTreeObserver.OnPreDrawListener` instead.
+1. **在 onResume() 中启动动画**：这可能导致闪烁，因为视图层级可能尚未完成布局。应改用 `view.post()` 或 `ViewTreeObserver.OnPreDrawListener`。
 
-2. **Not cancelling on config change**: Animations that hold view references
-   will crash after rotation if not cancelled in `onPause()` or similar.
+2. **未在配置变更时取消动画**：持有视图引用的动画若未在 `onPause()` 或类似回调中取消，在屏幕旋转后将崩溃。
 
-3. **Over-animating**: Running many simultaneous animators (>20) can cause
-   frame drops even on modern devices.  Batch properties with
-   `ViewPropertyAnimator` or `AnimatorSet`.
+3. **过度动画**：同时运行过多动画（>20 个）即使在现代设备上也可能导致掉帧。应使用 `ViewPropertyAnimator` 或 `AnimatorSet` 批量处理属性。
 
-4. **Animating layout properties**: Animating `width`/`height` triggers
-   `requestLayout()` every frame, which is expensive.  Prefer `scaleX`/
-   `scaleY` or `setClipBounds()`.
+4. **对布局属性执行动画**：对 `width`/`height` 做动画会每帧触发 `requestLayout()`，代价高昂。应优先使用 `scaleX`/`scaleY` 或 `setClipBounds()`。
 
-5. **Wrong interpolator**: Using `LinearInterpolator` for UI motion looks
-   robotic.  Use `FastOutSlowInInterpolator` (Material Design default) for
-   most UI animations.
+5. **错误的插值器**：在界面动作中使用 `LinearInterpolator` 会显得机械。大多数 UI 动画应使用 `FastOutSlowInInterpolator`（Material Design 默认值）。
 
-6. **Ignoring duration scale**: Hard-coded delays that do not respect
-   `sDurationScale` will appear too long when animations are sped up
-   and too short when slowed down.
+6. **忽略时长缩放**：硬编码的延迟若不遵循 `sDurationScale`，在动画加速时会显得过长，减速时则过短。
 
-### Key Source File Cross-Reference
+### 关键源文件交叉引用
 
-| Section | Primary Source Files |
+| 章节 | 主要源文件 |
 |---|---|
-| 14.2 View Animation | `frameworks/base/core/java/android/view/animation/Animation.java` (1,363 lines) |
-| | `frameworks/base/core/java/android/view/animation/AnimationSet.java` (552 lines) |
-| | `frameworks/base/core/java/android/view/animation/PathInterpolator.java` (245 lines) |
-| 14.3 Property Animation | `frameworks/base/core/java/android/animation/ValueAnimator.java` (1,776 lines) |
-| | `frameworks/base/core/java/android/animation/ObjectAnimator.java` (1,004 lines) |
-| | `frameworks/base/core/java/android/animation/AnimatorSet.java` (2,272 lines) |
-| | `frameworks/base/core/java/android/animation/PropertyValuesHolder.java` (1,729 lines) |
-| | `frameworks/base/core/java/android/animation/AnimationHandler.java` (515 lines) |
-| 14.4 Transition Framework | `frameworks/base/core/java/android/transition/Transition.java` (2,451 lines) |
-| | `frameworks/base/core/java/android/transition/TransitionManager.java` (470 lines) |
-| | `frameworks/base/core/java/android/transition/ChangeBounds.java` (~500 lines) |
-| | `frameworks/base/core/java/android/transition/Fade.java` (~200 lines) |
-| 14.6 WM Animations | `frameworks/base/services/core/java/com/android/server/wm/SurfaceAnimator.java` (640 lines) |
-| | `frameworks/base/services/core/java/com/android/server/wm/SurfaceAnimationRunner.java` (338 lines) |
-| | `frameworks/base/services/core/java/com/android/server/wm/WindowAnimator.java` (342 lines) |
-| 14.7 Shell Transitions | `frameworks/base/libs/WindowManager/Shell/src/.../transition/Transitions.java` (2,355 lines) |
-| | `frameworks/base/libs/WindowManager/Shell/src/.../transition/DefaultTransitionHandler.java` (1,208 lines) |
-| 14.8 Predictive Back | `frameworks/base/libs/WindowManager/Shell/src/.../back/BackAnimationController.java` |
-| 14.9 Physics Animation | `frameworks/base/core/java/com/android/internal/dynamicanimation/animation/SpringAnimation.java` |
+| 14.2 View 动画 | `frameworks/base/core/java/android/view/animation/Animation.java` (1,363 行) |
+| | `frameworks/base/core/java/android/view/animation/AnimationSet.java` (552 行) |
+| | `frameworks/base/core/java/android/view/animation/PathInterpolator.java` (245 行) |
+| 14.3 属性动画 | `frameworks/base/core/java/android/animation/ValueAnimator.java` (1,776 行) |
+| | `frameworks/base/core/java/android/animation/ObjectAnimator.java` (1,004 行) |
+| | `frameworks/base/core/java/android/animation/AnimatorSet.java` (2,272 行) |
+| | `frameworks/base/core/java/android/animation/PropertyValuesHolder.java` (1,729 行) |
+| | `frameworks/base/core/java/android/animation/AnimationHandler.java` (515 行) |
+| 14.4 转场框架 | `frameworks/base/core/java/android/transition/Transition.java` (2,451 行) |
+| | `frameworks/base/core/java/android/transition/TransitionManager.java` (470 行) |
+| | `frameworks/base/core/java/android/transition/ChangeBounds.java` (~500 行) |
+| | `frameworks/base/core/java/android/transition/Fade.java` (~200 行) |
+| 14.6 WM 动画 | `frameworks/base/services/core/java/com/android/server/wm/SurfaceAnimator.java` (640 行) |
+| | `frameworks/base/services/core/java/com/android/server/wm/SurfaceAnimationRunner.java` (338 行) |
+| | `frameworks/base/services/core/java/com/android/server/wm/WindowAnimator.java` (342 行) |
+| 14.7 Shell 转场 | `frameworks/base/libs/WindowManager/Shell/src/.../transition/Transitions.java` (2,355 行) |
+| | `frameworks/base/libs/WindowManager/Shell/src/.../transition/DefaultTransitionHandler.java` (1,208 行) |
+| 14.8 预测式返回 | `frameworks/base/libs/WindowManager/Shell/src/.../back/BackAnimationController.java` |
+| 14.9 物理动画 | `frameworks/base/core/java/com/android/internal/dynamicanimation/animation/SpringAnimation.java` |
 | | `frameworks/base/core/java/com/android/internal/dynamicanimation/animation/SpringForce.java` |
 | | `frameworks/base/core/java/com/android/internal/dynamicanimation/animation/DynamicAnimation.java` |
-| 14.10 HWUI Animation | `frameworks/base/libs/hwui/Animator.cpp` (~460 lines) |
-| | `frameworks/base/libs/hwui/AnimatorManager.cpp` (~207 lines) |
-| 14.11 Drawable Animation | `frameworks/base/graphics/java/android/graphics/drawable/AnimatedVectorDrawable.java` (~1,876 lines) |
-| | `frameworks/base/graphics/java/android/graphics/drawable/AnimatedImageDrawable.java` (~681 lines) |
-| 14.12 Choreographer | `frameworks/base/core/java/android/view/Choreographer.java` (1,741 lines) |
-| 14.14 Adaptive Refresh Rate | `frameworks/base/core/java/android/view/FrameRateVelocityPoint.java` |
+| 14.10 HWUI 动画 | `frameworks/base/libs/hwui/Animator.cpp` (~460 行) |
+| | `frameworks/base/libs/hwui/AnimatorManager.cpp` (~207 行) |
+| 14.11 Drawable 动画 | `frameworks/base/graphics/java/android/graphics/drawable/AnimatedVectorDrawable.java` (~1,876 行) |
+| | `frameworks/base/graphics/java/android/graphics/drawable/AnimatedImageDrawable.java` (~681 行) |
+| 14.12 Choreographer | `frameworks/base/core/java/android/view/Choreographer.java` (1,741 行) |
+| 14.14 自适应刷新率 | `frameworks/base/core/java/android/view/FrameRateVelocityPoint.java` |
 
-### Glossary of Animation Terms
+### 动画术语表
 
-| Term | Definition |
+| 术语 | 定义 |
 |---|---|
-| **Animator** | Abstract base class for all property animations |
-| **Animation** | Abstract base class for view animations (legacy) |
-| **AnimationHandler** | Per-thread manager for animation frame callbacks |
-| **AnimatorSet** | Orchestrates multiple animators with timing dependencies |
-| **Choreographer** | VSYNC-driven callback dispatcher for frame-synchronized work |
-| **DynamicAnimation** | Base class for physics-based animations |
-| **Evaluator** | Computes intermediate values between keyframes |
-| **Fraction** | Progress through an animation cycle, 0.0 to 1.0 |
-| **Interpolator** | Maps linear time fraction to non-linear fraction |
-| **Keyframe** | A value at a specific fraction of the animation |
-| **Leash** | Temporary SurfaceControl parent used during WM animations |
-| **PathMotion** | Defines the motion path for position animations |
-| **Propagation** | Controls staggered start delays in transitions |
-| **PropertyValuesHolder** | Binds a property name to its keyframes and evaluator |
-| **RenderNode** | Native drawing container with animatable properties |
-| **Scene** | Snapshot of a view hierarchy for transitions |
-| **SpringForce** | Damped harmonic oscillator physics model |
-| **Staging** | HWUI pattern for transferring state from UI to RenderThread |
-| **SurfaceControl** | Handle to a compositor surface in SurfaceFlinger |
-| **Transaction** | Atomic batch of SurfaceControl operations |
-| **Transformation** | Matrix + alpha result of a view animation |
-| **Transition** | Detects and animates property changes between scenes |
-| **TransitionInfo** | Describes participating windows in a shell transition |
-| **VSYNC** | Vertical synchronization signal from the display |
+| **Animator** | 所有属性动画的抽象基类 |
+| **Animation** | 视图动画（旧版）的抽象基类 |
+| **AnimationHandler** | 每线程的动画帧回调管理器 |
+| **AnimatorSet** | 编排多个具有时序依赖关系的动画 |
+| **Choreographer** | VSYNC 驱动的回调调度器，用于帧同步工作 |
+| **DynamicAnimation** | 基于物理的动画的基类 |
+| **Evaluator** | 计算关键帧之间的中间值 |
+| **Fraction** | 动画周期内的进度，从 0.0 到 1.0 |
+| **Interpolator** | 将线性时间分数映射到非线性分数 |
+| **Keyframe** | 动画特定分数处的值 |
+| **Leash** | 在 WM 动画期间使用的临时 SurfaceControl 父节点 |
+| **PathMotion** | 定义位置动画的运动路径 |
+| **Propagation** | 控制转场中交错开始延迟 |
+| **PropertyValuesHolder** | 将属性名称与其关键帧和求值器绑定 |
+| **RenderNode** | 具有可动画属性的原生绘制容器 |
+| **Scene** | 用于转场的视图层级快照 |
+| **SpringForce** | 阻尼简谐振动物理模型 |
+| **Staging** | HWUI 中将状态从 UI 线程传递给 RenderThread 的模式 |
+| **SurfaceControl** | SurfaceFlinger 中合成器表面的句柄 |
+| **Transaction** | SurfaceControl 操作的原子批处理 |
+| **Transformation** | 视图动画产生的矩阵 + alpha 结果 |
+| **Transition** | 检测并动画化场景之间的属性更改 |
+| **TransitionInfo** | 描述 Shell 转场中参与的窗口 |
+| **VSYNC** | 来自显示器的垂直同步信号 |
 
-### Performance Metrics
+### 性能指标
 
-Key metrics for animation performance evaluation:
+评估动画性能的关键指标：
 
-| Metric | Target | Source |
+| 指标 | 目标 | 数据来源 |
 |---|---|---|
-| Frame duration | < 16.67ms (60Hz) / < 8.33ms (120Hz) | Perfetto `Choreographer#doFrame` |
-| Animation callback time | < 2ms | Perfetto `CALLBACK_ANIMATION` |
-| Jank rate | < 1% of frames | JankTracker / FrameMetrics |
-| Surface frame latency | < 2 VSYNC periods | SurfaceFlinger stats |
-| Animation start latency | < 1 frame | Time from start() to first visible frame |
-| Transition duration | 150-500ms (typical) | TransitionMetrics |
-| Spring settle time | < 500ms | SpringForce threshold crossing |
+| 帧时长 | < 16.67ms (60Hz) / < 8.33ms (120Hz) | Perfetto `Choreographer#doFrame` |
+| 动画回调时间 | < 2ms | Perfetto `CALLBACK_ANIMATION` |
+| 卡顿率 | < 1% 的帧数 | JankTracker / FrameMetrics |
+| 表面帧延迟 | < 2 个 VSYNC 周期 | SurfaceFlinger 统计信息 |
+| 动画启动延迟 | < 1 帧 | 从 start() 到首个可见帧的时间 |
+| 转场时长 | 150-500ms（典型值） | TransitionMetrics |
+| 弹簧稳定时间 | < 500ms | SpringForce 阈值穿越 |
 
-### Further Reading
+### 延伸阅读
 
-For deeper exploration of animation internals, examine these additional
-source files:
+如需更深入地探索动画内部机制，可查阅以下其他源文件：
 
-- `frameworks/base/core/java/android/view/ViewPropertyAnimator.java` -- The
-  concise view animation API
-- `frameworks/base/graphics/java/android/graphics/animation/RenderNodeAnimator.java`
-  -- JNI bridge to HWUI animations (the `android.view.RenderNodeAnimator` class
-  is now a thin compatibility subclass of this)
-- `frameworks/base/libs/hwui/Interpolator.h` -- Native interpolator
-  declarations
-- `frameworks/base/libs/hwui/PropertyValuesAnimatorSet.cpp` -- Native
-  AnimatorSet for AVD
-- `frameworks/base/core/java/android/widget/Scroller.java` -- Fling
-  physics for scrolling
-- `frameworks/base/core/java/android/widget/OverScroller.java` -- Overscroll
-  with elastic edge effects
-- `frameworks/base/services/core/java/com/android/server/wm/Transition.java` --
-  WM server-side transition state machine
-- `frameworks/base/services/core/java/com/android/server/wm/TransitionController.java` --
-  WM transition lifecycle manager
-- `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/TransitionAnimationHelper.java` --
-  Animation resource loading
-- `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/DefaultSurfaceAnimator.java` --
-  Surface animation builder
-- `frameworks/base/core/java/android/app/ActivityTransitionCoordinator.java` --
-  Cross-activity shared element coordination
-- `frameworks/base/core/java/android/app/ActivityOptions.java` --
-  Activity launch animation options
-- `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/back/CrossActivityBackAnimation.kt` --
-  Predictive back cross-activity animation
-- `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/back/CrossTaskBackAnimation.java` --
-  Predictive back cross-task animation
-- `frameworks/base/core/java/com/android/internal/dynamicanimation/animation/FlingAnimation.java` --
-  Fling physics implementation
-- `frameworks/base/core/java/com/android/internal/dynamicanimation/animation/Force.java` --
-  Force interface for custom physics
-- `frameworks/base/core/java/android/animation/Keyframe.java` --
-  Time/value pair for keyframe animations
-- `frameworks/base/core/java/android/animation/KeyframeSet.java` --
-  Ordered collection of keyframes with interpolation
-- `frameworks/base/core/java/android/transition/Visibility.java` --
-  Base class for appear/disappear transitions
-- `frameworks/base/core/java/android/transition/TransitionSet.java` --
-  Container for ordered transition groups
-- `frameworks/base/core/java/android/transition/Scene.java` --
-  View hierarchy snapshot for transitions
-- `frameworks/base/core/java/android/view/animation/Transformation.java` --
-  Matrix + alpha transform result
-- `frameworks/base/core/java/android/view/animation/AnimationUtils.java` --
-  Animation loading and timing utilities
-- `frameworks/base/services/core/java/com/android/server/wm/WindowAnimationSpec.java` --
-  Wraps view Animation for SurfaceControl
-- `frameworks/base/services/core/java/com/android/server/wm/LocalAnimationAdapter.java` --
-  Adapter for WM-local animations
-- `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/MixedTransitionHandler.java` --
-  Handles overlapping transitions
-- `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/RemoteTransitionHandler.java` --
-  Delegates transitions to external apps
+- `frameworks/base/core/java/android/view/ViewPropertyAnimator.java` —— 简洁的 View 动画 API
+- `frameworks/base/graphics/java/android/graphics/animation/RenderNodeAnimator.java` —— 通往 HWUI 动画的 JNI 桥接（`android.view.RenderNodeAnimator` 类现在是此类的薄兼容子类）
+- `frameworks/base/libs/hwui/Interpolator.h` —— 原生插值器声明
+- `frameworks/base/libs/hwui/PropertyValuesAnimatorSet.cpp` —— 用于 AVD 的原生 AnimatorSet
+- `frameworks/base/core/java/android/widget/Scroller.java` —— 滚动的 Fling 物理效果
+- `frameworks/base/core/java/android/widget/OverScroller.java` —— 带弹性边缘效果的过度滚动
+- `frameworks/base/services/core/java/com/android/server/wm/Transition.java` —— WM 服务端转场状态机
+- `frameworks/base/services/core/java/com/android/server/wm/TransitionController.java` —— WM 转场生命周期管理器
+- `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/TransitionAnimationHelper.java` —— 动画资源加载
+- `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/DefaultSurfaceAnimator.java` —— Surface 动画构建器
+- `frameworks/base/core/java/android/app/ActivityTransitionCoordinator.java` —— 跨 Activity 共享元素协调
+- `frameworks/base/core/java/android/app/ActivityOptions.java` —— Activity 启动动画选项
+- `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/back/CrossActivityBackAnimation.kt` —— 预测式返回的跨 Activity 动画
+- `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/back/CrossTaskBackAnimation.java` —— 预测式返回的跨任务动画
+- `frameworks/base/core/java/com/android/internal/dynamicanimation/animation/FlingAnimation.java` —— Fling 物理实现
+- `frameworks/base/core/java/com/android/internal/dynamicanimation/animation/Force.java` —— 自定义物理效果的 Force 接口
+- `frameworks/base/core/java/android/animation/Keyframe.java` —— 关键帧动画的时间/值对
+- `frameworks/base/core/java/android/animation/KeyframeSet.java` —— 带插值的有序关键帧集合
+- `frameworks/base/core/java/android/transition/Visibility.java` —— 出现/消失转场的基类
+- `frameworks/base/core/java/android/transition/TransitionSet.java` —— 有序转场分组的容器
+- `frameworks/base/core/java/android/transition/Scene.java` —— 用于转场的视图层级快照
+- `frameworks/base/core/java/android/view/animation/Transformation.java` —— 矩阵 + alpha 变换结果
+- `frameworks/base/core/java/android/view/animation/AnimationUtils.java` —— 动画加载与时序工具
+- `frameworks/base/services/core/java/com/android/server/wm/WindowAnimationSpec.java` —— 为 SurfaceControl 包装 View Animation
+- `frameworks/base/services/core/java/com/android/server/wm/LocalAnimationAdapter.java` —— WM 本地动画适配器
+- `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/MixedTransitionHandler.java` —— 处理重叠转场
+- `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/transition/RemoteTransitionHandler.java` —— 将转场委托给外部应用
 
-### Relationship to Other Chapters
+### 与其他章节的关系
 
-This chapter connects to several other topics covered in this book:
+本章与本书涵盖的其他多个主题相关：
 
-- **Chapter 13 (Graphics Render Pipeline)**: HWUI animations run on the
-  RenderThread described in the graphics chapter.  Understanding display
-  lists, RenderNodes, and the GPU pipeline is essential for understanding
-  why RenderThread animations are jank-free.
+- **第 13 章（图形渲染管线）**：HWUI 动画运行在图形章节描述的 RenderThread 上。理解 Display List、RenderNode 和 GPU 管线对于理解为何 RenderThread 动画不会导致卡顿至关重要。
 
-- **Chapter 9 (Binder IPC)**: Shell transitions use Binder to communicate
-  between the system_server (WindowManager) and the Shell process.  The
-  `ITransitionPlayer` interface is a Binder interface, and `TransitionInfo`
-  is a Parcelable transferred across the process boundary.
+- **第 9 章（Binder IPC）**：Shell 转场使用 Binder 在 system_server（WindowManager）与 Shell 进程之间通信。`ITransitionPlayer` 接口是一个 Binder 接口，`TransitionInfo` 是一个跨进程边界传输的 Parcelable。
 
-- **Chapter 4 (Boot and Init)**: The animation system is initialized during
-  system server startup.  The `WindowManagerService` creates the
-  `WindowAnimator`, `SurfaceAnimationRunner`, and animation threads during
-  boot.
+- **第 4 章（启动与初始化）**：动画系统在系统服务器启动期间初始化。`WindowManagerService` 在引导过程中创建 `WindowAnimator`、`SurfaceAnimationRunner` 和动画线程。
 
-- **Chapter 5 (Kernel)**: VSYNC signals originate from the display hardware
-  driver and are delivered through the kernel to userspace via the
-  `DisplayEventReceiver` -> `Choreographer` pipeline.
+- **第 5 章（内核）**：VSYNC 信号源于显示硬件驱动，并通过 `DisplayEventReceiver` → `Choreographer` 管线经内核传递至用户空间。
 
-The animation system sits at the intersection of application framework,
-system services, and graphics pipeline, making it one of the most
-cross-cutting subsystems in AOSP.
+动画系统位于应用框架、系统服务和图形管线的交叉点，使其成为 AOSP 中最具横切性的子系统之一。

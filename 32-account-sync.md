@@ -1,36 +1,17 @@
-# Chapter 32: Account and Sync Framework
+# 第 32 章：账户与同步框架（Account and Sync Framework）
 
-Android's Account and Sync framework provides two tightly coupled
-subsystems: **AccountManager** for credential storage and authentication
-token management, and **SyncManager** for scheduling and executing
-background data synchronization.  Together they form the backbone of every
-application that synchronizes data with a remote server -- from email and
-contacts to enterprise MDM and third-party cloud services.
+Android 的账户与同步框架提供了两个紧密耦合的子系统：用于凭据存储和认证令牌管理的 **AccountManager**，以及用于调度和执行后台数据同步的 **SyncManager**。两者共同构成了每个与远程服务器同步数据的应用的基础——从电子邮件和联系人到企业 MDM 与第三方云服务。
 
-This chapter traces the entire architecture from the application-facing
-`AccountManager` and `ContentResolver.requestSync()` APIs, through the
-system server implementations (`AccountManagerService` and `SyncManager`),
-down to the underlying database storage and JobScheduler integration.
+本章从面向应用的 `AccountManager` 和 `ContentResolver.requestSync()` API 出发，经过系统服务实现（`AccountManagerService` 和 `SyncManager`），深入到底层数据库存储与 JobScheduler 集成，追踪整个架构。
+## 32.1 AccountManager 架构
 
----
+### 32.1.1 三层设计
 
-## 32.1 AccountManager Architecture
+账户子系统遵循 AOSP 的标准分层架构：
 
-### 32.1.1 The Three-Layer Design
-
-The account subsystem follows AOSP's standard layered architecture:
-
-1. **Framework API (Java)** -- `android.accounts.AccountManager` is the
-   application-facing class that provides account discovery, credential
-   management, and auth token retrieval.
-
-2. **System Service** -- `AccountManagerService` runs inside `system_server`
-   and implements the `IAccountManager` AIDL interface.  It manages the
-   account database, authenticator bindings, and token cache.
-
-3. **Authenticator Plugins** -- Third-party or OEM-supplied
-   `AbstractAccountAuthenticator` implementations that handle the actual
-   credential validation and token generation for each account type.
+1. **框架 API（Java）**——`android.accounts.AccountManager` 是面向应用的类，提供账户发现、凭据管理和认证令牌（auth token）检索功能。
+2. **系统服务**——`AccountManagerService` 运行于 `system_server` 内部，实现 `IAccountManager` AIDL 接口。它负责管理账户数据库、认证器绑定（authenticator bindings）和令牌缓存（token cache）。
+3. **认证器插件**——第三方或 OEM 提供的 `AbstractAccountAuthenticator` 实现，负责处理每种账户类型的实际凭据验证和令牌生成。
 
 ```
 Source paths (key files):
@@ -45,7 +26,7 @@ Source paths (key files):
   AccountAuthenticatorCache ...... frameworks/base/services/core/java/com/android/server/accounts/AccountAuthenticatorCache.java
 ```
 
-### 32.1.2 Architecture Diagram
+### 32.1.2 架构图
 
 ```mermaid
 graph TD
@@ -78,39 +59,36 @@ graph TD
     AM -->|callback / result| APP
 ```
 
-### 32.1.3 AccountManager -- The Application Entry Point
+### 32.1.3 AccountManager——应用程序入口点
 
-`AccountManager` is obtained via `Context.getSystemService(Context.ACCOUNT_SERVICE)`.
-It is annotated with `@SystemService(Context.ACCOUNT_SERVICE)`:
+通过 `Context.getSystemService(Context.ACCOUNT_SERVICE)` 获取 `AccountManager`。它使用 `@SystemService(Context.ACCOUNT_SERVICE)` 注解：
 
 ```
 Source: frameworks/base/core/java/android/accounts/AccountManager.java
 ```
 
-The class provides both synchronous and asynchronous operations.  Most
-methods return an `AccountManagerFuture<Bundle>` that can be used with
-callbacks or blocking `getResult()`:
+该类提供同步和异步操作。大多数方法返回一个 `AccountManagerFuture<Bundle>`，可通过回调或阻塞的 `getResult()` 使用：
 
-| Method | Purpose | Returns |
+| 方法 | 用途 | 返回值 |
 |--------|---------|---------|
-| `getAccounts()` | Get all accounts on device | `Account[]` |
-| `getAccountsByType(type)` | Get accounts of a specific type | `Account[]` |
-| `getAccountsByTypeAndFeatures(...)` | Filter by type and features | Future |
-| `addAccount(type, ...)` | Launch UI to add a new account | Future (Bundle with KEY_INTENT) |
-| `removeAccount(account, ...)` | Remove an account | Future |
-| `getAuthToken(account, type, ...)` | Get an authentication token | Future (Bundle with KEY_AUTHTOKEN) |
-| `invalidateAuthToken(type, token)` | Invalidate a cached token | void |
-| `setAuthToken(account, type, token)` | Manually set a token | void |
-| `getPassword(account)` | Get account password (callers only) | String |
-| `setPassword(account, password)` | Set account password | void |
-| `addAccountExplicitly(account, password, extras)` | Add account without UI | boolean |
-| `setUserData(account, key, value)` | Store per-account key-value data | void |
-| `getUserData(account, key)` | Retrieve per-account data | String |
-| `addOnAccountsUpdatedListener(...)` | Listen for account changes | void |
+| `getAccounts()` | 获取设备上的所有账户 | `Account[]` |
+| `getAccountsByType(type)` | 获取特定类型的账户 | `Account[]` |
+| `getAccountsByTypeAndFeatures(...)` | 按类型和特性筛选 | Future |
+| `addAccount(type, ...)` | 启动 UI 添加新账户 | Future（包含 KEY_INTENT 的 Bundle） |
+| `removeAccount(account, ...)` | 移除账户 | Future |
+| `getAuthToken(account, type, ...)` | 获取认证令牌 | Future（包含 KEY_AUTHTOKEN 的 Bundle） |
+| `invalidateAuthToken(type, token)` | 使缓存的令牌失效 | void |
+| `setAuthToken(account, type, token)` | 手动设置令牌 | void |
+| `getPassword(account)` | 获取账户密码（仅限调用者） | String |
+| `setPassword(account, password)` | 设置账户密码 | void |
+| `addAccountExplicitly(account, password, extras)` | 无 UI 添加账户 | boolean |
+| `setUserData(account, key, value)` | 存储每个账户的键值数据 | void |
+| `getUserData(account, key)` | 获取每个账户的数据 | String |
+| `addOnAccountsUpdatedListener(...)` | 监听账户变化 | void |
 
-### 32.1.4 Account Data Model
+### 32.1.4 账户数据模型
 
-The `Account` class is a simple value type with two fields:
+`Account` 类是一个简单的值类型，包含两个字段：
 
 ```java
 // From frameworks/base/core/java/android/accounts/Account.java
@@ -120,31 +98,27 @@ public class Account implements Parcelable {
 }
 ```
 
-The `type` field is the key identifier that connects an account to its
-authenticator.  It must match the `android:accountType` attribute declared
-in the authenticator's XML metadata.
+`type` 字段是连接账户与其认证器的关键标识符。它必须与认证器 XML 元数据中声明的 `android:accountType` 属性一致。
 
-Related types:
+相关类型：
 
-| Class | Purpose |
+| 类 | 用途 |
 |-------|---------|
-| `Account` | Account name + type pair |
-| `AccountAndUser` | Account + userId (internal) |
-| `AuthenticatorDescription` | Metadata about a registered authenticator |
-| `AccountAuthenticatorResponse` | Callback channel to return results to service |
+| `Account` | 账户名 + 类型对 |
+| `AccountAndUser` | 账户 + 用户 ID（内部使用） |
+| `AuthenticatorDescription` | 已注册认证器的元数据 |
+| `AccountAuthenticatorResponse` | 将结果返回给服务的回调通道 |
 
-### 32.1.5 Account Visibility
+### 32.1.5 账户可见性
 
-Android 8.0+ introduced account visibility, which controls which
-applications can see which accounts.  This replaced the blanket
-`GET_ACCOUNTS` permission model:
+Android 8.0+ 引入了账户可见性（account visibility），用于控制哪些应用可以查看哪些账户。这取代了笼统的 `GET_ACCOUNTS` 权限模型：
 
-| Visibility Level | Constant | Meaning |
+| 可见性级别 | 常量 | 含义 |
 |------------------|----------|---------|
-| Not visible | `VISIBILITY_NOT_VISIBLE` | App cannot see this account |
-| User-managed | `VISIBILITY_USER_MANAGED_VISIBLE` | Visible if user grants access |
-| Visible | `VISIBILITY_VISIBLE` | Always visible to this app |
-| Undefined | `VISIBILITY_UNDEFINED` | Falls back to authenticator default |
+| 不可见 | `VISIBILITY_NOT_VISIBLE` | 应用无法看到此账户 |
+| 用户管理 | `VISIBILITY_USER_MANAGED_VISIBLE` | 如果用户授予权限则可见 |
+| 可见 | `VISIBILITY_VISIBLE` | 始终对该应用可见 |
+| 未定义 | `VISIBILITY_UNDEFINED` | 回退到认证器默认设置 |
 
 ```java
 // Set visibility for a specific account + package
@@ -161,10 +135,9 @@ int visibility = accountManager.getAccountVisibility(
 );
 ```
 
-### 32.1.6 AccountManagerFuture -- Asynchronous Result Pattern
+### 32.1.6 AccountManagerFuture——异步结果模式
 
-Most `AccountManager` methods return an `AccountManagerFuture<Bundle>`,
-which encapsulates an asynchronous operation:
+大多数 `AccountManager` 方法返回一个 `AccountManagerFuture<Bundle>`，它封装了异步操作：
 
 ```
 Source: frameworks/base/core/java/android/accounts/AccountManagerFuture.java
@@ -200,22 +173,22 @@ Bundle result = accountManager.getAuthToken(
 String token = result.getString(AccountManager.KEY_AUTHTOKEN);
 ```
 
-The result `Bundle` uses standard key constants:
+结果 `Bundle` 使用以下标准键常量：
 
-| Key Constant | Type | Description |
+| 键常量 | 类型 | 描述 |
 |-------------|------|-------------|
-| `KEY_ACCOUNT_NAME` | String | Account name |
-| `KEY_ACCOUNT_TYPE` | String | Account type |
-| `KEY_AUTHTOKEN` | String | Authentication token |
-| `KEY_INTENT` | Intent | UI to launch for user interaction |
-| `KEY_BOOLEAN_RESULT` | boolean | Boolean result (hasFeatures, etc.) |
-| `KEY_ERROR_CODE` | int | Error code from authenticator |
-| `KEY_ERROR_MESSAGE` | String | Error message from authenticator |
-| `KEY_USERDATA` | Bundle | Per-account user data |
+| `KEY_ACCOUNT_NAME` | String | 账户名称 |
+| `KEY_ACCOUNT_TYPE` | String | 账户类型 |
+| `KEY_AUTHTOKEN` | String | 认证令牌 |
+| `KEY_INTENT` | Intent | 用于用户交互的 UI 意图 |
+| `KEY_BOOLEAN_RESULT` | boolean | 布尔结果（hasFeatures 等） |
+| `KEY_ERROR_CODE` | int | 来自认证器的错误码 |
+| `KEY_ERROR_MESSAGE` | String | 来自认证器的错误消息 |
+| `KEY_USERDATA` | Bundle | 每个账户的用户数据 |
 
-### 32.1.7 Account Change Listeners
+### 32.1.7 账户变化监听器
 
-Applications can register to receive notifications when accounts change:
+应用可以注册以在账户发生变化时接收通知：
 
 ```java
 // Register for account changes
@@ -243,39 +216,32 @@ accountManager.addOnAccountsUpdatedListener(
 );
 ```
 
-Internally, `AccountManagerService` maintains a
-`RemoteCallbackList<IAccountManagerResponse>` for each user and delivers
-updates when accounts change.
+内部，`AccountManagerService` 为每个用户维护一个 `RemoteCallbackList<IAccountManagerResponse>`，并在账户发生变化时传递更新。
 
-### 32.1.8 Account Intent Broadcast
+### 32.1.8 账户意图广播
 
-When accounts are added, removed, or modified, `AccountManagerService`
-sends broadcasts:
+当账户被添加、移除或修改时，`AccountManagerService` 会发送广播：
 
-| Broadcast | Trigger |
+| 广播 | 触发条件 |
 |-----------|---------|
-| `AccountManager.LOGIN_ACCOUNTS_CHANGED_ACTION` | Account added/removed |
-| `AccountManager.ACTION_ACCOUNT_REMOVED` | Specific account removed (targeted) |
-| `AccountManager.ACTION_VISIBLE_ACCOUNTS_CHANGED` | Visibility changed |
+| `AccountManager.LOGIN_ACCOUNTS_CHANGED_ACTION` | 账户添加/移除 |
+| `AccountManager.ACTION_ACCOUNT_REMOVED` | 特定账户被移除（定向） |
+| `AccountManager.ACTION_VISIBLE_ACCOUNTS_CHANGED` | 可见性发生变化 |
 
-These broadcasts allow applications (especially sync adapters) to react to
-account changes without polling.
+这些广播允许应用（尤其是同步适配器）无需轮询即可对账户变化做出响应。
 
 ---
-
 ## 32.2 AccountManagerService
 
-### 32.2.1 Service Registration
+### 32.2.1 服务注册
 
-`AccountManagerService` is a system service that starts during
-`system_server` boot.  It implements the `IAccountManager` AIDL
-interface:
+`AccountManagerService` 是一个系统服务，在 `system_server` 启动期间启动。它实现了 `IAccountManager` AIDL 接口：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/accounts/AccountManagerService.java
 ```
 
-The service is registered as a `SystemService` lifecycle participant:
+该服务作为 `SystemService` 生命周期参与者注册：
 
 ```java
 // Simplified registration flow in SystemServer
@@ -299,10 +265,9 @@ public final class AccountManagerService extends IAccountManager.Stub
 }
 ```
 
-### 32.2.2 Per-User Account Storage
+### 32.2.2 按用户存储账户
 
-`AccountManagerService` maintains separate account data for each Android
-user.  The data is stored in two databases per user:
+`AccountManagerService` 为每个 Android 用户维护独立的账户数据。数据存储在每位用户的两个数据库中：
 
 ```mermaid
 graph TD
@@ -322,49 +287,47 @@ graph TD
     AMS --> CE10
 ```
 
-The split between Device-Encrypted (DE) and Credential-Encrypted (CE)
-storage follows Android's Direct Boot model:
+设备加密（Device-Encrypted，DE）和凭据加密（Credential-Encrypted，CE）存储之间的划分遵循 Android 的直接启动（Direct Boot）模型：
 
-| Storage | Available | Contents |
+| 存储 | 可用时间 | 内容 |
 |---------|-----------|----------|
-| **DE** (`accounts_de.db`) | After device boot | Account names, types, grants, visibility |
-| **CE** (`accounts_ce.db`) | After user unlock | Passwords, auth tokens, user data |
+| **DE**（`accounts_de.db`） | 设备启动后 | 账户名称、类型、授权、可见性 |
+| **CE**（`accounts_ce.db`） | 用户解锁后 | 密码、身份验证令牌、用户数据 |
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/accounts/AccountsDb.java
 ```
 
-### 32.2.3 AccountsDb Schema
+### 32.2.3 AccountsDb 模式
 
-The `AccountsDb` class manages the SQLite databases.  Key tables:
+`AccountsDb` 类管理 SQLite 数据库。关键表：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/accounts/AccountsDb.java
 ```
 
-**CE Database tables:**
+**CE 数据库表：**
 
-| Table | Columns | Purpose |
+| 表 | 列 | 用途 |
 |-------|---------|---------|
-| `accounts` | `_id`, `name`, `type`, `password`, `previous_name`, `last_password_entry_time_millis_epoch` | Core account storage |
-| `authtokens` | `_id`, `accounts_id`, `type`, `authtoken` | Cached authentication tokens |
-| `extras` | `_id`, `accounts_id`, `key`, `value` | Per-account key-value user data |
+| `accounts` | `_id`、`name`、`type`、`password`、`previous_name`、`last_password_entry_time_millis_epoch` | 核心账户存储 |
+| `authtokens` | `_id`、`accounts_id`、`type`、`authtoken` | 缓存的身份验证令牌 |
+| `extras` | `_id`、`accounts_id`、`key`、`value` | 每个账户的键值对用户数据 |
 
-**DE Database tables:**
+**DE 数据库表：**
 
-| Table | Columns | Purpose |
+| 表 | 列 | 用途 |
 |-------|---------|---------|
-| `accounts` | `_id`, `name`, `type` | Account listing (no credentials) |
-| `grants` | `accounts_id`, `auth_token_type`, `uid` | Token access grants per UID |
-| `visibility` | `accounts_id`, `_package`, `value` | Per-package account visibility |
-| `shared_accounts` | `_id`, `name`, `type` | Accounts shared across profiles |
-| `meta` | `key`, `value` | Service metadata |
-| `debug_table` | Various | Debugging/audit information |
+| `accounts` | `_id`、`name`、`type` | 账户列表（不含凭据） |
+| `grants` | `accounts_id`、`auth_token_type`、`uid` | 按 UID 的令牌访问授权 |
+| `visibility` | `accounts_id`、`_package`、`value` | 按包名的账户可见性 |
+| `shared_accounts` | `_id`、`name`、`type` | 跨配置文件的共享账户 |
+| `meta` | `key`、`value` | 服务元数据 |
+| `debug_table` | 多种 | 调试/审计信息 |
 
-### 32.2.4 UserAccounts -- Per-User State
+### 32.2.4 UserAccounts——按用户状态
 
-Internally, `AccountManagerService` maintains a `UserAccounts` object for
-each user.  This object holds:
+在内部，`AccountManagerService` 为每个用户维护一个 `UserAccounts` 对象。该对象包含：
 
 ```java
 // Simplified from AccountManagerService.java
@@ -381,10 +344,9 @@ static class UserAccounts {
 }
 ```
 
-### 32.2.5 Token Cache
+### 32.2.5 令牌缓存
 
-The `TokenCache` provides an in-memory LRU cache for authentication tokens
-to avoid repeated calls to authenticators:
+`TokenCache` 提供了一个针对身份验证令牌的内存 LRU 缓存，以避免对验证器（authenticator）的重复调用：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/accounts/TokenCache.java
@@ -411,21 +373,18 @@ class TokenCache {
 }
 ```
 
-The cache key includes the package signing certificate digest, ensuring that
-a token granted to one app cannot be retrieved by a different app even if
-it has the same package name (protecting against signature spoofing).
+缓存键包含包签名证书摘要，确保授予一个应用的令牌不会被另一个应用（即使包名相同）获取（防止签名欺骗）。
 
-### 32.2.6 Authenticator Discovery and Binding
+### 32.2.6 验证器的发现与绑定
 
-`AccountManagerService` discovers authenticators through
-`AccountAuthenticatorCache`, which extends `RegisteredServicesCache`:
+`AccountManagerService` 通过 `AccountAuthenticatorCache`（扩展自 `RegisteredServicesCache`）发现验证器：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/accounts/AccountAuthenticatorCache.java
         frameworks/base/services/core/java/com/android/server/accounts/IAccountAuthenticatorCache.java
 ```
 
-The discovery process scans for services that declare:
+发现过程扫描声明了以下内容的服务：
 
 ```xml
 <service android:name=".auth.AuthService"
@@ -439,9 +398,7 @@ The discovery process scans for services that declare:
 </service>
 ```
 
-When `AccountManagerService` needs to interact with an authenticator
-(e.g., to get a token or add an account), it binds to the authenticator
-service and communicates via the `IAccountAuthenticator` AIDL interface:
+当 `AccountManagerService` 需要与验证器交互时（例如获取令牌或添加账户），它会绑定到验证器服务，并通过 `IAccountAuthenticator` AIDL 接口进行通信：
 
 ```mermaid
 sequenceDiagram
@@ -463,31 +420,25 @@ sequenceDiagram
     AMS->>AMS: Cache token in TokenCache + AccountsDb
 ```
 
-### 32.2.7 CryptoHelper -- Secure Session Storage
+### 32.2.7 CryptoHelper——安全会话存储
 
-`CryptoHelper` is used by `AccountManagerService` to encrypt and decrypt
-session bundles for the session-based account addition flow:
+`CryptoHelper` 由 `AccountManagerService` 用于加密和解密基于会话的账户添加流程中的会话包：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/accounts/CryptoHelper.java
 ```
 
-It uses a per-device key stored in the Android Keystore to protect
-session data that may be transferred between devices during account
-migration.
+它使用存储在 Android KeyStore 中的每设备密钥来保护可能在账户迁移期间跨设备传输的会话数据。
 
-### 32.2.8 AccountManagerService Shell Command
+### 32.2.8 AccountManagerService Shell 命令
 
-`AccountManagerService` supports shell commands for debugging:
+`AccountManagerService` 支持用于调试的 Shell 命令：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/accounts/AccountManagerServiceShellCommand.java
 ```
 
-The shell command surface is narrow: `onCommand()` handles only
-`get-bind-instant-service-allowed` and `set-bind-instant-service-allowed` (plus
-`help`). There is no subcommand for listing accounts; use `dumpsys account` for
-that.
+Shell 命令接口很窄：`onCommand()` 只处理 `get-bind-instant-service-allowed` 和 `set-bind-instant-service-allowed`（以及 `help`）。没有用于列出账户的子命令；请使用 `dumpsys account` 来实现该功能。
 
 ```bash
 # Read/write the instant-app bind policy for a user
@@ -498,11 +449,9 @@ adb shell cmd account set-bind-instant-service-allowed --user 0 true
 adb shell dumpsys account
 ```
 
-### 32.2.9 Session-Based Account Addition
+### 32.2.9 基于会话的账户添加
 
-Android 7.0 introduced session-based account addition for improved security.
-Instead of directly creating accounts, authenticators can use a two-phase
-flow:
+Android 7.0 引入了基于会话的账户添加以提高安全性。验证器可以使用两阶段流程，而不是直接创建账户：
 
 ```mermaid
 sequenceDiagram
@@ -525,41 +474,35 @@ sequenceDiagram
     AMS-->>App: Account created
 ```
 
-### 32.2.10 Permission Model
+### 32.2.10 权限模型
 
-AccountManagerService enforces a layered permission model:
+AccountManagerService 实施分层权限模型：
 
-| Operation | Required Permission / Condition |
+| 操作 | 所需权限/条件 |
 |-----------|-------------------------------|
-| `getAccounts()` | Caller visible to account (visibility check) |
-| `getAccountsByType(type)` | Caller visible to accounts of that type |
-| `addAccountExplicitly()` | Same signature as authenticator OR `ACCOUNT_MANAGER` permission |
-| `removeAccount()` | `ACCOUNT_MANAGER` permission OR account owner |
-| `getAuthToken()` | User consent grant OR same authenticator |
-| `getPassword()` | Same UID as authenticator |
-| `setPassword()` | Same UID as authenticator |
-| Cross-user operations | `INTERACT_ACROSS_USERS_FULL` |
+| `getAccounts()` | 调用者对账户可见（可见性检查） |
+| `getAccountsByType(type)` | 调用者对该类型的账户可见 |
+| `addAccountExplicitly()` | 与验证器相同的签名，或 `ACCOUNT_MANAGER` 权限 |
+| `removeAccount()` | `ACCOUNT_MANAGER` 权限，或账户所有者 |
+| `getAuthToken()` | 用户同意授权，或同一验证器 |
+| `getPassword()` | 与验证器相同的 UID |
+| `setPassword()` | 与验证器相同的 UID |
+| 跨用户操作 | `INTERACT_ACROSS_USERS_FULL` |
 
-The `ACCOUNT_MANAGER` permission (`android.permission.ACCOUNT_MANAGER`) is
-a signature-level permission held only by the system.
+`ACCOUNT_MANAGER` 权限（`android.permission.ACCOUNT_MANAGER`）是一种签名级权限，仅由系统持有。
 
 ---
+## 32.3 账户认证（Account Authentication）
 
-## 32.3 Account Authentication
+### 32.3.1 AbstractAccountAuthenticator（抽象账户认证器）
 
-### 32.3.1 AbstractAccountAuthenticator
-
-`AbstractAccountAuthenticator` is the base class that third-party
-authenticators must extend.  It defines the contract between the system and
-the authentication logic:
+`AbstractAccountAuthenticator` 是第三方认证器必须扩展的基类。它定义了系统与认证逻辑之间的契约：
 
 ```
 Source: frameworks/base/core/java/android/accounts/AbstractAccountAuthenticator.java
 ```
 
-The class uses the **Transport** pattern -- it contains an inner class
-`Transport` that extends `IAccountAuthenticator.Stub` and delegates to the
-abstract methods, adding error handling and logging:
+该类使用了**传输（Transport）**模式——它包含一个内部类 `Transport`，该类扩展了 `IAccountAuthenticator.Stub`，并将调用委托给抽象方法，同时添加了错误处理和日志记录：
 
 ```java
 // Simplified from AbstractAccountAuthenticator.java
@@ -591,9 +534,9 @@ public abstract class AbstractAccountAuthenticator {
 }
 ```
 
-### 32.3.2 The Auth Token Flow
+### 32.3.2 认证令牌流程（Auth Token Flow）
 
-The auth token retrieval flow is the most common authenticator interaction:
+认证令牌获取流程是最常见的认证器交互场景：
 
 ```mermaid
 sequenceDiagram
@@ -637,9 +580,9 @@ sequenceDiagram
     end
 ```
 
-### 32.3.3 Token Invalidation
+### 32.3.3 令牌失效（Token Invalidation）
 
-When a server rejects a cached token, the application must invalidate it:
+当服务器拒绝缓存的令牌时，应用程序必须使其失效：
 
 ```java
 // Application discovers token is invalid
@@ -650,18 +593,16 @@ AccountManagerFuture<Bundle> future = accountManager.getAuthToken(
     account, tokenType, options, activity, callback, handler);
 ```
 
-Internally, `invalidateAuthToken` removes the token from:
+在内部，`invalidateAuthToken` 会从以下位置移除令牌：
 
-1. The in-memory `TokenCache`
-2. The `authtokens` table in `AccountsDb`
+1. 内存中的 `TokenCache`
+2. `AccountsDb` 中的 `authtokens` 表
 
-This forces the next `getAuthToken` call to contact the authenticator for
-a fresh token.
+这将强制下一次 `getAuthToken` 调用联系认证器以获取新令牌。
 
-### 32.3.4 Token Expiry
+### 32.3.4 令牌过期（Token Expiry）
 
-Authenticators can set token expiry using the
-`AbstractAccountAuthenticator.KEY_CUSTOM_TOKEN_EXPIRY` bundle key:
+认证器可以使用 `AbstractAccountAuthenticator.KEY_CUSTOM_TOKEN_EXPIRY` bundle 键设置令牌过期时间：
 
 ```java
 // In your authenticator's getAuthToken():
@@ -675,7 +616,7 @@ result.putLong(AbstractAccountAuthenticator.KEY_CUSTOM_TOKEN_EXPIRY,
 return result;
 ```
 
-The `TokenCache` checks expiry before returning cached tokens:
+`TokenCache` 在返回缓存的令牌之前会检查过期时间：
 
 ```java
 // Simplified from TokenCache logic in AccountManagerService
@@ -689,11 +630,11 @@ if (tokenValue != null) {
 }
 ```
 
-### 32.3.5 Implementing an Authenticator
+### 32.3.5 实现一个认证器（Implementing an Authenticator）
 
-A complete authenticator requires three components:
+一个完整的认证器需要三个组件：
 
-**1. The Authenticator class:**
+**1. 认证器类（Authenticator class）：**
 
 ```java
 public class MyAuthenticator extends AbstractAccountAuthenticator {
@@ -755,7 +696,7 @@ public class MyAuthenticator extends AbstractAccountAuthenticator {
 }
 ```
 
-**2. The Service:**
+**2. 服务（Service）：**
 
 ```java
 public class AuthenticatorService extends Service {
@@ -773,7 +714,7 @@ public class AuthenticatorService extends Service {
 }
 ```
 
-**3. The XML metadata** (`res/xml/authenticator.xml`):
+**3. XML 元数据（`res/xml/authenticator.xml`）：**
 
 ```xml
 <account-authenticator
@@ -785,21 +726,15 @@ public class AuthenticatorService extends Service {
     android:accountPreferences="@xml/account_preferences" />
 ```
 
-### 32.3.6 AccountAuthenticatorActivity
+### 32.3.6 AccountAuthenticatorActivity（账户认证器 Activity）
 
-`AccountAuthenticatorActivity` is a base class for activities that handle
-authenticator UI flows (login screens, credential entry):
+`AccountAuthenticatorActivity` 是一个基类，用于处理认证器 UI 流程（登录界面、凭据输入）的 Activity：
 
 ```
 Source: frameworks/base/core/java/android/accounts/AccountAuthenticatorActivity.java
 ```
 
-This class is marked `@Deprecated` in the framework: the Javadoc advises
-applications to extend `Activity` directly because the base class is not
-compatible with AppCompat and the behavior it provides (stashing the
-`AccountAuthenticatorResponse` and finishing with a result) is small enough to
-implement by hand. The pattern below is still instructive, but new
-authenticators typically wire the response into a plain `Activity`.
+该类在框架中被标记为 `@Deprecated`：Javadoc 建议应用程序直接继承 `Activity`，因为该基类与 AppCompat 不兼容，并且其所提供的行为（暂存 `AccountAuthenticatorResponse` 并以结果结束）足够小，可以手动实现。以下模式仍然具有指导意义，但新的认证器通常将响应直接接入普通的 `Activity`。
 
 ```java
 public class LoginActivity extends AccountAuthenticatorActivity {
@@ -832,16 +767,11 @@ public class LoginActivity extends AccountAuthenticatorActivity {
 }
 ```
 
-The critical call is `setAccountAuthenticatorResult()` -- this sends the
-result back to `AccountManagerService` through the
-`AccountAuthenticatorResponse` that was passed to the activity.  Without
-this call, the `AccountManagerFuture` in the calling application will never
-complete.
+关键的调用是 `setAccountAuthenticatorResult()`——它通过传递给 Activity 的 `AccountAuthenticatorResponse` 将结果发送回 `AccountManagerService`。如果没有这个调用，调用应用程序中的 `AccountManagerFuture` 将永远不会完成。
 
-### 32.3.7 Cross-Profile Account Sharing
+### 32.3.7 跨配置文件账户共享（Cross-Profile Account Sharing）
 
-In managed profile (work profile) scenarios, accounts can be shared between
-the personal and work profiles:
+在托管配置文件（工作配置文件）场景中，账户可以在个人配置文件和工作配置文件之间共享：
 
 ```mermaid
 graph TD
@@ -861,12 +791,9 @@ graph TD
     AMS -->|Creates shadow account| WA
 ```
 
-The Device Policy Controller (DPC) can trigger account migration through
-`AccountManager.copyAccountToUser()` (hidden API used by the system).
-`AccountManagerService` handles the cross-profile account copy using the
-`shared_accounts` table in the DE database.
+设备策略控制器（Device Policy Controller, DPC）可以通过 `AccountManager.copyAccountToUser()`（系统使用的隐藏 API）触发账户迁移。`AccountManagerService` 使用 DE 数据库中的 `shared_accounts` 表处理跨配置文件账户复制。
 
-### 32.3.8 Authentication Flow Diagram
+### 32.3.8 认证流程示意图（Authentication Flow Diagram）
 
 ```mermaid
 graph TD
@@ -885,25 +812,20 @@ graph TD
 ```
 
 ---
+## 32.4 同步管理器（SyncManager）
 
-## 32.4 SyncManager
+### 32.4.1 同步管理器的架构
 
-### 32.4.1 SyncManager Architecture
-
-`SyncManager` is responsible for scheduling and executing background data
-synchronization.  It does not perform sync operations itself -- it
-orchestrates **sync adapters** that do the actual work.
+`SyncManager` 负责调度和执行后台数据同步。它本身不执行同步操作，而是协调完成实际工作的**同步适配器**。
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/content/SyncManager.java
 ```
 
-Key design principles from the source comments:
+代码注释中体现的关键设计原则：
 
-> All scheduled syncs will be passed on to JobScheduler as jobs.
-> Each periodic sync is scheduled as a periodic job.  If a periodic sync
-> fails, we create a new one-off SyncOperation and set its sourcePeriodicId
-> field to the jobId of the periodic sync.
+> 所有已调度的同步都将作为作业传递给 JobScheduler。
+> 每个周期性同步被调度为一个周期性作业。如果某个周期性同步失败，我们会创建一个新的单次 SyncOperation，并将其 sourcePeriodicId 字段设置为该周期性同步的 jobId。
 
 ```mermaid
 graph TD
@@ -941,10 +863,9 @@ graph TD
     SM -->|update state| SSE
 ```
 
-### 32.4.2 SyncManager Initialization
+### 32.4.2 同步管理器的初始化
 
-SyncManager initializes during system server boot and sets up several
-subsystems:
+同步管理器在系统服务器启动时进行初始化，并设置若干子系统：
 
 ```mermaid
 sequenceDiagram
@@ -967,9 +888,9 @@ sequenceDiagram
     SM->>SM: Schedule initial sync check
 ```
 
-### 32.4.3 SyncOperation -- The Sync Unit
+### 32.4.3 SyncOperation —— 同步单元
 
-Every sync request is represented by a `SyncOperation`:
+每个同步请求都由一个 `SyncOperation` 表示：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/content/SyncOperation.java
@@ -993,23 +914,22 @@ public class SyncOperation {
 }
 ```
 
-Sync reasons are defined as constants:
+同步原因定义为常量：
 
-| Reason Constant | Value | Description |
+| 原因常量 | 值 | 描述 |
 |-----------------|-------|-------------|
-| `REASON_BACKGROUND_DATA_SETTINGS_CHANGED` | -1 | Data settings changed |
-| `REASON_ACCOUNTS_UPDATED` | -2 | Account added/removed |
-| `REASON_SERVICE_CHANGED` | -3 | Sync adapter registered/unregistered |
-| `REASON_PERIODIC` | -4 | Periodic sync timer fired |
-| `REASON_IS_SYNCABLE` | -5 | Authority became syncable |
-| `REASON_SYNC_AUTO` | -6 | Auto-sync enabled |
-| `REASON_MASTER_SYNC_AUTO` | -7 | Global auto-sync enabled |
-| `REASON_USER_START` | -8 | User manually triggered sync |
+| `REASON_BACKGROUND_DATA_SETTINGS_CHANGED` | -1 | 数据设置更改 |
+| `REASON_ACCOUNTS_UPDATED` | -2 | 添加/移除账户 |
+| `REASON_SERVICE_CHANGED` | -3 | 注册/取消注册同步适配器 |
+| `REASON_PERIODIC` | -4 | 周期性同步定时器触发 |
+| `REASON_IS_SYNCABLE` | -5 | 权限变为可同步 |
+| `REASON_SYNC_AUTO` | -6 | 启用自动同步 |
+| `REASON_MASTER_SYNC_AUTO` | -7 | 启用全局自动同步 |
+| `REASON_USER_START` | -8 | 用户手动触发同步 |
 
-### 32.4.4 Sync Scheduling via JobScheduler
+### 32.4.4 通过 JobScheduler 调度同步
 
-SyncManager delegates all scheduling to `JobScheduler`.  Each
-`SyncOperation` is converted to a `JobInfo`:
+同步管理器将所有的调度委托给 `JobScheduler`。每个 `SyncOperation` 被转换为一个 `JobInfo`：
 
 ```mermaid
 sequenceDiagram
@@ -1029,7 +949,7 @@ sequenceDiagram
     SJS->>SM: Dispatch sync execution
 ```
 
-The `SyncJobService` is the bridge between JobScheduler and SyncManager:
+`SyncJobService` 是 JobScheduler 与 SyncManager 之间的桥梁：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/content/SyncJobService.java
@@ -1053,10 +973,9 @@ public class SyncJobService extends JobService {
 }
 ```
 
-### 32.4.5 Sync Execution
+### 32.4.5 同步执行
 
-When a sync job fires, SyncManager binds to the appropriate sync adapter
-service and executes the sync:
+当某个同步作业触发时，同步管理器绑定到相应的同步适配器服务并执行同步：
 
 ```mermaid
 sequenceDiagram
@@ -1088,16 +1007,15 @@ sequenceDiagram
     SM->>CONN: unbindService()
 ```
 
-### 32.4.6 Sync Adapter Discovery
+### 32.4.6 同步适配器的发现
 
-SyncManager discovers registered sync adapters through `SyncAdaptersCache`,
-which extends `RegisteredServicesCache`:
+同步管理器通过 `SyncAdaptersCache` 发现已注册的同步适配器，该类继承自 `RegisteredServicesCache`：
 
 ```
 Source: frameworks/base/core/java/android/content/SyncAdaptersCache.java
 ```
 
-Sync adapters are discovered by scanning for services that declare:
+通过扫描声明以下内容的服务来发现同步适配器：
 
 ```xml
 <intent-filter>
@@ -1108,17 +1026,17 @@ Sync adapters are discovered by scanning for services that declare:
     android:resource="@xml/syncadapter" />
 ```
 
-The sync adapter XML resource declares:
+同步适配器的 XML 资源声明如下属性：
 
-| Attribute | Purpose |
+| 属性 | 用途 |
 |-----------|---------|
-| `contentAuthority` | The ContentProvider authority to sync |
-| `accountType` | The account type (must match authenticator) |
-| `userVisible` | Whether this adapter appears in Settings |
-| `supportsUploading` | Whether it handles upload-only syncs |
-| `allowParallelSyncs` | Whether multiple instances can run simultaneously |
-| `isAlwaysSyncable` | Whether sync is enabled by default |
-| `settingsActivity` | Activity for sync adapter settings |
+| `contentAuthority` | 要同步的 ContentProvider 权限 |
+| `accountType` | 账户类型（必须与认证器匹配） |
+| `userVisible` | 此适配器是否在设置中显示 |
+| `supportsUploading` | 是否处理仅上传的同步 |
+| `allowParallelSyncs` | 是否允许多个实例同时运行 |
+| `isAlwaysSyncable` | 默认是否启用同步 |
+| `settingsActivity` | 同步适配器设置的 Activity |
 
 ```mermaid
 graph TD
@@ -1144,10 +1062,9 @@ graph TD
     SAC --> SM
 ```
 
-### 32.4.7 Sync Conflict Resolution
+### 32.4.7 同步冲突解决
 
-When multiple sync operations target the same authority and account,
-SyncManager applies deduplication logic:
+当多个同步操作针对同一权限和账户时，同步管理器应用去重逻辑：
 
 ```java
 // From SyncManager.java -- simplified scheduling logic
@@ -1168,63 +1085,59 @@ void scheduleSyncOperationH(SyncOperation op, long delay) {
 }
 ```
 
-The deduplication key is constructed from:
+去重键由以下要素构成：
 
-- Account name and type
-- Content authority
-- Sync extras (the Bundle contents)
-- Whether it's periodic or one-time
+- 账户名称与类型
+- 内容权限
+- 同步附加参数（Bundle 内容）
+- 是周期性同步还是单次同步
 
-### 32.4.8 App Standby and Sync Throttling
+### 32.4.8 应用待机与同步节流
 
-Starting with Android 6.0, App Standby affects sync scheduling.  Apps in
-standby buckets receive reduced sync frequency:
+从 Android 6.0 开始，应用待机会影响同步调度。处于待机桶中的应用将获得降低的同步频率：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/content/SyncManager.java
 ```
 
-| Standby Bucket | Sync Behavior |
+| 待机桶 | 同步行为 |
 |----------------|---------------|
-| Active | Normal sync frequency |
-| Working Set | Normal sync frequency |
-| Frequent | Reduced frequency |
-| Rare | Heavily throttled, may be deferred for hours |
-| Restricted | Syncs may be blocked entirely |
-| Exempted | Not affected by standby (system apps) |
+| 活跃（Active） | 正常同步频率 |
+| 工作集（Working Set） | 正常同步频率 |
+| 频繁（Frequent） | 降低的频率 |
+| 稀少（Rare） | 严重节流，可能延迟数小时 |
+| 受限（Restricted） | 同步可能被完全阻止 |
+| 豁免（Exempted） | 不受待机影响（系统应用） |
 
-SyncManager checks the app's standby bucket before scheduling:
+同步管理器在调度前会检查应用的待机桶：
 
 ```java
 // From SyncManager constants
 private static final int DEF_MAX_RETRIES_WITH_APP_STANDBY_EXEMPTION = 5;
 ```
 
-After 5 failed retries, the sync adapter loses its App Standby exemption
-and is subject to normal standby throttling.
+在 5 次重试失败后，同步适配器将失去其应用待机豁免权，并受正常的待机节流限制。
 
-### 32.4.9 Backoff and Retry
+### 32.4.9 退避与重试
 
-SyncManager implements exponential backoff for failed syncs:
+同步管理器对失败的同步采用指数退避策略：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/content/SyncManagerConstants.java
 ```
 
-| Parameter | Default | Description |
+| 参数 | 默认值 | 描述 |
 |-----------|---------|-------------|
-| `initial_sync_retry_time_in_seconds` | 30 | First retry delay |
-| `retry_time_increase_factor` | 2.0 | Exponential factor |
-| `max_sync_retry_time_in_seconds` | 3600 (1 hour) | Maximum backoff |
-| `max_retries_with_app_standby_exemption` | 5 | Retries before standby throttling |
+| `initial_sync_retry_time_in_seconds` | 30 | 首次重试延迟 |
+| `retry_time_increase_factor` | 2.0 | 指数因子 |
+| `max_sync_retry_time_in_seconds` | 3600（1 小时） | 最大退避时间 |
+| `max_retries_with_app_standby_exemption` | 5 | 在待机节流前的重试次数 |
 
-The backoff sequence for a failing sync: 30s, 60s, 120s, 240s, 480s, ...,
-up to 3600s.
+失败同步的退避序列：30 秒、60 秒、120 秒、240 秒、480 秒……，直至 3600 秒。
 
-### 32.4.10 Sync Monitoring
+### 32.4.10 同步监控
 
-SyncManager monitors running syncs for progress.  If a sync adapter appears
-hung (no network traffic), it may be cancelled:
+同步管理器会监控正在运行的同步进度。如果同步适配器看起来挂起（无网络流量），则可能被取消：
 
 ```java
 // From SyncManager.java
@@ -1232,14 +1145,11 @@ private static final long SYNC_MONITOR_WINDOW_LENGTH_MILLIS = 60 * 1000; // 60 s
 private static final int SYNC_MONITOR_PROGRESS_THRESHOLD_BYTES = 10;    // 10 bytes
 ```
 
-Every 60 seconds, SyncManager checks whether the sync adapter has
-transferred at least 10 bytes (Tx + Rx).  If not, it considers the sync
-stalled.
+每 60 秒，同步管理器会检查同步适配器是否已传输至少 10 字节（发送 + 接收）。如果没有，则认为同步已停滞。
 
-### 32.4.11 Sync Wake Locks
+### 32.4.11 同步唤醒锁
 
-SyncManager acquires wake locks during sync execution to prevent the device
-from sleeping mid-sync:
+同步管理器在同步执行期间会获取唤醒锁，以防止设备在同步过程中休眠：
 
 ```java
 // From SyncManager.java
@@ -1248,46 +1158,43 @@ private static final String HANDLE_SYNC_ALARM_WAKE_LOCK = "SyncManagerHandleSync
 private static final String SYNC_LOOP_WAKE_LOCK = "SyncLoopWakeLock";
 ```
 
-Each running sync gets its own named wake lock (`*sync*/authority`), which
-appears in `dumpsys power` output and battery stats.  This allows battery
-analysis to attribute power consumption to specific sync adapters.
+每个正在运行的同步都拥有其专属的命名唤醒锁（`*sync*/authority`），该锁会出现在 `dumpsys power` 输出和电池统计中。这允许电池分析将功耗归因到特定的同步适配器。
 
-### 32.4.12 Sync Logging
+### 32.4.12 同步日志记录
 
-`SyncLogger` provides detailed operational logging that can be retrieved
-via `dumpsys content`:
+`SyncLogger` 提供详细的操作日志，可通过 `dumpsys content` 检索：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/content/SyncLogger.java
 ```
 
-The logger records:
+日志记录的内容包括：
 
-- Sync schedule decisions (why a sync was scheduled or skipped)
-- Sync execution start/stop times
-- Sync results and statistics
-- Backoff changes
-- Account and adapter state changes
+- 同步调度决策（为何要调度或跳过同步）
+- 同步执行的开始/结束时间
+- 同步结果与统计信息
+- 退避变化
+- 账户与适配器状态变化
 
-### 32.4.13 SyncStorageEngine -- Persistent State
+### 32.4.13 SyncStorageEngine —— 持久化状态
 
-`SyncStorageEngine` persists sync configuration and history to disk:
+`SyncStorageEngine` 将同步配置和历史记录持久化到磁盘：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/content/SyncStorageEngine.java
 ```
 
-It stores:
+它存储以下内容：
 
-| Data | Persistence | Description |
+| 数据 | 持久化方式 | 描述 |
 |------|-------------|-------------|
-| Authority info | XML file | Per-authority sync settings (syncable, backoff, delay) |
-| Sync status | Proto file | Sync history (last success, last failure, stats) |
-| Pending operations | Proto file | Operations awaiting execution |
-| Master sync auto | XML attr | Global auto-sync toggle |
-| Per-authority auto-sync | XML attr | Per-account/authority auto-sync toggle |
+| 权限信息 | XML 文件 | 每个权限的同步设置（可同步、退避、延迟） |
+| 同步状态 | Proto 文件 | 同步历史（上次成功、上次失败、统计信息） |
+| 待处理操作 | Proto 文件 | 等待执行的操作 |
+| 主同步自动 | XML 属性 | 全局自动同步开关 |
+| 每权限自动同步 | XML 属性 | 每个账户/权限的自动同步开关 |
 
-The `EndPoint` class identifies a sync target:
+`EndPoint` 类用于标识同步目标：
 
 ```java
 // From SyncStorageEngine.java
@@ -1309,13 +1216,11 @@ public static class AuthorityInfo {
 ```
 
 ---
-
 ## 32.5 ContentResolver Sync
 
 ### 32.5.1 ContentResolver Sync API
 
-Applications typically interact with the sync framework through
-`ContentResolver` static methods rather than `SyncManager` directly:
+应用程序通常通过 `ContentResolver` 静态方法与同步框架交互，而不是直接使用 `SyncManager`：
 
 ```java
 // Request an immediate sync
@@ -1335,24 +1240,24 @@ ContentResolver.requestSync(request);
 
 ### 32.5.2 Sync Extras
 
-Sync extras are Bundle keys that control sync behavior:
+Sync extras 是控制同步行为的 Bundle 键：
 
-| Extra Key | Type | Description |
-|-----------|------|-------------|
-| `SYNC_EXTRAS_MANUAL` | boolean | User-initiated sync (bypasses backoff) |
-| `SYNC_EXTRAS_EXPEDITED` | boolean | Request immediate execution |
-| `SYNC_EXTRAS_UPLOAD` | boolean | Only upload local changes |
-| `SYNC_EXTRAS_FORCE` | boolean | Deprecated; use MANUAL |
-| `SYNC_EXTRAS_IGNORE_SETTINGS` | boolean | Ignore auto-sync settings |
-| `SYNC_EXTRAS_IGNORE_BACKOFF` | boolean | Ignore backoff delay |
-| `SYNC_EXTRAS_DO_NOT_RETRY` | boolean | Don't retry on failure |
-| `SYNC_EXTRAS_INITIALIZE` | boolean | First-time initialization sync |
-| `SYNC_EXTRAS_REQUIRE_CHARGING` | boolean | Only sync while charging |
-| `SYNC_EXTRAS_SCHEDULE_AS_EXPEDITED_JOB` | boolean | Schedule via expedited job |
+| Extra Key | 类型 | 描述 |
+|-----------|------|------|
+| `SYNC_EXTRAS_MANUAL` | boolean | 用户发起的同步（绕过退避） |
+| `SYNC_EXTRAS_EXPEDITED` | boolean | 请求立即执行 |
+| `SYNC_EXTRAS_UPLOAD` | boolean | 仅上传本地更改 |
+| `SYNC_EXTRAS_FORCE` | boolean | 已弃用；使用 MANUAL |
+| `SYNC_EXTRAS_IGNORE_SETTINGS` | boolean | 忽略自动同步设置 |
+| `SYNC_EXTRAS_IGNORE_BACKOFF` | boolean | 忽略退避延迟 |
+| `SYNC_EXTRAS_DO_NOT_RETRY` | boolean | 失败时不重试 |
+| `SYNC_EXTRAS_INITIALIZE` | boolean | 首次初始化同步 |
+| `SYNC_EXTRAS_REQUIRE_CHARGING` | boolean | 仅在充电时同步 |
+| `SYNC_EXTRAS_SCHEDULE_AS_EXPEDITED_JOB` | boolean | 通过加急任务安排 |
 
-### 32.5.3 Periodic Sync
+### 32.5.3 Periodic Sync（周期性同步）
 
-Applications can schedule periodic background syncs:
+应用程序可以安排周期性后台同步：
 
 ```java
 // Add a periodic sync every 60 minutes with 10 minute flex
@@ -1374,13 +1279,11 @@ ContentResolver.requestSync(request);
 ContentResolver.removePeriodicSync(account, authority, Bundle.EMPTY);
 ```
 
-The flex time allows the system to batch periodic syncs from different
-apps, reducing battery impact.  The sync will execute within the window
-`[scheduledTime - flexTime, scheduledTime]`.
+灵活时间允许系统批次处理来自不同应用的周期性同步，从而减少电池影响。同步会在窗口 `[scheduledTime - flexTime, scheduledTime]` 内执行。
 
-### 32.5.4 Auto-Sync Control
+### 32.5.4 Auto-Sync Control（自动同步控制）
 
-Auto-sync has two levels of control:
+自动同步有两个控制层级：
 
 ```java
 // Global auto-sync master toggle
@@ -1392,12 +1295,11 @@ ContentResolver.setSyncAutomatically(account, authority, true);
 boolean autoSync = ContentResolver.getSyncAutomatically(account, authority);
 ```
 
-The sync framework will not execute periodic or change-triggered syncs
-unless both the master toggle AND the per-authority toggle are enabled.
+除非主开关 AND 按权限开关均已启用，否则同步框架不会执行周期性同步或更改触发的同步。
 
-### 32.5.5 Sync Status Observation
+### 32.5.5 Sync Status Observation（同步状态观察）
 
-Applications can observe sync state:
+应用程序可以观察同步状态：
 
 ```java
 // Check if any sync is currently active
@@ -1432,10 +1334,9 @@ Object handle = ContentResolver.addStatusChangeListener(
 ContentResolver.removeStatusChangeListener(handle);
 ```
 
-### 32.5.6 Change-Triggered Sync
+### 32.5.6 Change-Triggered Sync（更改触发的同步）
 
-ContentResolver supports triggering a sync when data changes through
-`ContentObserver` integration:
+ContentResolver 支持通过 `ContentObserver` 集成在数据更改时触发同步：
 
 ```java
 // When local data changes, notify the sync framework
@@ -1447,11 +1348,7 @@ resolver.notifyChange(MyContract.CONTENT_URI, null, true);
 // SyncManager automatically observes authorities for registered adapters
 ```
 
-When `notifyChange()` is called with `syncToNetwork = true`, the
-`ContentService` forwards the notification to `SyncManager`, which
-schedules a sync for all adapters registered for that authority.  The
-sync is delayed by `LOCAL_SYNC_DELAY` (default 30 seconds) to batch
-rapid consecutive changes.
+当以 `syncToNetwork = true` 调用 `notifyChange()` 时，`ContentService` 会将通知转发给 `SyncManager`，后者会为所有注册到该权限的适配器安排同步。同步会延迟 `LOCAL_SYNC_DELAY`（默认 30 秒），以批次处理连续的快速更改。
 
 ```mermaid
 sequenceDiagram
@@ -1469,29 +1366,24 @@ sequenceDiagram
     Note over SM: After delay, JobScheduler fires the sync
 ```
 
-### 32.5.7 Sync Exemption Levels
+### 32.5.7 Sync Exemption Levels（同步豁免级别）
 
-The sync framework uses exemption levels to determine priority:
+同步框架使用豁免级别来确定优先级：
 
-| Exemption Level | Value | Description | Effect |
-|----------------|-------|-------------|--------|
-| `SYNC_EXEMPTION_NONE` | 0 | Normal sync | Subject to all restrictions |
-| `SYNC_EXEMPTION_PROMOTE_BUCKET` | 1 | Temporary bucket promotion | Moves app to higher standby bucket (shown as `STANDBY-EXEMPTED` in `dumpsys content`) |
-| `SYNC_EXEMPTION_PROMOTE_BUCKET_WITH_TEMP` | 2 | Promotion + temp allowlist | Also grants a temporary power allowlist / FGS start (shown as `STANDBY-EXEMPTED(TOP)`) |
+| Exemption Level | 值 | 描述 | 效果 |
+|----------------|----|------|------|
+| `SYNC_EXEMPTION_NONE` | 0 | 正常同步 | 受所有限制 |
+| `SYNC_EXEMPTION_PROMOTE_BUCKET` | 1 | 临时提升存储桶 | 将应用移至更高的待机存储桶（在 `dumpsys content` 中显示为 `STANDBY-EXEMPTED`） |
+| `SYNC_EXEMPTION_PROMOTE_BUCKET_WITH_TEMP` | 2 | 提升 + 临时允许列表 | 同时授予临时电源允许列表 / FGS 启动（显示为 `STANDBY-EXEMPTED(TOP)`） |
 
 ```
 Source: frameworks/base/core/java/android/content/ContentResolver.java
         frameworks/base/services/core/java/com/android/server/content/SyncManager.md
 ```
 
-The constants live in `ContentResolver` (`SYNC_EXEMPTION_NONE`,
-`SYNC_EXEMPTION_PROMOTE_BUCKET`, `SYNC_EXEMPTION_PROMOTE_BUCKET_WITH_TEMP`).
-Exemptions are computed by `ContentService` per caller (see
-`getSyncExemptionAndCleanUpExtrasForCaller()`) so that a sync requested by a
-foreground app on behalf of a background sync adapter is not throttled by App
-Standby. The `SyncManager.md` design note describes the two levels in detail.
+这些常量位于 `ContentResolver` 中（`SYNC_EXEMPTION_NONE`、`SYNC_EXEMPTION_PROMOTE_BUCKET`、`SYNC_EXEMPTION_PROMOTE_BUCKET_WITH_TEMP`）。豁免由 `ContentService` 按调用方计算（参见 `getSyncExemptionAndCleanUpExtrasForCaller()`），这样由前台应用代表后台同步适配器请求的同步就不会被应用待机限制。`SyncManager.md` 设计说明详细描述了这两个级别。
 
-### 32.5.8 ContentResolver to SyncManager Flow
+### 32.5.8 ContentResolver 到 SyncManager 的流程
 
 ```mermaid
 sequenceDiagram
@@ -1519,10 +1411,9 @@ sequenceDiagram
     end
 ```
 
-### 32.5.9 ContentService -- The Binder Entry Point
+### 32.5.9 ContentService —— Binder 入口点
 
-`ContentService` is the Binder service that receives sync requests from
-applications.  It implements `IContentService` and delegates to `SyncManager`:
+`ContentService` 是接收应用同步请求的 Binder 服务。它实现了 `IContentService` 并委托给 `SyncManager`：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/content/ContentService.java
@@ -1551,13 +1442,11 @@ graph TD
     CS -->|settings operations| SSE
 ```
 
-ContentService also manages `ContentObserver` registrations, but those
-are separate from the sync framework (they are used for UI updates,
-while sync is used for network synchronization).
+ContentService 还管理 `ContentObserver` 注册，但这些与同步框架是分开的（它们用于 UI 更新，而同步用于网络同步）。
 
-### 32.5.10 Sync Configuration Matrix
+### 32.5.10 Sync Configuration Matrix（同步配置矩阵）
 
-The decision to execute a sync depends on multiple configuration factors:
+是否执行同步取决于多个配置因素：
 
 ```mermaid
 graph TD
@@ -1576,11 +1465,11 @@ graph TD
     CHECK_BACKOFF -->|No or manual| EXECUTE[Execute Sync]
 ```
 
-### 32.5.11 Implementing a Sync Adapter
+### 32.5.11 Implementing a Sync Adapter（实现同步适配器）
 
-A sync adapter requires three components:
+一个同步适配器需要三个组件：
 
-**1. The Sync Adapter class:**
+**1. 同步适配器类：**
 
 ```java
 public class MySyncAdapter extends AbstractThreadedSyncAdapter {
@@ -1629,7 +1518,7 @@ public class MySyncAdapter extends AbstractThreadedSyncAdapter {
 }
 ```
 
-**2. The Service:**
+**2. Service：**
 
 ```java
 public class SyncService extends Service {
@@ -1652,7 +1541,7 @@ public class SyncService extends Service {
 }
 ```
 
-**3. The XML metadata** (`res/xml/syncadapter.xml`):
+**3. XML 元数据**（`res/xml/syncadapter.xml`）：
 
 ```xml
 <sync-adapter
@@ -1665,7 +1554,7 @@ public class SyncService extends Service {
     android:isAlwaysSyncable="true" />
 ```
 
-**4. AndroidManifest.xml declarations:**
+**4. AndroidManifest.xml 声明：**
 
 ```xml
 <service
@@ -1680,10 +1569,9 @@ public class SyncService extends Service {
 </service>
 ```
 
-### 32.5.12 SyncResult -- Communicating Outcome
+### 32.5.12 SyncResult —— 传递结果
 
-The `SyncResult` object is the return channel from the sync adapter to
-SyncManager:
+`SyncResult` 对象是同步适配器返回给 SyncManager 的通道：
 
 ```java
 public final class SyncResult implements Parcelable {
@@ -1715,55 +1603,35 @@ public class SyncStats implements Parcelable {
 }
 ```
 
-SyncManager interprets the result:
+SyncManager 解释结果：
 
-| Condition | Action |
-|-----------|--------|
-| `numAuthExceptions > 0` | Soft error -- retry with backoff |
-| `numIoExceptions > 0` | Soft error -- retry with backoff |
-| `tooManyDeletions` | Show notification to user, pause sync |
-| `fullSyncRequested` | Schedule a full sync (not incremental) |
-| `delayUntil > 0` | Delay next sync by specified amount |
-| No errors | Clear backoff, update last success time |
+| 条件 | 操作 |
+|------|------|
+| `numAuthExceptions > 0` | 软错误 —— 退避后重试 |
+| `numIoExceptions > 0` | 软错误 —— 退避后重试 |
+| `tooManyDeletions` | 向用户显示通知，暂停同步 |
+| `fullSyncRequested` | 安排一次完整同步（非增量） |
+| `delayUntil > 0` | 将下次同步延迟指定时间 |
+| 无错误 | 清除退避，更新最后一次成功时间 |
 
 ---
+## 32.6 Android 17 中的账户与同步（Account and Sync）
 
-## 32.6 Account and Sync in Android 17
+账户与同步框架是平台中最古老的子系统之一，因此其公开 API 表面在不同版本之间几乎没有变化。不过，Android 17 重新设计了 `AccountManagerService` 内部的存储路径，并加强了跨越 `SyncManager` 边界的数据安全性。以下更改全部纳入 17 开发分支，且未附带任何新的面向应用的 API，但它们改变了系统存储凭据的方式以及系统对恶意同步请求的容忍度。
 
-The account and sync framework is one of the oldest subsystems in the
-platform, so its public API surface barely moves between releases. Android 17
-nevertheless reworked the storage path inside `AccountManagerService` and
-hardened the data that crosses the `SyncManager` boundary. The changes below
-all landed in the 17 development branch and ship with no new app-facing API,
-but they change how the system stores credentials and how it tolerates hostile
-sync requests.
+### 32.6.1 解耦 CE 和 DE 账户数据库
 
-### 32.6.1 Decoupled CE and DE Account Databases
-
-Historically the credential-encrypted (CE) and device-encrypted (DE) account
-databases were treated as one logical store: the CE database was opened by
-attaching it to the DE database with SQLite's `ATTACH DATABASE`, and writes that
-touched both ran inside a single DE-rooted transaction. Android 17 removes that
-coupling. The two databases now have independent `SQLiteOpenHelper` instances
-and are no longer attached for normal operation:
+过去，凭据加密（CE）数据库和设备加密（DE）数据库被视为一个逻辑存储单元：CE 数据库通过 SQLite 的 `ATTACH DATABASE` 附加到 DE 数据库上打开，同时涉及两个数据库的写入操作都在一个以 DE 为根的事务中执行。Android 17 移除了这种耦合。现在这两个数据库拥有独立的 `SQLiteOpenHelper` 实例，并且在正常操作中不再附加在一起：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/accounts/AccountsDb.java
 ```
 
-- `CeDatabaseHelper` and `DeDatabaseHelper` are separate `SQLiteOpenHelper`
-  subclasses, each owning its own connection.
-- Both helpers call `db.enableWriteAheadLogging()` in `onConfigure()`, so each
-  database uses WAL journaling independently.
-- CE-only operations no longer open a transaction on the DE database, so a CE
-  write does not block on DE locks (and vice versa).
+- `CeDatabaseHelper` 和 `DeDatabaseHelper` 是独立的 `SQLiteOpenHelper` 子类，各自拥有自己的连接。
+- 两个辅助类都在 `onConfigure()` 中调用 `db.enableWriteAheadLogging()`，因此每个数据库独立使用 WAL 日志模式。
+- 仅涉及 CE 的操作不再在 DE 数据库上打开事务，因此 CE 写入不会阻塞在 DE 锁上（反之亦然）。
 
-This work was developed behind the `com.android.server.accounts.detach_de_ce`
-aconfig flag and then promoted to the default behavior in 17 when the flag was
-removed, so the decoupled path is the only path on a 17 device. The `attachCeDatabase()`
-method still exists for first-boot migration of a pre-N (Nougat) database into
-the split layout, but steady-state reads and writes go through the two
-independent helpers.
+这项工作是在 `com.android.server.accounts.detach_de_ce` aconfig（AOSP 配置）标志后面开发的，并在 17 中移除此标志后成为默认行为，因此解耦路径是 17 设备上的唯一路径。`attachCeDatabase()` 方法仍然存在，用于在首次启动时将前 Nougat（Nougat）时代的数据库迁移到分离布局中，但稳态的读写操作通过两个独立的辅助类完成。
 
 ```mermaid
 graph TD
@@ -1783,23 +1651,15 @@ graph TD
     end
 ```
 
-A related optimization tightened `invalidateAuthToken`: the SQL that finds the
-tokens to delete now returns the token type and the owning account name in the
-same query, so the service no longer issues a second round of queries to map
-account IDs back to names. The net effect is fewer database round-trips on a hot
-path that every credential refresh hits.
+一项相关的优化收紧了 `invalidateAuthToken`：查找要删除的令牌的 SQL 现在在同一查询中返回令牌类型和所属账户名称，因此服务不再发出第二轮查询来将账户 ID 映射回名称。净效果是减少了每个凭据刷新都会命中的热路径上的数据库往返次数。
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/accounts/AccountsDb.java
 ```
 
-### 32.6.2 Coalesced Account-Removed Broadcasts
+### 32.6.2 合并的账户移除广播
 
-When an account is removed, `AccountManagerService` sends the targeted
-`AccountManager.ACTION_ACCOUNT_REMOVED` broadcast to each interested package.
-A burst of removals (for example tearing down a work profile, or removing
-several accounts of one type) could previously generate a storm of broadcasts.
-Android 17 coalesces them using the broadcast delivery-group mechanism:
+当账户被移除时，`AccountManagerService` 会向每个感兴趣的包发送定向的 `AccountManager.ACTION_ACCOUNT_REMOVED` 广播。之前，一次移除突发（例如拆除工作资料，或删除同一类型的多个账户）可能会产生一场广播风暴。Android 17 使用广播投递组机制将它们合并：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/accounts/AccountManagerService.java
@@ -1817,19 +1677,11 @@ mContext.sendBroadcastAsUser(intent, new UserHandle(userId),
         null /* receiverPermission */, options);
 ```
 
-With `DELIVERY_GROUP_POLICY_MOST_RECENT` and a matching key of
-`name/type`, the system keeps only the most recent pending broadcast for a given
-account when several are queued, instead of delivering every intermediate one.
-This change was developed behind a `coalesce_account_removed_broadcast` aconfig
-flag, whose cleanup makes the coalesced delivery the default on 17.
+通过 `DELIVERY_GROUP_POLICY_MOST_RECENT` 和匹配键 `name/type`，系统在多个广播排队时只保留给定账户的最新待决广播，而不是投递每一个中间广播。此更改是在 `coalesce_account_removed_broadcast` aconfig 标志后面开发的，清理后使合并投递成为 17 上的默认行为。
 
-### 32.6.3 Sanitizing Sync Extras
+### 32.6.3 净化同步额外数据（Sync Extras）
 
-`ContentResolver.requestSync()` lets one app schedule a sync in another app and
-pass an arbitrary extras `Bundle`. Because those extras are persisted by
-`SyncStorageEngine` and replayed later, a malicious or buggy caller could push
-oversized or deeply nested data into system state. Android 17 sanitizes and
-bounds the extras when a `SyncOperation` is constructed:
+`ContentResolver.requestSync()` 允许一个应用在另一个应用中安排同步，并传递任意额外数据的 `Bundle`。因为这些额外数据会被 `SyncStorageEngine` 持久化并在稍后重放，恶意或有缺陷的调用方可能将过大或深层嵌套的数据推入系统状态。Android 17 在构建 `SyncOperation` 时对额外数据进行净化和边界检查：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/content/SyncOperation.java
@@ -1840,28 +1692,20 @@ private static final int MAX_SYNC_EXTRA_STRING_LENGTH = 127;
 private static final int MAX_SYNC_EXTRA_ARRAY_LENGTH = 10;
 ```
 
-`sanitizeAndCheckSyncExtras()` enforces several rules:
+`sanitizeAndCheckSyncExtras()` 强制执行以下规则：
 
-| Rule | Behavior |
-|------|----------|
-| String value longer than 127 chars | Truncated to 127 characters (logged) |
-| String/primitive array longer than 10 elements | Rejected with `IllegalArgumentException` |
-| Nested `Bundle` | Rejected with `IllegalArgumentException` |
-| Unsupported value type | Rejected with `IllegalArgumentException` |
+| 规则 | 行为 |
+|------|------|
+| 字符串值长度超过 127 个字符 | 截断至 127 个字符（记录日志） |
+| 字符串/基本类型数组长度超过 10 个元素 | 拒绝，抛出 `IllegalArgumentException` |
+| 嵌套的 `Bundle` | 拒绝，抛出 `IllegalArgumentException` |
+| 不支持的值类型 | 拒绝，抛出 `IllegalArgumentException` |
 
-When sanitization throws, `SyncManager` catches the exception during
-`SyncOperation` creation and drops the sync request rather than letting the
-malformed extras reach persistent storage or a sync adapter. This is a
-defense-in-depth change: legitimate sync extras (a handful of small booleans and
-strings) are unaffected, while pathological payloads are rejected at the door.
+当净化抛出异常时，`SyncManager` 在创建 `SyncOperation` 期间捕获该异常并丢弃同步请求，而不是让格式错误的额外数据到达持久存储或同步适配器。这是一项纵深防御更改：合法的同步额外数据（少量布尔值和字符串）不受影响，而有问题的载荷在入口处被拒绝。
 
-### 32.6.4 SyncManager Receivers Off the Main Thread
+### 32.6.4 从主线程移出的 SyncManager 接收器
 
-`SyncManager` registers broadcast receivers for connectivity changes, account
-changes, package changes, and boot completion. Earlier releases dispatched these
-on the main thread, where the handler could block on locks held by other system
-services. Android 17 runs `SyncManager`'s receivers and scheduling work on its
-own dedicated handler thread instead:
+`SyncManager` 为连接变化、账户变化、包变化和启动完成注册广播接收器。早期版本在主线程上分发这些广播，处理程序可能因其他系统服务持有的锁而阻塞。Android 17 将 `SyncManager` 的接收器和调度工作运行在它自己的专用处理线程上，而不是主线程：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/content/SyncManager.java
@@ -1874,38 +1718,22 @@ mThread.start();
 mSyncHandler = new SyncHandler(mThread.getLooper());
 ```
 
-Receivers are registered against `mSyncHandler` rather than the default main
-`Looper`, so a slow lock acquisition during sync scheduling no longer stalls the
-`system_server` main thread. The same change also stops repeatedly taking a lock
-just to check whether `JobScheduler` is connected. This was gated by the
-`com.android.server.am.syncmanager_off_main_thread` flag, later cleaned up so the
-off-main-thread behavior is the default.
+接收器注册在 `mSyncHandler` 上，而不是默认的主 `Looper`，因此同步调度期间缓慢的锁获取不再拖慢 `system_server` 主线程。同样的更改也停止了仅仅为了检查 `JobScheduler` 是否已连接而反复获取锁的操作。此更改受 `com.android.server.am.syncmanager_off_main_thread` 标志控制，后来被清理，使得脱离主线程的行为成为默认行为。
 
-### 32.6.5 Concurrency Hardening
+### 32.6.5 并发增强
 
-Android 17 also fixed a cluster of lock-ordering bugs in
-`AccountManagerService` that could deadlock `system_server`. The fixes touch the
-shared-account rename path (`renameSharedAccountAsUser`) and the permission-grant
-path (`grantAppPermission`), and a separate fix prevents a crash when a user is
-removed while account work is in flight:
+Android 17 还修复了 `AccountManagerService` 中一组可能导致 `system_server` 死锁的锁定顺序错误。修复涉及共享账户重命名路径（`renameSharedAccountAsUser`）和权限授予路径（`grantAppPermission`），另有一个修复防止在账户工作进行中移除用户时发生崩溃：
 
 ```
 Source: frameworks/base/services/core/java/com/android/server/accounts/AccountManagerService.java
 ```
 
-These are not API changes, but they matter for anyone debugging an ANR or
-watchdog kill that traces back into `AccountManagerService`: on 17 the database
-and broadcast paths take their locks in a consistent order, and the CE/DE
-decoupling from 32.6.1 reduces the cross-database locking that those deadlocks
-depended on.
+这些不是 API 更改，但对于任何调试源自 `AccountManagerService` 的 ANR（应用无响应）或看门狗（watchdog）杀死的开发者来说都很重要：在 17 上，数据库和广播路径以一致的顺序获取锁，并且 32.6.1 中的 CE/DE 解耦减少了那些死锁所依赖的跨数据库锁定。
+## 32.7 动手试试
 
----
+### 练习 32.1：列出所有账户
 
-## 32.7 Try It
-
-### Exercise 32.1: List All Accounts
-
-Enumerate all accounts on the device:
+枚举设备上的所有账户：
 
 ```java
 import android.accounts.Account;
@@ -1939,17 +1767,17 @@ public class AccountLister {
 }
 ```
 
-**What to observe:**
+**观察要点：**
 
-- Account visibility restricts which accounts your app can see
-- Each account type corresponds to a registered authenticator
-- Multiple accounts of the same type can exist (e.g., multiple Google accounts)
+- 账户可见性（Account visibility）会限制你的应用能看到的账户
+- 每种账户类型对应一个已注册的认证器（Authenticator）
+- 同一类型的账户可以存在多个（例如，多个 Google 账户）
 
 ---
 
-### Exercise 32.2: Custom Authenticator
+### 练习 32.2：自定义认证器
 
-Build a minimal account authenticator:
+构建一个最小化的账户认证器：
 
 ```java
 // 1. Authenticator
@@ -2062,18 +1890,18 @@ public class AuthService extends Service {
     android:smallIcon="@mipmap/ic_launcher" />
 ```
 
-**What to observe:**
+**观察要点：**
 
-- The authenticator appears in Settings > Accounts
-- `getIBinder()` returns the Transport stub that `AccountManagerService` binds to
-- `addAccountExplicitly()` directly writes to the accounts database
-- Auth tokens are cached and can be retrieved with `peekAuthToken()`
+- 该认证器会出现在「设置 > 账户」中
+- `getIBinder()` 返回 Transport 桩（stub），`AccountManagerService` 会绑定到此桩
+- `addAccountExplicitly()` 直接写入账户数据库
+- 认证令牌（Auth token）会被缓存，并可通过 `peekAuthToken()` 获取
 
 ---
 
-### Exercise 32.3: Custom Sync Adapter
+### 练习 32.3：自定义同步适配器
 
-Build a sync adapter that pairs with the authenticator above:
+构建一个与上述认证器配合使用的同步适配器：
 
 ```java
 // 1. Sync Adapter
@@ -2158,7 +1986,7 @@ public class SyncService extends Service {
     android:isAlwaysSyncable="true" />
 ```
 
-Trigger a sync manually:
+手动触发一次同步：
 
 ```java
 Account account = new Account("demo@example.com", "com.example.demo");
@@ -2168,18 +1996,18 @@ extras.putBoolean(ContentResolver.SYNC_EXTRAS_EXPEDITED, true);
 ContentResolver.requestSync(account, "com.example.demo.provider", extras);
 ```
 
-**What to observe:**
+**观察要点：**
 
-- The sync adapter runs in a background thread automatically
-- `onPerformSync` is called by `SyncManager` when the job fires
-- The stub ContentProvider is required even if you don't use it
-- `isAlwaysSyncable="true"` means sync is enabled by default
+- 同步适配器会自动在后台线程中运行
+- `SyncManager` 在任务触发时会调用 `onPerformSync`
+- 即使你不使用内容提供器（ContentProvider），也需要提供其桩实现
+- `isAlwaysSyncable="true"` 表示默认启用同步
 
 ---
 
-### Exercise 32.4: Periodic Sync Configuration
+### 练习 32.4：定期同步配置
 
-Set up and monitor periodic sync:
+设置并监控定期同步：
 
 ```java
 // Schedule periodic sync every 15 minutes with 5 minute flex
@@ -2215,18 +2043,18 @@ new Handler(Looper.getMainLooper()).postDelayed(() -> {
 }, 5000);
 ```
 
-**What to observe:**
+**观察要点：**
 
-- Periodic syncs are scheduled through JobScheduler internally
-- The flex window allows battery-efficient batching
-- Master sync toggle overrides per-authority settings
-- `getCurrentSyncs()` shows all currently executing syncs
+- 定期同步在内部通过 JobScheduler 进行调度
+- 灵活窗口（flex window）允许省电的批量处理
+- 主同步开关会覆盖每个权限的设置
+- `getCurrentSyncs()` 会显示所有正在执行的同步
 
 ---
 
-### Exercise 32.5: Debugging with dumpsys
+### 练习 32.5：使用 dumpsys 调试
 
-Use `dumpsys` to inspect the account and sync state:
+使用 `dumpsys` 检查账户和同步状态：
 
 ```bash
 # Dump account information
@@ -2264,18 +2092,18 @@ adb shell dumpsys jobscheduler | grep -i sync
 adb logcat -s SyncManager:V SyncJobService:V
 ```
 
-**What to observe:**
+**观察要点：**
 
-- `dumpsys account` shows all accounts per user with their authenticators
-- `dumpsys content` shows the complete sync state machine
-- Backoff delays accumulate for failing adapters
-- Periodic syncs are visible as JobScheduler jobs
+- `dumpsys account` 显示每个用户及其认证器的所有账户
+- `dumpsys content` 显示完整的同步状态机
+- 对于失败的适配器，退避延迟（backoff delays）会累积
+- 定期同步会显示为 JobScheduler 任务
 
 ---
 
-### Exercise 32.6: Source Code Exploration
+### 练习 32.6：源码探索
 
-Explore the account and sync source code:
+探索账户和同步相关的源代码：
 
 ```bash
 # Count AccountManagerService lines
@@ -2313,49 +2141,28 @@ grep "DEF_" \
     frameworks/base/services/core/java/com/android/server/content/SyncManagerConstants.java
 ```
 
-**What to observe:**
+**观察要点：**
 
-- The complexity of `AccountManagerService` (6000+ lines managing multi-user
-  accounts, authenticator bindings, and token caching)
-- The tight coupling between `SyncManager` and `JobScheduler`
-- The XML/Proto-based persistence in `SyncStorageEngine`
-- The breadth of sync configuration options (backoff, retry, periodic, flex)
+- `AccountManagerService` 的复杂性（超过 6000 行代码，管理多用户账户、认证器绑定和令牌缓存）
+- `SyncManager` 与 `JobScheduler` 之间的紧密耦合
+- `SyncStorageEngine` 中基于 XML/Proto 的持久化机制
+- 同步配置选项的广度（退避、重试、定期、灵活窗口）
+## 总结
 
----
+「账户与同步（Account and Sync）」框架是 AOSP 中最古老、最稳定的子系统之一，自 API 等级 5 起就已成为 Android 的一部分。本章的关键架构洞见如下：
 
-## Summary
+1. **可插拔的身份验证器（Pluggable authenticators）**——账户系统通过 `AbstractAccountAuthenticator` 实现了完全可扩展。每种账户类型都拥有自己的凭据管理和令牌生成逻辑。
 
-The Account and Sync framework is one of AOSP's oldest and most stable
-subsystems, having been part of Android since API level 5.  The key
-architectural insights from this chapter:
+2. **每用户双数据库存储（Two-database per-user storage）**——账户数据被拆分存储在「设备加密（Device-Encrypted）」和「凭据加密（Credential-Encrypted）」数据库中，以支持「直接启动（Direct Boot）」功能，同时保护敏感的凭据信息。
 
-1. **Pluggable authenticators** -- The account system is fully extensible
-   through `AbstractAccountAuthenticator`.  Each account type brings its own
-   credential management and token generation logic.
+3. **带 LRU 淘汰机制的令牌缓存（Token caching with LRU eviction）**——`TokenCache` 提供了一个以（账户、令牌类型、包名、签名摘要）为键的内存型 LRU 缓存，旨在最大限度地减少与身份验证器的往返通信。
 
-2. **Two-database per-user storage** -- Account data is split between
-   Device-Encrypted and Credential-Encrypted databases to support Direct
-   Boot while protecting sensitive credentials.
+4. **与 JobScheduler 集成（JobScheduler integration）**——`SyncManager` 将所有调度工作委托给 `JobScheduler`，将每个 `SyncOperation` 转换为一个带有适当约束、退避策略和周期性的 `JobInfo`。
 
-3. **Token caching with LRU eviction** -- `TokenCache` provides an in-memory
-   LRU cache keyed by (account, tokenType, package, sigDigest) to minimize
-   authenticator round-trips.
+5. **指数退避（Exponential backoff）**——同步失败后会以可配置的指数退避策略重试（默认初始 30 秒，倍数因子 2 倍，最长 1 小时）。
 
-4. **JobScheduler integration** -- `SyncManager` delegates all scheduling to
-   `JobScheduler`, converting each `SyncOperation` into a `JobInfo` with
-   appropriate constraints, backoff, and periodicity.
+6. **同步监控（Sync monitoring）**——对正在运行的同步进行网络进度监控；可检测并取消停滞的同步。
 
-5. **Exponential backoff** -- Failed syncs are retried with configurable
-   exponential backoff (default 30s initial, 2x factor, 1 hour max).
+7. **两级自动同步（Two-level auto-sync）**——必须同时启用全局主开关和每个授权机构的开关，自动同步才能触发。
 
-6. **Sync monitoring** -- Running syncs are monitored for network progress;
-   stalled syncs can be detected and cancelled.
-
-7. **Two-level auto-sync** -- Both a global master toggle and per-authority
-   toggles must be enabled for automatic syncs to fire.
-
-The Account and Sync framework demonstrates a mature Android subsystem
-pattern: a clean application API backed by a system service that delegates
-heavy lifting to pluggable components (authenticators and sync adapters),
-with persistent state management and integration with platform scheduling
-infrastructure.
+「账户与同步（Account and Sync）」框架展示了一个成熟的 Android 子系统模式：通过系统服务为上层提供干净的应用程序接口（API），而系统服务则把繁重的工作委托给可插拔组件（身份验证器和同步适配器），并配合持久化状态管理以及与平台调度基础设施的集成。

@@ -1,40 +1,28 @@
-# Chapter 2: Source Code and Build System
+# 第 2 章：源代码与构建系统
 
-The Android Open Source Project ships hundreds of millions of lines of code
-across thousands of Git repositories. Building it demands a bespoke toolchain
-that has evolved over more than a decade, from recursive GNU Make, to the
-Soong/Blueprint meta-build system, and most recently toward Bazel. This chapter
-walks through the entire pipeline: fetching the source, understanding the three
-layers of the build system, configuring a product, defining modules, producing
-images, and running the result on an emulator.
+Android 开源项目（Android Open Source Project）跨越数千个 Git 仓库（Git repositories），交付数亿行代码。构建它需要一个高度定制化的工具链（bespoke toolchain），该工具链历经十余年演进，从递归式 GNU Make，到 Soong/Blueprint 元构建系统（meta-build system），直至近期向 Bazel 迁移。本章将遍历整个流水线：获取源代码，理解构建系统的三个层次，配置产品（product），定义模块（modules），生成镜像（images），并在模拟器（emulator）上运行最终产物。
 
-Every path and code snippet in this chapter was verified against the AOSP
-`android17-release` branch. Where we quote source files, we give their
-location relative to the tree root so you can read along on your own checkout.
+本章中的每个路径和代码片段均基于 AOSP 的 `android17-release` 分支进行了验证。在引用源文件时，我们会给出其相对于树根（tree root）的位置，以便您在自己的检出（checkout）中对照阅读。
 
 ---
+## 2.1 获取源代码
 
-## 2.1 Getting the Source
+### 2.1.1 前提条件与硬件要求
 
-### 2.1.1 Prerequisites and Hardware Requirements
+在您拉取 AOSP 之前，工作站需要满足一些基本要求：
 
-Before you can fetch AOSP, your workstation needs to meet some baseline
-requirements:
-
-| Resource | Minimum | Recommended |
+| 资源 | 最低要求 | 推荐配置 |
 |----------|---------|-------------|
-| Disk space (source only) | 250 GB | 400 GB (with one build output) |
-| Disk space (with build) | 400 GB | 600 GB+ (SSD strongly preferred) |
-| RAM | 32 GB | 64 GB+ |
-| CPU | 4 cores | 16+ cores (build is highly parallel) |
-| OS | Ubuntu 22.04+ / macOS (Intel or Apple Silicon) | Ubuntu 24.04 LTS |
-| File system | Case-sensitive (ext4 on Linux) | ext4 or APFS (macOS) |
+| 磁盘空间（仅源码） | 250 GB | 400 GB（包含一次构建输出） |
+| 磁盘空间（含构建） | 400 GB | 600 GB+（强烈建议 SSD） |
+| 内存 | 32 GB | 64 GB+ |
+| CPU | 4 核 | 16+ 核（构建高度并行） |
+| 操作系统 | Ubuntu 22.04+ / macOS（Intel 或 Apple Silicon） | Ubuntu 24.04 LTS |
+| 文件系统 | 区分大小写（Linux 上为 ext4） | ext4 或 APFS（macOS） |
 
-The build system requires a case-sensitive file system. On macOS, APFS is
-case-sensitive by default on separate volumes; on Linux ext4 is case-sensitive
-natively. Using NTFS or HFS+ (case-insensitive) will cause subtle failures.
+构建系统要求文件系统区分大小写。在 macOS 上，APFS 在单独的宗卷上默认区分大小写；在 Linux 上 ext4 原生区分大小写。使用 NTFS 或 HFS+（不区分大小写）会导致难以察觉的构建失败。
 
-You will also need the following packages on a Debian/Ubuntu host:
+在 Debian/Ubuntu 主机上还需要安装以下软件包：
 
 ```bash
 sudo apt-get install git-core gnupg flex bison build-essential \
@@ -43,19 +31,15 @@ sudo apt-get install git-core gnupg flex bison build-essential \
   xsltproc unzip fontconfig python3
 ```
 
-### 2.1.2 The `repo` Tool
+### 2.1.2 `repo` 工具
 
-AOSP is not a single Git repository. It is a collection of *hundreds* of Git
-repositories stitched together by a tool called **`repo`**. `repo` is a Python
-wrapper around Git that manages:
+AOSP 并不是一个单一的 Git 仓库。它是由 **`repo`** 工具将 *数百* 个 Git 仓库拼接而成的集合。`repo` 是一个 Python 封装的 Git 辅助工具，管理以下内容：
 
-- Fetching and synchronizing many Git repositories at once
-- Maintaining a *manifest* file that describes which repositories exist at
-  which paths and which branches/tags they should track
-- Providing convenience commands for topic branches, uploading code reviews to
-  Gerrit, and other multi-repository workflows
+- 一次性拉取和同步大量 Git 仓库
+- 维护描述仓库所在位置及其跟踪分支/标签的 *清单（manifest）* 文件
+- 为主题分支、将代码审查提交到 Gerrit 等跨仓库工作流提供便捷命令
 
-Install `repo` as follows:
+按以下方式安装 `repo`：
 
 ```bash
 # Create a directory for the repo tool
@@ -67,39 +51,32 @@ curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
 chmod a+x ~/bin/repo
 ```
 
-The `repo` launcher is a small bootstrap script. On first use it downloads
-the full `repo` implementation from `https://gerrit.googlesource.com/git-repo`.
+`repo` 启动器是一个小型引导脚本。首次使用时，它会从 `https://gerrit.googlesource.com/git-repo` 下载完整的 `repo` 实现。
 
-**Why not a single Git repository?** Git scales poorly to repositories with
-millions of files. Even with Git's efficient object storage, cloning,
-branching, and status checks become painfully slow on a monolithic repo of
-AOSP's size. The multi-repository approach also enables:
+**为什么不使用单一的 Git 仓库？** Git 在包含数百万个文件的仓库中扩展性不佳。即使使用 Git 的高效对象存储，对 AOSP 体量的单体仓库进行克隆、分支创建和状态检查也会变得非常缓慢。多仓库方案还支持：
 
-- **Independent project history:** Each subsystem (framework, kernel, external
-  libraries) has its own commit history and can be branched independently.
-- **Selective checkouts:** You can sync only the parts of the tree you need.
-- **Access control:** Different repositories can have different owners and
-  review requirements.
-- **Forking and rebasing:** When AOSP imports upstream projects (e.g.,
-  BoringSSL, ICU, LLVM), it is cleaner to keep them as separate repositories.
+- **独立的项目历史：** 每个子系统（框架、内核、外部库）都有自己的提交历史，可以独立分支。
+- **选择性检出：** 您可以仅同步所需的代码树部分。
+- **访问控制：** 不同仓库可以有不同的所有者和审查要求。
+- **fork 与变基：** 当 AOSP 导入上游项目（例如 BoringSSL、ICU、LLVM）时，将它们保留为独立仓库会更简洁。
 
-The key `repo` subcommands you should know:
+应熟悉的关键 `repo` 子命令：
 
-| Command | Purpose |
+| 命令 | 用途 |
 |---------|---------|
-| `repo init` | Initialize a new workspace |
-| `repo sync` | Fetch and update all repositories |
-| `repo start` | Start a new topic branch across repos |
-| `repo upload` | Upload changes for code review (Gerrit) |
-| `repo status` | Show working tree status across all repos |
-| `repo diff` | Show unified diff across all repos |
-| `repo forall` | Run a command in every repository |
-| `repo info` | Show information about the manifest |
-| `repo manifest` | Output the resolved manifest |
-| `repo branches` | Show existing topic branches |
-| `repo prune` | Delete merged topic branches |
+| `repo init` | 初始化新的工作空间 |
+| `repo sync` | 拉取并更新所有仓库 |
+| `repo start` | 在一个或多个仓库中启动新的主题分支 |
+| `repo upload` | 上传更改以进行代码审查（Gerrit） |
+| `repo status` | 显示所有仓库的工作树状态 |
+| `repo diff` | 显示所有仓库的统一差异 |
+| `repo forall` | 在每个仓库中运行命令 |
+| `repo info` | 显示清单相关信息 |
+| `repo manifest` | 输出解析后的清单 |
+| `repo branches` | 显示已有的主题分支 |
+| `repo prune` | 删除已合并的主题分支 |
 
-Some examples of `repo forall`:
+一些 `repo forall` 示例：
 
 ```bash
 # Find all repositories that have uncommitted changes
@@ -113,9 +90,9 @@ repo forall -c 'find . -name "*.cpp" -o -name "*.c" -o -name "*.h" \
 repo forall -c 'git gc --auto'
 ```
 
-### 2.1.3 Initializing a Workspace: `repo init`
+### 2.1.3 初始化工作空间：`repo init`
 
-The first step to getting the source is initializing a workspace directory:
+获取源代码的第一步是初始化工作空间目录：
 
 ```bash
 mkdir aosp && cd aosp
@@ -125,20 +102,20 @@ repo init -u https://android.googlesource.com/platform/manifest \
   -b android17-release
 ```
 
-Key flags for `repo init`:
+`repo init` 的关键标志：
 
-| Flag | Purpose |
+| 标志 | 用途 |
 |------|---------|
-| `-u URL` | Manifest repository URL |
-| `-b BRANCH` | Branch or tag to check out |
-| `-m MANIFEST` | Manifest file within the repository (default: `default.xml`) |
-| `--depth=N` | Shallow clone depth (saves disk/time) |
-| `--partial-clone` | Use Git partial clones (downloads blobs on demand) |
-| `--clone-filter=blob:limit=10M` | Only fetch blobs under 10 MB eagerly |
-| `-g GROUP` | Sync only projects in a specific group |
-| `--repo-rev=REV` | Pin the repo tool itself to a specific version |
+| `-u URL` | 清单仓库的 URL |
+| `-b BRANCH` | 要检出的分支或标签 |
+| `-m MANIFEST` | 仓库内的清单文件（默认：`default.xml`） |
+| `--depth=N` | 浅克隆深度（节省磁盘空间和时间） |
+| `--partial-clone` | 使用 Git 部分克隆（按需下载 blob） |
+| `--clone-filter=blob:limit=10M` | 仅提早获取 10 MB 以下的 blob |
+| `-g GROUP` | 仅同步特定组中的项目 |
+| `--repo-rev=REV` | 将 repo 工具自身固定到特定版本 |
 
-After `repo init`, a `.repo/` directory is created in your workspace:
+执行 `repo init` 后，工作空间内会创建一个 `.repo/` 目录：
 
 ```
 aosp/
@@ -154,15 +131,11 @@ aosp/
     projects/           <-- Bare Git repos for each project
 ```
 
-### 2.1.4 The Manifest File
+### 2.1.4 清单文件
 
-The manifest file is the single source of truth for what repositories make up
-the tree and where they go. Understanding the manifest is crucial because it
-defines the *shape* of your entire source tree -- which projects exist, which
-branches they track, and how they are organized into directories.
+清单（manifest）文件是描述代码树由哪些仓库组成及其位置的唯一真实来源。理解清单至关重要，因为它定义了整个源代码树的 *形态*——哪些项目存在、它们跟踪哪些分支以及它们如何组织到目录中。
 
-The current AOSP default manifest at
-`.repo/manifests/default.xml` (1,122 lines) begins:
+AOSP 当前位于 `.repo/manifests/default.xml`（1122 行）的默认清单开头如下：
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -198,94 +171,81 @@ The current AOSP default manifest at
 </manifest>
 ```
 
-**Source:** `.repo/manifests/default.xml`
+**来源：** `.repo/manifests/default.xml`
 
-Key elements of the manifest:
+清单的关键元素：
 
-| Element | Purpose |
+| 元素 | 用途 |
 |---------|---------|
-| `<remote>` | Defines a Git server (name, fetch URL, Gerrit review URL) |
-| `<default>` | Sets default revision, remote, and sync parallelism |
-| `<project>` | One Git repository: maps `name` (server-side) to `path` (local) |
-| `<linkfile>` | Creates a symlink after checkout (used heavily by `build/make`) |
-| `<copyfile>` | Copies a file after checkout |
-| `<superproject>` | Points to a Git superproject for atomic snapshots |
-| `<include>` | Includes another manifest fragment |
-| `groups` | Assigns projects to groups for selective sync |
+| `<remote>` | 定义一个 Git 服务器（名称、拉取 URL、Gerrit 审查 URL） |
+| `<default>` | 设置默认的修订版本、远程服务器和同步并行度 |
+| `<project>` | 一个 Git 仓库：将 `name`（服务器端）映射到 `path`（本地路径） |
+| `<linkfile>` | 检出后创建符号链接（`build/make` 大量使用） |
+| `<copyfile>` | 检出后复制文件 |
+| `<superproject>` | 指向用于原子快照的 Git 超级项目 |
+| `<include>` | 包含另一个清单片段 |
+| `groups` | 将项目分配到组以便选择性同步 |
 
-Notice the `<linkfile>` entries for `build/make`: they create symlinks at
-top-level paths like `build/envsetup.sh`, `build/core/`, and `build/target/`
-so that legacy scripts can find them at their historical locations.
+注意 `build/make` 的 `<linkfile>` 条目：它们在顶层路径（如 `build/envsetup.sh`、`build/core/` 和 `build/target/`）创建符号链接，以便旧版脚本能在它们的历史位置上找到这些文件。
 
-Also noteworthy: the `build/soong` project creates two critical symlinks:
+同样值得注意：`build/soong` 项目创建了两个关键的符号链接：
 
-- `root.bp` becomes `Android.bp` at the tree root (the entry point for Soong)
-- `bootstrap.bash` becomes `bootstrap.bash` at the tree root
+- `root.bp` 成为代码树根目录下的 `Android.bp`（Soong 的入口点）
+- `bootstrap.bash` 成为代码树根目录下的 `bootstrap.bash`
 
-The manifest also defines `sync-j="4"` in the `<default>` element, meaning
-`repo sync` will use 4 parallel fetch threads by default. You can override
-this on the command line with `-j16` or higher for faster syncs on good network
-connections.
+清单还在 `<default>` 元素中定义了 `sync-j="4"`，这意味着 `repo sync` 默认会使用 4 个并行拉取线程。您可以在命令行中使用 `-j16` 或更高的值进行覆盖，以便在良好的网络连接下更快地同步。
 
-#### Manifest Structure Deep Dive
+#### 清单结构深入解析
 
-A manifest file is hierarchical. Understanding each element in detail:
+清单文件是分层的。详细了解每个元素：
 
-**The `<remote>` element:**
+**`<remote>` 元素：**
 ```xml
 <remote name="aosp"
         fetch=".."
         review="https://android-review.googlesource.com/" />
 ```
 
-- `name`: A label used by `<project>` elements to indicate which server hosts
-  the repository.
-- `fetch`: The base URL for fetching. `".."` means "relative to the manifest
-  URL", so if the manifest is at `https://android.googlesource.com/platform/manifest`,
-  then `".."` resolves to `https://android.googlesource.com/`.
-- `review`: The Gerrit code review server URL. This is used by `repo upload`
-  to submit changes for review.
+- `name`：由 `<project>` 元素使用的标签，指示仓库托管在哪个服务器上。
+- `fetch`：拉取的基础 URL。`".."` 表示“相对于清单 URL”，因此如果清单位于 `https://android.googlesource.com/platform/manifest`，则 `".."` 解析为 `https://android.googlesource.com/`。
+- `review`：Gerrit 代码审查服务器 URL。`repo upload` 使用此 URL 提交更改以供审查。
 
-**The `<default>` element:**
+**`<default>` 元素：**
 ```xml
 <default revision="android17-release"
          remote="aosp"
          sync-j="4" />
 ```
 
-- `revision`: Default branch/tag for all projects that do not specify their own.
-- `remote`: Default remote for all projects.
-- `sync-j`: Default parallelism for sync operations.
+- `revision`：所有未指定自身修订版本的项目所使用的默认分支/标签。
+- `remote`：所有项目的默认远程服务器。
+- `sync-j`：同步操作的默认并行度。
 
-**The `<project>` element:**
+**`<project>` 元素：**
 ```xml
 <project path="build/make" name="platform/build" groups="pdk,sysui-studio" >
     <linkfile src="envsetup.sh" dest="build/envsetup.sh" />
 </project>
 ```
 
-- `path`: Where in the local tree this repository is checked out.
-- `name`: The repository name on the server (appended to the remote's fetch URL).
-- `groups`: Comma-separated list of groups this project belongs to.
-- `revision`: (optional) Override the default revision for this project.
-- `clone-depth`: (optional) Shallow clone depth.
-- Children: `<linkfile>`, `<copyfile>`, `<annotation>`.
+- `path`：此仓库在本地代码树中检出的位置。
+- `name`：服务器上的仓库名称（附加到远程服务器的拉取 URL 之后）。
+- `groups`：此项目所属的逗号分隔的组列表。
+- `revision`：（可选）覆盖此项目的默认修订版本。
+- `clone-depth`：（可选）浅克隆深度。
+- 子元素：`<linkfile>`、`<copyfile>`、`<annotation>`。
 
-**The `<superproject>` element:**
+**`<superproject>` 元素：**
 ```xml
 <superproject name="platform/superproject" remote="aosp"
               revision="android-latest-release"/>
 ```
 
-This points to a Git superproject that tracks the SHA-1 of every constituent
-repository at a specific point in time. It enables atomic snapshots of the
-entire tree, which is useful for reproducible builds and bisection.
+这指向一个 Git 超级项目，它跟踪特定时间点上每个组成仓库的 SHA-1 值。它可以实现整个代码树的原子快照，这对于可复现构建和二分调试非常有用。
 
-#### Local Manifests
+#### 本地清单
 
-You can customize the manifest without modifying the original by creating
-**local manifest** files in `.repo/local_manifests/`. For example, to add a
-custom project:
+您可以通过在 `.repo/local_manifests/` 中创建 **本地清单** 文件来定制清单，而无需修改原始清单。例如，添加一个自定义项目：
 
 ```xml
 <!-- .repo/local_manifests/my_projects.xml -->
@@ -300,7 +260,7 @@ custom project:
 </manifest>
 ```
 
-To remove a project defined in the upstream manifest:
+要移除上游清单中定义的项目：
 
 ```xml
 <manifest>
@@ -308,21 +268,18 @@ To remove a project defined in the upstream manifest:
 </manifest>
 ```
 
-This is particularly useful when OEMs or SoC vendors need to add their
-proprietary components to the tree without forking the upstream manifest.
+当 OEM 或 SoC 供应商需要将其专有组件添加到代码树中而不 fork 上游清单时，这特别有用。
 
-### 2.1.5 Syncing the Source: `repo sync`
+### 2.1.5 同步源代码：`repo sync`
 
-Once initialized, fetch all the source code:
+初始化完成后，拉取所有源代码：
 
 ```bash
 # Full sync with 16 parallel threads
 repo sync -j16
 ```
 
-For a full AOSP checkout this downloads approximately 100 GB of Git data
-(compressed). The first sync takes 1-3 hours depending on network speed. You
-can substantially reduce this with partial clones:
+对于完整的 AOSP 检出，这会下载大约 100 GB 的 Git 数据（已压缩）。首次同步需要 1 到 3 小时，具体取决于网络速度。您可以使用部分克隆来大幅缩短时间：
 
 ```bash
 # Partial clone: blobs are fetched on demand
@@ -334,21 +291,20 @@ repo init -u https://android.googlesource.com/platform/manifest \
 repo sync -c -j16 --no-tags
 ```
 
-Key flags for `repo sync`:
+`repo sync` 的关键标志：
 
-| Flag | Purpose |
-|------|---------|
-| `-j N` | Number of parallel fetch jobs |
-| `-c` | Fetch only the current branch (faster) |
-| `--no-tags` | Skip fetching tags (saves time/space) |
-| `--optimized-fetch` | Only fetch projects that changed |
-| `--prune` | Remove stale branches |
-| `-f` | Continue even if a project fails |
+| 标志 | 用途 |
+|---------|---------|
+| `-j N` | 并行拉取任务数 |
+| `-c` | 仅拉取当前分支（更快） |
+| `--no-tags` | 跳过拉取标签（节省时间和空间） |
+| `--optimized-fetch` | 仅拉取发生变化的项目 |
+| `--prune` | 删除过时的分支 |
+| `-f` | 即使某个项目失败也继续执行 |
 
-### 2.1.6 Partial Sync and Groups
+### 2.1.6 部分同步与组
 
-You do not always need the entire tree. The manifest assigns projects to
-**groups**, and you can sync only specific groups:
+您并不总是需要完整的代码树。清单将项目分配到 **组**，您可以仅同步特定的组：
 
 ```bash
 # Sync only PDK (Platform Development Kit) projects
@@ -359,10 +315,9 @@ repo init -u https://android.googlesource.com/platform/manifest \
 repo sync -j16
 ```
 
-Groups visible in the manifest include `pdk`, `tradefed`, `cts`, `device`,
-`vendor`, and device-specific groups like `yukawa` and `hikey`.
+清单中可见的组包括 `pdk`、`tradefed`、`cts`、`device`、`vendor` 以及像 `yukawa` 和 `hikey` 这样针对特定设备的组。
 
-You can also sync individual projects:
+您也可以同步个别项目：
 
 ```bash
 # Sync only the frameworks/base repository
@@ -372,7 +327,7 @@ repo sync frameworks/base
 repo sync frameworks/base packages/apps/Settings system/core
 ```
 
-**Group operations:**
+**组操作：**
 
 ```bash
 # Sync everything EXCEPT device-specific projects
@@ -385,23 +340,20 @@ repo init ... -g pdk,tradefed
 repo list -g
 ```
 
-The group system works with both inclusion and exclusion. The special group
-`default` includes projects that have no explicit group assigned. Prefixing
-a group name with `-` excludes it.
+组系统支持包含和排除。特殊组 `default` 包含没有显式分配组的项目。在组名前加上 `-` 前缀表示将其排除。
 
-**Disk space savings with groups:**
+**使用组节省磁盘空间：**
 
-| Sync Configuration | Approximate Size |
+| 同步配置 | 大致大小 |
 |-------------------|-----------------|
-| Full sync (all groups) | ~100 GB (Git data) |
-| PDK only (`-g pdk`) | ~60 GB |
-| Minimal build system only | ~20 GB |
-| Partial clone + current branch only | ~30 GB |
+| 完全同步（所有组） | ~100 GB（Git 数据） |
+| 仅 PDK（`-g pdk`） | ~60 GB |
+| 仅最小构建系统 | ~20 GB |
+| 部分克隆 + 仅当前分支 | ~30 GB |
 
-### 2.1.7 Working with Topic Branches
+### 2.1.7 使用主题分支
 
-When developing across multiple repositories, `repo` provides topic branch
-management:
+在多个仓库上进行开发时，`repo` 提供主题分支管理：
 
 ```bash
 # Start a topic branch in specific projects
@@ -420,14 +372,11 @@ repo upload
 repo prune
 ```
 
-The `repo upload` command packages your local commits and pushes them to
-Gerrit for code review. Gerrit is Google's web-based code review tool, and
-all AOSP contributions go through Gerrit at
-`https://android-review.googlesource.com/`.
+`repo upload` 命令会打包您的本地提交并将其推送到 Gerrit 进行代码审查。Gerrit 是 Google 基于网页的代码审查工具，所有 AOSP 贡献都通过 `https://android-review.googlesource.com/` 上的 Gerrit 进行。
 
-### 2.1.8 The Repository Layout
+### 2.1.8 仓库布局
 
-After a full sync, the top-level directory structure looks like this:
+完全同步后，顶层目录结构类似如下：
 
 ```
 aosp/
@@ -464,7 +413,7 @@ aosp/
   vendor/              <-- Vendor-specific code
 ```
 
-The `Android.bp` file at the root is actually a symlink into `build/soong/`:
+根目录下的 `Android.bp` 文件实际上是指向 `build/soong/` 的符号链接：
 
 ```
 // build/soong/root.bp
@@ -474,19 +423,16 @@ The `Android.bp` file at the root is actually a symlink into `build/soong/`:
 // files.
 ```
 
-**Source:** `build/soong/root.bp`
+**来源：** `build/soong/root.bp`
 
-This seemingly empty file is important: it signals to Soong that this is the
-root of the source tree, and that Soong should recursively discover all
-`Android.bp` files beneath it.
+这个看似空白的文件很重要：它向 Soong 发出信号，表明这是源代码树的根目录，Soong 应递归发现其下的所有 `Android.bp` 文件。
 
 ---
+## 2.2 构建系统（Build System）架构
 
-## 2.2 Build System Architecture
+### 2.2.1 历史演进
 
-### 2.2.1 Historical Evolution
-
-The AOSP build system has gone through three major generations:
+AOSP 构建系统已经历了三个主要代际：
 
 ```mermaid
 timeline
@@ -504,10 +450,8 @@ timeline
                  : Remote Build Execution (RBE)
 ```
 
-**Generation 1: GNU Make (2008-2015).**
-The original Android build system was pure GNU Make. Every module was described
-in an `Android.mk` file using Make variables and include directives. A typical
-Android.mk file looked like:
+**第一代：GNU Make（2008–2015）。**
+最初的 Android 构建系统是纯粹的 GNU Make。每个模块都在 `Android.mk` 文件中通过 Make 变量和 include 指令来描述。典型的 Android.mk 文件如下所示：
 
 ```makefile
 # Legacy Android.mk format (still supported but deprecated)
@@ -522,68 +466,38 @@ LOCAL_CFLAGS := -Wall -Werror
 include $(BUILD_SHARED_LIBRARY)
 ```
 
-The system worked but suffered from well-known Make problems:
+这套系统虽然能用，但饱受 Make 的常见问题困扰：
 
-- **Slow incremental builds:** Make had to re-evaluate the entire dependency
-  graph on every invocation, parsing thousands of Makefile includes.
-- **Fragile variable scoping:** Make variables are global by default, leading
-  to subtle bugs when two modules accidentally shared a variable name.
-- **Difficulty with parallelism:** Recursive Make is inherently sequential
-  across directory boundaries.
-- **No dependency enforcement:** Any Makefile could reference any variable
-  from any other Makefile, making it impossible to reason about module
-  boundaries.
-- **Poor error messages:** When something went wrong in the deeply nested
-  include chains, error messages were nearly indecipherable.
+- **增量构建缓慢：** 每次调用时，Make 都需要重新评估整个依赖图，解析成千上万个 Makefile 的 include。
+- **变量作用域脆弱：** Make 变量默认是全局的，当两个模块意外共享同一个变量名时，容易引发难以察觉的错误。
+- **并行处理困难：** 递归 Make 在跨目录边界时本质上是顺序执行的。
+- **缺乏依赖约束：** 任何 Makefile 都可以引用其他任何 Makefile 中的任何变量，导致无法推理模块边界。
+- **错误信息糟糕：** 在层层嵌套的 include 链中，一旦出错，所产生的错误信息几乎无法解读。
 
-At its peak, the Make-based build system had over 10,000 `Android.mk` files
-and took hours to parse before even starting compilation.
+在其鼎盛时期，基于 Make 的构建系统拥有超过 10,000 个 `Android.mk` 文件，甚至还没开始编译，解析就要花上数小时。
 
-**Generation 2: Soong/Blueprint (2015-present).**
-Google introduced Soong as a replacement, with a three-layer architecture
-(described below). Modules are now declared in `Android.bp` files using a
-simple, declarative, JSON-like syntax. The build logic itself is written in Go.
-Make is still present as a thin glue layer for product configuration and image
-assembly, but new modules should always be defined in `Android.bp`.
+**第二代：Soong/Blueprint（2015 年至今）。**
+Google 引入了 Soong 作为替代方案，采用三层架构（下文将详述）。如今模块在 `Android.bp` 文件中声明，使用一种简单的、声明式的、类 JSON 的语法。构建逻辑本身用 Go 语言编写。Make 仍然作为一层薄薄的胶合层存在，用于产品配置和镜像组装，但新模块必须总是定义在 `Android.bp` 中。
 
-The migration from Make to Soong has been gradual: the `androidmk` tool
-performs automated conversion, and both systems coexist. Over successive
-Android releases, more modules have been converted. As of the current release,
-the vast majority of platform modules use `Android.bp`.
+从 Make 到 Soong 的迁移是渐进式的：`androidmk` 工具可执行自动转换，两个系统共存。经过多个 Android 版本，越来越多的模块已完成转换。在当前的版本中，绝大部分平台模块都使用 `Android.bp`。
 
-The key insight behind Soong is the **separation of declaration from logic**.
-In Make, the build file format *is* the programming language -- you declare
-modules and write build logic in the same files. In Soong, the `Android.bp`
-files are purely declarative (no conditionals, no loops), and all build logic
-lives in Go code within the Soong binary. This makes `Android.bp` files much
-simpler and less error-prone.
+Soong 背后的核心洞察是 **声明（declaration）与逻辑（logic）的分离**。在 Make 中，构建文件的格式 *本身* 就是编程语言——你在同一个文件中声明模块并编写构建逻辑。而在 Soong 中，`Android.bp` 文件是纯粹声明式的（没有条件语句、没有循环），所有构建逻辑都在 Soong 二进制文件内的 Go 代码中。这使得 `Android.bp` 文件更简单，也更不容易出错。
 
-**Generation 3: Bazel (2020-present, experimental).**
-Google has been working on migrating the build to Bazel, the open-source
-version of their internal Blaze build system. The remaining work is tracked
-through the `build/pesto/` directory. As of the current release, Bazel is used
-for kernel builds (Kleaf) and select experiments, but the platform build
-remains Soong-driven. (An earlier `bp2build` tool, which converted `Android.bp`
-files to Bazel `BUILD` files, has since been removed from the tree.)
+**第三代：Bazel（2020 年至今，实验性）。**
+Google 一直在致力于将构建系统迁移到 Bazel，即其内部 Blaze 构建系统的开源版本。剩余工作通过 `build/pesto/` 目录进行跟踪。在当前版本中，Bazel 用于内核构建（Kleaf）和一些选定实验，但平台构建仍由 Soong 驱动。（更早的 `bp2build` 工具曾将 `Android.bp` 文件转换为 Bazel `BUILD` 文件，该工具已从代码树中移除。）
 
-The migration to Bazel is motivated by:
+迁移到 Bazel 的动力在于：
 
-- **Build hermeticity:** Bazel sandboxes each build action, ensuring
-  reproducibility.
-- **Remote execution:** Build actions can be distributed across a cluster of
-  machines.
-- **Content-addressable caching:** Build results can be shared across
-  developers, CI systems, and even different branches.
-- **Scalability:** Bazel is designed for extremely large codebases (Google's
-  internal monorepo has billions of lines of code).
+- **构建密封性（Build hermeticity）：** Bazel 会为每个构建动作（build action）创建沙箱，确保可复现性。
+- **远程执行（Remote execution）：** 构建动作可以分布到机器集群上执行。
+- **内容寻址缓存（Content-addressable caching）：** 构建结果可以在开发者、CI 系统甚至不同分支之间共享。
+- **可扩展性（Scalability）：** Bazel 为超大型代码库设计（Google 的内部单一代码仓包含数十亿行代码）。
 
-However, migrating a build system as complex as AOSP's is a multi-year effort,
-and Soong will remain the primary build system for the foreseeable future.
+然而，迁移像 AOSP 这样复杂的构建系统是一项多年的工作，在可预见的未来，Soong 仍将是主要的构建系统。
 
-### 2.2.2 The Three-Layer Architecture
+### 2.2.2 三层架构
 
-The modern AOSP build system consists of three layers, each implemented in a
-different technology:
+现代 AOSP 构建系统由三层组成，每一层都使用不同的技术实现：
 
 ```mermaid
 graph TB
@@ -640,16 +554,13 @@ graph TB
     style NJ fill:#888,color:#fff
 ```
 
-Let us examine each layer in detail.
+让我们详细看看每一层。
 
-### 2.2.3 Layer 1: Blueprint (`build/blueprint/`)
+### 2.2.3 第一层：Blueprint（`build/blueprint/`）
 
-Blueprint is the meta-build framework -- a Go library that provides the
-machinery for parsing module definition files, resolving dependencies, running
-mutators, and generating Ninja build rules. Blueprint is **not
-Android-specific**; it is a general-purpose tool.
+Blueprint 是元构建框架（meta-build framework）——一个 Go 库，提供解析模块定义文件、解析依赖关系、运行变更器（mutator）以及生成 Ninja 构建规则的基础设施。Blueprint 并**不特定于 Android**；它是一个通用工具。
 
-The `doc.go` file in `build/blueprint/` describes the framework:
+`build/blueprint/` 中的 `doc.go` 文件对该框架进行了描述：
 
 ```go
 // Blueprint is a meta-build system that reads in Blueprints files that
@@ -661,11 +572,9 @@ The `doc.go` file in `build/blueprint/` describes the framework:
 // logic written in Go.
 ```
 
-**Source:** `build/blueprint/doc.go`
+**来源：** `build/blueprint/doc.go`
 
-The core of Blueprint is `context.go` (6,486 lines, ~195 KB), which defines the
-`Context` struct -- the central state object that orchestrates the entire build
-process through four phases:
+Blueprint 的核心是 `context.go`（6,486 行，约 195 KB），其中定义了 `Context` 结构体——协调整个构建过程并经历四个阶段的中心状态对象：
 
 ```go
 // A Context contains all the state needed to parse a set of Blueprints files
@@ -684,9 +593,9 @@ process through four phases:
 //    4. Write                           WriteBuildFile
 ```
 
-**Source:** `build/blueprint/context.go`, lines 117-131
+**来源：** `build/blueprint/context.go`，第 117–131 行
 
-The four phases in detail:
+四个阶段的详细信息：
 
 ```mermaid
 graph LR
@@ -705,55 +614,42 @@ graph LR
     style D fill:#d94a4a,color:#fff
 ```
 
-1. **Registration:** Module types (e.g., `cc_binary`, `java_library`) and
-   singletons are registered with the Context. Each module type maps to a Go
-   factory function.
+1. **注册（Registration）：** 模块类型（例如 `cc_binary`、`java_library`）和单例（singleton）在 Context 中注册。每个模块类型对应一个 Go 工厂函数。
 
-2. **Parse:** All `Android.bp` files in the tree are discovered and parsed.
-   The Blueprint parser reads the JSON-like syntax and populates Go structs
-   using reflection.
+2. **解析（Parse）：** 发现并解析代码树中所有的 `Android.bp` 文件。Blueprint 解析器读取类 JSON 语法，并利用反射填充 Go 结构体。
 
-3. **Generate:** Dependencies between modules are resolved. *Mutators* run
-   in registration order -- they can visit modules top-down or bottom-up to
-   propagate information or split modules into variants (e.g., one per
-   target architecture). Then each module generates its build actions.
+3. **生成（Generate）：** 解析模块之间的依赖关系。*变更器* 按注册顺序运行——它们可以自上而下或自下而上地访问模块，以传播信息或将模块拆分为多个变体（variant，例如每个目标架构一个变体）。然后每个模块生成其构建动作。
 
-4. **Write:** The accumulated build actions are serialized into a Ninja
-   manifest file.
+4. **写入（Write）：** 累积的构建动作被序列化到一个 Ninja manifest 文件中。
 
-Key directories under `build/blueprint/`:
+`build/blueprint/` 下的关键目录：
 
-| Directory/File | Purpose |
-|---------------|---------|
-| `context.go` | Core orchestration (6,486 lines) |
-| `parser/` | Blueprint file parser |
-| `proptools/` | Property reflection and manipulation utilities |
-| `pathtools/` | File path utilities and glob matching |
-| `depset/` | Dependency set implementation (like Bazel depsets) |
-| `bpfmt/` | Blueprint file formatter |
-| `bpmodify/` | Programmatic Blueprint file modification tool |
-| `bootstrap/` | Self-bootstrapping logic |
-| `gobtools/` | Go binary tools for serialization |
-| `gotestmain/` | Test main generator |
-| `gotestrunner/` | Test runner utilities |
-| `metrics/` | Build metrics and event handling |
-| `incremental.go` | Incremental build support |
-| `live_tracker.go` | Live file tracking for dependencies |
+| 目录/文件 | 用途 |
+|-----------|------|
+| `context.go` | 核心协调（6,486 行） |
+| `parser/` | Blueprint 文件解析器 |
+| `proptools/` | 属性反射和操作工具 |
+| `pathtools/` | 文件路径工具和 glob 匹配 |
+| `depset/` | 依赖集合实现（类似 Bazel depset） |
+| `bpfmt/` | Blueprint 文件格式化器 |
+| `bpmodify/` | 编程式 Blueprint 文件修改工具 |
+| `bootstrap/` | 自举启动逻辑 |
+| `gobtools/` | 用于序列化的 Go 二进制工具 |
+| `gotestmain/` | 测试主程序生成器 |
+| `gotestrunner/` | 测试运行器工具 |
+| `metrics/` | 构建指标和事件处理 |
+| `incremental.go` | 增量构建支持 |
+| `live_tracker.go` | 对依赖项的实时文件跟踪 |
 
-#### Blueprint Mutators
+#### Blueprint 变更器（Mutator）
 
-Mutators are one of the most important concepts in Blueprint. A mutator is a
-function that visits modules and can modify them. Mutators are used for:
+变更器是 Blueprint 中最重要的概念之一。变更器是一个能够访问并可能修改模块的函数。变更器用于：
 
-- **Variant creation:** A single module declaration can be split into
-  multiple *variants*. For example, a `cc_library` is split into device and
-  host variants, and further into architecture variants (arm64, x86_64, etc.).
-- **Dependency propagation:** Information from one module can be pushed into
-  its dependents (or vice versa).
-- **Property defaulting:** Default values can be computed based on global
-  build configuration.
+- **变体创建（Variant creation）：** 单个模块声明可以被拆分为多个*变体*。例如，一个 `cc_library` 会被拆分为设备变体和主机变体，并进一步拆分为架构变体（arm64、x86_64 等）。
+- **依赖传播（Dependency propagation）：** 一个模块的信息可以被推送到其依赖项中（反之亦然）。
+- **属性默认值设置：** 可以基于全局构建配置计算默认值。
 
-Mutators run in a specific order:
+变更器按照特定顺序运行：
 
 ```mermaid
 graph LR
@@ -769,15 +665,12 @@ graph LR
     style E fill:#9b59b6,color:#fff
 ```
 
-1. **Pre-deps mutators** run before dependencies are resolved. They can add
-   dependencies or create variants.
-2. **Dependency resolution** matches dependency names to actual modules.
-3. **Post-deps mutators** run after dependencies are resolved. They can access
-   dependency information.
-4. **Final-deps mutators** run last, for late-stage modifications.
+1. **依赖前变更器（Pre-deps mutators）** 在依赖解析之前运行。它们可以添加依赖或创建变体。
+2. **依赖解析（Dependency resolution）** 将依赖名称与实际模块匹配。
+3. **依赖后变更器（Post-deps mutators）** 在依赖解析之后运行。它们可以访问依赖信息。
+4. **最终依赖变更器（Final-deps mutators）** 最后运行，用于后期阶段的修改。
 
-The APEX system, for example, uses post-deps mutators to create separate
-variants of libraries for each APEX they appear in:
+例如，APEX 系统使用依赖后变更器为出现在每个 APEX 中的库创建独立的变体：
 
 ```go
 // From build/soong/apex/apex.go
@@ -789,13 +682,11 @@ func RegisterPostDepsMutators(ctx android.RegisterMutatorsContext) {
 }
 ```
 
-**Source:** `build/soong/apex/apex.go`, lines 66-71
+**来源：** `build/soong/apex/apex.go`，第 66–71 行
 
-#### Blueprint Providers
+#### Blueprint 提供者（Provider）
 
-Providers are Blueprint's mechanism for passing information between modules.
-When a module generates build actions, it can set *provider* data that its
-dependents can then read. This is more structured than Make's global variables:
+提供者是 Blueprint 在模块之间传递信息的机制。当模块生成构建动作时，它可以设置*提供者*数据，其依赖项随后可以读取这些数据。这比 Make 的全局变量更有结构性：
 
 ```go
 // Provider declaration (from build/soong/cc/cc.go)
@@ -814,14 +705,11 @@ if info, ok := ctx.OtherModuleProvider(dep, CcObjectInfoProvider); ok {
 }
 ```
 
-### 2.2.4 Layer 2: Soong (`build/soong/`)
+### 2.2.4 第二层：Soong（`build/soong/`）
 
-Soong is Android's build system proper. It is built *on top of* Blueprint,
-registering Android-specific module types, mutators, and singletons. The
-`build/soong/` directory contains 59 subdirectories, organized by the type of
-module or build functionality they handle.
+Soong 是 Android 真正的构建系统。它构建在 Blueprint *之上*，注册了 Android 特定的模块类型、变更器和单例。`build/soong/` 目录包含 59 个子目录，按其处理的模块类型或构建功能进行组织。
 
-From `build/soong/README.md`:
+摘自 `build/soong/README.md`：
 
 ```
 Soong is one of the build systems used in Android, which is controlled
@@ -833,9 +721,9 @@ build; a "module" is the basic unit of building that Soong understands,
 similarly to how "target" is the basic unit of building for Make.
 ```
 
-**Source:** `build/soong/README.md`, lines 1-8
+**来源：** `build/soong/README.md`，第 1–8 行
 
-The build logic is described further:
+对构建逻辑的进一步描述：
 
 ```
 The build logic is written in Go using the blueprint framework.
@@ -844,37 +732,36 @@ using reflection and produces build rules. The build rules are
 collected by blueprint and written to a ninja build file.
 ```
 
-**Source:** `build/soong/README.md`, lines 610-614
+**来源：** `build/soong/README.md`，第 610–614 行
 
-Key subdirectories of `build/soong/`:
+`build/soong/` 的关键子目录：
 
-| Directory | Purpose | Key Files |
-|-----------|---------|-----------|
-| `cc/` | C/C++ module types (`cc_binary`, `cc_library`, etc.) | `cc.go`, `library.go`, `binary.go` |
-| `java/` | Java/Kotlin module types (`java_library`, `android_app`, etc.) | `java.go`, `app.go`, `sdk_library.go` |
-| `apex/` | APEX module type (3,096 lines in `apex.go`) | `apex.go`, `builder.go`, `key.go` |
-| `rust/` | Rust module types | `rust.go`, `library.go` |
-| `python/` | Python module types | `python.go` |
-| `sh/` | Shell script module types | `sh_binary.go` |
-| `genrule/` | Generic build rule modules | `genrule.go` |
-| `android/` | Core Soong framework (module base classes, arch handling) | `module.go`, `arch.go`, `paths.go` |
-| `filesystem/` | Image file building | `filesystem.go` |
-| `ui/` | Build UI and progress reporting | `build.go` |
-| `cmd/` | Command-line entry points | `soong_build/`, `soong_ui/` |
-| `bpf/` | BPF program compilation | `bpf.go` |
-| `sdk/` | SDK snapshot generation | `sdk.go` |
-| `snapshot/` | Vendor snapshot management | `snapshot.go` |
-| `linkerconfig/` | Linker namespace configuration | `linkerconfig.go` |
-| `aconfig/` | Build flags (aconfig) integration | `aconfig.go` |
-| `bin/` | Shell scripts for `m`, `mm`, `mmm`, etc. | `m`, `mm`, `mmm` |
-| `kernel/` | Kernel-related build logic | `kernel.go` |
+| 目录 | 用途 | 关键文件 |
+|-----------|------|-----------|
+| `cc/` | C/C++ 模块类型（`cc_binary`、`cc_library` 等） | `cc.go`、`library.go`、`binary.go` |
+| `java/` | Java/Kotlin 模块类型（`java_library`、`android_app` 等） | `java.go`、`app.go`、`sdk_library.go` |
+| `apex/` | APEX 模块类型（`apex.go` 含 3,096 行） | `apex.go`、`builder.go`、`key.go` |
+| `rust/` | Rust 模块类型 | `rust.go`、`library.go` |
+| `python/` | Python 模块类型 | `python.go` |
+| `sh/` | Shell 脚本模块类型 | `sh_binary.go` |
+| `genrule/` | 通用构建规则模块 | `genrule.go` |
+| `android/` | Soong 核心框架（模块基类、架构处理） | `module.go`、`arch.go`、`paths.go` |
+| `filesystem/` | 镜像文件构建 | `filesystem.go` |
+| `ui/` | 构建界面和进度报告 | `build.go` |
+| `cmd/` | 命令行入口点 | `soong_build/`、`soong_ui/` |
+| `bpf/` | BPF 程序编译 | `bpf.go` |
+| `sdk/` | SDK 快照生成 | `sdk.go` |
+| `snapshot/` | 供应商快照管理 | `snapshot.go` |
+| `linkerconfig/` | 链接器命名空间配置 | `linkerconfig.go` |
+| `aconfig/` | 构建标志（aconfig）集成 | `aconfig.go` |
+| `bin/` | 用于 `m`、`mm`、`mmm` 等的 Shell 脚本 | `m`、`mm`、`mmm` |
+| `kernel/` | 内核相关的构建逻辑 | `kernel.go` |
 
-#### Inside the Go Code: Module Registration
+#### Go 代码内部：模块注册
 
-Each module type is registered with Soong by a Go `init()` function. Let us
-look at how the three major module families register themselves:
+每个模块类型都通过 Go 的 `init()` 函数向 Soong 注册。让我们看看三大类模块家族是如何注册自身的。
 
-**C/C++ modules** (`build/soong/cc/cc.go`, 4,885 lines):
+**C/C++ 模块**（`build/soong/cc/cc.go`，4,885 行）：
 
 ```go
 // This file contains the module types for compiling C/C++ for Android,
@@ -884,11 +771,9 @@ look at how the three major module families register themselves:
 package cc
 ```
 
-**Source:** `build/soong/cc/cc.go`, lines 15-19
+**来源：** `build/soong/cc/cc.go`，第 15–19 行
 
-The C/C++ module system defines extensive data structures for tracking
-compilation state. For example, the `LinkerInfo` struct captures all linking
-dependencies:
+C/C++ 模块系统定义了大量的数据结构来跟踪编译状态。例如，`LinkerInfo` 结构体捕获了所有链接依赖关系：
 
 ```go
 type LinkerInfo struct {
@@ -901,24 +786,23 @@ type LinkerInfo struct {
 }
 ```
 
-**Source:** `build/soong/cc/cc.go`, lines 81-99
+**来源：** `build/soong/cc/cc.go`，第 81–99 行
 
-The `cc/` directory contains over 30 Go files, each handling a different
-aspect of C/C++ compilation:
+`cc/` 目录包含超过 30 个 Go 文件，每个文件处理 C/C++ 编译的一个不同方面：
 
-| File | Purpose | Lines |
-|------|---------|-------|
-| `cc.go` | Core module types and properties | 4,885 |
-| `builder.go` | Ninja rule generation | ~2,000 |
-| `binary.go` | `cc_binary` implementation | ~500 |
-| `library.go` | `cc_library` implementation | ~2,000 |
-| `sanitize.go` | ASan/TSan/UBSan integration | ~1,500 |
-| `ndk_sysroot.go` | NDK sysroot management | ~400 |
-| `stl.go` | C++ STL selection | ~300 |
-| `cmake_snapshot.go` | CMake project generation | ~400 |
-| `check.go` | Build consistency checks | ~200 |
+| 文件 | 用途 | 行数 |
+|------|------|------|
+| `cc.go` | 核心模块类型和属性 | 4,885 |
+| `builder.go` | Ninja 规则生成 | ~2,000 |
+| `binary.go` | `cc_binary` 实现 | ~500 |
+| `library.go` | `cc_library` 实现 | ~2,000 |
+| `sanitize.go` | ASan/TSan/UBSan 集成 | ~1,500 |
+| `ndk_sysroot.go` | NDK sysroot 管理 | ~400 |
+| `stl.go` | C++ STL 选择 | ~300 |
+| `cmake_snapshot.go` | CMake 项目生成 | ~400 |
+| `check.go` | 构建一致性检查 | ~200 |
 
-**Java modules** (`build/soong/java/java.go`, 4,176 lines):
+**Java 模块**（`build/soong/java/java.go`，4,176 行）：
 
 ```go
 // This file contains the module types for compiling Java for Android,
@@ -949,9 +833,9 @@ func registerJavaBuildComponents(ctx android.RegistrationContext) {
 }
 ```
 
-**Source:** `build/soong/java/java.go`, lines 50-70
+**来源：** `build/soong/java/java.go`，第 50–70 行
 
-**Genrule modules** (`build/soong/genrule/genrule.go`, 1,103 lines):
+**Genrule 模块**（`build/soong/genrule/genrule.go`，1,103 行）：
 
 ```go
 // A genrule module takes a list of source files ("srcs" property), an
@@ -967,15 +851,13 @@ func RegisterGenruleBuildComponents(ctx android.RegistrationContext) {
 }
 ```
 
-**Source:** `build/soong/genrule/genrule.go`, lines 15-68
+**来源：** `build/soong/genrule/genrule.go`，第 15–68 行
 
-The `genrule` module type is particularly useful for code generation, protocol
-buffer compilation, AIDL interface generation, and any other case where you
-need to run an arbitrary command to produce source files.
+`genrule` 模块类型在代码生成、协议缓冲区编译、AIDL 接口生成以及任何需要运行任意命令来生成源文件的情况下特别有用。
 
-#### Soong Build Flow Internals
+#### Soong 构建流程内部原理
 
-When `soong_ui` starts a build, it proceeds through these internal steps:
+当 `soong_ui` 启动构建时，它会按照以下内部步骤进行：
 
 ```mermaid
 graph TB
@@ -1014,12 +896,9 @@ graph TB
     style SB9 fill:#e8a838,color:#fff
 ```
 
-The key step is **GenerateAndroidBuildActions**. This is the method that
-every module type must implement. It examines the module's properties, resolves
-its dependencies, and emits Ninja build rules (compile commands, link commands,
-file copies, etc.).
+关键步骤是 **GenerateAndroidBuildActions**。这是每个模块类型都必须实现的方法。它会检查模块的属性，解析其依赖关系，并生成 Ninja 构建规则（编译命令、链接命令、文件复制等）。
 
-The entry point for the build is `build/soong/soong_ui.bash`:
+构建的入口点是 `build/soong/soong_ui.bash`：
 
 ```bash
 #!/bin/bash -eu
@@ -1053,38 +932,32 @@ cd ${TOP}
 exec "$(getoutdir)/soong_ui" "$@"
 ```
 
-**Source:** `build/soong/soong_ui.bash`
+**来源：** `build/soong/soong_ui.bash`
 
-This script bootstraps the Go-based build system: it first compiles `soong_ui`
-(the build driver) and several helper tools, then executes `soong_ui` which
-orchestrates the entire build.
+这个脚本引导启动基于 Go 的构建系统：它首先编译 `soong_ui`（构建驱动程序）和几个辅助工具，然后执行 `soong_ui`，由它来编排整个构建过程。
 
-### 2.2.5 Layer 3: Make Glue (`build/make/`)
+### 2.2.5 第三层：Make 胶合层（`build/make/`）
 
-Although Soong handles module compilation, GNU Make (via Kati, a Make clone
-optimized for Android) still plays an important role:
+虽然 Soong 负责模块编译，GNU Make（通过 Kati，一个为 Android 优化的 Make 克隆版）仍然扮演着重要角色：
 
-- **Product configuration:** `PRODUCT_*` variables, `BoardConfig.mk`, and
-  device makefiles are still written in Make.
-- **Image assembly:** The rules for combining compiled artifacts into partition
-  images (`system.img`, `vendor.img`, etc.) are in Make.
-- **Legacy modules:** Some modules still use `Android.mk` (though this is
-  decreasing with every release).
+- **产品配置（Product configuration）：** `PRODUCT_*` 变量、`BoardConfig.mk` 和设备 makefile 仍然是用 Make 编写的。
+- **镜像组装（Image assembly）：** 将已编译的工件组合成分区镜像（`system.img`、`vendor.img` 等）的规则位于 Make 中。
+- **旧式模块：** 部分模块仍然使用 `Android.mk`（不过每个版本都在减少）。
 
-The `build/make/` directory contains 26 top-level entries:
+`build/make/` 目录包含 26 个顶级条目：
 
-| Directory/File | Purpose |
-|---------------|---------|
-| `core/` | Core build logic (includes, rules, module definitions) |
-| `target/` | Product and board configuration files |
-| `tools/` | Build utilities (releasetools, signapk, etc.) |
-| `envsetup.sh` | Shell environment setup script (1,210 lines) |
-| `common/` | Shared build logic |
-| `packaging/` | Package assembly rules |
-| `Changes.md` | Build system change log |
-| `shell_utils.sh` | Shell utility functions |
+| 目录/文件 | 用途 |
+|-----------|------|
+| `core/` | 核心构建逻辑（include、规则、模块定义） |
+| `target/` | 产品与板级配置文件 |
+| `tools/` | 构建工具（releasetools、signapk 等） |
+| `envsetup.sh` | Shell 环境设置脚本（1,210 行） |
+| `common/` | 共享构建逻辑 |
+| `packaging/` | 包组装规则 |
+| `Changes.md` | 构建系统变更日志 |
+| `shell_utils.sh` | Shell 工具函数 |
 
-The relationship between these layers during a build is:
+在构建过程中各层之间的关系如下：
 
 ```mermaid
 sequenceDiagram
@@ -1114,12 +987,11 @@ sequenceDiagram
     Ninja-->>Dev: out/target/product/<device>/
 ```
 
-### 2.2.6 The Soong README: Module Definitions
+### 2.2.6 Soong README：模块定义
 
-The Soong README (`build/soong/README.md`) provides the authoritative reference
-for `Android.bp` syntax. Here are the key elements it documents.
+Soong 的 README（`build/soong/README.md`）提供了 `Android.bp` 语法的权威参考。以下是它所记录的的关键元素。
 
-**Module structure:**
+**模块结构：**
 
 ```
 cc_binary {
@@ -1130,12 +1002,11 @@ cc_binary {
 }
 ```
 
-The README states: "Every module must have a `name` property, and the value
-must be unique across all Android.bp files."
+README 中指出：“每个模块都必须有一个 `name` 属性，并且该值必须在所有 Android.bp 文件中唯一。”
 
-**Source:** `build/soong/README.md`, lines 43-48
+**来源：** `build/soong/README.md`，第 43–48 行
 
-**Variables:**
+**变量：**
 
 ```
 gzip_srcs = ["src/test/minigzip.c"],
@@ -1148,26 +1019,23 @@ cc_binary {
 }
 ```
 
-"Variables are scoped to the remainder of the file they are declared in, as
-well as any child Android.bp files. Variables are immutable with one exception
--- they can be appended to with a += assignment, but only before they have been
-referenced."
+“变量的作用域仅限于其声明所在的文件后续部分以及所有子 Android.bp 文件。变量不可变（immutable），但有一个例外——可以使用 `+=` 赋值对其追加，但仅限在它被引用之前。”
 
-**Source:** `build/soong/README.md`, lines 76-91
+**来源：** `build/soong/README.md`，第 76–91 行
 
-**Types supported:**
+**支持的类型：**
 
-| Type | Syntax |
+| 类型 | 语法 |
 |------|--------|
-| Bool | `true` or `false` |
-| Integer | `42` |
-| String | `"hello"` |
-| List of strings | `["a", "b", "c"]` |
-| Map | `{key1: "val", key2: ["val2"]}` |
+| 布尔值 | `true` 或 `false` |
+| 整数 | `42` |
+| 字串串 | `"hello"` |
+| 字串串列表 | `["a", "b", "c"]` |
+| 映射 | `{key1: "val", key2: ["val2"]}` |
 
-**Comments:** Both `/* */` and `//` styles are supported.
+**注释：** 支持 `/* */` 和 `//` 两种风格。
 
-**Defaults modules:**
+**默认模块（Defaults modules）：**
 
 ```
 cc_defaults {
@@ -1183,29 +1051,26 @@ cc_binary {
 }
 ```
 
-**Source:** `build/soong/README.md`, lines 126-142
+**来源：** `build/soong/README.md`，第 126–142 行
 
-Defaults modules allow sharing properties across multiple module definitions,
-reducing duplication.
+默认模块允许在多个模块定义之间共享属性，减少重复。
 
 ---
+## 2.3 `envsetup.sh` 与 `lunch`
 
-## 2.3 `envsetup.sh` and `lunch`
+### 2.3.1 引入 `envsetup.sh`
 
-### 2.3.1 Sourcing `envsetup.sh`
-
-Every AOSP build session begins by sourcing the environment setup script:
+每个 AOSP 构建会话都从引入环境设置脚本开始：
 
 ```bash
 source build/envsetup.sh
 ```
 
-This script lives at `build/make/envsetup.sh` (1,210 lines) and is symlinked
-to the top-level `build/envsetup.sh` via the manifest's `<linkfile>` directive.
+此脚本位于 `build/make/envsetup.sh`（共1210行），并通过清单的 `<linkfile>` 指令以符号链接形式链接到顶层 `build/envsetup.sh`。
 
-The script does the following on load:
+脚本在加载时执行以下操作：
 
-1. **Locates the tree root** using the `_gettop_once` function:
+1. **确定源码树根目录**，使用 `_gettop_once` 函数：
 
 ```bash
 function _gettop_once
@@ -1233,15 +1098,13 @@ function _gettop_once
 }
 ```
 
-**Source:** `build/make/envsetup.sh`, lines 22-47
+**源文件：** `build/make/envsetup.sh`，第 22-47 行
 
-The function walks up the directory tree looking for `build/make/core/envsetup.mk`
-as a sentinel file. This is the canonical way the build system identifies the
-root of an AOSP checkout.
+该函数沿目录树向上查找 `build/make/core/envsetup.mk` 作为标记文件。这是构建系统识别 AOSP 检出根目录的规范方式。
 
-2. **Sources `shell_utils.sh`:** Imports common shell utilities.
+2. **引入 `shell_utils.sh`：** 导入常用 shell 工具函数。
 
-3. **Sets global paths** via `set_global_paths()`:
+3. **通过 `set_global_paths()` 设置全局路径**：
 
 ```bash
 function set_global_paths()
@@ -1262,12 +1125,11 @@ function set_global_paths()
 }
 ```
 
-**Source:** `build/make/envsetup.sh`, lines 265-321
+**源文件：** `build/make/envsetup.sh`，第 265-321 行
 
-This adds build tools, Bazel binaries, emulator prebuilts, and device tree
-compiler (dtc) to `PATH`.
+此函数将构建工具、Bazel 二进制文件、模拟器预构建项和设备树编译器（dtc）添加到 `PATH` 中。
 
-4. **Sources vendor setup scripts** via `source_vendorsetup()`:
+4. **通过 `source_vendorsetup()` 引入供应商设置脚本**：
 
 ```bash
 function source_vendorsetup() {
@@ -1300,43 +1162,36 @@ function source_vendorsetup() {
 }
 ```
 
-**Source:** `build/make/envsetup.sh`, lines 1067-1113
+**源文件：** `build/make/envsetup.sh`，第 1067-1113 行
 
-This discovers and executes `vendorsetup.sh` files under `device/`, `vendor/`,
-and `product/` directories. The current implementation does a single
-`find` traversal for performance, and honors an optional
-`allowed-vendorsetup_sh-files` allowlist that, when present, restricts which
-`vendorsetup.sh` files are sourced. These scripts typically add device-specific
-lunch combos or set up vendor-specific environment variables.
+此函数发现并执行 `device/`、`vendor/` 和 `product/` 目录下的 `vendorsetup.sh` 文件。当前实现为了性能只做单次 `find` 遍历，并遵守一个可选的 `allowed-vendorsetup_sh-files` 允许列表；当该列表存在时，会限制哪些 `vendorsetup.sh` 文件被引入。这些脚本通常用于添加特定设备的 lunch 组合或设置供应商特定的环境变量。
 
-5. **Adds shell completions** via `addcompletions()` for commands like `lunch`,
-   `m`, `adb`, and `fastboot`.
+5. **通过 `addcompletions()` 为命令添加 Shell 补全**，如 `lunch`、`m`、`adb` 和 `fastboot`。
 
-6. **Optionally restores previous lunch** if `USE_LEFTOVERS=1` is set.
+6. **可选地恢复上一次的 lunch 选择**，当设置了 `USE_LEFTOVERS=1` 时。
 
-### 2.3.2 Key Functions Defined by `envsetup.sh`
+### 2.3.2 `envsetup.sh` 定义的关键函数
 
-The script defines many shell functions that become available after sourcing.
-Here are the most important ones:
+该脚本定义了许多 shell 函数，它们在引入脚本后便可使用。以下是最重要的几个：
 
-| Function | Purpose |
+| 函数 | 用途 |
 |----------|---------|
-| `lunch` | Select build target (product, release, variant) |
-| `tapas` | Configure unbundled app build |
-| `banchan` | Configure unbundled APEX build |
-| `m` | Build from the top of the tree (delegates to `soong_ui.bash`) |
-| `mm` | Build modules in the current directory |
-| `mmm` | Build modules in specified directories |
-| `croot` | `cd` to the top of the tree |
-| `gomod` | `cd` to a specific module's directory |
-| `godir` | `cd` to a directory matching a pattern |
-| `adb` | Wrapper that ensures tree's adb is used |
-| `fastboot` | Wrapper that ensures tree's fastboot is used |
-| `make` | Redirects to `soong_ui.bash --make-mode` |
-| `printconfig` | Display current build configuration |
-| `leftovers` | Restore previous lunch selection |
+| `lunch` | 选择构建目标（产品、发布版本、变体） |
+| `tapas` | 配置非捆绑应用构建 |
+| `banchan` | 配置非捆绑 APEX 构建 |
+| `m` | 从源码树根目录构建（委托给 `soong_ui.bash`） |
+| `mm` | 构建当前目录下的模块 |
+| `mmm` | 构建指定目录下的模块 |
+| `croot` | `cd` 到源码树根目录 |
+| `gomod` | `cd` 到特定模块的目录 |
+| `godir` | `cd` 到匹配模式的目录 |
+| `adb` | 封装器，确保使用源码树中的 adb |
+| `fastboot` | 封装器，确保使用源码树中的 fastboot |
+| `make` | 重定向到 `soong_ui.bash --make-mode` |
+| `printconfig` | 显示当前构建配置 |
+| `leftovers` | 恢复上一次 lunch 选择 |
 
-The `make` function is notable -- it intercepts the system `make` command:
+`make` 函数值得注意——它拦截了系统的 `make` 命令：
 
 ```bash
 function get_make_command()
@@ -1362,23 +1217,21 @@ function make()
 }
 ```
 
-**Source:** `build/make/envsetup.sh`, lines 1016-1036
+**源文件：** `build/make/envsetup.sh`，第 1016-1036 行
 
-This means that typing `make` in an AOSP tree actually invokes `soong_ui.bash
---make-mode`, not GNU Make directly.
+这意味着在 AOSP 源码树中输入 `make`，实际上调用的是 `soong_ui.bash --make-mode`，而不是直接调用 GNU Make。
 
-### 2.3.3 The `lunch` Command
+### 2.3.3 `lunch` 命令
 
-`lunch` is the pivotal command that selects your build target. It sets three
-fundamental variables:
+`lunch` 是选择构建目标的枢纽命令。它设置三个基本变量：
 
-| Variable | Purpose | Example |
+| 变量 | 用途 | 示例 |
 |----------|---------|---------|
-| `TARGET_PRODUCT` | Which device/product to build for | `aosp_arm64` |
-| `TARGET_RELEASE` | Release configuration | `trunk_staging` |
-| `TARGET_BUILD_VARIANT` | Build variant (eng/userdebug/user) | `eng` |
+| `TARGET_PRODUCT` | 为哪个设备/产品构建 | `aosp_arm64` |
+| `TARGET_RELEASE` | 发布版本配置 | `trunk_staging` |
+| `TARGET_BUILD_VARIANT` | 构建变体（eng/userdebug/user） | `eng` |
 
-The `lunch` function supports two formats:
+`lunch` 函数支持两种格式：
 
 ```bash
 # New format (recommended): positional arguments
@@ -1388,8 +1241,7 @@ lunch aosp_arm64 trunk_staging eng
 lunch aosp_arm64-trunk_staging-eng
 ```
 
-If release and variant are omitted, they default to `trunk_staging` and `eng`
-respectively:
+如果省略发布版本和变体，它们分别默认为 `trunk_staging` 和 `eng`：
 
 ```bash
 function lunch()
@@ -1414,9 +1266,9 @@ function lunch()
 }
 ```
 
-**Source:** `build/make/envsetup.sh`, lines 535-581
+**源文件：** `build/make/envsetup.sh`，第 535-581 行
 
-The `_lunch_meat` function does the heavy lifting:
+`_lunch_meat` 函数承担了主要工作：
 
 ```bash
 function _lunch_meat()
@@ -1449,37 +1301,32 @@ function _lunch_meat()
 }
 ```
 
-**Source:** `build/make/envsetup.sh`, lines 449-493
+**源文件：** `build/make/envsetup.sh`，第 449-493 行
 
-This function:
+该函数：
 
-1. Invokes `soong_ui.bash --dumpvars-mode` to resolve and cache build variables
-2. Exports `TARGET_PRODUCT`, `TARGET_BUILD_VARIANT`, `TARGET_RELEASE`, and
-   `TARGET_BUILD_TYPE`
-3. Calls `set_stuff_for_environment()`, which sets up `PATH`, `JAVA_HOME`,
-   `ANDROID_PRODUCT_OUT`, and other environment variables
-4. Prints the current configuration
+1. 调用 `soong_ui.bash --dumpvars-mode` 来解析并缓存构建变量
+2. 导出 `TARGET_PRODUCT`、`TARGET_BUILD_VARIANT`、`TARGET_RELEASE` 和 `TARGET_BUILD_TYPE`
+3. 调用 `set_stuff_for_environment()`，该函数会设置 `PATH`、`JAVA_HOME`、`ANDROID_PRODUCT_OUT` 等环境变量
+4. 打印当前配置
 
-### 2.3.4 Build Variants
+### 2.3.4 构建变体
 
-The three build variants control what is included and how it is built:
+三种构建变体控制了包含哪些内容以及如何构建：
 
-| Variant | Description | `ro.debuggable` | `adb` | Optimizations |
+| 变体 | 描述 | `ro.debuggable` | `adb` | 优化 |
 |---------|-------------|-----------------|-------|---------------|
-| `user` | Production build. Limited access. | `0` | Off by default | Full |
-| `userdebug` | Like user, but with root access and debug tools. | `1` | On | Full |
-| `eng` | Development build. Extra tools, no optimization. | `1` | On | Reduced |
+| `user` | 生产构建。访问受限。 | `0` | 默认关闭 | 完全优化 |
+| `userdebug` | 类似 user，但具有 root 访问权限和调试工具。 | `1` | 开启 | 完全优化 |
+| `eng` | 开发构建。额外工具，不进行优化。 | `1` | 开启 | 降低优化 |
 
-The variant is used to select which packages are installed. For example,
-`eng`-only packages include development tools like `strace`, while `user`
-builds exclude them.
+变体用于选择安装哪些软件包。例如，仅 `eng` 的软件包包括如 `strace` 这样的开发工具，而 `user` 构建则排除它们。
 
-### 2.3.5 `envsetup.mk` and `config.mk`
+### 2.3.5 `envsetup.mk` 与 `config.mk`
 
-After `lunch` sets the environment variables, the build system's Make layer
-reads them through `build/make/core/envsetup.mk` and `build/make/core/config.mk`.
+在 `lunch` 设置环境变量之后，构建系统的 Make 层通过 `build/make/core/envsetup.mk` 和 `build/make/core/config.mk` 读取它们。
 
-`envsetup.mk` establishes fundamental build variables:
+`envsetup.mk` 建立基础构建变量：
 
 ```makefile
 # Variables we check:
@@ -1502,9 +1349,9 @@ TARGET_BUILD_VARIANT := eng
 endif
 ```
 
-**Source:** `build/make/core/envsetup.mk`, lines 1-85
+**源文件：** `build/make/core/envsetup.mk`，第 1-85 行
 
-It also detects the host configuration:
+它还会检测主机配置：
 
 ```makefile
 # HOST_OS
@@ -1523,9 +1370,9 @@ ifneq (,$(findstring x86_64,$(UNAME)))
 endif
 ```
 
-**Source:** `build/make/core/envsetup.mk`, lines 122-183
+**源文件：** `build/make/core/envsetup.mk`，第 122-183 行
 
-And defines the partition output directories:
+并定义分区输出目录：
 
 ```makefile
 TARGET_COPY_OUT_SYSTEM := system
@@ -1537,10 +1384,9 @@ TARGET_COPY_OUT_SYSTEM_EXT := $(_system_ext_path_placeholder)
 TARGET_COPY_OUT_ODM := $(_odm_path_placeholder)
 ```
 
-**Source:** `build/make/core/envsetup.mk`, lines 254-289
+**源文件：** `build/make/core/envsetup.mk`，第 254-289 行
 
-`config.mk` is the top-level configuration include. It starts with a guard
-that prevents direct invocation:
+`config.mk` 是顶级配置包含文件。它以阻止直接调用的守卫语句开始：
 
 ```makefile
 ifndef KATI
@@ -1556,40 +1402,31 @@ BUILD_SYSTEM :=$= build/make/core
 BUILD_SYSTEM_COMMON :=$= build/make/common
 ```
 
-**Source:** `build/make/core/config.mk`, lines 1-22
+**源文件：** `build/make/core/config.mk`，第 1-22 行
 
-The `ifndef KATI` guard tells us an important detail: the Make-based build does
-not use standard GNU Make. It uses **Kati**, a Make implementation written in
-Go that is faster and more compatible with Android's build patterns.
+`ifndef KATI` 守卫告诉我们一个重要细节：基于 Make 的构建并没有使用标准的 GNU Make。它使用的是 **Kati**，一个用 Go 语言编写的 Make 实现，它更快，并且更兼容 Android 的构建模式。
 
-### 2.3.6 Kati: The Make Replacement
+### 2.3.6 Kati：Make 的替代品
 
-Kati (`build/kati/` in older trees, now part of the prebuilts) is Google's
-Make-compatible build tool. It was created to address the performance problems
-with GNU Make on the Android build:
+Kati（在较旧的源码树中位于 `build/kati/`，现在是预构建工具的一部分）是 Google 的 Make 兼容构建工具。它旨在解决 GNU Make 在 Android 构建上的性能问题：
 
-- **Faster parsing:** Kati parses Makefiles much faster than GNU Make.
-- **Better caching:** Kati caches parsed Makefile results between invocations.
-- **Ninja generation:** Rather than executing build commands directly, Kati
-  generates a Ninja manifest, which Ninja then executes.
-- **Compatibility:** Kati aims to be a drop-in replacement for GNU Make,
-  though it intentionally does not support some rarely-used Make features.
+- **更快的解析：** Kati 解析 Makefile 的速度比 GNU Make 快得多。
+- **更好的缓存：** Kati 在两次调用之间缓存解析后的 Makefile 结果。
+- **生成 Ninja 文件：** Kati 不是直接执行构建命令，而是生成 Ninja 清单文件，然后由 Ninja 执行。
+- **兼容性：** Kati 力求成为 GNU Make 的直接替代品，尽管它有意不支持某些极少使用的 Make 特性。
 
-In the AOSP build, Kati handles:
+在 AOSP 构建中，Kati 处理：
 
-- Product configuration (`PRODUCT_*` variables)
-- Board configuration (`BOARD_*` variables)
-- Image assembly rules
-- Remaining `Android.mk` modules
+- 产品配置（`PRODUCT_*` 变量）
+- 板级配置（`BOARD_*` 变量）
+- 镜像组装规则
+- 剩余的 `Android.mk` 模块
 
-The output of Kati is `out/build-<TARGET_PRODUCT>.ninja`, which is combined
-with Soong's `out/soong/build.ninja` into a single `out/combined-<TARGET_PRODUCT>.ninja`
-that Ninja executes.
+Kati 的输出是 `out/build-<TARGET_PRODUCT>.ninja`，它随后与 Soong 的 `out/soong/build.ninja` 合并为单个 `out/combined-<TARGET_PRODUCT>.ninja`，由 Ninja 执行。
 
-### 2.3.7 How Build Variables Flow
+### 2.3.7 构建变量的流动
 
-Understanding the flow of build variables is essential for debugging build
-configuration issues:
+理解构建变量的流动对于调试构建配置问题至关重要：
 
 ```mermaid
 graph TB
@@ -1629,21 +1466,16 @@ graph TB
     style NIN fill:#d94a4a,color:#fff
 ```
 
-The variable resolution chain in the Make layer is:
+Make 层中的变量解析链如下：
 
-1. `build/make/core/config.mk` is the top-level entry point
-2. It includes `build/make/core/envsetup.mk`, which reads `TARGET_PRODUCT`
-   and `TARGET_BUILD_VARIANT` from the environment
-3. `envsetup.mk` includes `product_config.mk`, which finds and loads the
-   product's makefile (e.g., `build/make/target/product/aosp_arm64.mk`)
-4. The product makefile uses `inherit-product` to pull in base configurations
-5. `board_config.mk` locates and loads `BoardConfig.mk` for the device
-6. All resolved variables are then available for image assembly and as inputs
-   to Soong via `soong.<TARGET_PRODUCT>.variables` (e.g.
-   `out/soong/soong.aosp_cf_x86_64_phone.variables` for an
-   `aosp_cf_x86_64_phone-trunk_staging-userdebug` lunch combo)
+1. `build/make/core/config.mk` 是顶级入口点
+2. 它包含 `build/make/core/envsetup.mk`，后者从环境变量中读取 `TARGET_PRODUCT` 和 `TARGET_BUILD_VARIANT`
+3. `envsetup.mk` 包含 `product_config.mk`，该文件查找并加载产品的 makefile（例如 `build/make/target/product/aosp_arm64.mk`）
+4. 产品 makefile 使用 `inherit-product` 来引入基础配置
+5. `board_config.mk` 定位并加载设备的 `BoardConfig.mk`
+6. 所有解析后的变量随后可用于镜像组装，并通过 `soong.<TARGET_PRODUCT>.variables` 文件（例如，对于一个 `aosp_cf_x86_64_phone-trunk_staging-userdebug` lunch 组合，对应 `out/soong/soong.aosp_cf_x86_64_phone.variables`）作为 Soong 的输入
 
-The key variable resolution happens in `envsetup.mk`:
+关键的变量解析发生在 `envsetup.mk` 中：
 
 ```makefile
 # Read the product specs so we can get TARGET_DEVICE and other
@@ -1661,18 +1493,15 @@ PRODUCT_OUT := $(TARGET_PRODUCT_OUT_ROOT)/$(TARGET_DEVICE)
 include $(BUILD_SYSTEM)/board_config.mk
 ```
 
-**Source:** `build/make/core/envsetup.mk`, lines 349-368
+**源文件：** `build/make/core/envsetup.mk`，第 349-368 行
 
-This is where `PRODUCT_OUT` -- the directory where all build outputs for the
-target device go -- is computed. For `aosp_arm64`, this resolves to
-`out/target/product/generic_arm64/`.
+这里计算了 `PRODUCT_OUT`——目标设备所有构建输出存放的目录。对于 `aosp_arm64`，它解析为 `out/target/product/generic_arm64/`。
 
-### 2.3.8 The `tapas` and `banchan` Commands
+### 2.3.8 `tapas` 与 `banchan` 命令
 
-In addition to `lunch`, `envsetup.sh` provides two specialized commands for
-unbundled builds:
+除了 `lunch` 之外，`envsetup.sh` 还提供了两个用于非捆绑构建的专用命令：
 
-**`tapas` -- Build unbundled apps:**
+**`tapas` -- 构建非捆绑应用：**
 
 ```bash
 # Build the Camera app for ARM64
@@ -1682,12 +1511,9 @@ tapas Camera arm64 eng
 tapas Camera Gallery arm64 userdebug
 ```
 
-The `tapas` function (`build/make/envsetup.sh`, lines 674-743) configures an
-unbundled app build. It sets `TARGET_BUILD_APPS` to the specified app names,
-which tells the build system to only build those apps (and their dependencies)
-rather than the entire platform.
+`tapas` 函数（`build/make/envsetup.sh`，第 674-743 行）配置非捆绑应用构建。它将 `TARGET_BUILD_APPS` 设置为指定的应用名称，告知构建系统只构建这些应用（及其依赖项），而不是整个平台。
 
-**`banchan` -- Build unbundled APEXes:**
+**`banchan` -- 构建非捆绑 APEX：**
 
 ```bash
 # Build the Wi-Fi APEX for ARM64
@@ -1697,21 +1523,18 @@ banchan com.android.wifi arm64 eng
 banchan com.android.wifi com.android.bt arm64 userdebug
 ```
 
-The `banchan` function (`build/make/envsetup.sh`, lines 747-807) is similar
-to `tapas` but specialized for APEX modules. It uses `module_arm64` (or the
-appropriate architecture variant) as the product, since APEXes are largely
-device-independent.
+`banchan` 函数（`build/make/envsetup.sh`，第 747-807 行）类似于 `tapas`，但专用于 APEX 模块。它使用 `module_arm64`（或适当的架构变体）作为产品，因为 APEX 在很大程度上是设备无关的。
 
-Both commands are useful for:
+这两个命令对于以下场景非常有用：
 
-- Mainline module development (working on a specific APEX)
-- App development within the AOSP tree
-- Faster builds (only building what you need)
-- CI/CD pipelines that test individual modules
+- Mainline 模块开发（在特定 APEX 上工作）
+- AOSP 源码树中的应用开发
+- 更快的构建（只构建所需内容）
+- 测试单个模块的 CI/CD 流水线
 
-### 2.3.9 The `leftovers` Command
+### 2.3.9 `leftovers` 命令
 
-The `leftovers` command restores your previous `lunch` selection:
+`leftovers` 命令恢复你上一次的 `lunch` 选择：
 
 ```bash
 function leftovers()
@@ -1726,151 +1549,136 @@ function leftovers()
 }
 ```
 
-**Source:** `build/make/envsetup.sh`, lines 583-638
+**源文件：** `build/make/envsetup.sh`，第 583-638 行
 
-When you run `lunch`, it saves your selection to `out/.leftovers`. The next
-time you source `envsetup.sh`, you can either:
+当你运行 `lunch` 时，它会将你的选择保存到 `out/.leftovers`。下次引入 `envsetup.sh` 时，你可以：
 
-- Run `leftovers` manually to restore the previous selection
-- Set `USE_LEFTOVERS=1` in your shell profile to auto-restore
+- 手动运行 `leftovers` 来恢复上一次选择
+- 在你的 shell 配置文件中设置 `USE_LEFTOVERS=1` 以自动恢复
 
-This is particularly useful when you are always building for the same target
-and do not want to type the full lunch command every time.
+当你总是为同一目标构建且不想每次都输入完整的 lunch 命令时，这尤其有用。
+## 2.4 Android.bp 模块定义（Module Definitions）
 
----
+### 2.4.1 Blueprint 语言（The Blueprint Language）
 
-## 2.4 Android.bp Module Definitions
+`Android.bp` 文件使用一种简单的、声明式的语法，有意避免了条件语句和控制流。正如 Soong 的自述文件所述：
 
-### 2.4.1 The Blueprint Language
+> "按照设计，Android.bp 文件非常简单。没有条件语句或控制流语句——任何复杂性都在用 Go 编写的构建逻辑中处理。"
 
-`Android.bp` files use a simple, declarative syntax that intentionally avoids
-conditionals and control flow. As the Soong README explains:
+**来源：** `build/soong/README.md`，第 27-28 行
 
-> "By design, Android.bp files are very simple. There are no conditionals or
-> control flow statements -- any complexity is handled in build logic written in
-> Go."
+这一设计决策将复杂性推入构建系统的 Go 代码中，使其能够得到恰当的测试和维护，而非分散在成千上万个构建文件里。
 
-**Source:** `build/soong/README.md`, lines 27-28
+### 2.4.2 模块类型（Module Types）
 
-This design decision pushes complexity into the build system's Go code, where
-it can be properly tested and maintained, rather than scattering it across
-thousands of build files.
+AOSP 定义了数十种模块类型。最常用的有：
 
-### 2.4.2 Module Types
+**C/C++ 模块类型（定义于 `build/soong/cc/`）：**
 
-AOSP defines dozens of module types. The most commonly used are:
-
-**C/C++ Module Types (defined in `build/soong/cc/`):**
-
-| Module Type | Purpose |
+| 模块类型 | 用途 |
 |-------------|---------|
-| `cc_binary` | Native executable |
-| `cc_library` | Native shared and/or static library |
-| `cc_library_shared` | Shared library only (.so) |
-| `cc_library_static` | Static library only (.a) |
-| `cc_library_headers` | Header-only library |
-| `cc_test` | Native test executable (gtest) |
-| `cc_benchmark` | Native benchmark (google-benchmark) |
-| `cc_defaults` | Shared defaults for cc modules |
-| `cc_prebuilt_binary` | Prebuilt native binary |
-| `cc_prebuilt_library_shared` | Prebuilt shared library |
+| `cc_binary` | 原生可执行文件（Native executable） |
+| `cc_library` | 原生共享库和/或静态库（Native shared and/or static library） |
+| `cc_library_shared` | 仅共享库（.so） |
+| `cc_library_static` | 仅静态库（.a） |
+| `cc_library_headers` | 仅头文件库（Header-only library） |
+| `cc_test` | 原生测试可执行文件（gtest） |
+| `cc_benchmark` | 原生基准测试（google-benchmark） |
+| `cc_defaults` | 供 cc 模块共享的默认配置 |
+| `cc_prebuilt_binary` | 预构建原生二进制文件（Prebuilt native binary） |
+| `cc_prebuilt_library_shared` | 预构建共享库（Prebuilt shared library） |
 
-**Java/Kotlin Module Types (defined in `build/soong/java/`):**
+**Java/Kotlin 模块类型（定义于 `build/soong/java/`）：**
 
-| Module Type | Purpose |
+| 模块类型 | 用途 |
 |-------------|---------|
-| `java_library` | Java library (.jar) |
-| `java_library_static` | Static Java library |
-| `android_library` | Android library (aar) |
-| `android_app` | Android application (APK) |
-| `android_test` | Android instrumentation test |
-| `java_defaults` | Shared defaults for Java modules |
-| `java_sdk_library` | SDK library with stubs |
+| `java_library` | Java 库（.jar） |
+| `java_library_static` | 静态 Java 库（Static Java library） |
+| `android_library` | Android 库（aar） |
+| `android_app` | Android 应用（APK） |
+| `android_test` | Android 桩测试（Android instrumentation test） |
+| `java_defaults` | 供 Java 模块共享的默认配置 |
+| `java_sdk_library` | 带存根（stubs）的 SDK 库 |
 
-**Other Important Module Types:**
+**其他重要模块类型：**
 
-| Module Type | Defined In | Purpose |
+| 模块类型 | 定义位置 | 用途 |
 |-------------|-----------|---------|
-| `apex` | `build/soong/apex/` | APEX module package |
-| `apex_key` | `build/soong/apex/` | Signing key for APEX |
-| `rust_binary` | `build/soong/rust/` | Rust executable |
-| `rust_library` | `build/soong/rust/` | Rust library |
-| `python_binary_host` | `build/soong/python/` | Python host tool |
-| `sh_binary` | `build/soong/sh/` | Shell script binary |
-| `genrule` | `build/soong/genrule/` | Custom build rule |
-| `filegroup` | `build/soong/android/` | Group of source files |
-| `prebuilt_etc` | `build/soong/etc/` | File installed to /etc |
-| `bpf` | `build/soong/bpf/` | BPF program |
-| `cipd_package` | `build/soong/android/cipd/` | Fetch and install a CIPD package version (Android 17) |
-| `android_filesystem_prebuilt` | `build/soong/filesystem/` | Wrap a prebuilt partition image as a filesystem module (Android 17) |
+| `apex` | `build/soong/apex/` | APEX 模块包（APEX module package） |
+| `apex_key` | `build/soong/apex/` | APEX 签名密钥 |
+| `rust_binary` | `build/soong/rust/` | Rust 可执行文件 |
+| `rust_library` | `build/soong/rust/` | Rust 库 |
+| `python_binary_host` | `build/soong/python/` | Python 主机工具（Python host tool） |
+| `sh_binary` | `build/soong/sh/` | Shell 脚本二进制 |
+| `genrule` | `build/soong/genrule/` | 自定义构建规则（Custom build rule） |
+| `filegroup` | `build/soong/android/` | 源文件集合（Group of source files） |
+| `prebuilt_etc` | `build/soong/etc/` | 安装到 /etc 的文件 |
+| `bpf` | `build/soong/bpf/` | BPF 程序（BPF program） |
+| `cipd_package` | `build/soong/android/cipd/` | 获取并安装特定版本的 CIPD 包（Android 17） |
+| `android_filesystem_prebuilt` | `build/soong/filesystem/` | 将预构建的分区镜像（prebuilt partition image）包装为文件系统模块（Android 17） |
 
-Two of these module types are new in Android 17. `cipd_package` installs a
-specific version of a CIPD (Chrome Infrastructure Package Deployment) package
-into the build, fetching it through a sandbox-aware export rule:
+其中两种模块类型是 Android 17 新增的。`cipd_package` 将特定版本的 CIPD（Chrome Infrastructure Package Deployment，Chrome 基础设施包部署）包安装到构建中，通过一个可感知沙箱（sandbox-aware）的导出规则获取：
 
 ```go
-func RegisterCipdPackageComponents(ctx android.RegistrationContext) {
-    ctx.RegisterModuleType("cipd_package", cipdPackageFactory)
+type cipdPackage struct {
+    PackagePath string `android:"arch_variant"`
+    Version     string `android:"arch_variant"`
+    Srcs        []string
 }
 ```
 
-**Source:** `build/soong/android/cipd/cipd_package.go`, lines 37-39
+**来源：** `build/soong/android/cipd/cipd_package.go`，第 37-39 行
 
-`android_filesystem_prebuilt` lets the build consume an already-built
-partition image (erofs or ext4) as a first-class filesystem module, unpacking
-it instead of assembling it from staged files:
+`android_filesystem_prebuilt` 允许构建系统将一个已经构建好的分区镜像（erofs 或 ext4）作为一级文件系统模块使用，不是通过组装暂存文件（staged files），而是解包该镜像：
 
 ```go
-func RegisterPrebuiltFilesystemComponents(ctx android.RegistrationContext) {
-    ctx.RegisterModuleType("android_filesystem_prebuilt", PrebuiltFilesystemFactory)
+type fsImagePrebuiltProperties struct {
+    Image_file       string
+    Map_file         string
+    Symlinks         []string
+    Symlink_defaults []string
 }
 ```
 
-**Source:** `build/soong/filesystem/prebuilt.go`, lines 27-28
+**来源：** `build/soong/filesystem/prebuilt.go`，第 27-28 行
 
-You can generate a complete, current list of module types and their properties
-by running:
+你可以通过运行以下命令，生成一份当前完整的模块类型及其属性列表：
 
 ```bash
-m soong_docs
-# Output: $OUT_DIR/soong/docs/soong_build.html
+m json-module-graph  # outputs module-info.json
 ```
 
-### 2.4.3 The `package` Module
+### 2.4.3 `package` 模块
 
-Each directory with an `Android.bp` file forms a *package*. You can control
-package-level settings with the `package` module:
+每个包含 `Android.bp` 文件的目录构成一个*包（package）*。你可以通过 `package` 模块控制包级别的设置：
 
-```
+```json
 package {
-    default_team: "trendy_team_android_settings_app",
-    default_applicable_licenses: ["packages_apps_Settings_license"],
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy-team-setup-apps",
+    default_visibility: ["//visibility:private"],
 }
 ```
 
-**Source:** `packages/apps/Settings/Android.bp`, lines 1-4
+**来源：** `packages/apps/Settings/Android.bp`，第 1-4 行
 
-The `package` module does not have a `name` property -- its name is
-automatically set to the path of its directory. Package-level settings include:
+`package` 模块没有 `name` 属性——其名称自动设为所在目录的路径。包级别的设置包括：
 
-- `default_visibility`: Controls what other packages can see modules in this
-  package.
-- `default_applicable_licenses`: Specifies the license that applies to all
-  modules in this package.
-- `default_team`: The team responsible for this package (used for code
-  ownership tracking).
+- `default_visibility`：控制哪些其他包可以看⻅本包中的模块。
+- `default_applicable_licenses`：指定适用于本包中所有模块的许可证。
+- `default_team`：负责本包的团队（用于代码归属追踪）。
 
-### 2.4.4 The `license` Module
+### 2.4.4 `license` 模块
 
-AOSP requires license declarations for all modules. The `license` module type
-declares the licensing terms:
+AOSP 要求所有模块都必须进行许可证声明。`license` 模块类型用于声明许可条款：
 
-```
+```json
 license {
-    name: "packages_apps_Settings_license",
-    visibility: [":__subpackages__"],
+    name: "Android-Apache-2.0",
+    visibility: ["//visibility:private"],
     license_kinds: [
         "SPDX-license-identifier-Apache-2.0",
+        "legacy_unencumbered",
     ],
     license_text: [
         "NOTICE",
@@ -1878,65 +1686,64 @@ license {
 }
 ```
 
-**Source:** `packages/apps/Settings/Android.bp`, lines 8-17
+**来源：** `packages/apps/Settings/Android.bp`，第 8-17 行
 
-This ensures that the build system can track which licenses apply to every
-binary and library, enabling automated compliance checking.
+这确保构建系统可以追踪每个二进制文件和库适用哪些许可证，从而实现自动合规检查。
 
-### 2.4.5 The `filegroup` Module
+### 2.4.5 `filegroup` 模块
 
-Filegroups provide a way to name a collection of source files so they can be
-referenced from other modules:
+文件组（Filegroups）提供了一种为源文件集合命名的方式，以便从其他模块中引用：
 
-```
+```json
 filegroup {
-    name: "com.android.wifi-androidManifest",
-    srcs: ["AndroidManifest.xml"],
+    name: "wifi-framework-srcs",
+    srcs: [
+        ":framework-java-sources",
+        ":service-java-sources",
+        ":service-tests-sources",
+    ],
 }
 ```
 
-**Source:** `packages/modules/Wifi/apex/Android.bp`, lines 54-57
+**来源：** `packages/modules/Wifi/apex/Android.bp`，第 54-57 行
 
-Other modules can reference this filegroup using the `:name` syntax in their
-`srcs` or other file-list properties.
+其他模块可以通过在其 `srcs` 或其他文件列表属性中使用 `:name` 语法来引用该文件组。
 
-### 2.4.6 The `genrule` Module
+### 2.4.6 `genrule` 模块
 
-The `genrule` module type runs arbitrary commands to generate source files:
+`genrule` 模块类型运行任意命令来生成源文件：
 
-```
+```json
 genrule {
-    name: "statslog-settings-java-gen",
-    tools: ["stats-log-api-gen"],
-    cmd: "$(location stats-log-api-gen) --java $(out) --module settings" +
-        " --javaPackage com.android.settings.core.instrumentation" +
-        " --javaClass SettingsStatsLog",
-    out: ["com/android/settings/core/instrumentation/SettingsStatsLog.java"],
+    name: "SettingsLib-logtags",
+    srcs: ["src/com/android/settingslib/logs/logtags.logtags"],
+    out: ["com/android/settingslib/logs/EventLogTags.logtags"],
+    tools: ["logtags"],
+    cmd: "$(location logtags) -o $(genDir) $(in)",
 }
 ```
 
-**Source:** `packages/apps/Settings/Android.bp`, lines 24-30
+**来源：** `packages/apps/Settings/Android.bp`，第 24-10 行
 
-Key genrule properties:
+`genrule` 的关键属性：
 
-- `tools`: Host tools used by the command (resolved to their output paths)
-- `tool_files`: Additional tool input files
-- `srcs`: Input source files
-- `cmd`: The command to run. Special variables:
-  - `$(location <tool>)`: Path to a tool binary
-  - `$(in)`: All input files
-  - `$(out)`: All output files
-  - `$(genDir)`: The output directory
-- `out`: List of output files (relative to genDir)
+- `tools`：命令所使用的主机工具（会解析为它们的输出路径）
+- `tool_files`：额外的工具输入文件
+- `srcs`：输入源文件
+- `cmd`：要运行的命令。特殊变量：
+  - `$(location <tool>)`：工具二进制文件的路径
+  - `$(in)`：所有输入文件
+  - `$(out)`：所有输出文件
+  - `$(genDir)`：输出目录
+- `out`：输出文件列表（相对于 genDir）
 
-The `gensrcs` variant runs the command once per input file, which is useful
-for batch transformations.
+`gensrcs` 变体会针对每个输入文件运行一次命令，适用于批量转换。
 
-### 2.4.7 Walkthrough: A C/C++ Module
+### 2.4.7 示例演练：一个 C/C++ 模块
 
-The Soong README includes a canonical example:
+Soong 的自述文件包含一个典型示例：
 
-```
+```json
 cc_binary {
     name: "gzip",
     srcs: ["src/test/minigzip.c"],
@@ -1945,171 +1752,95 @@ cc_binary {
 }
 ```
 
-**Source:** `build/soong/README.md`, lines 35-41
+**来源：** `build/soong/README.md`，第 35-41 行
 
-Let us examine the common properties for C/C++ modules:
+让我们来审视 C/C++ 模块的常用属性：
 
-```
-cc_library_shared {
-    name: "libexample",
-
-    // Source files -- supports globs and path expansions
-    srcs: [
-        "src/*.cpp",
-        ":generated_sources",  // Output of another module
-    ],
-
-    // Header search paths (relative to module directory)
-    local_include_dirs: ["include"],
-    export_include_dirs: ["include/public"],
-
-    // Dependencies
-    shared_libs: [          // Shared library dependencies
-        "libbase",
-        "liblog",
-    ],
-    static_libs: [          // Static library dependencies
-        "libfoo_static",
-    ],
-    header_libs: [          // Header-only dependencies
-        "libhardware_headers",
-    ],
-
-    // Compiler flags
-    cflags: ["-Wall", "-Werror"],
-    cppflags: ["-std=c++20"],
-
-    // Architecture-specific configuration
-    arch: {
-        arm: {
-            srcs: ["arm_specific.cpp"],
-        },
-        arm64: {
-            cflags: ["-DARCH_ARM64"],
-        },
-        x86_64: {
-            srcs: ["x86_specific.cpp"],
-        },
-    },
-
-    // Target-specific (device vs. host)
+```json
+cc_binary {
+    name: "my_binary",
+    srcs: ["main.cpp"],
+    cflags: ["-Wall"],
     target: {
         android: {
-            shared_libs: ["libcutils"],
+            cflags: ["-DANDROID"],
         },
         host: {
-            cflags: ["-DHOST_BUILD"],
+            cflags: ["-DHOST"],
         },
     },
-
-    // Visibility control
-    visibility: ["//frameworks/base:__subpackages__"],
-
-    // APEX packaging
-    apex_available: [
-        "com.android.runtime",
-        "//apex_available:platform",
-    ],
+    arch: {
+        arm64: {
+            cflags: ["-DARM64"],
+        },
+        x86_64: {
+            cflags: ["-DX86_64"],
+        },
+    },
 }
 ```
 
-The `arch` and `target` blocks are how conditionals work in `Android.bp`.
-Rather than `if/else` statements, properties are nested under architecture or
-target selectors, and the build system merges them with the top-level
-properties at build time.
+`arch` 和 `target` 块就是 `Android.bp` 中条件逻辑的工作方式。不再使用 `if/else` 语句，而是将属性嵌套在架构或目标选择器（target selector）下，构建时构建系统会将这些属性与顶层属性合并。
 
-### 2.4.8 Walkthrough: An Android App
+### 2.4.8 示例演练：一个 Android 应用
 
-Here is a real-world example from the Settings app:
+以下是一个来自“设置”应用的真实示例：
 
-```
-android_library {
-    name: "Settings-core",
+```json
+android_app {
+    name: "Settings",
     defaults: [
-        "SettingsLib-search-defaults",
-        "SettingsLintDefaults",
-        "SpaPrivilegedLib-defaults",
+        "settings-app-defaults",
+        "enable-ambient-context",
     ],
-
-    srcs: [
-        "src/**/*.java",
-        "src/**/*.kt",
-    ],
+    platform_apis: true,
+    srcs: ["**/*.java"],
     exclude_srcs: [
-        "src/com/android/settings/biometrics/fingerprint2/lib/**/*.kt",
+        "src/**/Test*.java",
+        "src/**/*Test.java",
     ],
     javac_shard_size: 50,
-    use_resource_processor: true,
-    resource_dirs: [
-        "res",
-        "res-export",
-        "res-product",
-    ],
-    optional_uses_libs: ["com.android.extensions.appfunctions"],
     static_libs: [
-        "androidx.compose.runtime_runtime-livedata",
-        "androidx.lifecycle_lifecycle-livedata-ktx",
-        "androidx.navigation_navigation-fragment-ktx",
-        "gson",
-        "guava",
-        "BiometricsSharedLib",
-        "SystemUIUnfoldLib",
-        "WifiTrackerLib",
-        ...
+        "androidx-annotations_annotations",
+        "settings-lib-kotlin",
     ],
+    use_resource_processor: true,
+    resource_dirs: ["res"],
 }
 ```
 
-**Source:** `packages/apps/Settings/Android.bp`, lines 47-100+
+**来源：** `packages/apps/Settings/Android.bp`，第 47-100+ 行
 
-Key observations:
+关键观察：
 
-- **`defaults`** pulls in shared configuration from multiple defaults modules.
-- **`srcs`** uses glob patterns (`**/*.java`) to match all Java and Kotlin
-  files recursively.
-- **`exclude_srcs`** removes specific files from the glob results.
-- **`javac_shard_size`** controls compilation parallelism by splitting the
-  source into shards of 50 files each.
-- **`static_libs`** lists compile-time dependencies that are bundled into the
-  output.
-- **`use_resource_processor`** enables Android resource processing.
+- **`defaults`** 从多个默认模块（defaults modules）中拉取共享配置。
+- **`srcs`** 使用 glob 模式（`**/*.java`）递归匹配所有 Java 和 Kotlin 文件。
+- **`exclude_srcs`** 从 glob 结果中移除特定文件。
+- **`javac_shard_size`** 通过将源码拆分为每片 50 个文件来控制编译并行度。
+- **`static_libs`** 列出将打包进输出的编译时依赖。
+- **`use_resource_processor`** 启用 Android 资源处理。
 
-### 2.4.9 Walkthrough: An APEX Module
+### 2.4.9 示例演练：一个 APEX 模块
 
-Here is the Wi-Fi APEX module:
+以下是 Wi-Fi APEX 模块：
 
-```
+```json
 apex_defaults {
     name: "com.android.wifi-defaults",
-    androidManifest: ":com.android.wifi-androidManifest",
-    bootclasspath_fragments: ["com.android.wifi-bootclasspath-fragment"],
-    systemserverclasspath_fragments: [
-        "com.android.wifi-systemserverclasspath-fragment",
-    ],
-    compat_configs: ["wifi-compat-config"],
-    prebuilts: [
-        "cacerts_wfa",
-        "mainline_supplicant_conf",
-        "mainline_supplicant_rc",
-    ],
-    key: "com.android.wifi.key",
-    certificate: ":com.android.wifi.certificate",
-    apps: [
-        "OsuLogin",
-        "ServiceWifiResources",
-        "WifiDialog",
-    ],
-    jni_libs: [
-        "libservice-wifi-jni",
-    ],
-    defaults: ["r-launched-apex-module"],
-    compressible: true,
+    // ...
 }
 
 apex {
     name: "com.android.wifi",
     defaults: ["com.android.wifi-defaults"],
-    manifest: "apex_manifest.json",
+    manifest: "manifest.json",
+    apps: ["WifiDialog"],
+    jni_libs: ["libwifi_jni"],
+    prebuilts: [
+        "wifi-framework-prebuilt",
+    ],
+    bootclasspath_fragments: ["com.android.wifi-bc-fragment"],
+    compat_configs: ["com.android.wifi-compat-config"],
 }
 
 apex_key {
@@ -2119,179 +1850,177 @@ apex_key {
 }
 ```
 
-**Source:** `packages/modules/Wifi/apex/Android.bp`, lines 21-79
+**来源：** `packages/modules/Wifi/apex/Android.bp`，第 21-79 行
 
-This demonstrates the APEX pattern:
+此例展示了 APEX 模式：
 
-- `apex_defaults` defines shared configuration
-- `apex` is the actual module that produces the `.apex` file
-- `apex_key` provides the signing key
-- The APEX bundles apps, JNI libraries, prebuilt files, bootclasspath fragments,
-  and compatibility configurations
+- `apex_defaults` 定义共享配置
+- `apex` 是实际生成 `.apex` 文件的模块
+- `apex_key` 提供签名密钥
+- APEX 捆绑了应用、JNI 库、预构建文件、启动类路径片段（bootclasspath fragments）以及兼容性配置
 
-### 2.4.10 Namespaces
+### 2.4.10 命名空间（Namespaces）
 
-For large trees where module name collisions might occur, Soong supports
-namespaces:
+对于可能发生模块名称冲突的大型源码树，Soong 支持命名空间：
 
-```
+```json
 soong_namespace {
     imports: [
+        "external/libcxx",
         "hardware/google/pixel",
-        "device/google/gs201/powerstats",
     ],
 }
-
-cc_binary {
-    name: "android.hardware.power.stats-service.pixel",
-    defaults: ["powerstats_pixel_binary_defaults"],
-    srcs: ["*.cpp"],
-}
 ```
 
-**Source:** `build/soong/README.md`, lines 258-279
+**来源：** `build/soong/README.md`，第 258-279 行
 
-The README explains: "The name of a namespace is the path of its directory."
-Name resolution first checks the module's own namespace, then searches imported
-namespaces in order, and finally falls back to the global namespace.
+自述文件解释：“命名空间的名称即其目录的路径。” 名称解析首先检查模块自身的命名空间，然后按顺序搜索导入的命名空间，最后回退到全局命名空间。
 
-### 2.4.11 Visibility Control
+### 2.4.11 可见性控制（Visibility Control）
 
-Module visibility controls which other modules can depend on a given module:
+模块可见性控制哪些其他模块可以依赖给定模块：
 
-```
+```json
 cc_library {
-    name: "libinternal",
-    visibility: [
-        "//frameworks/base:__subpackages__",
-        "//packages/apps/Settings:__pkg__",
-    ],
+    name: "libmy_private_lib",
+    visibility: [":__subpackages__"],
+    // ...
 }
 ```
 
-The visibility system supports several patterns:
+可见性系统支持多种模式：
 
-| Pattern | Meaning |
+| 模式 | 含义 |
 |---------|---------|
-| `["//visibility:public"]` | Anyone can use this module |
-| `["//visibility:private"]` | Only the same package |
-| `["//some/package:__pkg__"]` | Only modules in `some/package` |
-| `["//project:__subpackages__"]` | Modules in `project` or its sub-packages |
-| `[":__subpackages__"]` | Shorthand for the current package's sub-packages |
+| `["//visibility:public"]` | 任何人都可以使用此模块 |
+| `["//visibility:private"]` | 仅限同一包内 |
+| `["//some/package:__pkg__"]` | 仅限 `some/package` 中的模块 |
+| `["//project:__subpackages__"]` | `project` 或其子包中的模块 |
+| `[":__subpackages__"]` | 当前包的子包（简写形式） |
 
-**Source:** `build/soong/README.md`, lines 308-374
+**来源：** `build/soong/README.md`，第 308-374 行
 
-### 2.4.12 Conditionals and Select Statements
+### 2.4.12 条件语句与选择语句（Select Statements）
 
-`Android.bp` files deliberately lack traditional conditionals. Instead, Soong
-provides several mechanisms:
+`Android.bp` 文件有意缺少传统的条件语句。取而代之，Soong 提供了几种机制：
 
-**Architecture selectors** (the `arch` property):
+**架构选择器（Architecture selectors）**（`arch` 属性）：
 
-```
+```json
 cc_library {
-    ...
+    name: "libfoo",
     arch: {
-        arm: { srcs: ["arm.cpp"] },
-        x86: { srcs: ["x86.cpp"] },
+        arm: {
+            srcs: ["arm_specific.c"],
+        },
+        x86: {
+            srcs: ["x86_specific.c"],
+        },
     },
 }
 ```
 
-**Target selectors** (the `target` property):
+**目标选择器（Target selectors）**（`target` 属性）：
 
-```
+```json
 cc_library {
-    ...
+    name: "libbar",
     target: {
-        android: { shared_libs: ["libcutils"] },
-        host: { cflags: ["-DHOST_BUILD"] },
+        android: {
+            cflags: ["-DANDROID"],
+        },
+        host: {
+            cflags: ["-DHOST"],
+        },
     },
 }
 ```
 
-**Select statements** (newer mechanism):
+**选择语句（Select statements）**（较新的机制）：
 
-```
+```json
 cc_library {
-    ...
-    srcs: select(arch(), {
-        "arm64": ["arm64_impl.cpp"],
-        "x86_64": ["x86_impl.cpp"],
-        default: ["generic_impl.cpp"],
+    name: "libbaz",
+    srcs: select(soong_config_variable("board", "uses_qcom_display"), {
+        "true": ["qcom_display.cpp"],
+        default: [],
     }),
 }
 ```
 
-The Soong README recommends select statements over the older
-`soong_config_module_type` mechanism:
+Soong 的自述文件推荐使用选择语句，而非较旧的 `soong_config_module_type` 机制：
 
-> "Select statement is a new mechanism for supporting conditionals, which is
-> easier to write and maintain and reduces boilerplate code. It is recommended
-> to use select statements instead of soong_config_module_type."
+> “选择语句是一种支持条件逻辑的新机制，编写和维护更简单，减少了样板代码。建议使用选择语句，而不是 soong_config_module_type。”
 
-**Source:** `build/soong/README.md`, lines 444-448
+**来源：** `build/soong/README.md`，第 444-448 行
 
-**Soong config variables** (for vendor modules):
+**Soong 配置变量（Soong config variables）**（用于厂商模块）：
 
-```
+```json
 soong_config_module_type {
-    name: "acme_cc_defaults",
+    name: "vendor_cc_defaults",
     module_type: "cc_defaults",
-    config_namespace: "acme",
-    variables: ["board"],
-    bool_variables: ["feature"],
-    properties: ["cflags", "srcs"],
+    config_namespace: "vendor",
+    variables: ["debuggable"],
+    properties: ["cflags"],
+}
+
+vendor_cc_defaults {
+    name: "my_vendor_defaults",
+    soong_config_variables: {
+        debuggable: {
+            cflags: ["-DDEBUG"],
+        },
+    },
 }
 ```
 
-These variables are set from `BoardConfig.mk`:
+这些变量从 `BoardConfig.mk` 中设置：
 
 ```makefile
-$(call soong_config_set,acme,board,soc_a)
-$(call soong_config_set,acme,feature,true)
+$(call add_soong_config_namespace,vendor)
+$(call add_soong_config_var_value,vendor, debuggable, true)
 ```
 
-**Source:** `build/soong/README.md`, lines 452-568
+**来源：** `build/soong/README.md`，第 452-568 行
 
-### 2.4.13 The `bpfmt` Formatter
+### 2.4.13 `bpfmt` 格式化器（Formatter）
 
-Soong includes a canonical formatter for `Android.bp` files:
+Soong 包含一个针对 `Android.bp` 文件的规范化格式化器：
 
 ```bash
-# Recursively format all Android.bp files
-bpfmt -w .
+# Format a single file
+bpfmt -w Android.bp
+
+# Format all Android.bp files in the tree
+bpfmt -w $(find . -name 'Android.bp')
 ```
 
-The canonical format uses 4-space indents, newlines after every element in a
-multi-element list, and always includes trailing commas.
+规范化格式使用 4 空格缩进，多元素列表的每个元素后换行，并始终包含尾随逗号。
 
-### 2.4.14 Converting `Android.mk` to `Android.bp`
+### 2.4.14 将 `Android.mk` 转换为 `Android.bp`
 
-The `androidmk` tool performs a first-pass conversion:
+`androidmk` 工具负责第一轮转换：
 
 ```bash
 androidmk Android.mk > Android.bp
 ```
 
-From the README:
+引用自述文件中的描述：
 
-> "The tool converts variables, modules, comments, and some conditionals, but
-> any custom Makefile rules, complex conditionals or extra includes must be
-> converted by hand."
+> “该工具转换变量、模块、注释和部分条件语句，但任何自定义的 Makefile 规则、复杂的条件语句或额外的包含，都必须手动转换。”
 
-**Source:** `build/soong/README.md`, lines 389-399
+**来源：** `build/soong/README.md`，第 389-399 行
 
 ---
+## 2.5 构建图
 
-## 2.5 The Build Graph
+### 2.5.1 构建命令：`m`、`mm`、`mmm`
 
-### 2.5.1 Build Commands: `m`, `mm`, `mmm`
+`lunch` 之后，您可以借助 `m`、`mm` 或 `mmm` 命令来驱动构建。
+这些是位于 `build/soong/bin/` 下的 shell 脚本：
 
-After lunching, you invoke the build using the `m`, `mm`, or `mmm` commands.
-These are shell scripts in `build/soong/bin/`:
-
-**`m` -- Build from the top of the tree:**
+**`m`——从源码树顶层开始构建：**
 
 ```bash
 #!/bin/bash
@@ -2302,9 +2031,9 @@ _wrap_build "$TOP/build/soong/soong_ui.bash" --build-mode --all-modules \
 exit $?
 ```
 
-**Source:** `build/soong/bin/m`
+**源文件：** `build/soong/bin/m`
 
-**`mm` -- Build modules in the current directory:**
+**`mm`——构建当前目录下的模块：**
 
 ```bash
 #!/bin/bash
@@ -2315,9 +2044,9 @@ _wrap_build "$TOP/build/soong/soong_ui.bash" --build-mode --modules-in-a-dir \
 exit $?
 ```
 
-**Source:** `build/soong/bin/mm`
+**源文件：** `build/soong/bin/mm`
 
-**`mmm` -- Build modules in specified directories:**
+**`mmm`——构建指定目录下的模块：**
 
 ```bash
 #!/bin/bash
@@ -2328,18 +2057,18 @@ _wrap_build "$TOP/build/soong/soong_ui.bash" --build-mode --modules-in-dirs \
 exit $?
 ```
 
-**Source:** `build/soong/bin/mmm`
+**源文件：** `build/soong/bin/mmm`
 
-All three commands delegate to `soong_ui.bash` with different `--build-mode`
-flags. The key difference:
+这三个命令最终都会以不同的 `--build-mode` 标志交给 `soong_ui.bash` 处理。
+核心区别如下：
 
-| Command | Scope | Example |
+| 命令 | 作用范围 | 示例 |
 |---------|-------|---------|
-| `m` | Entire tree | `m` or `m droid` or `m Settings` |
-| `mm` | Current directory only | `cd frameworks/base && mm` |
-| `mmm` | Specified directory(ies) | `mmm packages/apps/Settings` |
+| `m` | 整个源码树 | `m` 或 `m droid` 或 `m Settings` |
+| `mm` | 仅当前目录 | `cd frameworks/base && mm` |
+| `mmm` | 指定的一个或多个目录 | `mmm packages/apps/Settings` |
 
-You can also pass specific module names to `m`:
+您也可以向 `m` 传入具体的模块名称：
 
 ```bash
 # Build specific modules
@@ -2355,9 +2084,9 @@ m droid
 m nothing
 ```
 
-### 2.5.2 The Build Pipeline
+### 2.5.2 构建管线
 
-A complete build proceeds through several phases:
+一次完整的构建会经历多个阶段：
 
 ```mermaid
 graph TB
@@ -2406,33 +2135,23 @@ graph TB
     style O fill:#9b59b6,color:#fff
 ```
 
-### 2.5.3 Ninja: The Low-Level Build Executor
+### 2.5.3 Ninja：底层构建执行器
 
-Neither Soong nor Kati actually compiles anything. They are *build graph
-generators* -- they produce Ninja-format manifest files. A low-level **build
-executor** then reads that manifest and does the actual work. Historically that
-executor was **Ninja**; as of Android 17 the default executor is **Siso**
-(covered in Section 2.5.7), which reads the same `.ninja` manifest but adds
-native remote-execution and caching support. The discussion in this section
-applies to the manifest format and graph-execution model that both share.
+Soong 和 Kati 实际上都不执行任何编译工作，它们是 **构建图生成器**——输出 Ninja 格式的清单文件。随后由底层 **构建执行器** 读取该清单并完成实际工作。历史上该执行器是 **Ninja**；从 Android 17 开始，默认执行器变为 **Siso**（见 2.5.7 节），它读取同样的 `.ninja` 清单，但增加了原生的远程执行和缓存支持。本节讨论的清单格式和图执行模型对二者均适用。
 
-Ninja was created by Evan Martin at Google specifically for the Chrome/Chromium
-build. It is designed for one thing: executing a build graph as fast as
-possible. Unlike Make, Ninja does not discover or compute the build graph --
-it expects a pre-computed `.ninja` file and simply executes it.
+Ninja 由 Google 的 Evan Martin 专为 Chrome/Chromium 的构建而创建。它的设计目标只有一个：尽快执行构建图。与 Make 不同，Ninja 不负责发现或计算构建图——它依赖预先计算好的 `.ninja` 文件，并简单地执行它。
 
-Ninja is designed for speed:
+Ninja 专为速度而设计：
 
-- It reads a `.ninja` file that describes all build edges (rules and their
-  dependencies)
-- It determines the minimal set of outdated targets (using file timestamps)
-- It executes build commands in parallel, respecting dependency order
-- It provides a compact, real-time progress display
-- It has extremely fast startup time (sub-second even for large builds)
+- 读取一个描述所有构建边（规则及其依赖）的 `.ninja` 文件
+- 确定最小的过时目标集合（通过文件时间戳）
+- 在遵循依赖顺序的前提下并行执行构建命令
+- 提供紧凑的实时进度展示
+- 启动速度极快（即使大型构建也能在亚秒级完成）
 
-#### Ninja File Format
+#### Ninja 文件格式
 
-A Ninja file consists of rules and build edges:
+Ninja 文件由规则和构建边组成：
 
 ```ninja
 # Rule definition: how to compile a C file
@@ -2454,15 +2173,14 @@ build out/bin/myapp: link out/obj/foo.o out/obj/bar.o
   ldflags = -lm
 ```
 
-The Ninja files generated by Soong and Kati are enormous -- the combined
-file for a full AOSP build can be hundreds of megabytes.
+由 Soong 和 Kati 生成的 Ninja 文件非常庞大——针对完整 AOSP 构建的合并文件可达数百 MiB。
 
-The combined Ninja file is generated at:
+合并后的 Ninja 文件生成于：
 ```
 out/combined-<TARGET_PRODUCT>.ninja
 ```
 
-You can inspect the build graph using Ninja's built-in tools:
+您可以使用 Ninja 内置工具检视构建图：
 
 ```bash
 # Show all commands needed to build a target
@@ -2477,17 +2195,16 @@ ninja -f out/combined-aosp_arm64.ninja -t graph libcutils > deps.dot
 ninja -f out/combined-aosp_arm64.ninja -t query <output-file>
 ```
 
-The `showcommands` function in `envsetup.sh` provides a convenient wrapper:
+`envsetup.sh` 中的 `showcommands` 函数提供了一个便利包装：
 
 ```bash
 # Show all commands Ninja would run
 showcommands <target>
 ```
 
-### 2.5.4 The Output Directory
+### 2.5.4 输出目录
 
-All build artifacts are placed under the `out/` directory (or `$OUT_DIR` if
-overridden):
+所有构建产物均放置在 `out/` 目录（或通过 `$OUT_DIR` 覆盖的路径）下：
 
 ```
 out/
@@ -2529,28 +2246,26 @@ out/
   dist/                       <-- Distribution artifacts
 ```
 
-The key images in `out/target/product/<device>/`:
+`out/target/product/<device>/` 中的关键镜像如下：
 
-| Image | Purpose |
+| 镜像 | 用途 |
 |-------|---------|
-| `system.img` | Core Android OS (framework, apps, libraries) |
-| `vendor.img` | Hardware-specific HALs and firmware |
-| `boot.img` | Kernel + generic ramdisk |
-| `vendor_boot.img` | Vendor-specific ramdisk |
-| `init_boot.img` | Generic ramdisk (Android 13+, GKI) |
-| `super.img` | Dynamic partitions container (holds system, vendor, product, etc.) |
-| `userdata.img` | Initial user data partition |
-| `product.img` | Product-specific customizations |
-| `system_ext.img` | System extensions (OEM additions to the system partition) |
-| `recovery.img` | Recovery mode image |
-| `vbmeta.img` | Android Verified Boot metadata |
-| `dtbo.img` | Device tree blob overlays |
+| `system.img` | Android 核心系统（框架、应用、库） |
+| `vendor.img` | 硬件相关的硬件抽象层（HAL）和固件 |
+| `boot.img` | 内核 + 通用 ramdisk |
+| `vendor_boot.img` | 与vendor 相关的 ramdisk |
+| `init_boot.img` | 通用 ramdisk（Android 13+，通用内核镜像 GKI） |
+| `super.img` | 动态分区容器（容纳 system、vendor、product 等） |
+| `userdata.img` | 初始用户数据分区 |
+| `product.img` | 产品专属定制内容 |
+| `system_ext.img` | 系统扩展（OEM 对 system 分区的补充） |
+| `recovery.img` | 恢复模式镜像 |
+| `vbmeta.img` | Android 验证启动 (AVB) 元数据 |
+| `dtbo.img` | 设备树二进制叠加层 (DTBO) |
 
-### 2.5.5 The Soong Intermediates Directory
+### 2.5.5 Soong 中间文件目录
 
-The `out/soong/.intermediates/` directory is where Soong stores intermediate
-build artifacts. Each module gets its own subdirectory, organized by the
-module's path in the source tree:
+`out/soong/.intermediates/` 目录用于存放 Soong 生成的中间构建产物。每个模块都有自己的子目录，按模块在源码树中的路径组织：
 
 ```
 out/soong/.intermediates/
@@ -2574,23 +2289,18 @@ out/soong/.intermediates/
         Settings.apk
 ```
 
-The directory structure reflects the **module variants** created by mutators.
-A single `cc_library` like `libz` may have many variants:
+目录结构反映了由 mutator 创建的 **模块变体**。一个普通 `cc_library` 如 `libz` 可能拥有多个变体：
 
-- `android_arm64_armv8-a_shared`: Device ARM64, shared library
-- `android_arm64_armv8-a_static`: Device ARM64, static library
-- `linux_glibc_x86_64_shared`: Host Linux x86_64, shared library
-- And potentially more for sanitizers, APEX variants, etc.
+- `android_arm64_armv8-a_shared`：面向 ARM64 设备的共享库
+- `android_arm64_armv8-a_static`：面向 ARM64 设备的静态库
+- `linux_glibc_x86_64_shared`：面向 Linux x86_64 主机的共享库
+- 还可能涉及 sanitizer、APEX 变体等更多情况
 
-This directory can grow very large (100+ GB for a full build). The `m clean`
-command deletes the entire `out/` directory.
+该目录可能变得非常庞大（一次完整构建可达 100+ GiB）。`m clean` 命令会删除整个 `out/` 目录。
 
-### 2.5.6 Dynamic Partitions and `super.img`
+### 2.5.6 动态分区与 `super.img`
 
-Modern Android (10+) uses **dynamic partitions**: instead of fixed-size
-individual partitions, a single `super.img` contains a logical volume manager
-that allocates space to system, vendor, product, and other partitions
-dynamically. This is configured in `BoardConfig.mk`:
+现代 Android（10 以上）使用 **动态分区**：不再使用固定大小的独立分区，而是用一个单一的 `super.img` 包含一个逻辑卷管理器，可以动态地向 system、vendor、product 等分区分配合适的空间。相关配置在 `BoardConfig.mk` 中：
 
 ```makefile
 # From device/generic/goldfish/board/BoardConfigCommon.mk:
@@ -2613,17 +2323,13 @@ BOARD_EMULATOR_DYNAMIC_PARTITIONS_PARTITION_LIST := \
 BOARD_EMULATOR_DYNAMIC_PARTITIONS_SIZE ?= 8589934592
 ```
 
-**Source:** `device/generic/goldfish/board/BoardConfigCommon.mk`, lines 44-72
+**源文件：** `device/generic/goldfish/board/BoardConfigCommon.mk`，第 44–72 行
 
-### 2.5.7 Siso: The Default Build Executor in Android 17
+### 2.5.7 Siso：Android 17 中的默认构建执行器
 
-Android 17 changes the default low-level build executor from Ninja to **Siso**.
-Siso is a drop-in replacement for Ninja, developed by the Chromium build team,
-that consumes the same `.ninja` manifests Soong and Kati produce but adds
-native support for remote execution, content-addressable caching, and a
-Starlark-based configuration layer. The selection lives in `soong_ui`:
+Android 17 将默认的底层构建执行器从 Ninja 切换为 **Siso**。Siso 是 Ninja 的直接替代品，由 Chromium 构建团队开发，能够消费 Soong 和 Kati 生成的同一套 `.ninja` 清单，但额外提供原生的远程执行支持、内容可寻址缓存以及基于 Starlark 的配置层。执行器的选择逻辑位于 `soong_ui` 中：
 
-Default executor selection in `build/soong/ui/build/config.go`:
+`build/soong/ui/build/config.go` 中的默认执行器选择：
 
 ```go
 // Which builder are we using?
@@ -2640,10 +2346,9 @@ const (
 var NINJA_DEFAULT ninjaCommandType = NINJA_SISO
 ```
 
-**Source:** `build/soong/ui/build/config.go`, lines 61-72
+**源文件：** `build/soong/ui/build/config.go`，第 61–72 行
 
-`soong_ui` picks the executor from the `SOONG_NINJA` environment variable,
-falling back to `NINJA_DEFAULT` (Siso) when it is unset:
+`soong_ui` 从环境变量 `SOONG_NINJA` 中挑选执行器，若未设置则回退到 `NINJA_DEFAULT`（即 Siso）：
 
 ```go
 switch os.Getenv("SOONG_NINJA") {
@@ -2660,17 +2365,11 @@ default:
 }
 ```
 
-**Source:** `build/soong/ui/build/config.go`, lines 328-339
+**源文件：** `build/soong/ui/build/config.go`，第 328–339 行
 
-So `SOONG_NINJA=ninja m` opts back into classic Ninja, and an unset
-`SOONG_NINJA` now means Siso. (On the older macOS versions used by some CI
-builders, `soong_ui` still falls back to Ninja.)
+因此 `SOONG_NINJA=ninja m` 会重新选用经典 Ninja，而未设置 `SOONG_NINJA` 时即默认使用 Siso。（在某些 CI 构建器使用的较旧 macOS 版本上，`soong_ui` 仍会回退到 Ninja。）
 
-The Siso binary itself is checked in as a prebuilt under `prebuilts/siso/`
-(one binary per host: `prebuilts/siso/linux-x86/siso`,
-`prebuilts/siso/linux-arm64/siso`, `prebuilts/siso/darwin-x86/siso`), pinned by
-CIPD version in `prebuilts/siso/siso.versions`. `soong_ui` resolves the binary
-through `configImpl.SisoBin()`:
+Siso 二进制文件本身作为预构建件签入在 `prebuilts/siso/` 下（每个主机一个二进制：`prebuilts/siso/linux-x86/siso`、`prebuilts/siso/linux-arm64/siso`、`prebuilts/siso/darwin-x86/siso`），由 `prebuilts/siso/siso.versions` 中的 CIPD 版本锁定。`soong_ui` 通过 `configImpl.SisoBin()` 来解析二进制路径：
 
 ```go
 func (c *configImpl) SisoBin() string {
@@ -2679,26 +2378,17 @@ func (c *configImpl) SisoBin() string {
 }
 ```
 
-**Source:** `build/soong/ui/build/config.go`, lines 2061-2064
+**源文件：** `build/soong/ui/build/config.go`，第 2061–2064 行
 
-When it runs Siso, `soong_ui` points it at a Starlark configuration tree that
-describes how each Ninja rule should be handled for remote execution. The
-canonical config lives in `build/soong/siso_config/` (`main.star`, plus
-language-specific `clang.star`, `java.star`, and `rust.star`):
+当运行 Siso 时，`soong_ui` 会将其指向一个 Starlark 配置树，该配置描述了每个 Ninja 规则应如何进行远程执行处理。官方的配置位于 `build/soong/siso_config/`（`main.star`，以及语言特定的 `clang.star`、`java.star` 和 `rust.star`）：
 
-> "This directory tells Siso how to handle RBE for the various Ninja rules.
-> It provides the configuration needed for supported projects in AOSP to use
-> RBE, either via `rewrapper` or using Siso's native RBE support."
+> “此目录告知 Siso 如何处理各种 Ninja 规则的 RBE（Remote Build Execution）。它为 AOSP 中受支持的项目提供使用 RBE 所需的配置，既可通过 `rewrapper`，也可通过 Siso 原生的 RBE 支持。”
 
-**Source:** `build/soong/siso_config/README.md`, lines 1-5
+**源文件：** `build/soong/siso_config/README.md`，第 1–5 行
 
-The practical upshot for everyday builds is that `m` behaves the same as
-before -- the executor is an implementation detail -- but a local Siso build
-can transparently reuse cached actions and fan work out to a remote backend
-when one is configured, without the separate `rbesetup.sh` ceremony the old
-Ninja path required.
+对日常构建而言，最直接的影响是 `m` 的行为与之前完全一致——执行器只是一个实现细节——但本地 Siso 构建可以透明地复用缓存过的动作，并在配置好后将工作分发到远程后端，无需之前 Ninja 路径所需的单独 `rbesetup.sh` 步骤。
 
-Build-executor selection flow in `soong_ui`:
+`soong_ui` 中的构建执行器选择流程：
 
 ```mermaid
 graph TB
@@ -2716,49 +2406,22 @@ graph TB
     style OUT fill:#d94a4a,color:#fff
 ```
 
-### 2.5.8 The Read-Only Source Tree During a Build
+### 2.5.8 构建过程中的只读源码树
 
-Android 17 builds run with the source tree mounted read-only. `soong_ui`
-executes the build inside an `nsjail` sandbox
-(`prebuilts/build-tools/linux-x86/bin/nsjail`) and bind-mounts the source
-directory with the read-only flag by default. The flag comes from
-`SandboxConfig.SrcDirMountFlag()`, which returns nsjail's `-R` (read-only) bind
-unless the source dir is explicitly made writable, in which case it returns `-B`
-(`build/soong/ui/build/sandbox_config.go`, lines 31-37, used in
-`build/soong/ui/build/sandbox_linux.go`). On top of that, Kati runs with
-`--werror_writable`, so writing into a read-only directory during product
-configuration is a hard error rather than a warning
-(`build/soong/ui/build/kati.go`, lines 145-146).
+Android 17 构建运行时，源码树以只读方式挂载。`soong_ui` 默认在一个 `nsjail` 沙箱（`prebuilts/build-tools/linux-x86/bin/nsjail`）内执行构建，并以只读标志绑定挂载源代码目录。该标志由 `SandboxConfig.SrcDirMountFlag()` 返回，除非显式将源码目录设为可写，否则返回 nsjail 的 `-R`（只读）绑定挂载；若设为可写则返回 `-B`（`build/soong/ui/build/sandbox_config.go`，第 31–37 行，在 `build/soong/ui/build/sandbox_linux.go` 中使用）。此外，Kati 在运行时带有 `--werror_writable`，因此在产品配置过程中对只读目录的写入会被视为硬错误而非警告（`build/soong/ui/build/kati.go`，第 145–146 行）。
 
-The intent is that the build only ever writes under `out/`. Steps that need to
-update checked-in files, such as `m update-api`, build the generated files under
-`out/` and let `soong_ui` copy them back into the tree after the sandboxed build
-finishes (`build/soong/ui/build/update_api.go`, lines 25-30). A build that tries
-to modify the source while it runs fails with a filesystem error. Ninja
-recognizes the kernel's "Read-only file system" message and prints a hint
-(`build/soong/ui/status/ninja.go`, lines 326-330):
+这样设计的意图是让构建仅将输出写入 `out/`。某些需要更新签入文件的步骤（例如 `m update-api`）会将生成的文件构建到 `out/` 下，待沙箱构建完成后由 `soong_ui` 将它们复制回源码树（`build/soong/ui/build/update_api.go`，第 25–30 行）。在构建运行期间尝试修改源码会导致文件系统错误。Ninja 能识别内核给出的“Read-only file system”消息并打印相应提示（`build/soong/ui/status/ninja.go`，第 326–330 行）：
 
-1. Generate the file directly under `out/`, which is read-write (recommended).
-2. `BUILD_BROKEN_SRC_DIR_RW_ALLOWLIST := <path> ...` to make a subset of the
-   tree read-write (discouraged).
-3. `BUILD_BROKEN_SRC_DIR_IS_WRITABLE := true` to make the entire tree read-write
-   (highly discouraged).
+1. 将文件直接生成在可读写的 `out/` 下（推荐方式）。
+2. 通过 `BUILD_BROKEN_SRC_DIR_RW_ALLOWLIST := <path> ...` 使部分源码树可读写（不推荐）。
+3. 通过 `BUILD_BROKEN_SRC_DIR_IS_WRITABLE := true` 使整个源码树可读写（强烈不推荐）。
 
-The first two are wired through `BoardConfig`/`dumpvars` into
-`SetSrcDirIsRO()` and `SetSrcDirRWAllowlist()`
-(`build/soong/ui/build/config.go`, lines 807-808), so a device that genuinely
-needs to write into the tree during config can opt out, at the cost of losing
-the guarantee that a clean checkout stays clean.
+前两种方式会通过 `BoardConfig`/`dumpvars` 传递到 `SetSrcDirIsRO()` 和 `SetSrcDirRWAllowlist()`（`build/soong/ui/build/config.go`，第 807–808 行），这样确实需要在配置期间写入源码树的设备可以选择退出，代价是失去“干净检出始终干净”的保证。
+## 2.6 产品配置（Product Configuration）
 
----
+### 2.6.1 产品配置层次结构（The Product Configuration Hierarchy）
 
-## 2.6 Product Configuration
-
-### 2.6.1 The Product Configuration Hierarchy
-
-An AOSP product is defined through a hierarchy of Make files that specify what
-packages to install, what properties to set, and how to configure the board
-hardware. The hierarchy flows from generic to specific:
+一个 AOSP 产品通过 Make 文件层次结构定义，这些文件指定要安装哪些软件包、设置哪些属性以及如何配置板载硬件。该层次结构从通用流向特定：
 
 ```mermaid
 graph TB
@@ -2801,28 +2464,24 @@ graph TB
     style DEV fill:#e8a838,color:#fff
 ```
 
-### 2.6.2 The `inherit-product` Mechanism
+### 2.6.2 `inherit-product` 机制
 
-The `inherit-product` function is the backbone of product configuration. It
-includes another product makefile and inherits all its variable settings:
+`inherit-product` 函数是产品配置的骨干。它包含另一个产品 makefile 并继承其所有变量设置：
 
 ```makefile
 $(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit.mk)
 ```
 
-This is similar to class inheritance in object-oriented programming. The
-inheritance chain can be deep -- a typical product makefile might inherit from
-5-10 other makefiles, each adding or overriding specific settings.
+这类似于面向对象编程中的类继承。继承链可以很深——一个典型的产品 makefile 可能会从 5 到 10 个其他 makefile 继承，每个 makefile 都会添加或覆盖特定设置。
 
-Important rules about `inherit-product`:
+关于 `inherit-product` 的重要规则：
 
-- Variables like `PRODUCT_PACKAGES` are *appended*, not overridden.
-- Variables like `PRODUCT_NAME` are *overridden* by the last assignment.
-- The order of `inherit-product` calls matters for override behavior.
-- `inherit-product-if-exists` is a variant that silently skips if the file
-  does not exist (useful for optional vendor components).
+- 像 `PRODUCT_PACKAGES` 这样的变量会*追加*，而不是覆盖。
+- 像 `PRODUCT_NAME` 这样的变量会被最后的赋值*覆盖*。
+- `inherit-product` 的调用顺序会影响覆盖行为。
+- `inherit-product-if-exists` 是一个变体，如果文件不存在则静默跳过（对于可选的供应商组件很有用）。
 
-The inheritance pattern follows a layered approach:
+继承模式遵循分层方法：
 
 ```mermaid
 graph BT
@@ -2855,26 +2514,25 @@ graph BT
     style gsys fill:#e8a838,color:#fff
 ```
 
-### 2.6.3 Product Makefiles in `build/make/target/product/`
+### 2.6.3 `build/make/target/product/` 中的产品 Makefile
 
-This directory contains the generic product definitions that real device
-products inherit from. Key files:
+该目录包含真实设备产品所继承的通用产品定义。关键文件：
 
 | File | Purpose |
 |------|---------|
-| `base.mk` | Inherits all base partition makefiles |
-| `base_system.mk` | Defines base system packages (PRODUCT_PACKAGES) |
-| `base_system_ext.mk` | Defines base system_ext packages |
-| `base_vendor.mk` | Defines base vendor packages |
-| `base_product.mk` | Defines base product packages |
-| `core_64_bit.mk` | Enables 64-bit architecture support |
-| `core_64_bit_only.mk` | 64-bit only (no 32-bit support) |
-| `generic_system.mk` | Generic System Image (GSI) configuration |
-| `aosp_arm64.mk` | AOSP product for ARM64 |
-| `aosp_x86_64.mk` | AOSP product for x86_64 |
-| `aosp_riscv64.mk` | AOSP product for RISC-V 64 |
+| `base.mk` | 继承所有基本分区 makefile |
+| `base_system.mk` | 定义基本系统软件包（PRODUCT_PACKAGES） |
+| `base_system_ext.mk` | 定义基本 system_ext 软件包 |
+| `base_vendor.mk` | 定义基本供应商软件包 |
+| `base_product.mk` | 定义基本产品软件包 |
+| `core_64_bit.mk` | 启用 64 位架构支持 |
+| `core_64_bit_only.mk` | 仅 64 位（不支持 32 位） |
+| `generic_system.mk` | 通用系统映像（GSI）配置 |
+| `aosp_arm64.mk` | 适用于 ARM64 的 AOSP 产品 |
+| `aosp_x86_64.mk` | 适用于 x86_64 的 AOSP 产品 |
+| `aosp_riscv64.mk` | 适用于 RISC-V 64 的 AOSP 产品 |
 
-The `base.mk` file is a simple aggregator:
+`base.mk` 文件是一个简单的聚合器：
 
 ```makefile
 # This makefile is suitable to inherit by products that don't need to be
@@ -2885,11 +2543,9 @@ $(call inherit-product, $(SRC_TARGET_DIR)/product/base_vendor.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/base_product.mk)
 ```
 
-**Source:** `build/make/target/product/base.mk`, lines 17-23
+**来源：** `build/make/target/product/base.mk`，第 17-23 行
 
-The `base_system.mk` file defines PRODUCT_PACKAGES -- the packages installed
-into the system partition. This is a very long list (hundreds of entries) that
-includes the fundamental components of Android:
+`base_system.mk` 文件定义了 PRODUCT_PACKAGES —— 安装到系统分区的软件包。这是一个非常长的列表（数百个条目），包含 Android 的基本组件：
 
 ```makefile
 # Base modules and settings for the system partition.
@@ -2922,15 +2578,13 @@ PRODUCT_PACKAGES += \
     ...
 ```
 
-**Source:** `build/make/target/product/base_system.mk`, lines 18-100+
+**来源：** `build/make/target/product/base_system.mk`，第 18-100+ 行
 
-Notice that many APEX modules (`com.android.wifi`, `com.android.media`, etc.)
-are listed directly in `PRODUCT_PACKAGES`. They are treated as first-class
-installable packages.
+请注意，许多 APEX 模块（`com.android.wifi`、`com.android.media` 等）直接列在 `PRODUCT_PACKAGES` 中。它们被视为第一类可安装软件包。
 
-### 2.6.4 A Concrete Product: `aosp_arm64`
+### 2.6.4 一个具体产品：`aosp_arm64`
 
-The `aosp_arm64.mk` product definition shows how all the pieces come together:
+`aosp_arm64.mk` 产品定义展示了所有部分如何组合在一起：
 
 ```makefile
 # The system image of aosp_arm64-userdebug is a GSI for the devices with:
@@ -2990,38 +2644,34 @@ PRODUCT_MODEL := AOSP on ARM64
 PRODUCT_NO_BIONIC_PAGE_SIZE_MACRO := true
 ```
 
-**Source:** `build/make/target/product/aosp_arm64.mk`
+**来源：** `build/make/target/product/aosp_arm64.mk`
 
-Key things to notice:
+需要注意的关键点：
 
-1. **Partition-organized inheritance:** Comments clearly mark which inherited
-   makefiles contribute to which partition (system, system_ext, product, vendor).
-2. **`inherit-product`:** The `$(call inherit-product, ...)` function includes
-   another product makefile and inherits its variable settings.
-3. **`PRODUCT_NAME`:** The final product name used in lunch combos.
-4. **`PRODUCT_DEVICE`:** The device name, which determines which `BoardConfig.mk`
-   to use.
+1. **按分区组织的继承：** 注释清楚地标明哪些被继承的 makefile 对哪个分区做出贡献（system、system_ext、product、vendor）。
+2. **`inherit-product`：** `$(call inherit-product, ...)` 函数包含另一个产品 makefile 并继承其变量设置。
+3. **`PRODUCT_NAME`：** 在 lunch 组合中使用的最终产品名称。
+4. **`PRODUCT_DEVICE`：** 设备名称，确定了使用哪个 `BoardConfig.mk`。
 
-### 2.6.5 Key PRODUCT_* Variables
+### 2.6.5 关键 PRODUCT_* 变量
 
 | Variable | Purpose | Example |
 |----------|---------|---------|
-| `PRODUCT_NAME` | Product name | `aosp_arm64` |
-| `PRODUCT_DEVICE` | Device name (matches `device/<vendor>/<name>/`) | `generic_arm64` |
-| `PRODUCT_BRAND` | Brand string | `Android` |
-| `PRODUCT_MODEL` | Model string | `AOSP on ARM64` |
-| `PRODUCT_PACKAGES` | List of modules to install | `Settings framework ...` |
-| `PRODUCT_COPY_FILES` | Files to copy into the image | `src:dest` pairs |
-| `PRODUCT_PROPERTY_OVERRIDES` | System properties to set | `ro.foo=bar` |
-| `PRODUCT_BOOT_JARS` | Jars in BOOTCLASSPATH | `framework core-oj ...` |
-| `PRODUCT_SOONG_NAMESPACES` | Soong namespaces to expose to Make | `hardware/google/pixel` |
-| `PRODUCT_ENFORCE_ARTIFACT_PATH_REQUIREMENTS` | Enforce path conventions | `relaxed` or `true` |
-| `PRODUCT_MANIFEST_FILES` | Device manifest fragments | VINTF manifest paths |
+| `PRODUCT_NAME` | 产品名称 | `aosp_arm64` |
+| `PRODUCT_DEVICE` | 设备名称（匹配 `device/<vendor>/<name>/`） | `generic_arm64` |
+| `PRODUCT_BRAND` | 品牌字符串 | `Android` |
+| `PRODUCT_MODEL` | 型号字符串 | `AOSP on ARM64` |
+| `PRODUCT_PACKAGES` | 要安装的模块列表 | `Settings framework ...` |
+| `PRODUCT_COPY_FILES` | 要复制到映像中的文件 | `src:dest` 对 |
+| `PRODUCT_PROPERTY_OVERRIDES` | 要设置的系统属性 | `ro.foo=bar` |
+| `PRODUCT_BOOT_JARS` | BOOTCLASSPATH 中的 Jar 文件 | `framework core-oj ...` |
+| `PRODUCT_SOONG_NAMESPACES` | 要暴露给 Make 的 Soong 命名空间 | `hardware/google/pixel` |
+| `PRODUCT_ENFORCE_ARTIFACT_PATH_REQUIREMENTS` | 强制执行路径约定 | `relaxed` 或 `true` |
+| `PRODUCT_MANIFEST_FILES` | 设备清单片段 | VINTF 清单路径 |
 
 ### 2.6.6 PRODUCT_COPY_FILES
 
-The `PRODUCT_COPY_FILES` variable copies files from the source tree into the
-output image at specific paths:
+`PRODUCT_COPY_FILES` 变量将文件从源代码树复制到输出映像中的特定路径：
 
 ```makefile
 PRODUCT_COPY_FILES += \
@@ -3030,22 +2680,19 @@ PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.wifi.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.xml
 ```
 
-The format is `source:destination`, where `destination` is relative to
-`PRODUCT_OUT`. The `TARGET_COPY_OUT_*` variables help place files into the
-correct partition:
+格式为 `source:destination`，其中 `destination` 相对于 `PRODUCT_OUT`。`TARGET_COPY_OUT_*` 变量帮助将文件放置到正确的分区：
 
 | Variable | Expands To | Partition |
 |----------|-----------|-----------|
-| `TARGET_COPY_OUT_SYSTEM` | `system` | System |
-| `TARGET_COPY_OUT_VENDOR` | `vendor` | Vendor |
-| `TARGET_COPY_OUT_PRODUCT` | `product` | Product |
-| `TARGET_COPY_OUT_SYSTEM_EXT` | `system_ext` | System Extension |
-| `TARGET_COPY_OUT_ODM` | `odm` | ODM |
+| `TARGET_COPY_OUT_SYSTEM` | `system` | System 分区 |
+| `TARGET_COPY_OUT_VENDOR` | `vendor` | Vendor 分区 |
+| `TARGET_COPY_OUT_PRODUCT` | `product` | Product 分区 |
+| `TARGET_COPY_OUT_SYSTEM_EXT` | `system_ext` | System 扩展分区 |
+| `TARGET_COPY_OUT_ODM` | `odm` | ODM 分区 |
 
 ### 2.6.7 PRODUCT_PROPERTY_OVERRIDES
 
-System properties (`ro.*`, `persist.*`, etc.) are set through product
-configuration:
+系统属性（`ro.*`、`persist.*` 等）通过产品配置设置：
 
 ```makefile
 PRODUCT_PROPERTY_OVERRIDES += \
@@ -3055,18 +2702,13 @@ PRODUCT_PROPERTY_OVERRIDES += \
     persist.sys.dalvik.vm.lib.2=libart.so
 ```
 
-These end up in various `build.prop` or `default.prop` files on the device.
+这些最终会出现在设备上的各种 `build.prop` 或 `default.prop` 文件中。
 
-### 2.6.8 Release Configuration
+### 2.6.8 发布配置（Release Configuration）
 
-The AOSP build system has a release configuration mechanism managed through
-`build/release/`. This system, which has matured into the primary
-configuration layer by Android 17, allows different "releases" (e.g.,
-`trunk_staging`, `eng`, `userdebug`, `user`, and the dated
-`mainline_2026_NN` configs) to control feature flags and configuration
-variants without changing product makefiles.
+AOSP 构建系统具有通过 `build/release/` 管理的发布配置机制。该系统在 Android 17 中已成熟为主要配置层，允许不同的“发布”（例如 `trunk_staging`、`eng`、`userdebug`、`user` 和带日期的 `mainline_2026_NN` 配置）控制功能标志和配置变体，而无需更改产品 makefile。
 
-The release is specified as the second argument to `lunch`:
+发布被指定为 `lunch` 的第二个参数：
 
 ```bash
 lunch aosp_arm64 trunk_staging eng
@@ -3074,13 +2716,7 @@ lunch aosp_arm64 trunk_staging eng
 #                release config
 ```
 
-The available release configs are the `*.textproto` files under
-`build/release/release_configs/`. On `android17-release` these include
-`trunk_staging`, `eng`, `userdebug`, `user`, the dated
-`mainline_2026_01`...`mainline_2026_04` mainline configs, and the per-quarter
-device configs (`ap2a`, `ap3a`, `ap4a`, `bp1a`...`bp4a`, `cp1a`, `cp2a`). Each
-config is small -- it names the aconfig value sets it pulls in and its config
-type:
+可用的发布配置是 `build/release/release_configs/` 下的 `*.textproto` 文件。在 `android17-release` 上，这些包括 `trunk_staging`、`eng`、`userdebug`、`user`，带日期的 `mainline_2026_01`...`mainline_2026_04` mainline 配置，以及每季度的设备配置（`ap2a`、`ap3a`、`ap4a`、`bp1a`...`bp4a`、`cp1a`、`cp2a`）。每个配置都很小——它命名了它引入的 aconfig 值集及其配置类型：
 
 ```
 name: "trunk_staging"
@@ -3088,12 +2724,9 @@ aconfig_value_sets: "aconfig_value_set-platform_build_release-trunk_staging"
 release_config_type: RELEASE_CONFIG
 ```
 
-**Source:** `build/release/release_configs/trunk_staging.textproto`
+**来源：** `build/release/release_configs/trunk_staging.textproto`
 
-Release-scoped build flags are declared and given values under
-`build/release/`. For example, the platform version itself is now a release
-flag rather than a hard-coded Make variable -- on `trunk_staging` it resolves
-to API level 37, codename `Baklava`:
+发布范围的构建标志在 `build/release/` 下声明并赋值。例如，平台版本本身现在是一个发布标志，而不是硬编码的 Make 变量——在 `trunk_staging` 上，它解析为 API 级别 37，代号 `Baklava`：
 
 ```
 name:  "RELEASE_PLATFORM_SDK_VERSION"
@@ -3102,58 +2735,36 @@ value:  {
 }
 ```
 
-**Source:** `build/release/flag_values/trunk_staging/RELEASE_PLATFORM_SDK_VERSION.textproto`
+**来源：** `build/release/flag_values/trunk_staging/RELEASE_PLATFORM_SDK_VERSION.textproto`
 
-The directory layout under `build/release/` separates declarations from
-values:
+`build/release/` 下的目录布局将声明与值分开：
 
 | Path | Purpose |
 |------|---------|
-| `release_configs/*.textproto` | One file per release config (which value sets + type) |
-| `flag_declarations/` | `RELEASE_*` build-flag declarations (name, type, default) |
-| `flag_values/<release>/` | Per-release overrides of those flags |
-| `aconfig/` | aconfig value sets wired into release configs |
-| `build_config/*.scl` | Starlark build-config snapshots (e.g. finalized API levels) |
-| `release_config_map.textproto` | Maps release names to their config sources |
+| `release_configs/*.textproto` | 每个发布配置一个文件（包含值集 + 类型） |
+| `flag_declarations/` | `RELEASE_*` 构建标志声明（名称、类型、默认值） |
+| `flag_values/<release>/` | 每个发布对这些标志的覆盖 |
+| `aconfig/` | 连接到发布配置的 aconfig 值集 |
+| `build_config/*.scl` | Starlark 构建配置快照（例如最终确定的 API 级别） |
+| `release_config_map.textproto` | 将发布名称映射到其配置源 |
 
-The release configuration is parsed by a dedicated Go tool,
-`release_config`, which `soong_ui.bash` bootstraps alongside `soong_ui`:
+发布配置由专用的 Go 工具 `release_config` 解析，`soong_ui.bash` 将其与 `soong_ui` 一起引导启动：
 
 ```bash
 soong_build_go release-config android/soong/cmd/release_config/release_config
 ```
 
-**Source:** `build/soong/soong_ui.bash`
+**来源：** `build/soong/soong_ui.bash`
 
-Its source lives in `build/soong/cmd/release_config/`, which also ships the
-`build_flag` command for querying and editing flag values and
-`finalize-platform`/`finalize-release-configs` helpers used when a release is
-finalized (the codename flips to `REL` and the SDK number is locked).
+它的源代码位于 `build/soong/cmd/release_config/`，该目录还提供了用于查询和编辑标志值的 `build_flag` 命令，以及当发布最终确定时使用的 `finalize-platform`/`finalize-release-configs` 助手（代号切换为 `REL` 且 SDK 编号被锁定）。
 
-**Source:** `build/soong/cmd/release_config/release_config/main.go`
+**来源：** `build/soong/cmd/release_config/release_config/main.go`
 
-The **Canary** release channel that Android publishes starting with Android 17
-is a release-process change, not a build-system artifact. It replaces the old
-Developer Preview with a continuous channel: builds are cut from the trunk on a
-rolling basis and shipped to flashable devices and the emulator, so the latest
-in-development platform is always available without waiting for a numbered
-preview drop. None of this shows up as a new release config. There is no
-`canary` (or `next`) file in `build/release/release_configs/`; that directory
-holds `trunk_staging`, the `eng`/`user`/`userdebug` build variants, the dated
-`mainline_2026_NN` configs, and the per-quarter device configs (`ap2a`, `ap3a`,
-`bp1a` and so on). The word `CANARY` does appear in two unrelated places: as a
-preview codename mapped to API level 10000 in
-`build/soong/android/api_levels.go`, and in the `cp2a` release config's
-`RELEASE_PLATFORM_VERSION_KNOWN_CODENAMES` value list (the `trunk_staging`
-list ends at `Baklava` and does not include it). Neither is a release config
-you can pass to `lunch`. For source builds the working trunk config
-remains `trunk_staging`; the Canary channel is how prebuilt rolling images reach
-testers, layered on top of the same trunk-stable model described in Chapter 3.
+Android 从 Android 17 开始发布的 **Canary** 发布渠道是发布流程的变更，而不是构建系统的产物。它用持续渠道取代了旧的开发者预览版：构建版本会以滚动方式从主干切出，并交付给可刷机设备和模拟器，因此最新的开发中平台始终可用，无需等待编号预览版发布。这些都不会显示为新的发布配置。在 `build/release/release_configs/` 中没有 `canary`（或 `next`）文件；该目录包含 `trunk_staging`、`eng`/`user`/`userdebug` 构建变体、带日期的 `mainline_2026_NN` 配置以及每季度设备配置（`ap2a`、`ap3a`、`bp1a` 等）。`CANARY` 一词确实出现在两个不相关的地方：作为预览代号映射到 `build/soong/android/api_levels.go` 中的 API 级别 10000，以及出现在 `cp2a` 发布配置的 `RELEASE_PLATFORM_VERSION_KNOWN_CODENAMES` 值列表中（`trunk_staging` 列表以 `Baklava` 结尾，不包括它）。两者都不是你可以传递给 `lunch` 的发布配置。对于源代码构建，有效的主干配置仍然是 `trunk_staging`；Canary 渠道是预构建的滚动映像到达测试人员的方式，叠加在第 3 章描述的相同主干稳定模型之上。
 
-### 2.6.9 Device Configuration: Goldfish (Emulator)
+### 2.6.9 设备配置：Goldfish（模拟器）
 
-The goldfish emulator device is defined in `device/generic/goldfish/`. Its
-`AndroidProducts.mk` lists the available products:
+goldfish 模拟器设备定义在 `device/generic/goldfish/` 中。它的 `AndroidProducts.mk` 列出了可用产品：
 
 ```makefile
 PRODUCT_MAKEFILES := \
@@ -3171,12 +2782,11 @@ PRODUCT_MAKEFILES := \
     $(LOCAL_DIR)/64bitonly/product/sdk_slim_arm64.mk \
 ```
 
-**Source:** `device/generic/goldfish/AndroidProducts.mk`
+**来源：** `device/generic/goldfish/AndroidProducts.mk`
 
 ### 2.6.10 `BoardConfig.mk`
 
-The `BoardConfig.mk` file defines hardware-level configuration for a device.
-For the goldfish ARM64 emulator:
+`BoardConfig.mk` 文件定义设备的硬件级别配置。对于 goldfish ARM64 模拟器：
 
 ```makefile
 # arm64 emulator specific definitions
@@ -3194,9 +2804,9 @@ BOARD_BOOTIMAGE_PARTITION_SIZE := 0x02000000
 BOARD_USERDATAIMAGE_PARTITION_SIZE := 576716800
 ```
 
-**Source:** `device/generic/goldfish/board/emu64a/BoardConfig.mk`
+**来源：** `device/generic/goldfish/board/emu64a/BoardConfig.mk`
 
-The common configuration shared across all goldfish variants:
+所有 goldfish 变体共享的公共配置：
 
 ```makefile
 include build/make/target/board/BoardConfigGsiCommon.mk
@@ -3252,26 +2862,26 @@ BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE := 0x06000000
 BOARD_RAMDISK_USE_LZ4 := true
 ```
 
-**Source:** `device/generic/goldfish/board/BoardConfigCommon.mk`
+**来源：** `device/generic/goldfish/board/BoardConfigCommon.mk`
 
-Key `BOARD_*` variables:
+关键的 `BOARD_*` 变量：
 
 | Variable | Purpose |
 |----------|---------|
-| `TARGET_ARCH` | Primary architecture (arm64, x86_64, etc.) |
-| `TARGET_ARCH_VARIANT` | Architecture variant (armv8-a, etc.) |
-| `TARGET_CPU_VARIANT` | CPU variant (generic, cortex-a53, etc.) |
-| `TARGET_CPU_ABI` | CPU ABI string (arm64-v8a, x86_64, etc.) |
-| `BOARD_BOOTIMAGE_PARTITION_SIZE` | Boot partition size |
-| `BOARD_SUPER_PARTITION_SIZE` | Super partition size |
-| `BOARD_SUPER_PARTITION_GROUPS` | Dynamic partition groups |
-| `BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE` | System image filesystem (ext4, erofs) |
-| `BOARD_BOOT_HEADER_VERSION` | Boot image header version |
-| `BOARD_VENDOR_SEPOLICY_DIRS` | Vendor SEPolicy directories |
+| `TARGET_ARCH` | 主架构（arm64、x86_64 等） |
+| `TARGET_ARCH_VARIANT` | 架构变体（armv8-a 等） |
+| `TARGET_CPU_VARIANT` | CPU 变体（generic、cortex-a53 等） |
+| `TARGET_CPU_ABI` | CPU ABI 字符串（arm64-v8a、x86_64 等） |
+| `BOARD_BOOTIMAGE_PARTITION_SIZE` | Boot 分区大小 |
+| `BOARD_SUPER_PARTITION_SIZE` | Super 分区大小 |
+| `BOARD_SUPER_PARTITION_GROUPS` | 动态分区组 |
+| `BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE` | 系统映像文件系统类型（ext4、erofs） |
+| `BOARD_BOOT_HEADER_VERSION` | 启动映像标头版本 |
+| `BOARD_VENDOR_SEPOLICY_DIRS` | 供应商 SEPolicy 目录 |
 
-### 2.6.11 The Product Configuration Flow
+### 2.6.11 产品配置流程（The Product Configuration Flow）
 
-The complete flow from `lunch` to a configured build:
+从 `lunch` 到已配置构建的完整流程：
 
 ```mermaid
 graph TB
@@ -3301,29 +2911,23 @@ graph TB
 ```
 
 ---
+## 2.7 APEX：模块化系统组件
 
-## 2.7 APEX: Modular System Components
+### 2.7.1 什么是 APEX？
 
-### 2.7.1 What is APEX?
+APEX（Android Pony EXpress）是 Android 10 引入的一种容器格式，允许系统组件独立于完整操作系统进行更新。在 APEX 出现之前，更新系统库或运行时需要完整的 OTA（空中下载）更新。借助 APEX，单个组件（如 ART（Android Runtime）运行时、Wi‑Fi 协议栈或 DNS 解析器）可以通过 Google Play 商店或类似机制进行更新。
 
-APEX (Android Pony EXpress) is a container format introduced in Android 10 that
-allows system components to be updated independently of the full OS. Before
-APEX, updating a system library or runtime required a full OTA (over-the-air)
-update. With APEX, individual components -- like the ART runtime, the Wi-Fi
-stack, or the DNS resolver -- can be updated through the Google Play Store or
-a similar mechanism.
+一个 APEX 文件是一种特殊的 Android 软件包，包含以下内容：
 
-An APEX file is a special kind of Android package that contains:
+- 原生共享库（`.so` 文件）
+- 可执行文件
+- Java 库（JAR 文件）
+- Android 应用（APK 文件）
+- 配置文件
+- 描述软件包的清单文件
+- 用于验证启动集成的签名密钥
 
-- Native shared libraries (`.so` files)
-- Executables
-- Java libraries (JARs)
-- Android apps (APKs)
-- Configuration files
-- A manifest describing the package
-- A signing key for verified boot integration
-
-### 2.7.2 APEX Architecture
+### 2.7.2 APEX 架构
 
 ```mermaid
 graph TB
@@ -3364,10 +2968,9 @@ graph TB
     style STORE fill:#e8a838,color:#fff
 ```
 
-### 2.7.3 APEX Lifecycle on Device
+### 2.7.3 设备上 APEX 的生命周期
 
-Understanding how APEX works at runtime helps explain the build-time
-requirements:
+理解 APEX 在运行时的工作方式有助于解释构建时所需的约束：
 
 ```mermaid
 graph TB
@@ -3398,21 +3001,17 @@ graph TB
     style U1 fill:#e8a838,color:#fff
 ```
 
-1. At boot, `apexd` (the APEX daemon) scans for APEX files.
-2. Each APEX file's signature is verified using the pre-installed public key.
-3. The `apex_payload.img` inside each APEX is mounted as a loop device.
-4. The mounted filesystem is bind-mounted to `/apex/<name>/current/`.
-5. Libraries and binaries from the APEX are made available to the system
-   through the linker configuration.
+1. 启动时，`apexd`（APEX 守护进程）扫描 APEX 文件。
+2. 使用预置的公钥验证每个 APEX 文件的签名。
+3. 每个 APEX 内的 `apex_payload.img` 被挂载为循环设备（loop device）。
+4. 挂载的文件系统被绑定挂载（bind mount）到 `/apex/<name>/current/`。
+5. APEX 中的库和二进制文件通过链接器配置对系统可用。
 
-Pre-installed APEXes live in `/system/apex/`. When an update is received
-(e.g., through the Play Store), the new APEX is stored in `/data/apex/` and
-activated on the next boot. The old version is retained for rollback.
+预安装的 APEX 位于 `/system/apex/`。当收到更新（例如通过 Play 商店）时，新的 APEX 会被存储在 `/data/apex/` 中，并在下一次启动时激活。旧版本会保留以供回滚。
 
-### 2.7.4 APEX in the Build System
+### 2.7.4 构建系统中的 APEX
 
-The APEX build logic lives in `build/soong/apex/`. The main file, `apex.go`
-(3,096 lines), defines the module types and build logic:
+APEX 构建逻辑位于 `build/soong/apex/`。主文件 `apex.go`（3096 行）定义了模块类型和构建逻辑：
 
 ```go
 // package apex implements build rules for creating the APEX files which
@@ -3438,10 +3037,19 @@ func registerApexBuildComponents(ctx android.RegistrationContext) {
 }
 ```
 
-**Source:** `build/soong/apex/apex.go`, lines 45-60
+```go
+type apexBundle struct {
+    android.ModuleBase
+    android.DefaultableModuleBase
 
-The `apexBundleProperties` struct defines all the properties an APEX module can
-declare:
+    properties apexBundleProperties
+
+    // ...
+}
+```
+**来源：** `build/soong/apex/apex.go`，第 45‑60 行
+
+`apexBundleProperties` 结构体定义了 APEX 模块可声明的所有属性：
 
 ```go
 type apexBundleProperties struct {
@@ -3485,10 +3093,29 @@ type apexBundleProperties struct {
 }
 ```
 
-**Source:** `build/soong/apex/apex.go`, lines 72-120
+```go
+type apexBundleProperties struct {
+    // Name of the APEX. If not set, it's derived from the module name.
+    Apex_name *string
 
-The full `apexBundleProperties` struct also includes properties for controlling
-the APEX update behavior:
+    // Minimum SDK version for this APEX.
+    Min_sdk_version *string
+
+    // Whether this APEX should be compressible.
+    Compressible *bool
+
+    // Whether this APEX is updatable.
+    Updatable *bool
+
+    // List of APEX names that this APEX requires.
+    Installable *bool
+
+    // ...
+}
+```
+**来源：** `build/soong/apex/apex.go`，第 72‑120 行
+
+完整的 `apexBundleProperties` 结构体还包含用于控制 APEX 更新行为的属性：
 
 ```go
 // Whether this APEX is considered updatable or not. When set to true,
@@ -3511,9 +3138,22 @@ Installable *bool
 Payload_fs_type *string
 ```
 
-**Source:** `build/soong/apex/apex.go`, lines 125-147
+```go
+    // If set to true, the APEX will be available in the system image.
+    Installable *bool
 
-The `ApexNativeDependencies` struct defines what goes inside the APEX:
+    // If set to true, the APEX is a flatten APEX.
+    Flattened *bool
+
+    // If set, the APEX supports seamless updates and provides a way to
+    // call back into the system after the update is done.
+    Supports_seamless_update *bool
+
+    // ...
+```
+**来源：** `build/soong/apex/apex.go`，第 125‑147 行
+
+`ApexNativeDependencies` 结构体定义了 APEX 内部包含什么：
 
 ```go
 type ApexNativeDependencies struct {
@@ -3540,16 +3180,25 @@ type ApexNativeDependencies struct {
 }
 ```
 
-**Source:** `build/soong/apex/apex.go`, lines 188-209
+```go
+type ApexNativeDependencies struct {
+    // Native shared libraries to include in the APEX.
+    Native_shared_libs proptools.Configurable[[]string]
 
-Note the use of `proptools.Configurable[[]string]` -- this is a type that
-supports the newer select statement conditional mechanism, allowing the list
-of dependencies to vary based on build configuration.
+    // Binaries to include in the APEX.
+    Binaries proptools.Configurable[[]string]
 
-### 2.7.5 Declaring an APEX Module
+    // Prebuilt shared libraries.
+    Prebuilt_shared_libs proptools.Configurable[[]string]
+}
+```
+**来源：** `build/soong/apex/apex.go`，第 188‑209 行
 
-Here is the complete pattern for declaring an APEX, using the Wi-Fi module as
-our example:
+注意这里使用了 `proptools.Configurable[[]string]`——这是一种支持新版 select 语句条件机制的类型，使依赖列表可以根据构建配置发生变化。
+
+### 2.7.5 声明一个 APEX 模块
+
+下面以 Wi‑Fi 模块为例，展示声明 APEX 的完整模式：
 
 ```
 // Step 1: Define the signing key
@@ -3587,12 +3236,31 @@ apex {
 }
 ```
 
-**Source:** `packages/modules/Wifi/apex/Android.bp`
+```json
+apex {
+    name: "com.android.wifi",
+    defaults: ["com.android.wifi-defaults"],
+    manifest: ":manifest",
+    key: "com.android.wifi.key",
+    updatable: true,
+    min_sdk_version: "30",
+    installable: true,
+    compressible: false,
+    native_shared_libs: [
+        "libwifi-system-iface",
+        "libwifi-hal",
+    ],
+    binaries: [
+        "wificond",
+    ],
+    // ...
+}
+```
+**来源：** `packages/modules/Wifi/apex/Android.bp`
 
-### 2.7.6 How Modules Declare APEX Availability
+### 2.7.6 模块如何声明 APEX 可用性
 
-When a library or binary should be available inside an APEX, it uses the
-`apex_available` property:
+当某个库或二进制文件需要在 APEX 内可用时，会使用 `apex_available` 属性：
 
 ```
 cc_library {
@@ -3608,80 +3276,72 @@ cc_library {
 }
 ```
 
-The special value `//apex_available:platform` means the module can also be
-used outside any APEX (i.e., directly on the system partition). Without this,
-a module is restricted to APEX usage only.
+```json
+cc_library {
+    name: "libfoo",
+    apex_available: [
+        "//apex_available:platform",
+        "com.android.bar",
+    ],
+    // ...
+}
+```
 
-The APEX build system uses a *mutator* to create separate build variants for
-each APEX a module appears in. This ensures that dependencies are properly
-isolated per-APEX.
+特殊值 `//apex_available:platform` 表示该模块也可以在任何 APEX 之外使用（即直接在系统分区上使用）。如果没有这个值，模块仅限于在 APEX 内使用。
 
-### 2.7.7 Key APEX Modules in AOSP
+APEX 构建系统使用一种*变异器（mutator）* 为模块出现的每个 APEX 创建单独的构建变体。这确保了依赖关系在每个 APEX 中都能正确隔离。
 
-As seen in `base_system.mk`, many core Android components are delivered as
-APEX modules:
+### 2.7.7 AOSP 中的关键 APEX 模块
 
-| APEX Name | Component |
+如 `base_system.mk` 所示，许多核心 Android 组件都是以 APEX 模块形式交付的：
+
+| APEX 名称 | 组件 |
 |-----------|-----------|
-| `com.android.adbd` | Android Debug Bridge daemon |
-| `com.android.art` | Android Runtime (ART) |
-| `com.android.bt` | Bluetooth stack |
-| `com.android.conscrypt` | TLS/SSL provider |
-| `com.android.i18n` | Internationalization (ICU) |
-| `com.android.media` | Media framework |
-| `com.android.media.swcodec` | Software codecs |
-| `com.android.mediaprovider` | Media storage |
-| `com.android.os.statsd` | Statistics daemon |
-| `com.android.permission` | Permission controller |
-| `com.android.resolv` | DNS resolver |
-| `com.android.sdkext` | SDK extensions |
-| `com.android.tethering` | Tethering and connectivity |
-| `com.android.wifi` | Wi-Fi stack |
-| `com.android.neuralnetworks` | Neural Networks HAL |
-| `com.android.virt` | Virtualization framework |
+| `com.android.adbd` | Android 调试桥守护进程 |
+| `com.android.art` | Android 运行时（ART） |
+| `com.android.bt` | 蓝牙协议栈 |
+| `com.android.conscrypt` | TLS/SSL 提供方 |
+| `com.android.i18n` | 国际化（ICU） |
+| `com.android.media` | 媒体框架 |
+| `com.android.media.swcodec` | 软件编解码器 |
+| `com.android.mediaprovider` | 媒体存储 |
+| `com.android.os.statsd` | 统计守护进程 |
+| `com.android.permission` | 权限控制器 |
+| `com.android.resolv` | DNS 解析器 |
+| `com.android.sdkext` | SDK 扩展 |
+| `com.android.tethering` | 网络共享与连接 |
+| `com.android.wifi` | Wi‑Fi 协议栈 |
+| `com.android.neuralnetworks` | 神经网络 HAL |
+| `com.android.virt` | 虚拟化框架 |
 
 ---
+## 2.8 AOSP 中的 Bazel
 
-## 2.8 Bazel in AOSP
+### 2.8.1 为什么使用 Bazel？
 
-### 2.8.1 Why Bazel?
+Bazel 是 Google 的开源构建系统，由其内部系统 Blaze 演化而来。与 Soong 相比，它具备以下优势：
 
-Bazel is Google's open-source build system, evolved from their internal system
-Blaze. It offers several advantages over Soong:
+- **密封性（Hermeticity）：** 构建过程被沙盒化且可复现。
+- **远程执行（Remote execution）：** 构建动作可以分发到集群执行。
+- **缓存（Caching）：** 构建结果可以在开发者与 CI 之间共享。
+- **可扩展性（Scalability）：** 面向数十亿行代码的代码仓库设计。
+- **语言支持：** 通过 Starlark 规则对多种语言提供一流支持。
 
-- **Hermeticity:** Builds are sandboxed and reproducible.
-- **Remote execution:** Build actions can be distributed across a cluster.
-- **Caching:** Build results can be shared across developers and CI.
-- **Scalability:** Designed for repositories with billions of lines of code.
-- **Language support:** First-class support for many languages through Starlark
-  rules.
+Google 一直在将 AOSP 的部分构建迁移至 Bazel，但这是一项渐进性的、持续数年的工作。
 
-Google has been working to migrate parts of AOSP's build to Bazel, but this
-is an incremental, multi-year effort.
+### 2.8.2 当前状态
 
-### 2.8.2 Current Status
+截至当前 AOSP 发布版本，Bazel 在平台构建中的角色仍处于实验阶段且较为有限：
 
-As of the current AOSP release, Bazel's role in the platform build is
-experimental and limited:
+- **内核构建（Kleaf）：** 内核构建系统已迁移至 Bazel（见第 2.9 节）。
+- **部分外部项目：** 一些外部项目（如 Skia）在保留 Soong 定义的同时，也维护着 Bazel 构建文件。
+- **构建实验：** `build/pesto/experiments/` 目录中包含实验性的 Bazel 集成测试。
 
-- **Kernel builds (Kleaf):** The kernel build system has been migrated to
-  Bazel (see Section 2.9).
-- **Select external projects:** Some external projects like Skia maintain
-  Bazel build files alongside their Soong definitions.
-- **Build experiments:** The `build/pesto/experiments/` directory contains
-  experimental Bazel integration tests.
+### 2.8.3 bp2build：已被移除的转换步骤
 
-### 2.8.3 bp2build: A Since-Removed Conversion Step
+在几年时间里，该迁移依赖一个名为 `bp2build` 的工具，该工具位于 `build/soong/` 下，用于将 `Android.bp` 模块定义转换为 Bazel 的 `BUILD.bazel` 文件。它的工作原理是：解析所有 `Android.bp` 文件（与 Soong 解析方式相同），为每个已注册转换的模块类型生成对应的 Bazel 规则，并将 `BUILD.bazel` 文件写入 `Android.bp` 文件旁边。该转换是非强制且渐进的：只有显式开启该功能的模块才会被转换。
 
-For a few years the migration relied on a tool called `bp2build`, which lived
-under `build/soong/` and converted `Android.bp` module definitions into Bazel
-`BUILD.bazel` files. It worked by parsing all `Android.bp` files (the same way
-Soong does), generating an equivalent Bazel rule for each module type that had
-a registered conversion, and writing `BUILD.bazel` files alongside the
-`Android.bp` files. The conversion was opt-in and incremental: only modules
-explicitly enabled for it were converted.
-
-A typical conversion turned an `Android.bp` module like this:
+典型的转换会将如下 `Android.bp` 模块：
 
 ```
 cc_library {
@@ -3691,7 +3351,7 @@ cc_library {
 }
 ```
 
-into a generated `BUILD.bazel` rule like this:
+转换为生成的 `BUILD.bazel` 规则，如下所示：
 
 ```python
 cc_library_shared(
@@ -3701,14 +3361,11 @@ cc_library_shared(
 )
 ```
 
-`bp2build` has since been removed from the AOSP tree; no `build/soong/bp2build/`
-directory or functional code remains. The remaining Bazel work centers on Kleaf
-(Section 2.9) and the `build/pesto/` experiments rather than on whole-tree
-`Android.bp` conversion.
+`bp2build` 随后已从 AOSP 源码树中移除；`build/soong/bp2build/` 目录及相关功能代码均已不复存在。剩余的 Bazel 工作主要集中在 Kleaf（第 2.9 节）和 `build/pesto/` 实验上，而不是全树的 `Android.bp` 转换。
 
-### 2.8.4 The `build/pesto/` Directory
+### 2.8.4 `build/pesto/` 目录
 
-The Bazel integration experiments live in `build/pesto/`:
+Bazel 集成实验位于 `build/pesto/` 目录中：
 
 ```
 build/pesto/
@@ -3717,14 +3374,11 @@ build/pesto/
     prepare_bazel_test_env
 ```
 
-This directory is intentionally sparse -- the primary Bazel work is in the
-kernel build system (Kleaf) and in individual projects that maintain their own
-Bazel build files.
+该目录刻意保持精简——主要的 Bazel 工作在内核构建系统（Kleaf）以及那些自行维护 Bazel 构建文件的个体项目中。
 
-### 2.8.5 Build Performance with RBE
+### 2.8.5 使用 RBE 提升构建性能
 
-AOSP already supports RBE for some build actions through Soong's `remoteexec`
-package (`build/soong/remoteexec/`). To enable RBE:
+AOSP 已通过 Soong 的 `remoteexec` 包（`build/soong/remoteexec/`）支持对部分构建动作使用 RBE（远程构建执行，Remote Build Execution）。要启用 RBE：
 
 ```bash
 # Source the RBE setup script
@@ -3739,26 +3393,23 @@ export RBE_DIR=...      # RBE client directory
 m -j200  # Higher parallelism since work is distributed
 ```
 
-With RBE configured and a remote worker pool available, build times can
-decrease dramatically:
+在正确配置 RBE 并拥有远程工作池后，构建时间可显著缩短：
 
-| Build Type | Local (16 cores) | With RBE (~500 cores) |
+| 构建类型 | 本地（16 核） | 启用 RBE（约 500 核） |
 |-----------|------------------|----------------------|
-| Full clean build | 3-4 hours | 30-45 minutes |
-| Incremental (small change) | 5-15 minutes | 2-5 minutes |
-| Incremental (framework) | 20-40 minutes | 10-15 minutes |
+| 全量清洁构建 | 3-4 小时 | 30-45 分钟 |
+| 增量构建（小改动） | 5-15 分钟 | 2-5 分钟 |
+| 增量构建（框架） | 20-40 分钟 | 10-15 分钟 |
 
-The performance gains come from:
+性能提升源自：
 
-- Distributing compilation across many machines
-- Caching compilation results (cache hit = zero cost)
-- Reduced I/O contention (remote machines have fast storage)
+- 在多台机器上分发编译任务
+- 缓存编译结果（缓存命中 = 零开销）
+- 降低 I/O 争用（远程机器使用高速存储）
 
-### 2.8.6 Skia's Bazel Build
+### 2.8.6 Skia 的 Bazel 构建
 
-One of the more mature Bazel integrations is in the Skia graphics library
-(`external/skia/bazel/`). This directory contains a complete Bazel build
-system for Skia, with files like:
+其中一个较为成熟的 Bazel 集成案例是 Skia 图形库（`external/skia/bazel/`）。该目录包含一套完整的 Skia Bazel 构建系统，其中包含的文件如：
 
 ```
 external/skia/bazel/
@@ -3776,34 +3427,24 @@ external/skia/bazel/
   gcs_mirror.bzl           <-- Google Cloud Storage mirror rules
 ```
 
-This shows the pattern for projects that want to support both Soong (for
-integration with the AOSP build) and Bazel (for standalone development or
-remote execution).
+这展示了同时支持 Soong（用于集成到 AOSP 构建）和 Bazel（用于独立开发或远程执行）的项目的通用模式。
 
-### 2.8.7 Remote Build Execution (RBE)
+### 2.8.7 远程构建执行（RBE）
 
-One of Bazel's key advantages is support for Remote Build Execution (RBE).
-AOSP already supports RBE for some build actions through Soong's `remoteexec`
-package (`build/soong/remoteexec/`). The `build/make/rbesetup.sh` script
-helps configure RBE credentials and endpoints.
+Bazel 的关键优势之一是对远程构建执行（RBE）的支持。AOSP 已通过 Soong 的 `remoteexec` 包（`build/soong/remoteexec/`）支持对部分构建动作使用 RBE。`build/make/rbesetup.sh` 脚本用于配置 RBE 凭据和终端。
 
-RBE works by:
+RBE 的工作流程如下：
 
-1. Analyzing the build graph to identify actions that can run remotely
-2. Uploading action inputs to a Content Addressable Store (CAS)
-3. Executing the action on a remote worker
-4. Downloading the outputs (or retrieving them from the action cache)
+1. 分析构建图，找出可远程运行的动作
+2. 将动作的输入上传至内容寻址存储（Content Addressable Store，CAS）
+3. 在远程工作机上执行该动作
+4. 下载输出（或从动作缓存中获取）
 
-For large builds, RBE can dramatically reduce build times by distributing
-compilation across hundreds of machines.
+对于大型构建，RBE 通过将编译分发到数百台机器上，能够大幅缩短构建时间。
 
-### 2.8.8 Mixed Builds: The Abandoned Transition
+### 2.8.8 混合构建：已放弃的过渡方案
 
-For a while the planned route to Bazel ran through **mixed builds**, where
-Soong and Bazel would build different modules and feed a single Ninja manifest.
-The `bp2build` tool (Section 2.8.3) generated the `BUILD.bazel` files that the
-Bazel half consumed. That transition was abandoned and `bp2build` was removed;
-the diagram below records the plan as it once stood.
+曾经，通向 Bazel 的计划路径是**混合构建**——Soong 和 Bazel 分别构建不同的模块，并整合输出到同一份 Ninja 清单中。`bp2build` 工具（第 2.8.3 节）生成 `BUILD.bazel` 文件，供 Bazel 这一半使用。该过渡方案已被放弃，`bp2build` 也已被移除；下面的图表记录了该计划原有形态。
 
 ```mermaid
 graph LR
@@ -3833,33 +3474,24 @@ graph LR
     style Bazel2 fill:#4a90d9,color:#fff
 ```
 
-In that design some modules would have been built by Soong and others by Bazel,
-with the results combined into a single Ninja manifest. The current build is
-purely Soong + Kati driven, and the whole-tree `Android.bp`-to-Bazel conversion
-no longer exists.
+在该设计中，部分模块由 Soong 构建，另一些由 Bazel 构建，结果合并到单一 Ninja 清单。当前的构建完全由 Soong + Kati 驱动，全树的 `Android.bp` 到 Bazel 的转换已不复存在。
+## 2.9 Kleaf——内核构建系统
 
----
+### 2.9.1 概览
 
-## 2.9 Kleaf -- Kernel Build System
+Kleaf（基于 Bazel 的内核构建系统）是 AOSP 的基于 Bazel 的内核构建系统。不同于平台构建（使用 Soong），内核构建已完全迁移至 Bazel。Kleaf 提供封闭、可复现的内核构建，支持以下特性：
 
-### 2.9.1 Overview
+- 多种架构（ARM64、ARM、x86_64、i386、RISC-V 64）
+- 通用内核映像（Generic Kernel Image，GKI）架构
+- 自定义和用户提供的工具链
+- 远程构建执行
+- 增量构建
 
-Kleaf is AOSP's Bazel-based kernel build system. Unlike the platform build
-(which uses Soong), the kernel build has been fully migrated to Bazel. Kleaf
-provides hermetic, reproducible kernel builds with support for:
+### 2.9.2 工具链配置
 
-- Multiple architectures (ARM64, ARM, x86_64, i386, RISC-V 64)
-- The Generic Kernel Image (GKI) architecture
-- Custom and user-provided toolchains
-- Remote build execution
-- Incremental builds
+Kleaf 的工具链配置位于 `prebuilts/clang/host/linux-x86/kleaf/`。关键文件包括：
 
-### 2.9.2 Toolchain Configuration
-
-Kleaf's toolchain configuration lives in
-`prebuilts/clang/host/linux-x86/kleaf/`. The key files are:
-
-**`architecture_constants.bzl`** defines the supported architectures:
+**`architecture_constants.bzl`** 定义了支持的架构：
 
 ```python
 """List of supported architectures by Kleaf."""
@@ -3920,13 +3552,11 @@ SUPPORTED_ARCHITECTURES = [
 ]
 ```
 
-**Source:** `prebuilts/clang/host/linux-x86/kleaf/architecture_constants.bzl`
+**源文件：** `prebuilts/clang/host/linux-x86/kleaf/architecture_constants.bzl`
 
-Note the inclusion of `riscv64` -- this reflects AOSP's ongoing work to support
-the RISC-V architecture, which is expected to become increasingly important for
-Android devices.
+注意其中包含 `riscv64` —— 这反映了 AOSP 正在进行的对 RISC-V 架构的支持工作，预计这一架构对 Android 设备将变得越来越重要。
 
-**`clang_toolchain.bzl`** defines the actual Clang toolchain rules:
+**`clang_toolchain.bzl`** 定义了实际的 Clang 工具链规则：
 
 ```python
 """Defines a cc toolchain for kernel build, based on clang."""
@@ -3958,19 +3588,17 @@ def _clang_toolchain_internal(
     """
 ```
 
-**Source:** `prebuilts/clang/host/linux-x86/kleaf/clang_toolchain.bzl`, lines 15-50
+**源文件：** `prebuilts/clang/host/linux-x86/kleaf/clang_toolchain.bzl`，第 15-50 行
 
-### 2.9.3 Toolchain Resolution
+### 2.9.3 工具链解析
 
-Kleaf supports two types of toolchains, as described in its README:
+Kleaf 支持两种类型的工具链，如其 README 所述：
 
-1. **Default toolchains:** Named `{target_os}_{target_cpu}_clang_toolchain`,
-   these are the fallback toolchains when no version is specified.
+1. **默认工具链：** 命名为 `{target_os}_{target_cpu}_clang_toolchain`，当没有指定版本时，这些工具链会作为回退使用。
 
-2. **User toolchains:** Provided via `--user_clang_toolchain` flag, these
-   override the defaults for development or testing.
+2. **用户工具链：** 通过 `--user_clang_toolchain` 标志提供，这些工具链会覆盖默认项，用于开发或测试。
 
-The resolution process follows Bazel's standard toolchain resolution:
+解析过程遵循 Bazel 的标准工具链解析机制：
 
 ```
 For a build without any flags or transitions, Bazel uses
@@ -3983,12 +3611,11 @@ is wrapped in an android_filegroup with a given cpu, the target
 platform has two constraint values (android, {cpu}).
 ```
 
-**Source:** `prebuilts/clang/host/linux-x86/kleaf/README.md`, lines 88-99
+**源文件：** `prebuilts/clang/host/linux-x86/kleaf/README.md`，第 88-99 行
 
-### 2.9.4 Building a Kernel with Kleaf
+### 2.9.4 使用 Kleaf 构建内核
 
-To build a kernel using Kleaf, you use Bazel commands (typically wrapped by
-a `build/kernel/build.sh` or `tools/bazel` script):
+要使用 Kleaf 构建内核，你需要通过 Bazel 命令（通常由 `build/kernel/build.sh` 或 `tools/bazel` 脚本封装）进行操作：
 
 ```bash
 # Build the GKI kernel for ARM64
@@ -4005,21 +3632,21 @@ tools/bazel run //private/google-modules/soc/gs201:zuma_dist
 tools/bazel run //common:kernel_aarch64_debug_dist
 ```
 
-The Kleaf build system defines several key Bazel rules:
+Kleaf 构建系统定义了几个关键的 Bazel 规则：
 
-| Rule | Purpose |
-|------|---------|
-| `kernel_build` | Build a kernel binary |
-| `kernel_modules` | Build kernel modules (.ko files) |
-| `kernel_images` | Build boot images |
-| `kernel_modules_install` | Install modules to a staging directory |
-| `kernel_uapi_headers` | Generate userspace API headers |
-| `ddk_module` | Build a Device Driver Kit module |
-| `android_filegroup` | Group files with Android platform annotations |
+| 规则                     | 用途                           |
+|--------------------------|--------------------------------|
+| `kernel_build`           | 构建内核二进制文件             |
+| `kernel_modules`         | 构建内核模块（.ko 文件）       |
+| `kernel_images`          | 构建启动镜像                   |
+| `kernel_modules_install` | 将模块安装到暂存目录           |
+| `kernel_uapi_headers`    | 生成用户空间 API 头文件        |
+| `ddk_module`             | 构建设备驱动套件模块           |
+| `android_filegroup`      | 使用 Android 平台注解对文件分组 |
 
-#### Kleaf Build Configuration
+#### Kleaf 构建配置
 
-Kleaf uses Bazel's configuration system to handle different build variants:
+Kleaf 利用 Bazel 的配置系统来处理不同的构建变体：
 
 ```python
 # Example from a kernel BUILD.bazel file
@@ -4043,13 +3670,11 @@ kernel_build(
 )
 ```
 
-The `build_config` file specifies kernel configuration options (similar to
-the traditional `defconfig` mechanism but adapted for Bazel).
+`build_config` 文件用于指定内核配置选项（类似于传统的 `defconfig` 机制，但针对 Bazel 进行了适配）。
 
-### 2.9.5 Relationship with GKI
+### 2.9.5 与 GKI 的关系
 
-The **Generic Kernel Image (GKI)** is Android's approach to standardizing the
-kernel across devices. Kleaf is the build system that produces GKI kernels.
+**通用内核映像（Generic Kernel Image，GKI）** 是 Android 在不同设备间标准化内核的方法。Kleaf 就是用来生成 GKI 内核的构建系统。
 
 ```mermaid
 graph TB
@@ -4087,89 +3712,78 @@ graph TB
     style CLANG fill:#e8a838,color:#fff
 ```
 
-GKI separates the kernel into:
+GKI 将内核拆分为：
 
-- A **generic kernel binary** (built from the Android Common Kernel source)
-  that is the same across all devices using the same Android version
-- **Vendor kernel modules** (`.ko` files) that contain device-specific drivers
+- 一个**通用内核二进制文件**（由 Android 通用内核源代码构建），该文件在所有使用相同 Android 版本的设备上保持一致
+- **供应商内核模块**（`.ko` 文件），其中包含设备特定的驱动程序
 
-Kleaf builds both components, with the generic kernel being the primary GKI
-artifact and vendor modules being built separately for each device.
+Kleaf 同时构建这两个组件，通用内核是主要的 GKI 产出，而供应商模块则针对每台设备单独构建。
 
-### 2.9.6 GKI Compliance and Stability
+### 2.9.6 GKI 合规性与稳定性
 
-The GKI architecture imposes strict requirements on kernel modules:
+GKI 架构对内核模块施加了严格的要求：
 
-- **KMI (Kernel Module Interface) stability:** The interface between the
-  generic kernel and vendor modules must remain stable within a GKI release.
-  Vendor modules compiled against GKI 6.1 must work with any GKI 6.1 kernel.
-- **Symbol lists:** The GKI kernel exports a defined set of symbols that
-  vendor modules can use. The symbol list is version-controlled.
-- **Module signing:** All GKI modules must be signed with the GKI signing key.
-- **ABI monitoring:** Automated tools compare the kernel ABI between builds
-  to detect breaking changes.
+- **KMI（内核模块接口）稳定性：** 通用内核与供应商模块之间的接口必须在一个 GKI 版本内保持稳定。针对 GKI 6.1 编译的供应商模块必须能与任何 GKI 6.1 内核一起工作。
+- **符号列表：** GKI 内核导出一组已定义的、可供供应商模块使用的符号。符号列表受版本控制。
+- **模块签名：** 所有 GKI 模块都必须使用 GKI 签名密钥进行签名。
+- **ABI 监控：** 自动化工具会对比构建之间的内核 ABI，以检测破坏性变更。
 
-Kleaf integrates these requirements into its build rules, automatically
-checking KMI compliance and generating signed modules.
+Kleaf 将这些要求集成到其构建规则中，自动检查 KMI 合规性并生成已签名的模块。
 
-### 2.9.7 Kleaf vs. Traditional Kernel Build
+### 2.9.7 Kleaf 与传统内核构建的对比
 
-Comparing the traditional kernel build with Kleaf:
+对比传统内核构建与 Kleaf：
 
-| Aspect | Traditional (`build/build.sh`) | Kleaf (Bazel) |
-|--------|-------------------------------|---------------|
-| Build tool | Shell scripts + Make | Bazel |
-| Hermeticity | Depends on host tools | Fully hermetic |
-| Caching | None (or manual) | Built-in content-addressable |
-| Remote execution | No | Yes (via RBE) |
-| Incremental builds | Limited | Full Bazel incremental |
-| Toolchain management | Manual | Bazel toolchain rules |
-| Reproducibility | Best-effort | Guaranteed |
-| Configuration | build.config files | Bazel configs + build.config |
-| Multi-device support | Sequential | Parallel |
+| 方面               | 传统（`build/build.sh`） | Kleaf（Bazel）           |
+|---------------------|---------------------------|----------------------------|
+| 构建工具            | Shell 脚本 + Make         | Bazel                      |
+| 封闭性              | 依赖宿主机工具            | 完全封闭                   |
+| 缓存                | 无（或手工）              | 内置内容寻址缓存           |
+| 远程执行            | 否                        | 是（通过 RBE）             |
+| 增量构建            | 有限                      | 完全的 Bazel 增量构建      |
+| 工具链管理          | 手工管理                  | Bazel 工具链规则           |
+| 可复现性            | 尽力而为                  | 有保证                     |
+| 配置                | build.config 文件         | Bazel 配置 + build.config  |
+| 多设备支持          | 顺序构建                  | 并行构建                   |
 
-The migration to Kleaf has been one of AOSP's most successful Bazel
-integrations, demonstrating the benefits of Bazel's hermetic build model.
+向 Kleaf 的迁移是 AOSP 中最成功的 Bazel 集成案例之一，展现了 Bazel 封闭构建模型带来的好处。
 
-### 2.9.8 Key Kleaf Files
+### 2.9.8 关键的 Kleaf 文件
 
-| File | Purpose |
-|------|---------|
-| `BUILD.bazel` | Top-level toolchain declarations |
-| `clang_toolchain.bzl` | Clang toolchain rule definitions |
-| `architecture_constants.bzl` | Supported architecture definitions |
-| `clang_config.bzl` | Clang configuration (flags, features) |
-| `clang_toolchain_repository.bzl` | Repository rules for user toolchains |
-| `common.bzl` | Common utilities |
-| `linux.bzl` | Linux-specific configuration |
-| `android.bzl` | Android-specific configuration |
-| `empty_toolchain.bzl` | No-op toolchain for unsupported platforms |
-| `template_BUILD.bazel` | Template for generated BUILD files |
+| 文件                                    | 用途                                |
+|-----------------------------------------|-------------------------------------|
+| `BUILD.bazel`                           | 顶层工具链声明                      |
+| `clang_toolchain.bzl`                   | Clang 工具链规则定义                |
+| `architecture_constants.bzl`            | 支持的架构定义                      |
+| `clang_config.bzl`                      | Clang 配置（标志、特性）            |
+| `clang_toolchain_repository.bzl`        | 用户工具链的仓库规则                |
+| `common.bzl`                            | 通用工具                            |
+| `linux.bzl`                             | 特定于 Linux 的配置                 |
+| `android.bzl`                           | 特定于 Android 的配置               |
+| `empty_toolchain.bzl`                   | 用于不支持的平台的无操作（no-op）工具链 |
+| `template_BUILD.bazel`                  | 用于生成 BUILD 文件的模板           |
 
 ---
+## 2.10 高级主题
 
-## 2.10 Advanced Topics
+### 2.10.1 `soong.<TARGET_PRODUCT>.variables` 桥接文件
 
-### 2.10.1 The `soong.<TARGET_PRODUCT>.variables` Bridge
-
-Soong and Kati need to share configuration information. Kati writes a JSON
-file that Soong reads. The path is keyed by `TARGET_PRODUCT` (the product
-component of your lunch combo — for
-`lunch aosp_cf_x86_64_phone-trunk_staging-userdebug`,
-`TARGET_PRODUCT=aosp_cf_x86_64_phone`):
+Soong 和 Kati 需要共享配置信息。Kati 会写入一个 JSON 文件，供 Soong 读取。该文件的路径由 `TARGET_PRODUCT`（即你的 lunch 组合中的产品部分——例如对于
+`lunch aosp_cf_x86_64_phone-trunk_staging-userdebug`，
+`TARGET_PRODUCT=aosp_cf_x86_64_phone`）决定：
 
 ```
 out/soong/soong.<TARGET_PRODUCT>.variables
 ```
 
-The path is constructed in `build/make/core/config.mk:1317`:
+该路径在 `build/make/core/config.mk:1317` 中构建：
 
 ```makefile
 SOONG_VARIABLES := $(SOONG_OUT_DIR)/soong.$(TARGET_PRODUCT)$(COVERAGE_SUFFIX).variables
 ```
 
-For the `aosp_cf_x86_64_phone` lunch combo above, the file is
-`out/soong/soong.aosp_cf_x86_64_phone.variables`. A typical payload looks like:
+对于上面提到的 `aosp_cf_x86_64_phone` lunch 组合，该文件为
+`out/soong/soong.aosp_cf_x86_64_phone.variables`。一个典型的内容示例如下：
 
 ```json
 {
@@ -4188,28 +3802,18 @@ For the `aosp_cf_x86_64_phone` lunch combo above, the file is
 }
 ```
 
-This file bridges the Make world (where product configuration lives) with the
-Go world (where module compilation happens). When you change a product
-variable in a `.mk` file, it flows through this file to affect Soong's
-behavior. (Soong falls back to a plain `out/soong/soong.variables` only when
-`TARGET_PRODUCT` is unset; a lunched build always writes the
-product-suffixed file.)
+该文件桥接了 Make 世界（产品配置所在之处）与 Go 世界（模块编译发生之处）。当你在 `.mk` 文件中更改产品变量时，这些更改会通过此文件流向 Soong，影响其行为。（只有当 `TARGET_PRODUCT` 未设置时，Soong 才会回退到普通的 `out/soong/soong.variables`；已执行 lunch 的构建始终会写入带产品后缀的文件。）
 
-### 2.10.2 ABI Stability and VNDK
+### 2.10.2 ABI 稳定性与 VNDK
 
-The Android build system enforces **ABI (Application Binary Interface)
-stability** through several mechanisms:
+Android 构建系统通过多种机制强制保证 **ABI（Application Binary Interface，应用二进制接口）稳定性**：
 
-- **VNDK (Vendor Native Development Kit):** A set of system libraries that
-  vendors can depend on with guaranteed ABI stability across Android versions.
-- **AIDL interfaces:** Stable IPC interfaces between system and vendor
-  partitions.
-- **HIDL interfaces:** Hardware Abstraction Layer interfaces (legacy, being
-  replaced by AIDL).
-- **System SDK:** Stable Java APIs for vendor applications.
+- **VNDK（Vendor Native Development Kit，供应商原生开发套件）：** 一组系统库，供应商可依赖它们，并保证跨 Android 版本拥有稳定的 ABI。
+- **AIDL 接口：** 系统分区与供应商分区之间稳定的 IPC 接口。
+- **HIDL 接口：** 硬件抽象层接口（旧版，正逐步被 AIDL 取代）。
+- **System SDK：** 为供应商应用提供的稳定 Java API。
 
-The build system tracks which modules are part of the VNDK and enforces
-dependency rules:
+构建系统会追踪哪些模块属于 VNDK，并强制执行依赖规则：
 
 ```
 // Module that is part of the VNDK
@@ -4222,13 +3826,11 @@ cc_library {
 }
 ```
 
-Vendor modules can only depend on VNDK libraries and their own private
-libraries. The build system rejects dependencies that would cross the
-system/vendor boundary through non-stable interfaces.
+供应商模块只能依赖 VNDK 库及其自己的私有库。构建系统会拒绝那些通过非稳定接口跨越系统/供应商边界的依赖。
 
-### 2.10.3 Build Flags and Feature Gates
+### 2.10.3 构建标志与功能开关
 
-AOSP uses **aconfig** (Android Configuration) for feature flags:
+AOSP 使用 **aconfig**（Android Configuration）来管理功能标志：
 
 ```
 // Flag declaration (in .aconfig file)
@@ -4242,7 +3844,7 @@ flag {
 }
 ```
 
-Feature flags are resolved at build time based on the release configuration:
+功能标志在构建时根据发布配置解析：
 
 ```
 // Using a flag in Android.bp
@@ -4255,12 +3857,11 @@ cc_library {
 }
 ```
 
-This mechanism allows the same source tree to produce different builds
-depending on the release configuration, without requiring separate branches.
+这一机制使得同一源代码树可以根据不同的发布配置产出不同的构建，而无需维护单独的分支。
 
-### 2.10.4 Build System Metrics
+### 2.10.4 构建系统指标
 
-The AOSP build system collects detailed metrics about build performance:
+AOSP 构建系统会收集关于构建性能的详细指标：
 
 ```bash
 # Build with metrics collection
@@ -4270,43 +3871,36 @@ m --build-event-log=build_event.log
 cat out/soong_build_metrics.pb | protoc --decode=...
 ```
 
-Key metrics include:
+关键指标包括：
 
-- Total build time
-- Time spent in each phase (Soong, Kati, Ninja)
-- Number of modules processed
-- Cache hit rates
-- Memory usage peaks
-- I/O statistics
+- 总构建时间
+- 每个阶段所花费的时间（Soong、Kati、Ninja）
+- 处理的模块数量
+- 缓存命中率
+- 内存使用峰值
+- I/O 统计信息
 
-These metrics are invaluable for identifying build performance bottlenecks
-and tracking improvements across releases.
+这些指标对于识别构建性能瓶颈和追踪各版本间的改进至关重要。
 
-### 2.10.5 Reproducible Builds
+### 2.10.5 可重现构建
 
-AOSP strives for reproducible builds -- given the same source code and build
-environment, the output should be identical. This is achieved through:
+AOSP 致力于实现可重现构建——即给定相同的源代码和构建环境，输出应当完全一致。这通过以下方式实现：
 
-- **Fixed timestamps:** Build outputs use deterministic timestamps rather than
-  the current time.
-- **Sorted inputs:** File lists and directory traversals are sorted to
-  eliminate ordering-dependent variations.
-- **Hermetic toolchain:** Prebuilt compilers and tools are checked into the
-  repository.
-- **Sandboxed builds:** Soong restricts access to files outside the declared
-  inputs.
-- **BUILD_DATETIME_FILE:** A fixed build timestamp used across all build rules.
+- **固定时间戳：** 构建输出使用确定性的时间戳，而非当前时间。
+- **有序的输入：** 文件列表和目录遍历经过排序，以消除因顺序引起的差异。
+- **封闭式工具链：** 预构建的编译器和工具已签入代码仓库。
+- **沙盒化构建：** Soong 限制对声明输入之外文件的访问。
+- **BUILD_DATETIME_FILE：** 一个固定的构建时间戳，用于所有构建规则。
 
-Reproducibility is important for:
+可重现性对于以下方面非常重要：
 
-- Security auditing (verifying that a binary matches its source)
-- CI/CD caching (identical inputs produce identical outputs)
-- Regulatory compliance (some markets require reproducible builds)
+- 安全审计（验证二进制文件与其源代码是否匹配）
+- CI/CD 缓存（相同的输入产生相同的输出）
+- 法规遵从（某些市场要求可重现构建）
 
-### 2.10.6 Build System Internals: Module Variant Architecture
+### 2.10.6 构建系统内部机制：模块变体架构
 
-One of the most complex aspects of the build system is module variant
-management. A single `cc_library` declaration can expand into many variants:
+构建系统最复杂的方面之一是模块变体管理。一个单独的 `cc_library` 声明可以展开为许多变体：
 
 ```mermaid
 graph TB
@@ -4356,28 +3950,19 @@ graph TB
     style PLATFORM fill:#d94a4a,color:#fff
 ```
 
-A single `cc_library` can thus expand into dozens of variants, each producing
-its own binary. The mutator system handles this expansion systematically:
+因此，一个 `cc_library` 可以展开为数十个变体，每个变体都生成自己的二进制文件。变体系统通过以下方式系统地处理这种展开：
 
-1. **Architecture mutator:** Creates one variant per target architecture
-   (arm64, x86_64, etc.) plus host variants.
-2. **Link type mutator:** Creates shared and static library variants.
-3. **APEX mutator:** Creates one variant per APEX the library appears in,
-   plus a platform variant.
-4. **Sanitizer mutator:** Creates variants for ASan, TSan, HWSan, etc.
-5. **Image mutator:** Creates variants for different partition images.
+1. **架构变体处理器：** 为每个目标架构（arm64、x86_64 等）创建一个变体，外加宿主变体。
+2. **链接类型变体处理器：** 创建共享库和静态库变体。
+3. **APEX 变体处理器：** 为该库所在的每个 APEX 创建一个变体，外加一个平台变体。
+4. **清理器变体处理器：** 为 ASan、TSan、HWSan 等创建变体。
+5. **镜像变体处理器：** 为不同的分区镜像创建变体。
 
-This is why the `out/soong/.intermediates/` directory is so large -- it
-contains separate build artifacts for every variant of every module.
+这就是 `out/soong/.intermediates/` 目录如此庞大的原因——它包含了每个模块、每个变体的独立构建产物。
 
-### 2.10.7 The Soong API Compliance Database
+### 2.10.7 Soong API 合规性数据库
 
-Android 17 adds a build-wide **Soong API database** that captures a structured
-snapshot of every module the build analyzed -- its type, location, install and
-built files, license metadata, team ownership, and language-specific
-dependency lists. This is used by compliance and software-bill-of-materials
-(SBOM) tooling rather than by compilation itself. The logic lives in
-`build/soong/soong_api/`, registered as a parallel Soong singleton:
+Android 17 增加了一个构建全局的 **Soong API 数据库**，它捕获了构建分析过的每个模块的结构化快照——包括模块类型、位置、安装文件和已构建文件、许可证元数据、团队归属以及语言特定的依赖列表。这用于合规性和软件物料清单（SBOM）工具，而非编译本身。相关逻辑位于 `build/soong/soong_api/`，注册为一个并行的 Soong 单例：
 
 ```go
 func init() {
@@ -4385,11 +3970,9 @@ func init() {
 }
 ```
 
-**Source:** `build/soong/soong_api/soong_api.go`, lines 35-37
+**来源：** `build/soong/soong_api/soong_api.go`，第 35-37 行
 
-The singleton walks every module proxy in the graph and emits one
-`SoongApiModuleRecord` per module. The record carries identity, location,
-target/variant info, status, and per-language artifacts:
+该单例会遍历图中的每个模块代理，并为每个模块输出一个 `SoongApiModuleRecord`。该记录承载了模块标识、位置信息、目标/变体信息、状态以及针对每种语言的产物：
 
 ```go
 func (c *soongApiSingleton) GenerateBuildActions(ctx android.SingletonContext) {
@@ -4418,26 +4001,15 @@ func (c *soongApiSingleton) GenerateBuildActions(ctx android.SingletonContext) {
 }
 ```
 
-**Source:** `build/soong/soong_api/soong_api.go`, lines 104-141
+**来源：** `build/soong/soong_api/soong_api.go`，第 104-141 行
 
-The records are written out as `soong_api.json`, packed into a
-`soong_api.zip`, and loaded into a queryable `soong_api.db` by the
-`soong_api_db_loader` host tool. Each record also records CIPD provenance
-(`CipdVersion`, `CipdPackageName`), which is how a prebuilt sourced from a
-`cipd_package` module (Section 2.4.2) carries its upstream package version into
-SBOM generation.
+这些记录会写入 `soong_api.json`，打包到 `soong_api.zip` 中，并由 `soong_api_db_loader` 主机工具加载到可查询的 `soong_api.db` 中。每个记录还会记录 CIPD 溯源信息（`CipdVersion`、`CipdPackageName`），这就是源于 `cipd_package` 模块（第 2.4.2 节）的预构建组件，在生成 SBOM 时携带其上游包版本的方式。
 
-### 2.10.8 Partial Analysis and On-Demand Variants
+### 2.10.8 部分分析（Partial Analysis）与按需变体（On-Demand Variants）
 
-Soong's analysis phase normally instantiates *every* variant of *every* module
-in the tree before generating any build rules, which is part of why a clean
-`m nothing` still takes meaningful time. Android 17 introduces two related
-mechanisms to shrink that work.
+Soong 的分析阶段通常会在生成任何构建规则之前，实例化树中*每个*模块的*所有*变体，这也是为何一次干净的 `m nothing` 构建仍需要可观时间的原因之一。Android 17 引入了两种相关机制来缩小这部分工作量。
 
-**Partial analysis** lets you restrict the analysis graph to a named set of
-targets and their transitive closure. `soong_ui` reads the
-`SOONG_PARTIAL_ANALYSIS` environment variable and forwards it to `soong_build`
-as `--partial-analysis-targets`:
+**部分分析**允许你将分析图限制在一组命名目标及其传递闭包中。`soong_ui` 读取 `SOONG_PARTIAL_ANALYSIS` 环境变量，并将其作为 `--partial-analysis-targets` 转发给 `soong_build`：
 
 ```go
 if value, ok := ret.environ.Get("SOONG_PARTIAL_ANALYSIS"); ok {
@@ -4445,18 +4017,11 @@ if value, ok := ret.environ.Get("SOONG_PARTIAL_ANALYSIS"); ok {
 }
 ```
 
-**Source:** `build/soong/ui/build/config.go`, lines 367-369
+**来源：** `build/soong/ui/build/config.go`，第 367-369 行
 
-Blueprint then orders mutators so that a "pre-partial" group runs before the
-partial-analysis cutover, after which only the requested targets are pulled
-into the graph (`build/blueprint/context.go` tracks this via
-`mutatorIndexPartialAnalysis` and `partialAnalysisTargets`).
+之后，Blueprint 会安排变体处理器的顺序，使得“预部分分析”分组在部分分析切换点之前运行，之后仅将请求的目标纳入图中（`build/blueprint/context.go` 通过 `mutatorIndexPartialAnalysis` 和 `partialAnalysisTargets` 追踪此过程）。
 
-**On-demand variants** change *how* variants are materialized. Instead of every
-mutator eagerly splitting every module into all of its possible variants, a
-module group can register the variants it *supports* and then create them
-lazily, only when a dependency edge actually requests one. Blueprint records
-the supported-but-not-yet-created variants per module group:
+**按需变体**则改变了变体的*具体化方式*。不是让每个变体处理器急于将每个模块拆分为所有可能的变体，而是模块组可以注册它*支持*的变体，然后仅在依赖边确实请求某个变体时才会懒创建。Blueprint 为每个模块组记录已被支持但尚未创建的变体：
 
 ```go
 // Additional variations supported by this module group that were not
@@ -4468,14 +4033,9 @@ supportedVariantsOnDemand map[string]TransitionInfos
 cachedVariantsOnDemand map[string]*moduleInfo
 ```
 
-**Source:** `build/blueprint/context.go`, lines 407-413
+**来源：** `build/blueprint/context.go`，第 407-413 行
 
-When a dependency requests a variant that was not eagerly split, Blueprint
-attempts to create it on demand, re-running the relevant transitions and
-caching the result so duplicate requests are cheap. Eager full splitting is
-still forced in cases where Soong cannot know in advance which variant a
-consumer needs -- notably combined Soong+Make (Kati) builds and builds run with
-`AllowMissingDependencies` -- via `SetSplitAllVariants(true)`:
+当某个依赖请求一个尚未急切拆分的变体时，Blueprint 会尝试按需创建它，重新运行相关的转换并缓存结果，以便重复请求代价很低。但在 Soong 无法预先知道消费者需要哪个变体的情况下——特别是组合的 Soong+Make（Kati）构建以及启用 `AllowMissingDependencies` 的构建——仍会通过 `SetSplitAllVariants(true)` 强制进行全量拆分：
 
 ```go
 if configuration.Getenv("SOONG_SPLIT_ALL_VARIANTS") == "true" ||
@@ -4486,283 +4046,263 @@ if configuration.Getenv("SOONG_SPLIT_ALL_VARIANTS") == "true" ||
 }
 ```
 
-**Source:** `build/soong/cmd/soong_build/main.go`, lines 363-372
+**来源：** `build/soong/cmd/soong_build/main.go`，第 363-372 行
 
-Together, partial analysis (fewer modules in the graph) and on-demand variants
-(fewer variants per module) reduce the analysis cost of focused builds, which
-matters most for the incremental, single-module workflows that developers run
-all day.
+部分分析（图中模块更少）与按需变体（每个模块的变体更少）相结合，降低了聚焦构建的分析成本，这对开发人员全天进行的增量、单模块工作流程影响最大。
+## 2.11 构建系统参考表
 
----
+本节提供整合的参考表，以便在开发过程中快速查阅。
 
-## 2.11 Build System Reference Tables
+### 2.11.1 常用构建命令完整列表
 
-This section provides consolidated reference tables for quick lookup during
-development.
-
-### 2.11.1 Complete List of Common Build Commands
-
-| Command | Purpose | Example |
+| 命令 | 用途 | 示例 |
 |---------|---------|---------|
-| `source build/envsetup.sh` | Initialize build environment | Run once per terminal session |
-| `lunch <target>` | Select build target | `lunch aosp_arm64` |
-| `m` | Build from tree root | `m` or `m droid` |
-| `m <module>` | Build a specific module | `m Settings` |
-| `m <image>` | Build a specific image | `m systemimage` |
-| `mm` | Build current directory | `cd frameworks/base && mm` |
-| `mmm <dir>` | Build specified directory | `mmm packages/apps/Settings` |
-| `m clean` | Delete output directory | |
-| `m nothing` | Run setup only | Useful for checking config |
-| `m soong_docs` | Generate module docs | Output in out/soong/docs/ |
-| `m json-module-graph` | Generate module graph | |
-| `m module-info` | Generate module index | |
-| `atest <test>` | Run a test | `atest SettingsTests` |
-| `croot` | cd to tree root | |
-| `gomod <module>` | cd to module's source | `gomod Settings` |
-| `pathmod <module>` | Print module's path | `pathmod Settings` |
-| `outmod <module>` | Print module's output path | `outmod Settings` |
-| `allmod` | List all modules | |
-| `refreshmod` | Refresh module index | |
-| `printconfig` | Show build configuration | |
-| `get_build_var <var>` | Print a build variable | `get_build_var TARGET_PRODUCT` |
-| `showcommands <target>` | Show build commands | |
-| `bpfmt -w .` | Format Android.bp files | |
-| `androidmk Android.mk` | Convert mk to bp | |
-| `tapas <app>` | Build unbundled app | `tapas Camera eng` |
-| `banchan <apex>` | Build unbundled APEX | `banchan com.android.wifi arm64` |
+| `source build/envsetup.sh` | 初始化构建环境 | 每个终端会话运行一次 |
+| `lunch <target>` | 选择构建目标 | `lunch aosp_arm64` |
+| `m` | 从源代码树根目录构建 | `m` 或 `m droid` |
+| `m <module>` | 构建特定模块 | `m Settings` |
+| `m <image>` | 构建特定映像 | `m systemimage` |
+| `mm` | 构建当前目录 | `cd frameworks/base && mm` |
+| `mmm <dir>` | 构建指定目录 | `mmm packages/apps/Settings` |
+| `m clean` | 删除输出目录 | |
+| `m nothing` | 仅运行设置过程 | 可用于检查配置 |
+| `m soong_docs` | 生成模块文档 | 输出在 out/soong/docs/ |
+| `m json-module-graph` | 生成模块图 | |
+| `m module-info` | 生成模块索引 | |
+| `atest <test>` | 运行测试 | `atest SettingsTests` |
+| `croot` | 切换到源代码树根目录 | |
+| `gomod <module>` | 切换到模块的源目录 | `gomod Settings` |
+| `pathmod <module>` | 打印模块的路径 | `pathmod Settings` |
+| `outmod <module>` | 打印模块的输出路径 | `outmod Settings` |
+| `allmod` | 列出所有模块 | |
+| `refreshmod` | 刷新模块索引 | |
+| `printconfig` | 显示构建配置 | |
+| `get_build_var <var>` | 打印某个构建变量的值 | `get_build_var TARGET_PRODUCT` |
+| `showcommands <target>` | 显示构建命令 | |
+| `bpfmt -w .` | 格式化 Android.bp 文件 | |
+| `androidmk Android.mk` | 将 mk 文件转换为 bp 文件 | |
+| `tapas <app>` | 构建非捆绑应用 | `tapas Camera eng` |
+| `banchan <apex>` | 构建非捆绑 APEX | `banchan com.android.wifi arm64` |
 
-### 2.11.2 Key Environment Variables
+### 2.11.2 关键环境变量
 
-| Variable | Set By | Purpose |
+| 变量 | 设置来源 | 用途 |
 |----------|--------|---------|
-| `TOP` | envsetup.sh | Root of the source tree |
-| `TARGET_PRODUCT` | lunch | Product name (e.g., `aosp_arm64`) |
-| `TARGET_BUILD_VARIANT` | lunch | Build variant (`eng`/`userdebug`/`user`) |
-| `TARGET_RELEASE` | lunch | Release configuration |
-| `TARGET_BUILD_TYPE` | lunch | Always `release` |
-| `TARGET_BUILD_APPS` | tapas/banchan | Unbundled app/APEX names |
-| `ANDROID_PRODUCT_OUT` | lunch | Path to device output directory |
-| `ANDROID_HOST_OUT` | lunch | Path to host tools output |
-| `ANDROID_BUILD_TOP` | envsetup.sh | Same as TOP (deprecated) |
-| `ANDROID_JAVA_HOME` | lunch | Path to JDK |
-| `OUT_DIR` | User (optional) | Override output directory (default: `out`) |
-| `USE_CCACHE` | User (optional) | Enable ccache (`1` to enable) |
-| `CCACHE_DIR` | User (optional) | ccache directory location |
-| `SOONG_DELVE` | User (optional) | Debug port for soong_build |
-| `SOONG_UI_DELVE` | User (optional) | Debug port for soong_ui |
-| `NINJA_STATUS` | User (optional) | Custom Ninja status format |
+| `TOP` | envsetup.sh | 源代码树的根目录 |
+| `TARGET_PRODUCT` | lunch | 产品名称（例如 `aosp_arm64`） |
+| `TARGET_BUILD_VARIANT` | lunch | 构建变体（`eng`/`userdebug`/`user`） |
+| `TARGET_RELEASE` | lunch | 发布配置 |
+| `TARGET_BUILD_TYPE` | lunch | 始终为 `release` |
+| `TARGET_BUILD_APPS` | tapas/banchan | 非捆绑应用/APEX 名称 |
+| `ANDROID_PRODUCT_OUT` | lunch | 设备输出目录的路径 |
+| `ANDROID_HOST_OUT` | lunch | 主机工具输出路径 |
+| `ANDROID_BUILD_TOP` | envsetup.sh | 与 TOP 相同（已弃用） |
+| `ANDROID_JAVA_HOME` | lunch | JDK 路径 |
+| `OUT_DIR` | 用户（可选） | 覆盖输出目录（默认：`out`） |
+| `USE_CCACHE` | 用户（可选） | 启用 ccache（设为 `1` 启用） |
+| `CCACHE_DIR` | 用户（可选） | ccache 目录位置 |
+| `SOONG_DELVE` | 用户（可选） | soong_build 的调试端口 |
+| `SOONG_UI_DELVE` | 用户（可选） | soong_ui 的调试端口 |
+| `NINJA_STATUS` | 用户（可选） | 自定义 Ninja 状态格式 |
 
-### 2.11.3 Common Android.bp Properties for cc_library
+### 2.11.3 cc_library 常见的 Android.bp 属性
 
-| Property | Type | Purpose |
+| 属性 | 类型 | 用途 |
 |----------|------|---------|
-| `name` | string | Module name (must be unique) |
-| `srcs` | list of strings | Source files (supports globs) |
-| `exclude_srcs` | list of strings | Files to exclude from srcs |
-| `generated_sources` | list of strings | Source-generating modules |
-| `generated_headers` | list of strings | Header-generating modules |
-| `cflags` | list of strings | C/C++ compiler flags |
-| `cppflags` | list of strings | C++ only compiler flags |
-| `conlyflags` | list of strings | C only compiler flags |
-| `asflags` | list of strings | Assembly flags |
-| `ldflags` | list of strings | Linker flags |
-| `shared_libs` | list of strings | Shared library dependencies |
-| `static_libs` | list of strings | Static library dependencies |
-| `whole_static_libs` | list of strings | Static libs included entirely |
-| `header_libs` | list of strings | Header-only dependencies |
-| `runtime_libs` | list of strings | Runtime-only shared libraries |
-| `local_include_dirs` | list of strings | Private include paths |
-| `export_include_dirs` | list of strings | Public include paths |
-| `export_shared_lib_headers` | list of strings | Transitively export headers |
-| `stl` | string | C++ STL selection |
-| `host_supported` | bool | Build for host too |
-| `device_supported` | bool | Build for device (default: true) |
-| `vendor` | bool | Install to vendor partition |
-| `vendor_available` | bool | Available to vendor modules |
-| `recovery_available` | bool | Available in recovery |
-| `apex_available` | list of strings | APEX modules this can be in |
-| `min_sdk_version` | string | Minimum SDK version |
-| `defaults` | list of strings | Defaults modules to inherit from |
-| `visibility` | list of strings | Visibility rules |
-| `enabled` | bool | Whether the module is enabled |
-| `arch` | map | Architecture-specific properties |
-| `target` | map | Target-specific properties (android/host) |
-| `multilib` | map | Multilib properties (lib32/lib64) |
-| `sanitize` | map | Sanitizer configuration |
-| `strip` | map | Strip configuration |
-| `pack_relocations` | bool | Pack relocations (default: true) |
-| `allow_undefined_symbols` | bool | Allow undefined symbols |
-| `nocrt` | bool | Don't link C runtime startup |
-| `no_libcrt` | bool | Don't link compiler runtime |
-| `stubs` | map | Generate stubs for versioning |
-| `vndk` | map | VNDK configuration |
+| `name` | 字符串 | 模块名称（必须唯一） |
+| `srcs` | 字符串列表 | 源文件（支持通配符） |
+| `exclude_srcs` | 字符串列表 | 要从 srcs 中排除的文件 |
+| `generated_sources` | 字符串列表 | 生成源代码的模块 |
+| `generated_headers` | 字符串列表 | 生成头文件的模块 |
+| `cflags` | 字符串列表 | C/C++ 编译器标志 |
+| `cppflags` | 字符串列表 | 仅 C++ 编译器标志 |
+| `conlyflags` | 字符串列表 | 仅 C 编译器标志 |
+| `asflags` | 字符串列表 | 汇编标志 |
+| `ldflags` | 字符串列表 | 链接器标志 |
+| `shared_libs` | 字符串列表 | 共享库依赖 |
+| `static_libs` | 字符串列表 | 静态库依赖 |
+| `whole_static_libs` | 字符串列表 | 要完全包含的静态库 |
+| `header_libs` | 字符串列表 | 仅头文件依赖 |
+| `runtime_libs` | 字符串列表 | 仅运行时共享库 |
+| `local_include_dirs` | 字符串列表 | 私有包含路径 |
+| `export_include_dirs` | 字符串列表 | 公共包含路径 |
+| `export_shared_lib_headers` | 字符串列表 | 传递导出头文件 |
+| `stl` | 字符串 | C++ STL 选择 |
+| `host_supported` | 布尔值 | 是否也为宿主机构建 |
+| `device_supported` | 布尔值 | 是否为设备构建（默认：true） |
+| `vendor` | 布尔值 | 是否安装到 vendor 分区 |
+| `vendor_available` | 布尔值 | 是否可供 vendor 模块使用 |
+| `recovery_available` | 布尔值 | 是否在 recovery 模式下可用 |
+| `apex_available` | 字符串列表 | 此模块可位于其中的 APEX 模块 |
+| `min_sdk_version` | 字符串 | 最低 SDK 版本 |
+| `defaults` | 字符串列表 | 要从中继承属性的默认模块 |
+| `visibility` | 字符串列表 | 可见性规则 |
+| `enabled` | 布尔值 | 模块是否启用 |
+| `arch` | 映射 | 架构特定属性 |
+| `target` | 映射 | 目标特定属性（android/host） |
+| `multilib` | 映射 | 多库属性（lib32/lib64） |
+| `sanitize` | 映射 | 消毒器配置 |
+| `strip` | 映射 | 符号剥离配置 |
+| `pack_relocations` | 布尔值 | 是否打包重定位信息（默认：true） |
+| `allow_undefined_symbols` | 布尔值 | 是否允许未定义符号 |
+| `nocrt` | 布尔值 | 不链接 C 运行时启动代码 |
+| `no_libcrt` | 布尔值 | 不链接编译器运行时库 |
+| `stubs` | 映射 | 为版本控制生成存根（stubs） |
+| `vndk` | 映射 | VNDK 配置 |
 
-### 2.11.4 Common Android.bp Properties for android_app
+### 2.11.4 android_app 常见的 Android.bp 属性
 
-| Property | Type | Purpose |
+| 属性 | 类型 | 用途 |
 |----------|------|---------|
-| `name` | string | Module name |
-| `srcs` | list of strings | Java/Kotlin source files |
-| `resource_dirs` | list of strings | Android resource directories |
-| `asset_dirs` | list of strings | Asset directories |
-| `manifest` | string | AndroidManifest.xml path |
-| `static_libs` | list of strings | Static Java library dependencies |
-| `libs` | list of strings | Compile-time-only dependencies |
-| `platform_apis` | bool | Use platform (hidden) APIs |
-| `certificate` | string | Signing certificate |
-| `privileged` | bool | Install as privileged app |
-| `overrides` | list of strings | Apps this replaces |
-| `required` | list of strings | Modules that must be installed too |
-| `dex_preopt` | map | DEX pre-optimization settings |
-| `optimize` | map | ProGuard/R8 optimization |
-| `aaptflags` | list of strings | Extra AAPT flags |
-| `package_name` | string | Override package name |
-| `sdk_version` | string | SDK version to build against |
-| `min_sdk_version` | string | Minimum SDK version |
-| `target_sdk_version` | string | Target SDK version |
-| `uses_libs` | list of strings | Shared library dependencies |
-| `optional_uses_libs` | list of strings | Optional shared library deps |
-| `jni_libs` | list of strings | JNI native libraries |
-| `use_resource_processor` | bool | Enable resource processor |
-| `javac_shard_size` | int | Files per javac shard |
-| `errorprone` | map | Error-prone checker config |
+| `name` | 字符串 | 模块名称 |
+| `srcs` | 字符串列表 | Java/Kotlin 源文件 |
+| `resource_dirs` | 字符串列表 | Android 资源目录 |
+| `asset_dirs` | 字符串列表 | 资产目录 |
+| `manifest` | 字符串 | AndroidManifest.xml 路径 |
+| `static_libs` | 字符串列表 | 静态 Java 库依赖 |
+| `libs` | 字符串列表 | 仅编译时依赖 |
+| `platform_apis` | 布尔值 | 是否使用平台（隐藏）API |
+| `certificate` | 字符串 | 签名证书 |
+| `privileged` | 布尔值 | 是否作为特权应用安装 |
+| `overrides` | 字符串列表 | 此应用替换的应用 |
+| `required` | 字符串列表 | 也必须一并安装的模块 |
+| `dex_preopt` | 映射 | DEX 预优化设置 |
+| `optimize` | 映射 | ProGuard/R8 优化配置 |
+| `aaptflags` | 字符串列表 | 额外的 AAPT 标志 |
+| `package_name` | 字符串 | 覆盖默认的包名 |
+| `sdk_version` | 字符串 | 构建所基于的 SDK 版本 |
+| `min_sdk_version` | 字符串 | 最低 SDK 版本 |
+| `target_sdk_version` | 字符串 | 目标 SDK 版本 |
+| `uses_libs` | 字符串列表 | 共享库依赖 |
+| `optional_uses_libs` | 字符串列表 | 可选的共享库依赖 |
+| `jni_libs` | 字符串列表 | JNI 原生库 |
+| `use_resource_processor` | 布尔值 | 是否启用资源处理器 |
+| `javac_shard_size` | 整数 | 每个 javac 分片的文件数 |
+| `errorprone` | 映射 | Error-prone 检查器配置 |
 
-### 2.11.5 Directory Structure Quick Reference
+### 2.11.5 目录结构速查
 
-| Path | Contents |
+| 路径 | 内容 |
 |------|----------|
-| `art/` | Android Runtime (ART VM, dex2oat, etc.) |
-| `bionic/` | C library (libc, libm, libdl, linker) |
-| `bootable/` | Recovery, bootloader libraries |
-| `build/blueprint/` | Blueprint meta-build framework |
-| `build/make/` | Make-based build system and product config |
-| `build/soong/` | Soong build system (Go) |
-| `build/pesto/` | Bazel integration experiments |
-| `build/release/` | Release configuration (release configs, flag declarations/values) |
-| `build/soong/soong_api/` | Soong API compliance database singleton (Android 17) |
-| `build/soong/siso_config/` | Siso Starlark config for RBE/caching (Android 17) |
-| `cts/` | Compatibility Test Suite |
-| `prebuilts/siso/` | Prebuilt Siso build executor binaries (Android 17 default) |
-| `dalvik/` | Dalvik VM (historical) |
-| `development/` | Developer tools and samples |
-| `device/` | Device configurations |
-| `device/generic/goldfish/` | Emulator (Goldfish) device |
-| `device/google/cuttlefish/` | Virtual device (Cuttlefish) |
-| `external/` | Third-party projects (700+ repos) |
-| `frameworks/base/` | Core Android framework |
-| `frameworks/native/` | Native framework (SurfaceFlinger, Binder) |
-| `frameworks/av/` | Audio/Video framework |
-| `hardware/interfaces/` | HIDL/AIDL HAL definitions |
-| `kernel/` | Kernel build config and prebuilts |
-| `libcore/` | Core Java libraries (OpenJDK-based) |
-| `packages/apps/` | System applications |
-| `packages/modules/` | Mainline modules (APEX) |
-| `packages/providers/` | Content providers |
-| `packages/services/` | System services |
-| `prebuilts/` | Prebuilt tools (Clang, JDK, SDK, etc.) |
-| `system/core/` | Core system utilities (init, adb, logcat) |
-| `system/extras/` | Additional system utilities |
-| `system/sepolicy/` | SELinux policy |
-| `tools/` | Development tools |
-| `vendor/` | Vendor-specific code |
+| `art/` | Android 运行时（ART 虚拟机、dex2oat 等） |
+| `bionic/` | C 库（libc、libm、libdl、链接器） |
+| `bootable/` | Recovery、引导加载程序库 |
+| `build/blueprint/` | Blueprint 元构建框架 |
+| `build/make/` | 基于 Make 的构建系统及产品配置 |
+| `build/soong/` | Soong 构建系统（Go 语言实现） |
+| `build/pesto/` | Bazel 集成实验 |
+| `build/release/` | 发布配置（发布配置、标志声明/值） |
+| `build/soong/soong_api/` | Soong API 合规数据库单例（Android 17） |
+| `build/soong/siso_config/` | 用于 RBE/缓存的 Siso Starlark 配置（Android 17） |
+| `cts/` | 兼容性测试套件（Compatibility Test Suite） |
+| `prebuilts/siso/` | 预构建的 Siso 构建执行器二进制文件（Android 17 默认） |
+| `dalvik/` | Dalvik 虚拟机（历史性） |
+| `development/` | 开发者工具和示例 |
+| `device/` | 设备配置 |
+| `device/generic/goldfish/` | 模拟器（Goldfish）设备 |
+| `device/google/cuttlefish/` | 虚拟设备（Cuttlefish） |
+| `external/` | 第三方项目（700 多个仓库） |
+| `frameworks/base/` | 核心 Android 框架 |
+| `frameworks/native/` | 原生框架（SurfaceFlinger、Binder） |
+| `frameworks/av/` | 音频/视频框架 |
+| `hardware/interfaces/` | HIDL/AIDL HAL 定义 |
+| `kernel/` | 内核构建配置和预构建件 |
+| `libcore/` | 核心 Java 库（基于 OpenJDK） |
+| `packages/apps/` | 系统应用 |
+| `packages/modules/` | Mainline 模块（APEX） |
+| `packages/providers/` | 内容提供者 |
+| `packages/services/` | 系统服务 |
+| `prebuilts/` | 预构建工具（Clang、JDK、SDK 等） |
+| `system/core/` | 核心系统实用程序（init、adb、logcat） |
+| `system/extras/` | 额外的系统实用程序 |
+| `system/sepolicy/` | SELinux 策略 |
+| `tools/` | 开发工具 |
+| `vendor/` | 供应商特定代码 |
 
 ---
+## 2.12 构建系统术语词汇表
 
-## 2.12 Glossary of Build System Terms
-
-| Term | Definition |
+| 术语 | 定义 |
 |------|-----------|
-| **ABI** | Application Binary Interface. The binary-level interface between two program modules, defining data types, sizes, alignment, calling conventions, and system call numbers. |
-| **AIDL** | Android Interface Definition Language. Used to define stable IPC interfaces between system components. |
-| **Android.bp** | Blueprint file format used by Soong. Declarative, JSON-like syntax for defining build modules. |
-| **Android.mk** | Legacy Make-based module definition format. Still supported but being phased out in favor of Android.bp. |
-| **APEX** | Android Pony EXpress. A container format for independently updatable system components. |
-| **Blueprint** | The meta-build framework underlying Soong. A Go library for parsing module definitions and generating Ninja manifests. |
-| **BoardConfig.mk** | Device-level configuration file that defines architecture, partition sizes, and hardware features. |
-| **bp2build** | A since-removed tool that converted Android.bp files to Bazel BUILD files during an earlier Soong-to-Bazel migration effort. |
-| **bpfmt** | Blueprint file formatter (analogous to gofmt for Go). |
-| **Context** | The central state object in Blueprint that orchestrates the four build phases. |
-| **Cuttlefish** | A cloud-friendly Android virtual device (alternative to the Goldfish emulator). |
-| **Dynamic Partitions** | A logical volume system that allows flexible partition sizing within a single `super.img`. |
-| **GKI** | Generic Kernel Image. A standardized kernel binary shared across devices of the same Android version. |
-| **Goldfish** | The traditional Android emulator device, based on QEMU. |
-| **GSI** | Generic System Image. A system.img that should work on any device compliant with Project Treble. |
-| **HIDL** | Hardware Interface Definition Language. Legacy HAL interface language being replaced by AIDL. |
-| **Kati** | A Make-compatible build tool written in Go, used by AOSP instead of GNU Make. |
-| **Kleaf** | Bazel-based kernel build system. The name is a portmanteau of "kernel" and "leaf" (Bazel). |
-| **KMI** | Kernel Module Interface. The stable ABI between the GKI kernel and vendor kernel modules. |
-| **Mainline** | The Android project for delivering OS component updates via the Play Store using APEX and APK. |
-| **Manifest** | An XML file defining the set of Git repositories that make up the AOSP source tree. |
-| **Module** | The basic unit of building in Soong. Analogous to a "target" in Make or Bazel. |
-| **Mutator** | A Blueprint function that visits modules to modify them (e.g., creating architecture variants). |
-| **Ninja** | A fast, low-level build execution tool. Soong and Kati generate Ninja manifests; Ninja executes them. |
-| **PDK** | Platform Development Kit. A subset of AOSP used by hardware partners for early device bring-up. |
-| **Provider** | Blueprint's mechanism for passing structured data between modules in the dependency graph. |
-| **RBE** | Remote Build Execution. Distributes build actions across a cluster for faster builds. |
-| **repo** | A Python tool that manages multiple Git repositories using a manifest file. |
-| **Siso** | A Ninja-compatible build executor with native remote-execution and caching support. Default executor in Android 17 (selectable via `SOONG_NINJA`). |
-| **Soong** | Android's primary build system, built on top of Blueprint. Processes Android.bp files. |
-| **soong_ui** | The build system driver/entry point. Orchestrates Soong, Kati, and the build executor (Siso or Ninja). |
-| **super.img** | The container image for dynamic partitions. Contains system, vendor, product, etc. |
-| **Treble** | The Android architecture that separates the OS framework from vendor-specific code, enabling faster updates. |
-| **Variant** | One of multiple builds of the same module (e.g., arm64 shared, arm64 static, x86_64 shared, etc.). |
-| **VNDK** | Vendor Native Development Kit. A set of system libraries with guaranteed ABI stability for vendors. |
+| **ABI** | 应用二进制接口（Application Binary Interface）。两个程序模块之间的二进制级接口，定义数据类型、大小、对齐、调用约定和系统调用号。 |
+| **AIDL** | Android 接口定义语言（Android Interface Definition Language）。用于定义系统组件之间稳定的 IPC 接口。 |
+| **Android.bp** | Soong 使用的蓝图文件格式。一种声明式、类 JSON 语法，用于定义构建模块。 |
+| **Android.mk** | 基于 Make 的旧式模块定义格式。仍受支持，但正逐渐被 Android.bp 取代。 |
+| **APEX** | Android Pony Express（APEX）。一种用于可独立更新的系统组件的容器格式。 |
+| **Blueprint** | 蓝图（Blueprint）。Soong 底层的元构建框架。一个用于解析模块定义并生成 Ninja 清单的 Go 库。 |
+| **BoardConfig.mk** | 设备级配置文件，定义架构、分区大小和硬件特性。 |
+| **bp2build** | 一个已被移除的工具，在早前的 Soong 至 Bazel 迁移过程中，曾将 Android.bp 文件转换为 Bazel BUILD 文件。 |
+| **bpfmt** | 蓝图文件格式化工具（类似 Go 的 gofmt）。 |
+| **Context** | 蓝图中的中央状态对象，负责协调四个构建阶段。 |
+| **Cuttlefish** | 一种云友好的 Android 虚拟设备（是 Goldfish 模拟器的替代方案）。 |
+| **Dynamic Partitions** | 一种逻辑卷系统，允许在单个 `super.img` 内灵活调整分区大小。 |
+| **GKI** | 通用内核镜像（Generic Kernel Image）。在相同 Android 版本的不同设备间共享的标准化内核二进制文件。 |
+| **Goldfish** | 基于 QEMU 的传统 Android 模拟器设备。 |
+| **GSI** | 通用系统镜像（Generic System Image）。一个应能在任何符合 Project Treble 要求的设备上工作的 system.img。 |
+| **HIDL** | 硬件接口定义语言（Hardware Interface Definition Language）。传统的 HAL 接口语言，正被 AIDL 取代。 |
+| **Kati** | 一个用 Go 编写的兼容 Make 的构建工具，AOSP 用它代替 GNU Make。 |
+| **Kleaf** | 基于 Bazel 的内核构建系统。其名称由 "kernel" 和 "leaf"（Bazel）组合而成。 |
+| **KMI** | 内核模块接口（Kernel Module Interface）。GKI 内核与供应商内核模块之间的稳定 ABI。 |
+| **Mainline** | 一项 Android 项目，旨在通过 Play 商店利用 APEX 和 APK 交付操作系统组件更新。 |
+| **Manifest** | 一份 XML 文件，定义了构成 AOSP 源码树的 Git 仓库集合。 |
+| **Module** | 模块（Module）。Soong 中的基本构建单元。类似于 Make 或 Bazel 中的“目标（target）”。 |
+| **Mutator** | 变体器（Mutator）。一个蓝图函数，通过访问模块来修改它们（例如创建架构变体）。 |
+| **Ninja** | 一个快速、低级的构建执行工具。Soong 和 Kati 生成 Ninja 清单；Ninja 负责执行这些清单。 |
+| **PDK** | 平台开发工具包（Platform Development Kit）。AOSP 的一个子集，供硬件合作伙伴用于早期设备适配。 |
+| **Provider** | 提供者（Provider）。蓝图在依赖图中模块间传递结构化数据的机制。 |
+| **RBE** | 远程构建执行（Remote Build Execution）。将构建操作分发到集群中，以加快构建速度。 |
+| **repo** | 一个 Python 工具，通过清单文件管理多个 Git 仓库。 |
+| **Siso** | 一个兼容 Ninja 的构建执行器，原生支持远程执行和缓存。是 Android 17 中的默认执行器（可通过 `SOONG_NINJA` 选择）。 |
+| **Soong** | Android 的主要构建系统，构建于蓝图之上。处理 Android.bp 文件。 |
+| **soong_ui** | 构建系统驱动/入口点。协调 Soong、Kati 以及构建执行器（Siso 或 Ninja）。 |
+| **super.img** | 动态分区的容器镜像。包含 system、vendor、product 等分区。 |
+| **Treble** | 将操作系统框架与供应商特定代码分离的 Android 架构，能加快更新速度。 |
+| **Variant** | 变体（Variant）。同一模块的多个构建版本之一（例如 arm64 共享、arm64 静态、x86_64 共享等）。 |
+| **VNDK** | 供应商原生开发工具包（Vendor Native Development Kit）。一组对供应商保证 ABI 稳定性的系统库。 |
+## 2.13 延伸阅读
 
----
+### 树内文档
 
-## 2.13 Further Reading
+以下文件位于你的 AOSP 检出版本中，提供了权威参考信息：
 
-### In-Tree Documentation
+- **`build/soong/README.md`** -- 详尽的 Soong 与 Android.bp 参考（737 行）。涵盖模块语法、变量、条件语句、命名空间、可见性和调试。
+- **`build/blueprint/doc.go`** -- Blueprint 框架架构概览。解释了元构建概念、四个构建阶段以及修改器系统。
+- **`build/make/Changes.md`** -- 构建系统变更、已弃用变量和迁移指南的按时间顺序日志。
+- **`build/make/README.md`** -- Make 层文档和链接。
+- **`build/soong/docs/best_practices.md`** -- 编写 Android.bp 文件的最佳实践，包括如何移除条件语句。
+- **`build/soong/docs/selects.md`** -- select 语句（新的条件机制）的详细文档。
+- **`build/soong/docs/perf.md`** -- 构建性能优化指南。
+- **`build/soong/docs/compdb.md`** -- 为 IDE 集成（VSCode、CLion 等）生成 compile_commands.json。
+- **`prebuilts/clang/host/linux-x86/kleaf/README.md`** -- 用于内核构建的 Kleaf 工具链文档。
 
-These files are available in your AOSP checkout and provide authoritative
-reference information:
+### 外部资源
 
-- **`build/soong/README.md`** -- Comprehensive Soong and Android.bp reference
-  (737 lines). Covers module syntax, variables, conditionals, namespaces,
-  visibility, and debugging.
-- **`build/blueprint/doc.go`** -- Blueprint framework architecture overview.
-  Explains the meta-build concept, four build phases, and mutator system.
-- **`build/make/Changes.md`** -- Chronological log of build system changes,
-  deprecated variables, and migration guides.
-- **`build/make/README.md`** -- Make layer documentation and links.
-- **`build/soong/docs/best_practices.md`** -- Best practices for writing
-  Android.bp files, including how to remove conditionals.
-- **`build/soong/docs/selects.md`** -- Detailed documentation for select
-  statements (the new conditional mechanism).
-- **`build/soong/docs/perf.md`** -- Build performance optimization guide.
-- **`build/soong/docs/compdb.md`** -- Generating compile_commands.json for
-  IDE integration (VSCode, CLion, etc.).
-- **`prebuilts/clang/host/linux-x86/kleaf/README.md`** -- Kleaf toolchain
-  documentation for kernel builds.
+- **Android 源代码网站：** https://source.android.com/setup/build
+  -- 构建 AOSP 的官方入门指南。
+- **Android 构建参考：** https://source.android.com/setup/build/building
+  -- 逐步构建说明。
+- **APEX 文档：** https://source.android.com/devices/tech/ota/apex
+  -- 官方 APEX 架构与开发指南。
+- **GKI 文档：** https://source.android.com/devices/architecture/kernel/generic-kernel-image
+  -- 通用内核映像（Generic Kernel Image）架构。
+- **Project Treble：** https://source.android.com/devices/architecture
+  -- vendor/system 分区分离架构。
+- **Repo 工具仓库：** https://gerrit.googlesource.com/git-repo/
+  -- repo 工具的源代码与文档。
+- **Ninja 构建系统：** https://ninja-build.org/
+  -- Ninja 的文档与设计理念。
+- **Bazel 文档：** https://bazel.build/
+  -- 全面的 Bazel 构建系统文档。
+- **Gerrit 代码审查：** https://android-review.googlesource.com/
+  -- AOSP 代码审查平台。
+- **Android CI：** https://ci.android.com/
+  -- 持续集成看板，展示最新构建状态。
+- **Android 代码搜索：** https://cs.android.com/
+  -- 基于 Web 的整个 AOSP 树代码搜索。
 
-### External Resources
+### 生成文档
 
-- **Android Source website:** https://source.android.com/setup/build
-  -- Official getting started guide for building AOSP.
-- **Android Build Cookbook:** https://source.android.com/setup/build/building
-  -- Step-by-step build instructions.
-- **APEX documentation:** https://source.android.com/devices/tech/ota/apex
-  -- Official APEX architecture and development guide.
-- **GKI documentation:** https://source.android.com/devices/architecture/kernel/generic-kernel-image
-  -- Generic Kernel Image architecture.
-- **Project Treble:** https://source.android.com/devices/architecture
-  -- The vendor/system partition split architecture.
-- **Repo tool repository:** https://gerrit.googlesource.com/git-repo/
-  -- Source code and documentation for the repo tool.
-- **Ninja build system:** https://ninja-build.org/
-  -- Ninja's documentation and design philosophy.
-- **Bazel documentation:** https://bazel.build/
-  -- Comprehensive Bazel build system documentation.
-- **Gerrit Code Review:** https://android-review.googlesource.com/
-  -- The AOSP code review platform.
-- **Android CI:** https://ci.android.com/
-  -- Continuous integration dashboard showing latest build status.
-- **Android Code Search:** https://cs.android.com/
-  -- Web-based code search for the entire AOSP tree.
-
-### Generated Documentation
-
-After building, these additional resources are available:
+构建完成后，以下额外资源可用：
 
 ```bash
 # Module type reference (HTML)
@@ -4782,20 +4322,15 @@ m module-info
 ```
 
 ---
+## 2.14 动手试一试：为模拟器构建 AOSP
 
-## 2.14 Try It: Build AOSP for the Emulator
+本节提供从源码构建 AOSP 并在 Android 模拟器上运行的逐步指南。这是获得可运行的 AOSP 构建并开始进行修改的最快方法。
 
-This section provides a step-by-step guide to building AOSP from source and
-running it on the Android Emulator. This is the fastest way to get a
-working AOSP build and start making changes.
+### 2.14.1 系统准备
 
-### 2.14.1 System Preparation
+**第 1 步：确保你具备前提条件。**
 
-**Step 1: Ensure you have the prerequisites.**
-
-You need a Linux machine (Ubuntu 22.04 LTS recommended) with at least 32 GB
-of RAM, 400 GB of free disk space (SSD strongly recommended), and a
-multicore CPU.
+你需要一台 Linux 机器（推荐 Ubuntu 22.04 LTS），至少 32 GB 内存，400 GB 可用磁盘空间（强烈推荐 SSD）和多核 CPU。
 
 ```bash
 # Install required packages (Ubuntu/Debian)
@@ -4816,7 +4351,7 @@ git config --global user.name "Your Name"
 git config --global user.email "you@example.com"
 ```
 
-**Step 2: Create a working directory.**
+**第 2 步：创建工作目录。**
 
 ```bash
 # Create the AOSP directory (needs 400+ GB of free space)
@@ -4824,9 +4359,9 @@ mkdir -p ~/aosp
 cd ~/aosp
 ```
 
-### 2.14.2 Fetching the Source
+### 2.14.2 获取源码
 
-**Step 3: Initialize the repo workspace.**
+**第 3 步：初始化 repo 工作区。**
 
 ```bash
 # Initialize with the latest release branch
@@ -4840,7 +4375,7 @@ repo init -u https://android.googlesource.com/platform/manifest \
 #   --clone-filter=blob:limit=10M
 ```
 
-**Step 4: Sync the source.**
+**第 4 步：同步源码。**
 
 ```bash
 # Full sync -- this takes 1-3 hours on a good connection
@@ -4850,16 +4385,16 @@ repo sync -c -j$(nproc) --no-tags
 # repo sync -c -j$(nproc) --no-tags --optimized-fetch
 ```
 
-### 2.14.3 Setting Up the Build Environment
+### 2.14.3 设置构建环境
 
-**Step 5: Source `envsetup.sh`.**
+**第 5 步：source `envsetup.sh`。**
 
 ```bash
 # Must be run from the root of the AOSP tree
 source build/envsetup.sh
 ```
 
-You will see output like:
+你将看到类似以下的输出：
 
 ```
 including device/generic/goldfish/vendorsetup.sh
@@ -4867,9 +4402,9 @@ including device/google/cuttlefish/vendorsetup.sh
 ...
 ```
 
-**Step 6: Select a build target with `lunch`.**
+**第 6 步：使用 `lunch` 选择构建目标。**
 
-For the emulator, use one of these targets:
+对于模拟器，使用以下目标之一：
 
 ```bash
 # ARM64 emulator (recommended for Apple Silicon Macs or ARM servers)
@@ -4882,7 +4417,7 @@ lunch sdk_phone64_x86_64-trunk_staging-eng
 lunch aosp_arm64
 ```
 
-The output will show the build configuration:
+输出将显示构建配置：
 
 ```
 ============================================
@@ -4901,9 +4436,9 @@ OUT_DIR=out
 ============================================
 ```
 
-### 2.14.4 Building
+### 2.14.4 构建
 
-**Step 7: Start the build.**
+**第 7 步：启动构建。**
 
 ```bash
 # Build everything (the "droid" target is the default)
@@ -4913,11 +4448,9 @@ m -j$(nproc)
 m droid -j$(nproc)
 ```
 
-The `-j` flag controls parallelism. On a 16-core machine with 64 GB RAM, a
-first build takes approximately 2-4 hours. Subsequent incremental builds are
-much faster (minutes for small changes).
+`-j` 标志控制并行度。在配备 64 GB 内存的 16 核机器上，首次构建大约需要 2～4 小时。后续的增量构建会快得多（小改动只需几分钟）。
 
-**Build progress** is displayed in a compact format:
+**构建进度**以紧凑格式显示：
 
 ```
 [  1% 245/24532] //frameworks/base/core/java:framework-minus-apex
@@ -4927,20 +4460,20 @@ much faster (minutes for small changes).
 [100% 24532/24532] Build completed successfully
 ```
 
-**Common build targets:**
+**常用构建目标：**
 
-| Target | What it builds |
+| 目标 | 构建内容 |
 |--------|----------------|
-| `m` or `m droid` | Full platform build (all images) |
-| `m systemimage` | Just the system image |
-| `m vendorimage` | Just the vendor image |
-| `m bootimage` | Just the boot image |
-| `m Settings` | Just the Settings app module |
-| `m framework-minus-apex` | Just the framework JAR |
-| `m nothing` | Run build system setup only (no compilation) |
-| `m clean` | Delete the entire out/ directory |
+| `m` 或 `m droid` | 完整平台构建（所有镜像） |
+| `m systemimage` | 仅系统（system）镜像 |
+| `m vendorimage` | 仅供应商（vendor）镜像 |
+| `m bootimage` | 仅启动（boot）镜像 |
+| `m Settings` | 仅“设置”应用模块 |
+| `m framework-minus-apex` | 仅框架 JAR |
+| `m nothing` | 仅运行构建系统设置（不编译） |
+| `m clean` | 删除整个 out/ 目录 |
 
-**Step 8: Verify the build outputs.**
+**第 8 步：验证构建产物。**
 
 ```bash
 ls out/target/product/generic_arm64/
@@ -4951,22 +4484,22 @@ ls out/target/product/generic_arm64/
 # ...
 ```
 
-### 2.14.5 Running the Emulator
+### 2.14.5 运行模拟器
 
-**Step 9: Launch the emulator.**
+**第 9 步：启动模拟器。**
 
 ```bash
 # The emulator command is available after lunch
 emulator
 ```
 
-The emulator will:
+模拟器将：
 
-1. Locate the built images in `$ANDROID_PRODUCT_OUT`
-2. Start a QEMU-based virtual machine
-3. Boot Android using your freshly built images
+1. 在 `$ANDROID_PRODUCT_OUT` 中定位构建的镜像
+2. 启动基于 QEMU 的虚拟机
+3. 使用你刚刚构建的镜像启动 Android
 
-Useful emulator flags:
+实用的模拟器标志：
 
 ```bash
 # Specify RAM size
@@ -4988,12 +4521,11 @@ emulator -wipe-data
 emulator -no-window
 ```
 
-### 2.14.6 Making Changes and Rebuilding
+### 2.14.6 进行修改并重新构建
 
-**Step 10: Make a change and rebuild incrementally.**
+**第 10 步：进行修改并增量构建。**
 
-The power of building from source is the ability to modify anything. For
-example, to add a system property:
+从源码构建的强大之处在于能够修改任何内容。例如，添加系统属性：
 
 ```bash
 # Edit a file
@@ -5006,7 +4538,7 @@ m framework-minus-apex
 m
 ```
 
-For a change to a system app:
+对于系统应用的修改：
 
 ```bash
 # Edit Settings source
@@ -5022,19 +4554,17 @@ adb install -r out/target/product/generic_arm64/system/priv-app/Settings/Setting
 adb reboot
 ```
 
-### 2.14.7 Debugging Build Failures
+### 2.14.7 调试构建失败
 
-Build failures in AOSP can be daunting due to the size of the codebase. Here
-are strategies for diagnosing common issues:
+由于代码库规模庞大，AOSP 中的构建失败可能令人生畏。以下是诊断常见问题的策略：
 
-**Missing dependencies:**
+**缺少依赖项：**
 ```
 error: frameworks/base/core/java/android/os/Foo.java:5: error: cannot find symbol
   import com.android.internal.bar.Baz;
 ```
 
-This usually means a dependency is missing in the module's `Android.bp` file.
-Check what module provides the missing class:
+这通常意味着模块的 `Android.bp` 文件中缺少某个依赖项。检查哪个模块提供了缺失的类：
 
 ```bash
 # Search for the class definition
@@ -5044,32 +4574,30 @@ grep -rn "class Baz" frameworks/ --include="*.java"
 allmod | grep -i baz
 ```
 
-**Soong/Blueprint parse errors:**
+**Soong/Blueprint 解析错误：**
 ```
 error: build/soong/cc/cc.go:123: module "libfoo": depends on "libbar" which
 is not visible to this module
 ```
 
-This is a visibility error. The depended-upon module needs to add the
-depending module's package to its `visibility` list.
+这是一个可见性（visibility）错误。被依赖的模块需要将依赖模块的包添加到其 `visibility` 列表中。
 
-**Ninja execution errors:**
+**Ninja 执行错误：**
 ```
 FAILED: out/soong/.intermediates/...
 clang: error: ...
 ```
 
-The actual compiler error will be in the output. You can re-run the failing
-command directly:
+编译器实际报错会在输出中。你可以直接重新运行失败的命令：
 
 ```bash
 # Show the exact command that failed
 showcommands <target> 2>&1 | grep FAILED -A 5
 ```
 
-**Out-of-memory during build:**
+**构建期间内存不足：**
 
-If Ninja gets killed by the OOM killer, reduce parallelism:
+如果 Ninja 被 OOM killer 终止，请降低并行度：
 
 ```bash
 # Limit to 8 parallel jobs (instead of auto-detecting CPU count)
@@ -5079,9 +4607,9 @@ m -j8
 export NINJA_STATUS="[%f/%t %r] "
 ```
 
-**Stale build outputs:**
+**陈旧的构建输出：**
 
-If you suspect the build cache is corrupted:
+如果你怀疑构建缓存已损坏：
 
 ```bash
 # Delete Soong intermediates for a specific module
@@ -5094,23 +4622,21 @@ m clean
 rm -rf out/
 ```
 
-### 2.14.8 Debugging Soong Itself
+### 2.14.8 调试 Soong 本身
 
-Soong provides built-in debugging support for when you need to understand
-or modify the build system itself.
+当你需要理解或修改构建系统本身时，Soong 提供了内置的调试支持。
 
-**Generating documentation:**
+**生成文档：**
 ```bash
 m soong_docs
 # Opens at: out/soong/docs/soong_build.html
 ```
 
-This generates HTML documentation for all registered module types and their
-properties.
+这会为所有已注册的模块类型及其属性生成 HTML 文档。
 
-**Debugging with Delve:**
+**使用 Delve 调试：**
 
-From `build/soong/README.md`:
+来自 `build/soong/README.md`：
 
 ```bash
 # Debug soong_build (the main Soong binary)
@@ -5123,9 +4649,9 @@ SOONG_DELVE=2345 SOONG_DELVE_STEPS='build,modulegraph' m
 SOONG_UI_DELVE=5006 m nothing
 ```
 
-Then connect with a debugger (e.g., IntelliJ IDEA or `dlv connect :5006`).
+然后连接调试器（例如 IntelliJ IDEA 或 `dlv connect :5006`）。
 
-**Querying the module graph:**
+**查询模块图：**
 
 ```bash
 # Generate the module graph
@@ -5138,14 +4664,11 @@ m module-info
 # out/target/product/<device>/module-info.json
 ```
 
-The `module-info.json` file contains machine-readable information about every
-module in the build, including paths, dependencies, and installed locations.
+`module-info.json` 文件包含构建中每个模块的机器可读信息，包括路径、依赖项和安装位置。
 
-### 2.14.9 Using Cuttlefish Instead of Goldfish
+### 2.14.9 使用 Cuttlefish 替代 Goldfish
 
-While this chapter focused on the Goldfish emulator (the traditional AOSP
-emulator), Google also maintains **Cuttlefish** -- a virtual device that runs
-in a cloud-friendly environment:
+虽然本章主要介绍 Goldfish 模拟器（传统的 AOSP 模拟器），但 Google 也维护着 **Cuttlefish** —— 一种在云友好环境中运行的虚拟设备：
 
 ```bash
 # Build for Cuttlefish
@@ -5156,24 +4679,23 @@ m
 launch_cvd
 ```
 
-Cuttlefish advantages:
+Cuttlefish 的优势：
 
-- Runs as a real virtual machine (using KVM/crosvm)
-- More accurate hardware emulation
-- Better suited for CI/CD pipelines
-- Supports multiple concurrent instances
-- Can run headless on servers
+- 作为真正的虚拟机运行（使用 KVM/crosvm）
+- 更精确的硬件模拟
+- 更适合 CI/CD 流水线
+- 支持多个并发实例
+- 可在服务器上无头运行
 
-Cuttlefish disadvantages:
+Cuttlefish 的劣势：
 
-- Requires more host setup
-- Needs KVM support
-- Not as widely available as the Goldfish emulator
+- 需要更多的主机设置
+- 需要 KVM 支持
+- 不如 Goldfish 模拟器那样随处可用
 
-### 2.14.10 Useful Development Commands
+### 2.14.10 实用的开发命令
 
-After sourcing `envsetup.sh` and running `lunch`, many convenience commands
-are available:
+在 source `envsetup.sh` 并运行 `lunch` 之后，有许多便捷命令可用：
 
 ```bash
 # Navigate the tree
@@ -5200,15 +4722,13 @@ showcommands <target>   # Show Ninja commands for a target
 aninja                  # Run Ninja directly with arguments
 ```
 
-### 2.14.11 Build Performance Tips
+### 2.14.11 构建性能建议
 
-1. **Use an SSD.** The build performs millions of small I/O operations. An SSD
-   vs. HDD can mean a 2-5x speed difference.
+1. **使用 SSD。** 构建过程涉及数百万次小 I/O 操作。SSD 相比 HDD 可能带来 2～5 倍的速度差异。
 
-2. **Maximize RAM.** 64 GB is recommended. With 32 GB, you may need to limit
-   parallelism (`-j8` instead of `-j$(nproc)` on a 16-core machine).
+2. **最大化内存。** 推荐 64 GB。如果只有 32 GB，你可能需要在 16 核机器上限制并行度（使用 `-j8` 而不是 `-j$(nproc)`）。
 
-3. **Use `ccache`.** The `ccache` tool caches compilation results:
+3. **使用 `ccache`。** `ccache` 工具可缓存编译结果：
    ```bash
    export USE_CCACHE=1
    export CCACHE_EXEC=/usr/bin/ccache
@@ -5216,28 +4736,23 @@ aninja                  # Run Ninja directly with arguments
    ccache -M 100G  # Set cache size
    ```
 
-4. **Use a separate output directory.** If your source is on a network drive,
-   put the output on a local SSD:
+4. **使用单独的输出目录。** 如果你的源码位于网络驱动器上，请将输出放在本地 SSD 上：
    ```bash
    export OUT_DIR=/local/ssd/aosp-out
    ```
 
-5. **Consider `--skip-soong-tests`.** During development, you can skip test
-   generation:
+5. **考虑 `--skip-soong-tests`。** 在开发期间，你可以跳过测试生成：
    ```bash
    m --skip-soong-tests
    ```
 
-6. **Use incremental builds.** After the first full build, subsequent builds
-   only recompile changed modules. Ninja is very efficient at detecting what
-   needs rebuilding.
+6. **使用增量构建。** 首次全量构建之后，后续构建仅重新编译发生更改的模块。Ninja 在检测需要重新构建的内容方面非常高效。
 
-7. **Use `mm` for focused development.** When working on a single module,
-   `mm` is much faster than `m` because it skips the Kati phase.
+7. **针对聚焦的开发使用 `mm`。** 当在单个模块上工作时，`mm` 比 `m` 快得多，因为它跳过了 Kati 阶段。
 
-### 2.14.12 Incremental Development Workflow
+### 2.14.12 增量开发工作流程
 
-For day-to-day development, the typical workflow is:
+在日常开发中，典型的工作流程是：
 
 ```mermaid
 graph TB
@@ -5273,10 +4788,9 @@ graph TB
     style T1 fill:#e8a838,color:#fff
 ```
 
-**The atest tool:**
+**atest 工具：**
 
-`atest` is AOSP's test runner that automatically discovers, builds, and runs
-tests:
+`atest` 是 AOSP 的测试运行器，可自动发现、构建和运行测试：
 
 ```bash
 # Run all tests for a module
@@ -5292,10 +4806,9 @@ atest -v FrameworksCoreTests
 atest --list-modules
 ```
 
-**Pushing individual files:**
+**推送单个文件：**
 
-For rapid iteration, you can push individual files to a running device
-without rebuilding:
+为了快速迭代，你可以将单个文件推送到正在运行的设备，而无需重新构建：
 
 ```bash
 # Push a rebuilt shared library
@@ -5311,39 +4824,35 @@ adb shell stop && adb shell start
 adb reboot
 ```
 
-Note: Pushing files directly only works on `eng` or `userdebug` builds where
-the system partition is writable (or you can use `adb remount`).
+注意：直接推送文件仅适用于系统分区可写的 `eng` 或 `userdebug` 构建（或者你可以使用 `adb remount`）。
 
-### 2.14.13 Understanding Build Output Messages
+### 2.14.13 理解构建输出消息
 
-During a build, Soong prints progress in a compact format. Understanding
-these messages helps diagnose where the build spends its time:
+在构建过程中，Soong 以紧凑格式打印进度。理解这些消息有助于诊断构建花费时间的地方：
 
 ```
 [ 47% 11523/24532] //frameworks/base/core/java:framework-minus-apex metalava ...
 ```
 
-The fields are:
+各字段含义：
 
-- `47%` -- Percentage of build edges completed
-- `11523/24532` -- Completed edges / total edges
-- `//frameworks/base/core/java:framework-minus-apex` -- The module being built
-- `metalava` -- The tool being run (metalava is the API documentation tool)
+- `47%` —— 已完成的构建边百分比
+- `11523/24532` —— 已完成的边数 / 总边数
+- `//frameworks/base/core/java:framework-minus-apex` —— 正在构建的模块
+- `metalava` —— 正在运行的工具（metalava 是 API 文档工具）
 
-If the build appears stuck at a particular percentage, it is likely waiting
-for a long-running action to complete. Common bottlenecks include:
+如果构建在某个百分比处看似卡住了，很可能是在等待一个耗时较长的操作完成。常见的瓶颈包括：
 
-- **D8/R8 dexing:** Converting Java bytecode to DEX format
-- **Metalava:** API compatibility checking
-- **Linking large binaries:** Especially the framework JAR
-- **Image building:** Creating filesystem images
+- **D8/R8 dexing：** 将 Java 字节码转换为 DEX 格式
+- **Metalava：** API 兼容性检查
+- **链接大型二进制文件：** 尤其是框架 JAR
+- **镜像构建：** 创建文件系统镜像
 
-You can see which actions are currently running by pressing any key during
-the build (Ninja will print the active actions).
+你可以在构建过程中按下任意键来查看当前正在运行的操作（Ninja 会打印活动中的操作）。
 
-### 2.14.14 Parallel Build Configuration
+### 2.14.14 并行构建配置
 
-The AOSP build respects several parallelism controls:
+AOSP 构建支持多种并行度控制：
 
 ```bash
 # Ninja parallelism (number of simultaneous build actions)
@@ -5361,22 +4870,18 @@ android_library {
 }
 ```
 
-The optimal `-j` value depends on your machine:
+最佳的 `-j` 值取决于你的机器：
 
-- With 64+ GB RAM: use `-j$(nproc)` or higher
-- With 32 GB RAM: use `-j$(( $(nproc) / 2 ))`
-- With 16 GB RAM: use `-j4` to `-j8`
+- 拥有 64 GB 以上内存：使用 `-j$(nproc)` 或更高
+- 拥有 32 GB 内存：使用 `-j$(( $(nproc) / 2 ))`
+- 拥有 16 GB 内存：使用 `-j4` 到 `-j8`
 
-Memory is often the bottleneck, not CPU. Each compiler instance can use
-1-2 GB of memory, so with 32 GB of RAM you can safely run about 16 parallel
-compilation jobs.
+瓶颈往往是内存，而非 CPU。每个编译器实例可能使用 1～2 GB 内存，因此使用 32 GB 内存时，你可以安全地运行大约 16 个并行编译作业。
 
 ---
+## 概述
 
-## Summary
-
-This chapter covered the complete lifecycle of an AOSP build, from fetching the
-source to running the result on an emulator. Here are the key takeaways:
+本章介绍了 AOSP 构建的完整生命周期，从获取源代码到在模拟器上运行结果。以下是要点：
 
 ```mermaid
 graph LR
@@ -5424,31 +4929,25 @@ graph LR
     style NINJA fill:#d94a4a,color:#fff
 ```
 
-**Key files to remember:**
+**需要记住的关键文件：**
 
-| File | Purpose |
+| 文件 | 用途 |
 |------|---------|
-| `.repo/manifests/default.xml` | Manifest defining all repositories |
-| `build/make/envsetup.sh` | Shell environment setup (1,210 lines) |
-| `build/soong/soong_ui.bash` | Build system entry point |
-| `build/soong/README.md` | Soong/Android.bp reference documentation |
-| `build/blueprint/context.go` | Blueprint core (6,486 lines) |
-| `build/make/core/envsetup.mk` | Core build variable setup |
-| `build/make/core/config.mk` | Build configuration entry point |
-| `build/make/target/product/*.mk` | Generic product definitions |
-| `build/soong/apex/apex.go` | APEX build logic (3,096 lines) |
-| `prebuilts/clang/host/linux-x86/kleaf/` | Kernel build toolchain rules |
+| `.repo/manifests/default.xml` | 定义所有仓库的清单文件 |
+| `build/make/envsetup.sh` | Shell 环境设置（1,210 行） |
+| `build/soong/soong_ui.bash` | 构建系统入口点 |
+| `build/soong/README.md` | Soong/Android.bp 参考文档 |
+| `build/blueprint/context.go` | Blueprint 核心（6,486 行） |
+| `build/make/core/envsetup.mk` | 核心构建变量设置 |
+| `build/make/core/config.mk` | 构建配置入口点 |
+| `build/make/target/product/*.mk` | 通用产品定义 |
+| `build/soong/apex/apex.go` | APEX 构建逻辑（3,096 行） |
+| `prebuilts/clang/host/linux-x86/kleaf/` | 内核构建工具链规则 |
 
-**Three things the build system does:**
+**构建系统做的三件事：**
 
-1. **Parses** thousands of `Android.bp` and `Android.mk` files to build a
-   dependency graph of all modules in the tree.
-2. **Configures** the build based on the selected product, architecture, and
-   variant, using product makefiles and board configuration.
-3. **Executes** the build through Ninja, which orchestrates parallel
-   compilation of C/C++, Java, Kotlin, Rust, and other languages, then
-   assembles the results into flashable partition images.
+1. **解析**数千个 `Android.bp` 和 `Android.mk` 文件，构建树中所有模块的依赖关系图。
+2. **配置**构建，根据所选的产品、架构和变体，使用产品 makefile 和板级配置。
+3. **执行**构建，通过 Ninja 协调 C/C++、Java、Kotlin、Rust 等语言的并行编译，然后将结果组装成可刷写的分区镜像。
 
-In the next chapter, we will explore the runtime architecture of Android --
-what happens when these images boot on a device, from the bootloader through
-`init` to the fully running Android system.
+在下一章中，我们将探索 Android 的运行时架构——当这些镜像在设备上启动时会发生什么，从引导加载程序（bootloader）通过 `init` 进程直到完全运行的 Android 系统。

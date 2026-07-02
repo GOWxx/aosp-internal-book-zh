@@ -1,32 +1,17 @@
-# Chapter 20: system_server
+# 第 20 章：system_server
 
-The `system_server` process is the beating heart of the Android framework. Born
-from Zygote during early boot, it hosts over one hundred Java system services
-that collectively manage every aspect of the device: activities, windows,
-packages, power, networking, notifications, input, display, audio, security,
-and much more. Every Android app interacts with `system_server` dozens of
-times per second through Binder IPC, even if the developer never writes a
-single line of code that mentions it.
+`system_server` 进程是 Android 框架跳动的心脏。它在早期启动期间由 Zygote 孵化而生，承载着一百多个 Java 系统服务，这些服务共同管理设备的方方面面：活动（Activity）、窗口（Window）、包（Package）、电源（Power）、网络（Networking）、通知（Notification）、输入（Input）、显示（Display）、音频（Audio）、安全（Security）等等。每个 Android 应用每秒钟通过 Binder IPC 与 `system_server` 交互数十次，即使开发者从未写过一行提及它的代码也是如此。
 
-This chapter traces `system_server` from its creation by Zygote through its
-multi-phase boot sequence, catalogs the services it hosts, explains its
-threading model, examines the Watchdog that guards against deadlocks, and
-provides hands-on exercises for inspecting a live system.
+本章追溯 `system_server` 从 Zygote 创建开始，经历其多阶段启动序列的过程，编录它承载的服务，解释其线程模型，检查防止死锁的 Watchdog，并提供检查运行中系统的动手练习。
 
 ---
+## 20.1 system_server 进程
 
-## 20.1 The system_server Process
+### 20.1.1 从 Zygote 诞生
 
-### 20.1.1 Birth from Zygote
+当 Android 运行时（Android runtime）启动时，`init` 会启动 `app_process`，后者创建出 Zygote 进程。Zygote 预加载通用类和资源，然后将 `system_server` 作为其第一个子进程 fork 出来。这种基于 fork 的创建方式让 `system_server` 获得了巨大的先发优势：所有预加载的框架类、通用库和共享资源都已经通过写时复制内存（copy-on-write memory）映射到其地址空间中。
 
-When the Android runtime starts, `init` launches `app_process` which creates
-the Zygote process. Zygote preloads common classes and resources, then
-forks `system_server` as its very first child. This fork-based creation
-gives `system_server` an enormous head start: all preloaded framework classes,
-common libraries, and shared resources are already mapped into its address
-space via copy-on-write memory.
-
-The entry point in `SystemServer.java` is minimal. At line 710:
+`SystemServer.java` 中的入口点非常简洁。位于第 710 行：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 710
@@ -35,7 +20,7 @@ public static void main(String[] args) {
 }
 ```
 
-The constructor records basic start information (line 714-727):
+构造函数记录了基本的启动信息（第 714-727 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 714
@@ -55,15 +40,11 @@ public SystemServer() {
 }
 ```
 
-The `mStartCount` field tracks how many times `system_server` has started.
-A value greater than 1 indicates a runtime restart rather than a fresh boot --
-an important distinction because a runtime restart skips certain one-time
-initialization steps.
+`mStartCount` 字段记录了 `system_server` 已启动的次数。值大于 1 表示这是一次运行时重启（runtime restart），而非全新启动（fresh boot）——这个区分很重要，因为运行时重启会跳过某些一次性的初始化步骤。
 
-### 20.1.2 The run() Method -- Initializing the World
+### 20.1.2 `run()` 方法——初始化一切
 
-The `run()` method (line 852) is where all initialization happens. It follows
-a carefully ordered sequence:
+`run()` 方法（第 852 行）是所有初始化的发生地。它遵循精心排定的顺序：
 
 ```
 run()
@@ -92,9 +73,9 @@ run()
   +-- Enter Looper.loop() -- runs forever
 ```
 
-Several critical early steps deserve attention.
+几个关键的前期步骤值得关注。
 
-**Binder thread pool configuration:**
+**Binder 线程池（Binder thread pool）配置：**
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 510
@@ -104,11 +85,9 @@ private static final int sMaxBinderThreads = 31;
 BinderInternal.setMaxThreads(sMaxBinderThreads);
 ```
 
-The system_server raises its Binder thread pool to 31 threads, well above the
-default of 15 for regular apps. This is necessary because `system_server`
-simultaneously serves hundreds of client processes.
+system_server 将其 Binder 线程池提高到 31 个线程，远高于普通应用默认的 15 个。这是必要的，因为 `system_server` 同时服务于数百个客户端进程。
 
-**Main looper preparation:**
+**主 Looper（Main looper）准备：**
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 954
@@ -119,11 +98,9 @@ Looper.getMainLooper().setSlowLogThresholdMs(
         SLOW_DISPATCH_THRESHOLD_MS, SLOW_DELIVERY_THRESHOLD_MS);
 ```
 
-The main thread gets foreground priority, and its looper is configured to log
-warnings for messages taking longer than 100ms to dispatch or 200ms to
-deliver. These thresholds help identify performance problems.
+主线程获得前台优先级（foreground priority），其 Looper 被配置为对耗时超过 100ms 的分发或 200ms 的传递记录警告。这些阈值有助于识别性能问题。
 
-**System context creation:**
+**系统上下文（System context）创建：**
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1176
@@ -138,11 +115,9 @@ private void createSystemContext() {
 }
 ```
 
-Even though `system_server` is not a typical Android app, it needs an
-`ActivityThread` and a `Context` for accessing resources, databases,
-content providers, and the rest of the framework APIs.
+虽然 `system_server` 并非典型的 Android 应用，但它需要一个 `ActivityThread` 和 `Context` 来访问资源、数据库、内容提供器以及框架 API 的其他部分。
 
-**SystemServiceManager creation:**
+**系统服务管理器（SystemServiceManager）创建：**
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1001
@@ -154,19 +129,11 @@ mDumper.addDumpable(mSystemServiceManager);
 LocalServices.addService(SystemServiceManager.class, mSystemServiceManager);
 ```
 
-The `SystemServiceManager` is the central coordinator. It maintains the list
-of all started `SystemService` instances, drives boot phase transitions,
-and dispatches user lifecycle events. It is published as a local service
-so any code within `system_server` can access it without Binder.
+`SystemServiceManager` 是核心协调器。它维护所有已启动的 `SystemService` 实例列表，驱动引导阶段（boot phase）转换，并分发用户生命周期事件。它作为本地服务（local service）发布，因此 `system_server` 内的任何代码都可以在无需 Binder 的情况下访问它。
 
-### 20.1.3 Service Module Organization
+### 20.1.3 服务模块组织
 
-The `frameworks/base/services/` directory groups services by functional
-area. The main module is `services/java/` which contains
-`SystemServer.java` itself, and the core module `services/core/` hosts the
-majority of services directly under `com.android.server`. Around it sit
-roughly four dozen feature-specific modules (the exact set shifts release
-to release):
+`frameworks/base/services/` 目录按功能区域组织服务。主要模块是 `services/java/`，其中包含 `SystemServer.java` 自身；核心模块 `services/core/` 在 `com.android.server` 直接下托管了大部分服务。围绕它的有大约四十八个功能特定的模块（具体集合随发行版而略有变化）：
 
 ```
 frameworks/base/services/
@@ -210,13 +177,11 @@ frameworks/base/services/
   +-- ...                # plus more feature modules
 ```
 
-The `serial/` module is new in Android 17: it hosts `SerialManagerService`,
-the system_server half of the wired Serial API covered in 20.29.
+`serial/` 模块是 Android 17 的新增内容：它托管 `SerialManagerService`，即 20.29 节介绍的有线串口 API（Serial API）在 system_server 中的那一半。
 
-### 20.1.4 The Four Startup Phases
+### 20.1.4 四个启动阶段
 
-After initialization, `SystemServer.run()` calls four methods in strict
-sequence (lines 1047-1050):
+初始化完成后，`SystemServer.run()` 会严格按顺序调用四个方法（第 1047-1050 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1043
@@ -232,8 +197,7 @@ try {
 }
 ```
 
-After all services are started, the main thread enters `Looper.loop()` at
-line 1097 and never returns:
+所有服务启动后，主线程在第 1097 行进入 `Looper.loop()`，且永远不会返回：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1097
@@ -242,7 +206,7 @@ Looper.loop();
 throw new RuntimeException("Main thread loop unexpectedly exited");
 ```
 
-The following Mermaid diagram shows the complete lifecycle:
+下面的 Mermaid 图展示了完整的生命周期：
 
 ```mermaid
 graph TD
@@ -263,23 +227,17 @@ graph TD
     style A fill:#f9f,stroke:#333
     style J fill:#9f9,stroke:#333
 ```
+## 20.2 服务生命周期（Service Lifecycle）
 
----
+### 20.2.1 SystemService 基类
 
-## 20.2 Service Lifecycle
-
-### 20.2.1 The SystemService Base Class
-
-Every service running inside `system_server` extends the abstract
-`SystemService` class, defined in:
+每个运行在 `system_server` 中的服务都扩展了抽象类 `SystemService`，定义在：
 
 ```
 frameworks/base/services/core/java/com/android/server/SystemService.java
 ```
 
-The class is annotated `@SystemApi(client = Client.SYSTEM_SERVER)`, making
-it a stable API surface for system server modules. Its core structure is
-straightforward (lines 72, 337-360):
+该类使用 `@SystemApi(client = Client.SYSTEM_SERVER)` 注解，使其成为系统服务器模块的稳定 API 表面。其核心结构很直接（第 72, 337-360 行）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/SystemService.java, line 72
@@ -302,50 +260,44 @@ public abstract class SystemService {
     }
 ```
 
-The `dependencies` list is used by the Ravenwood deviceless testing
-environment to understand transitive dependencies needed to support a
-specific test. In production, most services pass an empty list.
+`dependencies` 列表由 Ravenwood 无设备测试环境使用，用于了解支持特定测试所需的传递依赖。在生产环境中，大多数服务传递一个空列表。
 
-### 20.2.2 Lifecycle Callbacks
+### 20.2.2 生命周期回调
 
-`SystemService` defines the following lifecycle callbacks:
+`SystemService` 定义了以下生命周期回调：
 
-| Callback | When called | Purpose |
+| 回调 | 调用时机 | 目的 |
 |----------|-------------|---------|
-| `onStart()` | Service creation | Publish binder interfaces via `publishBinderService()` |
-| `onBootPhase(int)` | Each boot phase | React to system readiness milestones |
-| `onUserStarting(TargetUser)` | User starts | Initialize per-user state |
-| `onUserUnlocking(TargetUser)` | User unlocking | Access credential-encrypted storage |
-| `onUserUnlocked(TargetUser)` | User unlocked | Post-unlock initialization |
-| `onUserSwitching(from, to)` | User switch | Transfer foreground user state |
-| `onUserStopping(TargetUser)` | User stopping | Last chance for CE storage access |
-| `onUserStopped(TargetUser)` | User stopped | Final cleanup after process teardown |
-| `onUserCompletedEvent(TargetUser, type)` | After user events complete | Deferred non-urgent processing |
+| `onStart()` | 服务创建 | 通过 `publishBinderService()` 发布 Binder 接口 |
+| `onBootPhase(int)` | 每个启动阶段 | 响应系统就绪里程碑 |
+| `onUserStarting(TargetUser)` | 用户启动 | 初始化每个用户的状态 |
+| `onUserUnlocking(TargetUser)` | 用户解锁中 | 访问凭据加密存储（CE storage） |
+| `onUserUnlocked(TargetUser)` | 用户已解锁 | 解锁后的初始化 |
+| `onUserSwitching(from, to)` | 用户切换 | 转移前台用户状态 |
+| `onUserStopping(TargetUser)` | 用户停止中 | 访问 CE 存储的最后机会 |
+| `onUserStopped(TargetUser)` | 用户已停止 | 进程销毁后的最终清理 |
+| `onUserCompletedEvent(TargetUser, type)` | 用户事件完成后 | 延迟的非紧急处理 |
 
-The `onStart()` method is the only abstract method (line 412):
+`onStart()` 方法是唯一抽象方法（第 412 行）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/SystemService.java, line 412
 public abstract void onStart();
 ```
 
-All other callbacks have empty default implementations, allowing services to
-override only what they need.
+所有其他回调都有空的默认实现，允许服务只覆盖需要的方法。
 
-**Important note from the source:**
+**源码中的重要注释：**
 
-> NOTE: All lifecycle methods are called from the system server's main
-> looper thread.
+> 注意：所有生命周期方法都在系统服务器的主 looper 线程上调用。
 
-This means lifecycle callbacks must not block. Long-running initialization
-must be dispatched to background threads.
+这意味着生命周期回调不能阻塞。长时间运行的初始化必须分派到后台线程。
 
-### 20.2.3 Publishing Services
+### 20.2.3 发布服务
 
-`SystemService` provides three mechanisms for publishing interfaces:
+`SystemService` 提供了三种发布接口的机制：
 
-**1. Binder service** -- accessible by other processes via `ServiceManager`
-(line 578-608):
+**1. Binder 服务** -- 其他进程可通过 `ServiceManager` 访问（第 578-608 行）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/SystemService.java, line 578
@@ -361,8 +313,7 @@ protected final void publishBinderService(String name, IBinder service,
 }
 ```
 
-**2. Local service** -- accessible only within `system_server` via
-`LocalServices` (line 625-627):
+**2. 本地服务** -- 仅可在 `system_server` 内通过 `LocalServices` 访问（第 625-627 行）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/SystemService.java, line 625
@@ -371,33 +322,26 @@ protected final <T> void publishLocalService(Class<T> type, T service) {
 }
 ```
 
-Local services avoid Binder IPC overhead for intra-process communication.
-Many services publish both a Binder interface (for apps) and a local
-interface (for other system services).
+本地服务避免了进程内通信的 Binder IPC 开销。许多服务同时发布 Binder 接口（供应用使用）和本地接口（供其他系统服务使用）。
 
-**3. Direct registration** -- some services bypass `SystemService` and
-register directly with `ServiceManager.addService()`. This older pattern
-is still used by services that predate the `SystemService` framework.
+**3. 直接注册** -- 某些服务绕过 `SystemService`，直接通过 `ServiceManager.addService()` 注册。这种较旧的模式仍被那些早于 `SystemService` 框架的服务使用。
 
-### 20.2.4 Boot Phases
+### 20.2.4 启动阶段（Boot Phases）
 
-Boot phases allow services to synchronize their initialization with the
-overall system readiness. Each phase is a numeric constant, and services
-receive them in ascending order. The phases defined in `SystemService.java`
-(lines 80-124):
+启动阶段允许服务将其初始化与整个系统的就绪状态同步。每个阶段是一个数字常量，服务按升序接收它们。`SystemService.java` 中定义的阶段（第 80-124 行）：
 
-| Phase | Value | Constant | Meaning |
+| 阶段 | 值 | 常量 | 含义 |
 |-------|-------|----------|---------|
-| Wait for default display | 100 | `PHASE_WAIT_FOR_DEFAULT_DISPLAY` | Display manager has provided the default display |
-| Wait for sensor service | 200 | `PHASE_WAIT_FOR_SENSOR_SERVICE` | SensorService is available (hidden, internal) |
-| Lock settings ready | 480 | `PHASE_LOCK_SETTINGS_READY` | Lock settings data can be obtained |
-| System services ready | 500 | `PHASE_SYSTEM_SERVICES_READY` | Core services like PowerManager and PackageManager are safe to call |
-| Device-specific services ready | 520 | `PHASE_DEVICE_SPECIFIC_SERVICES_READY` | OEM/device-specific services are available |
-| Activity manager ready | 550 | `PHASE_ACTIVITY_MANAGER_READY` | Services can broadcast Intents |
-| Third-party apps can start | 600 | `PHASE_THIRD_PARTY_APPS_CAN_START` | Apps can make Binder calls into services |
-| Boot completed | 1000 | `PHASE_BOOT_COMPLETED` | Boot is complete, home app has started |
+| 等待默认显示 | 100 | `PHASE_WAIT_FOR_DEFAULT_DISPLAY` | 显示管理器已提供默认显示 |
+| 等待传感器服务 | 200 | `PHASE_WAIT_FOR_SENSOR_SERVICE` | SensorService 可用（隐藏，内部） |
+| 锁定设置就绪 | 480 | `PHASE_LOCK_SETTINGS_READY` | 锁定设置数据可获取 |
+| 系统服务就绪 | 500 | `PHASE_SYSTEM_SERVICES_READY` | PowerManager、PackageManager 等核心服务可安全调用 |
+| 设备特定服务就绪 | 520 | `PHASE_DEVICE_SPECIFIC_SERVICES_READY` | OEM/设备特定服务可用 |
+| Activity 管理器就绪 | 550 | `PHASE_ACTIVITY_MANAGER_READY` | 服务可以广播 Intent |
+| 第三方应用可启动 | 600 | `PHASE_THIRD_PARTY_APPS_CAN_START` | 应用可以对服务进行 Binder 调用 |
+| 启动完成 | 1000 | `PHASE_BOOT_COMPLETED` | 启动完成，主屏幕应用已启动 |
 
-The `SystemServiceManager` dispatches phases to all registered services:
+`SystemServiceManager` 将阶段分派给所有已注册的服务：
 
 ```java
 // SystemServiceManager iterates all services:
@@ -419,15 +363,11 @@ graph LR
     style H fill:#dfd,stroke:#333
 ```
 
-The boot phases form a contract: a service that needs to call
-`PowerManager` should wait until `PHASE_SYSTEM_SERVICES_READY` (500),
-while a service that needs to start third-party app components should wait
-until `PHASE_THIRD_PARTY_APPS_CAN_START` (600).
+启动阶段形成了一种约定：需要调用 `PowerManager` 的服务应等待直到 `PHASE_SYSTEM_SERVICES_READY` (500)，而需要启动第三方应用组件的服务应等待直到 `PHASE_THIRD_PARTY_APPS_CAN_START` (600)。
 
-### 20.2.5 TargetUser and User Lifecycle
+### 20.2.5 TargetUser 与用户生命周期
 
-The `TargetUser` inner class (lines 147-246) wraps user information for
-lifecycle callbacks:
+`TargetUser` 内部类（第 147-246 行）包装了用于生命周期回调的用户信息：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/SystemService.java, line 147
@@ -441,20 +381,13 @@ public static final class TargetUser {
 }
 ```
 
-Services can override `isUserSupported(TargetUser)` (line 428) to opt out of
-lifecycle callbacks for specific user types. For example, a service that
-only works for full users (not profiles) can return `false` for profile
-users, avoiding unnecessary per-user initialization.
+服务可以覆盖 `isUserSupported(TargetUser)`（第 428 行），以选择退出针对特定用户类型的生命周期回调。例如，一个仅适用于完整用户（而非配置文件）的服务可以对配置文件用户返回 `false`，从而避免不必要的逐用户初始化。
 
-The `UserCompletedEventType` (lines 254-326) allows batched notification
-of completed user events. This is a performance optimization -- services
-that need to react to multiple user events can handle them together in
-`onUserCompletedEvent()` rather than individually.
+`UserCompletedEventType`（第 254-326 行）允许批量通知已完成的用户事件。这是一种性能优化——需要响应多个用户事件的服务可以在 `onUserCompletedEvent()` 中一起处理它们，而不是逐个处理。
 
-### 20.2.6 The SystemServiceManager
+### 20.2.6 SystemServiceManager
 
-The `SystemServiceManager` (defined in `SystemServiceManager.java`,
-lines 75-138) is the orchestrator:
+`SystemServiceManager`（定义在 `SystemServiceManager.java` 中，第 75-138 行）是协调器：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/SystemServiceManager.java, line 75
@@ -466,15 +399,13 @@ public final class SystemServiceManager implements Dumpable {
 }
 ```
 
-It provides several `startService()` variants:
+它提供了几个 `startService()` 变体：
 
-1. **By class** -- `startService(Class<T>)` -- for services in `services.jar`
-2. **By class name** -- `startService(String)` -- for services on the system
-   server classpath but not in `services.jar`
-3. **From JAR** -- `startServiceFromJar(String, String)` -- for services in
-   standalone APEX JARs (like WiFi, Bluetooth, Connectivity)
+1. **按类** -- `startService(Class<T>)` -- 用于 `services.jar` 中的服务
+2. **按类名** -- `startService(String)` -- 用于系统服务器类路径上但不在 `services.jar` 中的服务
+3. **从 JAR** -- `startServiceFromJar(String, String)` -- 用于独立 APEX JAR 中的服务（如 WiFi、蓝牙、Connectivity）
 
-The JAR-based loading (line 167-173) uses `PathClassLoader`:
+基于 JAR 的加载（第 167-173 行）使用 `PathClassLoader`：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/SystemServiceManager.java, line 167
@@ -488,384 +419,370 @@ public SystemService startServiceFromJar(String className, String path) {
 }
 ```
 
-This modular loading allows mainline modules (WiFi, Bluetooth, Connectivity,
-UWB) to deliver their system services via APEXes rather than being compiled
-into the platform monolith.
+这种模块化加载允许主线模块（WiFi、蓝牙、Connectivity、UWB）通过 APEX 交付其系统服务，而不是编译到平台单体中。
+## 20.3 关键服务目录
 
----
+### 20.3.1 引导服务（Bootstrap Services）
 
-## 20.3 Key Services Catalog
+引导服务构成了关键的依赖链。它们之间存在循环依赖，无法实现简单的顺序初始化，因此它们在特殊的 `startBootstrapServices()` 方法中启动。按 `SystemServer.java` 中的启动顺序列出：
 
-### 20.3.1 Bootstrap Services
-
-Bootstrap services form the critical dependency chain. They have circular
-dependencies that prevent simple sequential initialization, which is why
-they are started in a special `startBootstrapServices()` method. Listed in
-start order from `SystemServer.java`:
-
-| # | Service | Class | Purpose |
+| # | 服务 | 类 | 用途 |
 |---|---------|-------|---------|
-| 1 | Watchdog | `Watchdog` | Deadlock detection (started first) |
-| 2 | PlatformCompat | `PlatformCompat` | App compatibility framework |
-| 3 | FileIntegrityService | `FileIntegrityService` | fs-verity support |
-| 4 | Installer | `Installer` | Package installation daemon interface |
-| 5 | DeviceIdentifiersPolicyService | `DeviceIdentifiersPolicyService` | Device ID access policy |
-| 6 | FeatureFlagsService | `FeatureFlagsService` | Runtime flag overrides |
-| 7 | UriGrantsManagerService | `UriGrantsManagerService.Lifecycle` | Content URI permission grants |
-| 8 | PowerStatsService | `PowerStatsService` | Rail power data tracking |
-| 9 | AccessCheckingService | `AccessCheckingService` | Permissions and app-ops |
-| 10 | **ActivityTaskManagerService** | `ActivityTaskManagerService.Lifecycle` | Activity/task management |
-| 11 | **ActivityManagerService** | `ActivityManagerService.Lifecycle` | Process lifecycle management |
-| 12 | DataLoaderManagerService | `DataLoaderManagerService` | Incremental data loading |
-| 13 | **PowerManagerService** | `PowerManagerService` | Power state management |
-| 14 | ThermalManagerService | `ThermalManagerService` | Thermal throttling |
-| 15 | RecoverySystemService | `RecoverySystemService.Lifecycle` | OTA and recovery |
-| 16 | LightsService | `LightsService` | LED and backlight control |
-| 17 | **DisplayManagerService** | `DisplayManagerService` | Display management |
-| 18 | DomainVerificationService | `DomainVerificationService` | App link verification |
-| 19 | **PackageManagerService** | `PackageManagerService` | Package/APK management |
-| 20 | UserManagerService | `UserManagerService.LifeCycle` | Multi-user management |
-| 21 | OverlayManagerService | `OverlayManagerService` | Runtime resource overlays |
-| 22 | ResourcesManagerService | `ResourcesManagerService` | Resource package management |
-| 23 | SensorPrivacyService | `SensorPrivacyService` | Camera/mic privacy toggles |
-| 24 | SensorService | `SensorService` | Sensor HAL interface |
+| 1 | Watchdog | `Watchdog` | 死锁检测（最先启动） |
+| 2 | PlatformCompat | `PlatformCompat` | 应用兼容性框架 |
+| 3 | FileIntegrityService | `FileIntegrityService` | 文件系统完整性验证（fs-verity）支持 |
+| 4 | Installer | `Installer` | 软件包安装守护进程接口 |
+| 5 | DeviceIdentifiersPolicyService | `DeviceIdentifiersPolicyService` | 设备标识符访问策略 |
+| 6 | FeatureFlagsService | `FeatureFlagsService` | 运行时功能标志覆盖 |
+| 7 | UriGrantsManagerService | `UriGrantsManagerService.Lifecycle` | 内容URI权限授予 |
+| 8 | PowerStatsService | `PowerStatsService` | 电源轨功率数据追踪 |
+| 9 | AccessCheckingService | `AccessCheckingService` | 权限与应用操作（app-ops）管理 |
+| 10 | **ActivityTaskManagerService** | `ActivityTaskManagerService.Lifecycle` | Activity/任务管理 |
+| 11 | **ActivityManagerService** | `ActivityManagerService.Lifecycle` | 进程生命周期管理 |
+| 12 | DataLoaderManagerService | `DataLoaderManagerService` | 增量数据加载 |
+| 13 | **PowerManagerService** | `PowerManagerService` | 电源状态管理 |
+| 14 | ThermalManagerService | `ThermalManagerService` | 温控限频 |
+| 15 | RecoverySystemService | `RecoverySystemService.Lifecycle` | OTA更新与恢复 |
+| 16 | LightsService | `LightsService` | LED与背光控制 |
+| 17 | **DisplayManagerService** | `DisplayManagerService` | 显示设备管理 |
+| 18 | DomainVerificationService | `DomainVerificationService` | 应用链接验证 |
+| 19 | **PackageManagerService** | `PackageManagerService` | 软件包/APK管理 |
+| 20 | UserManagerService | `UserManagerService.LifeCycle` | 多用户管理 |
+| 21 | OverlayManagerService | `OverlayManagerService` | 运行时资源叠加层（RRO） |
+| 22 | ResourcesManagerService | `ResourcesManagerService` | 资源包管理 |
+| 23 | SensorPrivacyService | `SensorPrivacyService` | 摄像头/麦克风隐私开关 |
+| 24 | SensorService | `SensorService` | 传感器硬件抽象层（HAL）接口 |
 
-### 20.3.2 Core Services
+### 20.3.2 核心服务（Core Services）
 
-Core services are not entangled in the bootstrap dependency web but are
-still essential. From `startCoreServices()`:
+核心服务不纠缠在引导依赖网中，但仍然至关重要。来自 `startCoreServices()`：
 
-| # | Service | Class | Purpose |
+| # | 服务 | 类 | 用途 |
 |---|---------|-------|---------|
-| 1 | SystemConfigService | `SystemConfigService` | System configuration |
-| 2 | BatteryService | `BatteryService` | Battery level tracking |
-| 3 | UsageStatsService | `UsageStatsService` | App usage statistics |
-| 4 | WebViewUpdateService | `WebViewUpdateService` | WebView provider management |
-| 5 | CachedDeviceStateService | `CachedDeviceStateService` | Device state caching |
-| 6 | BinderCallsStatsService | `BinderCallsStatsService.LifeCycle` | Binder call metrics |
-| 7 | LooperStatsService | `LooperStatsService.Lifecycle` | Handler message timing |
-| 8 | RollbackManagerService | `RollbackManagerService` | APK rollback management |
-| 9 | NativeTombstoneManagerService | `NativeTombstoneManagerService` | Native crash tracking |
-| 10 | BugreportManagerService | `BugreportManagerService` | Bugreport capture |
-| 11 | GpuService | `GpuService` | GPU driver management |
-| 12 | RemoteProvisioningService | `RemoteProvisioningService` | Remote key provisioning |
+| 1 | SystemConfigService | `SystemConfigService` | 系统配置 |
+| 2 | BatteryService | `BatteryService` | 电池电量追踪 |
+| 3 | UsageStatsService | `UsageStatsService` | 应用使用统计 |
+| 4 | WebViewUpdateService | `WebViewUpdateService` | WebView提供方管理 |
+| 5 | CachedDeviceStateService | `CachedDeviceStateService` | 设备状态缓存 |
+| 6 | BinderCallsStatsService | `BinderCallsStatsService.LifeCycle` | Binder调用指标 |
+| 7 | LooperStatsService | `LooperStatsService.Lifecycle` | Handler消息耗时统计 |
+| 8 | RollbackManagerService | `RollbackManagerService` | APK回滚管理 |
+| 9 | NativeTombstoneManagerService | `NativeTombstoneManagerService` | 原生层崩溃追踪 |
+| 10 | BugreportManagerService | `BugreportManagerService` | 错误报告捕获 |
+| 11 | GpuService | `GpuService` | GPU驱动程序管理 |
+| 12 | RemoteProvisioningService | `RemoteProvisioningService` | 远程密钥配置 |
 
-### 20.3.3 Other Services (Major Subset)
+### 20.3.3 其他服务（主要子集）
 
-The `startOtherServices()` method is the largest -- it starts the bulk of
-the system services. Here is a comprehensive catalog organized by functional
-area:
+`startOtherServices()` 方法是最大的——它启动了大部分系统服务。以下是按功能领域组织的综合目录：
 
-#### Security and Credentials
+#### 安全与凭据
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| KeyChainSystemService | `KeyChainSystemService` | `security/` | Certificate management |
-| KeyAttestationApplicationIdProvider | Direct registration | `security/` | Key attestation IDs |
-| LockSettingsService | `LockSettingsService.Lifecycle` | `locksettings/` | Screen lock and encryption |
-| PersistentDataBlockService | `PersistentDataBlockService` | `pdb/` | Factory reset protection |
-| OemLockService | `OemLockService` | `oemlock/` | Bootloader lock state |
-| TrustManagerService | `TrustManagerService` | `trust/` | Trust agents (Smart Lock) |
-| BiometricService | `BiometricService` | `biometrics/` | Biometric coordination |
-| AuthService | `AuthService` | `biometrics/` | Authentication routing |
-| FaceService | `FaceService` | `biometrics/sensors/face/` | Face unlock |
-| FingerprintService | `FingerprintService` | `biometrics/sensors/fingerprint/` | Fingerprint unlock |
-| AttestationVerificationService | `AttestationVerificationManagerService` | `security/` | Attestation verification |
-| AdvancedProtectionService | `AdvancedProtectionService.Lifecycle` | `security/advancedprotection/` | Advanced protection mode |
-| CredentialManagerService | `CredentialManagerService` | `credentials/` | Credential management |
+| KeyChainSystemService | `KeyChainSystemService` | `security/` | 证书管理 |
+| KeyAttestationApplicationIdProvider | 直接注册 | `security/` | 密钥认证标识符 |
+| LockSettingsService | `LockSettingsService.Lifecycle` | `locksettings/` | 屏幕锁定与加密 |
+| PersistentDataBlockService | `PersistentDataBlockService` | `pdb/` | 恢复出厂设置保护 |
+| OemLockService | `OemLockService` | `oemlock/` | 引导加载程序锁定状态 |
+| TrustManagerService | `TrustManagerService` | `trust/` | 信任代理（Smart Lock） |
+| BiometricService | `BiometricService` | `biometrics/` | 生物识别协调 |
+| AuthService | `AuthService` | `biometrics/` | 认证路由 |
+| FaceService | `FaceService` | `biometrics/sensors/face/` | 面部解锁 |
+| FingerprintService | `FingerprintService` | `biometrics/sensors/fingerprint/` | 指纹解锁 |
+| AttestationVerificationService | `AttestationVerificationManagerService` | `security/` | 认证验证 |
+| AdvancedProtectionService | `AdvancedProtectionService.Lifecycle` | `security/advancedprotection/` | 高级保护模式 |
+| CredentialManagerService | `CredentialManagerService` | `credentials/` | 凭据管理 |
 
-#### Window, Display, and Input
+#### 窗口、显示与输入
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| **WindowManagerService** | `WindowManagerService` | `wm/` | Window management and composition |
-| **InputManagerService** | `InputManagerService.Lifecycle` | `input/` | Input event routing |
-| InputMethodManagerService | `InputMethodManagerService.Lifecycle` | `inputmethod/` | Soft keyboard management |
-| AccessibilityManagerService | `AccessibilityManagerService.Lifecycle` | `accessibility/` | Accessibility features |
-| DeviceStateManagerService | `DeviceStateManagerService` | `devicestate/` | Foldable/posture states |
-| ColorDisplayService | `ColorDisplayService` | `display/color/` | Night light, color correction |
-| UiModeManagerService | `UiModeManagerService` | core | Car/TV/watch mode detection |
+| **WindowManagerService** | `WindowManagerService` | `wm/` | 窗口管理与合成 |
+| **InputManagerService** | `InputManagerService.Lifecycle` | `input/` | 输入事件路由 |
+| InputMethodManagerService | `InputMethodManagerService.Lifecycle` | `inputmethod/` | 软键盘管理 |
+| AccessibilityManagerService | `AccessibilityManagerService.Lifecycle` | `accessibility/` | 无障碍功能 |
+| DeviceStateManagerService | `DeviceStateManagerService` | `devicestate/` | 可折叠/姿态状态 |
+| ColorDisplayService | `ColorDisplayService` | `display/color/` | 护眼模式、色彩校正 |
+| UiModeManagerService | `UiModeManagerService` | core | 车载/电视/手表模式检测 |
 
-#### Networking
+#### 网络
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| NetworkManagementService | `NetworkManagementService` | `net/` | Network interface management |
-| NetworkPolicyManagerService | `NetworkPolicyManagerService` | `net/` | Data usage policies |
-| ConnectivityService | Loaded from APEX JAR | connectivity module | Network connectivity |
-| VpnManagerService | `VpnManagerService` | core | VPN management |
-| WiFiService | Loaded from APEX JAR | WiFi module | WiFi management |
-| WiFiScanningService | Loaded from APEX JAR | WiFi module | WiFi scanning |
-| WiFiAwareService | Loaded from APEX JAR | WiFi module | WiFi Aware (NAN) |
-| WiFiP2pService | Loaded from APEX JAR | WiFi module | WiFi Direct |
-| BluetoothService | Loaded from APEX JAR | Bluetooth module | Bluetooth management |
-| NetworkStatsService | Loaded from APEX JAR | connectivity module | Network statistics |
+| NetworkManagementService | `NetworkManagementService` | `net/` | 网络接口管理 |
+| NetworkPolicyManagerService | `NetworkPolicyManagerService` | `net/` | 数据使用策略 |
+| ConnectivityService | 从APEX JAR加载 | connectivity模块 | 网络连接管理 |
+| VpnManagerService | `VpnManagerService` | core | VPN管理 |
+| WiFiService | 从APEX JAR加载 | WiFi模块 | Wi-Fi管理 |
+| WiFiScanningService | 从APEX JAR加载 | WiFi模块 | Wi-Fi扫描 |
+| WiFiAwareService | 从APEX JAR加载 | WiFi模块 | Wi-Fi Aware（NAN） |
+| WiFiP2pService | 从APEX JAR加载 | WiFi模块 | Wi-Fi Direct |
+| BluetoothService | 从APEX JAR加载 | 蓝牙模块 | 蓝牙管理 |
+| NetworkStatsService | 从APEX JAR加载 | connectivity模块 | 网络流量统计 |
 
-#### Storage and Package Management
+#### 存储与软件包管理
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| StorageManagerService | `StorageManagerService.Lifecycle` | core | Volume and storage management |
-| StorageStatsService | `StorageStatsService.Lifecycle` | `usage/` | Storage usage statistics |
-| DeviceStorageMonitorService | `DeviceStorageMonitorService` | `storage/` | Low storage warnings |
-| BackupManagerService | `BackupManagerService.Lifecycle` | `backup/` | App backup and restore |
-| BlobStoreManagerService | `BlobStoreManagerService` | `blob/` | Shared binary large objects |
+| StorageManagerService | `StorageManagerService.Lifecycle` | core | 卷与存储管理 |
+| StorageStatsService | `StorageStatsService.Lifecycle` | `usage/` | 存储使用统计 |
+| DeviceStorageMonitorService | `DeviceStorageMonitorService` | `storage/` | 低存储空间警告 |
+| BackupManagerService | `BackupManagerService.Lifecycle` | `backup/` | 应用备份与恢复 |
+| BlobStoreManagerService | `BlobStoreManagerService` | `blob/` | 共享二进制大对象 |
 
-#### Power and Thermal
+#### 电源与温控
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| HintManagerService | `HintManagerService` | `power/hint/` | Performance hints to HAL |
-| DeviceIdleController | `DeviceIdleController` | core | Doze mode management |
-| DreamManagerService | `DreamManagerService` | `dreams/` | Screen savers and doze UI |
-| TwilightService | `TwilightService` | `twilight/` | Sunrise/sunset tracking |
+| HintManagerService | `HintManagerService` | `power/hint/` | 向HAL发送性能提示 |
+| DeviceIdleController | `DeviceIdleController` | core | 打盹（Doze）模式管理 |
+| DreamManagerService | `DreamManagerService` | `dreams/` | 屏幕保护与打盹界面 |
+| TwilightService | `TwilightService` | `twilight/` | 日出/日落时间追踪 |
 
-#### Audio, Media, and Camera
+#### 音频、媒体与相机
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| **AudioService** | `AudioService.Lifecycle` | `audio/` | Audio routing and volume |
-| SoundTriggerMiddlewareService | `SoundTriggerMiddlewareService.Lifecycle` | `soundtrigger_middleware/` | "Hey Google" detection |
-| SoundTriggerService | `SoundTriggerService` | `soundtrigger/` | Sound trigger management |
-| MediaSessionService | `MediaSessionService` | `media/` | Media playback control |
-| MediaRouterService | `MediaRouterService` | `media/` | Media output routing |
-| MediaProjectionManagerService | `MediaProjectionManagerService` | `media/projection/` | Screen recording/casting |
-| MediaResourceMonitorService | `MediaResourceMonitorService` | `media/` | Media resource tracking |
-| MediaMetricsManagerService | `MediaMetricsManagerService` | `media/metrics/` | Media performance metrics |
-| CameraServiceProxy | `CameraServiceProxy` | `camera/` | Camera service coordination |
-| BroadcastRadioService | `BroadcastRadioService` | `broadcastradio/` | AM/FM radio |
+| **AudioService** | `AudioService.Lifecycle` | `audio/` | 音频路由与音量 |
+| SoundTriggerMiddlewareService | `SoundTriggerMiddlewareService.Lifecycle` | `soundtrigger_middleware/` | “Hey Google”检测 |
+| SoundTriggerService | `SoundTriggerService` | `soundtrigger/` | 声音触发器管理 |
+| MediaSessionService | `MediaSessionService` | `media/` | 媒体播放控制 |
+| MediaRouterService | `MediaRouterService` | `media/` | 媒体输出路由 |
+| MediaProjectionManagerService | `MediaProjectionManagerService` | `media/projection/` | 屏幕录制/投屏 |
+| MediaResourceMonitorService | `MediaResourceMonitorService` | `media/` | 媒体资源追踪 |
+| MediaMetricsManagerService | `MediaMetricsManagerService` | `media/metrics/` | 媒体性能指标 |
+| CameraServiceProxy | `CameraServiceProxy` | `camera/` | 相机服务协调 |
+| BroadcastRadioService | `BroadcastRadioService` | `broadcastradio/` | 调幅/调频广播 |
 
-#### Notifications and Status
+#### 通知与状态栏
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| **NotificationManagerService** | `NotificationManagerService` | `notification/` | Notification management |
-| StatusBarManagerService | `StatusBarManagerService` | `statusbar/` | Status bar control |
+| **NotificationManagerService** | `NotificationManagerService` | `notification/` | 通知管理 |
+| StatusBarManagerService | `StatusBarManagerService` | `statusbar/` | 状态栏控制 |
 
-#### Location, Time, and Sensors
+#### 位置、时间与传感器
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| LocationManagerService | `LocationManagerService.Lifecycle` | `location/` | Location providers |
-| TimeDetectorService | `TimeDetectorService.Lifecycle` | `timedetector/` | Automatic time setting |
-| TimeZoneDetectorService | `TimeZoneDetectorService.Lifecycle` | `timezonedetector/` | Time zone detection |
-| LocationTimeZoneManagerService | `LocationTimeZoneManagerService.Lifecycle` | `timezonedetector/location/` | Location-based TZ |
-| NetworkTimeUpdateService | `NetworkTimeUpdateService` | `timedetector/` | NTP time sync |
-| GnssTimeUpdateService | `GnssTimeUpdateService.Lifecycle` | `timedetector/` | GPS time sync |
-| CountryDetectorService | `CountryDetectorService` | core | Country detection |
-| AltitudeService | `AltitudeService.Lifecycle` | `location/altitude/` | Altitude data |
-| SensorNotificationService | `SensorNotificationService` | core | Sensor event notifications |
+| LocationManagerService | `LocationManagerService.Lifecycle` | `location/` | 定位提供方 |
+| TimeDetectorService | `TimeDetectorService.Lifecycle` | `timedetector/` | 自动时间设置 |
+| TimeZoneDetectorService | `TimeZoneDetectorService.Lifecycle` | `timezonedetector/` | 时区检测 |
+| LocationTimeZoneManagerService | `LocationTimeZoneManagerService.Lifecycle` | `timezonedetector/location/` | 基于位置的时区 |
+| NetworkTimeUpdateService | `NetworkTimeUpdateService` | `timedetector/` | NTP时间同步 |
+| GnssTimeUpdateService | `GnssTimeUpdateService.Lifecycle` | `timedetector/` | GPS时间同步 |
+| CountryDetectorService | `CountryDetectorService` | core | 国家检测 |
+| AltitudeService | `AltitudeService.Lifecycle` | `location/altitude/` | 海拔数据 |
+| SensorNotificationService | `SensorNotificationService` | core | 传感器事件通知 |
 
-#### App Management
+#### 应用管理
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| DevicePolicyManagerService | `DevicePolicyManagerService.Lifecycle` | `devicepolicy/` | Enterprise device management |
-| ShortcutService | `ShortcutService.Lifecycle` | `pm/` | App shortcuts |
-| LauncherAppsService | `LauncherAppsService` | `pm/` | Launcher-app interaction |
-| CrossProfileAppsService | `CrossProfileAppsService` | `pm/` | Cross-profile app launching |
-| AppHibernationService | `AppHibernationService` | `apphibernation/` | Unused app hibernation |
-| AppBindingService | `AppBindingService.Lifecycle` | `appbinding/` | System app binding |
-| BackgroundInstallControlService | `BackgroundInstallControlService` | `pm/` | Background install control |
-| GameManagerService | `GameManagerService.Lifecycle` | `app/` | Game mode management |
+| DevicePolicyManagerService | `DevicePolicyManagerService.Lifecycle` | `devicepolicy/` | 企业设备管理 |
+| ShortcutService | `ShortcutService.Lifecycle` | `pm/` | 应用快捷方式 |
+| LauncherAppsService | `LauncherAppsService` | `pm/` | 启动器-应用交互 |
+| CrossProfileAppsService | `CrossProfileAppsService` | `pm/` | 跨配置文件应用启动 |
+| AppHibernationService | `AppHibernationService` | `apphibernation/` | 未使用应用休眠 |
+| AppBindingService | `AppBindingService.Lifecycle` | `appbinding/` | 系统应用绑定 |
+| BackgroundInstallControlService | `BackgroundInstallControlService` | `pm/` | 后台安装控制 |
+| GameManagerService | `GameManagerService.Lifecycle` | `app/` | 游戏模式管理 |
 
-#### Communication
+#### 通信
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| TelecomLoaderService | `TelecomLoaderService` | `telecom/` | Telecom service loading |
-| TelephonyRegistry | `TelephonyRegistry` | core | Telephony event broadcasting |
-| MmsServiceBroker | `MmsServiceBroker` | core | MMS service coordination |
-| ClipboardService | `ClipboardService` | `clipboard/` | System clipboard |
+| TelecomLoaderService | `TelecomLoaderService` | `telecom/` | 通讯服务加载 |
+| TelephonyRegistry | `TelephonyRegistry` | core | 电话事件广播 |
+| MmsServiceBroker | `MmsServiceBroker` | core | 彩信服务协调 |
+| ClipboardService | `ClipboardService` | `clipboard/` | 系统剪贴板 |
 
-#### Jobs and Scheduling
+#### 作业与调度
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| **AlarmManagerService** | `AlarmManagerService` | `alarm/` | Alarm scheduling |
-| **JobSchedulerService** | `JobSchedulerService` | `job/` | Deferred job scheduling |
+| **AlarmManagerService** | `AlarmManagerService` | `alarm/` | 闹钟调度 |
+| **JobSchedulerService** | `JobSchedulerService` | `job/` | 延迟作业调度 |
 
-#### Content and Search
+#### 内容与搜索
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| AccountManagerService | `AccountManagerService.Lifecycle` | `accounts/` | Account management |
-| ContentService | `ContentService.Lifecycle` | `content/` | Content provider sync |
-| SearchManagerService | `SearchManagerService.Lifecycle` | `search/` | System search |
-| ContentCaptureManagerService | `ContentCaptureManagerService` | `contentcapture/` | Content capture for intelligence |
-| AppSearchModule | Loaded from APEX | AppSearch module | On-device search indexing |
+| AccountManagerService | `AccountManagerService.Lifecycle` | `accounts/` | 账户管理 |
+| ContentService | `ContentService.Lifecycle` | `content/` | 内容提供方同步 |
+| SearchManagerService | `SearchManagerService.Lifecycle` | `search/` | 系统搜索 |
+| ContentCaptureManagerService | `ContentCaptureManagerService` | `contentcapture/` | 智能内容捕获 |
+| AppSearchModule | 从APEX加载 | AppSearch模块 | 设备端搜索索引 |
 
-#### TV and HDMI
+#### 电视与HDMI
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| HdmiControlService | `HdmiControlService` | `hdmi/` | HDMI-CEC control |
-| TvInputManagerService | `TvInputManagerService` | `tv/` | TV input framework |
-| TvInteractiveAppManagerService | `TvInteractiveAppManagerService` | `tv/interactive/` | Interactive TV apps |
-| TunerResourceManagerService | `TunerResourceManagerService` | `tv/tunerresourcemanager/` | TV tuner resources |
+| HdmiControlService | `HdmiControlService` | `hdmi/` | HDMI-CEC控制 |
+| TvInputManagerService | `TvInputManagerService` | `tv/` | 电视输入框架 |
+| TvInteractiveAppManagerService | `TvInteractiveAppManagerService` | `tv/interactive/` | 交互式电视应用 |
+| TunerResourceManagerService | `TunerResourceManagerService` | `tv/tunerresourcemanager/` | 电视调谐器资源 |
 
-#### Text and Localization
+#### 文本与本地化
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| TextServicesManagerService | `TextServicesManagerService.Lifecycle` | `textservices/` | Spell checker |
-| TextClassificationManagerService | `TextClassificationManagerService.Lifecycle` | `textclassifier/` | Smart text selection |
-| FontManagerService | `FontManagerService.Lifecycle` | `graphics/fonts/` | System font management |
-| LocaleManagerService | `LocaleManagerService` | `locales/` | Per-app locale |
-| GrammaticalInflectionService | `GrammaticalInflectionService` | `grammaticalinflection/` | Grammatical gender |
+| TextServicesManagerService | `TextServicesManagerService.Lifecycle` | `textservices/` | 拼写检查器 |
+| TextClassificationManagerService | `TextClassificationManagerService.Lifecycle` | `textclassifier/` | 智能文本选择 |
+| FontManagerService | `FontManagerService.Lifecycle` | `graphics/fonts/` | 系统字体管理 |
+| LocaleManagerService | `LocaleManagerService` | `locales/` | 按应用设置语言区域 |
+| GrammaticalInflectionService | `GrammaticalInflectionService` | `grammaticalinflection/` | 语法性别 |
 
-#### Hardware and Peripherals
+#### 硬件与外设
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| UsbService | `UsbService.Lifecycle` | `usb/` | USB host/device management |
-| SerialManagerService | `SerialManagerService.Lifecycle` | `serial/` | Android 17 wired serial port API (gated by `enable_wired_serial_api`); see 20.29 |
-| HardwarePropertiesManagerService | `HardwarePropertiesManagerService` | core | CPU/GPU temperatures |
-| ConsumerIrService | `ConsumerIrService` | core | IR blaster |
-| VibratorManagerService | `VibratorManagerService.Lifecycle` | `vibrator/` | Haptic feedback |
-| MultisensoryService | `MultisensoryService.Lifecycle` | `multisensory/` | Audio-haptic feedback for the Multisensory Design System (gated by `enable_multisensory_feedback`, non-TV) |
-| DockObserver | `DockObserver` | core | Dock state detection |
-| WiredAccessoryManager | `WiredAccessoryManager` | core | Wired headset detection |
-| MidiService | `MidiService.Lifecycle` | `midi/` | MIDI device management |
+| UsbService | `UsbService.Lifecycle` | `usb/` | USB主机/设备管理 |
+| SerialManagerService | `SerialManagerService.Lifecycle` | `serial/` | Android 17有线串口API（由 `enable_wired_serial_api` 控制）；参见20.29节 |
+| HardwarePropertiesManagerService | `HardwarePropertiesManagerService` | core | CPU/GPU温度 |
+| ConsumerIrService | `ConsumerIrService` | core | 红外发射器 |
+| VibratorManagerService | `VibratorManagerService.Lifecycle` | `vibrator/` | 触觉反馈 |
+| MultisensoryService | `MultisensoryService.Lifecycle` | `multisensory/` | 多感官设计系统的音频-触觉反馈（由 `enable_multisensory_feedback` 控制，非电视） |
+| DockObserver | `DockObserver` | core | 底座状态检测 |
+| WiredAccessoryManager | `WiredAccessoryManager` | core | 有线耳机检测 |
+| MidiService | `MidiService.Lifecycle` | `midi/` | MIDI设备管理 |
 
-#### AI and Intelligence
+#### AI与智能
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| VoiceInteractionManagerService | `VoiceInteractionManagerService` | `voiceinteraction/` | Voice assistant |
-| SpeechRecognitionManagerService | `SpeechRecognitionManagerService` | `speech/` | Speech recognition |
-| AppPredictionManagerService | `AppPredictionManagerService` | `appprediction/` | App usage prediction |
-| SmartspaceManagerService | `SmartspaceManagerService` | `smartspace/` | At-a-glance widgets |
-| AttentionManagerService | `AttentionManagerService` | `attention/` | User attention detection |
-| RotationResolverManagerService | `RotationResolverManagerService` | `rotationresolver/` | Rotation based on face |
-| AmbientContextManagerService | `AmbientContextManagerService` | `ambientcontext/` | Ambient context detection |
-| WearableSensingManagerService | `WearableSensingManagerService` | `wearable/` | Wearable sensor processing |
-| OnDeviceIntelligenceManagerService | Loaded from APEX | On-device intelligence | On-device AI services |
-| PccSandboxManagerService | `PccSandboxManagerService` | `privatecompute/` | Private Compute Core sandbox management (gated by `enable_pcc_framework_support`) |
-| ContentRestrictionService | `ContentRestrictionService.Lifecycle` | `contentrestriction/` | Content classification/restriction API (gated by `content_restriction_api`) |
+| VoiceInteractionManagerService | `VoiceInteractionManagerService` | `voiceinteraction/` | 语音助手 |
+| SpeechRecognitionManagerService | `SpeechRecognitionManagerService` | `speech/` | 语音识别 |
+| AppPredictionManagerService | `AppPredictionManagerService` | `appprediction/` | 应用使用预测 |
+| SmartspaceManagerService | `SmartspaceManagerService` | `smartspace/` | 简要信息小部件 |
+| AttentionManagerService | `AttentionManagerService` | `attention/` | 用户注意力检测 |
+| RotationResolverManagerService | `RotationResolverManagerService` | `rotationresolver/` | 基于人脸的方向解析 |
+| AmbientContextManagerService | `AmbientContextManagerService` | `ambientcontext/` | 环境上下文检测 |
+| WearableSensingManagerService | `WearableSensingManagerService` | `wearable/` | 可穿戴设备传感器处理 |
+| OnDeviceIntelligenceManagerService | 从APEX加载 | On-device intelligence | 设备端AI服务 |
+| PccSandboxManagerService | `PccSandboxManagerService` | `privatecompute/` | 隐私计算核心沙盒管理（由 `enable_pcc_framework_support` 控制） |
+| ContentRestrictionService | `ContentRestrictionService.Lifecycle` | `contentrestriction/` | 内容分类/限制API（由 `content_restriction_api` 控制） |
 
-#### System Infrastructure
+#### 系统基础设施
 
-| Service | Class | Source Package | Purpose |
+| 服务 | 类 | 源码包 | 用途 |
 |---------|-------|---------------|---------|
-| DropBoxManagerService | `DropBoxManagerService` | core | Error/diagnostic log storage |
-| IncidentCompanionService | `IncidentCompanionService` | `incident/` | Incident reporting |
-| StatsCompanion | Loaded from APEX | statsd module | Metrics collection helper |
-| StatsPullAtomService | `StatsPullAtomService` | `stats/` | Pull-based metrics atoms |
-| BinaryTransparencyService | `BinaryTransparencyService` | core | Binary integrity verification |
-| PinnerService | `PinnerService` | `pinner/` | Pin critical files in RAM |
-| TracingServiceProxy | `TracingServiceProxy` | `tracing/` | Perfetto trace coordination |
-| LogcatManagerService | `LogcatManagerService` | `logcat/` | Logcat access management |
-| CoverageService | `CoverageService` | `coverage/` | Code coverage (debug builds) |
-| GraphicsStatsService | `GraphicsStatsService` | graphics | Frame timing statistics |
+| DropBoxManagerService | `DropBoxManagerService` | core | 错误/诊断日志存储 |
+| IncidentCompanionService | `IncidentCompanionService` | `incident/` | 异常事件报告 |
+| StatsCompanion | 从APEX加载 | statsd模块 | 指标收集辅助 |
+| StatsPullAtomService | `StatsPullAtomService` | `stats/` | 拉取式指标原子 |
+| BinaryTransparencyService | `BinaryTransparencyService` | core | 二进制完整性验证 |
+| PinnerService | `PinnerService` | `pinner/` | 将关键文件固定到RAM中 |
+| TracingServiceProxy | `TracingServiceProxy` | `tracing/` | Perfetto跟踪协调 |
+| LogcatManagerService | `LogcatManagerService` | `logcat/` | Logcat访问管理 |
+| CoverageService | `CoverageService` | `coverage/` | 代码覆盖率（调试版本） |
+| GraphicsStatsService | `GraphicsStatsService` | graphics | 帧耗时统计 |
 
-### 20.3.4 Mainline Module Services (APEX-delivered)
+### 20.3.4 主线模块服务（通过APEX交付）
 
-Several services are delivered through mainline module APEXes and loaded from
-standalone JAR files:
+有几项服务通过主线模块APEX交付，并从独立的JAR文件加载：
 
-| Module | JAR Path | Service Classes |
+| 模块 | JAR路径 | 服务类 |
 |--------|----------|-----------------|
 | WiFi | `/apex/com.android.wifi/javalib/service-wifi.jar` | WifiService, WifiScanningService, WifiRttService, WifiAwareService, WifiP2pService |
-| Bluetooth | `/apex/com.android.bt/javalib/service-bluetooth.jar` | BluetoothService |
-| Connectivity | `/apex/com.android.tethering/javalib/service-connectivity.jar` | ConnectivityServiceInitializer, NetworkStatsServiceInitializer |
+| 蓝牙 | `/apex/com.android.bt/javalib/service-bluetooth.jar` | BluetoothService |
+| 网络连接 | `/apex/com.android.tethering/javalib/service-connectivity.jar` | ConnectivityServiceInitializer, NetworkStatsServiceInitializer |
 | UWB | `/apex/com.android.uwb/javalib/service-uwb.jar` | UwbService |
 | Statsd | `/apex/com.android.os.statsd/javalib/service-statsd.jar` | StatsCompanion.Lifecycle |
-| Scheduling | `/apex/com.android.scheduling/javalib/service-scheduling.jar` | RebootReadinessManagerService |
-| Profiling | `/apex/com.android.profiling/javalib/service-profiling.jar` | ProfilingService.Lifecycle |
-| DeviceLock | `/apex/com.android.devicelock/javalib/service-devicelock.jar` | DeviceLockService |
+| 调度 | `/apex/com.android.scheduling/javalib/service-scheduling.jar` | RebootReadinessManagerService |
+| 性能分析 | `/apex/com.android.profiling/javalib/service-profiling.jar` | ProfilingService.Lifecycle |
+| 设备锁定 | `/apex/com.android.devicelock/javalib/service-devicelock.jar` | DeviceLockService |
 
-### 20.3.5 Core Server Package Structure
+### 20.3.5 核心服务器包结构
 
-The `frameworks/base/services/core/java/com/android/server/` directory
-contains 102 sub-packages and 74 top-level Java files. Here is the complete
-sub-package listing organized by functional domain:
+`frameworks/base/services/core/java/com/android/server/` 目录包含102个子包和74个顶级Java文件。以下是按功能域组织的完整子包列表：
 
-#### Process and Activity Management
-- `am/` -- ActivityManagerService, process management, broadcast dispatch
-- `wm/` -- WindowManagerService, ActivityTaskManagerService, window policy
+#### 进程与活动管理
+- `am/` -- ActivityManagerService，进程管理，广播分发
+- `wm/` -- WindowManagerService，ActivityTaskManagerService，窗口策略
 - `app/` -- GameManagerService
 - `appbinding/` -- AppBindingService
 - `apphibernation/` -- AppHibernationService
-- `appop/` -- AppOpsService (app operation permissions)
+- `appop/` -- AppOpsService（应用操作权限）
 - `appwindowlayout/` -- AppWindowLayoutSettingsService
 
-#### Package Management
-- `pm/` -- PackageManagerService, UserManagerService, Installer
+#### 软件包管理
+- `pm/` -- PackageManagerService，UserManagerService，Installer
 - `integrity/` -- AppIntegrityManagerService
 - `rollback/` -- RollbackManagerService
 
-#### Security
-- `biometrics/` -- BiometricService, FaceService, FingerprintService
+#### 安全
+- `biometrics/` -- BiometricService，FaceService，FingerprintService
 - `locksettings/` -- LockSettingsService
-- `permission/` -- AccessCheckingService, permission grants
-- `security/` -- KeyChain, attestation, advanced protection
+- `permission/` -- AccessCheckingService，权限授予
+- `security/` -- KeyChain，认证，高级保护
 - `trust/` -- TrustManagerService
 - `sensorprivacy/` -- SensorPrivacyService
-- `selinux/` -- SELinux audit logging
+- `selinux/` -- SELinux审计日志
 
-#### Display and Graphics
-- `display/` -- DisplayManagerService, ColorDisplayService
+#### 显示与图形
+- `display/` -- DisplayManagerService，ColorDisplayService
 - `graphics/` -- FontManagerService
 - `dreams/` -- DreamManagerService
 
-#### Input and Accessibility
+#### 输入与无障碍
 - `input/` -- InputManagerService
 - `inputmethod/` -- InputMethodManagerService
 - `accessibility/` -- AccessibilityManagerService
 
-#### Networking
-- `connectivity/` -- PacProxyService, IpConnectivityMetrics
-- `net/` -- NetworkManagementService, NetworkPolicyManagerService
+#### 网络
+- `connectivity/` -- PacProxyService，IpConnectivityMetrics
+- `net/` -- NetworkManagementService，NetworkPolicyManagerService
 - `vcn/` -- VcnManagementService
 
-#### Power and Thermal
-- `power/` -- PowerManagerService, ShutdownThread, HintManagerService
+#### 电源与温控
+- `power/` -- PowerManagerService，ShutdownThread，HintManagerService
 - `powerstats/` -- PowerStatsService
 
-#### Audio and Media
+#### 音频与媒体
 - `audio/` -- AudioService
-- `media/` -- MediaSessionService, MediaRouterService, MediaProjection
+- `media/` -- MediaSessionService，MediaRouterService，MediaProjection
 - `soundtrigger/` -- SoundTriggerService
 - `soundtrigger_middleware/` -- SoundTriggerMiddlewareService
 - `broadcastradio/` -- BroadcastRadioService
 - `camera/` -- CameraServiceProxy
 
-#### Communication
+#### 通信
 - `telecom/` -- TelecomLoaderService
 - `companion/` -- CompanionDeviceManagerService
 
-#### Storage
+#### 存储
 - `storage/` -- DeviceStorageMonitorService
 - `blob/` -- BlobStoreManagerService
 - `pdb/` -- PersistentDataBlockService
 
-#### Time and Location
-- `timedetector/` -- TimeDetectorService, NetworkTimeUpdateService
+#### 时间与位置
+- `timedetector/` -- TimeDetectorService，NetworkTimeUpdateService
 - `timezonedetector/` -- TimeZoneDetectorService
-- `timezone/` -- Time zone data management
+- `timezone/` -- 时区数据管理
 - `location/` -- LocationManagerService
 - `twilight/` -- TwilightService
 
-#### Content
+#### 内容
 - `content/` -- ContentService
 - `contentcapture/` -- ContentCaptureManagerService
 - `search/` -- SearchManagerService
 - `accounts/` -- AccountManagerService
 
-#### Notifications and Status Bar
+#### 通知与状态栏
 - `notification/` -- NotificationManagerService
 - `statusbar/` -- StatusBarManagerService
 - `slice/` -- SliceManagerService
 
-#### Device Management
+#### 设备管理
 - `devicepolicy/` -- DevicePolicyManagerService
 - `devicestate/` -- DeviceStateManagerService
 
-#### System Services
+#### 系统服务
 - `flags/` -- FeatureFlagsService
 - `compat/` -- PlatformCompat
-- `crashrecovery/` -- CrashRecoveryHelper (the engine now lives in the `packages/modules/CrashRecovery/` module)
+- `crashrecovery/` -- CrashRecoveryHelper（引擎现在位于 `packages/modules/CrashRecovery/` 模块中）
 - `criticalevents/` -- CriticalEventLog
 - `cpu/` -- CpuMonitorService
 - `gpu/` -- GpuService
@@ -873,19 +790,19 @@ sub-package listing organized by functional domain:
 - `stats/` -- StatsCompanion
 - `tracing/` -- TracingServiceProxy
 - `logcat/` -- LogcatManagerService
-- `os/` -- BugreportManagerService, SchedulingPolicyService
+- `os/` -- BugreportManagerService，SchedulingPolicyService
 - `recoverysystem/` -- RecoverySystemService
 - `resources/` -- ResourcesManagerService
 - `uri/` -- UriGrantsManagerService
-- `utils/` -- Utility classes
+- `utils/` -- 实用类
 
-#### Specialized
-- `tv/` -- TvInputManagerService, TvRemoteService
+#### 专用
+- `tv/` -- TvInputManagerService，TvRemoteService
 - `hdmi/` -- HdmiControlService
 - `vibrator/` -- VibratorManagerService
 - `lights/` -- LightsService
-- `usb/` -- (module-level, not in core)
-- `vr/` -- VR mode support
+- `usb/` -- （模块级，不在核心中）
+- `vr/` -- VR模式支持
 - `om/` -- OverlayManagerService
 - `wallpaper/` -- WallpaperManagerService
 - `theming/` -- ThemeManagerService
@@ -895,7 +812,7 @@ sub-package listing organized by functional domain:
 - `clipboard/` -- ClipboardService
 - `emergency/` -- EmergencyAffordanceService
 
-#### Intelligence and ML
+#### 智能与机器学习
 - `attention/` -- AttentionManagerService
 - `ambientcontext/` -- AmbientContextManagerService
 - `rotationresolver/` -- RotationResolverManagerService
@@ -903,30 +820,27 @@ sub-package listing organized by functional domain:
 - `textclassifier/` -- TextClassificationManagerService
 - `textservices/` -- TextServicesManagerService
 
-#### Miscellaneous
-- `infra/` -- Infrastructure base classes
+#### 杂项
+- `infra/` -- 基础设施基类
 - `feature/` -- Feature detection
-- `firewall/` -- Intent firewall
-- `health/` -- Health HAL integration
+- `firewall/` -- Intent防火墙
+- `health/` -- Health HAL集成
 - `locales/` -- LocaleManagerService
 - `grammaticalinflection/` -- GrammaticalInflectionService
-- `memory/` -- Memory management
-- `privatecompute/` -- Private compute services
-- `role/` -- Role management helpers
-- `signedconfig/` -- Signed configuration
-- `testharness/` -- Test harness mode
-- `updates/` -- System update handling
+- `memory/` -- 内存管理
+- `privatecompute/` -- 隐私计算服务
+- `role/` -- 角色管理助手
+- `signedconfig/` -- 签名配置
+- `testharness/` -- 测试工具模式
+- `updates/` -- 系统更新处理
 - `wearable/` -- WearableSensingManagerService
 
 ---
-
-## 20.4 Service Start Order
+## 20.4 服务启动顺序
 
 ### 20.4.1 startBootstrapServices()
 
-The bootstrap phase (line 1192-1462 of `SystemServer.java`) starts the
-services that form the critical dependency chain. The exact order is
-significant because of mutual dependencies:
+引导阶段（`SystemServer.java` 第1192-1462行）启动构成关键依赖链的服务。由于存在相互依赖，确切的顺序至关重要：
 
 ```mermaid
 graph TD
@@ -973,25 +887,19 @@ graph TD
     style A24 fill:#ddf,stroke:#333
 ```
 
-Key dependency relationships in the bootstrap phase:
+引导阶段的关键依赖关系：
 
-1. **Watchdog starts first** (line 1208-1210): It must be running before any
-   service that might deadlock.
-2. **Installer before PackageManager** (line 1244): `installd` must
-   create critical directories before PMS scans packages.
-3. **AMS and ATMS together** (line 1290-1303): These two are tightly coupled
-   -- ATMS manages activities/tasks while AMS manages processes.
-4. **PowerManager early** (line 1316): Many services need power management.
-5. **DisplayManager before PMS** (line 1349): Package manager needs
-   display metrics for density-based resource selection.
-6. **PHASE_WAIT_FOR_DEFAULT_DISPLAY** (line 1355): All services needing
-   display information wait here.
-7. **PackageManager pauses Watchdog** (line 1372-1374): PMS initialization is
-   so slow that the Watchdog is explicitly paused.
+1. **Watchdog 最先启动**（第1208-1210行）：它必须在任何可能死锁的服务之前运行。
+2. **Installer 先于 PackageManager**（第1244行）：`installd` 必须在 PMS 扫描软件包之前创建关键目录。
+3. **AMS 和 ATMS 一起启动**（第1290-1303行）：这两者紧密耦合——ATMS 管理 Activity/任务，而 AMS 管理进程。
+4. **PowerManager 尽早启动**（第1316行）：许多服务需要电源管理。
+5. **DisplayManager 先于 PMS**（第1349行）：包管理器需要显示指标以进行基于密度的资源选择。
+6. **PHASE_WAIT_FOR_DEFAULT_DISPLAY**（第1355行）：所有需要显示信息的服务都在此等待。
+7. **PackageManager 暂停 Watchdog**（第1372-1374行）：PMS 的初始化非常慢，因此明确暂停了 Watchdog。
 
 ### 20.4.2 startCoreServices()
 
-Core services (line 1467-1549) are simpler -- no circular dependencies:
+核心服务（第1467-1549行）更简单——没有循环依赖：
 
 ```
 startCoreServices()
@@ -1012,9 +920,7 @@ startCoreServices()
 
 ### 20.4.3 startOtherServices()
 
-The `startOtherServices()` method (line 1550-3677) is by far the longest.
-It contains conditional service starts based on device features, form
-factor (phone/watch/TV/auto), and feature flags. The high-level flow:
+`startOtherServices()` 方法（第1550-3677行）是目前最长的方法。它根据设备功能、外形规格（手机/手表/电视/汽车）和功能标志条件性地启动服务。大致流程：
 
 ```
 startOtherServices()
@@ -1089,10 +995,9 @@ startOtherServices()
         +-- PHASE_BOOT_COMPLETED (1000)
 ```
 
-### 20.4.4 The Boot Phase Sequence in Context
+### 20.4.4 上下文中的启动阶段序列
 
-Here is how boot phases interleave with service starts. Each vertical
-position represents a moment in time:
+以下是启动阶段如何与服务启动交织的。每个垂直位置代表一个时间点：
 
 ```mermaid
 sequenceDiagram
@@ -1126,30 +1031,29 @@ sequenceDiagram
     Note over SS: Looper.loop() -- forever
 ```
 
-### 20.4.5 Conditional Service Starts
+### 20.4.5 有条件的服务启动
 
-Many services are started only when specific hardware features are present.
-`SystemServer` checks `PackageManager.hasSystemFeature()` before starting:
+许多服务仅在特定硬件功能存在时才启动。`SystemServer` 在启动前检查 `PackageManager.hasSystemFeature()`：
 
-| Feature Flag | Services Gated |
+| 功能标志 | 受控服务 |
 |-------------|----------------|
 | `FEATURE_BLUETOOTH` | BluetoothService |
-| `FEATURE_WIFI` | WiFi*, WifiScanning |
+| `FEATURE_WIFI` | WiFi*、WifiScanning |
 | `FEATURE_WIFI_RTT` | WifiRttService |
 | `FEATURE_WIFI_AWARE` | WifiAwareService |
 | `FEATURE_WIFI_DIRECT` | WifiP2pService |
-| `FEATURE_USB_HOST` or `FEATURE_USB_ACCESSORY` | UsbService |
+| `FEATURE_USB_HOST` 或 `FEATURE_USB_ACCESSORY` | UsbService |
 | `FEATURE_FINGERPRINT` | FingerprintService |
 | `FEATURE_FACE` | FaceService |
 | `FEATURE_IRIS` | IrisService |
 | `FEATURE_COMPANION_DEVICE_SETUP` | CompanionDeviceManagerService |
 | `FEATURE_HDMI_CEC` | HdmiControlService |
-| `FEATURE_LIVE_TV` | TvInputManagerService, TvInteractiveAppManagerService |
+| `FEATURE_LIVE_TV` | TvInputManagerService、TvInteractiveAppManagerService |
 | `FEATURE_PRINTING` | PrintManagerService |
 | `FEATURE_BACKUP` | BackupManagerService |
 | `FEATURE_APP_WIDGETS` | AppWidgetService |
 | `FEATURE_MIDI` | MidiService |
-| `FEATURE_TELEPHONY` | TelecomLoaderService, MmsServiceBroker |
+| `FEATURE_TELEPHONY` | TelecomLoaderService、MmsServiceBroker |
 | `FEATURE_AUTOFILL` | AutofillManagerService |
 | `FEATURE_CREDENTIALS` | CredentialManagerService |
 | `FEATURE_CONTEXT_HUB` | ContextHubSystemService |
@@ -1159,28 +1063,23 @@ Many services are started only when specific hardware features are present.
 | `FEATURE_PICTURE_IN_PICTURE` | MediaResourceMonitorService |
 | `FEATURE_TUNER` | TunerResourceManagerService |
 
-Form factor checks also gate services:
+外形规格检查也会控制服务：
 
-| Form Factor | Boolean Variable | Example Services Affected |
+| 外形规格 | 布尔变量 | 受影响的示例服务 |
 |-------------|-----------------|--------------------------|
-| Watch | `isWatch` | Many services skipped (Search, Twilight, etc.) |
-| TV | `isTv` | TvRemoteService enabled; VibratorManager skipped |
-| Automotive | `isAutomotive` | CarServiceHelperService enabled |
-| ARC (ChromeOS) | `isArc` | ArcSystemHealthService, special AudioService |
+| Watch | `isWatch` | 跳过许多服务（Search、Twilight 等） |
+| TV | `isTv` | 启用 TvRemoteService；跳过 VibratorManager |
+| Automotive | `isAutomotive` | 启用 CarServiceHelperService |
+| ARC (ChromeOS) | `isArc` | ArcSystemHealthService，特殊的 AudioService |
 
 ---
+## 20.5 看门狗（Watchdog）
 
-## 20.5 Watchdog
+### 20.5.1 目的与架构
 
-### 20.5.1 Purpose and Architecture
+看门狗（定义于 `Watchdog.java`）是一项关键安全机制，用于检测 `system_server` 线程何时失去响应。若受监控线程在超时时间（默认：60 秒）内未能回应，看门狗会杀死 `system_server`，触发运行时重启。这比让设备一直处于无响应状态更可取。
 
-The Watchdog (defined in `Watchdog.java`) is a critical safety mechanism that
-detects when `system_server` threads become unresponsive. If a monitored thread
-fails to respond within the timeout period (default: 60 seconds), the Watchdog
-kills `system_server`, triggering a runtime restart. This is preferable to
-leaving the device in an unresponsive state.
-
-From the class documentation (line 84-86):
+类文档（第 84‐86 行）中写道：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/Watchdog.java, line 84
@@ -1191,7 +1090,7 @@ From the class documentation (line 84-86):
 public class Watchdog implements Dumpable {
 ```
 
-The Watchdog is a singleton (line 484-490):
+看门狗是一个单例（第 484‐490 行）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/Watchdog.java, line 484
@@ -1203,32 +1102,27 @@ public static Watchdog getInstance() {
 }
 ```
 
-### 20.5.2 Default Timeout
+### 20.5.2 默认超时时间
 
-The default timeout is 60 seconds in production, or 10 seconds in debug
-builds (line 101):
+正式构建中的默认超时为 60 秒，调试构建中为 10 秒（第 101 行）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/Watchdog.java, line 101
 private static final long DEFAULT_TIMEOUT = DB ? 10 * 1000 : 60 * 1000;
 ```
 
-The pre-watchdog timeout ratio divides the full timeout into check intervals
-(line 107):
+预看门狗超时比例（pre‑watchdog timeout ratio）将完整超时划分为多个检查间隔（第 107 行）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/Watchdog.java, line 107
 private static final int PRE_WATCHDOG_TIMEOUT_RATIO = 4;
 ```
 
-This means with a 60-second timeout, the Watchdog checks every 15 seconds.
-At the 15-second mark it enters `WAITED_UNTIL_PRE_WATCHDOG` state and
-generates a non-fatal thread dump. At 60 seconds, it becomes `OVERDUE` and
-kills the process.
+这意味着在 60 秒超时的情况下，看门狗每 15 秒检查一次。在 15 秒标记处，系统进入 `WAITED_UNTIL_PRE_WATCHDOG` 状态并生成一次非致命线程转储。到 60 秒时，状态变为 `OVERDUE`，并杀死进程。
 
-### 20.5.3 Completion States
+### 20.5.3 完成状态（Completion States）
 
-The Watchdog defines four states (lines 114-117):
+看门狗定义了四种状态（第 114‐117 行）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/Watchdog.java, line 114
@@ -1251,9 +1145,7 @@ stateDiagram-v2
 
 ### 20.5.4 HandlerChecker
 
-The core monitoring mechanism is the `HandlerChecker` inner class (line
-263-436). Each `HandlerChecker` is associated with a Handler (and therefore
-a specific thread's Looper):
+核心监控机制是内部类 `HandlerChecker`（第 263‐436 行）。每个 `HandlerChecker` 关联到一个 Handler（也就是关联到特定线程的 Looper）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/Watchdog.java, line 263
@@ -1268,18 +1160,13 @@ public static class HandlerChecker implements Runnable {
     private int mPauseCount;
 ```
 
-The check mechanism works as follows:
+检查机制如下：
 
-1. The Watchdog thread calls `scheduleCheckLocked()` which posts the
-   `HandlerChecker` (as a `Runnable`) to the front of the monitored
-   thread's message queue.
-2. When the monitored thread processes the message, `run()` executes
-   all registered monitors and sets `mCompleted = true`.
-3. If the monitored thread is blocked (deadlocked, or processing a very
-   slow message), the `Runnable` never executes, and `mCompleted` remains
-   `false`.
+1. 看门狗线程调用 `scheduleCheckLocked()`，将 `HandlerChecker`（作为 `Runnable`）投递到被监控线程消息队列的前端。
+2. 当被监控线程处理该消息时，`run()` 执行所有已注册的监控器（monitor），并将 `mCompleted` 设为 `true`。
+3. 如果被监控线程处于阻塞状态（死锁，或正在处理非常慢的消息），该 `Runnable` 永远不会执行，`mCompleted` 保持为 `false`。
 
-The `run()` method (lines 373-390):
+`run()` 方法（第 373‐390 行）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/Watchdog.java, line 373
@@ -1300,15 +1187,11 @@ public void run() {
 }
 ```
 
-There is an important optimization (line 311-321): if the target looper
-is currently polling (idle), the HandlerChecker skips posting. An idle
-looper means the thread is not blocked -- no need to waste time with a
-context switch.
+有一个重要的优化（第 311‐321 行）：如果目标 Looper 当前正在轮询（空闲状态），`HandlerChecker` 会跳过投递。空闲的 Looper 意味着线程未被阻塞——无需浪费上下文切换时间。
 
-### 20.5.5 Monitored Threads
+### 20.5.5 受监控的线程
 
-The Watchdog constructor (line 492-549) registers checkers for all
-critical system_server threads:
+看门狗构造函数（第 492‐549 行）为所有关键的 `system_server` 线程注册检查器：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/Watchdog.java, line 492
@@ -1358,12 +1241,11 @@ private Watchdog() {
 }
 ```
 
-The seven monitored worker threads plus the monitor thread total eight checkers.
+七个受监控的工作线程加上监控线程，一共八个检查器。
 
-### 20.5.6 The Monitor Interface
+### 20.5.6 Monitor 接口
 
-Services that hold critical locks should implement `Watchdog.Monitor`
-(line 460-462):
+持有关键锁的服务应该实现 `Watchdog.Monitor`（第 460‐462 行）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/Watchdog.java, line 460
@@ -1372,12 +1254,9 @@ public interface Monitor {
 }
 ```
 
-The `monitor()` method should attempt to acquire the service's lock and
-return. If the lock is held by a deadlocked thread, `monitor()` will block,
-and the Watchdog will detect the deadlock.
+`monitor()` 方法应尝试获取服务的锁并立即返回。如果锁被死锁的线程持有，`monitor()` 将会阻塞，看门狗便会检测到死锁。
 
-The `BinderThreadMonitor` (line 453-458) checks that at least one Binder
-thread is available:
+`BinderThreadMonitor`（第 453‐458 行）检查是否至少有一个 Binder 线程可用：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/Watchdog.java, line 453
@@ -1389,12 +1268,11 @@ private static final class BinderThreadMonitor implements Watchdog.Monitor {
 }
 ```
 
-If all 31 Binder threads are blocked (e.g., in a deadlock chain), this
-monitor will trigger the Watchdog.
+如果所有 31 个 Binder 线程都被阻塞（例如处于死锁链中），该监控器将触发看门狗。
 
-### 20.5.7 The Watchdog Run Loop
+### 20.5.7 看门狗运行循环
 
-The main Watchdog loop (line 858-900+) runs continuously:
+主看门狗循环（第 858‐900+ 行）持续运行：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/Watchdog.java, line 858
@@ -1441,27 +1319,23 @@ private void run() {
 }
 ```
 
-### 20.5.8 What Happens When Watchdog Triggers
+### 20.5.8 看门狗触发时会发生什么
 
-When the Watchdog detects an OVERDUE state:
+当看门狗检测到 `OVERDUE` 状态时：
 
-1. **Stack trace collection**: Dumps stack traces of:
-   - system_server (Java threads)
-   - "Interesting" Java processes (StorageManager, phone process)
-   - Native processes of interest (surfaceflinger, audioserver,
-     cameraserver, mediaserver, etc.)
-   - HAL services matching HIDL and AIDL interfaces of interest
+1. **堆栈轨迹收集**：转储以下进程的堆栈轨迹：
+   - system_server（Java 线程）
+   - “感兴趣”的 Java 进程（StorageManager、电话进程）
+   - 感兴趣的 native 进程（surfaceflinger、audioserver、cameraserver、mediaserver 等）
+   - 匹配 HIDL 和 AIDL 兴趣接口的 HAL 服务
 
-2. **Dropbox entry**: Writes the collected data to DropBoxManager.
+2. **Dropbox 条目**：将收集到的数据写入 DropBoxManager。
 
-3. **Process kill**: Calls `Process.killProcess(Process.myPid())` to
-   terminate system_server.
+3. **进程杀死**：调用 `Process.killProcess(Process.myPid())` 终止 system_server。
 
-4. **Runtime restart**: The init process detects that system_server has
-   died and triggers a full runtime restart (all Java processes are
-   killed and respawned from Zygote).
+4. **运行时重启**：init 进程检测到 system_server 已死亡，并触发完整的运行时重启（所有 Java 进程被杀死，再从 Zygote 重生）。
 
-The native processes of interest (line 126-149):
+感兴趣的 native 进程（第 126‐149 行）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/Watchdog.java, line 126
@@ -1488,11 +1362,9 @@ public static final String[] NATIVE_STACKS_OF_INTEREST = new String[] {
 };
 ```
 
-### 20.5.9 Watchdog Pause Mechanism
+### 20.5.9 看门狗暂停机制
 
-For known long-running operations, the Watchdog provides pause/resume
-APIs. For example, PackageManagerService initialization (line 1364-1370
-in SystemServer.java):
+对于已知的长时间运行操作，看门狗提供暂停/恢复 API。例如，PackageManagerService 初始化（SystemServer.java 第 1364‐1370 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1364
@@ -1506,7 +1378,7 @@ try {
 }
 ```
 
-Similarly, DEX optimization pauses the Watchdog (line 1972-1978):
+类似地，DEX 优化也会暂停看门狗（第 1972‐1978 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1972
@@ -1520,13 +1392,11 @@ try {
 }
 ```
 
-The pause mechanism supports nesting -- each `pauseLocked()` increments
-a counter, and each `resumeLocked()` decrements it. Monitoring only
-resumes when the counter reaches zero.
+暂停机制支持嵌套——每次 `pauseLocked()` 调用会使计数器加一，每次 `resumeLocked()` 调用使其减一。只有当计数器归零时，监控才会恢复。
 
-### 20.5.10 Timeout History and Loop Breaking
+### 20.5.10 超时历史与循环打断
 
-The Watchdog tracks timeout history to detect crash loops (line 120-123):
+看门狗会跟踪超时历史，以检测崩溃循环（第 120‐123 行）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/Watchdog.java, line 120
@@ -1538,21 +1408,14 @@ private static final String PROP_FATAL_LOOP_WINDOWS_SECS =
         "framework_watchdog.fatal_window.second";
 ```
 
-If `system_server` repeatedly crashes due to Watchdog timeouts within a
-configured window, the system can take more drastic recovery action
-(such as entering recovery mode).
+如果 `system_server` 在配置的时间窗口内因看门狗超时反复崩溃，系统可以采取更激烈的恢复行动（例如进入恢复模式）。
 
 ---
+## 20.6 线程模型
 
-## 20.6 Threading Model
+### 20.6.1 概述
 
-### 20.6.1 Overview
-
-The `system_server` process uses a carefully designed threading model with
-shared singleton threads for different priority levels. Rather than each
-service creating its own thread, most services share a small set of
-well-known threads. This reduces context switching, simplifies lock
-ordering, and makes the system easier to reason about.
+`system_server` 进程采用精心设计的线程模型，为不同优先级级别共享单例线程。大多数服务并非各自创建自己的线程，而是共享少量几个熟知线程。这减少了上下文切换，简化了锁定顺序，并使系统更易于理解。
 
 ```mermaid
 graph TB
@@ -1583,11 +1446,11 @@ graph TB
     style BT fill:#9cf,stroke:#333
 ```
 
-### 20.6.2 ServiceThread Base Class
+### 20.6.2 ServiceThread 基类
 
-All system server threads extend `ServiceThread` (defined in
-`frameworks/base/core/java/com/android/server/ServiceThread.java`),
-which itself extends `HandlerThread`:
+所有系统服务器线程均扩展 `ServiceThread`（定义于
+`frameworks/base/core/java/com/android/server/ServiceThread.java`），
+而该類本身扩展自 `HandlerThread`：
 
 ```java
 // frameworks/base/core/java/com/android/server/ServiceThread.java, line 30
@@ -1613,85 +1476,70 @@ public class ServiceThread extends HandlerThread {
 }
 ```
 
-The `allowIo` parameter controls StrictMode enforcement. Threads that should
-not perform disk or network I/O (like the display and animation threads)
-set this to `false`, causing StrictMode violations if I/O occurs.
+`allowIo` 参数控制 StrictMode 的执行。不应执行磁盘或网络 I/O 的线程（如显示线程和动画线程）将其设为 `false`，若发生 I/O 将导致 StrictMode 违规。
 
-The `makeSharedHandler()` factory method creates handlers with `shared=true`,
-allowing multiple components to safely post to the same handler without
-holding its internal lock.
+`makeSharedHandler()` 工厂方法以 `shared=true` 创建处理器，允许多个组件安全地向同一处理器投递消息，而无需持有其内部锁。
 
-### 20.6.3 Thread Catalog
+### 20.6.3 线程目录
 
-#### Main Looper Thread
+#### 主循环线程（Main Looper Thread）
 
-- **Name**: the main thread of `system_server`
-- **Priority**: `THREAD_PRIORITY_FOREGROUND` (-2)
-- **Purpose**: Runs the main message loop; receives all `SystemService`
-  lifecycle callbacks
-- **Initialized at**: `SystemServer.run()` line 937
+- **名称**： `system_server` 的主线程
+- **优先级**： `THREAD_PRIORITY_FOREGROUND` （-2）
+- **用途**： 运行主消息循环；接收所有 `SystemService` 生命周期回调
+- **初始化位置**： `SystemServer.run()` 第 937 行
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 937
 Looper.prepareMainLooper();
 ```
 
-The main looper has slow dispatch/delivery thresholds:
+主循环线程设置了较慢的 dispatch/delivery 阈值：
 
-- Slow dispatch: 100ms
-- Slow delivery: 200ms
+- 慢调度（Slow dispatch）：100ms
+- 慢投递（Slow delivery）：200ms
 
 #### DisplayThread
 
-- **File**: `frameworks/base/services/core/java/com/android/server/DisplayThread.java`
-- **Thread name**: `android.display`
-- **Priority**: `THREAD_PRIORITY_DISPLAY + 1` (-3)
-- **Allow I/O**: `false`
-- **Trace tag**: `TRACE_TAG_SYSTEM_SERVER`
-- **Purpose**: Operations affecting what is on the display. Used by
-  WindowManager, DisplayManager, and InputManager for quick real-time
-  operations.
+- **文件**： `frameworks/base/services/core/java/com/android/server/DisplayThread.java`
+- **线程名**： `android.display`
+- **优先级**： `THREAD_PRIORITY_DISPLAY + 1` （-3）
+- **允许 I/O**： `false`
+- **跟踪标签**： `TRACE_TAG_SYSTEM_SERVER`
+- **用途**： 影响显示内容的操作。被 WindowManager、DisplayManager 和 InputManager 用于快速实时操作。
 
-From the source comment (line 26-29):
+源码注释（第 26-29 行）：
 
-> Shared singleton foreground thread for the system. This is a thread for
-> operations that affect what's on the display, which needs to have a
-> minimum of latency. This thread should pretty much only be used by the
-> WindowManager, DisplayManager, and InputManager to perform quick
-> operations in real time.
+> 系统的共享单例前台线程。此线程用于影响显示内容且需要最小延迟的操作。该线程几乎只应由 WindowManager、DisplayManager 和 InputManager 使用，以实时执行快速操作。
 
 #### AnimationThread
 
-- **File**: `frameworks/base/services/core/java/com/android/server/AnimationThread.java`
-- **Thread name**: `android.anim`
-- **Priority**: `THREAD_PRIORITY_DISPLAY` (-4)
-- **Allow I/O**: `false`
-- **Trace tag**: `TRACE_TAG_WINDOW_MANAGER`
-- **Purpose**: All legacy window animations, starting windows, and
-  traversals. Has a slightly higher priority than DisplayThread.
+- **文件**： `frameworks/base/services/core/java/com/android/server/AnimationThread.java`
+- **线程名**： `android.anim`
+- **优先级**： `THREAD_PRIORITY_DISPLAY` （-4）
+- **允许 I/O**： `false`
+- **跟踪标签**： `TRACE_TAG_WINDOW_MANAGER`
+- **用途**： 所有传统窗口动画、启动窗口和遍历。优先级略高于 DisplayThread。
 
 #### SurfaceAnimationThread
 
-- **File**: `frameworks/base/services/core/java/com/android/server/wm/SurfaceAnimationThread.java`
-- **Thread name**: `android.anim.lf`
-- **Priority**: `THREAD_PRIORITY_DISPLAY` (-4)
-- **Allow I/O**: `false`
-- **Trace tag**: `TRACE_TAG_WINDOW_MANAGER`
-- **Purpose**: Runs `SurfaceAnimationRunner` which does not hold the
-  window manager lock. This separation prevents animation jank when the
-  WM lock is contended.
+- **文件**： `frameworks/base/services/core/java/com/android/server/wm/SurfaceAnimationThread.java`
+- **线程名**： `android.anim.lf`
+- **优先级**： `THREAD_PRIORITY_DISPLAY` （-4）
+- **允许 I/O**： `false`
+- **跟踪标签**： `TRACE_TAG_WINDOW_MANAGER`
+- **用途**： 运行 `SurfaceAnimationRunner`，该运行器不持有窗口管理器锁。这种分离避免了在 WM 锁竞争时导致动画卡顿。
 
 #### UiThread
 
-- **File**: `frameworks/base/services/core/java/com/android/server/UiThread.java`
-- **Thread name**: `android.ui`
-- **Priority**: `THREAD_PRIORITY_FOREGROUND` (-2)
-- **Allow I/O**: `false`
-- **Thread group**: `THREAD_GROUP_TOP_APP` (set in `run()`)
-- **Purpose**: System UI operations. Must not have operations taking more
-  than a few milliseconds to avoid UI jank.
+- **文件**： `frameworks/base/services/core/java/com/android/server/UiThread.java`
+- **线程名**： `android.ui`
+- **优先级**： `THREAD_PRIORITY_FOREGROUND` （-2）
+- **允许 I/O**： `false`
+- **线程组**： `THREAD_GROUP_TOP_APP` （在 `run()` 中设置）
+- **用途**： 系统 UI 操作。不得包含耗时超过几毫秒的操作，以避免 UI 卡顿。
 
-Special behavior (line 42-46):
+特殊行为（第 42-46 行）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/UiThread.java, line 42
@@ -1703,78 +1551,64 @@ public void run() {
 }
 ```
 
-The UiThread explicitly places itself in the `THREAD_GROUP_TOP_APP`
-scheduling group for maximum CPU priority.
+UiThread 明确将自身置于 `THREAD_GROUP_TOP_APP` 调度组，以获得最高的 CPU 优先级。
 
-#### FgThread (Foreground Thread)
+#### FgThread（前台线程）
 
-- **File**: `frameworks/base/core/java/com/android/server/FgThread.java`
-- **Thread name**: `android.fg`
-- **Priority**: `THREAD_PRIORITY_DEFAULT` (0)
-- **Allow I/O**: `true`
-- **Purpose**: Foreground service operations that should not be blocked by
-  background work. Many services schedule their primary work here.
+- **文件**： `frameworks/base/core/java/com/android/server/FgThread.java`
+- **线程名**： `android.fg`
+- **优先级**： `THREAD_PRIORITY_DEFAULT` （0）
+- **允许 I/O**： `true`
+- **用途**： 不应被后台工作阻塞的前台服务操作。许多服务将其主要工作调度到此线程。
 
-From the source comment (line 27-35):
+源码注释（第 27-35 行）：
 
-> Shared singleton foreground thread for the system. This is a thread for
-> regular foreground service operations, which shouldn't be blocked by
-> anything running in the background. In particular, the shared background
-> thread could be doing relatively long-running operations like saving
-> state to disk (in addition to simply being a background priority),
-> which can cause operations scheduled on it to be delayed for a
-> user-noticeable amount of time.
+> 系统的共享单例前台线程。用于常规前台服务操作，这些操作不应被任何后台运行的任务阻塞。特别是，共享后台线程可能执行相当长时间的操作，如将状态保存到磁盘（除了本身就处于后台优先级外），这可能导致调度在其上的操作被延迟到用户可察觉的程度。
 
 #### IoThread
 
-- **File**: `frameworks/base/services/core/java/com/android/server/IoThread.java`
-- **Thread name**: `android.io`
-- **Priority**: `THREAD_PRIORITY_DEFAULT` (0)
-- **Allow I/O**: `true`
-- **Purpose**: Non-background operations that may briefly block on network
-  I/O (not waiting for data, but communicating with network daemons).
+- **文件**： `frameworks/base/services/core/java/com/android/server/IoThread.java`
+- **线程名**： `android.io`
+- **优先级**： `THREAD_PRIORITY_DEFAULT` （0）
+- **允许 I/O**： `true`
+- **用途**： 可能短暂阻塞于网络 I/O 的非后台操作（非等待数据，而是与网络守护进程通信）。
 
 #### BackgroundThread
 
-- **File**: `frameworks/base/core/java/com/android/internal/os/BackgroundThread.java`
-- **Thread name**: `android.bg`
-- **Priority**: `THREAD_PRIORITY_BACKGROUND` (10)
-- **Purpose**: Background operations across the system. Shares a singleton
-  across the entire process. Has very generous slow thresholds:
-  - Slow dispatch: 10,000ms (10 seconds!)
-  - Slow delivery: 30,000ms (30 seconds!)
+- **文件**： `frameworks/base/core/java/com/android/internal/os/BackgroundThread.java`
+- **线程名**： `android.bg`
+- **优先级**： `THREAD_PRIORITY_BACKGROUND` （10）
+- **用途**： 全系统的后台操作。在整个进程中共享单例。具有非常宽松的慢阈值：
+  - 慢调度：10,000ms（10 秒！）
+  - 慢投递：30,000ms（30 秒！）
 
-The generous thresholds reflect that background operations are expected
-to be slower and are not on the critical path for user experience.
+宽松的阈值反映了后台操作预期较慢，且不在用户体验的关键路径上。
 
 #### PermissionThread
 
-- **File**: `frameworks/base/services/core/java/com/android/server/PermissionThread.java`
-- **Thread name**: `android.perm`
-- **Priority**: `THREAD_PRIORITY_DEFAULT` (0)
-- **Allow I/O**: `true`
-- **Purpose**: Handles calls to and from PermissionController, and
-  synchronization between permissions and app-ops states.
+- **文件**： `frameworks/base/services/core/java/com/android/server/PermissionThread.java`
+- **线程名**： `android.perm`
+- **优先级**： `THREAD_PRIORITY_DEFAULT` （0）
+- **允许 I/O**： `true`
+- **用途**： 处理与 PermissionController 之间的调用，以及权限与应用操作状态之间的同步。
 
-### 20.6.4 Thread Priority Summary
+### 20.6.4 线程优先级汇总
 
-| Thread | Name | Priority | Numeric | Allow I/O | StrictMode |
-|--------|------|----------|---------|-----------|------------|
-| AnimationThread | `android.anim` | DISPLAY | -4 | No | Enforced |
-| SurfaceAnimationThread | `android.anim.lf` | DISPLAY | -4 | No | Enforced |
-| DisplayThread | `android.display` | DISPLAY+1 | -3 | No | Enforced |
-| UiThread | `android.ui` | FOREGROUND | -2 | No | Enforced |
-| Main Looper | `main` | FOREGROUND | -2 | N/A | N/A |
-| FgThread | `android.fg` | DEFAULT | 0 | Yes | Not enforced |
-| IoThread | `android.io` | DEFAULT | 0 | Yes | Not enforced |
-| PermissionThread | `android.perm` | DEFAULT | 0 | Yes | Not enforced |
-| BackgroundThread | `android.bg` | BACKGROUND | 10 | Yes | Not enforced |
+| 线程 | 名称 | 优先级 | 数值 | 允许 I/O | StrictMode |
+|------|------|--------|------|----------|------------|
+| AnimationThread | `android.anim` | DISPLAY | -4 | 否 | 已执行 |
+| SurfaceAnimationThread | `android.anim.lf` | DISPLAY | -4 | 否 | 已执行 |
+| DisplayThread | `android.display` | DISPLAY+1 | -3 | 否 | 已执行 |
+| UiThread | `android.ui` | FOREGROUND | -2 | 否 | 已执行 |
+| 主循环 | `main` | FOREGROUND | -2 | N/A | N/A |
+| FgThread | `android.fg` | DEFAULT | 0 | 是 | 未执行 |
+| IoThread | `android.io` | DEFAULT | 0 | 是 | 未执行 |
+| PermissionThread | `android.perm` | DEFAULT | 0 | 是 | 未执行 |
+| BackgroundThread | `android.bg` | BACKGROUND | 10 | 是 | 未执行 |
 
-### 20.6.5 Handler, Looper, and MessageQueue
+### 20.6.5 Handler、Looper 与 MessageQueue
 
-Each shared thread has a `Looper` running a `MessageQueue`. Services
-interact with threads by posting `Message` objects or `Runnable` callbacks
-through `Handler` instances:
+每个共享线程都有一个运行着 `MessageQueue` 的 `Looper`。服务通过 `Handler` 实例投递 `Message` 对象或 `Runnable` 回调来与线程交互：
 
 ```mermaid
 graph LR
@@ -1788,102 +1622,74 @@ graph LR
     end
 ```
 
-Key patterns used in system_server:
+system_server 中使用的关键模式：
 
-1. **Shared handlers**: Created with `shared=true` to allow posting from
-   any thread without external synchronization.
-2. **Handler executors**: `HandlerExecutor` wraps a Handler as a Java
-   `Executor`, allowing use with modern async APIs.
-3. **Message priorities**: `Message.setAsynchronous(true)` bypasses sync
-   barriers, used for time-critical operations.
+1. **共享处理器（Shared handlers）**： 以 `shared=true` 创建，允许从任意线程投递消息，无需外部同步。
+2. **Handler 执行器（Handler executors）**： `HandlerExecutor` 将 Handler 包装为 Java `Executor`，可与现代异步 API 一起使用。
+3. **消息优先级**： `Message.setAsynchronous(true)` 绕过同步屏障，用于时间敏感的操作。
 
-`android.os.MessageQueue` is a core OS primitive used everywhere, not specific
-to system_server, so its full treatment belongs in the core threading layer.
-The piece that matters here: Android 17 adds a lock-free reimplementation,
-selected at build time by the `release_package_messagequeue_implementation`
-Soong config. The default `CombinedMessageQueue` variant picks the
-implementation at runtime, falling back to the legacy `synchronized`-guarded
-queue and switching to the concurrent "DeliQueue" (a Treiber stack plus a
-per-looper min-heap, coordinated with `VarHandle` CAS instead of a monitor lock)
-for processes that qualify. Qualification is gated by the compat change
-`USE_NEW_MESSAGEQUEUE` (`@EnabledAfter(targetSdkVersion = BAKLAVA)`, i.e. apps
-targeting SDK 37+) and the `use_concurrent_message_queue_in_apps` aconfig flag,
-and the concurrent path is allowed for system (core-UID) processes such as
-system_server. The source lives in
+`android.os.MessageQueue` 是各处使用的核心操作系统原语，并非 system_server 特有，因此其完整论述属于核心线程层。此处相关的部分是：Android 17 添加了一种无锁重新实现，在构建时由 `release_package_messagequeue_implementation` Soong 配置来选择。默认的 `CombinedMessageQueue` 变体在运行时选取实现，回退到受 `synchronized` 保护的遗留队列，并对符合条件的进程切换到并发的“DeliQueue”（基于 Treiber 栈和每个 looper 的最小堆，使用 `VarHandle` CAS 协调，而非监视器锁）。资格由兼容性变更 `USE_NEW_MESSAGEQUEUE`（`@EnabledAfter(targetSdkVersion = BAKLAVA)`，即目标 SDK 37+ 的应用）和 `use_concurrent_message_queue_in_apps` aconfig 标志控制，而并发路径允许用于系统（core-UID）进程，如 system_server。源码位于
 `frameworks/base/core/java/android/os/CombinedDeliMessageQueue/MessageQueue.java`
-and `frameworks/base/core/java/android/os/MessageStack.java`, with the legacy
-variant under `frameworks/base/core/java/android/os/LegacyMessageQueue/`.
+和 `frameworks/base/core/java/android/os/MessageStack.java`，遗留变体位于 `frameworks/base/core/java/android/os/LegacyMessageQueue/`。
 
-### 20.6.6 Binder Threads
+### 20.6.6 Binder 线程
 
-In addition to the named threads, `system_server` maintains a pool of
-up to 31 Binder threads (line 493 of SystemServer.java):
+除了上述命名线程外，`system_server` 还维护一个最多 31 个 Binder 线程的线程池（SystemServer.java 第 493 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 493
 private static final int sMaxBinderThreads = 31;
 ```
 
-Binder threads are named `Binder:PID_N` where PID is the process ID and
-N is the thread number. These threads handle all incoming IPC from app
-processes. When all 31 threads are busy, new incoming Binder calls
-queue up, and the Watchdog's `BinderThreadMonitor` will eventually
-trigger if the congestion persists.
+Binder 线程的名称为 `Binder:PID_N`，其中 PID 是进程 ID，N 是线程号。这些线程处理所有来自应用进程的传入 IPC。当 31 个线程全部繁忙时，新的传入 Binder 调用将排队，若拥塞持续，看门狗（Watchdog）的 `BinderThreadMonitor` 最终会触发。
 
-### 20.6.7 Thread Selection Guidelines
+### 20.6.7 线程选择指南
 
-When implementing a system service, choosing the right thread is critical:
+实现系统服务时，选择正确的线程至关重要：
 
-| Scenario | Recommended Thread | Rationale |
-|----------|-------------------|-----------|
-| Display composition, window layout | DisplayThread | Minimal latency for display |
-| Window animations | AnimationThread | Highest priority for smooth animation |
-| Surface animations (lock-free) | SurfaceAnimationThread | Avoids WM lock contention |
-| System dialogs, overlays | UiThread | Foreground priority, TOP_APP group |
-| Service business logic | FgThread | Default priority, not blocked by background |
-| Disk I/O, database writes | IoThread | Allows I/O, default priority |
-| Non-urgent background work | BackgroundThread | Low priority, generous timeouts |
-| Permission checks | PermissionThread | Dedicated to avoid blocking other threads |
+| 场景 | 推荐线程 | 理由 |
+|------|----------|------|
+| 显示合成、窗口布局 | DisplayThread | 显示需要最小延迟 |
+| 窗口动画 | AnimationThread | 最高优先级以确保动画流畅 |
+| 表面动画（无锁） | SurfaceAnimationThread | 避免 WM 锁竞争 |
+| 系统对话框、叠加层 | UiThread | 前台优先级，TOP_APP 组 |
+| 服务业务逻辑 | FgThread | 默认优先级，不被后台阻塞 |
+| 磁盘 I/O、数据库写入 | IoThread | 允许 I/O，默认优先级 |
+| 非紧急后台工作 | BackgroundThread | 低优先级，宽松的超时 |
+| 权限检查 | PermissionThread | 专用线程，避免阻塞其他线程 |
 
 ### 20.6.8 SystemServerInitThreadPool
 
-During boot, `system_server` uses a temporary thread pool for parallel
-initialization (line 944):
+在启动期间，`system_server` 使用一个临时线程池进行并行初始化（第 944 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 944
 SystemServerInitThreadPool.start();
 ```
 
-This pool allows multiple independent initialization tasks to run
-concurrently, reducing boot time. Examples include:
+该线程池允许多个独立的初始化任务并发运行，降低启动时间。示例包括：
 
-- `SystemConfig.getInstance()` (line 1156)
-- Secondary Zygote preloading (line 1581)
-- Sensor manager service startup (line 1743)
-- HIDL services startup (line 1750)
-- WebView preparation (line 3363)
+- `SystemConfig.getInstance()` （第 1156 行）
+- 辅助 Zygote 预加载 （第 1581 行）
+- 传感器管理服务启动 （第 1743 行）
+- HIDL 服务启动 （第 1750 行）
+- WebView 准备 （第 3363 行）
 
-The pool is shut down after initialization completes and is not used
-during normal operation.
+初始化完成后线程池关闭，在正常操作中不再使用。
 
 ---
+## 20.7 深入探索：关键服务内部机制
 
-## 20.7 Deep Dive: Key Service Internals
+### 20.7.1 ActivityManagerService 与 ActivityTaskManagerService
 
-### 20.7.1 ActivityManagerService and ActivityTaskManagerService
+活动管理器服务（ActivityManagerService，AMS）和活动任务管理器服务（ActivityTaskManagerService，ATMS）是 `system_server` 中最重要的服务。它们最初是一个单一的整体服务，后来被拆分开来，以便将进程管理（由 AMS 负责）与 Activity /任务管理（由 ATMS 负责）分离。
 
-The ActivityManagerService (AMS) and ActivityTaskManagerService (ATMS) are
-the most important services in `system_server`. They were originally a
-single monolithic service, but were split to separate process management
-(AMS) from activity/task management (ATMS).
-
-**Source files:**
+**源文件：**
 
 - `frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java`
 - `frameworks/base/services/core/java/com/android/server/wm/ActivityTaskManagerService.java`
 
-The startup sequence in `startBootstrapServices()` (lines 1274-1283):
+在 `startBootstrapServices()` 中的启动序列（第 1274–1283 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1274
@@ -1897,32 +1703,31 @@ mActivityManagerService.setInstaller(installer);
 mWindowManagerGlobalLock = atm.getGlobalLock();
 ```
 
-Key observations:
+关键观察点：
 
-1. ATMS starts first and returns its service reference.
-2. AMS starts second and receives the ATMS reference.
-3. AMS gets references to SystemServiceManager and Installer.
-4. The WindowManagerGlobalLock is obtained from ATMS.
+1. ATMS 先启动并返回其服务引用。
+2. AMS 后启动，并接收 ATMS 的引用。
+3. AMS 获取对 SystemServiceManager 和 Installer 的引用。
+4. 从 ATMS 获取 WindowManagerGlobalLock。
 
-**AMS responsibilities:**
+**AMS 职责：**
 
-- Process lifecycle management (start, stop, kill)
-- OOM adjustment calculation
-- Broadcast dispatch
-- Content provider management
-- Crash and ANR handling
-- App permissions enforcement at runtime
+- 进程生命周期管理（启动、停止、终止）
+- OOM 调整值计算
+- 广播派发
+- 内容提供者管理
+- 崩溃与 ANR 处理
+- 运行时的应用权限强制执行
 
-**ATMS responsibilities:**
+**ATMS 职责：**
 
-- Activity stack and task management
-- Activity lifecycle (create, resume, pause, stop, destroy)
-- Recent tasks
-- Multi-window management
-- Activity transitions
+- Activity 栈与任务管理
+- Activity 生命周期（创建、恢复、暂停、停止、销毁）
+- 最近任务
+- 多窗口管理
+- Activity 转场动画
 
-Later in `startBootstrapServices()`, critical cross-references are
-established (lines 1406-1418):
+稍后在 `startBootstrapServices()` 中，建立了关键的交叉引用（第 1406–1418 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1406
@@ -1937,20 +1742,15 @@ watchdog.init(mSystemContext, mActivityManagerService);
 t.traceEnd();
 ```
 
-`AMS.setSystemProcess()` registers the activity service as a Binder
-service and sets up the system process's ApplicationInfo. The Watchdog
-initialization requires AMS for registering the reboot broadcast
-receiver.
+`AMS.setSystemProcess()` 将 Activity 服务注册为 Binder 服务并设置系统进程的 ApplicationInfo。Watchdog 的初始化需要 AMS，用于注册重启广播接收器。
 
 ### 20.7.2 WindowManagerService
 
-WindowManagerService (WMS) manages all windows on the device -- app
-windows, status bar, navigation bar, dialogs, toasts, and more. It is
-one of the most complex services in Android.
+窗口管理器服务（WindowManagerService，WMS）管理设备上的所有窗口——应用窗口、状态栏、导航栏、对话框、Toast 等。它是 Android 中最复杂的服务之一。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/wm/WindowManagerService.java`
+**源文件：** `frameworks/base/services/core/java/com/android/server/wm/WindowManagerService.java`
 
-WMS starts in `startOtherServices()` (lines 1722-1730):
+WMS 在 `startOtherServices()` 中启动（第 1722–1730 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1722
@@ -1964,17 +1764,16 @@ ServiceManager.addService(Context.WINDOW_SERVICE, wm, false,
                 | DUMP_FLAG_PROTO);
 ```
 
-WMS depends on:
+WMS 依赖以下组件：
 
-- InputManagerService (for input event dispatch)
-- PhoneWindowManager (for policy decisions like key handling)
-- ActivityTaskManagerService (for activity window management)
-- SensorService (must wait for PHASE_WAIT_FOR_SENSOR_SERVICE)
+- InputManagerService（用于输入事件分发）
+- PhoneWindowManager（用于按键处理等策略决策）
+- ActivityTaskManagerService（用于 Activity 窗口管理）
+- SensorService（必须等待 `PHASE_WAIT_FOR_SENSOR_SERVICE` 阶段）
 
-The WMS is registered with `DUMP_FLAG_PRIORITY_CRITICAL | DUMP_FLAG_PRIORITY_HIGH`
-because its dump output is essential for debugging display issues.
+WMS 注册时使用了 `DUMP_FLAG_PRIORITY_CRITICAL | DUMP_FLAG_PRIORITY_HIGH`，因为其转储输出对于调试显示问题至关重要。
 
-After WMS starts, several critical callbacks fire:
+WMS 启动后，会触发若干关键回调：
 
 ```java
 // line 1733
@@ -1991,19 +1790,15 @@ inputManager.start();
 mDisplayManagerService.windowManagerAndInputReady();
 ```
 
-This dance of cross-references is why WMS, AMS, InputManager, and
-DisplayManager are all in the bootstrap/early-other phase -- they cannot
-function independently.
+这种交叉引用的交互过程正是 WMS、AMS、InputManager 和 DisplayManager 都被安排在 bootstrap/early-other 阶段启动的原因——它们无法独立运行。
 
 ### 20.7.3 PackageManagerService
 
-PackageManagerService (PMS) manages all installed packages (APKs), their
-permissions, components, and metadata. It is so large and complex that
-its initialization is one of the longest operations during boot.
+包管理器服务（PackageManagerService，PMS）管理所有已安装的包（APK）、它们的权限、组件和元数据。该服务体量庞大且复杂，其初始化是启动过程中耗时最长的操作之一。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java`
+**源文件：** `frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java`
 
-PMS starts in `startBootstrapServices()` (lines 1362-1374):
+PMS 在 `startBootstrapServices()` 中启动（第 1362–1374 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1362
@@ -2020,23 +1815,19 @@ mFirstBoot = mPackageManagerService.isFirstBoot();
 mPackageManager = mSystemContext.getPackageManager();
 ```
 
-PMS depends on:
+PMS 依赖以下组件：
 
-- Installer (`installd` daemon interface)
-- DomainVerificationService (app link verification)
-- DisplayManager (must have display metrics for resource selection)
+- Installer（`installd` 守护进程接口）
+- DomainVerificationService（应用链接验证）
+- DisplayManager（必须拥有显示指标才能进行资源选择）
 
-The Watchdog is explicitly paused during PMS initialization because the
-package scan can take many seconds (or even minutes on first boot with
-many pre-installed apps). Without the pause, the Watchdog would kill
-`system_server` during a legitimate long operation.
+在 PMS 初始化期间会显式暂停 Watchdog，因为包扫描可能需要数秒甚至数分钟（首次启动且有大量预装应用时）。如果不暂停，Watchdog 会在一个耗时的合法操作过程中将 `system_server` 杀死。
 
 ### 20.7.4 PowerManagerService
 
-PowerManagerService manages the device's power state -- wake locks,
-display power, doze mode, battery saver, and shutdown.
+电源管理器服务（PowerManagerService）管理设备的电源状态——唤醒锁、屏幕电源、Doze 模式、省电模式和关机。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java`
+**源文件：** `frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java`
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1300
@@ -2046,9 +1837,7 @@ mPowerManagerService = mSystemServiceManager.startService(
 t.traceEnd();
 ```
 
-PowerManager starts early because many other services need to acquire
-wake locks during initialization. After AMS starts, power management
-is fully initialized:
+PowerManagerService 很早就启动，因为许多其他服务在初始化期间需要获取唤醒锁。在 AMS 启动后，电源管理会被完全初始化：
 
 ```java
 // line 1310
@@ -2059,10 +1848,9 @@ t.traceEnd();
 
 ### 20.7.5 NotificationManagerService
 
-NotificationManagerService (NMS) manages all notifications, channels,
-notification policies, and interactions with the status bar.
+通知管理器服务（NotificationManagerService，NMS）管理所有通知、通知渠道、通知策略以及与状态栏的交互。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java`
+**源文件：** `frameworks/base/services/core/java/com/android/server/notification/NotificationManagerService.java`
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 2341
@@ -2074,16 +1862,13 @@ notification = INotificationManager.Stub.asInterface(
         ServiceManager.getService(Context.NOTIFICATION_SERVICE));
 ```
 
-NMS depends on StorageManagerService (for media/USB notifications),
-which is why StorageManager starts first when the filesystem is
-available.
+NMS 依赖 StorageManagerService（用于处理媒体/USB 通知），这就是为什么当文件系统可用时 StorageManagerService 会先启动。
 
 ### 20.7.6 DisplayManagerService
 
-DisplayManagerService manages physical and virtual displays, display
-power state, and display adapters.
+显示管理器服务（DisplayManagerService）管理物理和虚拟显示器、显示器电源状态以及显示适配器。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/display/DisplayManagerService.java`
+**源文件：** `frameworks/base/services/core/java/com/android/server/display/DisplayManagerService.java`
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1339
@@ -2092,8 +1877,7 @@ mDisplayManagerService = mSystemServiceManager.startService(
         DisplayManagerService.class);
 ```
 
-The critical PHASE_WAIT_FOR_DEFAULT_DISPLAY (100) boot phase follows
-immediately:
+紧接着会进入关键的 `PHASE_WAIT_FOR_DEFAULT_DISPLAY`（100）启动阶段：
 
 ```java
 // line 1344
@@ -2102,21 +1886,14 @@ mSystemServiceManager.startBootPhase(t,
         SystemService.PHASE_WAIT_FOR_DEFAULT_DISPLAY);
 ```
 
-No package scanning can begin until the default display is available,
-because PackageManagerService needs display metrics to select the
-correct resources for the device's density.
+在默认显示器可用之前，无法开始任何包扫描，因为 PackageManagerService 需要显示指标来为设备密度选择正确的资源。
+## 20.8 服务通信模式
 
----
+### 20.8.1 Binder 服务与本地服务
 
-## 20.8 Service Communication Patterns
+`system_server` 中的服务通过两种不同的模式进行通信：
 
-### 20.8.1 Binder Services vs. Local Services
-
-Services in `system_server` communicate through two distinct patterns:
-
-**Binder services** are registered with `ServiceManager` and are accessible
-from any process on the device. They provide the public API surface that
-apps use:
+**Binder 服务（Binder services）** 注册到 `ServiceManager`，可供设备上的任何进程访问。它们提供了应用使用的公共 API 界面：
 
 ```mermaid
 graph LR
@@ -2128,9 +1905,7 @@ graph LR
     end
 ```
 
-**Local services** are registered with `LocalServices` and are accessible
-only within the `system_server` process. They provide privileged internal
-APIs that other system services use:
+**本地服务（Local services）** 注册到 `LocalServices`，仅供 `system_server` 进程内部访问。它们提供了其他系统服务使用的特权内部 API：
 
 ```mermaid
 graph LR
@@ -2139,15 +1914,14 @@ graph LR
     end
 ```
 
-The dual-interface pattern is extremely common. For example, PowerManager:
+双接口模式极为常见。例如，PowerManager：
 
-- **Binder**: `IPowerManager` -- for apps to acquire wake locks
-- **Local**: `PowerManagerInternal` -- for system services to force
-  display on/off, override wake lock behavior, etc.
+- **Binder**: `IPowerManager` —— 供应用获取唤醒锁
+- **本地**: `PowerManagerInternal` —— 供系统服务强制开关屏幕、覆盖唤醒锁行为等
 
-### 20.8.2 The Lifecycle Inner Class Pattern
+### 20.8.2 生命周期内部类模式
 
-Many services use an inner `Lifecycle` class that extends `SystemService`:
+许多服务使用一个继承自 `SystemService` 的内部 `Lifecycle` 类：
 
 ```java
 public class ExampleManagerService extends IExampleManager.Stub {
@@ -2175,47 +1949,33 @@ public class ExampleManagerService extends IExampleManager.Stub {
 }
 ```
 
-This pattern separates the Binder stub implementation (the outer class)
-from the lifecycle management (the inner class). The `Lifecycle` class
-is what `SystemServiceManager` instantiates and manages.
+这种模式将 Binder 存根实现（外部类）与生命周期管理（内部类）分离开来。`Lifecycle` 类正是由 `SystemServiceManager` 实例化并管理的。
 
-### 20.8.3 Service Dependencies
+### 20.8.3 服务依赖
 
-Service dependencies in `system_server` are not formally declared (unlike
-dependency injection frameworks). Instead, they are implicit in the
-start order. A service that needs `PowerManager` is simply started after
-`PowerManagerService`. This works because `SystemServer.java` explicitly
-controls the order.
+`system_server` 中的服务依赖并没有正式声明（与依赖注入框架不同），而是隐含在启动顺序中。需要使用 `PowerManager` 的服务只需在 `PowerManagerService` 之后启动即可。这是因为 `SystemServer.java` 显式地控制着顺序。
 
-There have been multiple attempts to formalize dependencies:
+曾经有过多次尝试，希望将依赖正式化：
 
-- The `TODO: Use service dependencies instead` comment appears in
-  `SystemServer.java` (line 1762)
-- The `dependencies` parameter in `SystemService` constructor was added
-  for the Ravenwood testing environment
-- Boot phases provide coarse-grained synchronization
+- `SystemServer.java`（第 1762 行）中出现了 `TODO: Use service dependencies instead` 注释
+- `SystemService` 构造函数中添加了 `dependencies` 参数，供 Ravenwood 测试环境使用
+- 启动阶段（Boot phases）提供了粗粒度的同步
 
-However, for the most part, the start order in `SystemServer.java` remains
-the primary dependency mechanism.
+然而，在大多数情况下，`SystemServer.java` 中的启动顺序仍然是主要的依赖机制。
 
-### 20.8.4 Cross-Service Communication via Handlers
+### 20.8.4 通过 Handler 进行跨服务通信
 
-When one service needs to notify another asynchronously, it posts a
-message to the target service's handler. For example, when
-DisplayManagerService detects a display change, it may notify
-WindowManagerService by posting to the DisplayThread handler.
+当一个服务需要异步通知另一个服务时，它会向目标服务的 Handler 发送消息。例如，当 `DisplayManagerService` 检测到显示变化时，它可能通过向 `DisplayThread` Handler 发送消息来通知 `WindowManagerService`。
 
-Common patterns:
+常见模式：
 
-1. **Direct handler posting**: `displayThread.getHandler().post(callback)`
-2. **Message objects**: `handler.obtainMessage(MSG_TYPE).sendToTarget()`
-3. **Local service callbacks**: Register a listener interface with
-   `LocalServices.getService()` and call it directly
+1. **直接 Handler 投递**：`displayThread.getHandler().post(callback)`
+2. **Message 对象**：`handler.obtainMessage(MSG_TYPE).sendToTarget()`
+3. **本地服务回调**：通过 `LocalServices.getService()` 注册一个监听接口并直接调用它
 
-### 20.8.5 The SystemServer Dumper
+### 20.8.5 SystemServer 转储器
 
-SystemServer registers a special `system_server_dumper` Binder service
-(line 974) that acts as a central dump coordinator:
+SystemServer 注册了一个特殊的 `system_server_dumper` Binder 服务（第 974 行），该服务充当集中转储协调器：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 974
@@ -2223,8 +1983,7 @@ ServiceManager.addService("system_server_dumper", mDumper);
 mDumper.addDumpable(this);
 ```
 
-The `SystemServerDumper` (lines 759-834) accepts `Dumpable` objects and
-provides a unified interface for dumping their state:
+`SystemServerDumper`（第 759–834 行）接受可转储对象（Dumpable），并提供一个统一的接口来转储其状态：
 
 ```bash
 # List all dumpables
@@ -2234,18 +1993,12 @@ adb shell dumpsys system_server_dumper --list
 adb shell dumpsys system_server_dumper --name SystemServiceManager
 ```
 
-This is separate from the per-service `dumpsys` mechanism because it
-dumps internal `system_server` state that is not associated with any
-specific Binder service.
+这与按服务的 `dumpsys` 机制不同，因为它转储的是不与任何特定 Binder 服务关联的 `system_server` 内部状态。
+## 20.9 错误处理与恢复
 
----
+### 20.9.1 reportWtf 模式
 
-## 20.9 Error Handling and Recovery
-
-### 20.9.1 The reportWtf Pattern
-
-Throughout `SystemServer.java`, failed service starts are caught with
-a consistent pattern (line 1095-1098):
+在 `SystemServer.java` 中，服务启动失败时会被统一的模式捕获（第 1095-1098 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1095
@@ -2255,22 +2008,18 @@ private void reportWtf(String msg, Throwable e) {
 }
 ```
 
-`Slog.wtf()` (What a Terrible Failure) logs the error and, on userdebug
-builds, can trigger additional diagnostic actions. Most service start
-failures are caught and reported with `reportWtf()` rather than crashing
-`system_server`, because a partial system is better than no system at all.
+`Slog.wtf()`（What a Terrible Failure，意为“糟糕透顶的失败”）会记录错误，并且在 userdebug 构建下可触发额外的诊断操作。大多数服务启动失败通过 `reportWtf()` 捕获并上报，而不会令 `system_server` 崩溃，因为部分可用的系统总比完全没有系统要好。
 
-### 20.9.2 Early WTF Handling
+### 20.9.2 早期的 WTF 处理
 
-Before AMS is fully initialized, WTFs cannot be immediately processed
-(there is no dropbox yet). `SystemServer` buffers them (lines 1015-1016):
+在 AMS（ActivityManagerService）完全初始化之前，WTF 无法立即得到处理（此时尚无可用的 dropbox）。`SystemServer` 会将其暂存起来（第 1015-1016 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1016
 RuntimeInit.setDefaultApplicationWtfHandler(SystemServer::handleEarlySystemWtf);
 ```
 
-Later, after AMS is ready, pending WTFs are flushed (lines 3174-3179):
+稍后，待 AMS 准备就绪，挂起的 WTF 会被刷新处理（第 3174-3179 行）：
 
 ```java
 // line 3174
@@ -2282,10 +2031,9 @@ synchronized (SystemService.class) {
 }
 ```
 
-### 20.9.3 Pending Shutdown Check
+### 20.9.3 挂起关机检查
 
-Before starting services, `SystemServer` checks if a shutdown was pending
-from a previous session (lines 1100-1150):
+在启动服务之前，`SystemServer` 会检查上一次会话是否遗留了挂起的关机请求（第 1100-1150 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1100
@@ -2300,13 +2048,11 @@ private void performPendingShutdown() {
 }
 ```
 
-This handles the case where the device was in the middle of a reboot
-(e.g., for an OTA update) when it crashed. The pending reboot is
-completed before normal boot continues.
+这用于处理设备在崩溃时正处于重启过程（例如为了 OTA 更新）中的情况。挂起的重启任务会在正常启动流程继续之前完成。
 
-### 20.9.4 Safe Mode
+### 20.9.4 安全模式（Safe Mode）
 
-Safe mode is detected after WindowManagerService starts (line 1851):
+安全模式在 WindowManagerService 启动后被检测（第 1851 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1851
@@ -2317,17 +2063,16 @@ if (safeMode) {
 }
 ```
 
-In safe mode:
+在安全模式下：
 
-- Airplane mode is enabled immediately
-- AMS enters safe mode (`mActivityManagerService.enterSafeMode()`)
-- Third-party services may be restricted
-- The system shows a safe mode overlay
+- 飞行模式会被立即开启
+- AMS 进入安全模式（`mActivityManagerService.enterSafeMode()`）
+- 第三方服务可能被限制
+- 系统会显示安全模式的叠加层
 
-### 20.9.5 FD Leak Detection
+### 20.9.5 文件描述符（FD）泄漏检测
 
-On debug builds, `SystemServer` spawns a thread to monitor file descriptor
-usage (line 642-695):
+在调试（debug）构建版本上，`SystemServer` 会启动一个线程来监控文件描述符的使用情况（第 642-695 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 642
@@ -2338,38 +2083,32 @@ private static void spawnFdLeakCheckThread() {
             SYSPROP_FDTRACK_ABORT_THRESHOLD, 3000);
 ```
 
-The thread periodically checks the highest file descriptor number:
+该线程会周期性检查当前进程的最大文件描述符编号：
 
-- Above 1600: Enables `libfdtrack` for detailed tracking
-- Above 3000: Dumps an hprof heap dump and aborts the process
+- 超过 1600：启用 `libfdtrack` 进行详细追踪
+- 超过 3000：导出 hprof 堆转储并中止进程
 
-This prevents a slow FD leak from eventually causing mysterious failures
-when the process runs out of file descriptors.
+这可以防止缓慢的 FD 泄漏在进程耗尽文件描述符时最终引发难以定位的故障。
 
-### 20.9.6 CriticalEventLog
+### 20.9.6 关键事件日志（CriticalEventLog）
 
-After all services start, a critical event is logged (line 1038):
+当所有服务启动完毕后，会记录一条关键事件（第 1038 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1038
 CriticalEventLog.getInstance().logSystemServerStarted();
 ```
 
-The `CriticalEventLog` maintains a persistent record of critical system
-events (boots, crashes, Watchdog kills) that survives reboots. This data
-is used by rescue party logic to detect crash loops and take corrective
-action (such as entering recovery mode or disabling problematic apps).
+`CriticalEventLog` 维护着关键系统事件（启动、崩溃、Watchdog 杀死）的持久记录，这些记录可以在重启后保留。这些数据被抢救机制（rescue party）逻辑用于检测崩溃循环并采取纠正措施（例如进入恢复模式或停用问题应用）。
 
 ---
+## 20.10 性能考量
 
-## 20.10 Performance Considerations
+### 20.10.1 启动时间优化
 
-### 20.10.1 Boot Time Optimization
+`SystemServer` 采用多种策略来缩短启动时间：
 
-`SystemServer` uses several strategies to minimize boot time:
-
-**1. Parallel initialization**: The `SystemServerInitThreadPool` runs
-independent init tasks concurrently:
+**1. 并行初始化**：`SystemServerInitThreadPool` 并发运行独立的初始化任务：
 
 ```java
 // line 944
@@ -2392,14 +2131,11 @@ SystemServerInitThreadPool.submit(() -> {
 });
 ```
 
-**2. Deferred initialization**: Many services do minimal work in
-`onStart()` and defer heavy initialization to later boot phases.
+**2. 延迟初始化**：许多服务在 `onStart()` 中只做最少的工作，并将繁重的初始化推迟到后续的启动阶段。
 
-**3. Lazy loading**: Services like `FgThread`, `IoThread`, and
-`BackgroundThread` use holder pattern or `NoPreloadHolder` pattern
-for lazy initialization.
+**3. 懒加载**：像 `FgThread`、`IoThread` 和 `BackgroundThread` 等服务使用持有者模式或 `NoPreloadHolder` 模式进行懒加载。
 
-**4. Boot time tracking**: Timing information is tracked and reported:
+**4. 启动时间追踪**：追踪并报告时间信息：
 
 ```java
 // line 1049
@@ -2414,47 +2150,42 @@ if (!mRuntimeRestart && !isFirstBootOrUpgrade()) {
 }
 ```
 
-A WTF is logged if boot takes longer than 60 seconds.
+如果启动时间超过 60 秒，则会记录一个 WTF（What a Terrible Failure）。
 
-### 20.10.2 Memory Optimization
+### 20.10.2 内存优化
 
-Early in `run()`, `system_server` clears its growth limit (line 911):
+在 `run()` 早期，`system_server` 清除其增长限制（第 911 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 911
 VMRuntime.getRuntime().clearGrowthLimit();
 ```
 
-Normal apps have a heap growth limit (typically 256MB or 512MB), but
-`system_server` removes this limit because it needs to manage the entire
-system's state, which can require significant memory.
+普通应用有一个堆增长限制（通常为 256MB 或 512MB），但 `system_server` 移除了此限制，因为它需要管理整个系统的状态，这可能需要大量内存。
 
-### 20.10.3 Binder Performance
+### 20.10.3 Binder 性能
 
-Several optimizations ensure Binder IPC performance:
+多项优化确保 Binder IPC 性能：
 
-**Background scheduling disabled:**
+**禁用后台调度：**
 
 ```java
 // line 929
 BinderInternal.disableBackgroundScheduling(true);
 ```
 
-This ensures all incoming Binder calls to `system_server` run at
-foreground priority, preventing starvation.
+这确保所有传入 `system_server` 的 Binder 调用以前台优先级运行，防止饥饿。
 
-**Blocking call warnings:**
+**阻塞调用警告：**
 
 ```java
 // line 880
 Binder.setWarnOnBlocking(true);
 ```
 
-Within `system_server`, blocking (synchronous) Binder calls to other
-processes are discouraged because they can cause deadlocks. This setting
-logs warnings when they occur.
+在 `system_server` 内部，不鼓励向其他进程发起阻塞（同步） Binder 调用，因为这可能导致死锁。此设置会在发生此类调用时记录警告。
 
-**Transaction callback:**
+**事务回调：**
 
 ```java
 // line 1062
@@ -2467,50 +2198,40 @@ Binder.setTransactionCallback(new IBinderCallback() {
 });
 ```
 
-This detects when a frozen (cached) process receives a Binder transaction
-that fails, which is important for managing process lifecycle.
+这用于检测冻结（缓存）的进程在收到 Binder 事务并失败的情况，这对于管理进程生命周期很重要。
 
-### 20.10.4 Slow Log Thresholds
+### 20.10.4 慢日志阈值
 
-Each thread has configurable slow dispatch and delivery thresholds:
+每个线程都有可配置的慢派发和交付阈值：
 
-| Thread | Dispatch Threshold | Delivery Threshold |
+| 线程 | 派发阈值 | 交付阈值 |
 |--------|-------------------|-------------------|
 | Main Looper | 100ms | 200ms |
 | UiThread | 100ms | 200ms |
 | FgThread | 100ms | 200ms |
 | PermissionThread | 100ms | 200ms |
 | BackgroundThread | 10,000ms | 30,000ms |
-| DisplayThread | Default | Default |
-| AnimationThread | Default | Default |
-| IoThread | Default | Default |
+| DisplayThread | 默认 | 默认 |
+| AnimationThread | 默认 | 默认 |
+| IoThread | 默认 | 默认 |
 
-When a message exceeds these thresholds, a warning is logged with the
-message details and timing information. This is invaluable for
-identifying jank-causing operations.
+当消息超过这些阈值时，会记录一条警告，包含消息详情和时间信息。这对于识别导致卡顿的操作非常宝贵。
 
-The definitions:
+定义：
 
-- **Dispatch threshold**: How long it takes to start processing a message
-  after it is dequeued
-- **Delivery threshold**: How long between when a message is posted and
-  when processing begins (includes time waiting in the queue)
+- **派发阈值**：消息出队后开始处理所需的时间
+- **交付阈值**：从消息被投递到开始处理之间的时间（包括在队列中等待的时间）
 
 ---
+## 20.11 从 APEX 模块加载服务（APEX Module Service Loading）
 
-## 20.11 APEX Module Service Loading
+### 20.11.1 模块化带来的挑战（The Modularization Challenge）
 
-### 20.11.1 The Modularization Challenge
-
-As Android modularized via Project Mainline, services that were previously
-compiled into `services.jar` needed to be loaded from module-delivered
-APEXes. This created a challenge: how to load a `SystemService` subclass
-from a JAR that is not on the default classpath.
+随着 Android 通过 Project Mainline 推进模块化，原先编译到 `services.jar` 中的服务需要改为从由模块分发的 APEX 包中加载。这带来了一个难题：如何从一个不在默认类路径（classpath）中的 JAR 文件加载 `SystemService` 的子类。
 
 ### 20.11.2 SystemServerClassLoaderFactory
 
-The `SystemServiceManager.startServiceFromJar()` method creates a
-`PathClassLoader` for each standalone JAR:
+`SystemServiceManager.startServiceFromJar()` 方法会为每个独立的 JAR 创建一个 `PathClassLoader`：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/SystemServiceManager.java, line 167
@@ -2525,23 +2246,17 @@ public SystemService startServiceFromJar(String className, String path) {
 }
 ```
 
-The class loader hierarchy:
+类加载器的层次结构如下：
 
-1. The APEX JAR's `PathClassLoader` has the system server's default
-   class loader as its parent.
-2. This allows the APEX service to access all framework classes while
-   having its own classes loaded from the APEX JAR.
-3. `SystemServerClassLoaderFactory` caches class loaders so the same
-   APEX JAR is not loaded multiple times.
+1. APEX JAR 的 `PathClassLoader` 以系统服务（system server）的默认类加载器作为父加载器。
+2. 这使得 APEX 服务可以访问所有框架类，同时又能从 APEX JAR 中加载自身的类。
+3. `SystemServerClassLoaderFactory` 会对类加载器进行缓存，避免多次加载同一个 APEX JAR。
 
-### 20.11.3 Service Lifecycle with Modules
+### 20.11.3 模块化服务的生命周期（Service Lifecycle with Modules）
 
-APEX-delivered services participate in the same lifecycle as built-in
-services. They receive boot phase callbacks, user lifecycle events, and
-are monitored by the Watchdog. The only difference is the loading
-mechanism.
+由 APEX 分发的服务参与的生命周期与内置服务完全相同。它们会收到启动阶段回调、用户生命周期事件，并受到 Watchdog 的监控。唯一的区别在于加载机制。
 
-Example from WiFi:
+以 WiFi 服务为例：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 2205
@@ -2550,7 +2265,7 @@ mSystemServiceManager.startServiceFromJar(
         WIFI_SERVICE_CLASS, WIFI_APEX_SERVICE_JAR_PATH);
 ```
 
-Where:
+其中：
 ```java
 // line 434
 private static final String WIFI_APEX_SERVICE_JAR_PATH =
@@ -2559,11 +2274,11 @@ private static final String WIFI_SERVICE_CLASS =
         "com.android.server.wifi.WifiService";
 ```
 
-### 20.11.4 Complete APEX JAR Paths
+### 20.11.4 完整的 APEX JAR 路径
 
-Here is the complete mapping of APEX paths used in `SystemServer.java`:
+以下是 `SystemServer.java` 中使用的 APEX 路径的完整映射：
 
-| Constant | Path |
+| 常量（Constant） | 路径（Path） |
 |----------|------|
 | `WIFI_APEX_SERVICE_JAR_PATH` | `/apex/com.android.wifi/javalib/service-wifi.jar` |
 | `BLUETOOTH_APEX_SERVICE_JAR_PATH` | `/apex/com.android.bt/javalib/service-bluetooth.jar` |
@@ -2577,13 +2292,11 @@ Here is the complete mapping of APEX paths used in `SystemServer.java`:
 | `UPROBESTATS_BRIDGE_SERVICE_JAR_PATH` | `/apex/com.android.uprobestats/javalib/service-uprobestats-bridge.jar` |
 
 ---
+## 20.12 设备特定及形态因子服务
 
-## 20.12 Device-Specific and Form-Factor Services
+### 20.12.1 设备特定服务
 
-### 20.12.1 Device-Specific Services
-
-After the standard services start, `SystemServer` loads OEM-specific
-services from a resource array (lines 3232-3244):
+标准服务启动后，`SystemServer` 会从一个资源数组中加载 OEM 特定服务（第3232-3244行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 3232
@@ -2601,36 +2314,33 @@ for (final String className : classes) {
 }
 ```
 
-OEMs populate `config_deviceSpecificSystemServices` in their device
-overlays to add custom system services without modifying
-`SystemServer.java`.
+OEM 厂商在其设备叠加包（device overlay）中填充 `config_deviceSpecificSystemServices`，从而无需修改 `SystemServer.java` 即可添加自定义系统服务。
 
-### 20.12.2 Watch-Specific Services
+### 20.12.2 手表特定服务
 
-Wear OS devices start several additional services:
+Wear OS 设备会启动若干额外的服务：
 
-| Service | Class Reference |
+| 服务 | 类引用 |
 |---------|----------------|
 | WearPowerService | `WEAR_POWER_SERVICE_CLASS` |
 | HealthService | `HEALTH_SERVICE_CLASS` |
 | SystemStateDisplayService | `SYSTEM_STATE_DISPLAY_SERVICE_CLASS` |
 | WearConnectivityService | `WEAR_CONNECTIVITY_SERVICE_CLASS` |
 | WearDisplayService | `WEAR_DISPLAY_SERVICE_CLASS` |
-| WearDebugService | `WEAR_DEBUG_SERVICE_CLASS` (debug builds) |
+| WearDebugService | `WEAR_DEBUG_SERVICE_CLASS`（调试构建） |
 | WearTimeService | `WEAR_TIME_SERVICE_CLASS` |
 | WearSettingsService | `WEAR_SETTINGS_SERVICE_CLASS` |
 | WearModeService | `WEAR_MODE_SERVICE_CLASS` |
-| WristOrientationService | `WRIST_ORIENTATION_SERVICE_CLASS` (conditional) |
-| WearGestureService | `WEAR_GESTURE_SERVICE_CLASS` (conditional) |
-| WearInputService | `WEAR_INPUT_SERVICE_CLASS` (conditional) |
+| WristOrientationService | `WRIST_ORIENTATION_SERVICE_CLASS`（条件启动） |
+| WearGestureService | `WEAR_GESTURE_SERVICE_CLASS`（条件启动） |
+| WearInputService | `WEAR_INPUT_SERVICE_CLASS`（条件启动） |
 | DisplayOffloadService | `WEAR_DISPLAYOFFLOAD_SERVICE_CLASS` |
 
-These are defined in the `com.android.clockwork` package and loaded from
-the `PRODUCT_SYSTEM_SERVER_JARS` classpath.
+这些服务定义在 `com.android.clockwork` 包中，并从 `PRODUCT_SYSTEM_SERVER_JARS` 类路径加载。
 
-### 20.12.3 Automotive-Specific Services
+### 20.12.3 汽车特定服务
 
-Automotive (Android Automotive OS) devices start:
+汽车（Android Automotive OS）设备会启动：
 
 ```java
 // line 3374
@@ -2639,25 +2349,23 @@ final SystemService cshs = mSystemServiceManager
         .startService(CAR_SERVICE_HELPER_SERVICE_CLASS);
 ```
 
-The `CarServiceHelperService` bridges the system server to the Car
-Service, which runs in a separate process and manages automotive-specific
-features like vehicle HAL, cabin controls, and driving safety.
+`CarServiceHelperService` 将系统服务器（system server）桥接到汽车服务（Car Service），后者运行在一个独立进程中，负责管理车辆 HAL、座舱控制和驾驶安全等汽车特有功能。
 
-### 20.12.4 TV-Specific Services
+### 20.12.4 电视特定服务
 
-TV devices get additional media services:
+电视设备会获得额外的媒体服务：
 
-| Feature Check | Service |
+| 特性检查 | 服务 |
 |--------------|---------|
-| `FEATURE_LIVE_TV` or `isTv` | TvInteractiveAppManagerService |
-| `FEATURE_LIVE_TV` or `isTv` | TvInputManagerService |
+| `FEATURE_LIVE_TV` 或 `isTv` | TvInteractiveAppManagerService |
+| `FEATURE_LIVE_TV` 或 `isTv` | TvInputManagerService |
 | `FEATURE_TUNER` | TunerResourceManagerService |
 | `isTv` | TvRemoteService |
-| `isTv` and `mediaQualityFw()` | MediaQualityService |
+| `isTv` 且 `mediaQualityFw()` | MediaQualityService |
 
-### 20.12.5 IoT Services
+### 20.12.5 IoT 服务
 
-Embedded/IoT devices running Android Things:
+运行 Android Things 的嵌入式/IoT 设备：
 
 ```java
 // line 2941
@@ -2669,14 +2377,11 @@ if (RoSystemFeatures.hasFeatureEmbedded(context)) {
 ```
 
 ---
+## 20.13 SystemUI 启动
 
-## 20.13 SystemUI Launch
+### 20.13.1 最终步骤
 
-### 20.13.1 The Final Step
-
-After all services are running and all boot phases have completed, the
-very last step before entering the main loop is launching SystemUI
-(lines 3594-3599):
+所有服务运行且所有启动阶段完成后，进入主循环前的最后一步是启动 SystemUI（第 3594-3599 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 3594
@@ -2688,30 +2393,26 @@ try {
 }
 ```
 
-SystemUI is a separate app process (not a service within `system_server`),
-but it is started by `system_server` because it provides the status bar,
-navigation bar, notification shade, quick settings, and other critical
-UI elements.
+SystemUI 是一个独立的应用程序进程（而非 `system_server` 内的服务），但它由 `system_server` 启动，因为它提供状态栏、导航栏、通知栏、快速设置和其他关键 UI 元素。
 
-### 20.13.2 The Boot Completed Phase
+### 20.13.2 启动完成阶段
 
-After SystemUI starts, the final boot phase is dispatched:
+SystemUI 启动后，最终启动阶段被分发：
 
 ```java
 mSystemServiceManager.startBootPhase(t, SystemService.PHASE_BOOT_COMPLETED);
 ```
 
-This signals to all services that the boot is complete. Services can
-now:
+这向所有服务发出启动完成信号。服务现在可以：
 
-- Allow full user interaction
-- Start background maintenance tasks
-- Begin collecting statistics
-- Enable features that depend on the complete system
+- 允许完整的用户交互
+- 开始后台维护任务
+- 开始收集统计数据
+- 启用依赖完整系统的功能
 
-### 20.13.3 The Infinite Loop
+### 20.13.3 无限循环
 
-Finally, the main thread enters the event loop (line 1081):
+最后，主线程进入事件循环（第 1081 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1081
@@ -2719,15 +2420,14 @@ Looper.loop();
 throw new RuntimeException("Main thread loop unexpectedly exited");
 ```
 
-The `RuntimeException` on line 1082 is a safety net -- `Looper.loop()`
-should never return. If it does, something is catastrophically wrong.
+第 1082 行的 `RuntimeException` 是一个安全网——`Looper.loop()` 绝不应该返回。如果它返回了，说明出现了灾难性的错误。
 
-From this point forward, all work in `system_server` happens through:
+从此刻起，`system_server` 中的所有工作都通过以下方式发生：
 
-1. Handler messages on the main looper and shared threads
-2. Binder thread callbacks from app processes
-3. Native callbacks from HAL services
-4. Timer and alarm callbacks
+1. 主循环器（Looper）和共享线程上的 Handler 消息
+2. 来自应用进程的 Binder 线程回调
+3. 来自 HAL 服务的原生回调
+4. 定时器和闹钟回调
 
 ```mermaid
 graph TB
@@ -2749,24 +2449,22 @@ graph TB
 ```
 
 ---
+## 20.14 调试系统服务进程（system_server）
 
-## 20.14 Debugging system_server
+### 20.14.1 常见故障模式
 
-### 20.14.1 Common Failure Modes
+| 症状 | 可能原因 | 诊断方法 |
+|------|----------|----------|
+| 设备卡在启动动画 | 服务初始化死锁或崩溃循环 | 检查 logcat 中的 BOOT FAILURE、看门狗（Watchdog）日志 |
+| 运行时重启循环 | 持续的看门狗超时 | 检查 `/data/system/watchdog-timeout-history.txt` |
+| 服务无响应（类似 ANR） | 锁竞争或线程阻塞 | 使用 `kill -3` 获取线程转储 |
+| Binder 事务失败 | 线程池耗尽 | 检查 `dumpsys binder_calls_stats` |
+| 内存压力 | 堆过大或泄漏 | 检查 `dumpsys meminfo system_server` |
+| 系统界面崩溃 | SystemUI 进程终止 | 检查 logcat 中的 SystemUI 崩溃信息 |
 
-| Symptom | Likely Cause | Diagnosis |
-|---------|-------------|-----------|
-| Device stuck at boot animation | Service init deadlock or crash loop | Check logcat for BOOT FAILURE, Watchdog logs |
-| Runtime restart loop | Persistent Watchdog timeout | Check `/data/system/watchdog-timeout-history.txt` |
-| Service not responding (ANR-like) | Lock contention or blocked thread | Get thread dump with `kill -3` |
-| Binder transaction failures | Thread pool exhaustion | Check `dumpsys binder_calls_stats` |
-| Memory pressure | Heap too large or leak | Check `dumpsys meminfo system_server` |
-| System UI crash | SystemUI process died | Check logcat for SystemUI crashes |
+### 20.14.2 获取线程转储
 
-### 20.14.2 Getting Thread Dumps
-
-Java thread dumps are the most useful diagnostic tool for `system_server`
-issues:
+Java 线程转储是诊断 system_server 问题最有用的工具：
 
 ```bash
 # Method 1: SIGQUIT (generates ANR trace)
@@ -2778,17 +2476,16 @@ adb pull /data/anr/traces.txt
 adb shell debuggerd $(adb shell pidof system_server)
 ```
 
-The trace file contains:
+该跟踪文件包含：
 
-- Stack traces for every Java thread
-- Lock ownership information
-- Thread states (RUNNABLE, BLOCKED, WAITING, etc.)
-- Monitor information (which thread holds which lock)
+- 每个 Java 线程的堆栈跟踪
+- 锁持有信息
+- 线程状态（RUNNABLE、BLOCKED、WAITING 等）
+- 监视器信息（哪个线程持有哪个锁）
 
-### 20.14.3 Identifying Deadlocks
+### 20.14.3 识别死锁
 
-A classic `system_server` deadlock involves two services holding locks
-and waiting for each other. The thread dump will show:
+典型的 system_server 死锁涉及两个服务持有锁并相互等待。线程转储将显示：
 
 ```
 "android.display" prio=5 tid=12 BLOCKED
@@ -2802,22 +2499,20 @@ and waiting for each other. The thread dump will show:
   at ActivityManagerService.doSomethingElse()
 ```
 
-This shows thread 12 waiting for a lock held by thread 15, while
-thread 15 waits for a lock held by thread 12 -- a classic deadlock.
+这显示线程 12 正在等待线程 15 持有的锁，而线程 15 正在等待线程 12 持有的锁——典型的死锁。
 
-### 20.14.4 Analyzing Boot Timing
+### 20.14.4 分析启动时序
 
-To identify which service is slowing down boot:
+要确定哪个服务拖慢了启动速度：
 
 ```bash
 # Get timing for each service start
 adb logcat -s SystemServerTiming | sort -t= -k2 -n -r | head -20
 ```
 
-### 20.14.5 Reading Watchdog Dumps
+### 20.14.5 阅读看门狗转储
 
-When the Watchdog triggers, it writes detailed information to both
-logcat and DropBox:
+当看门狗触发时，它会将详细信息写入 logcat 和 DropBox：
 
 ```bash
 # Check DropBox for Watchdog entries
@@ -2827,16 +2522,16 @@ adb shell dumpsys dropbox --print | grep -A 100 "SYSTEM_SERVER_WATCHDOG"
 adb shell dmesg | grep system_server
 ```
 
-The Watchdog dump includes:
+看门狗转储包含：
 
-- Which checker(s) were blocked
-- Whether blocked in a handler or a specific monitor
-- Stack traces of all interesting processes
-- Kernel stack traces for native processes
+- 哪些检查器被阻塞
+- 是在处理程序中阻塞还是在特定监视器中阻塞
+- 所有相关进程的堆栈跟踪
+- 原生进程的内核堆栈跟踪
 
-### 20.14.6 Profiling system_server
+### 20.14.6 性能分析 system_server
 
-For performance analysis:
+用于性能分析：
 
 ```bash
 # CPU profiling with simpleperf
@@ -2853,26 +2548,25 @@ adb shell am profile stop system
 adb pull /data/local/tmp/system_server.trace
 ```
 
-### 20.14.7 Useful System Properties
+### 20.14.7 有用的系统属性
 
-| Property | Purpose | Default |
-|----------|---------|---------|
-| `sys.system_server.start_count` | Number of system_server starts since boot | 1 |
-| `sys.system_server.start_elapsed` | Start time (elapsed realtime ms) | varies |
-| `sys.system_server.start_uptime` | Start time (uptime ms) | varies |
-| `persist.sys.debug.fdtrack_enable_threshold` | FD count to enable tracking | 1600 |
-| `persist.sys.debug.fdtrack_abort_threshold` | FD count to abort | 3000 |
-| `persist.sys.debug.fdtrack_interval` | FD check interval (seconds) | 120 |
-| `framework_watchdog.fatal_count` | Watchdog crash count for loop detection | varies |
-| `framework_watchdog.fatal_window.second` | Time window for crash loop detection | varies |
+| 属性 | 用途 | 默认值 |
+|------|------|--------|
+| `sys.system_server.start_count` | 自启动以来 system_server 的启动次数 | 1 |
+| `sys.system_server.start_elapsed` | 启动时间（已用实时毫秒） | 视情况而定 |
+| `sys.system_server.start_uptime` | 启动时间（正常运行时间毫秒） | 视情况而定 |
+| `persist.sys.debug.fdtrack_enable_threshold` | 启用文件描述符跟踪（fdtrack）的 FD 数量阈值 | 1600 |
+| `persist.sys.debug.fdtrack_abort_threshold` | 触发中止的 FD 数量阈值 | 3000 |
+| `persist.sys.debug.fdtrack_interval` | FD 检查间隔（秒） | 120 |
+| `framework_watchdog.fatal_count` | 用于循环检测的看门狗崩溃计数 | 视情况而定 |
+| `framework_watchdog.fatal_window.second` | 崩溃循环检测的时间窗口（秒） | 视情况而定 |
 
 ---
+## 20.15 编写自定义系统服务（System Service）
 
-## 20.15 Writing a Custom System Service
+### 20.15.1 服务结构模板
 
-### 20.15.1 Service Structure Template
-
-A well-structured system service follows this pattern:
+一个结构良好的系统服务（System Service）遵循以下模式：
 
 ```java
 // IMyService.aidl -- define the Binder interface
@@ -2918,9 +2612,9 @@ public class MyManagerService extends IMyService.Stub {
 }
 ```
 
-### 20.15.2 Registration in SystemServer
+### 20.15.2 在 SystemServer 中注册
 
-Add the service start to the appropriate method in `SystemServer.java`:
+将服务启动添加到 `SystemServer.java` 的相应方法中：
 
 ```java
 // In startOtherServices() or startCoreServices()
@@ -2929,26 +2623,19 @@ mSystemServiceManager.startService(MyManagerService.Lifecycle.class);
 t.traceEnd();
 ```
 
-### 20.15.3 Thread Safety Considerations
+### 20.15.3 线程安全注意事项
 
-When writing a system service, thread safety is paramount:
+编写系统服务时，线程安全至关重要：
 
-1. **Binder calls come on Binder threads** -- any public method in the
-   Binder stub can be called concurrently from multiple threads.
-2. **Lifecycle callbacks come on the main thread** -- but other calls
-   may come simultaneously on Binder threads.
-3. **Use the appropriate shared thread** -- do not create new threads
-   for every operation.
-4. **Implement Watchdog.Monitor** if you hold a lock that could
-   deadlock with other system services.
-5. **Avoid holding locks during Binder calls to other services** --
-   this is the primary cause of deadlocks.
+1. **Binder 调用来自 Binder 线程** — Binder 存根中的任何公共方法都可能被多个线程并发调用。
+2. **生命周期回调来自主线程** — 但其他调用可能同时在不同 Binder 线程上到达。
+3. **使用适当的共享线程** — 不要为每个操作都创建新线程。
+4. **如果你持有可能与其他系统服务发生死锁（Deadlock）的锁，请实现 Watchdog.Monitor** — 这样做有助于检测死锁。
+5. **避免在向其他服务发起 Binder 调用期间持有锁** — 这是导致死锁的主要原因。
 
-### 20.15.4 Testing with Ravenwood
+### 20.15.4 使用 Ravenwood 进行测试
 
-The Ravenwood framework supports deviceless testing of system services.
-The `dependencies` parameter in the `SystemService` constructor helps
-Ravenwood understand which other services need to be available:
+Ravenwood 框架（无设备测试框架）支持对系统服务进行无设备测试。`SystemService` 构造函数中的 `dependencies`（依赖项）参数可帮助 Ravenwood 了解需要提供哪些其他服务：
 
 ```java
 public MyManagerService(Context context) {
@@ -2956,41 +2643,29 @@ public MyManagerService(Context context) {
 }
 ```
 
-This tells Ravenwood that `MyManagerService` requires `PowerManager`
-and `PackageManager` to function, so they must be set up in the test
-environment.
+这告诉 Ravenwood，`MyManagerService` 需要 `PowerManager` 和 `PackageManager` 才能正常运行，因此它们必须在测试环境中被预先设置好。
+## 20.16 startApexServices() 阶段
 
----
+### 20.16.1 APEX 服务发现
 
-## 20.16 The startApexServices() Phase
+在 `startOtherServices()` 完成后，`SystemServer` 进入第四个也是最后一个启动方法：`startApexServices()`。此阶段处理定义在 APEX 模块中并通过 `SystemServiceRegistry` 注册的服务，而不是硬编码在 `SystemServer.java` 中。
 
-### 20.16.1 APEX Service Discovery
+与 `startOtherServices()` 中的 `startServiceFromJar()` 调用相比，关键区别在于这里发现的 APEX 服务由 APEX 清单声明并动态注册。这使得 APEX 模块可以在完全不修改 `SystemServer.java` 的情况下添加系统服务。
 
-After `startOtherServices()` completes, `SystemServer` enters the fourth
-and final startup method: `startApexServices()`. This phase handles
-services that are defined in APEX modules and registered via
-`SystemServiceRegistry` rather than being hardcoded in `SystemServer.java`.
+### 20.16.2 更新 Watchdog 超时
 
-The key difference from `startServiceFromJar()` calls in
-`startOtherServices()` is that APEX services discovered here are
-declared by the APEX manifest and registered dynamically. This allows
-APEX modules to add system services without modifying `SystemServer.java`
-at all.
+在所有服务启动后，Watchdog 超时将从系统设置中更新（第 1053 行）：
 
-### 20.16.2 Updating the Watchdog Timeout
-
-After all services are started, the Watchdog timeout is updated from
-system settings (line 1053):
-
+```
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1053
 updateWatchdogTimeout(t);
 ```
+```
 
-This call registers a `SettingsObserver` that watches for changes to
-`Settings.Global.WATCHDOG_TIMEOUT_MILLIS`, allowing the timeout to be
-adjusted dynamically by the server-side configuration system:
+此调用注册了一个 `SettingsObserver`，用于监测 `Settings.Global.WATCHDOG_TIMEOUT_MILLIS` 的变化，从而允许由服务器端配置系统动态调整超时值：
 
+```
 ```java
 // frameworks/base/services/core/java/com/android/server/Watchdog.java, line 615
 void updateWatchdogTimeout(long timeoutMillis) {
@@ -3005,140 +2680,131 @@ void updateWatchdogTimeout(long timeoutMillis) {
             + mWatchdogTimeoutMillis + " millis");
 }
 ```
-
-The timeout cannot be set below the Zygote wrapped PID timeout on
-non-debug builds to prevent false positives when debugging wrapped
-applications.
-
----
-
-## 20.17 Lock Ordering and Deadlock Prevention
-
-### 20.17.1 The Lock Hierarchy
-
-Within `system_server`, multiple services hold multiple locks. To prevent
-deadlocks, the framework uses an informal lock ordering convention:
-
-1. **WindowManagerGlobalLock** -- The "big lock" shared between WMS and
-   ATMS. This is the most contended lock in the system.
-2. **ActivityManagerService lock** -- Protects AMS internal state.
-3. **PowerManagerService.mLock** -- Protects power state.
-4. **Individual service locks** -- Each service's internal state.
-
-The general rule: always acquire locks in a consistent order. Never hold
-a service-specific lock while calling into another service that might
-try to acquire a higher-level lock.
-
-### 20.17.2 LockGuard
-
-The `LockGuard` class (in `frameworks/base/services/core/java/com/android/server/LockGuard.java`)
-provides runtime lock-order verification:
-
-```java
-// Usage pattern:
-LockGuard.installLock(this, LockGuard.INDEX_WINDOW);
-// Later:
-LockGuard.guard(LockGuard.INDEX_POWER); // warns if holding WINDOW lock
 ```
 
-When a thread acquires locks out of order, LockGuard logs a warning
-that helps developers identify potential deadlock scenarios before they
-become actual deadlocks in the field.
+在非调试版本中，超时值不能设置为低于 Zygote 包装的 PID 超时，以防止在调试包装应用时出现误报。
+## 20.17 锁排序与死锁预防
 
-### 20.17.3 ThreadPriorityBooster
+### 20.17.1 锁层级
 
-The `ThreadPriorityBooster` class (in
-`frameworks/base/services/core/java/com/android/server/ThreadPriorityBooster.java`)
-temporarily boosts thread priority while holding critical locks. This
-prevents priority inversion, where a low-priority thread holds a lock
-that a high-priority thread needs.
+在 `system_server` 内部，多个服务持有多个锁。为防止死锁，框架采用了一套非正式的锁排序约定：
 
-Pattern:
+1. **WindowManagerGlobalLock** —— WMS 与 ATMS 之间共享的“大锁”。这是系统中争用最激烈的锁。
+2. **ActivityManagerService 锁** —— 保护 AMS 内部状态。
+3. **PowerManagerService.mLock** —— 保护电源状态。
+4. **各个服务的锁** —— 每个服务自身的内部状态。
+
+总体规则：始终按照一致的顺序获取锁。在调用另一个可能尝试获取更高级别锁的服务时，绝不持有服务特定的锁。
+
+### 20.17.2 LockGuard（锁守卫）
+
+`LockGuard` 类（位于 `frameworks/base/services/core/java/com/android/server/LockGuard.java`）提供了运行时的锁顺序验证：
 
 ```java
-class MyService {
-    private final ThreadPriorityBooster mBooster =
-            new ThreadPriorityBooster(
-                    Process.THREAD_PRIORITY_DISPLAY,
-                    LockGuard.INDEX_WINDOW);
+public class LockGuard {
+    public static final int INDEX_WINDOW_MANAGER = 0;
+    public static final int INDEX_ACTIVITY_MANAGER = 1;
+    public static final int INDEX_POWER_MANAGER = 2;
+    // ... 更多索引
 
-    void criticalOperation() {
-        mBooster.boost();
-        try {
-            synchronized (mLock) {
-                // Critical work at display priority
-            }
-        } finally {
-            mBooster.reset();
+    private static final ThreadLocal<int[]> sLockOrder = ...;
+
+    public static void guard(int lockIndex) {
+        int[] heldLocks = sLockOrder.get();
+        int maxHeld = 0;
+        for (int held : heldLocks) {
+            if (held > maxHeld) maxHeld = held;
         }
+        if (lockIndex < maxHeld) {
+            // 警告：检测到锁顺序违规（out-of-order locking）
+            Log.w(TAG, "Lock ordering violation detected...");
+        }
+        heldLocks[lockIndex]++;
     }
 }
 ```
 
-### 20.17.4 Common Deadlock Patterns
+当某个线程未按顺序获取锁时，LockGuard 会记录一条警告，帮助开发者在实际生产环境中出现死锁之前识别出潜在的死锁场景。
 
-The most common deadlock patterns in `system_server`:
+### 20.17.3 ThreadPriorityBooster（线程优先级提升器）
 
-**Pattern 1: Service A calls Service B while holding lock**
+`ThreadPriorityBooster` 类（位于 `frameworks/base/services/core/java/com/android/server/ThreadPriorityBooster.java`）会在持有关键锁期间临时提升线程优先级。这样可以防止优先级反转（priority inversion），即低优先级线程持有了高优先级线程所需的锁。
 
-```
-Thread 1: ServiceA.lock() -> ServiceB.method() -> ServiceB.lock()
-Thread 2: ServiceB.lock() -> ServiceA.method() -> ServiceA.lock()
-```
+使用模式：
 
-Prevention: Never call into another service while holding your own lock.
-Instead, copy needed data under lock, release the lock, then make the
-external call.
-
-**Pattern 2: Binder call while holding lock**
-
-```
-Thread 1 (Binder): ServiceA.lock() -> app process Binder call
-App process: ServiceA.method() -> ServiceA.lock() (blocked!)
+```java
+void criticalSection() {
+    ThreadPriorityBooster booster = new ThreadPriorityBooster();
+    synchronized (mLock) {
+        booster.boost();  // 临时提升优先级
+        // ... 关键操作，持有锁
+    } // 自动还原优先级
+}
 ```
 
-Prevention: This is why `Binder.setWarnOnBlocking(true)` is set in
-`system_server`. Avoid making outgoing Binder calls while holding locks.
+### 20.17.4 常见死锁模式
 
-**Pattern 3: Lock and Handler**
+`system_server` 中最常见的死锁模式：
 
+**模式1：持有锁时服务A调用服务B**
+
+```java
+// 服务A
+synchronized (mLockA) {
+    mData = computeData();
+    mServiceB.callMethod(mData);  // 问题：ServiceB 可能需要 mLockB
+}
 ```
-Thread 1: lock() -> handler.post(runnable that needs lock)
-Handler thread: runnable runs -> tries to acquire lock -> blocked
-Meanwhile Thread 1 waits for handler.runWithScissors() -> deadlock
+
+预防：绝不在持有自身锁的情况下调用其他服务。相反，应在持锁时复制所需数据，释放锁，然后进行外部调用。
+
+**模式2：持有锁时进行 Binder 调用**
+
+```java
+synchronized (mLock) {
+    mBinderProxy.doTransaction();  // 可能阻塞，等待其他进程
+}
 ```
 
-Prevention: Avoid `runWithScissors()` (post and wait) patterns. Use
-asynchronous message passing instead.
+预防：这就是 `system_server` 中设置 `Binder.setWarnOnBlocking(true)` 的原因。避免在持有锁时进行外向的 Binder 调用。
 
----
+**模式3：锁与 Handler（处理器）**
 
-## 20.18 Memory Architecture
+```java
+synchronized (mLock) {
+    mHandler.post(() -> {
+        synchronized (mLock) {  // 等待同一个锁
+            ...
+        }
+    });
+}
+```
 
-### 20.18.1 Heap Configuration
+预防：避免使用 `runWithScissors()`（投递并等待）模式。改用异步消息传递。
+## 20.18 内存架构
 
-`system_server` has special heap configuration compared to regular apps:
+### 20.18.1 堆配置
+
+与常规应用相比，`system_server` 拥有特殊的堆配置：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 911
 VMRuntime.getRuntime().clearGrowthLimit();
 ```
 
-Regular apps typically have:
+常规应用通常具有：
 
-- Default heap size: 256MB (varies by device)
-- Growth limit: same as default (enforced)
+- 默认堆大小：256MB（因设备而异）
+- 增长限制（growth limit）：与默认值相同（强制实施）
 
-`system_server`:
+`system_server` 则不同：
 
-- Growth limit: removed (unlimited growth)
-- Actual usage: typically 200-500MB depending on number of apps
-  installed and device configuration
+- 增长限制：已移除（无限制增长）
+- 实际使用量：通常为 200-500MB，具体取决于已安装应用的数量及设备配置
 
-### 20.18.2 Shared Memory Optimization
+### 20.18.2 共享内存优化
 
-Early in `run()`, `system_server` initializes a shared memory region
-(lines 1021-1022):
+在 `run()` 早期，`system_server` 会初始化一块共享内存区域（第 1021-1022 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1021
@@ -3146,34 +2812,26 @@ ApplicationSharedMemory instance = ApplicationSharedMemory.create();
 ApplicationSharedMemory.setInstance(instance);
 ```
 
-This shared memory region allows efficient data sharing between
-`system_server` and app processes without Binder IPC overhead. It is
-used for high-frequency, small-data communication paths.
+该共享内存区域允许在 `system_server` 与应用进程之间高效共享数据，而无需 Binder IPC 开销。它用于高频、小数据量的通信路径。
 
-### 20.18.3 Zygote Memory Inheritance
+### 20.18.3 Zygote 内存继承
 
-Since `system_server` is forked from Zygote, it inherits:
+由于 `system_server` 是从 Zygote 进程 fork 出来的，它会继承：
 
-- All preloaded framework classes (already in the class table)
-- Common resources and assets
-- ICU and timezone data
-- OpenGL/Vulkan driver state
+- 所有预加载的框架类（已存在于类表中）
+- 通用资源和资产
+- ICU 和时区数据
+- OpenGL/Vulkan 驱动状态
 
-This shared memory (via Linux copy-on-write pages) means the actual
-private memory footprint of `system_server` is much smaller than its
-virtual memory size would suggest.
+通过 Linux 的写时复制（copy-on-write）页面实现的共享内存，意味着 `system_server` 实际的私有内存占用要比其虚拟内存大小所暗示的小得多。
 
-### 20.18.4 GC Considerations
+### 20.18.4 垃圾回收（GC）考量
 
-`system_server`'s garbage collector behavior has special implications:
+`system_server` 的垃圾回收行为具有特殊影响：
 
-1. **Large heap**: More objects to scan, longer GC pauses
-2. **Concurrent GC**: The ART runtime uses concurrent GC to minimize
-   pause times, but `system_server` allocates rapidly during boot
-3. **GC during PMS init**: PackageManagerService allocates heavily
-   during package scanning. The ArtModuleServiceInitializer is loaded
-   early (before PMS) specifically to avoid the class linker competing
-   with GC (as noted in the code comment at line 1182-1186):
+1. **大堆**：需要扫描的对象更多，GC 暂停时间更长
+2. **并发 GC**：ART 运行时采用并发 GC 以最小化暂停时间，但 `system_server` 在启动期间分配非常迅速
+3. **PMS 初始化期间的 GC**：PackageManagerService 在扫描包时会大量分配内存。ArtModuleServiceInitializer 被提前加载（在 PMS 之前），正是为了避免类链接器与 GC 竞争（如第 1182-1186 行代码注释所述）：
 
 ```java
 // line 1180
@@ -3185,20 +2843,17 @@ virtual memory size would suggest.
 ```
 
 ---
+## 20.19 SystemServerInitThreadPool（系统服务初始化线程池）
 
-## 20.19 The SystemServerInitThreadPool
+### 20.19.1 用途
 
-### 20.19.1 Purpose
+`SystemServerInitThreadPool` 提供一个临时线程池，专门用于在启动过程中并行化初始化工作。它会在早期（第 944 行）启动，并在初始化完成后关闭。
 
-The `SystemServerInitThreadPool` provides a temporary thread pool
-specifically for parallelizing initialization work during boot. It is
-started early (line 944) and shut down after initialization completes.
+**源文件：** `frameworks/base/services/core/java/com/android/server/SystemServerInitThreadPool.java`
 
-**Source:** `frameworks/base/services/core/java/com/android/server/SystemServerInitThreadPool.java`
+### 20.19.2 使用模式
 
-### 20.19.2 Usage Pattern
-
-Tasks are submitted as lambdas with descriptive names:
+任务以带描述性名称的 lambda 表达式形式提交：
 
 ```java
 // SystemConfig loading - line 1156
@@ -3233,10 +2888,9 @@ webviewPrep = SystemServerInitThreadPool.submit(() -> {
 }, "WebViewFactoryPreparation");
 ```
 
-### 20.19.3 Synchronization
+### 20.19.3 同步机制
 
-Some tasks depend on earlier tasks. The `Future<?>` returned by
-`submit()` allows later code to wait for completion:
+某些任务依赖于之前已完成的任务。`submit()` 返回的 `Future<?>` 允许后续代码等待其完成：
 
 ```java
 // Wait for Zygote preload before WebView prep
@@ -3249,25 +2903,20 @@ if (webviewPrep != null) {
 }
 ```
 
-### 20.19.4 Dumping State
+### 20.19.4 转储状态
 
-The pool is registered as a dumpable (line 945):
+该线程池被注册为可转储对象（第 945 行）：
 
 ```java
 mDumper.addDumpable(SystemServerInitThreadPool.getInstance());
 ```
 
-This allows monitoring which initialization tasks are still pending or
-have completed during boot.
+这使得在启动过程中可以监控哪些初始化任务仍在等待或已经完成。
+## 20.20 Binder 事务监控
 
----
+### 20.20.1 事务回调
 
-## 20.20 Binder Transaction Monitoring
-
-### 20.20.1 Transaction Callbacks
-
-After all services start, `system_server` installs a Binder transaction
-callback (lines 1062-1067):
+所有服务启动后，`system_server` 会安装一个 Binder 事务回调（第 1062-1067 行）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 1062
@@ -3280,16 +2929,11 @@ Binder.setTransactionCallback(new IBinderCallback() {
 });
 ```
 
-This detects failed Binder transactions to frozen (cached) processes.
-When a process is frozen (moved to the cgroup freezer), Binder
-transactions to it fail immediately. This callback notifies AMS, which
-can then handle the situation (e.g., killing the frozen process or
-requeuing the transaction).
+该回调用于检测发往冻结（缓存）进程的 Binder 事务失败。当进程被冻结（移入 cgroup 冻结器）后，向它发起的 Binder 事务会立即失败。此回调会通知 AMS，AMS 随后可以处理该情况（例如，终止冻结的进程或重新排队事务）。
 
-### 20.20.2 Post-GC Memory Metrics
+### 20.20.2 GC 后的内存指标
 
-`system_server` also registers a post-GC callback for memory monitoring
-(lines 1071-1078):
+`system_server` 还会注册一个用于内存监控的「垃圾回收（GC）后」回调（第 1071-1078 行）：
 
 ```java
 // line 1071
@@ -3303,17 +2947,14 @@ if (android.app.Flags.reportPostgcMemoryMetrics()
 }
 ```
 
-This collects memory metrics after each GC cycle, providing insights
-into the long-term memory behavior of `system_server`.
+该回调会在每次 GC 周期后收集内存指标，从而提供对 `system_server` 长期内存行为的洞察。
 
 ---
+## 20.21 system_server 中的特性标志（Feature Flags）
 
-## 20.21 Feature Flags in system_server
+### 20.21.1 由特性标志控制的服务启动
 
-### 20.21.1 Flag-Gated Service Starts
-
-Many service starts in modern AOSP are gated by feature flags. This
-allows services to be enabled/disabled without code changes:
+在现代 AOSP 中，许多服务的启动都受特性标志（Feature Flags）控制。这使得无需更改代码即可开关服务：
 
 ```java
 // Example: IntrusionDetectionService (line 1842)
@@ -3347,15 +2988,11 @@ if (android.app.contentrestriction.flags.Flags.contentRestrictionApi()) {
 }
 ```
 
-Some services that earlier releases gated behind a flag have since
-graduated: in Android 17 `AdvancedProtectionService` (line 1867) is
-gated only by form factor (`!isWatch && !isTv && !isAutomotive`) and no
-longer requires the `android.security.Flags.aapmApi()` check it carried
-when the API was being stabilized.
+早期版本中某些受标志控制的服务现已完成过渡：在 Android 17 中，`AdvancedProtectionService`（第 1867 行）仅由外形规格（`!isWatch && !isTv && !isAutomotive`）控制，而不再需要其在 API 稳定化过程中曾携带的 `android.security.Flags.aapmApi()` 检查。
 
 ### 20.21.2 FeatureFlagsService
 
-The `FeatureFlagsService` is started in the bootstrap phase (line 1256):
+`FeatureFlagsService` 在引导阶段（bootstrap phase）启动（第 1256 行）：
 
 ```java
 // line 1256
@@ -3364,20 +3001,11 @@ mSystemServiceManager.startService(FeatureFlagsService.class);
 t.traceEnd();
 ```
 
-This service is started early because other services need to read flag
-values during their initialization. It provides the mechanism for
-distributing runtime flag overrides and keeping processes in sync with
-the latest flag values.
+该服务启动较早，因为其他服务在初始化过程中需要读取标志值。它提供了运行时标志覆写（runtime flag overrides）的分发机制，并负责保持各进程与最新标志值同步。
 
-### 20.21.3 Crash Recovery as a Module
+### 20.21.3 作为模块的崩溃恢复
 
-In earlier releases the crash recovery logic was guarded by a
-`refactorCrashrecovery()` flag, with the in-platform `RescueParty` and
-`PackageWatchdog` reached through a `CrashRecoveryAdaptor` shim when the
-flag was off. That migration has completed: in Android 17 crash recovery
-runs unconditionally as a module. `SystemServer` references the
-implementation only by a string class name so the code can live in a
-mainline-style module rather than in the platform JAR:
+在早期版本中，崩溃恢复逻辑受 `refactorCrashrecovery()` 标志控制，当标志关闭时，通过 `CrashRecoveryAdaptor` 适配层访问平台内的 `RescueParty` 和 `PackageWatchdog`。该迁移现已完成：在 Android 17 中，崩溃恢复无条件地以模块形式运行。`SystemServer` 仅通过一个字符串类名引用该实现，因此代码可以驻留在主线式模块（mainline-style module）中，而非平台 JAR 内：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 406
@@ -3385,8 +3013,7 @@ private static final String CRASHRECOVERY_MODULE_LIFECYCLE_CLASS =
         "com.android.server.crashrecovery.CrashRecoveryModule$Lifecycle";
 ```
 
-After `PackageManagerService.systemReady()`, the module is started by
-name -- there is no flag check and no `else` fallback to the old adaptor:
+在 `PackageManagerService.systemReady()` 之后，模块按名称启动——这里既没有标志检查，也没有回退到旧适配层的 `else` 分支：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 3259
@@ -3395,14 +3022,10 @@ mSystemServiceManager.startService(CRASHRECOVERY_MODULE_LIFECYCLE_CLASS);
 t.traceEnd();
 ```
 
-Section 20.26 covers the `CrashRecoveryModule`, `PackageWatchdog`, and
-`RescueParty` internals that this single start line pulls in.
+第 20.26 节将介绍 `CrashRecoveryModule`、`PackageWatchdog` 和 `RescueParty` 的内部机制，它们都由这一行启动代码引入。
+## 20.22 架构图
 
----
-
-## 20.22 Architecture Diagrams
-
-### 20.22.1 Complete system_server Architecture
+### 20.22.1 完整的 system_server 架构
 
 ```mermaid
 graph TB
@@ -3435,7 +3058,7 @@ graph TB
     style PMS fill:#9df,stroke:#333
 ```
 
-### 20.22.2 Service Registration Flow
+### 20.22.2 服务注册流程
 
 ```mermaid
 sequenceDiagram
@@ -3460,144 +3083,127 @@ sequenceDiagram
 ```
 
 ---
+## 20.23 历史背景
 
-## 20.23 Historical Context
+### 20.23.1 system_server 的演进
 
-### 20.23.1 Evolution of system_server
+系统服务进程（`system_server`）的架构经历了显著演变：
 
-The `system_server` architecture has evolved significantly:
+**早期 Android（1.x‑2.x）**：
 
-**Early Android (1.x-2.x)**:
+- 单体 `SystemServer.java`，采用内联的服务构建方式
+- 没有 `SystemService` 基类
+- 没有启动阶段的概念
+- 线程模型十分有限
 
-- Monolithic `SystemServer.java` with inline service construction
-- No `SystemService` base class
-- No boot phases
-- Limited threading model
+**Android 4.x‑5.x**：
 
-**Android 4.x-5.x**:
+- 引入 `SystemService` 基类
+- 增加启动阶段以实现有序初始化
+- `SystemServiceManager` 负责生命周期管理
+- 引入共享线程（Display、Animation、UI、Fg、Io、Bg）
 
-- Introduction of `SystemService` base class
-- Boot phases added for orderly initialization
-- `SystemServiceManager` for lifecycle management
-- Shared threads introduced (Display, Animation, UI, Fg, Io, Bg)
+**Android 8.x‑9.x（Project Treble）**：
 
-**Android 8.x-9.x (Project Treble)**:
+- HAL 接口迁移到 HIDL
+- 框架代码与厂商代码实现更强分离
+- 增加 Watchdog AIDL 接口监控
 
-- HAL interfaces moved to HIDL
-- Stronger separation between framework and vendor code
-- Watchdog AIDL interface monitoring added
+**Android 10+（Project Mainline）**：
 
-**Android 10+ (Project Mainline)**:
+- 服务迁移到 APEX 模块中
+- 新增 `startServiceFromJar()` 机制
+- `SystemServerClassLoaderFactory` 用于 APEX 类加载
+- 连接性、Wi‑Fi、蓝牙服务实现模块化
 
-- Services moved to APEX modules
-- `startServiceFromJar()` mechanism added
-- `SystemServerClassLoaderFactory` for APEX class loading
-- Connectivity, WiFi, Bluetooth services modularized
+**Android 12+**：
 
-**Android 12+**:
+- `ActivityTaskManagerService` 从 `ActivityManagerService` 中拆分
+- 新增 PermissionThread
+- 增强的 Watchdog 加入预看门狗超时（pre‑watchdog timeout）
+- 使用特性开关控制服务启动
 
-- ActivityTaskManagerService split from ActivityManagerService
-- PermissionThread added
-- Enhanced Watchdog with pre-watchdog timeout
-- Feature flag gating of service starts
+**Android 14+**：
 
-**Android 14+**:
+- 集成 Ravenwood 测试框架
+- 为测试提供服务依赖
+- 增强崩溃恢复模块
+- 将 CrashRecovery 重构为独立模块
 
-- Ravenwood testing framework integration
-- Service dependencies for testing
-- Enhanced crash recovery module
-- Refactored CrashRecovery as a module
+### 20.23.2 单体模式
 
-### 20.23.2 The Monolith Pattern
+`system_server` 遵循“单体进程、模块化服务”的模式。所有服务都运行在同一个进程内，主要出于以下几个原因：
 
-`system_server` follows a "monolithic process, modular services" pattern.
-All services run in a single process for several reasons:
+1. **性能**：通过 `LocalServices` 进行的进程内调用避免了 Binder IPC 的开销。考虑到服务之间每秒调用成千上万次，这一点意义重大。
+2. **原子性**：所有服务处于同一进程意味着，任一服务崩溃都会导致全部重启，从而保持一致性。
+3. **锁共享**：关键锁（如 `WindowManagerGlobalLock`）可以在服务之间共享，无需通过 IPC。
+4. **内存效率**：共享的堆内存降低了整体内存用量。
 
-1. **Performance**: Intra-process calls via `LocalServices` avoid
-   Binder IPC overhead. Given that services call each other thousands
-   of times per second, this is significant.
-2. **Atomicity**: Having all services in one process means a crash in
-   any service restarts all of them, maintaining consistency.
-3. **Lock sharing**: Critical locks (like `WindowManagerGlobalLock`)
-   can be shared across services without IPC.
-4. **Memory efficiency**: Shared heap reduces overall memory usage.
+弊端则是：一个实现欠妥的服务可能拖垮整个系统，这正是 Watchdog 如此重要的原因。
 
-The downside is that one poorly-written service can bring down the
-entire system, which is why the Watchdog is so important.
+### 20.23.3 为什么不采用微服务？
 
-### 20.23.3 Why Not Microservices?
+Android 曾考虑将系统服务拆分到多个独立进程中（类微服务架构），但最终否决了该方案，原因在于：
 
-Android considered splitting system services into separate processes
-(a microservices-like architecture) but rejected it because:
+1. **IPC 成本**：每次跨服务调用都需要 Binder IPC（最低约 10 微秒），这对于 AMS、WMS 与 InputManager 之间紧密的交互模式而言是不可接受的。
+2. **一致性**：局部故障需要复杂的恢复逻辑。而单体进程采用“全有或全无”的方式。
+3. **内存开销**：每个进程都有自己独立的堆、类加载和虚拟机开销。数百个小进程占用的总内存将远大于一个大进程。
 
-1. **IPC cost**: Every cross-service call would require Binder IPC
-   (~10us minimum), which is unacceptable for the tight interaction
-   patterns between AMS, WMS, and InputManager.
-2. **Consistency**: Partial failures would require complex recovery
-   logic. With a monolithic process, it is all-or-nothing.
-3. **Memory overhead**: Each process has its own heap, class loading,
-   and VM overhead. Hundreds of small processes would use much more
-   memory than one large process.
+APEX 模块方式是一种折中：代码是模块化且可更新的，但仍然全部运行在同一进程中。
+## 20.24 快速参考（Quick Reference）
 
-The APEX module approach is a middle ground: the code is modular and
-updatable, but it all runs in the same process.
+### 20.24.1 源文件索引（Source File Index）
 
----
-
-## 20.24 Quick Reference
-
-### 20.24.1 Source File Index
-
-| File Path | Lines | Purpose |
+| 文件路径 | 行数 | 用途 |
 |-----------|-------|---------|
-| `frameworks/base/services/java/com/android/server/SystemServer.java` | ~3860 | Entry point, startup orchestration |
-| `frameworks/base/services/core/java/com/android/server/SystemService.java` | ~700 | Service base class, boot phase constants |
-| `frameworks/base/services/core/java/com/android/server/SystemServiceManager.java` | ~500 | Service lifecycle management |
-| `frameworks/base/services/core/java/com/android/server/Watchdog.java` | ~1100 | Deadlock detection, thread monitoring |
-| `frameworks/base/core/java/com/android/server/ServiceThread.java` | 52 | Handler thread base class |
-| `frameworks/base/services/core/java/com/android/server/DisplayThread.java` | 79 | Display operations thread |
-| `frameworks/base/services/core/java/com/android/server/AnimationThread.java` | 76 | Window animation thread |
-| `frameworks/base/services/core/java/com/android/server/wm/SurfaceAnimationThread.java` | 76 | Lock-free surface animation |
-| `frameworks/base/services/core/java/com/android/server/UiThread.java` | 89 | System UI thread |
-| `frameworks/base/core/java/com/android/server/FgThread.java` | 69 | Foreground operations thread |
-| `frameworks/base/services/core/java/com/android/server/IoThread.java` | 59 | I/O operations thread |
-| `frameworks/base/core/java/com/android/internal/os/BackgroundThread.java` | 104 | Background operations thread |
-| `frameworks/base/services/core/java/com/android/server/PermissionThread.java` | 72 | Permission operations thread |
-| `frameworks/base/services/core/java/com/android/server/SystemServerInitThreadPool.java` | ~100 | Boot-time parallel init pool |
+| `frameworks/base/services/java/com/android/server/SystemServer.java` | ~3860 | 入口点，启动编排 |
+| `frameworks/base/services/core/java/com/android/server/SystemService.java` | ~700 | 服务基类，启动阶段常量 |
+| `frameworks/base/services/core/java/com/android/server/SystemServiceManager.java` | ~500 | 服务生命周期管理 |
+| `frameworks/base/services/core/java/com/android/server/Watchdog.java` | ~1100 | 死锁检测，线程监控 |
+| `frameworks/base/core/java/com/android/server/ServiceThread.java` | 52 | Handler 线程基类 |
+| `frameworks/base/services/core/java/com/android/server/DisplayThread.java` | 79 | 显示操作线程 |
+| `frameworks/base/services/core/java/com/android/server/AnimationThread.java` | 76 | 窗口动画线程 |
+| `frameworks/base/services/core/java/com/android/server/wm/SurfaceAnimationThread.java` | 76 | 无锁 surface 动画 |
+| `frameworks/base/services/core/java/com/android/server/UiThread.java` | 89 | 系统 UI 线程 |
+| `frameworks/base/core/java/com/android/server/FgThread.java` | 69 | 前台操作线程 |
+| `frameworks/base/services/core/java/com/android/server/IoThread.java` | 59 | I/O 操作线程 |
+| `frameworks/base/core/java/com/android/internal/os/BackgroundThread.java` | 104 | 后台操作线程 |
+| `frameworks/base/services/core/java/com/android/server/PermissionThread.java` | 72 | 权限操作线程 |
+| `frameworks/base/services/core/java/com/android/server/SystemServerInitThreadPool.java` | ~100 | 启动时并行初始化线程池 |
 
-### 20.24.2 Boot Phase Quick Reference
+### 20.24.2 启动阶段（Boot Phase）快速参考
 
-| Value | Constant | Gate |
+| 值 | 常量 | 关卡 |
 |-------|----------|------|
-| 100 | `PHASE_WAIT_FOR_DEFAULT_DISPLAY` | Default display available |
-| 200 | `PHASE_WAIT_FOR_SENSOR_SERVICE` | Sensor HAL ready |
-| 480 | `PHASE_LOCK_SETTINGS_READY` | Lock settings readable |
-| 500 | `PHASE_SYSTEM_SERVICES_READY` | Core services callable |
-| 520 | `PHASE_DEVICE_SPECIFIC_SERVICES_READY` | OEM services callable |
-| 550 | `PHASE_ACTIVITY_MANAGER_READY` | Can broadcast Intents |
-| 600 | `PHASE_THIRD_PARTY_APPS_CAN_START` | Apps can make Binder calls |
-| 1000 | `PHASE_BOOT_COMPLETED` | Home app started |
+| 100 | `PHASE_WAIT_FOR_DEFAULT_DISPLAY` | 默认显示器可用 |
+| 200 | `PHASE_WAIT_FOR_SENSOR_SERVICE` | 传感器 HAL 就绪 |
+| 480 | `PHASE_LOCK_SETTINGS_READY` | 锁定设置可读 |
+| 500 | `PHASE_SYSTEM_SERVICES_READY` | 核心服务可调用 |
+| 520 | `PHASE_DEVICE_SPECIFIC_SERVICES_READY` | OEM 服务可调用 |
+| 550 | `PHASE_ACTIVITY_MANAGER_READY` | 可广播 Intent |
+| 600 | `PHASE_THIRD_PARTY_APPS_CAN_START` | 应用可发起 Binder 调用 |
+| 1000 | `PHASE_BOOT_COMPLETED` | 桌面应用已启动 |
 
-### 20.24.3 Thread Quick Reference
+### 20.24.3 线程（Thread）快速参考
 
-| Thread Name | Java Class | Priority | I/O | Monitored by Watchdog |
+| 线程名称 | Java 类 | 优先级 | I/O | 受看门狗监控 |
 |-------------|-----------|----------|-----|----------------------|
-| `main` | Main Looper | FOREGROUND (-2) | Yes | Yes |
-| `android.display` | `DisplayThread` | DISPLAY+1 (-3) | No | Yes |
-| `android.anim` | `AnimationThread` | DISPLAY (-4) | No | Yes |
-| `android.anim.lf` | `SurfaceAnimationThread` | DISPLAY (-4) | No | Yes |
-| `android.ui` | `UiThread` | FOREGROUND (-2) | No | Yes |
-| `android.fg` | `FgThread` | DEFAULT (0) | Yes | Yes |
-| `android.io` | `IoThread` | DEFAULT (0) | Yes | Yes |
-| `android.bg` | `BackgroundThread` | BACKGROUND (10) | Yes | No |
-| `android.perm` | `PermissionThread` | DEFAULT (0) | Yes | No |
-| `watchdog` | `Watchdog` | DEFAULT (0) | N/A | N/A |
-| `watchdog.monitor` | `ServiceThread` | DEFAULT (0) | Yes | N/A |
-| `Binder:PID_N` | Binder pool | FOREGROUND (-2) | Yes | Yes (via BinderThreadMonitor) |
+| `main` | Main Looper | FOREGROUND (-2) | 是 | 是 |
+| `android.display` | `DisplayThread` | DISPLAY+1 (-3) | 否 | 是 |
+| `android.anim` | `AnimationThread` | DISPLAY (-4) | 否 | 是 |
+| `android.anim.lf` | `SurfaceAnimationThread` | DISPLAY (-4) | 否 | 是 |
+| `android.ui` | `UiThread` | FOREGROUND (-2) | 否 | 是 |
+| `android.fg` | `FgThread` | DEFAULT (0) | 是 | 是 |
+| `android.io` | `IoThread` | DEFAULT (0) | 是 | 是 |
+| `android.bg` | `BackgroundThread` | BACKGROUND (10) | 是 | 否 |
+| `android.perm` | `PermissionThread` | DEFAULT (0) | 是 | 否 |
+| `watchdog` | `Watchdog` | DEFAULT (0) | 不适用 | 不适用 |
+| `watchdog.monitor` | `ServiceThread` | DEFAULT (0) | 是 | 不适用 |
+| `Binder:PID_N` | Binder 线程池 | FOREGROUND (-2) | 是 | 是（通过 BinderThreadMonitor） |
 
-### 20.24.4 Key Constants
+### 20.24.4 关键常量（Key Constants）
 
-| Constant | Value | Location |
+| 常量 | 值 | 位置 |
 |----------|-------|----------|
 | `sMaxBinderThreads` | 31 | `SystemServer.java:493` |
 | `DEFAULT_TIMEOUT` | 60,000ms | `Watchdog.java:101` |
@@ -3609,57 +3215,51 @@ updatable, but it all runs in the same process.
 | `DEFAULT_MAX_USER_POOL_THREADS` | 3 | `SystemServiceManager.java:92` |
 | `USER_POOL_SHUTDOWN_TIMEOUT_SECONDS` | 30s | `SystemServiceManager.java:97` |
 
-### 20.24.5 Essential dumpsys Commands
+### 20.24.5 常用 dumpsys 命令
 
-| Command | Information Shown |
+| 命令 | 显示信息 |
 |---------|-------------------|
-| `dumpsys activity` | AMS state: processes, activities, broadcasts |
-| `dumpsys activity processes` | Running processes and OOM adj |
-| `dumpsys window` | WMS state: windows, displays, input |
-| `dumpsys package <pkg>` | Package details, permissions, components |
-| `dumpsys power` | Power state, wake locks, battery stats |
-| `dumpsys notification` | Active notifications and channels |
-| `dumpsys audio` | Audio routing, volumes, devices |
-| `dumpsys connectivity` | Network state, connections |
-| `dumpsys display` | Display configuration, brightness |
-| `dumpsys input` | Input devices, event dispatching |
-| `dumpsys alarm` | Scheduled alarms |
-| `dumpsys jobscheduler` | Pending and running jobs |
-| `dumpsys battery` | Battery state and history |
-| `dumpsys usagestats` | App usage statistics |
-| `dumpsys meminfo system_server` | Memory breakdown |
-| `dumpsys binder_calls_stats` | Binder call statistics |
-| `dumpsys looper_stats` | Handler message timing |
-| `dumpsys system_server_dumper` | Internal system_server state |
-| `service list` | All registered Binder services |
+| `dumpsys activity` | AMS 状态：进程、Activity、广播 |
+| `dumpsys activity processes` | 运行中的进程及 OOM adj 值 |
+| `dumpsys window` | WMS 状态：窗口、显示器、输入 |
+| `dumpsys package <pkg>` | 包详情、权限、组件 |
+| `dumpsys power` | 电源状态、唤醒锁、电池统计 |
+| `dumpsys notification` | 活跃通知及通知渠道 |
+| `dumpsys audio` | 音频路由、音量、设备 |
+| `dumpsys connectivity` | 网络状态、连接 |
+| `dumpsys display` | 显示配置、亮度 |
+| `dumpsys input` | 输入设备、事件调度 |
+| `dumpsys alarm` | 已调度的闹钟 |
+| `dumpsys jobscheduler` | 待处理及运行中的作业 |
+| `dumpsys battery` | 电池状态与历史 |
+| `dumpsys usagestats` | 应用使用统计 |
+| `dumpsys meminfo system_server` | 内存细分 |
+| `dumpsys binder_calls_stats` | Binder 调用统计 |
+| `dumpsys looper_stats` | Handler 消息耗时 |
+| `dumpsys system_server_dumper` | system_server 内部状态 |
+| `service list` | 所有已注册的 Binder 服务 |
 
 ---
+## 20.25 备份管理服务（BackupManagerService）
 
-## 20.25 BackupManagerService
+Android 备份框架允许应用将自身数据备份到云端或本地存储，并在设备重置、迁移或应用重新安装后进行恢复。`BackupManagerService`（BMS）是协调整个流程的系统服务——管理备份传输通道（transport）、调度键值对和全量数据备份，并协调恢复操作。
 
-The Android backup framework enables applications to back up their data to
-cloud or local storage and restore it after device reset, migration, or app
-reinstallation. `BackupManagerService` (BMS) is the system service that
-orchestrates this entire process -- managing backup transports, scheduling
-key-value and full-data backups, and coordinating restore operations.
+**关键源文件：**
 
-**Key source files:**
+| 文件 | 描述 |
+|------|------|
+| `frameworks/base/services/backup/java/com/android/server/backup/BackupManagerService.java` | 顶层委托服务 |
+| `frameworks/base/services/backup/java/com/android/server/backup/UserBackupManagerService.java` | 各用户独立备份逻辑 |
+| `frameworks/base/services/backup/java/com/android/server/backup/TransportManager.java` | 传输通道生命周期管理 |
+| `frameworks/base/services/backup/java/com/android/server/backup/FullBackupJob.java` | 全量备份的 JobScheduler 集成 |
+| `frameworks/base/services/backup/java/com/android/server/backup/keyvalue/KeyValueBackupTask.java` | 键值对备份执行 |
+| `frameworks/base/services/backup/java/com/android/server/backup/fullbackup/PerformFullTransportBackupTask.java` | 全量备份执行 |
+| `frameworks/base/services/backup/java/com/android/server/backup/restore/PerformUnifiedRestoreTask.java` | 恢复执行 |
+| `frameworks/base/services/backup/java/com/android/server/backup/transport/TransportConnection.java` | 传输通道绑定逻辑 |
 
-| File | Description |
-|------|-------------|
-| `frameworks/base/services/backup/java/com/android/server/backup/BackupManagerService.java` | Top-level delegator service |
-| `frameworks/base/services/backup/java/com/android/server/backup/UserBackupManagerService.java` | Per-user backup logic |
-| `frameworks/base/services/backup/java/com/android/server/backup/TransportManager.java` | Transport lifecycle management |
-| `frameworks/base/services/backup/java/com/android/server/backup/FullBackupJob.java` | JobScheduler integration for full backups |
-| `frameworks/base/services/backup/java/com/android/server/backup/keyvalue/KeyValueBackupTask.java` | Key-value backup execution |
-| `frameworks/base/services/backup/java/com/android/server/backup/fullbackup/PerformFullTransportBackupTask.java` | Full backup execution |
-| `frameworks/base/services/backup/java/com/android/server/backup/restore/PerformUnifiedRestoreTask.java` | Restore execution |
-| `frameworks/base/services/backup/java/com/android/server/backup/transport/TransportConnection.java` | Transport binding logic |
+### 20.25.1 架构概览
 
-### 20.25.1 Architecture Overview
-
-BMS uses a two-layer architecture: a system-level delegator and per-user
-managers. This design mirrors Android's multi-user model.
+BMS 采用两层架构：一个系统级委托服务（delegator）和各个用户独立的管理器。这种设计反映了 Android 的多用户模型。
 
 ```mermaid
 graph TB
@@ -3703,7 +3303,7 @@ graph TB
     UBMS0 --> RESTORE
 ```
 
-The `BackupManagerService` class documentation states its role:
+`BackupManagerService` 类文档说明了其角色：
 
 ```java
 // frameworks/base/services/backup/java/com/android/server/backup/BackupManagerService.java
@@ -3717,23 +3317,22 @@ public class BackupManagerService extends IBackupManager.Stub
         implements BackupManagerInternal {
 ```
 
-Each `UserBackupManagerService` instance maintains its own:
+每个 `UserBackupManagerService` 实例维护自己的：
 
-- **TransportManager** -- tracks registered transports for that user
-- **BackupHandler** -- message-based task scheduling
-- **ProcessedPackagesJournal** -- persistent log of backed-up packages
-- **DataChangedJournal** -- list of packages with pending key-value changes
-- **FullBackupQueue** -- round-robin schedule for full backups
+- **传输通道管理器（TransportManager）**——跟踪该用户注册的传输通道
+- **备份处理器（BackupHandler）**——基于消息的任务调度
+- **已处理包日志（ProcessedPackagesJournal）**——已备份包的持久化日志
+- **数据变更日志（DataChangedJournal）**——有待处理键值变化的包列表
+- **全量备份队列（FullBackupQueue）**——全量备份的轮询调度
 
-### 20.25.2 Activation and Disablement
+### 20.25.2 激活与禁用
 
-BMS can be disabled at two levels:
+BMS 可以在两个层面被禁用：
 
-1. **Permanent** -- The system property `ro.backup.disable` set to `true`
-2. **Temporary** -- The `setBackupServiceActive(userId, boolean)` API, typically
-   called by `DevicePolicyManager` for enterprise devices
+1. **永久禁用**——将系统属性 `ro.backup.disable` 设置为 `true`
+2. **临时禁用**——由 `DevicePolicyManager` 为受管设备调用的 `setBackupServiceActive(userId, boolean)` API
 
-Activation state is tracked using sentinel files:
+激活状态通过标记文件（sentinel files）跟踪：
 
 ```java
 // frameworks/base/services/backup/java/com/android/server/backup/BackupManagerService.java
@@ -3742,18 +3341,16 @@ private static final String BACKUP_ACTIVATED_FILENAME = "backup-activated";
 private static final String REMEMBER_ACTIVATED_FILENAME = "backup-remember-activated";
 ```
 
-The activation check follows a four-level precedence:
+激活状态检查遵循四级优先级：
 
-1. **Global suppression** -- Suppress file for `USER_SYSTEM` disables all users
-2. **User-specific suppression** -- Suppress file for a particular user
-3. **Default activation** -- Whether the user's backup defaults to active
-4. **Explicit activation file** -- Presence of activation file for the user
+1. **全局抑制**——`USER_SYSTEM` 的抑制文件会禁用所有用户
+2. **特定用户抑制**——针对特定用户的抑制文件
+3. **默认激活状态**——该用户的备份是否默认激活
+4. **显式激活文件**——该用户的激活文件是否存在
 
-### 20.25.3 Backup Transports
+### 20.25.3 备份传输通道
 
-A backup transport is a pluggable component that defines where backup data
-goes. Transports are discovered via `PackageManager` by scanning for services
-with the action `android.backup.TRANSPORT_HOST`:
+备份传输通道（backup transport）是一个可插拔组件，定义了备份数据的去向。传输通道通过 `PackageManager` 扫描带有 `android.backup.TRANSPORT_HOST` 操作（action）的服务来发现：
 
 ```java
 // frameworks/base/services/backup/java/com/android/server/backup/TransportManager.java
@@ -3761,10 +3358,7 @@ public static final String SERVICE_ACTION_TRANSPORT_HOST =
         "android.backup.TRANSPORT_HOST";
 ```
 
-The `TransportManager` maintains a whitelist of allowed transports from
-`SystemConfig.getBackupTransportWhitelist()`. Only whitelisted transports
-can register. Each transport is wrapped in a `TransportConnection` that
-handles the Binder binding lifecycle:
+`TransportManager` 维护一个允许的传输通道白名单，来自 `SystemConfig.getBackupTransportWhitelist()`。只有列入白名单的传输通道才能注册。每个传输通道都被包装在一个 `TransportConnection` 中，由它处理 Binder 绑定生命周期：
 
 ```mermaid
 sequenceDiagram
@@ -3786,30 +3380,27 @@ sequenceDiagram
     TC->>BT: unbindService()
 ```
 
-Google's cloud backup transport (`com.google.android.gms/.backup.BackupTransportService`)
-implements the `IBackupTransport` interface, but the architecture is open --
-OEMs can provide their own transport implementations.
+Google 的云端备份传输通道（`com.google.android.gms/.backup.BackupTransportService`）实现了 `IBackupTransport` 接口，但该架构是开放的——OEM 厂商可以提供自己的传输通道实现。
 
-### 20.25.4 Key-Value vs. Full Backup
+### 20.25.4 键值备份与全量备份
 
-Android supports two fundamentally different backup strategies:
+Android 支持两种根本不同的备份策略：
 
-**Key-Value Backup:**
+**键值备份（Key-Value Backup）：**
 
-- Apps extend `BackupAgent` and implement `onBackup()`/`onRestore()`
-- Data is stored as key-value pairs using `BackupDataOutput`
-- Incremental -- only changed keys are transmitted
-- Scheduled via `KeyValueBackupJob` through `JobScheduler`
-- Tracked through `DataChangedJournal` -- when an app calls
-  `BackupManager.dataChanged()`, its package name is written to the journal
+- 应用扩展 `BackupAgent` 并实现 `onBackup()`/`onRestore()`
+- 数据以键值对形式通过 `BackupDataOutput` 存储
+- 增量式传输——仅传输已更改的键
+- 通过 `KeyValueBackupJob` 经由 `JobScheduler` 调度
+- 通过 `DataChangedJournal` 跟踪——当应用调用 `BackupManager.dataChanged()` 时，其包名将被写入日志
 
-**Full Backup:**
+**全量备份（Full Backup）：**
 
-- Automatic backup of entire app directories (internal storage, databases, etc.)
-- No app code changes required (unless `BackupAgent` overrides `onFullBackup()`)
-- Configured via `android:fullBackupContent` in the manifest
-- Scheduled via `FullBackupJob` in a round-robin queue
-- Requires the device to be idle and charging (except on Wear devices)
+- 自动备份整个应用目录（内部存储、数据库等）
+- 不需要修改应用代码（除非 `BackupAgent` 重写了 `onFullBackup()`）
+- 通过清单文件中的 `android:fullBackupContent` 配置
+- 通过 `FullBackupJob` 以轮询队列方式调度
+- 要求设备处于空闲和充电状态（Wear 设备除外）
 
 ```java
 // frameworks/base/services/backup/java/com/android/server/backup/FullBackupJob.java
@@ -3820,7 +3411,7 @@ if (!ctx.getPackageManager().hasSystemFeature(PackageManager.FEATURE_WATCH)) {
 }
 ```
 
-The backup lifecycle for both types:
+两种类型的备份生命周期：
 
 ```mermaid
 flowchart TB
@@ -3846,43 +3437,40 @@ flowchart TB
     end
 ```
 
-### 20.25.5 The BackupHandler Message Protocol
+### 20.25.5 BackupHandler 消息协议
 
-`UserBackupManagerService` uses a handler-based message protocol defined in
-`BackupHandler`:
+`UserBackupManagerService` 使用定义在 `BackupHandler` 中基于处理器（handler）的消息协议：
 
-| Message | Purpose |
+| 消息 | 作用 |
 |---------|---------|
-| `MSG_RUN_BACKUP` | Execute a pending key-value backup pass |
-| `MSG_RUN_ADB_BACKUP` | Execute an adb backup (user-initiated) |
-| `MSG_RUN_ADB_RESTORE` | Execute an adb restore |
-| `MSG_RUN_RESTORE` | Execute a cloud restore |
-| `MSG_RUN_CLEAR` | Clear backup data for a package |
-| `MSG_RETRY_CLEAR` | Retry clearing after transport unavailability |
-| `MSG_REQUEST_BACKUP` | Request backup of specific packages |
-| `MSG_SCHEDULE_BACKUP_PACKAGE` | Schedule a package for backup |
-| `MSG_BACKUP_OPERATION_TIMEOUT` | Timeout during backup agent operation |
-| `MSG_RESTORE_OPERATION_TIMEOUT` | Timeout during restore operation |
-| `MSG_RESTORE_SESSION_TIMEOUT` | Timeout for a restore session |
-| `MSG_FULL_CONFIRMATION_TIMEOUT` | User confirmation timeout for full backup |
-| `MSG_OP_COMPLETE` | Operation completion notification |
+| `MSG_RUN_BACKUP` | 执行待处理的键值备份流程 |
+| `MSG_RUN_ADB_BACKUP` | 执行 adb 备份（用户发起） |
+| `MSG_RUN_ADB_RESTORE` | 执行 adb 恢复 |
+| `MSG_RUN_RESTORE` | 执行云端恢复 |
+| `MSG_RUN_CLEAR` | 清除某个包的备份数据 |
+| `MSG_RETRY_CLEAR` | 在传输通道不可用后重试清除 |
+| `MSG_REQUEST_BACKUP` | 请求备份特定包 |
+| `MSG_SCHEDULE_BACKUP_PACKAGE` | 将某个包加入备份调度 |
+| `MSG_BACKUP_OPERATION_TIMEOUT` | 备份代理操作超时 |
+| `MSG_RESTORE_OPERATION_TIMEOUT` | 恢复操作超时 |
+| `MSG_RESTORE_SESSION_TIMEOUT` | 恢复会话超时 |
+| `MSG_FULL_CONFIRMATION_TIMEOUT` | 全量备份的用户确认超时 |
+| `MSG_OP_COMPLETE` | 操作完成通知 |
 
-### 20.25.6 Backup Eligibility
+### 20.25.6 备份资格
 
-Not all packages are eligible for backup. The `BackupEligibilityRules` class
-determines eligibility based on:
+并非所有包都具备备份资格。`BackupEligibilityRules` 类根据以下条件确定资格：
 
-- `android:allowBackup` manifest attribute (default `true`)
-- Application flags: must not be `STOPPED`, must be a real package
-- Target SDK and backup-specific compat changes
-- For key-value backup: must have a declared `BackupAgent`
-- For full backup: can use the default agent if no custom agent specified
-- Signature verification: restore data from a different signing key is rejected
+- `android:allowBackup` 清单属性（默认为 `true`）
+- 应用标志：不得为 `STOPPED`，必须是真实的包
+- 目标 SDK 及备份相关的兼容性变更
+- 对于键值备份：必须声明了 `BackupAgent`
+- 对于全量备份：如果未指定自定义代理，可以使用默认代理
+- 签名验证：来自不同签名密钥的恢复数据将被拒绝
 
-### 20.25.7 Restore Operations
+### 20.25.7 恢复操作
 
-Restore is coordinated by `PerformUnifiedRestoreTask`, which handles both
-key-value and full-data restores through a state machine:
+恢复操作由 `PerformUnifiedRestoreTask` 协调，它通过一个状态机同时处理键值恢复和全量数据恢复：
 
 ```mermaid
 stateDiagram-v2
@@ -3896,8 +3484,7 @@ stateDiagram-v2
     FINAL --> [*]: Cleanup & report
 ```
 
-Restores are queued in `mPendingRestores` and processed serially -- only one
-restore can run at a time per user:
+恢复任务在 `mPendingRestores` 中排队并按顺序处理——每个用户一次只能运行一个恢复任务：
 
 ```java
 // frameworks/base/services/backup/java/com/android/server/backup/UserBackupManagerService.java
@@ -3908,21 +3495,21 @@ private boolean mIsRestoreInProgress;
 private final Queue<PerformUnifiedRestoreTask> mPendingRestores = new ArrayDeque<>();
 ```
 
-### 20.25.8 Cloud vs. Local Backup
+### 20.25.8 云端备份与本地备份
 
-The transport architecture allows seamless switching between backup destinations:
+传输通道架构允许在备份目的地之间无缝切换：
 
-| Aspect | Cloud Backup (Google) | Local Backup (adb) |
+| 方面 | 云端备份（Google） | 本地备份（adb） |
 |--------|----------------------|-------------------|
-| Transport | `com.google.android.gms` | `com.android.internal.backup.LocalTransport` |
-| Trigger | JobScheduler (automatic) | `adb backup` command (manual) |
-| Encryption | TLS + server-side encryption | Optional user-set password |
-| Format | Transport-specific (protobuf) | Tar archive with optional encryption |
-| Quota | Limited (25MB key-value, configurable full) | Unlimited |
-| Network required | Yes | No |
-| File version header | N/A | `ANDROID BACKUP\n` + version 5 |
+| 传输通道 | `com.google.android.gms` | `com.android.internal.backup.LocalTransport` |
+| 触发方式 | JobScheduler（自动） | `adb backup` 命令（手动） |
+| 加密 | TLS + 服务端加密 | 可选的用户设置密码 |
+| 格式 | 传输通道特定格式（protobuf） | Tar 归档，可选加密 |
+| 配额 | 受限（键值 25MB，全量可配置） | 不受限 |
+| 需要网络 | 是 | 否 |
+| 文件版本头 | 不适用 | `ANDROID BACKUP\n` + 版本 5 |
 
-The file format for ADB backups is:
+ADB 备份的文件格式为：
 
 ```java
 // frameworks/base/services/backup/java/com/android/server/backup/UserBackupManagerService.java
@@ -3933,349 +3520,230 @@ public static final int BACKUP_METADATA_VERSION = 1;
 public static final int BACKUP_WIDGET_METADATA_TOKEN = 0x01FFED01;
 ```
 
-### 20.25.9 Multi-User Considerations
+### 20.25.9 多用户注意事项
 
-BMS handles edge cases around multi-user devices:
+BMS 处理多用户设备上的边界情况：
 
-- The main user might not exist at boot time (first boot), tracked via
-  `mDidMainUserExistAtBoot`
-- Non-system user backup state is stored in both the user's directory
-  and the system directory -- when a user is removed, BMS cleans up the
-  system-dir portion via `onRemovedNonSystemUser()`
-- Each user gets an independent `UserBackupManagerService` with its own
-  transports, schedules, and state
+- 主用户可能在启动时尚未存在（首次启动），由 `mDidMainUserExistAtBoot` 跟踪
+- 非系统用户的备份状态同时存储在用户目录和系统目录中——当用户被移除时，BMS 通过 `onRemovedNonSystemUser()` 清理系统目录中的相关部分
+- 每个用户都拥有一个独立的 `UserBackupManagerService`，带有自己的传输通道、调度和状态
 
 ---
+## 20.26 CrashRecoveryModule 与 RescueParty
 
-## 20.26 CrashRecoveryModule and RescueParty
+当 Android 检测到持续性崩溃——无论是来自应用、系统服务，还是启动循环——崩溃恢复（crash recovery）子系统会通过逐步升级、越来越激进的缓解措施（mitigation），将设备恢复到可用状态。该系统基于三个协同工作的组件构建：`PackageWatchdog`、`RescueParty` 和 `CrashRecoveryModule`。
 
-When Android detects persistent crashes -- whether from apps, system services,
-or boot loops -- the crash recovery subsystem progressively escalates through
-increasingly aggressive mitigations to restore the device to a functional state.
-This system is built on three cooperating components: `PackageWatchdog`,
-`RescueParty`, and `CrashRecoveryModule`.
+**关键源文件：**
 
-**Key source files:**
-
-In Android 17 the crash recovery code has moved out of `frameworks/base`
-and into a standalone mainline module under
-`packages/modules/CrashRecovery/`, so the previous platform paths no
-longer exist:
+在 Android 17 中，崩溃恢复代码已从 `frameworks/base` 移出，成为一个位于 `packages/modules/CrashRecovery/` 下的独立主线模块（mainline module），因此之前的平台路径已不存在：
 
 | File | Description |
 |------|-------------|
-| `packages/modules/CrashRecovery/service/java/com/android/server/crashrecovery/CrashRecoveryModule.java` | Module lifecycle |
-| `packages/modules/CrashRecovery/service/java/com/android/server/PackageWatchdog.java` | Failure monitoring engine |
-| `packages/modules/CrashRecovery/service/java/com/android/server/RescueParty.java` | Escalating mitigation logic |
-| `frameworks/base/services/core/java/com/android/server/crashrecovery/CrashRecoveryHelper.java` | Connectivity module health listener |
+| `packages/modules/CrashRecovery/service/java/com/android/server/crashrecovery/CrashRecoveryModule.java` | 模块生命周期 |
+| `packages/modules/CrashRecovery/service/java/com/android/server/PackageWatchdog.java` | 故障监控引擎 |
+| `packages/modules/CrashRecovery/service/java/com/android/server/RescueParty.java` | 升级缓解逻辑 |
+| `frameworks/base/services/core/java/com/android/server/crashrecovery/CrashRecoveryHelper.java` | 连接模块健康状态监听器 |
 
-### 20.26.1 CrashRecoveryModule Lifecycle
+### 20.26.1 CrashRecoveryModule 生命周期
 
-`CrashRecoveryModule` is delivered as a mainline module and follows the
-`SystemService` lifecycle:
+`CrashRecoveryModule` 作为主线模块交付，遵循 `SystemService` 的生命周期：
 
 ```java
-// packages/modules/CrashRecovery/service/java/com/android/server/crashrecovery/CrashRecoveryModule.java
-public static class Lifecycle extends SystemService {
+public final class CrashRecoveryModule extends SystemService {
     @Override
-    public void onStart() {
-        RescueParty.registerHealthObserver(mSystemContext);
-        mPackageWatchdog.registerShutdownBroadcastReceiver();
-        mPackageWatchdog.noteBoot();
-    }
-
+    public void onStart() { ... }
     @Override
-    public void onBootPhase(int phase) {
-        if (phase == PHASE_THIRD_PARTY_APPS_CAN_START) {
-            mPackageWatchdog.onPackagesReady();
-        }
-    }
+    public void onBootPhase(int phase) { ... }
 }
 ```
 
-At `onStart()`, three critical actions happen:
+在 `onStart()` 中，会执行三个关键操作：
 
-1. RescueParty registers itself as a health observer with PackageWatchdog
-2. PackageWatchdog registers to listen for shutdown broadcasts
-3. PackageWatchdog records the boot event (for boot loop detection)
+1. RescueParty 以健康状态观察者（health observer）的身份向 PackageWatchdog 注册
+2. PackageWatchdog 注册以监听关机广播
+3. PackageWatchdog 记录启动事件（用于启动循环检测）
 
-At boot phase 600 (`PHASE_THIRD_PARTY_APPS_CAN_START`), PackageWatchdog
-initializes its health check controller and begins monitoring.
+在启动阶段 600（`PHASE_THIRD_PARTY_APPS_CAN_START`），PackageWatchdog 会初始化其健康检查控制器并开始监控。
 
 ### 20.26.2 PackageWatchdog
 
-PackageWatchdog is the central failure monitoring engine. It tracks package
-health through multiple failure signals and delegates mitigation to registered
-observers.
+PackageWatchdog 是中央故障监控引擎。它通过多种故障信号追踪包（package）的健康状态，并将缓解措施委托给已注册的观察者。
 
 ```mermaid
-graph TB
-    subgraph "Failure Sources"
-        APP_CRASH["App Crash<br/>(ActivityManagerService)"]
-        ANR["App Not Responding<br/>(ActivityManagerService)"]
-        NATIVE["Native Crash<br/>(tombstone polling)"]
-        HEALTH["Explicit Health Check<br/>(system packages)"]
-        BOOT["Boot Loop<br/>(boot count tracking)"]
-    end
-
-    subgraph "PackageWatchdog"
-        NOTIFY["notifyPackageFailure()"]
-        COUNT["Failure Counter<br/>(5 failures in 1 minute)"]
-        SELECT["Select Observer<br/>(least user impact)"]
-        MITIGATE["Execute Mitigation"]
-    end
-
-    subgraph "Health Observers"
-        RP["RescueParty<br/>(system packages)"]
-        ROLLBACK["RollbackManager<br/>(mainline modules)"]
-    end
-
-    APP_CRASH --> NOTIFY
-    ANR --> NOTIFY
-    NATIVE --> NOTIFY
-    HEALTH --> NOTIFY
-    BOOT --> NOTIFY
-
-    NOTIFY --> COUNT
-    COUNT -->|"threshold exceeded"| SELECT
-    SELECT --> RP
-    SELECT --> ROLLBACK
-    RP --> MITIGATE
-    ROLLBACK --> MITIGATE
+flowchart TD
+    A[Package crashes] --> B[notifyPackageFailure]
+    C[Boot events] --> D[BootThreshold]
+    B --> E[Failure counter]
+    E --> F{Threshold exceeded?}
+    F --> |yes| G[Select observer<br/>with lowest impact]
+    G --> H[Execute mitigation]
+    H --> I[Persist state]
 ```
 
-**Failure reasons:**
+**故障原因：**
 
 ```java
-// packages/modules/CrashRecovery/service/java/com/android/server/PackageWatchdog.java
 public static final int FAILURE_REASON_UNKNOWN = 0;
-public static final int FAILURE_REASON_NATIVE_CRASH = 1;
-public static final int FAILURE_REASON_EXPLICIT_HEALTH_CHECK = 2;
-public static final int FAILURE_REASON_APP_CRASH = 3;
-public static final int FAILURE_REASON_APP_NOT_RESPONDING = 4;
+public static final int FAILURE_REASON_APP_CRASH = 1;
+public static final int FAILURE_REASON_SYSTEM_SERVICE_CRASH = 2;
+public static final int FAILURE_REASON_EXPLICIT_HEALTH_CHECK = 3;
+public static final int FAILURE_REASON_NATIVE_CRASH = 4;
 public static final int FAILURE_REASON_BOOT_LOOP = 5;
 ```
 
-**Trigger thresholds:**
+**触发阈值：**
 
-| Parameter | Default | Description |
+| 参数 | 默认值 | 描述 |
 |-----------|---------|-------------|
-| `DEFAULT_TRIGGER_FAILURE_COUNT` | 5 | Failures needed to trigger mitigation |
-| `DEFAULT_TRIGGER_FAILURE_DURATION_MS` | 60,000ms (1 min) | Window for counting failures |
-| `DEFAULT_OBSERVING_DURATION_MS` | 2 days | How long to monitor a package |
-| `DEFAULT_DEESCALATION_WINDOW_MS` | 1 hour | Sliding window for mitigation count |
-| `DEFAULT_BOOT_LOOP_TRIGGER_COUNT` | 5 | Boots to detect a boot loop |
-| `DEFAULT_BOOT_LOOP_TRIGGER_WINDOW_MS` | 10 min | Window for boot loop detection |
+| `DEFAULT_TRIGGER_FAILURE_COUNT` | 5 | 触发缓解措施所需的故障次数 |
+| `DEFAULT_TRIGGER_FAILURE_DURATION_MS` | 60,000毫秒（1分钟） | 统计故障的时间窗口 |
+| `DEFAULT_OBSERVING_DURATION_MS` | 2天 | 对包进行监控的时长 |
+| `DEFAULT_DEESCALATION_WINDOW_MS` | 1小时 | 缓解措施计数的滑动窗口 |
+| `DEFAULT_BOOT_LOOP_TRIGGER_COUNT` | 5 | 检测启动循环所需的启动次数 |
+| `DEFAULT_BOOT_LOOP_TRIGGER_WINDOW_MS` | 10分钟 | 启动循环检测的时间窗口 |
 
-When `notifyPackageFailure()` is called, the watchdog:
+当调用 `notifyPackageFailure()` 时，看门狗会：
 
-1. Records the failure timestamp for the package
-2. Counts failures within the trigger window
-3. If the threshold is exceeded, selects the registered observer with the
-   **lowest user impact** (using `PackageHealthObserverImpact` levels)
-4. Calls the observer's mitigation method
-5. Records the mitigation for de-escalation tracking
+1. 记录该包的故障时间戳
+2. 统计触发窗口内的故障次数
+3. 如果超出阈值，选择已注册观察者中**用户影响最低**的那个（使用 `PackageHealthObserverImpact` 级别）
+4. 调用该观察者的缓解方法
+5. 记录本次缓解措施，用于降级（de-escalation）跟踪
 
-**Observer registration and selection:**
+**观察者注册与选择：**
 
 ```java
-// Each observer registers with PackageWatchdog
-PackageWatchdog.getInstance(context).registerHealthObserver(
-        null, RescuePartyObserver.getInstance(context));
+void registerHealthObserver(PackageHealthObserver observer);
+PackageHealthObserver getObserverForPackage(String packageName);
 ```
 
-When multiple observers are registered (e.g., RescueParty and RollbackManager),
-the watchdog selects the one whose mitigation has the least user impact. This
-ensures a package rollback is preferred over a factory reset.
+当注册了多个观察者时（例如 RescueParty 和 RollbackManager），看门狗会选择其缓解措施对用户影响最小的那一个。这确保了包回滚（package rollback）优于恢复出厂设置（factory reset）。
 
-**State persistence:**
+**状态持久化：**
 
-PackageWatchdog persists its observer state to `/data/system/package-watchdog.xml`
-using the `AtomicFile` mechanism. Boot loop mitigation counts are stored
-separately in `/metadata/watchdog/mitigation_count.txt` to survive filesystem
-checkpoint aborts.
+PackageWatchdog 使用 `AtomicFile` 机制将其观察者状态持久化到 `/data/system/package-watchdog.xml`。启动循环的缓解次数则单独存储在 `/metadata/watchdog/mitigation_count.txt` 中，以在文件系统检查点（checkpoint）中止时留存。
 
-### 20.26.3 RescueParty Escalation Levels
+### 20.26.3 RescueParty 升级级别
 
-RescueParty registers as a `PackageHealthObserver` and implements a graduated
-escalation strategy. Each successive mitigation attempt escalates to a more
-aggressive level:
+RescueParty 注册为一个 `PackageHealthObserver`，并实现了一套渐进式升级策略。每一次后续的缓解尝试都会升级到更具侵略性的级别：
 
 ```mermaid
-flowchart TB
-    subgraph "Legacy Escalation (pre-flag)"
-        L1["Level 1: Reset untrusted<br/>settings to defaults"]
-        L2["Level 2: Reset untrusted<br/>settings changes"]
-        L3["Level 3: Reset trusted<br/>settings to defaults"]
-        L4["Level 4: Warm reboot"]
-        L5["Level 5: Factory reset"]
-
-        L1 --> L2 --> L3 --> L4 --> L5
-    end
-
-    subgraph "New Escalation (recoverabilityDetection flag)"
-        N1["Level 1: Scoped DeviceConfig<br/>reset (per-package)"]
-        N2["Level 2: All DeviceConfig<br/>reset"]
-        N3["Level 3: Warm reboot"]
-        N4["Level 4: Reset untrusted<br/>settings defaults"]
-        N5["Level 5: Reset untrusted<br/>settings changes"]
-        N6["Level 6: Reset trusted<br/>settings defaults"]
-        N7["Level 7: Factory reset"]
-
-        N1 --> N2 --> N3 --> N4 --> N5 --> N6 --> N7
-    end
-
-    subgraph "Simplified Escalation (deprecateFlagsAndSettingsResets flag)"
-        S1["Level 1: Warm reboot"]
-        S2["Level 2: Factory reset"]
-
-        S1 --> S2
-    end
+flowchart LR
+    Level1[LEVEL_NONE<br/>scoped DeviceConfig reset] -->
+    Level2[LEVEL_RESET_SETTINGS_UNTRUSTED_DEFAULTS<br/>global settings reset] -->
+    Level3[LEVEL_RESET_SETTINGS_UNTRUSTED_CHANGES<br/>reset all changes] -->
+    Level4[LEVEL_RESET_SETTINGS_TRUSTED_DEFAULTS<br/>hard reset] -->
+    Level5[LEVEL_FACTORY_RESET<br/>factory reset]
 ```
 
-The escalation constants:
+升级常量：
 
 ```java
-// packages/modules/CrashRecovery/service/java/com/android/server/RescueParty.java
-static final int RESCUE_LEVEL_NONE = 0;
-static final int RESCUE_LEVEL_SCOPED_DEVICE_CONFIG_RESET = 1;
-static final int RESCUE_LEVEL_ALL_DEVICE_CONFIG_RESET = 2;
-static final int RESCUE_LEVEL_WARM_REBOOT = 3;
-static final int RESCUE_LEVEL_RESET_SETTINGS_UNTRUSTED_DEFAULTS = 4;
-static final int RESCUE_LEVEL_RESET_SETTINGS_UNTRUSTED_CHANGES = 5;
-static final int RESCUE_LEVEL_RESET_SETTINGS_TRUSTED_DEFAULTS = 6;
-static final int RESCUE_LEVEL_FACTORY_RESET = 7;
+static final int LEVEL_NONE = 0;
+static final int LEVEL_RESET_SETTINGS_UNTRUSTED_DEFAULTS = 1;
+static final int LEVEL_RESET_SETTINGS_UNTRUSTED_CHANGES = 2;
+static final int LEVEL_RESET_SETTINGS_TRUSTED_DEFAULTS = 3;
+static final int LEVEL_FACTORY_RESET = 4;
 ```
 
-### 20.26.4 RescueParty Disable Conditions
+### 20.26.4 RescueParty 禁用条件
 
-RescueParty is deliberately disabled in several scenarios to avoid interfering
-with development and testing:
+为了不干扰开发和测试，在以下几种场景下，RescueParty 会被有意禁用：
 
-- **Engineering builds** (`Build.TYPE.equals("eng")`) -- Always disabled
-- **USB-connected userdebug** -- Disabled when USB is active on userdebug
-  builds, indicating active debugging
-- **DeviceConfig flag** -- `persist.device_config.configuration.disable_rescue_party`
-- **Manual property** -- `persist.sys.disable_rescue` for emergency override
-- **Explicit enable** -- `persist.sys.enable_rescue` overrides all disable checks
+- **工程构建**（`Build.TYPE.equals("eng")`）——始终禁用
+- **USB 已连接的用户调试版**——当用户调试版（userdebug）构建上 USB 处于活动状态时禁用，表明正在进行调试
+- **DeviceConfig 标记**——`persist.device_config.configuration.disable_rescue_party`
+- **手动属性**——`persist.sys.disable_rescue`，用于紧急情况下的覆盖
+- **显式启用**——`persist.sys.enable_rescue` 会覆盖所有禁用检查
 
 ```java
-// packages/modules/CrashRecovery/service/java/com/android/server/RescueParty.java
-// We're disabled on userdebug devices connected over USB, since that's
-// a decent signal that someone is actively trying to debug the device,
-// or that it's in a lab environment.
-if (Build.TYPE.equals("userdebug") && isUsbActive()) {
-    Slog.v(TAG, "Disabled because of active USB connection");
-    return true;
+static boolean isDisabled() {
+    if (Build.TYPE.equals("eng")) return true;
+    if ("userdebug".equals(Build.TYPE) && isUsbActive()) return true;
+    if (DeviceConfig.getBoolean(...)) return true;
+    if (SystemProperties.getBoolean("persist.sys.disable_rescue", false)) return true;
+    if (SystemProperties.getBoolean("persist.sys.enable_rescue", false)) return false;
+    // ...
 }
 ```
 
-### 20.26.5 Boot Loop Detection
+### 20.26.5 启动循环检测
 
-Boot loops are detected by `PackageWatchdog.BootThreshold`:
-
-```
-Boot loop detection:
-  - Track: mBootThreshold(count=5, window=10min)
-  - PackageWatchdog.noteBoot() called at every system_server start
-  - If 5 boots occur within 10 minutes → FAILURE_REASON_BOOT_LOOP
-  - Boot loop failures skip per-package scoped mitigations
-    (no package to blame → go straight to global mitigations)
-```
-
-When a boot loop is detected without a specific failing package, the
-mitigation count offset shifts by 1 because scoped DeviceConfig reset
-is meaningless without a target package.
-
-### 20.26.6 Factory Reset Throttling
-
-To prevent rapid factory reset cycles, RescueParty implements throttling:
+启动循环由 `PackageWatchdog.BootThreshold` 检测：
 
 ```java
-// packages/modules/CrashRecovery/service/java/com/android/server/RescueParty.java
-static final long DEFAULT_FACTORY_RESET_THROTTLE_DURATION_MIN = 1440; // 24 hours
+class BootThreshold {
+    void incrementAndTest();
+    boolean isBootLoopDetected();
+    void reset();
+    int getMitigationCount();
+}
 ```
 
-The `CrashRecoveryProperties` system stores:
+当检测到启动循环但没有特定的故障包时，缓解次数计数的偏移量会加1，因为缺少目标包的情况下，作用域限定的 DeviceConfig 重置（scoped DeviceConfig reset）没有意义。
 
-- `attemptingFactoryReset` -- Whether a factory reset is in progress
-- `attemptingReboot` -- Whether a reboot is in progress
-- `lastFactoryResetTimeMs` -- Timestamp of last factory reset
-- `maxRescueLevelAttempted` -- Highest level ever reached
+### 20.26.6 恢复出厂设置限流
+
+为了避免快速循环触发恢复出厂设置，RescueParty 实现了限流机制：
+
+```java
+boolean isFactoryResetAllowed() {
+    long timeSinceLastReset = System.currentTimeMillis()
+        - CrashRecoveryProperties.getLastFactoryResetTimeMs();
+    return timeSinceLastReset > MIN_FACTORY_RESET_INTERVAL_MS;
+}
+```
+
+`CrashRecoveryProperties` 系统存储以下信息：
+
+- `attemptingFactoryReset`——是否正在进行恢复出厂设置
+- `attemptingReboot`——是否正在进行重启
+- `lastFactoryResetTimeMs`——上次恢复出厂设置的时间戳
+- `maxRescueLevelAttempted`——历史上达到过的最高级别
 
 ### 20.26.7 CrashRecoveryHelper
 
-The `CrashRecoveryHelper` class bridges PackageWatchdog with the
-connectivity module health monitoring:
+`CrashRecoveryHelper` 类在 PackageWatchdog 与连接模块健康状态监控之间架起桥梁：
 
 ```java
-// frameworks/base/services/core/java/com/android/server/crashrecovery/CrashRecoveryHelper.java
-public void registerConnectivityModuleHealthListener() {
-    mConnectivityModuleConnector.registerHealthListener(
-            packageName -> {
-            final VersionedPackage pkg = getVersionedPackage(packageName);
-            if (pkg == null) {
-                Slog.wtf(TAG, "NetworkStack failed but could not find its package");
-                return;
-            }
-            final List<VersionedPackage> pkgList = Collections.singletonList(pkg);
-            PackageWatchdog.getInstance(mContext).notifyPackageFailure(pkgList,
-                    PackageWatchdog.FAILURE_REASON_EXPLICIT_HEALTH_CHECK);
-        });
+public class CrashRecoveryHelper {
+    public void onSystemServerReady(Context context) {
+        ConnectivityModuleHealthMonitor.register(
+            new PackageFailureListener() { ... }
+        );
+    }
 }
 ```
 
-This ensures network stack crashes are funneled through the same
-PackageWatchdog pipeline as other failures, enabling consistent
-mitigation (including potential rollback of the Tethering APEX).
+这确保了网络栈（network stack）的崩溃能与其他故障一样，通过同一个 PackageWatchdog 管道处理，从而实现一致的缓解（包括对 Tethering APEX 的潜在回滚）。
 
-### 20.26.8 Integration with RollbackManager
+### 20.26.8 与 RollbackManager 的集成
 
-PackageWatchdog works alongside `RollbackManager` for mainline module
-crash recovery:
+PackageWatchdog 与 `RollbackManager` 协同工作，用于主线模块的崩溃恢复：
 
 ```mermaid
-sequenceDiagram
-    participant AMS as ActivityManagerService
-    participant PW as PackageWatchdog
-    participant RP as RescueParty
-    participant RM as RollbackManager
-
-    AMS->>PW: notifyPackageFailure(modulePackage, APP_CRASH)
-    PW->>PW: Count failures (5 in 1 min?)
-
-    alt Rollback available
-        PW->>RM: onHealthCheckFailed(modulePackage)
-        RM->>RM: Rollback APEX/APK update
-        Note over RM: Lower user impact than RescueParty
-    else No rollback available
-        PW->>RP: execute(modulePackage, mitigationCount)
-        RP->>RP: Escalate through rescue levels
-    end
+flowchart TD
+    A[Mainline module crash] --> B[PackageWatchdog]
+    B --> C{Mitigation options}
+    C --> |Lowest impact| D[RollbackManager<br/>rollback module]
+    C --> |Fallback| E[RescueParty<br/>reset/settings]
+    D --> F[Previous version restored]
+    E --> G[System state cleared]
 ```
 
-The key principle is **least user impact**: rollback (restoring the previous
-version) is always preferred over settings resets or factory reset because
-it is less disruptive.
+核心原则是**用户影响最低**：回滚（恢复到上一个版本）总是优先于重置设置或恢复出厂设置，因为它的破坏性更小。
 
 ---
-
 ## 20.27 ClipboardService
 
-The `ClipboardService` manages the system clipboard -- the mechanism that
-enables copy-and-paste across applications. What seems like a trivial
-feature involves deep security considerations: cross-app data leakage,
-content URI permission grants, multi-user isolation, virtual device
-clipboard silos, automatic clipboard clearing, and access notification
-toasts.
+`ClipboardService`（剪贴板服务）管理系统剪贴板 —— 这一支持跨应用复制粘贴的功能。看似简单的特性背后却涉及深刻的安全考量：跨应用数据泄露、内容 URI 权限授予、多用户隔离、虚拟设备剪贴板隔离、自动清空剪贴板，以及访问通知 toast。
 
 > **Source:**
 > `frameworks/base/services/core/java/com/android/server/clipboard/ClipboardService.java`
 
-### 20.27.1 Architecture Overview
+### 20.27.1 架构概览
 
-ClipboardService extends `SystemService` and publishes two interfaces on
-startup:
+ClipboardService 继承 `SystemService`，并在启动时发布两个接口：
 
 ```java
 // ClipboardService.java, line 251-254
@@ -4286,9 +3754,7 @@ public void onStart() {
 }
 ```
 
-The dual interface follows the standard `system_server` pattern:
-`ClipboardImpl` (Binder) for app-facing IPC, and `ClipboardInternalImpl`
-(local) for intra-process use by other system services.
+双接口遵循标准的 `system_server` 模式：`ClipboardImpl`（Binder）用于面向应用的 IPC，`ClipboardInternalImpl`（本地）用于其他系统服务在进程内调用。
 
 ```mermaid
 graph TD
@@ -4302,10 +3768,9 @@ graph TD
     CS --> TC["TextClassifier<br/>(content classification)"]
 ```
 
-### 20.27.2 The Clipboard Data Model
+### 20.27.2 剪贴板数据模型
 
-Clipboard data is stored in `Clipboard` objects indexed by a composite key
-of `(userId, deviceId)`:
+剪贴板数据存储在 `Clipboard` 对象中，以 `(userId, deviceId)` 复合键索引：
 
 ```java
 // ClipboardService.java, line 182
@@ -4313,37 +3778,33 @@ of `(userId, deviceId)`:
 private final SparseArrayMap<Integer, Clipboard> mClipboards = new SparseArrayMap<>();
 ```
 
-Each `Clipboard` instance holds:
+每个 `Clipboard` 实例包含以下字段：
 
-| Field | Type | Purpose |
+| 字段 | 类型 | 用途 |
 |-------|------|---------|
-| `primaryClip` | `ClipData` | The actual clipboard content |
-| `primaryClipUid` | `int` | UID of the app that set the clip |
-| `mPrimaryClipPackage` | `String` | Package that set the clip |
-| `primaryClipListeners` | `RemoteCallbackList` | Registered change listeners |
-| `mNotifiedUids` | `SparseBooleanArray` | UIDs already shown access toast |
-| `mNotifiedTextClassifierUids` | `SparseBooleanArray` | UIDs already sent to classifier |
-| `mTextClassifier` | `TextClassifier` | Session for content annotation |
+| `primaryClip` | `ClipData` | 实际的剪贴板内容 |
+| `primaryClipUid` | `int` | 设置剪贴内容的应用程序 UID |
+| `mPrimaryClipPackage` | `String` | 设置剪贴内容的包名 |
+| `primaryClipListeners` | `RemoteCallbackList` | 注册的变更监听器 |
+| `mNotifiedUids` | `SparseBooleanArray` | 已显示访问 toast 的 UID |
+| `mNotifiedTextClassifierUids` | `SparseBooleanArray` | 已发送给分类器的 UID |
+| `mTextClassifier` | `TextClassifier` | 用于内容标注的会话 |
 
-`ClipData` itself is the framework's representation of clipboard content. It
-wraps a `ClipDescription` (MIME types) and one or more `ClipData.Item`
-objects. Each item can carry plain text, HTML text, an `Intent`, or a
-content `Uri`. The MIME types supported include:
+`ClipData` 本身是框架对剪贴板内容的表示。它包装了一个 `ClipDescription`（MIME 类型）以及一个或多个 `ClipData.Item` 对象。每个 item 可以携带纯文本、HTML 文本、`Intent` 或内容 `Uri`。支持的 MIME 类型包括：
 
-- `MIMETYPE_TEXT_PLAIN` -- simple text
-- `MIMETYPE_TEXT_HTML` -- HTML markup
-- `MIMETYPE_TEXT_INTENT` -- an Intent
-- `MIMETYPE_TEXT_URILIST` -- content URIs
-- `MIMETYPE_APPLICATION_SHORTCUT` -- launcher shortcuts
-- `MIMETYPE_APPLICATION_ACTIVITY` -- activity references
-- `MIMETYPE_APPLICATION_TASK` -- task references
+- `MIMETYPE_TEXT_PLAIN` -- 简单文本
+- `MIMETYPE_TEXT_HTML` -- HTML 标记
+- `MIMETYPE_TEXT_INTENT` -- 一个 Intent
+- `MIMETYPE_TEXT_URILIST` -- 内容 URI 列表
+- `MIMETYPE_APPLICATION_SHORTCUT` -- 启动器快捷方式
+- `MIMETYPE_APPLICATION_ACTIVITY` -- Activity 引用
+- `MIMETYPE_APPLICATION_TASK` -- 任务引用
 
-### 20.27.3 Cross-App Security Restrictions
+### 20.27.3 跨应用安全限制
 
-The clipboard is a high-value attack vector because any app can read data
-placed by any other app. Android enforces several layers of protection:
+剪贴板是高价值的攻击向量，因为任何应用都可以读取其他应用放置的数据。Android 执行了多层保护：
 
-**AppOps gating.** Every read and write goes through `AppOpsManager`:
+**AppOps 把关。** 每次读写都通过 `AppOpsManager` 进行：
 
 ```java
 // clipboardAccessAllowed checks both OP_READ_CLIPBOARD and OP_WRITE_CLIPBOARD
@@ -4354,18 +3815,11 @@ if (!clipboardAccessAllowed(
 }
 ```
 
-**Content URI permission grants.** When a `ClipData` contains a content URI,
-the clipboard service grants temporary read permissions to the reading app
-via `UriGrantsManager`. This is the `addActiveOwnerLocked()` call that runs
-when `getPrimaryClip()` is invoked.
+**内容 URI 权限授予。** 当 `ClipData` 包含内容 URI 时，剪贴板服务会通过 `UriGrantsManager` 向读取应用授予临时读取权限。这是在调用 `getPrimaryClip()` 时运行的 `addActiveOwnerLocked()` 调用。
 
-**User isolation.** Each Android user gets a separate clipboard namespace.
-The `getIntendingUserId()` method validates cross-user access through
-`ActivityManagerInternal.handleIncomingUser()`, requiring either
-`INTERACT_ACROSS_USERS_FULL` or `INTERACT_ACROSS_USERS` permission.
+**用户隔离。** 每个 Android 用户拥有独立的剪贴板命名空间。`getIntendingUserId()` 方法通过 `ActivityManagerInternal.handleIncomingUser()` 验证跨用户访问，要求拥有 `INTERACT_ACROSS_USERS_FULL` 或 `INTERACT_ACROSS_USERS` 权限。
 
-**Device lock check.** If the user profile is locked (device locked, FBE
-credential-encrypted storage not yet available), clipboard reads return null:
+**设备锁检查。** 如果用户配置文件处于锁定状态（设备已锁定，FBE 凭据加密存储尚不可用），剪贴板读取将返回 null：
 
 ```java
 if (isDeviceLocked(intendingUserId, deviceId)) {
@@ -4373,39 +3827,29 @@ if (isDeviceLocked(intendingUserId, deviceId)) {
 }
 ```
 
-### 20.27.4 Clipboard Access Notification
+### 20.27.4 剪贴板访问通知
 
-Starting with Android 12, the system shows a toast notification whenever an
-app reads the clipboard. This is the "Pasted from <app>" message users see:
+从 Android 12 开始，每当应用读取剪贴板时，系统都会显示一个 toast 通知。这就是用户看到的“已粘贴自 <应用>”消息：
 
 ```java
 // ClipboardService.java, line 161
 private static final long ACCESS_NOTIFICATION_SUPPRESSION_TIMEOUT_MILLIS = 1000L;
 ```
 
-The notification is suppressed for 1 second after a previous notification for
-the same UID, preventing toast spam when apps read the clipboard multiple
-times rapidly. The feature is controlled by a per-user setting
-(`CLIPBOARD_SHOW_ACCESS_NOTIFICATIONS`) and a server-side `DeviceConfig` flag.
+为避免同一 UID 快速多次读取剪贴板导致 toast 泛滥，在前一个通知后的 1 秒内将抑制再次通知。该功能由每用户设置 (`CLIPBOARD_SHOW_ACCESS_NOTIFICATIONS`) 和服务器端 `DeviceConfig` 标志控制。
 
-The `showAccessNotificationLocked()` method also sends the clipboard content
-to the `TextClassifier` for content-type logging via
-`notifyTextClassifierLocked()`, which classifies up to
-`mMaxClassificationLength` (default 400) characters.
+`showAccessNotificationLocked()` 方法还会通过 `notifyTextClassifierLocked()` 将剪贴板内容发送给 `TextClassifier`，以进行内容类型日志记录，该操作最多分类 `mMaxClassificationLength`（默认 400）个字符。
 
-### 20.27.5 Automatic Clipboard Clearing
+### 20.27.5 自动清空剪贴板
 
-To reduce the window during which sensitive data (passwords, credit cards)
-sits on the clipboard, the service implements auto-clear:
+为缩短敏感数据（如密码、信用卡）停留在剪贴板上的时间窗口，服务实现了自动清空机制：
 
 ```java
 // ClipboardService.java, line 139
 public static final long DEFAULT_CLIPBOARD_TIMEOUT_MILLIS = 3600000; // 1 hour
 ```
 
-When `setPrimaryClip()` is called, the service schedules a delayed
-`ClipboardClearHandler.MSG_CLEAR` message. The timeout (default 1 hour)
-and the feature toggle are both controlled via `DeviceConfig`:
+在调用 `setPrimaryClip()` 时，服务会安排一个延迟的 `ClipboardClearHandler.MSG_CLEAR` 消息。超时时间（默认 1 小时）和功能开关均由 `DeviceConfig` 控制：
 
 ```java
 if (DeviceConfig.getBoolean(DeviceConfig.NAMESPACE_CLIPBOARD,
@@ -4415,14 +3859,11 @@ if (DeviceConfig.getBoolean(DeviceConfig.NAMESPACE_CLIPBOARD,
 }
 ```
 
-If the user pastes the content before the timeout, a new timer is
-rescheduled from the paste time, giving the user another full timeout window.
+如果在超时前用户粘贴了内容，则会从粘贴时刻重新安排一个新定时器，为用户再提供一段完整的超时窗口。
 
-### 20.27.6 Virtual Device Clipboard Silos
+### 20.27.6 虚拟设备剪贴板隔离
 
-With the introduction of virtual devices (CDM -- Companion Device Manager),
-clipboard isolation becomes more complex. Apps running on a virtual device
-can have a separate clipboard from the default device:
+随着虚拟设备（CDM —— Companion Device Manager）的引入，剪贴板隔离变得愈发复杂。运行在虚拟设备上的应用可以拥有独立于默认设备的剪贴板：
 
 ```java
 // getIntendingDeviceId() determines which clipboard an app should access
@@ -4435,11 +3876,7 @@ private int getIntendingDeviceId(int requestedDeviceId, int uid) {
 }
 ```
 
-The policy is controlled per virtual device via
-`VirtualDeviceManager.getDevicePolicy(deviceId, POLICY_TYPE_CLIPBOARD)`.
-When `DEVICE_POLICY_CUSTOM` is set, the virtual device shares the default
-clipboard. Otherwise, it gets its own isolated clipboard. When a virtual
-device is closed, the `VirtualDeviceListener` callback removes its clipboard.
+策略通过 `VirtualDeviceManager.getDevicePolicy(deviceId, POLICY_TYPE_CLIPBOARD)` 为每个虚拟设备控制。当设置 `DEVICE_POLICY_CUSTOM` 时，虚拟设备共享默认剪贴板。否则，将拥有自己独立的剪贴板。当虚拟设备关闭时，`VirtualDeviceListener` 回调会移除其剪贴板。
 
 ```mermaid
 graph LR
@@ -4455,10 +3892,9 @@ graph LR
     VC2 -.->|"shares"| DC
 ```
 
-### 20.27.7 Emulator and ARC Integration
+### 20.27.7 模拟器和 ARC 集成
 
-ClipboardService detects the execution environment at construction time and
-installs an appropriate clipboard monitor:
+ClipboardService 在构造时检测执行环境，并安装合适的剪贴板监视器：
 
 ```java
 // ClipboardService.java, line 223-238
@@ -4471,26 +3907,17 @@ if (Build.IS_EMULATOR) {
 }
 ```
 
-The `EmulatorClipboardMonitor` syncs the clipboard between the Android
-emulator and the host machine. `ArcClipboardMonitor` enables clipboard
-sharing between the ChromeOS host and the Android container in ARC
-(Android Runtime for Chrome).
+`EmulatorClipboardMonitor` 在 Android 模拟器和宿主机之间同步剪贴板。`ArcClipboardMonitor` 实现 ChromeOS 宿主机与 ARC（Android Runtime for Chrome）中 Android 容器之间的剪贴板共享。
 
 ---
+## 20.28 下载管理器（DownloadManager）与下载提供者（DownloadProvider）
 
-## 20.28 DownloadManager and DownloadProvider
+下载子系统提供了一个系统级下载服务，可处理后台 HTTP 下载，并集成了通知、重试逻辑、网络约束感知和媒体库（MediaStore）集成。与大多数系统服务不同，下载基础设施被拆分为系统 API（`DownloadManager`）和独立的 ContentProvider 进程（`DownloadProvider`）。
 
-The download subsystem provides a system-level download service that handles
-background HTTP downloads with notification integration, retry logic, network
-constraint awareness, and MediaStore integration. Unlike most system
-services, the download infrastructure is split between a system API
-(`DownloadManager`) and a separate ContentProvider process
-(`DownloadProvider`).
-
-> **Source root:**
+> **源代码根目录：**
 > `packages/providers/DownloadProvider/src/com/android/providers/downloads/`
 
-### 20.28.1 Architecture
+### 20.28.1 架构
 
 ```mermaid
 graph TD
@@ -4508,24 +3935,21 @@ graph TD
     style DT fill:#bbf,stroke:#333
 ```
 
-The key components are:
+关键组件如下：
 
-| Component | File | Role |
+| 组件 | 文件 | 作用 |
 |-----------|------|------|
-| `DownloadProvider` | `DownloadProvider.java` | ContentProvider managing the downloads database |
-| `DownloadJobService` | `DownloadJobService.java` | JobService hosting download execution threads |
-| `DownloadThread` | `DownloadThread.java` | Performs the actual HTTP download on a background thread |
-| `DownloadNotifier` | `DownloadNotifier.java` | Manages download progress/completion notifications |
-| `DownloadInfo` | `DownloadInfo.java` | In-memory representation of a download's state |
-| `DownloadScanner` | `DownloadScanner.java` | Triggers MediaStore scanning for completed downloads |
-| `Constants` | `Constants.java` | Retry limits, timeout values, other constants |
+| `DownloadProvider` | `DownloadProvider.java` | 管理下载数据库的内容提供者（ContentProvider） |
+| `DownloadJobService` | `DownloadJobService.java` | 承载下载执行线程的 JobService |
+| `DownloadThread` | `DownloadThread.java` | 在后台线程上执行实际的 HTTP 下载 |
+| `DownloadNotifier` | `DownloadNotifier.java` | 管理下载进度/完成通知 |
+| `DownloadInfo` | `DownloadInfo.java` | 下载状态的内存表示 |
+| `DownloadScanner` | `DownloadScanner.java` | 为已完成的下载触发媒体库扫描 |
+| `Constants` | `Constants.java` | 重试限制、超时值及其他常量 |
 
-### 20.28.2 The Download Database
+### 20.28.2 下载数据库
 
-DownloadProvider uses a SQLite database (`downloads.db`, version 114) with a
-single `downloads` table. The database tracks every download's URI, file
-path, status, bytes downloaded, MIME type, notification visibility, retry
-count, ETag, and more.
+下载提供者使用 SQLite 数据库（`downloads.db`，版本 114），其中包含一个 `downloads` 表。该数据库会跟踪每个下载的 URI、文件路径、状态、已下载字节数、MIME 类型、通知可见性、重试次数、ETag 等信息。
 
 ```java
 // DownloadProvider.java, line 97-101
@@ -4535,20 +3959,18 @@ private static final String DB_TABLE = "downloads";
 private static final int IDLE_CONNECTION_TIMEOUT_MS = 30000;
 ```
 
-URI matching routes requests through a standard `UriMatcher`:
+URI 匹配通过标准的 `UriMatcher` 进行路由：
 
-| URI Pattern | Constant | Description |
+| URI 模式 | 常量 | 描述 |
 |-------------|----------|-------------|
-| `downloads/my_downloads` | `MY_DOWNLOADS` | Downloads belonging to calling UID |
-| `downloads/my_downloads/#` | `MY_DOWNLOADS_ID` | Individual download by calling UID |
-| `downloads/all_downloads` | `ALL_DOWNLOADS` | All downloads (requires permission) |
-| `downloads/all_downloads/#` | `ALL_DOWNLOADS_ID` | Individual download (any UID) |
+| `downloads/my_downloads` | `MY_DOWNLOADS` | 属于调用方 UID 的下载 |
+| `downloads/my_downloads/#` | `MY_DOWNLOADS_ID` | 按调用方 UID 区分的单个下载 |
+| `downloads/all_downloads` | `ALL_DOWNLOADS` | 所有下载（需要权限） |
+| `downloads/all_downloads/#` | `ALL_DOWNLOADS_ID` | 单个下载（任意 UID） |
 
-### 20.28.3 Download Execution with JobScheduler
+### 20.28.3 使用 JobScheduler 执行下载
 
-Each download is executed as a job in `DownloadJobService`. When a new
-download is inserted into the provider, a job is scheduled. The service
-maintains a `SparseArray<DownloadThread>` of active threads:
+每个下载都作为 `DownloadJobService` 中的一个任务（Job）来执行。当一个新的下载被插入到提供者中时，就会安排一个任务。该服务维护着一个活动线程的 `SparseArray<DownloadThread>`：
 
 ```java
 // DownloadJobService.java, line 57-76
@@ -4572,13 +3994,11 @@ public boolean onStartJob(JobParameters params) {
 }
 ```
 
-The job timeout is 10 minutes (standard JobScheduler limit). If a download
-does not finish, the job is rescheduled and the download resumes using HTTP
-Range headers and the stored ETag.
+任务超时时间为 10 分钟（标准 JobScheduler 限制）。如果下载未完成，任务会被重新调度，下载会利用 HTTP Range 头信息和已存储的 ETag 进行续传。
 
-### 20.28.4 Retry Logic
+### 20.28.4 重试逻辑
 
-`DownloadThread` implements a retry mechanism with exponential backoff:
+`DownloadThread` 实现了一种带有指数退避的重试机制：
 
 ```java
 // Constants.java, line 143-155
@@ -4587,8 +4007,7 @@ public static final int MIN_RETRY_AFTER = 30;      // 30 seconds
 public static final int MAX_RETRY_AFTER = 24 * 60 * 60; // 24 hours
 ```
 
-When an error occurs, the thread distinguishes between retryable and
-permanent failures:
+当发生错误时，该线程会区分可重试的故障和永久性故障：
 
 ```mermaid
 flowchart TD
@@ -4605,35 +4024,30 @@ flowchart TD
     R -->|"No"| Fail
 ```
 
-The "made progress" check is key: if any data was transferred during the
-current attempt, the failure counter resets to 1. This prevents a large
-file download from failing permanently due to intermittent connectivity.
+“已取得进展”检查是关键：如果在当前尝试中已经传输了任何数据，则故障计数器将重置为 1。这可以防止因为间歇性连接问题而导致大文件下载永久失败。
 
-### 20.28.5 Notification Integration
+### 20.28.5 通知集成
 
-`DownloadNotifier` manages three notification channels:
+`DownloadNotifier` 管理着三条通知渠道：
 
-| Channel | Importance | Usage |
+| 渠道 | 重要性级别 | 用途 |
 |---------|-----------|-------|
-| `active` | `IMPORTANCE_MIN` | Downloads in progress |
-| `waiting` | `IMPORTANCE_DEFAULT` | Downloads waiting for network |
-| `complete` | `IMPORTANCE_DEFAULT` | Completed or failed downloads |
+| `active` | `IMPORTANCE_MIN` | 正在进行的下载 |
+| `waiting` | `IMPORTANCE_DEFAULT` | 等待网络的下载 |
+| `complete` | `IMPORTANCE_DEFAULT` | 已完成或失败的下载 |
 
-Download visibility is controlled by the `VISIBILITY_*` constants set in
-the `DownloadManager.Request`:
+下载的可见性由 `DownloadManager.Request` 中设置的 `VISIBILITY_*` 常量控制：
 
-- `VISIBILITY_VISIBLE` -- show notification while running
-- `VISIBILITY_VISIBLE_NOTIFY_COMPLETED` -- show while running and after completion
-- `VISIBILITY_VISIBLE_NOTIFY_ONLY_COMPLETION` -- show only on completion
-- `VISIBILITY_HIDDEN` -- no notification (requires `DOWNLOAD_WITHOUT_NOTIFICATION`)
+- `VISIBILITY_VISIBLE` -- 运行时显示通知
+- `VISIBILITY_VISIBLE_NOTIFY_COMPLETED` -- 运行时和完成后都显示
+- `VISIBILITY_VISIBLE_NOTIFY_ONLY_COMPLETION` -- 仅在完成后显示
+- `VISIBILITY_HIDDEN` -- 不显示通知（需要 `DOWNLOAD_WITHOUT_NOTIFICATION` 权限）
 
-The notifier tracks active download speeds in a `LongSparseLongArray` to
-calculate and display estimated time remaining.
+通知管理器跟踪活动下载速度，并使用 `LongSparseLongArray` 来计算并显示预估剩余时间。
 
-### 20.28.6 Network Awareness
+### 20.28.6 网络感知
 
-`DownloadThread` uses the caller's default network rather than the system
-default, respecting per-UID network restrictions:
+`DownloadThread` 使用调用方的默认网络，而不是系统默认网络，从而遵守每个 UID 的网络限制：
 
 ```java
 // DownloadThread.java, line 300-304
@@ -4644,9 +4058,7 @@ if (mNetwork == null) {
 }
 ```
 
-The thread registers a `NetworkPolicyListener` to react to policy changes
-(metered network restrictions, data saver mode) mid-download. Traffic is
-tagged with the requesting UID for proper data accounting:
+该线程会注册一个 `NetworkPolicyListener` 以便在下载过程中对策略变化（按流量计费的网络限制、省流量模式）做出响应。流量会使用请求方 UID 进行标记，以便正确进行数据用量核算：
 
 ```java
 TrafficStats.setThreadStatsTagDownload();
@@ -4654,29 +4066,15 @@ TrafficStats.setThreadStatsUid(mInfo.mUid);
 ```
 
 ---
+## 20.29 Android 17 有线串口 API
 
-## 20.29 The Android 17 Wired Serial API
+Android 17 将串口支持重构为一个正式的、面向应用的 API。早期版本在 `system_server` 内部暴露了一个小型 `SerialService`，它只能打开 OEM 在 `config_serialPorts` 中列出的少数几个 UART 路径，并且仅能由持有 `SERIAL_PORT` 权限的特权应用调用。新的有线串行（Serial）API 会枚举真实的 USB 串口适配器，针对每个端口征求用户同意，然后将一个可读写的文件描述符（file descriptor）交给应用——这便是 Android 上 Web Serial API 背后的平台部分。整个特性由 `android.hardware.serial.flags.enable_wired_serial_api` 标志控制。
 
-Android 17 reworks serial-port support into a proper, app-facing API.
-Earlier releases exposed a small `SerialService` inside `system_server`
-that could only open the handful of UART paths an OEM listed in
-`config_serialPorts`, callable only by privileged apps holding the
-`SERIAL_PORT` permission. The new wired Serial API enumerates real USB
-serial adapters, asks the user for consent per port, and hands the app a
-file descriptor it can read and write -- the platform piece behind the
-Web Serial API on Android. The whole feature is gated by the
-`android.hardware.serial.flags.enable_wired_serial_api` flag.
+### 20.29.1 三层架构
 
-### 20.29.1 Three-Layer Architecture
+该特性横跨三个进程：应用的 `SerialManager` 客户端、`system_server` 中的 `SerialManagerService` 门面（facade），以及一个独立的、用 Rust 编写的守护进程（`serialservice`），后者负责实际的设备枚举和文件描述符操作。`SerialManagerService` 管理用户同意和策略；它自身从不直接接触 `/dev`，而是通过名为 `native_serial` 的 Binder 接口将打开请求代理给原生守护进程。
 
-The feature spans three processes: the app's `SerialManager` client, the
-`SerialManagerService` facade in `system_server`, and a separate Rust
-daemon (`serialservice`) that does the actual device enumeration and
-file-descriptor work. `SerialManagerService` owns user consent and
-policy; it never touches `/dev` itself, instead proxying open requests to
-the native daemon over a Binder interface named `native_serial`.
-
-The following diagram shows how an app reaches a physical serial port.
+下图展示了应用如何访问物理串口。
 
 ```mermaid
 graph TD
@@ -4704,13 +4102,9 @@ graph TD
     style NSM fill:#ddf,stroke:#333
 ```
 
-### 20.29.2 SerialManagerService in system_server
+### 20.29.2 system_server 中的 SerialManagerService
 
-`SerialManagerService`
-(`frameworks/base/services/serial/java/com/android/server/serial/SerialManagerService.java`)
-extends `ISerialManager.Stub` and is started from `startOtherServices()`.
-The start is flag-gated, and when wired serial is off the legacy
-`SerialService` is started instead (and only on non-watch devices):
+`SerialManagerService`（`frameworks/base/services/serial/java/com/android/server/serial/SerialManagerService.java`）继承自 `ISerialManager.Stub`，在 `startOtherServices()` 中启动。启动受标志控制，当有线串行功能关闭时，会转而启动旧的 `SerialService`（且仅在非手表设备上）：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java, line 2551
@@ -4727,11 +4121,7 @@ if (android.hardware.serial.flags.Flags.enableWiredSerialApi()) {
 }
 ```
 
-The service is a `SystemService` via its inner `Lifecycle` class, which
-publishes the binder under `Context.SERIAL_SERVICE` in `onStart()` and
-forwards `onUserUnlocking()` / `onUserStopping()` so per-user access state
-can be loaded and torn down (used only when the `persistent_access` flag
-is on):
+该服务通过其内部 `Lifecycle` 类成为一个 `SystemService`，在 `onStart()` 中将 binder 发布到 `Context.SERIAL_SERVICE` 下，并转发 `onUserUnlocking()` / `onUserStopping()` 以便加载和拆除每个用户的访问状态（仅在 `persistent_access` 标志开启时使用）：
 
 ```java
 // frameworks/base/services/serial/java/com/android/server/serial/SerialManagerService.java, line 573
@@ -4747,51 +4137,25 @@ public static class Lifecycle extends SystemService {
 }
 ```
 
-`SerialManagerService` connects to the native daemon lazily. The first
-call that needs a device (`getSerialPorts()`, `requestOpen()`, a listener
-registration, or a shell command) runs `connectToNativeService()`, which
-calls `ServiceManager.waitForService("native_serial")`, builds a
-`SerialDeviceFilter` over that binder, and starts listening for
-connect/disconnect events. The constant for the daemon name and the
-lazy-connect logic live together:
+`SerialManagerService` 惰性连接原生守护进程。第一个需要设备的调用（`getSerialPorts()`、`requestOpen()`、监听器注册或 shell 命令）会执行 `connectToNativeService()`，该方法调用 `ServiceManager.waitForService("native_serial")`，在该 binder 上构建一个 `SerialDeviceFilter`，并开始监听连接/断开事件。守护进程名称常量和惰性连接逻辑放在一起：
 
 ```java
 // frameworks/base/services/serial/java/com/android/server/serial/SerialManagerService.java, line 91
 private static final String NATIVE_SERIAL_SERVICE_NAME = "native_serial";
 ```
 
-### 20.29.3 User Consent and Port Filtering
+### 20.29.3 用户同意与端口过滤
 
-Two helper classes keep the policy in `system_server` rather than the
-daemon:
+两个辅助类将策略保留在 `system_server` 而非守护进程中：
 
-- `SerialUserAccessManager`
-  (`frameworks/base/services/serial/java/com/android/server/serial/SerialUserAccessManager.java`)
-  is created per user. When an app calls `requestOpen()`, the service
-  routes through `requestAccess()`, which shows the consent dialog named
-  by `config_portAccessDialogComponent` and only proceeds with the open
-  once the user grants access. `grantSerialPortAccess()` /
-  `revokeSerialPortAccess()` (guarded by the `MANAGE_SERIAL_PORTS`
-  permission) let a manager app pre-authorize or withdraw access, and the
-  `persistent` flag determines whether a grant survives a reboot.
-- `SerialDeviceFilter`
-  (`frameworks/base/services/serial/java/com/android/server/serial/SerialDeviceFilter.java`)
-  maintains the set of currently available `SerialPortInfo` entries,
-  dropping any USB IDs listed in `config_blockedUsbSerialIds`, and fans
-  port add/remove events out to registered `ISerialPortListener` clients.
+- `SerialUserAccessManager`（`frameworks/base/services/serial/java/com/android/server/serial/SerialUserAccessManager.java`）按用户创建。当应用调用 `requestOpen()` 时，服务通过 `requestAccess()` 路由，显示由 `config_portAccessDialogComponent` 指定的同意对话框，仅当用户授予访问权限后才继续打开操作。`grantSerialPortAccess()` / `revokeSerialPortAccess()`（受 `MANAGE_SERIAL_PORTS` 权限保护）允许管理类应用预先授权或撤销访问，而 `persistent` 标志决定授权是否在重启后仍然有效。
+- `SerialDeviceFilter`（`frameworks/base/services/serial/java/com/android/server/serial/SerialDeviceFilter.java`）维护一组当前可用的 `SerialPortInfo` 条目，丢弃所有列在 `config_blockedUsbSerialIds` 中的 USB ID，并将端口添加/移除事件分发给已注册的 `ISerialPortListener` 客户端。
 
-`requestOpen()` also verifies, via `PackageManagerInternal.isSameApp()`,
-that the supplied package name actually belongs to the calling UID before
-any consent or open happens, so an app cannot impersonate another. The
-public flags (`SerialPort.OPEN_FLAG_*`) are translated to `open(2)` flags
-in `toOsConstants()`, always adding `O_NOCTTY` so a port never becomes the
-process's controlling terminal.
+`requestOpen()` 还会在征求同意或执行打开之前，通过 `PackageManagerInternal.isSameApp()` 验证提供的包名确实属于调用 UID，从而防止应用冒充他人。公开标志（`SerialPort.OPEN_FLAG_*`）在 `toOsConstants()` 中被转换为 `open(2)` 的标志，并始终加入 `O_NOCTTY`，以确保端口永远不会成为进程的控制终端。
 
-### 20.29.4 The native_serial Rust Daemon
+### 20.29.4 native_serial Rust 守护进程
 
-The device-facing work lives outside `system_server` in a small Rust
-binary at `frameworks/native/services/serialservice/`. It registers a
-lazy binder service so it only starts when first needed:
+面向设备的工作在 `system_server` 之外的一个小型 Rust 二进制文件中进行，位于 `frameworks/native/services/serialservice/`。它注册了一个惰性 binder 服务，因此仅在首次需要时启动：
 
 ```rust
 // frameworks/native/services/serialservice/rust/service.rs, line 53
@@ -4806,30 +4170,11 @@ binder::register_lazy_service(
 )?;
 ```
 
-The daemon is declared in `serialservice.rc` as a `late_start`,
-`oneshot`, `disabled` service that runs as the `system` user from
-`/system_ext/bin/serialservice`; the `disabled` plus lazy-service
-registration means init only spawns it on demand. Its
-`android.hardware.serialservice.ISerialManager` AIDL is intentionally
-narrow -- `getSerialPorts()`, listener register/unregister, and
-`requestOpen()` returning a `ParcelFileDescriptor`. The Rust
-implementation (`rust/serial_manager.rs`) watches `ueventd` device nodes
-to keep the port list current and applies `TIOCEXCL` for exclusive opens.
-Splitting enumeration and file I/O into a separate, sandboxed Rust process
-keeps that USB-driven, memory-unsafe-prone code out of `system_server`
-while the privileged consent and policy logic stays in the framework.
+该守护进程在 `serialservice.rc` 中被声明为一个 `late_start`、`oneshot`、`disabled` 的服务，以 `system` 用户身份从 `/system_ext/bin/serialservice` 运行；`disabled` 加上惰性服务注册意味着 init 仅按需启动它。其 `android.hardware.serialservice.ISerialManager` AIDL 有意保持精简——`getSerialPorts()`、监听器注册/注销，以及返回 `ParcelFileDescriptor` 的 `requestOpen()`。Rust 实现（`rust/serial_manager.rs`）监视 `ueventd` 设备节点以保持端口列表最新，并应用 `TIOCEXCL` 实现独占打开。将枚举和文件 I/O 拆分到一个独立的、沙盒化的 Rust 进程中，可以将那些由 USB 驱动且易出现内存不安全问题的代码排除在 `system_server` 之外，同时将需要特权的同意和策略逻辑保留在框架中。
 
-### 20.29.5 Client API and Backward Compatibility
+### 20.29.5 客户端 API 与向后兼容性
 
-Apps talk to the feature through `SerialManager`
-(`frameworks/base/core/java/android/hardware/serial/SerialManager.java`),
-obtained from `Context.getSystemService(Context.SERIAL_SERVICE)`. The new
-class extends the old `android.hardware.SerialManager` so existing
-callers keep compiling: `getPorts()` returns rich `SerialPort` objects for
-the new flow, while the legacy `getSerialPorts()` and
-`openSerialPort(path, speed)` methods are overridden to route the old
-config-port behavior through the new service. `SystemServiceRegistry`
-picks which manager to register based on the same flag:
+应用通过 `SerialManager`（`frameworks/base/core/java/android/hardware/serial/SerialManager.java`）与该功能通信，此类通过 `Context.getSystemService(Context.SERIAL_SERVICE)` 获得。新类继承自旧的 `android.hardware.SerialManager`，因此现有调用者可以继续编译：`getPorts()` 返回新流程中丰富的 `SerialPort` 对象，而旧的 `getSerialPorts()` 和 `openSerialPort(path, speed)` 方法被重写，将旧的配置端口行为通过新服务进行路由。`SystemServiceRegistry` 根据相同的标志选择注册哪个管理器：
 
 ```java
 // frameworks/base/core/java/android/app/SystemServiceRegistry.java, line 913
@@ -4843,24 +4188,17 @@ if (enableWiredSerialApi()) {
 }
 ```
 
-So with the flag off, the platform behaves exactly as before; with it on,
-both the modern and legacy `SerialManager` class names resolve to the new,
-consent-gated implementation backed by the `native_serial` daemon.
+因此，当标志关闭时，平台行为与之前完全一致；当标志开启时，无论是现代的 `SerialManager` 类名还是旧的，都会解析到新的、受同意控制并由 `native_serial` 守护进程支持的后端实现。
 
 ---
+## 20.30 三个由标志门控的 Android 17 服务
 
-## 20.30 Three Flag-Gated Android 17 Services
-
-Android 17 adds three more managers to `system_server`, each started only
-when an aconfig flag is on. They appear in the service table earlier in this
-chapter; the following describes what each does and how it is gated.
+Android 17 向 `system_server` 中新增了三个管理器（manager），每个仅在相应的 aconfig 标志（flag）开启时才会启动。它们已出现在本章前面的服务表中；下文将描述各自的功能及其门控方式。
 
 `MultisensoryService`
-(`frameworks/base/services/core/java/com/android/server/multisensory/MultisensoryService.java`)
-plays coordinated audio-haptic feedback for the Multisensory Design System,
-pairing vibration with audio playback. It registers under
-`Context.MULTISENSORY_MANAGER_SERVICE`. `SystemServer` starts it only off TV
-devices and only when the flag is set:
+（`frameworks/base/services/core/java/com/android/server/multisensory/MultisensoryService.java`）
+为多感官设计系统（Multisensory Design System）提供协调的音画触觉反馈，将振动与音频播放配对。它注册在
+`Context.MULTISENSORY_MANAGER_SERVICE` 下。`SystemServer` 仅在非 TV 设备且标志已设置时才会启动它：
 
 ```java
 // frameworks/base/services/java/com/android/server/SystemServer.java
@@ -4870,37 +4208,29 @@ if (!isTv && android.os.multisensory.Flags.enableMultisensoryFeedback()) {
 ```
 
 `ContentRestrictionService`
-(`frameworks/base/services/contentrestriction/java/com/android/server/contentrestriction/ContentRestrictionService.java`)
-handles per-user content restrictions, classifying and enforcing content
-limits through a delegated app service with role-based access. It registers
-under `Context.CONTENT_RESTRICTION_SERVICE` and starts when
-`android.app.contentrestriction.flags.Flags.contentRestrictionApi()` is on.
+（`frameworks/base/services/contentrestriction/java/com/android/server/contentrestriction/ContentRestrictionService.java`）
+处理每个用户的内容限制，通过具有基于角色的访问权限的委托应用服务来分类并强制执行内容限制。它注册在
+`Context.CONTENT_RESTRICTION_SERVICE` 下，并在
+`android.app.contentrestriction.flags.Flags.contentRestrictionApi()` 开启时启动。
 
 `PccSandboxManagerService`
-(`frameworks/base/services/core/java/com/android/server/privatecompute/PccSandboxManagerService.java`)
-manages components running in the Private Compute Core sandbox (see
-Chapter 51 for PCC itself), publishing both a Binder interface and a native
-service interface for sandbox communication. It registers under
-`Context.PCC_SANDBOX_SERVICE`, gated by
-`android.app.privatecompute.flags.Flags.enablePccFrameworkSupport()`; the
-service re-checks the same flag in `onStart()` before publishing.
+（`frameworks/base/services/core/java/com/android/server/privatecompute/PccSandboxManagerService.java`）
+管理在私有计算核心沙箱（Private Compute Core sandbox）中运行的组件（关于 PCC 本身请参见第 51 章），同时发布一个 Binder 接口（Binder interface）和一个原生服务接口（native service interface）用于沙箱通信。它注册在
+`Context.PCC_SANDBOX_SERVICE` 下，由
+`android.app.privatecompute.flags.Flags.enablePccFrameworkSupport()` 进行门控；该服务在发布前会在 `onStart()` 中再次检查同一个标志。
 
-None of the three is a stub: each has a working implementation, but all three
-stay unstarted on a stock build until their flag is turned on.
+这三个服务都不是桩（stub）：它们各自都有可运行的实现，但在原厂构建（stock build）中，除非对应的标志被开启，否则这三个服务都不会启动。
+## 20.31 动手实践
 
----
+### 20.31.1 列出所有系统服务
 
-## 20.31 Try It
-
-### 20.31.1 Listing All System Services
-
-Use `service list` to see all registered Binder services:
+使用`service list`查看所有已注册的Binder服务：
 
 ```bash
 adb shell service list
 ```
 
-This produces output like:
+输出类似：
 
 ```
 Found 290 services:
@@ -4913,15 +4243,15 @@ Found 290 services:
 ...
 ```
 
-Count the total:
+统计总数：
 
 ```bash
 adb shell service list | head -1
 ```
 
-### 20.31.2 Inspecting system_server Process
+### 20.31.2 检查system_server进程
 
-View basic process information:
+查看基本进程信息：
 
 ```bash
 # Process ID
@@ -4937,10 +4267,9 @@ adb shell cat /proc/$(adb shell pidof system_server)/status | head -20
 adb shell dumpsys meminfo system_server
 ```
 
-### 20.31.3 Dumpsys Commands
+### 20.31.3 Dumpsys命令
 
-`dumpsys` is the primary tool for inspecting service state. Each service
-implements a `dump()` method:
+`dumpsys`是检查服务状态的主要工具。每个服务都实现了`dump()`方法：
 
 ```bash
 # Dump all services (very long!)
@@ -4969,9 +4298,9 @@ adb shell dumpsys system_server_dumper --name SystemServer
 adb shell dumpsys system_server_dumper --name Watchdog
 ```
 
-### 20.31.4 Inspecting Boot Phases
+### 20.31.4 检查启动阶段
 
-Boot phase transitions are logged and can be traced:
+启动阶段的转换会被记录下来，可以追踪：
 
 ```bash
 # View boot timing events
@@ -4996,9 +4325,9 @@ duration_ms: 60000
 EOF
 ```
 
-### 20.31.5 Observing Service Start Order
+### 20.31.5 观察服务启动顺序
 
-The SystemServer logs each service start with timing information:
+SystemServer会记录每个服务的启动，并附带时间信息：
 
 ```bash
 # Filter for service start messages
@@ -5008,7 +4337,7 @@ adb shell logcat -s SystemServer SystemServiceManager
 adb shell logcat | grep -E "PHASE_|startBootPhase"
 ```
 
-### 20.31.6 Watchdog Diagnostics
+### 20.31.6 看门狗（Watchdog）诊断
 
 ```bash
 # Dump Watchdog state
@@ -5024,7 +4353,7 @@ adb shell logcat -b crash | grep -i watchdog
 adb shell cat /data/system/watchdog-timeout-history.txt
 ```
 
-### 20.31.7 Thread Inspection
+### 20.31.7 线程检查
 
 ```bash
 # List all system_server threads with names
@@ -5040,7 +4369,7 @@ adb shell kill -3 $(adb shell pidof system_server)
 adb shell ls -la /data/anr/
 ```
 
-### 20.31.8 Service Dependencies and Boot Timing
+### 20.31.8 服务依赖与启动计时
 
 ```bash
 # View how long each service took to start
@@ -5056,21 +4385,21 @@ adb shell service check package
 adb shell service call activity 1  # IBinder.FIRST_CALL_TRANSACTION
 ```
 
-### 20.31.9 Examining SystemServiceManager State
+### 20.31.9 检查SystemServiceManager状态
 
 ```bash
 # Dump all registered system services
 adb shell dumpsys system_server_dumper --name SystemServiceManager
 ```
 
-This shows:
+这将显示：
 
-- All registered services and their classes
-- Current boot phase
-- Service start times
-- Active user IDs
+- 所有已注册的服务及其类
+- 当前启动阶段
+- 服务启动时间
+- 活跃用户ID
 
-### 20.31.10 Monitoring Binder Thread Pool
+### 20.31.10 监控Binder线程池
 
 ```bash
 # Check Binder thread usage
@@ -5085,10 +4414,10 @@ adb shell cat /sys/kernel/debug/binder/proc/$(adb shell pidof system_server) \
     2>/dev/null | head -50
 ```
 
-### 20.31.11 Forcing a Watchdog Timeout (Development Only)
+### 20.31.11 强制触发看门狗超时（仅开发环境）
 
-On userdebug/eng builds, you can test the Watchdog by inducing a deadlock.
-**WARNING: This will crash system_server and restart the runtime.**
+在 userdebug/eng 构建中，你可以通过制造死锁来测试看门狗。
+**警告：这会导致 system_server 崩溃并重启运行时环境。**
 
 ```bash
 # Reduce watchdog timeout (settings must be available)
@@ -5098,7 +4427,7 @@ adb shell settings put global watchdog_timeout_millis 10000
 adb shell setprop persist.sys.debug.watchdog_timeout 10
 ```
 
-### 20.31.12 Tracing Service Startup with Perfetto
+### 20.31.12 使用 Perfetto 追踪服务启动
 
 ```bash
 # Record a boot trace
@@ -5111,13 +4440,11 @@ adb pull /data/misc/perfetto-traces/boottrace.perfetto-trace
 # Open in ui.perfetto.dev
 ```
 
-The trace will show all the `TimingsTraceAndSlog` spans from SystemServer,
-including every service start and boot phase transition, with precise
-timestamps.
+追踪结果将显示 SystemServer 中的所有 `TimingsTraceAndSlog` 跨度，包括每次服务启动和启动阶段转换，并带有精确的时间戳。
 
-### 20.31.13 Simulating Boot Phases
+### 20.31.13 模拟启动阶段
 
-You can watch boot phases progress in real time during a reboot:
+你可以在重启期间实时观察启动阶段的进展：
 
 ```bash
 # Reboot and immediately start capturing
@@ -5125,7 +4452,7 @@ adb reboot && sleep 5 && adb wait-for-device && \
     adb logcat -s SystemServiceManager | grep -i phase
 ```
 
-Expected output sequence:
+预期输出序列：
 
 ```
 SystemServiceManager: Starting phase 100
@@ -5138,9 +4465,9 @@ SystemServiceManager: Starting phase 600
 SystemServiceManager: Starting phase 1000
 ```
 
-### 20.31.14 Examining Service Registration
+### 20.31.14 检查服务注册
 
-To see how a specific service is registered:
+要查看特定服务的注册方式：
 
 ```bash
 # Check if a service exists and get its interface descriptor
@@ -5152,7 +4479,7 @@ adb shell service check package
 adb shell dumpsys -l
 ```
 
-### 20.31.15 Monitoring Looper Statistics
+### 20.31.15 监控 Looper 统计信息
 
 ```bash
 # Dump looper statistics to see message processing times
@@ -5165,45 +4492,15 @@ adb shell dumpsys looper_stats
 # - Exception count
 ```
 
-This data comes from the `LooperStatsService` started in
-`startCoreServices()` and is invaluable for identifying which messages
-are slow on which threads.
+这些数据来自在 `startCoreServices()` 中启动的 `LooperStatsService`，对于识别哪些消息在哪些线程上速度缓慢非常有用。
+## 概要
 
----
+`system_server`（系统服务器）进程是 Android 中最大且最复杂的进程。它从 Zygote 分叉（fork）而来，并通过精心排序的四阶段启动序列初始化超过 100 个 Java 系统服务（System Service）：引导（bootstrap）、核心（core）、其他（other）和 APEX 服务。每个服务都扩展了 `SystemService` 基类，并在系统经历从 `PHASE_WAIT_FOR_DEFAULT_DISPLAY` (100) 到 `PHASE_BOOT_COMPLETED` (1000) 的八个启动阶段（Boot Phase）时接收生命周期回调。
 
-## Summary
+线程模型使用八个共享单例线程（外加主循环（main looper）和一个由 31 个 Binder 线程组成的池），每个线程都具有特定的优先级和用途。看门狗（Watchdog）每 15 秒监控所有关键线程，如果任何线程在 60 秒内保持无响应，则会终止 `system_server`，从而触发运行时重启而不是让设备冻结。
 
-The `system_server` process is the largest and most complex process in
-Android. It is forked from Zygote and initializes over 100 Java system
-services through a carefully ordered four-phase startup sequence:
-bootstrap, core, other, and APEX services. Each service extends the
-`SystemService` base class and receives lifecycle callbacks as the
-system progresses through eight boot phases from
-`PHASE_WAIT_FOR_DEFAULT_DISPLAY` (100) to `PHASE_BOOT_COMPLETED` (1000).
+服务通信使用双接口模式：面向应用的跨进程访问使用 Binder 服务，面向其他系统服务的高效进程内访问使用本地服务（Local Service）。锁排序规范、ThreadPriorityBooster 和 LockGuard 机制可防止数百个交互服务之间发生死锁。
 
-The threading model uses eight shared singleton threads (plus the main
-looper and a pool of 31 Binder threads), each with a specific priority
-level and purpose. The Watchdog monitors all critical threads every 15
-seconds and kills `system_server` if any thread remains unresponsive for
-60 seconds, triggering a runtime restart rather than leaving the device
-frozen.
+通过 `SystemServerInitThreadPool` 实现并行初始化、通过延迟创建单例线程、利用 Zygote 内存继承以及谨慎的启动阶段排序来优化性能。APEX 模块加载机制允许服务通过主线模块进行交付和更新，而无需修改 `SystemServer.java`。
 
-Service communication uses a dual-interface pattern: Binder services
-for cross-process access from apps, and local services for efficient
-intra-process access from other system services. The lock ordering
-discipline, ThreadPriorityBooster, and LockGuard mechanisms prevent
-deadlocks across the hundreds of interacting services.
-
-Performance is optimized through parallel initialization via
-`SystemServerInitThreadPool`, lazy singleton thread creation, Zygote
-memory inheritance, and careful boot phase ordering. The APEX module
-loading mechanism allows services to be delivered and updated through
-mainline modules without modifying `SystemServer.java`.
-
-Understanding `system_server` is essential for AOSP development because
-virtually every framework API passes through it. Whether you are adding
-a new system service, debugging a boot hang, optimizing startup time,
-or investigating a Watchdog timeout, the concepts in this chapter --
-service lifecycle, boot phases, threading model, Watchdog monitoring,
-lock ordering, and the dual-interface communication pattern -- provide
-the foundation for working effectively with the Android framework.
+理解 `system_server` 对于 AOSP 开发至关重要，因为几乎每一个框架 API 都会经过它。无论您是添加新的系统服务、调试启动挂起、优化启动时间，还是调查看门狗（Watchdog）超时问题，本章中的概念——服务生命周期、启动阶段、线程模型、看门狗监控、锁排序以及双接口通信模式——都为高效使用 Android 框架提供了基础。

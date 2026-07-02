@@ -1,89 +1,63 @@
-# Chapter 65: Custom ROM Guide
+# 第65章：自定义ROM指南
 
-This chapter is the capstone of the book. We take everything covered in the
-preceding 62 chapters -- build system, init, HALs, system services, SystemUI,
-the emulator, security, signing -- and weave it into a single, end-to-end
-walkthrough: building, customizing, signing, and distributing a fully
-functional custom ROM.
+本章是本书的顶峰。我们将前62章所涵盖的全部内容——构建系统、init、HAL、系统服务、SystemUI、模拟器、安全、签名——融汇成一篇完整、端到端的实践指南：构建、定制、签名和分发一个功能完备的自定义ROM。
 
-Our target device is the AOSP Goldfish emulator (`sdk_phone64_x86_64`). This is
-a deliberate choice: every reader of this book has access to a laptop or
-workstation that can run the emulator, no physical hardware required. Everything
-we build here -- custom device trees, overlays, apps, services, boot
-animations, kernel tweaks, HAL modifications -- applies equally to a physical
-device; only the `BoardConfig.mk` and kernel binaries change.
+我们的目标设备是AOSP Goldfish模拟器（`sdk_phone64_x86_64`）。这是一个经过深思熟虑的选择：本书的每一位读者都可以访问一台能够运行模拟器的笔记本电脑或工作站，无需任何物理硬件。我们在此构建的所有内容——自定义设备树、覆盖层、应用、服务、启动动画、内核调优、HAL修改——同样适用于物理设备；只有`BoardConfig.mk`和内核二进制文件会有所不同。
 
-Every file path, every command, and every code snippet in this chapter was
-verified against the Android 17 (`android17-release`) AOSP source tree.
-Where we quote source files we give their full tree-relative path so you can
-follow along on your own checkout.
+本章中的每个文件路径、每一条命令和每一段代码片段都已在Android 17（`android17-release`）AOSP源代码树上验证通过。在引用源文件时，我们会给出其完整的树内相对路径，以便您在自己的检出环境中跟随操作。
 
 ---
+## 65.1 规划你的自定义 ROM（Custom ROM）
 
-## 65.1 Planning Your Custom ROM
+### 65.1.1 什么是「自定义 ROM（Custom ROM）」？
+自定义 ROM 是一种经过修改的 Android 构建，它更改了以下一个或多个层面：
 
-### 65.1.1 What Is a "Custom ROM"?
-
-A custom ROM is a modified build of Android that changes one or more of the
-following layers:
-
-| Layer | Examples | Complexity |
+| 层面 | 示例 | 复杂度 |
 |-------|----------|------------|
-| Product configuration | Branding, default apps, wallpapers | Low |
-| Resource overlays | Status bar color, quick settings layout, config flags | Low |
-| Prebuilt apps | Adding/removing bundled APKs | Low |
-| Framework behavior | New system services, modified APIs | Medium |
-| SystemUI | Custom status bar, navigation, theming | Medium |
-| Boot animation | Custom splash screen | Low |
-| Kernel | Custom modules, scheduler tuning | High |
-| HAL | Custom hardware abstraction layers | High |
-| Signing and distribution | Release keys, OTA packages | Medium |
+| 产品配置 | 品牌标识、默认应用、壁纸 | 低 |
+| 资源叠加 | 状态栏颜色、快速设置布局、配置标志 | 低 |
+| 预构建应用 | 添加/移除捆绑 APK | 低 |
+| 框架行为 | 新的系统服务、修改的 API | 中 |
+| SystemUI | 自定义状态栏、导航、主题 | 中 |
+| 开机动画 | 自定义启动画面 | 低 |
+| 内核 | 自定义模块、调度器调优 | 高 |
+| HAL | 自定义硬件抽象层 | 高 |
+| 签名与分发 | 发布密钥、OTA 包 | 中 |
 
-The popular community ROMs (LineageOS, /e/OS, GrapheneOS, CalyxOS, PixelExperience)
-each combine customizations across all of these layers. In this chapter we will
-touch every layer.
+流行的社区 ROM（LineageOS，/e/OS，GrapheneOS，CalyxOS，PixelExperience）各自组合了所有这些层面的定制。在本章中我们将触及每个层面。
 
-### 65.1.2 Defining Your ROM's Goals
+### 65.1.2 定义 ROM 的目标
+在编写任何代码之前，回答以下问题：
 
-Before writing any code, answer these questions:
+1. **目的是什么？** 注重隐私？性能优化？企业管理？还是学习练习？
 
-1. **What is the purpose?** Privacy-focused? Performance-optimized? Enterprise
-   management? Learning exercise?
+2. **目标设备是什么？** 我们使用模拟器（`goldfish`/`ranchu`）；真实设备需要厂商二进制文件和内核源码。
 
-2. **What devices will you target?** We use the emulator (`goldfish`/`ranchu`);
-   real devices require vendor blobs and kernel sources.
+3. **安卓版本？** 我们从 AOSP `main` 分支构建，在撰写本文时，这是 Android 17（平台 SDK 37，最后稳定版本 17）。固定这些值的发布配置位于 `build/release/`；`build/release/flag_values/trunk_staging/RELEASE_PLATFORM_VERSION_LAST_STABLE.textproto` 包含 `"17"`，`RELEASE_PLATFORM_SDK_VERSION.textproto` 包含 `"37"`。
 
-3. **What Android version?** We build from AOSP `main`, which at the time of
-   writing is Android 17 (platform SDK 37, last-stable version 17). The
-   release configuration that pins these values lives under `build/release/`;
-   `build/release/flag_values/trunk_staging/RELEASE_PLATFORM_VERSION_LAST_STABLE.textproto`
-   carries `"17"` and `RELEASE_PLATFORM_SDK_VERSION.textproto` carries `"37"`.
+4. **品牌是什么？** 自定义 ROM 名称、型号字符串、构建指纹。
 
-4. **What is the branding?** Custom ROM name, model string, build fingerprint.
-5. **What apps ship by default?** Which AOSP apps to keep, which to remove,
-   which third-party APKs to add?
+5. **默认搭载哪些应用？** 保留哪些 AOSP 应用，移除哪些，添加哪些第三方 APK？
 
-6. **What framework changes?** New services, modified behavior, config changes.
+6. **框架更改？** 新服务、修改的行为、配置变更。
 
-### 65.1.3 The ROM We Will Build
+### 65.1.3 我们将构建的 ROM
+在本章中，我们将构建 **"AospBook ROM"** —— 一个包含以下内容的自定义 ROM：
 
-Throughout this chapter we build **"AospBook ROM"** -- a custom ROM that
-includes:
+- 继承自 Goldfish 的自定义设备配置
+- 自定义品牌（产品名称、型号、构建指纹）
+- 一个预构建的第三方应用
+- 一个包含在系统映像中的自定义构建示例应用
+- 一个运行时资源叠加（Runtime Resource Overlay），更改框架和 SystemUI 默认值
+- 一个可通过 AIDL 访问的自定义系统服务
+- 一个自定义开机动画
+- SystemUI 主题修改
+- 自定义签名密钥
+- 一个 OTA 更新包
+- 一个自定义内核模块
+- 一个自定义 HAL 实现
 
-- A custom device configuration inheriting from Goldfish
-- Custom branding (product name, model, build fingerprint)
-- A prebuilt third-party app
-- A custom-built sample app included in the system image
-- A Runtime Resource Overlay changing framework and SystemUI defaults
-- A custom system service accessible via AIDL
-- A custom boot animation
-- SystemUI theme modifications
-- Custom signing keys
-- An OTA update package
-- A custom kernel module
-- A custom HAL implementation
-
-### 65.1.4 Architecture Overview
+### 65.1.4 架构概览
 
 ```mermaid
 graph TD
@@ -114,9 +88,8 @@ graph TD
     end
 ```
 
-### 65.1.5 Directory Layout
-
-Here is the directory tree we will create over the course of this chapter:
+### 65.1.5 目录布局
+以下是我们将在本章过程中创建的目录树：
 
 ```
 device/AospBook/bookphone/
@@ -173,38 +146,28 @@ device/AospBook/bookphone/
 ```
 
 ---
+## 65.2 设置构建环境
 
-## 65.2 Setting Up the Build Environment
+### 65.2.1 硬件要求
 
-### 65.2.1 Hardware Requirements
+构建 AOSP 对资源消耗较大。以下是硬件要求：
 
-Building AOSP is resource-intensive. Here are the requirements:
-
-| Resource | Minimum | Recommended | Our Setup |
+| 资源 | 最低要求 | 推荐配置 | 我们的设置 |
 |----------|---------|-------------|-----------|
-| Disk (source) | 250 GB | 400 GB | 500 GB SSD |
-| Disk (with build) | 400 GB | 600 GB+ | 1 TB NVMe |
-| RAM | 32 GB | 64 GB+ | 64 GB |
-| CPU cores | 4 | 16+ | 16 cores |
-| OS | Ubuntu 22.04+ | Ubuntu 24.04 LTS | Ubuntu 24.04 |
-| File system | ext4 (case-sensitive) | ext4 | ext4 |
+| 磁盘（源代码） | 250 GB | 400 GB | 500 GB SSD |
+| 磁盘（含构建产物） | 400 GB | 600 GB+ | 1 TB NVMe |
+| 内存（RAM） | 32 GB | 64 GB+ | 64 GB |
+| CPU 核心数 | 4 | 16+ | 16 核 |
+| 操作系统（OS） | Ubuntu 22.04+ | Ubuntu 24.04 LTS | Ubuntu 24.04 |
+| 文件系统 | ext4（区分大小写） | ext4 | ext4 |
 
-The build is highly parallel. Each additional core shaves minutes off a full
-build. RAM is the second most important factor -- the linker (`lld`) and
-javac/d8 compilation stages can consume 2-4 GB per parallel job.
+构建过程高度并行。每增加一个核心，完整构建耗时就能减少几分钟。内存是第二大关键因素——链接器（`lld`）以及 javac/d8 编译阶段每个并行任务会消耗 2-4 GB 内存。
 
-A note on the build toolchain: AOSP ships its own host toolchain prebuilts,
-so you do **not** install a JDK or a C/C++ compiler from your distribution.
-The build picks up an in-tree OpenJDK (jdk21 is the global default, with jdk25
-present in-tree for opt-in toolchains; see
-`build/soong/ui/build/config.go`'s `ConfigJavaEnvironment`) and an in-tree
-clang. The host packages below are only the supporting libraries and tools the
-build scripts shell out to.
+关于构建工具链的说明：AOSP 自带宿主工具链预编译文件，因此你**不需要**从发行版安装 JDK 或 C/C++ 编译器。构建系统会使用树内的 OpenJDK（jdk21 为全局默认值，jdk25 也在树内用于可选工具链；参见 `build/soong/ui/build/config.go` 的 `ConfigJavaEnvironment`）和树内的 clang。下面列出的宿主软件包仅是为构建脚本调用所需的支持库和工具。
 
-### 65.2.2 Required Packages (Ubuntu/Debian)
+### 65.2.2 所需软件包（Ubuntu/Debian）
 
-The AOSP build system depends on a specific set of host packages. Install
-them all with:
+AOSP 构建系统依赖一组特定的宿主软件包。使用以下命令一次性安装它们：
 
 ```bash
 # Update package lists
@@ -237,9 +200,9 @@ sudo apt-get install -y \
     python3-protobuf python3-setuptools
 ```
 
-### 65.2.3 Installing the `repo` Tool
+### 65.2.3 安装 `repo` 工具
 
-The `repo` tool orchestrates Git across the hundreds of AOSP repositories:
+`repo` 工具负责协调横跨数百个 AOSP 仓库的 Git 操作：
 
 ```bash
 # Create a bin directory in your home directory
@@ -258,10 +221,9 @@ export PATH=~/bin:$PATH
 repo version
 ```
 
-The `repo` launcher is a Python script that bootstraps the full `repo` tool
-from Google's repository. It requires Python 3.6+.
+`repo` 启动器是一个 Python 脚本，用于从 Google 仓库引导完整的 `repo` 工具。它需要 Python 3.6 或更高版本。
 
-### 65.2.4 Initializing the AOSP Tree
+### 65.2.4 初始化 AOSP 树
 
 ```bash
 # Create your working directory
@@ -277,22 +239,21 @@ repo init -u https://android.googlesource.com/platform/manifest \
 repo sync -c -j$(nproc) --no-tags --no-clone-bundle
 ```
 
-Key flags explained:
+关键标志说明：
 
-| Flag | Purpose |
+| 标志 | 用途 |
 |------|---------|
-| `-b main` | Track the `main` development branch |
-| `--partial-clone` | Enable Git partial clone (saves disk) |
-| `--clone-filter=blob:limit=10M` | Only download blobs under 10 MB initially |
-| `-c` | Sync only the current branch |
-| `-j$(nproc)` | Parallelize across all CPU cores |
-| `--no-tags` | Skip Git tags (saves time/space) |
-| `--no-clone-bundle` | Skip bundle files (sometimes faster) |
+| `-b main` | 跟踪 `main` 开发分支 |
+| `--partial-clone` | 启用 Git 部分克隆（节省磁盘空间） |
+| `--clone-filter=blob:limit=10M` | 初始仅下载 10 MB 以下的 blob |
+| `-c` | 仅同步当前分支 |
+| `-j$(nproc)` | 在所有 CPU 核心上并行处理 |
+| `--no-tags` | 跳过 Git 标签（节省时间/空间） |
+| `--no-clone-bundle` | 跳过捆绑文件（有时更快） |
 
-### 65.2.5 Complete Setup Script
+### 65.2.5 完整安装脚本
 
-Here is a complete, idempotent setup script you can run on a fresh Ubuntu 22.04
-machine:
+以下是一个完整的幂等安装脚本，你可以在全新 Ubuntu 22.04 机器上运行：
 
 ```bash
 #!/bin/bash
@@ -366,11 +327,9 @@ echo "  5. lunch <target>"
 echo "  6. m"
 ```
 
-### 65.2.6 Setting Up ccache
+### 65.2.6 设置 ccache
 
-The compiler cache `ccache` dramatically reduces rebuild times. After the
-initial full build (~2-4 hours), incremental builds that only change a few files
-can complete in minutes.
+编译器缓存 `ccache` 能大幅减少重新构建的时间。在完成首次完整构建（约 2-4 小时）后，仅修改少量文件的增量构建可在几分钟内完成。
 
 ```bash
 # Set cache size (50 GB is reasonable for AOSP)
@@ -387,7 +346,7 @@ export CCACHE_DIR=$HOME/.ccache
 EOF
 ```
 
-Check cache statistics after a build:
+构建后检查缓存统计信息：
 
 ```bash
 ccache -s
@@ -398,9 +357,9 @@ ccache -s
 # cache hit rate                     84.56 %
 ```
 
-### 65.2.7 Initializing the Build Environment
+### 65.2.7 初始化构建环境
 
-Every time you open a new shell, initialize the build environment:
+每次打开新 shell 时，需要初始化构建环境：
 
 ```bash
 cd ~/aosp
@@ -418,12 +377,9 @@ source build/envsetup.sh
 #   godir    - Go to the directory containing a file
 ```
 
-The `envsetup.sh` script (located at `build/make/envsetup.sh`) sets up the
-shell with functions and environment variables needed for the build. It scans
-all `device/*/` and `vendor/*/` directories for `vendorsetup.sh` files and
-sources them, which registers additional lunch targets.
+`envsetup.sh` 脚本（位于 `build/make/envsetup.sh`）会用构建所需的函数和环境变量来设置 shell。它会扫描所有 `device/*/` 和 `vendor/*/` 目录中的 `vendorsetup.sh` 文件并加载它们，从而注册额外的 `lunch` 目标。
 
-### 65.2.8 Understanding Lunch Targets
+### 65.2.8 理解 Lunch 目标
 
 ```bash
 # Run lunch with no arguments for an interactive menu, or list the pieces
@@ -436,30 +392,27 @@ list_variants   # user, userdebug, eng
 lunch sdk_phone64_x86_64-trunk_staging-userdebug
 ```
 
-`list_products`, `list_releases`, and `list_variants` are defined in
-`build/make/envsetup.sh`; `lunch` itself accepts a fully spelled
-`<product>-<release>-<variant>` string or, with no argument, prints a menu.
+`list_products`、`list_releases` 和 `list_variants` 定义在 `build/make/envsetup.sh` 中；`lunch` 本身接受完整拼写的 `<product>-<release>-<variant>` 字符串，如果不带参数则打印菜单。
 
-A lunch target has the form `<product>-<release>-<variant>`:
+一个 lunch 目标的格式为 `<product>-<release>-<variant>`：
 
-| Component | Values | Description |
+| 组件 | 值 | 说明 |
 |-----------|--------|-------------|
-| Product | `sdk_phone64_x86_64` | Defined in `AndroidProducts.mk` |
-| Release | `trunk_staging` | Release configuration |
-| Variant | `userdebug` | `user`, `userdebug`, or `eng` |
+| 产品（Product） | `sdk_phone64_x86_64` | 在 `AndroidProducts.mk` 中定义 |
+| 发布配置（Release） | `trunk_staging` | 发布配置 |
+| 变体（Variant） | `userdebug` | `user`、`userdebug` 或 `eng` |
 
-The three build variants control debuggability:
+三种构建变体控制可调试性：
 
-| Variant | `ro.debuggable` | `adb` | Root | Use Case |
+| 变体 | `ro.debuggable` | `adb` | Root | 用途 |
 |---------|-----------------|-------|------|----------|
-| `user` | 0 | off by default | no | Production/release |
-| `userdebug` | 1 | on | adb root | Development with prod-like behavior |
-| `eng` | 1 | on | always root | Full development/debugging |
+| `user` | 0 | 默认关闭 | 否 | 生产/发布 |
+| `userdebug` | 1 | 开启 | adb root | 开发（行为接近生产） |
+| `eng` | 1 | 开启 | 始终 root | 全面开发/调试 |
 
-For our custom ROM, we will create our own lunch target that replaces
-`sdk_phone64_x86_64`.
+对于我们的自定义 ROM，我们将创建自己的 lunch 目标来替代 `sdk_phone64_x86_64`。
 
-### 65.2.9 Build Process Overview
+### 65.2.9 构建流程概览
 
 ```mermaid
 flowchart TD
@@ -490,34 +443,22 @@ flowchart TD
     style R fill:#e8f5e9
 ```
 
-In Android 17 the final build step runs through **Siso** rather than classic
-Ninja by default. `build/soong/ui/build/config.go` sets
-`NINJA_DEFAULT = NINJA_SISO`, so `m` drives the Soong-generated build graph with
-Siso unless you override it (set `SOONG_NINJA=ninja` to fall back to classic
-Ninja; macOS CI builders also fall back automatically). Siso is wire-compatible
-with the Ninja manifest Soong emits, so from a ROM author's perspective the
-build still "feels like Ninja" -- the same `m`, the same `out/` layout -- but it
-adds better remote-execution and caching hooks. Everything in this chapter works
-identically under either executor.
+在 Android 17 中，最终构建步骤默认通过 **Siso** 运行，而非传统的 Ninja。`build/soong/ui/build/config.go` 设置了 `NINJA_DEFAULT = NINJA_SISO`，因此 `m` 命令使用 Siso 驱动 Soong 生成的构建图，除非你覆盖它（设置 `SOONG_NINJA=ninja` 可回退到经典 Ninja；macOS CI 构建器也会自动回退）。Siso 与 Soong 输出的 Ninja 清单在线兼容，因此从 ROM 作者的角度来看，构建仍然“感觉像 Ninja”——相同的 `m`，相同的 `out/` 布局——但它增加了更好的远程执行和缓存钩子。本章的所有内容在两个执行器下的表现完全相同。
 
 ---
+## 65.3 创建设备配置
 
-## 65.3 Creating a Device Configuration
+这是定制 ROM 的核心：设备配置目录。它告诉构建系统要构建什么、如何构建以及每个分区中要包含什么内容。
 
-This is the heart of a custom ROM: the device configuration directory. It tells
-the build system what to build, how to build it, and what goes into each
-partition.
+### 65.3.1 理解 Goldfish 设备树
 
-### 65.3.1 Understanding the Goldfish Device Tree
-
-Before creating our own, let us understand the existing emulator device tree.
-The Goldfish emulator configuration lives at:
+在创建我们自己的配置之前，让我们先了解现有的模拟器设备树。Goldfish 模拟器配置位于：
 
 ```
 device/generic/goldfish/
 ```
 
-Its structure is:
+其结构为：
 
 ```
 device/generic/goldfish/
@@ -551,7 +492,7 @@ device/generic/goldfish/
         init.ranchu.rc
 ```
 
-The product definition chain for `sdk_phone64_x86_64` is:
+`sdk_phone64_x86_64` 的产品定义链如下：
 
 ```mermaid
 graph TD
@@ -575,10 +516,9 @@ graph TD
     style A2 fill:#e1f5fe
 ```
 
-Let us examine the key files in this chain.
+让我们检查该链中的关键文件。
 
-**`device/generic/goldfish/AndroidProducts.mk`** -- lists every product
-makefile:
+**`device/generic/goldfish/AndroidProducts.mk`** —— 列出每个产品 makefile：
 
 ```makefile
 # device/generic/goldfish/AndroidProducts.mk
@@ -588,8 +528,7 @@ PRODUCT_MAKEFILES := \
     ...
 ```
 
-**`device/generic/goldfish/64bitonly/product/sdk_phone64_x86_64.mk`** -- the
-top-level product definition:
+**`device/generic/goldfish/64bitonly/product/sdk_phone64_x86_64.mk`** —— 顶层产品定义：
 
 ```makefile
 # device/generic/goldfish/64bitonly/product/sdk_phone64_x86_64.mk
@@ -607,17 +546,16 @@ PRODUCT_DEVICE := emu64x
 PRODUCT_MODEL := Android SDK built for x86_64
 ```
 
-These four `PRODUCT_*` variables are the identity of a build target:
+这四个 `PRODUCT_*` 变量是构建目标的身份标识：
 
-| Variable | Purpose | Our Value |
+| 变量 | 用途 | 我们的值 |
 |----------|---------|-----------|
-| `PRODUCT_NAME` | Lunch target name | `bookphone` |
-| `PRODUCT_DEVICE` | Board/device name, maps to `BoardConfig.mk` | `bookdevice` |
-| `PRODUCT_BRAND` | Brand shown in Settings | `AospBook` |
-| `PRODUCT_MODEL` | Model shown in Settings | `AospBook Phone` |
+| `PRODUCT_NAME` | Lunch 目标名称 | `bookphone` |
+| `PRODUCT_DEVICE` | 板级/设备名称，对应 `BoardConfig.mk` | `bookdevice` |
+| `PRODUCT_BRAND` | 在「设置」中显示的品牌 | `AospBook` |
+| `PRODUCT_MODEL` | 在「设置」中显示的型号 | `AospBook Phone` |
 
-**`device/generic/goldfish/board/BoardConfigCommon.mk`** -- hardware-level
-configuration that all Goldfish targets share:
+**`device/generic/goldfish/board/BoardConfigCommon.mk`** —— 所有 Goldfish 目标共享的硬件级配置：
 
 ```makefile
 # device/generic/goldfish/board/BoardConfigCommon.mk (key excerpts)
@@ -651,10 +589,9 @@ BOARD_EMULATOR_DYNAMIC_PARTITIONS_PARTITION_LIST := \
   vendor
 ```
 
-### 65.3.2 Creating Our Device Directory
+### 65.3.2 创建我们的设备目录
 
-Now we create our own device configuration. The convention is
-`device/<vendor>/<device>`:
+现在我们创建自己的设备配置。约定格式为 `device/<供应商>/<设备>`：
 
 ```bash
 # Create the directory structure
@@ -663,7 +600,7 @@ mkdir -p device/AospBook/bookphone
 
 ### 65.3.3 AndroidProducts.mk
 
-This file registers our product with the build system:
+该文件将我们的产品注册到构建系统中：
 
 ```makefile
 # device/AospBook/bookphone/AndroidProducts.mk
@@ -675,14 +612,11 @@ PRODUCT_MAKEFILES := \
     $(LOCAL_DIR)/bookphone.mk
 ```
 
-When the build system scans `device/` directories, it looks for
-`AndroidProducts.mk` files. Each path listed in `PRODUCT_MAKEFILES` defines a
-lunch target whose name is the `PRODUCT_NAME` set inside that makefile.
+当构建系统扫描 `device/` 目录时，它会查找 `AndroidProducts.mk` 文件。`PRODUCT_MAKEFILES` 中列出的每个路径都定义了一个 lunch 目标，其名称由该 makefile 中设置的 `PRODUCT_NAME` 决定。
 
-### 65.3.4 The Product Makefile: bookphone.mk
+### 65.3.4 产品 Makefile：bookphone.mk
 
-This is the top-level product definition. It inherits from Goldfish to get all
-the emulator infrastructure, then overlays our customizations:
+这是顶层产品定义。它从 Goldfish 继承以获取所有模拟器基础设施，然后覆盖我们的自定义内容：
 
 ```makefile
 # device/AospBook/bookphone/bookphone.mk
@@ -737,9 +671,9 @@ PRODUCT_PROPERTY_OVERRIDES += \
     persist.sys.timezone=America/Los_Angeles
 ```
 
-### 65.3.5 The Device Makefile: device.mk
+### 65.3.5 设备 Makefile：device.mk
 
-This file contains device-specific packages, copy files, and properties:
+该文件包含设备特定的软件包、复制文件和属性：
 
 ```makefile
 # device/AospBook/bookphone/device.mk
@@ -787,8 +721,7 @@ PRODUCT_SOONG_NAMESPACES += device/AospBook/bookphone
 
 ### 65.3.6 BoardConfig.mk
 
-The board configuration defines hardware-level parameters. Since we are
-targeting the emulator, we inherit from Goldfish's board config:
+板级配置定义了硬件级参数。由于我们的目标平台是模拟器，我们从 Goldfish 的板级配置继承：
 
 ```makefile
 # device/AospBook/bookphone/BoardConfig.mk
@@ -835,9 +768,9 @@ TARGET_NO_RECOVERY := true
 BOARD_AVB_ENABLE := true
 ```
 
-### 65.3.7 How the Build System Discovers Our Product
+### 65.3.7 构建系统如何发现我们的产品
 
-When you run `lunch bookphone-trunk_staging-userdebug`, the build system:
+当你运行 `lunch bookphone-trunk_staging-userdebug` 时，构建系统会：
 
 ```mermaid
 sequenceDiagram
@@ -862,10 +795,9 @@ sequenceDiagram
     Build System->>User: Build environment configured
 ```
 
-### 65.3.8 Verifying the Product Registration
+### 65.3.8 验证产品注册
 
-After creating these files, verify that the build system recognizes your
-product:
+创建这些文件后，验证构建系统是否识别了你的产品：
 
 ```bash
 # Source the environment
@@ -885,32 +817,29 @@ echo "TARGET_ARCH=$TARGET_ARCH"               # x86_64
 printconfig
 ```
 
-### 65.3.9 The Product Variable Namespace
+### 65.3.9 产品变量命名空间
 
-The build system defines a rich set of `PRODUCT_*` variables. Here are the most
-important ones for ROM building:
+构建系统定义了一组丰富的 `PRODUCT_*` 变量。以下是 ROM 构建中最重要的一些变量：
 
-| Variable | Purpose | Example |
+| 变量 | 用途 | 示例 |
 |----------|---------|---------|
-| `PRODUCT_NAME` | Lunch target name | `bookphone` |
-| `PRODUCT_DEVICE` | Maps to board config directory | `bookdevice` |
-| `PRODUCT_BRAND` | Brand string | `AospBook` |
-| `PRODUCT_MODEL` | Model string | `AospBook Phone` |
-| `PRODUCT_MANUFACTURER` | Manufacturer string | `AospBook` |
-| `PRODUCT_PACKAGES` | Modules to include in the build | `BookSampleApp` |
-| `PRODUCT_COPY_FILES` | Files to copy into the image | `src:dest` pairs |
-| `PRODUCT_PROPERTY_OVERRIDES` | System properties (`/system`) | `ro.foo=bar` |
-| `PRODUCT_PRODUCT_PROPERTIES` | Product properties (`/product`) | `ro.foo=bar` |
-| `PRODUCT_VENDOR_PROPERTIES` | Vendor properties (`/vendor`) | `ro.foo=bar` |
-| `PRODUCT_SOONG_NAMESPACES` | Soong module search paths | directory paths |
-| `PRODUCT_ENFORCE_RRO_TARGETS` | Force RRO on targets | `framework-res` |
-| `PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS` | Exclude from RRO enforcement | overlay paths |
+| `PRODUCT_NAME` | Lunch 目标名称 | `bookphone` |
+| `PRODUCT_DEVICE` | 对应板级配置目录 | `bookdevice` |
+| `PRODUCT_BRAND` | 品牌字符串 | `AospBook` |
+| `PRODUCT_MODEL` | 型号字符串 | `AospBook Phone` |
+| `PRODUCT_MANUFACTURER` | 制造商字符串 | `AospBook` |
+| `PRODUCT_PACKAGES` | 要包含在构建中的模块 | `BookSampleApp` |
+| `PRODUCT_COPY_FILES` | 要复制到镜像中的文件 | `src:dest` 对 |
+| `PRODUCT_PROPERTY_OVERRIDES` | 系统属性（`/system`） | `ro.foo=bar` |
+| `PRODUCT_PRODUCT_PROPERTIES` | 产品属性（`/product`） | `ro.foo=bar` |
+| `PRODUCT_VENDOR_PROPERTIES` | 供应商属性（`/vendor`） | `ro.foo=bar` |
+| `PRODUCT_SOONG_NAMESPACES` | Soong 模块搜索路径 | 目录路径 |
+| `PRODUCT_ENFORCE_RRO_TARGETS` | 对目标强制使用 RRO | `framework-res` |
+| `PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS` | 排除 RRO 强制 | overlay 路径 |
 
-### 65.3.10 The Inheritance Mechanism
+### 65.3.10 继承机制
 
-The `$(call inherit-product, ...)` function is the cornerstone of product
-configuration. It works by appending the included makefile's variable values to
-the including makefile's variables:
+`$(call inherit-product, ...)` 函数是产品配置的基石。它的工作原理是将被包含的 makefile 的变量值追加到包含它的 makefile 的变量中：
 
 ```makefile
 # In parent.mk:
@@ -923,37 +852,24 @@ PRODUCT_PACKAGES += ChildApp
 # Result: PRODUCT_PACKAGES = ParentApp ChildApp
 ```
 
-This is different from a simple `include` statement. The `inherit-product`
-function uses a namespace mechanism to prevent variable collisions when
-multiple makefiles define the same variable.
+这与简单的 `include` 语句不同。`inherit-product` 函数使用一种命名空间机制，以防止多个 makefile 定义相同变量时发生冲突。
 
-There is also `$(call inherit-product-if-exists, ...)` which silently succeeds
-if the file does not exist -- useful for optional vendor overlays.
+还有 `$(call inherit-product-if-exists, ...)`，如果文件不存在则静默成功——这对于可选的供应商覆盖层非常有用。
 
-### 65.3.11 Generic System Images and Device Bring-Up
+### 65.3.11 通用系统映像与设备启动
 
-Our `bookphone` product builds a complete device image, but Android also ships a
-**Generic System Image (GSI)**: a single `system.img` built to the Treble
-interface contract that can boot on top of any Treble-compliant vendor
-partition. The GSI is how you sanity-check a new device's vendor implementation
-against pure AOSP, and how Compatibility Test Suite on GSI (CTS-on-GSI) and the
-Vendor Test Suite validate the vendor/system split.
+我们的 `bookphone` 产品构建了一个完整的设备映像，但 Android 还附带了一个**通用系统映像（GSI）**：一个单一的 `system.img`，它按照 Treble 接口合约构建，可以在任何符合 Treble 规范的供应商分区之上启动。GSI 是用于对照纯 AOSP 验证新设备供应商实现的合理性检查工具，同时兼容性测试套件（CTS-on-GSI）和供应商测试套件（VTS）也用它来验证供应商/系统分离。
 
-The GSI products live in `build/make/target/product/`:
+GSI 产品位于 `build/make/target/product/` 目录下：
 
 ```bash
 lunch aosp_arm64-trunk_staging-userdebug   # arm64 GSI
 lunch aosp_x86_64-trunk_staging-userdebug  # x86_64 GSI
 ```
 
-`build/make/target/product/aosp_arm64.mk` documents itself as "the system image
-of aosp_arm64-userdebug is a GSI" and pulls in `generic_system.mk` plus
-`gsi_release.mk`; its board config comes from
-`build/make/target/board/BoardConfigGsiCommon.mk`. Android 17 also ships
-`aosp_arm64_fullmte.mk`, a GSI variant with the Arm Memory Tagging Extension
-forced on for heap-corruption testing.
+`build/make/target/product/aosp_arm64.mk` 自述为 "aosp_arm64-userdebug 的系统映像是一个 GSI"，并引入了 `generic_system.mk` 和 `gsi_release.mk`；其板级配置来自 `build/make/target/board/BoardConfigGsiCommon.mk`。Android 17 还提供了 `aosp_arm64_fullmte.mk`，这是一个强制启用 Arm 内存标记扩展（MTE）以进行堆破坏测试的 GSI 变体。
 
-The bring-up flow for a real device using a GSI is:
+使用 GSI 进行真实设备启动的流程是：
 
 ```mermaid
 graph TD
@@ -967,8 +883,7 @@ graph TD
     style G fill:#e8f5e9
 ```
 
-Flashing a GSI typically uses `fastbootd` (userspace fastboot) because `system`
-is a dynamic partition:
+刷写 GSI 通常使用 `fastbootd`（用户空间 fastboot），因为 `system` 是一个动态分区：
 
 ```bash
 fastboot reboot fastboot          # enter fastbootd
@@ -977,22 +892,16 @@ fastboot -w                        # wipe userdata (required on a different syst
 fastboot reboot
 ```
 
-GSIs are a debugging and conformance tool, not a daily-driver ROM: they carry no
-vendor apps and rely entirely on the device's existing vendor partition. For our
-custom ROM we build the full device image instead, but knowing the GSI path is
-essential when bringing a custom ROM to a new piece of hardware.
+GSI 是一种调试和合规性工具，不是日常使用的 ROM：它们不包含任何供应商应用，完全依赖设备现有的供应商分区。对于我们的定制 ROM，我们将构建完整的设备映像，但了解 GSI 路径对于将定制 ROM 引入新硬件至关重要。
 
 ---
+## 65.4 添加自定义应用
 
-## 65.4 Adding Custom Apps
+### 65.4.1 理解 PRODUCT_PACKAGES
 
-### 65.4.1 Understanding PRODUCT_PACKAGES
+出现在 `PRODUCT_PACKAGES` 中的每个模块都会被构建并包含在相应的分区映像中。模块名称映射到在 `Android.bp`（Soong）或 `Android.mk`（Make）文件中定义的构建规则。
 
-Every module that appears in `PRODUCT_PACKAGES` is built and included in the
-appropriate partition image. The module name maps to a build rule defined in
-either an `Android.bp` (Soong) or `Android.mk` (Make) file.
-
-The base system packages are defined in `build/make/target/product/base_system.mk`:
+基本系统包定义在 `build/make/target/product/base_system.mk`：
 
 ```makefile
 # build/make/target/product/base_system.mk (excerpt)
@@ -1008,13 +917,11 @@ PRODUCT_PACKAGES += \
     ...
 ```
 
-These are the minimum packages for a functional Android system. Our product
-inherits them through the Goldfish phone configuration chain.
+这些是功能性 Android 系统的最小包。我们的产品通过 Goldfish 手机配置链继承它们。
 
-### 65.4.2 Adding a Prebuilt APK
+### 65.4.2 添加预构建 APK
 
-Suppose you have a third-party APK (e.g., a PDF reader) that you want to
-include in your ROM. Create a prebuilt module:
+假设你有一个第三方 APK（例如，PDF 阅读器）想要包含在你的 ROM 中。创建一个预构建模块：
 
 ```
 device/AospBook/bookphone/apps/prebuilt/BookReader/
@@ -1022,7 +929,7 @@ device/AospBook/bookphone/apps/prebuilt/BookReader/
     BookReader.apk
 ```
 
-The `Android.bp` file defines a prebuilt app:
+`Android.bp` 文件定义了一个预构建应用：
 
 ```json
 // device/AospBook/bookphone/apps/prebuilt/BookReader/Android.bp
@@ -1055,20 +962,19 @@ android_app_import {
 }
 ```
 
-Key `android_app_import` properties:
+关键 `android_app_import` 属性：
 
-| Property | Values | Description |
-|----------|--------|-------------|
-| `apk` | filename | Path to the APK file |
-| `presigned` | `true`/`false` | Keep existing signature vs. re-sign |
-| `certificate` | `"platform"`, `"shared"`, `"media"`, path | Signing key |
-| `privileged` | `true`/`false` | Install to `priv-app/` |
-| `product_specific` | `true`/`false` | Install to `/product` partition |
-| `vendor` | `true`/`false` | Install to `/vendor` partition |
-| `dex_preopt.enabled` | `true`/`false` | Pre-optimize DEX at build time |
+| 属性 | 值 | 描述 |
+|------|------|------|
+| `apk` | 文件名 | APK 文件的路径 |
+| `presigned` | `true`/`false` | 保留现有签名 vs. 重新签名 |
+| `certificate` | `"platform"`、`"shared"`、`"media"`、路径 | 签名密钥 |
+| `privileged` | `true`/`false` | 安装到 `priv-app/` |
+| `product_specific` | `true`/`false` | 安装到 `/product` 分区 |
+| `vendor` | `true`/`false` | 安装到 `/vendor` 分区 |
+| `dex_preopt.enabled` | `true`/`false` | 在构建时预优化 DEX |
 
-If your APK is not already signed with the correct key, use `certificate`
-instead of `presigned`:
+如果你的 APK 尚未使用正确的密钥签名，请使用 `certificate` 替代 `presigned`：
 
 ```json
 android_app_import {
@@ -1082,21 +988,20 @@ android_app_import {
 }
 ```
 
-The signing key names map to files in `build/make/target/product/security/`:
+签名密钥名称映射到 `build/make/target/product/security/` 中的文件：
 
-| Key name | Files | Used for |
-|----------|-------|----------|
-| `platform` | `platform.pk8`, `platform.x509.pem` | System apps with `android:sharedUserId="android.uid.system"` |
-| `shared` | `shared.pk8`, `shared.x509.pem` | Apps sharing data (Contacts, Phone) |
-| `media` | `media.pk8`, `media.x509.pem` | Media/download system apps |
-| `testkey` | `testkey.pk8`, `testkey.x509.pem` | Default development signing key |
+| 密钥名称 | 文件 | 用途 |
+|----------|------|------|
+| `platform` | `platform.pk8`、`platform.x509.pem` | 具有 `android:sharedUserId="android.uid.system"` 的系统应用 |
+| `shared` | `shared.pk8`、`shared.x509.pem` | 共享数据的应用（联系人、电话） |
+| `media` | `media.pk8`、`media.x509.pem` | 媒体/下载系统应用 |
+| `testkey` | `testkey.pk8`、`testkey.x509.pem` | 默认开发签名密钥 |
 
-### 65.4.3 Building a Custom App into the Image
+### 65.4.3 将自定义应用构建到映像中
 
-Now let us create a custom app from source. This app will be built as part of
-the AOSP build, compiled, signed, and placed into the system image.
+现在让我们从源代码创建一个自定义应用。该应用将作为 AOSP 构建的一部分进行构建、编译、签名并被放置到系统映像中。
 
-Create the app directory:
+创建应用目录：
 
 ```
 device/AospBook/bookphone/apps/BookSampleApp/
@@ -1116,7 +1021,7 @@ device/AospBook/bookphone/apps/BookSampleApp/
                     MainActivity.java
 ```
 
-**Android.bp** -- the Soong build definition:
+**Android.bp** —— Soong 构建定义：
 
 ```json
 // device/AospBook/bookphone/apps/BookSampleApp/Android.bp
@@ -1162,7 +1067,7 @@ android_app {
 }
 ```
 
-**AndroidManifest.xml**:
+**AndroidManifest.xml**：
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -1188,7 +1093,7 @@ android_app {
 </manifest>
 ```
 
-**MainActivity.java**:
+**MainActivity.java**：
 
 ```java
 // device/AospBook/bookphone/apps/BookSampleApp/src/com/aospbook/sample/MainActivity.java
@@ -1241,7 +1146,7 @@ public class MainActivity extends Activity {
 }
 ```
 
-**res/values/strings.xml**:
+**res/values/strings.xml**：
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -1250,7 +1155,7 @@ public class MainActivity extends Activity {
 </resources>
 ```
 
-**res/layout/activity_main.xml**:
+**res/layout/activity_main.xml**：
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -1271,9 +1176,9 @@ public class MainActivity extends Activity {
 </LinearLayout>
 ```
 
-### 65.4.4 Removing Default Apps
+### 65.4.4 移除默认应用
 
-To remove default AOSP apps you do not want, use `PRODUCT_PACKAGES_REMOVE`:
+要移除你不想要的默认 AOSP 应用，请使用 `PRODUCT_PACKAGES_REMOVE`：
 
 ```makefile
 # In device.mk
@@ -1285,23 +1190,18 @@ PRODUCT_PACKAGES_REMOVE += \
     Music
 ```
 
-This removes these apps from the set inherited from parent makefiles. The apps
-are still built (they may be dependencies of other modules), but they are not
-installed into the image.
+这将从父 makefile 继承的集合中移除这些应用。这些应用仍然会被构建（它们可能是其他模块的依赖项），但不会安装到映像中。
 
-Alternatively, you can exclude entire AOSP app categories by not inheriting
-certain makefiles. For example, if you do not want telephony apps:
+或者，你可以通过不继承某些 makefile 来排除整个 AOSP 应用类别。例如，如果你不想要电话应用：
 
 ```makefile
 # Instead of inheriting full_base_telephony.mk, inherit full_base.mk
 $(call inherit-product, $(SRC_TARGET_DIR)/product/full_base.mk)
 ```
 
-### 65.4.5 Privileged Apps and Permissions
+### 65.4.5 特权应用和权限
 
-Apps installed to `/system/priv-app/` or `/product/priv-app/` can request
-privileged permissions not available to regular apps. To make an app
-privileged:
+安装到 `/system/priv-app/` 或 `/product/priv-app/` 的应用可以请求普通应用不可用的特权权限。要使应用成为特权应用：
 
 ```json
 // In Android.bp
@@ -1314,7 +1214,7 @@ android_app {
 }
 ```
 
-Privileged apps need a permissions allowlist. Create:
+特权应用需要一个权限许可列表。创建：
 
 ```xml
 <!-- device/AospBook/bookphone/permissions/privapp-permissions-bookphone.xml -->
@@ -1327,7 +1227,7 @@ Privileged apps need a permissions allowlist. Create:
 </permissions>
 ```
 
-And copy it into the image:
+并将其复制到映像中：
 
 ```makefile
 # In device.mk
@@ -1335,7 +1235,7 @@ PRODUCT_COPY_FILES += \
     device/AospBook/bookphone/permissions/privapp-permissions-bookphone.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/permissions/privapp-permissions-bookphone.xml
 ```
 
-### 65.4.6 App Installation Locations
+### 65.4.6 应用安装位置
 
 ```mermaid
 graph TD
@@ -1352,11 +1252,11 @@ graph TD
     style D fill:#fff3e0
 ```
 
-The build system maps module properties to installation paths:
+构建系统将模块属性映射到安装路径：
 
-| `Android.bp` Property | Installation Path |
-|------------------------|-------------------|
-| (none -- default) | `/system/app/<name>/` |
+| `Android.bp` 属性 | 安装路径 |
+|-------------------|----------|
+| （无 — 默认） | `/system/app/<name>/` |
 | `privileged: true` | `/system/priv-app/<name>/` |
 | `product_specific: true` | `/product/app/<name>/` |
 | `product_specific: true` + `privileged: true` | `/product/priv-app/<name>/` |
@@ -1364,25 +1264,21 @@ The build system maps module properties to installation paths:
 | `system_ext_specific: true` | `/system_ext/app/<name>/` |
 
 ---
+## 65.5 修改框架行为
 
-## 65.5 Modifying Framework Behavior
+### 65.5.1 运行时资源覆盖（Runtime Resource Overlay, RRO）
 
-### 65.5.1 Runtime Resource Overlay (RRO)
+运行时资源覆盖（RRO）是推荐的自定义框架行为方式，无需修改框架源代码。RRO 是一个小型 APK，仅包含覆盖目标包中默认值的资源。
 
-Runtime Resource Overlays are the recommended way to customize framework
-behavior without modifying framework source code. An RRO is a small APK
-containing only resources that override the default values in a target package.
-
-The framework's configurable behavior is defined in:
+框架的可配置行为定义在：
 
 ```
 frameworks/base/core/res/res/values/config.xml
 ```
 
-This file (7,759 lines) contains hundreds of configuration values. RROs can
-override any of them.
+该文件（7759 行）包含数百个配置值。RRO 可以覆盖其中任意一个。
 
-**How RROs work:**
+**RRO 的工作原理：**
 
 ```mermaid
 sequenceDiagram
@@ -1403,9 +1299,9 @@ sequenceDiagram
     RRO-->>App: Return overridden value
 ```
 
-**Creating a Framework RRO:**
+**创建框架 RRO：**
 
-Create the overlay directory structure:
+创建覆盖目录结构：
 
 ```
 device/AospBook/bookphone/overlay/BookFrameworkOverlay/
@@ -1417,7 +1313,7 @@ device/AospBook/bookphone/overlay/BookFrameworkOverlay/
             bools.xml
 ```
 
-**Android.bp**:
+**Android.bp：**
 
 ```json
 // device/AospBook/bookphone/overlay/BookFrameworkOverlay/Android.bp
@@ -1437,7 +1333,7 @@ runtime_resource_overlay {
 }
 ```
 
-**AndroidManifest.xml**:
+**AndroidManifest.xml：**
 
 ```xml
 <!-- device/AospBook/bookphone/overlay/BookFrameworkOverlay/AndroidManifest.xml -->
@@ -1454,15 +1350,15 @@ runtime_resource_overlay {
 </manifest>
 ```
 
-Key manifest attributes:
+关键的清单属性：
 
-| Attribute | Value | Meaning |
-|-----------|-------|---------|
-| `targetPackage` | `"android"` | Overlay targets the framework |
-| `isStatic` | `"true"` | Always enabled, cannot be disabled by user |
-| `priority` | `"10"` | Higher priority wins when multiple overlays exist |
+| 属性（Attribute） | 值（Value） | 含义（Meaning） |
+|-------------------|-------------|------------------|
+| `targetPackage`   | `"android"` | 覆盖目标为框架 |
+| `isStatic`        | `"true"`    | 始终启用，用户无法禁用 |
+| `priority`        | `"10"`      | 存在多个覆盖时，优先级高的生效 |
 
-**res/values/config.xml** -- override framework defaults:
+**res/values/config.xml** —— 覆盖框架默认值：
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -1498,27 +1394,27 @@ Key manifest attributes:
 </resources>
 ```
 
-To see all overridable framework config values, examine:
+要查看所有可覆盖的框架配置值，请检查：
 
 ```
 frameworks/base/core/res/res/values/config.xml
 ```
 
-Some commonly overridden values for custom ROMs:
+自定义 ROM 中一些常用的覆盖值：
 
-| Resource | Type | Default | Description |
-|----------|------|---------|-------------|
-| `config_defaultNightMode` | integer | 0 | Default UI mode (dark/light) |
-| `config_longPressOnPowerBehavior` | integer | 1 | Power button long-press |
-| `config_dozeAlwaysOnDisplayAvailable` | bool | false | Always-on display |
-| `config_enableLockScreenRotation` | bool | false | Lock screen rotation |
-| `config_screenBrightnessSettingDefault` | integer | varies | Default brightness |
-| `config_defaultBatteryPercentageSetting` | bool | false | Battery % in status bar |
-| `config_enableHapticTextHandle` | bool | false | Text selection haptics |
+| 资源（Resource） | 类型（Type） | 默认值（Default） | 描述（Description） |
+|------------------|--------------|-------------------|----------------------|
+| `config_defaultNightMode` | integer | 0 | 默认界面模式（深色/浅色） |
+| `config_longPressOnPowerBehavior` | integer | 1 | 电源键长按行为 |
+| `config_dozeAlwaysOnDisplayAvailable` | bool | false | 始终显示（Always-on display） |
+| `config_enableLockScreenRotation` | bool | false | 锁屏旋转 |
+| `config_screenBrightnessSettingDefault` | integer | 因设备而异 | 默认亮度 |
+| `config_defaultBatteryPercentageSetting` | bool | false | 状态栏电池百分比 |
+| `config_enableHapticTextHandle` | bool | false | 文本选择触感反馈 |
 
-### 65.5.2 Verifying RRO Installation
+### 65.5.2 验证 RRO 安装
 
-After building, you can verify that your overlay is active:
+构建完成后，您可以验证您的覆盖是否生效：
 
 ```bash
 # On the running device/emulator:
@@ -1534,24 +1430,21 @@ adb shell cmd overlay dump com.aospbook.overlay.framework
 adb shell settings get system screen_brightness
 ```
 
-### 65.5.3 Modifying Framework Source Code
+### 65.5.3 修改框架源代码
 
-For changes that cannot be achieved through RROs, you must modify framework
-source code directly. This is the most invasive form of customization and
-requires careful management (especially when rebasing on new AOSP releases).
+对于无法通过 RRO 实现的更改，您必须直接修改框架源代码。这是最侵入性的自定义方式，需要谨慎管理（尤其是在基于新 AOSP 版本进行 rebase 时）。
 
-**Example: Adding a Custom System Property to Settings**
+**示例：向设置中添加自定义系统属性**
 
-Suppose we want to expose our ROM version in the Settings app. The About Phone
-screen reads build properties from `android.os.Build`.
+假设我们想在设置应用中显示我们的 ROM 版本。关于手机屏幕从 `android.os.Build` 读取构建属性。
 
-The Build class is defined at:
+Build 类定义在：
 
 ```
 frameworks/base/core/java/android/os/Build.java
 ```
 
-We can add a new field:
+我们可以添加一个新字段：
 
 ```java
 // Add to frameworks/base/core/java/android/os/Build.java
@@ -1565,20 +1458,18 @@ public static final String AOSPBOOK_VERSION =
     SystemProperties.get("ro.aospbook.version", "unknown");
 ```
 
-This property is set by our product configuration:
+该属性由我们的产品配置设置：
 
 ```makefile
 # In device.mk or bookphone.mk
 PRODUCT_PROPERTY_OVERRIDES += ro.aospbook.version=1.0.0
 ```
 
-### 65.5.4 Adding a New System Service
+### 65.5.4 添加新的系统服务
 
-A system service runs in the `system_server` process and provides an API
-that apps can call via Binder IPC. This is the most powerful form of framework
-customization.
+系统服务在 `system_server` 进程中运行，并通过 Binder IPC 提供 API 供应用调用。这是最强大的框架自定义形式。
 
-**Architecture of a system service:**
+**系统服务架构：**
 
 ```mermaid
 graph TD
@@ -1604,9 +1495,9 @@ graph TD
     style F fill:#fff3e0
 ```
 
-**Step 1: Define the AIDL Interface**
+**步骤 1：定义 AIDL 接口**
 
-Create the directory structure:
+创建目录结构：
 
 ```
 device/AospBook/bookphone/services/BookService/
@@ -1620,7 +1511,7 @@ device/AospBook/bookphone/services/BookService/
             BookServiceManager.java
 ```
 
-**IBookService.aidl**:
+**IBookService.aidl：**
 
 ```java
 // device/AospBook/bookphone/services/BookService/aidl/com/aospbook/service/IBookService.aidl
@@ -1663,9 +1554,9 @@ interface IBookService {
 }
 ```
 
-**Step 2: Implement the Service**
+**步骤 2：实现服务**
 
-**BookService.java**:
+**BookService.java：**
 
 ```java
 // device/AospBook/bookphone/services/BookService/src/com/aospbook/service/BookService.java
@@ -1768,7 +1659,7 @@ public class BookService extends IBookService.Stub {
 }
 ```
 
-**Step 3: Android.bp**
+**步骤 3：Android.bp**
 
 ```json
 // device/AospBook/bookphone/services/BookService/Android.bp
@@ -1796,12 +1687,9 @@ java_library {
 }
 ```
 
-**Step 4: Register the Service in SystemServer**
+**步骤 4：在 SystemServer 中注册服务**
 
-The `SystemServer` (located at
-`frameworks/base/services/java/com/android/server/SystemServer.java`) is where
-all system services are started. To add our service, we modify the
-`startOtherServices()` method:
+`SystemServer`（位于 `frameworks/base/services/java/com/android/server/SystemServer.java`）是所有系统服务启动的地方。要添加我们的服务，我们修改 `startOtherServices()` 方法：
 
 ```java
 // In frameworks/base/services/java/com/android/server/SystemServer.java
@@ -1818,8 +1706,7 @@ try {
 traceEnd();
 ```
 
-Alternatively, for a less invasive approach, you can use a `SystemService`
-subclass and register it through the `SystemServiceManager`:
+或者，使用侵入性较小的方式，您可以创建一个 `SystemService` 子类，并通过 `SystemServiceManager` 注册它：
 
 ```java
 // Alternative: device/AospBook/bookphone/services/BookService/src/.../BookSystemService.java
@@ -1856,9 +1743,9 @@ public class BookSystemService extends SystemService {
 }
 ```
 
-**Step 5: Create a Client Manager Class**
+**步骤 5：创建客户端管理类**
 
-Apps use a manager class to interact with the service:
+应用使用管理类与服务交互：
 
 ```java
 // device/AospBook/bookphone/services/BookService/src/com/aospbook/service/BookServiceManager.java
@@ -1955,13 +1842,11 @@ public class BookServiceManager {
 }
 ```
 
-### 65.5.5 SELinux Policy for Custom Services
+### 65.5.5 自定义服务的 SELinux 策略
 
-Any new system service requires SELinux policy. Without it, SELinux (which
-is enforcing on all modern Android builds) will deny the service from
-operating.
+任何新的系统服务都需要 SELinux 策略。否则，SELinux（在所有现代 Android 构建中都是强制模式）将阻止该服务运行。
 
-Create the policy file:
+创建策略文件：
 
 ```
 # device/AospBook/bookphone/sepolicy/vendor/bookservice.te
@@ -1982,31 +1867,30 @@ allow bookservice system_prop:file { read open getattr };
 get_prop(bookservice, system_prop)
 ```
 
-And register the service in `service_contexts`:
+并在 `service_contexts` 中注册服务：
 
 ```
 # device/AospBook/bookphone/sepolicy/vendor/service_contexts
 aospbook                            u:object_r:bookservice_service:s0
 ```
 
-Define the service type in `service.te`:
+在 `service.te` 中定义服务类型：
 
 ```
 # device/AospBook/bookphone/sepolicy/vendor/service.te
 type bookservice_service, service_manager_type;
 ```
 
-Add file contexts:
+添加文件上下文（file contexts）：
 
 ```
 # device/AospBook/bookphone/sepolicy/vendor/file_contexts
 /product/lib/BookService\.jar                u:object_r:system_file:s0
 ```
 
-### 65.5.6 System Service Lifecycle
+### 65.5.6 系统服务生命周期
 
-Understanding when your service starts relative to other services is
-important:
+了解您的服务相对于其他服务的启动顺序很重要：
 
 ```mermaid
 graph TD
@@ -2025,21 +1909,19 @@ graph TD
 ```
 
 ---
+## 65.6 自定义开机动画
 
-## 65.6 Custom Boot Animation
+### 65.6.1 开机动画格式
 
-### 65.6.1 Boot Animation Format
-
-The boot animation is stored as a ZIP file at one of these locations
-(checked in order):
+开机动画存储为 ZIP 文件，位于以下位置之一（按顺序检查）：
 
 1. `/system/media/bootanimation.zip`
 2. `/product/media/bootanimation.zip`
 3. `/oem/media/bootanimation.zip`
 
-The format is defined in detail in `frameworks/base/cmds/bootanimation/FORMAT.md`.
+格式定义详见 `frameworks/base/cmds/bootanimation/FORMAT.md`。
 
-The ZIP contains:
+ZIP 包含：
 
 ```
 bootanimation.zip (store compression, no deflate)
@@ -2055,29 +1937,29 @@ bootanimation.zip (store compression, no deflate)
     audio.wav         # Optional audio (per-part)
 ```
 
-### 65.6.2 The desc.txt File
+### 65.6.2 desc.txt 文件
 
-The first line defines global parameters:
+第一行定义全局参数：
 
 ```
 WIDTH HEIGHT FPS [PROGRESS]
 ```
 
-Subsequent lines define animation parts:
+后续行定义动画部分：
 
 ```
 TYPE COUNT PAUSE PATH [FADE [#RGBHEX [CLOCK1 [CLOCK2]]]]
 ```
 
-**Type values:**
+**类型值：**
 
-| Type | Behavior |
-|------|----------|
-| `p` | Play until boot completes, then stop |
-| `c` | Play to completion regardless of boot state |
-| `f` | Like `p` but with fade-out when interrupted |
+| 类型 | 行为 |
+|------|------|
+| `p` | 播放直到启动完成，然后停止 |
+| `c` | 不管启动状态，播放到完成 |
+| `f` | 类似 `p`，但中断时淡出 |
 
-**Example desc.txt:**
+**示例 desc.txt：**
 
 ```
 1080 1920 30
@@ -2085,21 +1967,19 @@ c 1 0 part0
 p 0 0 part1
 ```
 
-This defines:
+这定义了：
 
-- 1080x1920 resolution at 30 FPS
-- `part0`: Play once to completion (`c 1`) with no pause
-- `part1`: Loop forever (`p 0`) until boot finishes
+- 1080x1920 分辨率，30 FPS
+- `part0`：播放一次直到完成（`c 1`），无暂停
+- `part1`：循环播放（`p 0`）直到启动完成
 
-### 65.6.3 Creating a Custom Boot Animation
+### 65.6.3 创建自定义开机动画
 
-Let us create a simple but professional boot animation for AospBook ROM.
+我们来为 AospBook ROM 创建一个简单但专业的开机动画。
 
-**Step 1: Create the frame images**
+**步骤 1：创建帧图像**
 
-You can create frames using any image editor (GIMP, Photoshop, Inkscape) or
-generate them programmatically. Each frame must be a PNG at the resolution
-specified in `desc.txt`.
+你可以使用任何图像编辑器（GIMP、Photoshop、Inkscape）创建帧，或以编程方式生成。每帧必须是 PNG 格式，分辨率与 `desc.txt` 中指定的一致。
 
 ```bash
 # Create the directory structure
@@ -2128,7 +2008,7 @@ for i in $(seq -w 0 59); do
 done
 ```
 
-**Step 2: Write desc.txt**
+**步骤 2：编写 desc.txt**
 
 ```
 # device/AospBook/bookphone/bootanimation/desc.txt
@@ -2137,16 +2017,15 @@ c 1 10 part0
 p 0 0 part1
 ```
 
-Explanation:
+说明：
 
-- `1080 1920 30` -- 1080x1920 at 30 FPS
-- `c 1 10 part0` -- Play part0 once to completion, pause 10 frames (0.33s)
-- `p 0 0 part1` -- Loop part1 until boot completes, no pause between loops
+- `1080 1920 30` —— 1080x1920，30 FPS
+- `c 1 10 part0` —— 播放 part0 一次直到完成，暂停 10 帧（0.33 秒）
+- `p 0 0 part1` —— 循环播放 part1 直到启动完成，循环之间无暂停
 
-**Step 3: Package the animation**
+**步骤 3：打包动画**
 
-The ZIP must use **store** compression (no deflation), since the PNG files are
-already compressed:
+ZIP 必须使用**存储**压缩（无压缩），因为 PNG 文件已经压缩过：
 
 ```bash
 cd device/AospBook/bookphone/bootanimation
@@ -2158,21 +2037,20 @@ zip -0qry -i \*.txt \*.png \*.wav @ bootanimation.zip *.txt part*
 unzip -l bootanimation.zip
 ```
 
-The `-0` flag is critical. If you use default compression, the boot animation
-player will fail to read the frames efficiently, causing stuttering or failure.
+`-0` 标志至关重要。如果使用默认压缩，开机动画播放器将无法高效读取帧，会导致卡顿或失败。
 
-**Step 4: Include in the build**
+**步骤 4：包含到构建中**
 
-In `device.mk`:
+在 `device.mk` 中：
 
 ```makefile
 PRODUCT_COPY_FILES += \
     device/AospBook/bookphone/bootanimation/bootanimation.zip:$(TARGET_COPY_OUT_PRODUCT)/media/bootanimation.zip
 ```
 
-### 65.6.4 Testing the Boot Animation
+### 65.6.4 测试开机动画
 
-You can test the boot animation without a full rebuild:
+无需完整重建即可测试开机动画：
 
 ```bash
 # Push directly to a running emulator
@@ -2188,10 +2066,9 @@ adb shell start bootanim
 adb shell setprop service.bootanim.exit 1
 ```
 
-### 65.6.5 Boot Animation with Sound
+### 65.6.5 带声音的开机动画
 
-Each part directory can contain an `audio.wav` file that plays when that part
-starts:
+每个部分目录可以包含一个 `audio.wav` 文件，在该部分开始时播放：
 
 ```
 bootanimation.zip
@@ -2205,17 +2082,16 @@ bootanimation.zip
         ...
 ```
 
-The WAV file must be:
+WAV 文件必须满足：
 
-- PCM format (uncompressed)
-- 16-bit or 24-bit
-- Any sample rate (44100 Hz recommended)
-- Mono or stereo
+- PCM 格式（未压缩）
+- 16 位或 24 位
+- 任意采样率（推荐 44100 Hz）
+- 单声道或立体声
 
-### 65.6.6 Dynamic Coloring
+### 65.6.6 动态着色
 
-Android 12+ supports dynamic coloring in boot animations. Add a special line
-after the resolution line in `desc.txt`:
+Android 12+ 支持开机动画的动态着色。在 `desc.txt` 的分辨率行之后添加一个特殊行：
 
 ```
 1080 1920 30
@@ -2224,18 +2100,16 @@ c 1 10 part0
 p 0 0 part1
 ```
 
-This tells the animation player to treat the R, G, B, A channels of frames
-in `part1` as masks for four dynamic colors. The end colors are read from
-system properties:
+这告诉动画播放器将 `part1` 帧的 R、G、B、A 通道视为四个动态颜色的蒙版。最终颜色从以下系统属性中读取：
 
 - `persist.bootanim.color1`
 - `persist.bootanim.color2`
 - `persist.bootanim.color3`
 - `persist.bootanim.color4`
 
-### 65.6.7 Boot Animation Source Code
+### 65.6.7 开机动画源代码
 
-The boot animation player is implemented at:
+开机动画播放器实现位于：
 
 ```
 frameworks/base/cmds/bootanimation/
@@ -2247,7 +2121,7 @@ frameworks/base/cmds/bootanimation/
     bootanim.rc                # init service definition
 ```
 
-The `bootanim.rc` file defines the init service:
+`bootanim.rc` 文件定义了 init 服务：
 
 ```
 # frameworks/base/cmds/bootanimation/bootanim.rc
@@ -2260,20 +2134,17 @@ service bootanim /system/bin/bootanimation
 ```
 
 ---
+## 65.7 定制 SystemUI
 
-## 65.7 Customizing SystemUI
+SystemUI 是面向用户的层级，负责绘制状态栏、通知面板、快速设置、锁屏以及导航栏。对其进行定制是自定义 ROM 中最显眼的变化之一。
 
-SystemUI is the user-facing layer that draws the status bar, notification shade,
-quick settings, lock screen, and navigation bar. Customizing it is one of the
-most visible changes in a custom ROM.
-
-The source lives at:
+源码位于：
 
 ```
 frameworks/base/packages/SystemUI/
 ```
 
-### 65.7.1 SystemUI Architecture Overview
+### 65.7.1 SystemUI 架构概述
 
 ```mermaid
 graph TD
@@ -2297,16 +2168,15 @@ graph TD
     end
 ```
 
-### 65.7.2 Customizing via RRO (Non-Invasive)
+### 65.7.2 通过 RRO 进行定制（非侵入式）
 
-The simplest way to customize SystemUI is through an RRO. SystemUI exposes
-many configuration values in its own `config.xml`:
+定制 SystemUI 最简单的方式是通过运行时资源覆盖（Runtime Resource Overlay，RRO）。SystemUI 在其自身的 `config.xml` 中暴露出许多配置值：
 
 ```
 frameworks/base/packages/SystemUI/res/values/config.xml
 ```
 
-Create a SystemUI overlay:
+创建一个 SystemUI 覆盖层：
 
 ```
 device/AospBook/bookphone/overlay/BookSystemUIOverlay/
@@ -2319,7 +2189,7 @@ device/AospBook/bookphone/overlay/BookSystemUIOverlay/
             colors.xml
 ```
 
-**Android.bp**:
+**Android.bp**：
 
 ```json
 // device/AospBook/bookphone/overlay/BookSystemUIOverlay/Android.bp
@@ -2331,7 +2201,7 @@ runtime_resource_overlay {
 }
 ```
 
-**AndroidManifest.xml**:
+**AndroidManifest.xml**：
 
 ```xml
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -2347,7 +2217,7 @@ runtime_resource_overlay {
 </manifest>
 ```
 
-**res/values/config.xml** -- SystemUI configuration overrides:
+**res/values/config.xml** —— SystemUI 配置覆盖：
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -2381,7 +2251,7 @@ runtime_resource_overlay {
 </resources>
 ```
 
-**res/values/dimens.xml** -- dimension overrides:
+**res/values/dimens.xml** —— 尺寸覆盖：
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -2402,7 +2272,7 @@ runtime_resource_overlay {
 </resources>
 ```
 
-**res/values/colors.xml** -- color overrides:
+**res/values/colors.xml** —— 颜色覆盖：
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -2415,15 +2285,15 @@ runtime_resource_overlay {
 </resources>
 ```
 
-### 65.7.3 Customizing the Status Bar Layout
+### 65.7.3 定制状态栏布局
 
-The status bar layout is defined in:
+状态栏布局定义在：
 
 ```
 frameworks/base/packages/SystemUI/res/layout/status_bar.xml
 ```
 
-The root view is `PhoneStatusBarView` which contains:
+根视图是 `PhoneStatusBarView`，它包含：
 
 ```xml
 <!-- frameworks/base/packages/SystemUI/res/layout/status_bar.xml (structure) -->
@@ -2441,21 +2311,19 @@ The root view is `PhoneStatusBarView` which contains:
 </PhoneStatusBarView>
 ```
 
-To customize the status bar layout without modifying source:
+若要定制状态栏布局而无需修改源码，可以：
 
-1. **Move the clock to the center or right** -- Override the layout via RRO
-2. **Add custom status bar icons** -- Add drawable overlays
-3. **Change the battery icon style** -- Override `battery_percentage_view.xml`
+1. **将时钟移至中间或右侧** —— 通过 RRO 覆盖布局
+2. **添加自定义状态栏图标** —— 添加可绘制对象（drawable）覆盖层
+3. **更改电池图标样式** —— 覆盖 `battery_percentage_view.xml`
 
-For deeper modifications (e.g., adding a new status bar indicator), you need
-to modify the SystemUI source directly.
+如需进行更深层的修改（例如添加新的状态栏指示器），则需要直接修改 SystemUI 源码。
 
-### 65.7.4 Modifying Quick Settings Tiles
+### 65.7.4 修改快速设置磁贴
 
-Quick Settings tiles are registered in SystemUI's Dagger dependency injection
-graph. To add a custom tile:
+快速设置磁贴在 SystemUI 的 Dagger 依赖注入图中注册。若要添加自定义磁贴：
 
-**Step 1: Create the tile class**
+**第 1 步：创建磁贴类**
 
 ```java
 // frameworks/base/packages/SystemUI/src/com/android/systemui/qs/tiles/BookModeTile.java
@@ -2532,16 +2400,13 @@ public class BookModeTile extends QSTileImpl<QSTile.BooleanState> {
 }
 ```
 
-**Step 2: Register the tile in the tile factory**
+**第 2 步：在磁贴工厂中注册磁贴**
 
-The tile must be added to the `QSModule` or `QSTileHost` so that it can be
-instantiated. The exact mechanism depends on the AOSP version -- current AOSP
-uses Dagger `@IntoMap` annotations.
+必须将磁贴添加到 `QSModule` 或 `QSTileHost` 中，以便其实例化。具体机制取决于 AOSP 版本——当前 AOSP 使用 Dagger 的 `@IntoMap` 注解。
 
-### 65.7.5 Theme Overlays for SystemUI
+### 65.7.5 SystemUI 的主题覆盖
 
-Material You (Android 12+) uses dynamic color extraction. To set a default
-color scheme for your ROM, use a theme overlay:
+Material You（Android 12+）使用动态颜色提取。若要为 ROM 设置默认配色方案，请使用主题覆盖：
 
 ```xml
 <!-- device/AospBook/bookphone/overlay/BookSystemUIOverlay/res/values/styles.xml -->
@@ -2554,10 +2419,9 @@ color scheme for your ROM, use a theme overlay:
 </resources>
 ```
 
-### 65.7.6 Customizing the Navigation Bar
+### 65.7.6 定制导航栏
 
-The navigation bar configuration is controlled by system properties and
-framework configs:
+导航栏的配置由系统属性和框架配置控制：
 
 ```makefile
 # In device.mk -- force gesture navigation as default
@@ -2568,32 +2432,28 @@ PRODUCT_PRODUCT_PROPERTIES += \
 # ro.boot.vendor.overlay.theme=com.android.internal.systemui.navbar.threebutton
 ```
 
-To customize navigation bar button icons, overlay the drawables in the
-navigation bar overlay packages:
+若要定制导航栏按钮图标，请覆盖导航栏覆盖包中的可绘制对象：
 
 ```
 frameworks/base/packages/overlays/NavigationBarMode*/
 ```
 
-### 65.7.7 SystemUI Build Integration
+### 65.7.7 SystemUI 构建集成
 
-SystemUI is built as a system app via:
+SystemUI 通过以下方式作为系统应用构建：
 
 ```
 frameworks/base/packages/SystemUI/Android.bp
 ```
 
-To include your modifications, ensure that any new source files are added to
-the `srcs` list in the build file, or placed in a directory that is already
-included via a glob pattern.
+若要包含您的修改，请确保任何新的源文件均已添加到构建文件的 `srcs` 列表中，或放置在已通过 glob 模式包含的目录中。
 
 ---
+## 65.8 构建与刷写（Building and Flashing）
 
-## 65.8 Building and Flashing
+### 65.8.1 构建命令（Build Command）
 
-### 65.8.1 The Build Command
-
-With our device configuration in place, build the ROM:
+在设备配置就绪后，构建 ROM：
 
 ```bash
 # Source the environment (if not already done)
@@ -2610,17 +2470,16 @@ m
 m -j$(nproc)
 ```
 
-The `m` command:
+`m` 命令：
 
-1. Runs Soong to process all `Android.bp` files
-2. Runs Kati to process all `Android.mk` files
-3. Generates the Ninja-format build graph in the output directory
-4. Invokes the build executor (Siso by default in Android 17, classic Ninja if
-   `SOONG_NINJA=ninja`) to run the build plan
+1. 执行 Soong 以处理所有 `Android.bp` 文件
+2. 执行 Kati 以处理所有 `Android.mk` 文件
+3. 在输出目录中生成 Ninja 格式的构建图（build graph）
+4. 调用构建执行器（Android 17 中默认使用 Siso，若设置 `SOONG_NINJA=ninja` 则使用经典 Ninja）来运行构建计划（build plan）
 
-### 65.8.2 Build Output Structure
+### 65.8.2 构建输出结构（Build Output Structure）
 
-After a successful build, the output lives in `out/target/product/bookdevice/`:
+成功构建后，输出位于 `out/target/product/bookdevice/`：
 
 ```
 out/target/product/bookdevice/
@@ -2643,7 +2502,7 @@ out/target/product/bookdevice/
     symbols/                    # Unstripped binaries (for debugging)
 ```
 
-### 65.8.3 Understanding Partition Images
+### 65.8.3 理解分区镜像（Partition Images）
 
 ```mermaid
 graph TD
@@ -2662,10 +2521,9 @@ graph TD
     style D fill:#fff3e0
 ```
 
-### 65.8.4 Launching the Emulator
+### 65.8.4 启动模拟器（Launching the Emulator）
 
-The AOSP build system includes an `emulator` command that launches the
-Android Emulator with the just-built images:
+AOSP 构建系统包含一个 `emulator` 命令，该命令使用刚刚构建的镜像启动 Android 模拟器：
 
 ```bash
 # Launch the emulator with our custom ROM
@@ -2680,27 +2538,26 @@ emulator \
     -verbose                      # Debug output
 ```
 
-The emulator automatically picks up the images from
-`$ANDROID_PRODUCT_OUT` (which is `out/target/product/bookdevice/`).
+模拟器会自动从 `$ANDROID_PRODUCT_OUT`（即 `out/target/product/bookdevice/`）获取镜像。
 
-Key emulator flags:
+关键模拟器标志：
 
-| Flag | Description |
+| 标志 | 描述 |
 |------|-------------|
-| `-gpu host` | Use host GPU acceleration (fastest, requires GPU) |
-| `-gpu swiftshader_indirect` | Software rendering (works everywhere) |
-| `-memory <MB>` | Guest RAM in MB |
-| `-cores <N>` | Guest CPU cores |
-| `-no-snapshot` | Don't use quickboot snapshot |
-| `-wipe-data` | Reset userdata partition |
-| `-writable-system` | Allow writes to system partition |
-| `-show-kernel` | Show kernel log in terminal |
-| `-logcat '*:V'` | Show logcat in terminal |
-| `-selinux permissive` | Set SELinux to permissive (debugging) |
+| `-gpu host` | 使用宿主机 GPU 加速（最快，需要 GPU） |
+| `-gpu swiftshader_indirect` | 软件渲染（通用方案） |
+| `-memory <MB>` | 客户机 RAM（单位 MB） |
+| `-cores <N>` | 客户机 CPU 核心数 |
+| `-no-snapshot` | 不使用快速启动快照（quickboot snapshot） |
+| `-wipe-data` | 重置用户数据分区（userdata） |
+| `-writable-system` | 允许写入系统分区 |
+| `-show-kernel` | 在终端显示内核日志 |
+| `-logcat '*:V'` | 在终端显示 logcat |
+| `-selinux permissive` | 将 SELinux 设置为宽松模式（permissive，用于调试） |
 
-### 65.8.5 Flashing to a Physical Device
+### 65.8.5 刷写到物理设备（Flashing to a Physical Device）
 
-For physical devices, use `fastboot`:
+对于物理设备，使用 `fastboot`：
 
 ```bash
 # Reboot device into bootloader
@@ -2719,8 +2576,7 @@ fastboot flash super super.img
 fastboot reboot
 ```
 
-For devices using dynamic partitions (Android 10+), you may need to use
-`fastboot flash` with the `super` image or use `fastbootd` mode:
+对于使用动态分区（dynamic partitions，Android 10+）的设备，可能需要结合 `super` 镜像使用 `fastboot flash`，或使用 `fastbootd` 模式：
 
 ```bash
 # Enter fastbootd (userspace fastboot)
@@ -2736,10 +2592,9 @@ fastboot flash product product.img
 fastboot reboot
 ```
 
-### 65.8.6 Incremental Builds
+### 65.8.6 增量构建（Incremental Builds）
 
-After the initial full build, incremental builds only rebuild changed modules.
-This is dramatically faster:
+首次完整构建后，增量构建（incremental builds）仅重新构建发生变更的模块，速度会大幅提升：
 
 ```bash
 # Rebuild only changed modules
@@ -2761,33 +2616,33 @@ m productimage
 make vendorimage
 ```
 
-Incremental build tips:
+增量构建技巧：
 
-| Operation | Time | Command |
+| 操作 | 耗时 | 命令 |
 |-----------|------|---------|
-| Full build (first time) | 2-4 hours | `m` |
-| Full build (with ccache) | 30-60 min | `m` |
-| Rebuild after Java change | 1-5 min | `m ModuleName` |
-| Rebuild after C++ change | 2-10 min | `m ModuleName` |
-| Rebuild system image | 5-15 min | `m systemimage` |
-| Rebuild after resource change | 1-3 min | `m ModuleName` |
-| Rebuild after makefile change | 10-30 min | `m` (Soong re-analysis) |
+| 完整构建（首次） | 2-4 小时 | `m` |
+| 完整构建（使用 ccache） | 30-60 分钟 | `m` |
+| Java 变更后重新构建 | 1-5 分钟 | `m ModuleName` |
+| C++ 变更后重新构建 | 2-10 分钟 | `m ModuleName` |
+| 重新构建系统镜像 | 5-15 分钟 | `m systemimage` |
+| 资源变更后重新构建 | 1-3 分钟 | `m ModuleName` |
+| Makefile 变更后重新构建 | 10-30 分钟 | `m`（Soong 重新分析） |
 
-### 65.8.7 Build Variants and Their Impact
+### 65.8.7 构建变体（Build Variants）及其影响
 
-| Variant | `ro.debuggable` | `adb` Default | Optimizations | Use |
+| 变体 | `ro.debuggable` | `adb` 默认状态 | 优化程度 | 用途 |
 |---------|-----------------|---------------|---------------|-----|
-| `user` | 0 | Off | Full (proguard, minification) | Release |
-| `userdebug` | 1 | On | Partial (some kept for debugging) | Development |
-| `eng` | 1 | On, rooted | Minimal (no proguard) | Deep debugging |
+| `user` | 0 | 关闭 | 完整（proguard、混淆） | 发布版（Release） |
+| `userdebug` | 1 | 开启 | 部分（保留部分调试信息） | 开发版（Development） |
+| `eng` | 1 | 开启，已 root | 最少（无 proguard） | 深度调试 |
 
-The build variant affects:
+构建变体影响：
 
-- Whether `adb root` works
-- Whether the system partition is writable
-- Proguard/R8 optimization levels
-- Inclusion of debugging tools (strace, valgrind, etc.)
-- SELinux mode (eng sometimes starts permissive)
+- `adb root` 是否可用
+- 系统分区是否可写
+- Proguard/R8 优化级别
+- 是否包含调试工具（strace、valgrind 等）
+- SELinux 模式（`eng` 有时默认宽松模式）
 
 ```bash
 # Build a release (user) image
@@ -2799,30 +2654,24 @@ lunch bookphone-trunk_staging-eng
 m
 ```
 
-### 65.8.8 Build System Troubleshooting
+### 65.8.8 构建系统故障排除（Build System Troubleshooting）
 
-Common build errors and solutions:
+常见构建错误及解决方法：
 
-| Error | Cause | Solution |
+| 错误信息 | 原因 | 解决方法 |
 |-------|-------|----------|
-| `No rule to make target` | Module not found | Check `PRODUCT_PACKAGES` and `Android.bp` module name |
-| `ninja: error: depends on nonexistent` | Missing dependency | Add the dependency to `static_libs` or `shared_libs` |
-| `SELinux denials` | Missing SELinux policy | Add `allow` rules, run `audit2allow` |
-| `FAILED: out/.../module.jar` | Java compilation error | Check source code syntax and imports |
-| `Insufficient disk space` | Build output exceeds disk | Free space or move `out/` to larger disk |
-| `Killed (out of memory)` | OOM during linking | Reduce `-j` parallelism or add swap |
+| `No rule to make target` | 模块未找到 | 检查 `PRODUCT_PACKAGES` 及 `Android.bp` 模块名 |
+| `ninja: error: depends on nonexistent` | 缺少依赖 | 将依赖项添加到 `static_libs` 或 `shared_libs` |
+| `SELinux denials` | 缺少 SELinux 策略 | 添加 `allow` 规则，运行 `audit2allow` |
+| `FAILED: out/.../module.jar` | Java 编译错误 | 检查源码语法和导入语句 |
+| `Insufficient disk space` | 构建输出超出磁盘容量 | 释放空间或将 `out/` 移至更大磁盘 |
+| `Killed (out of memory)` | 链接时内存不足（OOM） | 减少 `-j` 并行数或增加交换空间 |
 
-### 65.8.9 16 KB Page Size
+### 65.8.9 16 KB 页面大小（Page Size）
 
-A change that affects every native binary in an Android 17 ROM is the move to
-**16 KB memory page sizes**. Modern arm64 SoCs can run their MMU with a 16 KB
-base page instead of the historical 4 KB; doing so reduces TLB misses and
-improves throughput, but it means all native code (`.so` files, executables)
-must be laid out so that loadable segments are 16 KB aligned.
+一项会影响 Android 17 ROM 中所有原生二进制文件的变更，是转向 **16 KB 内存页面大小**。现代 arm64 SoC 可以使用 16 KB 基础页面（而非传统的 4 KB）运行 MMU；这样做可以减少 TLB 缺失（TLB misses）并提高吞吐量，但这意味着所有原生代码（`.so` 文件、可执行文件）必须以可加载段按 16 KB 对齐的方式布局。
 
-The build system already defaults to this on 64-bit targets.
-`build/make/core/config.mk` sets the maximum supported page size for arm64 and
-x86_64 to 16384:
+构建系统在 64 位目标上已默认采用此设置。`build/make/core/config.mk` 将 arm64 和 x86_64 的最大支持页面大小设置为 16384：
 
 ```makefile
 # build/make/core/config.mk (key excerpt)
@@ -2835,25 +2684,17 @@ else
 endif
 ```
 
-So binaries you build from source through Soong are already 16 KB compatible.
-What can break is a **prebuilt `.so` shipped inside a prebuilt APK or a vendor
-blob** that was linked with 4 KB alignment by some older toolchain. Such a
-library loads fine on a 4 KB kernel but fails to map on a 16 KB kernel.
+因此，您通过 Soong 从源码构建的二进制文件已经兼容 16 KB。可能出问题的是**预编译的 `.so` 文件**，它们可能内置于预编译 APK 或供应商 blob 中，并且由旧工具链按 4 KB 对齐链接。这类库在 4 KB 内核上加载正常，但在 16 KB 内核上映射失败。
 
-For development and testing, two knobs matter:
+在开发和测试过程中，有两个关键开关：
 
-| Mechanism | Where | Effect |
+| 机制 | 位置 | 作用 |
 |-----------|-------|--------|
-| `TARGET_MAX_PAGE_SIZE_SUPPORTED` | `build/make/core/config.mk` (auto) | Segment alignment of native modules; 16384 by default on arm64/x86_64 |
-| `TARGET_BOOTS_16K` | `BoardConfig.mk` | Marks the board as actually booting a 16 KB kernel (`build/make/core/android_soong_config_vars.mk`) |
-| `PRODUCT_16K_DEVELOPER_OPTION` | product makefile | Exposes the runtime "Boot with 16KB page size" developer toggle; sets `ro.product.build.16k_page.enabled` (`build/make/core/sysprop_config.mk`) |
+| `TARGET_MAX_PAGE_SIZE_SUPPORTED` | `build/make/core/config.mk`（自动） | 原生模块的段对齐，arm64/x86_64 默认为 16384 |
+| `TARGET_BOOTS_16K` | `BoardConfig.mk` | 标记该板卡实际启动 16 KB 内核（`build/make/core/android_soong_config_vars.mk`） |
+| `PRODUCT_16K_DEVELOPER_OPTION` | 产品 Makefile | 暴露运行时“以 16KB 页面大小启动”开发者开关；设置 `ro.product.build.16k_page.enabled`（`build/make/core/sysprop_config.mk`） |
 
-The emulator ships dedicated 16 KB products so you can verify alignment without
-real hardware. `device/generic/goldfish/64bitonly/product/sdk_phone16k_x86_64.mk`
-(and its arm64 sibling) inherit the 16 KB board details
-(`device/generic/goldfish/board/emu64x16k/details.mk`) and a 16 KB-cmdline
-kernel (`device/generic/goldfish/board/kernel/x86_64_16k.mk`). Build and boot
-one of those targets to confirm your prebuilts map cleanly:
+模拟器附带了专用的 16 KB 产品，以便您无需真实硬件即可验证对齐情况。`device/generic/goldfish/64bitonly/product/sdk_phone16k_x86_64.mk`（及其 arm64 变体）继承了 16 KB 板卡细节（`device/generic/goldfish/board/emu64x16k/details.mk`）和一个 16 KB 命令行内核（`device/generic/goldfish/board/kernel/x86_64_16k.mk`）。构建并启动其中一个目标，以确认您的预编译文件能够正常映射：
 
 ```bash
 lunch sdk_phone16k_x86_64-trunk_staging-userdebug
@@ -2864,19 +2705,14 @@ adb shell getconf PAGE_SIZE        # prints 16384 on a 16 KB build
 adb shell getprop ro.product.build.16k_page.enabled
 ```
 
-If a prebuilt fails to load on the 16 KB target, rebuild it from source (which
-picks up the 16 KB alignment automatically) or re-link it with a 16 KB
-`max-page-size`. Auditing prebuilts for 16 KB readiness is now a standard step
-when bringing a ROM forward to Android 17.
+如果某个预编译文件在 16 KB 目标上加载失败，请重新从源码构建（它会自动采用 16 KB 对齐），或使用 16 KB `max-page-size` 重新链接。现在，在将 ROM 升级至 Android 17 时，审计预编译文件的 16 KB 兼容性已成为标准步骤。
 
 ---
+## 65.9 调试你的 ROM
 
-## 65.9 Debugging Your ROM
+### 65.9.1 logcat —— 主要的调试工具
 
-### 65.9.1 logcat -- The Primary Debugging Tool
-
-`logcat` is the universal debugging tool for Android. It reads the kernel
-ring buffer and the Android logging daemon.
+`logcat` 是 Android 通用的调试工具。它读取内核环缓冲区以及 Android 日志守护进程。
 
 ```bash
 # Basic logcat (all messages)
@@ -2907,10 +2743,9 @@ adb logcat -c
 adb logcat -b kernel
 ```
 
-### 65.9.2 dumpsys -- Querying System Services
+### 65.9.2 dumpsys —— 查询系统服务
 
-`dumpsys` prints the internal state of system services. Essential for debugging
-service issues:
+`dumpsys` 打印系统服务的内部状态。对于调试服务问题至关重要：
 
 ```bash
 # List all available services
@@ -2939,9 +2774,9 @@ adb shell dumpsys jobscheduler         # Scheduled jobs
 adb shell dumpsys notification         # Notification state
 ```
 
-### 65.9.3 bugreport -- Comprehensive System Snapshot
+### 65.9.3 bugreport —— 全面的系统快照
 
-A bugreport captures the entire system state at a point in time:
+bugreport 捕获某一时刻的整个系统状态：
 
 ```bash
 # Generate a bugreport (saves to device, then pulls)
@@ -2954,14 +2789,11 @@ adb bugreport bugreport.zip
 #   proto/                         # Protobuf data
 ```
 
-The bugreport includes logcat, dumpsys output for all services, kernel logs,
-process lists, file system information, and more. It is the primary artifact
-for bug investigation.
+bugreport 包含 logcat、所有服务的 dumpsys 输出、内核日志、进程列表、文件系统信息等。它是问题调查的主要依据。
 
-### 65.9.4 Perfetto -- Performance Tracing
+### 65.9.4 Perfetto —— 性能追踪
 
-Perfetto is AOSP's modern tracing system. It replaces the older `systrace`
-tool.
+Perfetto 是 AOSP 的现代追踪系统。它取代了旧的 `systrace` 工具。
 
 ```bash
 # Record a 10-second trace with common categories
@@ -3009,10 +2841,9 @@ adb pull /data/misc/perfetto-traces/trace.perfetto-trace .
 # https://ui.perfetto.dev/
 ```
 
-### 65.9.5 Winscope -- Window and Layer Tracing
+### 65.9.5 Winscope —— 窗口和图层追踪
 
-Winscope captures window manager and surface flinger state transitions,
-essential for debugging UI layout issues:
+Winscope 捕获窗口管理器（Window Manager）和 SurfaceFlinger 的状态转换，对于调试 UI 布局问题至关重要：
 
 ```bash
 # Start window trace
@@ -3037,9 +2868,9 @@ adb pull /data/misc/wmtrace/layers_trace.winscope .
 # development/tools/winscope/
 ```
 
-### 65.9.6 Debugging Boot Issues
+### 65.9.6 调试启动问题
 
-When your custom ROM fails to boot:
+当你的自定义 ROM 无法启动时：
 
 ```mermaid
 flowchart TD
@@ -3073,9 +2904,9 @@ flowchart TD
     style H fill:#ffcdd2
 ```
 
-**Common boot issues and solutions:**
+**常见的启动问题及解决方案：**
 
-1. **Boot loop (animation never ends)**
+1. **启动循环（动画永不结束）**
 
 ```bash
 # Check system_server logs:
@@ -3088,7 +2919,7 @@ adb shell setenforce 0
 adb logcat | grep "avc: denied"
 ```
 
-2. **Crash in custom service**
+2. **自定义服务中的崩溃**
 
 ```bash
 # Check if system_server is restarting:
@@ -3101,7 +2932,7 @@ adb logcat -s BookService
 adb logcat -s AndroidRuntime
 ```
 
-3. **Missing module / library**
+3. **缺少模块/库**
 
 ```bash
 # Check if the module was installed:
@@ -3112,9 +2943,9 @@ adb shell ls /system/framework/BookService.jar
 ls out/target/product/bookdevice/product/app/BookSampleApp/
 ```
 
-### 65.9.7 SELinux Debugging
+### 65.9.7 SELinux 调试
 
-SELinux denials are the most common cause of issues in custom ROMs:
+SELinux 拒绝是自定义 ROM 中最常见的问题原因：
 
 ```bash
 # Check SELinux mode
@@ -3136,7 +2967,7 @@ adb logcat -d | grep "avc: denied" | audit2allow -p out/target/product/bookdevic
 # This outputs allow rules you can add to your .te files
 ```
 
-### 65.9.8 The Debug Toolchain
+### 65.9.8 调试工具链
 
 ```mermaid
 graph LR
@@ -3159,7 +2990,7 @@ graph LR
     style M fill:#e8f5e9
 ```
 
-### 65.9.9 Useful adb Commands for ROM Development
+### 65.9.9 用于 ROM 开发的有用 adb 命令
 
 ```bash
 # ============================================================
@@ -3213,39 +3044,34 @@ adb shell uptime
 ```
 
 ---
+## 65.10 分发（Distribution）
 
-## 65.10 Distribution
+### 65.10.1 签名概述（Signing Overview）
 
-### 65.10.1 Signing Overview
+Android 使用代码签名来确保每个 APK 和系统映像（system image）的完整性和真实性。AOSP 中使用四种关键密钥类型：
 
-Android uses code signing to ensure the integrity and authenticity of every
-APK and system image. There are four key types used in AOSP:
+| 密钥（Key） | 文件对（File Pair） | 用途（Purpose） |
+|-------------|---------------------|-----------------|
+| **testkey** | `testkey.pk8` / `testkey.x509.pem` | 默认开发签名（Default development signing） |
+| **platform** | `platform.pk8` / `platform.x509.pem` | 使用 `android.uid.system` 的系统应用（System apps with `android.uid.system`） |
+| **shared** | `shared.pk8` / `shared.x509.pem` | 共享数据（联系人、电话）的应用（Apps that share data (Contacts, Phone)） |
+| **media** | `media.pk8` / `media.x509.pem` | 媒体/下载应用（Media/download apps） |
 
-| Key | File Pair | Purpose |
-|-----|-----------|---------|
-| **testkey** | `testkey.pk8` / `testkey.x509.pem` | Default development signing |
-| **platform** | `platform.pk8` / `platform.x509.pem` | System apps with `android.uid.system` |
-| **shared** | `shared.pk8` / `shared.x509.pem` | Apps that share data (Contacts, Phone) |
-| **media** | `media.pk8` / `media.x509.pem` | Media/download apps |
-
-These default keys live at:
+这些默认密钥位于：
 
 ```
 build/make/target/product/security/
 ```
 
-**CRITICAL**: The keys in that directory are publicly known test keys. Any
-ROM released with these keys is trivially vulnerable -- anyone can sign a
-malicious APK with the same key and it will be accepted as a system update.
+**关键提醒（CRITICAL）**：该目录中的密钥是公开已知的测试密钥（test keys）。任何使用这些密钥发布的 ROM 都极易受到攻击——任何人都可以用相同的密钥签署恶意 APK，并且该 APK 会被接受为系统更新。
 
-The `README` at `build/make/target/product/security/README` explicitly warns:
+`build/make/target/product/security/README` 中的 README 明确警告：
 
-> "The test keys in this directory are used in development only and should
-> NEVER be used to sign packages in publicly released images."
+> "此目录中的测试密钥仅用于开发，绝不能用于签署公开发布映像（publicly released images）中的软件包。"
 
-### 65.10.2 Generating Release Keys
+### 65.10.2 生成发布密钥（Generating Release Keys）
 
-Generate your own unique keys:
+生成您自己独特的密钥：
 
 ```bash
 # Create a directory for your keys
@@ -3276,20 +3102,16 @@ ls -la
 #   media.x509.pem
 ```
 
-Each `make_key` invocation creates two files:
+每次调用 `make_key` 会创建两个文件：
 
-- `*.pk8` -- The private key in PKCS#8 DER format
-- `*.x509.pem` -- The public key certificate in X.509 PEM format
+- `*.pk8` —— 以 PKCS#8 DER 格式存储的私钥（private key）
+- `*.x509.pem` —— 以 X.509 PEM 格式存储的公钥证书（public key certificate）
 
-`development/tools/make_key` takes an optional third argument selecting the key
-type: `rsa` (the default) or `ec`. APK Signature Scheme v3/v4 and modern AVB
-both accept EC keys, so `make_key platform "$SUBJECT" ec` is a valid choice if
-you prefer elliptic-curve keys. Whatever you pick, the `.pk8` / `.x509.pem`
-pair is consumed the same way by the signing tools below.
+`development/tools/make_key` 接受可选的第三个参数来选择密钥类型：`rsa`（默认）或 `ec`。APK 签名方案（APK Signature Scheme）v3/v4 和现代 AVB 都支持 EC 密钥，因此如果您偏好椭圆曲线密钥，`make_key platform "$SUBJECT" ec` 是一个有效的选择。无论您选择什么，`.pk8` / `.x509.pem` 文件对都会被下方的签名工具以相同方式使用。
 
-### 65.10.3 Configuring the Build to Use Release Keys
+### 65.10.3 配置构建以使用发布密钥（Configuring the Build to Use Release Keys）
 
-Tell the build system to use your keys instead of the test keys:
+告诉构建系统使用您的密钥而不是测试密钥：
 
 ```makefile
 # In device/AospBook/bookphone/bookphone.mk (or device.mk)
@@ -3305,18 +3127,17 @@ PRODUCT_CERTIFICATE_OVERRIDES := \
     media:device/AospBook/bookphone/keys/media
 ```
 
-### 65.10.4 Signing the Build
+### 65.10.4 签署构建（Signing the Build）
 
-There are two approaches to signing:
+有两种签署方法：
 
-**Approach 1: Sign during build (development)**
+**方法 1：在构建期间签署（开发阶段）**
 
-With `PRODUCT_DEFAULT_DEV_CERTIFICATE` set, all APKs are automatically signed
-during the build. This is the simplest approach.
+设置 `PRODUCT_DEFAULT_DEV_CERTIFICATE` 后，所有 APK 会在构建期间自动签名。这是最简单的方法。
 
-**Approach 2: Sign after build (release)**
+**方法 2：构建后签署（发布阶段）**
 
-For production releases, build first, then sign separately:
+对于生产发布，先构建，然后单独签署：
 
 ```bash
 # Step 1: Build target-files package
@@ -3343,11 +3164,11 @@ python3 build/make/tools/releasetools/img_from_target_files.py \
     out/dist/bookphone-img-signed.zip
 ```
 
-### 65.10.5 OTA Package Generation
+### 65.10.5 OTA 包生成（OTA Package Generation）
 
-OTA (Over The Air) packages allow you to distribute updates to existing users.
+OTA（Over The Air）包允许您向现有用户分发更新。
 
-**Full OTA package** (contains the complete image):
+**完整 OTA 包**（包含完整映像）：
 
 ```bash
 # Generate from target-files
@@ -3357,7 +3178,7 @@ python3 build/make/tools/releasetools/ota_from_target_files.py \
     out/dist/bookphone-ota-full.zip
 ```
 
-**Incremental OTA package** (contains only the diff from a previous build):
+**增量 OTA 包**（仅包含与之前构建的差异）：
 
 ```bash
 # Generate incremental OTA (from v1 to v2)
@@ -3368,21 +3189,14 @@ python3 build/make/tools/releasetools/ota_from_target_files.py \
     out/dist/bookphone-ota-v1-to-v2.zip
 ```
 
-`build/make/tools/releasetools/` also ships narrower OTA helpers that are handy
-during ROM bring-up:
+`build/make/tools/releasetools/` 还提供了一些更精简的 OTA 辅助工具，在 ROM 调试阶段很方便：
 
-- `ota_from_raw_img.py` builds an A/B payload directly from a set of `.img`
-  files instead of a full target-files package, which is convenient when you
-  only want to ship one or two repartitioned images.
-- `create_brick_ota.py` produces a recovery package that wipes the AVB/`vbmeta`
-  partitions to deliberately "brick" a device (used for RMA/secure-erase
-  flows), a reminder that an OTA payload is just a signed instruction set over
-  partitions.
+- `ota_from_raw_img.py` 直接从一组 `.img` 文件构建 A/B 负载（payload），而不是完整的 target-files 包，当您只想推送一个或两个重新分区的映像时很方便。
+- `create_brick_ota.py` 生成一个恢复包（recovery package），该包会擦除 AVB/`vbmeta` 分区以故意“变砖”设备（用于 RMA/安全擦除流程），这提醒我们 OTA 负载本质上只是一组针对分区的已签名指令。
 
-These supplement, rather than replace, the `ota_from_target_files.py` path that
-the rest of this section uses.
+这些工具是对本节其余部分使用的 `ota_from_target_files.py` 路径的补充，而非替代。
 
-**OTA generation workflow:**
+**OTA 生成工作流：**
 
 ```mermaid
 graph TD
@@ -3404,9 +3218,9 @@ graph TD
     style K fill:#e8f5e9
 ```
 
-### 65.10.6 OTA Package Structure
+### 65.10.6 OTA 包结构（OTA Package Structure）
 
-An OTA package is a signed ZIP file containing:
+OTA 包是一个已签名的 ZIP 文件，包含：
 
 ```
 ota_package.zip
@@ -3424,10 +3238,9 @@ ota_package.zip
     care_map.pb                    # Block mapping for dm-verity
 ```
 
-### 65.10.7 Verified Boot and AVB
+### 65.10.7 验证启动（Verified Boot）与 AVB
 
-Android Verified Boot (AVB) ensures that boot images and partitions have not
-been tampered with. For custom ROMs targeting real devices:
+Android 验证启动（AVB）确保启动映像和分区未被篡改。对于面向真实设备的自定义 ROM：
 
 ```bash
 # Generate AVB signing key
@@ -3437,7 +3250,7 @@ openssl genrsa -out avb_custom_key.pem 4096
 avbtool extract_public_key --key avb_custom_key.pem --output avb_custom_key.bin
 ```
 
-Configure in `BoardConfig.mk`:
+在 `BoardConfig.mk` 中配置：
 
 ```makefile
 # Use custom AVB key
@@ -3445,22 +3258,21 @@ BOARD_AVB_KEY_PATH := device/AospBook/bookphone/keys/avb_custom_key.pem
 BOARD_AVB_ALGORITHM := SHA256_RSA4096
 ```
 
-### 65.10.8 Build Fingerprint and Properties
+### 65.10.8 构建指纹（Build Fingerprint）与属性
 
-The build fingerprint is the unique identifier for your ROM build. It follows
-the format:
+构建指纹（build fingerprint）是您 ROM 构建的唯一标识符。其格式如下：
 
 ```
 BRAND/PRODUCT/DEVICE:VERSION/BUILD_ID/BUILD_NUMBER:VARIANT/KEYS
 ```
 
-Example:
+示例：
 
 ```
 AospBook/bookphone/bookdevice:17/BP1A.250505.005/eng.builder.20250505:userdebug/release-keys
 ```
 
-Set it in your product makefile:
+在您的产品 makefile 中设置它：
 
 ```makefile
 # Custom build properties
@@ -3475,9 +3287,9 @@ PRODUCT_BUILD_PROP_OVERRIDES += \
     BUILD_VERSION_TAGS=release-keys
 ```
 
-### 65.10.9 Distribution Checklist
+### 65.10.9 分发检查清单（Distribution Checklist）
 
-Before releasing your custom ROM publicly:
+在公开发布自定义 ROM 之前：
 
 ```
 [ ] Generate unique signing keys (NEVER use test keys)
@@ -3494,7 +3306,7 @@ Before releasing your custom ROM publicly:
 [ ] Set up a distribution server for OTA updates
 ```
 
-### 65.10.10 Publishing Checksums
+### 65.10.10 发布校验和（Publishing Checksums）
 
 ```bash
 # Generate checksums for distribution files
@@ -3506,19 +3318,17 @@ gpg --sign --armor checksums.txt
 ```
 
 ---
+## 65.11 高级：内核定制
 
-## 65.11 Advanced: Kernel Customization
+### 65.11.1 AOSP 中的内核
 
-### 65.11.1 Kernel in AOSP
-
-The AOSP emulator uses prebuilt Generic Kernel Image (GKI) kernels. The
-kernel configuration for the x86_64 emulator is defined at:
+AOSP 模拟器使用预构建的通用内核镜像（GKI）。x86_64 模拟器的内核配置定义在：
 
 ```
 device/generic/goldfish/board/kernel/x86_64.mk
 ```
 
-This file shows:
+此文件显示：
 
 ```makefile
 # device/generic/goldfish/board/kernel/x86_64.mk (key excerpts)
@@ -3527,7 +3337,7 @@ KERNEL_ARTIFACTS_PATH := prebuilts/qemu-kernel/x86_64/$(TARGET_KERNEL_USE)
 EMULATOR_KERNEL_FILE := $(KERNEL_ARTIFACTS_PATH)/kernel-$(TARGET_KERNEL_USE)
 ```
 
-The prebuilt kernels live at:
+预构建的内核位于：
 
 ```
 prebuilts/qemu-kernel/x86_64/6.12/
@@ -3536,9 +3346,9 @@ prebuilts/qemu-kernel/x86_64/6.12/
     goldfish_modules/        # Emulator-specific modules
 ```
 
-### 65.11.2 GKI Architecture
+### 65.11.2 GKI 架构
 
-Android's Generic Kernel Image (GKI) separates the kernel into:
+Android 的通用内核镜像（GKI）将内核分离为：
 
 ```mermaid
 graph TD
@@ -3562,12 +3372,11 @@ graph TD
     style G fill:#fff3e0
 ```
 
-The KMI (Kernel Module Interface) is a stable ABI between the GKI kernel and
-vendor modules, allowing them to be updated independently.
+KMI（内核模块接口）是 GKI 内核与供应商模块之间的稳定 ABI，允许它们独立更新。
 
-### 65.11.3 Building a Custom Kernel
+### 65.11.3 构建自定义内核
 
-To build a custom kernel for the emulator:
+要为模拟器构建自定义内核：
 
 ```bash
 # Clone the kernel source
@@ -3586,13 +3395,9 @@ tools/bazel run //common:kernel_x86_64_dist -- --dist_dir=out/x86_64/dist
 # tools/bazel run //common:kernel_aarch64_dist -- --dist_dir=out/aarch64/dist
 ```
 
-Kleaf wraps the kernel build in Bazel rules; `tools/bazel` is the checked-in
-launcher and the `*_dist` targets stage the kernel image plus modules into the
-`--dist_dir` you pass. The build configuration that used to live in
-`build.config.*` files is now expressed as Bazel `kernel_build` targets in the
-kernel tree.
+Kleaf 将内核构建包装在 Bazel 规则中；`tools/bazel` 是已检入的启动器，`*_dist` 目标将内核镜像和模块暂存到你传递的 `--dist_dir` 中。以前存在于 `build.config.*` 文件中的构建配置现在以内核树中的 Bazel `kernel_build` 目标表示。
 
-The kernel build stages its outputs into the `--dist_dir` you passed:
+内核构建将其输出暂存到你传递的 `--dist_dir` 中：
 
 ```
 out/x86_64/dist/
@@ -3602,7 +3407,7 @@ out/x86_64/dist/
     *.ko                     # Kernel modules
 ```
 
-### 65.11.4 Using a Custom Kernel with the Emulator
+### 65.11.4 将自定义内核与模拟器一起使用
 
 ```bash
 # Option 1: Copy into the goldfish kernel prebuilts the build consumes
@@ -3617,13 +3422,11 @@ emulator -kernel /path/to/custom/bzImage
 # EMULATOR_KERNEL_FILE := /path/to/custom/kernel
 ```
 
-### 65.11.5 Adding Custom Kernel Modules
+### 65.11.5 添加自定义内核模块
 
-Kernel modules extend kernel functionality without rebuilding the entire
-kernel. For the emulator, vendor-specific modules are loaded from the vendor
-ramdisk.
+内核模块在不重建整个内核的情况下扩展内核功能。对于模拟器，供应商特定的模块从供应商 ramdisk 加载。
 
-**Creating a simple kernel module:**
+**创建简单的内核模块：**
 
 ```c
 // device/AospBook/bookphone/kernel_modules/bookmodule/bookmodule.c
@@ -3651,7 +3454,7 @@ module_init(bookmodule_init);
 module_exit(bookmodule_exit);
 ```
 
-**Makefile for out-of-tree module:**
+**外部树模块的 Makefile：**
 
 ```makefile
 # device/AospBook/bookphone/kernel_modules/bookmodule/Makefile
@@ -3666,7 +3469,7 @@ clean:
 	$(MAKE) -C $(KERNEL_SRC) M=$(PWD) clean
 ```
 
-**Build and install:**
+**构建并安装：**
 
 ```bash
 # Build the module against the emulator kernel
@@ -3687,9 +3490,9 @@ adb shell dmesg | grep BookModule
 adb shell rmmod bookmodule
 ```
 
-### 65.11.6 Including Kernel Modules in the Build
+### 65.11.6 在内核构建中包含内核模块
 
-To include your module in the build automatically:
+要自动将模块包含在构建中：
 
 ```makefile
 # In device.mk
@@ -3701,7 +3504,7 @@ BOARD_VENDOR_RAMDISK_KERNEL_MODULES += \
     device/AospBook/bookphone/kernel_modules/bookmodule/bookmodule.ko
 ```
 
-For automatic loading at boot, add to an init script:
+要在启动时自动加载，请添加到 init 脚本：
 
 ```
 # device/AospBook/bookphone/init/init.bookphone.rc
@@ -3709,10 +3512,9 @@ on boot
     insmod /vendor/lib/modules/bookmodule.ko
 ```
 
-### 65.11.7 Kernel Configuration Tuning
+### 65.11.7 内核配置调优
 
-The kernel configuration (`defconfig`) controls which features are compiled
-into the kernel. For the emulator:
+内核配置（`defconfig`）控制哪些功能被编译到内核中。对于模拟器：
 
 ```bash
 # View current kernel config on a running device
@@ -3722,18 +3524,18 @@ adb shell cat /proc/config.gz | gunzip > current_config.txt
 cat out/android-mainline/.config
 ```
 
-Common kernel configuration tweaks for custom ROMs:
+自定义 ROM 的常见内核配置调整：
 
-| Config Option | Default | Custom | Purpose |
+| 配置选项 | 默认值 | 自定义值 | 用途 |
 |---------------|---------|--------|---------|
-| `CONFIG_HZ` | 250 | 1000 | Higher tick rate for responsiveness |
-| `CONFIG_SCHED_AUTOGROUP` | n | y | Auto-group scheduling |
-| `CONFIG_TCP_CONG_BBR` | n | y | BBR congestion control |
-| `CONFIG_ZRAM` | m | y | Compressed RAM swap |
-| `CONFIG_KSM` | n | y | Kernel same-page merging |
-| `CONFIG_TRANSPARENT_HUGEPAGE` | n | y | Transparent huge pages |
+| `CONFIG_HZ` | 250 | 1000 | 更高的时钟频率以提高响应性 |
+| `CONFIG_SCHED_AUTOGROUP` | n | y | 自动组调度 |
+| `CONFIG_TCP_CONG_BBR` | n | y | BBR 拥塞控制 |
+| `CONFIG_ZRAM` | m | y | 压缩 RAM 交换 |
+| `CONFIG_KSM` | n | y | 内核同页合并 |
+| `CONFIG_TRANSPARENT_HUGEPAGE` | n | y | 透明大页 |
 
-### 65.11.8 Kernel Module Lifecycle
+### 65.11.8 内核模块生命周期
 
 ```mermaid
 graph TD
@@ -3751,8 +3553,7 @@ graph TD
     end
 ```
 
-The Goldfish emulator defines specific ramdisk modules that are essential for
-early boot in `device/generic/goldfish/board/kernel/x86_64.mk`:
+Goldfish 模拟器在 `device/generic/goldfish/board/kernel/x86_64.mk` 中定义了对于早期启动至关重要的特定 ramdisk 模块：
 
 ```makefile
 RAMDISK_KERNEL_MODULES := \
@@ -3768,18 +3569,14 @@ RAMDISK_SYSTEM_KERNEL_MODULES := \
     vmw_vsock_virtio_transport.ko \
 ```
 
-These modules are loaded during first-stage init before the system partition
-is even mounted, because they provide the virtual hardware drivers needed to
-access the disk.
+这些模块在第一阶段 init 过程中、甚至在挂载系统分区之前就被加载，因为它们提供了访问磁盘所需的虚拟硬件驱动程序。
 
 ---
+## 65.12 进阶：HAL 定制
 
-## 65.12 Advanced: HAL Customization
+### 65.12.1 Android 中的 HAL 架构
 
-### 65.12.1 HAL Architecture in Android
-
-The Hardware Abstraction Layer (HAL) sits between the Android framework and the
-Linux kernel, providing a stable interface for hardware access:
+硬件抽象层（Hardware Abstraction Layer, HAL）位于 Android 框架与 Linux 内核之间，为硬件访问提供稳定的接口：
 
 ```mermaid
 graph TD
@@ -3803,17 +3600,15 @@ graph TD
     style B fill:#fff3e0
 ```
 
-Modern Android uses AIDL HALs (replacing the older HIDL HALs). The HAL
-interfaces are defined at:
+现代 Android 使用 AIDL HAL（取代了较旧的 HIDL HAL）。HAL 接口定义在以下位置：
 
 ```
 hardware/interfaces/
 ```
 
-This directory contains AIDL definitions for audio, camera, sensors, health,
-graphics, and dozens of other hardware subsystems.
+该目录包含音频、摄像头、传感器、健康、图形以及数十个其他硬件子系统的 AIDL 定义。
 
-The Goldfish emulator provides its own HAL implementations at:
+Goldfish 模拟器在以下位置提供了自己的 HAL 实现：
 
 ```
 device/generic/goldfish/hals/
@@ -3827,13 +3622,11 @@ device/generic/goldfish/hals/
     sensors/      # Sensors HAL
 ```
 
-### 65.12.2 Creating a Custom AIDL HAL
+### 65.12.2 创建自定义 AIDL HAL
 
-Let us create a custom HAL for a hypothetical "book light" hardware feature.
-This demonstrates the full HAL lifecycle: interface definition, default
-implementation, init service, SELinux policy, and VINTF manifest entry.
+让我们为一个假设的「书灯（book light）」硬件功能创建一个自定义 HAL。这演示了 HAL 的完整生命周期：接口定义、默认实现、init 服务、SELinux 策略和 VINTF 清单条目。
 
-**Directory structure:**
+**目录结构：**
 
 ```
 device/AospBook/bookphone/hal/booklight/
@@ -3850,9 +3643,9 @@ device/AospBook/bookphone/hal/booklight/
         booklight-default.xml
 ```
 
-### 65.12.3 Defining the AIDL Interface
+### 65.12.3 定义 AIDL 接口
 
-**IBookLight.aidl**:
+**IBookLight.aidl：**
 
 ```java
 // device/AospBook/bookphone/hal/booklight/aidl/com/aospbook/hardware/light/IBookLight.aidl
@@ -3896,7 +3689,7 @@ interface IBookLight {
 }
 ```
 
-**BookLightState.aidl**:
+**BookLightState.aidl：**
 
 ```java
 // device/AospBook/bookphone/hal/booklight/aidl/com/aospbook/hardware/light/BookLightState.aidl
@@ -3913,7 +3706,7 @@ parcelable BookLightState {
 }
 ```
 
-**Android.bp for the AIDL library:**
+**AIDL 库的 Android.bp：**
 
 ```json
 // device/AospBook/bookphone/hal/booklight/Android.bp
@@ -3939,9 +3732,9 @@ aidl_interface {
 }
 ```
 
-### 65.12.4 Implementing the Default HAL
+### 65.12.4 实现默认 HAL
 
-**BookLight.h**:
+**BookLight.h：**
 
 ```cpp
 // device/AospBook/bookphone/hal/booklight/default/BookLight.h
@@ -3983,7 +3776,7 @@ private:
 }  // namespace aidl::com::aospbook::hardware::light
 ```
 
-**BookLight.cpp**:
+**BookLight.cpp：**
 
 ```cpp
 // device/AospBook/bookphone/hal/booklight/default/BookLight.cpp
@@ -4060,7 +3853,7 @@ ndk::ScopedAStatus BookLight::getSupportedTemperatureRange(
 }  // namespace aidl::com::aospbook::hardware::light
 ```
 
-**Service main (entry point):**
+**服务主入口（main）：**
 
 ```cpp
 // device/AospBook/bookphone/hal/booklight/default/service.cpp
@@ -4106,7 +3899,7 @@ int main() {
 }
 ```
 
-**Android.bp for the default implementation:**
+**默认实现的 Android.bp：**
 
 ```json
 // device/AospBook/bookphone/hal/booklight/default/Android.bp
@@ -4133,9 +3926,9 @@ cc_binary {
 }
 ```
 
-### 65.12.5 Init Service Configuration
+### 65.12.5 Init 服务配置
 
-**booklight-default.rc**:
+**booklight-default.rc：**
 
 ```
 # device/AospBook/bookphone/hal/booklight/default/booklight-default.rc
@@ -4146,12 +3939,11 @@ service vendor.booklight-default /vendor/bin/hw/com.aospbook.hardware.light-serv
     capabilities SYS_NICE
 ```
 
-### 65.12.6 VINTF Manifest Fragment
+### 65.12.6 VINTF 清单片段
 
-The VINTF (Vendor Interface) manifest declares which HAL interfaces are
-provided by this device:
+VINTF（供应商接口）清单声明了该设备提供的 HAL 接口：
 
-**booklight-default.xml**:
+**booklight-default.xml：**
 
 ```xml
 <!-- device/AospBook/bookphone/hal/booklight/default/booklight-default.xml -->
@@ -4167,7 +3959,7 @@ provided by this device:
 </manifest>
 ```
 
-### 65.12.7 SELinux Policy for the HAL
+### 65.12.7 HAL 的 SELinux 策略
 
 ```
 # device/AospBook/bookphone/sepolicy/vendor/booklight.te
@@ -4193,14 +3985,14 @@ allow system_server hal_booklight_service:service_manager find;
 hwbinder_use(hal_booklight_default)
 ```
 
-Add file contexts:
+添加文件上下文：
 
 ```
 # device/AospBook/bookphone/sepolicy/vendor/file_contexts
 /vendor/bin/hw/com\.aospbook\.hardware\.light-service    u:object_r:hal_booklight_default_exec:s0
 ```
 
-### 65.12.8 Including the HAL in the Build
+### 65.12.8 将 HAL 加入构建
 
 ```makefile
 # In device.mk
@@ -4208,7 +4000,7 @@ PRODUCT_PACKAGES += \
     com.aospbook.hardware.light-service
 ```
 
-### 65.12.9 Testing the HAL
+### 65.12.9 测试 HAL
 
 ```bash
 # After booting, verify the HAL service is running:
@@ -4225,12 +4017,11 @@ adb shell cat /vendor/etc/vintf/manifest.xml | grep booklight
 adb shell service list | grep booklight
 ```
 
-### 65.12.10 Modifying Existing HALs
+### 65.12.10 修改现有 HAL
 
-Instead of creating a new HAL from scratch, you may want to modify an existing
-one. For example, to customize the sensors HAL for the emulator:
+除了从头创建新 HAL，您可能还想修改现有 HAL。例如，为模拟器定制传感器 HAL：
 
-The existing sensors HAL is at:
+现有的传感器 HAL 位于：
 
 ```
 device/generic/goldfish/hals/sensors/
@@ -4243,7 +4034,7 @@ device/generic/goldfish/hals/sensors/
     sensor_list.h
 ```
 
-To add a custom sensor (e.g., a "reading posture" sensor):
+要添加自定义传感器（例如「阅读姿势」传感器）：
 
 ```cpp
 // Add to device/generic/goldfish/hals/sensors/sensor_list.cpp
@@ -4274,10 +4065,9 @@ constexpr SensorInfo kCustomSensors[] = {
 }  // namespace
 ```
 
-### 65.12.11 HAL Testing with VTS
+### 65.12.11 使用 VTS 测试 HAL
 
-The Vendor Test Suite (VTS) validates that HAL implementations conform to
-their interface contracts:
+供应商测试套件（Vendor Test Suite, VTS）验证 HAL 实现是否符合其接口约定：
 
 ```bash
 # Build VTS tests
@@ -4289,7 +4079,7 @@ adb push out/target/product/bookdevice/data/nativetest64/VtsHalBookLightTargetTe
 adb shell /data/local/tmp/VtsHalBookLightTargetTest
 ```
 
-### 65.12.12 Complete HAL Architecture
+### 65.12.12 完整的 HAL 架构
 
 ```mermaid
 graph TD
@@ -4334,12 +4124,11 @@ graph TD
 ```
 
 ---
+## 65.13 综合运用
 
-## 65.13 Putting It All Together
+### 65.13.1 完整构建流程
 
-### 65.13.1 Complete Build Walkthrough
-
-Here is the complete sequence to build, test, and package AospBook ROM:
+以下是构建、测试并打包 AospBook ROM 的完整步骤：
 
 ```bash
 #!/bin/bash
@@ -4421,9 +4210,9 @@ echo "To generate OTA package:"
 echo "  m dist"
 ```
 
-### 65.13.2 Testing Checklist
+### 65.13.2 测试清单
 
-After building, systematically verify each customization:
+构建完成后，系统地验证每一项定制内容：
 
 ```bash
 #!/bin/bash
@@ -4489,7 +4278,7 @@ echo ""
 echo "=== Verification Complete ==="
 ```
 
-### 65.13.3 Release Build Pipeline
+### 65.13.3 发布构建流水线
 
 ```mermaid
 graph TD
@@ -4513,36 +4302,30 @@ graph TD
     style L fill:#fff3e0
 ```
 
-### 65.13.4 Common Pitfalls and Solutions
+### 65.13.4 常见陷阱与解决方案
 
-| Pitfall | Symptom | Solution |
-|---------|---------|----------|
-| Forgot to add module to `PRODUCT_PACKAGES` | App/HAL not in image | Add to `device.mk` |
-| Wrong signing key | App install fails | Match `certificate` to `sharedUserId` |
-| Missing SELinux policy | Service crashes, `avc: denied` in logcat | Add `.te` rules, run `audit2allow` |
-| Missing VINTF manifest | HAL not discovered by framework | Add `vintf_fragments` to `Android.bp` |
-| Overlay targets wrong package | Resources not overridden | Check `android:targetPackage` in manifest |
-| Overlay not static | User can disable overlay | Set `android:isStatic="true"` |
-| Missing Soong namespace | Module not found during build | Add path to `PRODUCT_SOONG_NAMESPACES` |
-| Circular dependency | Build error | Reorganize module dependencies |
-| ccache miss after branch switch | Slow rebuild | Normal, ccache will repopulate |
-| Test keys in release build | Security vulnerability | Generate and use release keys |
+| 常见陷阱 | 症状 | 解决方案 |
+|---------|------|----------|
+| 忘记将模块添加到 `PRODUCT_PACKAGES` | 应用/HAL 未出现在镜像中 | 在 `device.mk` 中添加 |
+| 签名密钥错误 | 应用安装失败 | 将 `certificate` 与 `sharedUserId` 匹配 |
+| 缺少 SELinux 策略 | 服务崩溃，logcat 中出现 `avc: denied` | 添加 `.te` 规则，运行 `audit2allow` |
+| 缺少 VINTF 清单 | 框架发现不了 HAL | 在 `Android.bp` 中添加 `vintf_fragments` |
+| 遮罩层（Overlay）目标包错误 | 资源未被覆盖 | 检查 manifest 中的 `android:targetPackage` |
+| 遮罩层（Overlay）不是静态的 | 用户可以禁用遮罩层 | 设置 `android:isStatic="true"` |
+| 缺少 Soong 命名空间 | 构建时找不到模块 | 将路径添加到 `PRODUCT_SOONG_NAMESPACES` |
+| 循环依赖 | 构建错误 | 重新组织模块依赖关系 |
+| 分支切换后 ccache 未命中 | 重建变慢 | 这是正常现象，ccache 会重新填充 |
+| 在发布构建中使用测试密钥 | 安全漏洞 | 生成并使用发布密钥 |
 
-### 65.13.5 Maintaining Your ROM Across AOSP Updates
+### 65.13.5 在 AOSP 更新中维护你的 ROM
 
-One of the biggest challenges of maintaining a custom ROM is keeping up with
-upstream AOSP changes. Here are strategies:
+维护自定义 ROM 的最大挑战之一是跟上上游 AOSP 的变化。以下是一些策略：
 
-1. **Minimize framework changes.** Use RROs and overlays wherever possible
-   instead of modifying framework source. Overlays survive AOSP rebases
-   cleanly.
+1. **尽量减少框架修改。** 尽可能使用 RRO 和遮罩层（Overlay）来代替修改框架源码。遮罩层（Overlay）可以干净地通过 AOSP 重构。
 
-2. **Keep device tree changes isolated.** All files under
-   `device/AospBook/bookphone/` are yours and will never conflict with
-   upstream.
+2. **保持设备树变更隔离。** `device/AospBook/bookphone/` 下的所有文件都是你自己的，永远不会与上游冲突。
 
-3. **Use `repo` topic branches.** For framework changes, maintain a topic
-   branch per feature:
+3. **使用 `repo` 主题分支。** 对于框架修改，为每个特性维护一个主题分支：
 
     ```bash
     # Create a topic branch for your framework change
@@ -4552,8 +4335,7 @@ upstream AOSP changes. Here are strategies:
     git add -A && git commit -m "AospBook: default dark mode"
     ```
 
-4. **Rebase regularly.** Sync to the latest AOSP and rebase your topic
-   branches:
+4. **定期重构。** 同步到最新的 AOSP 并重构你的主题分支：
 
     ```bash
     repo sync -j$(nproc)
@@ -4561,13 +4343,11 @@ upstream AOSP changes. Here are strategies:
     # Resolve any conflicts
     ```
 
-5. **Document every framework change.** Keep a changelog that maps each
-   framework modification to the business reason, so you know which changes
-   to port when rebasing.
+5. **记录每一项框架修改。** 维护一份变更日志，将每次框架修改映射到业务原因，这样在重构时就能知道需要迁移哪些变更。
 
-### 65.13.6 Final Directory Listing
+### 65.13.6 最终目录列表
 
-Here is the complete directory tree for the AospBook ROM device configuration:
+以下是 AospBook ROM 设备配置的完整目录树：
 
 ```
 device/AospBook/bookphone/
@@ -4645,73 +4425,39 @@ device/AospBook/bookphone/
 ```
 
 ---
+## 65.14 案例研究：MaruOS 作为一款聚合自定义 ROM
 
-## 65.14 Case Study: MaruOS as a Convergence Custom ROM
+前面十三个章节构建了一个通用的「自定义 ROM」——一个 AOSP 的复刻，包含定制应用、框架调整、品牌化的 SystemUI、自定义内核以及发布/分发流程。为了展示这个模板在实际中能延伸到何种程度，我们来看看 **MaruOS**（<https://github.com/maruos>），一款开源的自定义 ROM，其明确目标是 *"你的手机就是你的 PC"* —— *"出门在外时，Maru 是你的手机；在办公桌前时，Maru 就是你的桌面。"* 将支持的 Pixel 或 HTC 10 通过 USB-C/HDMI 连接到显示器，会在外部显示器上启动一个完整的 Debian GNU/Linux 桌面会话，而手机屏幕则继续运行原生 Android。同一个内核，同一个设备，同时运行两个互相可见的操作系统。
 
-The thirteen sections above built up a generic "custom ROM" — a fork of AOSP
-with tailored apps, framework tweaks, branded SystemUI, custom kernel, and a
-release/distribution flow. To see how far this template can stretch in
-practice, consider **MaruOS** (<https://github.com/maruos>), an open-source
-custom ROM whose explicit goal is *"Your phone is your PC"* —
-*"when you're on the go, Maru is your phone; when you're at your desk, Maru
-is your desktop."* Plugging a supported Pixel or HTC 10 into a monitor over
-USB-C/HDMI brings up a full Debian GNU/Linux desktop session on the external
-display while the phone screen keeps running stock Android. Same kernel,
-same device, two simultaneous user-facing operating systems.
+![MaruOS：一部手机同时驱动移动端 Android 界面和连接显示器上的 Debian 桌面](https://maruos.com/assets/img/hero.598c5250.jpg)
 
-![MaruOS: a single phone driving both a mobile Android UI and a Debian desktop on an attached monitor](https://maruos.com/assets/img/hero.598c5250.jpg)
+MaruOS 并非典型的自定义 ROM，它的有趣之处恰恰在于它偏离了本章其余部分所阐述的模板。它是一个有用的章节尾声案例：展示了一个非典型但已投入生产的实例，说明了 AOSP 叠加层模型实际上为自定义 ROM 作者留下了多大的 *空间*。
 
-MaruOS is not a typical custom ROM and is interesting precisely because of
-how it departs from the template the rest of this chapter laid out. It is a
-useful end-of-chapter exhibit: an unusual but production-realised demonstration
-of how much *room* the AOSP overlay model actually leaves a custom-ROM author.
+### 65.14.1 为什么 MaruOS 是一款不寻常的自定义 ROM
 
-### 65.14.1 Why MaruOS Is an Unusual Custom ROM
+一个典型的自定义 ROM（LineageOS、GrapheneOS、/e/OS、ParanoidAndroid）保持 AOSP 的外形不变，而改变 *内容*：不同的 APK、不同的框架默认值、不同的 SystemUI、不同的安全姿态、不同的内核加固。用户所体验的运行时模型仍然是 zygote → activities → SystemUI → home launcher。
 
-A canonical custom ROM (LineageOS, GrapheneOS, /e/OS, ParanoidAndroid) keeps
-the AOSP shape unchanged and varies *content*: different APKs, different
-framework defaults, different SystemUI, different security posture, different
-kernel hardening. The runtime model the user experiences is still
-zygote → activities → SystemUI → home launcher.
+MaruOS 在手机端保持该模型不变，但在此之上叠加了 *第二个* 运行时模型：一个运行在 LXC 容器内的 Debian 系统，由 Android 端按需启动，拥有自己的 X11 桌面环境、自己的包管理器以及自己的启动/登录流程。README 明确说明了这一点：
 
-MaruOS keeps that model intact for the phone surface but layers a *second*
-runtime model on top: a Debian system running inside an LXC container that
-the Android side starts on demand, with its own X11 desktop environment, its
-own package manager, and its own boot/login flow. The README states this
-explicitly:
+> *"它使用轻量级 OS 虚拟化（容器）按需启动虚拟系统"* —— `maruos/maruos` README。
 
-> *"It uses lightweight OS virtualization (containers) to spin up virtual
-> systems on demand"* — `maruos/maruos` README.
+因此，除了普通 ROM 所携带的自定义内容（设备仓库、vendor blob、品牌应用）之外，MaruOS 还提供了：
 
-So in addition to the customizations a normal ROM ships (device repo,
-vendor blobs, branded apps), MaruOS ships:
+- 一个 LXC 容器管理守护进程及配套的 Android 端服务。
+- 一个「Perspective（视角）」层，用于桥接 Android 的显示、输入和音频管道到容器，使容器能够在外部屏幕上呈现一个连贯的桌面。
+- 一个独立于 AOSP 构建的 Debian 容器镜像构建管道。
+- 一个设备接入钩子，用于决定何时启动容器以及将桌面放在哪个显示器上。
+- 新的 SELinux 策略，防止容器的 Linux 进程破坏 Android 的域模型。
 
-- An LXC container management daemon and supporting Android-side services.
-- A "Perspective" layer that bridges Android's display, input, and audio
-  pipelines to the container so the container can present a coherent
-  desktop on the external screen.
-- A build pipeline for the Debian container image, separate from the AOSP
-  build.
-- A device-attach hook that decides when to start the container and which
-  display to put the desktop on.
-- New SELinux policy to keep the container's Linux processes from
-  trampling Android's domain model.
+支持的设备列表特意很窄——近期的复刻追踪了几款 Pixel 和 HTC 10，设备仓库从 LineageOS 复刻而来，因此硬件支持层是借用的而非从头维护。当前支持的设备集见 `maruos/manifest`；支持的设备在 maru-0.x 版本中有所变化。
 
-The device list is intentionally narrow — recent forks track a few Pixel
-generations and the HTC 10, with device repos forked from LineageOS so the
-hardware-enablement layer is borrowed rather than maintained from scratch.
-See the manifest at `maruos/manifest` for the current set; supported devices
-have changed across maru-0.x releases.
+整个组织的许可证是 Apache-2.0，与 AOSP 本身一致。
 
-The license is Apache-2.0 across the org, matching AOSP itself.
+### 65.14.2 双环境模型
 
-### 65.14.2 The Two-Environment Model
+概念架构是本案例研究中最重要的一个图。两个环境共享 Linux 内核；内核以上的一切都是各自独立的。
 
-The conceptual architecture is the single most important picture in this
-case study. Both environments share the Linux kernel; everything above is
-duplicated.
-
-MaruOS two-environment runtime architecture.
+MaruOS 双环境运行时架构。
 
 ```mermaid
 flowchart TB
@@ -4750,97 +4496,46 @@ flowchart TB
     BR -.->|"routes ownership via EVIOCGRAB"| K
 ```
 
-Three architectural points worth pulling out:
+值得指出的三个架构要点：
 
-1. **One kernel.** Both Android and Debian share `/proc/version`. The
-   container runs by namespacing PIDs, mounts, network, IPC, and user IDs;
-   it does not boot its own kernel image. This is the LXC bargain — much
-   lower overhead than a VM, but no defence against a kernel exploit
-   crossing the container boundary.
-2. **The Maru bridge daemon is Android-resident.** It runs as a normal
-   Android process (Java/JNI on top of native C/C++) inside the AOSP user
-   space, listens for display-attach events, and uses ordinary Linux APIs
-   to start the LXC container. It is *not* an in-container piece of code;
-   the container only knows it's been booted.
-3. **Two displays, two owners.** The phone screen continues to render
-   Android's SystemUI on the internal display. The external display is
-   *not* running another Android UI — it is a presentation surface that
-   `SurfaceFlinger` hands off to the Linux side via mflinger (65.14.8),
-   so what the user sees on the monitor is rendered entirely by X.org and
-   the container's desktop environment (Xfce or whatever the Debian image
-   is configured with). The user's phone keeps running stock Android the
-   whole time the desktop is up.
+1. **一个内核。** Android 和 Debian 共享 `/proc/version`。容器通过命名空间 PID、挂载点、网络、IPC 和用户 ID 来运行；它不会启动自己的内核镜像。这是 LXC 的权衡——相比 VM 开销极低，但无法防御利用内核漏洞跨越容器边界。
+2. **Maru 桥接守护进程驻留在 Android 端。** 它作为普通的 Android 进程（在原生 C/C++ 之上的 Java/JNI）运行在 AOSP 用户空间内，监听显示接入事件，并使用普通的 Linux API 来启动 LXC 容器。它不是容器内的代码；容器只知道它已被启动。
+3. **两个显示器，两个所有者。** 手机屏幕继续在内部显示器上渲染 Android 的 SystemUI。外部显示器 *并非* 运行另一个 Android 界面——它是一个呈现表面，`SurfaceFlinger` 通过 mflinger（65.14.8）将其交给 Linux 端，因此用户在显示器上看到的内容完全由 X.org 和容器的桌面环境（Xfce 或 Debian 镜像配置的其他环境）渲染。在桌面运行时，用户的手机始终运行着原生 Android。
 
-This is qualitatively different from "desktop mode" features built into
-stock Android (Samsung DeX, Android 12+'s windowing-on-external-display).
-Those keep one Android runtime; MaruOS runs two operating systems on the
-same kernel.
+这与内置在原生 Android 中的「桌面模式」功能（Samsung DeX、Android 12+ 的外部显示器窗口化）有本质区别。那些只维持一个 Android 运行时；而 MaruOS 在同一个内核上运行两个操作系统。
 
-### 65.14.3 Kernel Configuration for LXC
+### 65.14.3 LXC 的内核配置
 
-LXC is the mechanism that lets MaruOS run a Debian rootfs alongside Android
-without a second kernel, but it depends on Linux kernel features that stock
-Android kernels routinely disable. A custom ROM building on LXC has to start
-by making sure those features are present in the kernel image it ships.
+LXC 是 MaruOS 能够在无需第二个内核的情况下将 Debian rootfs 与 Android 并排运行的机制，但它依赖的 Linux 内核特性通常会被原生 Android 内核禁用。基于 LXC 构建的自定义 ROM 必须首先确保其提供的内核镜像中包含这些特性。
 
-Required kernel features for an unprivileged LXC container of the kind Maru
-runs:
+Maru 运行的非特权 LXC 容器所需的内核特性：
 
-| Feature | Kernel config | Why MaruOS needs it |
-|---------|--------------|---------------------|
-| User namespaces | `CONFIG_USER_NS=y` | Maps the container's "root" UID to a high unprivileged UID on the host; the foundation of unprivileged LXC |
-| PID namespaces | `CONFIG_PID_NS=y` | Lets the container's init see PID 1 inside, instead of the host's init |
-| Mount namespaces | `CONFIG_NAMESPACES=y` (mount NS implied) | Per-container `/proc`, `/sys`, and root filesystem view |
-| Network namespaces | `CONFIG_NET_NS=y` | Per-container network stack |
-| UTS namespaces | `CONFIG_UTS_NS=y` | Per-container hostname |
-| IPC namespaces | `CONFIG_IPC_NS=y` | Per-container System V IPC and POSIX message queues |
-| Cgroups | `CONFIG_CGROUPS=y` with memory, cpu, devices, freezer subsystems | Resource accounting and limits inside the container |
-| Seccomp | `CONFIG_SECCOMP_FILTER=y` | Lets LXC restrict the syscalls the container can make |
-| uinput (optional) | `CONFIG_INPUT_UINPUT=y` | Synthetic-injection path used by the input bridge when an event has to be rescaled across displays (65.14.9); not needed for the common case where each device is routed directly to one side |
-| Optional overlay FS | `CONFIG_OVERLAY_FS=y` | Layered container rootfs without full copies |
+| 特性 | 内核配置 | MaruOS 需要它的原因 |
+|------|----------|---------------------|
+| 用户命名空间 | `CONFIG_USER_NS=y` | 将容器内的「root」UID 映射到宿主机上一个高编号的非特权 UID；是非特权 LXC 的基础 |
+| PID 命名空间 | `CONFIG_PID_NS=y` | 允许容器内的 init 将自身视为 PID 1，而非宿主机的 init |
+| 挂载命名空间 | `CONFIG_NAMESPACES=y`（隐含挂载 NS）| 每个容器拥有独立的 `/proc`、`/sys` 和根文件系统视图 |
+| 网络命名空间 | `CONFIG_NET_NS=y` | 每个容器拥有独立的网络栈 |
+| UTS 命名空间 | `CONFIG_UTS_NS=y` | 每个容器拥有独立的主机名 |
+| IPC 命名空间 | `CONFIG_IPC_NS=y` | 每个容器拥有独立的 System V IPC 和 POSIX 消息队列 |
+| Cgroups | `CONFIG_CGROUPS=y` 并包含 memory, cpu, devices, freezer 子系统 | 容器内的资源统计与限制 |
+| Seccomp | `CONFIG_SECCOMP_FILTER=y` | 允许 LXC 限制容器可使用的系统调用 |
+| uinput（可选） | `CONFIG_INPUT_UINPUT=y` | 当某个事件需要跨显示器重新缩放时，输入桥接使用的合成注入路径（65.14.9）；对于每个设备直接路由到某一侧的常见情况则不需要 |
+| 可选 overlay FS | `CONFIG_OVERLAY_FS=y` | 层叠式容器 rootfs，无需完整副本 |
 
-The catch is `CONFIG_USER_NS`. Android's kernel teams historically disable
-this option on production kernels because user namespaces have been a
-recurring source of CVEs across Linux releases — the privilege boundary
-inside a user namespace has been harder to keep tight than the standard
-root-vs-non-root split, and Android's security posture is to remove
-attack surface where the platform itself does not need it. LineageOS device
-kernels typically inherit that default. MaruOS, in order to run LXC at all,
-must flip `CONFIG_USER_NS` back to `y` in its kernel build, knowingly
-accepting the additional attack surface.
+关键在于 `CONFIG_USER_NS`。Android 的内核团队在生产内核中历来禁用该选项，因为用户命名空间一直是 Linux 各版本中 CVE 的反复来源——命名空间内的权限边界比标准的 root-vs-non-root 分割更难保持紧密，而 Android 的安全姿态是在平台自身不需要时移除攻击面。LineageOS 的设备内核通常继承该默认值。MaruOS 为了运行 LXC，必须在其内核构建中将 `CONFIG_USER_NS` 重新设为 `y`，明知这会额外增加攻击面。
 
-The other features in the table are usually already on in an Android kernel:
-the Android Activity Manager uses cgroups (memory, freezer), the
-low-memory killer uses cgroup v2 memory controllers, seccomp filters are
-required by the Android sandbox, and namespaces are part of every modern
-Linux kernel's default configuration. So the kernel customization Maru
-needs is narrower than it first looks: enable `CONFIG_USER_NS`, confirm the
-remaining namespace and cgroup controllers are on, optionally enable
-`CONFIG_INPUT_UINPUT` if the synthetic-injection input path of 65.14.9 is
-wanted, and rebuild.
+表中的其他特性在 Android 内核中通常已经启用：Android 的 Activity Manager 使用 cgroups（memory, freezer），低内存杀手使用 cgroup v2 内存控制器，seccomp 过滤器是 Android 沙盒所必需的，而命名空间是现代 Linux 内核默认配置的一部分。因此 Maru 所需的内核定制比表面看起来更窄：启用 `CONFIG_USER_NS`，确认其余命名空间和 cgroup 控制器已开启，可选地启用 `CONFIG_INPUT_UINPUT`（如果需要 65.14.9 中的合成注入输入路径），然后重新编译。
 
-This is why a Maru device build pulls a Maru-modified kernel from its
-`device_*` repos rather than reusing LineageOS's kernel as-is. Section 65.11
-covers the general kernel-customization workflow that MaruOS follows: a
-defconfig fragment that toggles the required options, layered on top of the
-device's base defconfig, and a rebuild of the boot image to flash alongside
-the system image.
+这就是为什么 Maru 设备构建会从自己的 `device_*` 仓库拉取 Maru 修改过的内核，而不是直接重用 LineageOS 的内核。65.11 节涵盖了 MaruOS 所遵循的一般内核定制工作流程：一个 defconfig 片段，用于切换所需选项，叠加在设备基础 defconfig 之上，然后重新编译引导镜像以与系统镜像一起刷写。
 
-The trade-off is starkly stated. Enabling `CONFIG_USER_NS` opens an attack
-surface that stock AOSP intentionally closes. For Maru this is an accepted
-cost of the convergence model. For any custom ROM considering an LXC-based
-or namespaces-based extension, the choice should be made deliberately, with
-the threat model written down — there is no way to get unprivileged LXC
-without this flag, and there is no way to flip this flag without expanding
-the kernel attack surface.
+权衡是显而易见的。启用 `CONFIG_USER_NS` 打开了原生 AOSP 有意关闭的攻击面。对于 Maru 来说，这是聚合模型所接受的成本。对于任何考虑基于 LXC 或命名空间扩展的自定义 ROM，应有意做出选择，并写下威胁模型——没有这个标志就无法获得非特权 LXC，而没有不扩大内核攻击面就能翻转这个标志的方法。
 
-### 65.14.4 Repository Topology
+### 65.14.4 仓库拓扑
 
-MaruOS code is spread across several repositories under the `maruos/` org.
-Understanding the topology helps a reader navigate the source without
-guessing.
+MaruOS 的代码分布在 `maruos/` 组织下的多个仓库中。理解拓扑结构有助于读者在无需猜测的情况下浏览源代码。
 
-MaruOS repository dependency graph at the `maru-0.7` line.
+MaruOS 在 `maru-0.7` 分支上的仓库依赖关系图。
 
 ```mermaid
 graph LR
@@ -4866,33 +4561,20 @@ graph LR
     VENDOR -->|"installs"| MAIN
 ```
 
-Repos at a glance (each at the `maru-0.7` branch unless noted):
+各仓库一览（除非注明，均使用 `maru-0.7` 分支）：
 
-- **`maruos/manifest`** — the `repo` manifest. Branch `maru-0.7` declares
-  every `<project>` a Maru tree contains. Bootstrap:
-  `repo init -u https://github.com/maruos/manifest.git -b maru-0.7`.
-- **`maruos/maruos`** — the project's root: README, docs, top-level scripts
-  pointing users at the rest of the system. Apache-2.0.
-- **`maruos/vendor_maruos`** — the hardware-agnostic overlay. This is
-  where the Maru-specific Java/C++/Makefile work lives. ~50% C++, 25%
-  Makefile, 15% shell, 10% C.
-- **`maruos/blueprints`** — a separate, Shell-based build pipeline that
-  produces the Debian rootfs the container will run. Plugin-driven with
-  `blueprint/debian` as the canonical implementation.
-- **`maruos/device_<vendor>_<device>`** — per-device repos forked from
-  LineageOS. These supply the HAL implementations, sensor configs,
-  vendor blobs, boot image configuration, and so on. Maru does not
-  re-author these; it tracks Lineage's work.
+- **`maruos/manifest`** —— `repo` 清单。`maru-0.7` 分支声明了 Maru 树包含的每个 `<project>`。启动命令：
+  `repo init -u https://github.com/maruos/manifest.git -b maru-0.7`。
+- **`maruos/maruos`** —— 项目根目录：README、文档、顶层脚本，指导用户使用系统的其余部分。Apache-2.0 许可。
+- **`maruos/vendor_maruos`** —— 与硬件无关的叠加层。这是 Maru 特有的 Java/C++/Makefile 工作所在之处。约 50% C++、25% Makefile、15% shell、10% C。
+- **`maruos/blueprints`** —— 一个独立的、基于 Shell 的构建管道，用于生成容器将运行的 Debian rootfs。插件驱动，以 `blueprint/debian` 作为规范实现。
+- **`maruos/device_<vendor>_<device>`** —— 从 LineageOS 复刻而来的每设备仓库。这些仓库提供 HAL 实现、传感器配置、vendor blob、引导镜像配置等。Maru 不会重写这些，而是追踪 Lineage 的工作。
 
-The repo topology is itself a lesson. The "Maru-ness" lives in
-`vendor_maruos` and `blueprints`. The "Android-ness" lives in upstream
-AOSP/Lineage. The "device-ness" is delegated to forked LineageOS device
-repos. Each layer can evolve at its own cadence.
+仓库拓扑本身就是一个教训。「Maru 特性」位于 `vendor_maruos` 和 `blueprints` 中。「Android 特性」位于上游的 AOSP/Lineage 中。「设备特性」则委托给复刻的 LineageOS 设备仓库。每一层都可以按自己的节奏演进。
 
-### 65.14.5 The vendor_maruos Overlay Anatomy
+### 65.14.5 vendor_maruos 叠加层的解剖
 
-The `vendor_maruos` tree is where MaruOS's design choices are most legible.
-The top-level layout (visible on the `maru-0.7` branch of the GitHub repo):
+`vendor_maruos` 树是 MaruOS 设计选择最清晰的体现。顶层布局（在 GitHub 仓库的 `maru-0.7` 分支上可见）：
 
 ```
 vendor_maruos/
@@ -4916,170 +4598,67 @@ vendor_maruos/
 └── sepolicy/                        -- Maru SELinux policy
 ```
 
-Each directory has a specific role in the convergence story. Walking them
-in dependency order makes the overall design clearer than alphabetical:
+每个目录在聚合故事中都有特定的角色。按依赖顺序遍历它们，会使整体设计比按字母顺序更清晰：
 
-**`perspective/`** is the conceptual centre. The name signals the
-abstraction: the device has multiple "perspectives" (phone screen, desktop
-screen, perhaps headphones-only) and Maru's job is to switch between them.
-The C++ + Java mix in this directory is the daemon that watches for
-display events, decides when the user's "desktop perspective" is active,
-and orchestrates everything below.
+**`perspective/`** 是概念核心。名称暗示了抽象：设备有多个「视角」（手机屏幕、桌面屏幕，可能还有仅耳机模式），Maru 的工作就是在它们之间切换。此目录中的 C++ + Java 混合体是守护进程，负责监视显示事件、决定用户何时处于「桌面视角」活跃状态，并编排以下所有内容。
 
-**`container/`** holds the LXC integration: the lifecycle wrapper around
-`lxc-start`, the rootfs mount logic, the cgroup setup, the bind mounts
-that expose host resources to the container, and the tear-down path. It is
-the layer that talks directly to LXC.
+**`container/`** 包含 LXC 集成：围绕 `lxc-start` 的生命周期封装、rootfs 挂载逻辑、cgroup 设置、将宿主机资源暴露给容器的绑定挂载，以及关闭路径。它是直接与 LXC 通信的层。
 
-**`overlay/`** uses AOSP's standard overlay mechanism (see section 65.5)
-to replace specific resources in the framework or apps. Typical targets
-include the device's `config.xml` settings, locale defaults, branding
-strings, and any pre-installed-app launch defaults.
+**`overlay/`** 使用 AOSP 的标准叠加层机制（见 65.5 节）来替换框架或应用中的特定资源。典型目标包括设备的 `config.xml` 设置、区域设置默认值、品牌字符串以及任何预装应用的启动默认值。
 
-**`overrides/`** sits next to `overlay/` and handles file-level overrides
-that the overlay system cannot express. Where overlays patch resource
-values inside an APK, `overrides/` replaces entire files or scripts.
+**`overrides/`** 位于 `overlay/` 旁边，处理叠加系统无法表达的文件级覆盖。当叠加层修补 APK 内的资源值时，`overrides/` 则替换整个文件或脚本。
 
-**`sepolicy/`** is the SELinux policy delta needed to let the container
-daemon talk to LXC, mount the rootfs, manipulate cgroups, forward input,
-and grab a framebuffer — none of which stock AOSP policy permits, because
-no stock AOSP component does any of those things.
+**`sepolicy/`** 是所需的 SELinux 策略增量，用于允许容器守护进程与 LXC 通信、挂载 rootfs、操作 cgroups、转发输入以及抓取帧缓冲——原生 AOSP 策略不允许其中任何一项，因为原生 AOSP 组件不做这些事情。
 
-**`prebuilts/`** carries pre-compiled artifacts that the AOSP build does
-not produce on its own — typically the LXC toolchain binaries, helper
-shell scripts that aren't built per device, and any third-party Debian
-support pieces.
+**`prebuilts/`** 包含 AOSP 构建自身不会生成的预编译工件——通常是 LXC 工具链二进制文件、并非每设备构建的辅助 shell 脚本，以及任何第三方 Debian 支持组件。
 
-**`mlogwrapper/`** is a small utility for redirecting Maru daemon logs
-into Android's logging infrastructure (`logd`/`logcat`) so a developer
-debugging Maru can use the same tools they'd use for any Android service.
+**`mlogwrapper/`** 是一个小工具，用于将 Maru 守护进程日志重定向到 Android 的日志基础设施（`logd`/`logcat`），以便调试 Maru 的开发者可以使用他们用于任何 Android 服务的相同工具。
 
-**`scripts/`** contains repo-level setup helpers — things invoked outside
-the normal `m`/`make` flow, like fetching the Debian rootfs from the
-blueprints build output and dropping it into a per-product path before
-the system image is packaged.
+**`scripts/`** 包含仓库级别的设置助手——在正常的 `m`/`make` 流程之外调用的东西，例如从 blueprints 构建输出中获取 Debian rootfs 并在系统镜像打包前将其放入每个产品的路径中。
 
-### 65.14.6 The blueprints Container Builder
+### 65.14.6 blueprints 容器构建器
 
-The Debian rootfs the container runs is not built by Soong. It is built by
-a separate repository, `maruos/blueprints`, which is a self-contained
-shell pipeline:
+容器运行的 Debian rootfs 并非由 Soong 构建。它由另一个仓库 `maruos/blueprints` 构建，这是一个独立的 shell 管道：
 
-- `build.sh` — main build entry point. Reads a blueprint, invokes its
-  per-blueprint hooks, produces an output tarball.
-- `build-with-docker.sh` — wrapper that runs `build.sh` inside a Docker
-  image, useful when the build host doesn't have `debootstrap` or other
-  Debian tooling.
-- `plugin.sh` — boilerplate any blueprint sources. It enforces that each
-  blueprint provides two shell functions: `blueprint_build` and
-  `blueprint_cleanup`.
-- `blueprint/debian/` — the canonical blueprint. The README confirms:
-  *"Image building logic is separated into standalone plugins called
-  blueprints. The canonical implementation is `blueprint/debian`."*
+- `build.sh` —— 主要构建入口点。读取蓝图，调用其每个蓝图的钩子，生成输出 tar 包。
+- `build-with-docker.sh` —— 封装脚本，在 Docker 镜像内运行 `build.sh`，当构建主机缺少 `debootstrap` 或其他 Debian 工具时很有用。
+- `plugin.sh` —— 任何蓝图源文件的样板。它强制每个蓝图提供两个 shell 函数：`blueprint_build` 和 `blueprint_cleanup`。
+- `blueprint/debian/` —— 规范蓝图。README 确认：*"镜像构建逻辑被分离为称为蓝图的独立插件。规范实现是 `blueprint/debian`。"*
 
-The split is deliberate. AOSP's build system is excellent at producing
-Android system images and signed boot images, but it has no idea what a
-Debian rootfs is. Rather than teach Soong about `debootstrap`, Maru runs
-two builds — one Soong/Make for the Android side, one Shell/`debootstrap`
-for the Debian side — and a final assembly step folds the rootfs output
-into the appropriate product directory.
+这种分离是有意为之的。AOSP 的构建系统在生成 Android 系统镜像和签名的引导镜像方面非常出色，但它完全不知道 Debian rootfs 是什么。Maru 没有教 Soong 认识 `debootstrap`，而是运行两个构建——一个 Soong/Make 用于 Android 端，另一个 Shell/`debootstrap` 用于 Debian 端——最后通过一个组装步骤将 rootfs 输出放入相应的产品目录。
 
-What this means for the custom-ROM author: when your customization adds an
-entirely foreign environment (a container, a VM, a different libc), the
-right answer is often a *sibling* build system that exports a tarball,
-not a Soong module that tries to model the foreign world.
+这对自定义 ROM 作者意味着：当你的定制添加了一个完全陌生的环境（容器、VM、不同的 libc）时，正确的做法通常是一个 *兄弟* 构建系统，它导出一个 tar 包，而不是一个试图模拟那个陌生世界的 Soong 模块。
 
-### 65.14.7 The "Perspective" Bridge Layer
+### 65.14.7 「Perspective」桥接层
 
-The `perspective/` and `include/perspective/` directories carry the
-hardest-to-classify part of the design: the Android-resident daemon that
-animates the entire convergence flow. From its structural position
-(Android user space, C++/Java mix, `include/` next to source) and the role
-the rest of the tree assumes it plays, it is responsible for at least the
-following:
+`perspective/` 和 `include/perspective/` 目录承载了设计中最难归类部分：驱动整个聚合流程的 Android 驻留守护进程。从其结构位置（Android 用户空间，C++/Java 混合，`include/` 与源代码相邻）以及树中其余部分假设它所扮演的角色来看，它至少负责以下事项：
 
-1. **Display-attach detection.** Listening for `DisplayManager`
-   `onDisplayAdded` callbacks (or the equivalent at a lower level) and
-   deciding when an attached display is "desktop class" — large enough
-   and external enough — to warrant launching the desktop perspective.
-2. **Container lifecycle.** Calling into `container/` to start the LXC
-   container on first desktop attach and to stop it on the last desktop
-   detach, plus quiescing it on screen-off if Maru policy says so.
-3. **Input routing.** Forwarding keyboard, mouse, and possibly touch
-   events from Android's input system into the container so the user
-   driving an external keyboard sees the keystrokes land in Debian.
-4. **Audio routing.** Negotiating audio output between the phone's
-   speakers and any audio device the desktop monitor provides over HDMI.
-5. **Permission and authentication.** Some way for the user to confirm
-   that an attached display is allowed to host a desktop session — Maru
-   is not going to expose a Debian session to anyone who plugs into the
-   port.
+1. **显示接入检测。** 监听 `DisplayManager` 的 `onDisplayAdded` 回调（或更低级别的等效回调），并判断已接入的显示器是否为「桌面级」——足够大且是外部显示器——从而值得启动桌面视角。
+2. **容器生命周期。** 在首次桌面接入时调用 `container/` 启动 LXC 容器，在最后一次桌面断开时停止它，如果 Maru 策略要求，也可能在屏幕关闭时使其休眠。
+3. **输入路由。** 将键盘、鼠标以及可能的触摸事件从 Android 的输入系统转发到容器中，以便使用外部键盘的用户看到按键落在 Debian 中。
+4. **音频路由。** 协调手机扬声器与桌面显示器通过 HDMI 提供的任何音频设备之间的音频输出。
+5. **权限与认证。** 某种方式让用户确认已接入的显示器被允许托管桌面会话——Maru 不会向任何插入端口的人暴露 Debian 会话。
 
-The repository organisation suggests the perspective layer is the
-"director" while `container/` is the "stagehand": one decides what
-should happen, the other actually moves the LXC machinery. The split is
-a useful pattern for any custom ROM author writing a long-running
-Android service that drives non-Android user-space resources.
+仓库组织表明，perspective 层是「导演」，而 `container/` 是「舞台监督」：一个决定应该发生什么，另一个实际移动 LXC 机械装置。这种分离对于任何编写长时间运行的 Android 服务（驱动非 Android 用户空间资源）的自定义 ROM 作者来说，是一个有用的模式。
 
-### 65.14.8 mflinger and mclient: The Graphics Bridge
+### 65.14.8 mflinger 和 mclient：图形桥接
 
-When the X11 server inside the Debian container draws to its framebuffer,
-those pixels live in the container's address space — a different mount
-namespace, a different `/dev`, a different view of GPU memory. Android's
-`SurfaceFlinger`, which owns presentation on the external display, knows
-nothing about that buffer. Some piece of software has to bridge the two,
-and the design Maru uses for this bridge is unusually elegant: it makes
-the LXC namespace boundary effectively invisible to the GPU.
+当 Debian 容器内的 X11 服务器绘制到其帧缓冲时，那些像素存在于容器的地址空间中——不同的挂载命名空间、不同的 `/dev`、不同的 GPU 内存视图。Android 的 `SurfaceFlinger` 负责在外部显示器上呈现，但它对此缓冲区一无所知。必须有某种软件来桥接两者，而 Maru 用于此桥接的设计异常优雅：它使 LXC 命名空间边界对 GPU 几乎不可见。
 
-mflinger lives in its own repository at <https://github.com/maruos/mflinger>,
-separate from `vendor_maruos`. The README is one line: *"Graphics buffer
-bridge for Maru OS."* The codebase is C-dominant (~64% C, 21% C++) with
-`src/`, `include/`, `lib/`, `tests/`, and `scripts/` directories — the
-layout of a small Linux system service.
+mflinger 位于自己的仓库 <https://github.com/maruos/mflinger>，独立于 `vendor_maruos`。README 只有一行：*"Maru OS 的图形缓冲区桥接器。"* 代码库以 C 为主（约 64% C，21% C++），包含 `src/`、`include/`、`lib/`、`tests/` 和 `scripts/` 目录——这是一个小型 Linux 系统服务的布局。
 
-The name signals the analogy. Android's `SurfaceFlinger` is the consumer
-that takes per-producer graphics buffers — from apps, the camera HAL, video
-decoders, and so on — via the standard `ANativeWindow`/`BufferQueue`
-producer protocol and composes them onto the display. mflinger plays the
-*producer* role for the container's frames: it asks SurfaceFlinger for an
-`ANativeWindow`-backed Surface, hands the underlying buffer to Linux for
-direct rendering, and tells SurfaceFlinger when the buffer is ready to
-present.
+名称暗示了类比。Android 的 `SurfaceFlinger` 是消费者，它通过标准的 `ANativeWindow`/`BufferQueue` 生产者协议，从每个生产者（应用、相机 HAL、视频解码器等）获取图形缓冲区，并将其合成到显示器上。mflinger 则扮演容器帧的 *生产者* 角色：它向 SurfaceFlinger 请求一个由 `ANativeWindow` 支持的 Surface，将底层缓冲区交给 Linux 进行直接渲染，并在缓冲区准备好呈现时通知 SurfaceFlinger。
 
-The mflinger architecture is split into two halves:
+mflinger 架构分为两部分：
 
-- **mflinger** (the daemon, Android-side) runs as an Android user-space
-  service started by `init.maru.rc`. It creates an Android `Surface`
-  attached to the external display and uses the standard `ANativeWindow`
-  C API to dequeue `GraphicBuffer` slots. Each buffer is backed by a
-  gralloc allocation — typically a **dma-buf** on modern AOSP devices —
-  whose file descriptor mflinger can hand to a process in another
-  namespace.
-- **mclient** (the container-side client) ships inside the Debian rootfs.
-  It receives the dma-buf file descriptor from mflinger over a Unix
-  domain socket using `SCM_RIGHTS` ancillary data — the standard Linux
-  mechanism for passing a kernel-managed fd between processes. This
-  works across the LXC namespace boundary because the kernel
-  reference-counts the underlying object, not the path. mclient then
-  `mmap`s the dma-buf (or imports it via DRI3 as a pixmap) and exposes
-  the resulting memory region to X.org as the root window's backing
-  store.
+- **mflinger**（守护进程，Android 端）作为 Android 用户空间服务运行，由 `init.maru.rc` 启动。它创建一个附加到外部显示器的 Android `Surface`，并使用标准的 `ANativeWindow` C API 来出列 `GraphicBuffer` 槽。每个缓冲区由一个 gralloc 分配支持——在现代 AOSP 设备上通常是 **dma-buf**——其文件描述符 mflinger 可以传递给另一个命名空间中的进程。
+- **mclient**（容器端客户端）随 Debian rootfs 一起提供。它通过 Unix 域套接字（使用 `SCM_RIGHTS` 辅助数据，这是 Linux 中用于在进程间传递内核管理 fd 的标准机制）从 mflinger 接收 dma-buf 文件描述符。这可以跨 LXC 命名空间边界工作，因为内核引用计数的是底层对象，而不是路径。然后 mclient `mmap` dma-buf（或通过 DRI3 将其作为 pixmap 导入），并将生成的内存区域作为根窗口的后备存储暴露给 X.org。
 
-The pivotal fact: **X.org renders directly into the same physical GPU
-memory that SurfaceFlinger will present.** When the X server commits a
-frame, mclient tells mflinger the buffer is ready; mflinger calls
-`queueBuffer` on the `ANativeWindow`; SurfaceFlinger picks the buffer up,
-includes it in its next composition pass on the external display, and the
-user sees the desktop. There is no intermediate "container framebuffer"
-that gets copied across the boundary — the fd *is* the boundary, and the
-GPU memory is shared.
+关键事实： **X.org 直接渲染到与 SurfaceFlinger 将要呈现的相同的物理 GPU 内存中。** 当 X 服务器提交一帧时，mclient 告诉 mflinger 缓冲区已准备好；mflinger 在 `ANativeWindow` 上调用 `queueBuffer`；SurfaceFlinger 拾取该缓冲区，将其包含在下一次外部显示器的合成通道中，用户就看到桌面了。没有中间的「容器帧缓冲」被复制跨边界——fd *就是* 边界，GPU 内存是共享的。
 
-This is the same producer/consumer pattern Android uses internally for
-every camera, codec, and OpenGL surface; mflinger generalises it by
-handing the producer end to a process living in a different mount
-namespace.
+这与 Android 内部用于每个相机、编解码器和 OpenGL 表面的生产者/消费者模式相同；mflinger 通过将生产者端交给一个处于不同挂载命名空间中的进程，将其泛化了。
 
-The graphics bridge per frame.
+每帧的图形桥接。
 
 ```mermaid
 sequenceDiagram
@@ -5106,117 +4685,45 @@ sequenceDiagram
     end
 ```
 
-Two consequences of this design worth pulling out:
+这个设计的两个值得指出的后果：
 
-- **Zero-copy across the LXC boundary.** No pixel is ever transferred
-  between Android and container address spaces. Only file descriptors and
-  small protocol messages cross the bridge. The end-to-end cost is
-  bounded by GPU rendering, not by RAM bandwidth or namespace-crossing
-  overhead.
-- **One composition per frame.** Because X.org draws directly into the
-  buffer SurfaceFlinger will present, there is no separate "container
-  framebuffer → host framebuffer" composition step. The same number of
-  compositions happen as for any normal Android surface, which is why the
-  design scales to a 1920×1080 external monitor without becoming the
-  bottleneck on modest hardware.
+- **跨 LXC 边界的零拷贝。** 没有任何像素在 Android 和容器的地址空间之间传输。只有文件描述符和小的协议消息跨越桥接。端到端开销受限于 GPU 渲染，而非 RAM 带宽或跨命名空间的开销。
+- **每帧一次合成。** 因为 X.org 直接绘制到 SurfaceFlinger 将要呈现的缓冲区中，所以没有单独的「容器帧缓冲 → 宿主机帧缓冲」合成步骤。发生的合成次数与任何正常 Android 表面相同，这就是为什么该设计能够扩展到 1920×1080 外部显示器而不会在中端硬件上成为瓶颈。
 
-The Android-side SELinux policy in `vendor_maruos/sepolicy/` (65.14.11) is
-what permits mflinger to acquire `ANativeWindow` surfaces, talk to
-SurfaceFlinger over binder, and pass file descriptors out over its UDS;
-without those rules the daemon would be denied at process start. The
-bind-mount that exposes the mclient↔mflinger socket across the container
-boundary is set up by the container module in `vendor_maruos/container/`
-(65.14.5) when LXC starts.
+`vendor_maruos/sepolicy/`（65.14.11）中的 Android 端 SELinux 策略允许 mflinger 获取 `ANativeWindow` 表面、通过 binder 与 SurfaceFlinger 通信，以及通过其 UDS 传出文件描述符；没有这些规则，守护进程在启动时就会被拒绝。暴露 mclient↔mflinger 套接字跨容器边界的绑定挂载，由 `vendor_maruos/container/`（65.14.5）中的容器模块在 LXC 启动时设置。
 
-### 65.14.9 Input Mapping Between Linux and Android
+### 65.14.9 Linux 与 Android 之间的输入映射
 
-The complement of the graphics bridge is the input bridge — but it is
-much smaller than the graphics bridge, and for the same architectural
-reason that the graphics bridge is small: Android and the LXC container
-share the same kernel.
+图形桥接的补充是输入桥接——但它比图形桥接小得多，原因与图形桥接小的架构原因相同：Android 和 LXC 容器共享同一个内核。
 
-Keyboard, mouse, and touch hardware lives in the kernel's input subsystem
-and is exposed through `/dev/input/event*` nodes. Because there is only
-one kernel, there is only one set of these nodes — there is not a separate
-"Linux input device" and "Android input device" pair per piece of
-hardware. Android's `InputReader` (inside `system_server`, see chapter 22)
-opens them through Android's `/dev/input/`. The container sees the same
-nodes through its own `/dev/input/` namespace, which Maru bind-mounts from
-the host at LXC startup. X.org inside the container reads them through
-the evdev input driver — the same evdev path X.org would use on a stock
-Debian desktop. There is no pixel copy because the GPU memory is shared,
-and there is no event copy because the kernel device nodes are shared.
+键盘、鼠标和触摸硬件位于内核的输入子系统中，并通过 `/dev/input/event*` 节点暴露。因为只有一个内核，所以只有一组这些节点——每块硬件并非有独立的「Linux 输入设备」和「Android 输入设备」。Android 的 `InputReader`（位于 `system_server` 内，见第 22 章）通过 Android 的 `/dev/input/` 打开它们。容器通过其自身的 `/dev/input/` 命名空间看到相同的节点，Maru 在 LXC 启动时从宿主机绑定挂载这些节点。容器内的 X.org 通过 evdev 输入驱动读取它们——与 X.org 在标准 Debian 桌面上使用相同的 evdev 路径。没有像素拷贝，因为 GPU 内存是共享的；没有事件拷贝，因为内核设备节点是共享的。
 
-What the bridge actually does, then, is *route* — decide which side
-"owns" each device. The mechanisms are all standard Linux:
+因此，桥接实际做的是 *路由*——决定哪一方「拥有」每个设备。这些机制都是标准的 Linux 方式：
 
-1. **Device enumeration.** When a USB or Bluetooth keyboard, mouse, or
-   touchscreen is attached, the kernel creates `/dev/input/eventN`. The
-   `udev`-style hotplug events propagate to both Android's input layer
-   and (via the bind-mount) to the container.
-2. **Per-device ownership.** Maru's perspective daemon (65.14.7) decides
-   which side owns each device based on the active "perspective":
-   - The phone's internal touch panel always belongs to Android — those
-     touches need to drive SystemUI and apps on the internal display,
-     never the desktop.
-   - Hardware buttons (power, volume) always belong to Android.
-   - External USB/BT keyboards and mice typically belong to the desktop
-     when one is up, and to Android otherwise.
-   - An external touch monitor's input device belongs to the desktop
-     while the desktop is up.
-3. **Exclusivity via `EVIOCGRAB`.** When the owning side needs to be
-   the *only* reader of a device, the relevant process issues
-   `ioctl(fd, EVIOCGRAB, 1)` on the event node. Without that, evdev's
-   read path is multicast — every open file descriptor on the same
-   `/dev/input/eventN` receives every event — and Android and X.org
-   would both dispatch the same keystroke. With `EVIOCGRAB`, the kernel
-   delivers events only to the grabbing fd until the grab is released.
-4. **Coordinate translation for cross-display touch.** Touch events use
-   absolute coordinates scaled to the originating panel's resolution. A
-   touch on Android's internal 1080×1920 panel is meaningless to an X
-   server drawing on a 1920×1080 external monitor. The common case
-   doesn't hit this — the internal panel is owned by Android, the
-   external touch monitor is owned by the desktop. The uncommon case is
-   "use the phone screen as a touchpad for the desktop," where the
-   perspective daemon reads internal-panel events, rescales coordinates
-   into the desktop's space, and synthesises new events on a virtual
-   device. `CONFIG_INPUT_UINPUT` (65.14.3) is what enables this
-   synthetic-injection path. The common path does not need it.
+1. **设备枚举。** 当连接 USB 或蓝牙键盘、鼠标或触摸屏时，内核创建 `/dev/input/eventN`。类似 `udev` 的热插拔事件同时传播到 Android 的输入层和（通过绑定挂载）容器。
+2. **每设备所有权。** Maru 的 perspective 守护进程（65.14.7）根据当前活跃的「视角」决定哪一方拥有每个设备：
+   - 手机的内置触摸面板始终属于 Android——这些触摸需要驱动内部显示器上的 SystemUI 和应用，而非桌面。
+   - 硬件按钮（电源、音量）始终属于 Android。
+   - 外部 USB/BT 键盘和鼠标通常在桌面启动时属于桌面，否则属于 Android。
+   - 外部触摸显示器的输入设备在桌面运行时属于桌面。
+3. **通过 `EVIOCGRAB` 实现排他性。** 当拥有方需要成为设备的 *唯一* 读取者时，相关进程在事件节点上发起 `ioctl(fd, EVIOCGRAB, 1)`。否则，evdev 的读取路径是多播的——同一个 `/dev/input/eventN` 上的每个打开的文件描述符都会收到每个事件，这样 Android 和 X.org 都会分派同一个按键。使用 `EVIOCGRAB` 后，内核只向抓取该 fd 的进程传递事件，直到抓取被释放。
+4. **跨显示触摸的坐标转换。** 触摸事件使用相对于原始面板分辨率的绝对坐标。在 Android 的 1080×1920 内部面板上的一次触摸，对于在一个 1920×1080 外部显示器上绘制的 X 服务器来说毫无意义。常见情况不涉及此问题——内部面板归 Android 所有，外部触摸显示器归桌面所有。不常见的情况是「将手机屏幕用作桌面的触摸板」，此时 perspective 守护进程读取内部面板事件，将坐标重新缩放到桌面空间，然后在虚拟设备上合成新事件。`CONFIG_INPUT_UINPUT`（65.14.3）启用了这种合成注入路径。常见路径不需要它。
 
-The whole pipeline is invisible to both ends. Android's `InputReader`
-enumerates the devices it owns and dispatches normally; the container's
-X server enumerates the devices it owns and dispatches normally; only the
-perspective daemon in the middle knows which side currently owns what.
+整个管道对两端都是透明的。Android 的 `InputReader` 枚举其拥有的设备并正常分发；容器的 X 服务器枚举其拥有的设备并正常分发；只有中间的 perspective 守护进程知道哪一方当前拥有什么。
 
-The contrast with the graphics bridge is the architectural lesson here:
-when two user-space stacks share a kernel, anything the kernel already
-abstracts (input events, network sockets, fds, character devices) can be
-shared by routing instead of forwarding. Anything the kernel does *not*
-abstract (the GPU memory backing a Surface) has to be bridged with
-explicit fd-passing as in 65.14.8. Maru's input bridge stays small
-because the kernel does the work; the graphics bridge stays small
-because the bridge piggy-backs on the kernel's existing dma-buf
-fd-passing instead of inventing its own pixel transport.
+与图形桥接的对比正是这里的架构教训：当两个用户空间栈共享一个内核时，内核已抽象的任何内容（输入事件、网络套接字、fd、字符设备）都可以通过路由而非转发来共享。内核 *没有* 抽象的任何内容（支持 Surface 的 GPU 内存）必须像 65.14.8 那样通过显式的 fd 传递来桥接。Maru 的输入桥接之所以小，是因为内核完成了工作；图形桥接之所以小，是因为桥接借用了内核现有的 dma-buf fd 传递，而不是发明自己的像素传输。
 
-### 65.14.10 Init and Boot Integration
+### 65.14.10 Init 与启动集成
 
-`init.maru.rc` is where the boot integration is declared. Android's init
-processes `*.rc` files from `/system/etc/init/` and `/vendor/etc/init/`
-at boot, defining services and triggers. For MaruOS the file
-conceptually contains:
+`init.maru.rc` 是声明启动集成的地方。Android 的 init 进程在启动时处理来自 `/system/etc/init/` 和 `/vendor/etc/init/` 的 `*.rc` 文件，定义服务和触发器。对于 MaruOS，该文件概念上包含：
 
-- A `service` entry for the perspective daemon, with the right `user`,
-  `group`, and `seclabel` so that SELinux can place it in the Maru
-  domain and so that init can supervise restarts.
-- One or more `on` triggers — `on boot`, `on property:sys.boot_completed=1`,
-  perhaps `on property:maru.container.requested=1` — that decide when the
-  daemon starts and what auxiliary setup runs first.
-- A `socket` or `oneshot` definition for any helper command the perspective
-  daemon may invoke from outside its own process.
+- perspective 守护进程的 `service` 条目，带有正确的 `user`、`group` 和 `seclabel`，以便 SELinux 将其放入 Maru 域，并且 init 可以监督重启。
+- 一个或多个 `on` 触发器——`on boot`、`on property:sys.boot_completed=1`，可能还有 `on property:maru.container.requested=1`——用于决定守护进程何时启动以及先运行哪些辅助设置。
+- perspective 守护进程可能在其自身进程之外调用的任何辅助命令的 `socket` 或 `oneshot` 定义。
 
-The boot/launch flow looks like this:
+启动/启动流程如下所示：
 
-MaruOS desktop launch from cold boot to first X11 window.
+MaruOS 从冷启动到第一个 X11 窗口的桌面启动过程。
 
 ```mermaid
 sequenceDiagram
@@ -5241,49 +4748,24 @@ sequenceDiagram
     Note over Deb: user sees desktop on external display
 ```
 
-What this diagram makes explicit is that the *user-visible event* —
-plugging in a monitor — drives the whole chain. There is no scheduled
-container; LXC starts on demand and shuts down when the perspective layer
-decides it should. This is what the README means by *"spin up virtual
-systems on demand."*
+该图明确说明的是，*用户可见的事件*——插入显示器——驱动了整个链条。没有调度好的容器；LXC 按需启动，并在 perspective 层认为应该关闭时关闭。这就是 README 中所说的 *"按需启动虚拟系统。"*
 
-### 65.14.11 SELinux Implications
+### 65.14.11 SELinux 影响
 
-Stock AOSP SELinux policy is designed around the assumption that no
-Android process needs to launch an LXC container, mount a rootfs, or
-manipulate cgroups outside the ones Android's lmkd/freezer already own.
-Maru's `sepolicy/` directory carries the delta:
+原生 AOSP SELinux 策略的设计假设没有 Android 进程需要启动 LXC 容器、挂载 rootfs 或操作 Android 的 lmkd/freezer 已拥有的 cgroups 之外的 cgroups。Maru 的 `sepolicy/` 目录提供了增量：
 
-- A new domain — call it `maru_perspective` and `maru_container` — for
-  the daemon and any helper processes.
-- Rules permitting that domain to `execute` the LXC toolchain, `mount`
-  the container rootfs at a Maru-specific path, and write to the
-  cgroups the container uses.
-- Rules permitting the daemon to bind to the framebuffer (or surfaceflinger
-  equivalent) on the external display, since X11 inside the container
-  needs to draw somewhere visible.
-- Rules permitting input pipes to cross from Android's input domain into
-  the perspective domain so input forwarding works.
+- 一个新的域——称之为 `maru_perspective` 和 `maru_container`——用于守护进程和任何辅助进程。
+- 允许该域 `execute` LXC 工具链、`mount` 容器 rootfs 到 Maru 特定路径，以及写入容器使用的 cgroups 的规则。
+- 允许守护进程绑定到外部显示器上的帧缓冲（或 surfaceflinger 等效物）的规则，因为容器内的 X11 需要在某个可见的地方绘制。
+- 允许输入管道从 Android 的输入域进入 perspective 域，以便输入转发工作的规则。
 
-What an aspiring ROM author should take from this: any custom ROM that
-adds new system services with elevated capabilities has to author new
-SELinux policy, full stop. The cost is not in writing the `*.te` files
-themselves (Maru's `sepolicy/` is small) but in *bisecting denials*
-during development. Each new denial gets logged once on first hit,
-silently after that, which is why fresh installs of a Maru build
-on a different device often need an audit pass.
+有志于 ROM 开发的作者应该从中吸取的教训：任何添加具有高级能力的新系统服务的自定义 ROM 都必须编写新的 SELinux 策略，没有例外。成本不在于编写 `*.te` 文件本身（Maru 的 `sepolicy/` 很小），而在于开发过程中对 *拒绝的二分排查*。每次新的拒绝在首次命中时被记录一次，之后静默，这就是为什么在新设备上初次安装 Maru 构建通常需要通过审计过程。
 
-### 65.14.12 Privileged Permissions for Maru-System Apps
+### 65.14.12 Maru 系统应用的特权权限
 
-`privapp-permissions-maru.xml` lives at vendor-overlay scope and is
-processed by Android's privileged-permission allowlist mechanism (see
-section 65.4 on adding custom apps). Maru needs this file because its
-perspective-daemon companion APK — the user-facing UI that confirms
-desktop access, manages container settings, and surfaces the
-"desktop is active" notification — sits at `/system/priv-app/` and
-declares permissions that the allowlist must explicitly grant.
+`privapp-permissions-maru.xml` 位于 vendor 叠加层作用域，由 Android 的特权权限允许列表机制处理（见 65.4 节关于添加自定义应用的内容）。Maru 需要这个文件，因为它的 perspective 守护进程配套 APK——用户面向的 UI，用于确认桌面访问、管理容器设置以及显示「桌面活跃」通知——位于 `/system/priv-app/`，并声明了允许列表必须显式授予的权限。
 
-The shape is a familiar one for ROM authors:
+对于 ROM 作者来说，这种形式很常见：
 
 ```xml
 <permissions>
@@ -5296,15 +4778,11 @@ The shape is a familiar one for ROM authors:
 </permissions>
 ```
 
-The exact entries are Maru's own decision; the file structure is mandated
-by AOSP. Any custom ROM with a privileged system app must ship one of
-these files, and a `dexopt`-time denial from `PackageManagerService`
-during boot is almost always traceable to a missing entry here.
+具体条目由 Maru 自己决定；文件结构由 AOSP 规定。任何带有特权系统应用的自定义 ROM 都必须提供一个这样的文件，并且在启动时 `PackageManagerService` 的 `dexopt` 时间拒绝几乎总是可以追溯到此处缺少条目。
 
-### 65.14.13 The Build Flow
+### 65.14.13 构建流程
 
-Putting the pieces together, building MaruOS from source for a supported
-device looks like this:
+将各部分组合起来，从源代码为支持的设备构建 MaruOS 的流程如下：
 
 ```bash
 # 1. Set up the AOSP-style tree using Maru's manifest
@@ -5325,208 +4803,99 @@ lunch maru_<device>-userdebug
 m
 ```
 
-Three things stand out compared to the build flow in section 65.8:
+与 65.8 节中的构建流程相比，有三点突出：
 
-- **Two build systems.** The Soong/Make pipeline does not run the
-  blueprints pipeline. The custom-ROM author orchestrates them by hand
-  or via a wrapper script.
-- **The container image is a build artefact, not source.** The Debian
-  rootfs is produced once per release, signed, and shipped inside the
-  Maru system image. Devices do not run `debootstrap` at install time.
-- **The `lunch` combo embeds Maru.** A `maru_<device>` combo means the
-  product makefile inherits `device-maru.mk` (and via it `maru_build.mk`),
-  which is what pulls in `vendor_maruos` and turns on the Maru-specific
-  build flags. A standard `lineage_<device>` lunch would build the same
-  device without the Maru layer.
+- **两个构建系统。** Soong/Make 管道不会运行 blueprints 管道。自定义 ROM 作者通过手动或包装脚本编排它们。
+- **容器镜像是一个构建产物，而非源代码。** Debian rootfs 每个版本生产一次，签名后随 Maru 系统镜像一起提供。设备在安装时不会运行 `debootstrap`。
+- **`lunch` 组合嵌入了 Maru。** `maru_<device>` 组合意味着产品 makefile 继承了 `device-maru.mk`（进而继承 `maru_build.mk`），这将引入 `vendor_maruos` 并开启 Maru 特有的构建标志。标准的 `lineage_<device>` lunch 会在没有 Maru 层的情况下构建同一个设备。
 
-### 65.14.14 What MaruOS Teaches the Custom ROM Author
+### 65.14.14 MaruOS 教给自定义 ROM 作者的
 
-Reading MaruOS as an exemplar rather than a one-off, three lessons
-generalise beyond this specific project:
+将 MaruOS 视为一个范例而非特例，有三点教训可以推广到该特定项目之外：
 
-1. **The overlay model is very flexible.** Sections 65.3–65.5 talked
-   about overlays as a way to change resource values and ship a few
-   APKs. MaruOS shows the *upper bound*: you can add an entire second
-   operating system through vendor overlay + sepolicy + init.rc + a
-   sibling build system, without forking the AOSP source tree itself.
-   If your customization can be expressed as files that land in
-   `/system/`, `/vendor/`, `/product/`, or `/system_ext/` plus init
-   rules plus SELinux policy, you do not need to patch AOSP.
-2. **Delegate hardware enablement.** Maru forks LineageOS device trees
-   rather than maintaining its own per-device HAL forks. The result is
-   that a Maru maintainer can focus on the convergence layer, and
-   benefit from LineageOS's quarterly device cadence. Any custom ROM
-   that picks a fight with hardware enablement is signing up for a
-   never-ending workload; let upstream do it.
-3. **Separate the foreign world from Soong.** The Debian container's
-   build pipeline is shell-based and lives in a separate repo. Soong
-   never has to know what `debootstrap` is. The two systems meet at a
-   single tarball artefact. Any time your custom ROM needs to ship
-   something that is *not* an Android system image — a container
-   rootfs, a separately-licensed firmware blob, a Buildroot image for a
-   companion microcontroller — model that artefact as a sibling build
-   that hands off a file.
+1. **叠加层模型非常灵活。** 65.3–65.5 节将叠加层描述为一种改变资源值和提供少量 APK 的方式。MaruOS 展示了 *上限*：你可以通过 vendor 叠加层 + sepolicy + init.rc + 一个兄弟构建系统来添加整整第二个操作系统，而无需复刻 AOSP 源代码树本身。如果你的定制可以表示为放入 `/system/`、`/vendor/`、`/product/` 或 `/system_ext/` 的文件加上 init 规则和 SELinux 策略，那么你不需要修补 AOSP。
+2. **委托硬件支持。** Maru 复刻 LineageOS 的设备树，而不是维护自己的每设备 HAL 复刻。结果是 Maru 维护者可以专注于聚合层，并从 LineageOS 的季度设备节奏中受益。任何与硬件支持对抗的自定义 ROM 都将签署一份永无止境的工作量；让上游去做吧。
+3. **将陌生世界与 Soong 分离。** Debian 容器的构建管道基于 shell，位于一个单独的仓库中。Soong 永远不需要知道 `debootstrap` 是什么。两个系统在一个单一的 tar 包产物处相遇。每当你的自定义 ROM 需要提供一些 *不是* Android 系统镜像的东西时——容器 rootfs、单独许可的固件 blob、配套微控制器的 Buildroot 镜像——将该产物建模为一个传递文件的兄弟构建。
 
-### 65.14.15 Limitations and Trade-Offs
+### 65.14.15 局限性与权衡
 
-MaruOS is also a useful case study in what this approach *costs*. An
-honest read of the trade-offs:
+MaruOS 也是一个有用的案例研究，展示了这种方法的 *代价*。诚实地审视这些权衡：
 
-- **Device support is narrow.** Maintaining the convergence layer across
-  many devices means tracking each LineageOS device branch, validating
-  the LXC kernel feature set on each, and re-testing display routing.
-  Real Maru releases ship for a handful of devices at a time, which is
-  about right for a small team but well short of any "works on every
-  Android phone" promise.
-- **Shared kernel, shared exposure.** LXC is much cheaper than a VM but
-  shares the kernel. A kernel exploit reachable from inside the Debian
-  container reaches the Android user space and the bootloader. Maru
-  cannot easily compete with virtualized desktop offerings on isolation.
-- **No isolation from Android's filesystem.** By default, an LXC
-  container can be configured to expose much of the host's filesystem.
-  Maru's container/perspective bridge has to decide carefully which
-  host paths it bind-mounts and which it withholds; getting that wrong
-  exposes Android user data to Debian apps.
-- **Maintenance debt.** Two build systems, two userspace stacks, and a
-  custom bridge layer is a lot to keep running across an AOSP version
-  bump. Each yearly Android letter release ships behavioural changes in
-  `DisplayManager`, input dispatching, and SELinux that the perspective
-  daemon has to adapt to.
-- **Upstream uncertainty.** Maru's design predates the Android Computer
-  Control framework (section 51.3) and the formalisation of desktop-
-  mode in stock Android. Convergent UIs are now closer to a first-class
-  upstream concern, which could either obsolete Maru's approach or
-  raise the floor under it. The case study above is best read as a
-  *snapshot* of where one production custom ROM landed under the AOSP
-  primitives available to it through Android 12-era releases.
+- **设备支持狭窄。** 在多个设备上维护聚合层意味着追踪每个 LineageOS 设备分支，验证每个设备上的 LXC 内核特性集，并重新测试显示路由。真正的 Maru 版本一次只为少数设备提供，这对于一个小团队来说是合适的，但远不及「适用于每台 Android 手机」的承诺。
+- **共享内核，共享暴露面。** LXC 比 VM 便宜得多，但共享内核。可从 Debian 容器内部访问的内核漏洞也会触及 Android 用户空间和引导加载程序。Maru 很难在隔离性上与虚拟化桌面产品竞争。
+- **与 Android 文件系统没有隔离。** 默认情况下，LXC 容器可以配置为暴露大量宿主机文件系统。Maru 的容器/perspective 桥接必须仔细决定它绑定挂载哪些宿主机路径，不挂载哪些；搞错了会向 Debian 应用暴露 Android 用户数据。
+- **维护债务。** 两个构建系统、两个用户空间栈和一个自定义桥接层，要在 AOSP 版本升级中持续运行，工作量巨大。每年 Android 字母版本都会在 `DisplayManager`、输入分发和 SELinux 方面带来行为变化，perspective 守护进程必须适应这些变化。
+- **上游不确定性。** Maru 的设计早于 Android Computer Control 框架（51.3 节）以及原生 Android 中桌面模式的形式化。聚合型 UI 现在更接近一等上游关注点，这可能会使 Maru 的方法过时，也可能为其提供更好的基础。上面的案例研究最好看作是 *快照*，展示了一个生产级自定义 ROM 在 Android 12 时代可用的 AOSP 原语下所达到的状态。
 
-The lesson here is symmetrical to the one in 65.14.14: the same overlay-
-mechanism flexibility that lets a single small team ship a phone-to-desktop
-convergence ROM also distributes the cost. Every layer of additional
-ambition adds a layer of maintenance. Custom ROM authors weighing how far
-to push the model should plan a realistic device list and a realistic
-release cadence first.
+这里的教训与 65.14.14 中的教训是对称的：正是同样的叠加层机制灵活性，让一个小团队能够交付一款手机到桌面的聚合 ROM，同时也分摊了成本。每增加一层雄心，就增加一层维护。考虑将模型推到多远时，自定义 ROM 作者应首先规划一个现实的设备列表和一个现实的发布节奏。
+## 65.15 动手尝试
 
----
+在 Android 17（`android17-release`）检出上完成以下练习。这些练习贯穿本章的完整流程，从注册产品到签名、页大小正确的镜像，因此前面的练习是后续练习的前提条件。
 
-## 65.15 Try It
+1. **注册并 lunch 你自己的产品。** 创建 `device/AospBook/bookphone/`，包含第 65.3 节中的四个文件（`AndroidProducts.mk`、`bookphone.mk`、`device.mk`、`BoardConfig.mk`），执行 `source build/envsetup.sh`，然后运行 `list_products | grep bookphone` 和 `lunch bookphone-trunk_staging-userdebug`。确认 `printconfig` 报告 `TARGET_PRODUCT=bookphone`。
 
-Work these on an Android 17 (`android17-release`) checkout. They walk the full
-arc of the chapter from a registered product to a signed, page-size-correct
-image, so the early ones are prerequisites for the later ones.
+2. **确认构建执行器。** 运行 `m nothing` 并观察输出：Android 17 中默认执行器为 Siso。重新使用 `SOONG_NINJA=ninja m nothing` 运行，注意构建仍能通过经典 Ninja 成功完成。在 `build/soong/ui/build/config.go`（`NINJA_DEFAULT = NINJA_SISO`）中交叉检查默认值。
 
-1. **Register and lunch your own product.** Create
-   `device/AospBook/bookphone/` with the four files from Section 65.3
-   (`AndroidProducts.mk`, `bookphone.mk`, `device.mk`, `BoardConfig.mk`),
-   `source build/envsetup.sh`, then run `list_products | grep bookphone` and
-   `lunch bookphone-trunk_staging-userdebug`. Confirm `printconfig` reports
-   `TARGET_PRODUCT=bookphone`.
+3. **验证平台版本三元组。** lunch 之后，在已启动的镜像上运行 `adb shell getprop ro.build.version.sdk` 并确认值为 `37`，运行 `getprop ro.build.version.release` 确认值为 `17`。追溯这些值到 `build/release/flag_values/trunk_staging/RELEASE_PLATFORM_SDK_VERSION.textproto` 和 `RELEASE_PLATFORM_VERSION_LAST_STABLE.textproto`。
 
-2. **Confirm the build executor.** Run `m nothing` and watch the output: the
-   default executor is Siso in Android 17. Re-run with `SOONG_NINJA=ninja m
-   nothing` and note that the build still succeeds with classic Ninja. Cross-
-   check the default in `build/soong/ui/build/config.go`
-   (`NINJA_DEFAULT = NINJA_SISO`).
+4. **构建 16 KB 页大小的镜像。** 构建 `sdk_phone16k_x86_64-trunk_staging-userdebug`，启动模拟器，运行 `adb shell getconf PAGE_SIZE`（预期 `16384`）和 `getprop ro.product.build.16k_page.enabled`。然后添加一个 4 KB 对齐的预编译 `.so`，观察其在 16 KB 目标上加载失败；从源代码重新编译该 `.so`，观察其加载成功。
 
-3. **Verify the platform version triple.** After lunch, run
-   `adb shell getprop ro.build.version.sdk` on a booted image and confirm `37`,
-   and `getprop ro.build.version.release` for `17`. Trace those values back to
-   `build/release/flag_values/trunk_staging/RELEASE_PLATFORM_SDK_VERSION.textproto`
-   and `RELEASE_PLATFORM_VERSION_LAST_STABLE.textproto`.
+5. **签名并打包发布构建。** 使用 `development/tools/make_key` 生成密钥，设置 `PRODUCT_DEFAULT_DEV_CERTIFICATE` / `PRODUCT_CERTIFICATE_OVERRIDES`，运行 `m dist`，然后用 `build/make/tools/releasetools/sign_target_files_apks.py -o -d <keys>` 重新签名，并通过 `ota_from_target_files.py` 生成完整 OTA。使用 `build/make/tools/releasetools/check_ota_package_signature.py` 验证 OTA 包的签名。
 
-4. **Build a 16 KB page-size image.** Build
-   `sdk_phone16k_x86_64-trunk_staging-userdebug`, launch the emulator, and run
-   `adb shell getconf PAGE_SIZE` (expect `16384`) and
-   `getprop ro.product.build.16k_page.enabled`. Then add a 4 KB-aligned prebuilt
-   `.so` and observe it fail to load on the 16 KB target; rebuild it from source
-   and watch it succeed.
+6. **使用 Kleaf 构建自定义内核。** 同步 `common-android-mainline`，运行 `tools/bazel run //common:kernel_x86_64_dist -- --dist_dir=out/x86_64/dist`，将生成的 `bzImage` 放入 `prebuilts/qemu-kernel/x86_64/6.12/`，然后使用你的内核启动模拟器。确认你的 `printk` 行出现在 `adb logcat -b kernel` 中。
 
-5. **Sign and package a release build.** Generate keys with
-   `development/tools/make_key`, set `PRODUCT_DEFAULT_DEV_CERTIFICATE` /
-   `PRODUCT_CERTIFICATE_OVERRIDES`, run `m dist`, then re-sign with
-   `build/make/tools/releasetools/sign_target_files_apks.py -o -d <keys>` and
-   produce a full OTA with `ota_from_target_files.py`. Verify the OTA package's
-   signature with `build/make/tools/releasetools/check_ota_package_signature.py`.
+7. **添加并发现自定义 AIDL HAL。** 实现第 65.12 节中的 `IBookLight` HAL，包含其 VINTF 片段和 SELinux 策略，然后使用 `adb shell lshal | grep booklight` 验证框架能够看到它，并确认 logcat 中没有关于它的 `avc: denied` 行。
 
-6. **Build a custom kernel with Kleaf.** Sync `common-android-mainline`, run
-   `tools/bazel run //common:kernel_x86_64_dist -- --dist_dir=out/x86_64/dist`,
-   drop the resulting `bzImage` into `prebuilts/qemu-kernel/x86_64/6.12/`, and
-   boot the emulator with your kernel. Confirm your `printk` line shows up in
-   `adb logcat -b kernel`.
+如果想深入探索，下面的源映射指向每个步骤所依赖的子系统。
 
-7. **Add and discover a custom AIDL HAL.** Implement the `IBookLight` HAL from
-   Section 65.12 with its VINTF fragment and SELinux policy, then verify the
-   framework can see it with `adb shell lshal | grep booklight` and that there
-   are no `avc: denied` lines for it in logcat.
-
-If you want to go deeper, the source map below points at the subsystem that
-backs each step.
-
-| Topic | Source Location | Description |
+| 主题 | 源代码位置 | 描述 |
 |-------|----------------|-------------|
-| Build system | `build/make/core/` | GNU Make build rules |
-| Soong build | `build/soong/` | Blueprint/Soong build system |
-| Build executor | `build/soong/ui/build/config.go` | Siso/Ninja selection (`NINJA_DEFAULT`) |
-| Release config | `build/release/` | Version/SDK flags (`RELEASE_PLATFORM_*`) |
-| Product configuration | `build/make/target/product/` | Base product makefiles |
-| Goldfish device | `device/generic/goldfish/` | Emulator device tree |
-| Framework config | `frameworks/base/core/res/res/values/config.xml` | Overridable framework values |
-| SystemUI | `frameworks/base/packages/SystemUI/` | System UI source |
-| Boot animation | `frameworks/base/cmds/bootanimation/` | Boot animation player |
-| HAL interfaces | `hardware/interfaces/` | AIDL HAL definitions |
-| Release tools | `build/make/tools/releasetools/` | Signing and OTA tools |
-| Security keys | `build/make/target/product/security/` | Default signing keys |
-| SELinux policy | `system/sepolicy/` | Base SELinux policies |
-| Init system | `system/core/init/` | Init process source |
-| SystemServer | `frameworks/base/services/java/com/android/server/SystemServer.java` | Service startup |
+| 构建系统 | `build/make/core/` | GNU Make 构建规则 |
+| Soong 构建 | `build/soong/` | Blueprint/Soong 构建系统 |
+| 构建执行器 | `build/soong/ui/build/config.go` | Siso/Ninja 选择（`NINJA_DEFAULT`） |
+| 发布配置 | `build/release/` | 版本/SDK 标志（`RELEASE_PLATFORM_*`） |
+| 产品配置 | `build/make/target/product/` | 基础产品 makefile |
+| Goldfish 设备 | `device/generic/goldfish/` | 模拟器设备树 |
+| 框架配置 | `frameworks/base/core/res/res/values/config.xml` | 可覆盖的框架值 |
+| SystemUI | `frameworks/base/packages/SystemUI/` | 系统 UI 源代码 |
+| 启动动画 | `frameworks/base/cmds/bootanimation/` | 启动动画播放器 |
+| HAL 接口 | `hardware/interfaces/` | AIDL HAL 定义 |
+| 发布工具 | `build/make/tools/releasetools/` | 签名和 OTA 工具 |
+| 安全密钥 | `build/make/target/product/security/` | 默认签名密钥 |
+| SELinux 策略 | `system/sepolicy/` | 基础 SELinux 策略 |
+| Init 系统 | `system/core/init/` | Init 进程源代码 |
+| SystemServer | `frameworks/base/services/java/com/android/server/SystemServer.java` | 服务启动 |
+## 65.16 总结
 
----
+本章完整讲述了从零构建自定义 Android ROM 的整个过程：
 
-## 65.16 Summary
-
-This chapter walked through the entire process of building a custom Android
-ROM from the ground up:
-
-| Section | Topic | Key Outcome |
+| 节 | 主题 | 关键成果 |
 |---------|-------|-------------|
-| 65.1 | Planning | Defined AospBook ROM scope and architecture |
-| 65.2 | Environment Setup | Complete build host configuration; in-tree JDK; Siso default |
-| 65.3 | Device Configuration | `AndroidProducts.mk`, `device.mk`, `BoardConfig.mk` |
-| 65.4 | Custom Apps | Prebuilt APKs and source-built apps in the image |
-| 65.5 | Framework Behavior | RROs, source mods, custom system service |
-| 65.6 | Boot Animation | `bootanimation.zip` creation and installation |
-| 65.7 | SystemUI | Status bar, quick settings, theme overlays |
-| 65.8 | Building & Flashing | `m`, emulator launch, `fastboot flash`, 16 KB page size |
-| 65.9 | Debugging | logcat, dumpsys, Perfetto, Winscope, SELinux |
-| 65.10 | Distribution | Key generation, signing, OTA packages |
-| 65.11 | Kernel | Custom kernel builds (Kleaf), kernel modules |
-| 65.12 | HAL | Custom AIDL HAL definition and implementation |
-| 65.13 | Putting It All Together | End-to-end build, test, and release pipeline |
-| 65.14 | Case Study | MaruOS as a convergence custom ROM |
+| 65.1 | 规划 | 定义了 AospBook ROM 的范围与架构 |
+| 65.2 | 环境搭建 | 完整的构建主机配置；树内 JDK；默认使用 Siso |
+| 65.3 | 设备配置 | `AndroidProducts.mk`、`device.mk`、`BoardConfig.mk` |
+| 65.4 | 自定义应用 | 镜像中的预构建 APK 和源码构建应用 |
+| 65.5 | 框架行为 | 运行时资源覆盖（RRO）、源码修改、自定义系统服务 |
+| 65.6 | 开机动画 | `bootanimation.zip` 的创建与安装 |
+| 65.7 | 系统用户界面（SystemUI） | 状态栏、快捷设置、主题叠加层 |
+| 65.8 | 构建与刷机 | `m` 命令、模拟器启动、`fastboot flash`、16 KB 页面大小 |
+| 65.9 | 调试 | logcat、dumpsys、Perfetto、Winscope、SELinux |
+| 65.10 | 分发 | 密钥生成、签名、OTA 包 |
+| 65.11 | 内核 | 自定义内核构建（Kleaf）、内核模块 |
+| 65.12 | 硬件抽象层（HAL） | 自定义 AIDL HAL 定义与实现 |
+| 65.13 | 整合应用 | 端到端的构建、测试与发布流水线 |
+| 65.14 | 案例分析 | MaruOS 作为融合型自定义 ROM |
 
-**Key takeaways:**
+**核心要点：**
 
-1. **Start with overlays before modifying source.** RROs and product
-   configuration give you enormous customization power without touching
-   framework code, making your ROM easier to maintain across AOSP updates.
+1. **在修改源码之前，先从覆盖层入手。** 运行时资源覆盖（RRO）和产品配置能赋予你极大的自定义能力，而无需触及框架代码，这让你的 ROM 在 AOSP 更新时更易于维护。
 
-2. **The device tree is your domain.** Everything under
-   `device/AospBook/bookphone/` is isolated from AOSP and survives `repo
-   sync` cleanly.
+2. **设备树是你的领域。** `device/AospBook/bookphone/` 下的所有内容都与 AOSP 隔离，并且能干净地通过 `repo sync` 保持同步。
 
-3. **SELinux is not optional.** Every custom service, HAL, and daemon needs
-   SELinux policy. Use `audit2allow` to generate initial policies from
-   denials, then refine them to be as restrictive as possible.
+3. **SELinux 不是可选项。** 每个自定义服务、硬件抽象层（HAL）和守护进程都需要 SELinux 策略。先使用 `audit2allow` 从拒绝事件生成初始策略，再将这些策略精炼到尽可能严格。
 
-4. **Never ship with test keys.** Generate unique signing keys before
-   distributing your ROM to anyone.
+4. **绝不要使用测试密钥发布。** 在向任何人分发你的 ROM 之前，务必生成唯一的签名密钥。
 
-5. **The emulator is your best friend.** You can develop and test 95% of ROM
-   customizations on the emulator before ever touching real hardware.
+5. **模拟器是你最好的朋友。** 在实际硬件上操作之前，你可以在模拟器上开发和测试 95% 的 ROM 自定义内容。
 
-The techniques in this chapter form the foundation used by every major custom
-ROM project. Whether you are building a privacy-focused ROM, an enterprise
-management solution, or simply learning how Android works from the inside out,
-the ability to build, customize, sign, and distribute a complete Android
-system image is the ultimate expression of AOSP mastery.
-
+本章所讲述的技术构成了每一个主要自定义 ROM 项目的基础。无论你是在构建一个注重隐私的 ROM、一个企业级管理方案，还是仅仅希望从内到外理解 Android 的工作原理，能够构建、自定义、签名并分发完整的 Android 系统镜像，正是掌握 AOSP 的最高体现。

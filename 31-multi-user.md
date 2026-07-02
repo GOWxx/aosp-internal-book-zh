@@ -1,36 +1,29 @@
-# Chapter 31: Multi-User and Profiles
+# 第31章：多用户与用户配置文件（Multi-User and Profiles）
 
-Android is a multi-user operating system. From the moment the device boots, a user
-identity (user 0, the system user) is active, and the entire framework is built to
-isolate data, processes, and permissions along user boundaries. This multi-user
-capability powers not only the "Users" screen in Settings but also work profiles,
-private spaces, guest accounts, restricted profiles, and clone profiles.
+Android 是一个多用户（multi-user）操作系统。从设备启动那一刻起，一个用户身份（user 0，即系统用户）便处于活跃状态，整个框架的设计都是在用户边界上隔离数据、进程和权限。这种多用户能力不仅驱动了「设置」中的「用户」界面，还支持工作配置文件（work profiles）、隐私空间（private spaces）、访客账户（guest accounts）、受限配置文件（restricted profiles）以及克隆配置文件（clone profiles）。
 
-This chapter traces the multi-user architecture through the real AOSP source, from
-`UserManagerService` in `system_server` through user type definitions, lifecycle
-management, storage layout, profile isolation, and the user switching mechanism.
+本章通过真实的 AOSP 源码，从 `system_server` 中的 `UserManagerService` 入手，逐步剖析多用户架构，涵盖用户类型定义、生命周期管理、存储布局、配置文件隔离以及用户切换机制。
 
 ---
+## 31.1 多用户架构
 
-## 31.1 Multi-User Architecture
+### 31.1.1 设计基础
 
-### 31.1.1 Design Foundations
+Android 的多用户模型建立在 Linux 基于 UID（用户标识符）的进程隔离之上：
 
-Android's multi-user model is built on Linux's UID-based process isolation:
-
-| Concept | Linux Foundation | Android Extension |
+| 概念 | Linux 基础 | Android 扩展 |
 |---|---|---|
-| User isolation | UID ranges | Each Android user gets a UID range of 100,000 |
-| Process separation | Process namespaces | Each app runs as `uid = userId * 100000 + appId` |
-| File isolation | File ownership | Per-user data directories under `/data/user/<userId>/` |
-| Storage encryption | dm-crypt | Per-user CE/DE (Credential/Device Encrypted) storage |
+| 用户隔离 | UID 范围 | 每个 Android 用户获得 100,000 的 UID 范围 |
+| 进程分离 | 进程命名空间 | 每个应用以 `uid = userId * 100000 + appId` 运行 |
+| 文件隔离 | 文件所有权 | 各用户数据目录位于 `/data/user/<userId>/` |
+| 存储加密 | dm-crypt | 每用户 CE/DE（凭据/设备加密）存储 |
 
-For a device with user IDs 0 and 10, an app with appId 10045 runs as:
+对于用户 ID 为 0 和 10 的设备，appId 为 10045 的应用运行方式如下：
 
-- User 0: UID 10045
-- User 10: UID 1010045
+- 用户 0：UID 10045
+- 用户 10：UID 1010045
 
-This arithmetic is encoded in `UserHandle`:
+该计算方式编码在 `UserHandle` 中：
 ```java
 public static final int PER_USER_RANGE = 100000;
 
@@ -39,7 +32,7 @@ public static int getUid(int userId, int appId) {
 }
 ```
 
-### 31.1.2 Core Classes
+### 31.1.2 核心类
 
 ```mermaid
 classDiagram
@@ -103,9 +96,9 @@ classDiagram
     UserTypeFactory --> "*" UserTypeDetails
 ```
 
-**Source locations:**
+**源文件位置：**
 
-| Class | Path |
+| 类 | 路径 |
 |---|---|
 | `UserManagerService` | `frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java` |
 | `UserTypeFactory` | `frameworks/base/services/core/java/com/android/server/pm/UserTypeFactory.java` |
@@ -114,10 +107,9 @@ classDiagram
 | `UserVisibilityMediator` | `frameworks/base/services/core/java/com/android/server/pm/UserVisibilityMediator.java` |
 | `UserSystemPackageInstaller` | `frameworks/base/services/core/java/com/android/server/pm/UserSystemPackageInstaller.java` |
 
-### 31.1.3 UserManagerService Initialization
+### 31.1.3 UserManagerService 初始化
 
-`UserManagerService` is the central authority for all user operations. It implements
-`IUserManager.Stub` and maintains critical state under multiple locks:
+`UserManagerService` 是所有用户操作的中央权威。它实现了 `IUserManager.Stub`，并在多个锁下维护关键状态：
 
 ```java
 // From UserManagerService.java
@@ -136,7 +128,7 @@ public class UserManagerService extends IUserManager.Stub {
 }
 ```
 
-The lock ordering convention is documented in the class:
+锁的排序约定在类中记录如下：
 
 ```
 Method naming convention:
@@ -146,9 +138,9 @@ Method naming convention:
 - Methods suffixed with "LU" should be called within the `mUsersLock` lock.
 ```
 
-### 31.1.4 Persistent Storage
+### 31.1.4 持久化存储
 
-User metadata is stored on disk in `/data/system/users/`:
+用户元数据存储在磁盘的 `/data/system/users/` 目录下：
 
 ```
 /data/system/users/
@@ -164,7 +156,7 @@ User metadata is stored on disk in `/data/system/users/`:
         11.xml
 ```
 
-The `userlist.xml` format:
+`userlist.xml` 的格式：
 
 ```xml
 <users nextSerialNumber="15" version="11">
@@ -174,7 +166,7 @@ The `userlist.xml` format:
 </users>
 ```
 
-Each user's XML file (`<id>.xml`) contains:
+每个用户的 XML 文件（`<id>.xml`）包含：
 
 ```xml
 <user
@@ -192,7 +184,7 @@ Each user's XML file (`<id>.xml`) contains:
 </user>
 ```
 
-The file attributes directly correspond to `UserManagerService` constants:
+文件属性直接对应 `UserManagerService` 的常量：
 
 ```java
 // From UserManagerService.java
@@ -208,9 +200,9 @@ private static final String ATTR_PROFILE_GROUP_ID = "profileGroupId";
 private static final String ATTR_RESTRICTED_PROFILE_PARENT_ID = "restrictedProfileParentId";
 ```
 
-### 31.1.5 User ID Allocation
+### 31.1.5 用户 ID 分配
 
-User IDs are allocated sequentially starting from `MIN_USER_ID` (10):
+用户 ID 从 `MIN_USER_ID`（10）开始顺序分配：
 
 ```java
 // From UserManagerService.java
@@ -221,9 +213,7 @@ static final int MIN_USER_ID = UserHandle.MIN_SECONDARY_USER_ID;  // 10
 static final int MAX_USER_ID = UserHandle.MAX_SECONDARY_USER_ID;  // Integer.MAX_VALUE / 100000
 ```
 
-User 0 is always the system user. IDs 1-9 are reserved. Newly created users
-get the next available ID. Serial numbers are monotonically increasing and never
-reused, even after user deletion, to maintain data provenance:
+用户 0 始终是系统用户。ID 1-9 保留。新创建的用户获得下一个可用 ID。序列号单调递增，即使在删除用户后也从不重用，以维护数据溯源：
 
 ```java
 // Serial numbers are separate from user IDs:
@@ -231,16 +221,16 @@ reused, even after user deletion, to maintain data provenance:
 // If user 10 is deleted, a new user might get ID 10 but serial 15
 ```
 
-Recently removed user IDs are tracked to prevent premature reuse:
+系统会跟踪最近删除的用户 ID，以防止过早重用：
 
 ```java
 @VisibleForTesting
 static final int MAX_RECENTLY_REMOVED_IDS_SIZE = 100;
 ```
 
-### 31.1.6 User Restrictions
+### 31.1.6 用户限制
 
-User restrictions are layered from multiple sources:
+用户限制从多个来源分层而来：
 
 ```mermaid
 graph TB
@@ -258,7 +248,7 @@ graph TB
     EFF --> ENFORCE[Enforced by system services]
 ```
 
-The service caches effective restrictions separately from base restrictions:
+该服务将有效限制与基础限制分别缓存：
 
 ```java
 // From UserManagerService.java
@@ -269,20 +259,16 @@ private final RestrictionsSet mBaseUserRestrictions = new RestrictionsSet();
 private final RestrictionsSet mCachedEffectiveUserRestrictions = new RestrictionsSet();
 ```
 
-Important: when changing a restriction, a new `Bundle` is always created rather than
-mutating the existing one, because bundles may be shared between the base and cached
-sets.
+重要提示：更改限制时，始终创建新的 `Bundle`，而不是修改现有 Bundle，因为基础集合和缓存集合之间可能共享 Bundle。
 
 ---
+## 31.2 用户类型（User Types）
 
-## 31.2 User Types
+### 31.2.1 UserTypeDetails 系统
 
-### 31.2.1 The UserTypeDetails System
+Android 采用基于类型的系统来定义用户类别。每种类型由 `UserTypeDetails` 定义，并通过 `UserTypeFactory` 注册。
 
-Android uses a type-based system for defining user categories. Each type is defined
-by `UserTypeDetails` and registered through `UserTypeFactory`.
-
-**Source:** `frameworks/base/services/core/java/com/android/server/pm/UserTypeFactory.java`
+**来源：** `frameworks/base/services/core/java/com/android/server/pm/UserTypeFactory.java`
 
 ```java
 // From UserTypeFactory.java
@@ -302,12 +288,11 @@ public static ArrayMap<String, UserTypeDetails> getUserTypes() {
 }
 ```
 
-OEMs can customize user types by providing `res/xml/config_user_types.xml` to
-override default values (max allowed count, restrictions, properties, etc.).
+OEM 厂商可通过提供 `res/xml/config_user_types.xml` 来定制用户类型，覆盖默认值（最大允许数量、限制、属性等）。
 
-### 31.2.2 AOSP User Type Catalog
+### 31.2.2 AOSP 用户类型目录
 
-The factory registers the following default types:
+工厂注册了以下默认类型：
 
 ```mermaid
 graph TB
@@ -337,31 +322,28 @@ graph TB
     style GUEST fill:#fff3e0
 ```
 
-**Detailed type specifications from source:**
+**来自源码的详细类型规格：**
 
-| Type Constant | Base Type | Max | Parent Required | Key Properties |
+| 类型常量 | 基础类型 | 最大值 | 需要父用户 | 关键属性 |
 |---|---|---|---|---|
-| `USER_TYPE_FULL_SYSTEM` | `FLAG_SYSTEM | FLAG_FULL` | 1 | No | Primary, Admin, Main user |
-| `USER_TYPE_FULL_SECONDARY` | `FLAG_FULL` | Config | No | Standard secondary user |
-| `USER_TYPE_FULL_GUEST` | `FLAG_FULL` | 1 | No | May be ephemeral |
-| `USER_TYPE_FULL_DEMO` | `FLAG_FULL` | 3 | No | Demo/kiosk mode |
-| `USER_TYPE_FULL_RESTRICTED` | `FLAG_FULL` | Config | No | Restricted profile |
-| `USER_TYPE_PROFILE_MANAGED` | `FLAG_PROFILE` | Config | Yes | Work profile |
-| `USER_TYPE_PROFILE_CLONE` | `FLAG_PROFILE` | 1/parent | Yes | App cloning |
-| `USER_TYPE_PROFILE_PRIVATE` | `FLAG_PROFILE` | 1 | Yes | Private Space |
-| `USER_TYPE_PROFILE_COMMUNAL` | `FLAG_PROFILE` | 1 | No | Shared communal |
-| `USER_TYPE_PROFILE_SUPERVISING` | `FLAG_PROFILE` | 1 | No | Supervised user |
-| `USER_TYPE_PROFILE_TEST` | `FLAG_PROFILE` | 4 (2/parent) | Yes | Debug-only profile |
-| `USER_TYPE_SYSTEM_HEADLESS` | `FLAG_SYSTEM` | 1 | No | Headless system user mode |
+| `USER_TYPE_FULL_SYSTEM` | `FLAG_SYSTEM \| FLAG_FULL` | 1 | 否 | 主用户、管理员、主要用户 |
+| `USER_TYPE_FULL_SECONDARY` | `FLAG_FULL` | 可配置 | 否 | 标准次要用户 |
+| `USER_TYPE_FULL_GUEST` | `FLAG_FULL` | 1 | 否 | 可能为临时用户 |
+| `USER_TYPE_FULL_DEMO` | `FLAG_FULL` | 3 | 否 | 演示/自助终端模式 |
+| `USER_TYPE_FULL_RESTRICTED` | `FLAG_FULL` | 可配置 | 否 | 受限个人资料 |
+| `USER_TYPE_PROFILE_MANAGED` | `FLAG_PROFILE` | 可配置 | 是 | 工作资料 |
+| `USER_TYPE_PROFILE_CLONE` | `FLAG_PROFILE` | 1/父用户 | 是 | 应用克隆 |
+| `USER_TYPE_PROFILE_PRIVATE` | `FLAG_PROFILE` | 1 | 是 | 私密空间 |
+| `USER_TYPE_PROFILE_COMMUNAL` | `FLAG_PROFILE` | 1 | 否 | 共享公共空间 |
+| `USER_TYPE_PROFILE_SUPERVISING` | `FLAG_PROFILE` | 1 | 否 | 受监督的用户 |
+| `USER_TYPE_PROFILE_TEST` | `FLAG_PROFILE` | 4（每父用户2个） | 是 | 仅调试用途的资料 |
+| `USER_TYPE_SYSTEM_HEADLESS` | `FLAG_SYSTEM` | 1 | 否 | 无头系统用户模式 |
 
-`USER_TYPE_PROFILE_TEST` is registered only on `Build.IS_DEBUGGABLE` builds (see
-`getDefaultBuilders()` in `UserTypeFactory.java`); it borrows the managed-profile
-badges and exists purely for instrumentation. The catalog above reflects the
-default builders registered in `getDefaultBuilders()`.
+`USER_TYPE_PROFILE_TEST` 仅在 `Build.IS_DEBUGGABLE` 构建上注册（参见 `UserTypeFactory.java` 中的 `getDefaultBuilders()`）；它借用托管资料的图标，纯粹用于仪表测试。上表反映的是 `getDefaultBuilders()` 中注册的默认构建器。
 
-### 31.2.3 Full System User
+### 31.2.3 完整系统用户（Full System User）
 
-The system user (user 0) is special. In traditional (non-headless) mode:
+系统用户（user 0）是特殊的。在传统（非无头）模式下：
 
 ```java
 // From UserTypeFactory.java
@@ -375,13 +357,11 @@ private static UserTypeDetails.Builder getDefaultTypeFullSystem() {
 }
 ```
 
-It is always user ID 0, always exists, cannot be removed, and is the first user to
-start during boot. In headless system user mode (HSUM, used on automotive), user 0
-runs but is not visible to the human operator; an actual human user is started on top.
+它始终是用户 ID 0，始终存在，无法删除，并且是启动时第一个启动的用户。在无头系统用户模式（HSUM，用于汽车领域）下，user 0 运行但不对人类操作员可见；实际人类用户会在其之上启动。
 
-### 31.2.4 Secondary Users
+### 31.2.4 次要用户（Secondary Users）
 
-Standard secondary users are full users that can be switched to:
+标准次要用户是可以切换到的完整用户：
 
 ```java
 private static UserTypeDetails.Builder getDefaultTypeFullSecondary() {
@@ -393,20 +373,18 @@ private static UserTypeDetails.Builder getDefaultTypeFullSecondary() {
 }
 ```
 
-`getDefaultMaxAllowedForSwitchableTypes()` returns `getMaxSwitchableUsers() - 1`
-(it ties the per-type cap to the device-wide switchable-user budget). The same
-helper supplies the cap for clone and restricted profiles.
+`getDefaultMaxAllowedForSwitchableTypes()` 返回 `getMaxSwitchableUsers() - 1`（它将每个类型的上限与设备范围的可切换用户预算绑定）。同一个辅助函数为克隆资料和受限资料提供上限。
 
-Default restrictions for secondary users:
+次要用户的默认限制：
 
 - `DISALLOW_OUTGOING_CALLS` = true
 - `DISALLOW_SMS` = true
 
-These can be lifted by the admin user.
+管理员用户可以解除这些限制。
 
-### 31.2.5 Guest User
+### 31.2.5 访客用户（Guest User）
 
-The guest user is designed for temporary device sharing:
+访客用户专为临时设备共享而设计：
 
 ```java
 private static UserTypeDetails.Builder getDefaultTypeFullGuest() {
@@ -424,20 +402,16 @@ private static UserTypeDetails.Builder getDefaultTypeFullGuest() {
 }
 ```
 
-Key guest properties:
+关键访客属性：
 
-- Only one guest allowed at a time
-- Can be ephemeral (data wiped on exit, controlled by `config_guestUserEphemeral`)
-- Inherits secondary user restrictions plus additional ones. `getDefaultGuestUserRestrictions()`
-  adds `DISALLOW_INSTALL_UNKNOWN_SOURCES` and `DISALLOW_CONFIG_CREDENTIALS`, and
-  adds either `DISALLOW_CONFIG_WIFI_SHARED` or `DISALLOW_CONFIG_WIFI` depending on
-  the `android.multiuser.Flags.userRestrictionConfigWifiSharedPrivate()` flag
-- Disabled on single-user devices (`setEnabled(getMaxSwitchableUsers() > 1 ? 1 : 0)`)
+- 一次只允许一个访客
+- 可以是临时用户（退出时清除数据，由 `config_guestUserEphemeral` 控制）
+- 继承次要用户的限制，并附加更多限制。`getDefaultGuestUserRestrictions()` 添加了 `DISALLOW_INSTALL_UNKNOWN_SOURCES` 和 `DISALLOW_CONFIG_CREDENTIALS`，并根据 `android.multiuser.Flags.userRestrictionConfigWifiSharedPrivate()` 标志添加 `DISALLOW_CONFIG_WIFI_SHARED` 或 `DISALLOW_CONFIG_WIFI`
+- 在单用户设备上禁用（`setEnabled(getMaxSwitchableUsers() > 1 ? 1 : 0)`）
 
-### 31.2.6 Managed Profile (Work Profile)
+### 31.2.6 托管资料（Managed Profile，工作资料）
 
-Work profiles are the most widely used profile type, managed by a device policy
-controller (DPC):
+工作资料是使用最广泛的资料类型，由设备策略控制器（DPC）管理：
 
 ```java
 private static UserTypeDetails.Builder getDefaultTypeProfileManaged() {
@@ -460,16 +434,16 @@ private static UserTypeDetails.Builder getDefaultTypeProfileManaged() {
 }
 ```
 
-Properties explained:
+属性解释：
 
-- `startWithParent=true`: Profile starts automatically when parent user starts
-- `SHOW_IN_LAUNCHER_SEPARATE`: Work apps appear with a badge in the launcher
-- `SHOW_IN_QUIET_MODE_PAUSED`: When quiet mode is on, apps show as paused
-- `credentialShareableWithParent=true`: Screen lock can be shared with parent
+- `startWithParent=true`：父用户启动时，资料自动启动
+- `SHOW_IN_LAUNCHER_SEPARATE`：工作应用在启动器中带有徽章显示
+- `SHOW_IN_QUIET_MODE_PAUSED`：启用安静模式时，应用显示为已暂停
+- `credentialShareableWithParent=true`：可与父用户共享屏幕锁定
 
-### 31.2.7 Clone Profile
+### 31.2.7 克隆资料（Clone Profile）
 
-Clone profiles allow running a second instance of an app (typically messaging apps):
+克隆资料允许运行应用的第二个实例（通常是即时通讯应用）：
 
 ```java
 private static UserTypeDetails.Builder getDefaultTypeProfileClone() {
@@ -491,17 +465,16 @@ private static UserTypeDetails.Builder getDefaultTypeProfileClone() {
 }
 ```
 
-Notable clone-specific properties:
+值得注意的克隆特定属性：
 
-- `SHOW_IN_LAUNCHER_WITH_PARENT`: Appears alongside parent apps (not in separate tab)
-- `useParentsContacts=true`: Uses parent's contacts database
-- `mediaSharedWithParent=true`: Shares media storage with parent
-- `deleteAppWithParent=true`: Cloned apps are removed when parent removes them
+- `SHOW_IN_LAUNCHER_WITH_PARENT`：与父用户应用一起显示（不在单独标签页中）
+- `useParentsContacts=true`：使用父用户的通讯录数据库
+- `mediaSharedWithParent=true`：与父用户共享媒体存储
+- `deleteAppWithParent=true`：当父用户删除克隆应用时，克隆应用也被删除
 
-### 31.2.8 Restricted Profiles
+### 31.2.8 受限资料（Restricted Profiles）
 
-Restricted profiles (mostly used on tablets) run on a shared data set with the
-parent but with restricted access:
+受限资料（主要用于平板电脑）在父用户的共享数据集上运行，但访问受限：
 
 ```java
 private static UserTypeDetails.Builder getDefaultTypeFullRestricted() {
@@ -515,39 +488,35 @@ private static UserTypeDetails.Builder getDefaultTypeFullRestricted() {
 }
 ```
 
-Unlike profiles, restricted users are full users (separately switchable) but they
-have a "restricted profile parent" that controls which apps and content they can
-access.
+与资料不同，受限用户是完整用户（可单独切换），但它们有一个“受限资料父用户”，用于控制它们可以访问哪些应用和内容。
 
-### 31.2.9 User Type Properties (UserProperties)
+### 31.2.9 用户类型属性（UserProperties）
 
-`UserProperties` encapsulates display and behavior properties for each user type:
+`UserProperties` 封装了每种用户类型的显示和行为属性：
 
-| Property | Values | Purpose |
+| 属性 | 值 | 用途 |
 |---|---|---|
-| `startWithParent` | boolean | Auto-start when parent starts |
-| `showInLauncher` | `NO`, `WITH_PARENT`, `SEPARATE` | How apps appear in launcher |
-| `showInSettings` | `NO`, `WITH_PARENT`, `SEPARATE` | How the profile appears in Settings |
-| `showInQuietMode` | `DEFAULT`, `PAUSED`, `HIDDEN` | App appearance when profile is quiet |
-| `showInSharingSurfaces` | `NO`, `WITH_PARENT`, `SEPARATE` | Visibility in share sheet |
-| `credentialShareableWithParent` | boolean | Can share screen lock with parent |
-| `mediaSharedWithParent` | boolean | Shares media storage |
-| `inheritDevicePolicy` | `NO`, `FROM_PARENT` | Whether DPM policies inherit |
-| `crossProfileIntentFilterAccessControl` | levels | Who can modify cross-profile intents |
-| `crossProfileContentSharingStrategy` | strategies | Content sharing rules |
-| `profileApiVisibility` | `VISIBLE`, `HIDDEN` | Whether visible to profile query APIs |
-| `authAlwaysRequiredToDisableQuietMode` | boolean | Require auth to unlock profile |
-| `deleteAppWithParent` | boolean | Remove apps when parent removes them |
-| `itemsRestrictedOnHomeScreen` | boolean | Restrict home screen items |
+| `startWithParent` | boolean | 父用户启动时自动启动 |
+| `showInLauncher` | `NO`、`WITH_PARENT`、`SEPARATE` | 应用在启动器中的显示方式 |
+| `showInSettings` | `NO`、`WITH_PARENT`、`SEPARATE` | 资料在设置中的显示方式 |
+| `showInQuietMode` | `DEFAULT`、`PAUSED`、`HIDDEN` | 资料处于安静模式时应用的外观 |
+| `showInSharingSurfaces` | `NO`、`WITH_PARENT`、`SEPARATE` | 在分享栏中的可见性 |
+| `credentialShareableWithParent` | boolean | 可与父用户共享屏幕锁定 |
+| `mediaSharedWithParent` | boolean | 共享媒体存储 |
+| `inheritDevicePolicy` | `NO`、`FROM_PARENT` | 是否继承设备策略管理器（DPM）策略 |
+| `crossProfileIntentFilterAccessControl` | 级别 | 谁可以修改跨资料的 Intent 过滤器 |
+| `crossProfileContentSharingStrategy` | 策略 | 内容共享规则 |
+| `profileApiVisibility` | `VISIBLE`、`HIDDEN` | 是否对资料查询 API 可见 |
+| `authAlwaysRequiredToDisableQuietMode` | boolean | 解除安静模式是否需要身份验证 |
+| `deleteAppWithParent` | boolean | 父用户删除应用时是否同时删除 |
+| `itemsRestrictedOnHomeScreen` | boolean | 是否限制主屏幕项目 |
 
 ---
+## 31.3 用户生命周期（User Lifecycle）
 
-## 31.3 User Lifecycle
+### 31.3.1 用户创建
 
-### 31.3.1 User Creation
-
-User creation flows through `createUserInternalUnchecked()`, a central method
-handling all user types:
+用户创建通过 `createUserInternalUnchecked()` 完成，这是一个处理所有用户类型的核心方法：
 
 ```mermaid
 sequenceDiagram
@@ -569,7 +538,7 @@ sequenceDiagram
     UMS-->>Caller: UserInfo
 ```
 
-The creation method performs extensive validation:
+创建方法执行广泛的验证：
 
 ```java
 // From UserManagerService.java (simplified)
@@ -623,9 +592,9 @@ The creation method performs extensive validation:
 }
 ```
 
-### 31.3.2 User ID Allocation
+### 31.3.2 用户 ID 分配
 
-New user IDs are assigned by finding the next unused ID:
+新用户 ID 通过查找下一个未使用的 ID 来分配：
 
 ```java
 private int getNextAvailableId() {
@@ -645,10 +614,9 @@ private int getNextAvailableId() {
 }
 ```
 
-### 31.3.3 Pre-Created Users
+### 31.3.3 预创建用户
 
-For faster user creation (e.g., quick guest setup), Android supports pre-creating
-users in advance:
+为了加快用户创建速度（例如快速设置访客用户），Android 支持预先创建用户：
 
 ```java
 // From UserInfo
@@ -656,14 +624,11 @@ private static final String ATTR_PRE_CREATED = "preCreated";
 private static final String ATTR_CONVERTED_FROM_PRE_CREATED = "convertedFromPreCreated";
 ```
 
-Pre-created users have storage prepared but are not yet associated with a real person.
-When a new user is needed, the system converts a pre-created user instead of creating
-one from scratch. This avoids the latency of storage preparation and package
-installation.
+预创建的用户已准备好存储，但尚未与真实用户关联。当需要新用户时，系统会转换一个预创建的用户，而不是从头创建一个。这避免了存储准备和包安装的延迟。
 
-### 31.3.4 User Starting and Running States
+### 31.3.4 用户启动与运行状态
 
-A user goes through several states after creation:
+用户在创建后会经历多个状态：
 
 ```mermaid
 stateDiagram-v2
@@ -689,7 +654,7 @@ stateDiagram-v2
     end note
 ```
 
-The states are tracked through `UserState`:
+这些状态通过 `UserState` 跟踪：
 
 ```java
 // From UserState.java (frameworks/base/services/core/java/com/android/server/am/)
@@ -703,9 +668,9 @@ public class UserState {
 }
 ```
 
-### 31.3.5 User Removal
+### 31.3.5 用户移除
 
-User removal is a multi-step process:
+用户移除是一个多步骤的过程：
 
 ```mermaid
 sequenceDiagram
@@ -737,12 +702,12 @@ sequenceDiagram
     UMS->>LL: Broadcast ACTION_USER_REMOVED
 ```
 
-Key safety checks:
+关键安全检查：
 
-- Cannot remove user 0 (system user)
-- Cannot remove the currently foreground user (must switch first)
-- Profiles are removed when their parent is removed
-- The `partial` flag prevents partially-removed users from being used
+- 无法移除用户 0（系统用户）
+- 无法移除当前前台用户（必须先切换）
+- 当父用户被移除时，其关联的用户配置文件也会被移除
+- `partial` 标志可防止部分移除的用户被使用
 
 ```java
 // From UserManagerService.java
@@ -766,9 +731,9 @@ private boolean removeUserWithProfilesUnchecked(@UserIdInt int userId) {
 }
 ```
 
-### 31.3.6 Lifecycle Listeners
+### 31.3.6 生命周期监听器
 
-System services register as user lifecycle listeners to react to user events:
+系统服务会注册为用户生命周期监听器，以响应用户事件：
 
 ```java
 // From UserManagerInternal.java
@@ -778,7 +743,7 @@ public interface UserLifecycleListener {
 }
 ```
 
-The listeners are notified synchronously during user creation:
+监听器在用户创建期间同步接收通知：
 
 ```java
 // From UserManagerService.java
@@ -790,13 +755,11 @@ synchronized (mUserLifecycleListeners) {
 ```
 
 ---
+## 31.4 工作资料（Work Profiles）
 
-## 31.4 Work Profiles
+### 31.4.1 工作资料架构
 
-### 31.4.1 Work Profile Architecture
-
-Work profiles are the cornerstone of Android enterprise. They create an isolated
-environment within a personal user for corporate apps and data:
+工作资料是 Android 企业功能的核心。它们在个人用户内部为企业和公司应用及数据创建了一个隔离环境：
 
 ```mermaid
 graph TB
@@ -819,10 +782,9 @@ graph TB
     style DPC fill:#fff9c4
 ```
 
-### 31.4.2 Profile Group
+### 31.4.2 资料组（Profile Group）
 
-Users in the same profile group share a profile group ID equal to the parent user's
-ID. This is stored in `UserInfo.profileGroupId`:
+同一资料组中的用户共享一个等于父用户 ID 的资料组 ID（profile group ID）。该 ID 存储在 `UserInfo.profileGroupId` 中：
 
 ```java
 // User 0: profileGroupId = 0 (or NO_PROFILE_GROUP_ID)
@@ -830,7 +792,7 @@ ID. This is stored in `UserInfo.profileGroupId`:
 // Private profile (user 12): profileGroupId = 0
 ```
 
-`UserManagerService.isSameProfileGroup()` checks this relationship:
+`UserManagerService.isSameProfileGroup()` 方法检查这一关系：
 
 ```java
 public boolean isSameProfileGroup(int userId, int otherUserId) {
@@ -844,39 +806,38 @@ public boolean isSameProfileGroup(int userId, int otherUserId) {
 }
 ```
 
-### 31.4.3 Cross-Profile Intent Filters
+### 31.4.3 跨资料 Intent 过滤器（Cross-Profile Intent Filters）
 
-Communication between personal and work profiles is controlled through cross-profile
-intent filters. These are pre-configured per user type:
+个人资料与工作资料之间的通信通过跨资料 intent 过滤器进行控制。这些过滤器是按用户类型预配置的：
 
 ```java
 // From UserTypeFactory.java
 .setDefaultCrossProfileIntentFilters(getDefaultManagedCrossProfileIntentFilter())
 ```
 
-Default managed profile cross-profile intent filters allow:
+默认托管资料（managed profile）的跨资料 intent 过滤器允许：
 
-- Opening web URLs from work in personal browser
-- Sharing content between profiles (when policy allows)
-- Opening system settings
-- Handling phone calls and contacts
+- 在工作资料中打开 Web URL，并使用个人浏览器
+- 在资料之间共享内容（当策略允许时）
+- 打开系统设置
+- 处理电话和联系人
 
-The access control level determines who can modify these filters:
+访问控制级别决定了谁可以修改这些过滤器：
 
 ```java
 .setCrossProfileIntentFilterAccessControl(
         UserProperties.CROSS_PROFILE_INTENT_FILTER_ACCESS_LEVEL_SYSTEM)
 ```
 
-Levels include:
+级别包括：
 
-- `SYSTEM`: Only the system can modify cross-profile filters
-- `SYSTEM_ADD_ONLY`: System can add, no one can remove
-- Standard: Apps with appropriate permissions can modify
+- `SYSTEM`：仅系统可以修改跨资料过滤器
+- `SYSTEM_ADD_ONLY`：系统可以添加，但任何人都不能移除
+- 标准：拥有适当权限的应用可以修改
 
-### 31.4.4 Cross-Profile Data Sharing
+### 31.4.4 跨资料数据共享（Cross-Profile Data Sharing）
 
-Data sharing between personal and work profiles is controlled by multiple mechanisms:
+个人资料与工作资料之间的数据共享由多种机制控制：
 
 ```mermaid
 graph LR
@@ -893,9 +854,9 @@ graph LR
     DPM -->|Controls| CALENDAR
 ```
 
-### 31.4.5 Quiet Mode
+### 31.4.5 安静模式（Quiet Mode）
 
-Work profiles support "quiet mode" -- a paused state where work apps are suspended:
+工作资料支持“安静模式”——一种暂停状态，工作应用被挂起：
 
 ```java
 // From UserManagerService.java
@@ -920,16 +881,15 @@ public boolean requestQuietModeEnabled(
 }
 ```
 
-The `showInQuietMode` property controls visual behavior:
+`showInQuietMode` 属性控制视觉行为：
 
-- `SHOW_IN_QUIET_MODE_PAUSED`: Apps visible but greyed out (work profile)
-- `SHOW_IN_QUIET_MODE_HIDDEN`: Apps completely hidden (private space)
-- `SHOW_IN_QUIET_MODE_DEFAULT`: System default behavior
+- `SHOW_IN_QUIET_MODE_PAUSED`：应用可见但显示为灰色（工作资料）
+- `SHOW_IN_QUIET_MODE_HIDDEN`：应用完全隐藏（私人空间）
+- `SHOW_IN_QUIET_MODE_DEFAULT`：系统默认行为
 
-### 31.4.6 Work Profile Badges
+### 31.4.6 工作资料徽章（Work Profile Badges）
 
-Work apps are visually distinguished through badges. The badge configuration comes
-from `UserTypeDetails`:
+工作应用通过徽章在视觉上加以区分。徽章配置来自 `UserTypeDetails`：
 
 ```java
 // Managed profile badge configuration (from UserTypeFactory.java)
@@ -947,17 +907,13 @@ from `UserTypeDetails`:
         R.color.profile_badge_3)
 ```
 
-The badge index is stored in `UserInfo.profileBadge` and supports up to 3 managed
-profiles on debug builds.
+徽章索引存储在 `UserInfo.profileBadge` 中，在调试构建中最多支持 3 个托管资料。
 
-### 31.4.7 Work Profile Creation via DevicePolicyManager
+### 31.4.7 通过 DevicePolicyManager 创建工作资料
 
-While `UserManagerService.createProfileForUser()` is the low-level mechanism,
-work profiles are typically created through the **Device Policy Manager**
-provisioning flow. This is what enterprise MDM solutions and the Setup Wizard
-invoke:
+虽然 `UserManagerService.createProfileForUser()` 是底层机制，但工作资料通常通过**设备策略管理器（Device Policy Manager）** 的配置流程创建。企业 MDM 解决方案和设置向导（Setup Wizard）会调用该流程：
 
-#### Provisioning Flow
+#### 配置流程（Provisioning Flow）
 
 ```mermaid
 sequenceDiagram
@@ -998,15 +954,13 @@ private UserHandle createManagedProfileInternal(
 }
 ```
 
-The `createAndManageUser()` method (line 12166) provides a combined operation
-that creates the profile and installs the Device Policy Controller (DPC) app
-in a single call, used by programmatic enterprise enrollment.
+`createAndManageUser()` 方法（第 12166 行）提供了一个组合操作，可以在一次调用中创建资料并安装设备策略控制器（DPC）应用，用于编程式企业注册。
 
-### 31.4.8 Work Profile Lifecycle Management
+### 31.4.8 工作资料生命周期管理（Work Profile Lifecycle Management）
 
-#### Profile States
+#### 资料状态
 
-A work profile cycles through several states during its lifetime:
+工作资料在其生命周期中会经历多种状态：
 
 ```mermaid
 stateDiagram-v2
@@ -1019,11 +973,9 @@ stateDiagram-v2
     Removing --> [*]: cleanup complete
 ```
 
-#### Quiet Mode (Pause/Resume)
+#### 安静模式（暂停/恢复）
 
-The Quiet Mode API lets users pause their work profile without removing it.
-This is surfaced as "Pause work apps" in Settings and the work tab toggle in
-the launcher:
+安静模式 API 允许用户暂停其工作资料，而无需移除它。在“设置”中显示为“暂停工作应用”，在启动器中显示为工作标签页切换开关：
 
 ```java
 // Source: frameworks/base/core/java/android/os/UserManager.java:6008
@@ -1034,21 +986,20 @@ public boolean requestQuietModeEnabled(
         int flags)
 ```
 
-When quiet mode is **enabled**:
+当**启用**安静模式时：
 
-1. `UserManagerService.setQuietModeEnabled()` sets `FLAG_QUIET_MODE` on the
-   `UserInfo`
-2. `stopUserForQuietMode()` stops all processes in the profile
-3. `killForegroundAppsForUser()` terminates visible apps
-4. `broadcastProfileAvailabilityChanges()` notifies the system
-5. Launcher grays out work apps and shows a "Work apps paused" banner
+1. `UserManagerService.setQuietModeEnabled()` 在 `UserInfo` 上设置 `FLAG_QUIET_MODE`
+2. `stopUserForQuietMode()` 停止资料中的所有进程
+3. `killForegroundAppsForUser()` 终止可见的应用
+4. `broadcastProfileAvailabilityChanges()` 通知系统
+5. 启动器将工作应用显示为灰色，并显示“工作应用已暂停”横幅
 
-When quiet mode is **disabled**:
+当**禁用**安静模式时：
 
-1. If the profile has a separate lock, a credential dialog may appear
-2. `startProfileWithListener()` starts the profile user
-3. All work apps become available again
-4. Notifications resume delivery
+1. 如果资料有单独的锁屏，可能会显示凭据对话框
+2. `startProfileWithListener()` 启动资料用户
+3. 所有工作应用再次可用
+4. 通知恢复传递
 
 ```java
 // Source: frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java:2307
@@ -1060,24 +1011,20 @@ private void setQuietModeEnabled(int userId, boolean enableQuietMode,
 }
 ```
 
-The public entry point `requestQuietModeEnabled()` (line 2149) takes a
-`@QuietModeFlag int flags` and rejects a non-null `target` when *enabling* quiet
-mode (a target only makes sense when disabling and waiting for unlock).
+公开入口点 `requestQuietModeEnabled()`（第 2149 行）接受一个 `@QuietModeFlag int flags` 参数，并在**启用**安静模式时拒绝非空的 `target`（`target` 仅在禁用安静模式并等待解锁时有意义）。
 
-#### Quiet Mode Flags
+#### 安静模式标志
 
-Two flags control special quiet mode behavior (defined in
-`frameworks/base/core/java/android/os/UserManager.java` and accepted by the
-`@QuietModeFlag` IntDef):
+两个标志控制安静模式的特殊行为（定义在 `frameworks/base/core/java/android/os/UserManager.java` 中，由 `@QuietModeFlag` IntDef 接受）：
 
-| Flag | Value | Purpose |
+| 标志 | 值 | 目的 |
 |---|---|---|
-| `QUIET_MODE_DISABLE_ONLY_IF_CREDENTIAL_NOT_REQUIRED` | 0x1 | Only resume if no lock screen challenge |
-| `QUIET_MODE_DISABLE_DONT_ASK_CREDENTIAL` | 0x2 | Resume without prompting for the profile credential |
+| `QUIET_MODE_DISABLE_ONLY_IF_CREDENTIAL_NOT_REQUIRED` | 0x1 | 仅当无需锁屏挑战时才恢复 |
+| `QUIET_MODE_DISABLE_DONT_ASK_CREDENTIAL` | 0x2 | 恢复时不提示输入资料凭据 |
 
-#### Profile Removal Cascade
+#### 资料移除级联
 
-When a parent user is removed, all associated profiles are removed first:
+当父用户被移除时，首先移除所有关联的资料：
 
 ```java
 // Source: frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java:7075
@@ -1088,19 +1035,18 @@ private boolean removeUserWithProfilesUnchecked(int userId) {
 }
 ```
 
-Each profile removal triggers:
+每次资料移除会触发：
 
-- `FLAG_DISABLED` set on UserInfo, marked as partial
-- `ActivityManager.stopUser()` stops all processes
-- `PackageManager.cleanUpUser()` removes per-user package data
-- `StorageManager.destroyUserStorage()` wipes CE and DE directories
-- `removeUserInfo()` deletes the user metadata
-- `ACTION_USER_REMOVED` broadcast
+- 在 `UserInfo` 上设置 `FLAG_DISABLED`，标记为部分移除
+- `ActivityManager.stopUser()` 停止所有进程
+- `PackageManager.cleanUpUser()` 移除每个用户的包数据
+- `StorageManager.destroyUserStorage()` 清除 CE 和 DE 目录
+- `removeUserInfo()` 删除用户元数据
+- 发送 `ACTION_USER_REMOVED` 广播
 
-### 31.4.9 Cross-Profile Apps API
+### 31.4.9 跨资料应用 API（Cross-Profile Apps API）
 
-Android provides a public API for apps that need to communicate across
-profile boundaries. The `CrossProfileApps` system service manages this:
+Android 为需要在资料边界之间通信的应用提供了公开 API。`CrossProfileApps` 系统服务管理此功能：
 
 ```java
 // Source: frameworks/base/core/java/android/content/pm/CrossProfileApps.java
@@ -1119,10 +1065,9 @@ public class CrossProfileApps {
 }
 ```
 
-#### Cross-Profile Intent Filter Mechanics
+#### 跨资料 Intent 过滤器机制
 
-The `CrossProfileIntentFilter` class controls which intents can cross profile
-boundaries:
+`CrossProfileIntentFilter` 类控制哪些 intent 可以跨越资料边界：
 
 ```java
 // Source: frameworks/base/services/core/java/com/android/server/pm/CrossProfileIntentFilter.java:42
@@ -1133,39 +1078,33 @@ class CrossProfileIntentFilter extends WatchedIntentFilter {
 }
 ```
 
-Access control levels restrict who can add or modify filters:
+访问控制级别限制了哪些人可以添加或修改过滤器：
 
-| Level | Value | Description |
+| 级别 | 值 | 描述 |
 |---|---|---|
-| `ACCESS_LEVEL_ALL` | 0 | Any caller can modify |
-| `ACCESS_LEVEL_SYSTEM` | 10 | Only system can modify |
-| `ACCESS_LEVEL_SYSTEM_ADD_ONLY` | 20 | System can add but not remove |
+| `ACCESS_LEVEL_ALL` | 0 | 任何调用者都可以修改 |
+| `ACCESS_LEVEL_SYSTEM` | 10 | 仅系统可以修改 |
+| `ACCESS_LEVEL_SYSTEM_ADD_ONLY` | 20 | 系统可以添加但不能移除 |
 
-The `FLAG_ALLOW_CHAINED_RESOLUTION` flag (value `0x00000010`) enables intent
-resolution across three or more linked profiles — for example, personal →
-work → clone profile chains.
+`FLAG_ALLOW_CHAINED_RESOLUTION` 标志（值 `0x00000010`）允许 intent 在三个或更多链接的资料之间进行解析——例如个人→工作→克隆资料链。
 
-#### Default Cross-Profile Intents
+#### 默认跨资料 Intent
 
-The system pre-configures several cross-profile intent filters during profile
-creation. These allow essential functionality to work across profiles:
+系统在资料创建期间预配置了多个跨资料 intent 过滤器。这些过滤器允许基本功能跨资料工作：
 
-- **Web browsing** — `ACTION_VIEW` with `http/https` schemes
-- **Phone calls** — `ACTION_DIAL`, `ACTION_CALL`
-- **Settings** — `ACTION_SETTINGS`
-- **Camera capture** — `ACTION_IMAGE_CAPTURE`, `ACTION_VIDEO_CAPTURE`
-- **File picking** — `ACTION_GET_CONTENT`, `ACTION_OPEN_DOCUMENT`
+- **网页浏览**——带有 `http/https` 方案的 `ACTION_VIEW`
+- **电话**——`ACTION_DIAL`、`ACTION_CALL`
+- **设置**——`ACTION_SETTINGS`
+- **相机拍摄**——`ACTION_IMAGE_CAPTURE`、`ACTION_VIDEO_CAPTURE`
+- **文件选取**——`ACTION_GET_CONTENT`、`ACTION_OPEN_DOCUMENT`
 
-Apps in the work profile can open web links in the personal browser, and
-personal apps can initiate phone calls that route through the work dialer,
-all governed by these cross-profile intent filters.
+工作资料中的应用可以在个人浏览器中打开网页链接，个人应用可以发起通过工作拨号器路由的电话呼叫，所有这些都由这些跨资料 intent 过滤器控制。
 
-### 31.4.10 Enterprise Policy Integration
+### 31.4.10 企业策略集成（Enterprise Policy Integration）
 
-The Device Policy Controller (DPC) installed as profile owner can enforce
-restrictions that apply only within the work profile:
+作为资料所有者安装的设备策略控制器（DPC）可以强制实施仅在工作资料内生效的限制：
 
-#### Profile-Scoped Restrictions
+#### 资料范围限制
 
 ```java
 // Source: frameworks/base/services/core/java/com/android/server/pm/UserManagerService.java:2251
@@ -1176,20 +1115,19 @@ restrictions that apply only within the work profile:
 // Merged  → mCachedEffectiveUserRestrictions
 ```
 
-Common profile-owner restrictions include:
+常见的资料所有者限制包括：
 
-| Restriction | Effect |
+| 限制 | 效果 |
 |---|---|
-| `DISALLOW_CAMERA` | Disables camera in work apps |
-| `DISALLOW_SHARE_INTO_MANAGED_PROFILE` | Blocks sharing from personal to work |
-| `DISALLOW_UNIFIED_PASSWORD` | Requires separate work lock screen |
-| `DISALLOW_INSTALL_APPS` | Prevents installing apps in work profile |
-| `DISALLOW_BLUETOOTH_SHARING` | Prevents work Bluetooth connections |
+| `DISALLOW_CAMERA` | 禁用工作应用中的相机 |
+| `DISALLOW_SHARE_INTO_MANAGED_PROFILE` | 阻止从个人向工作资料共享 |
+| `DISALLOW_UNIFIED_PASSWORD` | 要求单独的工作锁屏 |
+| `DISALLOW_INSTALL_APPS` | 阻止在工作资料中安装应用 |
+| `DISALLOW_BLUETOOTH_SHARING` | 阻止工作蓝牙连接 |
 
-#### Credential Sharing
+#### 凭据共享
 
-Work profiles support credential sharing with the parent user, controlled by
-the `credentialShareableWithParent` property in `UserProperties`:
+工作资料支持与父用户共享凭据，由 `UserProperties` 中的 `credentialShareableWithParent` 属性控制：
 
 ```java
 // Source: frameworks/base/services/core/java/com/android/server/pm/UserTypeFactory.java
@@ -1197,37 +1135,32 @@ the `credentialShareableWithParent` property in `UserProperties`:
         .setCredentialShareableWithParent(true))  // Unified lock screen
 ```
 
-When credential sharing is enabled, unlocking the device also unlocks the work
-profile. When disabled (via `DISALLOW_UNIFIED_PASSWORD`), the work profile
-requires its own PIN/password/biometric.
+当凭据共享启用时，解锁设备也会解锁工作资料。当禁用时（通过 `DISALLOW_UNIFIED_PASSWORD`），工作资料需要自己的 PIN/密码/生物识别。
 
-### 31.4.11 Work Profile UI Integration
+### 31.4.11 工作资料 UI 集成（Work Profile UI Integration）
 
-#### Launcher Work Tab
+#### 启动器工作标签页
 
-Work profiles appear in a dedicated **Work** tab in supported launchers. This
-is controlled by the `UserProperties.showInLauncher` setting:
+在支持的启动器中，工作资料会出现在专用的**工作**标签页中。这由 `UserProperties.showInLauncher` 设置控制：
 
 ```java
 // Source: frameworks/base/services/core/java/com/android/server/pm/UserTypeFactory.java
 .setShowInLauncher(SHOW_IN_LAUNCHER_SEPARATE)  // Separate "Work" tab
 ```
 
-The `LauncherApps` system service provides the API for launchers to query and
-display work profile apps:
+`LauncherApps` 系统服务提供了启动器查询和显示工作资料应用的 API：
 
-- `getActivityList(packageName, userHandle)` — list launchable activities
-- `isPackageEnabled(packageName, userHandle)` — check if a work app is enabled
-- `startMainActivity(componentName, userHandle)` — launch a work app
+- `getActivityList(packageName, userHandle)`——列出可启动的活动
+- `isPackageEnabled(packageName, userHandle)`——检查工作应用是否已启用
+- `startMainActivity(componentName, userHandle)`——启动工作应用
 
-#### SystemUI Integration
+#### SystemUI 集成
 
-SystemUI displays work profile status through several components:
+SystemUI 通过多个组件显示工作资料状态：
 
-- **Status bar icon** — briefcase icon (`stat_sys_managed_profile_status`)
-  when the work profile is active
-- **Quick Settings tile** — "Work mode" toggle that controls quiet mode
-- **Notification shade** — work notifications grouped with a briefcase badge
+- **状态栏图标**——工作资料激活时显示公文包图标（`stat_sys_managed_profile_status`）
+- **快捷设置磁贴**——控制安静模式的“工作模式”开关
+- **通知面板**——工作通知带有公文包徽章分组显示
 
 ```kotlin
 // Source: frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/policy/profile/data/repository/impl/ManagedProfileRepositoryImpl.kt
@@ -1235,27 +1168,22 @@ SystemUI displays work profile status through several components:
 // Feeds data to the Quick Settings work mode tile
 ```
 
-#### Contacts Integration
+#### 联系人集成
 
-Cross-profile contact lookup is governed by:
+跨资料联系人查找由以下代码控制：
 
 ```
 Settings.Secure.MANAGED_PROFILE_CONTACT_REMOTE_SEARCH
 ```
 
-When enabled, the personal Contacts app can search work contacts (for caller
-ID, for example), but the actual contact data remains in the work profile's
-ContactsProvider storage.
+当启用时，个人联系人应用可以搜索工作联系人（例如用于来电显示），但实际联系人数据仍保留在工作资料的 ContactsProvider 存储中。
 
 ---
+## 31.5 私密空间（Private Space）
 
-## 31.5 Private Space
+### 31.5.1 概述
 
-### 31.5.1 Overview
-
-Private Space (introduced in Android 15) provides a hidden, authenticated area for
-sensitive apps. Unlike work profiles (which are managed by an enterprise DPC),
-Private Space is managed by the user themselves.
+私密空间（Private Space）（在 Android 15 中引入）为敏感应用提供了一个隐藏且经过身份验证的区域。与工作资料（Work Profile）（由企业 DPC 管理）不同，私密空间由用户自己管理。
 
 ```java
 // From UserTypeFactory.java
@@ -1295,29 +1223,24 @@ private static UserTypeDetails.Builder getDefaultTypeProfilePrivate() {
 }
 ```
 
-The enablement predicate replaced the older `isPrivateProfileEnabled()` helper,
-which was removed during the Android 17 development cycle. Private Space is now
-gated by the `android.multiuser.Flags.blockPrivateSpaceCreation()` flag combined
-with a low-RAM device check: on a low-RAM device with the block flag set, the
-type is disabled. The default restrictions (`getDefaultPrivateProfileRestrictions()`)
-add `DISALLOW_BLUETOOTH_SHARING` on top of the common `DISALLOW_WALLPAPER`.
+该启用判断条件替代了旧有的 `isPrivateProfileEnabled()` 辅助方法（该方法已在 Android 17 开发周期中被移除）。私密空间现在受 `android.multiuser.Flags.blockPrivateSpaceCreation()` 标志以及低内存设备检查共同控制：在设置了阻止标志的低内存设备上，该类型被禁用。默认限制（`getDefaultPrivateProfileRestrictions()`）在公共限制 `DISALLOW_WALLPAPER` 之上添加了 `DISALLOW_BLUETOOTH_SHARING`。
 
-### 31.5.2 Key Differences from Work Profiles
+### 31.5.2 与工作资料的关键区别
 
-| Feature | Work Profile | Private Space |
+| 特性 | 工作资料（Work Profile） | 私密空间（Private Space） |
 |---|---|---|
-| Management | Enterprise DPC | User themselves |
-| Visibility in quiet mode | Paused (greyed out) | Completely hidden |
-| Media sharing | Configurable | Not shared (`mediaSharedWithParent=false`) |
-| Profile API visibility | Visible | Hidden (`PROFILE_API_VISIBILITY_HIDDEN`) |
-| Authentication to unlock | Optional | Always required (`authAlwaysRequiredToDisableQuietMode=true`) |
-| Home screen items | Normal | Restricted (`itemsRestrictedOnHomeScreen=true`) |
-| Cross-profile filters | DPC-controlled | System-only |
-| Sharing surfaces | Separate | Separate |
+| 管理方 | 企业 DPC | 用户自己 |
+| 静默模式下的可见性 | 暂停（灰色显示） | 完全隐藏 |
+| 媒体共享 | 可配置 | 不共享（`mediaSharedWithParent=false`） |
+| 资料 API 可见性 | 可见 | 隐藏（`PROFILE_API_VISIBILITY_HIDDEN`） |
+| 解锁身份验证 | 可选 | 始终需要（`authAlwaysRequiredToDisableQuietMode=true`） |
+| 主屏幕项目 | 正常 | 受限（`itemsRestrictedOnHomeScreen=true`） |
+| 跨资料过滤器 | DPC 控制 | 仅系统 |
+| 共享界面 | 独立 | 独立 |
 
-### 31.5.3 Auto-Lock Mechanism
+### 31.5.3 自动锁定机制
 
-Private Space implements auto-locking after device inactivity:
+私密空间在设备无活动后实现自动锁定：
 
 ```java
 // From UserManagerService.java
@@ -1328,7 +1251,7 @@ private static final long PRIVATE_SPACE_AUTO_LOCK_INACTIVITY_ALARM_WINDOW_MS =
         TimeUnit.SECONDS.toMillis(55);
 ```
 
-The auto-lock system works through screen off/on broadcasts:
+自动锁定系统通过屏幕关闭/开启广播工作：
 
 ```mermaid
 sequenceDiagram
@@ -1351,7 +1274,7 @@ sequenceDiagram
     end
 ```
 
-The preference for auto-lock behavior is stored in Settings:
+自动锁定行为的偏好设置存储在 Settings 中：
 
 ```java
 // From UserManagerService.java
@@ -1359,9 +1282,9 @@ int privateProfileUserId = getPrivateProfileUserId();
 // Auto-lock on screen off, after timeout, or never
 ```
 
-### 31.5.4 Entry Point Hiding
+### 31.5.4 入口点隐藏
 
-Private Space can hide its entry point from the launcher:
+私密空间可以隐藏其在启动器中的入口点：
 
 ```java
 // From UserManagerService.java imports
@@ -1369,12 +1292,11 @@ import static android.content.pm.LauncherUserInfo.PRIVATE_SPACE_ENTRYPOINT_HIDDE
 import static android.provider.Settings.Secure.HIDE_PRIVATESPACE_ENTRY_POINT;
 ```
 
-When hidden, the Private Space is not visible in the launcher at all -- the user
-must use a specific gesture or navigate through Settings to access it.
+当隐藏时，私密空间在启动器中完全不可见——用户必须使用特定手势或通过设置导航才能访问它。
 
-### 31.5.5 Private Space Biometric Integration
+### 31.5.5 私密空间生物识别集成
 
-Authentication for Private Space leverages the biometric prompt with custom branding:
+私密空间的身份验证利用带有自定义品牌标识的生物识别提示（biometric prompt）：
 
 ```java
 // From UserManagerService.java
@@ -1385,12 +1307,11 @@ if (getUserInfo(userId).isPrivateProfile()) {
 ```
 
 ---
+## 31.6 每用户存储（Per-User Storage）
 
-## 31.6 Per-User Storage
+### 31.6.1 存储布局
 
-### 31.6.1 Storage Layout
-
-Android maintains separate storage areas for each user:
+Android 为每个用户维护独立的存储区域：
 
 ```
 /data/
@@ -1416,9 +1337,9 @@ Android maintains separate storage areas for each user:
     misc_ce/               # Credential-encrypted misc
 ```
 
-### 31.6.2 CE vs. DE Storage
+### 31.6.2 CE 与 DE 存储
 
-Android implements File-Based Encryption (FBE) with two encryption classes:
+Android 实现了基于文件的加密（File-Based Encryption, FBE），包含两种加密类别：
 
 ```mermaid
 graph TB
@@ -1441,17 +1362,17 @@ graph TB
     style CE_DESC fill:#e3f2fd
 ```
 
-| Property | CE (Credential Encrypted) | DE (Device Encrypted) |
+| 属性 | CE（凭据加密） | DE（设备加密） |
 |---|---|---|
-| Path | `/data/user/<userId>/` | `/data/user_de/<userId>/` |
-| Available after | User credential entry | Device boot |
-| Encryption key | Derived from user credential | Derived from device key |
-| Typical data | App data, photos, messages | Alarms, call logs, direct boot data |
-| Access API | `Context.getDataDir()` | `Context.createDeviceProtectedStorageContext()` |
+| 路径 | `/data/user/<userId>/` | `/data/user_de/<userId>/` |
+| 可用时间 | 用户输入凭据后 | 设备启动后 |
+| 加密密钥 | 从用户凭据派生 | 从设备密钥派生 |
+| 典型数据 | 应用数据、照片、消息 | 闹钟、通话记录、直接启动数据 |
+| 访问 API | `Context.getDataDir()` | `Context.createDeviceProtectedStorageContext()` |
 
-### 31.6.3 Storage Preparation
+### 31.6.3 存储准备
 
-`UserDataPreparer` handles creating storage directories for new users:
+`UserDataPreparer` 负责为新用户创建存储目录：
 
 ```java
 // From UserDataPreparer.java
@@ -1473,13 +1394,11 @@ void prepareUserData(UserInfo userInfo, int flags) {
 }
 ```
 
-Internal storage is always prepared first because adoptable storage volume keys are
-stored in the user's internal storage.
+内部存储总是优先准备，因为可采用的存储卷（adoptable storage volume）的密钥存储在用户的内部存储中。
 
-### 31.6.4 Per-User Package Installation
+### 31.6.4 每用户应用安装
 
-Not all system packages are installed for every user. `UserSystemPackageInstaller`
-controls which packages are available per user type:
+并非所有系统应用都会为每个用户安装。`UserSystemPackageInstaller` 控制每个用户类型可用的应用：
 
 ```java
 // From UserSystemPackageInstaller.java
@@ -1489,32 +1408,23 @@ controls which packages are available per user type:
 // 3. Package manifest install-in/exclude-from declarations
 ```
 
-The installer reads allowlists and blocklists from device overlay configurations,
-ensuring (for example) that enterprise management apps are only installed in work
-profiles and consumer apps are not installed in restricted profiles.
+该安装程序从设备覆盖（overlay）配置中读取允许列表和阻止列表，确保（例如）企业管理应用仅安装在工作资料中，而消费者应用不安装在受限资料中。
 
-### 31.6.5 External Storage per User
+### 31.6.5 每用户外部存储
 
-Each user gets their own isolated external storage:
+每个用户拥有自己隔离的外部存储：
 
 ```
 /storage/emulated/0/    # User 0's external storage
 /storage/emulated/10/   # User 10's external storage
 ```
 
-The FUSE daemon mediates access, ensuring each user can only see their own files.
-The `sdcardfs` or FUSE-based filesystem applies UID-based access controls matching
-the user's UID range.
+FUSE 守护进程负责中介访问，确保每个用户只能看到自己的文件。基于 `sdcardfs` 或 FUSE 的文件系统会应用基于 UID 的访问控制，与用户的 UID 范围相匹配。
+## 31.7 用户切换（User Switching）
 
----
+### 31.7.1 用户切换概览
 
-## 31.7 User Switching
-
-### 31.7.1 User Switch Overview
-
-User switching transitions the foreground from one full user to another. This is a
-complex operation involving `ActivityManagerService`, `WindowManagerService`,
-`UserManagerService`, and all system services.
+用户切换将前台从一个完整用户（full user）切换到另一个用户。这是一个复杂的操作，涉及 `ActivityManagerService`、`WindowManagerService`、`UserManagerService` 以及所有系统服务。
 
 ```mermaid
 sequenceDiagram
@@ -1546,9 +1456,9 @@ sequenceDiagram
     Note over WM: Show new user's desktop
 ```
 
-### 31.7.2 Switchability Checks
+### 31.7.2 切换性检查
 
-Before switching, the system verifies the switch is allowed:
+在切换之前，系统会验证是否允许切换：
 
 ```java
 // From UserManagerService.java
@@ -1577,19 +1487,18 @@ public @UserManager.UserSwitchabilityResult int getUserSwitchability(
 }
 ```
 
-Switchability result flags:
+切换性结果标志：
 
-| Flag | Meaning |
+| 标志 | 含义 |
 |---|---|
-| `SWITCHABILITY_STATUS_OK` | Switching allowed |
-| `SWITCHABILITY_STATUS_USER_IN_CALL` | Active phone call |
-| `SWITCHABILITY_STATUS_USER_SWITCH_DISALLOWED` | DPM restriction active |
-| `SWITCHABILITY_STATUS_SYSTEM_USER_LOCKED` | System user not yet unlocked |
+| `SWITCHABILITY_STATUS_OK` | 允许切换 |
+| `SWITCHABILITY_STATUS_USER_IN_CALL` | 有活跃通话 |
+| `SWITCHABILITY_STATUS_USER_SWITCH_DISALLOWED` | DPM 限制生效 |
+| `SWITCHABILITY_STATUS_SYSTEM_USER_LOCKED` | 系统用户尚未解锁 |
 
-### 31.7.3 User Visibility Mediator
+### 31.7.3 用户可见性中介（UserVisibilityMediator）
 
-`UserVisibilityMediator` determines which users are "visible" -- meaning they
-should have their apps running and accessible:
+`UserVisibilityMediator` 决定哪些用户是「可见的」——即这些用户的应用程序应处于运行状态并可访问：
 
 ```java
 // From UserVisibilityMediator.java (class doc)
@@ -1602,17 +1511,17 @@ should have their apps running and accessible:
 //    All human users in background, system user in foreground
 ```
 
-For the standard phone mode (SUSD):
+对于标准手机模式（SUSD）：
 
-- The foreground user is visible
-- All profiles of the foreground user are visible
-- All other users are invisible
+- 前台用户可见
+- 前台用户的所有配置文件（profiles）可见
+- 所有其他用户不可见
 
-For automotive (MUMD):
+对于车载模式（MUMD）：
 
-- The foreground user is visible on the main display
-- Additional users can be visible on passenger displays
-- Each user-display mapping is tracked
+- 前台用户在主显示屏上可见
+- 其他用户可在乘客显示屏上可见
+- 每个用户与显示屏的映射关系都会被跟踪
 
 ```mermaid
 graph TB
@@ -1629,25 +1538,22 @@ graph TB
     end
 ```
 
-### 31.7.4 Process Management During Switch
+### 31.7.4 切换期间的进程管理
 
-When switching users, the system manages processes carefully:
+切换用户时，系统会谨慎管理进程：
 
-1. **Freeze:** The display is frozen to show a transition animation
-2. **Background current user:** The current user's activities are paused/stopped
-3. **Start target user:** The target user's system services and critical apps start
-4. **Unlock if needed:** If the user has a lock screen, wait for unlock
-5. **Foreground target user:** Start the user's launcher and restore activities
-6. **Unfreeze:** The display unfreezes, showing the new user's UI
+1. **冻屏（Freeze）：** 显示屏被冻结，以显示切换动画
+2. **后台化当前用户：** 当前用户的活动（activities）被暂停/停止
+3. **启动目标用户：** 目标用户的系统服务及关键应用程序启动
+4. **必要时解锁：** 如果用户有锁屏，则等待解锁
+5. **前台化目标用户：** 启动目标用户的启动器（launcher）并恢复活动
+6. **解冻（Unfreeze）：** 显示屏解冻，显示新用户的界面
 
-Profiles of the previous user are stopped (unless they have
-`allowStoppingUserWithDelayedLocking`). Profiles of the new user are started
-(if `startWithParent=true`).
+上一个用户的配置文件会被停止（除非它们设置了 `allowStoppingUserWithDelayedLocking`）。新用户的配置文件会被启动（如果 `startWithParent=true`）。
 
-### 31.7.5 Boot User Selection
+### 31.7.5 启动用户选择
 
-In Headless System User Mode (HSUM), the system must decide which human user to
-foreground after boot:
+在无头系统用户模式（Headless System User Mode, HSUM）下，系统必须在启动后决定前台化哪个人类用户（human user）：
 
 ```java
 // From UserManagerService.java
@@ -1658,32 +1564,30 @@ static final int HSUM_BOOT_STRATEGY_TO_HSU_FOR_PROVISIONED_DEVICE = 1;
 private static final String BOOT_STRATEGY_PROPERTY = "persist.user.hsum_boot_strategy";
 ```
 
-| Strategy | Value | Behavior |
+| 策略 | 值 | 行为 |
 |---|---|---|
-| `BOOT_STRATEGY_DO_NOT_OVERRIDE` | -1 | No override; use the default boot-user selection |
-| `HSUM_BOOT_STRATEGY_TO_PREVIOUS_FOREGROUND_USER` | 0 | Boot to the previous foreground (last active) user |
-| `HSUM_BOOT_STRATEGY_TO_HSU_FOR_PROVISIONED_DEVICE` | 1 | Boot to the headless system user on provisioned devices |
+| `BOOT_STRATEGY_DO_NOT_OVERRIDE` | -1 | 不覆盖；使用默认的启动用户选择 |
+| `HSUM_BOOT_STRATEGY_TO_PREVIOUS_FOREGROUND_USER` | 0 | 启动到上一个前台（最后活跃）用户 |
+| `HSUM_BOOT_STRATEGY_TO_HSU_FOR_PROVISIONED_DEVICE` | 1 | 在已配置的设备上启动到无头系统用户 |
 
-A `CountDownLatch` waits for the boot user to be determined:
+使用 `CountDownLatch` 等待启动用户确定：
 
 ```java
 private final CountDownLatch mBootUserLatch = new CountDownLatch(1);
 private static final long BOOT_USER_SET_TIMEOUT_MS = 300_000;  // 5 minutes
 ```
 
-### 31.7.6 User Switcher UI
+### 31.7.6 用户切换界面（User Switcher UI）
 
-The user switcher appears in multiple places:
+用户切换器出现在多个位置：
 
-1. **Quick Settings** -- Drop-down user avatar in the notification shade
-2. **Lock Screen** -- User selection before unlock
-3. **Settings > Users** -- Full user management interface
+1. **快速设置（Quick Settings）** —— 通知栏中的下拉用户头像
+2. **锁屏（Lock Screen）** —— 解锁前的用户选择
+3. **设置 > 用户（Settings > Users）** —— 完整的用户管理界面
 
-`SystemUI` reads the user list from `UserManagerService` and presents switching
-controls. The `UserSwitcherController` in SystemUI subscribes to user change
-broadcasts to keep the UI synchronized.
+`SystemUI` 从 `UserManagerService` 读取用户列表，并提供切换控件。SystemUI 中的 `UserSwitcherController` 订阅用户变更广播，以保持界面同步。
 
-### 31.7.7 Broadcasts During User Lifecycle
+### 31.7.7 用户生命周期中的广播
 
 ```mermaid
 graph LR
@@ -1714,27 +1618,25 @@ graph LR
     C1 --> C2
 ```
 
-| Broadcast | Receiver | Timing |
+| 广播 | 接收者 | 时机 |
 |---|---|---|
-| `ACTION_USER_STARTING` | System services | User process beginning to start |
-| `ACTION_LOCKED_BOOT_COMPLETED` | Direct-boot aware apps | DE storage available |
-| `ACTION_USER_UNLOCKED` | System services | CE storage available |
-| `ACTION_BOOT_COMPLETED` | All apps in user | Full storage available |
-| `ACTION_USER_BACKGROUND` | System services | User moving to background |
-| `ACTION_USER_FOREGROUND` | System services | User moving to foreground |
-| `ACTION_USER_SWITCHED` | System services | User switch complete |
-| `ACTION_USER_STOPPING` | System services | User being stopped |
-| `ACTION_USER_STOPPED` | System services | User fully stopped |
-| `ACTION_USER_REMOVED` | All users | User deleted from device |
+| `ACTION_USER_STARTING` | 系统服务 | 用户进程开始启动 |
+| `ACTION_LOCKED_BOOT_COMPLETED` | 支持直接启动（Direct-boot aware）的应用 | DE 存储可用 |
+| `ACTION_USER_UNLOCKED` | 系统服务 | CE 存储可用 |
+| `ACTION_BOOT_COMPLETED` | 该用户的所有应用 | 全部存储可用 |
+| `ACTION_USER_BACKGROUND` | 系统服务 | 用户即将切换到后台 |
+| `ACTION_USER_FOREGROUND` | 系统服务 | 用户即将切换到前台 |
+| `ACTION_USER_SWITCHED` | 系统服务 | 用户切换完成 |
+| `ACTION_USER_STOPPING` | 系统服务 | 用户正在被停止 |
+| `ACTION_USER_STOPPED` | 系统服务 | 用户已完全停止 |
+| `ACTION_USER_REMOVED` | 所有用户 | 用户已从设备中删除 |
 
 ---
+## 31.8 深入内部机制
 
-## 31.8 Deep Dive into Internal Mechanisms
+### 31.8.1 UserInfo 标志
 
-### 31.8.1 UserInfo Flags
-
-The `UserInfo.flags` field is a bitmask encoding the user's properties. These flags
-are defined in `UserInfo.java`:
+`UserInfo.flags` 字段是一个位掩码，编码了用户的属性。这些标志在 `UserInfo.java` 中定义：
 
 ```java
 // Base type flags (mutually exclusive categories)
@@ -1770,72 +1672,64 @@ public boolean isCommunalProfile() { ... }   // checks userType, not flags
 public boolean isPrivateProfile()  { ... }   // checks userType, not flags
 ```
 
-`FLAG_EPHEMERAL_ON_CREATE` (`0x00002000`) is distinct from `FLAG_EPHEMERAL`: it
-marks a user that was *requested* ephemeral at creation time, even if the user
-ends up persistent. `isPrivateProfile()` and `isCommunalProfile()` resolve
-against the stored `userType` string rather than a bit, since those profile
-types do not carry a dedicated `UserInfo` flag.
+`FLAG_EPHEMERAL_ON_CREATE`（`0x00002000`）与 `FLAG_EPHEMERAL` 不同：它标记一个在创建时*请求*为临时的用户，即使该用户最终变成持久用户。`isPrivateProfile()` 和 `isCommunalProfile()` 根据存储的 `userType` 字符串而非位来解析，因为这些配置文件类型没有携带专用的 `UserInfo` 标志。
 
-Common flag combinations:
+常见的标志组合：
 
-| User Type | Flags | Hex |
+| 用户类型 | 标志 | 十六进制 |
 |---|---|---|
-| System user (non-HSUM) | SYSTEM, FULL, PRIMARY, ADMIN, MAIN | `0x00004C13` |
-| Secondary user | FULL | `0x00000400` |
-| Guest (ephemeral) | FULL, GUEST, EPHEMERAL | `0x00000504` |
-| Work profile | PROFILE, MANAGED_PROFILE | `0x00001020` |
-| Private profile | PROFILE | `0x00001000` |
+| 系统用户（非 HSUM） | SYSTEM, FULL, PRIMARY, ADMIN, MAIN | `0x00004C13` |
+| 次要用户 | FULL | `0x00000400` |
+| 访客（临时） | FULL, GUEST, EPHEMERAL | `0x00000504` |
+| 工作资料 | PROFILE, MANAGED_PROFILE | `0x00001020` |
+| 私密资料 | PROFILE | `0x00001000` |
 
-### 31.8.2 User Restrictions Deep Dive
+### 31.8.2 用户限制深入解析
 
-User restrictions are string-keyed booleans stored in `Bundle` objects. The complete
-set of restrictions is defined in `UserManager`:
+用户限制是存储在 `Bundle` 对象中的字符串键值布尔值。完整的限制集定义在 `UserManager` 中：
 
-**Communication Restrictions:**
+**通信限制：**
 
-| Restriction | Effect |
+| 限制 | 效果 |
 |---|---|
-| `DISALLOW_OUTGOING_CALLS` | Block outgoing phone calls |
-| `DISALLOW_SMS` | Block sending SMS messages |
-| `DISALLOW_OUTGOING_BEAM` | Block NFC beam sharing |
+| `DISALLOW_OUTGOING_CALLS` | 阻止拨出电话 |
+| `DISALLOW_SMS` | 阻止发送短信 |
+| `DISALLOW_OUTGOING_BEAM` | 阻止 NFC 波束共享 |
 
-**App Management Restrictions:**
+**应用管理限制：**
 
-| Restriction | Effect |
+| 限制 | 效果 |
 |---|---|
-| `DISALLOW_INSTALL_APPS` | Cannot install any apps |
-| `DISALLOW_INSTALL_UNKNOWN_SOURCES` | Cannot sideload apps |
-| `DISALLOW_UNINSTALL_APPS` | Cannot uninstall apps |
+| `DISALLOW_INSTALL_APPS` | 无法安装任何应用 |
+| `DISALLOW_INSTALL_UNKNOWN_SOURCES` | 无法侧载应用 |
+| `DISALLOW_UNINSTALL_APPS` | 无法卸载应用 |
 
-**Configuration Restrictions:**
+**配置限制：**
 
-| Restriction | Effect |
+| 限制 | 效果 |
 |---|---|
-| `DISALLOW_CONFIG_WIFI` | Cannot configure WiFi |
-| `DISALLOW_CONFIG_WIFI_SHARED` | Cannot configure shared WiFi |
-| `DISALLOW_CONFIG_BLUETOOTH` | Cannot configure Bluetooth |
-| `DISALLOW_CONFIG_LOCATION` | Cannot change location settings |
-| `DISALLOW_CONFIG_TETHERING` | Cannot configure tethering |
-| `DISALLOW_CONFIG_VPN` | Cannot configure VPN |
+| `DISALLOW_CONFIG_WIFI` | 无法配置 Wi-Fi |
+| `DISALLOW_CONFIG_WIFI_SHARED` | 无法配置共享 Wi-Fi |
+| `DISALLOW_CONFIG_BLUETOOTH` | 无法配置蓝牙 |
+| `DISALLOW_CONFIG_LOCATION` | 无法更改位置设置 |
+| `DISALLOW_CONFIG_TETHERING` | 无法配置网络共享 |
+| `DISALLOW_CONFIG_VPN` | 无法配置 VPN |
 
-**Security Restrictions:**
+**安全限制：**
 
-| Restriction | Effect |
+| 限制 | 效果 |
 |---|---|
-| `DISALLOW_DEBUGGING_FEATURES` | No USB debugging |
-| `DISALLOW_FACTORY_RESET` | Cannot factory reset |
-| `DISALLOW_ADD_USER` | Cannot add users |
-| `DISALLOW_REMOVE_USER` | Cannot remove users |
-| `DISALLOW_USER_SWITCH` | Cannot switch users |
+| `DISALLOW_DEBUGGING_FEATURES` | 无 USB 调试 |
+| `DISALLOW_FACTORY_RESET` | 无法恢复出厂设置 |
+| `DISALLOW_ADD_USER` | 无法添加用户 |
+| `DISALLOW_REMOVE_USER` | 无法移除用户 |
+| `DISALLOW_USER_SWITCH` | 无法切换用户 |
 
-The restriction enforcement is distributed -- each system service checks relevant
-restrictions for the calling user. For example, `TelephonyManager` checks
-`DISALLOW_OUTGOING_CALLS` before allowing a call.
+限制的执行是分布式的——每个系统服务检查调用用户的相关限制。例如，`TelephonyManager` 在允许通话之前检查 `DISALLOW_OUTGOING_CALLS`。
 
-### 31.8.3 UserSystemPackageInstaller Details
+### 31.8.3 UserSystemPackageInstaller 详情
 
-The system package installer determines which pre-installed packages are available
-for each user type. It uses allowlists and blocklists from device overlays:
+系统包安装程序确定每种用户类型可用哪些预装包。它使用来自设备覆盖层的允许列表和阻止列表：
 
 ```mermaid
 graph TB
@@ -1854,21 +1748,21 @@ graph TB
     end
 ```
 
-OEMs configure per-type allowlists in:
+OEM 在以下位置配置按类型的允许列表：
 
-- `config_userTypePackageWhitelist` (XML overlay)
-- Package manifest `install-in` and `exclude-from` directives
+- `config_userTypePackageWhitelist`（XML 覆盖层）
+- 包清单中的 `install-in` 和 `exclude-from` 指令
 
-This ensures that:
+这确保了：
 
-- Enterprise management apps are available in work profiles
-- Consumer entertainment apps skip restricted profiles
-- System utilities are available everywhere
-- Carrier-specific apps match device configuration
+- 企业管理应用在工作资料中可用
+- 消费类娱乐应用跳过受限资料
+- 系统工具在所有地方可用
+- 运营商特定应用与设备配置匹配
 
-### 31.8.4 The UserFilter System
+### 31.8.4 UserFilter 系统
 
-`UserManagerService` uses `UserFilter` for efficiently querying subsets of users:
+`UserManagerService` 使用 `UserFilter` 高效查询用户子集：
 
 ```java
 // From UserFilter.java (conceptual)
@@ -1880,12 +1774,11 @@ This ensures that:
 // - matchParent: Only profiles of a specific parent
 ```
 
-The filter system avoids creating intermediate lists by applying predicates directly
-during iteration over the `mUsers` SparseArray.
+过滤器系统通过在 `mUsers` SparseArray 上迭代时直接应用谓词，避免了创建中间列表。
 
-### 31.8.5 Cross-Profile Intent Filter Mechanics
+### 31.8.5 跨资料 Intent 过滤机制
 
-Cross-profile intent filters are implemented using `DefaultCrossProfileIntentFilter`:
+跨资料 Intent 过滤器使用 `DefaultCrossProfileIntentFilter` 实现：
 
 ```mermaid
 sequenceDiagram
@@ -1903,21 +1796,21 @@ sequenceDiagram
     AM->>WA: Start activity in profile 11
 ```
 
-Each `DefaultCrossProfileIntentFilter` specifies:
+每个 `DefaultCrossProfileIntentFilter` 指定：
 
-- An `IntentFilter` pattern to match
-- Source user type (which profile the intent originates from)
-- Target user type (which profile to forward to)
-- Whether to skip the current profile's resolution
+- 要匹配的 `IntentFilter` 模式
+- 源用户类型（Intent 来自哪个资料）
+- 目标用户类型（转发到哪个资料）
+- 是否跳过当前资料的解析
 
-The resolution strategy is controlled by `crossProfileIntentResolutionStrategy`:
+解析策略由 `crossProfileIntentResolutionStrategy` 控制：
 
-- `NO_FILTERING`: All matching intents can cross profiles
-- Standard: Only explicitly filtered intents cross
+- `NO_FILTERING`：所有匹配的 Intent 都可以跨资料
+- 标准：仅显式过滤的 Intent 跨资料
 
-### 31.8.6 User Lifecycle Broadcasts in Detail
+### 31.8.6 用户生命周期广播的细节
 
-When a user starts for the first time after boot (or after being created):
+当用户在启动后（或创建后）首次启动时：
 
 ```mermaid
 graph TD
@@ -1931,7 +1824,7 @@ graph TD
     B4 --> B5["ACTION_BOOT_COMPLETED<br/>All apps in user"]
 ```
 
-For user switching:
+对于用户切换：
 
 ```mermaid
 graph TD
@@ -1941,14 +1834,11 @@ graph TD
     B2 --> B3["ACTION_USER_SWITCHED<br/>System only<br/>extras.EXTRA_USER_HANDLE"]
 ```
 
-The `EXTRA_USER_HANDLE` in these broadcasts contains the user ID that the event
-pertains to. System services register receivers for these broadcasts to
-initialize/deinitialize per-user state.
+这些广播中的 `EXTRA_USER_HANDLE` 包含事件所属的用户 ID。系统服务注册这些广播的接收器，以初始化/反初始化每个用户的状态。
 
-### 31.8.7 Headless System User Mode (HSUM)
+### 31.8.7 无头系统用户模式（HSUM）
 
-In HSUM, user 0 exists but is not a "human" user. It runs system services and
-background tasks, while actual human users start as secondary full users:
+在 HSUM 中，用户 0 存在但不是一个“人类”用户。它运行系统服务和后台任务，而实际的人类用户作为次要完整用户启动：
 
 ```mermaid
 graph TB
@@ -1964,7 +1854,7 @@ graph TB
     end
 ```
 
-HSUM configuration:
+HSUM 配置：
 
 ```java
 // From UserTypeFactory.java
@@ -1979,21 +1869,18 @@ private static UserTypeDetails.Builder getDefaultTypeSystemHeadless() {
 }
 ```
 
-In HSUM:
+在 HSUM 中：
 
-- The system user does not have `FLAG_FULL`, so it cannot run user-facing activities
-- A "main user" with `FLAG_MAIN` serves as the device owner's human identity
-- The first switchable user is foregrounded after boot
-- The system user stays running but invisible
+- 系统用户没有 `FLAG_FULL`，因此不能运行面向用户的 Activity
+- 一个带有 `FLAG_MAIN` 的“主用户”作为设备所有者的人类身份
+- 第一个可切换用户在启动后进入前台
+- 系统用户保持运行但不可见
 
-This mode is primarily used on automotive platforms where the "device" is the car's
-infotainment system, and the system user manages vehicle-level services while
-individual human users (driver, passengers) have their own profiles.
+此模式主要用于汽车平台，其中“设备”是汽车的信息娱乐系统，系统用户管理车辆级服务，而各个人类用户（驾驶员、乘客）拥有自己的资料。
 
-### 31.8.8 Multi-User on Multiple Displays (MUMD)
+### 31.8.8 多显示设备多用户（MUMD）
 
-On automotive devices with multiple screens, different users can be visible
-simultaneously on different displays:
+在具有多个屏幕的汽车设备上，不同用户可以同时在不同的显示屏上可见：
 
 ```mermaid
 graph TB
@@ -2013,7 +1900,7 @@ graph TB
     style REAR2 fill:#fff3e0
 ```
 
-The `UserVisibilityMediator` tracks user-to-display assignments:
+`UserVisibilityMediator` 跟踪用户到显示屏的分配：
 
 ```java
 // From UserVisibilityMediator.java
@@ -2023,15 +1910,15 @@ The `UserVisibilityMediator` tracks user-to-display assignments:
 // - Visibility queries check both foreground user and display assignments
 ```
 
-MUMD mode extends the visibility concept:
+MUMD 模式扩展了可见性概念：
 
-- `isUserVisible(userId)`: True if user is foreground OR assigned to any display
-- `isUserVisible(userId, displayId)`: True if user is assigned to that specific display
-- `getVisibleUsers()`: Returns all users that are currently visible on any display
+- `isUserVisible(userId)`：如果用户在前台或分配到任何显示屏，则为 True
+- `isUserVisible(userId, displayId)`：如果用户分配到该特定显示屏，则为 True
+- `getVisibleUsers()`：返回当前在任何显示屏上可见的所有用户
 
-### 31.8.9 UserData Persistence Format
+### 31.8.9 用户数据持久化格式
 
-The per-user XML file contains the full user state:
+每个用户的 XML 文件包含完整的用户状态：
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -2060,32 +1947,29 @@ The per-user XML file contains the full user state:
 </user>
 ```
 
-Restriction value types:
+限制值类型：
 
-- `"b"` = boolean
-- `"s"` = string
-- `"i"` = integer
-- `"sa"` = string array
-- `"B"` = bundle
-- `"BA"` = bundle array
+- `"b"` = 布尔值
+- `"s"` = 字符串
+- `"i"` = 整数
+- `"sa"` = 字符串数组
+- `"B"` = Bundle
+- `"BA"` = Bundle 数组
 
-### 31.8.10 User Version Migration
+### 31.8.10 用户版本迁移
 
-The user data format has evolved over Android releases. The current version is 11:
+用户数据格式随着 Android 版本的演进而演变。当前版本为 11：
 
 ```java
 // From UserManagerService.java
 private static final int USER_VERSION = 11;
 ```
 
-When the device updates, `UserManagerService` runs migration logic for each
-version step (e.g., adding new fields, converting user types from the old
-`FLAG`-based system to the modern `userType` string system).
+当设备更新时，`UserManagerService` 为每个版本步骤运行迁移逻辑（例如，添加新字段，将用户类型从旧的基于 `FLAG` 的系统转换为现代的 `userType` 字符串系统）。
 
-### 31.8.11 Profile Association and Resolution
+### 31.8.11 资料关联与解析
 
-When system services need to resolve a user to its "effective" user (e.g., for
-content access), they use profile group resolution:
+当系统服务需要将用户解析为其“有效”用户时（例如，用于内容访问），它们使用资料组解析：
 
 ```java
 // getProfileParentId resolves a profile to its parent
@@ -2094,31 +1978,27 @@ content access), they use profile group resolution:
 // For private profile 12 (parent=0): returns 0
 ```
 
-This is critical for services like `ContentProvider` where a profile might need
-to access the parent user's content (or vice versa) through cross-profile
-content URIs.
+这对于像 `ContentProvider` 这样的服务至关重要，其中资料可能需要通过跨资料内容 URI 访问父用户的内容（反之亦然）。
 
-### 31.8.12 Guest User Reset
+### 31.8.12 访客用户重置
 
-Guest users have special reset behavior. When the guest user exits (switches away):
+访客用户具有特殊的重置行为。当访客用户退出（切换离开）时：
 
-1. If the guest is ephemeral (`FLAG_EPHEMERAL`), it is marked for removal
-2. A new guest is pre-created to replace it
-3. When the old guest's processes stop, its data is wiped
-4. The next time someone selects "Guest", they get the fresh pre-created guest
+1. 如果访客是临时的（`FLAG_EPHEMERAL`），则标记为要移除
+2. 预先创建一个新访客来替换它
+3. 当旧访客的进程停止时，其数据被清除
+4. 下次有人选择“访客”时，他们将获得预先创建好的新访客
 
 ```java
 // From UserManagerService.java
 private static final String ATTR_GUEST_TO_REMOVE = "guestToRemove";
 ```
 
-The `guestToRemove` attribute marks a guest that should be destroyed after it
-stops running. This ensures a clean slate for each guest session while avoiding
-the delay of creating a new user during the switch.
+`guestToRemove` 属性标记一个应在停止运行后被销毁的访客。这确保了每次访客会话都有一个干净的开始，同时避免了在切换期间创建新用户的延迟。
 
-### 31.8.13 User Journey Logging
+### 31.8.13 用户旅程日志记录
 
-`UserJourneyLogger` tracks the outcome of user management operations for telemetry:
+`UserJourneyLogger` 跟踪用户管理操作的结果以用于遥测：
 
 ```java
 // From UserJourneyLogger.java — journey IDs map onto the
@@ -2149,17 +2029,11 @@ public static final int ERROR_CODE_INVALID_USER_TYPE = 7;
 public static final int ERROR_CODE_USER_IS_LAST_ADMIN = 8;
 ```
 
-Each journey constant is an alias for a `FrameworkStatsLog` atom enum value, so
-the integers are owned by the statsd atom definition rather than hard-coded in
-the logger. The set covers user switch (foreground and UI-initiated), start,
-create, stop, remove, admin grant/revoke, main-user promote/demote, and logout.
-These journeys are logged to `FrameworkStatsLog` for device health monitoring and
-aggregate analytics.
+每个旅程常量是 `FrameworkStatsLog` 原子枚举值的别名，因此整数由 statsd 原子定义拥有，而非硬编码在日志记录器中。集合涵盖了用户切换（前台和 UI 发起）、启动、创建、停止、移除、管理员授予/撤销、主用户提升/降级以及登出。这些旅程记录到 `FrameworkStatsLog` 中，用于设备健康监控和聚合分析。
 
-### 31.8.14 Communal Profile
+### 31.8.14 公共资料（Communal Profile）
 
-The communal profile is a relatively new concept designed for shared-device scenarios
-where multiple human users need access to common apps and data:
+公共资料是一个相对较新的概念，专为共享设备场景设计，其中多个人类用户需要访问公共应用和数据：
 
 ```java
 // From UserTypeFactory.java
@@ -2178,17 +2052,17 @@ private static UserTypeDetails.Builder getDefaultTypeProfileCommunal() {
 }
 ```
 
-Key communal profile characteristics:
+公共资料的关键特征：
 
-- No parent required (unlike work/private profiles)
-- `alwaysVisible=true`: Visible regardless of which user is in the foreground
-- `credentialShareableWithParent=false`: Has its own independent credentials
-- `startWithParent=false`: Lifecycle managed independently
-- Maximum one per device
+- 不需要父用户（与工作/私密资料不同）
+- `alwaysVisible=true`：无论哪个用户在前台都可见
+- `credentialShareableWithParent=false`：具有自己的独立凭据
+- `startWithParent=false`：生命周期独立管理
+- 每台设备最多一个
 
-### 31.8.15 Supervising Profile
+### 31.8.15 监督资料（Supervising Profile）
 
-The supervising profile supports parental supervision scenarios:
+监督资料支持家长监督场景：
 
 ```java
 // From UserTypeFactory.java
@@ -2211,27 +2085,23 @@ private static UserTypeDetails.Builder getDefaultTypeProfileSupervising() {
 }
 ```
 
-Notable properties:
+值得注意的属性：
 
-- Not shown in launcher or Settings (invisible to the supervised user)
-- Always visible to the system (for supervision enforcement)
-- Carries `DISALLOW_INSTALL_APPS` by default
-  (`getDefaultSupervisingProfileRestrictions()`)
+- 不显示在启动器或设置中（对被监督用户不可见）
+- 始终对系统可见（用于监督执行）
+- 默认携带 `DISALLOW_INSTALL_APPS`（`getDefaultSupervisingProfileRestrictions()`）
 
-In Android 17 the type is registered unconditionally: the
-`android.multiuser.allow_supervising_profile` flag that previously gated it was
-cleaned up, so `getDefaultTypeProfileSupervising()` no longer calls
-`setEnabled(...)`.
+在 Android 17 中，该类型无条件注册：之前限制它的 `android.multiuser.allow_supervising_profile` 标志已被清理，因此 `getDefaultTypeProfileSupervising()` 不再调用 `setEnabled(...)`。
 
-### 31.8.16 Multi-User Impact on System Services
+### 31.8.16 多用户对系统服务的影响
 
-Every system service must be user-aware. The common patterns are:
+每个系统服务必须具有用户感知能力。常见模式如下：
 
-**Per-User State:**
-Most services maintain a `SparseArray<ServiceState>` keyed by user ID.
+**每个用户的状态：**
+大多数服务维护一个以用户 ID 为键的 `SparseArray<ServiceState>`。
 
-**User Lifecycle Callbacks:**
-Services extend `SystemService` and override:
+**用户生命周期回调：**
+服务扩展 `SystemService` 并重写：
 ```java
 @Override
 public void onUserStarting(@NonNull TargetUser user) { ... }
@@ -2246,25 +2116,23 @@ public void onUserStopped(@NonNull TargetUser user) { ... }
 public void onUserSwitching(@Nullable TargetUser from, @NonNull TargetUser to) { ... }
 ```
 
-**Binder Identity:**
-Services frequently check the calling user:
+**Binder 身份：**
+服务经常检查调用用户：
 ```java
 int callingUserId = UserHandle.getCallingUserId();
 ```
 
-And may need to run as a specific user:
+并可能需要以特定用户身份运行：
 ```java
 Context userContext = context.createContextAsUser(UserHandle.of(userId), 0);
 ```
 
-**Cross-User Permissions:**
-System-level code checks `INTERACT_ACROSS_USERS` or `INTERACT_ACROSS_USERS_FULL`
-before accessing another user's data.
+**跨用户权限：**
+系统级代码在访问另一个用户的数据之前检查 `INTERACT_ACROSS_USERS` 或 `INTERACT_ACROSS_USERS_FULL`。
 
-### 31.8.17 Maximum User Limits
+### 31.8.17 最大用户限制
 
-Maximum user counts are device-configurable. The device-wide cap on switchable
-users comes from `UserManager.getMaxSwitchableUsers()`:
+最大用户计数是设备可配置的。可切换用户的设备范围上限来自 `UserManager.getMaxSwitchableUsers()`：
 
 ```java
 // Source: frameworks/base/core/java/android/os/UserManager.java
@@ -2274,8 +2142,7 @@ public static int getMaxSwitchableUsers() {
 }
 ```
 
-`UserTypeFactory` derives the per-type default cap from this, capping at one
-fewer than the switchable budget:
+`UserTypeFactory` 从此推导出每种类型的默认上限，上限为比可切换预算少一个：
 
 ```java
 // Source: frameworks/base/services/core/java/com/android/server/pm/UserTypeFactory.java
@@ -2284,18 +2151,16 @@ private static int getDefaultMaxAllowedForSwitchableTypes() {
 }
 ```
 
-OEMs set the budget via:
+OEM 通过以下方式设置预算：
 
-- `config_multiuserMaximumUsers` resource overlay (typical: 4-8)
-- `fw.max_users` system property (for testing)
+- `config_multiuserMaximumUsers` 资源覆盖层（通常：4-8）
+- `fw.max_users` 系统属性（用于测试）
 
-Per-type limits are also enforced -- for example, only 1 guest, only 1 private
-profile per parent, only 1 work profile per parent (production builds, via
-`getMaxManagedProfiles()`, which returns 1 unless on a debuggable build).
+每种类型的限制也会执行——例如，只有 1 个访客、每个父用户只有 1 个私密资料、每个父用户只有 1 个工作资料（生产构建，通过 `getMaxManagedProfiles()`，除非在可调试构建上，否则返回 1）。
 
-### 31.8.18 User Switcher Controller in SystemUI
+### 31.8.18 SystemUI 中的用户切换控制器
 
-SystemUI implements the user switcher through `UserSwitcherController`:
+SystemUI 通过 `UserSwitcherController` 实现用户切换：
 
 ```mermaid
 graph TB
@@ -2312,13 +2177,13 @@ graph TB
     USC --> AM
 ```
 
-The controller listens for:
+控制器监听：
 
-- `ACTION_USER_ADDED` / `ACTION_USER_REMOVED`: Update user list
-- `ACTION_USER_SWITCHED`: Update current user indicator
-- `ACTION_USER_INFO_CHANGED`: Update user names/avatars
+- `ACTION_USER_ADDED` / `ACTION_USER_REMOVED`：更新用户列表
+- `ACTION_USER_SWITCHED`：更新当前用户指示器
+- `ACTION_USER_INFO_CHANGED`：更新用户名/头像
 
-### 31.8.19 Security Model Summary
+### 31.8.19 安全模型总结
 
 ```mermaid
 graph TB
@@ -2345,21 +2210,21 @@ graph TB
     style KERNEL fill:#fff3e0
 ```
 
-Isolation guarantees:
+隔离保证：
 
-1. **Process isolation:** Each user's apps run with different UIDs
-2. **File isolation:** Each user has separate `/data/user/<id>/` directories
-3. **Encryption isolation:** Each user has separate CE/DE encryption keys
-4. **Network isolation:** Network policies can be applied per-user
-5. **Keystore isolation:** Each user has an independent keystore
-6. **Account isolation:** AccountManager maintains per-user account lists
-7. **Settings isolation:** Most Settings.Secure values are per-user
-8. **Notification isolation:** Notifications are per-user
-9. **Clipboard isolation:** Clipboard contents are per-user (with cross-profile exceptions)
+1. **进程隔离：** 每个用户的应用使用不同的 UID 运行
+2. **文件隔离：** 每个用户有单独的 `/data/user/<id>/` 目录
+3. **加密隔离：** 每个用户有单独的 CE/DE 加密密钥
+4. **网络隔离：** 网络策略可以按用户应用
+5. **密钥库隔离：** 每个用户有独立的密钥库
+6. **账户隔离：** AccountManager 维护每个用户的账户列表
+7. **设置隔离：** 大多数 Settings.Secure 值是按用户的
+8. **通知隔离：** 通知是按用户的
+9. **剪贴板隔离：** 剪贴板内容是按用户的（有跨资料例外）
 
-### 31.8.20 Multi-User Impact on Content Providers
+### 31.8.20 多用户对内容提供者的影响
 
-Content providers must handle multi-user access carefully:
+内容提供者必须谨慎处理多用户访问：
 
 ```mermaid
 graph TB
@@ -2384,21 +2249,17 @@ graph TB
     APP0 -->|"Special URI scheme"| CPCP --> CP10
 ```
 
-Each content provider runs as a separate instance per user. The `content://` URI
-scheme does not inherently carry user identity -- the system resolves the provider
-instance based on the calling process's user ID.
+每个内容提供者每个用户运行一个单独的实例。`content://` URI 方案本身不携带用户身份——系统根据调用进程的用户 ID 解析提供者实例。
 
-For cross-profile access (e.g., work contacts appearing in personal dialer):
+对于跨资料访问（例如，个人拨号器中显示工作联系人）：
 
-- The provider must be configured for cross-profile access
-- The calling app needs `INTERACT_ACROSS_USERS` or similar permission
-- Special URI schemes (e.g., `content://com.android.contacts/enterprise/...`)
-  are used for cross-profile contact resolution
+- 提供者必须配置为允许跨资料访问
+- 调用应用需要 `INTERACT_ACROSS_USERS` 或类似的权限
+- 使用特殊的 URI 方案（例如，`content://com.android.contacts/enterprise/...`）进行跨资料联系人解析
 
-### 31.8.21 Per-User Settings
+### 31.8.21 每个用户的设置
 
-`Settings.Secure` values are stored per-user, while `Settings.Global` values are
-device-wide:
+`Settings.Secure` 值按用户存储，而 `Settings.Global` 值是设备范围的：
 
 ```
 /data/system/users/0/settings_secure.xml    # User 0 secure settings
@@ -2407,28 +2268,24 @@ device-wide:
 /data/system/settings_global.xml            # Global settings (all users)
 ```
 
-When code calls `Settings.Secure.getString()`, the system automatically resolves
-to the calling user's settings database. To access another user's settings:
+当代码调用 `Settings.Secure.getString()` 时，系统自动解析到调用用户的设置数据库。要访问另一个用户的设置：
 
 ```java
 Settings.Secure.getStringForUser(contentResolver, key, userId);
 ```
 
-### 31.8.22 Multi-User Notification Handling
+### 31.8.22 多用户通知处理
 
-Notifications are user-scoped. `NotificationManagerService` maintains separate
-notification lists per user:
+通知是用户范围的。`NotificationManagerService` 为每个用户维护单独的通知列表：
 
-- Each user's apps can only see/dismiss their own notifications
-- When switching users, the notification shade refreshes to show the new user's
-  notifications
-- Profile notifications (work profile) appear in the parent user's shade with a
-  badge indicator
-- Private Space notifications are hidden when the space is locked
+- 每个用户的应用只能看到/解除自己的通知
+- 切换用户时，通知阴影刷新以显示新用户的通知
+- 资料通知（工作资料）出现在父用户的阴影中，并带有徽章指示器
+- 当私人空间被锁定时，其通知被隐藏
 
-### 31.8.23 Multi-User and Device Administration
+### 31.8.23 多用户与设备管理
 
-Device Policy Controller (DPC) interaction with multi-user:
+设备策略控制器（DPC）与多用户的交互：
 
 ```mermaid
 graph TB
@@ -2447,52 +2304,43 @@ graph TB
     PO -->|Manages| WP
 ```
 
-Device policies can be:
+设备策略可以是：
 
-- **Device-wide:** Applied by device owner, affects all users
-- **Profile-specific:** Applied by profile owner, affects only that profile
-- **Inherited:** Some profiles inherit policies from parent (controlled by
-  `inheritDevicePolicy` property)
+- **设备范围：** 由设备所有者应用，影响所有用户
+- **资料特定：** 由资料所有者应用，仅影响该资料
+- **继承：** 某些资料从父用户继承策略（由 `inheritDevicePolicy` 属性控制）
 
-### 31.8.24 Multi-User and App Permissions
+### 31.8.24 多用户与应用权限
 
-Each user has an independent set of runtime permissions:
+每个用户有独立的运行时权限集：
 
 ```
 User 0: Camera permission granted to com.example.app
 User 10: Camera permission NOT granted to com.example.app
 ```
 
-Permission grants are stored per-user by `PackageManagerService`. When an app
-requests a permission at runtime, the dialog and grant/deny state are specific
-to the current user.
+权限授予由 `PackageManagerService` 按用户存储。当应用在运行时请求权限时，对话框和授予/拒绝状态特定于当前用户。
 
-The `FLAG_PERMISSION_GRANTED_BY_DEFAULT` and `FLAG_PERMISSION_GRANTED_BY_ROLE`
-flags also operate per-user, ensuring that role-based permissions reflect each
-user's configuration.
+`FLAG_PERMISSION_GRANTED_BY_DEFAULT` 和 `FLAG_PERMISSION_GRANTED_BY_ROLE` 标志也按用户操作，确保基于角色的权限反映每个用户的配置。
 
-### 31.8.25 Multi-User and the Installer
+### 31.8.25 多用户与安装器
 
-When a user creates a new user (or profile), `PackageManagerService` must decide
-which packages to install. The process is:
+当用户创建新用户（或资料）时，`PackageManagerService` 必须决定安装哪些包。过程如下：
 
-1. **Enumerate system packages:** All packages in `/system/app/` and
-   `/system/priv-app/` are candidates
-2. **Apply user type allowlist:** Check `UserSystemPackageInstaller` for type-specific
-   inclusions/exclusions
-3. **Install selected packages:** Create per-user package data directories
-4. **Skip user-installed packages:** Only system packages are auto-installed; user-
-   installed apps from other users are not copied
+1. **枚举系统包：** `/system/app/` 和 `/system/priv-app/` 中的所有包都是候选
+2. **应用用户类型允许列表：** 检查 `UserSystemPackageInstaller` 以获取类型特定的包含/排除
+3. **安装选定包：** 创建每个用户的包数据目录
+4. **跳过用户安装的包：** 仅自动安装系统包；不会复制其他用户的用户安装应用
 
-For profiles, additional filtering occurs:
+对于资料，还会进行额外过滤：
 
-- Work profiles get enterprise-related system apps
-- Clone profiles inherit a subset of the parent's installed apps
-- Private profiles get the full system package set
+- 工作资料获得与企业相关的系统应用
+- 克隆资料继承父用户已安装应用的子集
+- 私密资料获得完整的系统包集
 
-### 31.8.26 Multi-User and Process Management
+### 31.8.26 多用户与进程管理
 
-`ActivityManagerService` manages process lifecycle with user awareness:
+`ActivityManagerService` 以用户感知的方式管理进程生命周期：
 
 ```mermaid
 graph TB
@@ -2516,17 +2364,15 @@ graph TB
     LMKD -->|"Then foreground user's cached"| FG_BG
 ```
 
-Process priority considerations:
+进程优先级考虑：
 
-- Foreground user's processes get highest OOM adjustment priority
-- Background user's processes are deprioritized (higher OOM score)
-- Profile processes share priority with their parent user
-- When memory is low, background user processes are killed first
-- On user switch, the previous user's processes may be force-stopped
-  (configurable via `config_freeformWindowStopsProcessOnSwitch` or
-  similar settings)
+- 前台用户的进程获得最高的 OOM 调整优先级
+- 后台用户的进程优先级降低（更高的 OOM 分数）
+- 资料进程与它们的父用户共享优先级
+- 当内存不足时，首先杀死后台用户进程
+- 用户切换时，前一个用户的进程可能会被强制停止（可通过 `config_freeformWindowStopsProcessOnSwitch` 或类似设置配置）
 
-### 31.8.27 Multi-User Boot Sequence
+### 31.8.27 多用户启动序列
 
 ```mermaid
 sequenceDiagram
@@ -2562,28 +2408,27 @@ sequenceDiagram
     end
 ```
 
-### 31.8.28 Multi-User and Keystore
+### 31.8.28 多用户与密钥库
 
-Android Keystore maintains separate key namespaces per user:
+Android 密钥库为每个用户维护独立的密钥命名空间：
 
-- Each user has an independent keystore daemon namespace
-- Keys generated by User 0's apps are inaccessible to User 10's apps
-- CE-bound keys are only available when the user's CE storage is unlocked
-- Work profile keys are separate from personal keys even though they
-  share the same device
+- 每个用户有独立的密钥库守护进程命名空间
+- 用户 0 的应用生成的密钥对用户 10 的应用不可访问
+- CE 绑定的密钥仅在用户 CE 存储解锁时可用
+- 工作资料密钥与个人密钥分开，即使它们共享同一设备
 
-This isolation is critical for:
+这种隔离对于以下方面至关重要：
 
-- Separate biometric enrollment per user
-- Independent credential storage (passwords, certificates)
-- Work profile certificate management by the DPC
-- Private Space key isolation
+- 每个用户独立的生物识别注册
+- 独立的凭据存储（密码、证书）
+- DPC 的工作资料证书管理
+- 私人空间密钥隔离
 
-### 31.8.29 Multi-User Testing Strategies
+### 31.8.29 多用户测试策略
 
-Testing multi-user scenarios requires specific approaches:
+测试多用户场景需要特定的方法：
 
-**Instrumented Tests:**
+**仪器化测试：**
 ```java
 @Test
 public void testCrossProfileAccess() {
@@ -2600,14 +2445,14 @@ public void testCrossProfileAccess() {
 }
 ```
 
-**CTS Tests:**
-The `android.multiuser.cts` package contains comprehensive tests:
+**CTS 测试：**
+`android.multiuser.cts` 包包含全面的测试：
 
-- `UserVisibilityTest` -- Tests for all visibility modes
-- `UserManagerTest` -- Core user management operations
-- `CrossProfileTest` -- Cross-profile communication
+- `UserVisibilityTest` —— 测试所有可见性模式
+- `UserManagerTest` —— 核心用户管理操作
+- `CrossProfileTest` —— 跨资料通信
 
-**Manual Testing:**
+**手动测试：**
 ```bash
 # Create test users and profiles quickly
 adb shell pm create-user "Test1" && \
@@ -2624,54 +2469,24 @@ adb shell pm list users | grep -o "UserInfo{[0-9]*" | \
     xargs -I {} adb shell pm remove-user {}
 ```
 
-### 31.8.30 Known Limitations and Edge Cases
+### 31.8.30 已知限制与边缘情况
 
-1. **Maximum user count:** Limited by `PER_USER_RANGE` (100,000) and
-   `MAX_USER_ID`. In practice, limited by storage and memory.
-
-2. **User switch latency:** Switching users takes 2-10 seconds depending
-   on device performance, number of apps, and whether the target user
-   needs to be started.
-
-3. **Profile count per parent:** Most profile types limit to 1 per parent.
-   Work profiles allow 1 in production, more on debug builds.
-
-4. **Cross-profile data leakage:** Despite isolation, some system data
-   (e.g., WiFi networks, Bluetooth pairings) is shared across users.
-   This is by design for usability but can be a concern in enterprise
-   deployments.
-
-5. **Background user resource consumption:** Running multiple users
-   simultaneously (e.g., MUMD mode) consumes significant RAM and CPU.
-   Background users may be throttled or stopped to preserve resources.
-
-6. **Encryption key management:** Each user's CE key must be escrowed
-   securely. If a user forgets their credential, CE data is permanently
-   inaccessible (by design for security).
-
-7. **App compatibility:** Not all apps handle multi-user correctly.
-   Singleton content providers, global shared preferences, and native
-   code with hardcoded paths can cause issues in multi-user environments.
+1. **最大用户数：** 受限于 `PER_USER_RANGE`（100,000）和 `MAX_USER_ID`。实际受限于存储和内存。
+2. **用户切换延迟：** 切换用户需要 2-10 秒，取决于设备性能、应用数量以及目标用户是否需要启动。
+3. **每个父用户的资料数量：** 大多数资料类型限制每个父用户 1 个。工作资料在生产环境中允许 1 个，在调试构建上可更多。
+4. **跨资料数据泄露：** 尽管有隔离，某些系统数据（例如 Wi-Fi 网络、蓝牙配对）跨用户共享。这是为了可用性而设计的，但在企业部署中可能是一个问题。
+5. **后台用户资源消耗：** 同时运行多个用户（例如 MUMD 模式）会消耗大量 RAM 和 CPU。后台用户可能会被节流或停止以节省资源。
+6. **加密密钥管理：** 每个用户的 CE 密钥必须安全托管。如果用户忘记其凭据，CE 数据将永久不可访问（出于安全考虑的设计）。
+7. **应用兼容性：** 并非所有应用都能正确处理多用户。单例内容提供者、全局共享首选项以及带有硬编码路径的原生代码可能会在多用户环境中引起问题。
 
 ---
+## 31.9 Android 17 多用户变更
 
-## 31.9 Android 17 Multi-User Changes
+Android 17 并未重新设计多用户架构，但加固并清理了若干角落：「无头系统用户（Headless System User, HSU）」成为一等受管身份，「私密空间（Private Space）」和「监督配置文件（Supervising profile）」移除了开发特性标志，新增了两个用户限制，并重塑了用户类型查询API。本节汇总了涉及本章前面所述类的变更，每一项均对照 Android 17 源码核实。
 
-Android 17 did not redraw the multi-user architecture, but it did harden and
-clean up several corners of it: the Headless System User (HSU) became a
-first-class managed identity, Private Space and the Supervising profile shed
-their development feature flags, two new user restrictions landed, and the user
-type query API was reshaped. This section collects the changes that touch the
-classes covered earlier in the chapter, each verified against the Android 17
-source.
+### 31.9.1 无头系统用户应用管理
 
-### 31.9.1 Headless System User App Management
-
-In Headless System User Mode the system user (user 0) is not a human user, yet
-on automotive and other HSUM devices it still runs apps. Android 17 makes those
-apps manageable and visible rather than anonymous. `getDefaultTypeSystemHeadless()`
-now conditionally attaches a badge, an activity allowlist, and an allowlist mode
-to the headless system user type:
+在无头系统用户模式下，系统用户（user 0）并非人类用户，但在汽车及其他 HSUM 设备上仍会运行应用。Android 17 使这些应用变得可管理且可见，而非匿名。`getDefaultTypeSystemHeadless()` 现在有条件地为无头系统用户类型附加徽章、活动白名单以及白名单模式：
 
 ```java
 // Source: frameworks/base/services/core/java/com/android/server/pm/UserTypeFactory.java
@@ -2703,30 +2518,17 @@ private static UserTypeDetails.Builder getDefaultTypeSystemHeadless() {
 }
 ```
 
-Three behaviors fall out of this, each behind its own `android.multiuser.Flags`
-gate:
+由此产生三种行为，每种行为各自位于对应的 `android.multiuser.Flags` 门控之后：
 
-- **`hsuAppManagement()`** gives HSU apps a badge so they are visually
-  distinguishable in Settings (the badge resources are `ic_hsu_*`). The
-  `setActivitiesAllowlist`/`setActivitiesAllowlistMode` fields they configure are
-  read back through `getActivitiesAllowlist()`/`getActivitiesAllowlistMode()` on
-  `UserTypeDetails`.
-- **`hsuAllowlistActivities()`** restricts which activities the headless system
-  user may launch, via the `hsu_allowlist_activities` array and
-  `config_hsuActivitiesAllowlistMode`.
-- **`hsuNotAdmin()`** drops `FLAG_ADMIN` from the headless system user, so the
-  HSU is no longer implicitly an admin user.
+- **`hsuAppManagement()`** 为 HSU 应用赋予徽章，使其在“设置”中视觉上可区分（徽章资源为 `ic_hsu_*`）。它们配置的 `setActivitiesAllowlist`/`setActivitiesAllowlistMode` 字段可通过 `UserTypeDetails` 上的 `getActivitiesAllowlist()`/`getActivitiesAllowlistMode()` 读取。
+- **`hsuAllowlistActivities()`** 通过 `hsu_allowlist_activities` 数组和 `config_hsuActivitiesAllowlistMode` 限制无头系统用户可启动的活动。
+- **`hsuNotAdmin()`** 从无头系统用户中移除 `FLAG_ADMIN`，因此 HSU 不再隐含为管理员用户。
 
-HSU notifications also gained dedicated handling on the SystemUI side: the new
-`HsuCoordinator` (in
-`frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notification/collection/coordinator/HsuCoordinator.kt`)
-filters or allowlists notifications originating from the headless system user.
+HSU 通知在 SystemUI 侧也获得了专用处理：新的 `HsuCoordinator`（位于 `frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notification/collection/coordinator/HsuCoordinator.kt`）会过滤或白名单来自无头系统用户的通知。
 
-The `getDefaultHeadlessSystemUserRestrictions()` baseline also adds
-`DISALLOW_MODIFY_ACCOUNTS`, so the headless system user cannot add or modify
-accounts.
+`getDefaultHeadlessSystemUserRestrictions()` 基线还会添加 `DISALLOW_MODIFY_ACCOUNTS`，因此无头系统用户无法添加或修改账户。
 
-How the Android 17 HSU options layer onto the headless system user type:
+Android 17 HSU 选项如何叠加到无头系统用户类型之上：
 
 ```mermaid
 graph TB
@@ -2748,45 +2550,29 @@ graph TB
     style ALLOW fill:#fff3e0
 ```
 
-### 31.9.2 New User Restrictions
+### 31.9.2 新增用户限制
 
-Android 17 adds two user restrictions, both defined in
-`frameworks/base/core/java/android/os/UserManager.java`:
+Android 17 新增了两个用户限制，两者均定义在 `frameworks/base/core/java/android/os/UserManager.java` 中：
 
-| Restriction | String key | Effect |
+| 限制（Restriction） | 字符串键（String key） | 效果（Effect） |
 |---|---|---|
-| `DISALLOW_ADD_GUEST` | `no_add_guest` | The user cannot create a guest user |
-| `DISALLOW_TASK_CONTINUITY_HANDOFF` | `no_task_continuity_handoff` | Blocks cross-device task continuity (handoff) for the user |
+| `DISALLOW_ADD_GUEST` | `no_add_guest` | 该用户无法创建访客用户 |
+| `DISALLOW_TASK_CONTINUITY_HANDOFF` | `no_task_continuity_handoff` | 阻止该用户的跨设备任务连续性（交接） |
 
-`DISALLOW_ADD_GUEST` complements the existing `DISALLOW_ADD_USER` and
-`DISALLOW_ADD_PRIVATE_PROFILE` (`no_add_private_profile`) controls, giving
-device policy a way to forbid guest creation specifically. Both new keys are
-registered in the `UserManager` restriction `@StringDef`/`@interface` set so they
-flow through `setUserRestriction()` and the merge logic in
-`updateUserRestrictionsInternalLR()` like any other restriction.
+`DISALLOW_ADD_GUEST` 补充了现有的 `DISALLOW_ADD_USER` 和 `DISALLOW_ADD_PRIVATE_PROFILE`（`no_add_private_profile`）控制，为设备策略提供专门禁止创建访客的方式。这两个新键均已注册到 `UserManager` 限制的 `@StringDef`/`@interface` 集合中，因此它们会像其他限制一样通过 `setUserRestriction()` 以及 `updateUserRestrictionsInternalLR()` 中的合并逻辑流转。
 
-### 31.9.3 Private Space and Supervising Profile Flag Cleanup
+### 31.9.3 私密空间与监督配置文件标志清理
 
-Two profile types lost their development gates during the Android 17 cycle:
+在 Android 17 周期中，两种配置文件类型移除了开发门控：
 
-- **Private Space.** The `isPrivateProfileEnabled()` helper on `UserManager` was
-  removed (see §31.5.1). The private profile type's `setEnabled(...)` predicate is
-  now expressed directly in `getDefaultTypeProfilePrivate()` using
-  `android.multiuser.Flags.blockPrivateSpaceCreation()` together with
-  `ActivityManager.isLowRamDeviceStatic()`, so the gating lives in the user-type
-  factory rather than a standalone API.
-- **Supervising profile.** The `android.multiuser.allow_supervising_profile`
-  flag was cleaned up, and `getDefaultTypeProfileSupervising()` no longer calls
-  `setEnabled(...)` (see §31.8.15). The supervising profile is therefore
-  registered unconditionally on Android 17.
+- **私密空间（Private Space）。** `UserManager` 上的 `isPrivateProfileEnabled()` 辅助方法已被移除（参见 §31.5.1）。私密配置文件类型的 `setEnabled(...)` 谓词现在直接通过 `getDefaultTypeProfilePrivate()` 使用 `android.multiuser.Flags.blockPrivateSpaceCreation()` 以及 `ActivityManager.isLowRamDeviceStatic()` 来表达，因此门控存在于用户类型工厂中而非独立 API 中。
+- **监督配置文件（Supervising profile）。** 标志 `android.multiuser.allow_supervising_profile` 已被清理，`getDefaultTypeProfileSupervising()` 不再调用 `setEnabled(...)`（参见 §31.8.15）。因此监督配置文件在 Android 17 上无条件注册。
 
-These are flag-cleanup changes: features that shipped behind flags in earlier
-releases are now baseline, with the dead flags and their helper APIs removed.
+这些是标志清理变更：在早期版本中通过标志推出的功能现在成为基线，已废弃的标志及其辅助 API 被移除。
 
-### 31.9.4 User Type Query API
+### 31.9.4 用户类型查询 API
 
-`UserManager.isUserTypeEnabled(String)` is deprecated in favor of
-`isUserTypeSupported(String)`:
+`UserManager.isUserTypeEnabled(String)` 已被弃用，取而代之的是 `isUserTypeSupported(String)`：
 
 ```java
 // Source: frameworks/base/core/java/android/os/UserManager.java
@@ -2800,34 +2586,22 @@ public boolean isUserTypeEnabled(@NonNull String userType) {
 }
 ```
 
-The rename (gated by `android.multiuser.Flags.queryUserTypeSupported()`) reflects
-that the question callers actually ask is whether a device *supports* a user
-type, not whether it is transiently "enabled." The deprecated method simply
-forwards to the new one.
+重命名（由 `android.multiuser.Flags.queryUserTypeSupported()` 门控）反映出调用者实际问的是设备是否*支持*某种用户类型，而非临时是否“启用”。已弃用的方法仅转发到新方法。
 
-### 31.9.5 Multi-User Multiple Displays (MUMD) Refinements
+### 31.9.5 多用户多显示器（MUMD）改进
 
-The three visibility modes that `UserVisibilityMediator` arbitrates are unchanged
-in name and meaning on Android 17 (verified in the mediator's class
-documentation):
+`UserVisibilityMediator` 仲裁的三种可见性模式在 Android 17 上名称和含义均未改变（已在仲裁器的类文档中核实）：
 
-- **SUSD** (Single User on Single Display) for phones and tablets,
-- **MUMD** (Multiple Users on Multiple Displays) for automotive concurrent users,
-- **MUPAND** (MUltiple PAssengers, No Driver), the no-driver automotive extension.
+- **SUSD**（单用户单显示器，Single User on Single Display）用于手机和平板，
+- **MUMD**（多用户多显示器，Multiple Users on Multiple Displays）用于汽车上的并发用户，
+- **MUPAND**（多乘客无驾驶员，MUltiple PAssengers, No Driver），无驾驶员的汽车扩展。
 
-The Android 17 work here is on the automotive side rather than the mediator
-itself: a build flag (`RELEASE_CAR_SYS_EXP_MUMD_SCALABLE_UI_DRIVER`) advances the
-ScalableUI experience for MUMD concurrent-user devices, and a number of CTS host
-tests were updated to skip driver-only behaviors when running as a passenger user
-on MUMD hardware. The mediator continues to track per-display assignments through
-`mExtraDisplaysAssignedToUsers` and answer `isUserVisible(userId, displayId)`
-queries exactly as described in §31.8.8.
+Android 17 在本领域的工作主要集中在汽车侧而非仲裁器本身：一个构建标志（`RELEASE_CAR_SYS_EXP_MUMD_SCALABLE_UI_DRIVER`）推进了面向 MUMD 并发用户设备的可扩展 UI（ScalableUI）体验，并且多项 CTS 主机测试已更新，以便在 MUMD 硬件上作为乘客用户运行时跳过仅驾驶员行为。仲裁器继续通过 `mExtraDisplaysAssignedToUsers` 跟踪每个显示器的分配，并完全按照 §31.8.8 中所描述的方式回答 `isUserVisible(userId, displayId)` 查询。
 
 ---
+## 31.10 动手试试
 
-## 31.10 Try It
-
-### 31.10.1 Listing Users
+### 31.10.1 列出用户
 
 ```bash
 # List all users with their details
@@ -2840,7 +2614,7 @@ adb shell dumpsys user
 adb shell cmd user list -v
 ```
 
-Example output:
+输出示例：
 ```
 Users:
   UserInfo{0:Owner:4c13} running
@@ -2858,7 +2632,7 @@ Users:
     State: RUNNING_UNLOCKED
 ```
 
-### 31.10.2 Creating Users
+### 31.10.2 创建用户
 
 ```bash
 # Create a secondary user
@@ -2877,7 +2651,7 @@ adb shell cmd user create-profile-for --user-type android.os.usertype.profile.PR
 adb shell cmd user list-user-types
 ```
 
-### 31.10.3 Switching Users
+### 31.10.3 切换用户
 
 ```bash
 # Switch to user 10
@@ -2890,7 +2664,7 @@ adb shell am get-current-user
 adb shell cmd user report-user-switchability
 ```
 
-### 31.10.4 Managing Profiles
+### 31.10.4 管理个人资料（Profile）
 
 ```bash
 # Enable quiet mode for a managed profile (user 11)
@@ -2906,7 +2680,7 @@ adb shell cmd user is-profile 11
 adb shell cmd user get-profile-parent 11
 ```
 
-### 31.10.5 User Restrictions
+### 31.10.5 用户限制
 
 ```bash
 # Set a restriction on user 10
@@ -2919,20 +2693,20 @@ adb shell pm set-user-restriction --user 10 no_install_apps 0
 adb shell dumpsys user | grep -A 20 "UserInfo{10"
 ```
 
-Common restrictions:
+常见限制：
 
-| Restriction | Effect |
+| 限制项 | 效果 |
 |---|---|
-| `no_install_apps` | Cannot install apps |
-| `no_uninstall_apps` | Cannot uninstall apps |
-| `no_share_location` | Cannot share location |
-| `no_outgoing_calls` | Cannot make outgoing calls |
-| `no_sms` | Cannot send SMS |
-| `no_config_wifi` | Cannot configure WiFi |
-| `no_remove_user` | Cannot remove this user |
-| `no_user_switch` | Cannot switch away from this user |
+| `no_install_apps` | 无法安装应用 |
+| `no_uninstall_apps` | 无法卸载应用 |
+| `no_share_location` | 无法共享位置 |
+| `no_outgoing_calls` | 无法拨打外呼电话 |
+| `no_sms` | 无法发送短信 |
+| `no_config_wifi` | 无法配置 WiFi |
+| `no_remove_user` | 无法移除该用户 |
+| `no_user_switch` | 无法从该用户切换出去 |
 
-### 31.10.6 Inspecting Storage Layout
+### 31.10.6 检查存储布局
 
 ```bash
 # List per-user data directories
@@ -2951,7 +2725,7 @@ adb shell ls /data/system/users/
 adb shell cat /data/system/users/10.xml
 ```
 
-### 31.10.7 Removing Users
+### 31.10.7 移除用户
 
 ```bash
 # Remove user 10 (and all its profiles)
@@ -2961,7 +2735,7 @@ adb shell pm remove-user 10
 adb shell pm remove-user --set-ephemeral-if-in-use 10
 ```
 
-### 31.10.8 Monitoring User Events
+### 31.10.8 监控用户事件
 
 ```bash
 # Watch for user-related broadcasts
@@ -2974,7 +2748,7 @@ adb logcat -s UserManagerService
 adb logcat | grep -E "onUserStart|onUserStop|switchUser|UserState"
 ```
 
-### 31.10.9 Checking User Visibility
+### 31.10.9 检查用户可见性
 
 ```bash
 # List visible users
@@ -2987,7 +2761,7 @@ adb shell cmd user is-visible 10
 adb shell cmd user get-main-display-for-user 10
 ```
 
-### 31.10.10 Private Space Operations
+### 31.10.10 私密空间操作
 
 ```bash
 # Create Private Space profile
@@ -3004,7 +2778,7 @@ adb shell cmd user set-quiet-mode --disable <private_user_id>
 adb shell getprop persist.sys.user.private_profile
 ```
 
-### 31.10.11 Headless System User Mode Testing
+### 31.10.11 无头系统用户模式测试
 
 ```bash
 # Check if device is in headless system user mode
@@ -3018,7 +2792,7 @@ adb reboot
 adb shell getprop persist.user.hsum_boot_strategy
 ```
 
-### 31.10.12 User Type Inspection
+### 31.10.12 用户类型检查
 
 ```bash
 # List all registered user types
@@ -3031,7 +2805,7 @@ adb shell cmd user get-user-type 11
 adb shell dumpsys user | grep -A 30 "User properties"
 ```
 
-### 31.10.13 Performance Monitoring
+### 31.10.13 性能监控
 
 ```bash
 # Time user creation
@@ -3044,83 +2818,66 @@ adb logcat -s SystemServerTiming | grep -i user
 adb shell dumpsys user | grep -E "startRealtime|unlockRealtime"
 ```
 
-### 31.10.14 Multi-User Debugging Checklist
+### 31.10.14 多用户调试清单
 
-When investigating multi-user issues, check these in order:
+调查多用户问题时，请按以下顺序检查：
 
-1. **User exists and is correct type:**
+1. **用户存在且类型正确：**
    ```bash
    adb shell pm list users
    adb shell cmd user get-user-type <userId>
    ```
 
-2. **User is running and unlocked:**
+2. **用户正在运行且已解锁：**
    ```bash
    adb shell am get-started-user-state <userId>
    ```
 
-3. **Profile group is correct:**
+3. **个人资料组（Profile Group）正确：**
    ```bash
    adb shell dumpsys user | grep profileGroupId
    ```
 
-4. **Storage is prepared:**
+4. **存储已准备好：**
    ```bash
    adb shell ls /data/user/<userId>/
    adb shell ls /data/user_de/<userId>/
    ```
 
-5. **User restrictions are as expected:**
+5. **用户限制符合预期：**
    ```bash
    adb shell dumpsys user | grep -A 5 "Restrictions:"
    ```
 
-6. **Packages are installed:**
+6. **应用已安装：**
    ```bash
    adb shell pm list packages --user <userId>
    ```
 
-7. **Cross-profile intent filters are configured:**
+7. **跨个人资料意图过滤器已配置：**
    ```bash
    adb shell dumpsys package intent-filter-verifiers
    ```
 
 ---
+## 摘要
 
-## Summary
+Android 的多用户系统是一个深度集成的框架，从 Linux 内核的 UID 隔离，经过系统服务，一直延伸到面向用户的 UI：
 
-Android's multi-user system is a deeply integrated framework spanning from Linux kernel
-UID isolation through system services to user-facing UI:
+- **`UserManagerService`** 是核心授权组件，管理 `/data/system/users/` 中的用户元数据，执行限制策略，并协调用户生命周期事件
 
-- **`UserManagerService`** is the central authority, managing user metadata in
-  `/data/system/users/`, enforcing limits, and coordinating user lifecycle events
+- **用户类型**在 `UserTypeFactory` 中定义，构建了一个类型安全、可扩展的系统。每个类别（完整用户、配置文件、系统用户）都具有自己的属性、限制、徽章和跨配置文件规则
 
-- **User types** defined in `UserTypeFactory` create a type-safe, extensible system
-  where each category (full user, profile, system) carries its own properties,
-  restrictions, badges, and cross-profile rules
+- **配置文件**（工作、私人、克隆）在父用户的上下文中运行，共享同一个前台会话，但拥有独立的存储和进程身份
 
-- **Profiles** (work, private, clone) run within a parent user's context, sharing
-  the same foreground session but with isolated storage and process identity
+- **私密空间**新增了一个隐藏的、自管理的配置文件，具备自动锁定、入口点隐藏和强制认证功能——填补了工作配置文件与完全用户分离之间的空白
 
-- **Private Space** adds a hidden, self-managed profile with auto-locking, entry
-  point hiding, and mandatory authentication -- filling the gap between work
-  profiles and full user separation
+- **基于文件的加密**提供每用户 CE/DE 存储，确保数据在静止状态和解锁前均能隔离，`UserDataPreparer` 负责创建和销毁这些存储区域
 
-- **Per-user CE/DE storage** with file-based encryption ensures data isolation both
-  at rest and before unlock, with `UserDataPreparer` handling the creation and
-  destruction of these storage areas
+- **用户切换**涉及 `ActivityManagerService`、`WindowManagerService` 以及所有感知用户的系统服务之间的协调操作，通过 `UserVisibilityMediator` 管理，该中介支持多种显示模式（SUSD、MUMD、MUPAND）
 
-- **User switching** involves coordinated action across `ActivityManagerService`,
-  `WindowManagerService`, and every user-aware system service, managed through the
-  `UserVisibilityMediator` which supports multiple display modes (SUSD, MUMD, MUPAND)
+- **生命周期管理**遵循严格顺序：创建时准备存储，启动时经历锁定/解锁状态，停止时清理进程，移除时销毁存储——整个过程通过广播和生命周期监听器进行跟踪
 
-- **Lifecycle management** follows strict ordering: creation with storage
-  preparation, starting through locked/unlocked states, stopping with process
-  cleanup, and removal with storage destruction -- all tracked through broadcasts
-  and lifecycle listeners
-
-The multi-user architecture is one of Android's most pervasive features, touching
-virtually every system service and defining the security boundaries for all user data.
+多用户架构是 Android 最具渗透性的特性之一，几乎影响所有系统服务，并定义所有用户数据的安全边界。
 
 ---
-

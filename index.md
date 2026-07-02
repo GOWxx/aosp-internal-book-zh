@@ -1,14 +1,11 @@
 --8<-- "README.md:coverage"
+## 许可证
 
-## License
+本书采用 [Apache 2.0 许可证（Apache License 2.0）](https://www.apache.org/licenses/LICENSE-2.0) 授权，与其所分析的 [Android 开源项目（Android Open Source Project）](https://source.android.com/) 的许可证保持一致。详见 [LICENSE](https://github.com/aospbooks/aosp-internal-book/blob/main/LICENSE) 文件。
+## 如何导航
 
-This book is licensed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0), matching the license of the [Android Open Source Project](https://source.android.com/) it analyzes. See the [LICENSE](https://github.com/aospbooks/aosp-internal-book/blob/main/LICENSE) file for details.
-
-## How to Navigate
-
-Use the sidebar to browse chapters organized bottom-to-top through the Android architecture. Each chapter is self-contained but builds on previous ones.
-
-## Architecture Overview
+使用侧边栏按自下而上的顺序浏览 Android 架构各章节。每个章节内容独立，但均建立在前一章基础之上。
+## 架构概览
 
 ```mermaid
 graph TB
@@ -42,13 +39,12 @@ graph TB
         DEVICES --> ROM[Custom ROM]
     end
 ```
+## 支持本项目
 
-## Support This Project
+如果本书帮助您理解了 AOSP，请考虑表达您的支持：
 
-If this book has helped you understand AOSP, please consider showing your support:
+- 在 GitHub 上给 [仓库](https://github.com/aospbooks/aosp-internal-book) 加星，以便其他开发者能找到它。
+- 通过 [问题跟踪器](https://github.com/aospbooks/aosp-internal-book/issues) 报告错误或提出改进建议。
+- 将本书分享给从事 Android 工作的同事和社区。
 
-- Star the [repository](https://github.com/aospbooks/aosp-internal-book) on GitHub so other developers can find it.
-- Report errors or suggest improvements via the [issue tracker](https://github.com/aospbooks/aosp-internal-book/issues).
-- Share the book with colleagues and communities working on Android.
-
-Stars and feedback are the main signal that the work is useful, and they motivate continued writing and review.
+星标和反馈是证明这项工作有用的主要标志，它们也激励着持续的写作和审阅。

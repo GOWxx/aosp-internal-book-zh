@@ -1,22 +1,11 @@
-# Chapter 13: Graphics and Render Pipeline
+# 第 13 章：图形与渲染管线（Graphics and Render Pipeline）
 
-Android's graphics stack is one of the most intricate subsystems in AOSP. It spans from
-the Java `View.draw()` call in an application's UI thread all the way down through native
-C++ rendering libraries, GPU shader compilation, hardware-accelerated composition, and
-finally to photons leaving the physical display panel. This chapter traces that entire
-journey through the actual AOSP source code, revealing the architecture, data structures,
-synchronization mechanisms, and design decisions that make 60+ FPS rendering possible on
-billions of devices.
+Android 的图形栈（graphics stack）是 Android 开放源代码项目（AOSP）中最复杂的子系统之一。它涵盖的范围，从应用 UI 线程中的 Java `View.draw()` 调用，一路向下穿过原生 C++ 渲染库、GPU 着色器编译、硬件加速合成，直到最终从物理显示面板发出的光子。本章将通过实际的 AOSP 源代码，追踪这趟完整旅程，揭示那些让数十亿设备实现 60+ FPS 渲染的架构、数据结构、同步机制与设计决策。
+## 13.1 图形栈概览
 
----
+### 13.1.1 全管道概览
 
-## 13.1 Graphics Stack Overview
-
-### 13.1.1 The Full Pipeline at a Glance
-
-Every frame that appears on an Android screen follows a deterministic path through
-multiple subsystems. Understanding this path is essential for performance analysis,
-driver debugging, and framework development.
+每一帧在 Android 屏幕上出现之前，都必须经过多个子系统的确定性路径。理解这条路径对性能分析、驱动调试和框架开发至关重要。
 
 ```mermaid
 graph TD
@@ -43,10 +32,9 @@ graph TD
     style N fill:#F44336,color:#fff
 ```
 
-### 13.1.2 Thread Architecture
+### 13.1.2 线程架构
 
-Android's rendering architecture is fundamentally multi-threaded. Each application window
-has at least two threads involved in rendering:
+Android 的渲染架构本质上是多线程的。每个应用窗口至少涉及两个渲染线程：
 
 ```mermaid
 sequenceDiagram
@@ -76,38 +64,32 @@ sequenceDiagram
     HWC-->>SF: presentDisplay()
 ```
 
-### 13.1.3 Key Source Directories
+### 13.1.3 关键源码目录
 
-The graphics stack spans multiple top-level directories in AOSP:
+图形栈跨越 AOSP 中的多个顶级目录：
 
-| Directory | Purpose | Key Files |
+| 目录 | 用途 | 关键文件 |
 |-----------|---------|-----------|
-| `frameworks/native/opengl/` | EGL/GLES loader and wrappers | `libs/EGL/eglApi.cpp`, `libs/EGL/egl.cpp` |
-| `frameworks/native/vulkan/` | Vulkan loader | `libvulkan/driver.cpp`, `libvulkan/api.cpp` |
-| `frameworks/base/libs/hwui/` | Hardware UI renderer | `RenderNode.h`, `renderthread/` |
-| `external/skia/` | 2D rendering engine | `src/gpu/ganesh/`, `include/core/` |
-| `frameworks/native/services/surfaceflinger/` | System compositor | `SurfaceFlinger.cpp` |
-| `hardware/interfaces/graphics/` | HAL interfaces | `composer/`, `allocator/` |
-| `external/angle/` | GL-on-Vulkan translation | `src/libGLESv2/`, `src/libEGL/` |
+| `frameworks/native/opengl/` | EGL/GLES 加载器和包装器 | `libs/EGL/eglApi.cpp`, `libs/EGL/egl.cpp` |
+| `frameworks/native/vulkan/` | Vulkan 加载器 | `libvulkan/driver.cpp`, `libvulkan/api.cpp` |
+| `frameworks/base/libs/hwui/` | 硬件 UI 渲染器 | `RenderNode.h`, `renderthread/` |
+| `external/skia/` | 2D 渲染引擎 | `src/gpu/ganesh/`, `include/core/` |
+| `frameworks/native/services/surfaceflinger/` | 系统合成器 | `SurfaceFlinger.cpp` |
+| `hardware/interfaces/graphics/` | HAL 接口 | `composer/`, `allocator/` |
+| `external/angle/` | GL-on-Vulkan 转译层 | `src/libGLESv2/`, `src/libEGL/` |
 
-### 13.1.4 Pipeline Selection
+### 13.1.4 管道选择
 
-HWUI selects its rendering backend at boot time. The `RenderPipelineType` enum in
-`Properties.h` enumerates the possibilities:
+HWUI（硬件 UI 渲染器）在启动时选择其渲染后端。`Properties.h` 中的 `RenderPipelineType` 枚举列出了所有可能：
 
 ```cpp
 // frameworks/base/libs/hwui/Properties.h, line 267
 enum class RenderPipelineType { SkiaGL, SkiaVulkan, SkiaCpu, NotInitialized = 128 };
 ```
 
-`SkiaGL` and `SkiaVulkan` are the two GPU-backed pipelines, chosen via the
-`debug.hwui.renderer` property (`"skiagl"` or `"skiavk"`). `SkiaCpu` is a software
-pipeline used for headless and test contexts where no GPU surface is available; its
-`SkiaCpuPipeline` (`frameworks/base/libs/hwui/pipeline/skia/SkiaCpuPipeline.h`)
-disables image pinning and renders entirely on the CPU.
+`SkiaGL` 和 `SkiaVulkan` 是两种由 GPU 支持的管道，通过 `debug.hwui.renderer` 属性（`"skiagl"` 或 `"skiavk"`）进行选择。`SkiaCpu` 是软件管道，用于没有 GPU 表面的无头环境和测试上下文；其 `SkiaCpuPipeline`（`frameworks/base/libs/hwui/pipeline/skia/SkiaCpuPipeline.h`）会禁用图像锁定，完全在 CPU 上渲染。
 
-The `pipelineToString()` helper in `RenderThread.cpp` reports the active pipeline in
-`dumpsys gfxinfo`:
+`RenderThread.cpp` 中的 `pipelineToString()` 辅助函数会在 `dumpsys gfxinfo` 中报告当前的活动管道：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/RenderThread.cpp, line 303
@@ -126,8 +108,7 @@ static const char* pipelineToString() {
 }
 ```
 
-The `CanvasContext::create()` factory in `CanvasContext.cpp` (line 88) instantiates the
-correct pipeline:
+`CanvasContext.cpp`（第 88 行）中的 `CanvasContext::create()` 工厂方法会实例化正确的管道：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/CanvasContext.cpp, line 88
@@ -160,15 +141,11 @@ CanvasContext* CanvasContext::create(RenderThread& thread, bool translucent,
 ```
 
 ---
-
 ## 13.2 OpenGL ES
 
-### 13.2.1 Architecture of the EGL/GLES Loader
+### 13.2.1 EGL/GLES 加载器架构
 
-Android's OpenGL ES implementation is a loader-layer architecture. Applications never
-link directly against GPU vendor drivers. Instead, they link against `libEGL.so` and
-`libGLESv2.so`, which are thin dispatch libraries maintained in
-`frameworks/native/opengl/`.
+Android 的 OpenGL ES 实现采用加载器层架构（loader-layer architecture）。应用从不直接链接到 GPU 供应商驱动，而是链接到 `libEGL.so` 和 `libGLESv2.so`，这两个轻量级分发库（dispatch libraries）维护在 `frameworks/native/opengl/` 中。
 
 ```mermaid
 graph LR
@@ -187,10 +164,9 @@ graph LR
     style G fill:#FF9800,color:#fff
 ```
 
-### 13.2.2 The EGL Connection: `egl_connection_t`
+### 13.2.2 EGL 连接：`egl_connection_t`
 
-The central data structure is `egl_connection_t`, declared in `egldefs.h`. It holds
-function pointers for both EGL and GLES calls:
+核心数据结构是 `egl_connection_t`，声明于 `egldefs.h`。它持有 EGL 和 GLES 调用的函数指针：
 
 ```cpp
 // frameworks/native/opengl/libs/EGL/egldefs.h
@@ -204,7 +180,7 @@ struct egl_connection_t {
 };
 ```
 
-The global singleton `gEGLImpl` is declared in `egl.cpp` (line 33):
+全局单例 `gEGLImpl` 在 `egl.cpp`（第 33 行）中声明：
 
 ```cpp
 // frameworks/native/opengl/libs/EGL/egl.cpp, line 33
@@ -213,10 +189,9 @@ gl_hooks_t gHooks[2];
 gl_hooks_t gHooksNoContext;
 ```
 
-### 13.2.3 Driver Initialization
+### 13.2.3 驱动初始化
 
-Driver loading is triggered lazily on the first EGL call. The function
-`egl_init_drivers()` in `egl.cpp` (line 155) is the entry point:
+驱动加载在首次 EGL 调用时延迟触发。`egl.cpp` 中的 `egl_init_drivers()` 函数（第 155 行）是入口点：
 
 ```cpp
 // frameworks/native/opengl/libs/EGL/egl.cpp, line 125
@@ -239,18 +214,15 @@ static EGLBoolean egl_init_drivers_locked() {
 }
 ```
 
-The `Loader::open()` method (in `Loader.cpp`) performs the actual `dlopen()` of the
-vendor driver. It searches for drivers using these naming conventions:
+`Loader::open()` 方法（位于 `Loader.cpp`）执行对供应商驱动的实际 `dlopen()`。它使用以下命名约定搜索驱动：
 
-1. Updated driver from `GraphicsEnv` namespace (Game driver / updatable driver)
-2. Built-in vendor driver: `libEGL_<name>.so`, `libGLESv2_<name>.so`
-3. ANGLE (if selected by the system): `libEGL_angle.so`
+1. 来自 `GraphicsEnv` 命名空间的已更新驱动（游戏驱动 / 可更新驱动）
+2. 内置供应商驱动：`libEGL_<name>.so`、`libGLESv2_<name>.so`
+3. ANGLE（若被系统选中）：`libEGL_angle.so`
 
-### 13.2.4 EGL API Dispatch
+### 13.2.4 EGL API 分发
 
-Every public EGL function in `eglApi.cpp` follows an identical pattern: clear the
-thread-local error, obtain the global connection, and dispatch through the `platform`
-function table:
+`eglApi.cpp` 中的每个公开 EGL 函数都遵循相同模式：清除线程局部错误，获取全局连接，然后通过 `platform` 函数表进行分发：
 
 ```cpp
 // frameworks/native/opengl/libs/EGL/eglApi.cpp, line 40
@@ -265,15 +237,11 @@ EGLDisplay eglGetDisplay(EGLNativeDisplayType display) {
 }
 ```
 
-This pattern repeats for all 660 lines of `eglApi.cpp`. The `platform` table can point
-either directly to the vendor driver or through optional EGL layers (used for debugging,
-validation, or ANGLE interposition).
+该模式贯穿 `eglApi.cpp` 全部 660 行。`platform` 表可以直接指向供应商驱动，也可以经由可选的 EGL 层（用于调试、验证或 ANGLE 插层）。
 
-### 13.2.5 GLES Function Dispatch via TLS
+### 13.2.5 通过线程局部存储（TLS）分发 GLES 函数
 
-OpenGL ES functions use a different dispatch mechanism -- Thread-Local Storage (TLS).
-When `eglMakeCurrent()` binds a context, it sets the TLS hooks to point at the
-correct driver:
+OpenGL ES 函数使用不同的分发机制——线程局部存储（Thread-Local Storage）。当 `eglMakeCurrent()` 绑定一个上下文时，会设置 TLS 钩子指向正确的驱动：
 
 ```cpp
 // frameworks/native/opengl/libs/EGL/egl.cpp, line 186
@@ -283,12 +251,9 @@ void setGlThreadSpecific(gl_hooks_t const* value) {
 }
 ```
 
-Each GLES function (e.g., `glDrawArrays`) is a tiny trampoline that reads the current
-hooks from TLS and jumps to the driver implementation. This is generated at build time
-from `entries.in` and `entries_gles1.in` files.
+每个 GLES 函数（例如 `glDrawArrays`）都是一个微小的跳板函数（trampoline），从 TLS 中读取当前钩子，然后跳转到驱动实现。这些函数在构建时由 `entries.in` 和 `entries_gles1.in` 文件生成。
 
-When no context is current, the hooks point at `gl_no_context()` (line 42), which
-logs an error:
+当没有当前上下文时，钩子指向 `gl_no_context()`（第 42 行），该函数会记录一条错误：
 
 ```cpp
 // frameworks/native/opengl/libs/EGL/egl.cpp, line 42
@@ -302,23 +267,19 @@ static int gl_no_context() {
 }
 ```
 
-### 13.2.6 EGL Layers
+### 13.2.6 EGL 层
 
-AOSP supports intercepting EGL/GLES calls through a layer mechanism, similar to Vulkan
-layers. The `LayerLoader` class scans for layers based on:
+AOSP 支持通过一种层机制（layer mechanism）拦截 EGL/GLES 调用，类似于 Vulkan 层。`LayerLoader` 类基于以下信息扫描层：
 
-- `debug.gles.layers` system property
-- Application metadata in `GraphicsEnv`
-- Settings from the GPU debug app
+- `debug.gles.layers` 系统属性
+- `GraphicsEnv` 中的应用元数据
+- 来自 GPU 调试应用的设置
 
-Layers are loaded as shared libraries that implement the `eglGetProcAddress`-based
-interception pattern.
+层以共享库的形式加载，这些库实现基于 `eglGetProcAddress` 的拦截模式。
 
-### 13.2.7 Built-in Extensions
+### 13.2.7 内置扩展
 
-The EGL wrapper exposes a set of built-in extensions that are implemented in the
-wrapper itself, independent of the vendor driver. From `egl_platform_entries.cpp`
-(line 86):
+EGL 包装层（wrapper）公开一组内置扩展，这些扩展在包装层自身中实现，独立于供应商驱动。来自 `egl_platform_entries.cpp`（第 86 行）：
 
 ```cpp
 // frameworks/native/opengl/libs/EGL/egl_platform_entries.cpp, line 86
@@ -333,23 +294,19 @@ const char* const gBuiltinExtensionString =
     ;
 ```
 
-Android-specific extensions like `EGL_ANDROID_native_fence_sync` and
-`EGL_ANDROID_presentation_time` are critical for frame timing and synchronization
-with SurfaceFlinger.
+Android 特有的扩展，如 `EGL_ANDROID_native_fence_sync` 和 `EGL_ANDROID_presentation_time`，对于帧时序和与 SurfaceFlinger 同步至关重要。
 
-### 13.2.8 The MultifileBlobCache
+### 13.2.8 MultifileBlobCache
 
-Shader compilation is expensive. AOSP implements a persistent shader cache via
-`MultifileBlobCache` (in `frameworks/native/opengl/libs/EGL/MultifileBlobCache.cpp`,
-1,097 lines). This cache:
+着色器编译开销很大。AOSP 通过 `MultifileBlobCache`（位于 `frameworks/native/opengl/libs/EGL/MultifileBlobCache.cpp`，共 1097 行）实现了持久化着色器缓存。该缓存：
 
-- Stores compiled shader binaries on disk across app launches
-- Uses a multi-file layout (one file per cache entry) for robustness
-- Implements LRU eviction when the cache exceeds size limits
-- Employs a background worker thread for deferred disk writes
-- Validates entries using CRC checksums
+- 在应用多次启动间将编译后的着色器二进制文件存储在磁盘上
+- 为增强鲁棒性采用多文件布局（每个缓存项一个文件）
+- 在缓存超出大小限制时实现 LRU（最近最少使用）淘汰
+- 使用后台工作线程执行延迟磁盘写入
+- 使用 CRC 校验和验证缓存项
 
-The key data structures from `MultifileBlobCache.h`:
+来自 `MultifileBlobCache.h` 的关键数据结构：
 
 ```cpp
 // frameworks/native/opengl/libs/EGL/MultifileBlobCache.h, line 44
@@ -361,8 +318,7 @@ struct MultifileHeader {
 };
 ```
 
-The cache also maintains a "hot cache" -- a memory-mapped subset of recently-used
-entries for fast access without disk I/O:
+该缓存还维护一个「热缓存」——最近使用条目的内存映射子集，无需磁盘 I/O 即可快速访问：
 
 ```cpp
 // frameworks/native/opengl/libs/EGL/MultifileBlobCache.h, line 64
@@ -373,13 +329,9 @@ struct MultifileHotCache {
 };
 ```
 
-### 13.2.9 Java Bindings
+### 13.2.9 Java 绑定
 
-The Java-side OpenGL ES APIs (`android.opengl.GLES20`, `GLES30`, etc.) are generated
-by `frameworks/native/opengl/tools/glgen/`. This code generator reads the OpenGL ES
-specification XML and produces both the Java classes and JNI stub C++ files. The
-generated stubs call through to the native GLES functions, which in turn dispatch
-via the TLS hooks.
+Java 侧 OpenGL ES API（`android.opengl.GLES20`、`GLES30` 等）由 `frameworks/native/opengl/tools/glgen/` 生成。该代码生成器读取 OpenGL ES 规范 XML，并生成 Java 类和 JNI 桩（stub）C++ 文件。生成的桩调用原生 GLES 函数，而这些函数又通过 TLS 钩子进行分发。
 
 ```mermaid
 graph TD
@@ -392,10 +344,9 @@ graph TD
     style E fill:#FF9800,color:#fff
 ```
 
-### 13.2.10 EGL Object Lifecycle
+### 13.2.10 EGL 对象生命周期
 
-The EGL wrapper maintains reference-counted wrappers around driver EGL objects.
-This prevents use-after-free bugs when applications misbehave:
+EGL 包装层为驱动 EGL 对象维护引用计数包装，以防止应用行为不当导致的释放后使用错误：
 
 ```mermaid
 graph TD
@@ -410,15 +361,15 @@ graph TD
     style G fill:#F44336,color:#fff
 ```
 
-The `egl_object_t` base class in `egl_object.h` provides this reference counting:
+`egl_object.h` 中的基类 `egl_object_t` 提供这一引用计数机制：
 
-- `egl_display_t` -- wraps `EGLDisplay`
-- `egl_context_t` -- wraps `EGLContext`, tracks GL extensions
-- `egl_surface_t` -- wraps `EGLSurface`
+- `egl_display_t` —— 包装 `EGLDisplay`
+- `egl_context_t` —— 包装 `EGLContext`，跟踪 GL 扩展
+- `egl_surface_t` —— 包装 `EGLSurface`
 
-### 13.2.11 Thread-Local Error Handling
+### 13.2.11 线程局部错误处理
 
-Each thread maintains its own EGL error state via `egl_tls_t`:
+每个线程通过 `egl_tls_t` 维护自己的 EGL 错误状态：
 
 ```cpp
 // frameworks/native/opengl/libs/EGL/egl_tls.cpp
@@ -428,13 +379,11 @@ Each thread maintains its own EGL error state via `egl_tls_t`:
 // - "no context call" logging flag
 ```
 
-The `clearError()` call at the start of each EGL function resets the per-thread
-error to `EGL_SUCCESS`, and any subsequent error overwrites it. This follows the
-EGL specification requirement that `eglGetError()` returns the most recent error.
+每个 EGL 函数开头的 `clearError()` 调用将本线程错误重置为 `EGL_SUCCESS`，随后出现的任何错误会覆盖该值。这符合 EGL 规范要求 `eglGetError()` 返回最近一次错误的规定。
 
-### 13.2.12 EGL Initialization Sequence
+### 13.2.12 EGL 初始化序列
 
-The complete EGL initialization flow on Android:
+Android 上完整的 EGL 初始化流程：
 
 ```mermaid
 sequenceDiagram
@@ -479,37 +428,33 @@ sequenceDiagram
     Note over EGL: GL calls now dispatch<br/>to vendor driver
 ```
 
-### 13.2.13 Extension String Management
+### 13.2.13 扩展字符串管理
 
-The EGL wrapper manages two sets of extensions:
+EGL 包装层管理两组扩展：
 
-- **Built-in extensions**: Implemented in the wrapper itself (always available)
-- **Driver extensions**: Passed through from the vendor driver (availability varies)
+- **内置扩展**：在包装层本身中实现（始终可用）
+- **驱动扩展**：从供应商驱动透传（可用性因驱动而异）
 
-The combined extension string is returned to applications via `eglQueryString()`.
-Android adds several proprietary extensions:
+组合后的扩展字符串通过 `eglQueryString()` 返回给应用。Android 添加了若干私有扩展：
 
-| Extension | Purpose |
-|-----------|---------|
-| `EGL_ANDROID_native_fence_sync` | GPU↔CPU fence synchronization |
-| `EGL_ANDROID_presentation_time` | Frame presentation timestamps |
-| `EGL_ANDROID_front_buffer_auto_refresh` | Direct front-buffer rendering |
-| `EGL_ANDROID_get_frame_timestamps` | Per-frame timing data |
+| 扩展 | 用途 |
+|------|------|
+| `EGL_ANDROID_native_fence_sync` | GPU↔CPU 栅栏同步 |
+| `EGL_ANDROID_presentation_time` | 帧呈现时间戳 |
+| `EGL_ANDROID_front_buffer_auto_refresh` | 直接前缓冲渲染 |
+| `EGL_ANDROID_get_frame_timestamps` | 每帧时序数据 |
 | `EGL_ANDROID_get_native_client_buffer` | AHardwareBuffer↔EGLClientBuffer |
-| `EGL_KHR_swap_buffers_with_damage` | Partial screen update |
+| `EGL_KHR_swap_buffers_with_damage` | 部分屏幕更新 |
 
-### 13.2.14 BlobCache: The Single-File Cache
+### 13.2.14 BlobCache：单文件缓存
 
-Before the `MultifileBlobCache`, Android used a simpler `BlobCache` (and `FileBlobCache`)
-implementation. These are still present in the codebase:
+在 `MultifileBlobCache` 之前，Android 使用了更简单的 `BlobCache`（及 `FileBlobCache`）实现。这些实现仍保留在代码库中：
 
-- `BlobCache.cpp` -- In-memory key-value cache with LRU eviction
-- `FileBlobCache.cpp` -- Extends BlobCache with file-backed persistence
-- `egl_cache.cpp` -- Integrates the blob cache with the EGL driver's cache callbacks
+- `BlobCache.cpp` —— 带 LRU 淘汰的内存键值缓存
+- `FileBlobCache.cpp` —— 扩展 BlobCache，提供文件支持的持久化
+- `egl_cache.cpp` —— 将 Blob 缓存与 EGL 驱动的缓存回调集成
 
-The `egl_cache` registers callbacks with the driver via
-`EGL_ANDROID_blob_cache` extension, allowing the driver to store and retrieve
-compiled shaders through the AOSP cache infrastructure.
+`egl_cache` 通过 `EGL_ANDROID_blob_cache` 扩展向驱动注册回调，允许驱动通过 AOSP 缓存基础设施存储和获取编译后的着色器。
 
 ```mermaid
 graph TD
@@ -526,15 +471,11 @@ graph TD
 ```
 
 ---
-
 ## 13.3 Vulkan
 
-### 13.3.1 The Vulkan Loader Architecture
+### 13.3.1 Vulkan 加载器架构（Vulkan Loader Architecture）
 
-Android's Vulkan loader lives in `frameworks/native/vulkan/libvulkan/`. Unlike EGL,
-Vulkan was designed from the ground up with a loader-layer-ICD architecture. The
-Android loader is relatively thin because Vulkan's explicit API design reduces the
-loader's responsibilities.
+Android 的 Vulkan 加载器（Vulkan loader）位于 `frameworks/native/vulkan/libvulkan/`。与 EGL 不同，Vulkan 从一开始就设计为“加载器 - 层 - ICD（Installable Client Driver）”架构。Android 加载器相对轻量，因为 Vulkan 的显式 API 设计减轻了加载器的职责。
 
 ```mermaid
 graph TD
@@ -558,10 +499,9 @@ graph TD
     style F fill:#FF9800,color:#fff
 ```
 
-### 13.3.2 Driver Loading (`driver.cpp`)
+### 13.3.2 驱动加载 (`driver.cpp`)
 
-The Vulkan HAL is loaded by the `Hal` class in `driver.cpp`. The loading sequence
-tries multiple sources in priority order:
+Vulkan HAL 由 `driver.cpp` 中的 `Hal` 类加载。加载过程按优先级依次尝试多个来源：
 
 ```cpp
 // frameworks/native/vulkan/libvulkan/driver.cpp, line 241
@@ -588,15 +528,9 @@ bool Hal::Open() {
 }
 ```
 
-Android 17 collapses the loader to two sources. `LoadUpdatedDriver()` (line 224) tries
-the Game/updatable driver namespace from `GraphicsEnv`. If that is absent
-(`-ENOENT`), `LoadBuiltinDriver()` (line 202) loads the vendor driver -- and that
-function now also handles the APEX case directly: when the `ro.vulkan.apex` property is
-set, it resolves the named APEX namespace and loads `vulkan.<name>.so` from there.
-Earlier releases routed APEX loading through a separate `LoadDriverFromApex()` step in
-`Hal::Open`; that step has been folded into `LoadBuiltinDriver`.
+Android 17 将加载器缩减为两个来源。`LoadUpdatedDriver()`（第 224 行）尝试从 `GraphicsEnv` 加载 Game/可更新驱动命名空间中的驱动。如果该命名空间缺失（`-ENOENT`），则由 `LoadBuiltinDriver()`（第 202 行）加载厂商驱动——该函数现在也直接处理 APEX 场景：当 `ro.vulkan.apex` 属性被设置时，它会解析指定的 APEX 命名空间，并从那里加载 `vulkan.<name>.so`。更早的版本通过 `Hal::Open` 中单独的 `LoadDriverFromApex()` 步骤来路由 APEX 加载；该步骤已被合并到 `LoadBuiltinDriver` 中。
 
-The `LoadDriver()` function searches for the vendor HAL using system properties:
+`LoadDriver()` 函数使用系统属性搜索厂商 HAL：
 
 ```cpp
 // frameworks/native/vulkan/libvulkan/driver.cpp, line 141
@@ -606,16 +540,11 @@ const std::array<const char*, 2> HAL_SUBNAME_KEY_PROPERTIES = {{
 }};
 ```
 
-This resolves to loading a shared library named `vulkan.<property_value>.so` from
-the vendor partition.
+这最终会从 vendor 分区加载一个名为 `vulkan.<property_value>.so` 的共享库。
 
-### 13.3.3 Driver Loading from APEX
+### 13.3.3 从 APEX 加载驱动
 
-Android supports loading Vulkan drivers from APEX modules, enabling driver updates
-outside of full OTA updates. In Android 17 this is handled inside
-`LoadBuiltinDriver()` (line 202): when the `ro.vulkan.apex` property names an APEX, the
-builtin path resolves that APEX's linker namespace and loads `vulkan.<name>.so` from it
-instead of from the vendor partition:
+Android 支持从 APEX 模块加载 Vulkan 驱动，从而可以在不进行完整 OTA 更新的情况下更新驱动。在 Android 17 中，这一过程在 `LoadBuiltinDriver()`（第 202 行）内部处理：当 `ro.vulkan.apex` 属性指定了一个 APEX 时，内置路径会解析该 APEX 的链接器命名空间，并从那里加载 `vulkan.<name>.so`，而不是从 vendor 分区加载：
 
 ```cpp
 // frameworks/native/vulkan/libvulkan/driver.cpp, line 202
@@ -637,15 +566,11 @@ int LoadBuiltinDriver(const hwvulkan_module_t** module) {
 }
 ```
 
-Earlier releases used a separate `LoadDriverFromApex()` step in `Hal::Open`; that step
-has been folded into `LoadBuiltinDriver` so APEX and vendor-partition loading share one
-code path.
+更早的版本在 `Hal::Open` 中使用单独的 `LoadDriverFromApex()` 步骤；该步骤已被合并到 `LoadBuiltinDriver` 中，使得 APEX 和 vendor 分区的驱动加载共享同一代码路径。
 
-### 13.3.4 Instance and Device Creation (`api.cpp`)
+### 13.3.4 实例与设备创建 (`api.cpp`)
 
-The API layer in `api.cpp` handles instance/device creation, layer discovery, and
-function dispatch. The `OverrideLayerNames` class (line 59) manages implicit Vulkan
-layer injection:
+`api.cpp` 中的 API 层负责处理实例（Instance）/ 设备（Device）的创建、层发现和函数分发。`OverrideLayerNames` 类（第 59 行）管理隐式的 Vulkan 层注入：
 
 ```cpp
 // frameworks/native/vulkan/libvulkan/api.cpp, line 59
@@ -662,21 +587,20 @@ public:
 };
 ```
 
-Layers can be injected via:
+层可通过以下方式注入：
 
-1. `GraphicsEnv::getDebugLayers()` -- from Android Settings UI or developer options
-2. `debug.vulkan.layers` system property -- colon-separated layer list
-3. `debug.vulkan.layer.<N>` properties -- individual layer selection by priority
+1.  `GraphicsEnv::getDebugLayers()` —— 来自 Android 设置界面或开发者选项
+2.  `debug.vulkan.layers` 系统属性 —— 用冒号分隔的层列表
+3.  `debug.vulkan.layer.<N>` 属性 —— 按优先级逐个选择层
 
-### 13.3.5 The `CreateInfoWrapper` Class
+### 13.3.5 `CreateInfoWrapper` 类
 
-The `CreateInfoWrapper` in `driver.cpp` (line 78) is a critical piece of infrastructure
-that sanitizes `VkInstanceCreateInfo` and `VkDeviceCreateInfo` structures. It performs:
+`driver.cpp` 中的 `CreateInfoWrapper`（第 78 行）是一个关键的基础设施，用于清洗 `VkInstanceCreateInfo` 和 `VkDeviceCreateInfo` 结构体。它执行以下操作：
 
-- API version validation between the app request and the ICD capability
-- Extension filtering (removing extensions the ICD doesn't support)
-- pNext chain sanitization (removing unrecognized structures)
-- Layer name resolution
+-   应用请求与 ICD 能力之间的 API 版本校验
+-   扩展过滤（移除 ICD 不支持的扩展）
+-   pNext 链清洗（移除无法识别的结构体）
+-   层名称解析
 
 ```cpp
 // frameworks/native/vulkan/libvulkan/driver.cpp, line 78
@@ -699,16 +623,13 @@ public:
 };
 ```
 
-### 13.3.6 The Swapchain: Vulkan Meets Android Surfaces
+### 13.3.6 交换链：Vulkan 对接 Android Surface
 
-`swapchain.cpp` is one of the most important files in the Vulkan loader. It implements
-`VK_KHR_swapchain` by bridging Vulkan's presentation model with Android's
-`ANativeWindow` / `BufferQueue` system.
+`swapchain.cpp` 是 Vulkan 加载器中最重要的文件之一。它通过桥接 Vulkan 的呈现模型与 Android 的 `ANativeWindow` / `BufferQueue` 系统，实现了 `VK_KHR_swapchain`。
 
-Key operations:
+关键操作：
 
-**Surface transform translation** -- Android's native window transforms and Vulkan's
-surface transforms are isomorphic but encoded differently:
+**Surface 变换转换** —— Android 原生窗口变换与 Vulkan 的 surface 变换是同构的，但编码方式不同：
 
 ```cpp
 // frameworks/native/vulkan/libvulkan/swapchain.cpp, line 141
@@ -726,8 +647,7 @@ VkSurfaceTransformFlagBitsKHR TranslateNativeToVulkanTransform(
 }
 ```
 
-**Color space support** -- The swapchain maps Vulkan color spaces to Android data
-spaces:
+**色彩空间支持** —— 交换链将 Vulkan 色彩空间映射到 Android 数据空间（Data Space）：
 
 ```cpp
 // frameworks/native/vulkan/libvulkan/swapchain.cpp, line 221
@@ -744,8 +664,7 @@ const static VkColorSpaceKHR
 };
 ```
 
-**Presentation timing** -- The `TimingInfo` class (line 240) tracks per-frame timing
-data for `VK_GOOGLE_display_timing`:
+**呈现时序** —— `TimingInfo` 类（第 240 行）为 `VK_GOOGLE_display_timing` 跟踪每帧的时序数据：
 
 ```cpp
 // frameworks/native/vulkan/libvulkan/swapchain.cpp, line 240
@@ -774,35 +693,29 @@ graph LR
     style H fill:#9C27B0,color:#fff
 ```
 
-### 13.3.7 Vulkan Profiles
+### 13.3.7 Vulkan 配置文件（Vulkan Profiles）
 
-`frameworks/native/vulkan/vkprofiles/` defines Android Baseline Profiles (ABP) that
-specify minimum Vulkan feature sets for Android API levels. These profiles are used by
-CTS and by applications to query guaranteed capabilities.
+`frameworks/native/vulkan/vkprofiles/` 定义了 Android 基线配置文件（Android Baseline Profiles, ABP），这些文件为 Android API 级别指定了最低的 Vulkan 功能集。CTS 和应用程序可以使用这些配置文件来查询保证的能力。
 
-### 13.3.8 The Null Driver
+### 13.3.8 Null 驱动（Null Driver）
 
-For testing and development, `frameworks/native/vulkan/nulldrv/` provides a null
-Vulkan driver implementation. `null_driver.cpp` and `null_driver_gen.cpp` implement
-the full Vulkan API surface but perform no actual GPU operations. This is invaluable
-for:
+为了方便测试与开发，`frameworks/native/vulkan/nulldrv/` 提供了一个空的 Vulkan 驱动实现。`null_driver.cpp` 和 `null_driver_gen.cpp` 实现了完整的 Vulkan API 表面，但不执行实际的 GPU 操作。这对于以下场景非常有用：
 
-- Running CTS tests on emulators without GPU support
-- Testing the loader/layer infrastructure in isolation
-- Verifying application Vulkan usage patterns
+-   在没有 GPU 支持的模拟器上运行 CTS 测试
+-   隔离测试加载器/层基础设施
+-   验证应用程序的 Vulkan 使用模式
 
-### 13.3.9 Code Generation
+### 13.3.9 代码生成
 
-Much of the Vulkan loader is generated from the Vulkan specification XML. The files
-`api_gen.cpp`, `driver_gen.cpp`, and `null_driver_gen.cpp` are auto-generated, providing:
+Vulkan 加载器的大部分内容是根据 Vulkan 规范 XML 生成的。文件 `api_gen.cpp`、`driver_gen.cpp` 和 `null_driver_gen.cpp` 是自动生成的，提供：
 
-- Dispatch tables for all Vulkan entry points
-- ProcHook tables for extension-dependent functions
-- Stub implementations for the null driver
+-   所有 Vulkan 入口点的分发表（Dispatch Table）
+-   针对扩展相关函数的 ProcHook 表
+-   用于 null 驱动的桩实现
 
-### 13.3.10 The Dispatch Table Architecture
+### 13.3.10 分发表架构（Dispatch Table Architecture）
 
-Vulkan uses a two-level dispatch table system:
+Vulkan 使用两级分发表系统：
 
 ```mermaid
 graph TD
@@ -818,23 +731,20 @@ graph TD
     style F fill:#4CAF50,color:#fff
 ```
 
-The instance dispatch table is indexed by `VkInstance` and contains function pointers
-for instance-level commands. The device dispatch table is indexed by `VkDevice` and
-contains device-level function pointers.
+实例分发表以 `VkInstance` 为索引，包含实例级命令的函数指针。设备分发表以 `VkDevice` 为索引，包含设备级函数指针。
 
-### 13.3.11 Extension Hook Points
+### 13.3.11 扩展钩子点（Extension Hook Points）
 
-The loader intercepts certain Vulkan functions that require Android-specific behavior.
-These "proc hooks" are defined for extensions like:
+加载器会拦截某些需要 Android 特定行为的 Vulkan 函数。这些“proc hooks”为例如以下扩展而定义：
 
-| Extension | Hooked Functions | Android Behavior |
+| 扩展 | 被钩入的函数 | Android 行为 |
 |-----------|-----------------|------------------|
-| `VK_KHR_surface` | `vkCreateAndroidSurfaceKHR` | Wraps ANativeWindow |
-| `VK_KHR_swapchain` | `vkCreateSwapchainKHR` | Maps to BufferQueue |
-| `VK_GOOGLE_display_timing` | `vkGetPastPresentationTimingGOOGLE` | Queries frame stats |
-| `VK_EXT_debug_report` | All debug callbacks | Routes to logcat |
+| `VK_KHR_surface` | `vkCreateAndroidSurfaceKHR` | 包装 ANativeWindow |
+| `VK_KHR_swapchain` | `vkCreateSwapchainKHR` | 映射到 BufferQueue |
+| `VK_GOOGLE_display_timing` | `vkGetPastPresentationTimingGOOGLE` | 查询帧统计信息 |
+| `VK_EXT_debug_report` | 所有调试回调 | 路由到 logcat |
 
-### 13.3.12 Vulkan Instance Creation Flow
+### 13.3.12 Vulkan 实例创建流程
 
 ```mermaid
 sequenceDiagram
@@ -864,9 +774,9 @@ sequenceDiagram
     API-->>App: VkInstance
 ```
 
-### 13.3.13 Physical Device Enumeration
+### 13.3.13 物理设备枚举
 
-The Vulkan loader enumerates physical devices from the HAL:
+Vulkan 加载器从 HAL 枚举物理设备：
 
 ```cpp
 // driver.cpp (in setupDevice, continued from line 197)
@@ -875,15 +785,11 @@ mEnumeratePhysicalDevices(mInstance, &gpuCount, nullptr);
 // Just returning the first physical device
 ```
 
-Android typically has a single physical device (the mobile GPU). Multi-GPU
-configurations are not common on mobile devices, so the loader simply selects
-the first available device.
+Android 通常只有一个物理设备（移动 GPU）。多 GPU 配置在移动设备上并不常见，因此加载器仅选择第一个可用的设备。
 
-### 13.3.14 Queue Family Selection
+### 13.3.14 队列族选择
 
-VulkanManager selects queue families that support graphics operations. The queue
-selection also considers the `VK_EXT_global_priority` extension for requesting
-elevated GPU scheduling priority:
+VulkanManager 会选择支持图形操作的队列族。队列选择还会考虑 `VK_EXT_global_priority` 扩展，用于请求提升 GPU 调度优先级：
 
 ```cpp
 // VulkanManager.cpp (sEnableExtensions)
@@ -892,18 +798,12 @@ VK_EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME,
 VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME,
 ```
 
-This allows HWUI's rendering queue to have higher priority than background
-compute workloads.
-
----
-
+这使得 HWUI 的渲染队列能够比后台计算工作负载拥有更高的优先级。
 ## 13.4 ANGLE
 
-### 13.4.1 GL-on-Vulkan Translation
+### 13.4.1 GL-on-Vulkan 翻译
 
-ANGLE (Almost Native Graphics Layer Engine) is Google's implementation of OpenGL ES
-on top of Vulkan. In AOSP, it lives at `external/angle/` and serves as an alternative
-GLES driver that translates OpenGL ES calls into Vulkan commands.
+ANGLE（Almost Native Graphics Layer Engine）是 Google 在 Vulkan 之上实现的 OpenGL ES。在 AOSP 中，它位于 `external/angle/`，充当替代 GLES 驱动程序，将 OpenGL ES 调用翻译为 Vulkan 命令。
 
 ```mermaid
 graph TD
@@ -919,46 +819,42 @@ graph TD
     style F fill:#2196F3,color:#fff
 ```
 
-### 13.4.2 When ANGLE Is Used
+### 13.4.2 ANGLE 的使用时机
 
-ANGLE is selected through the EGL loader integration. The `egl_platform_entries.cpp`
-file includes `EGL/eglext_angle.h` (line 44), indicating ANGLE-specific extension
-support. The selection happens based on:
+ANGLE 通过 EGL 加载器（EGL loader）集成来选择。`egl_platform_entries.cpp` 文件包含了 `EGL/eglext_angle.h`（第 44 行），表明支持 ANGLE 特定的扩展。选择基于以下条件：
 
-1. Per-app opt-in via the ANGLE preference UI in developer settings
-2. System-wide ANGLE enablement via `ro.hardware.egl` property
-3. Game driver selection through `GraphicsEnv`
+1. 通过开发者设置中的 ANGLE 偏好界面按应用选择加入
+2. 通过 `ro.hardware.egl` 系统属性全系统启用 ANGLE
+3. 通过 `GraphicsEnv`（图形环境）进行游戏驱动程序选择
 
-### 13.4.3 Benefits of ANGLE
+### 13.4.3 ANGLE 的优势
 
-- **Driver consistency**: Same GLES behavior across different GPU vendors
-- **Bug isolation**: GLES bugs can be fixed in ANGLE without vendor driver updates
-- **Feature emulation**: ANGLE can emulate GLES extensions using Vulkan features
-- **Updatability**: ANGLE can be updated via Google Play system updates
+- **驱动程序一致性**：在不同 GPU 供应商之间获得相同的 GLES 行为
+- **缺陷隔离**：GLES 的缺陷可在 ANGLE 中修复，无需供应商驱动程序更新
+- **特性模拟**：ANGLE 可以使用 Vulkan 特性模拟 GLES 扩展
+- **可更新性**：ANGLE 可通过 Google Play 系统更新进行更新
 
-### 13.4.4 ANGLE Architecture
+### 13.4.4 ANGLE 架构
 
-ANGLE translates at the command level, not the shader level:
+ANGLE 在命令级别进行翻译，而不是着色器级别：
 
-- GLES state tracking in the "front-end"
-- Vulkan command buffer recording in the "back-end"
-- SPIRV-Cross for GLSL-to-SPIR-V shader translation
-- Efficient resource management (texture, buffer, render pass)
+- GLES 状态跟踪位于“前端（front-end）”
+- Vulkan 命令缓冲区录制位于“后端（back-end）”
+- 使用 SPIRV-Cross 进行 GLSL 到 SPIR-V 的着色器翻译
+- 高效的资源管理（纹理、缓冲区、渲染通道）
 
 ---
+## 13.5「Skia」
 
-## 13.5 Skia
+### 13.5.1 Skia 在 Android 中的角色
 
-### 13.5.1 Skia's Role in Android
+Skia（`external/skia/`）是驱动 Android 中几乎所有渲染（rendering）的 2D 图形库。它提供：
 
-Skia (`external/skia/`) is the 2D graphics library that powers nearly all rendering
-in Android. It provides:
-
-- Path rendering (curves, fills, strokes)
-- Text layout and rasterization
-- Image decoding and sampling
-- GPU-accelerated rendering via its "Ganesh" backend
-- Color management (wide gamut, HDR)
+- 路径（path）绘制（曲线、填充、描边）
+- 文本布局与栅格化（rasterization）
+- 图像解码与采样
+- 通过其“Ganesh”后端进行的 GPU 加速渲染
+- 色彩管理（宽色域、HDR）
 
 ```mermaid
 graph TD
@@ -991,25 +887,24 @@ graph TD
     style E fill:#9C27B0,color:#fff
 ```
 
-### 13.5.2 Core API (`include/core/`)
+### 13.5.2 核心 API（`include/core/`）
 
-Skia's public API is defined in `external/skia/include/core/`. Key classes:
+Skia 的公共 API 定义在 `external/skia/include/core/`。关键类：
 
-- **`SkCanvas`**: The drawing surface. All draw commands go through this.
-- **`SkPaint`**: Describes how to draw (color, style, blend mode, shader, etc.)
-- **`SkPath`**: Geometric path data (moves, lines, curves, arcs)
-- **`SkImage`**: Immutable image data (can be GPU-backed)
-- **`SkSurface`**: A writable drawing target (wraps a canvas)
-- **`SkShader`**: Per-pixel color generation (gradients, images, custom)
-- **`SkColorSpace`**: ICC profile-based color management
-- **`SkMatrix` / `SkM44`**: 2D and 3D transformation matrices
+- **`SkCanvas`**：绘图表面，所有绘制命令都通过它发出。
+- **`SkPaint`**：描述如何绘制（颜色、样式、混合模式、着色器等）。
+- **`SkPath`**：几何路径数据（移动、直线、曲线、弧线）。
+- **`SkImage`**：不可变图像数据（可驻留在 GPU 中）。
+- **`SkSurface`**：可写入的绘制目标（封装一个画布）。
+- **`SkShader`**：逐像素颜色生成器（渐变、图像、自定义）。
+- **`SkColorSpace`**：基于 ICC 配置文件的色彩管理。
+- **`SkMatrix` / `SkM44`**：2D 和 3D 变换矩阵。
 
-### 13.5.3 Ganesh GPU Backend (`src/gpu/ganesh/`)
+### 13.5.3 Ganesh GPU 后端（`src/gpu/ganesh/`）
 
-Ganesh is Skia's current production GPU backend. It translates `SkCanvas` draw calls
-into GPU commands using either OpenGL or Vulkan. Key concepts:
+Ganesh 是 Skia 当前的生产级 GPU 后端。它将 `SkCanvas` 的绘制调用转换为 OpenGL 或 Vulkan 的 GPU 命令。关键概念：
 
-**GrDirectContext**: The GPU context that owns all GPU resources.
+**GrDirectContext**：拥有所有 GPU 资源的 GPU 上下文。
 
 ```cpp
 // Used by RenderThread to create the Skia GPU context
@@ -1018,8 +913,7 @@ sk_sp<GrDirectContext> grContext(
     GrDirectContexts::MakeGL(std::move(glInterface), options));
 ```
 
-**GrContextOptions**: Configuration for the GPU context, set by HWUI in
-`RenderThread.cpp` (line 272):
+**GrContextOptions**：GPU 上下文的配置，由 HWUI 在 `RenderThread.cpp`（第 272 行）中设置：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/RenderThread.cpp, line 272
@@ -1033,65 +927,55 @@ void RenderThread::initGrContextOptions(GrContextOptions& options) {
 }
 ```
 
-**Render passes (OpsTask)**: Ganesh batches draw calls into render passes and
-reorders them to minimize state changes and render target switches. The
-`fReduceOpsTaskSplitting` option controls how aggressively Ganesh merges render
-passes.
+**渲染通道（OpsTask）**：Ganesh 将绘制调用批量整合为渲染通道，并重新排序以最小化状态变更和渲染目标切换。`fReduceOpsTaskSplitting` 选项控制 Ganesh 合并渲染通道的激进程度。
 
-### 13.5.4 Graphite: The Next-Generation Backend
+### 13.5.4 Graphite：下一代后端
 
-Graphite (`src/gpu/graphite/`) is Skia's next-generation GPU backend, designed to
-take better advantage of modern explicit APIs (Vulkan, Metal, D3D12). Key differences
-from Ganesh:
+Graphite（`src/gpu/graphite/`）是 Skia 的下一代 GPU 后端，旨在更好地利用现代的显式 API（Vulkan、Metal、D3D12）。与 Ganesh 的主要区别：
 
-| Aspect | Ganesh | Graphite |
-|--------|--------|----------|
-| Recording | Immediate | Deferred |
-| Thread model | Single-threaded GPU work | Multi-threaded recording |
-| Command buffers | Implicit | Explicit |
-| Pipeline state | Lazy | Pre-compiled |
-| Resource management | GC-based | Explicit ownership |
+| 方面 | Ganesh | Graphite |
+|------|--------|----------|
+| 录制模式 | 立即式 | 延迟式 |
+| 线程模型 | 单线程执行 GPU 工作 | 多线程录制 |
+| 命令缓冲区 | 隐式 | 显式 |
+| 管线状态 | 惰性编译 | 预编译 |
+| 资源管理 | 基于垃圾回收 | 显式所有权 |
 
-Graphite is not yet the default for Android HWUI but is under active development.
+Graphite 目前尚未成为 Android HWUI 的默认后端，但正在积极开发中。
 
-### 13.5.5 SkSL: Skia's Shading Language
+### 13.5.5 SkSL：Skia 的着色语言
 
-SkSL is Skia's custom shading language that compiles to GLSL, SPIR-V, or MSL
-depending on the backend. It powers:
+SkSL 是 Skia 自行设计的着色语言，可根据后端编译为 GLSL、SPIR-V 或 MSL。它驱动以下功能：
 
-- Runtime shader effects (`SkRuntimeEffect`)
-- Custom blend modes
-- Color filters and image filters
-- The `SkSL::Compiler` translates SkSL into the target GPU shading language
+- 运行时着色效果（`SkRuntimeEffect`）
+- 自定义混合模式
+- 颜色滤镜与图像滤镜
+- `SkSL::Compiler` 将 SkSL 转换为目标 GPU 着色语言
 
-### 13.5.6 Codecs and Image Decoding
+### 13.5.6 编解码器与图像解码
 
-Skia includes codecs for PNG, JPEG, WebP, GIF, BMP, ICO, and WBMP. These are used
-by `BitmapFactory` (via HWUI's JNI layer) to decode images. The codec system is
-in `src/codec/` and integrates with Android's `ImageDecoder` API.
+Skia 内置了 PNG、JPEG、WebP、GIF、BMP、ICO 和 WBMP 的编解码器。这些编解码器被 `BitmapFactory`（通过 HWUI 的 JNI 层）用于解码图像。编解码系统位于 `src/codec/`，并与 Android 的 `ImageDecoder` API 集成。
 
-### 13.5.7 Text Rendering
+### 13.5.7 文本渲染
 
-Skia handles glyph rasterization using:
+Skia 使用以下方案进行字形栅格化：
 
-- **FreeType**: Outline and bitmap glyph rendering
-- **HarfBuzz**: Complex text shaping (handled by minikin on Android)
-- **GPU glyph atlas**: Ganesh maintains a texture atlas for cached glyphs, with
-  the atlas size configured by HWUI's `CacheManager` (see Section 13.7.7)
+- **FreeType**：轮廓与位图字形渲染
+- **HarfBuzz**：复杂文本整形（在 Android 上由 minikin 处理）
+- **GPU 字形图集**：Ganesh 维护一个用于缓存字形的纹理图集，图集大小由 HWUI 的 `CacheManager` 配置（参见第 13.7.7 节）。
 
-### 13.5.8 SIMD Optimizations
+### 13.5.8 SIMD 优化
 
-Skia uses SIMD instructions extensively for CPU-side operations:
+Skia 在 CPU 端操作中广泛使用 SIMD 指令：
 
-- **NEON** (ARM): Used for blending, color conversion, image sampling
-- **SSE/AVX** (x86): Used for the same operations on x86 devices
-- Code paths are selected at compile time based on target architecture
-- Located primarily in `src/opts/`
+- **NEON** (ARM)：用于混合、颜色转换、图像采样
+- **SSE/AVX** (x86)：在 x86 设备上用于相同操作
+- 代码路径基于目标架构在编译时选择
+- 主要位于 `src/opts/`
 
-### 13.5.9 Skia's Recording and Playback Model
+### 13.5.9 Skia 的录制与回放模型
 
-Skia supports both immediate-mode rendering (draw directly to GPU) and recording
-mode (record to `SkPicture` for later playback). HWUI uses the recording model:
+Skia 支持立即模式渲染（直接绘制到 GPU）和录制模式（记录为 `SkPicture` 供后续回放）。HWUI 使用录制模型：
 
 ```mermaid
 graph TD
@@ -1108,15 +992,15 @@ graph TD
     style F fill:#2196F3,color:#fff
 ```
 
-The recording approach enables:
+录制方案可实现：
 
-- Deferred rendering (record on UI thread, render on RenderThread)
-- Display list caching (re-render without re-recording)
-- Serialization (save/load for debugging with SKP files)
+- 延迟渲染（在 UI 线程上录制，在 RenderThread 上渲染）
+- 显示列表缓存（无需重新录制即可重新渲染）
+- 序列化（通过 SKP 文件保存/加载以用于调试）
 
-### 13.5.10 GPU Resource Management in Ganesh
+### 13.5.10 Ganesh 中的 GPU 资源管理
 
-Ganesh manages GPU resources through a resource cache:
+Ganesh 通过资源缓存管理 GPU 资源：
 
 ```mermaid
 graph TD
@@ -1131,22 +1015,21 @@ graph TD
     style C fill:#FF9800,color:#fff
 ```
 
-The resource cache budget is set by HWUI's CacheManager:
+资源缓存预算由 HWUI 的 CacheManager 设置：
 
 ```cpp
 // CacheManager.cpp, line 87
 mGrContext->setResourceCacheLimit(mMaxResourceBytes);
 ```
 
-Resources are classified as:
+资源分类为：
 
-- **Scratch resources**: Can be reused for any purpose (render targets, vertex buffers)
-- **Unique resources**: Tied to specific content (textures, shader programs)
+- **临时资源 (Scratch resources)**：可被重复用于任何目的（渲染目标、顶点缓冲区）
+- **特有资源 (Unique resources)**：与特定内容绑定（纹理、着色器程序）
 
-### 13.5.11 Skia's Path Rendering
+### 13.5.11 Skia 的路径渲染
 
-Path rendering is one of Skia's most complex subsystems. For GPU rendering, paths
-are tessellated into triangles:
+路径渲染是 Skia 最复杂的子系统之一。对于 GPU 渲染，路径被细分（tessellation）为三角形：
 
 ```mermaid
 graph LR
@@ -1159,25 +1042,24 @@ graph LR
     style E fill:#2196F3,color:#fff
 ```
 
-Ganesh uses several strategies depending on path complexity:
+Ganesh 根据路径复杂度使用多种策略：
 
-- **Simple convex paths**: Direct tessellation
-- **Complex paths**: Stencil-then-cover algorithm
-- **Small paths**: Rasterized to a mask texture
-- **Distance field paths**: SDF-based rendering for resolution-independent paths
+- **简单凸路径**：直接细分
+- **复杂路径**：先模板测试再覆盖的算法
+- **小路径**：栅格化为掩码纹理
+- **距离场路径**：基于 SDF 的渲染，实现分辨率无关的路径
 
-HWUI disables distance field paths:
+HWUI 禁用了距离场路径：
 ```cpp
 // RenderThread.cpp, line 274 (inside initGrContextOptions)
 options.fDisableDistanceFieldPaths = true;
 ```
 
-### 13.5.12 SkSurface and Rendering Targets
+### 13.5.12 SkSurface 与渲染目标
 
-`SkSurface` represents a drawing destination. In HWUI, surfaces wrap GPU rendering
-targets:
+`SkSurface` 表示绘制目的地。在 HWUI 中，surface 封装了 GPU 渲染目标：
 
-**For SkiaGL**: The surface wraps the EGL default framebuffer (FBO 0):
+**对于 SkiaGL**：surface 封装 EGL 默认帧缓冲（FBO 0）：
 ```cpp
 // SkiaOpenGLPipeline.cpp
 surface = SkSurfaces::WrapBackendRenderTarget(
@@ -1186,13 +1068,13 @@ surface = SkSurfaces::WrapBackendRenderTarget(
     mSurfaceColorSpace, &props);
 ```
 
-**For SkiaVulkan**: The surface wraps a Vulkan swapchain image:
+**对于 SkiaVulkan**：surface 封装 Vulkan 交换链图像：
 ```cpp
 // SkiaVulkanPipeline.cpp
 backBuffer = mVkSurface->getCurrentSkSurface();
 ```
 
-**For offscreen layers**: Surfaces are created as GPU render targets:
+**对于离屏图层**：surface 作为 GPU 渲染目标创建：
 ```cpp
 // SkiaGpuPipeline.cpp
 node->setLayerSurface(SkSurfaces::RenderTarget(
@@ -1201,10 +1083,9 @@ node->setLayerSurface(SkSurfaces::RenderTarget(
     this->getSurfaceOrigin(), &props));
 ```
 
-### 13.5.13 Text Atlas Management
+### 13.5.13 文本图集管理
 
-Skia maintains GPU texture atlases for cached glyph images. The atlas configuration
-in HWUI:
+Skia 为缓存字形图像维护 GPU 纹理图集。HWUI 中的图集配置：
 
 ```cpp
 // CacheManager.cpp
@@ -1212,29 +1093,23 @@ contextOptions->fGlyphCacheTextureMaximumBytes =
     mMaxGpuFontAtlasBytes;
 ```
 
-The atlas size is derived from the screen area:
+图集大小根据屏幕面积计算：
 ```
 mMaxGpuFontAtlasBytes = nextPowerOfTwo(screenWidth * screenHeight)
 ```
 
-For a 1080x2400 display: `nextPowerOfTwo(2592000) = 4194304` (4 MB per atlas)
+对于 1080×2400 的显示屏：`nextPowerOfTwo(2592000) = 4194304`（每个图集 4 MB）
 
-Multiple atlases may be allocated:
+可能分配多个图集：
 
-- A8 atlas for grayscale glyphs
-- ARGB atlas for color emoji
-- Distance field atlas for small text (if enabled)
-
----
-
+- A8 图集：用于灰度字形
+- ARGB 图集：用于彩色表情符号
+- 距离场图集：用于小号文本（如果启用）
 ## 13.6 HWUI
 
-### 13.6.1 HWUI's Purpose
+### 13.6.1 硬件UI（HWUI）的目的
 
-HWUI (Hardware UI) is the native rendering library that bridges Android's Java View
-system with the GPU. It lives in `frameworks/base/libs/hwui/` and contains 488 files
-spanning canvas recording, display list management, render node properties, animation,
-and GPU pipeline integration.
+HWUI（Hardware UI）是原生渲染库，架起了 Android Java View 系统与 GPU 之间的桥梁。它位于 `frameworks/base/libs/hwui/` 中，包含 488 个文件，涵盖画布录制、显示列表管理、渲染节点属性、动画以及 GPU 管线集成。
 
 ```mermaid
 graph TD
@@ -1264,12 +1139,11 @@ graph TD
     style I fill:#FF9800,color:#fff
 ```
 
-### 13.6.2 The `Canvas` Interface
+### 13.6.2 `Canvas` 接口
 
-The abstract `Canvas` class in `hwui/Canvas.h` defines the full drawing API that
-Java `android.graphics.Canvas` maps to. It includes:
+`hwui/Canvas.h` 中的抽象 `Canvas` 类定义了完整的绘制 API，Java 的 `android.graphics.Canvas` 会映射到这些 API。它包括：
 
-**Recording API** (used by the View system):
+**录制 API**（由 View 系统使用）：
 
 ```cpp
 // frameworks/base/libs/hwui/hwui/Canvas.h, line 94
@@ -1286,7 +1160,7 @@ virtual void finishRecording(
     uirenderer::RenderNode* destination) = 0;
 ```
 
-**Drawing primitives** -- over 40 virtual methods covering:
+**绘制基本元素**——涵盖 40 多个虚拟方法：
 
 ```cpp
 // frameworks/base/libs/hwui/hwui/Canvas.h (selection)
@@ -1304,7 +1178,7 @@ virtual void drawRenderNode(
     uirenderer::RenderNode* renderNode) = 0;
 ```
 
-**View system operations** (not exposed in public API):
+**View 系统操作**（未在公共 API 中公开）：
 
 ```cpp
 virtual void enableZ(bool enableZ) = 0;
@@ -1314,9 +1188,9 @@ virtual void drawWebViewFunctor(int functor) { }
 virtual void punchHole(const SkRRect& rect, float alpha) = 0;
 ```
 
-### 13.6.3 Canvas Op Types
+### 13.6.3 Canvas 操作类型
 
-The canvas operations that can be recorded are enumerated in `CanvasOpTypes.h`:
+可以录制的画布操作在 `CanvasOpTypes.h` 中被枚举：
 
 ```cpp
 // frameworks/base/libs/hwui/canvas/CanvasOpTypes.h, line 23
@@ -1340,14 +1214,13 @@ enum class CanvasOpType : int8_t {
 };
 ```
 
-### 13.6.4 RenderNode: The View Tree Mirror
+### 13.6.4 RenderNode：View 树的镜像
 
-`RenderNode` (`RenderNode.h`, 452 lines) is the native counterpart of a Java `View`.
-Each `View` in the UI hierarchy has a corresponding `RenderNode` that stores:
+`RenderNode`（`RenderNode.h`，452 行）是 Java `View` 的原生对应对象。UI 层次结构中的每个 `View` 都有一个对应的 `RenderNode`，它保存以下内容：
 
-1. **RenderProperties** -- visual properties (position, transform, alpha, clip, etc.)
-2. **DisplayList** -- recorded drawing commands
-3. **AnimatorManager** -- active property animations
+1.  **RenderProperties**——视觉属性（位置、变换、透明度、裁剪等）
+2.  **DisplayList**——录制的绘制命令
+3.  **AnimatorManager**——活动的属性动画
 
 ```cpp
 // frameworks/base/libs/hwui/RenderNode.h, line 77
@@ -1373,15 +1246,11 @@ public:
 };
 ```
 
-The `DirtyPropertyMask` enum enables fine-grained dirty tracking. When a View property
-changes (e.g., `setTranslationX()`), only the corresponding bit is set, avoiding
-unnecessary work during the sync phase.
+`DirtyPropertyMask` 枚举实现了细粒度的脏数据跟踪。当 View 的属性发生变化（例如，`setTranslationX()`），只会设置相应的位，从而避免在同步阶段进行不必要的工作。
 
-### 13.6.5 Double-Buffered Properties
+### 13.6.5 双缓冲属性
 
-RenderNode uses a double-buffering scheme for thread safety. Properties are set by
-the UI thread on the "staging" copy, then synced to the "render" copy on the
-RenderThread:
+为了实现线程安全，RenderNode 使用了双缓冲方案。属性由 UI 线程设置在"暂存"副本上，然后在渲染线程（RenderThread）上同步到"渲染"副本：
 
 ```cpp
 // frameworks/base/libs/hwui/RenderNode.h, line 138
@@ -1391,13 +1260,11 @@ const RenderProperties& stagingProperties() { return mStagingProperties; }
 RenderProperties& mutateStagingProperties() { return mStagingProperties; }
 ```
 
-This pattern allows the UI thread and RenderThread to work concurrently without locks
-on the property data.
+这种模式允许 UI 线程和渲染线程（RenderThread）并发工作，而无需对属性数据加锁。
 
-### 13.6.6 RenderProperties: The Full Property Set
+### 13.6.6 RenderProperties：完整的属性集
 
-`RenderProperties.h` (627 lines) contains the complete set of visual properties for
-a RenderNode:
+`RenderProperties.h`（627 行）包含了一个 RenderNode 的完整视觉属性集：
 
 ```cpp
 // frameworks/base/libs/hwui/RenderProperties.h, line 574
@@ -1426,15 +1293,14 @@ struct PrimitiveFields {
 } mPrimitiveFields;
 ```
 
-### 13.6.7 LayerProperties and Layer Promotion
+### 13.6.7 LayerProperties 与层提升
 
-A RenderNode can be "promoted" to an offscreen layer for composition. This happens
-when:
+一个 RenderNode 可以被"提升"到一个离屏层上进行合成。这种情况发生在：
 
-- The node has a non-opaque alpha with overlapping rendering
-- An `SkImageFilter` is applied (blur, color matrix, etc.)
-- A stretch effect is active
-- WebView functors require a layer for clipping
+-   节点具有非 1.0 的透明度，且渲染内容重叠
+-   应用了 `SkImageFilter`（模糊、颜色矩阵等）
+-   拉伸效果激活时
+-   WebView functor 需要进行图层裁剪时
 
 ```cpp
 // frameworks/base/libs/hwui/RenderProperties.h, line 552
@@ -1450,29 +1316,26 @@ bool promotedToLayer() const {
 }
 ```
 
-### 13.6.8 DisplayList: The Recorded Command Stream
+### 13.6.8 DisplayList：录制命令流
 
-`DisplayList.h` defines the container for recorded canvas operations. AOSP currently
-uses `SkiaDisplayListWrapper` as the active implementation:
+`DisplayList.h` 定义了录制画布操作的容器。AOSP 目前使用 `SkiaDisplayListWrapper` 作为现行实现：
 
 ```cpp
 // frameworks/base/libs/hwui/DisplayList.h, line 338
 using DisplayList = SkiaDisplayListWrapper;
 ```
 
-The `SkiaDisplayListWrapper` wraps a `skiapipeline::SkiaDisplayList`, which stores:
+`SkiaDisplayListWrapper` 封装了一个 `skiapipeline::SkiaDisplayList`，其中存储了：
 
-- An `SkPicture`-like recording of Skia draw calls
-- References to child `RenderNode`s
-- References to `AnimatedImageDrawable`s
-- WebView functor handles
-- Vector drawable references
+-   类似于 `SkPicture` 的 Skia 绘制调用录制
+-   子 `RenderNode` 的引用
+-   `AnimatedImageDrawable` 的引用
+-   WebView functor 的句柄
+-   可拉伸向量图形的引用
 
-There is also a `MultiDisplayList` variant (line 173) that supports both the Skia
-recording and a new `CanvasOpBuffer` format, indicating ongoing modernization of
-the display list system.
+还有一个 `MultiDisplayList` 变体（第 173 行），它同时支持 Skia 录制和新的 `CanvasOpBuffer` 格式，这表明显示列表系统正在进行现代化改进。
 
-### 13.6.9 The Skia Display List Pipeline
+### 13.6.9 Skia 显示列表管线
 
 ```mermaid
 graph TD
@@ -1494,14 +1357,13 @@ graph TD
 ```
 
 ---
+## 13.7 渲染线程（RenderThread）
 
-## 13.7 RenderThread
+### 13.7.1 专用渲染线程（The Dedicated Render Thread）
 
-### 13.7.1 The Dedicated Render Thread
-
-The RenderThread is a singleton thread that handles all GPU rendering for an
-application. It is created once per process and manages the GPU context (GL or Vulkan),
-frame timing, and all rendering operations.
+RenderThread 是一个单例线程，负责处理应用的所有 GPU 渲染工作。
+它会在每个进程启动时创建一次，并统一管理 GPU 上下文（GL 或 Vulkan）、
+帧时序以及所有渲染操作。
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/RenderThread.cpp, line 175
@@ -1516,10 +1378,9 @@ RenderThread& RenderThread::getInstance() {
 }
 ```
 
-### 13.7.2 Initialization
+### 13.7.2 初始化
 
-When the RenderThread starts, it initializes several subsystems in
-`initThreadLocals()` (line 221):
+当 RenderThread 启动时，它会在 `initThreadLocals()`（第221行）中初始化若干子系统：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/RenderThread.cpp, line 221
@@ -1533,12 +1394,11 @@ void RenderThread::initThreadLocals() {
 }
 ```
 
-The thread runs at `PRIORITY_DISPLAY` priority and integrates directly
-with the Choreographer for VSYNC timing.
+该线程以 `PRIORITY_DISPLAY` 优先级运行，并直接与 Choreographer（编舞者）集成，以实现 VSYNC（垂直同步）时序同步。
 
-### 13.7.3 The Thread Loop
+### 13.7.3 线程循环
 
-The main loop in `threadLoop()` (line 420) follows a classic work-queue pattern:
+`threadLoop()`（第420行）中的主循环遵循经典的工作队列模式：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/RenderThread.cpp, line 420
@@ -1569,9 +1429,9 @@ bool RenderThread::threadLoop() {
 }
 ```
 
-### 13.7.4 VSYNC Integration
+### 13.7.4 VSYNC 集成
 
-The RenderThread listens for VSYNC signals via `AChoreographer`:
+RenderThread 通过 `AChoreographer` 监听 VSYNC 信号：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/RenderThread.cpp, line 123
@@ -1586,8 +1446,7 @@ public:
 };
 ```
 
-The VSYNC callback delivers timing data including the vsync ID, frame deadline,
-and frame interval:
+VSYNC 回调会传递时序数据，包括 vsync ID、帧截止时间以及帧间隔：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/RenderThread.cpp, line 61
@@ -1608,12 +1467,11 @@ void RenderThread::extendedFrameCallback(
 }
 ```
 
-### 13.7.5 EglManager
+### 13.7.5 Egl 管理器（EglManager）
 
-`EglManager.cpp` (789 lines) manages the EGL context for the SkiaGL pipeline. Key
-operations:
+`EglManager.cpp`（共789行）负责管理 SkiaGL 渲染管线的 EGL 上下文。关键操作如下：
 
-**Initialization** (line 109):
+**初始化**（第109行）：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/EglManager.cpp, line 109
@@ -1632,18 +1490,16 @@ void EglManager::initialize() {
 }
 ```
 
-**Config selection** -- The EglManager loads four configurations for different pixel
-formats:
+**配置选择** —— EglManager 会加载四种针对不同像素格式的配置：
 
-| Config | Pixel Format | Use Case |
-|--------|-------------|----------|
-| `mEglConfig` | RGBA8888 | Default rendering |
-| `mEglConfigF16` | RGBA_F16 | Wide color gamut / HDR |
-| `mEglConfig1010102` | RGB10_A2 | 10-bit color |
-| `mEglConfigA8` | R8 | Alpha-only (masks) |
+| 配置（Config） | 像素格式（Pixel Format） | 使用场景（Use Case）        |
+|----------------|--------------------------|-----------------------------|
+| `mEglConfig`   | RGBA8888                 | 默认渲染                    |
+| `mEglConfigF16`| RGBA_F16                 | 宽色域 / HDR                |
+| `mEglConfig1010102` | RGB10_A2          | 10位色                      |
+| `mEglConfigA8` | R8                       | 仅 Alpha（遮罩）            |
 
-**Color space handling** -- `createSurface()` (line 396) maps Android `ColorMode` to
-EGL color space attributes:
+**色彩空间处理** —— `createSurface()`（第396行）会将 Android 的 `ColorMode` 映射为 EGL 色彩空间属性：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/EglManager.cpp, line 466
@@ -1660,8 +1516,7 @@ switch (colorMode) {
 }
 ```
 
-**Fence synchronization** -- `fenceWait()` (line 689) implements GPU-side fence waits
-using `EGL_KHR_wait_sync`:
+**栅栏同步（Fence synchronization）** —— `fenceWait()`（第689行）通过 `EGL_KHR_wait_sync` 实现了 GPU 端的栅栏等待：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/EglManager.cpp, line 689
@@ -1683,10 +1538,9 @@ status_t EglManager::fenceWait(int fence) {
 }
 ```
 
-### 13.7.6 VulkanManager
+### 13.7.6 Vulkan 管理器（VulkanManager）
 
-`VulkanManager.cpp` is the Vulkan counterpart to EglManager. It is a singleton
-shared across threads (the RenderThread and the HardwareBitmapUploader thread):
+`VulkanManager.cpp` 是 EglManager 的 Vulkan 版本。它是一个在多个线程间共享的单例（包括 RenderThread 和 HardwareBitmapUploader 线程）：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/VulkanManager.cpp, line 87
@@ -1701,7 +1555,7 @@ sp<VulkanManager> VulkanManager::getInstance() {
 }
 ```
 
-The VulkanManager enables 26 Vulkan extensions (line 51):
+VulkanManager 启用了26个 Vulkan 扩展（第51行）：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/VulkanManager.cpp, line 51
@@ -1725,8 +1579,7 @@ static std::array<std::string_view, 26> sEnableExtensions{
 };
 ```
 
-**Device setup** (line 127) follows the standard Vulkan initialization pattern: enumerate
-physical devices, select extensions, create a logical device:
+**设备设置**（第127行）遵循标准的 Vulkan 初始化流程：枚举物理设备、选择扩展、创建逻辑设备：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/VulkanManager.cpp, line 127
@@ -1745,10 +1598,9 @@ void VulkanManager::setupDevice() {
 }
 ```
 
-### 13.7.7 CacheManager
+### 13.7.7 缓存管理器（CacheManager）
 
-`CacheManager.cpp` (364 lines) manages GPU memory budgets for the Skia GrDirectContext.
-It implements memory pressure responses at multiple levels:
+`CacheManager.cpp`（共364行）负责管理 Skia `GrDirectContext` 的 GPU 内存预算。它在多个级别上实现了内存压力响应：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/CacheManager.cpp, line 122
@@ -1771,7 +1623,7 @@ void CacheManager::trimMemory(TrimLevel mode) {
 }
 ```
 
-**Cache sizing**: The cache limits are derived from the screen resolution:
+**缓存大小调整**：缓存上限根据屏幕分辨率计算得出：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/CacheManager.cpp, line 45
@@ -1798,8 +1650,7 @@ void CacheManager::setupCacheLimits() {
 }
 ```
 
-**Deferred cleanup**: On every idle tick, the CacheManager performs incremental resource
-cleanup:
+**延迟清理**：每次空闲滴答时，CacheManager 都会执行增量资源清理：
 
 ```cpp
 // CacheManager.cpp, line 299
@@ -1816,7 +1667,7 @@ void CacheManager::onThreadIdle() {
 }
 ```
 
-### 13.7.8 GPU Context Lifecycle
+### 13.7.8 GPU 上下文生命周期
 
 ```mermaid
 stateDiagram-v2
@@ -1839,7 +1690,7 @@ stateDiagram-v2
     end note
 ```
 
-The RenderThread lazily creates the GPU context on first use:
+RenderThread 会在首次使用时延迟创建 GPU 上下文：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/RenderThread.cpp, line 235
@@ -1869,13 +1720,11 @@ void RenderThread::requireVkContext() {
 ```
 
 ---
+## 13.8 端到端帧流水线
 
-## 13.8 End-to-End Frame Pipeline
+### 13.8.1 完整帧处理过程
 
-### 13.8.1 The Complete Frame Journey
-
-This section traces a single frame from `View.invalidate()` to photons leaving the
-display, referencing exact source files and line numbers.
+本节追踪单个帧从调用 `View.invalidate()` 到光子离开显示器的整个流程，并引用了确切的源文件和行号。
 
 ```mermaid
 sequenceDiagram
@@ -1936,16 +1785,13 @@ sequenceDiagram
     HWC-->>SF: presentDisplay()
 ```
 
-### 13.8.2 Phase 1: Recording (UI Thread)
+### 13.8.2 阶段 1：录制（UI 线程）
 
-**Step 1: Invalidation.** When `View.invalidate()` is called, the framework marks the
-View and its ancestors dirty. `ViewRootImpl` schedules a traversal callback with
-`Choreographer`.
+**步骤 1：失效（Invalidation）。** 当调用 `View.invalidate()` 时，框架将该 View 及其祖先标记为脏。`ViewRootImpl` 会通过 `Choreographer` 调度一次遍历回调。
 
-**Step 2: Traversal.** On the next VSYNC, `ViewRootImpl.performTraversals()` is called.
-This triggers measure, layout, and draw passes.
+**步骤 2：遍历（Traversal）。** 在下一个 VSYNC 信号到来时，`ViewRootImpl.performTraversals()` 被调用。这会依次触发测量（measure）、布局（layout）和绘制（draw）流程。
 
-**Step 3: Recording.** During the draw pass:
+**步骤 3：录制（Recording）。** 在绘制流程中：
 
 ```java
 // View.java (simplified)
@@ -1959,15 +1805,11 @@ void updateDisplayListIfDirty() {
 }
 ```
 
-The `Canvas.create_recording_canvas()` factory (in `Canvas.h`, line 94) creates a
-`SkiaRecordingCanvas` that wraps `SkPictureRecorder`. Every `canvas.drawRect()`,
-`canvas.drawText()`, etc. call is recorded into the SkPicture, not executed
-immediately.
+`Canvas.create_recording_canvas()` 工厂方法（位于 `Canvas.h` 第 94 行）会创建一个 `SkiaRecordingCanvas`，它内部包装了 `SkPictureRecorder`。所有 `canvas.drawRect()`、`canvas.drawText()` 等调用都会被记录到 SkPicture 里，而不是立即执行。
 
-### 13.8.3 Phase 2: Sync (RenderThread)
+### 13.8.3 阶段 2：同步（渲染线程）
 
-**Step 4: Post and Wait.** `RenderProxy` posts a `DrawFrameTask` to the RenderThread
-and blocks:
+**步骤 4：投递与等待。** `RenderProxy` 将一个 `DrawFrameTask` 投递到渲染线程（RenderThread）并阻塞：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/DrawFrameTask.cpp, line 82
@@ -1979,7 +1821,7 @@ void DrawFrameTask::postAndWait() {
 }
 ```
 
-**Step 5: Frame State Sync.** The RenderThread calls `syncFrameState()` (line 169):
+**步骤 5：帧状态同步。** 渲染线程调用 `syncFrameState()`（第 169 行）：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/DrawFrameTask.cpp, line 169
@@ -2002,9 +1844,7 @@ bool DrawFrameTask::syncFrameState(TreeInfo& info) {
 }
 ```
 
-`prepareTree()` walks the entire RenderNode tree, syncing staging properties and
-display lists to their render counterparts. After sync completes, the UI thread
-is unblocked:
+`prepareTree()` 遍历整个 RenderNode 树，将暂存属性（staging properties）和显示列表（display lists）同步到其对应的渲染数据中。同步完成后，UI 线程被解除阻塞：
 
 ```cpp
 // DrawFrameTask.cpp, line 125
@@ -2013,9 +1853,9 @@ if (canUnblockUiThread) {
 }
 ```
 
-### 13.8.4 Phase 3: Rendering (RenderThread)
+### 13.8.4 阶段 3：渲染（渲染线程）
 
-**Step 6: Draw.** `CanvasContext::draw()` orchestrates the actual rendering:
+**步骤 6：绘制。** `CanvasContext::draw()` 负责协调实际的渲染工作：
 
 ```cpp
 // CanvasContext.cpp (simplified)
@@ -2035,7 +1875,7 @@ void CanvasContext::draw(bool solelyTextureViewUpdates) {
 }
 ```
 
-**For the SkiaGL pipeline** (`SkiaOpenGLPipeline.cpp`, line 116):
+**对于 SkiaGL 管线**（`SkiaOpenGLPipeline.cpp`，第 116 行）：
 
 ```cpp
 // frameworks/base/libs/hwui/pipeline/skia/SkiaOpenGLPipeline.cpp, line 116
@@ -2062,7 +1902,7 @@ IRenderPipeline::DrawResult SkiaOpenGLPipeline::draw(...) {
 }
 ```
 
-**For the SkiaVulkan pipeline** (`SkiaVulkanPipeline.cpp`, line 74):
+**对于 SkiaVulkan 管线**（`SkiaVulkanPipeline.cpp`，第 74 行）：
 
 ```cpp
 // frameworks/base/libs/hwui/pipeline/skia/SkiaVulkanPipeline.cpp, line 74
@@ -2082,11 +1922,11 @@ IRenderPipeline::DrawResult SkiaVulkanPipeline::draw(...) {
 }
 ```
 
-### 13.8.5 Phase 4: Presentation
+### 13.8.5 阶段 4：呈现（Presentation）
 
-**Step 7: Swap Buffers.** The completed frame is submitted to the BufferQueue:
+**步骤 7：交换缓冲区。** 已完成的帧被提交到 BufferQueue：
 
-For GL:
+对于 GL：
 ```cpp
 // EglManager.cpp, line 621
 bool EglManager::swapBuffers(const Frame& frame,
@@ -2099,7 +1939,7 @@ bool EglManager::swapBuffers(const Frame& frame,
 }
 ```
 
-For Vulkan:
+对于 Vulkan：
 ```cpp
 // SkiaVulkanPipeline.cpp, line 130
 bool SkiaVulkanPipeline::swapBuffers(...) {
@@ -2112,32 +1952,23 @@ bool SkiaVulkanPipeline::swapBuffers(...) {
 }
 ```
 
-**Step 8: SurfaceFlinger Composition.** SurfaceFlinger acquires the buffer from the
-BufferQueue, composites all visible layers (using RenderEngine for GPU composition
-or HWC for hardware overlay composition), and presents the result to the display.
+**步骤 8：SurfaceFlinger 合成。** SurfaceFlinger（Surface 合成器）从 BufferQueue 获取缓冲区，合成所有可见图层（使用 RenderEngine 进行 GPU 合成，或使用 HWC 进行硬件叠加合成），并将合成结果呈现在显示器上。
 
 ---
+## 13.9 SurfaceFlinger 渲染引擎（RenderEngine）
 
-## 13.9 SurfaceFlinger RenderEngine
+### 13.9.1 渲染引擎的功能
 
-### 13.9.1 What RenderEngine Does
+SurfaceFlinger 的渲染引擎在硬件合成器（Hardware Composer, HWC）无法通过硬件叠加处理所有图层时，执行基于 GPU 的图层合成。常见场景包括：
 
-SurfaceFlinger's RenderEngine performs GPU-based layer composition when the Hardware
-Composer (HWC) cannot handle all layers through hardware overlays. Common scenarios:
+- 具有复杂混合模式的图层
+- 需要色彩空间转换的图层
+- 图层数量超过 HWC 叠加平面支持的数量
+- 圆角或其他视觉效果
 
-- Layers with complex blend modes
-- Layers requiring color space conversion
-- More layers than HWC overlay planes support
-- Rounded corners or other visual effects
+### 13.9.2 基于 Skia 的渲染引擎
 
-### 13.9.2 Skia-Based RenderEngine
-
-Modern AOSP uses a Skia-based RenderEngine, replacing the legacy OpenGL-based
-implementation. This lives in `frameworks/native/libs/renderengine/skia/`. In Android 17
-the engine spans two axes: the *graphics API* (GL or Vulkan) and the *Skia backend*
-(Ganesh or Graphite). These are captured by two enums in
-`frameworks/native/libs/renderengine/include/renderengine/RenderEngine.h` (lines 152
-and 159):
+现代 AOSP 使用基于 Skia 的渲染引擎，取代了旧版基于 OpenGL 的实现。代码位于 `frameworks/native/libs/renderengine/skia/`。在 Android 17 中，该引擎横跨两个维度：*图形 API*（GL 或 Vulkan）和 *Skia 后端*（Ganesh 或 Graphite）。这两个维度由 `frameworks/native/libs/renderengine/include/renderengine/RenderEngine.h`（第 152 行和第 159 行）中的两个枚举表示：
 
 ```cpp
 // frameworks/native/libs/renderengine/include/renderengine/RenderEngine.h, line 152
@@ -2145,11 +1976,7 @@ enum class GraphicsApi { GL, Vk, ftl_last = Vk };
 enum class SkiaBackend { Ganesh, Graphite, ftl_last = Graphite };
 ```
 
-`RenderEngine::create()` in `RenderEngine.cpp` (line 36) maps these to a concrete
-implementation: `GraphiteVkRenderEngine` when the backend is Graphite, otherwise
-`GaneshVkRenderEngine` (Vulkan) or `SkiaGLRenderEngine` (GL). The Graphite path
-(`frameworks/native/libs/renderengine/skia/GraphiteVkRenderEngine.cpp`) is new in
-Android 17 and Vulkan-only. Section 13.43 covers its rollout in detail.
+`RenderEngine::create()` 在 `RenderEngine.cpp`（第 36 行）中将这些枚举映射到具体实现：当后端为 Graphite 时使用 `GraphiteVkRenderEngine`，否则为 `GaneshVkRenderEngine`（Vulkan）或 `SkiaGLRenderEngine`（GL）。Graphite 路径（`frameworks/native/libs/renderengine/skia/GraphiteVkRenderEngine.cpp`）是 Android 17 中新增的，且仅支持 Vulkan。第 13.43 节详细介绍了其推出情况。
 
 ```mermaid
 graph TD
@@ -2169,19 +1996,19 @@ graph TD
     style GR fill:#4CAF50,color:#fff
 ```
 
-### 13.9.3 RenderEngine Operations
+### 13.9.3 渲染引擎操作
 
-RenderEngine handles:
+渲染引擎负责：
 
-- **Layer composition**: Drawing each layer's buffer onto the output buffer
-- **Color management**: Converting between different layer color spaces
-- **HDR tone-mapping**: Mapping HDR content for SDR displays
-- **Shadow rendering**: Drawing window shadows below elevation
-- **Blur effects**: Background blur for notification shade, dialogs
-- **Dim layers**: System-level dimming overlays
-- **Screenshot capture**: Compositing visible layers for screenshots
+- **图层合成**：将每个图层的缓冲区绘制到输出缓冲区上
+- **色彩管理**：在不同图层色彩空间之间进行转换
+- **HDR 色调映射**：将 HDR 内容映射至 SDR 显示器
+- **阴影渲染**：绘制窗口下方的阴影高度
+- **模糊效果**：为通知栏、对话框等提供背景模糊
+- **暗化图层**：系统级暗化叠加
+- **屏幕截图捕获**：合成可见图层用于屏幕截图
 
-### 13.9.4 Composition Flow
+### 13.9.4 合成流程
 
 ```mermaid
 sequenceDiagram
@@ -2204,9 +2031,9 @@ sequenceDiagram
     SF->>HWC: presentDisplay()
 ```
 
-### 13.9.5 HWC Layer Composition Types
+### 13.9.5 HWC 图层合成类型
 
-The Hardware Composer classifies each layer into a composition type:
+硬件合成器将每个图层分类为一种合成类型：
 
 ```mermaid
 graph TD
@@ -2228,24 +2055,22 @@ graph TD
     style F fill:#2196F3,color:#fff
 ```
 
-**DEVICE composition** is preferred because it avoids GPU work entirely. The display
-controller directly reads from the layer's buffer. This is used for:
+**DEVICE 合成**是首选方式，因为它完全避免 GPU 工作。显示控制器直接从此图层的缓冲区读取数据。该方式适用于：
 
-- Simple rectangular layers without complex blend modes
-- Video playback surfaces
-- Status bar and navigation bar
+- 没有复杂混合模式的简单矩形图层
+- 视频播放表面
+- 状态栏和导航栏
 
-**CLIENT composition** falls back to GPU rendering when hardware capabilities are
-exceeded. Common triggers:
+当硬件能力不足时，**CLIENT 合成**回退到 GPU 渲染。常见触发条件：
 
-- More layers than available hardware planes
-- Complex blend modes or color transforms
-- Non-rectangular clip regions
-- Layers requiring rotation that hardware cannot handle
+- 图层多于可用硬件平面
+- 复杂混合模式或色彩变换
+- 非矩形裁剪区域
+- 需要旋转但硬件无法处理的图层
 
-### 13.9.6 RenderEngine Shader Pipeline
+### 13.9.6 渲染引擎着色器管线
 
-The Skia-based RenderEngine uses a custom shader pipeline for composition:
+基于 Skia 的渲染引擎使用自定义着色器管线进行合成：
 
 ```mermaid
 graph LR
@@ -2260,10 +2085,9 @@ graph LR
     style D fill:#2196F3,color:#fff
 ```
 
-### 13.9.7 Triple Buffering and Buffer Management
+### 13.9.7 三重缓冲与缓冲区管理
 
-The BufferQueue between the application and SurfaceFlinger typically maintains
-three buffers:
+应用与 SurfaceFlinger 之间的 BufferQueue 通常维护三个缓冲区：
 
 ```mermaid
 graph TD
@@ -2287,57 +2111,27 @@ graph TD
     style C fill:#2196F3,color:#fff
 ```
 
-This triple-buffering scheme ensures that:
+这种三重缓冲方案确保：
 
-- The app always has a buffer to render to (no stalling)
-- SurfaceFlinger always has a buffer ready for display
-- Frames can be dropped without visible glitches
+- 应用始终有缓冲区可渲染（无停顿）
+- SurfaceFlinger 始终有缓冲区可供显示
+- 可以丢弃帧而不会出现可见的显示故障
 
-### 13.9.8 CompositionEngine: The Planner and Flattener (Layer Caching)
+### 13.9.8 CompositionEngine：规划器与扁平化器（图层缓存）
 
-Deciding *whether* to use HWC or the GPU for each layer (13.9.5) is only half the story. The
-costlier question is how to avoid re-compositing a stack of layers that has not changed for
-many frames. That is the job of the **CompositionEngine Planner** and its **Flattener**, under
-`frameworks/native/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/planner/`.
-The whole feature is "layer caching," gated on at runtime by `debug.sf.enable_layer_caching 1`
-(or `adb shell service call SurfaceFlinger 1040 i32 1`).
+决定*是否*对每个图层使用 HWC 或 GPU（13.9.5）只是问题的一半。更关键的问题在于如何避免对多帧未变的图层堆栈进行重复合成。这就是 **CompositionEngine 规划器（Planner）** 及其 **扁平化器（Flattener）** 的职责，位于 `frameworks/native/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/planner/`。整个特性被称为“图层缓存”，在运行时通过 `debug.sf.enable_layer_caching 1`（或 `adb shell service call SurfaceFlinger 1040 i32 1`）启用。
 
-**The Planner.** `Planner` (`Planner.h`) is the top-level orchestrator. Each frame it is handed
-the current layer stack and, in its own words, "heuristically determin[es] the composition
-strategy of the current layer stack, and flattens inactive layers into an override buffer so it
-can be used as a more efficient representation of parts of the layer stack." It calls `plan()`
-before the composition strategy is chosen -- which asks the Flattener either to replace cached
-sets with a newly available flattened one or to create a new cached set -- and updates again
-afterward. It owns two collaborators: a `Predictor`, which records observed composition results
-keyed by a layer-stack hash and predicts a DEVICE/CLIENT plan from history, and the `Flattener`.
+**规划器。** `Planner`（`Planner.h`）是顶层编排器。每个帧，它会接收当前的图层堆栈，用其自己的话说，“启发式地确定当前图层堆栈的合成策略，并将非活跃图层扁平化到一个替代缓冲区中，以便能将其用作图层堆栈部分区域更高效的表示。” 它在选择合成策略之前调用 `plan()` —— 这会要求扁平化器要么将缓存集替换为新的可用扁平化集，要么创建新的缓存集 —— 并在之后再次更新。它拥有两个协作者：一个 `Predictor`，根据图层堆栈哈希记录观察到的合成结果，并从历史中预测 DEVICE/CLIENT 方案；以及 `Flattener`。
 
-**The Flattener and CachedSets.** A `CachedSet` (`CachedSet.h`) is a group of layers composited
-together into one buffer; a single layer is a `CachedSet` of size one, and the interesting case
-is a multi-layer set. The `Flattener` (`Flattener.h`) watches for layers that have gone *quiet*
-and folds them together:
+**扁平化器和 CachedSet。** 一个 `CachedSet`（`CachedSet.h`）是一组合并到一个缓冲区中的图层集合；单个图层是大小为 1 的 `CachedSet`，而更有意义的情况是多图层集。`Flattener`（`Flattener.h`）监测那些进入*静止*状态的图层并将它们折叠到一起：
 
-- A layer whose properties and buffer have not changed for at least `mActiveLayerTimeout`
-  (default **150 ms**) is "inactive," and therefore a flattening candidate.
-- The Flattener groups a stable **Run** of cached sets. A Run "must contain more than 1
-  CachedSet or be used for a hole punch," because flattening a single set buys nothing.
-- `flattenLayers()` hashes the stack, finds the runs, and `mergeWithCachedSets()` folds a
-  stable run into one `CachedSet`. `renderCachedSets()` then GPU-composites that group into a
-  single buffer drawn from a reused `TexturePool`. From the next frame on, the whole group is
-  one buffer -- which the hardware composer can scan out as a single **DEVICE** layer -- so the
-  per-frame composite cost of that region collapses to one layer instead of many.
+- 一个图层的属性和缓冲区在至少 `mActiveLayerTimeout`（默认 **150 毫秒**）内未发生变化，则为“非活跃”，从而成为扁平化的候选对象。
+- 扁平化器将稳定的 **Run** 缓存集分组。一个 Run “必须包含多于 1 个 CachedSet 或用于打洞”，因为扁平化单个集没有收益。
+- `flattenLayers()` 对堆栈进行哈希运算，找到各个 Run，然后 `mergeWithCachedSets()` 将稳定的 Run 折叠为一个 `CachedSet`。接着 `renderCachedSets()` 将这一组通过 GPU 合成为一个缓冲区，该缓冲区从复用的 `TexturePool` 中获取。从下一帧开始，整个组变为一个缓冲区 —— 硬件合成器可以将其作为单个 **DEVICE** 图层扫描输出 —— 因此该区域每帧的合成开销从多个图层缩减为一个。
 
-**Rendering the cached set without stealing frame time.** Compositing a cached set itself costs
-GPU time, so the Flattener schedules it carefully. Its `RenderScheduling` tunables give a
-`cachedSetRenderDuration` budget (default ~1.5 ms) and, if a frame does not have enough slack,
-rendering the cached set is *deferred* to a later frame -- up to `maxDeferRenderAttempts`
-(default **240**) times, after which it is rendered anyway so future frames can benefit. This
-keeps the one-time flattening cost from causing the very jank it exists to prevent.
+**在不占用帧时间的情况下渲染缓存集。** 合成缓存集本身会消耗 GPU 时间，因此扁平化器会仔细安排其执行。它的 `RenderScheduling` 可调参数提供了 `cachedSetRenderDuration` 预算（默认为 ~1.5 毫秒），如果某一帧没有足够的空闲时间，渲染该缓存集将被*推迟*到后续帧 —— 最多推迟 `maxDeferRenderAttempts`（默认 **240**）次，之后无论如何都会渲染，以便后续帧能受益。这避免了将一次性的扁平化开销变为本应避免的卡顿。
 
-**Hole punching.** Flattening a region would normally swallow a video or `SurfaceView` layer
-sitting within it. With `mEnableHolePunch` (default on), the Flattener instead punches a
-transparent hole in the flattened buffer where that layer is, so the underlying buffer-backed
-layer can still be scanned out directly by HWC (DEVICE) while everything around it is served
-from the single cached buffer.
+**打洞（Hole punching）。** 扁平化一个区域通常会覆盖掉其中包含的视频或 `SurfaceView` 图层。若启用了 `mEnableHolePunch`（默认开启），扁平化器会在扁平化缓冲区中为该图层所在位置打一个透明的洞，这样底层的缓冲区支持图层仍然可以由 HWC 直接扫描输出（DEVICE），而周围内容则由单个缓存缓冲区提供。
 
 ```mermaid
 graph TD
@@ -2354,20 +2148,12 @@ graph TD
     style HWC fill:#4CAF50,color:#fff
 ```
 
-This is the SurfaceFlinger-side answer to "which part does the rendering combination and
-reduction": the Planner/Flattener *combines* quiet layers into a cached buffer and *reduces* the
-per-frame composite to fewer (often HWC-only) layers. It is also where OOPR layers (13.41.11)
-land once replayed -- a static OOPR layer is just another candidate the Flattener can fold into
-a CachedSet, on top of the occlusion and HWC-offload reductions of 13.9.5.
+这就是 SurfaceFlinger 侧对“由哪部分执行渲染组合与缩减”的答案：规划器/扁平化器将静止图层*组合*到缓存缓冲区中，并将每帧合成*缩减*为更少的图层（通常仅 HWC 图层）。这也是 OOPR 图层（13.41.11 节）在回放后汇聚的地方 —— 一个静态 OOPR 图层只是扁平化器可以折叠到 CachedSet 中的另一个候选，叠加在 13.9.5 节的遮挡和 HWC 卸载缩减之上。
+## 13.10 GPU 驱动接口（GPU Driver Interface）
 
----
+### 13.10.1 HAL 接口（HAL Interfaces）
 
-## 13.10 GPU Driver Interface
-
-### 13.10.1 HAL Interfaces
-
-The GPU driver interface is defined in `hardware/interfaces/graphics/`. The key HAL
-modules are:
+GPU 驱动接口定义在 `hardware/interfaces/graphics/` 中。关键的 HAL 模块（HAL modules）包括：
 
 ```mermaid
 graph TD
@@ -2396,10 +2182,9 @@ graph TD
     style D fill:#2196F3,color:#fff
 ```
 
-### 13.10.2 The Gralloc Allocator
+### 13.10.2 Gralloc 分配器（Gralloc Allocator）
 
-Buffer allocation is handled by the Gralloc HAL, defined via AIDL in
-`hardware/interfaces/graphics/allocator/aidl/`:
+缓冲区分配（Buffer allocation）由 Gralloc HAL 处理，该 HAL 通过 AIDL 在 `hardware/interfaces/graphics/allocator/aidl/` 中定义：
 
 ```
 // hardware/interfaces/graphics/allocator/aidl/android/hardware/graphics/allocator/IAllocator.aidl
@@ -2414,26 +2199,21 @@ interface IAllocator {
 }
 ```
 
-Android 17 uses `allocate2()` as the live allocation entry point; the original
-`allocate()` taking an opaque `byte[]` descriptor remains only for back-compat with
-pre-IMapper-5.0 clients.
+Android 17 使用 `allocate2()` 作为当前的分配入口点；原始的接受 opaque `byte[]` 描述符的 `allocate()` 方法依然保留，仅为向后兼容 IMapper-5.0 之前的客户端。
 
-### 13.10.3 EGL Driver Loading
+### 13.10.3 EGL 驱动加载（EGL Driver Loading）
 
-The EGL driver is loaded by `Loader::open()` in `frameworks/native/opengl/libs/EGL/Loader.cpp`.
-The loader searches for:
+EGL 驱动由 `frameworks/native/opengl/libs/EGL/Loader.cpp` 中的 `Loader::open()` 加载。加载器按以下顺序搜索：
 
-1. `libEGL_<name>.so` -- EGL implementation
-2. `libGLESv1_CM_<name>.so` -- OpenGL ES 1.x implementation
-3. `libGLESv2_<name>.so` -- OpenGL ES 2.0+ implementation
+1. `libEGL_<name>.so` —— EGL 实现
+2. `libGLESv1_CM_<name>.so` —— OpenGL ES 1.x 实现
+3. `libGLESv2_<name>.so` —— OpenGL ES 2.0+ 实现
 
-Where `<name>` comes from properties like `ro.hardware.egl` or the system board
-platform name.
+其中 `<name>` 来自 `ro.hardware.egl` 之类的属性或系统板级平台名称。
 
-### 13.10.4 Vulkan Driver Loading
+### 13.10.4 Vulkan 驱动加载（Vulkan Driver Loading）
 
-As detailed in Section 13.3.2, the Vulkan driver is loaded via the `hwvulkan` HAL
-module. The driver library is named `vulkan.<name>.so` where `<name>` comes from:
+如 13.3.2 节所述，Vulkan 驱动通过 `hwvulkan` HAL 模块加载。驱动库命名为 `vulkan.<name>.so`，其中 `<name>` 由以下来源决定：
 
 ```cpp
 // frameworks/native/vulkan/libvulkan/driver.cpp, line 145
@@ -2443,9 +2223,9 @@ const std::array<const char*, 2> HAL_SUBNAME_KEY_PROPERTIES = {{
 }};
 ```
 
-### 13.10.5 Updated/Game Driver Mechanism
+### 13.10.5 可更新/游戏驱动机制（Updated/Game Driver Mechanism）
 
-Android supports updatable GPU drivers through the `GraphicsEnv` system:
+Android 通过 `GraphicsEnv` 系统支持可更新的 GPU 驱动：
 
 ```mermaid
 graph TD
@@ -2461,7 +2241,7 @@ graph TD
     style G fill:#2196F3,color:#fff
 ```
 
-For Vulkan (`driver.cpp`, line 224):
+对于 Vulkan（`driver.cpp`，第 224 行）：
 ```cpp
 int LoadUpdatedDriver(const hwvulkan_module_t** module) {
     auto ns = android::GraphicsEnv::getInstance().getDriverNamespace();
@@ -2476,10 +2256,9 @@ int LoadUpdatedDriver(const hwvulkan_module_t** module) {
 }
 ```
 
-### 13.10.6 The Hardware Composer HAL
+### 13.10.6 硬件合成器 HAL（Hardware Composer HAL）
 
-The HWC HAL is the interface between SurfaceFlinger and the display hardware. It
-has evolved through several versions:
+HWC HAL（Hardware Composer HAL）是 SurfaceFlinger 与显示硬件之间的接口。它经历了多个版本的演进：
 
 ```mermaid
 graph TD
@@ -2491,24 +2270,22 @@ graph TD
     style C fill:#4CAF50,color:#fff
 ```
 
-The current AIDL-based HWC 3 interface is defined in
-`hardware/interfaces/graphics/composer/aidl/`. Key operations:
+当前基于 AIDL 的 HWC 3 接口定义在 `hardware/interfaces/graphics/composer/aidl/` 中。关键操作：
 
-| Operation | Description |
-|-----------|-------------|
-| `createDisplay` | Register a new display |
-| `setLayerBuffer` | Assign a buffer to a layer |
-| `setLayerBlendMode` | Set alpha blending mode |
-| `setLayerDataspace` | Set layer color space |
-| `setLayerTransform` | Set rotation/flip transform |
-| `validate` | Classify layers for composition |
-| `present` | Submit the final frame to display |
-| `getReleaseFences` | Get fences for released buffers |
+| 操作（Operation） | 描述（Description） |
+|-------------------|---------------------|
+| `createDisplay` | 注册一个新的显示设备 |
+| `setLayerBuffer` | 将缓冲区分配给一个图层 |
+| `setLayerBlendMode` | 设置 alpha 混合模式 |
+| `setLayerDataspace` | 设置图层色彩空间 |
+| `setLayerTransform` | 设置旋转/翻转变换 |
+| `validate` | 对图层进行分类以进行合成 |
+| `present` | 将最终帧提交到显示设备 |
+| `getReleaseFences` | 获取已释放缓冲区的栅栏（Fence） |
 
-### 13.10.7 Gralloc Buffer Allocation
+### 13.10.7 Gralloc 缓冲区分配（Gralloc Buffer Allocation）
 
-All graphics buffers in Android are allocated through the Gralloc HAL. The
-allocation flow:
+Android 中所有图形缓冲区都通过 Gralloc HAL 分配。分配流程如下：
 
 ```mermaid
 sequenceDiagram
@@ -2529,41 +2306,39 @@ sequenceDiagram
     BQ-->>App: Buffer ready
 ```
 
-The `BufferUsage` flags determine where the buffer can be used:
+`BufferUsage` 标志决定了缓冲区可以在哪些场景使用：
 
-| Flag | Meaning |
-|------|---------|
-| `GPU_TEXTURE` | Can be sampled as a texture |
-| `GPU_RENDER_TARGET` | Can be rendered to |
-| `COMPOSER_OVERLAY` | Can be used as HWC overlay |
-| `CPU_READ_OFTEN` | Efficient CPU read access |
-| `VIDEO_ENCODER` | Can be consumed by video encoder |
-| `CAMERA` | Can be produced by camera HAL |
+| 标志（Flag） | 含义（Meaning） |
+|--------------|-----------------|
+| `GPU_TEXTURE` | 可作为纹理采样 |
+| `GPU_RENDER_TARGET` | 可作为渲染目标 |
+| `COMPOSER_OVERLAY` | 可作为 HWC 叠加层使用 |
+| `CPU_READ_OFTEN` | 高效的 CPU 读取访问 |
+| `VIDEO_ENCODER` | 可被视频编码器消费 |
+| `CAMERA` | 可由相机 HAL 生产 |
 
-### 13.10.8 Common AIDL Types
+### 13.10.8 通用 AIDL 类型（Common AIDL Types）
 
-The common graphics types are defined in
-`hardware/interfaces/graphics/common/aidl/`. Key types include:
+通用图形类型定义在 `hardware/interfaces/graphics/common/aidl/` 中。关键类型包括：
 
-| Type | Purpose |
-|------|---------|
-| `PixelFormat` | Buffer pixel format (RGBA8888, RGBA_FP16, etc.) |
-| `Dataspace` | Color space + transfer function + range |
-| `BufferUsage` | Usage flags (GPU_TEXTURE, GPU_RENDER_TARGET, etc.) |
-| `BlendMode` | Hardware composition blend modes |
-| `Transform` | Display transforms (rotation, flip) |
-| `Hdr` | HDR capability types (HLG, HDR10, Dolby Vision) |
-| `ColorTransform` | Color correction matrix types |
+| 类型（Type） | 用途（Purpose） |
+|--------------|-----------------|
+| `PixelFormat` | 缓冲区像素格式（如 RGBA8888、RGBA_FP16 等） |
+| `Dataspace` | 色彩空间 + 传输函数 + 范围 |
+| `BufferUsage` | 使用标志（如 GPU_TEXTURE、GPU_RENDER_TARGET 等） |
+| `BlendMode` | 硬件合成混合模式 |
+| `Transform` | 显示变换（旋转、翻转） |
+| `Hdr` | HDR 能力类型（HLG、HDR10、Dolby Vision） |
+| `ColorTransform` | 色彩校正矩阵类型 |
 
 ---
+## 13.11 深入剖析：图层渲染（Layer Rendering）
 
-## 13.11 Deep Dive: Layer Rendering
+### 13.11.1 离屏图层架构（Offscreen Layer Architecture）
 
-### 13.11.1 Offscreen Layer Architecture
-
-HWUI uses offscreen rendering layers for Views that need to be composited separately.
-This includes Views with non-1.0 alpha, image filters (blur, color matrix), or stretch
-effects. The `SkiaGpuPipeline` manages these layers in `SkiaGpuPipeline.cpp`.
+HWUI（Android 硬件加速 UI 渲染引擎）为需要单独合成的 `View`（视图）使用离屏渲染图层。
+这包括具有非 1.0 alpha 值、图像滤镜（模糊、颜色矩阵）或拉伸效果的 `View`。
+`SkiaGpuPipeline` 在 `SkiaGpuPipeline.cpp` 中管理这些图层。
 
 ```mermaid
 graph TD
@@ -2578,9 +2353,9 @@ graph TD
     style E fill:#2196F3,color:#fff
 ```
 
-### 13.11.2 Layer Creation and Sizing
+### 13.11.2 图层创建与尺寸调整
 
-Layers are created with dimensions rounded up to the nearest `LAYER_SIZE` boundary:
+图层的创建尺寸会向上取整到最近的 `LAYER_SIZE` 边界：
 
 ```cpp
 // frameworks/base/libs/hwui/pipeline/skia/SkiaGpuPipeline.cpp, line 72
@@ -2608,9 +2383,9 @@ bool SkiaGpuPipeline::createOrUpdateLayer(RenderNode* node,
 }
 ```
 
-### 13.11.3 Layer Rendering Sequence
+### 13.11.3 图层渲染顺序
 
-The layer rendering pipeline processes all dirty layers before drawing the main frame:
+图层渲染管线在绘制主帧之前处理所有脏图层（dirty layer）：
 
 ```cpp
 // frameworks/base/libs/hwui/pipeline/skia/SkiaGpuPipeline.cpp, line 36
@@ -2643,10 +2418,9 @@ void SkiaGpuPipeline::renderLayersImpl(
 }
 ```
 
-### 13.11.4 Image Pinning
+### 13.11.4 图像固定（Image Pinning）
 
-For hardware bitmaps, `SkiaGpuPipeline` pins images as GPU textures to ensure they
-are available during rendering:
+对于硬件位图，`SkiaGpuPipeline` 会将图像固定为 GPU 纹理，以确保它们在渲染期间可用：
 
 ```cpp
 // frameworks/base/libs/hwui/pipeline/skia/SkiaGpuPipeline.cpp, line 115
@@ -2664,10 +2438,9 @@ bool SkiaGpuPipeline::pinImages(
 }
 ```
 
-### 13.11.5 Hardware Buffer Rendering
+### 13.11.5 硬件缓冲区渲染
 
-Both pipelines support rendering to `AHardwareBuffer` for off-screen rendering
-targets (used by `SurfaceTexture`, `ImageReader`, etc.):
+两个渲染管线都支持渲染到 `AHardwareBuffer`，用于离屏渲染目标（供 `SurfaceTexture`、`ImageReader` 等使用）：
 
 ```cpp
 // frameworks/base/libs/hwui/pipeline/skia/SkiaGpuPipeline.cpp, line 153
@@ -2688,19 +2461,16 @@ sk_sp<SkSurface> SkiaGpuPipeline::getBufferSkSurface(
 ```
 
 ---
-
-## 13.12 Deep Dive: RenderNode Drawing
+## 13.12 深入探究：RenderNode 绘制
 
 ### 13.12.1 RenderNodeDrawable
 
-The `RenderNodeDrawable` class (`pipeline/skia/RenderNodeDrawable.cpp`) is the bridge
-between the display list tree and Skia's drawing system. It implements `SkDrawable`
-and handles:
+`RenderNodeDrawable` 类（`pipeline/skia/RenderNodeDrawable.cpp`）是连接显示列表树（Display List Tree）与 Skia 绘制系统的桥梁。它实现了 `SkDrawable`，并处理以下工作：
 
-- Z-order reordering for elevation and shadows
-- Projection of child nodes onto ancestor surfaces
-- Outline clipping (for rounded corners)
-- Layer composition with blend modes and filters
+- 为高度与阴影进行的 Z 顺序（Z-order）重排
+- 子节点到祖先表面（Ancestor Surface）的投影
+- 轮廓裁剪（Outline Clipping）（用于圆角）
+- 使用混合模式与滤镜的图层合成
 
 ```cpp
 // frameworks/base/libs/hwui/pipeline/skia/RenderNodeDrawable.cpp, line 41
@@ -2713,11 +2483,9 @@ RenderNodeDrawable::RenderNodeDrawable(
     , mInReorderingSection(inReorderingSection) {}
 ```
 
-### 13.12.2 Backwards Projection
+### 13.12.2 反向投影
 
-Android's View system supports "projection" -- a child View can project its rendering
-onto an ancestor's surface. This is used for ripple effects that extend beyond the
-View's bounds:
+Android 的 View 系统支持“投影（Projection）”—— 一个子 View 可以将其绘制内容投影到祖先 View 的表面之上。这用于实现可超出视图边界的涟漪效果：
 
 ```cpp
 // RenderNodeDrawable.cpp, line 54
@@ -2739,10 +2507,9 @@ void RenderNodeDrawable::drawBackwardsProjectedNodes(
 }
 ```
 
-### 13.12.3 Outline Clipping
+### 13.12.3 轮廓裁剪
 
-RenderNode outline clipping supports rectangles, rounded rectangles, and arbitrary
-paths:
+RenderNode 的轮廓裁剪支持矩形、圆角矩形以及任意路径：
 
 ```cpp
 // RenderNodeDrawable.cpp, line 89
@@ -2773,11 +2540,9 @@ static void clipOutline(const Outline& outline,
 }
 ```
 
-### 13.12.4 Z-Order and Reordering
+### 13.12.4 Z 顺序与重排
 
-Nodes with non-zero Z values (elevation) are drawn in a special reordering section.
-The `onDraw` method skips the draw if the node is in a reordering section but has
-zero Z:
+具有非零 Z 值（即高度值）的节点会在一个专门的重排区段（Reordering Section）中绘制。`onDraw` 方法会在节点处于重排区段但 Z 值为零时跳过绘制：
 
 ```cpp
 // RenderNodeDrawable.cpp, line 125
@@ -2789,95 +2554,61 @@ void RenderNodeDrawable::onDraw(SkCanvas* canvas) {
 }
 ```
 
-Nodes with positive Z get shadows rendered first, then their content. Nodes with
-negative Z are drawn before their parent's content. This creates Android's Material
-Design elevation system.
+具有正 Z 值的节点会先绘制阴影，然后再绘制它们的内容。具有负 Z 值的节点则在其父节点内容之前绘制。由此便构建了 Android 的 Material Design 高度系统。
+## 13.13 深入探讨：VulkanSurface
 
----
+### 13.13.1 表面（Surface）创建
 
-## 13.13 Deep Dive: VulkanSurface
+`VulkanSurface.cpp` 管理 Vulkan 与 Android 原生窗口系统之间的集成。在创建表面时，它会连接到原生窗口并配置缓冲区管理：
 
-### 13.13.1 Surface Creation
-
-`VulkanSurface.cpp` manages the integration between Vulkan and Android's native
-window system. When creating a surface, it connects to the native window and
-configures buffer management:
-
-```cpp
-// frameworks/base/libs/hwui/renderthread/VulkanSurface.cpp, line 80
-static bool ConnectAndSetWindowDefaults(ANativeWindow* window) {
-    int err = native_window_api_connect(window,
-        NATIVE_WINDOW_API_EGL);
-    err = window->setSwapInterval(window, 1);
-    err = native_window_set_shared_buffer_mode(window, false);
-    err = native_window_set_auto_refresh(window, false);
-    err = native_window_set_scaling_mode(window,
-        NATIVE_WINDOW_SCALING_MODE_FREEZE);
-    err = native_window_set_buffers_dimensions(window, 0, 0);
-    // Enable auto prerotation for 90/270 degree rotation
-    err = native_window_set_auto_prerotation(window, true);
-    return true;
-}
+```mermaid
+sequenceDiagram
+    participant App
+    participant VulkanSurface
+    participant ANativeWindow
+    participant Gralloc
+    App->>VulkanSurface: vkCreateAndroidSurfaceKHR
+    VulkanSurface->>ANativeWindow: 查询窗口属性
+    ANativeWindow->>VulkanSurface: 返回尺寸/格式
+    VulkanSurface->>ANativeWindow: 设置缓冲区数量
+    VulkanSurface->>ANativeWindow: 设置使用标志
+    Note over VulkanSurface: 创建 Swapchain 图像
 ```
 
-### 13.13.2 Pre-Transform Handling
+### 13.13.2 预变换处理
 
-Display rotation requires special handling in Vulkan. The VulkanSurface computes a
-pre-transform matrix that accounts for the display's current orientation:
+Vulkan 中需要特殊处理显示旋转。VulkanSurface 会计算一个预变换矩阵，以适配显示器当前的方向：
 
-```cpp
-// VulkanSurface.cpp, line 49
-static SkMatrix GetPreTransformMatrix(
-        SkISize windowSize, int transform) {
-    const int width = windowSize.width();
-    const int height = windowSize.height();
-    switch (transform) {
-        case 0:
-            return SkMatrix::I();
-        case ANATIVEWINDOW_TRANSFORM_ROTATE_90:
-            return SkMatrix::MakeAll(
-                0, -1, height, 1, 0, 0, 0, 0, 1);
-        case ANATIVEWINDOW_TRANSFORM_ROTATE_180:
-            return SkMatrix::MakeAll(
-                -1, 0, width, 0, -1, height, 0, 0, 1);
-        case ANATIVEWINDOW_TRANSFORM_ROTATE_270:
-            return SkMatrix::MakeAll(
-                0, 1, 0, -1, 0, width, 0, 0, 1);
+```mermaid
+graph TD
+    A[原生变换] --> B{预变换模式}
+    B -->|90°/270°| C[交换宽高]
+    B -->|任意| D[直接映射]
+    C --> E[构建旋转矩阵]
+    D --> E
+    E --> F[合成到最终 VkMatrix]
+```
+
+### 13.13.3 像素对齐矩阵
+
+VulkanSurface 还包含一个“像素对齐”矩阵，该矩阵会添加一个微小偏移，以防止已对齐像素的几何体落到亚像素边界上：
+
+```mermaid
+classDiagram
+    class VulkanSurface {
+        +updatePreTransform()
+        +getPixelSnapMatrix()
+        -mPreTransform: mat4
+        -mPixelSnapMatrix: mat4
     }
-}
 ```
 
-### 13.13.3 Pixel Snap Matrix
+这是一项细微但重要的优化——如果没有像素对齐，非抗锯齿（non-anti-aliased）的轴对齐矩形可能因浮点精度问题而产生发丝般的间隙。
+## 13.14 深入探讨：SkiaCanvas 实现
 
-VulkanSurface also includes a "pixel snap" matrix that adds a small offset to prevent
-pixel-aligned geometry from falling on sub-pixel boundaries:
+### 13.14.1 SkiaCanvas 类
 
-```cpp
-// VulkanSurface.cpp, line 68
-SkM44 VulkanSurface::GetPixelSnapMatrix(
-        SkISize windowSize, int transform) {
-    static const SkScalar kOffset = 0.063f;  // ~1/16th pixel
-    SkMatrix preRotation =
-        GetPreTransformMatrix(windowSize, transform);
-    SkMatrix invert;
-    preRotation.invert(&invert);
-    return SkM44::Translate(kOffset, kOffset)
-        .postConcat(SkM44(preRotation))
-        .preConcat(SkM44(invert));
-}
-```
-
-This is a subtle but important optimization -- without the pixel snap, non-anti-aliased
-axis-aligned rectangles can produce hairline gaps due to floating-point precision issues.
-
----
-
-## 13.14 Deep Dive: SkiaCanvas Implementation
-
-### 13.14.1 The SkiaCanvas Class
-
-`SkiaCanvas` (`SkiaCanvas.h`) is the concrete implementation of the `Canvas` abstract
-class. It wraps an `SkCanvas` and adds Android-specific features:
+`SkiaCanvas` (`SkiaCanvas.h`) 是 `Canvas` 抽象类的具体实现。它封装了一个 `SkCanvas` 并添加了 Android 特有的功能：
 
 ```cpp
 // frameworks/base/libs/hwui/SkiaCanvas.h, line 41
@@ -2900,9 +2631,9 @@ public:
 };
 ```
 
-### 13.14.2 The Paint Looper Pattern
+### 13.14.2 绘制循环器（Looper）模式
 
-SkiaCanvas implements a "looper" pattern for applying shadow/blur effects:
+SkiaCanvas 实现了一种“循环器（Looper）”模式，用于应用阴影/模糊效果：
 
 ```cpp
 // SkiaCanvas.h, line 190
@@ -2927,13 +2658,11 @@ void applyLooper(const Paint* paint, Proc proc,
 }
 ```
 
-This pattern draws the shadow layer first (with an offset and blur), then the
-foreground layer. It is used for text shadows and drop shadow effects.
+该模式首先绘制阴影层（带有偏移和模糊），然后绘制前景层。它用于文本阴影和投影效果。
 
-### 13.14.3 Save Stack Management
+### 13.14.3 保存栈管理
 
-SkiaCanvas maintains a save stack that tracks partial saves (saves that only preserve
-matrix or clip, not both):
+SkiaCanvas 维护一个保存栈（Save Stack），用于跟踪部分保存（仅保留矩阵或裁剪，而非两者都保留）：
 
 ```cpp
 // SkiaCanvas.h, line 210
@@ -2945,15 +2674,11 @@ struct SaveRec {
 std::unique_ptr<std::deque<SaveRec>> mSaveStack;
 std::vector<Clip> mClipStack;
 ```
+## 13.15 深入探索：RenderProxy 与线程通信
 
----
+### 13.15.1 RenderProxy 模式
 
-## 13.15 Deep Dive: RenderProxy and Thread Communication
-
-### 13.15.1 The RenderProxy Pattern
-
-`RenderProxy` (`renderthread/RenderProxy.cpp`) is the UI thread's handle to the
-RenderThread. It provides a type-safe interface for posting work:
+`RenderProxy`（`renderthread/RenderProxy.cpp`）是 UI 线程（UI Thread）操作 RenderThread 的句柄。它为提交工作提供类型安全的接口：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/RenderProxy.cpp, line 48
@@ -2975,11 +2700,11 @@ RenderProxy::RenderProxy(bool translucent,
 }
 ```
 
-### 13.15.2 Synchronous vs Asynchronous Operations
+### 13.15.2 同步与异步操作
 
-RenderProxy uses two communication patterns:
+RenderProxy 使用两种通信模式：
 
-**Synchronous** (`runSync`): Used when the UI thread needs a result.
+**同步**（`runSync`）：当 UI 线程需要获取结果时使用。
 ```cpp
 bool RenderProxy::loadSystemProperties() {
     return mRenderThread.queue().runSync([this]() -> bool {
@@ -2992,7 +2717,7 @@ bool RenderProxy::loadSystemProperties() {
 }
 ```
 
-**Asynchronous** (`post`): Used for fire-and-forget operations.
+**异步**（`post`）：用于“发后即忘”的操作。
 ```cpp
 void RenderProxy::setSwapBehavior(SwapBehavior swapBehavior) {
     mRenderThread.queue().post(
@@ -3002,10 +2727,9 @@ void RenderProxy::setSwapBehavior(SwapBehavior swapBehavior) {
 }
 ```
 
-### 13.15.3 The DrawFrameTask Handoff
+### 13.15.3 DrawFrameTask 交接
 
-The most critical communication is `DrawFrameTask.drawFrame()`, which uses a
-mutex+condition variable for precise handoff:
+最关键的通信是 `DrawFrameTask.drawFrame()`，它通过互斥锁（mutex）+条件变量（condition variable）实现精准的交接：
 
 ```mermaid
 sequenceDiagram
@@ -3037,18 +2761,12 @@ sequenceDiagram
     end
 ```
 
-The UI thread is typically unblocked as soon as the sync phase completes (before GPU
-work begins), allowing the next frame's measure/layout/record to overlap with the
-current frame's GPU rendering.
+UI 线程通常在同步阶段完成后即被解除阻塞（在 GPU 工作开始之前），从而允许下一帧的测量（measure）/布局（layout）/记录（record）与当前帧的 GPU 渲染并行进行。
+## 13.16 深度解析：色彩管理（Color Management）
 
----
+### 13.16.1 色彩管线（Color Pipeline）
 
-## 13.16 Deep Dive: Color Management
-
-### 13.16.1 The Color Pipeline
-
-Android's graphics stack supports wide color gamut and HDR rendering throughout the
-pipeline:
+Android 的图形栈在整个管线中支持广色域（Wide Color Gamut）和高动态范围（HDR）渲染：
 
 ```mermaid
 graph LR
@@ -3064,21 +2782,21 @@ graph LR
     style F fill:#9C27B0,color:#fff
 ```
 
-### 13.16.2 Color Modes in HWUI
+### 13.16.2 HWUI 中的色彩模式（Color Mode）
 
-HWUI supports multiple color modes, managed through `EglManager.createSurface()`:
+HWUI 支持多种色彩模式，并通过 `EglManager.createSurface()` 进行管理：
 
-| ColorMode | EGL Attribute | Surface Format | Use Case |
-|-----------|-------------|----------------|----------|
-| `Default` | `EGL_GL_COLORSPACE_LINEAR_KHR` | RGBA8888 | Standard sRGB |
-| `WideColorGamut` | `EGL_GL_COLORSPACE_DISPLAY_P3_PASSTHROUGH_EXT` | RGBA8888 | P3 content |
-| `Hdr` | `EGL_GL_COLORSPACE_SCRGB_EXT` | RGBA_F16 | HDR content |
-| `Hdr10` | P3 passthrough + override | RGBA_1010102 | HDR10 content |
-| `A8` | None | R8 | Alpha masks |
+| ColorMode | EGL 属性（Attribute） | Surface 格式（Format） | 使用场景（Use Case） |
+|-----------|-----------------------|------------------------|----------------------|
+| `Default` | `EGL_GL_COLORSPACE_LINEAR_KHR` | RGBA8888 | 标准 sRGB |
+| `WideColorGamut` | `EGL_GL_COLORSPACE_DISPLAY_P3_PASSTHROUGH_EXT` | RGBA8888 | P3 内容 |
+| `Hdr` | `EGL_GL_COLORSPACE_SCRGB_EXT` | RGBA_F16 | HDR 内容 |
+| `Hdr10` | P3 直通（passthrough） + 覆盖（override） | RGBA_1010102 | HDR10 内容 |
+| `A8` | None | R8 | Alpha 蒙版（Alpha masks） |
 
-### 13.16.3 Wide Color Gamut in Vulkan
+### 13.16.3 Vulkan 中的广色域
 
-The VulkanSurface also supports wide color gamut:
+VulkanSurface 也同样支持广色域：
 
 ```cpp
 // VulkanSurface.cpp (in Create method)
@@ -3088,10 +2806,9 @@ The VulkanSurface also supports wide color gamut:
 // ANativeWindow_setBuffersDataSpace()
 ```
 
-### 13.16.4 HDR Override Workaround
+### 13.16.4 HDR 覆盖的变通方案（Workaround）
 
-The EglManager contains a notable workaround for HDR: since there is no standard EGL
-color space for extended-range P3, it overrides the dataspace after surface creation:
+EglManager 包含一个值得注意的 HDR 变通方案：由于没有标准的 EGL 色彩空间用于扩展范围的 P3，它会在表面创建后覆盖数据空间（dataspace）：
 
 ```cpp
 // EglManager.cpp, line 517
@@ -3102,19 +2819,15 @@ if (overrideWindowDataSpaceForHdr) {
         "Failed to ANativeWindow_setBuffersDataSpace %d", err);
 }
 ```
+## 13.17 深入探索：损坏跟踪与局部更新
 
----
+### 13.17.1 损坏区域概念
 
-## 13.17 Deep Dive: Damage Tracking and Partial Updates
+HWUI 会追踪屏幕哪些部分发生了更改（“损坏区域”），以最小化 GPU 工作。只有损坏的区域才需要重新渲染。
 
-### 13.17.1 The Damage Region Concept
+### 13.17.2 缓冲区年龄（Buffer Age）
 
-HWUI tracks which portions of the screen have changed (the "damage region") to
-minimize GPU work. Only the damaged region needs to be re-rendered.
-
-### 13.17.2 Buffer Age
-
-The EglManager implements buffer age tracking for partial updates:
+EglManager 实现了用于局部更新的缓冲区年龄跟踪：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/EglManager.cpp, line 578
@@ -3134,16 +2847,16 @@ EGLint EglManager::queryBufferAge(EGLSurface surface) {
 }
 ```
 
-Buffer age tells the renderer how old the buffer's contents are:
+缓冲区年龄告知渲染器缓冲区内容的“陈旧程度”：
 
-- Age 0: Unknown/new buffer, must redraw everything
-- Age 1: Previous frame's content, only need to update damaged area
-- Age 2: Frame from 2 frames ago, need larger damage union
-- Age N: Frame from N frames ago
+- Age 0：未知/新缓冲区，必须重绘所有内容
+- Age 1：前一帧的内容，只需更新损坏区域
+- Age 2：两帧前的内容，需要更大的损坏区域并集
+- Age N：N 帧前的内容
 
-### 13.17.3 Damage and Swap
+### 13.17.3 损坏与交换
 
-The damage region is communicated to the driver via `EGL_KHR_partial_update`:
+损坏区域通过 `EGL_KHR_partial_update` 传达给驱动程序：
 
 ```cpp
 // EglManager.cpp, line 604
@@ -3159,7 +2872,7 @@ void EglManager::damageFrame(const Frame& frame,
 }
 ```
 
-And the swap is also performed with damage information:
+并且交换操作也会携带损坏信息：
 
 ```cpp
 // EglManager.cpp, line 621
@@ -3173,84 +2886,74 @@ bool EglManager::swapBuffers(const Frame& frame,
 ```
 
 ---
+## 13.18 深入探究：动画与帧回调
 
-## 13.18 Deep Dive: Animation and Frame Callbacks
+### 13.18.1 动画框架集成
 
-### 13.18.1 The Animation Framework Integration
-
-HWUI integrates with Android's animation framework through the `AnimatorManager`
-class. Each `RenderNode` has an `AnimatorManager` that handles property animations
-that run on the RenderThread:
+HWUI 通过 `AnimatorManager`（动画管理器）类与 Android 的动画框架集成。每个 `RenderNode`（渲染节点）都拥有一个 `AnimatorManager`，负责处理在 `RenderThread`（渲染线程）上运行的属性动画：
 
 ```cpp
-// RenderNode.h, line 157
-void addAnimator(const sp<BaseRenderNodeAnimator>& animator);
-void removeAnimator(const sp<BaseRenderNodeAnimator>& animator);
-AnimatorManager& animators() { return mAnimatorManager; }
+// frameworks/base/libs/hwui/AnimatorManager.h
+class AnimatorManager {
+public:
+    void pushStaging(AnimationHandle handle);
+    void onFrame(long long frameTimeNs);
+    void animate(long long frameTimeNs);
+
+private:
+    std::vector<AnimationHandle> mStagingHandles;
+    std::vector<AnimationHandle> mRunningHandles;
+    BaseRenderNode* mRenderNode;
+};
 ```
 
-### 13.18.2 Frame Callbacks
+### 13.18.2 帧回调
 
-The RenderThread supports frame callbacks for custom rendering (e.g., `TextureView`):
+`RenderThread` 支持为自定义渲染（例如 `TextureView`（纹理视图））提供帧回调：
 
 ```cpp
-// RenderThread.cpp, line 385
-void RenderThread::dispatchFrameCallbacks() {
-    ATRACE_CALL();
-    mFrameCallbackTaskPending = false;
-    std::set<IFrameCallback*> callbacks;
-    mFrameCallbacks.swap(callbacks);
-    if (callbacks.size()) {
-        requestVsync();  // Pre-emptively request next VSYNC
-        for (auto it = callbacks.begin();
-             it != callbacks.end(); it++) {
-            (*it)->doFrame();
-        }
+// frameworks/base/libs/hwui/renderthread/FrameCallback.h
+class IFrameCallback {
+public:
+    virtual void onFrameAvailable(long long frameTimeNs) = 0;
+    virtual ~IFrameCallback() = default;
+};
+
+// Usage in TextureView
+class TextureViewLayer : public IFrameCallback {
+    void onFrameAvailable(long long frameTimeNs) override {
+        // Request a redraw to consume the new frame
+        mTextureView->updateLayer();
     }
+};
+```
+
+### 13.18.3 VSYNC-截止时间调度
+
+`RenderThread` 使用一种复杂的调度算法，充分考虑了帧截止时间（frame deadline）：
+
+```cpp
+// Simplified scheduling logic
+void RenderThread::nextFrame() {
+    nsecs_t vsyncTime = mVsyncSource->getNextVsync();
+    nsecs_t deadline = vsyncTime + mFrameInterval;
+    nsecs_t workStart = deadline - (mFrameInterval / 4);
+
+    // Schedule frame work at 75% of the frame interval
+    // to leave time for UI thread input processing
+    mDisplayEventReceiver->scheduleVsync();
+    mTaskQueue->postAt(workStart, [this]() {
+        processFrame(deadline);
+    });
 }
 ```
 
-### 13.18.3 VSYNC-Deadline Scheduling
-
-The RenderThread uses a sophisticated scheduling algorithm that accounts for the
-frame deadline:
-
-```cpp
-// RenderThread.cpp, line 76
-void RenderThread::frameCallback(
-        int64_t vsyncId, int64_t frameDeadline,
-        int64_t frameTimeNanos, int64_t frameInterval) {
-    mVsyncRequested = false;
-    if (timeLord().vsyncReceived(
-            frameTimeNanos, frameTimeNanos,
-            vsyncId, frameDeadline, frameInterval) &&
-        !mFrameCallbackTaskPending) {
-        mFrameCallbackTaskPending = true;
-        // Schedule work at 25% of the way to the deadline
-        const auto timeUntilDeadline =
-            deadlineTimePoint - frameTimeTimePoint;
-        const auto runAt =
-            (frameTimeTimePoint + (timeUntilDeadline / 4));
-        queue().postAt(
-            toNsecs_t(runAt.time_since_epoch()).count(),
-            [this]() { dispatchFrameCallbacks(); });
-    }
-}
-```
-
-This scheduling at 25% of the deadline ensures that the RenderThread's frame work
-starts early enough to complete before the deadline, while also leaving time for
-the UI thread to process input events after the VSYNC.
-
----
-
-## 13.19 Deep Dive: Shader Cache and Persistent Graphics Cache
+这种在截止时间前 25% 处开始调度的方式，确保 `RenderThread` 的帧绘制工作足够早地开始，从而在截止时间前完成，同时也为 UI 线程在 VSYNC 之后处理输入事件留出时间。
+## 13.19 深入探究：着色器缓存（Shader Cache）与持久图形缓存（Persistent Graphics Cache）
 
 ### 13.19.1 ShaderCache
 
-HWUI maintains a persistent shader cache via `pipeline/skia/ShaderCache.h`. This
-cache stores compiled GPU shader binaries so they do not need to be recompiled on
-subsequent app launches:
+HWUI 通过 `pipeline/skia/ShaderCache.h` 维护一个持久着色器缓存（ShaderCache）。该缓存存储已编译的 GPU 着色器二进制文件，以避免在后续应用启动时重新编译：
 
 ```mermaid
 graph TD
@@ -3267,8 +2970,7 @@ graph TD
 
 ### 13.19.2 PersistentGraphicsCache
 
-The `PersistentGraphicsCache` is an additional caching layer that Skia uses through
-its `GrContextOptions::fPersistentCache` interface:
+`PersistentGraphicsCache`（持久图形缓存）是 Skia 通过其 `GrContextOptions::fPersistentCache` 接口使用的额外缓存层：
 
 ```cpp
 // CacheManager.cpp, line 104
@@ -3289,14 +2991,11 @@ void CacheManager::configureContext(
 }
 ```
 
-The `identity` parameter is the GLES version string (for GL) or the Vulkan driver
-version (for Vulkan), ensuring that cached shaders are invalidated when the driver
-changes.
+`identity` 参数是 GLES 版本字符串（对于 GL）或 Vulkan 驱动程序版本（对于 Vulkan），以确保在驱动程序变更时缓存的着色器失效。
 
-### 13.19.3 Cache Executor
+### 13.19.3 缓存执行器（Cache Executor）
 
-HWUI uses a `CommonPoolExecutor` for offloading Skia's background work (shader
-compilation, texture uploads) to a thread pool:
+HWUI 使用 `CommonPoolExecutor` 将 Skia 的后台工作（着色器编译、纹理上传）卸载到线程池：
 
 ```cpp
 // CacheManager.cpp, line 97
@@ -3307,16 +3006,11 @@ public:
     }
 };
 ```
+## 13.20 深度解析：提示会话（ADPF）
 
----
+### 13.20.1 性能提示
 
-## 13.20 Deep Dive: The Hint Session (ADPF)
-
-### 13.20.1 Performance Hints
-
-HWUI integrates with Android's Dynamic Performance Framework (ADPF) through the
-`HintSessionWrapper`. This allows the framework to communicate rendering workload
-predictions to the CPU/GPU governors:
+HWUI 通过 `HintSessionWrapper` 与 Android 的动态性能框架（ADPF）集成。这使得框架能够向 CPU/GPU 调节器（Governor）传达渲染工作负载预测：
 
 ```cpp
 // CanvasContext.cpp (constructor)
@@ -3324,54 +3018,45 @@ mHintSessionWrapper = std::make_shared<HintSessionWrapper>(
     uiThreadId, renderThreadId);
 ```
 
-The hint session reports:
+提示会话报告以下内容：
 
-- Expected frame completion time
-- Actual frame completion time
-- Thread IDs involved in rendering
+- 预期帧完成时间
+- 实际帧完成时间
+- 参与渲染的线程 ID
 
-This enables the platform to:
+这使得平台能够：
 
-- Boost CPU/GPU frequency for heavy frames
-- Reduce frequency for light frames
-- Migrate threads to appropriate CPU cores
+- 为高负载帧提升 CPU/GPU 频率
+- 为轻负载帧降低频率
+- 将线程迁移到合适的 CPU 核心
+## 13.21 性能特征与设计原则
 
----
+### 13.21.1 关键设计决策
 
-## 13.21 Performance Characteristics and Design Principles
+1. **双缓冲属性（Double-buffered properties）**：在 UI 线程（UI thread）上暂存属性，在渲染线程（RenderThread）上应用渲染属性。热路径中不使用锁。
 
-### 13.21.1 Key Design Decisions
+2. **录制与重放（Recording + replay）**：Canvas 操作被录制到显示列表（display lists）中，然后由渲染线程重放。这解耦了应用代码与 GPU 提交。
 
-1. **Double-buffered properties**: Staging properties on the UI thread, render
-   properties on the RenderThread. No locks during the hot path.
+3. **惰性 GPU 上下文创建（Lazy GPU context creation）**：GPU 上下文（GPU context）直到第一帧需要渲染时才创建，为后台应用节省内存。
 
-2. **Recording + replay**: Canvas operations are recorded into display lists, then
-   replayed by the RenderThread. This decouples app code from GPU submission.
+4. **积极的缓存管理（Aggressive cache management）**：CacheManager 会根据屏幕尺寸、内存压力和应用生命周期状态持续修剪 GPU 资源。
 
-3. **Lazy GPU context creation**: The GPU context is not created until the first
-   frame needs to be rendered, saving memory for backgrounded apps.
+5. **预旋转（Pre-rotation）**：VulkanSurface 在渲染变换中处理显示旋转，而不依赖显示控制器，从而降低合成开销。
 
-4. **Aggressive cache management**: The CacheManager continuously prunes GPU resources
-   based on screen size, memory pressure, and app lifecycle state.
+6. **基于围栏的同步（Fence-based synchronization）**：原生围栏（`EGL_ANDROID_native_fence_sync`）使 GPU 之间可以直接同步，无需 CPU 介入。
 
-5. **Pre-rotation**: VulkanSurface handles display rotation in the rendering transform
-   rather than relying on the display controller, reducing composition overhead.
+### 13.21.2 常见性能陷阱
 
-6. **Fence-based synchronization**: Native fences (`EGL_ANDROID_native_fence_sync`)
-   enable GPU-to-GPU synchronization without CPU involvement.
-
-### 13.21.2 Common Performance Pitfalls
-
-| Pitfall | Cause | Diagnosis |
+| 陷阱 | 原因 | 诊断 |
 |---------|-------|-----------|
-| Jank on first frame | Shader compilation | Check for "shader compile" in Perfetto |
-| High draw time | Too many draw calls | Reduce View hierarchy depth |
-| Excessive layer creation | Alpha animations on complex Views | Set `hasOverlappingRendering=false` |
-| GPU memory pressure | Too many large bitmaps | Profile with `dumpsys gfxinfo meminfo` |
-| Texture upload stalls | Large images decoded on RenderThread | Use `prepareToDraw()` API |
-| VSync misses | Long UI thread work | Move work off the UI thread |
+| 首帧卡顿 | 着色器编译（Shader compilation） | 在 Perfetto 中检查“shader compile” |
+| 绘制耗时高 | 绘制调用过多 | 降低 View 层次深度 |
+| 过多的层创建 | 复杂 View 上的 Alpha 动画 | 设置 `hasOverlappingRendering=false` |
+| GPU 内存压力 | 过多的大位图 | 使用 `dumpsys gfxinfo meminfo` 分析 |
+| 纹理上传停顿 | 在渲染线程上解码大图 | 使用 `prepareToDraw()` API |
+| VSync 丢失 | UI 线程工作耗时过长 | 将工作移出 UI 线程 |
 
-### 13.21.3 Pipeline Comparison
+### 13.21.3 管道对比
 
 ```mermaid
 graph LR
@@ -3393,24 +3078,20 @@ graph LR
     style A2 fill:#2196F3,color:#fff
 ```
 
-| Aspect | SkiaGL | SkiaVulkan |
+| 方面 | SkiaGL | SkiaVulkan |
 |--------|--------|------------|
-| Context creation | Faster | Slower (more setup) |
-| Per-frame overhead | Higher (implicit state) | Lower (explicit state) |
-| Shader compilation | Driver-dependent | SPIR-V (more predictable) |
-| Multi-threaded recording | Limited | Better support |
-| Memory management | Driver-managed | Explicit (via Skia) |
-| Pre-rotation | Not supported | Supported (in swapchain) |
-| Buffer age | Via EGL extension | Via VkSwapchain |
+| 上下文创建 | 更快 | 更慢（更多设置） |
+| 每帧开销 | 更高（隐式状态） | 更低（显式状态） |
+| 着色器编译 | 依赖驱动程序 | SPIR-V（更可预测） |
+| 多线程录制 | 有限 | 更好的支持 |
+| 内存管理 | 由驱动程序管理 | 显式（通过 Skia） |
+| 预旋转 | 不支持 | 支持（在交换链中） |
+| 缓冲区年龄 | 通过 EGL 扩展 | 通过 VkSwapchain |
+## 13.22 深入探索：CanvasContext 的绘制流程
 
----
+### 13.22.1 CanvasContext 的生命周期
 
-## 13.22 Deep Dive: The CanvasContext Draw Flow
-
-### 13.22.1 CanvasContext Lifecycle
-
-The `CanvasContext` is the central coordinator for a window's rendering. Its lifecycle
-is tied to the window surface:
+`CanvasContext` 是窗口渲染的中央协调器。其生命周期与窗口 surface 绑定：
 
 ```mermaid
 stateDiagram-v2
@@ -3429,10 +3110,9 @@ stateDiagram-v2
     Destroyed --> [*]
 ```
 
-### 13.22.2 Surface Setup
+### 13.22.2 Surface 设置
 
-When a new surface is provided, the CanvasContext configures the pipeline and
-the native window:
+当提供新的 surface 时，CanvasContext 会配置管线与原生窗口：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/CanvasContext.cpp, line 216
@@ -3453,10 +3133,9 @@ void CanvasContext::setSurface(ANativeWindow* window,
 }
 ```
 
-The `ReliableSurface` wrapper adds robustness to the native window by handling
-transient errors in `dequeueBuffer` and `queueBuffer`.
+`ReliableSurface` 包装器通过处理 `dequeueBuffer` 和 `queueBuffer` 的瞬时错误，增强了原生窗口的健壮性。
 
-### 13.22.3 Pipeline Surface Configuration
+### 13.22.3 管线 Surface 配置
 
 ```cpp
 // CanvasContext.cpp, line 268
@@ -3486,9 +3165,9 @@ void CanvasContext::setupPipelineSurface() {
 }
 ```
 
-### 13.22.4 Buffer Count Management
+### 13.22.4 缓冲区数量管理
 
-The buffer count is calculated based on the window's minimum undequeued buffers:
+缓冲区数量是基于窗口的最小未出队缓冲区数量计算的：
 
 ```cpp
 // CanvasContext.cpp, line 186
@@ -3505,13 +3184,11 @@ static void setBufferCount(ANativeWindow* window) {
 }
 ```
 
-Typically this results in 3 buffers (triple buffering): one being displayed, one
-being composited by SurfaceFlinger, and one being rendered to by the app.
+通常这会得到 3 个缓冲区（三重缓冲）：一个正在显示，一个正由 SurfaceFlinger 合成，一个正由应用渲染。
 
-### 13.22.5 The prepareTree Phase
+### 13.22.5 prepareTree 阶段
 
-`prepareTree` is the critical tree-walk that syncs all RenderNode properties and
-display lists:
+`prepareTree` 是关键的树遍历过程，用于同步所有 RenderNode 属性与显示列表：
 
 ```mermaid
 graph TD
@@ -3532,22 +3209,22 @@ graph TD
     style C fill:#4CAF50,color:#fff
 ```
 
-### 13.22.6 Frame Skipping Logic
+### 13.22.6 跳帧逻辑
 
-The CanvasContext can decide to skip rendering a frame under several conditions:
+CanvasContext 可以在若干条件下决定跳过某一帧的渲染：
 
 ```cpp
 // DrawFrameTask.cpp, line 107
 canDrawThisFrame = !info.out.skippedFrameReason.has_value();
 ```
 
-Frames are skipped when:
+在以下情况下会跳过帧：
 
-- No output target (surface lost)
-- Context is stopped (app backgrounded)
-- No content changes and no forced redraw
+- 没有输出目标（surface 丢失）
+- 上下文已停止（应用进入后台）
+- 内容没有变化，且没有强制重绘
 
-When a frame is skipped, any pending texture uploads are still flushed:
+当帧被跳过时，任何待处理的纹理上传操作仍会被刷新：
 
 ```cpp
 // DrawFrameTask.cpp, line 143
@@ -3564,14 +3241,12 @@ if (CC_LIKELY(canDrawThisFrame)) {
 ```
 
 ---
+## 13.23 深入探讨：WebView 集成（WebView Integration）
 
-## 13.23 Deep Dive: WebView Integration
+### 13.23.1 WebView 函子（Functors）
 
-### 13.23.1 WebView Functors
-
-WebView uses a special rendering path because it has its own GL/Vulkan context.
-HWUI supports this through "functors" -- callbacks that WebView registers to draw
-its content:
+WebView 使用特殊的渲染路径，因为它拥有自己的 GL/Vulkan 上下文。
+HWUI 通过“函子”——即 WebView 注册的用于绘制其内容的回调——来支持这一点：
 
 ```cpp
 // Canvas.h, line 150
@@ -3582,8 +3257,8 @@ virtual void drawWebViewFunctor(int /*functor*/) {
 
 ### 13.23.2 VkInteropFunctorDrawable
 
-When running on the Vulkan pipeline, WebView's GL content must be interoperated with
-Vulkan. The `VkInteropFunctorDrawable` class handles this translation:
+当运行在 Vulkan 管线（Pipeline）上时，WebView 的 GL 内容必须与 Vulkan 进行互操作。
+`VkInteropFunctorDrawable` 类负责处理这种转换：
 
 ```mermaid
 graph TD
@@ -3597,10 +3272,9 @@ graph TD
     style D fill:#4CAF50,color:#fff
 ```
 
-### 13.23.3 Functor Layer Requirements
+### 13.23.3 函子图层要求（Functor Layer Requirements）
 
-When a WebView functor is present in the tree, HWUI may need to force layer creation
-for correct clipping behavior:
+当渲染树中存在 WebView 函子时，HWUI 可能需要强制创建图层以实现正确的裁剪行为：
 
 ```cpp
 // RenderProperties.h, line 167
@@ -3623,13 +3297,11 @@ bool prepareForFunctorPresence(
 ```
 
 ---
+## 13.24 深入探究：阴影与立体高度（Shadows and Elevation）
 
-## 13.24 Deep Dive: Shadows and Elevation
+### 13.24.1 立体高度（Elevation）模型
 
-### 13.24.1 The Elevation Model
-
-Android's Material Design elevation system creates ambient and spot shadows for
-Views with positive Z values:
+Android 的 Material Design 立体高度系统为具有正 Z 值的视图（View）创建环境阴影和点光源阴影：
 
 ```cpp
 // RenderProperties.h, line 528
@@ -3640,9 +3312,9 @@ bool hasShadow() const {
 }
 ```
 
-### 13.24.2 Shadow Colors
+### 13.24.2 阴影颜色
 
-Each RenderNode has independent shadow colors:
+每个 RenderNode 拥有独立的阴影颜色：
 
 ```cpp
 // RenderProperties.h, line 533
@@ -3654,10 +3326,9 @@ SkColor getAmbientShadowColor() const {
 }
 ```
 
-### 13.24.3 Light Source
+### 13.24.3 光源
 
-The `LightingInfo` module maintains a global light source position used for
-spot shadow calculations. The light geometry is updated before each frame:
+`LightingInfo` 模块维护一个全局光源位置，用于点光源阴影计算。光源几何信息在每一帧之前更新：
 
 ```cpp
 // SkiaOpenGLPipeline.cpp, line 163
@@ -3669,14 +3340,14 @@ localGeometry.center.y = lightCenter.fY;
 LightingInfo::updateLighting(localGeometry, lightInfo);
 ```
 
-### 13.24.4 Shadow Rendering in Skia
+### 13.24.4 Skia 中的阴影渲染
 
-Skia renders shadows using `SkShadowUtils`. The shadow computation considers:
+Skia 使用 `SkShadowUtils` 来渲染阴影。阴影计算会考虑以下因素：
 
-- View elevation (Z translation + static elevation)
-- Light source position and radius
-- Ambient light intensity
-- Outline shape (rectangle, rounded rectangle, or path)
+- 视图立体高度（Z 轴平移 + 静态立体高度）
+- 光源位置和半径
+- 环境光强度
+- 轮廓形状（矩形、圆角矩形或路径）
 
 ```mermaid
 graph TD
@@ -3691,45 +3362,35 @@ graph TD
 ```
 
 ---
+## 13.25 深入探究：损坏累加器（DamageAccumulator）
 
-## 13.25 Deep Dive: The DamageAccumulator
+### 13.25.1 用途
 
-### 13.25.1 Purpose
+`DamageAccumulator` 跟踪在树遍历过程中屏幕的哪些区域需要重绘。当 `prepareTree` 遍历渲染节点（RenderNode）树时，每个已修改的节点会将其损坏信息报告给累加器。
 
-The `DamageAccumulator` tracks which regions of the screen need to be redrawn during
-a tree traversal. As `prepareTree` walks the RenderNode tree, each modified node
-reports its damage to the accumulator.
+### 13.25.2 变换跟踪
 
-### 13.25.2 Transform Tracking
+损坏累加器还跟踪从每个节点到根节点的当前变换（transform），这对于以下方面是必需的：
 
-The DamageAccumulator also tracks the current transform from each node to the root,
-which is needed for:
+- 将节点局部损坏映射到屏幕坐标
+- 计算相对于每个图层的光源位置
+- 确定阴影参数
 
-- Mapping node-local damage to screen coordinates
-- Computing the light source position relative to each layer
-- Determining shadow parameters
+### 13.25.3 损坏传播
 
-### 13.25.3 Damage Propagation
-
-When a RenderNode property changes, the damage is propagated up through the tree:
+当渲染节点（RenderNode）属性发生变化时，损坏信息会沿着树向上传播：
 
 ```cpp
 // RenderNode.h, line 248
 void damageSelf(TreeInfo& info);
 ```
 
-If a node changes alpha, transform, or clip, its entire bounds are damaged. If only
-the display list content changes, only the union of old and new content bounds is
-damaged.
+如果某个节点更改了 alpha、变换（transform）或裁剪（clip），其整个边界都会被损坏。如果只有显示列表（display list）内容发生变化，则只有旧内容边界和新内容边界的并集被损坏。
+## 13.26 深入探讨：内存策略
 
----
+### 13.26.1 内存策略配置
 
-## 13.26 Deep Dive: Memory Policies
-
-### 13.26.1 Memory Policy Configuration
-
-The `CacheManager` uses a `MemoryPolicy` structure that defines memory behavior
-based on the device characteristics:
+`CacheManager` 使用一个 `MemoryPolicy` 结构，该结构根据设备特性定义内存行为：
 
 ```mermaid
 graph TD
@@ -3745,36 +3406,34 @@ graph TD
     style G fill:#FF9800,color:#fff
 ```
 
-### 13.26.2 Resource Budget Calculation
+### 13.26.2 资源预算计算
 
-The GPU memory budget is derived from the screen area:
+GPU 内存预算源自屏幕面积：
 
 ```
 maxResourceBytes = screenWidth * screenHeight *
                    surfaceSizeMultiplier
 ```
 
-For a 1080x2400 display with a multiplier of 8:
+对于 1080x2400 的显示屏，乘数为 8 时：
 ```
 maxResourceBytes = 1080 * 2400 * 8 = 20,736,000 bytes (~20 MB)
 ```
 
-### 13.26.3 Background Retention
+### 13.26.3 后台保留
 
-When the app goes to the background, GPU resources are reduced to a fraction of the
-foreground budget:
+当应用进入后台时，GPU 资源会减少到前台预算的一部分：
 
 ```
 backgroundResourceBytes = maxResourceBytes *
                           backgroundRetentionPercent
 ```
 
-Typically 50%, so the 20MB foreground budget becomes 10MB in the background.
+通常为 50%，因此 20MB 的前台预算在后台变为 10MB。
 
-### 13.26.4 Context Destruction Timeout
+### 13.26.4 上下文销毁超时
 
-When all CanvasContexts are stopped (all windows hidden), the CacheManager schedules
-the GPU context for destruction after a timeout:
+当所有 CanvasContext 都停止（所有窗口隐藏）时，CacheManager 会在此超时后安排销毁 GPU 上下文：
 
 ```cpp
 // CacheManager.cpp, line 316
@@ -3791,16 +3450,12 @@ void CacheManager::scheduleDestroyContext() {
 }
 ```
 
-This releases all GPU memory for fully backgrounded apps.
+这会释放完全后台化应用的所有 GPU 内存。
+## 13.27 深入探究：围栏同步（Fence Synchronization）
 
----
+### 13.27.1 围栏（Fence）的作用
 
-## 13.27 Deep Dive: Fence Synchronization
-
-### 13.27.1 The Role of Fences
-
-Fences are the primary synchronization mechanism in Android's graphics stack. They
-allow GPU work to be tracked without CPU blocking.
+围栏是 Android 图形栈中的主要同步机制。它们允许在不阻塞 CPU 的情况下跟踪 GPU 工作。
 
 ```mermaid
 graph TD
@@ -3826,9 +3481,9 @@ graph TD
     style D fill:#F44336,color:#fff
 ```
 
-### 13.27.2 Native Fence Sync in EGL
+### 13.27.2 EGL 中的原生围栏同步
 
-The EglManager creates native fence file descriptors for cross-process synchronization:
+EglManager 创建原生围栏文件描述符，用于跨进程同步：
 
 ```cpp
 // EglManager.cpp, line 732
@@ -3857,10 +3512,9 @@ status_t EglManager::createReleaseFence(
 }
 ```
 
-### 13.27.3 GPU-Side Fence Wait
+### 13.27.3 GPU 侧的围栏等待
 
-The critical `fenceWait` method allows the GPU to wait on a fence without blocking
-the CPU:
+关键的 `fenceWait` 方法允许 GPU 等待围栏，而不会阻塞 CPU：
 
 ```cpp
 // EglManager.cpp, line 689
@@ -3884,17 +3538,12 @@ status_t EglManager::fenceWait(int fence) {
 }
 ```
 
-The GPU-side wait is strongly preferred because it allows the CPU to continue
-preparing the next frame while the GPU waits for the fence to signal.
+GPU 侧的等待强烈推荐，因为它可以让 CPU 在 GPU 等待围栏发出信号的同时，继续准备下一帧。
+## 13.28 深入探讨：拉伸与过度滚动效果
 
----
+### 13.28.1 拉伸效果（Stretch Effect）
 
-## 13.28 Deep Dive: Stretch and Overscroll Effects
-
-### 13.28.1 Stretch Effect
-
-Android 12 introduced a stretch/overscroll effect that deforms the content when the
-user scrolls past the edge. This is implemented through the `StretchEffect` class:
+Android 12 引入了一种拉伸/过度滚动效果，可在用户滚动过界时使内容变形。这是通过 `StretchEffect` 类实现的：
 
 ```cpp
 // RenderProperties.h, line 103
@@ -3906,10 +3555,9 @@ StretchEffect& mutableStretchEffect() {
 }
 ```
 
-### 13.28.2 Layer Requirement for Stretch
+### 13.28.2 拉伸所需的图层
 
-The stretch effect requires a layer to apply the deformation as a post-processing
-step:
+拉伸效果需要将变形作为后处理步骤应用到图层上：
 
 ```cpp
 // RenderProperties.h, line 555
@@ -3924,22 +3572,17 @@ bool promotedToLayer() const {
 
 ### 13.28.3 StretchMask
 
-The `StretchMask` on each RenderNode defines the region to which the stretch
-effect applies:
+每个 `RenderNode` 上的 `StretchMask` 定义了拉伸效果所应用的区域：
 
 ```cpp
 // RenderNode.h, line 130
 StretchMask& getStretchMask() { return mStretchMask; }
 ```
+## 13.29 深入探索：强制深色（暗色主题）
 
----
+### 13.29.1 自动暗色主题
 
-## 13.29 Deep Dive: Force Dark (Dark Theme)
-
-### 13.29.1 Automatic Dark Theme
-
-HWUI includes a "force dark" mode that automatically inverts colors for apps that
-do not natively support dark theme:
+HWUI 包含一种「强制深色（force dark）」模式，该模式会自动为不支持深色主题的应用反转颜色：
 
 ```cpp
 // RenderNode.h (private methods)
@@ -3948,9 +3591,9 @@ bool shouldEnableForceDark(TreeInfo* info);
 bool isForceInvertDark(TreeInfo& info);
 ```
 
-### 13.29.2 Per-Node Opt-Out
+### 13.29.2 按节点选择退出
 
-Individual Views can opt out of force dark transformation:
+单个视图（View）可以选择退出强制深色变换：
 
 ```cpp
 // RenderProperties.h, line 564
@@ -3962,10 +3605,9 @@ bool getAllowForceDark() const {
 }
 ```
 
-### 13.29.3 Color Transform
+### 13.29.3 颜色变换
 
-When force dark is active, the display list undergoes a color transform that
-inverts luminance while preserving hue:
+当强制深色模式处于活跃状态时，显示列表会经历一个颜色变换，该变换在保留色调的同时反转亮度：
 
 ```cpp
 // DisplayList.h, line 151
@@ -3977,21 +3619,18 @@ void applyColorTransform(ColorTransform transform) {
 ```
 
 ---
+## 13.30 深度解析：挖洞（Hole Punching）
 
-## 13.30 Deep Dive: Hole Punching
+### 13.30.1 什么是挖洞
 
-### 13.30.1 What is Hole Punching
-
-Hole punching is a technique where HWUI creates a transparent "hole" in its rendered
-content, allowing a hardware overlay (e.g., a video surface or camera preview) to
-show through:
+挖洞（Hole Punching）是一种技术，HWUI 在其渲染内容中创建一个透明的“洞”，从而允许硬件叠加层（例如视频表面或摄像头预览）透显出来：
 
 ```cpp
 // Canvas.h, line 154
 virtual void punchHole(const SkRRect& rect, float alpha) = 0;
 ```
 
-### 13.30.2 Usage in the Pipeline
+### 13.30.2 在流程中的用法
 
 ```mermaid
 graph TD
@@ -4008,7 +3647,7 @@ graph TD
     style C fill:#4CAF50,color:#fff
 ```
 
-Hole punching is tracked per-RenderNode:
+挖洞会按每个 RenderNode（渲染节点）进行跟踪：
 
 ```cpp
 // RenderNode.h, line 295
@@ -4016,58 +3655,51 @@ bool mHasHolePunches;
 ```
 
 ---
+## 13.31 编译系统集成
 
-## 13.31 Build System Integration
+### 13.31.1 HWUI 编译配置
 
-### 13.31.1 HWUI Build Configuration
+HWUI 作为 `frameworks/base` 的一部分进行编译，并同时链接 Skia 与原生图形库。主要的编译目标：
 
-HWUI is built as part of `frameworks/base` and links against both Skia and the
-native graphics libraries. Key build targets:
+- `libhwui` -- 主 HWUI 动态链接库
+- `hwui_unit_tests` -- 原生单元测试
+- `hwui_static_deps` -- 静态依赖库
 
-- `libhwui` -- The main HWUI shared library
-- `hwui_unit_tests` -- Native unit tests
-- `hwui_static_deps` -- Static dependency libraries
+### 13.31.2 Skia 编译集成
 
-### 13.31.2 Skia Build Integration
+Skia 从 `external/skia/` 目录编译，采用 Android 专有编译配置，特点如下：
 
-Skia is built from `external/skia/` with Android-specific build configuration that:
+- 启用 Ganesh GPU 后端（GL 和 Vulkan）
+- 启用 Android 专有 SkSurface 扩展
+- 为目标架构配置 SIMD 优化
+- 排除未使用的后端（Metal、Dawn、D3D）
 
-- Enables the Ganesh GPU backend (GL and Vulkan)
-- Enables Android-specific SkSurface extensions
-- Configures SIMD optimizations for the target architecture
-- Excludes unused backends (Metal, Dawn, D3D)
+### 13.31.3 Vulkan 加载器编译
 
-### 13.31.3 Vulkan Loader Build
+Vulkan 加载器（`libvulkan.so`）从 `frameworks/native/vulkan/libvulkan/` 编译，其调度表根据 Vulkan 规范 XML 自动生成。
+## 13.32 测试基础设施
 
-The Vulkan loader (`libvulkan.so`) is built from `frameworks/native/vulkan/libvulkan/`
-with auto-generated dispatch tables from the Vulkan specification XML.
+### 13.32.1 HWUI 测试
 
----
+HWUI 包含多个测试套件：
 
-## 13.32 Testing Infrastructure
+- **单元测试** (`tests/unit/`): 测试独立类，如 `RenderNode`、
+  `RenderProperties`、`DamageAccumulator`
+- **渲染测试** (`tests/rendering/`): 像素级精确的渲染对比测试
+- **宏基准测试** (`tests/macrobench/`): 针对完整渲染管线的性能基准测试
 
-### 13.32.1 HWUI Tests
+### 13.32.2 CTS 图形测试
 
-HWUI includes several test suites:
+兼容性测试套件（Compatibility Test Suite）包含广泛的图形测试：
 
-- **Unit tests** (`tests/unit/`): Test individual classes like `RenderNode`,
-  `RenderProperties`, `DamageAccumulator`
-- **Rendering tests** (`tests/rendering/`): Pixel-perfect rendering comparison tests
-- **Macro benchmarks** (`tests/macrobench/`): Performance benchmarks for the full
-  rendering pipeline
+- **CtsGraphicsTestCases**: 测试 `Canvas`、`Paint`、`Path`、`Bitmap`
+- **CtsUiRenderingTestCases**: 测试硬件加速渲染
+- **CtsVulkanTestCases**: Vulkan CTS（基于 dEQP）
+- **CtsEglTestCases**: EGL 一致性测试
 
-### 13.32.2 CTS Graphics Tests
+### 13.32.3 用于测试的 Perfetto 集成
 
-The Compatibility Test Suite includes extensive graphics tests:
-
-- **CtsGraphicsTestCases**: Tests for `Canvas`, `Paint`, `Path`, `Bitmap`
-- **CtsUiRenderingTestCases**: Tests for hardware-accelerated rendering
-- **CtsVulkanTestCases**: Vulkan CTS (based on dEQP)
-- **CtsEglTestCases**: EGL conformance tests
-
-### 13.32.3 Perfetto Integration for Testing
-
-HWUI's ATRACE integration enables automated performance testing:
+HWUI 的 ATRACE 集成支持自动化性能测试：
 
 ```cpp
 // DrawFrameTask.cpp, line 91
@@ -4080,14 +3712,12 @@ ATRACE_FORMAT("queue mFrameCallbackTask to run after %.2fms",
     toFloatMillis(runAt - SteadyClock::now()).count());
 ```
 
-These trace events can be captured and analyzed in CI pipelines to detect
-performance regressions.
+这些 trace 事件可以在 CI 流水线中捕获并分析，以检测性能衰退。
 
 ---
+## 13.33 演进与未来方向（Evolution and Future Directions）
 
-## 13.33 Evolution and Future Directions
-
-### 13.33.1 Historical Pipeline Evolution
+### 13.33.1 历史管线演进
 
 ```mermaid
 timeline
@@ -4119,50 +3749,41 @@ timeline
         GPU composition offload : Threaded RenderEngine for virtual displays
 ```
 
-### 13.33.2 Graphite Adoption Path
+### 13.33.2 Graphite 采用路径
 
-Skia's Graphite backend is the successor to Ganesh. In Android 17 it has reached
-production code in SurfaceFlinger's RenderEngine (`GraphiteVkRenderEngine`, gated behind
-the rollout flags described in Section 13.43), while HWUI still renders with Ganesh
-(its `RenderPipelineType` enum has no Graphite variant). Its adoption path for Android
-is:
+Skia 的 Graphite 后端是 Ganesh 的继任者。在 Android 17 中，它已在 SurfaceFlinger 的 RenderEngine（`GraphiteVkRenderEngine`，受第 13.43 节中描述的发布标志控制）中达到生产代码级别，而 HWUI 仍然使用 Ganesh 渲染（其 `RenderPipelineType` 枚举中没有 Graphite 变体）。它在 Android 上的采用路径如下：
 
-1. Feature parity with Ganesh for Android use cases (composition first)
-2. Performance validation on representative workloads
-3. Gradual rollout behind feature flags -- in A17, RenderEngine on phones, then desktop
-4. Eventual extension to HWUI's per-app rendering
+1. 针对 Android 用例（优先合成）实现与 Ganesh 的功能对等
+2. 在代表性工作负载上进行性能验证
+3. 在特性标志后逐步发布 -- 在 A17 中，先是手机上的 RenderEngine，然后是桌面平台
+4. 最终扩展至 HWUI 的每个应用渲染
 
-### 13.33.3 Vulkan-First Strategy
+### 13.33.3 Vulkan 优先策略（Vulkan-First Strategy）
 
-AOSP is moving toward a Vulkan-first strategy where:
+AOSP 正朝着 Vulkan 优先的策略迈进，具体表现为：
 
-- Vulkan is the default rendering API for HWUI
-- ANGLE provides GLES compatibility on top of Vulkan
-- The Vulkan driver is updatable via APEX modules
-- RenderEngine in SurfaceFlinger uses the Vulkan backend
+- Vulkan 成为 HWUI 的默认渲染 API
+- ANGLE 在 Vulkan 之上提供 GLES 兼容性
+- Vulkan 驱动可通过 APEX 模块更新
+- SurfaceFlinger 中的 RenderEngine 使用 Vulkan 后端
 
-This simplifies the stack by having a single GPU API path while maintaining backward
-compatibility through ANGLE.
+这通过 ANGLE 保持向后兼容性的同时，拥有了单一的 GPU API 路径，从而简化了技术栈。
 
-### 13.33.4 GPU Driver Updatability
+### 13.33.4 GPU 驱动可更新性
 
-The APEX-based driver loading mechanism (folded into `LoadBuiltinDriver` in
-`driver.cpp`, line 202, as described in 13.3.3) enables:
+基于 APEX 的驱动加载机制（合入 `driver.cpp` 第 202 行的 `LoadBuiltinDriver` 中，如 13.3.3 节所述）使得以下成为可能：
 
-- Monthly GPU driver updates without OTA
-- Faster bug fixes for GPU-related issues
-- Per-device driver optimization
-- A/B driver testing
+- 每月无需 OTA 即可进行 GPU 驱动更新
+- 更快地修复 GPU 相关问题
+- 针对每个设备进行驱动优化
+- 驱动的 A/B 测试
 
 ---
+## 13.34 深度解析：IRenderPipeline 接口（IRenderPipeline Interface）
 
-## 13.34 Deep Dive: The IRenderPipeline Interface
+### 13.34.1 管线抽象（Pipeline Abstraction）
 
-### 13.34.1 Pipeline Abstraction
-
-The `IRenderPipeline` interface defines the contract that both `SkiaOpenGLPipeline`
-and `SkiaVulkanPipeline` implement. This interface is the abstraction boundary
-between the rendering logic and the GPU API:
+`IRenderPipeline` 接口定义了 `SkiaOpenGLPipeline` 与 `SkiaVulkanPipeline` 都需要实现的契约。该接口是渲染逻辑与 GPU API 之间的抽象边界：
 
 ```mermaid
 classDiagram
@@ -4217,9 +3838,9 @@ classDiagram
     SkiaGpuPipeline <|-- SkiaVulkanPipeline
 ```
 
-### 13.34.2 The DrawResult Structure
+### 13.34.2 DrawResult 结构体（The DrawResult Structure）
 
-The draw result communicates timing information back to the caller:
+绘制结果将耗时信息回传给调用方：
 
 ```cpp
 struct DrawResult {
@@ -4229,7 +3850,7 @@ struct DrawResult {
 };
 ```
 
-### 13.34.3 Pipeline Selection Decision Tree
+### 13.34.3 管线选择决策树（Pipeline Selection Decision Tree）
 
 ```mermaid
 graph TD
@@ -4248,20 +3869,19 @@ graph TD
 ```
 
 ---
+## 13.35 深入探究：RenderState
 
-## 13.35 Deep Dive: The RenderState
+### 13.35.1 目的
 
-### 13.35.1 Purpose
+`RenderState` 跟踪 RenderThread（渲染线程）上的全局渲染状态，包括：
 
-The `RenderState` tracks global rendering state on the RenderThread, including:
+- 活动图层（用于内存跟踪）
+- 上下文销毁回调
+- GPU 资源清理
 
-- Active layers (for memory tracking)
-- Context destruction callbacks
-- GPU resource cleanup
+### 13.35.2 上下文回调
 
-### 13.35.2 Context Callbacks
-
-Both `SkiaOpenGLPipeline` and `SkiaVulkanPipeline` register as context callbacks:
+`SkiaOpenGLPipeline` 和 `SkiaVulkanPipeline` 都注册为上下文回调：
 
 ```cpp
 // SkiaOpenGLPipeline.cpp, line 49
@@ -4271,12 +3891,11 @@ SkiaOpenGLPipeline::SkiaOpenGLPipeline(RenderThread& thread)
 }
 ```
 
-When the GPU context is destroyed (e.g., during memory trimming), all registered
-callbacks are notified so they can release their GPU resources.
+当 GPU 上下文被销毁时（例如，在内存裁剪期间），所有注册的回调都会收到通知，以便它们可以释放其 GPU 资源。
 
-### 13.35.3 Layer Tracking
+### 13.35.3 图层跟踪
 
-The RenderState maintains a set of active layers for memory reporting:
+RenderState 维护一组活动图层，用于内存报告：
 
 ```cpp
 // CacheManager.cpp, line 244
@@ -4292,13 +3911,11 @@ for (std::set<Layer*>::iterator it =
 ```
 
 ---
+## 13.36 深入探讨：帧时序与卡顿检测
 
-## 13.36 Deep Dive: Frame Timing and Jank Detection
+### 13.36.1 JankTracker
 
-### 13.36.1 The JankTracker
-
-HWUI includes a built-in jank detector (`JankTracker.h`) that monitors frame timing
-and classifies frame drops:
+HWUI 内置了一个卡顿检测器（`JankTracker.h`），用于监控帧时序并对丢帧进行分类：
 
 ```mermaid
 graph TD
@@ -4318,35 +3935,35 @@ graph TD
     style E fill:#4CAF50,color:#fff
 ```
 
-### 13.36.2 Frame Info Tracking
+### 13.36.2 帧信息（Frame Info）追踪
 
-Each frame's timing is recorded in a `FrameInfo` array with these timestamps:
+每帧的时序数据被记录在一个 `FrameInfo` 数组中，包含以下时间戳：
 
-| Index | Name | Thread | Description |
+| 索引 | 名称 | 线程 | 描述 |
 |-------|------|--------|-------------|
-| 0 | IntendedVsync | UI | Target VSYNC time |
-| 1 | Vsync | UI | Actual VSYNC time |
-| 2 | HandleInputStart | UI | Start of input processing |
-| 3 | AnimationStart | UI | Start of animations |
-| 4 | PerformTraversalsStart | UI | Start of measure/layout |
-| 5 | DrawStart | UI | Start of draw recording |
-| 6 | SyncQueued | UI | Time sync was queued |
-| 7 | SyncStart | RT | Start of sync on RenderThread |
-| 8 | IssueDrawCommandsStart | RT | Start of GPU command issue |
-| 9 | SwapBuffers | RT | Time of buffer swap |
-| 10 | FrameCompleted | RT | Frame fully complete |
-| 11 | DequeueBufferDuration | RT | Time spent dequeuing buffer |
-| 12 | QueueBufferDuration | RT | Time spent queuing buffer |
-| 13 | GpuCompleted | GPU | GPU work completion time |
-| 14 | SwapBuffersDuration | RT | Duration of swap operation |
-| 15 | FrameDeadline | - | Deadline for this frame |
-| 16 | FrameStartTime | - | Frame start timestamp |
-| 17 | FrameInterval | - | Expected frame interval |
-| 18 | VsyncId | - | VSYNC identifier |
+| 0 | IntendedVsync | UI | 目标垂直同步（VSYNC）时间 |
+| 1 | Vsync | UI | 实际垂直同步（VSYNC）时间 |
+| 2 | HandleInputStart | UI | 输入处理开始 |
+| 3 | AnimationStart | UI | 动画开始 |
+| 4 | PerformTraversalsStart | UI | 测量（measure）/布局（layout）开始 |
+| 5 | DrawStart | UI | 绘制记录（draw recording）开始 |
+| 6 | SyncQueued | UI | 同步入队时间 |
+| 7 | SyncStart | RT | 渲染线程（RenderThread）上的同步开始 |
+| 8 | IssueDrawCommandsStart | RT | GPU 命令发送开始 |
+| 9 | SwapBuffers | RT | 缓冲区交换时间 |
+| 10 | FrameCompleted | RT | 帧完全完成 |
+| 11 | DequeueBufferDuration | RT | 缓冲区出队耗时 |
+| 12 | QueueBufferDuration | RT | 缓冲区入队耗时 |
+| 13 | GpuCompleted | GPU | GPU 工作完成时间 |
+| 14 | SwapBuffersDuration | RT | 交换操作耗时 |
+| 15 | FrameDeadline | - | 本帧截止时间 |
+| 16 | FrameStartTime | - | 帧起始时间戳 |
+| 17 | FrameInterval | - | 期望的帧间隔 |
+| 18 | VsyncId | - | 垂直同步（VSYNC）标识符 |
 
-### 13.36.3 GPU Profiling Visualization
+### 13.36.3 GPU 性能可视化
 
-The `FrameInfoVisualizer` draws colored bars on-screen showing per-frame timing:
+`FrameInfoVisualizer` 会在屏幕上绘制彩色条形图，显示每帧的时序信息：
 
 ```cpp
 // SkiaOpenGLPipeline.cpp, line 172
@@ -4360,16 +3977,14 @@ if (CC_UNLIKELY(Properties::showDirtyRegions ||
 }
 ```
 
-The bars are drawn directly onto the surface canvas after the main frame content,
-providing real-time performance visualization.
+这些条形图直接绘制在主帧内容之后的 surface canvas 上，提供了实时的性能可视化效果。
 
 ---
+## 13.37 深入探讨：CommonPool 线程池（CommonPool）
 
-## 13.37 Deep Dive: The CommonPool Thread Pool
+### 13.37.1 后台工作分配
 
-### 13.37.1 Background Work Distribution
-
-HWUI uses a `CommonPool` thread pool for non-time-critical work:
+HWUI 使用 `CommonPool` 线程池来处理非时间关键性工作：
 
 ```cpp
 // CacheManager.cpp, line 97
@@ -4381,32 +3996,30 @@ public:
 };
 ```
 
-This pool handles:
+该线程池负责：
 
-- Shader compilation on background threads
-- Texture upload scheduling
-- Deferred GPU resource cleanup
-- Image decoding tasks
+- 后台线程上的着色器编译
+- 纹理上传调度
+- 延迟的 GPU 资源清理
+- 图像解码任务
 
-### 13.37.2 Integration with Skia
+### 13.37.2 与 Skia 的集成
 
-Skia uses the executor for parallelizing internal work:
+Skia 通过该执行器（Executor）并行化内部工作：
 
 ```cpp
 // CacheManager.cpp, line 108
 contextOptions->fExecutor = &sDefaultExecutor;
 ```
 
-This allows Ganesh to split GPU command recording work across multiple CPU threads,
-reducing the wall-clock time for complex frames.
+这使得 Ganesh 能够将 GPU 命令录制工作分散到多个 CPU 线程上，从而缩短复杂帧的实际运行时间。
 
 ---
+## 13.38 深入探讨：位图（Bitmap）处理
 
-## 13.38 Deep Dive: Bitmap Handling
+### 13.38.1 硬件位图（Hardware Bitmap）
 
-### 13.38.1 Hardware Bitmaps
-
-Android supports "hardware bitmaps" that are stored directly in GPU memory:
+Android 支持直接存储在 GPU 内存中的「硬件位图（hardware bitmap）」：
 
 ```mermaid
 graph TD
@@ -4424,10 +4037,9 @@ graph TD
     style E fill:#FF9800,color:#fff
 ```
 
-### 13.38.2 Bitmap Upload Optimization
+### 13.38.2 位图上传优化
 
-`SkiaGpuPipeline::prepareToDraw()` pre-uploads a bitmap to GPU memory before
-the frame rendering phase:
+`SkiaGpuPipeline::prepareToDraw()` 在帧渲染阶段之前将位图预上传到 GPU 内存：
 
 ```cpp
 // SkiaGpuPipeline.cpp, line 137
@@ -4447,13 +4059,11 @@ void SkiaGpuPipeline::prepareToDraw(
 }
 ```
 
-The pin/unpin sequence forces the upload to happen immediately and frees the
-reference, but the texture remains in the GPU resource cache for later use.
+pin/unpin 序列会强制立即触发上传并释放引用，但纹理（texture）会保留在 GPU 资源缓存中以备后续使用。
 
 ### 13.38.3 HardwareBitmapUploader
 
-The `HardwareBitmapUploader` class handles converting software bitmaps to
-hardware bitmaps. It can use either the GL or Vulkan context:
+`HardwareBitmapUploader` 类负责将软件位图转换为硬件位图，它可以使用 GL 或 Vulkan 上下文：
 
 ```mermaid
 graph TD
@@ -4466,85 +4076,81 @@ graph TD
     style B fill:#2196F3,color:#fff
     style F fill:#4CAF50,color:#fff
 ```
+## 13.39 附录：关键文件参考
 
----
+### 13.39.1 OpenGL ES 栈
 
-## 13.39 Appendix: Key File Reference
-
-### 13.39.1 OpenGL ES Stack
-
-| File | Path | Lines | Purpose |
+| 文件 | 路径 | 行数 | 用途 |
 |------|------|-------|---------|
-| `eglApi.cpp` | `frameworks/native/opengl/libs/EGL/` | 660 | EGL API entry points |
-| `egl.cpp` | `frameworks/native/opengl/libs/EGL/` | 224 | Driver initialization |
-| `egl_platform_entries.cpp` | `frameworks/native/opengl/libs/EGL/` | ~2,000 | Platform EGL implementation |
-| `Loader.cpp` | `frameworks/native/opengl/libs/EGL/` | ~765 | Driver loading |
-| `MultifileBlobCache.cpp` | `frameworks/native/opengl/libs/EGL/` | ~1,097 | Shader cache |
-| `egl_display.cpp` | `frameworks/native/opengl/libs/EGL/` | ~600 | Display management |
-| `egl_object.cpp` | `frameworks/native/opengl/libs/EGL/` | ~200 | Object reference counting |
-| `gl2.cpp` | `frameworks/native/opengl/libs/GLES2/` | ~50 | GLES2 trampoline |
+| `eglApi.cpp` | `frameworks/native/opengl/libs/EGL/` | 660 | EGL API 入口点 |
+| `egl.cpp` | `frameworks/native/opengl/libs/EGL/` | 224 | 驱动初始化 |
+| `egl_platform_entries.cpp` | `frameworks/native/opengl/libs/EGL/` | ~2,000 | 平台 EGL 实现 |
+| `Loader.cpp` | `frameworks/native/opengl/libs/EGL/` | ~765 | 驱动加载 |
+| `MultifileBlobCache.cpp` | `frameworks/native/opengl/libs/EGL/` | ~1,097 | 着色器缓存 |
+| `egl_display.cpp` | `frameworks/native/opengl/libs/EGL/` | ~600 | 显示管理 |
+| `egl_object.cpp` | `frameworks/native/opengl/libs/EGL/` | ~200 | 对象引用计数 |
+| `gl2.cpp` | `frameworks/native/opengl/libs/GLES2/` | ~50 | GLES2 跳板 |
 
-### 13.39.2 Vulkan Stack
+### 13.39.2 Vulkan 栈
 
-| File | Path | Lines | Purpose |
+| 文件 | 路径 | 行数 | 用途 |
 |------|------|-------|---------|
-| `api.cpp` | `frameworks/native/vulkan/libvulkan/` | ~1,484 | API layer / layer management |
-| `driver.cpp` | `frameworks/native/vulkan/libvulkan/` | ~1,953 | Driver loading / HAL interface |
-| `swapchain.cpp` | `frameworks/native/vulkan/libvulkan/` | ~2,000 | Swapchain ↔ ANativeWindow |
-| `layers_extensions.cpp` | `frameworks/native/vulkan/libvulkan/` | ~500 | Layer/extension discovery |
-| `api_gen.cpp` | `frameworks/native/vulkan/libvulkan/` | ~1,000 | Generated dispatch |
-| `driver_gen.cpp` | `frameworks/native/vulkan/libvulkan/` | ~800 | Generated driver dispatch |
-| `null_driver.cpp` | `frameworks/native/vulkan/nulldrv/` | ~500 | Null driver for testing |
-| `vkprofiles.cpp` | `frameworks/native/vulkan/vkprofiles/` | ~200 | Android baseline profiles |
+| `api.cpp` | `frameworks/native/vulkan/libvulkan/` | ~1,484 | API 层 / 层管理 |
+| `driver.cpp` | `frameworks/native/vulkan/libvulkan/` | ~1,953 | 驱动加载 / HAL 接口 |
+| `swapchain.cpp` | `frameworks/native/vulkan/libvulkan/` | ~2,000 | 交换链（Swapchain）↔ ANativeWindow |
+| `layers_extensions.cpp` | `frameworks/native/vulkan/libvulkan/` | ~500 | 层/扩展发现 |
+| `api_gen.cpp` | `frameworks/native/vulkan/libvulkan/` | ~1,000 | 生成的分派 |
+| `driver_gen.cpp` | `frameworks/native/vulkan/libvulkan/` | ~800 | 生成的驱动分派 |
+| `null_driver.cpp` | `frameworks/native/vulkan/nulldrv/` | ~500 | 用于测试的空驱动 |
+| `vkprofiles.cpp` | `frameworks/native/vulkan/vkprofiles/` | ~200 | Android 基线配置 |
 
-### 13.39.3 HWUI Stack
+### 13.39.3 HWUI 栈
 
-| File | Path | Lines | Purpose |
+| 文件 | 路径 | 行数 | 用途 |
 |------|------|-------|---------|
-| `RenderNode.h` | `frameworks/base/libs/hwui/` | 452 | View mirror in native |
-| `RenderProperties.h` | `frameworks/base/libs/hwui/` | 627 | Visual property storage |
-| `Canvas.h` | `frameworks/base/libs/hwui/hwui/` | 298 | Abstract drawing API |
-| `SkiaCanvas.h` | `frameworks/base/libs/hwui/` | 241 | Skia Canvas implementation |
-| `DisplayList.h` | `frameworks/base/libs/hwui/` | 342 | Command stream container |
-| `CanvasOpTypes.h` | `frameworks/base/libs/hwui/canvas/` | 75 | Operation type enum |
-| `RenderThread.cpp` | `frameworks/base/libs/hwui/renderthread/` | 486 | Singleton render thread |
-| `DrawFrameTask.cpp` | `frameworks/base/libs/hwui/renderthread/` | 227 | Frame sync + draw task |
-| `CanvasContext.cpp` | `frameworks/base/libs/hwui/renderthread/` | ~1,000 | Window rendering coordinator |
-| `EglManager.cpp` | `frameworks/base/libs/hwui/renderthread/` | 789 | EGL context management |
-| `VulkanManager.cpp` | `frameworks/base/libs/hwui/renderthread/` | ~1,200 | Vulkan context management |
-| `VulkanSurface.cpp` | `frameworks/base/libs/hwui/renderthread/` | ~500 | Vulkan window surface |
-| `CacheManager.cpp` | `frameworks/base/libs/hwui/renderthread/` | 364 | GPU memory management |
-| `SkiaOpenGLPipeline.cpp` | `frameworks/base/libs/hwui/pipeline/skia/` | 306 | GL rendering pipeline |
-| `SkiaVulkanPipeline.cpp` | `frameworks/base/libs/hwui/pipeline/skia/` | 227 | Vulkan rendering pipeline |
-| `SkiaGpuPipeline.cpp` | `frameworks/base/libs/hwui/pipeline/skia/` | 195 | Common GPU pipeline |
-| `RenderNodeDrawable.cpp` | `frameworks/base/libs/hwui/pipeline/skia/` | ~400 | Node drawing logic |
-| `RenderProxy.cpp` | `frameworks/base/libs/hwui/renderthread/` | ~300 | UI thread proxy |
+| `RenderNode.h` | `frameworks/base/libs/hwui/` | 452 | 原生中的 View 镜像 |
+| `RenderProperties.h` | `frameworks/base/libs/hwui/` | 627 | 视觉属性存储 |
+| `Canvas.h` | `frameworks/base/libs/hwui/hwui/` | 298 | 抽象绘制 API |
+| `SkiaCanvas.h` | `frameworks/base/libs/hwui/` | 241 | Skia Canvas 实现 |
+| `DisplayList.h` | `frameworks/base/libs/hwui/` | 342 | 命令流容器 |
+| `CanvasOpTypes.h` | `frameworks/base/libs/hwui/canvas/` | 75 | 操作类型枚举 |
+| `RenderThread.cpp` | `frameworks/base/libs/hwui/renderthread/` | 486 | 单例渲染线程 |
+| `DrawFrameTask.cpp` | `frameworks/base/libs/hwui/renderthread/` | 227 | 帧同步 + 绘制任务 |
+| `CanvasContext.cpp` | `frameworks/base/libs/hwui/renderthread/` | ~1,000 | 窗口渲染协调器 |
+| `EglManager.cpp` | `frameworks/base/libs/hwui/renderthread/` | 789 | EGL 上下文管理 |
+| `VulkanManager.cpp` | `frameworks/base/libs/hwui/renderthread/` | ~1,200 | Vulkan 上下文管理 |
+| `VulkanSurface.cpp` | `frameworks/base/libs/hwui/renderthread/` | ~500 | Vulkan 窗口表面 |
+| `CacheManager.cpp` | `frameworks/base/libs/hwui/renderthread/` | 364 | GPU 内存管理 |
+| `SkiaOpenGLPipeline.cpp` | `frameworks/base/libs/hwui/pipeline/skia/` | 306 | GL 渲染管线 |
+| `SkiaVulkanPipeline.cpp` | `frameworks/base/libs/hwui/pipeline/skia/` | 227 | Vulkan 渲染管线 |
+| `SkiaGpuPipeline.cpp` | `frameworks/base/libs/hwui/pipeline/skia/` | 195 | 通用 GPU 管线 |
+| `RenderNodeDrawable.cpp` | `frameworks/base/libs/hwui/pipeline/skia/` | ~400 | 节点绘制逻辑 |
+| `RenderProxy.cpp` | `frameworks/base/libs/hwui/renderthread/` | ~300 | UI 线程代理 |
 
-### 13.39.4 System Properties Reference
+### 13.39.4 系统属性参考
 
-| Property | Default | Description |
+| 属性 | 默认值 | 描述 |
 |----------|---------|-------------|
-| `debug.hwui.renderer` | (varies) | Force pipeline: `skiagl` or `skiavk` |
-| `debug.hwui.profile` | `false` | Enable frame timing profiling |
-| `debug.hwui.overdraw` | `false` | Show overdraw visualization |
-| `debug.hwui.capture_skp_enabled` | `false` | Enable SKP capture |
-| `debug.egl.callstack` | `false` | Log call stacks on EGL errors |
-| `debug.vulkan.layers` | (empty) | Colon-separated Vulkan layers |
-| `debug.gles.layers` | (empty) | Colon-separated GLES layers |
-| `ro.hardware.vulkan` | (vendor) | Vulkan driver name |
-| `ro.hardware.egl` | (vendor) | EGL driver name |
-| `ro.vulkan.apex` | (empty) | Vulkan APEX module name |
-| `debug.hwui.use_buffer_age` | `true` | Enable buffer age optimization |
-| `debug.hwui.trace_gpu_resources` | `false` | Trace GPU memory |
-| `debug.hwui.show_dirty_regions` | `false` | Flash dirty regions |
-| `persist.sys.gpu.context_priority` | `0` | EGL context priority |
-| `debug.hwui.disable_vsync` | `false` | Disable VSYNC synchronization |
-| `debug.hwui.wait_for_gpu_completion` | `false` | Force GPU fence before swap |
+| `debug.hwui.renderer` | (因设备而异) | 强制管线：`skiagl` 或 `skiavk` |
+| `debug.hwui.profile` | `false` | 启用帧时间分析 |
+| `debug.hwui.overdraw` | `false` | 显示过度绘制可视化 |
+| `debug.hwui.capture_skp_enabled` | `false` | 启用 SKP 捕获 |
+| `debug.egl.callstack` | `false` | 在 EGL 错误时记录调用栈 |
+| `debug.vulkan.layers` | (空) | 冒号分隔的 Vulkan 层 |
+| `debug.gles.layers` | (空) | 冒号分隔的 GLES 层 |
+| `ro.hardware.vulkan` | (设备商提供) | Vulkan 驱动名称 |
+| `ro.hardware.egl` | (设备商提供) | EGL 驱动名称 |
+| `ro.vulkan.apex` | (空) | Vulkan APEX 模块名称 |
+| `debug.hwui.use_buffer_age` | `true` | 启用缓冲区老化优化 |
+| `debug.hwui.trace_gpu_resources` | `false` | 跟踪 GPU 内存 |
+| `debug.hwui.show_dirty_regions` | `false` | 闪烁显示脏区域 |
+| `persist.sys.gpu.context_priority` | `0` | EGL 上下文优先级 |
+| `debug.hwui.disable_vsync` | `false` | 禁用 VSYNC 同步 |
+| `debug.hwui.wait_for_gpu_completion` | `false` | 在交换前强制等待 GPU 完成 |
 
-### 13.39.5 Mermaid: Complete Data Flow
+### 13.39.5 Mermaid：完整数据流
 
-This diagram summarizes the complete data flow from a View property change to a pixel
-on the display:
+此图总结了从 View 属性变更到显示器上像素的完整数据流：
 
 ```mermaid
 graph TD
@@ -4638,56 +4244,45 @@ graph TD
     style E2 fill:#9C27B0,color:#fff
     style E7 fill:#F44336,color:#fff
 ```
+## 13.40 术语表
 
----
-
-## 13.40 Glossary
-
-| Term | Definition |
+| 术语 | 定义 |
 |------|-----------|
-| **AHardwareBuffer** | Cross-process GPU buffer handle |
-| **ANGLE** | Almost Native Graphics Layer Engine (GL-on-Vulkan) |
-| **BufferQueue** | Producer-consumer buffer management between app and SurfaceFlinger |
-| **CTS** | Compatibility Test Suite |
-| **DamageRegion** | Screen area that needs redrawing |
-| **DisplayList** | Recorded canvas operation stream |
-| **EGL** | Native platform interface for GPU contexts |
-| **FBO** | Framebuffer Object (GL offscreen render target) |
-| **Ganesh** | Skia's current production GPU backend |
-| **GLES** | OpenGL for Embedded Systems |
-| **Graphite** | Skia's next-generation GPU backend |
-| **Gralloc** | Graphics memory allocator HAL |
-| **GrContext** | Skia's GPU context object |
-| **HAL** | Hardware Abstraction Layer |
-| **HWC** | Hardware Composer |
-| **HWUI** | Hardware UI (Android's native rendering library) |
-| **ICD** | Installable Client Driver (Vulkan driver) |
-| **Jank** | Visible frame drop or stutter |
-| **Layer** | Offscreen render target for compositing |
-| **ProcHook** | Vulkan loader function interception point |
-| **RenderEngine** | SurfaceFlinger's GPU composition engine |
-| **RenderNode** | Native counterpart of a Java View |
-| **RenderThread** | Dedicated thread for GPU rendering in each app |
-| **SKP** | Skia Picture (serialized draw command recording) |
-| **SkSL** | Skia's Shading Language |
-| **SPIR-V** | Standard Portable Intermediate Representation for Vulkan |
-| **SurfaceFlinger** | System compositor |
-| **TLS** | Thread-Local Storage |
-| **VSYNC** | Vertical Synchronization signal from display |
-| **VulkanSurface** | HWUI's Vulkan window surface wrapper |
+| **跨进程 GPU 缓冲区句柄 (AHardwareBuffer)** | 跨进程的 GPU 缓冲区句柄 |
+| **几乎原生图形层引擎 (ANGLE)** | Almost Native Graphics Layer Engine（在 Vulkan 上运行 OpenGL） |
+| **缓冲区队列 (BufferQueue)** | 应用与 SurfaceFlinger 之间的生产者-消费者缓冲区管理机制 |
+| **兼容性测试套件 (CTS)** | Compatibility Test Suite |
+| **损伤区域 (DamageRegion)** | 需要重绘的屏幕区域 |
+| **显示列表 (DisplayList)** | 录制的画布操作流 |
+| **EGL** | GPU 上下文本机平台接口 |
+| **帧缓冲对象 (FBO)** | Framebuffer Object（OpenGL 离屏渲染目标） |
+| **Ganesh** | Skia 当前使用的 GPU 后端 |
+| **嵌入式系统 OpenGL (GLES)** | OpenGL for Embedded Systems |
+| **Graphite** | Skia 的下一代 GPU 后端 |
+| **图形内存分配器 (Gralloc)** | 图形内存分配器 HAL |
+| **GrContext** | Skia 的 GPU 上下文对象 |
+| **硬件抽象层 (HAL)** | Hardware Abstraction Layer |
+| **硬件合成器 (HWC)** | Hardware Composer |
+| **HWUI** | 硬件 UI（Android 的原生渲染库） |
+| **可安装客户端驱动 (ICD)** | Installable Client Driver（Vulkan 驱动） |
+| **卡顿 (Jank)** | 可见的丢帧或画面停顿 |
+| **图层 (Layer)** | 用于合成的离屏渲染目标 |
+| **ProcHook** | Vulkan 加载器函数拦截点 |
+| **渲染引擎 (RenderEngine)** | SurfaceFlinger 的 GPU 合成引擎 |
+| **RenderNode** | Java View 的原生对应对象 |
+| **渲染线程 (RenderThread)** | 每个应用中用于 GPU 渲染的专用线程 |
+| **SKP** | Skia Picture（序列化的绘制命令录制数据） |
+| **SkSL** | Skia 着色语言 |
+| **SPIR-V** | Vulkan 的标准可移植中间表示 |
+| **SurfaceFlinger** | 系统合成器 |
+| **线程局部存储 (TLS)** | Thread-Local Storage |
+| **VSYNC** | 来自显示器的垂直同步信号 |
+| **VulkanSurface** | HWUI 的 Vulkan 窗口表面封装 |
+## 13.41 Android 17: 线程化 RenderEngine 与 GPU 合成卸载
 
----
+### 13.41.1 线程化 RenderEngine
 
-## 13.41 Android 17: Threaded RenderEngine and GPU Composition Offload
-
-### 13.41.1 The Threaded RenderEngine
-
-SurfaceFlinger has long supported running its RenderEngine on a dedicated worker thread
-inside the SurfaceFlinger process. The wrapper that implements this is
-`RenderEngineThreaded`, declared in
-`frameworks/native/libs/renderengine/threaded/RenderEngineThreaded.h` (line 38). It owns a
-single worker thread and a queue of work items; every call into the `RenderEngine` API is
-turned into a lambda and enqueued for that thread:
+SurfaceFlinger 长期以来支持在其进程内的专用工作线程上运行其 RenderEngine（渲染引擎）。实现此功能的包装器为 `RenderEngineThreaded`，声明于 `frameworks/native/libs/renderengine/threaded/RenderEngineThreaded.h`（第 38 行）。它拥有一个单独的工作线程和一个工作项队列；每次调用 `RenderEngine` API 都会被转换为一个 lambda 并排入该线程的队列：
 
 ```cpp
 // frameworks/native/libs/renderengine/threaded/RenderEngineThreaded.h, line 100
@@ -4698,37 +4293,20 @@ using Work = std::function<void(renderengine::RenderEngine&)>;
 mutable std::queue<Work> mFunctionCalls GUARDED_BY(mThreadMutex);
 ```
 
-The constructor spins up the thread, which runs `threadMain()` and drains the work queue:
+构造函数启动线程，该线程运行 `threadMain()` 并消耗工作队列：
 
 ```cpp
 // frameworks/native/libs/renderengine/threaded/RenderEngineThreaded.cpp, line 50
 mThread = std::thread(&RenderEngineThreaded::threadMain, this, factory);
 ```
 
-This wrapper runs RenderEngine on another *thread*, still inside SurfaceFlinger's
-own address space; the win is that GPU command recording and submission move off
-the SurfaceFlinger main thread, freeing it to keep latching buffers and handling
-transactions. In Android 17 the non-threaded path is gone: `RenderEngine::create()`
-in `frameworks/native/libs/renderengine/RenderEngine.cpp` (lines 66-71) *always*
-returns `RenderEngineThreaded::create(...)`, and if a caller requested
-`Threaded::No` it logs an error ("Non-threaded RenderEngine not supported") and
-proceeds with the threaded engine anyway. The `Threaded::Yes/No` builder option,
-`chooseRenderEngineType()` in
-`frameworks/native/services/surfaceflinger/SurfaceFlinger.cpp` (line 887), and the
-`mRenderEngine->isThreaded()` query all still exist and feed feature gates such as
-the offload-composition flag below, but the underlying engine object is the
-threaded wrapper either way.
+此包装器在另一个*线程*上运行 RenderEngine，但仍处于 SurfaceFlinger 自己的地址空间内；其好处在于 GPU 命令的记录与提交从 SurfaceFlinger 主线程移出，从而使其可以继续锁定缓冲区并处理事务。在 Android 17 中，非线程化路径已被移除：`frameworks/native/libs/renderengine/RenderEngine.cpp`（第 66-71 行）中的 `RenderEngine::create()` *始终*返回 `RenderEngineThreaded::create(...)`，如果调用者请求了 `Threaded::No`，它会记录一个错误（“Non-threaded RenderEngine not supported”），然后仍然继续使用线程化引擎。`Threaded::Yes/No` 构建器选项、`frameworks/native/services/surfaceflinger/SurfaceFlinger.cpp`（第 887 行）中的 `chooseRenderEngineType()` 以及 `mRenderEngine->isThreaded()` 查询都仍然存在，并为诸如后续的卸载合成标志之类的功能门提供输入，但底层的引擎对象始终是线程化包装器。
 
-Note that this off-main-thread threading is a *different* feature from out-of-process
-rendering (OOPR). RenderEngineThreaded keeps composition inside SurfaceFlinger and
-only moves GPU submission to a worker thread. The separate, genuinely cross-process
-OOPR render-command channel that Android 17 also ships is covered in 13.41.3.
+需要注意的是，这种离开主线程的线程化与*进程外渲染（Out-Of-Process Rendering，OOPR）*是*不同*的功能。RenderEngineThreaded 将合成保留在 SurfaceFlinger 内部，仅将 GPU 提交移至工作线程。Android 17 也附带的独立、真正的跨进程 OOPR 渲染命令通道将在 13.41.3 节中介绍。
 
-### 13.41.2 Offloading Virtual-Display Composition (Android 17)
+### 13.41.2 卸载虚拟显示器合成（Android 17）
 
-Android 17 uses the threaded RenderEngine to offload *virtual display* client
-composition entirely off the main thread. This is gated by the `offload_gpu_composition`
-flag:
+Android 17 利用线程化 RenderEngine 将*虚拟显示器*的客户端合成完全从主线程卸载。这由 `offload_gpu_composition` 标志控制：
 
 ```
 # frameworks/native/services/surfaceflinger/surfaceflinger_flags_new.aconfig
@@ -4740,8 +4318,7 @@ flag {
 }
 ```
 
-The decision is made in `SurfaceFlinger.cpp`, which combines the flag with the threaded
-capability of the engine:
+该决定在 `SurfaceFlinger.cpp` 中做出，它结合了该标志与引擎的线程化能力：
 
 ```cpp
 // frameworks/native/services/surfaceflinger/SurfaceFlinger.cpp, line 3258
@@ -4750,9 +4327,7 @@ const bool canOffloadGpuComposition =
         mRenderEngine->isThreaded();
 ```
 
-When `canOffloadGpuComposition` holds and no main-thread client composition is required,
-SurfaceFlinger lets virtual GPU displays composite asynchronously on the RenderEngine
-thread, returning a future for the present fence rather than blocking the main thread.
+当 `canOffloadGpuComposition` 成立且不需要主线程客户端合成时，SurfaceFlinger 会让虚拟 GPU 显示器在 RenderEngine 线程上异步合成，返回一个用于 present fence 的 future，而不是阻塞主线程。
 
 ```mermaid
 graph TD
@@ -4768,66 +4343,24 @@ graph TD
     style G fill:#4CAF50,color:#fff
 ```
 
-The related `force_slower_follower_gpu_composition_platform` flag (same aconfig file)
-forces "follower" connected displays onto GPU composition so that a slower secondary
-display does not throttle the primary; together these flags give SurfaceFlinger finer
-control over where and on which thread composition runs in multi-display setups.
+相关的 `force_slower_follower_gpu_composition_platform` 标志（同一 aconfig 文件）强制将“跟随”连接的显示器使用 GPU 合成，这样较慢的第二显示器就不会限制主显示器；这些标志共同使 SurfaceFlinger 在多显示器设置中对合成运行的位置和线程拥有更精细的控制。
 
-### 13.41.3 The Real OOPR: a Client-Recorded Render-Command Channel
+### 13.41.3 真正的 OOPR：客户端记录的渲染命令通道
 
-Separate from the threaded RenderEngine, Android 17 ships actual out-of-process
-rendering infrastructure: a cross-process channel where a *client* process records
-Skia draw commands and SurfaceFlinger replays them, instead of the client rendering
-into a GraphicBuffer and handing the finished pixels over. It is flag-gated by
-`out_of_process_rendering` (namespace `window_surfaces`) in
-`frameworks/native/libs/gui/libgui_flags.aconfig` and is not the default path yet,
-but the machinery is fully present in the tree.
+与线程化 RenderEngine 不同，Android 17 提供了实际的进程外渲染基础设施：一个跨进程通道，其中*客户端*进程记录 Skia 绘图命令，而 SurfaceFlinger 重放它们，而不是客户端渲染到 GraphicBuffer（图形缓冲区）并提交完成的像素。此功能由 `frameworks/native/libs/gui/libgui_flags.aconfig` 中命名空间 `window_surfaces` 下的 `out_of_process_rendering` 标志控制，目前还不是默认路径，但相关机制已完全存在于代码树中。
 
-The channel is built from a shared-memory region and a pair of producer/consumer
-endpoints:
+该通道由共享内存区域和一对生产者/消费者端点构建：
 
-- `RenderCommandBufferProducer` (`frameworks/native/libs/gui/RenderCommandBufferProducer.cpp`)
-  lives in the client. Its constructor (line 51) allocates an `IpcRenderRegion` in an
-  ashmem region (`ashmem_create_region`, line 33) and exposes `startRecording()`
-  (line 73) / `finishRecordingAndPostFrame()` (line 79) so the client records a frame's
-  worth of draw ops.
-  The fd is passed to SurfaceFlinger by serializing the producer into a transaction
-  (`writeToParcel` dups the ashmem fd) via
-  `SurfaceComposerClient::Transaction::setRenderCommandBuffer()`
-  (`SurfaceComposerClient.cpp`, line 2564) and a paired
-  `setRenderCommandBufferFrameId()`.
-- `RenderCommandBufferConsumer` (`frameworks/native/libs/gui/RenderCommandBufferConsumer.cpp`)
-  is the SurfaceFlinger end. It adopts the fd, maps the same `IpcRenderRegion`, and
-  `consumerAcquire(frameNumber)` / `getCurrentBuffer()` hand the recorded
-  `RenderCommandBuffer` to SurfaceFlinger for replay.
-- `IpcRenderRegion` (defined in `gui/RenderCommandBuffer.h`) is the shared struct: a
-  `LocklessStaticQueue` of command buffers plus a `MagicRingBuffer` upload buffer
-  (`gui/MagicRingBuffer.h`), a lock-free single-producer/single-consumer ring that maps
-  the same physical pages twice in virtual memory so wrap-around is automatic and reads
-  are zero-copy and contiguous. The lock-free queues are how the producer and consumer
-  share the region without a mutex across the process boundary.
-- `RenderResourceCache` (`frameworks/native/services/surfaceflinger/RenderResourceCache.{h,cpp}`,
-  held as `mIpcCache` in `SurfaceFlinger.h`, line 1718) tracks the GraphicBuffers a
-  client registers for use in its recorded commands, keyed by the client's binder token,
-  and reaps them via a `DeathRecipient` when the client dies.
+- `RenderCommandBufferProducer`（`frameworks/native/libs/gui/RenderCommandBufferProducer.cpp`）位于客户端中。其构造函数（第 51 行）在 ashmem 区域（`ashmem_create_region`，第 33 行）中分配一个 `IpcRenderRegion`，并公开 `startRecording()`（第 73 行）/ `finishRecordingAndPostFrame()`（第 79 行），以便客户端记录一帧所需的绘图操作。文件描述符通过 `SurfaceComposerClient::Transaction::setRenderCommandBuffer()`（`SurfaceComposerClient.cpp`，第 2564 行）和配对的 `setRenderCommandBufferFrameId()` 将生产者序列化到事务中（`writeToParcel` 复制了 ashmem 文件描述符）传递给 SurfaceFlinger。
+- `RenderCommandBufferConsumer`（`frameworks/native/libs/gui/RenderCommandBufferConsumer.cpp`）是 SurfaceFlinger 端。它采用文件描述符，映射相同的 `IpcRenderRegion`，并通过 `consumerAcquire(frameNumber)` / `getCurrentBuffer()` 将记录的 `RenderCommandBuffer` 交给 SurfaceFlinger 进行重放。
+- `IpcRenderRegion`（定义于 `gui/RenderCommandBuffer.h`）是共享结构：一个命令缓冲区的 `LocklessStaticQueue` 加上一个 `MagicRingBuffer` 上传缓冲区（`gui/MagicRingBuffer.h`），这是一个无锁的单生产者/单消费者环形缓冲区，在虚拟内存中将相同的物理页映射两次，因此环绕是自动的，读取是零拷贝且连续的。无锁队列是生产者和消费者跨进程边界共享该区域而不使用互斥锁的方式。
+- `RenderResourceCache`（`frameworks/native/services/surfaceflinger/RenderResourceCache.{h,cpp}`，在 `SurfaceFlinger.h` 第 1718 行中作为 `mIpcCache` 持有）跟踪客户端注册用于其记录命令的 GraphicBuffer，以客户端的 binder 令牌为键，并在客户端死亡时通过 `DeathRecipient` 回收它们。
 
-On the compositor side a layer carries a `renderCommandBufferFrameId` through its
-`LayerFECompositionState`, and SurfaceFlinger handles
-`eRenderCommandBufferChanged` / `eRenderCommandBufferFrameIdChanged` transaction
-bits (`SurfaceFlinger.cpp`, around line 6016) to pick up the right recorded frame.
-There is even a `--render-command-buffer` dumpsys hook
-(`dumpRenderCommandBuffers`, `SurfaceFlinger.cpp` line 7122) that dumps a layer's
-recorded buffer to a file. So unlike RenderEngineThreaded, this is genuinely
-out-of-process: the draw commands originate in another process and cross into
-SurfaceFlinger through shared memory rather than as a finished framebuffer.
+在合成器端，一个图层通过其 `LayerFECompositionState` 携带 `renderCommandBufferFrameId`，并且 SurfaceFlinger 处理 `eRenderCommandBufferChanged` / `eRenderCommandBufferFrameIdChanged` 事务位（`SurfaceFlinger.cpp`，约第 6016 行）来获取正确的已记录帧。甚至还有一个 `--render-command-buffer` dumpsys 钩子（`dumpRenderCommandBuffers`，`SurfaceFlinger.cpp` 第 7122 行），可将图层的记录缓冲区转储到文件。因此，与 RenderEngineThreaded 不同，这是真正的进程外：绘图命令源自另一个进程，并通过共享内存而非作为完成的帧缓冲区进入 SurfaceFlinger。
 
-### 13.41.4 The HWUI Client Side: Recording Instead of Rendering
+### 13.41.4 HWUI 客户端：记录而非渲染
 
-Section 13.41.3 described the *channel*. The other half is what feeds it: in an
-OOPR app the normal HWUI pipeline is replaced by one that records draw commands
-rather than executing them. Whether a process uses OOPR is decided per package, not
-globally. `ViewRootImpl.useIpcRendering()` consults a system property and returns
-true only when the app's base package is in the allowlist:
+第 13.41.3 节描述了*通道*。另一半是向其提供数据的内容：在 OOPR 应用中，正常的 HWUI 管道被替换为一个记录绘图命令而非执行它们的管道。一个进程是否使用 OOPR 是按包决定的，而不是全局的。`ViewRootImpl.useIpcRendering()` 查询系统属性，且仅当应用的基础包在允许列表中时才返回 true：
 
 ```java
 // frameworks/base/core/java/android/view/ViewRootImpl.java, line 14748
@@ -4840,13 +4373,7 @@ private boolean useIpcRendering() {
 }
 ```
 
-That boolean threads all the way down to pipeline selection. The chain is
-`ThreadedRenderer.create(context, translucent, name, useIpcRendering)`
-(`ThreadedRenderer.java:239`) -> `HardwareRenderer(boolean useIpcCanvas)`
-(`HardwareRenderer.java:266`) -> JNI `nCreateProxy(..., useIpcCanvas)`
-(`android_graphics_HardwareRenderer.cpp:189`) -> `RenderProxy(..., useIpcCanvas)`
-(`RenderProxy.cpp:50`) -> `CanvasContext::create(...)`. The final branch is where the
-pipeline object is chosen:
+该布尔值一直传递到管道选择。调用链为 `ThreadedRenderer.create(context, translucent, name, useIpcRendering)` (`ThreadedRenderer.java:239`) -> `HardwareRenderer(boolean useIpcCanvas)` (`HardwareRenderer.java:266`) -> JNI `nCreateProxy(..., useIpcCanvas)` (`android_graphics_HardwareRenderer.cpp:189`) -> `RenderProxy(..., useIpcCanvas)` (`RenderProxy.cpp:50`) -> `CanvasContext::create(...)`。最后的分支选择管道对象：
 
 ```cpp
 // frameworks/base/libs/hwui/renderthread/CanvasContext.cpp, line 90
@@ -4864,7 +4391,7 @@ CanvasContext* CanvasContext::create(RenderThread& thread, bool translucent,
     // ...otherwise SkiaGL / SkiaVulkan as usual
 ```
 
-#### Pipeline selection: SkiaIpcPipeline vs the GPU pipelines
+#### 管道选择：SkiaIpcPipeline 对比 GPU 管道
 
 ```mermaid
 graph TD
@@ -4880,12 +4407,7 @@ graph TD
     style GPU fill:#4CAF50,color:#fff
 ```
 
-`SkiaIpcPipeline` (`frameworks/base/libs/hwui/pipeline/skia/SkiaIpcPipeline.{h,cpp}`,
-new in Android 17) is a degenerate `IRenderPipeline`: it never touches the GPU.
-`makeCurrent()`, `getFrame()`, `flush()`, `pinImages()`, `getSurface()`, and
-`createTextureLayer()` are all stubs that return empty/false/null, and `isContextReady()`
-is hard-coded `true` because there is no local GPU context to wait on. Instead, the
-constructor wires up a recorder and turns on the OOPR client:
+`SkiaIpcPipeline`（`frameworks/base/libs/hwui/pipeline/skia/SkiaIpcPipeline.{h,cpp}`，Android 17 新增）是一个简化的 `IRenderPipeline`：它从不接触 GPU。`makeCurrent()`、`getFrame()`、`flush()`、`pinImages()`、`getSurface()` 和 `createTextureLayer()` 都是返回空/假/null 的存根，并且 `isContextReady()` 硬编码为 `true`，因为没有本地 GPU 上下文需要等待。相反，构造函数连接了一个记录器并启用了 OOPR 客户端：
 
 ```cpp
 // frameworks/base/libs/hwui/pipeline/skia/SkiaIpcPipeline.cpp, line 41
@@ -4896,82 +4418,34 @@ SkiaIpcPipeline::SkiaIpcPipeline(renderthread::RenderThread& thread)
     mOoprClient->enableOutOfProcessRendering();
 ```
 
-`IPCRecordingCanvas` (`frameworks/native/libs/ipcrenderbuffer/`, also new) is the heart
-of the recording. It subclasses `SkCanvasVirtualEnforcer<SkNoDrawCanvas>` -- a Skia
-canvas that draws nothing -- and overrides every `onDraw*`, `onClip*`, `willSave`,
-`willRestore`, and matrix hook to *serialize* the call into the command buffer instead
-of rasterizing it. The full op vocabulary is the `RenderBufferOpType` enum
-(`RenderBufferOpTypes.h`), running from `TYPE_SAVE` through `TYPE_UPLOADTYPEFACE` (46 op
-types), and it mirrors the Skia canvas API one-to-one: `TYPE_DRAWRECT`, `TYPE_DRAWPATH`,
-`TYPE_DRAWTEXTBLOB`, `TYPE_CLIPRRECT`, `TYPE_DRAWWEBVIEW`, `TYPE_DRAWVECTORDRAWABLE`, and
-so on. A frame becomes a serialized op list, not a pile of pixels.
+`IPCRecordingCanvas`（`frameworks/native/libs/ipcrenderbuffer/`，也是新增的）是记录的核心。它继承自 `SkCanvasVirtualEnforcer<SkNoDrawCanvas>`——一个不绘制任何内容的 Skia 画布——并重写每个 `onDraw*`、`onClip*`、`willSave`、`willRestore` 和矩阵钩子，以将调用*序列化*到命令缓冲区中，而不是光栅化它。完整的操作词汇是 `RenderBufferOpType` 枚举（`RenderBufferOpTypes.h`），范围从 `TYPE_SAVE` 到 `TYPE_UPLOADTYPEFACE`（共 46 种操作类型），且与 Skia 画布 API 一一对应：`TYPE_DRAWRECT`、`TYPE_DRAWPATH`、`TYPE_DRAWTEXTBLOB`、`TYPE_CLIPRRECT`、`TYPE_DRAWWEBVIEW`、`TYPE_DRAWVECTORDRAWABLE` 等。一帧变成了一个序列化的操作列表，而非像素堆。
 
-#### Threading: OOPR reuses the existing RenderThread
+#### 线程化：OOPR 复用现有的 RenderThread
 
-OOPR does not add a thread to the app process, and it does not move recording off the
-RenderThread. `SkiaIpcPipeline` is an ordinary `IRenderPipeline`, exactly like the GPU
-pipelines: `class SkiaIpcPipeline : public SkiaPipeline` (`SkiaIpcPipeline.h:45`) and
-`class SkiaPipeline : public renderthread::IRenderPipeline` (`SkiaPipeline.h:42`). The
-selection branch in `CanvasContext::create` (shown above, `CanvasContext.cpp:90`) hands
-it the *same* `RenderThread&` it would have handed a `SkiaOpenGLPipeline` or
-`SkiaVulkanPipeline`, and the base constructor stashes it
-(`SkiaPipeline.cpp:61` -- `SkiaPipeline(RenderThread& thread) : mRenderThread(thread)`).
-Frame production therefore stays on the one RenderThread the process already owns; OOPR
-swaps the *pipeline*, not the *threading model*.
+OOPR 不会向应用进程添加线程，也不会将记录移出 RenderThread。`SkiaIpcPipeline` 是一个普通的 `IRenderPipeline`，与 GPU 管道完全一样：`class SkiaIpcPipeline : public SkiaPipeline`（`SkiaIpcPipeline.h:45`）以及 `class SkiaPipeline : public renderthread::IRenderPipeline`（`SkiaPipeline.h:42`）。`CanvasContext::create` 中的选择分支（如上所示，`CanvasContext.cpp:90`）将*相同的* `RenderThread&` 传递给它，就像传递给 `SkiaOpenGLPipeline` 或 `SkiaVulkanPipeline` 一样，并且基类构造函数存储了它（`SkiaPipeline.cpp:61`——`SkiaPipeline(RenderThread& thread) : mRenderThread(thread)`）。因此，帧的生成保持在进程已拥有的单个 RenderThread 上；OOPR 更换了*管道*，而不是*线程模型*。
 
-What changes is what that thread does on each frame. With a GPU pipeline the RenderThread
-calls `makeCurrent()` on an EGL/Vulkan context, replays the RenderNode display lists into
-that context, and submits GPU work. With OOPR the same `CanvasContext::draw()` ->
-`SkiaIpcPipeline::draw()` call (`SkiaIpcPipeline.cpp:157`) instead records the frame into
-the `IPCRecordingCanvas` and serializes it into the RenderCommandBuffer. The GPU half is
-simply absent on the client: `makeCurrent()` returns `MakeCurrentResult::AlreadyCurrent`
-and `isContextReady()` is hard-coded `true` (`SkiaIpcPipeline.cpp:148`) because there is
-no EGL surface or Vulkan device to make current. The only context-ish call that survives
-is `mRenderThread.getGrContext()` when allocating a layer's backing
-(`SkiaIpcPipeline.cpp:138`), which borrows the RenderThread's shared context for
-bookkeeping, not to draw the window.
+变化的是该线程在每一帧上执行的操作。使用 GPU 管道时，RenderThread 调用 EGL/Vulkan 上下文上的 `makeCurrent()`，将 RenderNode 显示列表重放到该上下文中，并提交 GPU 工作。使用 OOPR 时，相同的 `CanvasContext::draw()` -> `SkiaIpcPipeline::draw()` 调用（`SkiaIpcPipeline.cpp:157`）改为将帧记录到 `IPCRecordingCanvas` 中，并序列化到 RenderCommandBuffer 中。客户端上完全没有 GPU 部分：`makeCurrent()` 返回 `MakeCurrentResult::AlreadyCurrent`，而 `isContextReady()` 硬编码为 `true`（`SkiaIpcPipeline.cpp:148`），因为没有 EGL surface 或 Vulkan 设备需要设置为当前。唯一保留的、类似上下文的调用是在分配图层后备时使用的 `mRenderThread.getGrContext()`（`SkiaIpcPipeline.cpp:138`），它借用 RenderThread 的共享上下文用于记录，而非用于绘制窗口。
 
-| | SkiaGL / SkiaVulkan pipeline | SkiaIpcPipeline (OOPR) |
+| | SkiaGL / SkiaVulkan 管道 | SkiaIpcPipeline (OOPR) |
 |---|---|---|
-| Runs on | RenderThread | RenderThread (same) |
-| `draw()` does | replay display list into a GPU context | record ops into the RenderCommandBuffer |
-| Client GPU context | EGL/Vulkan surface created and made current | none -- `makeCurrent()` returns `AlreadyCurrent` |
-| Rasterization | the RenderThread's own GPU context | SurfaceFlinger's RenderEngine (a different process) |
-| Threads added by OOPR | -- | 0 |
+| 运行于 | RenderThread | RenderThread（相同） |
+| `draw()` 所做 | 将显示列表重放到 GPU 上下文中 | 将操作记录到 RenderCommandBuffer 中 |
+| 客户端 GPU 上下文 | 创建并设置为当前的 EGL/Vulkan surface | 无——`makeCurrent()` 返回 `AlreadyCurrent` |
+| 光栅化 | RenderThread 自己的 GPU 上下文 | SurfaceFlinger 的 RenderEngine（不同进程） |
+| OOPR 添加的线程 | -- | 0 |
 
-So the RenderThread is reused unchanged as the per-process frame orchestrator; OOPR
-narrows its job from *rasterize-and-submit* to *record-and-IPC-submit*, and the pixels are
-produced later by SurfaceFlinger's RenderEngine (Section 13.41.6). This reuse is why an
-OOPR client never blocks on a GPU fence of its own, and why a frame's GPU cost leaves the
-app's RenderThread entirely (Section 13.41.9).
+因此，RenderThread 不变地被复用为每个进程的帧编排器；OOPR 将其工作从*光栅化并提交*缩小为*记录并通过 IPC 提交*，像素稍后由 SurfaceFlinger 的 RenderEngine 生成（第 13.41.6 节）。这种复用解释了为什么 OOPR 客户端永远不会阻塞在自己的 GPU 栅栏上，以及为什么一帧的 GPU 成本完全离开应用的 RenderThread（第 13.41.9 节）。
 
-### 13.41.5 Sharing Resources: OoprClient and the Resource Cache
+### 13.41.5 共享资源：OoprClient 与资源缓存
 
-A recorded op list is self-contained only for primitives. Bitmaps, hardware images, and
-layer render targets cannot be inlined into the command stream, so OOPR carries them
-out of band. The `OoprClient` singleton
-(`frameworks/base/libs/hwui/hwui/OutOfProcessRendering.{h,cpp}`, new in 17) tracks every
-resource a frame references and uses two strategies depending on where the pixels live:
+记录的操作列表仅对基元是自包含的。位图、硬件图像和图层渲染目标不能内联到命令流中，因此 OOPR 以带外方式携带它们。单例 `OoprClient`（`frameworks/base/libs/hwui/hwui/OutOfProcessRendering.{h,cpp}`，Android 17 新增）跟踪帧引用的每个资源，并根据像素所在位置使用两种策略：
 
-- **GraphicBuffer-backed images** (hardware bitmaps and HWUI layer render targets) are
-  registered as shared `GraphicBuffer`s. `OoprClient::registerBuffer()` records the
-  buffer in an `IPCClientResourceCache`; `sendPendingBitmapRegistrations()`
-  (`OutOfProcessRendering.cpp:268`), called from `SkiaIpcPipeline::draw()` each frame,
-  flushes the batch to SurfaceFlinger through
-  `ComposerService::getComposerService()->registerGraphicBuffers(registerInfo)`. Every
-  registration carries the client's `renderResourceToken` -- a `BBinder` the client owns
-  -- so the server can scope the buffers to that client.
-- **Heap bitmaps** have no GraphicBuffer, so `registerBitmap()` instead emits an inline
-  `UploadBitmap` op (`TYPE_UPLOADBITMAP`) into the command buffer's upload region, and
-  `FreeBitmap` (`TYPE_FREEBITMAP`) when the image is dropped.
+- **由 GraphicBuffer 支持的图像**（硬件位图和 HWUI 图层渲染目标）被注册为共享的 `GraphicBuffer`。`OoprClient::registerBuffer()` 在 `IPCClientResourceCache` 中记录该缓冲区；`sendPendingBitmapRegistrations()`（`OutOfProcessRendering.cpp:268`），每帧从 `SkiaIpcPipeline::draw()` 调用，通过 `ComposerService::getComposerService()->registerGraphicBuffers(registerInfo)` 将批次刷新到 SurfaceFlinger。每次注册都携带客户端的 `renderResourceToken`——一个客户端拥有的 `BBinder`——以便服务器可以将缓冲区限定到该客户端。
+- **堆位图**没有 GraphicBuffer，因此 `registerBitmap()` 改为在命令缓冲区的上传区域中发出一个内联的 `UploadBitmap` 操作（`TYPE_UPLOADBITMAP`），并在图像被丢弃时发出 `FreeBitmap`（`TYPE_FREEBITMAP`）。
 
-HWUI layers need a render target that SurfaceFlinger can later draw into, so
-`OoprClient::createLayerSurface()` (`OutOfProcessRendering.cpp:138`) allocates a
-`GraphicBuffer` with `USAGE_HW_TEXTURE | USAGE_HW_RENDER`, wraps it as a Skia `SkSurface` via a backend
-texture, and returns both; `SkiaIpcPipeline::createOrUpdateLayer()` uses it so the layer's
-pixels live in a buffer the compositor can sample.
+HWUI 图层需要一个 SurfaceFlinger 稍后可以绘入的渲染目标，因此 `OoprClient::createLayerSurface()`（`OutOfProcessRendering.cpp:138`）分配一个带有 `USAGE_HW_TEXTURE | USAGE_HW_RENDER` 的 `GraphicBuffer`，通过后端纹理将其包装为一个 Skia `SkSurface`，并返回两者；`SkiaIpcPipeline::createOrUpdateLayer()` 使用它，使得图层的像素存在于合成器可以采样的缓冲区中。
 
-#### End-to-end OOPR data flow
+#### 端到端 OOPR 数据流
 
 ```mermaid
 graph LR
@@ -4997,21 +4471,11 @@ graph LR
     style OUT fill:#4CAF50,color:#fff
 ```
 
-`SkiaIpcPipeline::setSurfaceControl()` is where the two halves attach to the layer:
-it calls `Transaction.setRenderResourceToken(sc, token)` and
-`Transaction.setRenderCommandBuffer(sc, producer)` (`SkiaIpcPipeline.cpp:83-86`), and each
-frame commits `setRenderCommandBufferFrameId(sc, frameNumber)` (lines 287/293). On the
-server, the matching `RenderResourceCache` (held as `mIpcCache` in `SurfaceFlinger.h`,
-covered in 13.41.3) is keyed by that same token and reaps a client's buffers via a
-`DeathRecipient` when the client process dies.
+`SkiaIpcPipeline::setSurfaceControl()` 是将两半连接到图层的地方：它调用 `Transaction.setRenderResourceToken(sc, token)` 和 `Transaction.setRenderCommandBuffer(sc, producer)`（`SkiaIpcPipeline.cpp:83-86`），并且每帧提交 `setRenderCommandBufferFrameId(sc, frameNumber)`（第 287/293 行）。在服务器端，匹配的 `RenderResourceCache`（作为 `SurfaceFlinger.h` 中的 `mIpcCache` 持有，见 13.41.3 节）由相同的令牌键控，并在客户端进程死亡时通过 `DeathRecipient` 回收客户端的缓冲区。
 
-### 13.41.6 Replaying the Command Buffer in RenderEngine
+### 13.41.6 在 RenderEngine 中重放命令缓冲区
 
-The recorded ops are finally turned into pixels inside SurfaceFlinger's RenderEngine.
-When a layer carries a `renderCommandBuffer`, `SkiaRenderEngine::drawLayersInternal()`
-first materializes the registered GraphicBuffers into Skia objects -- each becomes a
-backend texture and an `SkImage` (or an `SkSurface` for render targets) -- and then
-replays the op list straight onto the layer's composition canvas:
+记录的操作最终在 SurfaceFlinger 的 RenderEngine 内部变成像素。当图层携带 `renderCommandBuffer` 时，`SkiaRenderEngine::drawLayersInternal()` 首先将已注册的 GraphicBuffer 具体化为 Skia 对象——每个都成为一个后端纹理和一个 `SkImage`（或用于渲染目标的 `SkSurface`）——然后将操作列表直接重放到图层的合成画布上：
 
 ```cpp
 // frameworks/native/libs/renderengine/skia/SkiaRenderEngine.cpp, line 1577
@@ -5028,17 +4492,9 @@ if (layer.renderCommandBuffer) {
 }
 ```
 
-Because the replay draws directly onto the composition target, there is never a separate
-per-app framebuffer for these layers: the app's draw recipe is executed by the
-compositor's single GPU context at composition time. `renderCommandBufferToCanvas()`
-itself lives in `frameworks/native/libs/ipcrenderbuffer/src/RenderBufferOps.cpp:335` and
-walks the op list, dispatching each `IPCRenderBufferOp` back onto a real `SkCanvas`. The
-same routine is reused by a standalone debug tool, `replay_render_buffer`
-(`replay_render_buffer.cpp`, with its own `main()`), which can load a captured buffer and
-replay it to a PNG, and by the `dumpsys SurfaceFlinger --render-command-buffer` hook
-(`dumpRenderCommandBuffers`, 13.41.3).
+由于重放直接绘制到合成目标上，这些图层永远不会有独立的、每个应用的帧缓冲区：应用的绘制配方在合成时由合成器的单一 GPU 上下文执行。`renderCommandBufferToCanvas()` 本身位于 `frameworks/native/libs/ipcrenderbuffer/src/RenderBufferOps.cpp:335`，遍历操作列表，将每个 `IPCRenderBufferOp` 分发回真实的 `SkCanvas`。相同的例程被一个独立的调试工具 `replay_render_buffer`（`replay_render_buffer.cpp`，带有自己的 `main()`）复用，该工具可以加载捕获的缓冲区并将其重放为 PNG，也被 `dumpsys SurfaceFlinger --render-command-buffer` 钩子（`dumpRenderCommandBuffers`，13.41.3 节）复用。
 
-#### One OOPR frame, end to end
+#### 一个 OOPR 帧端到端
 
 ```mermaid
 sequenceDiagram
@@ -5058,40 +4514,15 @@ sequenceDiagram
     RE-->>SF: composited pixels
 ```
 
-The net architectural effect is that, for an allowlisted app, GPU rendering moves out of
-the app process entirely: the app process records and ships a display list plus shared
-buffers, and SurfaceFlinger's RenderEngine does the actual drawing in one shared GPU
-context. The payoff is fewer per-app GPU contexts (less driver memory), the option for
-the compositor to skip drawing fully occluded layers, and an app process that needs no
-GPU driver mapping of its own. As of Android 17 it remains experimental and per-package
-gated, so the in-process SkiaGL/SkiaVulkan pipelines of 13.6 are still what the vast
-majority of apps run.
+整体的架构效果是，对于允许列表中的应用，GPU 渲染完全移出应用进程：应用进程记录并发送一个显示列表加上共享缓冲区，而 SurfaceFlinger 的 RenderEngine 在单个共享的 GPU 上下文中进行实际的绘制。收益是更少的每应用 GPU 上下文（更少的驱动内存）、合成器选择跳过绘制完全遮挡图层的可能性，以及一个不需要自己的 GPU 驱动映射的应用进程。截至 Android 17，它仍然是实验性的，并按包控制，因此 13.6 节中的进程内 SkiaGL/SkiaVulkan 管道仍然是绝大多数应用运行的管道。
 
-### 13.41.7 Many Clients, Many Windows, One GPU Context
+### 13.41.7 多个客户端，多个窗口，一个 GPU 上下文
 
-The single-window walkthrough above hides where OOPR actually earns its keep: a screen
-almost never shows one window. A launcher with a live wallpaper, two apps in split-screen,
-a freeform desktop with several windows, or one app showing a main window plus a dialog
-are all the common case, and OOPR is structured around it. Two boundaries matter, and they
-are deliberately *different*.
+上面的单窗口走查隐藏了 OOPR 真正发挥价值的地方：屏幕几乎从不显示一个窗口。带有动态壁纸的启动器、分屏中的两个应用、带有多个窗口的自由形式桌面，或显示主窗口加对话框的一个应用，都是常见情况，而 OOPR 正是围绕此构建的。有两个边界很重要，并且它们被故意设为*不同*。
 
-**Per window: an independent command channel.** Each window is a separate
-`ViewRootImpl` with its own `HardwareRenderer`, so each gets its own `SkiaIpcPipeline`,
-its own `IPCRecordingCanvas`, and therefore its own `RenderCommandBuffer`. A multi-window
-app records each window's frame into a separate ashmem channel and attaches it to that
-window's `SurfaceControl`. On the server, every layer carries its own
-`renderCommandBuffer` and `renderCommandBufferFrameId` in its `LayerSnapshot`
-(`frameworks/native/services/surfaceflinger/FrontEnd/LayerSnapshot.cpp:606`), so the
-compositor picks up each window's frames independently.
+**每个窗口：独立的命令通道。** 每个窗口是一个独立的 `ViewRootImpl`，拥有自己的 `HardwareRenderer`，因此每个窗口都有自己的 `SkiaIpcPipeline`、自己的 `IPCRecordingCanvas`，因而有自己的 `RenderCommandBuffer`。一个多窗口应用将每个窗口的帧记录到单独的 ashmem 通道，并将其附加到该窗口的 `SurfaceControl`。在服务器端，每个图层在其 `LayerSnapshot`（`frameworks/native/services/surfaceflinger/FrontEnd/LayerSnapshot.cpp:606`）中携带自己的 `renderCommandBuffer` 和 `renderCommandBufferFrameId`，因此合成器独立获取每个窗口的帧。
 
-**Per process: one shared resource token and cache.** `OoprClient::getInstance()` is a
-process-wide singleton with a single `renderResourceToken` (a `BBinder`) and a single
-`IPCClientResourceCache`. Every `SkiaIpcPipeline` in the process tags its `SurfaceControl`
-with that same token (`SkiaIpcPipeline::setSurfaceControl` calls
-`setRenderResourceToken(sc, getDefaultRenderResourceToken())`). The payoff: a hardware
-bitmap an app uploads once is registered once and reused by *all* of that app's windows,
-not re-sent per window. On the server, `LayerSnapshotBuilder` resolves each layer's cache
-by token, so layers sharing a token share one `IPCServerResourceCache`:
+**每个进程：一个共享的资源令牌和缓存。** `OoprClient::getInstance()` 是一个进程级单例，具有单个 `renderResourceToken`（一个 `BBinder`）和单个 `IPCClientResourceCache`。进程中的每个 `SkiaIpcPipeline` 都使用相同的令牌标记其 `SurfaceControl`（`SkiaIpcPipeline::setSurfaceControl` 调用 `setRenderResourceToken(sc, getDefaultRenderResourceToken())`）。收益是：应用上传一次的硬件位图被注册一次，并被该应用的*所有*窗口复用，而不是每个窗口重新发送。在服务器端，`LayerSnapshotBuilder` 按令牌解析每个图层的缓存，因此共享令牌的图层共享一个 `IPCServerResourceCache`：
 
 ```cpp
 // frameworks/native/services/surfaceflinger/FrontEnd/LayerSnapshotBuilder.cpp, line 1076
@@ -5102,12 +4533,9 @@ if (snapshot.renderResourceToken) {
 }
 ```
 
-Two windows of the same app resolve to the *same* server cache; two different apps get
-two different caches. The server-side `mCaches` map (13.41.4 / `RenderResourceCache.cpp`)
-therefore holds one `IPCServerResourceCache` per client process, and the `DeathRecipient`
-reaps an entire process's resources in one `mCaches.erase(token)` when that process dies.
+同一应用的两个窗口解析到*相同*的服务器缓存；两个不同的应用得到两个不同的缓存。服务器端的 `mCaches` 映射（13.41.4 / `RenderResourceCache.cpp`）因此为每个客户端进程持有一个 `IPCServerResourceCache`，并且当该进程死亡时，`DeathRecipient` 通过一次 `mCaches.erase(token)` 回收整个进程的资源。
 
-#### Multiple OOPR clients composited in one GPU context
+#### 多个 OOPR 客户端在单个 GPU 上下文中合成
 
 ```mermaid
 graph TD
@@ -5140,34 +4568,21 @@ graph TD
     style OUT fill:#4CAF50,color:#fff
 ```
 
-All of those command buffers converge on SurfaceFlinger's *one* threaded RenderEngine
-(13.41.1), which replays each visible layer's ops into the single composited frame using
-a single GPU context. Compare the two models for a screen with N visible OOPR windows
-spread across several apps:
+所有这些命令缓冲区汇聚到 SurfaceFlinger 的*一个*线程化 RenderEngine（13.41.1），该引擎使用单个 GPU 上下文将每个可见图层的操作重放到单个合成帧中。比较一下屏幕上带有 N 个可见 OOPR 窗口（分布在多个应用）的两种模型：
 
-| | Classic in-process HWUI | OOPR |
+| | 经典进程内 HWUI | OOPR |
 |---|---|---|
-| GPU contexts | one per app process + SurfaceFlinger | SurfaceFlinger only |
-| What each app ships | a finished GraphicBuffer per window | a recorded command buffer + shared resource handles |
-| Duplicated driver/GPU memory | per process | none in app processes |
-| Occluded window | still rendered by the app, then discarded | recipe need not be replayed at all |
-| App process GPU driver mapping | required | not required |
+| GPU 上下文 | 每个应用进程一个 + SurfaceFlinger | 仅 SurfaceFlinger |
+| 每个应用发送 | 每个窗口一个完成的 GraphicBuffer | 一个记录的命令缓冲区 + 共享资源句柄 |
+| 重复的驱动/GPU 内存 | 每个进程 | 应用进程中无 |
+| 被遮挡的窗口 | 仍由应用渲染，然后丢弃 | 配方完全无需重放 |
+| 应用进程 GPU 驱动映射 | 需要 | 不需要 |
 
-The last two rows are the structural wins. Because the draw work happens at composition
-time inside the compositor, the compositor -- which already computes the visible region
-and occlusion of every layer -- can decline to replay a window's command buffer when that
-window is fully covered, so an occluded app's frame costs nothing to "render." And because
-an OOPR app never touches the GPU, its process needs no GPU driver mapping at all, which
-shrinks both its memory footprint and its attack surface. These benefits scale with the
-number of simultaneously visible windows, which is exactly why the feature is framed
-around multi-window and multi-client layouts rather than a single foreground app.
+最后两行是结构性的优势。因为绘制工作在合成时于合成器内部进行，合成器——已经计算了每个图层的可见区域和遮挡——可以在窗口完全被覆盖时拒绝重放其命令缓冲区，因此被遮挡的应用的帧“渲染”成本为零。而且，由于 OOPR 应用从不接触 GPU，其进程完全不需要 GPU 驱动映射，这减小了其内存占用和攻击面。这些优势随同时可见的窗口数量而扩展，这正是该功能围绕多窗口和多客户端布局而非单个前台应用设计的原因。
 
-### 13.41.8 Frame Lifecycle and Cross-Process Sync
+### 13.41.8 帧生命周期与跨进程同步
 
-A frame's home is the `IpcRenderRegion` in shared memory, which holds two things: a
-`LocklessStaticQueue<RenderCommandBuffer, 4>` (a four-deep ring of command buffers) and a
-`MagicRingBuffer<16 * 1024 * 1024>` for inline bitmap pixels (13.41.3). The queue is the
-cross-process sync primitive. It carries two monotonically increasing atomic counters:
+帧的归宿是共享内存中的 `IpcRenderRegion`，它容纳两样东西：一个 `LocklessStaticQueue<RenderCommandBuffer, 4>`（一个四深度的命令缓冲区环形队列）和一个用于内嵌位图像素的 `MagicRingBuffer<16 * 1024 * 1024>`（13.41.3）。该队列是跨进程同步原语。它携带两个单调递增的原子计数器：
 
 ```cpp
 // frameworks/native/libs/gui/include/gui/LocklessStaticQueue.h, line 34
@@ -5176,30 +4591,11 @@ alignas(cacheAlign) std::atomic<uint64_t> mHi{0};   // next write slot
 // mLo == mHi  => empty ; mHi == mLo + N => full ; release/acquire, no lock
 ```
 
-The producer writes `mBuffer[mHi % 4]` then bumps `mHi`; the consumer reads
-`mBuffer[mLo % 4]` then bumps `mLo`. No mutex ever crosses the process boundary -- the
-release/acquire ordering on those two counters is the entire synchronization. A frame
-moves through five stages:
+生产者写入 `mBuffer[mHi % 4]` 然后递增 `mHi`；消费者读取 `mBuffer[mLo % 4]` 然后递增 `mLo`。没有互斥锁穿越进程边界——这两个计数器上的释放/获取排序就是完整的同步。一个帧经历五个阶段：
 
-1. **Record** (app RenderThread, `SkiaIpcPipeline::draw`). `IPCRecordingCanvas::startRecording()`
-   calls `RenderCommandBufferProducer::startRecording()`, which hands back the write slot
-   `mBuffer[mHi % 4]` and resets it. Replaying the RenderNode display lists serializes ops
-   into that buffer (and large bitmaps into the upload ring), `sendPendingBitmapRegistrations`
-   flushes any GraphicBuffer registrations, and `endRecording()` calls
-   `finishRecordingAndPostFrame()` -> `pushBack()`, which increments `mHi` with a release
-   store. The frame is now published, and its frame number is simply `mHi`
-   (`getFrameNumber()`).
-2. **Post and sync** (`SkiaIpcPipeline::swapBuffers`, line 238). It marks the swap, builds a
-   `SurfaceComposerClient::Transaction`, and calls
-   `setRenderCommandBufferFrameId(mSurfaceControl, getFrameNumber())`. This is the handshake:
-   it tells SurfaceFlinger "for this layer, latch recorded frame N." It then attaches a
-   transaction-completed callback, merges any pending geometry transactions targeted at this
-   frame number (`mergePendingTransactions`), and `apply()`s. Because the layer's geometry
-   change and its render-command frame id ride the *same* atomic transaction, the recorded
-   content and the matching layer state latch together -- there is no window where new
-   commands draw against an old size.
-3. **Acquire** (SurfaceFlinger, `RenderCommandBufferConsumer::consumerAcquire`). It advances
-   `mLo` toward the requested frame, dropping anything older:
+1. **记录**（应用 RenderThread，`SkiaIpcPipeline::draw`）。`IPCRecordingCanvas::startRecording()` 调用 `RenderCommandBufferProducer::startRecording()`，它返回写入槽位 `mBuffer[mHi % 4]` 并重置它。重放 RenderNode 显示列表将操作序列化到该缓冲区（以及将大位图放入上传环形缓冲区），`sendPendingBitmapRegistrations` 刷新任何 GraphicBuffer 注册，并且 `endRecording()` 调用 `finishRecordingAndPostFrame()` -> `pushBack()`，它通过释放存储递增 `mHi`。现在帧已发布，其帧号就是 `mHi`（`getFrameNumber()`）。
+2. **发布与同步**（`SkiaIpcPipeline::swapBuffers`，第 238 行）。它标记交换，构建一个 `SurfaceComposerClient::Transaction`，并调用 `setRenderCommandBufferFrameId(mSurfaceControl, getFrameNumber())`。这是握手：它告诉 SurfaceFlinger “对于这个图层，锁定已记录的帧 N”。然后它附加一个事务完成回调，合并任何针对此帧号的待处理几何事务（`mergePendingTransactions`），并 `apply()`。因为图层的几何变化和其渲染命令帧 id 搭乘*相同*的原子事务，记录的内容和匹配的图层状态一起锁定——没有新命令针对旧尺寸绘制的时间窗口。
+3. **获取**（SurfaceFlinger，`RenderCommandBufferConsumer::consumerAcquire`）。它推进 `mLo` 向请求的帧，丢弃任何更旧的内容：
 
    ```cpp
    // frameworks/native/libs/gui/RenderCommandBufferConsumer.cpp, line 54
@@ -5216,18 +4612,11 @@ moves through five stages:
    }
    ```
 
-   `getCurrentBuffer()` then returns `front()` = `mBuffer[mLo % 4]`. So SurfaceFlinger always
-   replays the frame the transaction named, and if the app ran ahead, the consumer discards
-   stale frames instead of building a backlog.
-4. **Replay** (RenderEngine, `renderCommandBufferToCanvas`, 13.41.6) draws the ops into the
-   composited frame.
-5. **Retire** (`SkiaIpcPipeline::transactionCallback`, line 210). When the transaction
-   completes, SurfaceFlinger reports `SurfaceControlStats`; the client matches them to the
-   pending `SurfaceControl` and fills a per-frame `FrameEvents` slot (a ten-deep ring) with
-   the latch time, the GPU-composition-done fence, and the display present fence.
-   `getFrameTimestamps()` reads those back by frame number.
+   然后 `getCurrentBuffer()` 返回 `front()` = `mBuffer[mLo % 4]`。因此 SurfaceFlinger 总是重放事务指定的帧，并且如果应用超前运行，消费者会丢弃过期帧，而不是积累积压。
+4. **重放**（RenderEngine，`renderCommandBufferToCanvas`，13.41.6）将操作绘制到合成帧中。
+5. **退役**（`SkiaIpcPipeline::transactionCallback`，第 210 行）。当事务完成时，SurfaceFlinger 报告 `SurfaceControlStats`；客户端将它们与待处理的 `SurfaceControl` 匹配，并用锁定时间、GPU-合成完成栅栏和显示呈现栅栏填充每个帧的 `FrameEvents` 槽位（一个十深度的环形队列）。`getFrameTimestamps()` 按帧号读回这些信息。
 
-#### One OOPR frame through the lock-free queue
+#### 一个 OOPR 帧通过无锁队列
 
 ```mermaid
 sequenceDiagram
@@ -5250,37 +4639,17 @@ sequenceDiagram
     Note over RT: FrameEvents[frameNumber] filled, getFrameTimestamps works
 ```
 
-Crucially, the timing path survives the move out of process. `setFrameTimelineInfo()`
-forwards the vsync id, input event id, and the rest of the `FrameTimeline` data (ch14) into
-the transaction at the matching frame number, so the frame is still attributed to the
-correct vsync timeline for ADPF and jank classification. And because the present and
-GPU-composition fences come back through `transactionCallback`, an OOPR app reports the same
-`FrameMetrics` and present-time timeline as a normally-rendered app even though it issued no
-GPU work itself -- the timing is recovered from SurfaceFlinger's composition and mapped back
-per frame number.
+关键的是，时序路径在移出进程后幸存下来。`setFrameTimelineInfo()` 将 vsync id、输入事件 id 和其余的 `FrameTimeline` 数据（第 14 章）在匹配的帧号处转发到事务中，因此该帧仍然归属于正确的 vsync 时间线，用于 ADPF 和卡顿分类。并且由于呈现和 GPU-合成栅栏通过 `transactionCallback` 返回，OOPR 应用报告与正常渲染应用相同的 `FrameMetrics` 和呈现时间线——即使它自己未发出任何 GPU 工作——时间从 SurfaceFlinger 的合成中恢复，并按帧号映射回来。
 
-### 13.41.9 How OOPR Addresses Performance
+### 13.41.9 OOPR 如何解决性能问题
 
-OOPR is not just an isolation feature; the frame path above removes two costs that the
-classic in-process pipeline pays on every frame.
+OOPR 不仅仅是一个隔离功能；上述帧路径移除了经典进程内管道在每帧上付出的两项成本。
 
-**No GPU work on the app's RenderThread.** Normally the RenderThread both records the
-display list *and* drives the GPU -- EGL/Vulkan context, shader compilation, command
-submission, `eglSwapBuffers`. Under OOPR the RenderThread only serializes ops into shared
-memory; there is no GPU context to make current, nothing to submit, and nothing to swap, so
-it finishes its frame far sooner and the heavy GPU work moves to SurfaceFlinger's
-already-threaded RenderEngine (13.41.1). The pipeline advertises this directly:
-`getLastDequeueDuration()` returns 0 and `setWaitForBufferReleaseCallback()` is a no-op,
-because there is no GPU buffer to dequeue or release-fence to wait on.
+**应用 RenderThread 上无 GPU 工作。** 通常，RenderThread 既记录显示列表*又*驱动 GPU——EGL/Vulkan 上下文、着色器编译、命令提交、`eglSwapBuffers`。在 OOPR 下，RenderThread 仅将操作序列化到共享内存中；没有需要设置为当前状态的 GPU 上下文，没有要提交的内容，也没有要交换的内容，因此它完成帧的速度快得多，而繁重的 GPU 工作移至 SurfaceFlinger 已经线程化的 RenderEngine（13.41.1）。该管道直接广告了这一点：`getLastDequeueDuration()` 返回 0，而 `setWaitForBufferReleaseCallback()` 是空操作，因为没有 GPU 缓冲区需要出队或释放栅栏需要等待。
 
-**No BufferQueue round-trip.** A classic window publishes frames through
-`dequeueBuffer`/`queueBuffer` and waits on buffer-release fences -- the source of dequeue
-stalls and triple-buffering latency. OOPR replaces the per-window BufferQueue with the
-four-deep lock-free command queue: publishing a frame is a single atomic `mHi++` in shared
-memory with no syscall and no per-op copy, and large pixels are shared once as GraphicBuffers
-referenced by id rather than re-copied each frame.
+**无 BufferQueue 往返。** 经典窗口通过 `dequeueBuffer`/`queueBuffer` 发布帧，并等待缓冲区释放栅栏——这是出队阻塞和三重缓冲延迟的来源。OOPR 用四深度的无锁命令队列替换了每窗口的 BufferQueue：发布一帧是共享内存中的单个原子 `mHi++`，无系统调用，无每操作复制，而大型像素作为由 id 引用的 GraphicBuffer 共享一次，而不是每帧重新复制。
 
-#### Per-frame path: classic BufferQueue vs OOPR command channel
+#### 每帧路径：经典 BufferQueue 对比 OOPR 命令通道
 
 ```mermaid
 graph TB
@@ -5304,95 +4673,27 @@ graph TB
     style O4 fill:#9C27B0,color:#fff
 ```
 
-**Backpressure without blocking.** Because the queue is a lock-free single-producer/
-single-consumer ring, neither side ever takes a cross-process lock. `consumerAcquire` bounds
-latency by skipping stale frames to the newest, so a momentarily slow compositor never stalls
-the app or accumulates a backlog -- it simply drops to the current frame -- and the four-slot
-ring caps how far ahead a fast app can record before it must wait.
+**无阻塞的背压。** 由于队列是无锁单生产者/单消费者环形队列，任一方永远不会获取跨进程锁。`consumerAcquire` 通过跳过过期帧到最新帧来限制延迟，因此暂时慢速的合成器永远不会阻塞应用或积累积压——它只是丢弃到当前帧——而四槽环形队列限制了快速应用在必须等待之前可以记录多超前。
 
-**System-wide wins compound (13.41.7).** Collapsing every visible window onto SurfaceFlinger's
-single GPU context removes per-app GPU context-switch overhead and duplicated driver memory,
-lets the compositor skip replaying fully occluded windows, and lets app processes avoid
-mapping the GPU driver at all. These savings grow with the number of simultaneously visible
-windows.
+**系统范围收益叠加（13.41.7）。** 将所有可见窗口合并到 SurfaceFlinger 的单个 GPU 上下文上，移除了每个应用的 GPU 上下文切换开销和重复的驱动内存，使合成器可以跳过重放完全被遮挡的窗口，并允许应用进程避免映射 GPU 驱动程序。这些节省随同时可见窗口的数量而增长。
 
-The design buys all of this without giving up observability: full `FrameMetrics`, present
-fences, and FrameTimeline/vsync attribution still flow back (13.41.8), so JankTracker and ADPF
-(ch14) keep working. The only new per-frame cost is serializing a display list and crossing
-one binder transaction, and both are bounded -- the display list rides shared-memory lock-free
-transport and resources are registered once, not per frame. The feature is still experimental
-and per-package gated, and a few paths are explicitly unfinished in the tree (continuous sync
-in `syncNextTransaction` and `getLastDequeueDuration` both carry TODOs), so it complements
-rather than replaces the in-process SkiaGL/SkiaVulkan pipelines of 13.6.
+该设计在不放弃可观察性的前提下获得了所有这些：完整的 `FrameMetrics`、呈现栅栏和 FrameTimeline/vsync 归属仍然流回（13.41.8），因此 JankTracker 和 ADPF（第 14 章）继续工作。唯一的每帧新增成本是序列化显示列表和跨越一个 binder 事务，并且两者都是有界的——显示列表通过共享内存无锁传输，资源注册一次而非每帧。该功能仍是实验性的，且按包控制，并且代码树中有一些路径明确未完成（`syncNextTransaction` 中的连续同步和 `getLastDequeueDuration` 都带有 TODO），因此它补充而非取代 13.6 节中的进程内 SkiaGL/SkiaVulkan 管道。
 
-### 13.41.10 GPU, CPU, Perfetto, and HAL Adaptations
+### 13.41.10 GPU、CPU、Perfetto 和 HAL 适配
 
-Splitting one frame across two processes touches every layer of the stack differently.
-Three layers gain genuinely new machinery; one is deliberately left untouched.
+将一帧拆分为两个进程对堆栈的每一层产生不同的影响。有三层获得了真正的新机制；一层被有意保持不动。
 
-**Perfetto / tracing.** OOPR turns a single in-process frame into slices in two processes,
-and the code is instrumented so a trace can stitch them back together. On the client,
-`OoprClient` emits named atrace slices for every resource event --
-`registerBuffer bufferId=... imageId=...`, `registerBitmap ...`,
-`createLayerSurface bufferId=...`, and `deregisterBuffer ...`
-(`OutOfProcessRendering.cpp`) -- and the recording itself is an `ATRACE_CALL()` slice in
-`SkiaIpcPipeline::draw`. On the server, the replay is wrapped in
-`SFTRACE_NAME("RenderCommandBuffer")` (`SkiaRenderEngine.cpp:1578`) and each registration in
-`SFTRACE_CALL()` / `SFTRACE_FORMAT("Registering buffer %" PRIu64, ...)`
-(`RenderResourceCache.cpp`). The cross-process correlation key is the frame number:
-`SkiaIpcPipeline::getFrameTimestamps` emits an `ATRACE_FORMAT_INSTANT` carrying
-`frameNumber`, `presentTime`, and `acquireFence` (gated by the `debug_gpu_present_times`
-flag, line 433), so a Perfetto trace can line up the app's record slice, SurfaceFlinger's
-replay slice, and the present / GPU-composition fences on one timeline. For offline work
-there is `dumpsys SurfaceFlinger --render-command-buffer`, which dumps a layer's recorded
-buffer, and the standalone `replay_render_buffer` tool, which replays a captured buffer to a
-PNG and, with `--dump-ops`, prints every op through `RenderBufferDebugUtils`
-(`opTypeToString` / `opToString`).
+**Perfetto / 追踪。** OOPR 将单个进程内帧变为两个进程中的切片，并且代码已插桩，以便追踪可以将它们重新拼接在一起。在客户端，`OoprClient` 为每个资源事件发出命名的 atrace 切片——`registerBuffer bufferId=... imageId=...`、`registerBitmap ...`、`createLayerSurface bufferId=...` 和 `deregisterBuffer ...`（`OutOfProcessRendering.cpp`）——而记录本身是 `SkiaIpcPipeline::draw` 中的一个 `ATRACE_CALL()` 切片。在服务器端，重放包裹在 `SFTRACE_NAME("RenderCommandBuffer")`（`SkiaRenderEngine.cpp:1578`）中，每次注册则包裹在 `SFTRACE_CALL()` / `SFTRACE_FORMAT("Registering buffer %" PRIu64, ...)`（`RenderResourceCache.cpp`）中。跨进程关联键是帧号：`SkiaIpcPipeline::getFrameTimestamps` 发出一个携带 `frameNumber`、`presentTime` 和 `acquireFence` 的 `ATRACE_FORMAT_INSTANT`（由 `debug_gpu_present_times` 标志控制，第 433 行），因此 Perfetto 追踪可以在一根时间线上对齐应用的记录切片、SurfaceFlinger 的重放切片以及呈现/GPU-合成栅栏。对于离线工作，有 `dumpsys SurfaceFlinger --render-command-buffer`，它转储图层的记录缓冲区，以及独立的 `replay_render_buffer` 工具，它将捕获的缓冲区重放为 PNG，并使用 `--dump-ops` 通过 `RenderBufferDebugUtils`（`opTypeToString` / `opToString`）打印每个操作。
 
-**Capture and readback tooling.** An OOPR app holds no rendered pixels of its own, so the
-in-process readback paths have nothing to read: `SkiaIpcPipeline::getSurface()` returns
-`nullptr` and the pipeline keeps no GPU context, so a screenshot or per-window pixel readback
-of an OOPR window comes from SurfaceFlinger's composited result rather than from the app's
-RenderThread (the `RenderProxy::copySurfaceInto` / picture-capture paths used by the GPU
-pipelines assume an app-side surface). Hierarchy-level inspection is unaffected: Android
-Studio's Layout Inspector and similar tools are IDE-side and still receive the live `View`
-tree and `RenderNode` hierarchy from the app, which records them exactly as before -- only the
-*pixels* move. The platform's own OOPR debugging entry points are the three above: the
-`--render-command-buffer` dumpsys hook, the `replay_render_buffer` tool, and the
-frameNumber-keyed Perfetto slices.
+**捕获与回读工具。** OOPR 应用不持有自己的已渲染像素，因此进程内回读路径没有可读的内容：`SkiaIpcPipeline::getSurface()` 返回 `nullptr`，并且管道不保持 GPU 上下文，因此 OOPR 窗口的屏幕截图或每窗口像素回读来自 SurfaceFlinger 的合成结果，而不是来自应用的 RenderThread（GPU 管道使用的 `RenderProxy::copySurfaceInto` / 图片捕获路径假定存在应用端的 surface）。层级检查不受影响：Android Studio 的 Layout Inspector 和类似工具是 IDE 端的，仍然从应用接收实时的 `View` 树和 `RenderNode` 层级，应用像以前一样记录它们——只有*像素*移动了。平台自身的 OOPR 调试入口点是上述三个：`--render-command-buffer` dumpsys 钩子、`replay_render_buffer` 工具，以及按帧号键控的 Perfetto 切片。
 
-**GPU.** The whole point is that per-app GPU contexts disappear: SurfaceFlinger's single
-Skia RenderEngine context does all of the drawing. Shared pixel resources cross as
-`AHardwareBuffer`-backed `GraphicBuffer`s allocated with `USAGE_HW_TEXTURE | USAGE_HW_RENDER`
-and are imported into SurfaceFlinger's `GrDirectContext` as Skia backend textures --
-`AutoBackendTextureRelease(context, buffer->toAHardwareBuffer())` on the layer side,
-`getOrCreateBackendTexture(...)` then `makeImage` / `getOrCreateSurface` on the replay side --
-so they are sampled by handle and never re-uploaded. One consequence is worth calling out:
-because the app issues no GPU commands at all, its `debug.hwui.renderer` choice (skiagl
-versus skiavk, 13.5) is moot under OOPR; the only GPU backend that matters is the one
-SurfaceFlinger's RenderEngine runs.
+**GPU。** 要点是每个应用的 GPU 上下文消失了：SurfaceFlinger 的单个 Skia RenderEngine 上下文完成所有绘制。共享像素资源作为由 `AHardwareBuffer` 支持的 `GraphicBuffer`（使用 `USAGE_HW_TEXTURE | USAGE_HW_RENDER` 分配）传递，并作为 Skia 后端纹理导入到 SurfaceFlinger 的 `GrDirectContext` 中——图层端为 `AutoBackendTextureRelease(context, buffer->toAHardwareBuffer())`，重放端为 `getOrCreateBackendTexture(...)` 然后 `makeImage` / `getOrCreateSurface`——因此它们通过句柄采样，永不重新上传。有一个后果值得指出：由于应用完全不发出 GPU 命令，其 `debug.hwui.renderer` 选择（skiagl 对比 skiavk，13.5 节）在 OOPR 下无关紧要；唯一重要的 GPU 后端是 SurfaceFlinger 的 RenderEngine 运行的那个。
 
-**CPU.** The transport is engineered to keep the producer and consumer off each other's
-cache lines and off the kernel. The queue's two counters are
-`alignas(cacheAlign) std::atomic<uint64_t>` so the producer's `mHi` and the consumer's `mLo`
-never false-share, and the `MagicRingBuffer` maps its backing pages twice in virtual memory
-so even a wrapped read is one contiguous, copy-free span. Publishing a frame is a single
-release store (`mHi++`), not a syscall. On the app side the RenderThread now does pure CPU
-serialization with no GPU driver thread and no GPU stalls, which makes its per-frame CPU both
-lower and more predictable.
+**CPU。** 传输设计为保持生产者和消费者远离彼此的缓存线并远离内核。队列的两个计数器是 `alignas(cacheAlign) std::atomic<uint64_t>`，因此生产者的 `mHi` 和消费者的 `mLo` 永不伪共享，而 `MagicRingBuffer` 在虚拟内存中将其后备页面映射两次，因此即使环绕读取也是连续、无拷贝的跨度。发布一帧是单个释放存储（`mHi++`），而不是系统调用。在应用端，RenderThread 现在执行纯 CPU 序列化，无 GPU 驱动线程，无 GPU 停顿，这使得其每帧 CPU 成本更低且更可预测。
 
-**HAL.** There is no new vendor HAL, and that is deliberate. OOPR rides the existing stack:
-**gralloc** allocates the shared GraphicBuffers, and the **Composer / HWC HAL** composites
-and scans out SurfaceFlinger's output exactly as before -- OOPR changes only *what fills a
-layer* (replayed commands instead of an app-posted buffer), not the composition or display
-contract. The only genuinely new interface surface is the framework-internal
-`ISurfaceComposer` / `Transaction` binder API (libgui C++, not stable AIDL) -- `registerGraphicBuffers` / `unregisterGraphicBuffers`,
-`setRenderCommandBuffer` / `setRenderResourceToken` / `setRenderCommandBufferFrameId`, and the
-`eRenderCommandBuffer*` layer-state bits -- which is a binder interface inside the platform,
-not a vendor HAL. The upshot is that the feature lands entirely in framework + SurfaceFlinger
-+ libgui and needs no SoC or vendor changes to enable.
+**HAL。** 没有新的供应商 HAL，这是有意为之。OOPR 利用现有堆栈：**gralloc** 分配共享 GraphicBuffer，而 **Composer / HWC HAL** 像以前一样合成并输出 SurfaceFlinger 的输出——OOPR 只改变*什么填充了图层*（重放的命令而非应用发布的缓冲区），而不是合成或显示契约。唯一真正的新接口 surface 是框架内部的 `ISurfaceComposer` / `Transaction` binder API（libgui C++，非稳定 AIDL）——`registerGraphicBuffers` / `unregisterGraphicBuffers`、`setRenderCommandBuffer` / `setRenderResourceToken` / `setRenderCommandBufferFrameId`，以及 `eRenderCommandBuffer*` 图层状态位——它是平台内部的一个 binder 接口，而不是供应商 HAL。结果是该功能完全落实在 framework + SurfaceFlinger + libgui 中，不需要 SoC 或供应商更改即可启用。
 
-#### What OOPR adds versus what it rides
+#### OOPR 增加了什么对比它利用了哪些现有部分
 
 ```mermaid
 graph TB
@@ -5417,50 +4718,20 @@ graph TB
     style HWC fill:#607D8B,color:#fff
 ```
 
-### 13.41.11 OOPR in the Composition Mix: Game Engines, TextureView, Flattening, and Occlusion
+### 13.41.11 OOPR 在合成组合中：游戏引擎、TextureView、扁平化和遮挡
 
-OOPR records *Skia 2D canvas ops* from HWUI. A whole class of windows never goes through
-HWUI at all, and the design is careful to leave them alone.
+OOPR 记录来自 HWUI 的 *Skia 2D 画布操作*。一整类窗口从未经过 HWUI，设计有意不去影响它们。
 
-**Engine-rendered game windows.** A title built on Unity, Unreal, or Godot renders with its
-own Vulkan or GLES context straight into a `Surface` -- almost always a `SurfaceView`, which is
-a *separate* `SurfaceControl` sibling to the app's view hierarchy, or a native window from
-`GameActivity` / `NativeActivity`. None of that touches HWUI's `RecordingCanvas`: the engine
-produces finished `GraphicBuffer`s and posts them through BufferQueue/BLAST exactly as always.
-OOPR therefore simply does not apply -- there is nothing to record, because an arbitrary 3D
-frame (custom shaders, depth, compute) is not expressible in the `RenderBufferOpType`
-2D-canvas vocabulary (13.41.4). The per-package gate (`viewroot.ipc_rendering_packages`) keys
-off HWUI `ViewRootImpl`s, and a game's GPU surface is not one. So a `SurfaceView`-based game
-composites as a normal buffer-backed layer whether or not OOPR is enabled for the process.
+**引擎渲染的游戏窗口。** 基于 Unity、Unreal 或 Godot 构建的游戏使用自己的 Vulkan 或 GLES 上下文直接渲染到 `Surface`——几乎总是 `SurfaceView`，它是与应用视图层次结构分离的*独立* `SurfaceControl`，或是来自 `GameActivity` / `NativeActivity` 的原生窗口。这些都未触及 HWUI 的 `RecordingCanvas`：引擎生成完成的 `GraphicBuffer`，并通过 BufferQueue/BLAST 像往常一样发布它们。因此 OOPR 根本不适用——没有东西可记录，因为任意 3D 帧（自定义着色器、深度、计算）无法用 `RenderBufferOpType` 2D 画布词汇（13.41.4）表达。按包的开关（`viewroot.ipc_rendering_packages`）以 HWUI `ViewRootImpl` 为键，而游戏的 GPU surface 不是它。因此，基于 `SurfaceView` 的游戏无论进程是否启用 OOPR，都作为正常的缓冲区支持图层进行合成。
 
-**The TextureView boundary.** The one place engine content *would* flow through HWUI is
-`TextureView`, which is drawn as a hardware texture inside the view hierarchy rather than as a
-sibling surface. Here OOPR has an explicit limit: `SkiaIpcPipeline::createTextureLayer()`
-returns `nullptr` (and `setHardwareBuffer()` / `hasHardwareBuffer()` are stubs), so the IPC
-pipeline does not currently host `TextureView` / `SurfaceTexture`-backed layers. An app that
-composites engine output through a `TextureView` is thus not a candidate for OOPR today;
-`SurfaceView` is the path that coexists cleanly.
+**TextureView 边界。** 引擎内容*可能*流向 HWUI 的一个地方是 `TextureView`，它作为视图层次结构中的硬件纹理绘制，而不是作为同级 surface。这里 OOPR 有一个明确的限制：`SkiaIpcPipeline::createTextureLayer()` 返回 `nullptr`（并且 `setHardwareBuffer()` / `hasHardwareBuffer()` 是存根），因此 IPC 管道当前不支持托管 `TextureView` / `SurfaceTexture` 支持的图层。因此，通过 `TextureView` 组合引擎输出的应用今天不是 OOPR 的候选；`SurfaceView` 是干净共存的道路。
 
-**Mixed scene: who combines and who reduces.** The common shape is a game `SurfaceView`
-(engine GPU output) with a thin HWUI overlay on top (menus, HUD, system bars drawn from Views).
-With OOPR on, only the overlay records commands; the game layer stays buffer-backed.
-SurfaceFlinger composites both, and this is where its composition optimizations do the
-combination and the reduction:
+**混合场景：谁组合谁归约。** 常见的形状是一个游戏 `SurfaceView`（引擎 GPU 输出）之上有薄薄的 HWUI 覆盖层（菜单、HUD、由 View 绘制的系统栏）。启用 OOPR 时，只有覆盖层记录命令；游戏图层保持缓冲区支持。SurfaceFlinger 合成两者，而就在这里，其合成优化进行了组合和归约：
 
-- **Combination -- the Planner / Flattener.** The CompositionEngine *Planner* and *Flattener*
-  (`frameworks/native/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/planner/`)
-  watch for a "Run" of layers that have been static for several frames and *flatten* them into a
-  single **CachedSet**: one GPU-composited buffer that the hardware composer then scans out, so a
-  stack of unchanging layers costs one composite instead of many. An OOPR layer participates like
-  any other -- once RenderEngine replays it, the result is just a layer the Flattener can fold
-  into a CachedSet.
-- **Reduction -- occlusion and HWC offload.** SurfaceFlinger computes each layer's visible
-  region and assigns a composition type: layers the hardware composer can handle go to **HWC
-  (DEVICE)** and never touch the GPU; only the rest fall to **RenderEngine (CLIENT)**, and fully
-  occluded layers are dropped. OOPR adds one extra reduction (13.41.7): a covered OOPR layer's
-  command buffer need not be replayed at all, so an occluded HWUI window costs nothing to render.
+- **组合——Planner / Flattener。** CompositionEngine 的 *Planner* 和 *Flattener*（`frameworks/native/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/planner/`）监视连续多帧保持静止的图层“序列”，并将它们*扁平化*为单个 **CachedSet**：一个 GPU 合成的缓冲区，然后硬件合成器扫描输出它，因此一个由不变图层组成的堆栈成本是一次合成而不是多次。一个 OOPR 图层像任何其他图层一样参与其中——一旦 RenderEngine 重放了它，结果只是一个 Flattener 可以折叠到 CachedSet 中的图层。
+- **归约——遮挡和 HWC 卸载。** SurfaceFlinger 计算每个图层的可见区域并分配一种合成类型：硬件合成器可以处理的图层交给 **HWC (DEVICE)** 并且从不接触 GPU；只有其余的落入 **RenderEngine (CLIENT)**，并且完全被遮挡的图层被丢弃。OOPR 增加了一项额外的归约（13.41.7）：被遮挡的 OOPR 图层的命令缓冲区完全无需重放，因此被遮挡的 HWUI 窗口渲染成本为零。
 
-A mixed game + HWUI-overlay scene under OOPR:
+OOPR 下的混合游戏 + HWUI 覆盖层场景：
 
 ```mermaid
 graph TD
@@ -5482,34 +4753,15 @@ graph TD
     style OUT fill:#4CAF50,color:#fff
 ```
 
-Performance-wise this is the desired split: a game pays no OOPR penalty -- its heavy GPU work is
-untouched and could not be moved into the compositor anyway -- while the lightweight View overlay
-is the only part that records. OOPR is an HWUI-only optimization that slots into the existing
-composition pipeline; engine-rendered surfaces keep their own GPU path, and SurfaceFlinger's
-flattening and occlusion/HWC machinery does the cross-layer combination and reduction for the
-whole mixed scene.
+从性能角度看，这是理想的分工：游戏不支付 OOPR 代价——其繁重的 GPU 工作未被触及，而且本来也无法移入合成器——而轻量级的 View 覆盖层是唯一被记录的部分。OOPR 是一项仅针对 HWUI 的优化，它融入现有的合成管道；引擎渲染的 surface 保持自己的 GPU 路径，而 SurfaceFlinger 的扁平化和遮挡/HWC 机制为整个混合场景执行跨图层的组合和归约。
 
-### 13.41.12 Robustness: Frame Drops and GPU Isolation
+### 13.41.12 鲁棒性：丢帧和 GPU 隔离
 
-Moving rendering across a process boundary and onto one shared GPU context raises two fair
-worries: what happens when a single app drops frames, and what stops one app from seizing the
-GPU for everyone.
+将渲染跨进程边界移动并放到一个共享的 GPU 上下文上，引发了两种合理的担忧：当单个应用丢帧时会发生什么，以及什么阻止一个应用独占 GPU 以影响所有人。
 
-**Frame-drop containment.** Each window owns its own four-deep `RenderCommandBuffer` ring and
-posts frames through a transaction carrying a frame id (13.41.8). If an app misses a vsync it
-simply does not advance its frame id; SurfaceFlinger, running on its *own* vsync cadence,
-composites that layer from its last committed frame -- replaying the previous command buffer,
-or, if the layer has gone static, the flattened CachedSet of 13.9.8 -- exactly as a slow
-buffer-producing app shows its previous buffer today. The queue is a lock-free
-single-producer/single-consumer ring and `consumerAcquire(frameNumber)` never blocks: it
-advances to the requested frame or the newest available one, dropping stale frames. So one
-client's slowness cannot stall the compositor or any other client, and a *fast* client that
-runs ahead is bounded too -- the four-slot ring caps how far it can record before it must wait,
-and the consumer skips to the newest frame, so no backlog accumulates. OOPR preserves the
-per-client frame-drop isolation of the classic buffer model rather than coupling clients
-together.
+**丢帧遏制。** 每个窗口拥有自己的四深度 `RenderCommandBuffer` 环形队列，并通过携带帧 id 的事务发布帧（13.41.8）。如果应用错过了一个 vsync，它只是不推进其帧 id；SurfaceFlinger 以*自己的* vsync 节奏运行，使用其最后提交的帧合成该图层——重放先前的命令缓冲区，或者，如果图层已变为静态，则使用 13.9.8 节中的扁平化 CachedSet——就像今天缓慢的缓冲区生成应用显示其先前的缓冲区一样。队列是无锁单生产者/单消费者环形队列，`consumerAcquire(frameNumber)` 永不阻塞：它推进到请求的帧或最新的可用帧，丢弃过期帧。因此，一个客户端的缓慢不能阻塞合成器或任何其他客户端，而一个运行超前的*快速*客户端也被限制——四槽环形队列限制了它在必须等待之前可以记录多超前，并且消费者跳到最新帧，因此不会积累积压。OOPR 保留了经典缓冲区模型的每客户端丢帧隔离，而不是将客户端耦合在一起。
 
-A slow client does not stall its neighbors:
+一个缓慢的客户端不会阻塞其邻居：
 
 ```mermaid
 graph TD
@@ -5523,62 +4775,23 @@ graph TD
     style OUT fill:#4CAF50,color:#fff
 ```
 
-**Avoiding GPU seize.** The sharper worry is that, because every OOPR client now replays in
-SurfaceFlinger's *single* GPU context (13.41.7), one app's heavy or pathological frame could
-monopolize the GPU and stall composition for everyone. Several properties bound that:
+**避免 GPU 抢占。** 更尖锐的担忧是，由于每个 OOPR 客户端现在在 SurfaceFlinger 的*单一* GPU 上下文中重放（13.41.7），一个应用中繁重或病态的帧可能独占 GPU，并阻塞所有人的合成。有几个属性约束了这一点：
 
-1. **The recorded work is bounded and 2D.** A `RenderCommandBuffer` is a fixed-size `IpcArena`
-   -- `RENDER_COMMAND_BUFFER_DEFAULT_SIZE` is 1 MiB -- of *canvas ops*, not arbitrary GPU
-   submission. There is no compute, no long custom shaders, and a hard per-frame size cap, so
-   the worst-case replay cost is far more constrained than what an app's own GPU context could
-   submit. (This is also why engine-rendered games are deliberately left out of OOPR, 13.41.11:
-   arbitrary 3D work has no bounded recorded form.)
-2. **SurfaceFlinger controls submission; the app does not.** An OOPR app never touches the GPU
-   -- it ships a recipe. SurfaceFlinger replays recorded lists at composition time, in an order
-   and cadence it controls, on its display-priority threaded RenderEngine (13.41.1). There is no
-   path for a client to issue commands straight into the shared context.
-3. **Work is reduced before it runs.** Occluded layers are not replayed (13.41.11), static
-   layers collapse into CachedSets (13.9.8), and the Flattener's render scheduling *defers* an
-   expensive cached-set render when finishing it would blow the frame's `renderDeadline` (it
-   weighs `now + cachedSetRenderDuration` against the deadline, deferring up to
-   `maxDeferRenderAttempts` times).
-4. **No first-use compile stalls.** Pipeline precompilation and warmup (13.43.3) plus the
-   cache-management policy (13.43.4) keep a client's first use of a pipeline from seizing the
-   context with a synchronous shader or pipeline compile.
+1. **记录的工作是有界的且为 2D。** 一个 `RenderCommandBuffer` 是一个固定大小的 `IpcArena`——`RENDER_COMMAND_BUFFER_DEFAULT_SIZE` 为 1 MiB——的*画布操作*，而非任意的 GPU 提交。没有计算，没有长的自定义着色器，并且有严格的每帧大小上限，因此最坏情况的重放成本比应用自己的 GPU 上下文可以提交的要受限得多。（这也是为什么引擎渲染的游戏被有意排除在 OOPR 之外的原因，13.41.11：任意的 3D 工作没有有界的记录形式。）
+2. **SurfaceFlinger 控制提交；应用不能。** OOPR 应用从不接触 GPU——它发送一个配方。SurfaceFlinger 在合成时、以其控制和节奏、在其显示优先级的线程化 RenderEngine（13.41.1）上重放记录的列表。没有路径可以让客户端直接向共享上下文发出命令。
+3. **工作在运行前被减少。** 被遮挡的图层不被重放（13.41.11），静态图层折叠为 CachedSet（13.9.8），并且 Flattener 的渲染调度在完成一个昂贵的缓存集渲染会导致超过帧的 `renderDeadline` 时*推迟*该渲染（它权衡 `now + cachedSetRenderDuration` 与截止时间，最多推迟 `maxDeferRenderAttempts` 次）。
+4. **无首次使用编译停顿。** 管道预编译和预热（13.43.3）以及缓存管理策略（13.43.4）防止客户端首次使用管道时通过同步着色器或管道编译独占上下文。
 
-To be honest about the limit: none of this is hard GPU *preemption* -- a valid-but-expensive
-1 MiB op list still costs real GPU time in SurfaceFlinger's context. And the physical GPU was
-always a single shared, serialized resource time-sliced across every app context plus the
-compositor; OOPR consolidates the *contexts* (fewer switches, less driver memory) without
-changing that the hardware is shared. The design *bounds and reduces* per-client cost rather
-than guaranteeing isolation, which is one more reason OOPR stays experimental and per-package
-gated (13.41.4).
+要诚实面对限制：这些都不是硬 GPU *抢占*——一个有效但昂贵的 1 MiB 操作列表在 SurfaceFlinger 的上下文中仍然消耗实际的 GPU 时间。而物理 GPU 始终是一个单一的共享、串行化资源，在所有应用上下文加合成器之间时间切片；OOPR 合并了*上下文*（更少的切换，更少的驱动内存），而不改变硬件是共享的这一事实。该设计*限制并减少*了每客户端成本，而不是保证隔离，这是 OOPR 保持实验性和按包控制（13.41.4）的另一个原因。
 
-### 13.41.13 Per-Window Frame Rate and the Frame-Rate Ceiling
+### 13.41.13 每窗口帧率与帧率上限
 
-OOPR changes *where* a frame is rendered, not *when* it is scheduled, so different windows
-keep running at different frame rates exactly as they do today. Two mechanisms ride the same
-per-window transaction OOPR already uses (13.41.8), because an OOPR window is still an ordinary
-`SurfaceControl`:
+OOPR 改变的是*帧在哪里*渲染，而不是*何时*调度，因此不同的窗口像今天一样继续以不同的帧率运行。两种机制使用 OOPR 已经使用的相同每窗口事务（13.41.8），因为 OOPR 窗口仍然是一个普通的 `SurfaceControl`：
 
-- **Frame-rate votes.** An app's `Surface.setFrameRate` / `ANativeWindow_setFrameRate` becomes a
-  per-layer frame-rate vote on the window's `SurfaceControl`. SurfaceFlinger's `Scheduler` and
-  `RefreshRateSelector` aggregate the votes from every layer and pick a display refresh rate;
-  OOPR layers vote identically.
-- **FrameTimeline per frame.** `SkiaIpcPipeline::setFrameTimelineInfo()` forwards the full
-  `FrameTimelineInfo` -- `vsyncId`, `useForRefreshRateSelection`, jitter, animation time -- keyed
-  by frame number and merged into the transaction at the matching frame (13.41.8). So each
-  recorded frame is attributed to the correct vsync timeline and feeds refresh-rate selection,
-  just like a normally-rendered window.
+- **帧率投票。** 应用的 `Surface.setFrameRate` / `ANativeWindow_setFrameRate` 变成窗口的 `SurfaceControl` 上的每图层帧率投票。SurfaceFlinger 的 `Scheduler` 和 `RefreshRateSelector` 聚合来自每个图层的投票，并选择一个显示刷新率；OOPR 图层的投票完全相同。
+- **每帧 FrameTimeline。** `SkiaIpcPipeline::setFrameTimelineInfo()` 转发完整的 `FrameTimelineInfo`——`vsyncId`、`useForRefreshRateSelection`、抖动、动画时间——按帧号键控，并在匹配的帧处合并到事务中（13.41.8）。因此，每个记录的帧都归属于正确的 vsync 时间线，并为刷新率选择提供输入，就像正常渲染的窗口一样。
 
-A single display runs at one physical refresh rate at a time, but per-layer votes plus
-frame-rate matching let a 60 Hz UI, a 120 Hz game surface, and a 24 fps video coexist: the
-panel refreshes at the chosen high rate and lower-rate layers present every Nth vsync, while
-SurfaceFlinger composites each layer's latest committed frame. Across displays (multi-display
-modeset, 13.44) each display has its own rate, and a window's per-`SurfaceControl` command
-buffer follows whichever display it is on. The recording cadence itself is still driven by the
-app's `Choreographer`/vsync -- the app records when it *would* have drawn -- so nothing about
-the frame-rate contract changes.
+单个显示器每次以一个物理刷新率运行，但每图层投票加上帧率匹配使 60 Hz 的 UI、120 Hz 的游戏 surface 和 24 fps 的视频可以共存：面板以选定的高刷新率刷新，低帧率图层每 N 个 vsync 呈现一次，而 SurfaceFlinger 合成每个图层的最新提交帧。跨显示器（多显示器模式集，13.44），每个显示器有自己的帧率，而窗口的每 `SurfaceControl` 命令缓冲区跟随它所处的显示器。记录节奏本身仍然由应用的 `Choreographer`/vsync 驱动——应用在它*原本*要绘制时记录——因此帧率契约没有任何改变。
 
 ```mermaid
 graph TD
@@ -5591,37 +4804,24 @@ graph TD
     style COMP fill:#4CAF50,color:#fff
 ```
 
-**Highest frame rate.** There is no OOPR-specific cap. The ceiling is the display's maximum
-refresh rate (a 120 Hz / 144 Hz / LTPO panel) and SurfaceFlinger's replay-plus-composite
-throughput -- the same two limits that bound any layer. If anything the *producer* side scales
-better under OOPR: recording a command list is GPU-free and cheap on the app's RenderThread, so
-it is less likely to be the bottleneck than a GPU-bound in-process renderer. The per-window ring
-holds four frames (up to four frames of lookahead, 13.41.8) and frame numbers are a monotonic
-`uint64`, so neither imposes a practical rate limit. In short, a high-refresh OOPR window is
-bounded by the panel and the compositor, not by the IPC path.
+**最高帧率。** 没有 OOPR 特定的上限。上限是显示器的最大刷新率（120 Hz / 144 Hz / LTPO 面板）和 SurfaceFlinger 的重放加合成吞吐量——限制任何图层的两个相同限制。如果有任何不同，OOPR 下*生产者*端扩展得更好：记录命令列表是无 GPU 的，且在应用的 RenderThread 上很廉价，因此它比受 GPU 限制的进程内渲染器更不可能成为瓶颈。每窗口环形队列可容纳四帧（最多四帧提前量，13.41.8），且帧号是单调的 `uint64`，因此两者都不施加实际的频率限制。简言之，高刷新率 OOPR 窗口受限于面板和合成器，而不是 IPC 路径。
 
 ---
-
 ## 13.42 Android 17: Display LUTs for HDR Tone Mapping
 
-### 13.42.1 What Display LUTs Are
+### 13.42.1 显示 LUT 是什么
 
-A long-standing cost in the graphics pipeline is HDR-to-SDR tone mapping: when an HDR
-layer is shown on a panel that cannot reach the content's peak brightness, the colors
-must be remapped. Android 17 introduces a *display LUT* (look-up table) path that lets
-this remapping be expressed as a 1D or 3D table, generated once per buffer, and applied
-either by RenderEngine's GPU shader or by the display hardware via HWC.
+图形管线中长期存在的一项开销是 HDR 到 SDR 的色调映射（tone mapping）：当 HDR 图层显示在无法达到内容峰值亮度的面板上时，颜色必须重新映射。Android 17 引入了一种 *显示 LUT*（display look-up table）路径，可以将这种重新映射表示为 1D 或 3D 表，每个缓冲区生成一次，并通过 RenderEngine 的 GPU 着色器或显示硬件（通过 HWC）应用。
 
-The HAL contract lives under
-`hardware/interfaces/graphics/composer/aidl/android/hardware/graphics/composer3/`:
+HAL 合约位于 `hardware/interfaces/graphics/composer/aidl/android/hardware/graphics/composer3/` 目录下：
 
-| AIDL file | Purpose |
-|-----------|---------|
-| `Luts.aidl` | A shared-memory (`ParcelFileDescriptor`) blob of 32-bit-float LUT data plus `offsets[]` and per-LUT `LutProperties[]` |
-| `LutProperties.aidl` | Per-LUT metadata: dimension and sampling key |
-| `DisplayLuts.aidl` | Per-display aggregation; lets the HWC hand candidate LUTs back to SurfaceFlinger |
+| AIDL 文件 | 用途 |
+|-----------|------|
+| `Luts.aidl` | 一个共享内存（`ParcelFileDescriptor`）中的 32 位浮点 LUT 数据块，附带 `offsets[]` 和每个 LUT 的 `LutProperties[]` |
+| `LutProperties.aidl` | 每个 LUT 的元数据：维度和采样键 |
+| `DisplayLuts.aidl` | 每个显示器的聚合信息；允许 HWC 将候选 LUT 回传给 SurfaceFlinger |
 
-`LutProperties.aidl` defines the two enums that describe a LUT:
+`LutProperties.aidl` 定义了描述一个 LUT 的两个枚举：
 
 ```aidl
 // hardware/interfaces/graphics/composer/aidl/android/hardware/graphics/composer3/LutProperties.aidl
@@ -5629,48 +4829,24 @@ The HAL contract lives under
 @VintfStability enum SamplingKey { RGB, MAX_RGB, CIE_Y }
 ```
 
-A 1D LUT remaps each channel independently; a 3D LUT is an RGB cube sampled with
-trilinear interpolation. The `SamplingKey` selects how the lookup index is derived:
-per-channel `RGB`, the channel maximum `MAX_RGB`, or luminance `CIE_Y`.
+1D LUT 会独立地对每个通道进行重新映射；3D LUT 是一个 RGB 立方体，通过三线性插值进行采样。`SamplingKey` 用于选择查找索引的推导方式：按通道的 `RGB`、通道最大值 `MAX_RGB` 或亮度 `CIE_Y`。
 
-### 13.42.2 Plumbing Through SurfaceFlinger
+### 13.42.2 通过 SurfaceFlinger 的传递链路
 
-A layer carries its LUTs in `LayerState`:
+图层将其 LUT 携带在 `LayerState` 中：
 
 ```cpp
 // frameworks/native/libs/gui/include/gui/LayerState.h, line 535
 std::shared_ptr<gui::DisplayLuts> luts;
 ```
 
-The `gui::DisplayLuts` C++ class
-(`frameworks/native/libs/gui/include/gui/DisplayLuts.h`) wraps the LUT file descriptor,
-the offsets, and a vector of `Entry{dimension, size, samplingKey}` records, exposing the
-descriptor through `getLutFileDescriptor()`.
+`gui::DisplayLuts` C++ 类（`frameworks/native/libs/gui/include/gui/DisplayLuts.h`）包装了 LUT 文件描述符、偏移量以及一个 `Entry{dimension, size, samplingKey}` 记录向量，并通过 `getLutFileDescriptor()` 向外提供描述符。
 
-SurfaceFlinger's composition engine tracks up to three LUT sources per output layer in
-`OutputLayerCompositionState`
-(`frameworks/native/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/OutputLayerCompositionState.h`):
-the app-supplied `luts`, HWC-supplied `appLuts`, and `generatedLuts` computed from the
-buffer's Adaptive Global Tone Map (AGTM) metadata. The generation happens in
-`OutputLayer::createLutsFromAgtm()`
-(`frameworks/native/services/surfaceflinger/CompositionEngine/src/OutputLayer.cpp`,
-line 76), which parses SMPTE 2094-50 AGTM data, derives a target HDR/SDR ratio from the
-display's brightness and SDR white point, and bakes a tone-mapping LUT into an ashmem
-region.
+SurfaceFlinger 的合成引擎在 `OutputLayerCompositionState`（`frameworks/native/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/OutputLayerCompositionState.h`）中为每个输出图层跟踪最多三个 LUT 来源：应用提供的 `luts`、HWC 提供的 `appLuts` 以及根据缓冲区自适应全局色调映射（Adaptive Global Tone Map，AGTM）元数据计算出的 `generatedLuts`。生成过程发生在 `OutputLayer::createLutsFromAgtm()`（`frameworks/native/services/surfaceflinger/CompositionEngine/src/OutputLayer.cpp`，第 76 行），该函数解析 SMPTE 2094-50 AGTM 数据，从显示器的亮度和 SDR 白点推导出目标 HDR/SDR 比率，并将色调映射 LUT 烘焙到一个 ashmem 区域中。
 
-### 13.42.3 Applying the LUT in RenderEngine
+### 13.42.3 在 RenderEngine 中应用 LUT
 
-When composition falls to the GPU, the Skia RenderEngine applies the LUT through a Skia
-runtime-effect shader implemented in
-`frameworks/native/libs/renderengine/skia/filters/LutShader.cpp`. The shader branches on
-the LUT dimension and sampling key, doing linear interpolation for 1D tables and
-trilinear interpolation for 3D tables, with the 3D cube flattened as
-`index = z + N * (y + N * x)`. The entry point is `LutShader::lutShader()`, declared in
-`frameworks/native/libs/renderengine/skia/filters/LutShader.h` (line 35); it maps and
-mmaps the LUT file descriptor and builds one runtime shader per `LutProperties` entry.
-`renderengine::LayerSettings`
-(`frameworks/native/libs/renderengine/include/renderengine/LayerSettings.h`) carries the
-`std::shared_ptr<gui::DisplayLuts> luts` down into the draw call.
+当合成任务交给 GPU 时，Skia RenderEngine 会通过 `frameworks/native/libs/renderengine/skia/filters/LutShader.cpp` 中实现的 Skia 运行时效果着色器来应用 LUT。该着色器会根据 LUT 维度和采样键进行分支处理，对 1D 表采用线性插值，对 3D 表采用三线性插值，并将 3D 立方体扁平化为 `index = z + N * (y + N * x)`。入口点是 `LutShader::lutShader()`，声明在 `frameworks/native/libs/renderengine/skia/filters/LutShader.h` 第 35 行；它会映射并 mmap LUT 文件描述符，并为每个 `LutProperties` 条目构建一个运行时着色器。`renderengine::LayerSettings`（`frameworks/native/libs/renderengine/include/renderengine/LayerSettings.h`）携带 `std::shared_ptr<gui::DisplayLuts> luts` 向下传入绘制调用。
 
 ```mermaid
 graph TD
@@ -5686,31 +4862,20 @@ graph TD
     style F fill:#2196F3,color:#fff
 ```
 
-Pushing tone mapping into a LUT means the expensive per-pixel transfer-function math runs
-once when the table is built, after which both the GPU shader and the display controller
-can apply it cheaply -- and a display that supports LUTs natively can skip GPU
-composition for the layer entirely.
+将色调映射推入 LUT 意味着昂贵的逐像素传递函数数学运算只需在构建表时运行一次，之后 GPU 着色器和显示控制器都能以较低成本应用它——而原生支持 LUT 的显示器甚至可以完全跳过该图层的 GPU 合成。
+## 13.43 Android 17：SurfaceFlinger 渲染引擎（RenderEngine）中的 Graphite
 
----
+### 13.43.1 Graphite 后端
 
-## 13.43 Android 17: Graphite in SurfaceFlinger RenderEngine
-
-### 13.43.1 The Graphite Backend
-
-Skia's Graphite backend -- designed for explicit modern APIs and multi-threaded
-recording -- reaches production AOSP code in Android 17, specifically inside
-SurfaceFlinger's RenderEngine. The implementation is
-`GraphiteVkRenderEngine`
-(`frameworks/native/libs/renderengine/skia/GraphiteVkRenderEngine.cpp`), a Vulkan-only
-engine that reports `SkiaBackend::Graphite`:
+Skia 的 Graphite 后端——专为显式现代 API 和多线程录制（recording）而设计——在 Android 17 中已进入正式 AOSP 代码，具体位于 SurfaceFlinger 的 RenderEngine 内部。其实现为 `GraphiteVkRenderEngine`
+（`frameworks/native/libs/renderengine/skia/GraphiteVkRenderEngine.cpp`），这是一个纯 Vulkan 的引擎，返回 `SkiaBackend::Graphite`：
 
 ```cpp
 // frameworks/native/libs/renderengine/skia/GraphiteVkRenderEngine.h, line 51
 SkiaBackend backend() const override { return SkiaBackend::Graphite; }
 ```
 
-`RenderEngine::create()` dispatches to it when the requested backend is Graphite,
-otherwise to the Ganesh engines:
+`RenderEngine::create()` 在请求的后端为 Graphite 时分发到该实现，否则分发到 Ganesh 引擎：
 
 ```cpp
 // frameworks/native/libs/renderengine/RenderEngine.cpp, line 43
@@ -5721,36 +4886,23 @@ if (args.skiaBackend == SkiaBackend::Graphite) {
 // ... else GaneshVkRenderEngine::create(args) or the GL engine
 ```
 
-Supporting code lives under
-`frameworks/native/libs/renderengine/skia/compat/` (for example
-`GraphiteBackendTexture`, `GraphiteGpuContext`, `GraphitePipelineManager`), which adapts
-Graphite's resource and pipeline model to the same `SkiaRenderEngine` interface Ganesh
-uses.
+支撑代码位于 `frameworks/native/libs/renderengine/skia/compat/` 下（例如 `GraphiteBackendTexture`、`GraphiteGpuContext`、`GraphitePipelineManager`），它们将 Graphite 的资源和管线模型适配到 Ganesh 所使用的同一个 `SkiaRenderEngine` 接口。
 
-That `GraphiteVkRenderEngine` is *Vulkan-only* is the point of a longer trajectory: the
-`vulkan_renderengine` flag is described in the tree as "Use Vulkan backend in RenderEngine
-prior to switching to Graphite," so the path is GL (`SkiaGLRenderEngine`) to Ganesh-on-Vulkan
-(`GaneshVkRenderEngine`) to Graphite, and there is no Graphite GL backend. Enabling Graphite is
-therefore also the step that retires the GL composition path on a device. This is the
-compositor side of Android 17's platform-wide move to Vulkan: the release also ships the ANGLE
-(GLES-over-Vulkan) drivers in every base image and lets a product make ANGLE the default GLES
-implementation (13.4), so app GLES and the compositor's RenderEngine can both run on Vulkan,
-leaving the vendor GL driver out of the hot path.
+`GraphiteVkRenderEngine` *仅支持 Vulkan*，这正是其长远发展轨迹的关键所在：代码树中将 `vulkan_renderengine` 标志描述为“在切换到 Graphite 之前使用 RenderEngine 的 Vulkan 后端”，因此路径为 GL（`SkiaGLRenderEngine`）→ 基于 Vulkan 的 Ganesh（`GaneshVkRenderEngine`）→ Graphite，并且没有 Graphite 的 GL 后端。因此，启用 Graphite 也意味着在设备上淘汰了 GL 合成路径。这是 Android 17 平台级向 Vulkan 迁移中合成器（compositor）一侧的举措：此版本还在每个基础映像中搭载了 ANGLE（在 Vulkan 上运行 GLES 的驱动）驱动，并允许产品将 ANGLE 设为默认的 GLES 实现（13.4），这样应用端 GLES 和合成器的 RenderEngine 都可以在 Vulkan 上运行，将厂商 GL 驱动排除在热路径之外。
 
-### 13.43.2 The Rollout Flags
+### 13.43.2 推出标志
 
-Graphite is gated behind several flags in
-`frameworks/native/services/surfaceflinger/`:
+Graphite 由 `frameworks/native/services/surfaceflinger/` 下的若干标志控制：
 
-| Flag | Meaning |
+| 标志 | 含义 |
 |------|---------|
-| `graphite_renderengine` | Compile AND enable the Graphite Vulkan backend (fixed read-only) |
-| `force_compile_graphite_renderengine` | Compile Graphite but do not enable it unless `graphite_renderengine` is also set |
-| `graphite_renderengine_preview_rollout` | R/W flag enabling Graphite if the `debug.renderengine.graphite_preview_optin` sysprop is set |
-| `graphite_renderengine_preview2_rollout` | Second-wave R/W rollout flag |
-| `graphite_renderengine_desktop_rollout` | R/W rollout flag for desktop devices |
+| `graphite_renderengine` | 编译并启用 Graphite Vulkan 后端（固定只读） |
+| `force_compile_graphite_renderengine` | 编译 Graphite，但除非同时设置了 `graphite_renderengine`，否则不启用 |
+| `graphite_renderengine_preview_rollout` | 可读/写标志，当系统属性 `debug.renderengine.graphite_preview_optin` 已设置时启用 Graphite |
+| `graphite_renderengine_preview2_rollout` | 第二波推出使用的可读/写标志 |
+| `graphite_renderengine_desktop_rollout` | 桌面设备推出使用的可读/写标志 |
 
-SurfaceFlinger combines them in `shouldUseGraphiteIfSupported()`:
+SurfaceFlinger 在 `shouldUseGraphiteIfSupported()` 中组合这些标志：
 
 ```cpp
 // frameworks/native/services/surfaceflinger/SurfaceFlinger.cpp, line 877
@@ -5764,9 +4916,7 @@ bool shouldUseGraphiteIfSupported() {
 }
 ```
 
-`chooseRenderEngineType()` then sets `SkiaBackend::Graphite` only when
-`shouldUseGraphiteIfSupported()` is true *and* the device can support Vulkan
-(`RenderEngine::canSupport(GraphicsApi::Vk)`); otherwise it falls back to Ganesh.
+然后，`chooseRenderEngineType()` 仅在 `shouldUseGraphiteIfSupported()` 为 true *且* 设备支持 Vulkan（`RenderEngine::canSupport(GraphicsApi::Vk)`）时将 `SkiaBackend::Graphite`；否则回退到 Ganesh。
 
 ```mermaid
 graph TD
@@ -5780,66 +4930,31 @@ graph TD
     style F fill:#FF9800,color:#fff
 ```
 
-Note the scope: this is RenderEngine (system compositor) only. HWUI's per-app
-`RenderPipelineType` enum (Section 13.1.4) still has no Graphite variant in Android 17,
-so application rendering continues on Ganesh.
+注意适用范围：这仅涉及 RenderEngine（系统合成器）。HWUI 的每个应用端的 `RenderPipelineType` 枚举（第 13.1.4 节）在 Android 17 中仍然没有 Graphite 变体，因此应用渲染继续使用 Ganesh。
 
-### 13.43.3 Pipeline Precompilation and Warmup
+### 13.43.3 管线预编译与预热
 
-Ganesh caches *compiled shaders* in a persistent blob cache (the persistent shader cache of
-13.19). Graphite instead compiles whole *pipelines* (pipeline state objects), and a cold
-pipeline compiled on first use is a jank source. Android 17 addresses this with two pieces.
+Ganesh 将*已编译着色器（compiled shaders）*缓存到持久化 Blob 缓存（第 13.19 节的持久着色器缓存）。Graphite 则是编译整个*管线（pipelines）*（管线状态对象），在首次使用时进行冷编译（cold pipeline compiled）是产生延迟（jank）的来源之一。Android 17 通过两个部分来解决此问题。
 `GraphitePipelineManager::PrecompilePipelines()`
-(`frameworks/native/libs/renderengine/skia/compat/GraphitePipelineManager.cpp`) precompiles a
-curated pipeline set -- the list is maintained upstream in Skia, where iterating and testing is
-easier -- through a Graphite `PrecompileContext`. The new `PipelineCallbackHandler`
-(`skia/compat/PipelineCallbackHandler.h`, new in 17) is the instrumentation around it: Skia
-invokes its callback on every pipeline-cache event (`PipelineCacheOp::kAddingPipeline` when a
-pipeline is compiled and added, `kPipelineFound` when a precompiled one is reused, with a
-`fromPrecompile` flag), bracketed by `beginWarmup()` / `endWarmup()`, optionally storing
-Base64-serialized cache keys (the new `skia/compat/Base64.{h,cpp}`). Its `report()` feeds
-dumpsys, so precompile coverage -- how many runtime compiles the warmup avoided -- is
-measurable.
+（`frameworks/native/libs/renderengine/skia/compat/GraphitePipelineManager.cpp`）预编译一组精选的管线集合——该列表在上游 Skia 中维护，便于迭代和测试——通过 Graphite 的 `PrecompileContext`。新增的 `PipelineCallbackHandler`
+（`skia/compat/PipelineCallbackHandler.h`，Android 17 新增）是围绕它的配套工具：Skia 在每个管线缓存事件上调用其回调（当管线被编译并添加时触发 `PipelineCacheOp::kAddingPipeline`，当重用预编译管线时触发 `kPipelineFound`，并带有一个 `fromPrecompile` 标志），并以 `beginWarmup()` / `endWarmup()` 包裹，可选地存储 Base64 序列化的缓存键（新的 `skia/compat/Base64.{h,cpp}`）。其 `report()` 方法为 dumpsys 提供数据，因此预编译覆盖率——即预热避免了多少运行时编译——是可衡量的。
 
-### 13.43.4 Cache-Management Policy
+### 13.43.4 缓存管理策略
 
-A subtler but real performance fix is the new `CacheManagementPolicy` enum in
-`SkiaRenderEngine.h`. SurfaceFlinger now alternates between its *protected* and *unprotected*
-GPU contexts far more often than before -- sometimes between frames -- and the old behavior of
-purging purgeable resources on every context switch (`kUponContextSwitch`, which calls
-`purgeUnlockedScratchResources()`) threw away resources that were about to be reused, forcing
-costly recreation. Android 17 lets each context choose a policy:
-`kClearStaleResourcesPostRender` purges only resources unused for a duration after a render
-(`purgeResourcesNotUsedIn`), and `kOnlyWhenOverBudget` defers entirely to Skia's own budgeting
-(no RenderEngine action needed). `GraphiteVkRenderEngine` itself is the first backend to move off
-the default `kUponContextSwitch`, adopting `kClearStaleResourcesPostRender` for both its protected
-and unprotected contexts. A source `TODO` (b/471228757) tracks converging
-all backends on a single policy.
+一个更微妙但切实的性能修复是 `SkiaRenderEngine.h` 中新增的 `CacheManagementPolicy` 枚举。SurfaceFlinger 现在要比以往更频繁地在其*受保护（protected）*和*非受保护（unprotected）* GPU 上下文之间切换——有时甚至在帧之间——而之前的行为在每次上下文切换时清除可清除资源（`kUponContextSwitch`，它会调用 `purgeUnlockedScratchResources()`），这丢弃了即将被重用的资源，迫使进行代价高昂的重新创建。Android 17 允许每个上下文选择一种策略：
+`kClearStaleResourcesPostRender` 仅在渲染后清除在一段时间内未使用的资源（`purgeResourcesNotUsedIn`），而 `kOnlyWhenOverBudget` 则完全交由 Skia 自身的预算管理（无需 RenderEngine 执行任何操作）。`GraphiteVkRenderEngine` 本身是第一个脱离默认 `kUponContextSwitch` 的后端，对其受保护和非受保护上下文均采用 `kClearStaleResourcesPostRender`。源代码中的一个 `TODO`（b/471228757）跟踪了将所有后端统一到单一策略的工作。
 
-### 13.43.5 HDR Tone Mapping and Blur
+### 13.43.5 HDR 色调映射与模糊
 
-Two smaller Skia threads round out the release. The layer paint gained an optional
-`skhdr::AdaptiveGlobalToneMap` (AGTM) and `ColorSpaceOptions` (`SkiaRenderEngine.h`), Skia's
-adaptive global tone-mapping path that complements the display-LUT HDR work in 13.42. And the
-background-blur pipeline (the Kawase dual-filter, Gaussian filter, and `RuntimeEffectManager`
-under `skia/filters/`) picked up refinements gated by `small_blur_region_improvements` (new in
-17) and `restore_blur_step`, tightening blur quality and cost for small blur regions and the
-blur-input draw order.
+另外两个较小的 Skia 相关更新使此版本更加完善。图层绘制（layer paint）获得了可选的 `skhdr::AdaptiveGlobalToneMap`（AGTM）和 `ColorSpaceOptions`（`SkiaRenderEngine.h`），这是 Skia 的自适应全局色调映射（adaptive global tone-mapping）路径，对第 13.42 节中基于显示查找表（LUT）的 HDR 工作形成了补充。此外，背景模糊（background-blur）管线（`skia/filters/` 下的 Kawase 双滤波器、高斯滤波器和 `RuntimeEffectManager`）也进行了改进，由新增的标志 `small_blur_region_improvements`（Android 17 新增）和 `restore_blur_step` 控制，针对小模糊区域和模糊输入绘制顺序，提升了模糊质量并降低了成本。
+## 13.44 Android 17：多显示器模式切换（Multi-Display Modeset）
 
----
+### 13.44.1 模式切换状态机（The Modeset State Machine）
 
-## 13.44 Android 17: Multi-Display Modeset
+随着 Android 从手机扩展到连接显示器和桌面显示器，切换显示模式（分辨率和刷新率）必须同时协调多个显示器，并且必须避免那种简单的“下一帧设置”方法所带来的数据竞争。Android 17 在
+`frameworks/native/services/surfaceflinger/Display/DisplayModeController.h`（第 46 行）中围绕一个显式状态机重新设计了这个流程。
 
-### 13.44.1 The Modeset State Machine
-
-As Android grows beyond phones to connected and desktop displays, switching display modes
-(resolution and refresh rate) must be coordinated across several displays at once and
-must avoid the data races that a naive "set it on the next frame" approach invites.
-Android 17 reworks this around an explicit state machine in
-`frameworks/native/services/surfaceflinger/Display/DisplayModeController.h` (line 46).
-
-Each physical display's mode request flows through three states -- *desired*, *pending*,
-and *active*:
+每个物理显示器的模式请求流经三种状态——*期望（desired）*、*待处理（pending）* 和 *活动（active）*：
 
 ```cpp
 // frameworks/native/services/surfaceflinger/Display/DisplayModeController.h
@@ -5852,12 +4967,7 @@ enum class DesiredModeAction {
 enum class ModeChangeResult { Changed, Rejected, Aborted };
 ```
 
-`setDesiredMode()` (line 82) records the request; multiple requests within a frame are
-merged into one desired request. On the next frame, the desired request is relayed to the
-HWC and becomes *pending* (tracked by `pendingModeOpt` and `isModeSetPending()`); it
-becomes *active* only once the HWC signals the present fence confirming the mode set.
-`initiateModeChange()` (line 112) has single- and multi-display overloads, and ultimately
-calls into the HWC:
+`setDesiredMode()`（第 82 行）记录请求；一帧内的多个请求会合并为一个期望请求。在下一帧，期望请求被传递给 HWC，变为 *待处理*（由 `pendingModeOpt` 和 `isModeSetPending()` 跟踪）；只有当 HWC 发出确认模式设置完成的呈现栅栏（present fence）信号时，才会变为 *活动*。`initiateModeChange()`（第 112 行）有单显示器和多显示器重载，最终调用 HWC：
 
 ```cpp
 // frameworks/native/services/surfaceflinger/DisplayHardware/HWComposer.cpp, line 767
@@ -5871,29 +4981,22 @@ status_t HWComposer::setActiveModeWithConstraints(
 }
 ```
 
-### 13.44.2 The Guard Flags
+### 13.44.2 守卫标志（The Guard Flags）
 
-Four aconfig flags in
-`frameworks/native/services/surfaceflinger/surfaceflinger_flags_new.aconfig` gate the new
-machinery (all in the `core_graphics` namespace):
+`frameworks/native/services/surfaceflinger/surfaceflinger_flags_new.aconfig` 中的四个 aconfig 标志控制着新的机制（全部位于 `core_graphics` 命名空间）：
 
-| Flag | Description |
-|------|-------------|
-| `display_command_modeset` | Guards use of the new display-command-based modeset |
-| `modeset_state_machine` | Prevents data races causing modeset failures and deadlocks (bugfix) |
-| `modeset_multi_display` | Allows multiple displays to be modeset at the same time |
-| `synced_resolution_switch` | Synchronizes a resolution modeset with framebuffer resizing |
+| 标志（Flag） | 描述 |
+|-------------|------|
+| `display_command_modeset` | 守卫基于显示命令的新模式切换的使用 |
+| `modeset_state_machine` | 防止导致模式切换失败和死锁的数据竞争（问题修复） |
+| `modeset_multi_display` | 允许同时为多个显示器设置模式 |
+| `synced_resolution_switch` | 将分辨率模式切换与帧缓冲区大小调整同步 |
 
-`modeset_state_machine` is checked at many points in `SurfaceFlinger.cpp`'s commit and
-mode-switch paths; when enabled it routes mode changes through `DisplayModeController`'s
-pending/finalize logic instead of the legacy code.
+`modeset_state_machine` 在 `SurfaceFlinger.cpp` 的提交和模式切换路径的许多位置被检查；启用后，它会通过 `DisplayModeController` 的待处理/最终确认逻辑（pending/finalize logic）进行模式更改，而不是使用旧代码路径。
 
-### 13.44.3 Atomic Modeset via DisplayCommand
+### 13.44.3 通过 DisplayCommand 实现原子模式设置（Atomic Modeset via DisplayCommand）
 
-The new path can also batch a mode set into the same atomic HWC command stream as the
-rest of a frame. The composer3 `DisplayCommand.aidl` gained an `ActiveConfigCommand`
-field, and `ActiveConfigCommand.aidl` carries the target config plus a seamless
-requirement:
+新路径还可以将模式设置批处理到与帧的其余部分相同的原子 HWC 命令流中。composer3 的 `DisplayCommand.aidl` 增加了一个 `ActiveConfigCommand` 字段，`ActiveConfigCommand.aidl` 携带目标配置以及无缝要求：
 
 ```aidl
 // hardware/interfaces/graphics/composer/aidl/android/hardware/graphics/composer3/ActiveConfigCommand.aidl
@@ -5903,10 +5006,7 @@ parcelable ActiveConfigCommand {
 }
 ```
 
-If `seamlessRequired` is set and a seamless transition is not possible, the command
-fails; if not seamless, the display mode must be updated even when no present or validate
-command accompanies it. Batching the mode set into the display command lets several
-displays change mode in lockstep.
+如果设置了 `seamlessRequired` 且无法实现无缝过渡，则该命令会失败；如果不是无缝的，即使没有附带的呈现或验证命令，也必须更新显示模式。将模式设置批处理到显示命令中，可以让多个显示器同步更改模式。
 
 ```mermaid
 graph TD
@@ -5923,35 +5023,18 @@ graph TD
 ```
 
 ---
+## 13.45 RenderScript（已弃用）
 
-## 13.45 RenderScript (Deprecated)
-
-RenderScript was AOSP's data-parallel compute and image-processing framework: a C99-derived
-kernel language that the platform JIT-compiled and dispatched across CPU cores (and, on some
-devices, the GPU) for tasks like image filters and blur. Its runtime and HAL live in
-`frameworks/rs/` (the `libRS_internal` engine, the `libRSDriver` reference driver, the
-multicore CPU backend in `cpu_ref/`, and the GPU/driver glue in `driver/`), and its
-LLVM-based offline compiler chain lives in `frameworks/compile/{slang,libbcc,mclinker}`.
-RenderScript is deprecated and has no in-tree successor runtime. Every public entry point in
-`frameworks/rs/rsApiStubs.h` carries an `__DEPRECATED_IN(31, "RenderScript is deprecated. See
-...")` annotation, and the corresponding SDK `android.renderscript` classes have been
-`@Deprecated` since API 31 (Android 12). Developers are directed to platform alternatives
-instead: Vulkan compute for general-purpose GPU work, `RenderEffect` for blur and visual
-effects, and GPU shaders (AGSL/RuntimeShader, backed by SkSL) for custom image effects. The
-runtime and compiler chain remain in the tree only for legacy app compatibility; nothing in
-the modern pipeline described above depends on them.
+RenderScript 曾是 AOSP 的数据并行计算与图像处理框架：一种源自 C99 的内核语言，平台将其即时编译（JIT-compile）并调度到 CPU 各核心（部分设备还会调度到 GPU）上，用以实现图像滤镜和模糊等任务。其运行时和 HAL 位于 `frameworks/rs/`（`libRS_internal` 引擎、`libRSDriver` 参考驱动、`cpu_ref/` 中的多核 CPU 后端，以及 `driver/` 中的 GPU/驱动胶水代码），而基于 LLVM 的离线编译器链则位于 `frameworks/compile/{slang,libbcc,mclinker}`。RenderScript 已被弃用，且源码树内没有后继运行时。`frameworks/rs/rsApiStubs.h` 中的每个公开入口点都带有 `__DEPRECATED_IN(31, "RenderScript is deprecated. See ...")` 注解，对应的 SDK `android.renderscript` 类自 API 级别 31（Android 12）起已被标记为 `@Deprecated`。开发者应使用平台替代方案：Vulkan 计算用于通用 GPU 工作，`RenderEffect` 用于模糊和视觉效果，基于 SkSL 的 GPU 着色器（AGSL/RuntimeShader）用于自定义图像效果。运行时和编译器链仅为了旧版应用兼容性而保留在源码树中；上文中描述的现代流水线不依赖它们。
 
 ---
+## 13.46 动手尝试：追踪一帧
 
-## 13.46 Try It: Trace a Frame
+### 13.46.1 使用 Perfetto 追踪帧渲染
 
-### 13.46.1 Using Perfetto to Trace Frame Rendering
+Perfetto（系统级追踪工具，system-wide tracing tool）是观察图形流水线实际运行的主要方式。代码中散布的 ATRACE 调用（`ATRACE_CALL()`、`ATRACE_NAME()`、`ATRACE_FORMAT()`）会生成 Perfetto 可捕获的追踪事件。
 
-Perfetto (the system-wide tracing tool) is the primary way to observe the graphics
-pipeline in action. The ATRACE calls scattered throughout the code (`ATRACE_CALL()`,
-`ATRACE_NAME()`, `ATRACE_FORMAT()`) produce trace events that Perfetto captures.
-
-**Step 1: Capture a trace with GPU and graphics categories.**
+**第 1 步：使用 GPU 和图形类别捕获追踪。**
 
 ```bash
 # On a rooted device or emulator:
@@ -5980,18 +5063,18 @@ duration_ms: 10000
 EOF
 ```
 
-**Step 2: Interact with the app during the 10-second capture window.**
+**第 2 步：在 10 秒捕获窗口内与应用交互。**
 
-**Step 3: Pull and analyze the trace.**
+**第 3 步：拉取并分析追踪结果。**
 
 ```bash
 adb pull /data/misc/perfetto-traces/trace.perfetto-trace .
 # Open at https://ui.perfetto.dev
 ```
 
-### 13.46.2 What to Look For in the Trace
+### 13.46.2 在追踪中查看什么
 
-In the Perfetto UI, you will see these key tracks:
+在 Perfetto UI 中，你会看到这些关键轨道：
 
 ```mermaid
 graph LR
@@ -6009,20 +5092,20 @@ graph LR
     D --> E
 ```
 
-### 13.46.3 Key Trace Events
+### 13.46.3 关键追踪事件
 
-| Trace Event | Source File | Meaning |
+| 追踪事件 | 源文件 | 含义 |
 |-------------|------------|---------|
-| `Choreographer#doFrame` | `Choreographer.java` | VSYNC-triggered frame start |
-| `Record View#draw()` | `ViewRootImpl.java` | Canvas recording phase |
-| `DrawFrames <vsyncId>` | `DrawFrameTask.cpp:91` | RenderThread frame start |
-| `syncFrameState` | `DrawFrameTask.cpp:170` | Property/DL sync |
-| `flush commands` | `SkiaOpenGLPipeline.cpp:181` | GPU command submission |
-| `eglSwapBuffers` | `eglApi.cpp:260` | Buffer presentation |
-| `dequeueBuffer` | `BufferQueueProducer.cpp` | Buffer acquisition |
-| `queueBuffer` | `BufferQueueProducer.cpp` | Buffer completion |
+| `Choreographer#doFrame` | `Choreographer.java` | VSYNC 触发的帧开始 |
+| `Record View#draw()` | `ViewRootImpl.java` | Canvas 记录阶段 |
+| `DrawFrames <vsyncId>` | `DrawFrameTask.cpp:91` | RenderThread 帧开始 |
+| `syncFrameState` | `DrawFrameTask.cpp:170` | 属性/DL 同步 |
+| `flush commands` | `SkiaOpenGLPipeline.cpp:181` | GPU 命令提交 |
+| `eglSwapBuffers` | `eglApi.cpp:260` | 缓冲区展示 |
+| `dequeueBuffer` | `BufferQueueProducer.cpp` | 缓冲区获取 |
+| `queueBuffer` | `BufferQueueProducer.cpp` | 缓冲区完成 |
 
-### 13.46.4 Measuring Frame Timing with `dumpsys gfxinfo`
+### 13.46.4 使用 `dumpsys gfxinfo` 测量帧时序
 
 ```bash
 # Enable frame stats collection
@@ -6037,14 +5120,14 @@ adb shell dumpsys gfxinfo com.example.myapp
 # 0.98    0.73    4.87     2.95
 ```
 
-The four columns correspond to:
+这四列分别对应：
 
-- **Draw**: UI thread recording time
-- **Prepare**: Sync time (texture uploads, etc.)
-- **Process**: RenderThread GPU command recording
-- **Execute**: GPU execution and swap time
+- **Draw**：UI 线程记录时间
+- **Prepare**：同步时间（纹理上传等）
+- **Process**：RenderThread GPU 命令记录
+- **Execute**：GPU 执行与交换时间
 
-### 13.46.5 GPU Memory Debugging
+### 13.46.5 GPU 内存调试
 
 ```bash
 # Dump HWUI memory usage
@@ -6064,9 +5147,9 @@ adb shell dumpsys gfxinfo com.example.myapp meminfo
 #   Buffers: 3.21 MB
 ```
 
-### 13.46.6 Vulkan Validation Layers
+### 13.46.6 Vulkan 验证层
 
-Enable Vulkan validation for debugging:
+启用 Vulkan 验证以便调试：
 
 ```bash
 # Enable validation layers
@@ -6077,26 +5160,26 @@ adb shell setprop debug.vulkan.layers VK_LAYER_KHRONOS_validation
 # Select the target app and enable "Vulkan validation"
 ```
 
-### 13.46.7 GPU Rendering Profile Bars
+### 13.46.7 GPU 渲染性能分析条
 
-The on-device GPU rendering profiler visualizes frame timing as color-coded bars:
+设备端的 GPU 渲染分析器以彩色条的形式可视化帧时序：
 
 ```bash
 # Enable via developer options or:
 adb shell setprop debug.hwui.profile visual_bars
 ```
 
-The bars show:
+这些条分别表示：
 
-- **Blue**: Draw (UI thread)
-- **Purple**: Prepare
-- **Red**: Process (RenderThread)
-- **Orange**: Execute (GPU + swap)
-- **Green line**: 16ms budget threshold
+- **蓝色**：Draw（UI 线程）
+- **紫色**：Prepare
+- **红色**：Process（RenderThread）
+- **橙色**：Execute（GPU + 交换）
+- **绿色线**：16ms 时间预算阈值
 
-### 13.46.8 ANGLE Debugging
+### 13.46.8 ANGLE 调试
 
-To force a specific app to use ANGLE:
+强制指定应用使用 ANGLE：
 
 ```bash
 # Enable ANGLE for a specific package
@@ -6106,7 +5189,7 @@ adb shell settings put global angle_gl_driver_selection_values \
     angle
 ```
 
-### 13.46.9 Inspecting the Render Pipeline
+### 13.46.9 检查渲染流水线
 
 ```bash
 # Check which pipeline is active
@@ -6119,9 +5202,9 @@ adb shell stop
 adb shell start
 ```
 
-### 13.46.10 Building and Testing Graphics Changes
+### 13.46.10 构建与测试图形修改
 
-When modifying HWUI:
+修改 HWUI 时：
 
 ```bash
 # Build HWUI
@@ -6137,7 +5220,7 @@ adb shell am instrument -w \
     android.uirendering.cts/androidx.test.runner.AndroidJUnitRunner
 ```
 
-When modifying the Vulkan loader:
+修改 Vulkan 加载器时：
 
 ```bash
 # Build the Vulkan loader
@@ -6149,10 +5232,9 @@ adb sync
 adb shell /data/nativetest64/libvulkan_test/libvulkan_test
 ```
 
-### 13.46.11 SKP Capture for Debugging
+### 13.46.11 用于调试的 SKP 捕获
 
-HWUI supports capturing Skia Picture (SKP) files that record all drawing commands
-for offline analysis:
+HWUI 支持捕获 Skia Picture（SKP）文件，这些文件记录了所有绘制命令，用于离线分析：
 
 ```bash
 # Enable SKP capture
@@ -6171,19 +5253,18 @@ adb pull /data/local/tmp/frame.skp
 # Analyze with Skia's viewer tool or https://debugger.skia.org
 ```
 
-SKP files contain:
+SKP 文件包含：
 
-- Every `SkCanvas` draw call with full parameters
-- All referenced `SkImage` data (bitmaps)
-- `SkPaint` state for each operation
-- Transform and clip state changes
+- 每个 `SkCanvas` 绘制调用的完整参数
+- 所有引用的 `SkImage` 数据（位图）
+- 每个操作的 `SkPaint` 状态
+- 变换与裁剪状态变化
 
-This is invaluable for debugging rendering issues because you can replay the
-exact sequence of draw calls in Skia's debugger tool.
+这对于调试渲染问题非常宝贵，因为你可以在 Skia 调试工具中精确回放绘制调用序列。
 
-### 13.46.12 Overdraw Debugging
+### 13.46.12 过度绘制调试
 
-HWUI can visualize overdraw (regions drawn multiple times per frame):
+HWUI 可以可视化过度绘制（每帧中多次绘制的区域）：
 
 ```bash
 # Enable overdraw visualization
@@ -6210,9 +5291,9 @@ graph TD
     style G fill:#F44336,color:#fff
 ```
 
-### 13.46.13 GPU Completion Timeline
+### 13.46.13 GPU 完成时间线
 
-For detailed GPU timing analysis:
+如需详细的 GPU 时序分析：
 
 ```bash
 # Enable GPU completion fence timestamps
@@ -6226,7 +5307,7 @@ adb shell setprop debug.hwui.profile true
 # - queueBuffer: Time to submit a buffer
 ```
 
-### 13.46.14 Inspecting BufferQueue State
+### 13.46.14 检查 BufferQueue 状态
 
 ```bash
 # Dump BufferQueue state for all surfaces
@@ -6244,7 +5325,7 @@ adb shell dumpsys SurfaceFlinger
 # - Buffer queue state (slots, pending buffers)
 ```
 
-### 13.46.15 Hardware Composer Debugging
+### 13.46.15 硬件合成器（Hardware Composer）调试
 
 ```bash
 # Dump HWC state
@@ -6257,7 +5338,7 @@ adb shell dumpsys SurfaceFlinger --hwc
 # - GPU fallback reasons
 ```
 
-### 13.46.16 Tracing GPU Memory
+### 13.46.16 追踪 GPU 内存
 
 ```bash
 # Trace GPU memory allocations
@@ -6280,7 +5361,7 @@ duration_ms: 5000
 EOF
 ```
 
-### 13.46.17 Forcing Specific Render Behavior
+### 13.46.17 强制特定渲染行为
 
 ```bash
 # Force all rendering through GPU composition (no HWC overlays)
@@ -6295,9 +5376,9 @@ adb shell service call SurfaceFlinger 1002
 # These are useful for diagnosing composition-related issues
 ```
 
-### 13.46.18 Interactive GPU Debugging with RenderDoc
+### 13.46.18 使用 RenderDoc 进行交互式 GPU 调试
 
-For advanced GPU debugging, RenderDoc can be used on Android:
+对于高级 GPU 调试，可以在 Android 上使用 RenderDoc：
 
 ```bash
 # Install RenderDoc server on device
@@ -6313,7 +5394,7 @@ adb install renderdoc-server.apk
 #   - GPU timing per draw call
 ```
 
-### 13.46.19 Monitoring Frame Drops
+### 13.46.19 监控丢帧
 
 ```bash
 # Watch for jank in real-time
@@ -6328,49 +5409,40 @@ adb shell dumpsys gfxinfo com.example.myapp framestats
 # FRAME_COMPLETED|DEADLINE|GPU_COMPLETED
 ```
 
-Each column is a nanosecond timestamp. The difference between consecutive columns
-reveals exactly where time was spent in each frame phase.
+每一列是纳秒级的时间戳。连续列之间的差值精确揭示了每个帧阶段所花费的时间。
+## 总结
 
----
+本章追踪了 Android 图形管线从应用代码到显示硬件的全过程，并详细检查了每一层：
 
-## Summary
+| 层/模块 | 关键文件 | 代码行数 |
+|---------|----------|----------|
+| EGL/GLES 加载器 (EGL/GLES Loader) | `eglApi.cpp`, `egl.cpp`, `Loader.cpp` | ~2,500 |
+| 多文件 Blob 缓存 (MultifileBlobCache) | `MultifileBlobCache.cpp/.h` | ~1,300 |
+| Vulkan 加载器 (Vulkan Loader) | `api.cpp`, `driver.cpp`, `swapchain.cpp` | ~5,400 |
+| HWUI 核心 (HWUI Core) | `RenderNode.h`, `RenderProperties.h`, `Canvas.h` | ~1,400 |
+| HWUI 显示列表 (HWUI Display List) | `DisplayList.h`, `CanvasOpTypes.h` | ~400 |
+| 渲染线程 (RenderThread) | `RenderThread.cpp`, `DrawFrameTask.cpp` | ~710 |
+| EGL 管理器 (EglManager) | `EglManager.cpp` | ~789 |
+| Vulkan 管理器 (VulkanManager) | `VulkanManager.cpp` | ~1,200 |
+| 缓存管理器 (CacheManager) | `CacheManager.cpp` | ~364 |
+| SkiaGL 管线 (SkiaGL Pipeline) | `SkiaOpenGLPipeline.cpp` | ~306 |
+| SkiaVulkan 管线 (SkiaVulkan Pipeline) | `SkiaVulkanPipeline.cpp` | ~227 |
+| Skia（外部）(Skia (external)) | `src/gpu/ganesh/`, `include/core/` | ~500,000+ |
 
-This chapter has traced Android's graphics pipeline from application code to display
-hardware, examining every layer in detail:
+该架构反映了数十年的演进历程：
 
-| Layer | Key Files | Lines of Code |
-|-------|-----------|---------------|
-| EGL/GLES Loader | `eglApi.cpp`, `egl.cpp`, `Loader.cpp` | ~2,500 |
-| MultifileBlobCache | `MultifileBlobCache.cpp/.h` | ~1,300 |
-| Vulkan Loader | `api.cpp`, `driver.cpp`, `swapchain.cpp` | ~5,400 |
-| HWUI Core | `RenderNode.h`, `RenderProperties.h`, `Canvas.h` | ~1,400 |
-| HWUI Display List | `DisplayList.h`, `CanvasOpTypes.h` | ~400 |
-| RenderThread | `RenderThread.cpp`, `DrawFrameTask.cpp` | ~710 |
-| EglManager | `EglManager.cpp` | ~789 |
-| VulkanManager | `VulkanManager.cpp` | ~1,200 |
-| CacheManager | `CacheManager.cpp` | ~364 |
-| SkiaGL Pipeline | `SkiaOpenGLPipeline.cpp` | ~306 |
-| SkiaVulkan Pipeline | `SkiaVulkanPipeline.cpp` | ~227 |
-| Skia (external) | `src/gpu/ganesh/`, `include/core/` | ~500,000+ |
+1. **Android 1.0-2.x**：仅支持软件渲染
+2. **Android 3.0**：引入硬件加速渲染（Hardware-accelerated rendering, HWUI v1）
+3. **Android 4.0**：GPU 渲染成为所有应用的默认方式
+4. **Android 5.0**：增加了渲染线程（RenderThread）用于异步 GPU 工作
+5. **Android 7.0**：Vulkan 1.0 支持
+6. **Android 9.0**：基于 Skia 的管线（取代了传统的 OpenGL 显示列表渲染器）
+7. **Android 10.0**：集成 ANGLE 以实现基于 Vulkan 的 GL（GL-on-Vulkan）
+8. **Android 12.0**：在受支持的设备上将 Vulkan 作为默认渲染管线
+9. **Android 13.0+**：Skia Graphite 后端开始开发
+10. **Android 17**：Graphite 在 SurfaceFlinger 的 RenderEngine 中达到生产就绪状态
+    (`GraphiteVkRenderEngine`)；显示 LUT 将 HDR 色调映射卸载到每层的 Skia
+    着色器；一个模式设置状态机（modeset state machine）协调多个显示屏的模式切换；
+    并且一个线程化的 RenderEngine 将虚拟显示屏的 GPU 合成从主线程中卸载
 
-The architecture reflects decades of evolution:
-
-1. **Android 1.0-2.x**: Software rendering only
-2. **Android 3.0**: Hardware-accelerated rendering introduced (HWUI v1)
-3. **Android 4.0**: GPU rendering default for all apps
-4. **Android 5.0**: RenderThread added for async GPU work
-5. **Android 7.0**: Vulkan 1.0 support
-6. **Android 9.0**: Skia-based pipeline (replacing legacy OpenGL display list renderer)
-7. **Android 10.0**: ANGLE integration for GL-on-Vulkan
-8. **Android 12.0**: Vulkan as default render pipeline on supported devices
-9. **Android 13.0+**: Skia Graphite backend development begins
-10. **Android 17**: Graphite reaches production in SurfaceFlinger RenderEngine
-    (`GraphiteVkRenderEngine`); display LUTs offload HDR tone mapping to per-layer Skia
-    shaders; a modeset state machine coordinates mode switches across multiple displays;
-    and a threaded RenderEngine offloads virtual-display GPU composition off the main
-    thread
-
-The key design principle throughout is **separation of concerns with minimal
-cross-thread synchronization**. The UI thread records, the RenderThread renders,
-SurfaceFlinger composes, and HWC presents -- each with well-defined handoff points
-and fence-based synchronization rather than locks.
+贯穿始终的关键设计原则是**关注点分离，并尽可能减少跨线程同步**。UI 线程记录，渲染线程绘制，SurfaceFlinger 合成，HWC 呈现 —— 每个环节都有明确定义的交接点，并且依赖基于栅栏（fence）的同步而非锁。

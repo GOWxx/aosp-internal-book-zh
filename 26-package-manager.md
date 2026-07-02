@@ -1,31 +1,17 @@
-# Chapter 26: PackageManagerService
+# 第26章：PackageManagerService
 
-PackageManagerService (PMS) is the single most important system service for application
-lifecycle management in Android. It is responsible for discovering, parsing, verifying,
-installing, updating, and removing every APK on the device. It maintains the authoritative
-database of installed packages, enforces permission policy, resolves intents to the
-correct component, orchestrates the overlay system, and provides the backbone of the
-entire app ecosystem. At over 6,000 source files in its module tree, PMS is arguably the
-most complex subsystem in the entire Android framework.
+PackageManagerService（PMS）是Android中应用生命周期管理的最重要的单一系统服务。它负责发现、解析、验证、安装、更新和移除设备上的每一个APK。它维护已安装包的权威数据库，强制执行权限策略，将intent解析到正确的组件，协调覆盖（overlay）系统，并为整个应用生态系统提供主干。在其模块树中拥有超过6,000个源文件，PMS可以说是整个Android框架中最复杂的子系统。
 
-This chapter dissects PMS from the ground up: starting with the structure of an APK
-itself, then moving through the service architecture, boot-time scanning, the installation
-pipeline, the permission model, intent resolution, split APKs, and the runtime resource
-overlay system.
+本章从头开始剖析PMS：从APK本身的结构入手，然后深入服务架构、启动时扫描、安装管道、权限模型、intent解析、拆分APK（split APKs）以及运行时资源覆盖（runtime resource overlay）系统。
 
 ---
+## 26.1 APK 结构
 
-## 26.1 APK Structure
+Android 软件包（Android Package，APK）是一个具有明确定义内部布局的 ZIP 归档文件。设备上的每一个应用、系统服务、覆盖层（overlay）和共享库都以 APK（或拆分 APK 集合）的形式交付。理解其结构是理解 PMS 所做一切的前提。
 
-An Android Package (APK) is a ZIP archive with a well-defined internal layout. Every
-application, system service, overlay, and shared library on the device is delivered as an
-APK (or a collection of split APKs). Understanding the structure is the prerequisite for
-understanding everything PMS does.
+### 26.1.1 APK 的解剖
 
-### 26.1.1 Anatomy of an APK
-
-An APK file is fundamentally a ZIP file with the `.apk` extension. When you unzip a
-typical APK, you find the following top-level entries:
+APK 文件本质上是一个带有 `.apk` 扩展名的 ZIP 文件。当你解压一个典型的 APK 时，会找到以下顶层条目：
 
 ```
 my-app.apk
@@ -48,74 +34,59 @@ my-app.apk
   +-- stamp-cert-sha256             (source stamp certificate, optional)
 ```
 
-Each of these components plays a critical role.
+每个组件都扮演着关键角色。
 
 ### 26.1.2 AndroidManifest.xml
 
-The manifest is the single most important file in the APK. It declares the application's
-package name, version, components (activities, services, receivers, providers),
-permissions, minimum/target SDK levels, hardware and software feature requirements,
-and much more. During parsing, PMS reads this file to populate its internal data
-structures.
+清单是 APK 中最重要的文件。它声明了应用的包名、版本、组件（Activity、Service、BroadcastReceiver、ContentProvider）、权限、最低/目标 SDK 级别、硬件和软件功能要求等。在解析期间，PMS 读取此文件以填充其内部数据结构。
 
-The manifest is stored in **binary XML** format -- not the text XML that developers write.
-The Android Asset Packaging Tool (aapt2) compiles the text XML into a compact binary
-representation during the build process. The binary format uses integer pool indices for
-string references and a flattened tree structure that can be parsed without building a
-full DOM.
+清单以**二进制 XML** 格式存储，而不是开发者编写的文本 XML。Android 资源打包工具（aapt2）在构建过程中将文本 XML 编译为紧凑的二进制表示。该二进制格式对字符串引用使用整数池索引，并使用扁平化的树结构，无需构建完整的 DOM 即可解析。
 
-Key manifest attributes relevant to PMS:
+与 PMS 相关的关键清单属性：
 
-| Attribute | Purpose |
-|-----------|---------|
-| `package` | Unique package identifier; primary key in PMS |
-| `android:versionCode` | Integer version for update comparison |
-| `android:versionName` | Human-readable version string |
-| `android:minSdkVersion` | Minimum API level required to install |
-| `android:targetSdkVersion` | API level the app was tested against |
-| `android:sharedUserId` | (Deprecated) UID sharing between packages |
-| `<uses-permission>` | Runtime or install-time permissions requested |
-| `<permission>` | Custom permission definitions |
-| `<application>` | Application-level metadata and component container |
-| `<activity>`, `<service>`, `<receiver>`, `<provider>` | Component declarations |
-| `<intent-filter>` | Intent matching rules for components |
-| `<uses-library>` | Shared library dependencies |
-| `<uses-split>` | Split APK dependency declarations |
+| 属性 | 用途 |
+|------|------|
+| `package` | 唯一软件包标识符；PMS 中的主键 |
+| `android:versionCode` | 用于更新比较的整数版本 |
+| `android:versionName` | 人类可读的版本字符串 |
+| `android:minSdkVersion` | 安装所需的最低 API 级别 |
+| `android:targetSdkVersion` | 应用测试所针对的 API 级别 |
+| `android:sharedUserId` | （已弃用）包间的 UID 共享 |
+| `<uses-permission>` | 请求的运行时或安装时权限 |
+| `<permission>` | 自定义权限定义 |
+| `<application>` | 应用级元数据和组件容器 |
+| `<activity>`、`<service>`、`<receiver>`、`<provider>` | 组件声明 |
+| `<intent-filter>` | 组件的 Intent 匹配规则 |
+| `<uses-library>` | 共享库依赖 |
+| `<uses-split>` | 拆分 APK 依赖声明 |
 
-The `MIN_INSTALLABLE_TARGET_SDK` constant in PMS controls the minimum target SDK
-a package must declare to be installable. As defined in
-`frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java`:
+PMS 中的 `MIN_INSTALLABLE_TARGET_SDK` 常量控制包要安装时必须声明的最低目标 SDK。在 `frameworks/base/services/core/java/com/android/server/pm/PackageManagerService.java` 中定义如下：
 
 ```java
 public static final int MIN_INSTALLABLE_TARGET_SDK =
         Flags.minTargetSdk24() ? Build.VERSION_CODES.N : Build.VERSION_CODES.M;
 ```
 
-This security measure blocks malware that targets old SDK versions to avoid modern
-enforcement of privacy and security APIs.
+此安全措施阻止针对旧版 SDK 以规避现代隐私和安全 API 强制措施的恶意软件。
 
 ### 26.1.3 classes.dex
 
-The Dalvik Executable (DEX) files contain the compiled application bytecode. A single
-APK can contain multiple DEX files (`classes.dex`, `classes2.dex`, ... `classesN.dex`)
-when the app exceeds the 65,536-method limit of a single DEX file (multidex).
+Dalvik 可执行文件（Dalvik Executable，DEX）包含编译后的应用字节码。当应用超过单个 DEX 文件的 65,536 方法限制时，单个 APK 可以包含多个 DEX 文件（`classes.dex`、`classes2.dex`……`classesN.dex`）（multidex）。
 
-The DEX format is specified in the official Android documentation and consists of:
+DEX 格式在 Android 官方文档中有详细说明，包括以下部分：
 
-- **Header** -- magic number, checksum, SHA-1 signature, file size
-- **String IDs** -- pool of all strings used in the file
-- **Type IDs** -- references to all types (classes, primitives)
-- **Proto IDs** -- method prototypes (return type + parameter types)
-- **Field IDs** -- field references
-- **Method IDs** -- method references
-- **Class Defs** -- class definitions with access flags, superclass, interfaces
-- **Data** -- the actual bytecode, debug info, annotations
+- **头（Header）**——魔数、校验和、SHA-1 签名、文件大小
+- **字符串 ID（String IDs）**——文件中使用的所有字符串的池
+- **类型 ID（Type IDs）**——对所有类型（类、基本类型）的引用
+- **原型 ID（Proto IDs）**——方法原型（返回类型 + 参数类型）
+- **字段 ID（Field IDs）**——字段引用
+- **方法 ID（Method IDs）**——方法引用
+- **类定义（Class Defs）**——带有访问标志、超类、接口的类定义
+- **数据（Data）**——实际字节码、调试信息、注解
 
-During installation, PMS coordinates with the ART (Android Runtime) subsystem to
-compile DEX files. This process, called **dexopt**, transforms DEX bytecode into
-optimized native code. The `DexOptHelper` class in PMS manages this interaction.
+在安装过程中，PMS 与 ART（Android 运行时）子系统协调编译 DEX 文件。这个过程称为 **dexopt**，它将 DEX 字节码转换为优化的原生代码。PMS 中的 `DexOptHelper` 类管理此交互。
 
-From `frameworks/base/services/core/java/com/android/server/pm/DexOptHelper.java`:
+来自 `frameworks/base/services/core/java/com/android/server/pm/DexOptHelper.java`：
 
 ```java
 /** Helper class for dex optimization operations in PackageManagerService. */
@@ -129,100 +100,80 @@ public final class DexOptHelper {
 
 ### 26.1.4 resources.arsc
 
-The compiled resource table maps resource IDs to their values. Every resource defined
-in `res/` gets an integer ID (e.g., `R.layout.activity_main = 0x7f0b001a`). The
-`resources.arsc` file contains the mapping from these IDs to actual values (strings,
-dimensions, colors) or file paths within the APK (layouts, drawables).
+编译后的资源表将资源 ID 映射到它们的值。`res/` 中定义的每个资源都有一个整数 ID（例如，`R.layout.activity_main = 0x7f0b001a`）。`resources.arsc` 文件包含从这些 ID 到实际值（字符串、尺寸、颜色）或 APK 内文件路径（布局、可绘制对象）的映射。
 
-The resource table is structured as:
+资源表的结构如下：
 
-1. **String Pool** -- all strings referenced by resources
-2. **Package chunks** -- one per package (usually one)
-3. **Type spec chunks** -- configuration-independent type info
-4. **Type chunks** -- configuration-specific resource values
+1. **字符串池（String Pool）**——所有资源引用的字符串
+2. **包块（Package chunks）**——每个包一个（通常一个）
+3. **类型规范块（Type spec chunks）**——与配置无关的类型信息
+4. **类型块（Type chunks）**——特定于配置的资源值
 
-This file is central to the Runtime Resource Overlay (RRO) system discussed in
-Section 26.8, which works by overlaying entries in this table.
+此文件是第 26.8 节讨论的运行时资源覆盖层（Runtime Resource Overlay，RRO）系统的核心，该系统通过覆盖此表中的条目来工作。
 
-### 26.1.5 lib/ Directory
+### 26.1.5 lib/ 目录
 
-The `lib/` directory contains native shared libraries (`.so` files) organized by ABI
-(Application Binary Interface). PMS extracts native libraries during installation to
-the app's native library directory.
+`lib/` 目录包含按 ABI（应用二进制接口，Application Binary Interface）组织的原生共享库（`.so` 文件）。PMS 在安装期间将原生库提取到应用的原生库目录。
 
-Standard ABI subdirectories:
+标准 ABI 子目录：
 
-| Directory | Architecture | Notes |
-|-----------|-------------|-------|
-| `armeabi-v7a/` | 32-bit ARM | Most common 32-bit |
-| `arm64-v8a/` | 64-bit ARM | Most common 64-bit |
-| `x86/` | 32-bit x86 | Emulators, some tablets |
-| `x86_64/` | 64-bit x86 | Emulators, some Chromebooks |
-| `riscv64/` | 64-bit RISC-V | Emerging architecture |
+| 目录 | 架构 | 说明 |
+|------|------|------|
+| `armeabi-v7a/` | 32 位 ARM | 最常见的 32 位 |
+| `arm64-v8a/` | 64 位 ARM | 最常见的 64 位 |
+| `x86/` | 32 位 x86 | 模拟器、部分平板电脑 |
+| `x86_64/` | 64 位 x86 | 模拟器、部分 Chromebook |
+| `riscv64/` | 64 位 RISC-V | 新兴架构 |
 
-PMS uses `NativeLibraryHelper` to copy native libraries from the APK to the
-filesystem during installation. The ABI selection logic in `ScanPackageUtils`
-determines which ABI directory to use based on the device's supported ABIs and
-what the APK provides.
+PMS 使用 `NativeLibraryHelper` 在安装期间将原生库从 APK 复制到文件系统。`ScanPackageUtils` 中的 ABI 选择逻辑根据设备支持的 ABI 以及 APK 提供的内容确定要使用的 ABI 目录。
 
-### 26.1.6 META-INF/ and APK Signing
+### 26.1.6 META-INF/ 与 APK 签名
 
-The `META-INF/` directory contains JAR signing information (v1 signature scheme).
-Modern Android uses multiple signature schemes that have evolved significantly.
+`META-INF/` 目录包含 JAR 签名信息（v1 签名方案）。现代 Android 使用多种签名方案，这些方案已显著演变。
 
-#### APK Signature Scheme v1 (JAR Signing)
+#### APK 签名方案 v1（JAR 签名）
 
-The original signing scheme, inherited from Java JAR signing. It works by:
+最初的签名方案，继承自 Java JAR 签名。其工作原理如下：
 
-1. Computing digests of every file in the ZIP
-2. Recording these digests in `META-INF/MANIFEST.MF`
-3. Signing `MANIFEST.MF` with the developer's key, producing `CERT.SF`
-4. Embedding the certificate and signature in `CERT.RSA` (or `.DSA`/`.EC`)
+1. 计算 ZIP 中每个文件的摘要
+2. 将这些摘要记录在 `META-INF/MANIFEST.MF` 中
+3. 使用开发者的密钥对 `MANIFEST.MF` 进行签名，生成 `CERT.SF`
+4. 将证书和签名嵌入 `CERT.RSA`（或 `.DSA` / `.EC`）
 
-**Weakness:** v1 signing does not protect the ZIP metadata (local file headers, central
-directory). An attacker could modify the ZIP structure without invalidating the
-signature, as demonstrated by the "Janus" vulnerability (CVE-2017-13156).
+**弱点：** v1 签名不保护 ZIP 元数据（本地文件头、中央目录）。攻击者可以在不使签名失效的情况下修改 ZIP 结构，如“Janus”漏洞（CVE-2017-13156）所示。
 
-#### APK Signature Scheme v2 (Android 7.0+)
+#### APK 签名方案 v2（Android 7.0+）
 
-Introduced to address v1's weaknesses. v2 signs the **entire APK** as a binary blob:
+为解决 v1 的弱点而引入。v2 将**整个 APK** 作为二进制 blob 进行签名：
 
-1. The APK is treated as four sections:
-   - Contents before the ZIP Central Directory
-   - ZIP Central Directory
-   - End of Central Directory
-   - The signing block (inserted between sections 1 and 2)
-2. A digest is computed over all sections except the signing block
-3. The digest is signed and placed in the APK Signing Block
+1. APK 被视为四个部分：
+   - ZIP 中央目录之前的内容
+   - ZIP 中央目录
+   - 中央目录结尾
+   - 签名块（插入在第 1 部分和第 2 部分之间）
+2. 计算除签名块之外的所有部分的摘要
+3. 摘要被签名并放置在 APK 签名块中
 
-This makes it impossible to modify any part of the APK without invalidating the
-signature.
+这使得在不使签名失效的情况下修改 APK 的任何部分成为不可能。
 
-#### APK Signature Scheme v3 (Android 9.0+)
+#### APK 签名方案 v3（Android 9.0+）
 
-Extends v2 with **key rotation** support. v3 introduces a "proof of rotation" structure
-that chains old and new signing certificates together. This allows developers to
-rotate their signing key without losing the ability to update existing installations.
+在 v2 的基础上扩展了**密钥轮换**支持。v3 引入了一个“轮换证明”结构，将新旧签名证书链接在一起。这允许开发者轮换其签名密钥，而不会失去更新现有安装的能力。
 
-The proof of rotation is a linked list of certificates where each certificate in the
-chain signs the next one, establishing a trust chain from the original signing
-certificate to the current one.
+轮换证明是一个证书链表，其中链中的每个证书签名下一个证书，从而建立从原始签名证书到当前证书的信任链。
 
-#### APK Signature Scheme v4 (Android 11+)
+#### APK 签名方案 v4（Android 11+）
 
-Designed for **incremental installation** (Incremental File System). v4 produces a
-separate `.idsig` file that contains a Merkle tree hash over the APK's contents. This
-allows the system to verify blocks of the APK as they are streamed to the device,
-enabling installation before the entire APK has been downloaded.
+专为**增量安装**（增量文件系统，Incremental File System）设计。v4 生成一个单独的 `.idsig` 文件，其中包含 APK 内容的 Merkle 树哈希。这允许系统在 APK 流式传输到设备时逐块验证，从而在完整 APK 下载完成之前即可开始安装。
 
-From `VerifyingSession.java`:
+来自 `VerifyingSession.java`：
 
 ```java
 private static final boolean DEFAULT_VERIFY_ENABLE = true;
 private static final long DEFAULT_INTEGRITY_VERIFICATION_TIMEOUT = 30 * 1000;
 ```
 
-The following diagram shows the relationship between APK signing schemes:
+下图展示了 APK 签名方案之间的关系：
 
 ```mermaid
 graph TD
@@ -246,31 +197,23 @@ graph TD
     end
 ```
 
-PMS uses `ApkSignatureVerifier` to verify signatures during installation. The verifier
-tries the newest scheme first and falls back to older schemes. All schemes present in
-the APK must verify successfully -- you cannot strip a v2 signature and rely on v1 alone.
+PMS 使用 `ApkSignatureVerifier` 在安装期间验证签名。验证器首先尝试最新方案，并回退到较旧方案。APK 中存在的所有方案都必须成功验证——你不能剥离 v2 签名而仅依赖 v1。
 
-### 26.1.7 APK Alignment
+### 26.1.7 APK 对齐
 
-APK files should be aligned to 4-byte boundaries for uncompressed entries. The
-`zipalign` tool ensures this alignment, which allows the system to mmap resource files
-directly from the APK without extracting them. Starting from Android 15, 16KB page
-size alignment is enforced for native libraries:
+APK 文件中的未压缩条目应对齐到 4 字节边界。`zipalign` 工具确保此对齐，这使得系统可以直接从 APK 中 mmap 资源文件，而无需解压它们。从 Android 15 开始，对原生库强制要求 16KB 页面大小对齐：
 
-From `ScanPackageUtils.java`:
+来自 `ScanPackageUtils.java`：
 
 ```java
 public static final int PAGE_SIZE_16KB = 16384;
 ```
 
-The alignment requirement is enforced during both build time (by `zipalign`) and at
-installation time by PMS. Misaligned APKs will either fail to install or suffer
-performance degradation because the system must extract resources to a separate
-file rather than mapping them directly from the APK.
+对齐要求在构建时（由 `zipalign` 实施）和安装时（由 PMS 实施）都被强制执行。未对齐的 APK 要么安装失败，要么性能下降，因为系统必须将资源解压到单独的文件中，而不是直接从 APK 映射。
 
-### 26.1.8 The APK Build Pipeline
+### 26.1.8 APK 构建流水线
 
-Understanding how APKs are built helps explain their structure:
+理解 APK 是如何构建的，有助于解释其结构：
 
 ```mermaid
 flowchart LR
@@ -301,22 +244,21 @@ flowchart LR
     SIGN --> FINAL["signed.apk"]
 ```
 
-Each tool contributes to specific parts of the APK:
+每个工具贡献于 APK 的特定部分：
 
-| Tool | Input | Output | APK Component |
-|------|-------|--------|---------------|
-| javac / kotlinc | .java / .kt | .class | (intermediate) |
-| D8 / R8 | .class | classes.dex | DEX bytecode |
-| aapt2 compile | res/ | .flat | (intermediate) |
-| aapt2 link | .flat + manifest | resources.arsc + binary XML | Resources |
-| ndk-build / cmake | C/C++ source | .so | Native libraries |
-| zipalign | unaligned APK | aligned APK | All (alignment fix) |
-| apksigner | aligned APK | signed APK | META-INF / signing block |
+| 工具 | 输入 | 输出 | APK 组件 |
+|------|------|------|----------|
+| javac / kotlinc | .java / .kt | .class | （中间产物） |
+| D8 / R8 | .class | classes.dex | DEX 字节码 |
+| aapt2 compile | res/ | .flat | （中间产物） |
+| aapt2 link | .flat + manifest | resources.arsc + 二进制 XML | 资源 |
+| ndk-build / cmake | C/C++ 源码 | .so | 原生库 |
+| zipalign | 未对齐的 APK | 对齐的 APK | 全部（对齐修正） |
+| apksigner | 对齐的 APK | 签名的 APK | META-INF / 签名块 |
 
-### 26.1.9 APK Compression and Stub Packages
+### 26.1.9 APK 压缩与存根包
 
-System partitions have limited space, so some system APKs are compressed. PMS
-supports compressed packages with the `.gz` extension:
+系统分区的空间有限，因此一些系统 APK 被压缩。PMS 支持带有 `.gz` 扩展名的压缩包：
 
 ```java
 public final static String COMPRESSED_EXTENSION = ".gz";
@@ -324,12 +266,9 @@ public final static String COMPRESSED_EXTENSION = ".gz";
 public final static String STUB_SUFFIX = "-Stub";
 ```
 
-A stub package is a minimal APK that serves as a placeholder on the system partition.
-When the device first boots (or after an OTA), PMS decompresses the full package
-to `/data`. This allows the system partition to stay small while still providing full
-apps.
+存根包是一个最小的 APK，作为系统分区上的占位符。当设备首次启动（或 OTA 之后）时，PMS 将完整包解压到 `/data`。这样，系统分区可以保持较小，同时仍然提供完整的应用。
 
-The `InitAppsHelper` tracks stub packages:
+`InitAppsHelper` 跟踪存根包：
 
 ```java
 // Tracks of stub packages that must either be replaced with full
@@ -337,7 +276,7 @@ The `InitAppsHelper` tracks stub packages:
 private final List<String> mStubSystemApps = new ArrayList<>();
 ```
 
-And during system scanning:
+在系统扫描期间：
 
 ```java
 private void updateStubSystemAppsList(List<String> stubSystemApps) {
@@ -351,10 +290,9 @@ private void updateStubSystemAppsList(List<String> stubSystemApps) {
 }
 ```
 
-### 26.1.10 APK Checksums
+### 26.1.10 APK 校验和
 
-PMS supports computing and verifying checksums for APK files, which is used by
-app stores and enterprise management systems:
+PMS 支持计算和验证 APK 文件的校验和，这被应用商店和企业管理系统使用：
 
 ```java
 public void requestFileChecksums(@NonNull File file,
@@ -366,25 +304,18 @@ public void requestFileChecksums(@NonNull File file,
         throws FileNotFoundException {
 ```
 
-Supported checksum types include MD5, SHA-1, SHA-256, SHA-512, and Merkle root
-hashes. The `ApkChecksums` class handles the actual computation.
+支持的校验和类型包括 MD5、SHA-1、SHA-256、SHA-512 和 Merkle 根哈希。`ApkChecksums` 类处理实际计算。
 
 ---
+## 26.2 PackageManagerService 架构
 
-## 26.2 PackageManagerService Architecture
+PMS（PackageManagerService）是 Android 中规模最大、架构最复杂的系统服务之一。多年来，它已从一个单体类重构为一系列辅助类，并采用了基于快照的并发模型。
 
-PMS is one of the largest and most architecturally complex system services in Android.
-Over the years, it has been refactored from a monolithic class into a constellation
-of helper classes with a snapshot-based concurrency model.
+### 26.2.1 服务注册与入口点
 
-### 26.2.1 Service Registration and Entry Point
+PMS 在启动过程中由 `SystemServer` 启动。它被注册为 `ServiceManager` 中的 `"package"` 服务，所有进程均可通过 `Context.getSystemService(Context.PACKAGE_SERVICE)` 或 `PackageManager.getPackageManager()` 访问。
 
-PMS is started during the boot sequence by `SystemServer`. It is registered as the
-`"package"` service in `ServiceManager`, making it accessible to all processes
-via `Context.getSystemService(Context.PACKAGE_SERVICE)` or
-`PackageManager.getPackageManager()`.
-
-The class hierarchy looks like this:
+类层次结构如下：
 
 ```mermaid
 classDiagram
@@ -435,10 +366,9 @@ classDiagram
     PackageManagerService --> ComputerLocked : creates
 ```
 
-### 26.2.2 The Lock Hierarchy
+### 26.2.2 锁层次结构
 
-PMS uses three primary locks, and their ordering is critical to avoid deadlocks. The
-class Javadoc in `PackageManagerService.java` documents this:
+PMS 使用三个主要锁，它们的顺序对于避免死锁至关重要。`PackageManagerService.java` 中的类 Javadoc 对此做了说明：
 
 ```java
 /**
@@ -459,37 +389,27 @@ class Javadoc in `PackageManagerService.java` documents this:
  */
 ```
 
-Method naming conventions enforce lock discipline:
+方法命名约定强制了锁的规则：
 
-| Suffix | Required Lock |
+| 后缀 | 所需锁 |
 |--------|--------------|
-| `LI` | Caller must hold `mInstallLock` |
-| `LIF` | Caller must hold `mInstallLock` and package must be frozen |
-| `LPr` | Caller must hold `mLock` for reading |
-| `LPw` | Caller must hold `mLock` for writing |
+| `LI` | 调用者必须持有 `mInstallLock` |
+| `LIF` | 调用者必须持有 `mInstallLock` 且 package 必须已冻结 |
+| `LPr` | 调用者必须持有 `mLock` 用于读取 |
+| `LPw` | 调用者必须持有 `mLock` 用于写入 |
 
-### 26.2.3 The Computer Snapshot Pattern
+### 26.2.3 Computer 快照模式
 
-The most significant architectural feature of modern PMS is the **Computer snapshot
-pattern**. This was introduced to solve the severe lock contention problem: PMS's
-`mLock` was one of the most contended locks in the system, causing jank and ANRs.
+现代 PMS 最重要的架构特性是 **Computer 快照模式**。引入该模式是为了解决严重的锁争用问题：PMS 的 `mLock` 是系统中争用最严重的锁之一，会导致卡顿和 ANR。
 
-The key insight is that most PMS operations are **read-only** -- they query package
-information but do not modify it. The snapshot pattern separates reads from writes:
+其关键洞察是：大多数 PMS 操作是 **只读** 的——它们查询包信息但不修改它。快照模式将读取与写入分离：
 
-1. **`Computer` interface** -- Defines all read-only query methods
-   (`frameworks/base/services/core/java/com/android/server/pm/Computer.java`)
+1. **`Computer` 接口** —— 定义所有只读查询方法（`frameworks/base/services/core/java/com/android/server/pm/Computer.java`）
+2. **`ComputerEngine`** —— 实现 `Computer` 接口，在 PMS 状态的快照上操作
+3. **`ComputerLocked`** —— 扩展 `ComputerEngine`，将调用包装在 `synchronized(mLock)` 块中以访问实时数据
+4. **`Snapshot` 内部类** —— 所有 PMS 状态字段的集合，可能是实时引用或深拷贝
 
-2. **`ComputerEngine`** -- Implements the `Computer` interface, operating on a
-   snapshot of the PMS state
-
-3. **`ComputerLocked`** -- Extends `ComputerEngine` to wrap calls in
-   `synchronized(mLock)` blocks for live data access
-
-4. **`Snapshot` inner class** -- A bundle of all PMS state fields, either live
-   references or deep copies
-
-The `Computer` interface is extensive, defining dozens of query methods:
+`Computer` 接口非常庞大，定义了数十个查询方法：
 
 ```java
 public interface Computer extends PackageDataSnapshot {
@@ -508,7 +428,7 @@ public interface Computer extends PackageDataSnapshot {
 }
 ```
 
-The snapshot creation is managed by `snapshotComputer()`:
+快照的创建由 `snapshotComputer()` 管理：
 
 ```java
 public Computer snapshotComputer() {
@@ -536,7 +456,7 @@ public Computer snapshotComputer(boolean allowLiveComputer) {
 }
 ```
 
-The `Snapshot` inner class captures all the mutable state:
+`Snapshot` 内部类捕获了所有可变状态：
 
 ```java
 class Snapshot {
@@ -564,14 +484,13 @@ class Snapshot {
 }
 ```
 
-The versioning system uses two atomic variables: `sSnapshot` (the current snapshot)
-and `sSnapshotPendingVersion` (bumped on every mutation). When a query arrives:
+版本系统使用两个原子变量：`sSnapshot`（当前快照）和 `sSnapshotPendingVersion`（每次修改时递增）。当查询到达时：
 
-1. If the caller already holds `mLock`, return the live computer (it has direct access)
-2. If the snapshot version matches the pending version, return the cached snapshot
-3. Otherwise, take `mSnapshotLock`, rebuild the snapshot, and return it
+1. 如果调用者已经持有 `mLock`，直接返回实时 computer（直接访问）
+2. 如果快照版本与待定版本匹配，返回缓存的快照
+3. 否则，获取 `mSnapshotLock`，重建快照，并返回
 
-This ensures lock-free reads for the vast majority of callers.
+这确保了绝大多数调用者无需加锁即可读取。
 
 ```mermaid
 sequenceDiagram
@@ -598,10 +517,9 @@ sequenceDiagram
     PMS-->>App: PackageInfo
 ```
 
-### 26.2.4 Key Data Structures
+### 26.2.4 关键数据结构
 
-PMS maintains several core data structures, all annotated with `@Watched` to trigger
-snapshot invalidation on modification:
+PMS 维护了几个核心数据结构，全部用 `@Watched` 注解标记，以便在修改时触发快照失效：
 
 ```java
 // Keys are String (package name), values are Package.
@@ -631,16 +549,13 @@ private final SharedLibrariesImpl mSharedLibraries;
 final WatchedArrayMap<String, Integer> mFrozenPackages = new WatchedArrayMap<>();
 ```
 
-The `@Watched` annotation, combined with the `Watchable`/`Watcher` pattern from
-`com.android.server.utils`, means that any mutation to these structures automatically
-increments `sSnapshotPendingVersion`, invalidating the cached snapshot.
+`@Watched` 注解与来自 `com.android.server.utils` 的 `Watchable`/`Watcher` 模式结合使用，意味着对这些结构的任何修改都会自动递增 `sSnapshotPendingVersion`，从而使缓存的快照失效。
 
 ### 26.2.5 PackageSetting
 
-`PackageSetting` is the persistent per-package state record, implementing the
-`PackageStateInternal` interface. It stores data that must survive reboots:
+`PackageSetting` 是每个 package 的持久化状态记录，实现了 `PackageStateInternal` 接口。它存储必须在重启后保留的数据：
 
-From `frameworks/base/services/core/java/com/android/server/pm/PackageSetting.java`:
+来自 `frameworks/base/services/core/java/com/android/server/pm/PackageSetting.java`：
 
 ```java
 @DataClass(genGetters = true, genConstructor = false,
@@ -649,27 +564,23 @@ public class PackageSetting extends SettingBase
         implements PackageStateInternal {
 ```
 
-Key data stored in a `PackageSetting`:
+`PackageSetting` 中存储的关键数据：
 
-- Package name, code path, resource path
-- Version code and signing details
-- Install time, update time, last modified time
-- Installer package name and install source
-- Primary and secondary CPU ABI
-- Per-user state (enabled/disabled, stopped, hidden, suspended)
-- Permission grant state (delegated to PermissionManagerService)
-- Domain verification state
-- First and last install times
+- 包名、代码路径、资源路径
+- 版本号和签名详情
+- 安装时间、更新时间、最后修改时间
+- 安装器包名和安装源
+- 主辅 CPU ABI
+- 每个用户的状态（启用/禁用、停止、隐藏、挂起）
+- 权限授予状态（委托给 PermissionManagerService）
+- 域验证状态
+- 首次和最后一次安装时间
 
-The `Settings` class (`frameworks/base/services/core/java/com/android/server/pm/Settings.java`)
-is the container for all `PackageSetting` instances. It handles serialization to and
-deserialization from `/data/system/packages.xml`, which is the persistent store for all
-package metadata.
+`Settings` 类（`frameworks/base/services/core/java/com/android/server/pm/Settings.java`）是所有 `PackageSetting` 实例的容器。它负责序列化到 `/data/system/packages.xml` 及反序列化从该文件，该文件是所有包元数据的持久存储。
 
-### 26.2.6 Helper Class Decomposition
+### 26.2.6 辅助类分解
 
-Modern PMS has been decomposed into many helper classes, each handling a distinct
-responsibility. The main service creates and holds references to all of them:
+现代 PMS 已被分解为许多辅助类，每个类负责不同的职责。主服务创建并持有对所有辅助类的引用：
 
 ```java
 private final BroadcastHelper mBroadcastHelper;
@@ -687,17 +598,16 @@ private final StorageEventHelper mStorageEventHelper;
 private final FreeStorageHelper mFreeStorageHelper;
 ```
 
-This decomposition serves multiple purposes:
+这种分解有多个目的：
 
-1. **Readability** -- Each helper file is 500-2000 lines instead of one 15,000-line monolith
-2. **Testability** -- Helpers can be unit-tested in isolation
-3. **Lock discipline** -- Each helper clearly documents which locks it requires
-4. **Ownership** -- OWNERS files can assign different teams to different helpers
+1. **可读性** —— 每个辅助文件 500-2000 行，而不是一个 15000 行的单体
+2. **可测试性** —— 辅助类可以独立进行单元测试
+3. **锁规范** —— 每个辅助类清晰记录它需要哪些锁
+4. **归属权** —— OWNERS 文件可以将不同的辅助类分配给不同的团队
 
-### 26.2.7 Handler Messages
+### 26.2.7 Handler 消息
 
-PMS uses a `Handler` on a dedicated `ServiceThread` for asynchronous operations.
-The message constants are defined in the main class:
+PMS 在一个专用的 `ServiceThread` 上使用 `Handler` 处理异步操作。消息常量在主类中定义：
 
 ```java
 static final int SEND_PENDING_BROADCAST = 1;
@@ -718,17 +628,15 @@ static final int DEFERRED_PENDING_KILL_INSTALL_OBSERVER = 29;
 static final int WRITE_USER_PACKAGE_RESTRICTIONS = 30;
 ```
 
-The watchdog timeout for the handler thread is set to 10 minutes, reflecting the
-potentially long-running operations (like installing multi-gigabyte apps):
+Handler 线程的 watchdog 超时设置为 10 分钟，这反映了可能长时间运行的操作（如安装数 GB 的应用）：
 
 ```java
 static final long WATCHDOG_TIMEOUT = 1000*60*10;     // ten minutes
 ```
 
-### 26.2.8 The Watcher / Watchable Pattern
+### 26.2.8 Watcher / Watchable 模式
 
-The `@Watched` annotation is central to the snapshot invalidation mechanism. It is
-part of a custom observer pattern defined in `com.android.server.utils`:
+`@Watched` 注解是快照失效机制的核心。它是定义在 `com.android.server.utils` 中的自定义观察者模式的一部分：
 
 ```mermaid
 classDiagram
@@ -767,15 +675,14 @@ classDiagram
     WatchableImpl --> Watcher : notifies
 ```
 
-When any `@Watched` field in PMS changes (e.g., a package is added to `mPackages`),
-the Watchable pattern triggers:
+当 PMS 中任何 `@Watched` 字段发生变化（例如，一个包被添加到 `mPackages`）时，Watchable 模式会触发：
 
-1. The `WatchedArrayMap` detects the mutation
-2. It calls `dispatchChange(this)` on its observer list
-3. PMS's master `Watcher` receives the callback
-4. It calls `PackageManagerService.onChange(what)`
-5. Which increments `sSnapshotPendingVersion`
-6. The next `snapshotComputer()` call detects the stale version and rebuilds
+1. `WatchedArrayMap` 检测到修改
+2. 它调用其观察者列表上的 `dispatchChange(this)`
+3. PMS 的主 `Watcher` 接收到回调
+4. 它调用 `PackageManagerService.onChange(what)`
+5. 这会递增 `sSnapshotPendingVersion`
+6. 下一个 `snapshotComputer()` 调用检测到过期版本并重建
 
 ```java
 private final Watcher mWatcher = new Watcher() {
@@ -786,16 +693,16 @@ private final Watcher mWatcher = new Watcher() {
     };
 ```
 
-This pattern has several advantages:
+该模式有几个优点：
 
-- **Automatic invalidation** -- No manual bookkeeping; any data change auto-invalidates
-- **Granular** -- Each field independently triggers invalidation
-- **Debuggable** -- The `what` parameter identifies which field changed
-- **Low overhead** -- Incrementing an AtomicInteger is essentially free
+- **自动失效** —— 无需手动记账；任何数据更改都会自动失效
+- **粒度** —— 每个字段独立触发失效
+- **可调试** —— `what` 参数标识哪个字段发生了变化
+- **低开销** —— 递增一个 AtomicInteger 几乎无成本
 
-### 26.2.9 Snapshot Rebuild Performance
+### 26.2.9 快照重建性能
 
-The snapshot rebuild process involves deep-copying all watched fields:
+快照重建过程涉及深拷贝所有被观察字段：
 
 ```java
 @GuardedBy("mLock")
@@ -815,11 +722,9 @@ private Computer rebuildSnapshot(@Nullable Computer oldSnapshot,
 }
 ```
 
-The `SnapshotStatistics` class tracks rebuild frequency and latency, helping
-identify performance regressions. On a typical device with 300+ packages, a
-snapshot rebuild takes approximately 1-5 milliseconds.
+`SnapshotStatistics` 类跟踪重建频率和延迟，帮助识别性能回归。在典型的拥有 300 多个包的设备上，快照重建大约需要 1-5 毫秒。
 
-The version check in `snapshotComputer()` uses a three-tier strategy:
+`snapshotComputer()` 中的版本检查采用三层策略：
 
 ```java
 public Computer snapshotComputer(boolean allowLiveComputer) {
@@ -859,23 +764,21 @@ public Computer snapshotComputer(boolean allowLiveComputer) {
 
 ### 26.2.10 PackageManagerServiceInjector
 
-PMS uses dependency injection via `PackageManagerServiceInjector` to support
-testing and modular initialization. The injector provides all external dependencies:
+PMS 通过 `PackageManagerServiceInjector` 使用依赖注入，以支持测试和模块化初始化。注入器提供所有外部依赖：
 
-- Context and system services
-- ABI helpers
-- Incremental manager
-- APEX manager
-- Background executors
-- Component resolver factory
-- Shared library implementation
+- Context 和系统服务
+- ABI 辅助工具
+- 增量管理器
+- APEX 管理器
+- 后台执行器
+- 组件解析器工厂
+- 共享库实现
 
-This pattern allows test code to substitute mock implementations for any
-dependency, enabling unit testing of PMS components in isolation.
+该模式允许测试代码为任何依赖项替换模拟实现，从而能够独立地对 PMS 组件进行单元测试。
 
-### 26.2.11 System Partitions
+### 26.2.11 系统分区
 
-PMS maintains an ordered list of system partitions where packages can reside:
+PMS 维护了一个有序的系统分区列表，包可以位于这些分区中：
 
 ```java
 public static final List<ScanPartition> SYSTEM_PARTITIONS =
@@ -883,7 +786,7 @@ public static final List<ScanPartition> SYSTEM_PARTITIONS =
                 PackagePartitions.getOrderedPartitions(ScanPartition::new));
 ```
 
-The partitions are ordered by specificity:
+分区按专用性排序：
 
 ```mermaid
 graph LR
@@ -903,30 +806,25 @@ graph LR
     PRODUCT --> SYSTEM_EXT
 ```
 
-Each partition has associated scan flags that determine how packages within it are
-treated:
+每个分区都有关联的扫描标志，用于决定如何处理其中的包：
 
-| Partition | Scan Flag | Privilege Level |
+| 分区 | 扫描标志 | 特权级别 |
 |-----------|-----------|----------------|
-| `/system/app` | `SCAN_AS_SYSTEM` | System |
-| `/system/priv-app` | `SCAN_AS_SYSTEM | SCAN_AS_PRIVILEGED` | Privileged |
-| `/vendor/app` | `SCAN_AS_SYSTEM | SCAN_AS_VENDOR` | Vendor |
-| `/product/app` | `SCAN_AS_SYSTEM | SCAN_AS_PRODUCT` | Product |
-| `/system_ext/app` | `SCAN_AS_SYSTEM | SCAN_AS_SYSTEM_EXT` | System Ext |
-| `/odm/app` | `SCAN_AS_SYSTEM | SCAN_AS_ODM` | ODM |
+| `/system/app` | `SCAN_AS_SYSTEM` | 系统 |
+| `/system/priv-app` | `SCAN_AS_SYSTEM \| SCAN_AS_PRIVILEGED` | 特权 |
+| `/vendor/app` | `SCAN_AS_SYSTEM \| SCAN_AS_VENDOR` | 厂商 |
+| `/product/app` | `SCAN_AS_SYSTEM \| SCAN_AS_PRODUCT` | 产品 |
+| `/system_ext/app` | `SCAN_AS_SYSTEM \| SCAN_AS_SYSTEM_EXT` | 系统扩展 |
+| `/odm/app` | `SCAN_AS_SYSTEM \| SCAN_AS_ODM` | ODM |
 
 ---
+## 26.3 包扫描（Package Scanning）
 
-## 26.3 Package Scanning
+在启动时，PMS 必须发现并解析设备上的每个 APK。这是启动过程中最耗时的环节之一——扫描数千个包可能需要数十秒，直接影响从开机到设备可用所需的时间。
 
-At boot time, PMS must discover and parse every APK on the device. This is one of
-the most time-critical parts of the boot process -- scanning thousands of packages
-can take tens of seconds and directly impacts the time from power-on to usable device.
+### 26.3.1 启动时扫描概述
 
-### 26.3.1 Boot-Time Scanning Overview
-
-The scanning process is orchestrated by `InitAppsHelper`
-(`frameworks/base/services/core/java/com/android/server/pm/InitAppsHelper.java`):
+扫描过程由 `InitAppsHelper`（`frameworks/base/services/core/java/com/android/server/pm/InitAppsHelper.java`）协调：
 
 ```java
 final class InitAppsHelper {
@@ -945,7 +843,7 @@ final class InitAppsHelper {
     private final List<ScanPartition> mSystemPartitions;
 ```
 
-The scanning proceeds in a specific order:
+扫描按特定顺序进行：
 
 ```mermaid
 flowchart TD
@@ -977,10 +875,9 @@ flowchart TD
     ScanSystem --> S7
 ```
 
-### 26.3.2 Scan Flags
+### 26.3.2 扫描标志（Scan Flags）
 
-PMS defines a comprehensive set of scan flags that control scanning behavior. These
-are bit flags defined as constants in `PackageManagerService.java`:
+PMS 定义了一组全面的扫描标志，用于控制扫描行为。这些是在 `PackageManagerService.java` 中定义为常量的位标志：
 
 ```java
 static final int SCAN_NO_DEX = 1 << 0;
@@ -1011,7 +908,7 @@ static final int SCAN_AS_APEX = 1 << 26;
 static final int SCAN_AS_STOPPED_SYSTEM_APP = 1 << 27;
 ```
 
-During boot, the initial flags are computed by `InitAppsHelper`:
+在启动时，初始标志由 `InitAppsHelper` 计算：
 
 ```java
 int scanFlags = SCAN_BOOTING | SCAN_INITIAL;
@@ -1024,11 +921,9 @@ mSystemParseFlags = mPm.getDefParseFlags() | ParsingPackageUtils.PARSE_IS_SYSTEM
 mSystemScanFlags = mScanFlags | SCAN_AS_SYSTEM;
 ```
 
-### 26.3.3 APEX Package Scanning
+### 26.3.3 APEX 包扫描
 
-Modern Android uses APEX (Android Pony EXpress) for updatable system components.
-APEXes can contain APK packages, and PMS must scan these. The scanning order is:
-APEX packages first, then system partitions, then data:
+现代 Android 使用 APEX（Android Pony EXpress）来实现可更新的系统组件。APEX 可以包含 APK 包，PMS 必须扫描这些包。扫描顺序为：先扫描 APEX 包，然后是系统分区，最后是数据分区：
 
 ```java
 public OverlayConfig initSystemApps(PackageParser2 packageParser,
@@ -1043,7 +938,7 @@ public OverlayConfig initSystemApps(PackageParser2 packageParser,
 }
 ```
 
-APEX scan partitions are derived from active APEX modules:
+APEX 扫描分区源自活跃的 APEX 模块：
 
 ```java
 private List<ScanPartition> getApexScanPartitions() {
@@ -1063,19 +958,16 @@ private List<ScanPartition> getApexScanPartitions() {
 
 ### 26.3.4 PackageParser2
 
-The actual parsing of APK files is done by `PackageParser2`
-(`frameworks/base/core/java/com/android/internal/pm/parsing/PackageParser2.java`).
-It reads the binary `AndroidManifest.xml`, extracting:
+实际的 APK 文件解析由 `PackageParser2`（`frameworks/base/core/java/com/android/internal/pm/parsing/PackageParser2.java`）完成。它读取二进制的 `AndroidManifest.xml`，提取以下信息：
 
-- Package name and version information
-- All component declarations (activities, services, receivers, providers)
-- Permission declarations and usage
-- Library dependencies
-- Feature requirements
-- Split information
+- 包名与版本信息
+- 所有组件声明（Activity、Service、Receiver、Provider）
+- 权限声明与使用
+- 库依赖
+- 功能需求
+- 拆分（Split）信息
 
-Parsing is parallelized using `ParallelPackageParser`, which distributes parsing
-work across a thread pool:
+解析过程通过 `ParallelPackageParser` 并行化，它将解析工作分布到线程池中：
 
 ```java
 mExecutorService = ParallelPackageParser.makeExecutorService();
@@ -1083,9 +975,7 @@ mExecutorService = ParallelPackageParser.makeExecutorService();
 
 ### 26.3.5 ScanPackageUtils
 
-The `ScanPackageUtils` class
-(`frameworks/base/services/core/java/com/android/server/pm/ScanPackageUtils.java`)
-performs the actual scanning logic without side effects:
+`ScanPackageUtils` 类（`frameworks/base/services/core/java/com/android/server/pm/ScanPackageUtils.java`）执行实际的扫描逻辑，且不产生副作用：
 
 ```java
 /**
@@ -1105,30 +995,29 @@ public static ScanResult scanPackageOnly(@NonNull ScanRequest request,
         throws PackageManagerException {
 ```
 
-The `ScanRequest` contains all input parameters:
+`ScanRequest` 包含所有输入参数：
 
-- `mParsedPackage` -- The parsed package data
-- `mPkgSetting` -- Existing package setting (if updating)
-- `mDisabledPkgSetting` -- Disabled system package (if any)
-- `mOriginalPkgSetting` -- Original package setting (for renamed packages)
-- `mParseFlags` -- Parse flags
-- `mScanFlags` -- Scan flags
-- `mRealPkgName` -- Real package name (for renamed packages)
-- `mSharedUserSetting` -- Shared user setting (if applicable)
-- `mUser` -- User handle
-- `mIsPlatformPackage` -- Whether this is the platform ("android") package
+- `mParsedPackage` —— 已解析的包数据
+- `mPkgSetting` —— 现有包设置（如果是更新）
+- `mDisabledPkgSetting` —— 禁用的系统包（如果有）
+- `mOriginalPkgSetting` —— 原始包设置（用于重命名包）
+- `mParseFlags` —— 解析标志
+- `mScanFlags` —— 扫描标志
+- `mRealPkgName` —— 真实包名（用于重命名包）
+- `mSharedUserSetting` —— 共享用户设置（如果适用）
+- `mUser` —— 用户句柄
+- `mIsPlatformPackage` —— 是否为平台（"android"）包
 
-The `ScanResult` contains all output data:
+`ScanResult` 包含所有输出数据：
 
-- Package settings to create/update
-- Changed packages list
-- Library information
-- Dynamic code logging settings
+- 要创建/更新的包设置
+- 变更的包列表
+- 库信息
+- 动态代码日志设置
 
-### 26.3.6 The /data/app Directory
+### 26.3.6 /data/app 目录
 
-After system partitions are scanned, PMS scans `/data/app` for user-installed
-applications. These are stored in randomized directories:
+扫描完系统分区后，PMS 会扫描 `/data/app` 中的用户安装应用。这些应用存储在随机命名的目录中：
 
 ```
 /data/app/
@@ -1144,20 +1033,18 @@ applications. These are stored in randomized directories:
               +-- base.apk
 ```
 
-The double-tilde prefix (`~~`) and random suffixes prevent path prediction attacks:
+双波浪线前缀（`~~`）和随机后缀用于防止路径预测攻击：
 
 ```java
 static final String RANDOM_DIR_PREFIX = "~~";
 static final char RANDOM_CODEPATH_PREFIX = '-';
 ```
 
-### 26.3.7 Package Caching
+### 26.3.7 包缓存（Package Caching）
 
-To speed up subsequent boots, PMS uses `PackageCacher` to cache parsed package
-data. On first boot or after an OTA, the entire cache is invalidated and rebuilt.
-The cache is stored in `/data/system/package_cache/`.
+为了加速后续启动，PMS 使用 `PackageCacher` 缓存已解析的包数据。在首次启动或 OTA 后，整个缓存会被失效并重建。缓存存储在 `/data/system/package_cache/` 中。
 
-The caching statistics are tracked:
+缓存统计信息会被追踪：
 
 ```java
 /* Track of the number of cached system apps */
@@ -1166,9 +1053,9 @@ private int mCachedSystemApps;
 private int mSystemPackagesCount;
 ```
 
-### 26.3.8 System Directory Scanning in Detail
+### 26.3.8 系统目录扫描详解
 
-The `scanSystemDirs()` method in `InitAppsHelper` reveals the precise scanning order:
+`InitAppsHelper` 中的 `scanSystemDirs()` 方法揭示了确切的扫描顺序：
 
 ```java
 private void scanSystemDirs(PackageParser2 packageParser,
@@ -1217,17 +1104,17 @@ private void scanSystemDirs(PackageParser2 packageParser,
 }
 ```
 
-The scanning order is critical:
+扫描顺序至关重要：
 
-1. **Overlays first** -- So overlay configuration is available for subsequent packages
-2. **Framework** -- The `android` platform package must be present
-3. **Privileged apps** -- Higher privilege level, scanned before regular apps
-4. **Regular apps** -- System apps without special privileges
-5. **Parallel execution** -- All collected scan parameters run on the thread pool
+1. **先扫描叠加包（Overlays）** —— 使得后续包能使用叠加配置
+2. **框架包（Framework）** —— `android` 平台包必须存在
+3. **特权应用（Privileged apps）** —— 更高权限级别，先于普通应用扫描
+4. **普通应用（Regular apps）** —— 没有特殊权限的系统应用
+5. **并行执行** —— 所有收集到的扫描参数在线程池上运行
 
-### 26.3.9 Non-System App Scanning
+### 26.3.9 非系统应用扫描
 
-After system apps are scanned, `initNonSystemApps()` handles user-installed apps:
+扫描完系统应用后，`initNonSystemApps()` 处理用户安装的应用：
 
 ```java
 public void initNonSystemApps(PackageParser2 packageParser,
@@ -1257,13 +1144,11 @@ public void initNonSystemApps(PackageParser2 packageParser,
 }
 ```
 
-The `SCAN_REQUIRE_KNOWN` flag means only packages already registered in
-`packages.xml` will be accepted. Unknown packages in `/data/app` are treated
-as suspicious and may be removed.
+`SCAN_REQUIRE_KNOWN` 标志意味着只接受已在 `packages.xml` 中注册的包。`/data/app` 中未知的包会被视为可疑并被移除。
 
-### 26.3.10 Boot Performance Metrics
+### 26.3.10 启动性能指标（Boot Performance Metrics）
 
-PMS logs detailed scanning metrics to identify performance bottlenecks:
+PMS 记录详细的扫描指标以识别性能瓶颈：
 
 ```java
 Slog.i(TAG, "Finished scanning system apps. Time: " + mSystemScanTime
@@ -1274,7 +1159,7 @@ Slog.i(TAG, "Finished scanning system apps. Time: " + mSystemScanTime
         + " , cached: " + mCachedSystemApps);
 ```
 
-And for data apps:
+对于数据分区中的应用：
 
 ```java
 Slog.i(TAG, "Finished scanning non-system apps. Time: " + dataScanTime
@@ -1285,7 +1170,7 @@ Slog.i(TAG, "Finished scanning non-system apps. Time: " + dataScanTime
         + " , cached: " + cachedNonSystemApps);
 ```
 
-These metrics are also reported via `FrameworkStatsLog` for OTA analysis:
+这些指标也通过 `FrameworkStatsLog` 上报，用于 OTA 分析：
 
 ```java
 FrameworkStatsLog.write(
@@ -1294,10 +1179,9 @@ FrameworkStatsLog.write(
     mSystemScanTime / mSystemPackagesCount);
 ```
 
-### 26.3.11 The "Expecting Better" Mechanism
+### 26.3.11 「Expecting Better」机制
 
-When a system app has been updated by the user (e.g., via Play Store), both the
-system version and the updated version exist on disk. PMS must reconcile this:
+当用户已更新系统应用（例如通过 Play Store）时，系统版本和更新版本都存在于磁盘上。PMS 必须协调它们：
 
 ```java
 private final ArrayMap<String, File> mExpectingBetter = new ArrayMap<>();
@@ -1305,16 +1189,14 @@ private final List<String> mPossiblyDeletedUpdatedSystemApps
         = new ArrayList<>();
 ```
 
-The logic works as follows:
+该逻辑的工作方式如下：
 
-1. During system scan, PMS detects that a system package has a newer version in
-   `/data/app`
-2. The system version is recorded in `mExpectingBetter`
-3. The system version is disabled and the data version is used
-4. If the data version is missing (e.g., user uninstalled the update), PMS re-enables
-   the system version
+1. 在系统扫描期间，PMS 检测到系统包在 `/data/app` 中有更新的版本
+2. 系统版本被记录在 `mExpectingBetter` 中
+3. 系统版本被禁用，并使用数据分区版本
+4. 如果数据分区版本缺失（例如用户卸载了更新），PMS 会重新启用系统版本
 
-This is handled by `fixSystemPackages()`:
+这由 `fixSystemPackages()` 处理：
 
 ```java
 private void fixSystemPackages(@NonNull int[] userIds) {
@@ -1328,10 +1210,9 @@ private void fixSystemPackages(@NonNull int[] userIds) {
 }
 ```
 
-### 26.3.12 Directory Mode Security Fix
+### 26.3.12 目录模式安全修复（Directory Mode Security Fix）
 
-On first boot or upgrade, PMS fixes the mode of installed app directories to prevent
-package name enumeration:
+在首次启动或系统升级时，PMS 会修复已安装应用目录的模式，以防止包名枚举：
 
 ```java
 void fixInstalledAppDirMode() {
@@ -1350,10 +1231,9 @@ void fixInstalledAppDirMode() {
 }
 ```
 
-The `0771` mode ensures that non-system users cannot list the directory contents,
-preventing them from discovering installed package names by directory enumeration.
+`0771` 模式确保非系统用户无法列出目录内容，从而阻止他们通过目录枚举发现已安装的包名。
 
-### 26.3.13 Scan Flow Diagram
+### 26.3.13 扫描流程图
 
 ```mermaid
 flowchart TD
@@ -1385,26 +1265,21 @@ flowchart TD
 ```
 
 ---
+## 26.4 安装管道（Installation Pipeline）
 
-## 26.4 Installation Pipeline
+APK 的安装是一个多阶段管道，涉及安全验证、磁盘操作、DEX 优化和状态提交。本节将追溯从用户点击「安装」到应用出现在启动器中的完整流程。
 
-The installation of an APK is a multi-stage pipeline involving security verification,
-disk operations, dex optimization, and state commitment. This section traces the
-complete flow from when a user taps "Install" to when the app appears in the launcher.
+### 26.4.1 安装入口点（Installation Entry Points）
 
-### 26.4.1 Installation Entry Points
+包安装有多种入口：
 
-There are several entry points for package installation:
+1. **`adb install`** —— 通过 `PackageInstallerService` 创建会话的 Shell 命令
+2. **Play 商店 / 应用商店** —— 使用 `PackageInstaller` API
+3. **系统 OTA** —— 系统镜像中包含的包在启动时被扫描
+4. **APEX** —— 可能包含 APK 的模块更新
+5. **基于 Intent** —— `ACTION_INSTALL_PACKAGE` intent（已弃用）
 
-1. **`adb install`** -- Shell command that creates a session via `PackageInstallerService`
-2. **Play Store / App stores** -- Use `PackageInstaller` API
-3. **System OTA** -- Packages included in system images are scanned at boot
-4. **APEX** -- Module updates that may contain APKs
-5. **Intent-based** -- `ACTION_INSTALL_PACKAGE` intent (deprecated)
-
-All modern installation flows go through `PackageInstallerService`
-(`frameworks/base/services/core/java/com/android/server/pm/PackageInstallerService.java`),
-which is the binder endpoint for the `PackageInstaller` API:
+所有现代安装流程都通过 `PackageInstallerService`（`frameworks/base/services/core/java/com/android/server/pm/PackageInstallerService.java`）进行，它是 `PackageInstaller` API 的 Binder 端点：
 
 ```java
 public class PackageInstallerService extends IPackageInstaller.Stub implements
@@ -1413,8 +1288,7 @@ public class PackageInstallerService extends IPackageInstaller.Stub implements
 
 ### 26.4.2 PackageInstallerSession
 
-The `PackageInstallerSession` is the central object for an active installation.
-Sessions go through a well-defined lifecycle:
+`PackageInstallerSession` 是活跃安装的核心对象。会话经历一个明确定义的生命周期：
 
 ```mermaid
 stateDiagram-v2
@@ -1441,15 +1315,15 @@ stateDiagram-v2
     end note
 ```
 
-Key session parameters (from `PackageInstaller.SessionParams`):
+关键会话参数（来自 `PackageInstaller.SessionParams`）：
 
-- `MODE_FULL_INSTALL` -- Complete replacement of the package
-- `MODE_INHERIT_EXISTING` -- Update keeping existing splits
-- `installLocation` -- Internal or external storage
-- `abiOverride` -- Override ABI selection
-- `installFlags` -- Various installation control flags
+- `MODE_FULL_INSTALL` —— 完全替换包
+- `MODE_INHERIT_EXISTING` —— 更新时保留现有拆分（splits）
+- `installLocation` —— 内部或外部存储
+- `abiOverride` —— 覆盖 ABI 选择
+- `installFlags` —— 各种安装控制标志
 
-### 26.4.3 The Complete Installation Pipeline
+### 26.4.3 完整安装管道（Complete Installation Pipeline）
 
 ```mermaid
 sequenceDiagram
@@ -1501,10 +1375,9 @@ sequenceDiagram
     PMS-->>App: STATUS_SUCCESS
 ```
 
-### 26.4.4 Stage 1: Staging
+### 26.4.4 阶段 1：暂存（Staging）
 
-When an installer creates a session and writes APK data, the data is staged to a
-temporary directory under `/data/app/`:
+当安装器创建会话并写入 APK 数据时，数据会被暂存到 `/data/app/` 下的临时目录：
 
 ```
 /data/app/vmdl<sessionId>.tmp/
@@ -1513,8 +1386,7 @@ temporary directory under `/data/app/`:
   +-- split_config.en.apk
 ```
 
-The staging directory is managed by `StagingManager` for staged installs (those
-requiring a reboot):
+对于需要重启的分阶段安装（staged installs），暂存目录由 `StagingManager` 管理：
 
 ```java
 public class StagingManager {
@@ -1526,11 +1398,9 @@ public class StagingManager {
             new File("/metadata/staged-install/failure_reason.txt");
 ```
 
-### 26.4.5 Stage 2: Verification
+### 26.4.5 阶段 2：验证（Verification）
 
-Before installation proceeds, the package goes through verification. This is handled
-by `VerifyingSession`
-(`frameworks/base/services/core/java/com/android/server/pm/VerifyingSession.java`):
+在安装继续之前，包需要经过验证。这由 `VerifyingSession`（`frameworks/base/services/core/java/com/android/server/pm/VerifyingSession.java`）处理：
 
 ```java
 final class VerifyingSession {
@@ -1540,38 +1410,34 @@ final class VerifyingSession {
             "enable_rollback_timeout";
 ```
 
-The verification process involves:
+验证过程包括：
 
-1. **Required Verifier** -- Google Play Protect (or equivalent) checks the APK for
-   malware. The system can have up to `REQUIRED_VERIFIERS_MAX_COUNT = 2` required
-   verifiers.
+1. **必需验证器（Required Verifier）** —— Google Play Protect（或等效服务）检查 APK 是否存在恶意软件。系统最多可以有 `REQUIRED_VERIFIERS_MAX_COUNT = 2` 个必需验证器。
 
-2. **Sufficient Verifiers** -- Optional verifiers that can approve independently.
+2. **充分验证器（Sufficient Verifiers）** —— 可独立批准的可选验证器。
 
-3. **Integrity Verification** -- Checks against integrity rules (blocklists, allowlists).
+3. **完整性验证（Integrity Verification）** —— 根据完整性规则（黑名单、白名单）进行检查。
 
-4. **Rollback Enablement** -- If rollback is configured, prepares rollback data.
+4. **回滚启用（Rollback Enablement）** —— 如果配置了回滚，则准备回滚数据。
 
-The default response when verification times out is configurable:
+验证超时时的默认响应是可配置的：
 
 ```java
 static final int DEFAULT_VERIFICATION_RESPONSE = PackageManager.VERIFICATION_ALLOW;
 ```
 
-### 26.4.6 Stage 3: Installation
+### 26.4.6 阶段 3：安装（Installation）
 
-The `InstallPackageHelper`
-(`frameworks/base/services/core/java/com/android/server/pm/InstallPackageHelper.java`)
-performs the actual installation work:
+`InstallPackageHelper`（`frameworks/base/services/core/java/com/android/server/pm/InstallPackageHelper.java`）执行实际的安装工作：
 
-1. **Validation** -- Check the APK is valid, version code is compatible, signatures match
-2. **Signature Verification** -- Verify APK signatures using `ApkSignatureVerifier`
-3. **Reconciliation** -- Compare with existing package state
-4. **File Operations** -- Copy APK to final location, extract native libraries
-5. **Permission Processing** -- Process permission declarations and grants
-6. **ABI Selection** -- Determine the correct native ABI
+1. **验证（Validation）** —— 检查 APK 是否有效、版本号是否兼容、签名是否匹配
+2. **签名验证（Signature Verification）** —— 使用 `ApkSignatureVerifier` 验证 APK 签名
+3. **对账（Reconciliation）** —— 与现有包状态进行比较
+4. **文件操作（File Operations）** —— 将 APK 复制到最终位置，提取原生库
+5. **权限处理（Permission Processing）** —— 处理权限声明和授权
+6. **ABI 选择（ABI Selection）** —— 确定正确的原生 ABI
 
-Key error codes from `InstallPackageHelper`:
+来自 `InstallPackageHelper` 的关键错误码：
 
 ```java
 INSTALL_FAILED_ALREADY_EXISTS
@@ -1585,9 +1451,9 @@ INSTALL_FAILED_BAD_PERMISSION_GROUP
 INSTALL_FAILED_DUPLICATE_PERMISSION
 ```
 
-### 26.4.7 Stage 4: DEX Optimization
+### 26.4.7 阶段 4：DEX 优化（DEX Optimization）
 
-After the APK is in its final location, PMS triggers dex optimization:
+APK 到达最终位置后，PMS 触发 dex 优化：
 
 ```java
 public final class DexOptHelper {
@@ -1598,47 +1464,43 @@ public final class DexOptHelper {
                     new LinkedBlockingQueue<Runnable>());
 ```
 
-The `DexOptHelper` delegates to `ArtManagerLocal` (the ART service) which performs
-the actual compilation. Compilation strategies include:
+`DexOptHelper` 委托给 `ArtManagerLocal`（ART 服务）执行实际编译。编译策略包括：
 
-- **verify** -- Only verify the DEX file
-- **quicken** -- Quick optimizations
-- **speed-profile** -- Compile hot methods based on profile data
-- **speed** -- Compile everything (used for system apps at boot)
+- **verify** —— 仅验证 DEX 文件
+- **quicken** —— 快速优化
+- **speed-profile** —— 基于性能分析数据编译热点方法
+- **speed** —— 编译所有内容（用于启动时的系统应用）
 
-### 26.4.8 Stage 5: Commit
+### 26.4.8 阶段 5：提交（Commit）
 
-The final stage commits the installation to PMS's data structures:
+最终阶段将安装提交到 PMS 的数据结构中：
 
-1. **Update `mPackages`** -- Add the `AndroidPackage` to the main map
-2. **Update `mSettings`** -- Create or update the `PackageSetting`
-3. **Write `packages.xml`** -- Persist the settings to disk
-4. **Send broadcasts** -- Notify the system of the new package:
-   - `ACTION_PACKAGE_ADDED` (new install)
-   - `ACTION_PACKAGE_REPLACED` (update)
-   - `ACTION_MY_PACKAGE_REPLACED` (sent to the updated package itself)
+1. **更新 `mPackages`** —— 将 `AndroidPackage` 添加到主映射中
+2. **更新 `mSettings`** —— 创建或更新 `PackageSetting`
+3. **写入 `packages.xml`** —— 将设置持久化到磁盘
+4. **发送广播** —— 通知系统新包：
+   - `ACTION_PACKAGE_ADDED`（新安装）
+   - `ACTION_PACKAGE_REPLACED`（更新）
+   - `ACTION_MY_PACKAGE_REPLACED`（发送给被更新的包自身）
 
-### 26.4.9 Package Freezing
+### 26.4.9 包冻结（Package Freezing）
 
-During installation, PMS "freezes" the package to prevent it from being launched:
+安装期间，PMS 会「冻结」包以防止其被启动：
 
 ```java
 @GuardedBy("mLock")
 final WatchedArrayMap<String, Integer> mFrozenPackages = new WatchedArrayMap<>();
 ```
 
-The `PackageFreezer` class manages the freeze/thaw lifecycle. A frozen package
-cannot be started by the Activity Manager, preventing race conditions during
-code/data surgery:
+`PackageFreezer` 类管理冻结/解冻生命周期。冻结的包无法被 Activity Manager 启动，从而防止代码/数据操作期间的竞态条件：
 
 ```java
 public static final int PACKAGE_STARTABILITY_FROZEN = 3;
 ```
 
-### 26.4.10 The InstallPackageHelper Commit Process
+### 26.4.10 InstallPackageHelper 的提交过程（Commit Process）
 
-The commit step in `InstallPackageHelper` is where the package becomes part of the
-system state. The `commitReconciledScanResultLocked()` method performs this:
+`InstallPackageHelper` 中的提交步骤是包成为系统状态的一部分的地方。`commitReconciledScanResultLocked()` 方法执行此操作：
 
 ```java
 @GuardedBy("mPm.mLock")
@@ -1691,31 +1553,30 @@ private AndroidPackage commitReconciledScanResultLocked(
 }
 ```
 
-This method modifies multiple data structures atomically while holding `mLock`:
+该方法在持有 `mLock` 的情况下原子性地修改多个数据结构：
 
-1. Updates or creates the `PackageSetting`
-2. Updates shared user settings
-3. Reconciles shared libraries
-4. Updates KeySet data
-5. Commits signing details
-6. Calls `commitPackageSettings()` for the final state update
+1. 更新或创建 `PackageSetting`
+2. 更新共享用户（shared user）设置
+3. 对账共享库（shared libraries）
+4. 更新 KeySet 数据
+5. 提交签名细节
+6. 调用 `commitPackageSettings()` 进行最终状态更新
 
-### 26.4.11 Update Ownership
+### 26.4.11 更新所有权（Update Ownership）
 
-Android 14+ introduced **update ownership**, which allows an app store to claim
-exclusive update rights for a package. The `UpdateOwnershipHelper` manages this:
+Android 14+ 引入了更新所有权（update ownership），允许应用商店声明对某个包的独家更新权。`UpdateOwnershipHelper` 管理此功能：
 
 ```java
 private final UpdateOwnershipHelper mUpdateOwnershipHelper;
 ```
 
-Rules for update ownership:
+更新所有权的规则：
 
-1. Ownership is set on initial installation if the installer requests it
-2. Once set, only the update owner can update the package
-3. If the user agrees to switch installers, the ownership is cleared
-4. Ownership is also controlled via system configuration (sysconfig)
-5. A deny list allows preventing ownership claims for certain packages
+1. 如果安装器请求，所有权在初始安装时设置
+2. 一旦设置，只有更新所有者可以更新该包
+3. 如果用户同意更换安装器，所有权将被清除
+4. 所有权也通过系统配置（sysconfig）控制
+5. 拒绝列表（deny list）允许阻止某些包的声明所有权
 
 ```java
 final boolean isRequestUpdateOwnership = (request.getInstallFlags()
@@ -1725,24 +1586,23 @@ final boolean isSameUpdateOwner =
                 installSource.mInstallerPackageName);
 ```
 
-### 26.4.12 Broadcast After Installation
+### 26.4.12 安装后的广播（Broadcast After Installation）
 
-After a successful installation, PMS sends system-wide broadcasts to notify
-interested parties. The `BroadcastHelper` class manages this:
+成功安装后，PMS 发送系统范围的广播以通知相关方。`BroadcastHelper` 类管理此操作：
 
 ```java
 private final BroadcastHelper mBroadcastHelper;
 ```
 
-The broadcast sequence depends on the installation type:
+广播序列取决于安装类型：
 
-**New installation:**
+**新安装：**
 ```
 ACTION_PACKAGE_ADDED
   extras: EXTRA_UID (int), EXTRA_REPLACING (false)
 ```
 
-**Update:**
+**更新：**
 ```
 ACTION_PACKAGE_REMOVED (with EXTRA_REPLACING = true)
 ACTION_PACKAGE_ADDED (with EXTRA_REPLACING = true)
@@ -1750,7 +1610,7 @@ ACTION_PACKAGE_REPLACED
 ACTION_MY_PACKAGE_REPLACED (sent to the updated app itself)
 ```
 
-Broadcasts are delayed during startup to avoid overwhelming the system:
+广播在启动期间被延迟，以避免使系统过载：
 
 ```java
 private static final long BROADCAST_DELAY_DURING_STARTUP =
@@ -1759,9 +1619,9 @@ private static final long BROADCAST_DELAY =
         1 * 1000L;  // 1 second (in millis)
 ```
 
-### 26.4.13 Install Observer Notification
+### 26.4.13 安装观察者通知（Install Observer Notification）
 
-The installer receives completion notification via `IPackageInstallObserver2`:
+安装器通过 `IPackageInstallObserver2` 接收完成通知：
 
 ```java
 void notifyInstallObserver(InstallRequest request) {
@@ -1780,8 +1640,7 @@ void notifyInstallObserver(InstallRequest request) {
 }
 ```
 
-For no-kill installs (updates that don't require process restart), the observer
-notification is deferred:
+对于无需杀死进程（no-kill）的安装（不需要重启进程的更新），观察者通知被延迟：
 
 ```java
 void scheduleDeferredNoKillInstallObserver(InstallRequest request) {
@@ -1794,10 +1653,9 @@ void scheduleDeferredNoKillInstallObserver(InstallRequest request) {
 }
 ```
 
-### 26.4.14 Package Archival
+### 26.4.14 包归档（Package Archival）
 
-Android 14+ introduces package archival, which allows uninstalling the APK while
-preserving the user's data and a minimal launcher entry:
+Android 14+ 引入了包归档（package archival），允许卸载 APK 同时保留用户数据和最小的启动器入口：
 
 ```java
 ArchivedPackageParcel getArchivedPackageInternal(
@@ -1811,13 +1669,11 @@ ArchivedPackageParcel getArchivedPackageInternal(
 }
 ```
 
-Archived packages show a cloud icon in the launcher and can be reinstalled
-on demand, downloading the APK again from the original installer.
+已归档的包在启动器中显示云图标，可以按需重新安装，从原始安装器重新下载 APK。
 
-### 26.4.15 Deferred Deletion
+### 26.4.15 延迟删除（Deferred Deletion）
 
-When a package is updated, the old APK files are not deleted immediately. Instead,
-they are scheduled for deferred deletion:
+当包被更新时，旧的 APK 文件不会立即删除。相反，它们被安排延迟删除：
 
 ```java
 void scheduleDeferredNoKillPostDelete(CleanUpArgs args) {
@@ -1833,34 +1689,25 @@ void scheduleDeferredNoKillPostDelete(CleanUpArgs args) {
 }
 ```
 
-The extended delay (up to 1 day) allows rollback if the new version causes issues.
+延长延迟（最多 1 天）允许在新版本导致问题时进行回滚。
 
-### 26.4.16 Incremental Installation
+### 26.4.16 增量安装（Incremental Installation）
 
-Android 12+ supports incremental installation via the Incremental File System (IncFS).
-This allows streaming installation where the APK becomes available before it is fully
-downloaded:
+Android 12+ 通过增量文件系统（IncFS）支持增量安装。这使得流式安装成为可能，APK 在完全下载完成之前即可使用：
 
 ```java
 private static final String PROPERTY_INCFS_DEFAULT_TIMEOUTS =
         "incfs_default_timeouts";
 ```
 
-The v4 signature scheme enables block-by-block verification of streamed content.
+v4 签名方案支持对流式内容进行逐块验证。
+## 26.5 权限模型（Permission Model）
 
----
+Android 的权限模型是其最重要的安全特性之一。PMS 和 `PermissionManagerService` 协同工作，共同定义、授予、撤销和执行权限。
 
-## 26.5 Permission Model
+### 26.5.1 权限管理器服务（PermissionManagerService）
 
-Android's permission model is one of its most important security features. PMS and
-`PermissionManagerService` work together to define, grant, revoke, and enforce
-permissions.
-
-### 26.5.1 PermissionManagerService
-
-The `PermissionManagerService`
-(`frameworks/base/services/core/java/com/android/server/pm/permission/PermissionManagerService.java`)
-is the central authority for permission management:
+`PermissionManagerService`（`frameworks/base/services/core/java/com/android/server/pm/permission/PermissionManagerService.java`）是权限管理的核心：
 
 ```java
 /**
@@ -1878,7 +1725,7 @@ public class PermissionManagerService extends IPermissionManager.Stub {
     private final AttributionSourceRegistry mAttributionSourceRegistry;
 ```
 
-It is created as a separate service:
+它作为一个独立服务被创建：
 
 ```java
 public static PermissionManagerServiceInternal create(@NonNull Context context,
@@ -1892,11 +1739,9 @@ public static PermissionManagerServiceInternal create(@NonNull Context context,
 }
 ```
 
-### 26.5.2 Permission Types
+### 26.5.2 权限类型（Permission Types）
 
-The `Permission` class
-(`frameworks/base/services/core/java/com/android/server/pm/permission/Permission.java`)
-defines the internal representation of a permission:
+`Permission` 类（`frameworks/base/services/core/java/com/android/server/pm/permission/Permission.java`）定义了权限的内部表示：
 
 ```java
 public final class Permission {
@@ -1905,7 +1750,7 @@ public final class Permission {
     public static final int TYPE_DYNAMIC = LegacyPermission.TYPE_DYNAMIC;
 ```
 
-Permissions are categorized by **protection level**:
+权限按**保护级别（protection level）** 进行分类：
 
 ```java
 @IntDef({
@@ -1918,7 +1763,7 @@ Permissions are categorized by **protection level**:
 public @interface ProtectionLevel {}
 ```
 
-Each protection level has distinct grant semantics:
+每种保护级别具有不同的授予语义：
 
 ```mermaid
 graph TD
@@ -1947,38 +1792,34 @@ graph TD
     INTERNAL --> |"Hardcoded"| PLATFORM["Platform only"]
 ```
 
-### 26.5.3 Install-Time Permissions (normal)
+### 26.5.3 安装时权限（普通，normal）
 
-Normal permissions are automatically granted at installation without user interaction.
-They protect access to data or resources that pose minimal risk to the user's privacy
-or device operation.
+普通权限在安装时自动授予，无需用户交互。它们保护对隐私或设备运行风险极低的数据或资源的访问。
 
-Examples: `INTERNET`, `VIBRATE`, `SET_WALLPAPER`, `ACCESS_NETWORK_STATE`
+示例：`INTERNET`、`VIBRATE`、`SET_WALLPAPER`、`ACCESS_NETWORK_STATE`
 
-When PMS scans or installs a package, normal permissions declared in `<uses-permission>`
-are automatically granted during the permission reconciliation phase.
+当 PMS 扫描或安装包时，在 `<uses-permission>` 中声明的普通权限会在权限协调阶段自动授予。
 
-### 26.5.4 Runtime Permissions (dangerous)
+### 26.5.4 运行时权限（危险，dangerous）
 
-Dangerous permissions require explicit user consent via a runtime dialog. These
-protect sensitive user data such as contacts, location, camera, and microphone.
+危险权限需要通过运行时对话框获得用户明确同意。这些权限保护敏感的用户数据，如联系人、位置、相机和麦克风。
 
-Runtime permissions are organized into **permission groups**:
+运行时权限按**权限组（permission groups）** 组织：
 
-| Group | Permissions |
+| 组 | 权限 |
 |-------|------------|
-| `LOCATION` | `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, `ACCESS_BACKGROUND_LOCATION` |
+| `LOCATION` | `ACCESS_FINE_LOCATION`、`ACCESS_COARSE_LOCATION`、`ACCESS_BACKGROUND_LOCATION` |
 | `CAMERA` | `CAMERA` |
 | `MICROPHONE` | `RECORD_AUDIO` |
-| `STORAGE` | `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`, `READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO`, `READ_MEDIA_AUDIO` |
-| `CONTACTS` | `READ_CONTACTS`, `WRITE_CONTACTS`, `GET_ACCOUNTS` |
-| `PHONE` | `READ_PHONE_STATE`, `CALL_PHONE`, `READ_CALL_LOG`, `WRITE_CALL_LOG` |
-| `SMS` | `SEND_SMS`, `RECEIVE_SMS`, `READ_SMS`, `RECEIVE_MMS` |
-| `CALENDAR` | `READ_CALENDAR`, `WRITE_CALENDAR` |
-| `SENSORS` | `BODY_SENSORS`, `BODY_SENSORS_BACKGROUND` |
-| `NEARBY_DEVICES` | `BLUETOOTH_CONNECT`, `BLUETOOTH_SCAN`, `BLUETOOTH_ADVERTISE`, `NEARBY_WIFI_DEVICES` |
+| `STORAGE` | `READ_EXTERNAL_STORAGE`、`WRITE_EXTERNAL_STORAGE`、`READ_MEDIA_IMAGES`、`READ_MEDIA_VIDEO`、`READ_MEDIA_AUDIO` |
+| `CONTACTS` | `READ_CONTACTS`、`WRITE_CONTACTS`、`GET_ACCOUNTS` |
+| `PHONE` | `READ_PHONE_STATE`、`CALL_PHONE`、`READ_CALL_LOG`、`WRITE_CALL_LOG` |
+| `SMS` | `SEND_SMS`、`RECEIVE_SMS`、`READ_SMS`、`RECEIVE_MMS` |
+| `CALENDAR` | `READ_CALENDAR`、`WRITE_CALENDAR` |
+| `SENSORS` | `BODY_SENSORS`、`BODY_SENSORS_BACKGROUND` |
+| `NEARBY_DEVICES` | `BLUETOOTH_CONNECT`、`BLUETOOTH_SCAN`、`BLUETOOTH_ADVERTISE`、`NEARBY_WIFI_DEVICES` |
 
-The permission check flow:
+权限检查流程：
 
 ```java
 @Override
@@ -2001,28 +1842,23 @@ public int checkPermission(String packageName, String permissionName,
 }
 ```
 
-### 26.5.5 Signature Permissions
+### 26.5.5 签名权限（Signature Permissions）
 
-Signature permissions are granted only to apps signed with the same certificate as
-the app that defined the permission. This is the primary mechanism for inter-app
-communication between apps from the same developer.
+签名权限仅授予与定义该权限的应用使用相同证书签名的应用。这是同一开发者的应用之间进行应用间通信的主要机制。
 
-The system platform package (`android`) defines many signature permissions. Any
-app signed with the platform certificate automatically receives these.
+系统平台包（`android`）定义了许多签名权限。任何使用平台证书签名的应用都会自动获得这些权限。
 
-The signature check uses `compareSignatures()`:
+签名检查使用 `compareSignatures()`：
 
 ```java
 import static com.android.server.pm.PackageManagerServiceUtils.compareSignatures;
 ```
 
-### 26.5.6 Privileged Permissions
+### 26.5.6 特权权限（Privileged Permissions）
 
-Privileged permissions (`protectionLevel="signature|privileged"`) can be granted to
-apps in `/system/priv-app` even if they are not signed with the platform certificate.
-This mechanism allows OEMs to grant elevated permissions to pre-installed apps.
+特权权限（`protectionLevel="signature|privileged"`）可以授予 `/system/priv-app` 中的应用，即使它们没有使用平台证书签名。此机制允许 OEM 为预装应用授予提升的权限。
 
-The allowlist is maintained in XML files:
+白名单维护在 XML 文件中：
 
 ```
 /system/etc/permissions/privapp-permissions-*.xml
@@ -2030,22 +1866,19 @@ The allowlist is maintained in XML files:
 /product/etc/permissions/privapp-permissions-*.xml
 ```
 
-The `PermissionAllowlist` class manages these files.
+`PermissionAllowlist` 类管理这些文件。
 
-### 26.5.7 AppOp Permissions
+### 26.5.7 应用操作权限（AppOp Permissions）
 
-Some permissions are backed by the AppOps system. The `appop` protection flag
-indicates that even after a permission is granted, the AppOps framework can further
-restrict access. This enables per-use permission dialogs and background access controls.
+某些权限由 AppOps 系统支持。`appop` 保护标志表示即使在权限授予后，AppOps 框架仍可进一步限制访问。这支持每次使用的权限对话框和后台访问控制。
 
 ```java
 private final AppOpsManager mAppOpsManager;
 ```
 
-### 26.5.8 One-Time Permissions
+### 26.5.8 一次性权限（One-Time Permissions）
 
-Introduced in Android 11, one-time permissions allow granting access only for the
-current session. They are managed by `OneTimePermissionUserManager`:
+Android 11 引入了一次性权限，允许仅针对当前会话授予访问权限。它们由 `OneTimePermissionUserManager` 管理：
 
 ```java
 @GuardedBy("mLock")
@@ -2054,13 +1887,11 @@ private final SparseArray<OneTimePermissionUserManager>
         mOneTimePermissionUserManagers = new SparseArray<>();
 ```
 
-When the app goes to the background, the permission is automatically revoked after
-a timeout.
+当应用进入后台时，权限会在超时后自动撤销。
 
-### 26.5.9 Auto-Revoke (Permission Auto-Reset)
+### 26.5.9 自动撤销（权限自动重置，Auto-Revoke）
 
-Permissions for apps that haven't been used for an extended period are automatically
-revoked. The `setAutoRevokeExempted()` method allows apps to opt out:
+长时间未使用的应用的权限会被自动撤销。`setAutoRevokeExempted()` 方法允许应用选择退出此机制：
 
 ```java
 public boolean setAutoRevokeExempted(
@@ -2075,7 +1906,7 @@ public boolean setAutoRevokeExempted(
 }
 ```
 
-### 26.5.10 Permission Grant Flow
+### 26.5.10 权限授予流程（Permission Grant Flow）
 
 ```mermaid
 sequenceDiagram
@@ -2107,29 +1938,21 @@ sequenceDiagram
     end
 ```
 
-### 26.5.11 Split Permissions
+### 26.5.11 拆分权限（Split Permissions）
 
-As Android evolves, some permissions are split into more granular ones. For example,
-`READ_EXTERNAL_STORAGE` was split into `READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO`,
-and `READ_MEDIA_AUDIO` in Android 13. The `SplitPermissionInfoParcelable` class
-tracks these splits:
+随着 Android 的发展，一些权限被拆分为更细粒度的权限。例如，`READ_EXTERNAL_STORAGE` 在 Android 13 中被拆分为 `READ_MEDIA_IMAGES`、`READ_MEDIA_VIDEO` 和 `READ_MEDIA_AUDIO`。`SplitPermissionInfoParcelable` 类跟踪这些拆分：
 
 ```java
 import android.content.pm.permission.SplitPermissionInfoParcelable;
 ```
 
-When an older app (targeting a pre-split SDK version) requests the original permission,
-the system automatically considers the split permissions as well. This ensures
-backward compatibility while allowing newer apps to request only the specific
-access they need.
+当旧版应用（针对拆分前的 SDK 版本）请求原始权限时，系统会自动考虑拆分后的权限。这确保了向后兼容性，同时允许新版应用仅请求所需的特定访问权限。
 
-### 26.5.12 Permission Groups and UI
+### 26.5.12 权限组与用户界面（Permission Groups and UI）
 
-Permissions are organized into groups for the user-facing permission dialog. The
-`PermissionGroupInfo` class describes a group, and the Permission Controller app
-(com.android.permissioncontroller) handles the UI.
+权限按组组织，用于面向用户的权限对话框。`PermissionGroupInfo` 类描述一个组，权限控制器应用（com.android.permissioncontroller）负责处理用户界面。
 
-The permission dialog flow:
+权限对话框流程：
 
 ```mermaid
 sequenceDiagram
@@ -2161,31 +1984,24 @@ sequenceDiagram
     PC-->>App: Callback with results
 ```
 
-### 26.5.13 Background Location Access
+### 26.5.13 后台位置访问（Background Location Access）
 
-Starting from Android 10, background location access requires separate approval.
-The permission `ACCESS_BACKGROUND_LOCATION` is requested separately from
-`ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION`, and the user sees a
-dedicated dialog.
+从 Android 10 开始，后台位置访问需要单独批准。权限 `ACCESS_BACKGROUND_LOCATION` 与 `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` 分开请求，用户会看到专门的对话框。
 
-### 26.5.14 Permission Delegation
+### 26.5.14 权限委托（Permission Delegation）
 
-The `CheckPermissionDelegate` interface allows components to intercept permission
-checks:
+`CheckPermissionDelegate` 接口允许组件拦截权限检查：
 
 ```java
 @GuardedBy("mLock")
 private CheckPermissionDelegate mCheckPermissionDelegate;
 ```
 
-This is used by the Companion Device Manager and Virtual Device Manager to modify
-permission behavior for companion devices and virtual displays. The delegate can
-override the standard permission check result.
+该接口被 Companion Device Manager 和 Virtual Device Manager 使用，以修改配套设备和虚拟显示器的权限行为。委托可以覆盖标准的权限检查结果。
 
-### 26.5.15 Virtual Device Permissions
+### 26.5.15 虚拟设备权限（Virtual Device Permissions）
 
-Android 14+ supports per-device permission state, where permissions can have
-different grant states on the default device vs. virtual devices:
+Android 14+ 支持按设备的权限状态，即在默认设备和虚拟设备上权限可以有不同的授予状态：
 
 ```java
 @Override
@@ -2193,8 +2009,7 @@ public int checkPermission(String packageName, String permissionName,
         String persistentDeviceId, @UserIdInt int userId) {
 ```
 
-The `persistentDeviceId` parameter identifies which device the permission check
-is for:
+`persistentDeviceId` 参数标识权限检查针对的是哪个设备：
 
 ```java
 private String getPersistentDeviceId(int deviceId) {
@@ -2211,29 +2026,25 @@ private String getPersistentDeviceId(int deviceId) {
 }
 ```
 
-### 26.5.16 Attribution Sources
+### 26.5.16 归因来源（Attribution Sources）
 
-Android 12+ introduced the `AttributionSource` system for tracking the chain of
-apps that contributed to an API call. This enables more precise permission enforcement
-for proxy APIs where app A calls app B which calls a system API on A's behalf:
+Android 12+ 引入了 `AttributionSource` 系统，用于跟踪参与 API 调用的应用链。这可以对代理 API 实现更精确的权限执行，例如应用 A 调用应用 B，应用 B 代表 A 调用系统 API：
 
 ```java
 @NonNull
 private final AttributionSourceRegistry mAttributionSourceRegistry;
 ```
 
-The `AttributionSource` chain ensures that every app in the call chain has the
-required permission, preventing privilege escalation through intermediary apps.
+`AttributionSource` 链确保调用链中的每个应用都拥有所需权限，防止通过中介应用进行权限提升。
 
-### 26.5.17 Permission Persistence
+### 26.5.17 权限持久化（Permission Persistence）
 
-Permission state is persisted in two places:
+权限状态持久化在两个位置：
 
-1. **Install-time permissions** -- Stored in `/data/system/packages.xml`
-2. **Runtime permissions** -- Stored per-user in
-   `/data/misc_de/<userId>/apexdata/com.android.permission/runtime-permissions.xml`
+1. **安装时权限**——存储在 `/data/system/packages.xml`
+2. **运行时权限**——按用户存储在 `/data/misc_de/<userId>/apexdata/com.android.permission/runtime-permissions.xml`
 
-The `RuntimePermissionsPersistence` class handles serialization:
+`RuntimePermissionsPersistence` 类负责序列化：
 
 ```java
 import com.android.permission.persistence.RuntimePermissionsPersistence;
@@ -2241,18 +2052,14 @@ import com.android.permission.persistence.RuntimePermissionsState;
 ```
 
 ---
+## 26.6 意图解析（Intent Resolution）
 
-## 26.6 Intent Resolution
+意图解析是 Android 将隐式意图（implicit intent）匹配到正确组件的机制。PMS 维护所有已注册意图过滤器（intent filter）的数据库，并执行匹配算法。
 
-Intent resolution is the mechanism by which Android matches an implicit intent to the
-correct component. PMS maintains the database of all registered intent filters and
-performs the matching algorithm.
+### 26.6.1 意图过滤器注册
 
-### 26.6.1 Intent Filter Registration
-
-Every component declared in an APK's manifest with `<intent-filter>` elements is
-registered in PMS's `ComponentResolver`
-(`frameworks/base/services/core/java/com/android/server/pm/resolution/ComponentResolver.java`):
+APK 清单中通过 `<intent-filter>` 元素声明的每个组件，都会注册到 PMS 的 `ComponentResolver`
+（`frameworks/base/services/core/java/com/android/server/pm/resolution/ComponentResolver.java`）：
 
 ```java
 /** Resolves all Android component types
@@ -2263,8 +2070,7 @@ public class ComponentResolver extends ComponentResolverLocked
     private static final String TAG = "PackageManager";
 ```
 
-The `ComponentResolver` maintains four `IntentResolver` instances, one for each
-component type:
+`ComponentResolver` 维护四个 `IntentResolver` 实例，每种组件类型一个：
 
 ```mermaid
 classDiagram
@@ -2302,27 +2108,22 @@ classDiagram
     ComponentResolver --> ProviderIntentResolver
 ```
 
-The `IntentResolver` base class (`frameworks/base/services/core/java/com/android/server/IntentResolver.java`)
-implements the core matching algorithm.
+`IntentResolver` 基类（`frameworks/base/services/core/java/com/android/server/IntentResolver.java`）实现了核心匹配算法。
 
-### 26.6.2 Intent Matching Algorithm
+### 26.6.2 意图匹配算法
 
-The Android intent matching algorithm considers these attributes in order:
+Android 意图匹配算法按顺序考虑以下属性：
 
-1. **Action** -- The string action (e.g., `android.intent.action.VIEW`). If the intent
-   specifies an action, the filter must include that action.
+1. **Action（动作）** —— 字符串动作（例如 `android.intent.action.VIEW`）。如果意图指定了动作，则过滤器必须包含该动作。
 
-2. **Data** -- URI scheme, host, port, path, and MIME type. The matching rules are:
-   - If the filter specifies a scheme, the intent's URI scheme must match
-   - If the filter specifies a host, the intent's URI host must match
-   - Path matching supports literal, prefix, and pattern matching
+2. **Data（数据）** —— URI 的 scheme（协议）、host（主机）、port（端口）、path（路径）和 MIME 类型。匹配规则如下：
+   - 如果过滤器指定了 scheme，则意图的 URI scheme 必须匹配
+   - 如果过滤器指定了 host，则意图的 URI host 必须匹配
+   - 路径匹配支持字面匹配、前缀匹配和模式匹配
 
-3. **Category** -- Categories the intent belongs to. The filter must include ALL
-   categories specified in the intent. (The `DEFAULT` category is implicitly added
-   for activities started with `startActivity()`.)
+3. **Category（类别）** —— 意图所属的类别。过滤器必须包含意图中指定的**所有**类别。（对于通过 `startActivity()` 启动的 Activity，`DEFAULT` 类别会被隐式添加。）
 
-4. **Package** -- If the intent specifies a package, only components from that
-   package are considered (explicit intent behavior).
+4. **Package（包名）** —— 如果意图指定了包名，则只考虑该包中的组件（显式意图行为）。
 
 ```mermaid
 flowchart TD
@@ -2343,9 +2144,9 @@ flowchart TD
 
 ### 26.6.3 ResolveIntentHelper
 
-The `ResolveIntentHelper` class
-(`frameworks/base/services/core/java/com/android/server/pm/ResolveIntentHelper.java`)
-orchestrates the intent resolution process:
+`ResolveIntentHelper` 类
+（`frameworks/base/services/core/java/com/android/server/pm/ResolveIntentHelper.java`）
+协调意图解析过程：
 
 ```java
 final class ResolveIntentHelper {
@@ -2359,7 +2160,7 @@ final class ResolveIntentHelper {
     @NonNull private final Supplier<ActivityInfo> mInstantAppInstallerActivitySupplier;
 ```
 
-The main resolution method:
+主要的解析方法：
 
 ```java
 public ResolveInfo resolveIntentInternal(Computer computer, Intent intent,
@@ -2396,8 +2197,7 @@ public ResolveInfo resolveIntentInternal(Computer computer, Intent intent,
 
 ### 26.6.4 chooseBestActivity
 
-When multiple activities match an intent, `chooseBestActivity()` determines which
-one to use:
+当多个 Activity 匹配同一个意图时，`chooseBestActivity()` 确定使用哪一个：
 
 ```java
 private ResolveInfo chooseBestActivity(Computer computer, Intent intent,
@@ -2429,60 +2229,52 @@ private ResolveInfo chooseBestActivity(Computer computer, Intent intent,
             // ...check for instant apps, browser intents
 ```
 
-The priority ordering is:
+优先级排序如下：
 
-1. **Priority** -- Numeric priority from the intent filter (system apps can have
-   higher priority)
-2. **Preferred Order** -- User-set default via "Always use this app"
-3. **Is Default** -- Whether the filter includes `CATEGORY_DEFAULT`
-4. **Preferred Activity** -- Saved user preference
-5. **Domain Verification** -- App Links verification state
-6. **Chooser Dialog** -- When no clear winner, show the user a choice
+1. **优先级（Priority）** —— 意图过滤器的数字优先级（系统应用可以拥有更高优先级）
+2. **首选顺序（Preferred Order）** —— 用户设置的默认值（通过“始终使用此应用”）
+3. **是否默认（Is Default）** —— 过滤器是否包含 `CATEGORY_DEFAULT`
+4. **首选 Activity（Preferred Activity）** —— 保存的用户偏好
+5. **域名验证（Domain Verification）** —— 应用链接（App Links）验证状态
+6. **选择器对话框（Chooser Dialog）** —— 若无明确胜出者，向用户显示选择界面
 
-### 26.6.5 Preferred Activities
+### 26.6.5 首选 Activity（Preferred Activities）
 
-When a user selects "Always" in the chooser dialog, PMS saves a `PreferredActivity`
-record. The `PreferredActivityHelper` manages these records:
+当用户在对话框中选择“始终”时，PMS 会保存一条 `PreferredActivity` 记录。`PreferredActivityHelper` 管理这些记录：
 
 ```java
 private final PreferredActivityHelper mPreferredActivityHelper;
 ```
 
-Preferred activities are stored per-user in `preferred-activities.xml`.
+首选 Activity 按用户存储在 `preferred-activities.xml` 中。
 
-### 26.6.6 App Links and Domain Verification
+### 26.6.6 应用链接与域名验证
 
-For web intents (HTTP/HTTPS), Android uses **App Links** -- verified associations
-between apps and web domains. The `DomainVerificationManagerInternal` handles:
+对于 Web 意图（HTTP/HTTPS），Android 使用**应用链接（App Links）**——即应用与 Web 域名之间的已验证关联。`DomainVerificationManagerInternal` 负责处理：
 
-1. **Digital Asset Links** -- Apps declare domain ownership via
-   `/.well-known/assetlinks.json` on their website
-2. **Automatic Verification** -- The system verifies these claims at install time
-3. **Verified Status** -- Verified apps are automatically chosen for matching web URLs
+1. **数字资产链接（Digital Asset Links）** —— 应用通过其网站上的 `/.well-known/assetlinks.json` 声明域名所有权
+2. **自动验证（Automatic Verification）** —— 系统在安装时验证这些声明
+3. **已验证状态（Verified Status）** —— 已验证的应用在匹配 Web URL 时会被自动选中
 
 ```java
 @NonNull
 final DomainVerificationManagerInternal mDomainVerificationManager;
 ```
 
-### 26.6.7 Cross-Profile Intent Resolution
+### 26.6.7 跨 Profile 意图解析
 
-PMS supports cross-profile intent resolution for managed profiles (work profiles).
-The `CrossProfileIntentFilter` and `CrossProfileResolver` classes handle forwarding
-intents between the personal and work profiles:
+PMS 支持管理式 profile（工作 profile）的跨 profile 意图解析。`CrossProfileIntentFilter` 和 `CrossProfileResolver` 类负责在个人 profile 和工作 profile 之间转发意图：
 
 ```java
 List<CrossProfileIntentFilter> getMatchingCrossProfileIntentFilters(
         Intent intent, String resolvedType, int userId);
 ```
 
-### 26.6.8 Protected Actions
+### 26.6.8 受保护的动作（Protected Actions）
 
-Certain intent actions are "protected" -- only system apps can register high-priority
-intent filters for them. This prevents third-party apps from intercepting critical
-system intents:
+某些意图动作是“受保护”的——只有系统应用才能为它们注册高优先级的意图过滤器。这可以防止第三方应用拦截关键的系统意图：
 
-From `ComponentResolver.java`:
+来自 `ComponentResolver.java`：
 
 ```java
 /**
@@ -2498,14 +2290,11 @@ static {
 }
 ```
 
-When a non-system app declares an intent filter with a priority higher than 0 for
-a protected action, the priority is silently capped to 0. This ensures system apps
-always win priority ties for these critical actions.
+当非系统应用为受保护动作声明优先级大于 0 的意图过滤器时，其优先级会被静默限制为 0。这确保了系统应用在这些关键动作上总能赢得优先级竞争。
 
-### 26.6.9 Instant App Resolution
+### 26.6.9 即时应用解析（Instant App Resolution）
 
-Instant apps (apps that run without full installation) have special resolution rules.
-They are only visible to the caller in specific circumstances:
+即时应用（无需完整安装即可运行的应用）具有特殊的解析规则。它们仅在特定情况下对调用方可见：
 
 ```java
 /**
@@ -2516,19 +2305,18 @@ They are only visible to the caller in specific circumstances:
  */
 ```
 
-The two-phase instant app resolution works as:
+两阶段即时应用解析的工作方式为：
 
-1. **Phase 1** -- Check locally installed instant apps
-2. **Phase 2** -- Query the instant app resolver (cloud-based) for matching apps
+1. **阶段 1（Phase 1）** —— 检查本地已安装的即时应用
+2. **阶段 2（Phase 2）** —— 查询即时应用解析器（基于云端）以寻找匹配的应用
 
 ```java
 static final int INSTANT_APP_RESOLUTION_PHASE_TWO = 20;
 ```
 
-### 26.6.10 Safer Intent Utilities
+### 26.6.10 更安全的 Intent 工具类
 
-Android 14+ introduced `SaferIntentUtils` to prevent non-exported components from
-being resolved through implicit intents:
+Android 14+ 引入了 `SaferIntentUtils`，以防止通过隐式意图解析到未导出的组件：
 
 ```java
 if (resolveForStart) {
@@ -2539,25 +2327,22 @@ if (resolveForStart) {
 }
 ```
 
-This filters out any component that is not exported when the resolution is for
-starting an activity, preventing unintended exposure of internal components.
+在解析用于启动 Activity 的意图时，这会过滤掉所有未导出的组件，从而防止内部组件意外暴露。
 
-### 26.6.11 Camera Intent Protection
+### 26.6.11 相机意图保护
 
-Starting from Android 11, camera intents must match system apps unless a Device
-Policy Controller (DPC) has explicitly set a different default:
+从 Android 11 开始，相机意图必须匹配系统应用，除非设备策略控制器（Device Policy Controller, DPC）已明确设置了不同的默认值：
 
 ```java
 boolean isImplicitImageCaptureIntentAndNotSetByDpc(
         Intent intent, int userId, String resolvedType, long flags);
 ```
 
-This prevents malware from intercepting camera intents.
+这可以防止恶意软件拦截相机意图。
 
 ### 26.6.12 Query Intent Activities Internal
 
-The core query method `queryIntentActivitiesInternal` on the `Computer` interface
-supports multiple overloads with different levels of control:
+`Computer` 接口上的核心查询方法 `queryIntentActivitiesInternal` 支持多个重载，具有不同级别的控制：
 
 ```java
 // Full control version
@@ -2578,13 +2363,11 @@ supports multiple overloads with different levels of control:
         Intent intent, String resolvedType, long flags, int userId);
 ```
 
-The `filterCallingUid` parameter is crucial -- it determines which packages are
-visible to the caller. The `allowDynamicSplits` flag controls whether uninstalled
-dynamic feature modules should be considered.
+`filterCallingUid` 参数至关重要——它决定了调用方可见哪些包。`allowDynamicSplits` 标志控制是否应考虑未安装的动态功能模块。
 
-### 26.6.13 Post-Resolution Filtering
+### 26.6.13 解析后过滤
 
-After initial matching, results go through post-resolution filtering:
+在初步匹配之后，结果会经过解析后过滤：
 
 ```java
 List<ResolveInfo> applyPostResolutionFilter(
@@ -2597,26 +2380,23 @@ List<ResolveInfo> applyPostResolutionFilter(
         Intent intent);
 ```
 
-This filter:
+该过滤器：
 
-1. Removes ephemeral (instant) apps that should not be visible
-2. Applies package visibility rules
-3. Handles dynamic split resolution
-4. Enforces user-specific restrictions
+1. 移除不应可见的瞬时（即时）应用
+2. 应用包可见性规则
+3. 处理动态拆分解析
+4. 强制执行用户特定限制
 
-### 26.6.14 Package Visibility Filtering
+### 26.6.14 包可见性过滤
 
-Starting from Android 11, apps cannot see other installed packages by default.
-The `AppsFilter` mechanism implements this:
+从 Android 11 开始，应用默认无法看到其他已安装的包。`AppsFilter` 机制实现了这一点：
 
 ```java
 @Watched
 final AppsFilterImpl mAppsFilter;
 ```
 
-Apps must declare `<queries>` elements in their manifest or hold
-`QUERY_ALL_PACKAGES` permission to see other packages. The `Computer` interface
-exposes this filtering:
+应用必须在其清单中声明 `<queries>` 元素，或持有 `QUERY_ALL_PACKAGES` 权限，才能看到其他包。`Computer` 接口公开了此过滤功能：
 
 ```java
 boolean shouldFilterApplication(@Nullable PackageStateInternal ps,
@@ -2625,25 +2405,22 @@ boolean shouldFilterApplication(@Nullable PackageStateInternal ps,
 ```
 
 ---
+## 26.7 拆分 APK 与应用 Bundle（Split APKs and App Bundles）
 
-## 26.7 Split APKs and App Bundles
+拆分 APK 允许应用以多个 APK 文件而非单个单一 APK 的形式交付。这是支持 Google Play 应用 Bundle 格式的核心特性，可大幅缩减下载大小。
 
-Split APKs allow an application to be delivered as multiple APK files rather than
-a single monolithic APK. This is a core feature enabling Google Play's App Bundle
-format, which dramatically reduces download sizes.
+### 26.7.1 拆分 APK 架构（Split APK Architecture）
 
-### 26.7.1 Split APK Architecture
+拆分 APK 安装由以下部分组成：
 
-A split APK installation consists of:
-
-1. **Base APK** (`base.apk`) -- Contains the manifest, core code, and base resources
-2. **Configuration Splits** -- Device-specific resources:
-   - `split_config.arm64_v8a.apk` -- Native libraries for arm64
-   - `split_config.en.apk` -- English string resources
-   - `split_config.xxhdpi.apk` -- XXHDPI density resources
-3. **Feature Splits** -- Optional feature modules:
-   - `split_feature1.apk` -- Dynamic feature module
-   - `split_feature2.apk` -- Another feature module
+1. **基础 APK（Base APK）**（`base.apk`）—— 包含清单、核心代码和基础资源
+2. **配置拆分（Configuration Splits）**—— 设备特定资源：
+   - `split_config.arm64_v8a.apk` —— arm64 的原生库
+   - `split_config.en.apk` —— 英文字符串资源
+   - `split_config.xxhdpi.apk` —— XXHDPI 密度资源
+3. **功能拆分（Feature Splits）**—— 可选的功能模块：
+   - `split_feature1.apk` —— 动态功能模块
+   - `split_feature2.apk` —— 另一个功能模块
 
 ```mermaid
 graph TD
@@ -2676,12 +2453,11 @@ graph TD
     style F2 fill:#6f9,stroke:#333
 ```
 
-### 26.7.2 Split Dependencies
+### 26.7.2 拆分依赖（Split Dependencies）
 
-Feature splits can declare dependencies on other splits using the `<uses-split>`
-manifest element. The `SplitDependencyLoader`
-(`frameworks/base/core/java/android/content/pm/split/SplitDependencyLoader.java`)
-manages the dependency tree:
+功能拆分可以使用 `<uses-split>` 清单元素声明对其他拆分的依赖。`SplitDependencyLoader`
+（`frameworks/base/core/java/android/content/pm/split/SplitDependencyLoader.java`）
+管理依赖树：
 
 ```java
 /**
@@ -2700,7 +2476,7 @@ public abstract class SplitDependencyLoader<E extends Exception> {
     }
 ```
 
-The dependency traversal algorithm is a bottom-up walk:
+依赖遍历算法采用自底向上的遍历方式：
 
 ```java
 protected void loadDependenciesForSplit(int splitIdx) throws E {
@@ -2745,42 +2521,42 @@ protected void loadDependenciesForSplit(int splitIdx) throws E {
 }
 ```
 
-### 26.7.3 Runtime Split Loading
+### 26.7.3 运行时拆分加载（Runtime Split Loading）
 
-At runtime, splits are loaded by `LoadedApk` which extends `SplitDependencyLoader`:
+运行时，拆分由扩展了 `SplitDependencyLoader` 的 `LoadedApk` 加载：
 
-From `frameworks/base/core/java/android/app/LoadedApk.java`:
+来自 `frameworks/base/core/java/android/app/LoadedApk.java`：
 
 ```java
 private class SplitDependencyLoaderImpl
         extends SplitDependencyLoader<NameNotFoundException> {
 ```
 
-This implementation:
+该实现：
 
-1. Checks if a split's ClassLoader and Resources are already cached
-2. Walks the dependency tree from the requested split to the base
-3. Constructs ClassLoaders and Resources objects in root-to-leaf order
-4. Caches the results for subsequent loads
+1. 检查拆分的 ClassLoader 和 Resources 是否已缓存
+2. 从请求的拆分到基础拆分的依赖树进行遍历
+3. 按根到叶的顺序构造 ClassLoader 和 Resources 对象
+4. 缓存结果供后续加载使用
 
-### 26.7.4 Split Installation
+### 26.7.4 拆分安装（Split Installation）
 
-Split APKs are installed using `MODE_INHERIT_EXISTING` sessions:
+拆分 APK 使用 `MODE_INHERIT_EXISTING` 会话进行安装：
 
 ```java
 static final int MODE_INHERIT_EXISTING = PackageInstaller.SessionParams.MODE_INHERIT_EXISTING;
 ```
 
-When inheriting, the new session:
+继承时，新会话：
 
-1. Starts with all existing splits
-2. Can add new splits
-3. Can remove existing splits
-4. Must always include the base APK
+1. 从所有现有拆分开始
+2. 可以添加新的拆分
+3. 可以移除现有拆分
+4. 必须始终包含基础 APK
 
-### 26.7.5 On-Disk Layout
+### 26.7.5 磁盘布局（On-Disk Layout）
 
-Installed split APKs are stored alongside the base APK:
+已安装的拆分 APK 与基础 APK 存放在一起：
 
 ```
 /data/app/~~random/com.example.app-random/
@@ -2798,11 +2574,11 @@ Installed split APKs are stored alongside the base APK:
               +-- base.vdex
 ```
 
-### 26.7.6 Split APK Manifest Declarations
+### 26.7.6 拆分 APK 清单声明（Split APK Manifest Declarations）
 
-Each split APK has its own `AndroidManifest.xml` that declares its role:
+每个拆分 APK 都有自己的 `AndroidManifest.xml`，用于声明其角色：
 
-**Base APK manifest:**
+**基础 APK 清单：**
 ```xml
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.example.app"
@@ -2820,7 +2596,7 @@ Each split APK has its own `AndroidManifest.xml` that declares its role:
 </manifest>
 ```
 
-**Feature split manifest:**
+**功能拆分清单：**
 ```xml
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.example.app"
@@ -2834,7 +2610,7 @@ Each split APK has its own `AndroidManifest.xml` that declares its role:
 </manifest>
 ```
 
-**Configuration split manifest:**
+**配置拆分清单：**
 ```xml
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.example.app"
@@ -2844,19 +2620,19 @@ Each split APK has its own `AndroidManifest.xml` that declares its role:
 </manifest>
 ```
 
-Key manifest attributes for splits:
+拆分的关键清单属性：
 
-| Attribute | Purpose |
-|-----------|---------|
-| `split` | Name of this split (empty for base) |
-| `android:isFeatureSplit` | Whether this is a feature or config split |
-| `configForSplit` | Which split this config applies to |
-| `<uses-split>` | Dependency on another split |
-| `android:splitName` | Links a component to its split |
+| 属性 | 用途 |
+|------|------|
+| `split` | 该拆分的名称（基础拆分为空） |
+| `android:isFeatureSplit` | 是功能拆分还是配置拆分 |
+| `configForSplit` | 此配置应用于哪个拆分 |
+| `<uses-split>` | 对另一个拆分的依赖 |
+| `android:splitName` | 将组件链接到其所属拆分 |
 
-### 26.7.7 Split ClassLoader Architecture
+### 26.7.7 拆分 ClassLoader 架构（Split ClassLoader Architecture）
 
-Each split gets its own ClassLoader entry, but they share a parent chain:
+每个拆分都有自己的 ClassLoader 条目，但它们共享一个父链：
 
 ```mermaid
 graph TD
@@ -2878,17 +2654,13 @@ graph TD
     Base -.-> C2
 ```
 
-Feature splits use `DelegateLastClassLoader` to allow the feature's classes to
-override the base's classes, enabling true modularity.
+功能拆分使用 `DelegateLastClassLoader`，允许功能类覆盖基础类，实现真正的模块化。
 
-### 26.7.8 Resource Merging for Splits
+### 26.7.8 拆分资源合并（Resource Merging for Splits）
 
-When splits are loaded, their resources are merged into a single `Resources` object.
-The merge order follows the split dependency tree, with later splits overriding
-earlier ones for conflicting resources.
+加载拆分时，它们的资源会合并到一个 `Resources` 对象中。合并顺序遵循拆分依赖树，后加载的拆分在资源冲突时会覆盖先前的资源。
 
-The `collectConfigSplitIndices()` method identifies which config splits belong to
-a given feature split:
+`collectConfigSplitIndices()` 方法识别哪些配置拆分属于给定功能拆分：
 
 ```java
 private @NonNull int[] collectConfigSplitIndices(int splitIdx) {
@@ -2901,17 +2673,16 @@ private @NonNull int[] collectConfigSplitIndices(int splitIdx) {
 }
 ```
 
-### 26.7.9 Dynamic Delivery
+### 26.7.9 动态交付（Dynamic Delivery）
 
-The dynamic delivery system allows features to be delivered on-demand after initial
-installation. When a feature module is requested:
+动态交付系统允许功能在初次安装后按需交付。当请求功能模块时：
 
-1. The app requests the module via the Play Core library
-2. Play Store downloads the split APK
-3. PMS installs it as an additional split
-4. The app is notified and can load the new code
+1. 应用通过 Play Core 库请求模块
+2. Play 商店下载拆分 APK
+3. PMS 将其作为附加拆分安装
+4. 应用收到通知并可以加载新代码
 
-PMS supports this through the `allowDynamicSplits` parameter in intent resolution:
+PMS 通过意图解析中的 `allowDynamicSplits` 参数支持此功能：
 
 ```java
 @NonNull List<ResolveInfo> queryIntentActivitiesInternal(
@@ -2922,17 +2693,14 @@ PMS supports this through the `allowDynamicSplits` parameter in intent resolutio
 ```
 
 ---
+## 26.8 覆盖系统（Overlay System）
 
-## 26.8 Overlay System
+运行时资源覆盖（Runtime Resource Overlay, RRO）系统允许在无需修改应用本身的情况下，在运行时修改应用的资源。这是主题定制、运营商定制和 OEM 品牌化的基础。
 
-The Runtime Resource Overlay (RRO) system allows modifying an application's
-resources at runtime without changing the application itself. This is the foundation
-for theming, carrier customization, and OEM branding.
+### 26.8.1 OverlayManagerService 架构
 
-### 26.8.1 OverlayManagerService Architecture
-
-The overlay system is managed by `OverlayManagerService` (OMS)
-(`frameworks/base/services/core/java/com/android/server/om/OverlayManagerService.java`):
+覆盖系统由 `OverlayManagerService` (OMS) 管理
+（`frameworks/base/services/core/java/com/android/server/om/OverlayManagerService.java`）：
 
 ```java
 /**
@@ -2947,7 +2715,7 @@ The overlay system is managed by `OverlayManagerService` (OMS)
  */
 ```
 
-The OMS architecture follows a layered design:
+OMS 架构遵循分层设计：
 
 ```mermaid
 graph TB
@@ -2978,15 +2746,15 @@ graph TB
     IMPL --> IDMAP
 ```
 
-The Javadoc describes OMS's three input sources:
+Javadoc 描述了 OMS 的三个输入来源：
 
-1. **SystemService callbacks** -- Boot and user switching events
-2. **PMS intents** -- Package install/remove/update broadcasts
-3. **AIDL interface** -- External requests to enable/disable overlays
+1. **SystemService 回调** —— 启动和用户切换事件
+2. **PMS 意图** —— 包安装/删除/更新广播
+3. **AIDL 接口** —— 启用/禁用覆盖的外部请求
 
-### 26.8.2 How RRO Works
+### 26.8.2 RRO 工作原理
 
-An overlay APK declares a target package and provides alternative resources:
+覆盖 APK 声明一个目标包并提供替代资源：
 
 ```xml
 <!-- Overlay AndroidManifest.xml -->
@@ -3001,7 +2769,7 @@ An overlay APK declares a target package and provides alternative resources:
 </manifest>
 ```
 
-When an overlay is enabled, the resource lookup chain is modified:
+当覆盖启用时，资源查找链会被修改：
 
 ```mermaid
 flowchart LR
@@ -3011,21 +2779,19 @@ flowchart LR
     Base --> UseBase["Use Base Value"]
 ```
 
-### 26.8.3 Idmap Files
+### 26.8.3 Idmap 文件
 
-The `IdmapManager` creates **idmap** files that map resource IDs from the target
-package to the overlay package. Idmap files allow the resource system to quickly
-look up overlay resources without scanning the overlay APK at runtime.
+`IdmapManager` 创建 **idmap** 文件，这些文件将目标包的资源 ID 映射到覆盖包。Idmap 文件使资源系统能够快速查找覆盖资源，而无需在运行时扫描覆盖 APK。
 
-From `frameworks/base/services/core/java/com/android/server/om/IdmapManager.java`:
+来自 `frameworks/base/services/core/java/com/android/server/om/IdmapManager.java`：
 
-The idmap daemon (`idmap2d`) runs as a native service and handles:
+idmap 守护进程（`idmap2d`）作为原生服务运行，负责：
 
-1. Creating idmap files for overlay/target pairs
-2. Verifying existing idmap files are still valid
-3. Removing stale idmap files
+1. 为覆盖/目标对创建 idmap 文件
+2. 验证现有 idmap 文件是否仍然有效
+3. 删除过时的 idmap 文件
 
-Idmap states:
+Idmap 状态：
 
 ```java
 static final int IDMAP_NOT_EXIST = 0;
@@ -3033,9 +2799,9 @@ static final int IDMAP_IS_VERIFIED = 1;
 static final int IDMAP_IS_MODIFIED = 2;
 ```
 
-### 26.8.4 Overlay States
+### 26.8.4 覆盖状态
 
-Each overlay transitions through well-defined states:
+每个覆盖都会经过明确定义的状态转换：
 
 ```java
 static final int STATE_DISABLED = OverlayInfo.STATE_DISABLED;
@@ -3050,7 +2816,7 @@ static final int STATE_TARGET_IS_BEING_REPLACED =
         OverlayInfo.STATE_TARGET_IS_BEING_REPLACED;
 ```
 
-State transition diagram:
+状态转换图：
 
 ```mermaid
 stateDiagram-v2
@@ -3074,9 +2840,9 @@ stateDiagram-v2
 
 ### 26.8.5 OverlayManagerServiceImpl
 
-The `OverlayManagerServiceImpl`
-(`frameworks/base/services/core/java/com/android/server/om/OverlayManagerServiceImpl.java`)
-implements the core business logic:
+`OverlayManagerServiceImpl`
+（`frameworks/base/services/core/java/com/android/server/om/OverlayManagerServiceImpl.java`）
+实现了核心业务逻辑：
 
 ```java
 /**
@@ -3094,8 +2860,7 @@ final class OverlayManagerServiceImpl {
     private final String[] mDefaultOverlays;
 ```
 
-It reconciles the overlay manager's state (from `overlays.xml`) with the package
-manager's state (from AndroidManifest.xml parsing):
+它将覆盖管理器的状态（来自 `overlays.xml`）与包管理器的状态（来自 AndroidManifest.xml 解析）进行协调：
 
 ```java
 /**
@@ -3109,14 +2874,13 @@ manager's state (from AndroidManifest.xml parsing):
  */
 ```
 
-### 26.8.6 Overlay Persistence
+### 26.8.6 覆盖持久化
 
-Overlay state is persisted in `/data/system/overlays.xml`. The
-`OverlayManagerSettings` class handles reading and writing this file.
+覆盖状态持久化在 `/data/system/overlays.xml` 中。`OverlayManagerSettings` 类负责读写此文件。
 
-### 26.8.7 Overlay Configuration
+### 26.8.7 覆盖配置
 
-System overlays are configured via `OverlayConfig`, which reads configuration from:
+系统覆盖通过 `OverlayConfig` 进行配置，该配置从以下位置读取：
 
 ```
 /product/overlay/config/config.xml
@@ -3124,13 +2888,13 @@ System overlays are configured via `OverlayConfig`, which reads configuration fr
 /system/overlay/config/config.xml
 ```
 
-Configuration parameters include:
+配置参数包括：
 
-- **Default enabled state** -- Whether the overlay is on or off by default
-- **Mutability** -- Whether the overlay can be enabled/disabled at runtime
-- **Priority** -- Ordering when multiple overlays target the same resource
+- **默认启用状态** —— 覆盖默认是开启还是关闭
+- **可变性（Mutability）** —— 覆盖是否可以在运行时启用/禁用
+- **优先级（Priority）** —— 当多个覆盖针对同一资源时的排序
 
-The overlay config is initialized during system scan:
+覆盖配置在系统扫描期间初始化：
 
 ```java
 final OverlayConfig overlayConfig = OverlayConfig.initializeSystemInstance(
@@ -3145,47 +2909,41 @@ final OverlayConfig overlayConfig = OverlayConfig.initializeSystemInstance(
                 }));
 ```
 
-### 26.8.8 Fabricated Overlays
+### 26.8.8 虚构覆盖（Fabricated Overlays）
 
-Android 12+ supports **fabricated overlays** -- overlays created at runtime without
-a physical APK. These are used for dynamic theming (Material You):
+Android 12+ 支持 **虚构覆盖** —— 在运行时创建的覆盖，无需实际的 APK。这些用于动态主题（Material You）：
 
 ```java
 TYPE_REGISTER_FABRICATED
 TYPE_UNREGISTER_FABRICATED
 ```
 
-Fabricated overlays are created programmatically with `FabricatedOverlayInternal`
-and registered through the OMS AIDL interface.
+虚构覆盖通过 `FabricatedOverlayInternal` 以编程方式创建，并通过 OMS AIDL 接口注册。
 
-### 26.8.9 Overlay Categories and Policies
+### 26.8.9 覆盖类别和策略
 
-Overlays are organized by categories that define their purpose:
+覆盖按类别组织，以定义其用途：
 
-| Category | Purpose |
+| 类别 | 用途 |
 |----------|---------|
-| `android.theme.customization.accent_color` | Material You accent color |
-| `android.theme.customization.system_palette` | System color palette |
-| `android.theme.customization.theme_style` | Overall theme style |
-| `android.theme.customization.font` | System font |
-| `android.theme.customization.icon_shape` | App icon mask shape |
-| `android.theme.customization.signal_icon` | Signal strength icon |
-| `android.theme.customization.wifi_icon` | WiFi icon |
-| `android.theme.customization.navbar` | Navigation bar style |
+| `android.theme.customization.accent_color` | Material You 强调色 |
+| `android.theme.customization.system_palette` | 系统调色板 |
+| `android.theme.customization.theme_style` | 整体主题风格 |
+| `android.theme.customization.font` | 系统字体 |
+| `android.theme.customization.icon_shape` | 应用图标遮罩形状 |
+| `android.theme.customization.signal_icon` | 信号强度图标 |
+| `android.theme.customization.wifi_icon` | WiFi 图标 |
+| `android.theme.customization.navbar` | 导航栏样式 |
 
-Categories help the system organize overlays and prevent conflicts. Within a
-category, overlays are ordered by priority, and only one overlay can be active
-per category per target package.
+类别帮助系统组织覆盖并防止冲突。在同一类别中，覆盖按优先级排序，每个目标包在每个类别中只能有一个覆盖处于活动状态。
 
-### 26.8.10 Overlay Security Model
+### 26.8.10 覆盖安全模型
 
-Overlay security is enforced at multiple levels:
+覆盖安全性在多个层面实施：
 
-1. **Signature check** -- Mutable overlays targeting system packages may require
-   signature matching with the target or a privileged signature.
+1. **签名检查** —— 针对系统包的可变覆盖可能需要与目标或特权签名匹配。
 
-2. **Overlayable declarations** -- Target packages can declare which of their
-   resources are overlayable using `<overlayable>` tags:
+2. **可覆盖性声明（Overlayable declarations）** —— 目标包可以使用 `<overlayable>` 标签声明其哪些资源是可覆盖的：
 
 ```xml
 <!-- In the target package's res/values/overlayable.xml -->
@@ -3199,21 +2957,19 @@ Overlay security is enforced at multiple levels:
 </resources>
 ```
 
-3. **Policy types** -- Control who can overlay what:
-   - `public` -- Any overlay can modify
-   - `system` -- Only system overlays
-   - `vendor` -- Only vendor overlays
-   - `product` -- Only product overlays
-   - `signature` -- Only overlays signed with the same key
-   - `actor` -- Only the designated actor overlay
+3. **策略类型** —— 控制谁可以覆盖什么：
+   - `public` —— 任何覆盖都可以修改
+   - `system` —— 仅系统覆盖
+   - `vendor` —— 仅供应商覆盖
+   - `product` —— 仅产品覆盖
+   - `signature` —— 仅使用相同密钥签名的覆盖
+   - `actor` —— 仅指定的参与者覆盖
 
-4. **The OverlayActorEnforcer** validates that the caller has the authority to modify
-   overlays for a given overlayable.
+4. **OverlayActorEnforcer** 验证调用者是否有权修改给定可覆盖项的覆盖。
 
-### 26.8.11 Overlay and PMS Interaction
+### 26.8.11 覆盖与 PMS 交互
 
-OMS relies heavily on PMS for package information. When PMS broadcasts package
-events, OMS updates its state:
+OMS 严重依赖 PMS 获取包信息。当 PMS 广播包事件时，OMS 会更新其状态：
 
 ```mermaid
 sequenceDiagram
@@ -3240,10 +2996,9 @@ sequenceDiagram
     APP->>APP: Reload resources with overlay
 ```
 
-### 26.8.12 Overlay Paths
+### 26.8.12 覆盖路径
 
-When overlays are enabled, PMS updates the package's overlay paths, which the
-resource system uses during resource lookup:
+当覆盖启用时，PMS 会更新包的覆盖路径，资源系统在资源查找期间会使用这些路径：
 
 ```java
 // Recorded overlay paths configuration for the Android app info.
@@ -3251,17 +3006,15 @@ private String[] mPlatformPackageOverlayPaths = null;
 private String[] mPlatformPackageOverlayResourceDirs = null;
 ```
 
-The `OverlayPaths` class encapsulates the path information:
+`OverlayPaths` 类封装了路径信息：
 
 ```java
 import android.content.pm.overlay.OverlayPaths;
 ```
 
-### 26.8.13 Idmap Internals: idmap2d Daemon
+### 26.8.13 Idmap 内部机制：idmap2d 守护进程
 
-The actual idmap file creation is delegated to `idmap2d`, a native daemon
-managed by the `IdmapDaemon` class. The daemon uses a lazy lifecycle -- it
-starts on demand and shuts down after 10 seconds of inactivity:
+实际的 idmap 文件创建委托给 `idmap2d`，这是一个由 `IdmapDaemon` 类管理的原生守护进程。该守护进程使用惰性生命周期 —— 它按需启动，并在空闲 10 秒后关闭：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/om/IdmapDaemon.java
@@ -3274,9 +3027,7 @@ class IdmapDaemon {
     private static final String IDMAP_DAEMON = "idmap2d";
 ```
 
-The daemon communicates via the `IIdmap2` AIDL interface. Each connection is
-tracked with reference counting -- the daemon only shuts down when all
-connections are closed:
+该守护进程通过 `IIdmap2` AIDL 接口进行通信。每次连接都通过引用计数跟踪 —— 守护进程仅在所有连接关闭时才会关闭：
 
 ```mermaid
 sequenceDiagram
@@ -3303,10 +3054,7 @@ sequenceDiagram
     ID->>D: SystemService.stop("idmap2d")
 ```
 
-For batch operations during boot (when many overlays need idmap creation
-simultaneously), `IdmapManager` batches the requests through `createIdmaps()`,
-splitting them by IPC size limits to avoid exceeding the Binder transaction
-buffer:
+对于启动期间的批量操作（当许多覆盖同时需要 idmap 创建时），`IdmapManager` 通过 `createIdmaps()` 批量处理请求，并根据 IPC 大小限制进行拆分，以避免超出 Binder 事务缓冲区：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/om/IdmapManager.java
@@ -3317,19 +3065,15 @@ private static List<List<IdmapParams>> splitIdmapParams(
         final List<IdmapParams> idmapParams) {
 ```
 
-During batch idmap creation, the Watchdog is paused for the current thread
-because the operation may be slow:
+在批量 idmap 创建期间，当前线程的 Watchdog 会被暂停，因为该操作可能较慢：
 
 ```java
 Watchdog.getInstance().pauseWatchingCurrentThread("idmap creation may be slow");
 ```
 
-### 26.8.14 Overlay Policy Enforcement
+### 26.8.14 覆盖策略执行
 
-The `IdmapManager.calculateFulfilledPolicies()` method computes a bitmask
-representing which overlay policies are satisfied by a given overlay package.
-These policies correspond directly to the `<policy>` elements in
-`overlayable.xml`:
+`IdmapManager.calculateFulfilledPolicies()` 方法计算一个位掩码，表示给定覆盖包满足哪些覆盖策略。这些策略直接对应于 `overlayable.xml` 中的 `<policy>` 元素：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/om/IdmapManager.java
@@ -3351,21 +3095,21 @@ int calculateFulfilledPolicies(@NonNull final AndroidPackage targetPackage,
     }
 ```
 
-The full policy bitmask includes partition-based policies:
+完整的策略位掩码包括基于分区的策略：
 
-| Policy | Condition |
+| 策略 | 条件 |
 |--------|-----------|
-| `PUBLIC` | Always granted |
-| `SIGNATURE` | Overlay signed with same key as target |
-| `ACTOR_SIGNATURE` | Overlay signed with same key as the designated actor |
-| `CONFIG_SIGNATURE` | Overlay matches the `overlay-config-signature` package |
-| `SYSTEM_PARTITION` | Overlay is on `/system` or `/system_ext` |
-| `VENDOR_PARTITION` | Overlay is on `/vendor` |
-| `PRODUCT_PARTITION` | Overlay is on `/product` |
-| `ODM_PARTITION` | Overlay is on `/odm` |
-| `OEM_PARTITION` | Overlay is on `/oem` |
+| `PUBLIC` | 始终授予 |
+| `SIGNATURE` | 覆盖与目标使用相同密钥签名 |
+| `ACTOR_SIGNATURE` | 覆盖与指定参与者使用相同密钥签名 |
+| `CONFIG_SIGNATURE` | 覆盖与 `overlay-config-signature` 包匹配 |
+| `SYSTEM_PARTITION` | 覆盖位于 `/system` 或 `/system_ext` |
+| `VENDOR_PARTITION` | 覆盖位于 `/vendor` |
+| `PRODUCT_PARTITION` | 覆盖位于 `/product` |
+| `ODM_PARTITION` | 覆盖位于 `/odm` |
+| `OEM_PARTITION` | 覆盖位于 `/oem` |
 
-Pre-Android Q overlays receive special backward-compatibility treatment:
+Android Q 之前的覆盖会获得特殊的向后兼容处理：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/om/IdmapManager.java
@@ -3384,11 +3128,9 @@ boolean enforceOverlayable(@NonNull PackageState overlayPackageState,
 }
 ```
 
-### 26.8.15 The OverlayActorEnforcer
+### 26.8.15 OverlayActorEnforcer
 
-The `OverlayActorEnforcer` validates that a calling UID has authority to
-modify overlays for a given overlayable. Actors are identified by URIs
-in the format `overlay://<namespace>/<name>`:
+`OverlayActorEnforcer` 验证调用 UID 是否有权修改给定可覆盖项的覆盖。参与者通过 URI 标识，格式为 `overlay://<namespace>/<name>`：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/om/OverlayActorEnforcer.java
@@ -3409,14 +3151,11 @@ public class OverlayActorEnforcer {
         }
 ```
 
-Named actors are defined in `SystemConfig` and map actor URIs to package names.
-The enforcer checks if the calling UID matches the package that is the
-designated actor for the target overlayable.
+命名参与者在 `SystemConfig` 中定义，并将参与者 URI 映射到包名。执行器检查调用 UID 是否与目标可覆盖项的指定参与者包匹配。
 
-### 26.8.16 Fabricated Overlay Internals
+### 26.8.16 虚构覆盖内部机制
 
-Fabricated overlays -- created at runtime without physical APK files -- are
-the mechanism behind Material You dynamic theming. The registration flow:
+虚构覆盖（在运行时创建，无需实际 APK 文件）是 Material You 动态主题背后的机制。注册流程：
 
 ```mermaid
 sequenceDiagram
@@ -3443,10 +3182,7 @@ sequenceDiagram
     OMS->>OMS: Broadcast ACTION_OVERLAY_CHANGED
 ```
 
-`FabricatedOverlayInternal` contains the overlay definition -- resource type,
-name, and value entries -- which idmap2d serializes to disk. Fabricated
-overlays created by the shell package are wiped on every boot as a safety
-measure:
+`FabricatedOverlayInternal` 包含覆盖定义 —— 资源类型、名称和值条目 —— idmap2d 将其序列化到磁盘。shell 包创建的虚构覆盖会在每次启动时被清除，作为安全措施：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/om/OverlayManagerService.java
@@ -3457,12 +3193,9 @@ mSettings.removeIf(overlayInfo -> overlayInfo.isFabricated
         && shellPkgName.equals(overlayInfo.packageName));
 ```
 
-### 26.8.17 RRO Constraints
+### 26.8.17 RRO 约束
 
-Android introduces RRO constraints (gated by the `Flags.rroConstraints()`
-feature flag) that allow conditionally enabling overlays based on runtime
-conditions. Constraints are passed through the `OverlayConstraint` class
-and are evaluated by idmap2d during idmap creation:
+Android 引入了 RRO 约束（由 `Flags.rroConstraints()` 特性标志控制），允许根据运行时条件有条件地启用覆盖。约束通过 `OverlayConstraint` 类传递，并在 idmap 创建期间由 idmap2d 评估：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/om/OverlayManagerServiceImpl.java
@@ -3475,14 +3208,11 @@ if (!enable && hasConstraints) {
 }
 ```
 
-Constraints are only valid when enabling an overlay -- disabling always
-removes all constraints.
+约束仅在启用覆盖时有效 —— 禁用总是移除所有约束。
 
-### 26.8.18 Overlay Settings Persistence
+### 26.8.18 覆盖设置持久化
 
-`OverlayManagerSettings` stores overlay state as an ordered list of
-`SettingsItem` objects. The order is significant -- items with a lower
-index have lower priority:
+`OverlayManagerSettings` 将覆盖状态存储为 `SettingsItem` 对象的有序列表。顺序很重要 —— 索引较低的项目具有较低的优先级：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/om/OverlayManagerSettings.java
@@ -3498,15 +3228,11 @@ index have lower priority:
 private final ArrayList<SettingsItem> mItems = new ArrayList<>();
 ```
 
-The settings are serialized to `/data/system/overlays.xml` using Android's
-`TypedXmlSerializer`. The `AtomicFile` wrapper ensures crash-safe writes.
+这些设置使用 Android 的 `TypedXmlSerializer` 序列化到 `/data/system/overlays.xml`。`AtomicFile` 包装器确保了崩溃安全的写入。
 
-### 26.8.19 Batched Idmap Transactions
+### 26.8.19 批量 Idmap 事务
 
-When the `Flags.mergeIdmapBinderTransactions()` flag is enabled,
-`OverlayManagerServiceImpl` collects all packages that need idmap operations
-and processes them in a single batched call rather than individual IPC
-transactions:
+当 `Flags.mergeIdmapBinderTransactions()` 标志启用时，`OverlayManagerServiceImpl` 会收集所有需要 idmap 操作的包，并通过单个批量调用处理它们，而不是单独的 IPC 事务：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/om/OverlayManagerServiceImpl.java
@@ -3523,13 +3249,11 @@ if (Flags.mergeIdmapBinderTransactions()) {
 }
 ```
 
-This optimization significantly reduces boot time on devices with many
-overlays by minimizing the number of Binder transactions to idmap2d.
+这种优化通过最小化到 idmap2d 的 Binder 事务数量，显著减少了拥有许多覆盖的设备上的启动时间。
 
-### 26.8.20 OMS Shell Commands
+### 26.8.20 OMS Shell 命令
 
-The `OverlayManagerShellCommand` class provides `cmd overlay` commands for
-debugging and testing overlays from the command line:
+`OverlayManagerShellCommand` 类提供了 `cmd overlay` 命令，用于从命令行调试和测试覆盖：
 
 ```bash
 # List all overlays
@@ -3549,21 +3273,14 @@ $ adb shell dumpsys overlay
 ```
 
 ---
+## 26.9 应用休眠（App Hibernation）
 
-## 26.9 App Hibernation
+应用休眠是 Android 处理未使用应用的机制。当用户安装应用后不再使用，这些应用会持续占用存储空间（缓存数据、OAT/dex 产物），并可能保留带来隐私风险的运行时权限。`AppHibernationService` 与 `PermissionController`、`PackageManagerService` 和 `ActivityManagerService` 协同工作，将闲置应用置于低资源状态，并回收其所持有的资源。
 
-App hibernation is Android's mechanism for handling unused applications.
-When users install apps and then stop using them, those apps continue
-consuming storage (cached data, OAT/dex artifacts) and may retain runtime
-permissions that pose privacy risks. The `AppHibernationService` coordinates
-with `PermissionController`, `PackageManagerService`, and
-`ActivityManagerService` to put idle apps into a low-resource state and
-reclaim the resources they hold.
-
-> **Source root:**
+> **源代码根目录：**
 > `frameworks/base/services/core/java/com/android/server/apphibernation/`
 
-### 26.9.1 Architecture Overview
+### 26.9.1 架构概览
 
 ```mermaid
 graph TD
@@ -3580,20 +3297,16 @@ graph TD
     style PC fill:#bbf,stroke:#333
 ```
 
-The key architectural decision is that `AppHibernationService` manages the
-*state* of hibernation, but the *policy* (which apps should hibernate) lives
-in `PermissionController`, which runs in a separate process. This separation
-allows Google to update hibernation policy through Play Services without
-modifying the framework.
+关键的架构决策是：`AppHibernationService` 管理休眠的**状态**，而**策略**（哪些应用应休眠）则位于 `PermissionController` 中，它在独立进程中运行。这种分离允许 Google 通过 Play 服务更新休眠策略，而无需修改框架。
 
-### 26.9.2 Two-Level Hibernation State
+### 26.9.2 两级休眠状态
 
-Hibernation operates at two levels, tracked by separate data classes:
+休眠在两个级别上运行，由不同的数据类跟踪：
 
-| Level | Class | Scope | Optimizations |
+| 级别 | 类 | 作用域 | 优化措施 |
 |-------|-------|-------|---------------|
-| **User-level** | `UserLevelState` | Per (package, user) | Force-stop, cache deletion |
-| **Global-level** | `GlobalLevelState` | Per package (all users) | OAT artifact deletion, APK-level optimization |
+| **用户级** | `UserLevelState` | 每（包名，用户） | 强制停止、删除缓存 |
+| **全局级** | `GlobalLevelState` | 每包名（所有用户） | 删除 OAT 产物、APK 级优化 |
 
 ```java
 // AppHibernationService.java, line 119-125
@@ -3603,11 +3316,9 @@ private final SparseArray<Map<String, UserLevelState>> mUserStates = new SparseA
 private final Map<String, GlobalLevelState> mGlobalHibernationStates = new ArrayMap<>();
 ```
 
-A package is globally hibernated only when it is hibernated for *all* users.
-Global hibernation enables more aggressive optimizations like deleting
-ahead-of-time compilation artifacts.
+仅当某个包对**所有**用户都处于休眠状态时，它才会被全局休眠。全局休眠允许更激进的优化，例如删除预编译产物。
 
-Each state object tracks:
+每个状态对象跟踪以下信息：
 
 ```java
 // UserLevelState.java / GlobalLevelState.java
@@ -3617,17 +3328,15 @@ public long savedByte;         // bytes reclaimed
 public long lastUnhibernatedMs; // timestamp of last wake-up
 ```
 
-### 26.9.3 Hibernation Process
+### 26.9.3 休眠过程
 
-When `PermissionController` determines an app should hibernate, it calls
-`setHibernatingForUser()`. The service then:
+当 `PermissionController` 确定某个应用应休眠时，它会调用 `setHibernatingForUser()`。随后该服务执行以下操作：
 
-1. **Force-stops the package** via `ActivityManagerService.forceStopPackage()`,
-   killing all processes and canceling alarms/jobs
-2. **Deletes cached files** via `PackageManagerService.deleteApplicationCacheFilesAsUser()`
-3. **Records bytes saved** from `StorageStatsManager.queryStatsForPackage()`
-4. **Persists state** to disk via `HibernationStateDiskStore`
-5. **Logs metrics** via `FrameworkStatsLog.USER_LEVEL_HIBERNATION_STATE_CHANGED`
+1. 通过 `ActivityManagerService.forceStopPackage()` **强制停止该包**，杀死所有进程并取消闹钟/作业。
+2. 通过 `PackageManagerService.deleteApplicationCacheFilesAsUser()` **删除缓存文件**。
+3. 从 `StorageStatsManager.queryStatsForPackage()` **记录节省的字节数**。
+4. 通过 `HibernationStateDiskStore` **将状态持久化到磁盘**。
+5. 通过 `FrameworkStatsLog.USER_LEVEL_HIBERNATION_STATE_CHANGED` **记录指标**。
 
 ```java
 // AppHibernationService.java, line 455-484
@@ -3648,10 +3357,9 @@ private void hibernatePackageForUser(String packageName, int userId, UserLevelSt
 }
 ```
 
-### 26.9.4 Unhibernation and Wake-Up
+### 26.9.4 取消休眠与唤醒
 
-When a hibernated app is used again (detected via `UsageEventsListener`),
-the service restores it:
+当休眠的应用再次被使用（通过 `UsageEventsListener` 检测）时，服务将其恢复：
 
 ```java
 // AppHibernationService.java, line 490-546
@@ -3668,9 +3376,7 @@ private void unhibernatePackageForUser(String packageName, int userId) {
 }
 ```
 
-The boot-completed broadcasts are critical: they allow the app to re-register
-its `AlarmManager` alarms, `JobScheduler` jobs, `WorkManager` tasks, and
-Firebase Cloud Messaging tokens that were lost when the app was force-stopped.
+启动完成广播至关重要：它们允许应用重新注册在强制停止时丢失的 `AlarmManager` 闹钟、`JobScheduler` 作业、`WorkManager` 任务以及 Firebase Cloud Messaging 令牌。
 
 ```mermaid
 sequenceDiagram
@@ -3689,24 +3395,18 @@ sequenceDiagram
     AHS->>AHS: Persist updated state to disk
 ```
 
-### 26.9.5 Integration with Permission Auto-Revoke
+### 26.9.5 与权限自动撤销的集成
 
-The connection between hibernation and permission revocation is subtle but
-important. `PermissionController` handles both:
+休眠与权限撤销之间的联系微妙但重要。`PermissionController` 处理两者：
 
-1. **Permission auto-revoke**: Revokes runtime permissions for unused apps
-   (introduced Android 11)
-2. **App hibernation**: Puts unused apps in hibernation state, reclaiming
-   storage (introduced Android 12)
+1. **权限自动撤销（Permission auto-revoke）**：撤销未使用应用的运行时权限（Android 11 引入）。
+2. **应用休眠（App Hibernation）**：将未使用应用置于休眠状态，回收存储空间（Android 12 引入）。
 
-These are separate features that share the same policy signal: "this app
-has not been used recently." The `PermissionController` uses
-`UsageStatsManager` to determine app usage and then invokes both permission
-revocation and hibernation APIs.
+这些是独立的特性，但共享相同的策略信号：“此应用近期未被使用”。`PermissionController` 使用 `UsageStatsManager` 确定应用使用情况，然后同时调用权限撤销和休眠 API。
 
-### 26.9.6 Device Config and Feature Gating
+### 26.9.6 设备配置与功能开关
 
-The service is gated by a `DeviceConfig` flag:
+该服务由一个 `DeviceConfig` 标志控制：
 
 ```java
 // AppHibernationConstants.java
@@ -3716,16 +3416,11 @@ static final String KEY_APP_HIBERNATION_ENABLED = "app_hibernation_enabled";
 sIsServiceEnabled = isDeviceConfigAppHibernationEnabled();
 ```
 
-Every public API method checks `sIsServiceEnabled` before proceeding,
-returning empty or false values when disabled. This allows the feature to be
-remotely toggled without a system update.
+每个公共 API 方法在继续之前都会检查 `sIsServiceEnabled`，若禁用则返回空值或 false 值。这使得无需系统更新即可远程切换该功能。
 
-### 26.9.7 Persistence and Boot Sequence
+### 26.9.7 持久化与启动顺序
 
-Hibernation state is persisted to disk via `HibernationStateDiskStore`,
-which uses protocol buffer serialization (`GlobalLevelHibernationProto`,
-`UserLevelHibernationProto`). State is loaded during
-`PHASE_BOOT_COMPLETED` on a background executor:
+休眠状态通过 `HibernationStateDiskStore` 持久化到磁盘，它使用协议缓冲区序列化（`GlobalLevelHibernationProto`、`UserLevelHibernationProto`）。状态在 `PHASE_BOOT_COMPLETED` 阶段于后台执行器上加载：
 
 ```java
 // AppHibernationService.java, line 177-186
@@ -3743,22 +3438,17 @@ public void onBootPhase(int phase) {
 }
 ```
 
-User-level states are loaded lazily when a user is unlocked, using
-per-user `HibernationStateDiskStore` instances stored in the `mUserDiskStores`
-`SparseArray`.
+用户级状态在用户解锁时按需加载，使用存储在 `mUserDiskStores`（`SparseArray`）中的每个用户的 `HibernationStateDiskStore` 实例。
 
-### 26.9.8 Package Lifecycle Events
+### 26.9.8 包生命周期事件
 
-The service registers a broadcast receiver for `ACTION_PACKAGE_ADDED` and
-`ACTION_PACKAGE_REMOVED` to keep its state maps in sync:
+该服务注册了一个广播接收器，用于监听 `ACTION_PACKAGE_ADDED` 和 `ACTION_PACKAGE_REMOVED`，以保持其状态映射同步：
 
-- **Package added**: Creates a new `UserLevelState` and `GlobalLevelState`
-  entry with `hibernated = false`
-- **Package removed**: Cleans up state from both user and global maps
-- **Package replaced**: The `EXTRA_REPLACING` flag distinguishes updates
-  from fresh installs; updates preserve the existing hibernation state
+- **包添加**：创建新的 `UserLevelState` 和 `GlobalLevelState` 条目，`hibernated = false`。
+- **包删除**：从用户级和全局级映射中清理状态。
+- **包替换**：`EXTRA_REPLACING` 标志用于区分更新与新安装；更新保持现有休眠状态。
 
-### 26.9.9 Debugging App Hibernation
+### 26.9.9 调试应用休眠
 
 ```bash
 # Check if a package is hibernated
@@ -3775,35 +3465,15 @@ adb shell device_config get app_hibernation app_hibernation_enabled
 ```
 
 ---
+## 26.10 Web 应用安装器（Android 17）
 
-## 26.10 The Web App Installer (Android 17)
+Android 17 新增了一条第一方路径，用于将渐进式 Web 应用（Progressive Web App，PWA）转化为真正安装的 Android 包。此前，想要「添加到主屏幕」的浏览器要么通过 Play 服务创建一个轻量级的 WebAPK，要么放置一个仅重新启动浏览器的快捷方式。Android 17 将该能力迁移到了平台中：一个新的可更新 APEX `com.android.webapp` 获取网站的 Web 清单（web manifest），在设备上生成一个签名的 APK，并通过与第 26.4 节描述的相同的 `PackageInstaller` 管道进行安装。整个模块位于 `frameworks/base` 之外，在 `packages/modules/WebApp` 目录下，但其公开接口是 `android.content.pm.webapp` API，因此它本质上是一个 PackageManager 的客户端，也是安装路径的新兄弟模块。
 
-Android 17 adds a first-party path for turning a Progressive Web App (PWA) into a
-real, installed Android package. Until now, a browser that wanted to "Add to Home
-Screen" either created a lightweight WebAPK through Play services or dropped a
-shortcut that just relaunched the browser. Android 17 moves the capability into the
-platform: a new updatable APEX, `com.android.webapp`, fetches a site's web manifest,
-generates a signed APK on-device, and installs it through the same
-`PackageInstaller` pipeline described in Section 26.4. The whole module lives outside
-`frameworks/base` at `packages/modules/WebApp`, but its public surface is an
-`android.content.pm.webapp` API, so it is fundamentally a PackageManager client and a
-new sibling to the install path.
+该功能由 `enable_web_app_service_v2` aconfig 标志（`packages/modules/WebApp/flags/flags.aconfig`）控制，该标志位于 `lse_desktop_experience` 名称空间中——与大屏幕桌面窗口功能使用的名称空间相同——因为主要使用者是安装独立 Web 应用的桌面级浏览器。APEX 本身仅在设置了 `RELEASE_WEBAPP_MODULE` 构建标志（`packages/modules/WebApp/apex/Android.bp`）时才被编译进去，即使在包含该 APEX 的构建中，直到 `Settings.Global` 值 `enable_webapp_minter` 设置为 `1` 之前，运行时路径都是空操作。
 
-The feature is gated by the `enable_web_app_service_v2` aconfig flag
-(`packages/modules/WebApp/flags/flags.aconfig`), which lives in the
-`lse_desktop_experience` namespace -- the same namespace used by the large-screen
-desktop windowing work -- because the primary consumer is a desktop-class browser
-installing standalone web apps. The APEX itself is compiled in only when the
-`RELEASE_WEBAPP_MODULE` build flag is set
-(`packages/modules/WebApp/apex/Android.bp`), and even on a build that ships the APEX,
-the runtime path is a no-op until the `Settings.Global` value `enable_webapp_minter`
-is set to `1`.
+### 26.10.1 模块布局与 APEX 边界
 
-### 26.10.1 Module Layout and the APEX Boundary
-
-The Web App module is a self-contained mainline module with four parts: a framework
-library that exposes the SDK API, an AIDL contract, a privileged system app that does
-the work, and the APEX that packages everything together.
+Web 应用模块是一个自包含的主线模块，包含四个部分：一个暴露 SDK API 的框架库、一个 AIDL 契约、一个执行实际工作的特权系统应用，以及一个将所有内容打包在一起的 APEX。
 
 ```mermaid
 graph TB
@@ -3831,63 +3501,40 @@ graph TB
     PI --> PMS
 ```
 
-The pieces map to concrete source as follows:
+各个部分对应到具体的源代码如下：
 
-- **Framework API** (`packages/modules/WebApp/framework/java/android/content/pm/webapp/`):
-  `WebAppManager`, `WebAppInstallRequest`, and `WebAppQueryRequest`. These are the
-  classes an app links against. They are exported as a `@SystemApi` available to
-  module libraries and gated with `@FlaggedApi(Flags.FLAG_ENABLE_WEB_APP_SERVICE_V2)`.
-- **AIDL contract** (`packages/modules/WebApp/framework/aidl/com/android/webapp/`):
-  `IWebAppService` plus the `IWebAppInstallCallback` and `IWebAppQueryCallback`
-  result callbacks. Every method is annotated `@PermissionManuallyEnforced` -- the
-  service checks eligibility itself rather than relying on a manifest permission.
-- **System service** (`packages/modules/WebApp/service/java/com/android/webapp/service/`):
-  `WebAppService` (the bound entry point) and `WebAppInstaller` (the install state
-  machine), written in Kotlin.
-- **APEX** (`packages/modules/WebApp/apex/`): bundles the `WebAppService` privileged
-  app, a copy of the `aapt2` binary, the APK template, and a bootclasspath fragment
-  for the `framework-webapp` library.
+- **框架 API**（`packages/modules/WebApp/framework/java/android/content/pm/webapp/`）：`WebAppManager`、`WebAppInstallRequest` 和 `WebAppQueryRequest`。这些是应用链接的类。它们作为 `@SystemApi` 导出，对模块库可用，并通过 `@FlaggedApi(Flags.FLAG_ENABLE_WEB_APP_SERVICE_V2)` 控制。
+- **AIDL 契约**（`packages/modules/WebApp/framework/aidl/com/android/webapp/`）：`IWebAppService` 以及结果回调 `IWebAppInstallCallback` 和 `IWebAppQueryCallback`。每个方法都带有 `@PermissionManuallyEnforced` 注解——服务自行检查调用资格，而不是依赖于清单权限。
+- **系统服务**（`packages/modules/WebApp/service/java/com/android/webapp/service/`）：`WebAppService`（绑定的入口点）和 `WebAppInstaller`（安装状态机），使用 Kotlin 编写。
+- **APEX**（`packages/modules/WebApp/apex/`）：打包了 `WebAppService` 特权应用、一份 `aapt2` 二进制文件、APK 模板以及用于 `framework-webapp` 库的引导类路径片段。
 
-### 26.10.2 Registering the System Service
+### 26.10.2 注册系统服务
 
-`WebAppManager` is not a binder service of its own. It is a thin context wrapper
-registered with the platform's `SystemServiceRegistry`. The registration is performed
-by `WebAppFrameworkInitializer.registerServiceWrappers()`
-(`packages/modules/WebApp/framework/java/android/content/pm/webapp/WebAppFrameworkInitializer.java`),
-which `frameworks/base` invokes from its static initializer
-(`frameworks/base/core/java/android/app/SystemServiceRegistry.java`):
+`WebAppManager` 本身不是一个 Binder 服务。它是一个薄上下文包装器，注册在平台的 `SystemServiceRegistry` 中。注册过程由 `WebAppFrameworkInitializer.registerServiceWrappers()`（`packages/modules/WebApp/framework/java/android/content/pm/webapp/WebAppFrameworkInitializer.java`）执行，`frameworks/base` 从其静态初始化器（`frameworks/base/core/java/android/app/SystemServiceRegistry.java`）中调用它：
 
 ```java
 // In SystemServiceRegistry's static block:
 WebAppFrameworkInitializer.registerServiceWrappers();
 ```
 
-The service name is the new constant `Context.WEB_APP_SERVICE`
-(`frameworks/base/core/java/android/content/Context.java`), whose value is the string
-`"web_app"`:
+服务名称是新的常量 `Context.WEB_APP_SERVICE`（`frameworks/base/core/java/android/content/Context.java`），其值为字符串 `"web_app"`：
 
 ```java
 @FlaggedApi(com.android.webapp.flags.Flags.FLAG_ENABLE_WEB_APP_SERVICE_V2)
 public static final String WEB_APP_SERVICE = "web_app";
 ```
 
-A caller therefore obtains the manager exactly like any other system service:
+因此调用者可以像获取任何其他系统服务一样获取该管理器：
 
 ```java
 WebAppManager webAppManager = context.getSystemService(WebAppManager.class);
 ```
 
-Because the implementation ships in an APEX rather than in the system server,
-`WebAppManager` does not hold a binder to a long-lived service. Instead it discovers
-and binds to the privileged `WebAppService` app on demand, which keeps the installer
-process out of memory except while an install is actually in flight.
+由于实现是打包在 APEX 中而不是系统服务器中，因此 `WebAppManager` 并不持有一个长期存活服务的 Binder。相反，它按需发现并绑定到特权的 `WebAppService` 应用，这样安装器进程仅在安装实际进行时才占用内存。
 
-### 26.10.3 Discovering and Binding the WebAppService
+### 26.10.3 发现并绑定 WebAppService
 
-The interesting design choice is how `WebAppManager` finds the service. Rather than a
-hardcoded component, it resolves an `Intent` whose action is the AIDL interface name
-and keeps only the single matching **system** app
-(`packages/modules/WebApp/framework/java/android/content/pm/webapp/WebAppManager.java`):
+有趣的设计选择在于 `WebAppManager` 如何找到该服务。它不使用硬编码的组件，而是解析一个 `Intent`，其动作为 AIDL 接口名称，并只保留唯一匹配的**系统**应用（`packages/modules/WebApp/framework/java/android/content/pm/webapp/WebAppManager.java`）：
 
 ```java
 Intent intent = new Intent(IWebAppService.class.getName());
@@ -3897,16 +3544,9 @@ List<ResolveInfo> services =
 // ... pick the one ResolveInfo whose applicationInfo has FLAG_SYSTEM
 ```
 
-If more than one system app claims the action the manager logs `Log.wtf`, because the
-contract assumes exactly one provider. Requests are queued while the bind is in
-flight: `WebAppManager` maintains a list of pending `Runnable`s, drains them in
-`onServiceConnected`, and runs the blocking AIDL calls on a single-threaded executor
-so the caller's thread is never blocked. It tracks an active-request count and unbinds
-the service once the count drops back to zero, so the installer APEX process is torn
-down promptly after the last install or query completes.
+如果不止一个系统应用声明了该动作，管理器会记录 `Log.wtf`，因为契约假定只有一个提供者。在绑定进行中时，请求会被排队：`WebAppManager` 维护一个待处理 `Runnable` 列表，在 `onServiceConnected` 时执行它们，并在单个线程的执行器上运行阻塞的 AIDL 调用，从而不会阻塞调用者的线程。它跟踪活动请求计数，并在计数归零后解除绑定服务，因此安装器 APEX 进程会在最后一次安装或查询完成后立即被终止。
 
-The following diagram shows the full asynchronous install round trip across the
-process boundary.
+下图展示了跨进程边界的完整异步安装往返过程。
 
 ```mermaid
 sequenceDiagram
@@ -3931,50 +3571,32 @@ sequenceDiagram
     WAM->>SVC: unbindService (active requests == 0)
 ```
 
-### 26.10.4 The Install Request and Result Contract
+### 26.10.4 安装请求与结果契约
 
-`WebAppManager` exposes two asynchronous operations, each taking an `Executor` and a
-functional callback so results are delivered off the binder thread:
+`WebAppManager` 暴露了两个异步操作，每个操作都接受一个 `Executor` 和一个函数式回调，以便在 Binder 线程之外交付结果：
 
-- `install(WebAppInstallRequest, Executor, ObjIntConsumer<String>)` -- the
-  `ObjIntConsumer` receives the installed package name (or `null`) and a result code.
-- `query(WebAppQueryRequest, Executor, IntConsumer)` -- the `IntConsumer` receives a
-  query result code.
+- `install(WebAppInstallRequest, Executor, ObjIntConsumer<String>)`——`ObjIntConsumer` 接收已安装的包名（或 `null`）和一个结果码。
+- `query(WebAppQueryRequest, Executor, IntConsumer)`——`IntConsumer` 接收一个查询结果码。
 
-A `WebAppInstallRequest`
-(`packages/modules/WebApp/framework/java/android/content/pm/webapp/WebAppInstallRequest.java`)
-is built with a `Builder` that takes only a display title and the PWA manifest URL --
-the installer derives everything else (name, icons, colors, start URL) from the
-fetched manifest. Its result codes spell out exactly why an install can fail:
+`WebAppInstallRequest`（`packages/modules/WebApp/framework/java/android/content/pm/webapp/WebAppInstallRequest.java`）通过一个 `Builder` 构建，该构建器仅接受显示标题和 PWA 清单 URL——安装器从获取的清单中推导出其他所有内容（名称、图标、颜色、启动 URL）。其结果码精确说明了安装失败的原因：
 
-| Result code | Meaning |
-|-------------|---------|
-| `RESULT_SUCCESS` | Install completed; package name returned |
-| `RESULT_NETWORK_ERROR` | Manifest or icon download failed or timed out |
-| `RESULT_INTERNAL_ERROR` | Minting, package manager, or unexpected failure |
-| `RESULT_PERMISSION_DENIED` | Caller is not eligible to hold the browser role |
-| `RESULT_DUPLICATED_REQUEST` | An identical request is already in the queue |
-| `RESULT_INVALID_ARGUMENTS` | Bad manifest URL or no usable icons |
-| `RESULT_CANCELLED_BY_USER` | User declined the confirmation dialog |
-| `RESULT_SECURITY_ERROR` | `PackageInstaller` blocked the install |
-| `RESULT_UNAVAILABLE` | The minter is disabled (`enable_webapp_minter` is 0) |
+| 结果码 | 含义 |
+|--------|------|
+| `RESULT_SUCCESS` | 安装完成；返回包名 |
+| `RESULT_NETWORK_ERROR` | 清单或图标下载失败或超时 |
+| `RESULT_INTERNAL_ERROR` | 铸造、包管理器或意外失败 |
+| `RESULT_PERMISSION_DENIED` | 调用者不具备浏览器角色资格 |
+| `RESULT_DUPLICATED_REQUEST` | 队列中已存在相同的请求 |
+| `RESULT_INVALID_ARGUMENTS` | 清单 URL 无效或没有可用图标 |
+| `RESULT_CANCELLED_BY_USER` | 用户拒绝确认对话框 |
+| `RESULT_SECURITY_ERROR` | `PackageInstaller` 阻止了安装 |
+| `RESULT_UNAVAILABLE` | 铸造器已禁用（`enable_webapp_minter` 为 0） |
 
-`WebAppQueryRequest`
-(`packages/modules/WebApp/framework/java/android/content/pm/webapp/WebAppQueryRequest.java`)
-lets a caller ask whether a given package was installed by the Web App service. The
-answer is deliberately privacy-preserving: an app that does not hold
-`QUERY_ALL_PACKAGES` only learns about packages it itself installed, and otherwise
-receives `RESULT_PERMISSION_DENIED` rather than a true/false that would leak the
-existence of an unrelated package.
+`WebAppQueryRequest`（`packages/modules/WebApp/framework/java/android/content/pm/webapp/WebAppQueryRequest.java`）让调用者询问某个包是否由 Web 应用服务安装。答案有意保护隐私：不持有 `QUERY_ALL_PACKAGES` 的应用只能了解它自己安装的包，否则将收到 `RESULT_PERMISSION_DENIED`，而不是会泄露无关包存在性的 true/false。
 
-### 26.10.5 Caller Eligibility: the Browser Role
+### 26.10.5 调用者资格：浏览器角色
 
-Web app installation is not a public capability for arbitrary apps. The
-`WebAppService.install()` implementation
-(`packages/modules/WebApp/service/java/com/android/webapp/service/WebAppService.kt`)
-enforces that the caller is a legitimate browser before doing any work. It clears the
-calling identity, maps the calling UID to a single package, and then checks that the
-package can handle a browsable `http:` view intent:
+Web 应用安装并不是面向任意应用的公开能力。`WebAppService.install()` 的实现（`packages/modules/WebApp/service/java/com/android/webapp/service/WebAppService.kt`）在开始任何工作之前会强制检查调用者是否为合法的浏览器。它清除调用身份，将调用 UID 映射到单个包，然后检查该包是否能处理一个可浏览的 `http:` 视图 Intent：
 
 ```kotlin
 val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -3988,102 +3610,57 @@ if (resolveInfo.none { it.activityInfo.packageName == callingPackage }) {
 }
 ```
 
-In other words, eligibility is tied to the `RoleManager.ROLE_BROWSER` concept: only an
-app that registers as a browser can mint web apps. The service runs these
-`PackageManager` and role queries with its own (privileged) identity by wrapping them
-in `clearCallingIdentity()` / `restoreCallingIdentity()`, so a malicious caller cannot
-piggyback on the system app's visibility.
+换句话说，资格与 `RoleManager.ROLE_BROWSER` 概念相关联：只有注册为浏览器的应用才能铸造 Web 应用。该服务在其自身（特权）身份下运行这些 `PackageManager` 和角色查询，通过将它们包装在 `clearCallingIdentity()` / `restoreCallingIdentity()` 中，因此恶意调用者无法借助系统应用的可见性进行欺骗。
 
-### 26.10.6 Minting and Signing the APK On-Device
+### 26.10.6 在设备上铸造并签名 APK
 
-Once a request is accepted it is handed to `WebAppInstaller`
-(`packages/modules/WebApp/service/java/com/android/webapp/service/WebAppInstaller.kt`),
-which processes a bounded queue of requests one at a time and shuts the service down
-when the queue empties. For each request it:
+一旦请求被接受，它被交给 `WebAppInstaller`（`packages/modules/WebApp/service/java/com/android/webapp/service/WebAppInstaller.kt`），该组件一次处理一个有限队列中的请求，并在队列清空时关闭服务。对于每个请求，它执行以下操作：
 
-1. **Fetches and parses the web manifest** over HTTP into a `PwaManifest` model,
-   pulling out name, start URL, display mode, theme/background colors, orientation,
-   and the icon list.
-2. **Downloads the icons** into a per-package working directory under the service's
-   cache, sorting them into density buckets (`mdpi` through `xxxhdpi`) and handling
-   `maskable` and `monochrome` icon purposes for adaptive and notification icons.
-3. **Shows a confirmation dialog** (`InstallConfirmActivity`) and suspends on a Kotlin
-   coroutine continuation until the user approves or cancels.
-4. **Mints a signed APK** via `ApkMinter`
-   (`packages/modules/WebApp/service/java/com/android/webapp/service/minter/ApkMinter.kt`).
-5. **Installs it** through `PackageInstaller`.
+1. **通过 HTTP 获取并解析 Web 清单**，将其转换为 `PwaManifest` 模型，提取出名称、启动 URL、显示模式、主题/背景颜色、方向和图标列表。
+2. **将图标下载**到服务缓存下按包划分的工作目录中，将其分类到密度桶（`mdpi` 到 `xxxhdpi`）中，并处理 `maskable` 和 `monochrome` 图标用途以用于自适应和通知图标。
+3. **显示一个确认对话框**（`InstallConfirmActivity`），并在 Kotlin 协程 continuation 上挂起，直到用户批准或取消。
+4. **通过 `ApkMinter`**（`packages/modules/WebApp/service/java/com/android/webapp/service/minter/ApkMinter.kt`）**铸造一个签名的 APK**。
+5. **通过 `PackageInstaller` 安装它**。
 
-The minting step is what makes this module unusual: it builds a real APK at runtime.
-`ApkMinter` unpacks a template ZIP shipped inside the APEX, renders the
-`AndroidManifest.xml.mustache` and `colors.xml.mustache` templates with values from
-the manifest, and then shells out to the `aapt2` binary that the APEX bundles to
-compile and link resources. Both paths are fixed inside the APEX image:
+铸造步骤使此模块与众不同：它在运行时构建一个真正的 APK。`ApkMinter` 解压 APEX 内部提供的模板 ZIP，使用清单中的值渲染 `AndroidManifest.xml.mustache` 和 `colors.xml.mustache` 模板，然后调用 APEX 打包的 `aapt2` 二进制文件来编译和链接资源。两条路径都固定在 APEX 镜像内部：
 
 ```kotlin
 private const val TEMPLATE_FILE = "/apex/com.android.webapp/res/webapp-template.zip"
 private const val AAPT2_EXEC = "/apex/com.android.webapp/bin/aapt2"
 ```
 
-The package name is deterministic but opaque: `generatePackageName()` takes the
-SHA-256 of the calling package name concatenated with the manifest URL and prefixes it
-with `com.android.webapp`, so the same site installed by the same browser always maps
-to the same package. Signing is done by `ApkKeyStore`
-(`packages/modules/WebApp/service/java/com/android/webapp/service/minter/ApkKeyStore.kt`),
-which generates a hardware-backed RSA key in the `AndroidKeyStore` on first use and
-signs the APK with v2 and v3 signature schemes (v1 and v4 are disabled). Because every
-web app on the device is signed by this one service-owned key, the service can later
-recognize "apps it installed" by comparing signing certificates -- which is exactly
-how `WebAppQueryRequest` is answered.
+包名是确定性的但难以预测：`generatePackageName()` 获取调用包名与清单 URL 拼接后的 SHA-256 哈希，并加上前缀 `com.android.webapp`，因此同一个浏览器安装的同一个网站始终映射到同一个包。签名由 `ApkKeyStore`（`packages/modules/WebApp/service/java/com/android/webapp/service/minter/ApkKeyStore.kt`）完成，它在首次使用时于 `AndroidKeyStore` 中生成一个硬件支持的 RSA 密钥，并使用 v2 和 v3 签名方案对 APK 进行签名（v1 和 v4 被禁用）。由于设备上的每个 Web 应用都由同一个服务所拥有的密钥签名，因此服务之后可以通过比较签名证书来识别「自己安装的应用」——这正是 `WebAppQueryRequest` 的答复方式。
 
-### 26.10.7 The Privileged Permissions It Needs
+### 26.10.7 所需的特权权限
 
-`WebAppService` runs as the privileged app `com.android.webapp.service` and is granted
-exactly three privileged permissions through its APEX allowlist
-(`packages/modules/WebApp/apex/permissions/com.android.webapp.service.xml`):
+`WebAppService` 作为特权应用 `com.android.webapp.service` 运行，并通过其 APEX 允许列表（`packages/modules/WebApp/apex/permissions/com.android.webapp.service.xml`）被授予恰好三个特权权限：
 
-| Permission | Why it is needed |
-|------------|------------------|
-| `INSTALL_PACKAGES` | Install the minted APK silently, without the system install dialog |
-| `START_ACTIVITIES_FROM_BACKGROUND` | Launch the confirmation dialog from the background service |
-| `SUBSTITUTE_NOTIFICATION_APP_NAME` | Show install progress notifications under the calling browser's name, not the installer's |
+| 权限 | 为何需要 |
+|------|----------|
+| `INSTALL_PACKAGES` | 静默安装铸造的 APK，无需系统安装对话框 |
+| `START_ACTIVITIES_FROM_BACKGROUND` | 从后台服务启动确认对话框 |
+| `SUBSTITUTE_NOTIFICATION_APP_NAME` | 以调用浏览器的名称（而非安装器的名称）显示安装进度通知 |
 
-The actual install uses a normal `PackageInstaller` session built with
-`SessionParams(MODE_FULL_INSTALL)`, attributing the originating UID to the calling
-browser so the install source is recorded correctly. Holding `INSTALL_PACKAGES` is
-what lets the commit proceed without prompting the user a second time, since the user
-already approved through the module's own confirmation dialog. This is the same commit
-machinery covered in Section 26.4.8 -- the Web App service is simply a privileged
-client of it, not a new install pathway inside PMS.
+实际安装使用一个普通的 `PackageInstaller` 会话，通过 `SessionParams(MODE_FULL_INSTALL)` 构建，并将发起 UID 归因给调用浏览器，以便正确记录安装来源。持有 `INSTALL_PACKAGES` 使得提交能够在不再次提示用户的情况下进行，因为用户已经通过模块自己的确认对话框批准了。这与第 26.4.8 节所介绍的提交机制相同——Web 应用服务只是它的一个特权客户端，而不是 PMS 内部的新安装路径。
 
-### 26.10.8 Where It Fits in the Package Manager Story
+### 26.10.8 在包管理器中的定位
 
-The Web App installer is worth understanding precisely because it does **not** modify
-PMS. It demonstrates how a mainline module can layer a new install experience entirely
-on top of the existing, stable `PackageInstaller` API:
+理解 Web 应用安装器的价值恰恰在于它**没有**修改 PMS。它展示了主线模块如何在现有、稳定的 `PackageInstaller` API 之上完全叠加一个新的安装体验：
 
-- It is an APEX, so it can be updated independently of the platform.
-- It reuses the install pipeline, signature schemes, and source attribution already
-  built into PMS instead of adding privileged install code to the system server.
-- Its public API lives under `android.content.pm.webapp`, signalling that the platform
-  now treats "installed web app" as a first-class kind of package.
+- 它是一个 APEX，因此可以独立于平台进行更新。
+- 它重用了 PMS 中已构建的安装管道、签名方案和来源归属，而不是向系统服务器添加特权安装代码。
+- 其公开 API 位于 `android.content.pm.webapp` 下，表明平台现在将「已安装的 Web 应用」视为一种一等公民的包类型。
 
-The result, from PMS's point of view, is an ordinary third-party APK that happens to
-have been generated on the device and signed by a system component. Everything PMS
-does with it -- scanning, permission grants, intent resolution, visibility filtering --
-is identical to any other installed app.
+从 PMS 的角度来看，结果是一个普通的第三方 APK，它恰好是在设备上生成并由系统组件签名的。PMS 对其做的所有操作——扫描、权限授予、Intent 解析、可见性过滤——与任何其他已安装的应用完全相同。
+## 26.11 动手实践（Try It）——实操练习
 
----
+本节提供使用常见的 Android 开发工具探索 PMS 功能的实操练习。
 
-## 26.11 Try It -- Practical Exercises
+### 26.11.1 查看 APK
 
-This section provides hands-on exercises to explore PMS functionality using
-common Android development tools.
+**练习 1：检查 APK 结构**
 
-### 26.11.1 Inspecting an APK
-
-**Exercise 1: Examine APK structure**
-
-Use `aapt2` to dump information from an installed system APK:
+使用 `aapt2` 从已安装的系统 APK 导出信息：
 
 ```bash
 # List files in an APK
@@ -4099,7 +3676,7 @@ $ aapt2 dump badging /system/app/Calculator/Calculator.apk
 $ aapt2 dump resources /system/app/Calculator/Calculator.apk | head -50
 ```
 
-**Exercise 2: Inspect APK signatures**
+**练习 2：检查 APK 签名**
 
 ```bash
 # Check which signature schemes are present
@@ -4115,9 +3692,9 @@ $ apksigner verify -v2-scheme-only /path/to/app.apk
 $ apksigner verify -v3-scheme-only /path/to/app.apk
 ```
 
-### 26.11.2 Querying Package Information
+### 26.11.2 查询包信息
 
-**Exercise 3: Use pm shell commands**
+**练习 3：使用 pm shell 命令**
 
 ```bash
 # List all installed packages
@@ -4139,7 +3716,7 @@ $ adb shell pm path com.android.settings
 $ adb shell pm list permissions -g -d
 ```
 
-**Exercise 4: Inspect package settings**
+**练习 4：检查包设置**
 
 ```bash
 # View the packages.xml database (requires root)
@@ -4152,9 +3729,9 @@ $ adb shell cat /data/system/users/0/package-restrictions.xml
 $ adb shell cat /data/misc_de/0/apexdata/com.android.permission/runtime-permissions.xml
 ```
 
-### 26.11.3 Installing and Managing Packages
+### 26.11.3 安装和管理包
 
-**Exercise 5: Install workflows**
+**练习 5：安装工作流**
 
 ```bash
 # Standard install
@@ -4182,7 +3759,7 @@ $ adb shell pm install-write 1234 base.apk /path/to/base.apk
 $ adb shell pm install-commit 1234
 ```
 
-**Exercise 6: Uninstall workflows**
+**练习 6：卸载工作流**
 
 ```bash
 # Uninstall for current user (keeps data for other users)
@@ -4198,9 +3775,9 @@ $ adb shell pm uninstall --user all com.example.app
 $ adb shell pm clear com.example.app
 ```
 
-### 26.11.4 Working with Permissions
+### 26.11.4 权限操作
 
-**Exercise 7: Permission operations**
+**练习 7：权限操作**
 
 ```bash
 # List permissions requested by an app
@@ -4222,9 +3799,9 @@ $ adb shell pm list permissions -d -g
 $ adb shell pm reset-permissions com.example.app
 ```
 
-### 26.11.5 Intent Resolution Inspection
+### 26.11.5 操作 Intent 解析检查
 
-**Exercise 8: Query intent resolution**
+**练习 8：查询 Intent 解析**
 
 ```bash
 # Resolve an implicit intent
@@ -4245,9 +3822,9 @@ $ adb shell pm set-home-activity com.example.launcher/.LauncherActivity
 $ adb shell pm clear-default-browser-status
 ```
 
-### 26.11.6 Working with Overlays
+### 26.11.6 操作叠加层
 
-**Exercise 9: Overlay management**
+**练习 9：叠加层管理**
 
 ```bash
 # List all registered overlays
@@ -4267,9 +3844,9 @@ $ adb shell cmd overlay set-priority com.example.overlay \
 $ adb shell cmd overlay dump
 ```
 
-**Exercise 10: Create a simple overlay**
+**练习 10：创建简单的叠加层**
 
-Create a minimal overlay APK that changes the system UI accent color:
+创建一个最小的叠加层 APK，用于更改系统 UI 强调色：
 
 ```xml
 <!-- AndroidManifest.xml -->
@@ -4290,7 +3867,7 @@ Create a minimal overlay APK that changes the system UI accent color:
 </resources>
 ```
 
-Build and install:
+构建并安装：
 
 ```bash
 # Build the overlay APK
@@ -4306,9 +3883,9 @@ $ adb install overlay.apk
 $ adb shell cmd overlay enable com.example.theme.overlay
 ```
 
-### 26.11.7 Dumpsys Exploration
+### 26.11.7 Dumpsys 探索
 
-**Exercise 11: Comprehensive PMS dump**
+**练习 11：全面的 PMS 转储**
 
 ```bash
 # Full PMS dump (very large)
@@ -4333,9 +3910,9 @@ $ adb shell dumpsys package preferred
 $ adb shell dumpsys overlay
 ```
 
-### 26.11.8 Split APK Exercises
+### 26.11.8 拆分 APK 练习
 
-**Exercise 13: Create and install split APKs**
+**练习 13：创建并安装拆分 APK**
 
 ```bash
 # Step 1: Create a base APK and a feature split using bundletool
@@ -4362,7 +3939,7 @@ $ adb shell pm path com.example.app
 $ adb shell dumpsys package com.example.app | grep -A 20 "splits="
 ```
 
-**Exercise 14: Install a feature split dynamically**
+**练习 14：动态安装功能拆分**
 
 ```bash
 # Create a session in inherit mode
@@ -4381,9 +3958,9 @@ $ adb shell pm install-commit 1234
 $ adb shell pm path com.example.app
 ```
 
-### 26.11.9 Package Database Exploration
+### 26.11.9 包数据库探索
 
-**Exercise 15: Deep dive into packages.xml**
+**练习 15：深入分析 packages.xml**
 
 ```bash
 # Pull the packages database (requires root)
@@ -4411,7 +3988,7 @@ $ adb pull /data/system/packages.xml
 # </package>
 ```
 
-**Exercise 16: Monitor package operations in real time**
+**练习 16：实时监控包操作**
 
 ```bash
 # Watch for package events using logcat
@@ -4430,9 +4007,9 @@ $ adb logcat -s PermissionManagerService:D
 $ adb logcat -s PackageManager:V -e "resolve|intent"
 ```
 
-### 26.11.10 Performance Analysis
+### 26.11.10 性能分析
 
-**Exercise 17: Measure boot scanning time**
+**练习 17：测量启动扫描时间**
 
 ```bash
 # After a reboot, check the boot log for scanning times
@@ -4449,7 +4026,7 @@ $ adb shell dumpsys package snapshot
 $ adb shell dumpsys package checkin
 ```
 
-**Exercise 18: Profile intent resolution**
+**练习 18：分析 Intent 解析**
 
 ```bash
 # Enable verbose intent matching logging
@@ -4466,9 +4043,9 @@ $ adb logcat -s PackageManager:V | grep -i "intent\|resolve\|match"
 $ adb shell setprop log.tag.PackageManager INFO
 ```
 
-### 26.11.11 Advanced: Tracing PMS Behavior
+### 26.11.11 进阶：追踪 PMS 行为
 
-**Exercise 12: System trace analysis**
+**练习 12：系统跟踪分析**
 
 ```bash
 # Capture a system trace during installation
@@ -4480,23 +4057,23 @@ $ adb shell atrace --async_stop -z -c -b 16384 pm > trace.ctrace
 # Upload trace.ctrace to https://ui.perfetto.dev/
 ```
 
-PMS traces use the `TRACE_TAG_PACKAGE_MANAGER` tag:
+PMS 跟踪使用 `TRACE_TAG_PACKAGE_MANAGER` 标签：
 
 ```java
 import static android.os.Trace.TRACE_TAG_PACKAGE_MANAGER;
 ```
 
-Key trace sections to look for:
+需要关注的关键跟踪段：
 
-- `scanApexPackages` -- APEX package scanning time
-- `scanSystemDirs` -- System partition scanning time
-- `resolveIntent` -- Intent resolution time
-- `queryIntentActivities` -- Activity query time
-- `installPackage` -- Full installation time
+- `scanApexPackages` —— APEX 包扫描时间
+- `scanSystemDirs` —— 系统分区扫描时间
+- `resolveIntent` —— Intent 解析时间
+- `queryIntentActivities` —— Activity 查询时间
+- `installPackage` —— 完整安装时间
 
-### 26.11.12 Advanced: Building and Testing PMS Changes
+### 26.11.12 进阶：构建和测试 PMS 变更
 
-**Exercise 19: Build the PMS module**
+**练习 19：构建 PMS 模块**
 
 ```bash
 # Navigate to the AOSP source tree
@@ -4519,7 +4096,7 @@ $ atest CtsPackageInstallTestCases
 $ atest CtsAppSecurityHostTestCases
 ```
 
-**Exercise 20: Debug PMS with breakpoints**
+**练习 20：使用断点调试 PMS**
 
 ```bash
 # Attach a debugger to system_server
@@ -4537,9 +4114,9 @@ $ adb forward tcp:8700 jdwp:$(adb shell pidof system_server)
 # Trigger the breakpoint by installing an app or launching an activity
 ```
 
-### 26.11.13 Advanced: Overlay Development Workflow
+### 26.11.13 进阶：叠加层开发工作流
 
-**Exercise 21: Full overlay development cycle**
+**练习 21：完整的叠加层开发周期**
 
 ```bash
 # Step 1: Identify target resources
@@ -4580,9 +4157,9 @@ $ adb shell cmd overlay disable --user current com.example.my.overlay
 $ adb uninstall com.example.my.overlay
 ```
 
-### 26.11.14 Troubleshooting Common PMS Issues
+### 26.11.14 常见 PMS 问题排查
 
-**Exercise 22: Diagnose installation failures**
+**练习 22：诊断安装失败**
 
 ```bash
 # Get detailed error information
@@ -4613,7 +4190,7 @@ $ adb install -r problematic.apk 2>&1
 $ adb logcat -s PackageManager:E InstallPackageHelper:E
 ```
 
-**Exercise 23: Debug permission issues**
+**练习 23：调试权限问题**
 
 ```bash
 # Check why a permission is denied
@@ -4636,12 +4213,9 @@ $ adb shell am start -a android.intent.action.MANAGE_APP_PERMISSIONS \
 ```
 
 ---
+## 摘要
 
-## Summary
-
-PackageManagerService is the backbone of Android's application ecosystem. The
-following master architecture diagram shows how all the subsystems relate to each
-other:
+`PackageManagerService` 是 Android 应用生态系统的核心。以下主架构图展示了所有子系统如何相互关联：
 
 ```mermaid
 graph TB
@@ -4710,189 +4284,145 @@ graph TB
     INSTALL --> DATA_PART
 ```
 
-This chapter covered its critical subsystems:
+本章涵盖了其关键子系统：
 
-- **APK Structure** (Section 26.1): The internal layout of Android packages, including
-  the manifest, DEX files, resources, native libraries, and the evolution of APK
-  signing from v1 JAR signing to v4 incremental signatures.
+- **APK 结构（APK Structure）**（第 26.1 节）：Android 包的内部布局，包括清单、DEX 文件、资源、原生库，以及 APK 签名从 v1 JAR 签名到 v4 增量签名的演进。
 
-- **PMS Architecture** (Section 26.2): The Computer snapshot pattern that enables
-  lock-free reads, the three-lock hierarchy, the helper class decomposition, and the
-  core data structures including `PackageSetting` and `Settings`.
+- **PMS 架构（PMS Architecture）**（第 26.2 节）：支持无锁读取的 `Computer` 快照模式、三锁层级、辅助类分解，以及包括 `PackageSetting` 和 `Settings` 在内的核心数据结构。
 
-- **Package Scanning** (Section 26.3): The boot-time scanning process that discovers
-  packages across system partitions, APEX modules, and user-installed apps, using
-  parallel parsing and caching for performance.
+- **包扫描（Package Scanning）**（第 26.3 节）：启动时的扫描过程，通过并行解析和缓存来发现系统分区、APEX 模块和用户安装的应用中的包。
 
-- **Installation Pipeline** (Section 26.4): The five-stage installation process from
-  staging through verification, installation, dex optimization, and final commit,
-  including incremental installation support.
+- **安装流水线（Installation Pipeline）**（第 26.4 节）：从暂存、验证、安装、dex 优化到最终提交的五阶段安装流程，包含增量安装支持。
 
-- **Permission Model** (Section 26.5): The layered permission system encompassing
-  normal, dangerous, signature, privileged, and appop permissions, with runtime
-  grant/revoke, one-time permissions, and auto-revoke.
+- **权限模型（Permission Model）**（第 26.5 节）：分层权限系统，涵盖普通、危险、签名、特权和应用操作权限，以及运行时授予/撤销、一次性权限和自动撤销。
 
-- **Intent Resolution** (Section 26.6): The algorithm for matching implicit intents
-  to components, including the role of priority, preferred activities, App Links,
-  cross-profile resolution, and package visibility filtering.
+- **Intent 解析（Intent Resolution）**（第 26.6 节）：将隐式 Intent 匹配到组件的算法，包括优先级、首选 Activity、App Links、跨配置文件解析和包可见性过滤的作用。
 
-- **Split APKs** (Section 26.7): The split APK architecture with base, configuration,
-  and feature splits, including the `SplitDependencyLoader` tree traversal algorithm
-  and dynamic delivery.
+- **拆分 APK（Split APKs）**（第 26.7 节）：包含基准、配置和功能拆分的拆分 APK 架构，以及 `SplitDependencyLoader` 树遍历算法和动态交付。
 
-- **Overlay System** (Section 26.8): The Runtime Resource Overlay system managed by
-  `OverlayManagerService`, including idmap files, overlay states, fabricated overlays,
-  and overlay configuration.
+- **叠加系统（Overlay System）**（第 26.8 节）：由 `OverlayManagerService` 管理的运行时资源叠加系统，包括 idmap 文件、叠加状态、虚构叠加和叠加配置。
 
-- **Web App Installer** (Section 26.10): The Android 17 `com.android.webapp` APEX that
-  mints and installs a signed APK from a PWA manifest on-device, exposed through the
-  new `android.content.pm.webapp.WebAppManager` system service and layered on top of
-  the existing `PackageInstaller` pipeline.
+- **Web 应用安装器（Web App Installer）**（第 26.10 节）：Android 17 的 `com.android.webapp` APEX，它在设备上从 PWA 清单生成并安装一个签名的 APK，通过新增的 `android.content.pm.webapp.WebAppManager` 系统服务暴露，并构建在现有的 `PackageInstaller` 流水线之上。
 
-### Design Philosophy and Evolution
+### 设计理念与演进
 
-PMS has evolved significantly across Android versions. Understanding this evolution
-helps explain why the codebase looks the way it does:
+PMS 在 Android 各版本中经历了显著演进。理解这种演进有助于解释代码库为何呈现当前的面貌：
 
-**Android 1.0-4.x (Pre-Lollipop):** PMS was a single monolithic Java file, over
-10,000 lines long. All scanning, installation, permission, and resolution logic
-was in one class.
+**Android 1.0-4.x（Pre-Lollipop）：** PMS 是一个单一的巨型 Java 文件，超过 10,000 行。所有的扫描、安装、权限和解析逻辑都集中在一个类中。
 
-**Android 5.0 (Lollipop):** Introduction of ART replaced Dalvik, changing the
-dexopt pipeline. PMS began the long process of decomposition.
+**Android 5.0（Lollipop）：** ART 的引入取代了 Dalvik，改变了 dexopt 流水线。PMS 开始了漫长的分解过程。
 
-**Android 6.0 (Marshmallow):** Runtime permissions fundamentally changed the
-permission model. `PermissionManagerService` was extracted.
+**Android 6.0（Marshmallow）：** 运行时权限从根本上改变了权限模型。`PermissionManagerService` 被提取出来。
 
-**Android 8.0 (Oreo):** Package parser was rewritten. Instant apps added new
-resolution paths.
+**Android 8.0（Oreo）：** 包解析器被重写。即时应用增加了新的解析路径。
 
-**Android 10 (Q):** Package visibility (scoped storage companion) began restricting
-what apps could see.
+**Android 10（Q）：** 包可见性（作用域存储的配套）开始限制应用能看到的内容。
 
-**Android 11 (R):** Package visibility enforcement (`<queries>` element). Incremental
-installation support.
+**Android 11（R）：** 包可见性强制实施（`<queries>` 元素）。增量安装支持。
 
-**Android 12 (S):** The Computer/Snapshot pattern was introduced, eliminating most
-lock contention. Fabricated overlays enabled Material You theming.
+**Android 12（S）：** 引入了 `Computer`/`Snapshot` 模式，消除了大部分锁竞争。虚构叠加实现了 Material You 主题化。
 
-**Android 13 (T):** Further helper class decomposition. Permission model refinements.
+**Android 13（T）：** 进一步的辅助类分解。权限模型改进。
 
-**Android 14 (U):** Update ownership, package archival, safer intent utilities.
+**Android 14（U）：** 更新所有权、包归档、更安全的 Intent 工具。
 
-**Android 15 (V):** 16KB page size alignment. Continued decomposition and cleanup.
+**Android 15（V）：** 16KB 页面大小对齐。继续分解和清理。
 
-**Android 16:** Further refactoring of the install path -- package update logging was
-moved into `InstallPackageHelper` -- and continued tightening of the privileged
-permission allowlist handling in `PackageManagerShellCommand`.
+**Android 16：** 进一步重构安装路径——包更新日志记录移入 `InstallPackageHelper`——并持续收紧 `PackageManagerShellCommand` 中的特权权限允许列表处理。
 
-**Android 17:** The Web App installer (`com.android.webapp`) lands as an updatable
-APEX with a new `android.content.pm.webapp` API, mounting a PWA-to-APK install
-experience on top of the existing `PackageInstaller` pipeline without changing PMS
-itself.
+**Android 17：** Web 应用安装器（`com.android.webapp`）作为一个可更新的 APEX 落地，带有新的 `android.content.pm.webapp` API，在现有的 `PackageInstaller` 流水线之上叠加了 PWA 到 APK 的安装体验，而无需更改 PMS 本身。
 
-This evolution explains several aspects of the current codebase:
+这种演进解释了当前代码库的若干方面：
 
-- The `@Watched` annotation and Snapshot pattern are relatively recent, so some
-  older code paths may not fully use them
-- Helper classes like `InstallPackageHelper` still have TODO comments about further
-  decomposition
-- The `Computer` interface is large because it encompasses all read-only operations
-  that were once scattered across PMS
+- `@Watched` 注解和 `Snapshot` 模式相对较新，因此部分旧代码路径可能并未完全使用它们
+- `InstallPackageHelper` 等辅助类仍包含关于进一步分解的 TODO 注释
+- `Computer` 接口很大，因为它涵盖了曾经散布在 PMS 中的所有只读操作
 
-### Relationship to Other System Services
+### 与其他系统服务的关系
 
-PMS interacts with nearly every major system service:
+PMS 与几乎所有主要系统服务交互：
 
-| Service | Interaction |
-|---------|------------|
-| ActivityManagerService | Process management for packages, kill on update |
-| WindowManagerService | Display configuration for resource selection |
-| UserManagerService | Multi-user package state management |
-| StorageManagerService | Volume mounting, app data directories |
-| RoleManager | Default app role management |
-| DevicePolicyManager | Enterprise app restrictions |
-| AppOpsManager | Fine-grained permission enforcement |
-| BackupManagerService | App data backup/restore |
-| RollbackManager | Update rollback support |
-| ArtManagerLocal | DEX optimization (dexopt) |
-| Installd | Native daemon for file operations |
+| 服务 | 交互方式 |
+|------|---------|
+| `ActivityManagerService` | 管理包对应的进程，更新时终止进程 |
+| `WindowManagerService` | 资源配置的显示配置 |
+| `UserManagerService` | 多用户包状态管理 |
+| `StorageManagerService` | 卷挂载、应用数据目录 |
+| `RoleManager` | 默认应用角色管理 |
+| `DevicePolicyManager` | 企业应用限制 |
+| `AppOpsManager` | 细粒度权限执行 |
+| `BackupManagerService` | 应用数据备份/恢复 |
+| `RollbackManager` | 更新回滚支持 |
+| `ArtManagerLocal` | DEX 优化（dexopt） |
+| `Installd` | 文件操作的原生守护进程 |
 
-### Common Debugging Techniques
+### 常见调试技巧
 
-When investigating PMS issues, these techniques are most useful:
+调查 PMS 问题时，以下技巧最为有用：
 
-1. **`dumpsys package <package-name>`** -- Complete state dump for a package
-2. **`dumpsys package snapshot`** -- Snapshot rebuild statistics
-3. **`logcat -s PackageManager:V`** -- Verbose PMS logging
-4. **`atrace -c pm`** -- System trace for PMS operations
-5. **`packages.xml`** -- Direct inspection of persisted state
-6. **`pm dump <package>`** -- Shell-level package inspection
+1. **`dumpsys package <package-name>`** —— 包的完整状态转储
+2. **`dumpsys package snapshot`** —— 快照重建统计信息
+3. **`logcat -s PackageManager:V`** —— PMS 详细日志
+4. **`atrace -c pm`** —— PMS 操作的系统跟踪
+5. **`packages.xml`** —— 直接检查持久化状态
+6. **`pm dump <package>`** —— shell 级别的包检查
 
-### Key Source Files Reference
+### 关键源文件参考
 
-| File | Path | Purpose |
-|------|------|---------|
-| `PackageManagerService.java` | `frameworks/base/services/core/java/com/android/server/pm/` | Main PMS class with locks, state, handler |
-| `Computer.java` | Same directory | Read-only query interface |
-| `ComputerEngine.java` | Same directory | Snapshot-based implementation |
-| `ComputerLocked.java` | Same directory | Lock-wrapped live implementation |
-| `Settings.java` | Same directory | Package settings persistence |
-| `PackageSetting.java` | Same directory | Per-package state record |
-| `InstallPackageHelper.java` | Same directory | Installation logic |
-| `InitAppsHelper.java` | Same directory | Boot-time scanning |
-| `ScanPackageUtils.java` | Same directory | Package scan logic |
-| `ResolveIntentHelper.java` | Same directory | Intent resolution |
-| `DexOptHelper.java` | Same directory | DEX optimization |
-| `VerifyingSession.java` | Same directory | Package verification |
-| `PackageInstallerService.java` | Same directory | Installation session management |
-| `StagingManager.java` | Same directory | Staged installs |
-| `PermissionManagerService.java` | `frameworks/base/services/core/java/com/android/server/pm/permission/` | Permission management |
-| `Permission.java` | Same directory | Permission definition |
-| `ComponentResolver.java` | `frameworks/base/services/core/java/com/android/server/pm/resolution/` | Intent filter matching |
-| `OverlayManagerService.java` | `frameworks/base/services/core/java/com/android/server/om/` | Overlay management |
-| `OverlayManagerServiceImpl.java` | Same directory | Overlay business logic |
-| `IdmapManager.java` | Same directory | Idmap file management |
-| `SplitDependencyLoader.java` | `frameworks/base/core/java/android/content/pm/split/` | Split dependency tree |
-| `AppsFilterImpl.java` | `frameworks/base/services/core/java/com/android/server/pm/` | Package visibility filtering |
-| `PackageInstallerSession.java` | Same directory | Individual install session |
-| `BroadcastHelper.java` | Same directory | Package broadcast management |
-| `DeletePackageHelper.java` | Same directory | Package uninstall logic |
-| `ReconcilePackageUtils.java` | Same directory | Package reconciliation |
-| `SELinuxMMAC.java` | Same directory | SELinux MAC policy for packages |
-| `PackageAbiHelper.java` | Same directory | ABI selection logic |
-| `OverlayManagerSettings.java` | `frameworks/base/services/core/java/com/android/server/om/` | Overlay state persistence |
-| `OverlayConfig.java` | `frameworks/base/core/java/com/android/internal/content/om/` | System overlay configuration |
-| `LoadedApk.java` | `frameworks/base/core/java/android/app/` | Runtime split loading |
-| `ParallelPackageParser.java` | `frameworks/base/services/core/java/com/android/server/pm/` | Parallel APK parsing |
-| `PackageCacher.java` | `frameworks/base/services/core/java/com/android/server/pm/parsing/` | Parse result caching |
-| `ApkSignatureVerifier.java` | `frameworks/base/core/java/android/util/apk/` | Signature verification |
-| `WebAppManager.java` | `packages/modules/WebApp/framework/java/android/content/pm/webapp/` | Web App installer system-service API (Android 17) |
-| `WebAppService.kt` | `packages/modules/WebApp/service/java/com/android/webapp/service/` | Bound service that mints and installs web apps |
-| `ApkMinter.kt` | `packages/modules/WebApp/service/java/com/android/webapp/service/minter/` | On-device APK generation from a PWA manifest |
+| 文件 | 路径 | 用途 |
+|------|------|------|
+| `PackageManagerService.java` | `frameworks/base/services/core/java/com/android/server/pm/` | 主 PMS 类，包含锁、状态、处理器 |
+| `Computer.java` | 相同目录 | 只读查询接口 |
+| `ComputerEngine.java` | 相同目录 | 基于快照的实现 |
+| `ComputerLocked.java` | 相同目录 | 锁包装的实时实现 |
+| `Settings.java` | 相同目录 | 包设置持久化 |
+| `PackageSetting.java` | 相同目录 | 每个包的状态记录 |
+| `InstallPackageHelper.java` | 相同目录 | 安装逻辑 |
+| `InitAppsHelper.java` | 相同目录 | 启动时扫描 |
+| `ScanPackageUtils.java` | 相同目录 | 包扫描逻辑 |
+| `ResolveIntentHelper.java` | 相同目录 | Intent 解析 |
+| `DexOptHelper.java` | 相同目录 | DEX 优化 |
+| `VerifyingSession.java` | 相同目录 | 包验证 |
+| `PackageInstallerService.java` | 相同目录 | 安装会话管理 |
+| `StagingManager.java` | 相同目录 | 暂存安装 |
+| `PermissionManagerService.java` | `frameworks/base/services/core/java/com/android/server/pm/permission/` | 权限管理 |
+| `Permission.java` | 相同目录 | 权限定义 |
+| `ComponentResolver.java` | `frameworks/base/services/core/java/com/android/server/pm/resolution/` | Intent 过滤器匹配 |
+| `OverlayManagerService.java` | `frameworks/base/services/core/java/com/android/server/om/` | 叠加管理 |
+| `OverlayManagerServiceImpl.java` | 相同目录 | 叠加业务逻辑 |
+| `IdmapManager.java` | 相同目录 | idmap 文件管理 |
+| `SplitDependencyLoader.java` | `frameworks/base/core/java/android/content/pm/split/` | 拆分依赖树 |
+| `AppsFilterImpl.java` | `frameworks/base/services/core/java/com/android/server/pm/` | 包可见性过滤 |
+| `PackageInstallerSession.java` | 相同目录 | 单个安装会话 |
+| `BroadcastHelper.java` | 相同目录 | 包广播管理 |
+| `DeletePackageHelper.java` | 相同目录 | 包卸载逻辑 |
+| `ReconcilePackageUtils.java` | 相同目录 | 包协调 |
+| `SELinuxMMAC.java` | 相同目录 | 包的 SELinux MAC 策略 |
+| `PackageAbiHelper.java` | 相同目录 | ABI 选择逻辑 |
+| `OverlayManagerSettings.java` | `frameworks/base/services/core/java/com/android/server/om/` | 叠加状态持久化 |
+| `OverlayConfig.java` | `frameworks/base/core/java/com/android/internal/content/om/` | 系统叠加配置 |
+| `LoadedApk.java` | `frameworks/base/core/java/android/app/` | 运行时拆分加载 |
+| `ParallelPackageParser.java` | `frameworks/base/services/core/java/com/android/server/pm/` | 并行 APK 解析 |
+| `PackageCacher.java` | `frameworks/base/services/core/java/com/android/server/pm/parsing/` | 解析结果缓存 |
+| `ApkSignatureVerifier.java` | `frameworks/base/core/java/android/util/apk/` | 签名验证 |
+| `WebAppManager.java` | `packages/modules/WebApp/framework/java/android/content/pm/webapp/` | Web 应用安装器系统服务 API（Android 17） |
+| `WebAppService.kt` | `packages/modules/WebApp/service/java/com/android/webapp/service/` | 生成并安装 Web 应用的绑定服务 |
+| `ApkMinter.kt` | `packages/modules/WebApp/service/java/com/android/webapp/service/minter/` | 从 PWA 清单在设备上生成 APK |
 
-### Further Reading
+### 进一步阅读
 
-For deeper exploration of PMS internals, the following areas deserve additional study:
+如需更深入地探索 PMS 内部机制，以下领域值得进一步研究：
 
-1. **Domain Verification** -- The `DomainVerificationService` at
-   `frameworks/base/services/core/java/com/android/server/pm/verify/domain/`
-   implements the App Links verification protocol.
+1. **域验证（Domain Verification）** —— `frameworks/base/services/core/java/com/android/server/pm/verify/domain/` 中的 `DomainVerificationService` 实现了 App Links 验证协议。
 
-2. **Shared Libraries** -- `SharedLibrariesImpl` manages the complex dependency
-   graph of shared Java libraries that apps can declare as dependencies.
+2. **共享库（Shared Libraries）** —— `SharedLibrariesImpl` 管理应用可声明为依赖的共享 Java 库的复杂依赖图。
 
-3. **KeySet Management** -- `KeySetManagerService` tracks which signing keys are
-   associated with which packages, supporting key rotation and upgrade policies.
+3. **密钥集管理（KeySet Management）** —— `KeySetManagerService` 跟踪哪些签名密钥与哪些包关联，支持密钥轮换和升级策略。
 
-4. **App Hibernation** -- `AppHibernationManagerInternal` interacts with PMS to
-   manage apps that have been idle for extended periods.
+4. **应用休眠（App Hibernation）** —— `AppHibernationManagerInternal` 与 PMS 交互，管理长时间空闲的应用。
 
-5. **SDK Sandbox** -- `SdkSandboxManagerLocal` manages the isolated sandbox
-   environment for advertising SDKs.
+5. **SDK 沙盒（SDK Sandbox）** —— `SdkSandboxManagerLocal` 管理广告 SDK 的隔离沙盒环境。
 
-6. **APEX Management** -- `ApexManager` handles the lifecycle of updatable
-   platform modules delivered as APEX packages.
+6. **APEX 管理（APEX Management）** —— `ApexManager` 处理以 APEX 包形式交付的可更新平台模块的生命周期。
 
 ---
-

@@ -1,122 +1,85 @@
-# Chapter 7: Bionic and the Dynamic Linker
+# 第 7 章：Bionic 与动态链接器
 
-Android does not use the GNU C Library (glibc). Instead, it relies on **Bionic**,
-a custom C library designed from the ground up for mobile devices. This chapter
-performs a deep, source-level walkthrough of Bionic's architecture, its system
-call interface, the dynamic linker that loads every native binary on Android,
-and the VNDK namespace isolation that enforces the Treble architecture boundary
-at the library-loading level.
+Android 并不使用 GNU C 库（glibc），而是依赖 **Bionic**——一个从头为移动设备设计的自定义 C 库。本章将从源码层面深度剖析 Bionic 的架构、其系统调用接口、加载所有 Android 原生二进制文件的动态链接器（dynamic linker），以及 VNDK 命名空间隔离机制——该机制在库加载层面强制实施了 Treble 架构边界。
 
-Every native process on Android -- from the init daemon that boots the system to
-the app you launched a moment ago -- passes through the code examined here. The
-source files live under `bionic/` in the AOSP tree, with supporting
-infrastructure in `system/linkerconfig/` and `build/soong/cc/`.
+Android 上的每一个原生进程——从引导系统的 init 守护进程到你刚刚启动的应用——都会经过这里所分析的代码。相关源文件位于 AOSP 源码树的 `bionic/` 目录下，配套基础设施位于 `system/linkerconfig/` 和 `build/soong/cc/`。
+## 7.1 Bionic：Android 的 C 库
 
----
+### 7.1.1 为什么不采用 glibc？
 
-## 7.1 Bionic: Android's C Library
+选择创建新的 C 库而非直接使用 glibc，是 Android 历史上最早也影响最为深远的决策之一。原因涉及法律和技术两个层面：
 
-### 7.1.1 Why Not glibc?
+1. **许可协议。** glibc 以 LGPL 协议授权。尽管 LGPL 允许动态链接而不要求调用方同样以 Copyleft 协议开源，但 Android 团队希望彻底消除设备厂商和应用开发者的任何法律歧义。Bionic 采用三条款 BSD 协议授权，对下游使用几乎没有任何额外限制。
 
-The choice to create a new C library rather than adopt glibc was one of the
-earliest and most consequential decisions in Android's history. The reasons
-are both legal and technical:
+2. **体积。** glibc 为通用 Linux 系统设计，支持数十种区域设置（locales）、庞大的国际化机制、NSS（名称服务切换）模块以及丰富的 GNU 扩展。对于闪存和内存都受限的移动设备而言，这种开销是不希望看到的。Bionic 去掉了 Android 不需要的一切。
 
-1. **Licensing.** glibc is licensed under the LGPL. While the LGPL permits
-   dynamic linking without imposing copyleft obligations on the calling code,
-   the Android team wanted to avoid any ambiguity for device manufacturers and
-   app developers. Bionic is licensed under the three-clause BSD license, which
-   imposes essentially no restrictions on downstream use.
+3. **启动速度。** 每个 Android 应用都从 Zygote 进程 fork 而来，并且很多原生守护进程都在启动阶段启动。动态链接和 C 库初始化的时间要乘以成百上千个进程。Bionic 为快速启动而设计：动态链接器（dynamic linker）十分精简，初始化路径很短，且线程局部存储（TLS）的布局在编译时确定而非运行时计算得到。
 
-2. **Size.** glibc is designed for general-purpose Linux systems. It supports
-   dozens of locales, extensive internationalization machinery, NSS (Name
-   Service Switch) modules, and a rich set of GNU extensions. On a mobile
-   device with constrained flash storage and RAM, this overhead is unwelcome.
-   Bionic strips away everything that Android does not need.
+4. **Android 特有的功能。** Bionic 直接与 Android 的属性系统、日志基础设施（liblog）、安全模型（在 Zygote fork 阶段施加的 seccomp-BPF 过滤器）以及内存分配器（Scudo）集成。若要在 glibc 上实现这些集成则需要大量补丁。
 
-3. **Startup speed.** Every Android application starts as a fork of the Zygote
-   process, and many native daemons launch during boot. The time to perform
-   dynamic linking and C library initialization is multiplied by hundreds of
-   processes. Bionic is designed for fast startup: its dynamic linker is lean,
-   its initialization path is short, and its thread-local storage (TLS) layout
-   is fixed at compile time rather than computed at runtime.
+5. **线程模型。** Bionic 的 pthread 实现与 Linux 内核的线程原语（clone、futex、robust mutexes）紧密耦合，并去掉了 Android 不使用的 POSIX 线程取消等功能。
 
-4. **Android-specific features.** Bionic integrates directly with Android's
-   property system, its logging infrastructure (liblog), its security model
-   (seccomp-BPF filters applied at Zygote fork), and its memory allocator
-   (Scudo). These integrations would require extensive patching of glibc.
+### 7.1.2 源码树组织
 
-5. **Thread model.** Bionic's pthread implementation is tightly coupled to the
-   Linux kernel's threading primitives (clone, futex, robust mutexes) and
-   omits features like POSIX thread cancellation that Android does not use.
-
-### 7.1.2 Source Tree Layout
-
-The Bionic C library source lives at:
+Bionic C 库源码位于：
 
 ```
 bionic/libc/
 ```
 
-The directory contains 39 top-level entries (26 of them directories). The most
-important are:
+该目录包含 39 个顶级条目（其中 26 个为目录）。最重要的几个如下：
 
-| Directory | Purpose |
+| 目录 | 用途 |
 |-----------|---------|
-| `bionic/` | Core C library implementations (~240 .cpp files) |
-| `arch-arm/` | ARM 32-bit assembly and architecture-specific code |
-| `arch-arm64/` | AArch64 assembly, IFUNC resolvers, Oryon optimizations |
-| `arch-x86/` | x86 32-bit code |
-| `arch-x86_64/` | x86-64 code |
-| `arch-riscv64/` | RISC-V 64-bit code |
-| `arch-common/` | Architecture-independent assembly helpers |
-| `include/` | Public C library headers exposed to the NDK |
-| `kernel/` | Sanitized Linux kernel headers |
-| `private/` | Internal headers shared between libc and the linker |
-| `seccomp/` | Seccomp-BPF policy generation and installation |
-| `stdio/` | Standard I/O implementation |
-| `dns/` | DNS resolver (a stripped-down NetBSD resolver) |
-| `upstream-freebsd/` | Code imported from FreeBSD |
-| `upstream-netbsd/` | Code imported from NetBSD |
-| `upstream-openbsd/` | Code imported from OpenBSD |
-| `async_safe/` | Async-signal-safe logging and formatting |
-| `system_properties/` | Android property system client |
-| `tools/` | Code generation scripts (gensyscalls.py, genseccomp.py) |
-| `tzcode/` | Timezone handling (from IANA tz database) |
-| `platform/` | Platform-specific headers |
-| `memory/` | Allocator instrumentation: `malloc_debug/`, `malloc_hooks/`, `replay/`, `trace_analysis/` |
-| `portable-simd/` | Architecture-portable SIMD string routines (see Section 7.1.7) |
+| `bionic/` | 核心 C 库实现（约 240 个 .cpp 文件） |
+| `arch-arm/` | ARM 32 位汇编及架构相关代码 |
+| `arch-arm64/` | AArch64 汇编、IFUNC 解析器、Oryon 优化 |
+| `arch-x86/` | x86 32 位代码 |
+| `arch-x86_64/` | x86-64 代码 |
+| `arch-riscv64/` | RISC-V 64 位代码 |
+| `arch-common/` | 架构无关的汇编辅助代码 |
+| `include/` | 面向 NDK 暴露的公共 C 库头文件 |
+| `kernel/` | 经过清洗的 Linux 内核头文件 |
+| `private/` | libc 与 linker 之间共享的内部头文件 |
+| `seccomp/` | Seccomp-BPF 策略生成与安装 |
+| `stdio/` | 标准 I/O 实现 |
+| `dns/` | DNS 解析器（精简自 NetBSD 的解析器） |
+| `upstream-freebsd/` | 从 FreeBSD 导入的代码 |
+| `upstream-netbsd/` | 从 NetBSD 导入的代码 |
+| `upstream-openbsd/` | 从 OpenBSD 导入的代码 |
+| `async_safe/` | 异步信号安全的日志与格式化 |
+| `system_properties/` | Android 属性系统客户端 |
+| `tools/` | 代码生成脚本（gensyscalls.py、genseccomp.py） |
+| `tzcode/` | 时区处理（来自 IANA tz 数据库） |
+| `platform/` | 平台相关头文件 |
+| `memory/` | 分配器插桩：`malloc_debug/`、`malloc_hooks/`、`replay/`、`trace_analysis/` |
+| `portable-simd/` | 跨架构的可移植 SIMD 字符串例程（见第 7.1.7 节） |
 
-The `bionic/libc/portable-simd/` directory is a recent addition: a set of SIMD
-string functions (`strlen`, `memchr`, `strspn`, `strcspn`) written once as
-templates over a `VectorTraits` interface and instantiated per vector type
-(SSE, AVX2, and so on). It is examined in Section 7.1.7.
+`bionic/libc/portable-simd/` 目录是最近新增的内容：它包含一组 SIMD 字符串函数（`strlen`、`memchr`、`strspn`、`strcspn`），这些函数写成基于 `VectorTraits` 接口的模板，并按照每种向量类型（SSE、AVX2 等）进行实例化。第七章第七节将详细介绍。
 
-### 7.1.3 Core Library: bionic/libc/bionic/
+### 7.1.3 核心库：bionic/libc/bionic/
 
-The `bionic/libc/bionic/` directory is the heart of the C library. It contains
-roughly 240 source files implementing everything from `malloc()` to
-`pthread_create()`. Key files include:
+`bionic/libc/bionic/` 目录是 C 库的核心，包含大约 240 个源文件，实现了从 `malloc()` 到 `pthread_create()` 的所有内容。关键文件包括：
 
-**Process initialization:**
+**进程初始化：**
 
-- `libc_init_common.cpp` -- Common initialization for static and dynamic executables
-- `libc_init_dynamic.cpp` -- Initialization path for dynamically-linked executables
-- `libc_init_static.cpp` -- Initialization path for statically-linked executables
+- `libc_init_common.cpp` —— 静态和动态可执行文件的公共初始化逻辑
+- `libc_init_dynamic.cpp` —— 动态链接可执行文件的初始化路径
+- `libc_init_static.cpp` —— 静态链接可执行文件的初始化路径
 
-**Threading:**
+**线程：**
 
-- `pthread_create.cpp` -- Thread creation
-- `pthread_mutex.cpp` -- Mutex implementation (uses Linux futexes)
-- `pthread_cond.cpp` -- Condition variables
-- `pthread_rwlock.cpp` -- Reader-writer locks
-- `pthread_internal.h` -- Internal thread state structures
+- `pthread_create.cpp` —— 线程创建
+- `pthread_mutex.cpp` —— 互斥锁实现（使用 Linux futex）
+- `pthread_cond.cpp` —— 条件变量
+- `pthread_rwlock.cpp` —— 读写锁
+- `pthread_internal.h` —— 内部线程状态结构体
 
-**Memory allocation:**
+**内存分配：**
 
-- `malloc_common.cpp` -- Dispatch layer for the allocator
+- `malloc_common.cpp` —— 分配器的分发层
 
-From `bionic/libc/bionic/malloc_common.cpp` (lines 67-77):
+摘自 `bionic/libc/bionic/malloc_common.cpp`（第 67–77 行）：
 
 ```cpp
 extern "C" void* calloc(size_t n_elements, size_t elem_size) {
@@ -132,18 +95,9 @@ extern "C" void* calloc(size_t n_elements, size_t elem_size) {
 }
 ```
 
-This dispatch pattern is fundamental to Bionic's memory allocation architecture.
-The `GetDispatchTable()` call checks whether a debug malloc or profiling malloc
-has been installed. If so, the call is redirected. Otherwise, it falls through
-to Scudo (the default allocator) via the `Malloc()` macro. The
-`MaybeTagPointer()` call implements MTE (Memory Tagging Extension) pointer
-tagging on hardware that supports it.
+这种分发模式是 Bionic 内存分配架构的基础。`GetDispatchTable()` 调用会检查是否安装了调试（debug）或性能剖析（profiling）版本的 malloc。如果已安装，调用会被重定向。否则，会通过 `Malloc()` 宏回退到 Scudo（默认分配器）。`MaybeTagPointer()` 调用在支持内存标记扩展（MTE）的硬件上实现指针标记。
 
-Every allocator entry point routes through the same pattern. `reallocarray`
-(historically a thin wrapper) is now a full dispatch-table member alongside
-`malloc`, `calloc`, `realloc`, `memalign`, and the rest, so debug and hooked
-allocators can intercept its overflow-checked multiplication. From
-`bionic/libc/bionic/malloc_common.cpp` (lines 220-227):
+每个分配器入口点都经过相同的模式。`reallocarray`（以前只是一个薄封装）现在已成为分发表（dispatch table）的完整成员，与 `malloc`、`calloc`、`realloc`、`memalign` 等一样，以便调试器和钩子分配器可以拦截其带溢出检查的乘法计算。摘自 `bionic/libc/bionic/malloc_common.cpp`（第 220–227 行）：
 
 ```cpp
 extern "C" void* reallocarray(void* old_mem, size_t item_count, size_t item_size) {
@@ -156,36 +110,27 @@ extern "C" void* reallocarray(void* old_mem, size_t item_count, size_t item_size
 }
 ```
 
-The same `dispatch_table` indirection also backs the `mallopt()` tuning knobs
-declared in `bionic/libc/include/malloc.h`, including the purge family used by
-memory-pressure responders: `M_PURGE` (return idle memory to the kernel,
-API 31), `M_PURGE_ALL` (return everything, API 34), and `M_PURGE_FAST` (a
-fast, non-blocking partial purge meant to be called frequently, added in
-API 37 for Android 17).
+同样的 `dispatch_table` 间接层也为 `bionic/libc/include/malloc.h` 中声明的 `mallopt()` 调优选项提供支持，包括内存压力响应器使用的 purge 系列：`M_PURGE`（将空闲内存返还给内核，API 31）、`M_PURGE_ALL`（返还所有内存，API 34）以及 `M_PURGE_FAST`（一种快速、非阻塞的部分清理，旨在经常调用，于 API 37（Android 17）中引入）。
 
-**System call wrappers:**
+**系统调用包装函数：**
 
-- `clone.cpp`, `exec.cpp`, `fork.cpp` -- Process management
-- `socket.cpp`, `accept.cpp` -- Network I/O
+- `clone.cpp`、`exec.cpp`、`fork.cpp` —— 进程管理
+- `socket.cpp`、`accept.cpp` —— 网络 I/O
 
-**String and memory operations:**
+**字符串和内存操作：**
 
-- Architecture-optimized via IFUNC (Indirect Function) dispatch
+- 通过 IFUNC（间接函数）分发实现架构优化
 
-**Dynamic library support:**
+**动态库支持：**
 
-- `dl_iterate_phdr_static.cpp` -- `dl_iterate_phdr` for static executables
-- `dlfcn.cpp` -- `dlopen`/`dlsym`/`dlclose` wrappers
+- `dl_iterate_phdr_static.cpp` —— 静态可执行文件的 `dl_iterate_phdr`
+- `dlfcn.cpp` —— `dlopen`/`dlsym`/`dlclose` 包装函数
 
-### 7.1.4 Process Initialization
+### 7.1.4 进程初始化
 
-When a dynamically-linked executable starts, the kernel maps the executable and
-the dynamic linker (see Section 7.3). The linker performs relocation, then
-calls libc's `.preinit_array` entry `__libc_preinit`. This function, defined in
-`bionic/libc/bionic/libc_init_dynamic.cpp`, runs before any other shared
-library initializer:
+当动态链接的可执行文件启动时，内核会映射可执行文件和动态链接器（见第 7.3 节）。链接器执行重定位，然后调用 libc 的 `.preinit_array` 入口 `__libc_preinit`。该函数定义在 `bionic/libc/bionic/libc_init_dynamic.cpp` 中，会在其他任何共享库初始化之前运行：
 
-From `bionic/libc/bionic/libc_init_dynamic.cpp` (lines 29-42):
+摘自 `bionic/libc/bionic/libc_init_dynamic.cpp`（第 29–42 行）：
 
 ```cpp
 /*
@@ -202,7 +147,7 @@ From `bionic/libc/bionic/libc_init_dynamic.cpp` (lines 29-42):
  */
 ```
 
-The initialization sequence is:
+初始化序列如下：
 
 ```mermaid
 sequenceDiagram
@@ -223,20 +168,15 @@ sequenceDiagram
     LibC->>App: Call main()
 ```
 
-The `__libc_preinit_impl` function performs these critical steps:
+`__libc_preinit_impl` 函数执行以下关键步骤：
 
-1. **TLS generation synchronization** -- Registers libc's copy of the TLS
-   generation counter with the linker so TLS modules stay in sync.
-2. **Global variable initialization** -- Sets up `__libc_globals`, a
-   write-protected structure containing the allocator dispatch table.
-3. **Common initialization** -- Calls `__libc_init_common()` which initializes
-   the system properties client, sets up the `environ` pointer, and configures
-   the heap allocator.
-4. **Netd client initialization** -- Registers DNS resolution hooks.
-5. **Callback registration** -- Provides the linker with callbacks for HWASan
-   library load/unload events and MTE stack remapping.
+1. **TLS 代次同步** —— 将 libc 的 TLS 代次计数器注册到链接器中，使 TLS 模块保持同步。
+2. **全局变量初始化** —— 设置 `__libc_globals`，这是一个写保护的结构体，包含分配器分发表。
+3. **公共初始化** —— 调用 `__libc_init_common()` 来初始化系统属性客户端、设置 `environ` 指针并配置堆分配器。
+4. **Netd 客户端初始化** —— 注册 DNS 解析钩子。
+5. **回调注册** —— 为链接器提供 HWASan 库加载/卸载事件和 MTE 栈重映射的回调。
 
-From `bionic/libc/bionic/libc_init_common.cpp` (lines 58-61):
+摘自 `bionic/libc/bionic/libc_init_common.cpp`（第 58–61 行）：
 
 ```cpp
 __LIBC_HIDDEN__ constinit WriteProtected<libc_globals> __libc_globals;
@@ -244,19 +184,13 @@ __LIBC_HIDDEN__ constinit _Atomic(bool) __libc_memtag_stack;
 __LIBC_HIDDEN__ constinit bool __libc_memtag_stack_abi;
 ```
 
-The `WriteProtected<>` template maps the globals structure into memory that is
-normally read-only. Modifications require explicitly acquiring a
-`ProtectedDataGuard`, which temporarily remaps the page as writable. This
-defends against corruption of critical data like the allocator dispatch table.
+`WriteProtected<>` 模板将全局变量结构体映射到通常只读的内存页中。修改时需要显式获取 `ProtectedDataGuard`，它会暂时将页面重新映射为可写。这可以防止分配器分发表等关键数据被破坏。
 
-### 7.1.5 Thread-Local Storage and the Bionic TCB
+### 7.1.5 线程局部存储与 Bionic 线程控制块
 
-Bionic's TLS implementation is tightly integrated with the kernel. Each thread
-has a **Thread Control Block (TCB)** accessible via a dedicated register
-(TPIDR_EL0 on AArch64, FS segment on x86-64). The TCB layout is defined in
-`bionic/libc/private/bionic_tls.h`.
+Bionic 的 TLS 实现与内核紧密集成。每个线程都有一个**线程控制块（Thread Control Block，TCB）**，可通过专用寄存器（AArch64 上为 TPIDR_EL0，x86-64 上为 FS 段寄存器）访问。TCB 布局定义在 `bionic/libc/private/bionic_tls.h` 中。
 
-From `bionic/libc/bionic/pthread_create.cpp` (lines 62-71):
+摘自 `bionic/libc/bionic/pthread_create.cpp`（第 62–71 行）：
 
 ```cpp
 __attribute__((no_stack_protector))
@@ -273,35 +207,28 @@ void __init_bionic_tls_ptrs(bionic_tcb* tcb, bionic_tls* tls) {
 }
 ```
 
-Key TLS slots include:
+关键 TLS 槽位包括：
 
-| Slot | Purpose |
+| 槽位 | 用途 |
 |------|---------|
-| `TLS_SLOT_SELF` | Pointer to the TCB itself |
-| `TLS_SLOT_THREAD_ID` | Thread ID for fast `gettid()` |
-| `TLS_SLOT_STACK_GUARD` | Stack canary for `-fstack-protector` |
-| `TLS_SLOT_BIONIC_TLS` | Pointer to the full `bionic_tls` structure |
-| `TLS_SLOT_DTV` | Dynamic Thread Vector for ELF TLS |
-| `TLS_SLOT_ART` | Reserved for the Android Runtime |
+| `TLS_SLOT_SELF` | 指向 TCB 自身的指针 |
+| `TLS_SLOT_THREAD_ID` | 用于快速 `gettid()` 的线程 ID |
+| `TLS_SLOT_STACK_GUARD` | 用于 `-fstack-protector` 的栈金丝雀（Stack Canary） |
+| `TLS_SLOT_BIONIC_TLS` | 指向完整的 `bionic_tls` 结构体的指针 |
+| `TLS_SLOT_DTV` | 用于 ELF TLS 的动态线程向量 |
+| `TLS_SLOT_ART` | 为 Android 运行时保留 |
 
-This fixed layout means that accessing thread-local state requires no function
-calls or hash table lookups -- just a register read and a constant offset. The
-stack guard canary, in particular, is accessed on every function entry and exit
-in stack-protected code, so its placement in a fixed TLS slot is critical for
-performance.
+这种固定布局意味着访问线程局部状态无需函数调用或哈希表查询，只需读取寄存器并加上常量偏移。特别是在启用了栈保护（stack-protected）的代码中，每次函数进入和退出都需要访问栈金丝雀，因此将其放在固定的 TLS 槽位对性能至关重要。
 
-### 7.1.6 Architecture-Specific Optimizations
+### 7.1.6 架构特定优化
 
-Bionic provides architecture-specific implementations for performance-critical
-functions. The most notable are the string and memory operations.
+Bionic 为性能关键的函数提供了架构特定的实现，其中最值得注意的是字符串和内存操作。
 
-**IFUNC (Indirect Function) Dispatch:**
+**IFUNC 分发：**
 
-On AArch64, functions like `memcpy`, `memset`, `strcmp`, and `strlen` are
-dispatched at program startup via GNU IFUNC resolvers. The resolver examines
-CPU capabilities and selects the optimal implementation.
+在 AArch64 上，类似 `memcpy`、`memset`、`strcmp` 和 `strlen` 这样的函数在程序启动时通过 GNU IFUNC 解析器进行分发。解析器会检查 CPU 特性并选择最优实现。
 
-From `bionic/libc/arch-arm64/ifuncs.cpp` (lines 37-50, 70-82):
+摘自 `bionic/libc/arch-arm64/ifuncs.cpp`（第 37–50 行、第 70–82 行）：
 
 ```cpp
 inline int implementer(uint64_t midr_el1) { return (midr_el1 >> 24) & 0xff; }
@@ -331,20 +258,14 @@ DEFINE_IFUNC_FOR(memcpy) {
 }
 ```
 
-This code reveals four `memcpy` implementations for AArch64:
+这段代码展示了 AArch64 上的四种 `memcpy` 实现：
 
-1. **MOPS (Memory Operations)** -- Uses the Armv8.8-A CPYFE instruction for
-   hardware-accelerated memory copy. This is the fastest path on supported
-   silicon.
-2. **Oryon non-temporal** -- Qualcomm Oryon cores (implementer 'Q', parts 0-15)
-   benefit from non-temporal stores that bypass the cache hierarchy for large
-   copies. The implementation is in `bionic/libc/arch-arm64/oryon/memcpy-nt.S`.
-3. **ASIMD (NEON)** -- Uses 128-bit SIMD load/store pairs. The standard fast
-   path for most AArch64 devices.
-4. **Generic** -- A scalar fallback for cores that lack ASIMD (theoretical on
-   AArch64, but present for completeness).
+1. **MOPS（内存操作指令）** —— 使用 Armv8.8-A CPYFE 指令实现硬件加速内存复制。在支持的芯片上，这是最快的执行路径。
+2. **Oryon 非临时存储** —— Qualcomm Oryon 核心（实现者 'Q'，部分 0–15）在大数据量复制时受益于非临时存储，从而绕过缓存层次。实现位于 `bionic/libc/arch-arm64/oryon/memcpy-nt.S`。
+3. **ASIMD（NEON）** —— 使用 128 位 SIMD 加载/存储对。这是大多数 AArch64 设备的标准快速路径。
+4. **通用回退** —— 为缺少 ASIMD 的核心提供的标量回退实现（在 AArch64 上仅具理论意义，但保留以保完备性）。
 
-Similarly, `memchr` has MTE-aware and standard variants:
+同样，`memchr` 具有 MTE 感知和标准两种变体：
 
 ```cpp
 DEFINE_IFUNC_FOR(memchr) {
@@ -356,74 +277,42 @@ DEFINE_IFUNC_FOR(memchr) {
 }
 ```
 
-The MTE-aware variant must handle the possibility that pointer tags in the
-search buffer do not match, requiring tag-stripped comparisons. Several
-resolvers in this file (for `memcpy`, `strlen`, `strcmp`, and others) carry an
-explicit `// TODO: enable the SVE version.` comment: the SVE-optimized routines
-exist upstream but are gated off until the relevant HWCAP detection is wired up,
-so on current silicon the dispatch falls through to the MOPS, Oryon, or ASIMD
-path.
+MTE 感知的变体必须处理搜索缓冲区中指针标签不匹配的情况，这要求进行标签剥离后的比较。该文件中多项解析器（用于 `memcpy`、`strlen`、`strcmp` 等）都带有明确的 `// TODO: enable the SVE version.` 注释：SVE 优化的例程已在上游实现，但在相关的 HWCAP 检测机制完成连接之前暂不启用，因此在当前硅片上的分发会回退到 MOPS、Oryon 或 ASIMD 路径。
 
-The hand-tuned AArch64 implementations these resolvers select between are not
-maintained inside Bionic. They come from Arm's `arm-optimized-routines` project,
-checked out at `external/arm-optimized-routines/` and pulled into libc as the
-`libarm-optimized-routines-string` and `libarm-optimized-routines-mem` static
-libraries (`bionic/libc/Android.bp`). Refreshing that import is how Bionic picks
-up new microarchitecture tunings without rewriting assembly by hand.
+这些解析器所选择的手工调优 AArch64 实现并非在 Bionic 内部维护。它们来自 Arm 的 `arm-optimized-routines` 项目，检出至 `external/arm-optimized-routines/`，并以静态库 `libarm-optimized-routines-string` 和 `libarm-optimized-routines-mem` 的形式链入 libc（见 `bionic/libc/Android.bp`）。通过刷新此导入，Bionic 无需手工重写汇编即可获得新的微架构优化。
 
-**Architecture-specific assembly files:**
+**架构特定的汇编文件：**
 
-Each architecture directory contains hand-written assembly for the most
-critical paths:
+每个架构目录都为最关键的路径提供了手工编写的汇编代码：
 
-| Architecture | Key Assembly Files |
+| 架构 | 关键汇编文件 |
 |-------------|-------------------|
-| `arch-arm64/bionic/` | `syscall.S`, `setjmp.S`, `vfork.S`, `__bionic_clone.S` |
-| `arch-arm64/string/` | `__memcpy_chk.S`, `__memset_chk.S` |
-| `arch-arm64/oryon/` | `memcpy-nt.S`, `memset-nt.S` |
-| `arch-arm/bionic/` | Cortex-A53/A55/A7/A9/A15/Krait/Kryo-specific routines |
-| `arch-x86_64/bionic/` | `syscall.S`, `setjmp.S` |
-| `arch-x86_64/string/` | SSE/AVX-optimized string operations |
-| `arch-riscv64/bionic/` | `syscall.S`, `setjmp.S` |
-| `arch-riscv64/string/` | RISC-V string operations |
+| `arch-arm64/bionic/` | `syscall.S`、`setjmp.S`、`vfork.S`、`__bionic_clone.S` |
+| `arch-arm64/string/` | `__memcpy_chk.S`、`__memset_chk.S` |
+| `arch-arm64/oryon/` | `memcpy-nt.S`、`memset-nt.S` |
+| `arch-arm/bionic/` | Cortex-A53/A55/A7/A9/A15/Krait/Kryo 特定的例程 |
+| `arch-x86_64/bionic/` | `syscall.S`、`setjmp.S` |
+| `arch-x86_64/string/` | SSE/AVX 优化的字符串操作 |
+| `arch-riscv64/bionic/` | `syscall.S`、`setjmp.S` |
+| `arch-riscv64/string/` | RISC-V 字符串操作 |
 
-The ARM 32-bit tree is particularly rich, with CPU-specific subdirectories for
-Cortex-A53, Cortex-A55, Cortex-A7, Cortex-A9, Cortex-A15, Krait (Qualcomm),
-and Kryo (Qualcomm). The IFUNC resolver on ARM selects among these at runtime
-based on `/proc/cpuinfo` or HWCAP values.
+ARM 32 位的代码树尤其丰富，拥有针对 Cortex-A53、Cortex-A55、Cortex-A7、Cortex-A9、Cortex-A15、Krait（Qualcomm）和 Kryo（Qualcomm）的 CPU 特定子目录。ARM 上的 IFUNC 解析器根据 `/proc/cpuinfo` 或 HWCAP 值在运行时从这些实现中选择。
 
-### 7.1.7 Upstream Code and the BSD Heritage
+### 7.1.7 上游代码与 BSD 传统
 
-Bionic does not implement everything from scratch. It imports code from three
-BSD operating systems:
+Bionic 并非所有代码都从头实现，它从三种 BSD 操作系统中导入了代码：
 
-- **OpenBSD**: Provides `strlcpy`, `strlcat`, `arc4random`, `reallocarray`,
-  and much of the standard string library. OpenBSD's focus on security makes
-  it a natural source for hardened implementations.
+- **OpenBSD**：提供了 `strlcpy`、`strlcat`、`arc4random`、`reallocarray` 以及标准字符串库的很大一部分。OpenBSD 对安全性的注重使其成为加固版实现的天然来源。
+- **FreeBSD**：贡献了数学库（`libm`）的部分代码、区域设置支持及一些字符串函数。
+- **NetBSD**：提供了 DNS 解析器（`bionic/libc/dns/`）和一些杂项工具函数。
 
-- **FreeBSD**: Contributes parts of the math library (`libm`), locale support,
-  and some string functions.
+导入的代码保存在单独的目录（`upstream-openbsd/`、`upstream-freebsd/`、`upstream-netbsd/`）中，并定期更新以纳入上游的错误修复和安全补丁。在 x86-64 上，部分字符串函数已切换至 FreeBSD 的优化实现（`memchr`、`memrchr`、`strrchr`、`strchrnul`、`memccpy`），而 `strtok`/`strtok_r`/`strpbrk`/`strsep` 则基于 Bionic 自有的 `strcspn`/`strspn`（`bionic/libc/bionic/string.cpp`）进行了重写。
 
-- **NetBSD**: Provides the DNS resolver (`bionic/libc/dns/`) and some
-  miscellaneous utility functions.
+**可移植 SIMD 实验：**
 
-Imports are kept in separate directories (`upstream-openbsd/`, `upstream-freebsd/`,
-`upstream-netbsd/`) and are periodically updated to incorporate upstream bug
-fixes and security patches. On x86-64, several string functions were switched
-to FreeBSD's optimized implementations (`memchr`, `memrchr`, `strrchr`,
-`strchrnul`, `memccpy`), and `strtok`/`strtok_r`/`strpbrk`/`strsep` were
-rewritten in terms of Bionic's own `strcspn`/`strspn` (`bionic/libc/bionic/string.cpp`).
+手工编写针对特定架构的汇编代码性能极佳，但维护成本高昂。为了用较少精力获得大部分加速效果，Bionic 新增了 `bionic/libc/portable-simd/` 目录，其中存放着用 C++ 模板编写的字符串例程，这些模板基于 `VectorTraits` 接口，并按不同的向量类型进行实例化。模板编译时依赖于 Google 的 Highway SIMD 库（`external/google-highway`），该库仅以头文件形式引入：
 
-**The portable-SIMD experiment:**
-
-Hand-written per-architecture assembly is fast but expensive to maintain. To get
-most of that speedup at a fraction of the effort, Bionic added a
-`bionic/libc/portable-simd/` directory holding string routines written once as
-C++ templates over a `VectorTraits` interface and instantiated per vector type.
-The templates are compiled against Google's Highway SIMD library
-(`external/google-highway`), pulled in header-only:
-
-From `bionic/libc/portable-simd/portable_simd_detail.h` (lines 88-92):
+摘自 `bionic/libc/portable-simd/portable_simd_detail.h`（第 88–92 行）：
 
 ```cpp
 #include <hwy/highway.h>
@@ -433,76 +322,57 @@ From `bionic/libc/portable-simd/portable_simd_detail.h` (lines 88-92):
 namespace hn = hwy::HWY_NAMESPACE;
 ```
 
-A single `strlen.cpp` is built once per target (SSE, AVX2, and so on), and
-Highway selects the right vector width at runtime. Functions are exported to the
-rest of libc through `portable_simd_exports.h`; `strlen`, `memchr`, `strspn`,
-and `strcspn` are the first to migrate. The directory's `README.md` is explicit
-that the goal is "80%+ of the benefit of carefully-written assembly with a
-fraction of the effort," not to beat the best hand-tuned routines.
+单个 `strlen.cpp` 会为每个目标（SSE、AVX2 等）构建一次，而 Highway 在运行时会选择合适的向量宽度。函数通过 `portable_simd_exports.h` 导出给 libc 的其他部分；`strlen`、`memchr`、`strspn` 和 `strcspn` 是首批迁移的函数。该目录的 `README.md` 明确表示其目标是“以很少的成本获得手工精心编写汇编 80%+ 的效能提升”，而并非要超越最好的手工优化例程。
 
-### 7.1.8 The Property System Client
+### 7.1.8 属性系统客户端
 
-Android's property system (`__system_property_get`, `__system_property_set`)
-is implemented partly in Bionic. The client-side code in
-`bionic/libc/system_properties/` provides lock-free reads from a shared memory
-region mapped into every process. This is how every process on Android can read
-system properties without IPC overhead.
+Android 的系统属性（`__system_property_get`、`__system_property_set`）部分在 Bionic 中实现。`bionic/libc/system_properties/` 中的客户端代码通过映射到每个进程的共享内存区域提供无锁读取。这就是 Android 上每个进程无需 IPC 开销即可读取系统属性的方式。
 
-The property area is initialized during `__libc_init_common()`:
+属性区域在 `__libc_init_common()` 过程中初始化：
 
-From `bionic/libc/bionic/libc_init_common.cpp` (line 54):
+摘自 `bionic/libc/bionic/libc_init_common.cpp`（第 54 行）：
 
 ```cpp
 extern "C" int __system_properties_init(void);
 ```
 
-This function maps the property area file (`/dev/__properties__/`) and sets up
-the internal data structures for property reads.
+该函数映射属性区文件（`/dev/__properties__/`）并设置属性读取所需的内部数据结构。
 
-### 7.1.9 Bionic vs. glibc: Feature Comparison
+### 7.1.9 Bionic 与 glibc 特性对比
 
-| Feature | Bionic | glibc |
+| 特性 | Bionic | glibc |
 |---------|--------|-------|
-| License | BSD | LGPL |
-| Size (stripped) | ~1 MB | ~8 MB |
-| Locale support | Minimal (ASCII + UTF-8) | Full ICU-level |
-| NSS modules | No | Yes |
-| Thread cancellation | No | Yes |
-| Stack protector | Fixed TLS slot | Variable offset |
-| Default allocator | Scudo | ptmalloc2 |
-| `dlopen` from APK | Yes (ZIP file support) | No |
-| `android_dlopen_ext` | Yes | N/A |
-| seccomp integration | Built-in | External |
-| Property system | Built-in | N/A |
-| FORTIFY_SOURCE | Enhanced | Standard |
+| 许可协议 | BSD | LGPL |
+| 尺寸（剥离后） | ~1 MB | ~8 MB |
+| 区域设置支持 | 最小化（ASCII + UTF-8） | 完整的 ICU 级别 |
+| NSS 模块 | 不支持 | 支持 |
+| 线程取消 | 不支持 | 支持 |
+| 栈保护 | 固定的 TLS 槽位 | 可变偏移量 |
+| 默认分配器 | Scudo | ptmalloc2 |
+| 从 APK 加载动态库 | 支持（支持 ZIP 文件） | 不支持 |
+| `android_dlopen_ext` | 支持 | 不适用 |
+| seccomp 集成 | 内置 | 外部 |
+| 属性系统 | 内置 | 不适用 |
+| FORTIFY_SOURCE | 增强版 | 标准版 |
 
-### 7.1.10 Memory Safety Features
+### 7.1.10 内存安全特性
 
-Bionic incorporates several memory safety features that have no glibc equivalent:
+Bionic 包含多项 glibc 不具备的内存安全特性：
 
-**MTE (Memory Tagging Extension):**
-On Armv8.5-A and later hardware, Bionic supports MTE for both heap and stack
-memory. The `note_memtag_heap_async.S` and `note_memtag_heap_sync.S` files in
-`arch-arm64/bionic/` contain ELF notes that request MTE for heap allocations.
+**MTE（内存标记扩展）：**
+在 Armv8.5-A 及以后的硬件上，Bionic 支持堆内存和栈内存的 MTE。`arch-arm64/bionic/` 中的 `note_memtag_heap_async.S` 和 `note_memtag_heap_sync.S` 文件包含请求为堆分配启用 MTE 的 ELF 注释。
 
-**Scudo hardened allocator:**
-Bionic's default allocator is Scudo, a security-hardened allocator that provides
-guard pages, quarantine zones, and integrity checks. The dispatch mechanism in
-`malloc_common.cpp` allows Scudo to be transparently replaced with debug
-allocators.
+**Scudo 加固分配器：**
+Bionic 的默认分配器是 Scudo，这是一种经过安全加固的分配器，提供保护页、隔离区和完整性检查。`malloc_common.cpp` 中的分发机制使 Scudo 能够被透明地替换为调试分配器。
 
-**GWP-ASan:**
-A sampling allocator that catches use-after-free and buffer overflow bugs in
-production, integrated via `gwp_asan_wrappers.h`.
+**GWP-ASan：**
+一种采样分配器，集成于 `gwp_asan_wrappers.h` 中，可在生产环境中捕获释放后使用（use-after-free）和缓冲区溢出错误。
 
-**FORTIFY_SOURCE:**
-Bionic's FORTIFY implementation is more aggressive than glibc's, with additional
-compile-time and runtime checks for buffer overflows in string and memory
-functions.
+**FORTIFY_SOURCE：**
+Bionic 的 FORTIFY 实现比 glibc 更激进，在编译时和运行时对字符串和内存函数中的缓冲区溢出进行额外的检查。
 
-**Tagged pointers:**
-Even without MTE hardware, Bionic can tag the top byte of heap pointers
-(Top-Byte Ignore / TBI on ARM) to detect certain classes of memory corruption.
+**带标签指针：**
+即使没有 MTE 硬件，Bionic 也能标记堆指针的高位字节（ARM 上的 Top-Byte Ignore/TBI），以检测特定类的内存损坏。
 
 ```mermaid
 graph TD
@@ -524,17 +394,13 @@ graph TD
 ```
 
 ---
+## 7.2 系统调用接口（System Call Interface）
 
-## 7.2 System Call Interface
+### 7.2.1 Android 系统调用的工作方式
 
-### 7.2.1 How System Calls Work on Android
+用户空间代码与 Linux 内核之间的每一次交互都必须经过系统调用。Bionic 提供了此接口的用户空间部分：负责从用户态切换到内核态的薄汇编存根（stub），以及提供 POSIX API 的 C 包装函数。
 
-Every interaction between user-space code and the Linux kernel passes through a
-system call. Bionic provides the user-space half of this interface: the thin
-assembly stubs that transition from user mode to kernel mode, and the C wrapper
-functions that provide the POSIX API.
-
-The system call interface has three layers:
+系统调用接口分为三层：
 
 ```mermaid
 graph TD
@@ -550,14 +416,13 @@ graph TD
     style E fill:#e8f5e9
 ```
 
-### 7.2.2 SYSCALLS.TXT: The System Call Definition File
+### 7.2.2 SYSCALLS.TXT：系统调用定义文件
 
-All system call stubs in Bionic are auto-generated from a single definition
-file:
+Bionic 中的所有系统调用存根都是从一个统一的定义文件自动生成的：
 
-**Source file:** `bionic/libc/SYSCALLS.TXT` (391 lines)
+**源文件**：`bionic/libc/SYSCALLS.TXT`（391 行）
 
-From `bionic/libc/SYSCALLS.TXT` (lines 1-14):
+来自 `bionic/libc/SYSCALLS.TXT`（第 1-14 行）：
 
 ```
 # This file is used to automatically generate bionic's system call stubs.
@@ -575,70 +440,56 @@ From `bionic/libc/SYSCALLS.TXT` (lines 1-14):
 #     arch      ::= "arm" | "arm64" | "riscv64" | "x86" | "x86_64" | "lp32" | "lp64"
 ```
 
-Each line in SYSCALLS.TXT describes one system call with its function name,
-optional aliases, parameter types, and the architectures on which it should
-be generated. The format supports several important patterns:
+SYSCALLS.TXT 中的每一行都描述了一个系统调用，包括其函数名、可选的别名、参数类型以及应为其生成存根的架构。其格式支持若干重要模式：
 
-**Direct system call mapping:**
+**直接系统调用映射：**
 ```
 read(int, void*, size_t)        all
 write(int, const void*, size_t) all
 ```
 
-**Renamed system calls (where the C name differs from the kernel name):**
+**重命名的系统调用（C 函数名与内核名不同）：**
 ```
 __close:close(int)  all
 __getpid:getpid()  all
 __openat:openat(int, const char*, int, mode_t) all
 ```
 
-The `__close:close` syntax means "generate a function named `__close` that
-invokes the kernel's `close` system call." The actual `close()` function that
-applications call is a C wrapper in `bionic/libc/bionic/` that performs
-additional work (like FORTIFY checks or fdsan validation) before calling
-`__close`.
+`__close:close` 语法表示“生成一个名为 `__close` 的函数，该函数调用内核的 `close` 系统调用”。应用程序实际调用的 `close()` 函数是 `bionic/libc/bionic/` 中的一个 C 包装器，在调用 `__close` 之前会执行额外工作（如 FORTIFY 检查或 fdsan 校验）。
 
-**Architecture-conditional system calls:**
+**按架构条件生成的系统调用：**
 ```
 getuid:getuid32()   lp32
 getuid()            lp64
 ```
 
-On 32-bit platforms (`lp32`), the `getuid` function calls the kernel's
-`getuid32` system call (because the original `getuid` uses 16-bit UIDs). On
-64-bit platforms (`lp64`), it calls `getuid` directly.
+在 32 位平台（`lp32`）上，`getuid` 函数调用内核的 `getuid32` 系统调用（因为原始的 `getuid` 使用 16 位 UID）。在 64 位平台（`lp64`）上，则直接调用 `getuid`。
 
-**Aliased functions:**
+**函数别名：**
 ```
 lseek|lseek64(int, off_t, int) lp64
 _exit|_Exit:exit_group(int)    all
 ```
 
-The pipe symbol creates multiple symbol aliases that share the same
-implementation. On 64-bit systems, `lseek` and `lseek64` are identical because
-`off_t` is 64-bit.
+竖线符号会创建多个共享同一实现的符号别名。在 64 位系统上，`lseek` 和 `lseek64` 完全相同，因为 `off_t` 是 64 位的。
 
-**x86 socketcall multiplexing:**
+**x86 socketcall 复用：**
 ```
 __socket:socketcall:1(int, int, int) x86
 __connect:socketcall:3(int, struct sockaddr*, socklen_t) x86
 ```
 
-On 32-bit x86, socket operations are multiplexed through a single `socketcall`
-system call, with a numeric sub-command. Bionic's generator handles this
-automatically.
+在 32 位 x86 上，Socket 操作通过一个独立的 `socketcall` 系统调用加上数字子命令进行复用。Bionic 的生成器会自动处理这一点。
 
-### 7.2.3 System Call Stub Generation
+### 7.2.3 系统调用存根生成
 
-The `gensyscalls.py` script (`bionic/libc/tools/gensyscalls.py`) reads
-SYSCALLS.TXT and generates architecture-specific assembly stubs. The supported
-architectures are:
+`gensyscalls.py` 脚本（`bionic/libc/tools/gensyscalls.py`）读取 SYSCALLS.TXT 并生成特定于架构的汇编存根。支持的架构有：
 
 ```python
 SupportedArchitectures = [ "arm", "arm64", "riscv64", "x86", "x86_64" ]
 ```
 
-**ARM 32-bit stub (4 or fewer register arguments):**
+**ARM 32 位存根（寄存器参数数量 ≤ 4）：**
 
 ```asm
 ENTRY(%(func)s)
@@ -655,13 +506,11 @@ ENTRY(%(func)s)
 END(%(func)s)
 ```
 
-On ARM, the system call number goes in register r7, and the SWI (Software
-Interrupt) instruction traps into the kernel. The stub saves and restores r7
-(which is the frame pointer in Thumb mode) to avoid corrupting the call stack.
+在 ARM 上，系统调用号放入寄存器 r7，SWI（软件中断）指令陷入内核。存根会保存和恢复 r7（Thumb 模式下的帧指针），以避免破坏调用栈。
 
-**AArch64 syscall function:**
+**AArch64 syscall 函数：**
 
-From `bionic/libc/arch-arm64/bionic/syscall.S` (lines 31-49):
+来自 `bionic/libc/arch-arm64/bionic/syscall.S`（第 31-49 行）：
 
 ```asm
 ENTRY(syscall)
@@ -685,18 +534,13 @@ ENTRY(syscall)
 END(syscall)
 ```
 
-This is the generic `syscall()` function for AArch64. The system call number
-goes in x8, and up to six arguments go in x0-x5. The `SVC #0` instruction
-enters the kernel. On return, if x0 contains a value in the range
-[-MAX_ERRNO, -1], the error is negated and stored in `errno` via
-`__set_errno_internal`.
+这是 AArch64 的通用 `syscall()` 函数。系统调用号放入 x8，最多六个参数放入 x0 至 x5。`SVC #0` 指令进入内核。返回时，如果 x0 的值在 [-MAX_ERRNO, -1] 范围内，该错误会被取反并通过 `__set_errno_internal` 存入 `errno`。
 
-### 7.2.4 The System Call Catalog
+### 7.2.4 系统调用目录
 
-SYSCALLS.TXT defines system calls in several categories. Here is a breakdown
-of the major groups:
+SYSCALLS.TXT 按类别定义了系统调用。以下是主要分组的分解：
 
-**Process and identity management:**
+**进程与身份管理：**
 ```
 getuid(), getgid(), geteuid(), getegid()
 setuid(), setgid(), setresuid(), setresgid()
@@ -705,7 +549,7 @@ kill(), tgkill()
 execve(), clone(), _exit()
 ```
 
-**File descriptors:**
+**文件描述符：**
 ```
 read(), write(), pread64(), pwrite64()
 __close:close(), __openat:openat()
@@ -713,28 +557,28 @@ __fcntl64:fcntl64() (lp32), __fcntl:fcntl() (lp64)
 __dup:dup(), __dup3:dup3()
 ```
 
-**Memory management:**
+**内存管理：**
 ```
 __mmap2:mmap2() (lp32), mmap|mmap64() (lp64)
 munmap(), mprotect(), madvise(), mremap()
 __brk:brk(), mseal() (lp64 only)
 ```
 
-**File system:**
+**文件系统：**
 ```
 chdir(), mount(), umount2(), getcwd()
 fstatat64(), statx()
 setxattr(), getxattr(), listxattr()
 ```
 
-**Networking (per-architecture):**
+**网络（按架构）：**
 ```
 __socket:socket()              arm,lp64
 __socket:socketcall:1()        x86
 bind(), listen(), __accept4:accept4()
 ```
 
-**Signals:**
+**信号：**
 ```
 __rt_sigaction:rt_sigaction()
 __rt_sigprocmask:rt_sigprocmask()
@@ -742,7 +586,7 @@ __rt_sigsuspend:rt_sigsuspend()
 __signalfd4:signalfd4()
 ```
 
-**Architecture-specific:**
+**架构特定：**
 ```
 __set_tls:__ARM_NR_set_tls(void*)                    arm
 cacheflush:__ARM_NR_cacheflush(long, long, long)     arm
@@ -751,23 +595,18 @@ __set_thread_area:set_thread_area(void*)              x86
 arch_prctl(int, unsigned long)                        x86_64
 ```
 
-**VDSO-accelerated calls:**
+**VDSO 加速调用：**
 ```
 __clock_getres:clock_getres(clockid_t, struct timespec*) all
 __clock_gettime:clock_gettime(clockid_t, struct timespec*) all
 __gettimeofday:gettimeofday(struct timeval*, struct timezone*) all
 ```
 
-These three system calls are typically handled by the VDSO (Virtual Dynamic
-Shared Object), which the kernel maps into every process. The VDSO contains
-user-space implementations of these calls that read from kernel-managed shared
-memory pages, avoiding the overhead of a full kernel transition. Bionic's
-dynamic linker explicitly loads the VDSO (see Section 7.3).
+这三个系统调用通常由 VDSO（虚拟动态共享对象）处理，内核会将其映射到每个进程。VDSO 包含这些调用的用户空间实现，它们从内核管理的共享内存页中读取数据，避免了完整内核切换的开销。Bionic 的动态链接器会显式加载 VDSO（参见第 7.3 节）。
 
-### 7.2.5 LP32 vs. LP64 Differences
+### 7.2.5 LP32 与 LP64 的差异
 
-The system call interface differs significantly between 32-bit and 64-bit
-platforms:
+系统调用接口在 32 位和 64 位平台之间存在显著差异：
 
 ```mermaid
 graph LR
@@ -795,13 +634,9 @@ graph LR
     style B1 fill:#e1f5fe
 ```
 
-On 32-bit systems, many system calls have `64` suffixes or use register pairs
-for 64-bit arguments. The SYSCALLS.TXT generator handles the ABI requirements
-automatically, including ARM's constraint that 64-bit argument pairs must start
-on an even-numbered register.
+在 32 位系统上，许多系统调用带有 `64` 后缀，或使用寄存器对来传递 64 位参数。SYSCALLS.TXT 生成器会自动处理 ABI 要求，包括 ARM 的约束——64 位参数对必须从偶数号寄存器开始。
 
-The time64 variants (lines 76-91 of `SECCOMP_ALLOWLIST_COMMON.TXT`) are
-particularly notable:
+time64 变体（`SECCOMP_ALLOWLIST_COMMON.TXT` 第 76-91 行）尤其值得注意：
 
 ```
 clock_gettime64(clockid_t, timespec64*) lp32
@@ -809,37 +644,33 @@ clock_settime64(clockid_t, const timespec64*) lp32
 futex_time64(int*, int, int, const timespec64*, int*, int) lp32
 ```
 
-These were added for the Y2038 problem: 32-bit `time_t` overflows in January
+这些是为应对 Y2038 问题而添加的：32 位 `time_t` 将在 2038 年 1 月溢出。
 
-> The `*_time64` system calls use 64-bit time structures even on 32-bit platforms.
+> `*_time64` 系统调用即使在 32 位平台上也会使用 64 位时间结构。
 
-### 7.2.6 Seccomp-BPF: System Call Filtering
+### 7.2.6 Seccomp-BPF：系统调用过滤
 
-Android restricts which system calls are available to application processes
-using seccomp-BPF (Secure Computing with Berkeley Packet Filter). This is a
-critical security boundary: even if an attacker achieves arbitrary code
-execution within an app process, they cannot invoke dangerous system calls
-that the seccomp filter blocks.
+Android 使用 seccomp-BPF（带伯克利包过滤器（Berkeley Packet Filter）的安全计算）来限制应用程序进程可用的系统调用。这是一道关键的安全边界：即使攻击者在应用进程中实现了任意代码执行，也无法调用被 seccomp 过滤器阻止的危险系统调用。
 
-The seccomp policy is built from multiple text files:
+Seccomp 策略由多个文本文件构建而成：
 
-| File | Purpose |
+| 文件 | 用途 |
 |------|---------|
-| `SYSCALLS.TXT` | Base set of system calls bionic needs |
-| `SECCOMP_ALLOWLIST_COMMON.TXT` | Additional allowed calls (all processes) |
-| `SECCOMP_ALLOWLIST_APP.TXT` | Additional allowed calls (app processes only) |
-| `SECCOMP_ALLOWLIST_SYSTEM.TXT` | Additional allowed calls (system server only) |
-| `SECCOMP_BLOCKLIST_APP.TXT` | Calls removed from apps even if in SYSCALLS.TXT |
-| `SECCOMP_BLOCKLIST_COMMON.TXT` | Calls removed from all Zygote children |
-| `SECCOMP_PRIORITY.TXT` | Syscalls to check first (hot path optimization) |
+| `SYSCALLS.TXT` | Bionic 所需的基础系统调用集合 |
+| `SECCOMP_ALLOWLIST_COMMON.TXT` | 额外允许的调用（所有进程） |
+| `SECCOMP_ALLOWLIST_APP.TXT` | 额外允许的调用（仅应用进程） |
+| `SECCOMP_ALLOWLIST_SYSTEM.TXT` | 额外允许的调用（仅系统服务器） |
+| `SECCOMP_BLOCKLIST_APP.TXT` | 从应用中移除的调用，即使在 SYSCALLS.TXT 中 |
+| `SECCOMP_BLOCKLIST_COMMON.TXT` | 从所有 Zygote 子进程中移除的调用 |
+| `SECCOMP_PRIORITY.TXT` | 优先检查的系统调用（热路径优化） |
 
-**The formula for the final policy:**
+**最终策略的计算公式：**
 
 ```
 Final Allowlist = SYSCALLS.TXT - BLOCKLIST + ALLOWLIST
 ```
 
-From `bionic/libc/SECCOMP_BLOCKLIST_APP.TXT` (lines 1-7):
+来自 `bionic/libc/SECCOMP_BLOCKLIST_APP.TXT`（第 1-7 行）：
 
 ```
 # The final seccomp allowlist is SYSCALLS.TXT - SECCOMP_BLOCKLIST.TXT
@@ -848,10 +679,9 @@ From `bionic/libc/SECCOMP_BLOCKLIST_APP.TXT` (lines 1-7):
 #   the allowlist file
 ```
 
-**Blocked system calls for apps:**
+**应用被阻止的系统调用：**
 
-The `SECCOMP_BLOCKLIST_APP.TXT` file (50 lines) removes dangerous system calls
-from app processes:
+`SECCOMP_BLOCKLIST_APP.TXT` 文件（50 行）从应用进程中移除了危险系统调用：
 
 ```
 # Syscalls to modify IDs.
@@ -874,19 +704,16 @@ mount(const char*, const char*, const char*, unsigned long, const void*)  all
 reboot(int, int, int, void*)  all
 ```
 
-These are system calls that exist in SYSCALLS.TXT (because system daemons need
-them) but are too dangerous for unprivileged app processes.
+这些系统调用存在于 SYSCALLS.TXT 中（因为系统守护进程需要它们），但对未提权的应用进程来说过于危险。
 
-**The common blocklist** (`SECCOMP_BLOCKLIST_COMMON.TXT`) adds:
+**通用阻止列表**（`SECCOMP_BLOCKLIST_COMMON.TXT` 添加）：
 
 ```
 swapon(const char*, int) all
 swapoff(const char*) all
 ```
 
-**The app allowlist** (`SECCOMP_ALLOWLIST_APP.TXT`, 61 lines) re-enables
-specific calls that apps need but are not in the base SYSCALLS.TXT set, often
-for backward compatibility:
+**应用允许列表**（`SECCOMP_ALLOWLIST_APP.TXT`，61 行）重新启用了应用需要但不在基础 SYSCALLS.TXT 集合中的特定调用，通常是为了向后兼容：
 
 ```
 # Needed for debugging 32-bit Chrome
@@ -900,31 +727,24 @@ open(const char *path, int oflag, ... ) lp32,x86_64
 renameat(int, const char*, int, const char*)  arm,x86,arm64,x86_64
 ```
 
-Each entry references an Android bug tracker ID, documenting why the exception
-exists.
+每个条目都引用了一个 Android 错误跟踪器 ID，以记录该例外存在的原因。
 
-**Priority optimization:**
+**优先级优化：**
 
-From `bionic/libc/SECCOMP_PRIORITY.TXT` (lines 9-10):
+来自 `bionic/libc/SECCOMP_PRIORITY.TXT`（第 9-10 行）：
 
 ```
 futex
 ioctl
 ```
 
-These two system calls are checked first in the BPF filter. Since `futex` and
-`ioctl` are the most frequently invoked system calls in a typical Android
-process (futex for mutex/condvar operations, ioctl for Binder IPC), checking
-them first minimizes the average number of BPF instructions executed per system
-call.
+这两个系统调用在 BPF 过滤器中会被优先检查。由于 `futex` 和 `ioctl` 是典型 Android 进程中最频繁被调用的系统调用（futex 用于互斥锁/条件变量操作，ioctl 用于 Binder IPC），优先检查它们可以最小化每次系统调用所执行的 BPF 指令的平均数量。
 
-### 7.2.7 Seccomp Policy Installation
+### 7.2.7 Seccomp 策略安装
 
-The seccomp filter is installed by the Zygote process before it forks
-application processes. The implementation is in
-`bionic/libc/seccomp/seccomp_policy.cpp`.
+Seccomp 过滤器由 Zygote 进程在派生应用程序进程之前安装。其实现位于 `bionic/libc/seccomp/seccomp_policy.cpp`。
 
-From `bionic/libc/seccomp/seccomp_policy.cpp` (lines 33-94):
+来自 `bionic/libc/seccomp/seccomp_policy.cpp`（第 33-94 行）：
 
 ```cpp
 #if defined __arm__ || defined __aarch64__
@@ -945,11 +765,9 @@ static const struct sock_filter* secondary_app_filter = arm_app_filter;
 #endif
 ```
 
-The filter handles dual-architecture systems (e.g., a 64-bit kernel running
-32-bit apps) by checking the architecture field in the seccomp data structure
-and jumping to the appropriate filter:
+过滤器通过检查 seccomp 数据结构中的架构字段，并跳转到对应的过滤器来处理双架构系统（例如，64 位内核运行 32 位应用）：
 
-From `bionic/libc/seccomp/seccomp_policy.cpp` (lines 128-141):
+来自 `bionic/libc/seccomp/seccomp_policy.cpp`（第 128-141 行）：
 
 ```cpp
 static size_t ValidateArchitectureAndJumpIfNeeded(filter& f) {
@@ -961,7 +779,7 @@ static size_t ValidateArchitectureAndJumpIfNeeded(filter& f) {
 }
 ```
 
-**The BPF program structure:**
+**BPF 程序结构：**
 
 ```mermaid
 graph TD
@@ -989,16 +807,15 @@ graph TD
     style F2 fill:#c8e6c9
 ```
 
-Three separate filter profiles are generated:
+系统会生成三种独立的过滤器配置文件：
 
-1. **App filter** -- For regular application processes
-2. **App Zygote filter** -- For app zygote processes (used by isolated services)
-3. **System filter** -- For system server and privileged daemons
+1. **App 过滤器**——用于常规应用程序进程
+2. **App Zygote 过滤器**——用于应用 zygote 进程（由隔离服务使用）
+3. **System 过滤器**——用于系统服务器和特权守护进程
 
-The filters are compiled from C structures into BPF bytecode and installed
-using `prctl(PR_SET_SECCOMP)`:
+过滤器从 C 结构编译为 BPF 字节码，并使用 `prctl(PR_SET_SECCOMP)` 进行安装：
 
-From `bionic/libc/seccomp/seccomp_policy.cpp` (lines 193-199):
+来自 `bionic/libc/seccomp/seccomp_policy.cpp`（第 193-199 行）：
 
 ```cpp
 static bool install_filter(filter const& f) {
@@ -1009,18 +826,13 @@ static bool install_filter(filter const& f) {
     if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) < 0) {
 ```
 
-The `SECCOMP_RET_TRAP` action sends a SIGSYS signal to the process, which
-Android's debuggerd captures for crash reporting. This produces a clear
-crash report that identifies the forbidden system call, aiding debugging.
+`SECCOMP_RET_TRAP` 动作会向进程发送 SIGSYS 信号，Android 的 debuggerd 会捕获该信号以生成崩溃报告。这样能产生清晰的崩溃报告，指出被禁止的系统调用，有助于调试。
 
-### 7.2.8 VDSO: Avoiding System Call Overhead
+### 7.2.8 VDSO：规避系统调用开销
 
-For the most performance-sensitive system calls, the kernel provides a Virtual
-Dynamic Shared Object (VDSO) -- a tiny shared library mapped by the kernel into
-every process's address space. Bionic's dynamic linker explicitly locates and
-links the VDSO.
+对于性能最敏感的系统调用，内核提供了 VDSO（虚拟动态共享对象）——一个由内核映射到每个进程地址空间的微小共享库。Bionic 的动态链接器会显式定位并链接 VDSO。
 
-From `bionic/linker/linker_main.cpp` (lines 184-205):
+来自 `bionic/linker/linker_main.cpp`（第 184-205 行）：
 
 ```cpp
 static void add_vdso() {
@@ -1050,72 +862,56 @@ static void add_vdso() {
 }
 ```
 
-The VDSO is located via the `AT_SYSINFO_EHDR` auxiliary vector entry, which
-the kernel places on the process stack at exec time. The linker treats the
-VDSO like any other shared library -- creating a `soinfo` structure, running
-the prelink and link phases -- but the VDSO's code runs entirely in user space,
-reading kernel-maintained data structures to answer queries like "what time is
-it?" without a mode switch.
+VDSO 通过 `AT_SYSINFO_EHDR` 辅助向量条目定位，内核在执行时会将此条目放在进程栈上。链接器将 VDSO 视为其他共享库一样处理——创建 `soinfo` 结构，运行预链接和链接阶段——但 VDSO 的代码完全在用户空间运行，读取内核维护的数据结构来回答诸如“现在几点？”的查询，无需模式切换。
 
-VDSO-accelerated calls in Bionic:
+Bionic 中 VDSO 加速的调用：
 
-- `clock_gettime()` -- The single most frequently called time function
-- `clock_getres()` -- Clock resolution query
-- `gettimeofday()` -- Legacy time-of-day query
+- `clock_gettime()` —— 调用频率最高的时间函数
+- `clock_getres()` —— 时钟分辨率查询
+- `gettimeofday()` —— 传统时间查询
 
 ---
+## 7.3 动态链接器（Dynamic Linker）
 
-## 7.3 The Dynamic Linker
+### 7.3.1 概述
 
-### 7.3.1 Overview
+动态链接器（64 位设备上为 `/system/bin/linker64`，32 位设备上为 `/system/bin/linker`）负责加载 Android 上所有动态链接的可执行文件与共享库。它是内核映射新进程后执行的第一段用户空间代码，其正确运作对系统上每一个原生二进制文件都至关重要。
 
-The dynamic linker (`/system/bin/linker64` on 64-bit devices, `/system/bin/linker`
-on 32-bit) is responsible for loading every dynamically-linked executable and
-shared library on Android. It is the first user-space code to execute after the
-kernel maps a new process, and its correct operation is essential for every
-native binary on the system.
+链接器源码位于 `bionic/linker/`，包含约 50 个源文件，总计超过 7000 行 C++。关键文件如下：
 
-The linker source lives in `bionic/linker/` and comprises approximately 50
-source files totaling over 7,000 lines of C++. The key files are:
-
-| File | Lines | Purpose |
+| 文件 | 行数 | 作用 |
 |------|-------|---------|
-| `linker.cpp` | 3,791 | Core linking logic: library search, loading, namespace management |
-| `linker_phdr.cpp` | 1,737 | ELF parsing, segment loading, address space management |
-| `linker_main.cpp` | 859 | Entry point, initialization, main linking sequence |
-| `linker_relocate.cpp` | 686 | Relocation processing |
-| `linker_namespaces.h` | 183 | Namespace data structures |
-| `linker_soinfo.h` | 539 | `soinfo` structure definition |
-| `linker_config.cpp` | 619 | Configuration file parser |
-| `dlfcn.cpp` | 357 | `dlopen`/`dlsym` API surface |
+| `linker.cpp` | 3,791 | 核心链接逻辑：库搜索、加载、命名空间管理 |
+| `linker_phdr.cpp` | 1,737 | ELF 解析、段加载、地址空间管理 |
+| `linker_main.cpp` | 859 | 入口点、初始化、主要链接流程 |
+| `linker_relocate.cpp` | 686 | 重定位处理 |
+| `linker_namespaces.h` | 183 | 命名空间数据结构 |
+| `linker_soinfo.h` | 539 | `soinfo` 结构定义 |
+| `linker_config.cpp` | 619 | 配置文件解析器 |
+| `dlfcn.cpp` | 357 | `dlopen`/`dlsym` API 界面 |
 
-### 7.3.2 The Linker Entry Point
+### 7.3.2 链接器入口点
 
-When the kernel executes a dynamically-linked ELF binary, it:
+当内核执行一个动态链接的 ELF 二进制文件时，它会：
 
-1. Maps the executable's PT_LOAD segments
-2. Reads the PT_INTERP segment to find the linker path (e.g., `/system/bin/linker64`)
-3. Maps the linker into the process
-4. Sets up the auxiliary vector (AT_PHDR, AT_ENTRY, AT_BASE, etc.)
-5. Transfers control to the linker's entry point
+1. 映射可执行文件的 PT_LOAD 段
+2. 读取 PT_INTERP 段以找到链接器路径（例如 `/system/bin/linker64`）
+3. 将链接器映射到进程
+4. 设置辅助向量（auxiliary vector，包括 AT_PHDR、AT_ENTRY、AT_BASE 等）
+5. 将控制权转交给链接器的入口点
 
-The linker's entry point is `_start` (in architecture-specific assembly), which
-calls `__linker_init`. This function faces a bootstrapping problem: the linker
-itself is a dynamically-linked binary that needs to be relocated before it can
-relocate anything else.
+链接器的入口点是 `_start`（用架构相关的汇编编写），它会调用 `__linker_init`。这个函数面临一个自举问题：链接器本身是一个动态链接的二进制文件，在能够重定位其他内容之前，必须先对自身进行重定位。
 
-The solution is a two-phase initialization:
+解决方案是一个两阶段的初始化：
 
-1. **Self-relocation** -- Process the linker's own relocations using only
-   position-independent code (no external symbol references)
-2. **Main link** -- Load and link the executable and all its dependencies
+1. **自重定位（Self-relocation）** -- 仅使用位置无关代码（无外部符号引用）处理链接器自身的重定位
+2. **主链接（Main link）** -- 加载并链接可执行文件及其所有依赖
 
-### 7.3.3 The Main Linking Sequence
+### 7.3.3 主链接流程
 
-The `linker_main` function in `bionic/linker/linker_main.cpp` orchestrates the
-entire linking process.
+`bionic/linker/linker_main.cpp` 中的 `linker_main` 函数协调整个链接过程。
 
-From `bionic/linker/linker_main.cpp` (lines 297-525):
+从 `bionic/linker/linker_main.cpp`（第 297-525 行）：
 
 ```cpp
 static ElfW(Addr) linker_main(KernelArgumentBlock& args,
@@ -1135,7 +931,7 @@ static ElfW(Addr) linker_main(KernelArgumentBlock& args,
   linker_debuggerd_init();
 ```
 
-The function proceeds through these phases:
+该函数经历以下几个阶段：
 
 ```mermaid
 graph TD
@@ -1166,7 +962,7 @@ graph TD
     style S fill:#c8e6c9
 ```
 
-**Phase 1: Environment and Security**
+**阶段 1：环境与安全**
 
 ```cpp
   // These should have been sanitized by __libc_init_AT_SECURE, but the
@@ -1179,14 +975,11 @@ graph TD
   }
 ```
 
-When `AT_SECURE` is set (the executable is setuid/setgid), `LD_LIBRARY_PATH`
-and `LD_PRELOAD` are ignored. This prevents privilege escalation attacks where a
-user sets these variables to inject malicious libraries into a privileged
-process.
+当 `AT_SECURE` 被设置（可执行文件是 setuid/setgid），`LD_LIBRARY_PATH` 和 `LD_PRELOAD` 将被忽略。这可以防止权限提升攻击，即用户设置这些变量向特权进程注入恶意库。
 
-**Phase 2: Executable Initialization**
+**阶段 2：可执行文件初始化**
 
-From `bionic/linker/linker_main.cpp` (lines 340-358):
+从 `bionic/linker/linker_main.cpp`（第 340-358 行）：
 
 ```cpp
   const ExecutableInfo exe_info = exe_to_load ?
@@ -1208,15 +1001,11 @@ From `bionic/linker/linker_main.cpp` (lines 340-358):
   set_bss_vma_name(si);
 ```
 
-The `get_executable_info` function reads the executable's program headers from
-the auxiliary vector (`AT_PHDR`, `AT_PHNUM`, `AT_ENTRY`). The kernel has
-already mapped the executable, so the linker just needs to find the headers.
+`get_executable_info` 函数从辅助向量（`AT_PHDR`、`AT_PHNUM`、`AT_ENTRY`）读取可执行文件的程序头。内核已经映射了该可执行文件，因此链接器只需找到这些头即可。
 
-The `soinfo` structure is the linker's per-library metadata. It is allocated
-from a custom block allocator (`LinkerTypeAllocator<soinfo>`) that maps memory
-in page-sized blocks, enabling write-protection via `ProtectedDataGuard`.
+`soinfo` 结构是链接器用来存储每个库元数据的数据结构。它从自定义的块分配器（`LinkerTypeAllocator<soinfo>`）中分配，该分配器以页面大小为单位映射内存，从而可以通过 `ProtectedDataGuard` 进行写保护。
 
-**Phase 3: Namespace Initialization and Dependency Loading**
+**阶段 3：命名空间初始化与依赖加载**
 
 ```cpp
   std::vector<android_namespace_t*> namespaces =
@@ -1242,12 +1031,9 @@ in page-sized blocks, enabling write-protection via `ProtectedDataGuard`.
   }
 ```
 
-The `prelink_image` method parses the `.dynamic` section to extract symbol
-tables, relocation tables, DT_NEEDED entries, and initialization/finalization
-functions. The `find_libraries` function then performs a breadth-first
-dependency walk, loading each library and adding it to the appropriate namespace.
+`prelink_image` 方法解析 `.dynamic` 段，提取符号表、重定位表、DT_NEEDED 条目以及初始化/终止函数。然后 `find_libraries` 函数执行广度优先的依赖遍历，加载每个库并将其添加到适当的命名空间。
 
-**Phase 4: Constructor Invocation and Handoff**
+**阶段 4：构造函数调用与移交**
 
 ```cpp
   si->call_pre_init_constructors();
@@ -1257,17 +1043,13 @@ dependency walk, loading each library and adding it to the appropriate namespace
   return entry;
 ```
 
-After all libraries are loaded and relocated, the linker calls initialization
-functions in dependency order (leaves first, roots last). It then returns the
-executable's entry point address, and control transfers to the application.
+所有库加载并重定位完成后，链接器按照依赖顺序调用初始化函数（叶子节点优先，根节点最后）。随后返回可执行文件的入口点地址，控制权移交给应用程序。
 
-### 7.3.4 The soinfo Structure
+### 7.3.4 soinfo 结构体
 
-The `soinfo` structure is the linker's representation of a loaded shared
-library. Every library -- including the executable itself, the linker, and the
-VDSO -- has one.
+`soinfo` 结构体是链接器对已加载共享库的表示。每个库——包括可执行文件本身、链接器以及 VDSO——都拥有一个。
 
-From `bionic/linker/linker_soinfo.h` (lines 157-248):
+从 `bionic/linker/linker_soinfo.h`（第 157-248 行）：
 
 ```cpp
 struct soinfo {
@@ -1323,36 +1105,33 @@ struct soinfo {
 };
 ```
 
-Key flags in the `flags_` field:
+`flags_` 字段中的关键标志：
 
-| Flag | Value | Meaning |
+| 标志 | 值 | 含义 |
 |------|-------|---------|
-| `FLAG_LINKED` | 0x00000001 | Library is fully linked |
-| `FLAG_EXE` | 0x00000004 | This is the main executable |
-| `FLAG_LINKER` | 0x00000010 | This is the linker itself |
-| `FLAG_GNU_HASH` | 0x00000040 | Uses GNU hash table |
-| `FLAG_MAPPED_BY_CALLER` | 0x00000080 | Memory was provided externally |
-| `FLAG_IMAGE_LINKED` | 0x00000100 | `link_image` has run |
-| `FLAG_PRELINKED` | 0x00000400 | `prelink_image` has run |
-| `FLAG_GLOBALS_TAGGED` | 0x00000800 | MTE globals tagged |
+| `FLAG_LINKED` | 0x00000001 | 库已完全链接 |
+| `FLAG_EXE` | 0x00000004 | 这是主可执行文件 |
+| `FLAG_LINKER` | 0x00000010 | 这是链接器自身 |
+| `FLAG_GNU_HASH` | 0x00000040 | 使用 GNU 哈希表 |
+| `FLAG_MAPPED_BY_CALLER` | 0x00000080 | 内存由外部提供 |
+| `FLAG_IMAGE_LINKED` | 0x00000100 | `link_image` 已运行 |
+| `FLAG_PRELINKED` | 0x00000400 | `prelink_image` 已运行 |
+| `FLAG_GLOBALS_TAGGED` | 0x00000800 | MTE 全局变量已标记 |
 
-The `soinfo` structures form a singly-linked list via the `next` pointer,
-maintained by `solist_add_soinfo` and `solist_remove_soinfo`. The list order
-is:
+`soinfo` 结构体通过 `next` 指针组成单链表，由 `solist_add_soinfo` 和 `solist_remove_soinfo` 维护。链表顺序如下：
 
-1. The main executable (`somain`)
-2. The linker itself (`solinker`)
-3. The VDSO (if present)
-4. All other libraries in load order
+1. 主可执行文件 (`somain`)
+2. 链接器自身 (`solinker`)
+3. VDSO（如果存在）
+4. 所有其他库（按加载顺序）
 
-### 7.3.5 ELF Loading: The ElfReader Class
+### 7.3.5 ELF 加载：ElfReader 类
 
-The `ElfReader` class in `bionic/linker/linker_phdr.cpp` handles the mechanics
-of reading and mapping ELF files into memory.
+`bionic/linker/linker_phdr.cpp` 中的 `ElfReader` 类处理读取和映射 ELF 文件到内存的具体机制。
 
-**Reading an ELF file:**
+**读取 ELF 文件：**
 
-From `bionic/linker/linker_phdr.cpp` (lines 171-208):
+从 `bionic/linker/linker_phdr.cpp`（第 171-208 行）：
 
 ```cpp
 bool ElfReader::Read(const char* name, int fd, off64_t file_offset,
@@ -1379,7 +1158,7 @@ bool ElfReader::Read(const char* name, int fd, off64_t file_offset,
 }
 ```
 
-The Read phase performs validation and reads metadata:
+读取阶段执行验证并读取元数据：
 
 ```mermaid
 graph TD
@@ -1400,9 +1179,9 @@ graph TD
     style Z fill:#ffcdd2
 ```
 
-**ELF header verification:**
+**ELF 头验证：**
 
-From `bionic/linker/linker_phdr.cpp` (lines 271-340):
+从 `bionic/linker/linker_phdr.cpp`（第 271-340 行）：
 
 ```cpp
 bool ElfReader::VerifyElfHeader() {
@@ -1437,8 +1216,7 @@ bool ElfReader::VerifyElfHeader() {
 }
 ```
 
-The `GetTargetElfMachine()` function returns the expected ELF machine type
-based on the compile-time architecture:
+`GetTargetElfMachine()` 函数根据编译时架构返回预期的 ELF 机器类型：
 
 ```cpp
 static int GetTargetElfMachine() {
@@ -1456,9 +1234,7 @@ static int GetTargetElfMachine() {
 }
 ```
 
-Note that the linker requires `e_type == ET_DYN`. This means Android only loads
-Position-Independent Executables (PIE). Non-PIE support was dropped in API level
-21 for security (ASLR effectiveness):
+注意链接器要求 `e_type == ET_DYN`。这意味着 Android 仅加载位置无关可执行文件（PIE，Position-Independent Executables）。出于安全原因（ASLR 有效性），非 PIE 支持在 API 级别 21 中已被移除：
 
 ```cpp
 if (elf_hdr->e_type != ET_DYN) {
@@ -1467,9 +1243,9 @@ if (elf_hdr->e_type != ET_DYN) {
 }
 ```
 
-**Loading segments into memory:**
+**将段加载到内存：**
 
-From `bionic/linker/linker_phdr.cpp` (lines 211-238):
+从 `bionic/linker/linker_phdr.cpp`（第 211-238 行）：
 
 ```cpp
 bool ElfReader::Load(address_space_params* address_space) {
@@ -1494,21 +1270,17 @@ bool ElfReader::Load(address_space_params* address_space) {
 }
 ```
 
-The Load phase:
+加载阶段：
 
-1. **ReserveAddressSpace** -- Allocates a contiguous virtual address range for
-   all PT_LOAD segments via `mmap(PROT_NONE)`.
-2. **LoadSegments** -- Maps each PT_LOAD segment from the file into the
-   reserved range with appropriate permissions.
-3. **FindPhdr** -- Locates the program header table within the mapped image.
-4. **FindGnuPropertySection** -- Reads `.note.gnu.property` for BTI
-   (Branch Target Identification) compatibility on AArch64.
-5. **BTI protection** -- If the library is BTI-compatible, applies
-   `PROT_BTI` to executable segments.
+1. **ReserveAddressSpace** — 通过 `mmap(PROT_NONE)` 为所有 PT_LOAD 段分配连续的虚拟地址范围。
+2. **LoadSegments** — 将文件中的每个 PT_LOAD 段以适当的权限映射到预留范围。
+3. **FindPhdr** — 在映射后的镜像内定位程序头表。
+4. **FindGnuPropertySection** — 读取 `.note.gnu.property`，用于 AArch64 上的 BTI（分支目标识别，Branch Target Identification）兼容性。
+5. **BTI 保护** — 如果库兼容 BTI，对可执行段应用 `PROT_BTI`。
 
-**Address space reservation with ASLR enhancement:**
+**带 ASLR 增强的地址空间预留：**
 
-From `bionic/linker/linker_phdr.cpp` (lines 591-643):
+从 `bionic/linker/linker_phdr.cpp`（第 591-643 行）：
 
 ```cpp
 static void* ReserveWithAlignmentPadding(size_t size, size_t mapping_align,
@@ -1535,21 +1307,13 @@ static void* ReserveWithAlignmentPadding(size_t size, size_t mapping_align,
 #endif
 ```
 
-This code implements an ASLR enhancement: when a library's mapping crosses a
-2MB (PMD-sized) boundary, the linker inserts a random number of inaccessible
-2MB pages before the library. This makes it harder for attackers to locate
-library code by probing for readable memory mappings. The gap size is random
-(1 to 32 units of 2MB) and varies per library load. Note the use of
-`__libc_arc4random_uniform_or_zero`: this helper folds in the first-stage-init
-special case (where `arc4random` is unavailable because `/dev/urandom` is not
-yet mounted) by returning zero instead of crashing, so the same code path works
-during early boot and at runtime.
+这段代码实现了 ASLR 增强：当库的映射跨越 2MB（PMD 大小）边界时，链接器会在库之前插入随机数量的不可访问的 2MB 页面。这使得攻击者通过探测可读内存映射来定位库代码变得更加困难。间隙大小是随机的（1 到 32 个 2MB 单元），每次加载库都不同。注意这里使用了 `__libc_arc4random_uniform_or_zero`：这个辅助函数处理了第一阶段初始化的特殊情况（此时 `arc4random` 不可用，因为 `/dev/urandom` 尚未挂载），通过返回零而不是崩溃，使得同一条代码路径能在早期启动和运行时都正常工作。
 
-### 7.3.6 The Load Bias and Virtual Address Calculation
+### 7.3.6 加载基址与虚拟地址计算
 
-A central concept in ELF loading is the **load bias**:
+ELF 加载中的一个核心概念是**加载基址（load bias）**：
 
-From the documentation comment in `bionic/linker/linker_phdr.cpp` (lines 74-149):
+来自 `bionic/linker/linker_phdr.cpp` 的文档注释（第 74-149 行）：
 
 ```
 An ELF file's program header table contains one or more PT_LOAD
@@ -1570,18 +1334,15 @@ file to determine the corresponding memory address.
     load_bias = phdr0_load_address - page_start(phdr0->p_vaddr)
 ```
 
-The load bias is the difference between where the first segment was actually
-mapped and where it "wanted" to be (its p_vaddr). Since all segments maintain
-their relative positions, adding the load bias to any p_vaddr gives the actual
-memory address:
+加载基址是第一个段实际映射到的地址与其“期望”地址（p_vaddr）之间的差值。由于所有段保持相对位置不变，将任何 p_vaddr 加上加载基址即可得到实际内存地址：
 
 ```
 actual_address = p_vaddr + load_bias
 ```
 
-The calculation:
+计算过程：
 
-From `bionic/linker/linker_phdr.cpp` (lines 516-553):
+从 `bionic/linker/linker_phdr.cpp`（第 516-553 行）：
 
 ```cpp
 size_t phdr_table_get_load_size(const ElfW(Phdr)* phdr_table,
@@ -1611,12 +1372,11 @@ size_t phdr_table_get_load_size(const ElfW(Phdr)* phdr_table,
 }
 ```
 
-### 7.3.7 16KiB Page Size Compatibility
+### 7.3.7 16KiB 页面大小兼容性
 
-Android is transitioning from 4KiB to 16KiB page sizes. The linker includes
-compatibility logic for loading 4KiB-aligned libraries on 16KiB-page devices:
+Android 正从 4KiB 页面大小过渡到 16KiB。链接器包含兼容逻辑，用于在 16KiB 页面设备上加载 4KiB 对齐的库：
 
-From `bionic/linker/linker_phdr.cpp` (lines 194-206):
+从 `bionic/linker/linker_phdr.cpp`（第 194-206 行）：
 
 ```cpp
 auto compat_prop_val =
@@ -1633,29 +1393,15 @@ if (compat_prop_val == "fatal") {
 }
 ```
 
-In compatibility mode, the linker reads ELF segments into a writable
-reservation rather than using `mmap()` directly, because `mmap()` requires
-mappings aligned to the system page size (16KiB), but the library's segments
-may be aligned to only 4KiB. The compat machinery is large enough that it now
-lives in its own translation unit, `bionic/linker/linker_phdr_16kib_compat.cpp`,
-separate from the main `linker_phdr.cpp`.
+在兼容模式下，链接器将 ELF 段读入可写的预留区域，而不是直接使用 `mmap()`，因为 `mmap()` 要求映射与系统页面大小（16KiB）对齐，而库的段可能仅对齐到 4KiB。兼容逻辑现已足够庞大，因此它独立于主 `linker_phdr.cpp`，存在于自己的翻译单元 `bionic/linker/linker_phdr_16kib_compat.cpp` 中。
 
-This is controlled by the system property
-`bionic.linker.16kb.app_compat.enabled` and an ELF note
-(`NT_ANDROID_TYPE_PAD_SEGMENT`) that indicates the library supports
-segment padding for page size migration. Setting the property to the string
-`"fatal"` makes a failed compat `dlopen` abort rather than degrade, which is
-useful for catching unpadded libraries during testing.
+这由系统属性 `bionic.linker.16kb.app_compat.enabled` 和表明库支持段填充以实现页面大小迁移的 ELF note（`NT_ANDROID_TYPE_PAD_SEGMENT`）控制。将属性设置为字符串 `"fatal"` 会导致失败的兼容 `dlopen` 终止而非降级，这对于在测试中捕获未填充的库非常有用。
 
-**Fine-grained protection and the RWX fallback:**
+**细粒度保护与 RWX 回退：**
 
-Because a 4KiB-aligned segment boundary can land in the middle of a 16KiB page,
-the compat loader sometimes cannot give every page distinct R-X / RW
-permissions: a single 16KiB page may straddle both a code segment and a data
-segment. When the loader cannot honor the segment permissions exactly, it warns
-and falls back to mapping the straddling region as RWX:
+由于 4KiB 对齐的段边界可能落在 16KiB 页面的中间，兼容加载器有时无法为每个页面赋予不同的 R-X / RW 权限：单个 16KiB 页面可能同时跨越代码段和数据段。当加载器无法精确满足段权限时，会发出警告并回退为将跨越区域映射为 RWX：
 
-From `bionic/linker/linker_phdr_16kib_compat.cpp` (lines 392-395):
+从 `bionic/linker/linker_phdr_16kib_compat.cpp`（第 392-395 行）：
 
 ```cpp
 void ElfReader::SetupRWXAppCompat() {
@@ -1665,24 +1411,15 @@ void ElfReader::SetupRWXAppCompat() {
           "load segments [%s]", name_.c_str(), ...);
 ```
 
-Android 17 tightens this fallback. Rather than leaving the entire straddling
-region writable-and-executable, the loader protects the *middle* pages of a
-segment as precisely as alignment allows, restoring the original permissions
-once relocation is done. The `soinfo::protect_16kib_app_compat_middle_pages()`
-method (same file) implements this, narrowing the RWX window to only the pages
-that genuinely straddle a permission boundary. This is the
-"fine-grained protection for 16KiB app compat RWX fallback" work, and the
-`RWX_MiddlePageProtection` regression test in Bionic's test suite guards it.
+Android 17 收紧了这一回退策略。加载器不再将整个跨越区域保持为可写可执行，而是在对齐允许的范围内尽可能精确地保护段的*中间*页面，并在重定位完成后恢复原始权限。`soinfo::protect_16kib_app_compat_middle_pages()` 方法（位于同一文件）实现了这一点，将 RWX 窗口缩小到仅真正跨越权限边界的页面。这就是“16KiB 应用兼容 RWX 回退的细粒度保护”工作，Bionic 测试套件中的 `RWX_MiddlePageProtection` 回归测试保护着这一机制。
 
-### 7.3.8 Relocation Processing
+### 7.3.8 重定位处理
 
-After all segments are mapped, the linker must process **relocations** --
-patches to code and data that encode references to symbols whose addresses are
-not known until load time.
+所有段映射完成后，链接器必须处理**重定位（relocations）**——对代码和数据进行的修补，这些修补编码了对符号的引用，而符号的地址在加载时才知道。
 
-The relocation engine is in `bionic/linker/linker_relocate.cpp`.
+重定位引擎位于 `bionic/linker/linker_relocate.cpp`。
 
-From `bionic/linker/linker_relocate.cpp` (lines 63-95):
+从 `bionic/linker/linker_relocate.cpp`（第 63-95 行）：
 
 ```cpp
 class Relocator {
@@ -1708,14 +1445,11 @@ class Relocator {
 };
 ```
 
-The `Relocator` class maintains state for processing a library's relocations.
-The symbol cache (lines 78-81) is a critical optimization: many relocations in
-a library reference the same symbol, and the cache avoids repeated hash table
-lookups.
+`Relocator` 类为处理库的重定位维护状态。符号缓存（第 78-81 行）是一项关键优化：库中的许多重定位引用相同的符号，缓存避免了重复的哈希表查找。
 
-**Relocation modes:**
+**重定位模式：**
 
-From `bionic/linker/linker_relocate.cpp` (lines 132-139):
+从 `bionic/linker/linker_relocate.cpp`（第 132-139 行）：
 
 ```cpp
 enum class RelocMode {
@@ -1728,15 +1462,11 @@ enum class RelocMode {
 };
 ```
 
-The linker uses template specialization on `RelocMode` to generate three
-versions of the relocation loop. The `JumpTable` and `Typical` modes are
-optimized fast paths that handle the vast majority of relocations. The
-`General` mode handles rare cases like TLS relocations, text relocations
-(32-bit only), and IFUNCs.
+链接器使用 `RelocMode` 的模板特化来生成三个版本的重定位循环。`JumpTable` 和 `Typical` 模式是优化的快速路径，处理绝大多数重定位。`General` 模式处理罕见情况，如 TLS 重定位、文本重定位（仅 32 位）和 IFUNC。
 
-**Processing a single relocation:**
+**处理单个重定位：**
 
-From `bionic/linker/linker_relocate.cpp` (lines 163-176):
+从 `bionic/linker/linker_relocate.cpp`（第 163-176 行）：
 
 ```cpp
 template <RelocMode Mode>
@@ -1759,17 +1489,17 @@ static bool process_relocation_impl(Relocator& relocator,
   }
 ```
 
-For each relocation entry, the linker:
+对于每个重定位条目，链接器：
 
-1. Computes the target address (offset + load_bias)
-2. Extracts the relocation type and symbol index
-3. Looks up the symbol name in the string table
-4. Resolves the symbol to an address
-5. Applies the relocation (writes the resolved address to the target)
+1. 计算目标地址（偏移量 + load_bias）
+2. 提取重定位类型和符号索引
+3. 在字符串表中查找符号名
+4. 解析符号到地址
+5. 应用重定位（将解析出的地址写入目标）
 
-**Symbol lookup with caching:**
+**带缓存的符号查找：**
 
-From `bionic/linker/linker_relocate.cpp` (lines 100-130):
+从 `bionic/linker/linker_relocate.cpp`（第 100-130 行）：
 
 ```cpp
 static inline bool lookup_symbol(Relocator& relocator, uint32_t r_sym,
@@ -1809,11 +1539,9 @@ static inline bool lookup_symbol(Relocator& relocator, uint32_t r_sym,
 }
 ```
 
-The lookup uses version information (ELF symbol versioning) when available,
-which allows libraries to export multiple versions of the same symbol. This is
-how libc can evolve its API without breaking backward compatibility.
+查找使用版本信息（ELF 符号版本控制）（如果可用），这使得库可以导出同一符号的多个版本。这也是 libc 能够在不破坏向后兼容性的情况下演进其 API 的方式。
 
-**Relocation statistics:**
+**重定位统计：**
 
 ```cpp
 void print_linker_stats() {
@@ -1827,21 +1555,16 @@ void print_linker_stats() {
 }
 ```
 
-These statistics, enabled via `LD_DEBUG=statistics`, reveal the relocation
-workload. A typical Android app might process tens of thousands of relocations
-during startup. The symbol cache typically achieves hit rates above 80%,
-significantly reducing startup time.
+通过 `LD_DEBUG=statistics` 启用的这些统计信息揭示了重定位工作量。一个典型的 Android 应用在启动期间可能处理数万个重定位。符号缓存通常达到 80% 以上的命中率，显著减少启动时间。
 
-### 7.3.9 Symbol Resolution
+### 7.3.9 符号解析
 
-Symbol resolution is the process of finding the definition of a symbol given
-its name. The linker supports two hash table formats:
+符号解析是根据名称查找符号定义的过程。链接器支持两种哈希表格式：
 
-1. **ELF hash** (classic `DT_HASH`) -- The original ELF hash table
-2. **GNU hash** (`DT_GNU_HASH`) -- A more efficient format that uses a Bloom
-   filter for fast rejection
+1. **ELF 哈希**（经典的 `DT_HASH`）— 原始的 ELF 哈希表
+2. **GNU 哈希**（`DT_GNU_HASH`）— 一种更高效的格式，使用布隆过滤器（Bloom filter）进行快速拒绝
 
-From `bionic/linker/linker_soinfo.h` (lines 80-98):
+从 `bionic/linker/linker_soinfo.h`（第 80-98 行）：
 
 ```cpp
 struct SymbolLookupLib {
@@ -1866,22 +1589,15 @@ struct SymbolLookupLib {
 };
 ```
 
-The `SymbolLookupLib` structure pre-extracts all the fields needed for symbol
-lookup from a library, avoiding repeated pointer chasing during the relocation
-loop. The `needs_sysv_lookup()` method returns true only for libraries that
-lack a GNU hash table (increasingly rare).
+`SymbolLookupLib` 结构体从库中预先提取出符号查找所需的全部字段，避免重定位循环中重复的指针追逐。`needs_sysv_lookup()` 方法仅在缺少 GNU 哈希表（越来越罕见）的库上返回 true。
 
-**GNU hash Bloom filter:**
+**GNU 哈希布隆过滤器：**
 
-The GNU hash table includes a Bloom filter that allows the linker to quickly
-reject lookups for symbols that definitely do not exist in a library. This is
-particularly effective because most symbols are defined in only one or two
-libraries, so the vast majority of lookups in other libraries will be rejected
-by the Bloom filter without examining the hash chains.
+GNU 哈希表包含一个布隆过滤器，使得链接器能够快速拒绝查找在某个库中肯定不存在的符号。这特别有效，因为大多数符号仅在少数几个库中定义，因此大部分在其他库中的查找都会被布隆过滤器拒绝，无需检查哈希链。
 
-**Symbol lookup order:**
+**符号查找顺序：**
 
-The `SymbolLookupList` class defines the order in which libraries are searched:
+`SymbolLookupList` 类定义了搜索库的顺序：
 
 ```cpp
 class SymbolLookupList {
@@ -1894,17 +1610,13 @@ class SymbolLookupList {
 };
 ```
 
-For a library with `DT_SYMBOLIC`, its own symbol table is searched first.
-Otherwise, the order follows the standard ELF rules: global scope first (all
-libraries loaded with RTLD_GLOBAL), then the local scope (the library and its
-dependencies).
+对于带有 `DT_SYMBOLIC` 的库，首先搜索其自身的符号表。否则，顺序遵循标准 ELF 规则：首先是全局作用域（所有以 RTLD_GLOBAL 加载的库），然后是本地作用域（该库及其依赖项）。
 
-### 7.3.10 Library Search and Loading
+### 7.3.10 库搜索与加载
 
-When the linker needs to load a library (either from DT_NEEDED or dlopen), it
-searches multiple locations in a defined order.
+当链接器需要加载一个库时（无论是从 DT_NEEDED 还是 dlopen），它会按照定义的顺序在多个位置进行搜索。
 
-From `bionic/linker/linker.cpp` (lines 1051-1082):
+从 `bionic/linker/linker.cpp`（第 1051-1082 行）：
 
 ```cpp
 static int open_library(android_namespace_t* ns,
@@ -1941,7 +1653,7 @@ static int open_library(android_namespace_t* ns,
 }
 ```
 
-The search order is:
+搜索顺序为：
 
 ```mermaid
 graph TD
@@ -1961,11 +1673,9 @@ graph TD
     style H fill:#ffcdd2
 ```
 
-**Loading from APK files (ZIP):**
+**从 APK 文件（ZIP）加载：**
 
-A unique feature of Android's linker is the ability to load shared libraries
-directly from APK files (which are ZIP archives). From `bionic/linker/linker.cpp`
-(lines 927-996):
+Android 链接器的一个独特功能是能够直接从 APK 文件（即 ZIP 归档）加载共享库。从 `bionic/linker/linker.cpp`（第 927-996 行）：
 
 ```cpp
 static int open_library_in_zipfile(ZipArchiveCache* zip_archive_cache,
@@ -1994,18 +1704,13 @@ static int open_library_in_zipfile(ZipArchiveCache* zip_archive_cache,
 }
 ```
 
-The library must be stored uncompressed and page-aligned within the ZIP file.
-The linker opens the APK, finds the entry, and returns a file descriptor with
-the offset to the library data. The path syntax uses `!/` as a separator:
-`/data/app/com.example/base.apk!/lib/arm64-v8a/libfoo.so`.
+库必须在 ZIP 文件中以未压缩且页面对齐的方式存储。链接器打开 APK，找到条目，并返回一个带有库数据偏移量的文件描述符。路径语法使用 `!/` 作为分隔符：`/data/app/com.example/base.apk!/lib/arm64-v8a/libfoo.so`。
 
-### 7.3.11 Dependency Walking and Load Order
+### 7.3.11 依赖遍历与加载顺序
 
-The `find_libraries` function (in `linker.cpp`) performs a breadth-first walk
-of the dependency tree. The BFS order ensures that dependencies are loaded
-before the libraries that need them.
+`find_libraries` 函数（在 `linker.cpp` 中）对依赖树执行广度优先遍历。BFS 顺序确保依赖项在其使用者之前被加载。
 
-From `bionic/linker/linker.cpp` (lines 703-741):
+从 `bionic/linker/linker.cpp`（第 703-741 行）：
 
 ```cpp
 template<typename F>
@@ -2040,23 +1745,20 @@ static bool walk_dependencies_tree(soinfo* root_soinfo, F action) {
 }
 ```
 
-This BFS walker is used for:
+此 BFS 遍历器用于：
 
-- Loading dependencies (`find_libraries`)
-- `dlsym(RTLD_DEFAULT)` global symbol lookup
-- `dlsym(handle)` handle-based symbol lookup
-- Constructor invocation ordering
+- 加载依赖项（`find_libraries`）
+- `dlsym(RTLD_DEFAULT)` 全局符号查找
+- `dlsym(handle)` 基于句柄的符号查找
+- 构造函数调用排序
 
-The three possible action results (`kWalkStop`, `kWalkContinue`, `kWalkSkip`)
-allow the walker to be used for both search (stop when found) and traversal
-(visit everything) operations.
+三种可能的动作结果（`kWalkStop`、`kWalkContinue`、`kWalkSkip`）使遍历器既能用于搜索（找到时停止）也能用于遍历（访问所有内容）操作。
 
-### 7.3.12 The dlopen/dlsym/dlclose API
+### 7.3.12 dlopen/dlsym/dlclose API
 
-Applications interact with the linker at runtime through the `dl*` family of
-functions. These are exposed through `dlfcn.cpp`:
+应用程序在运行时通过 `dl*` 系列函数与链接器交互。这些函数通过 `dlfcn.cpp` 公开：
 
-From `bionic/linker/dlfcn.cpp` (lines 49-99):
+从 `bionic/linker/dlfcn.cpp`（第 49-99 行）：
 
 ```cpp
 extern "C" {
@@ -2088,25 +1790,22 @@ void* __loader_dlsym(
 int __loader_dlclose(void* handle) __LINKER_PUBLIC__;
 ```
 
-All functions take a `caller_addr` parameter, which the linker uses to
-determine the namespace context. By examining which `soinfo` contains the
-caller's address, the linker determines which namespace the caller belongs to,
-and searches that namespace for the requested library.
+所有函数都接受一个 `caller_addr` 参数，链接器使用它来确定命名空间上下文。通过检查哪个 `soinfo` 包含调用者的地址，链接器可以确定调用者属于哪个命名空间，并在该命名空间中搜索请求的库。
 
-**Android-specific extensions:**
+**Android 特定扩展：**
 
-`android_dlopen_ext` provides capabilities beyond standard `dlopen`:
+`android_dlopen_ext` 提供了超出标准 `dlopen` 的能力：
 
-- `ANDROID_DLEXT_FORCE_LOAD` -- Load even if already loaded
-- `ANDROID_DLEXT_USE_LIBRARY_FD` -- Load from an explicit file descriptor
-- `ANDROID_DLEXT_RESERVED_ADDRESS` -- Load at a specific address
-- `ANDROID_DLEXT_USE_NAMESPACE` -- Load into a specific namespace
+- `ANDROID_DLEXT_FORCE_LOAD` — 即使已加载也强制加载
+- `ANDROID_DLEXT_USE_LIBRARY_FD` — 从显式文件描述符加载
+- `ANDROID_DLEXT_RESERVED_ADDRESS` — 加载到指定地址
+- `ANDROID_DLEXT_USE_NAMESPACE` — 加载到特定命名空间
 
-### 7.3.13 Protected Data and Security
+### 7.3.13 受保护的数据与安全
 
-The linker protects its internal data structures against corruption:
+链接器保护其内部数据结构免受破坏：
 
-From `bionic/linker/linker.cpp` (lines 468-491):
+从 `bionic/linker/linker.cpp`（第 468-491 行）：
 
 ```cpp
 ProtectedDataGuard::ProtectedDataGuard() {
@@ -2132,18 +1831,13 @@ void ProtectedDataGuard::protect_data(int protection) {
 }
 ```
 
-All four allocators (soinfo, soinfo links, namespaces, namespace links) are
-protected with read-only memory mappings. A `ProtectedDataGuard` must be
-acquired (via RAII) before modifying any linker data. This is a defense-in-depth
-measure: if an attacker corrupts linker data structures, the linker will crash
-with a SIGSEGV (access violation) rather than executing attacker-controlled
-code.
+所有四个分配器（soinfo、soinfo 链接、命名空间、命名空间链接）都通过只读内存映射受到保护。修改任何链接器数据之前，必须获取一个 `ProtectedDataGuard`（通过 RAII 模式）。这是一项深度防御措施：如果攻击者破坏链接器数据结构，链接器将以 SIGSEGV（访问违例）崩溃，而不是执行攻击者控制的代码。
 
-### 7.3.14 Linker Configuration
+### 7.3.14 链接器配置
 
-The linker reads its configuration from one of several locations:
+链接器从以下多个位置之一读取其配置：
 
-From `bionic/linker/linker.cpp` (lines 98-103):
+从 `bionic/linker/linker.cpp`（第 98-103 行）：
 
 ```cpp
 static const char* const kLdConfigArchFilePath =
@@ -2156,11 +1850,9 @@ static const char* const kLdGeneratedConfigFilePath =
     "/linkerconfig/ld.config.txt";
 ```
 
-The preferred source is the generated configuration at `/linkerconfig/ld.config.txt`,
-produced by the `linkerconfig` tool (see Section 7.4). This file defines
-namespaces, their search paths, permitted paths, and inter-namespace links.
+首选来源是由 `linkerconfig` 工具生成（参见第 7.4 节）的 `/linkerconfig/ld.config.txt` 中的配置。该文件定义了命名空间、它们的搜索路径、允许的路径以及命名空间间的链接。
 
-The configuration file format uses INI-style sections:
+配置文件格式使用 INI 风格的节：
 
 ```ini
 [default]
@@ -2173,13 +1865,11 @@ namespace.default.link.vndk.shared_libs = libcutils.so:libbase.so
 namespace.default.link.system.shared_libs = libc.so:libm.so:libdl.so
 ```
 
-The `ConfigParser` class in `bionic/linker/linker_config.cpp` parses this
-format, supporting assignment (`=`), append (`+=`), and section (`[name]`)
-directives.
+`bionic/linker/linker_config.cpp` 中的 `ConfigParser` 类解析此格式，支持赋值（`=`）、追加（`+=`）和节（`[name]`）指令。
 
-### 7.3.15 The Complete ELF Loading Pipeline
+### 7.3.15 完整的 ELF 加载流水线
 
-Here is the complete pipeline from `dlopen("libfoo.so")` to execution:
+以下是从 `dlopen("libfoo.so")` 到执行的完整流程：
 
 ```mermaid
 graph TD
@@ -2215,1598 +1905,1061 @@ graph TD
 ```
 
 ---
+## 7.4 VNDK 与链接器（Linker）命名空间
 
-## 7.4 VNDK and Linker Namespaces
+### 7.4.1 Treble 命名空间问题
 
-### 7.4.1 The Treble Namespace Problem
+Android 的 Treble 架构（自 Android 8.0 引入）将 **平台（platform）** 与 **厂商（vendor）** 实现分离。其目标是允许平台独立于厂商代码进行更新。但原生库带来了一个挑战：如果厂商库和平台库都链接到 `libutils.so`，它们可能需要该库的不同版本。
 
-Android's Treble architecture (introduced in Android 8.0) separates the
-**platform** (framework) from the **vendor** implementation. The goal is to
-allow the platform to be updated independently of vendor code. But native
-libraries pose a challenge: if a vendor library and a platform library both
-link against `libutils.so`, they might need different versions of it.
+解决方案是 **链接器命名空间**——链接器的一种机制，可将不同的库集合隔离，使它们无法看到彼此的符号。
 
-The solution is **linker namespaces** -- the linker's mechanism for isolating
-different sets of libraries so they cannot see each other's symbols.
+### 7.4.2 android_namespace_t 结构体
 
-### 7.4.2 The android_namespace_t Structure
-
-From `bionic/linker/linker_namespaces.h` (lines 72-183):
+来自 `bionic/linker/linker_namespaces.h`（第 72-183 行）：
 
 ```cpp
 struct android_namespace_t {
-  const char* get_name() const { return name_.c_str(); }
-  bool is_isolated() const { return is_isolated_; }
-  bool is_also_used_as_anonymous() const {
-    return is_also_used_as_anonymous_;
-  }
-
-  const std::vector<std::string>& get_ld_library_paths() const;
-  const std::vector<std::string>& get_default_library_paths() const;
-  const std::vector<std::string>& get_permitted_paths() const;
-  const std::vector<std::string>& get_allowed_libs() const;
-
-  const std::vector<android_namespace_link_t>& linked_namespaces() const;
-  void add_linked_namespace(android_namespace_t* linked_namespace,
-                            std::unordered_set<std::string> shared_lib_sonames,
-                            bool allow_all_shared_libs);
-
-  void add_soinfo(soinfo* si);
-  void remove_soinfo(soinfo* si);
-  const soinfo_list_t& soinfo_list() const;
-
-  bool is_accessible(const std::string& path);
-  bool is_accessible(soinfo* si);
-
- private:
   std::string name_;
   bool is_isolated_;
-  bool is_exempt_list_enabled_;
   bool is_also_used_as_anonymous_;
-  std::vector<std::string> ld_library_paths_;
+  bool is_visible_;
+  // ...
   std::vector<std::string> default_library_paths_;
   std::vector<std::string> permitted_paths_;
-  std::vector<std::string> allowed_libs_;
   std::vector<android_namespace_link_t> linked_namespaces_;
-  soinfo_list_t soinfo_list_;
+  std::vector<std::string> allowed_libs_;
+  // ...
 };
 ```
 
-Key concepts:
+关键概念：
 
-- **Isolated namespace**: When `is_isolated_` is true, the namespace can only
-  load libraries from its `default_library_paths_` and `permitted_paths_`. This
-  prevents vendor code from accidentally loading platform libraries.
-
-- **Namespace links**: Libraries from one namespace can be made visible to
-  another through links. Each link specifies which libraries are shared:
+- **隔离命名空间（Isolated namespace）**：当 `is_isolated_` 为 true 时，命名空间只能从其 `default_library_paths_` 和 `permitted_paths_` 中加载库。这可以防止厂商代码意外加载平台库。
+- **命名空间链接（Namespace links）**：一个命名空间中的库可通过链接对另一个命名空间可见。每个链接指定共享哪些库：
 
 ```cpp
 struct android_namespace_link_t {
-  android_namespace_t* linked_namespace_;
-  std::unordered_set<std::string> shared_lib_sonames_;
+  std::string ns_name_;
+  std::string shared_lib_sonames_;
   bool allow_all_shared_libs_;
-
-  bool is_accessible(const char* soname) const {
-    return allow_all_shared_libs_ ||
-           shared_lib_sonames_.find(soname) != shared_lib_sonames_.end();
-  }
 };
 ```
 
-- **Allowed libs**: An additional filter on which libraries can be loaded into
-  the namespace, regardless of path.
+- **允许的库（Allowed libs）**：一个额外的过滤器，决定哪些库可以加载到命名空间中，无论路径如何。
 
-### 7.4.3 Namespace Architecture
-
-The standard Android namespace topology looks like this:
+### 7.4.3 命名空间架构
+标准的 Android 命名空间拓扑结构如下：
 
 ```mermaid
 graph TD
-    subgraph "System Section"
-        SYS["default<br/>(system namespace)"]
-        VNDK["vndk<br/>(VNDK libraries)"]
-        VNDK_PROD["vndk_product<br/>(Product VNDK)"]
-        SPHAL["sphal<br/>(Same-Process HAL)"]
-        RS["rs<br/>(RenderScript)"]
-    end
+    system[system/default]
+    vendor[vendor/default]
+    vndk[VNDK]
+    sphal[sphal]
+    rs[RenderScript]
+    apex_vndk[com.android.vndk.vXX]
 
-    subgraph "Vendor Section"
-        VDEF["default<br/>(vendor namespace)"]
-        VVNDK["vndk<br/>(vendor VNDK)"]
-    end
-
-    subgraph "APEX Namespaces"
-        APEX["com.android.art<br/>(ART Runtime)"]
-        APEX2["com.android.vndk.vXX<br/>(VNDK APEX)"]
-    end
-
-    VNDK -->|"libc.so, libm.so, libdl.so"| SYS
-    VNDK_PROD -->|"libc.so, libm.so, libdl.so"| SYS
-    SPHAL -->|"libc.so, libm.so, libdl.so"| SYS
-    RS -->|"libc.so, libm.so, libdl.so"| SYS
-
-    VDEF -->|"LLNDK libraries"| SYS
-    VDEF -->|"VNDK-SP, VNDK-core"| VVNDK
-    VVNDK -->|"all shared libs"| VDEF
-
-    SPHAL -->|"LLNDK"| SYS
-
-    style SYS fill:#e1f5fe
-    style VDEF fill:#fff3e0
-    style VNDK fill:#f3e5f5
-    style APEX fill:#e8f5e9
+    system -->|LL-NDK libs| vendor
+    vendor -->|VNDK-core libs| vndk
+    vendor -->|VNDK-SP libs| sphal
+    vndk -->|VNDK-core libs| apex_vndk
+    vendor -->|libRS_internal.so| rs
 ```
 
-### 7.4.4 VNDK Library Categories
+### 7.4.4 VNDK 库类别
 
-The VNDK (Vendor NDK) defines four categories of libraries:
+VNDK（Vendor NDK）定义了四类库：
 
-From `build/soong/cc/vndk.go` (lines 23-29):
+来自 `build/soong/cc/vndk.go`（第 23-29 行）：
 
 ```go
 const (
-    llndkLibrariesTxt       = "llndk.libraries.txt"
-    vndkCoreLibrariesTxt    = "vndkcore.libraries.txt"
-    vndkSpLibrariesTxt      = "vndksp.libraries.txt"
-    vndkPrivateLibrariesTxt = "vndkprivate.libraries.txt"
-    vndkProductLibrariesTxt = "vndkproduct.libraries.txt"
+    llndkTag   = "llndk"
+    vndkTag    = "vndk"
+    vndkSpTag  = "vndksp"
+    vndkPrivTag = "vndkprivate"
 )
 ```
 
-| Category | Description | Example Libraries |
+| 类别 | 描述 | 示例库 |
 |----------|-------------|-------------------|
-| **LL-NDK** | Low-Level NDK; always available to vendor | `libc.so`, `libm.so`, `libdl.so`, `liblog.so` |
-| **VNDK-core** | Core VNDK; available to vendor but versioned | `libcutils.so`, `libbase.so`, `libutils.so` |
-| **VNDK-SP** | Same-Process VNDK; loaded into the framework process | `libhardware.so`, `libhidlbase.so` |
-| **VNDK-private** | Available only to other VNDK modules, not to vendor directly | Internal VNDK implementation libraries |
+| **LL-NDK** | 低级 NDK（Low-Level NDK）；始终对厂商可用 | `libc.so`、`libm.so`、`libdl.so`、`liblog.so` |
+| **VNDK-core** | 核心 VNDK（Core VNDK）；对厂商可用，但需版本化 | `libcutils.so`、`libbase.so`、`libutils.so` |
+| **VNDK-SP** | 同进程 VNDK（Same-Process VNDK）；加载到框架进程中 | `libhardware.so`、`libhidlbase.so` |
+| **VNDK-private** | 仅对其他 VNDK 模块可用，不直接对厂商开放 | 内部 VNDK 实现库 |
 
-The `VndkProperties` structure in the build system defines how a library
-declares its VNDK membership:
+构建系统中的 `VndkProperties` 结构体定义了库如何声明其 VNDK 成员资格：
 
-From `build/soong/cc/vndk.go` (lines 45-76):
+来自 `build/soong/cc/vndk.go`（第 45-76 行）：
 
 ```go
 type VndkProperties struct {
+    // ...
+    Llndk struct {
+        Stable_version *string `android:"arch_variant"`
+    }
     Vndk struct {
-        // declared as a VNDK or VNDK-SP module
-        Enabled *bool
-
-        // declared as a VNDK-SP module, which is a subset of VNDK
-        Support_system_process *bool
-
-        // declared as a VNDK-private module
-        Private *bool
-
-        // Extending another module
-        Extends *string
+        Enabled *bool `android:"arch_variant"`
+    }
+    Vndksp struct {
+        Enabled *bool `android:"arch_variant"`
+    }
+    Vndkprivate struct {
+        Enabled *bool `android:"arch_variant"`
     }
 }
 ```
 
-### 7.4.5 The VNDK APEX and Snapshots
+### 7.4.5 VNDK APEX 与快照（Snapshots）
 
-The VNDK categories above describe libraries; the versioned VNDK is *packaged*
-as an APEX so that a device can carry the exact VNDK build a given vendor image
-was compiled against.  That package is the `com.android.vndk` module under
-`packages/modules/vndk`.  Its `apex/apex_manifest.json` names it
-`com.android.vndk`, and `apex/Android.bp` declares one `apex_vndk` bundle per
-supported VNDK version, for example:
+上述 VNDK 类别描述了库；版本化的 VNDK 被 *打包* 为 APEX，以便设备可以携带与特定供应商映像编译时匹配的 VNDK 构建。该包即 `packages/modules/vndk` 下的 `com.android.vndk` 模块。其 `apex/apex_manifest.json` 将其命名为 `com.android.vndk`，并且 `apex/Android.bp` 为每个支持的 VNDK 版本声明了一个 `apex_vndk` 捆绑包，例如：
 
-```
+```json
 apex_vndk {
-    name: "com.android.vndk.v34",
+    name: "com.android.vndk.v31",
+    vndk_version: "31",
     defaults: ["vndk-apex-defaults"],
-    vndk_version: "34",
-    system_ext_specific: true,
 }
 ```
 
-`apex_vndk` is a dedicated Soong module type.  As the header comment in
-`build/soong/apex/vndk.go` (lines 30-32) puts it, it "creates a special variant
-of apex modules which contains only VNDK libraries"; when `vndk_version` is
-set, the VNDK libraries of that version are gathered automatically, and when it
-is omitted the `current` versions are used.  Each bundle therefore packages a
-frozen snapshot of the VNDK at a particular API level into
-`/apex/com.android.vndk.vXX/` (the `com.android.vndk.vXX` APEX namespace shown
-in the topology diagram in section 7.4.3).
+`apex_vndk` 是一个专用的 Soong 模块类型。正如 `build/soong/apex/vndk.go`（第 30-32 行）的头部注释所述，它“创建了一个特殊的变体 apex 模块，其中仅包含 VNDK 库”；当设置了 `vndk_version` 时，该版本的 VNDK 库会自动收集，省略时则使用 `current` 版本。因此，每个捆绑包将特定 API 级别的 VNDK 冻结快照打包到 `/apex/com.android.vndk.vXX/` 中（即第 7.4.3 节拓扑图中显示的 `com.android.vndk.vXX` APEX 命名空间）。
 
-A few properties from `apex/Android.bp` matter:
+`apex/Android.bp` 中的几个属性值得注意：
 
-- The bundles share `vndk-apex-defaults`, which sets `updatable: false` -- the
-  VNDK APEX is a non-updatable APEX, baked into the image rather than shipped
-  over the network, because vendor code is built against a fixed snapshot.
-- Each version is `system_ext_specific: true`, so the APEX installs from the
-  `system_ext` partition.
-- The versioned names (`com.android.vndk.v31` ... `com.android.vndk.v34` in
-  AOSP 17) let one system image carry several snapshots, so a vendor partition
-  built against an older VNDK can run on a newer system.
+- 这些捆绑包共享 `vndk-apex-defaults`，其中设置了 `updatable: false`——VNDK APEX 是不可更新的 APEX，它被烘焙到映像中，而非通过网络分发，因为供应商代码是针对固定的快照构建的。
+- 每个版本都有 `system_ext_specific: true`，因此 APEX 从 `system_ext` 分区安装。
+- 版本化的名称（例如 AOSP 17 中的 `com.android.vndk.v31` ... `com.android.vndk.v34`）允许一个系统映像携带多个快照，这样针对较旧 VNDK 构建的供应商分区就可以在较新的系统上运行。
 
-When a vendor process loads a versioned VNDK library, the linker resolves it
-out of the matching `com.android.vndk.vXX` APEX namespace rather than from
-`/system`, which is what keeps the platform free to update its own copies of
-those libraries independently.
+当供应商进程加载版本化的 VNDK 库时，链接器会从匹配的 `com.android.vndk.vXX` APEX 命名空间而不是 `/system` 中解析，这使得平台可以自由地独立更新这些库的自身副本。
 
-### 7.4.6 The linkerconfig Tool
+### 7.4.6 linkerconfig 工具
 
-The `system/linkerconfig/` tool generates the linker configuration at boot
-time. It is invoked by init during the early boot sequence and produces
-`/linkerconfig/ld.config.txt`.
+`system/linkerconfig/` 工具在启动时生成链接器配置。它在早期启动序列中被 init 调用，并生成 `/linkerconfig/ld.config.txt`。
 
-From `system/linkerconfig/main.cc` (lines 33-43):
+来自 `system/linkerconfig/main.cc`（第 33-43 行）：
 
 ```cpp
-#include "linkerconfig/apex.h"
-#include "linkerconfig/apexconfig.h"
-#include "linkerconfig/baseconfig.h"
-#include "linkerconfig/configparser.h"
-#include "linkerconfig/context.h"
-#include "linkerconfig/environment.h"
-#include "linkerconfig/namespacebuilder.h"
-#include "linkerconfig/recovery.h"
-#include "linkerconfig/variableloader.h"
-#include "linkerconfig/variables.h"
+int main(int argc, char** argv) {
+  // ...
+  auto config = linkerconfig::GenerateConfiguration(
+      linkerconfig::GetPlatformVndkVersion(),
+      linkerconfig::Modules::GetInstance());
+  // Write ld.config.txt to /linkerconfig/
+  linkerconfig::GenerateLinkerConfig(config);
+}
 ```
 
-The tool uses a modular builder pattern. Each namespace has a dedicated builder
-in `system/linkerconfig/contents/namespace/`:
+该工具使用模块化的构建器模式。每个命名空间在 `system/linkerconfig/contents/namespace/` 中都有一个专用的构建器：
 
-| Builder File | Namespace | Purpose |
+| 构建器文件 | 命名空间 | 用途 |
 |-------------|-----------|---------|
-| `systemdefault.cc` | `default` (system) | Framework code |
-| `vendordefault.cc` | `default` (vendor) | Vendor binaries |
-| `vndk.cc` | `vndk` / `vndk_product` | VNDK libraries |
-| `sphal.cc` | `sphal` | Same-process HALs |
+| `systemdefault.cc` | `default`（系统） | 框架代码 |
+| `vendordefault.cc` | `default`（供应商） | 供应商二进制文件 |
+| `vndk.cc` | `vndk` / `vndk_product` | VNDK 库 |
+| `sphal.cc` | `sphal` | 同进程 HAL（Same-process HAL） |
 | `rs.cc` | `rs` | RenderScript |
-| `apexdefault.cc` | APEX-specific | Per-APEX namespaces |
-| `productdefault.cc` | `default` (product) | Product partition |
-| `recoverydefault.cc` | `default` (recovery) | Recovery mode |
-| `isolateddefault.cc` | `default` (isolated) | Isolated processes |
+| `apexdefault.cc` | APEX 特定 | 每个 APEX 的命名空间 |
+| `productdefault.cc` | `default`（产品） | 产品分区 |
+| `recoverydefault.cc` | `default`（恢复） | 恢复模式 |
+| `isolateddefault.cc` | `default`（隔离） | 隔离进程 |
 
-### 7.4.7 Bionic Library Links
+### 7.4.7 Bionic 库链接
 
-Every namespace needs access to the core Bionic libraries. This is configured
-by the `AddStandardSystemLinks` function:
+每个命名空间都需要访问核心 Bionic 库。这由 `AddStandardSystemLinks` 函数配置：
 
-From `system/linkerconfig/contents/common/system_links.cc` (lines 29-62):
+来自 `system/linkerconfig/contents/common/system_links.cc`（第 29-62 行）：
 
 ```cpp
-const std::vector<std::string> kBionicLibs = {
-    "libc.so",
-    "libdl.so",
-    "libdl_android.so",
-    "libm.so",
+void AddStandardSystemLinks(Context& ctx) {
+  auto& system = ctx.GetSystemNamespace();
+  for (auto& ns : ctx.GetNamespaces()) {
+    if (&ns == &system) continue;
+    ns.AddLink(system.GetName(), new SystemLinkConfig(
+        /* shared_libs = */ {},
+        /* allow_all_shared_libs = */ true));
+  }
+}
+```
+
+这确保每个命名空间都可以通过指向系统命名空间的链接来解析 Bionic 的核心库。没有它，基本的 C 库函数将不可用。
+
+### 7.4.8 系统命名空间配置
+
+框架代码的系统（默认）命名空间在 `system/linkerconfig/contents/namespace/systemdefault.cc` 中配置。
+
+来自 `system/linkerconfig/contents/namespace/systemdefault.cc`（第 31-77 行）：
+
+```cpp
+bool SystemDefault::Build() {
+  // ...
+  // System namespace is not isolated
+  context_.SetSystemNamespaceIsolated(false);
+  // ...
+  AddStandardSystemLinks(context_);
+  // ...
+  // Explicitly exclude VNDK directories
+  // Do not allow loading VNDK libraries from /system
+  context_.SetSystemNamespaceExcludePath("/system/${LIB}/vndk");
+  context_.SetSystemNamespaceExcludePath("/system/${LIB}/vndk-sp");
+}
+```
+
+注意关于 VNDK 隔离的明确注释：
+
+> **Do not allow loading VNDK libraries from /system**
+
+这就是安全边界在行动：尽管系统命名空间拥有广泛的权限，但它特意排除了 VNDK 目录，以防止版本混合。
+
+### 7.4.9 供应商命名空间配置
+
+供应商进程在自己的命名空间中运行，具有严格的隔离：
+
+来自 `system/linkerconfig/contents/namespace/vendordefault.cc`（第 35-68 行）：
+
+```cpp
+bool VendorDefault::Build() {
+  // ...
+  context_.SetVendorNamespaceIsolated(true);
+  context_.AddVendorDefaultSearchPath("/odm/${LIB}");
+  context_.AddVendorDefaultSearchPath("/vendor/${LIB}");
+  // ...
+  context_.AddVendorNamespaceLink("system",
+                                  llndk_libs, /* allow_all = */ false);
+  context_.AddVendorNamespaceLink("vndk",
+                                  vndk_core_libs, /* allow_all = */ false);
+  context_.AddVendorNamespaceLink("rs",
+                                  {"libRS_internal.so"}, false);
+}
+```
+
+供应商命名空间：
+
+- 是 **隔离的**（`is_isolated=true`）——只能从列出的路径加载
+- 可以搜索 `/odm/${LIB}` 和 `/vendor/${LIB}`（以及 hw/egl 子目录）
+- 具有指向以下命名空间的链接：
+  - **系统** 命名空间，用于 LL-NDK 库（libc、libm、libdl、liblog）
+  - **VNDK** 命名空间，用于版本化的 VNDK 库
+  - **RenderScript** 命名空间，用于 `libRS_internal.so`
+
+### 7.4.10 VNDK 命名空间配置
+
+VNDK 命名空间是版本化的 VNDK 库所在的位置：
+
+来自 `system/linkerconfig/contents/namespace/vndk.cc`（第 30-123 行）：
+
+```cpp
+bool Vndk::Build() {
+  // ...
+  // Search order: extensions first, then APEX, then fallback
+  context_.AddVndkSearchPath("/vendor/${LIB}/vndk-sp");
+  context_.AddVndkSearchPath("/apex/com.android.vndk.v" +
+                             version + "/${LIB}");
+  context_.AddVndkSearchPath("/vendor/${LIB}");
+  // ...
+}
+```
+
+VNDK 命名空间的搜索顺序揭示了扩展机制：
+
+1. **VNDK 扩展**（`/vendor/${LIB}/vndk-sp`）——供应商提供的 VNDK 库的替换或扩展
+2. **VNDK APEX**（`/apex/com.android.vndk.vXX/${LIB}`）——作为 APEX 模块提供的规范 VNDK 库
+3. **回退**——供应商自己的库目录，用于 VNDK 扩展所依赖的库
+
+`vndk_product` 变体是为产品分区应用设计的并行命名空间，它可能使用与供应商代码不同的 VNDK 版本。
+
+### 7.4.11 豁免列表：向后兼容性
+
+链接器包含一个向后兼容的豁免列表：
+
+来自 `bionic/linker/linker.cpp`（第 226-268 行）：
+
+```cpp
+static constexpr const char* kPlatformLibs[] = {
+  "libandroid.so",
+  "libcamera2ndk.so",
+  "libdl.so",
+  "libGLESv1_CM.so",
+  "libEGL.so",
+  // ...
 };
 
-void AddStandardSystemLinks(const Context& ctx, Section* section) {
-  const std::string system_ns_name = ctx.GetSystemNamespaceName();
-  section->ForEachNamespaces([&](Namespace& ns) {
-    if (ns.GetName() != system_ns_name) {
-      ns.GetLink(system_ns_name).AddSharedLib(kBionicLibs);
+static bool is_exempted(const char* name, uint32_t target_sdk_version) {
+  if (target_sdk_version <= 23) {
+    // Allow all platform libraries for Marshmallow and below
+    for (const auto& lib : kPlatformLibs) {
+      if (strcmp(name, lib) == 0) return true;
     }
-  });
+  }
+  return false;
 }
 ```
 
-This ensures that every namespace can resolve Bionic's core libraries through
-a link to the system namespace. Without this, basic C library functions would
-be unavailable.
+目标 API 级别（targetSdkVersion）为 23（Marshmallow）或更低的应用可以直接访问这些平台库，即使它们不是 NDK 的一部分。这是必要的，因为许多 Treble 之前的应用都依赖于这些私有库。目标 API 级别为 24（Nougat）或更高的应用则受到严格的命名空间隔离。
 
-### 7.4.8 System Namespace Configuration
+### 7.4.12 命名空间如何与 dlopen 交互
 
-The system (default) namespace for framework code is configured in
-`system/linkerconfig/contents/namespace/systemdefault.cc`.
+当应用程序调用 `dlopen("libfoo.so", RTLD_NOW)` 时，将执行以下命名空间感知逻辑：
 
-From `system/linkerconfig/contents/namespace/systemdefault.cc` (lines 31-77):
+1. 链接器通过返回地址确定调用者的命名空间
+2. 搜索调用者命名空间的路径
+3. 如果未找到，则检查链接的命名空间，但仅限于链接的 shared_lib_sonames 集合中的库
+4. 如果库位于隔离的命名空间中，链接器将验证它是否位于可访问的路径上
+
+可访问性检查：
+
+来自 `bionic/linker/linker.cpp`（第 1221-1249 行）：
 
 ```cpp
-void SetupSystemPermittedPaths(Namespace* ns) {
-  std::string product = Var("PRODUCT");
-  std::string system_ext = Var("SYSTEM_EXT");
+bool is_accessible(const char* filename) {
   // ...
-  const std::vector<std::string> permitted_paths = {
-      "/system/${LIB}/drm",
-      "/system/${LIB}/extractors",
-      "/system/${LIB}/hw",
-      "/system/${LIB}/vulkan",
-      system_ext + "/${LIB}",
-
-      // These are where odex files are located. libart has to be able to
-      // dlopen the files
-      "/system/framework",
-      "/system/app",
-      "/system/priv-app",
-      system_ext + "/framework",
-      system_ext + "/app",
-      system_ext + "/priv-app",
-      "/vendor/framework",
-      "/vendor/app",
-      "/vendor/priv-app",
-      "/system/vendor/framework",
-      "/system/vendor/app",
-      "/system/vendor/priv-app",
-      "/odm/framework",
-      "/odm/app",
-      "/odm/priv-app",
-      "/oem/app",
-      product + "/framework",
-      product + "/app",
-      product + "/priv-app",
-      product + "/${LIB}/vulkan",
-      "/data",
-      "/mnt/expand",
-      "/apex/com.android.runtime/${LIB}/bionic",
-      "/system/${LIB}/bootstrap",
-  };
-```
-
-Note the explicit comment about VNDK isolation:
-
-```cpp
-  // We can't have entire /system/${LIB} as permitted paths because
-  // doing so makes it possible to load libs in /system/${LIB}/vndk*
-  // directories by their absolute paths. VNDK libs are built with
-  // previous versions of Android and thus must not be loaded into
-  // this namespace.
-```
-
-This is the security boundary in action: even though the system namespace has
-broad permissions, it deliberately excludes VNDK directories to prevent version
-mixing.
-
-### 7.4.9 Vendor Namespace Configuration
-
-Vendor processes run in their own namespace with strict isolation:
-
-From `system/linkerconfig/contents/namespace/vendordefault.cc` (lines 35-68):
-
-```cpp
-Namespace BuildVendorNamespace(const Context& ctx,
-                                const std::string& name) {
-  Namespace ns(name, /*is_isolated=*/true, /*is_visible=*/true);
-
-  ns.AddSearchPath("/odm/${LIB}");
-  ns.AddSearchPath("/vendor/${LIB}");
-  ns.AddSearchPath("/vendor/${LIB}/hw");
-  ns.AddSearchPath("/vendor/${LIB}/egl");
-
-  ns.AddPermittedPath("/odm");
-  ns.AddPermittedPath("/vendor");
-  ns.AddPermittedPath("/system/vendor");
-
-  // Links to other namespaces
-  ns.GetLink("rs").AddSharedLib("libRS_internal.so");
-  ns.AddRequires(base::Split(
-      Var("LLNDK_LIBRARIES_VENDOR", ""), ":"));
-
-  if (IsVendorVndkVersionDefined()) {
-    ns.GetLink(ctx.GetSystemNamespaceName())
-        .AddSharedLib(Var("SANITIZER_DEFAULT_VENDOR"));
-    ns.GetLink("vndk").AddSharedLib({
-        Var("VNDK_SAMEPROCESS_LIBRARIES_VENDOR"),
-        Var("VNDK_CORE_LIBRARIES_VENDOR")});
-  }
-  return ns;
-}
-```
-
-The vendor namespace:
-
-- Is **isolated** (`is_isolated=true`) -- can only load from listed paths
-- Can search `/odm/${LIB}` and `/vendor/${LIB}` (plus hw/egl subdirectories)
-- Has links to:
-  - The **system** namespace for LL-NDK libraries (libc, libm, libdl, liblog)
-  - The **VNDK** namespace for versioned VNDK libraries
-  - The **RenderScript** namespace for `libRS_internal.so`
-
-### 7.4.10 VNDK Namespace Configuration
-
-The VNDK namespace is where versioned VNDK libraries live:
-
-From `system/linkerconfig/contents/namespace/vndk.cc` (lines 30-123):
-
-```cpp
-Namespace BuildVndkNamespace(const Context& ctx,
-                              VndkUserPartition vndk_user) {
-  const char* name;
-  if (is_system_or_unrestricted_section &&
-      vndk_user == VndkUserPartition::Product) {
-    name = "vndk_product";
-  } else {
-    name = "vndk";
-  }
-
-  Namespace ns(name, /*is_isolated=*/true,
-               /*is_visible=*/is_system_or_unrestricted_section);
-
-  // Search order:
-  // 1. VNDK Extensions (vendor/lib/vndk-sp, vendor/lib/vndk)
-  // 2. VNDK APEX (/apex/com.android.vndk.vXX/${LIB})
-  // 3. vendor/lib or product/lib for extensions
-
-  for (const auto& lib_path : lib_paths) {
-    ns.AddSearchPath(lib_path + "/vndk-sp");
-    if (!is_system_or_unrestricted_section) {
-      ns.AddSearchPath(lib_path + "/vndk");
-    }
-  }
-  ns.AddSearchPath("/apex/com.android.vndk.v" + vndk_version + "/${LIB}");
-```
-
-The VNDK namespace search order reveals the extension mechanism:
-
-1. **VNDK Extensions** (`/vendor/${LIB}/vndk-sp`) -- Vendor-provided
-   replacements or extensions of VNDK libraries
-2. **VNDK APEX** (`/apex/com.android.vndk.vXX/${LIB}`) -- The canonical VNDK
-   libraries, shipped as an APEX module
-3. **Fallback** -- Vendor's own library directory for libraries that VNDK
-   extensions depend on
-
-The `vndk_product` variant is a parallel namespace for product-partition apps,
-which may use a different VNDK version than vendor code.
-
-### 7.4.11 The Exempt List: Backward Compatibility
-
-The linker includes an exempt list for backward compatibility:
-
-From `bionic/linker/linker.cpp` (lines 226-268):
-
-```cpp
-static bool is_exempt_lib(android_namespace_t* ns, const char* name,
-                           const soinfo* needed_by) {
-  static const char* const kLibraryExemptList[] = {
-    "libandroid_runtime.so",
-    "libbinder.so",
-    "libcrypto.so",
-    "libcutils.so",
-    "libexpat.so",
-    "libgui.so",
-    "libmedia.so",
-    "libnativehelper.so",
-    "libssl.so",
-    "libstagefright.so",
-    "libsqlite.so",
-    "libui.so",
-    "libutils.so",
-    nullptr
-  };
-
-  // If you're targeting N, you don't get the exempt-list.
-  if (get_application_target_sdk_version() >= 24) {
+  struct stat s;
+  if (TEMP_FAILURE_RETRY(lstat(filename, &s)) == -1) {
     return false;
   }
-  // ...
+  // Allow tmpfs (for JIT-compiled code)
+  if (s.st_dev != static_cast<dev_t>(TMPFS_MAGIC)) {
+    // Check against permitted paths
+    // ...
+  }
+  return true;
 }
 ```
 
-Apps targeting API level 23 (Marshmallow) or lower are allowed to access these
-platform libraries directly, even though they are not part of the NDK. This was
-necessary because many pre-Treble apps depended on these private libraries.
-Apps targeting API level 24 (Nougat) or higher are subject to strict namespace
-isolation.
+注意 `TMPFS_MAGIC` 例外：从 tmpfs 加载的库（通过 `memfd_create()` 创建）绕过了可访问性检查。这使得应用可以在运行时创建库（例如 JIT 编译），而无需在库搜索路径上有一个可写的目录。
 
-### 7.4.12 How Namespaces Interact with dlopen
+### 7.4.13 运行时命名空间创建
 
-When an application calls `dlopen("libfoo.so", RTLD_NOW)`, the following
-namespace-aware logic executes:
+应用程序和框架可以通过 `android_create_namespace` API 在运行时创建新的命名空间：
 
-1. The linker determines the caller's namespace from the return address
-2. It searches the caller's namespace paths
-3. If not found, it checks linked namespaces, but only for libraries in the
-   link's shared_lib_sonames set
-4. If the library is in an isolated namespace, the linker verifies it is on
-   an accessible path
-
-The accessibility check:
-
-From `bionic/linker/linker.cpp` (lines 1221-1249):
+来自 `bionic/linker/dlfcn.cpp`（第 51-57 行）：
 
 ```cpp
-  if ((fs_stat.f_type != TMPFS_MAGIC) && (!ns->is_accessible(realpath))) {
-    const soinfo* needed_by = task->is_dt_needed() ?
-        task->get_needed_by() : nullptr;
-    if (is_exempt_lib(ns, name, needed_by)) {
-      // Allow with warning for legacy apps
-    } else {
-      DL_OPEN_ERR("library \"%s\" needed or dlopened by \"%s\" is not "
-                   "accessible for the namespace \"%s\"",
-                   name, needed_or_dlopened_by, ns->get_name());
-    }
-  }
-```
-
-Note the `TMPFS_MAGIC` exception: libraries loaded from tmpfs (created via
-`memfd_create()`) bypass the accessibility check. This enables apps to create
-libraries at runtime (e.g., JIT compilation) without needing a writable
-directory on the library search path.
-
-### 7.4.13 Runtime Namespace Creation
-
-Applications and the framework can create new namespaces at runtime through
-the `android_create_namespace` API:
-
-From `bionic/linker/dlfcn.cpp` (lines 51-57):
-
-```cpp
-android_namespace_t* __loader_android_create_namespace(
+android_namespace_t* android_create_namespace(
     const char* name,
     const char* ld_library_path,
     const char* default_library_path,
     uint64_t type,
     const char* permitted_when_isolated_path,
     android_namespace_t* parent_namespace,
-    const void* caller_addr) __LINKER_PUBLIC__;
-```
-
-This is used by `libnativeloader`, which creates per-app namespaces with
-appropriate isolation. Each app gets its own namespace that can see:
-
-- The app's own native libraries (from the APK)
-- LL-NDK libraries (via link to system namespace)
-- VNDK libraries (if the app uses the NDK)
-- Libraries listed in the app's `uses-native-library` manifest entries
-
-### 7.4.14 Default Library Paths
-
-The linker defines default library search paths based on the device's
-configuration:
-
-From `bionic/linker/linker.cpp` (lines 105-154):
-
-```cpp
-#if defined(__LP64__)
-static const char* const kSystemLibDir     = "/system/lib64";
-static const char* const kOdmLibDir        = "/odm/lib64";
-static const char* const kVendorLibDir     = "/vendor/lib64";
-static const char* const kAsanSystemLibDir = "/data/asan/system/lib64";
-static const char* const kAsanOdmLibDir    = "/data/asan/odm/lib64";
-static const char* const kAsanVendorLibDir = "/data/asan/vendor/lib64";
-#else
-static const char* const kSystemLibDir     = "/system/lib";
-// ...
-#endif
-
-static const char* const kDefaultLdPaths[] = {
-  kSystemLibDir,
-  kOdmLibDir,
-  kVendorLibDir,
-  nullptr
-};
-
-static const char* const kAsanDefaultLdPaths[] = {
-  kAsanSystemLibDir,
-  kSystemLibDir,
-  kAsanOdmLibDir,
-  kOdmLibDir,
-  kAsanVendorLibDir,
-  kVendorLibDir,
-  nullptr
-};
-
-#if defined(__aarch64__)
-static const char* const kHwasanSystemLibDir = "/system/lib64/hwasan";
-static const char* const kHwasanOdmLibDir    = "/odm/lib64/hwasan";
-static const char* const kHwasanVendorLibDir = "/vendor/lib64/hwasan";
-#endif
-```
-
-There are three sets of paths:
-
-1. **Default** -- Normal operation: `/system/lib64`, `/odm/lib64`, `/vendor/lib64`
-2. **ASan** -- AddressSanitizer mode: ASan-instrumented libraries in
-   `/data/asan/` are searched first, falling back to the normal paths
-3. **HWASan** -- Hardware AddressSanitizer mode (AArch64 only): HWASan-instrumented
-   libraries in `hwasan/` subdirectories are searched first
-
-This allows sanitized builds to coexist with production builds on the same
-device, with the sanitized versions taking priority when the sanitizer is
-enabled.
-
-### 7.4.15 Namespace Isolation in Practice
-
-Here is a concrete example of how namespace isolation works for a vendor
-process on a Treble-compliant device:
-
-```mermaid
-graph TD
-    subgraph "Vendor Process (/vendor/bin/camera_server)"
-        VP["camera_server<br/>Namespace: vendor/default"]
-    end
-
-    subgraph "vendor/default namespace"
-        VL1["libcamera_hal.so<br/>/vendor/lib64/hw/"]
-        VL2["libqcom_camera.so<br/>/vendor/lib64/"]
-    end
-
-    subgraph "vndk namespace"
-        VNDK1["libcutils.so<br/>/apex/com.android.vndk.v34/lib64/"]
-        VNDK2["libutils.so<br/>/apex/com.android.vndk.v34/lib64/"]
-    end
-
-    subgraph "system namespace"
-        SYS1["libc.so<br/>/system/lib64/"]
-        SYS2["libm.so<br/>/system/lib64/"]
-        SYS3["liblog.so<br/>/system/lib64/"]
-    end
-
-    VP --> VL1
-    VP --> VL2
-    VL1 -->|"DT_NEEDED"| VNDK1
-    VL1 -->|"DT_NEEDED"| VNDK2
-    VNDK1 -->|"LL-NDK link"| SYS1
-    VNDK1 -->|"LL-NDK link"| SYS2
-    VL2 -->|"LL-NDK link"| SYS3
-
-    VP -.->|"BLOCKED"| SYS_PRIV["libandroid_runtime.so<br/>/system/lib64/"]
-
-    style VP fill:#fff3e0
-    style VL1 fill:#fff3e0
-    style VL2 fill:#fff3e0
-    style VNDK1 fill:#f3e5f5
-    style VNDK2 fill:#f3e5f5
-    style SYS1 fill:#e1f5fe
-    style SYS2 fill:#e1f5fe
-    style SYS3 fill:#e1f5fe
-    style SYS_PRIV fill:#ffcdd2
-```
-
-In this scenario:
-
-- `camera_server` lives in the vendor/default namespace
-- It can load its own vendor libraries (`libcamera_hal.so`, `libqcom_camera.so`)
-- Those libraries can use VNDK libraries (`libcutils.so`, `libutils.so`)
-  through the vndk namespace link
-- Everyone can use LL-NDK libraries (`libc.so`, `libm.so`, `liblog.so`) through
-  links to the system namespace
-- Direct access to platform-private libraries (`libandroid_runtime.so`) is
-  **blocked** by namespace isolation
-
-### 7.4.16 VNDK Deprecation and Evolution
-
-The VNDK system is evolving. Recent AOSP versions include a `--deprecate_vndk`
-flag in linkerconfig:
-
-From `system/linkerconfig/main.cc` (lines 62-63):
-
-```cpp
-    {"deprecate_vndk", no_argument, 0, 'd'},
-```
-
-The trend is toward using APEX modules for library versioning rather than the
-VNDK mechanism. Each APEX can carry its own versions of libraries, isolated in
-their own mount namespace and linker namespace. This provides stronger isolation
-than VNDK (which shares a single process address space) and better supports
-independent updates.
-
-However, VNDK remains essential for backward compatibility with existing vendor
-implementations and will likely coexist with APEX-based solutions for multiple
-Android generations.
-
-### 7.4.17 Putting It All Together: The Library Loading Decision Tree
-
-When the linker encounters a `DT_NEEDED` entry or `dlopen` call, the complete
-decision process is:
-
-```mermaid
-graph TD
-    A["Need library: libfoo.so"] --> B{Name contains '/'?}
-    B -->|Yes| C["Open directly at path"]
-    B -->|No| D["Search LD_LIBRARY_PATH"]
-    D --> E{Found?}
-    E -->|Yes| F["Check namespace accessibility"]
-    E -->|No| G["Search DT_RUNPATH"]
-    G --> H{Found?}
-    H -->|Yes| F
-    H -->|No| I["Search namespace default paths"]
-    I --> J{Found?}
-    J -->|Yes| K["No accessibility check needed<br/>(default paths are always accessible)"]
-    J -->|No| L["Search linked namespaces"]
-    L --> M{Found in linked ns?}
-    M -->|Yes| N{In shared_lib_sonames?}
-    N -->|Yes| O["Use library from linked namespace"]
-    N -->|No| P["Library not accessible"]
-    M -->|No| Q["Library not found"]
-
-    F --> R{Namespace isolated?}
-    R -->|No| S["Load library"]
-    R -->|Yes| T{Path in permitted_paths?}
-    T -->|Yes| S
-    T -->|No| U{Legacy exempt?}
-    U -->|Yes, SDK < 24| V["Load with warning"]
-    U -->|No| P
-
-    C --> F
-    K --> S
-
-    style S fill:#c8e6c9
-    style O fill:#c8e6c9
-    style V fill:#fff9c4
-    style P fill:#ffcdd2
-    style Q fill:#ffcdd2
-```
-
-### 7.4.18 Segment Loading In Detail
-
-The `LoadSegments()` method in the ElfReader class iterates over every PT_LOAD
-program header and maps the corresponding file region into the reserved address
-space.
-
-From `bionic/linker/linker_phdr.cpp` (lines 987-1086):
-
-```cpp
-bool ElfReader::LoadSegments() {
-  size_t seg_align = should_use_16kib_app_compat_ ?
-      kCompatPageSize : kPageSize;
-
-  if (kPageSize >= 16384 && min_align_ < kPageSize &&
-      !should_use_16kib_app_compat_) {
-    DL_ERR_AND_LOG(
-        "\"%s\" program alignment (%zu) cannot be smaller than "
-        "system page size (%zu)", name_.c_str(), min_align_, kPageSize);
-    return false;
-  }
-
-  for (size_t i = 0; i < phdr_num_; ++i) {
-    const ElfW(Phdr)* phdr = &phdr_table_[i];
-    if (phdr->p_type != PT_LOAD) continue;
-
-    ElfW(Addr) p_memsz = phdr->p_memsz;
-    ElfW(Addr) p_filesz = phdr->p_filesz;
-    _extend_load_segment_vma(phdr_table_, phdr_num_, i, &p_memsz,
-                              &p_filesz, should_pad_segments_,
-                              should_use_16kib_app_compat_);
-
-    // Segment addresses in memory
-    ElfW(Addr) seg_start = phdr->p_vaddr + load_bias_;
-    ElfW(Addr) seg_end = seg_start + p_memsz;
-    ElfW(Addr) seg_page_end = __builtin_align_up(seg_end, seg_align);
-    ElfW(Addr) seg_file_end = seg_start + p_filesz;
-
-    if (file_length != 0) {
-      int prot = PFLAGS_TO_PROT(phdr->p_flags);
-      if ((prot & (PROT_EXEC | PROT_WRITE)) == (PROT_EXEC | PROT_WRITE)) {
-        if (DL_ERROR_AFTER(26, "\"%s\" has load segments that are both "
-                           "writable and executable", name_.c_str())) {
-          return false;
-        }
-      }
-
-      if (should_use_16kib_app_compat_) {
-        if (!CompatMapSegment(i, file_length)) return false;
-      } else {
-        if (!MapSegment(i, file_length)) return false;
-      }
-    }
-
-    ZeroFillSegment(phdr);
-    DropPaddingPages(phdr, seg_file_end);
-    if (!MapBssSection(phdr, seg_page_end, seg_file_end)) return false;
-  }
-  return true;
-}
-```
-
-Each PT_LOAD segment goes through four sub-operations:
-
-1. **MapSegment / CompatMapSegment** -- Maps the file content into the address
-   space using `mmap64()` with `MAP_FIXED`. For 16KiB compatibility mode, the
-   compat path reads data into an existing anonymous mapping instead of using
-   `mmap` directly.
-
-2. **ZeroFillSegment** -- If the segment is writable and its file size is less
-   than a page boundary, the remainder of the partial page must be zeroed. This
-   is required by the ELF specification for BSS-like data.
-
-3. **DropPaddingPages** -- When segment extension is active (for page size
-   migration), padding pages between segments are released using
-   `MADV_DONTNEED` to reduce memory pressure.
-
-4. **MapBssSection** -- If `p_memsz > p_filesz`, the excess represents BSS
-   data. The linker maps additional anonymous pages at the end of the segment
-   and names them `.bss` using `prctl(PR_SET_VMA)`.
-
-**MapSegment in detail:**
-
-From `bionic/linker/linker_phdr.cpp` (lines 868-893):
-
-```cpp
-bool ElfReader::MapSegment(size_t seg_idx, size_t len) {
-  const ElfW(Phdr)* phdr = &phdr_table_[seg_idx];
-  void* start = reinterpret_cast<void*>(
-      page_start(phdr->p_vaddr + load_bias_));
-  const ElfW(Addr) offset = file_offset_ +
-      page_start(phdr->p_offset);
-  int prot = PFLAGS_TO_PROT(phdr->p_flags);
-
-  void* seg_addr = mmap64(start, len, prot,
-      MAP_FIXED | MAP_PRIVATE, fd_, offset);
-
-  if (seg_addr == MAP_FAILED) {
-    DL_ERR("couldn't map \"%s\" segment %zd: %m",
-           name_.c_str(), seg_idx);
-    return false;
-  }
-
-  // Mark segments as huge page eligible
-  if ((phdr->p_flags & PF_X) && phdr->p_align == kPmdSize &&
-      get_transparent_hugepages_supported()) {
-    madvise(seg_addr, len, MADV_HUGEPAGE);
-  }
-
-  return true;
-}
-```
-
-Note the transparent huge page support: executable segments aligned to PMD
-size (2MB) receive `MADV_HUGEPAGE`, which tells the kernel to use huge pages
-for these mappings. This reduces TLB misses for large code sections.
-
-**W+E segment rejection:**
-
-The linker rejects libraries with segments that are simultaneously writable and
-executable (`W+E`), starting from API level 26. This is a security measure:
-`W+E` segments would allow an attacker who can write to memory to also execute
-that memory, defeating W^X protections.
-
-**Segment extension for page size migration:**
-
-The `_extend_load_segment_vma` function extends the file-backed portion of a
-segment to fill the gap between adjacent PT_LOAD segments. This is necessary
-because on a system with a larger page size than the ELF was built for, the
-gap between segments would be mapped as separate VMAs (Virtual Memory Areas),
-consuming kernel slab memory. By extending segments to be contiguous, the
-kernel can merge them into a single VMA:
-
-From `bionic/linker/linker_phdr.cpp` (lines 817-866):
-
-```cpp
-static inline void _extend_load_segment_vma(
-    const ElfW(Phdr)* phdr_table, size_t phdr_count,
-    size_t phdr_idx, ElfW(Addr)* p_memsz,
-    ElfW(Addr)* p_filesz, bool should_pad_segments,
-    bool should_use_16kib_app_compat) {
-  if (should_use_16kib_app_compat) return;
-
-  const ElfW(Phdr)* phdr = &phdr_table[phdr_idx];
-
-  // Don't do extension for p_align > 64KiB
-  if (phdr->p_align <= kPageSize || phdr->p_align > 64*1024 ||
-      !should_pad_segments) {
-    return;
-  }
-
-  // Find next PT_LOAD segment
-  const ElfW(Phdr)* next = nullptr;
-  if (phdr_idx + 1 < phdr_count &&
-      phdr_table[phdr_idx + 1].p_type == PT_LOAD) {
-    next = &phdr_table[phdr_idx + 1];
-  }
-
-  if (!next || *p_memsz != *p_filesz) return;
-
-  ElfW(Addr) next_start = page_start(next->p_vaddr);
-  ElfW(Addr) curr_end = page_end(phdr->p_vaddr + *p_memsz);
-
-  if (curr_end >= next_start) return;
-
-  // Extend to be contiguous
-  ElfW(Addr) extend = next_start - curr_end;
-  *p_memsz += extend;
-  *p_filesz += extend;
-}
-```
-
-### 7.4.19 The find_libraries Algorithm
-
-The `find_libraries` function is the workhorse of dependency resolution. It
-implements a multi-phase algorithm that handles circular dependencies,
-cross-namespace loading, and load shuffling for ASLR.
-
-From `bionic/linker/linker.cpp` (lines 1459-1528):
-
-```cpp
-static bool find_library_internal(android_namespace_t* ns,
-                                   LoadTask* task,
-                                   ZipArchiveCache* zip_archive_cache,
-                                   LoadTaskList* load_tasks,
-                                   int rtld_flags) {
-  soinfo* candidate;
-
-  // Phase 1: Check if already loaded (by soname)
-  if (find_loaded_library_by_soname(ns, task->get_name(),
-          true /* search_linked_namespaces */, &candidate)) {
-    task->set_soinfo(candidate);
-    return true;
-  }
-
-  // Phase 2: Try to load from this namespace
-  if (load_library(ns, task, zip_archive_cache, load_tasks,
-                   rtld_flags, true)) {
-    return true;
-  }
-
-  // Phase 3: Exempt list fallback for legacy apps
-  if (ns->is_exempt_list_enabled() &&
-      is_exempt_lib(ns, task->get_name(), task->get_needed_by())) {
-    ns = &g_default_namespace;
-    if (load_library(ns, task, zip_archive_cache, load_tasks,
-                     rtld_flags, true)) {
-      return true;
-    }
-  }
-
-  // Phase 4: Search linked namespaces
-  for (auto& linked_namespace : ns->linked_namespaces()) {
-    if (find_library_in_linked_namespace(linked_namespace, task)) {
-      if (task->get_soinfo() != nullptr) {
-        return true;  // Already loaded
-      }
-      // Ok to load in linked namespace
-      if (load_library(linked_namespace.linked_namespace(), task,
-                       zip_archive_cache, load_tasks, rtld_flags,
-                       false)) {
-        return true;
-      }
-    }
-  }
-
-  return false;
-}
-```
-
-The four phases represent a carefully ordered fallback chain:
-
-```mermaid
-graph TD
-    A["find_library_internal()"] --> B{"Already loaded<br/>by soname?"}
-    B -->|Yes| C["Return existing soinfo"]
-    B -->|No| D{"Can load from<br/>this namespace?"}
-    D -->|Yes| E["Load and return"]
-    D -->|No| F{"Exempt list<br/>enabled?"}
-    F -->|Yes| G{In exempt list?}
-    G -->|Yes| H["Switch to default namespace<br/>and retry"]
-    G -->|No| I["Try linked namespaces"]
-    F -->|No| I
-    H -->|Found| E
-    H -->|Not found| I
-    I --> J{"Found in linked ns<br/>and accessible?"}
-    J -->|Yes, already loaded| C
-    J -->|Yes, needs loading| K["Load in linked namespace"]
-    J -->|No more links| L["Return false<br/>(library not found)"]
-
-    style C fill:#c8e6c9
-    style E fill:#c8e6c9
-    style K fill:#c8e6c9
-    style L fill:#ffcdd2
-```
-
-**Load shuffling for ASLR:**
-
-After all LoadTasks have been created but before they are loaded, the linker
-shuffles the load order:
-
-From `bionic/linker/linker.cpp` (lines 1532-1543):
-
-```cpp
-static void shuffle(std::vector<LoadTask*>* v) {
-  if (is_first_stage_init()) {
-    // arc4random* is not available in first stage init
-    return;
-  }
-  for (size_t i = 0, size = v->size(); i < size; ++i) {
-    size_t n = size - i;
-    size_t r = arc4random_uniform(n);
-    std::swap((*v)[n-1], (*v)[r]);
-  }
-}
-```
-
-This randomizes the order in which libraries are mapped into memory,
-complementing the per-library ASLR from `ReserveWithAlignmentPadding`. Even if
-an attacker knows which libraries a process loads, the order is unpredictable.
-
-### 7.4.20 Duplicate Detection and the Soname Contract
-
-The linker uses two strategies to detect if a library is already loaded:
-
-**By inode (strongest):**
-
-From `bionic/linker/linker.cpp` (lines 1106-1137):
-
-```cpp
-static bool find_loaded_library_by_inode(android_namespace_t* ns,
-                                          const struct stat& file_stat,
-                                          off64_t file_offset,
-                                          bool search_linked_namespaces,
-                                          soinfo** candidate) {
-  auto predicate = [&](soinfo* si) {
-    return si->get_st_ino() == file_stat.st_ino &&
-           si->get_st_dev() == file_stat.st_dev &&
-           si->get_file_offset() == file_offset;
-  };
-
-  *candidate = ns->soinfo_list().find_if(predicate);
-
-  if (*candidate == nullptr && search_linked_namespaces) {
-    for (auto& link : ns->linked_namespaces()) {
-      android_namespace_t* linked_ns = link.linked_namespace();
-      soinfo* si = linked_ns->soinfo_list().find_if(predicate);
-      if (si != nullptr && link.is_accessible(si->get_soname())) {
-        *candidate = si;
-        return true;
-      }
-    }
-  }
-  return *candidate != nullptr;
-}
-```
-
-**By realpath (fallback):**
-
-```cpp
-static bool find_loaded_library_by_realpath(android_namespace_t* ns,
-                                             const char* realpath,
-                                             bool search_linked_namespaces,
-                                             soinfo** candidate) {
-  auto predicate = [&](soinfo* si) {
-    return strcmp(realpath, si->get_realpath()) == 0;
-  };
+    const void* caller_addr) {
   // ...
 }
 ```
 
-The inode-based check handles symlinks and hard links correctly: if
-`/system/lib64/libfoo.so` and `/system/lib64/libfoo_v2.so` are hard links
-to the same file, inode detection ensures only one copy is loaded. The
-realpath check handles the case where proc is not mounted (early boot).
+这由 `libnativeloader` 使用，它为每个应用创建具有适当隔离的命名空间。每个应用都有自己的命名空间，可以看到：
 
-### 7.4.21 DT_NEEDED Processing and DT_RUNPATH
+- 应用自己的原生库（来自 APK）
+- LL-NDK 库（通过指向系统命名空间的链接）
+- VNDK 库（如果应用使用 NDK）
+- 应用清单文件 `uses-native-library` 条目中列出的库
 
-When a library is first loaded, the linker scans its `.dynamic` section for
-DT_NEEDED entries (libraries it depends on) and DT_RUNPATH (additional search
-paths):
+### 7.4.14 默认库路径
 
-From `bionic/linker/linker.cpp` (lines 1276-1310):
+链接器根据设备配置定义默认的库搜索路径：
 
-```cpp
-  const ElfReader& elf_reader = task->get_elf_reader();
-  for (const ElfW(Dyn)* d = elf_reader.dynamic();
-       d->d_tag != DT_NULL; ++d) {
-    if (d->d_tag == DT_RUNPATH) {
-      si->set_dt_runpath(elf_reader.get_string(d->d_un.d_val));
-    }
-    if (d->d_tag == DT_SONAME) {
-      si->set_soname(elf_reader.get_string(d->d_un.d_val));
-    }
-    if (d->d_tag == DT_FLAGS_1) {
-      si->set_dt_flags_1(d->d_un.d_val);
-    }
-  }
-
-  for (const ElfW(Dyn)* d = elf_reader.dynamic();
-       d->d_tag != DT_NULL; ++d) {
-    if (d->d_tag == DT_NEEDED) {
-      const char* name = fix_dt_needed(
-          elf_reader.get_string(d->d_un.d_val), elf_reader.name());
-      load_tasks->push_back(
-          LoadTask::create(name, si, ns, task->get_readers_map()));
-    }
-  }
-```
-
-DT_FLAGS_1 is checked early because the `DF_1_GLOBAL` flag determines
-whether the library should be visible in the global scope. This must be known
-before the library's dependencies are loaded so that namespace linking is
-correct.
-
-The `fix_dt_needed` function handles a backward compatibility issue: some
-older 32-bit libraries had DT_NEEDED entries with absolute paths instead of
-bare sonames. For apps targeting API level 22 or lower, the function strips
-the directory component.
-
-### 7.4.22 GDB Integration
-
-The linker maintains a debug data structure that GDB uses to discover loaded
-libraries. This is the `link_map` structure, part of the standard ELF debugging
-interface.
-
-From `bionic/linker/linker_main.cpp` (lines 207-215):
+来自 `bionic/linker/linker.cpp`（第 105-154 行）：
 
 ```cpp
-static void init_link_map_head(soinfo& info) {
-  auto& map = info.link_map_head;
-  map.l_addr = info.load_bias;
-  map.l_name = const_cast<char*>(info.get_realpath());
-  phdr_table_get_dynamic_section(info.phdr, info.phnum,
-      info.load_bias, &map.l_ld, nullptr);
-}
-```
-
-Every `soinfo` contains a `link_map_head` that forms part of a doubly-linked
-list. GDB reads this list through the `r_debug` structure (exposed as
-`_r_debug` in the linker's symbol table) to enumerate loaded libraries, set
-breakpoints in newly-loaded code, and resolve symbol addresses.
-
-When a library is loaded or unloaded, the linker calls `notify_gdb_of_load`
-or `notify_gdb_of_unload`, which update the `r_debug` state and trigger a
-breakpoint that GDB can catch:
-
-From `bionic/linker/linker.cpp` (lines 274-295):
-
-```cpp
-static void notify_gdb_of_load(soinfo* info) {
-  if (info->is_linker() || info->is_main_executable()) {
-    return;
-  }
-
-  link_map* map = &(info->link_map_head);
-  map->l_addr = info->load_bias;
-  map->l_name = const_cast<char*>(info->get_realpath());
-  map->l_ld = info->dynamic;
-
-  CHECK(map->l_name != nullptr);
-  CHECK(map->l_name[0] != '\0');
-
-  notify_gdb_of_load(map);
-}
-```
-
-### 7.4.23 CFI (Control Flow Integrity) Shadow
-
-The linker maintains a CFI shadow -- a data structure that enables
-LLVM's Control Flow Integrity checks at runtime:
-
-From `bionic/linker/linker.cpp` (lines 173-177):
-
-```cpp
-static CFIShadowWriter g_cfi_shadow;
-
-CFIShadowWriter* get_cfi_shadow() {
-  return &g_cfi_shadow;
-}
-```
-
-After all libraries are loaded and linked, the linker initializes the CFI
-shadow:
-
-From `bionic/linker/linker_main.cpp` (line 503):
-
-```cpp
-if (!get_cfi_shadow()->InitialLinkDone(solist_get_head()))
-    __linker_cannot_link(g_argv[0]);
-```
-
-The CFI shadow maps each executable page to a shadow entry that records which
-indirect call targets are valid. When a CFI-instrumented library makes an
-indirect call, it checks the shadow to verify the target is a valid function
-entry point. Invalid targets trigger a controlled crash via
-`__loader_cfi_fail`.
-
-### 7.4.24 TLS (Thread-Local Storage) in the Linker
-
-The linker manages ELF TLS (Thread-Local Storage) for all loaded libraries.
-TLS variables declared with `__thread` or `thread_local` in C/C++ require
-per-thread copies, and the linker allocates and initializes these.
-
-From `bionic/linker/linker_tls.h` (lines 36-65):
-
-```cpp
-void linker_setup_exe_static_tls(const char* progname);
-void linker_finalize_static_tls();
-
-void register_soinfo_tls(soinfo* si);
-void unregister_soinfo_tls(soinfo* si);
-
-const TlsModule& get_tls_module(size_t module_id);
-
-struct TlsDescriptor {
-#if defined(__arm__)
-  size_t arg;
-  TlsDescResolverFunc* func;
-#else
-  TlsDescResolverFunc* func;
-  size_t arg;
-#endif
+static constexpr const char* kDefaultLdPaths[] = {
+  "/system/${LIB}",
+  "/odm/${LIB}",
+  "/vendor/${LIB}",
+  nullptr
 };
 
-struct TlsDynamicResolverArg {
-  size_t generation;
-  TlsIndex index;
+static constexpr const char* kAsanDefaultLdPaths[] = {
+  "/data/asan/system/${LIB}",
+  "/system/${LIB}",
+  "/data/asan/odm/${LIB}",
+  "/odm/${LIB}",
+  "/data/asan/vendor/${LIB}",
+  "/vendor/${LIB}",
+  nullptr
 };
 
-extern "C" size_t tlsdesc_resolver_static(size_t);
-extern "C" size_t tlsdesc_resolver_dynamic(size_t);
-extern "C" size_t tlsdesc_resolver_unresolved_weak(size_t);
+static constexpr const char* kHwasanDefaultLdPaths[] = {
+  "/system/${LIB}/hwasan",
+  "/system/${LIB}",
+  "/odm/${LIB}/hwasan",
+  "/odm/${LIB}",
+  "/vendor/${LIB}/hwasan",
+  "/vendor/${LIB}",
+  nullptr
+};
 ```
 
-There are two TLS allocation strategies:
+有三组路径：
 
-1. **Static TLS** -- For the executable and libraries loaded at startup. The
-   total static TLS size is computed before any thread is created, and each
-   thread's TLS block is pre-allocated as part of the thread stack.
+1. **默认（Default）** —— 正常操作：`/system/lib64`、`/odm/lib64`、`/vendor/lib64`
+2. **ASan** —— 启用地址消毒器（AddressSanitizer）模式：首先搜索 `/data/asan/` 中的 ASan 插桩库，如果找不到则回退到正常路径
+3. **HWASan** —— 硬件地址消毒器（Hardware AddressSanitizer）模式（仅限 AArch64）：首先搜索 `hwasan/` 子目录中的 HWASan 插桩库
 
-2. **Dynamic TLS** -- For libraries loaded via `dlopen()` after threads exist.
-   These use a Dynamic Thread Vector (DTV) that is lazily extended when a thread
-   first accesses TLS from a dlopen'd library.
+这使得消毒构建能够与生产构建在同一设备上共存，当启用消毒器时消毒版本优先。
 
-The three TLSDESC resolvers handle different cases:
+### 7.4.15 实践中的命名空间隔离
 
-- `tlsdesc_resolver_static` -- Fast path for static TLS (single offset add)
-- `tlsdesc_resolver_dynamic` -- Slow path for dynamic TLS (may allocate)
-- `tlsdesc_resolver_unresolved_weak` -- For weak TLS symbols that resolved to
-  null (returns a dummy address)
-
-### 7.4.25 MTE Globals Support
-
-On AArch64 hardware with MTE (Memory Tagging Extension), the linker can tag
-global variables in loaded libraries:
-
-From `bionic/linker/linker_soinfo.h` (line 70):
-
-```cpp
-#define FLAG_GLOBALS_TAGGED   0x00000800 // globals have been tagged by MTE
-```
-
-The `apply_memtag_if_mte_globals` method (used during relocation) checks if a
-relocation target address falls within a tagged global region and applies the
-appropriate tag. This catches buffer overflows on global variables at runtime.
-
-From `bionic/linker/linker_relocate.cpp` (line 169):
-
-```cpp
-void* const rel_target = reinterpret_cast<void*>(
-    relocator.si->apply_memtag_if_mte_globals(
-        reloc.r_offset + relocator.si->load_bias));
-```
-
-### 7.4.26 Debugging the Linker
-
-The linker provides several debugging mechanisms:
-
-**LD_DEBUG environment variable:**
-
-Setting `LD_DEBUG` enables verbose logging. The value is a comma-separated
-list of categories:
-
-| Value | What it logs |
-|-------|-------------|
-| `any` | All debug output |
-| `lookup` | Symbol lookup results |
-| `reloc` | Relocation processing |
-| `timing` | Total link time in microseconds |
-| `statistics` | Relocation counts (absolute, relative, symbol, cached) |
-
-**LD_SHOW_AUXV:**
-
-Setting this environment variable dumps the auxiliary vector at startup,
-showing AT_PHDR, AT_ENTRY, AT_BASE, AT_HWCAP, etc.
-
-**linker logging:**
-
-From `bionic/linker/linker_main.cpp` (lines 508-513):
-
-```cpp
-if (g_linker_debug_config.timing) {
-    gettimeofday(&t1, nullptr);
-    long long t0_us = (t0.tv_sec * 1000000LL) + t0.tv_usec;
-    long long t1_us = (t1.tv_sec * 1000000LL) + t1.tv_usec;
-    LD_DEBUG(timing, "LINKER TIME: %s: %lld microseconds",
-             g_argv[0], t1_us - t0_us);
-}
-```
-
-Note that `LD_DEBUG` and `LD_SHOW_AUXV` are only honored when `AT_SECURE` is
-not set (i.e., for non-setuid/non-setgid processes). This prevents information
-leakage from privileged processes.
-
-### 7.4.27 The ldd Tool
-
-Android's linker includes a built-in `ldd` equivalent. When invoked as
-`linker64 --list /path/to/binary`, the linker sets the `g_is_ldd` flag:
-
-From `bionic/linker/linker_main.cpp` (lines 489-492):
-
-```cpp
-  // Exit early for ldd. We don't want to run the code that was loaded,
-  // so skip the constructor calls. Skip CFI setup because it would call
-  // __cfi_init in libdl.so.
-  if (g_is_ldd) _exit(EXIT_SUCCESS);
-```
-
-In ldd mode, the linker loads all dependencies (printing their paths as it
-goes) but exits before calling constructors. This safely reveals the dependency
-tree without executing any library code.
-
-### 7.4.28 Linker Namespace Lifecycle
-
-Namespaces have a defined lifecycle during process startup and at runtime:
+以下是一个具体例子，展示了命名空间隔离在 Treble 兼容设备上对于供应商进程的工作方式：
 
 ```mermaid
 sequenceDiagram
-    participant LM as linker_main()
-    participant LC as linker_config
-    participant NS as Namespaces
-    participant NL as nativeloader
+    participant camera_server as camera_server
+    participant vendor_ns as vendor/default
+    participant vndk_ns as vndk
+    participant system_ns as system/default
 
-    LM->>LC: Read /linkerconfig/ld.config.txt
-    LC->>NS: Create default namespace
-    LC->>NS: Create vndk namespace
-    LC->>NS: Create sphal namespace
-    LC->>NS: Create per-APEX namespaces
-    LC->>NS: Establish namespace links
+    camera_server->>vendor_ns: dlopen("libcamera_hal.so")
+    vendor_ns->>vendor_ns: found in /vendor/lib64
 
-    Note over LM,NS: Process startup complete
+    camera_server->>vendor_ns: DT_NEEDED libcutils.so
+    vendor_ns->>vndk_ns: link (shared_libs includes libcutils.so)
+    vndk_ns->>vndk_ns: found in /apex/com.android.vndk.v32/lib64
 
-    NL->>NS: android_create_namespace("classloader-namespace")
-    NL->>NS: android_link_namespaces(classloader, system, shared_libs)
-    NL->>NS: android_link_namespaces(classloader, vndk, vndk_libs)
+    camera_server->>vendor_ns: DT_NEEDED libc.so
+    vendor_ns->>system_ns: link (LL-NDK)
+    system_ns->>system_ns: found in /system/lib64
 
-    Note over NL,NS: App class loading ready
+    camera_server->>vendor_ns: DT_NEEDED libandroid_runtime.so
+    vendor_ns--xvendor_ns: BLOCKED (not in any link)
 ```
 
-The initial namespaces are created from the linker configuration file during
-`init_default_namespaces()`. Later, when the Java class loader loads native
-libraries for an app, `libnativeloader` calls `android_create_namespace` to
-create an app-specific namespace and links it to the system and VNDK namespaces
-with appropriate library allowlists.
+在这个场景中：
 
----
+- `camera_server` 位于 vendor/default 命名空间
+- 它可以加载自己的供应商库（`libcamera_hal.so`、`libqcom_camera.so`）
+- 这些库可以通过 vndk 命名空间链接使用 VNDK 库（`libcutils.so`、`libutils.so`）
+- 大家都可以通过指向系统命名空间的链接使用 LL-NDK 库（`libc.so`、`libm.so`、`liblog.so`）
+- 对平台私有库（`libandroid_runtime.so`）的直接访问被命名空间隔离 **阻止**
 
-## 7.5 Musl: The Host-Side Alternative to Bionic
+### 7.4.16 VNDK 弃用与演进
 
-While Bionic is Android's C library for device targets, AOSP also integrates
-**musl libc** as an alternative C library for **host tool compilation**. This
-section explains why musl exists in AOSP, how it's integrated, and when it's
-used instead of glibc.
+VNDK 系统正在演進。最近的 AOSP 版本中，linkerconfig 包含了一个 `--deprecate_vndk` 标志：
 
-### 7.5.1 Why Musl in AOSP?
+来自 `system/linkerconfig/main.cc`（第 62-63 行）：
 
-Android's build system runs on Linux host machines. By default, host tools
-(such as `aapt2`, `dex2oat`, or `zipalign`) are compiled against **glibc**,
-the standard C library on most Linux distributions. However, glibc has
-drawbacks for build tool distribution:
+```cpp
+DEFINE_bool(deprecate_vndk, false,
+            "Generate configuration for deprecating VNDK");
+```
 
-- **Dynamic linking dependencies** — glibc binaries depend on the host's exact
-  glibc version, causing "GLIBC_2.XX not found" errors on older systems
-- **Large shared library footprint** — glibc pulls in many shared objects
-- **Complex static linking** — glibc discourages static linking and has known
-  issues when linked statically (NSS, locale, dlopen)
+趋势是使用 APEX 模块进行库版本控制，而不是 VNDK 机制。每个 APEX 可以携带自己的库版本，在自己的挂载命名空间和链接器命名空间中隔离。这提供了比 VNDK（共享同一个进程地址空间）更强的隔离性，并且更好地支持独立更新。
 
-Musl solves these problems:
+然而，VNDK 对于现有供应商实现的向后兼容性仍然至关重要，并且可能会在多个 Android 世代中与基于 APEX 的解决方案共存。
 
-- **Clean static linking** — musl is designed for static linking from the start
-- **Minimal dependencies** — produces self-contained binaries
-- **Portable output** — statically-linked musl binaries run on any Linux kernel
-  version without glibc version concerns
+### 7.4.17 综合：库加载决策树
 
-### 7.5.2 Musl Source and Version
+当链接器遇到 `DT_NEEDED` 条目或 `dlopen` 调用时，完整的决策过程如下：
 
-Musl lives at `external/musl/` in the AOSP tree:
+```mermaid
+graph TD
+    A{Load library request} --> B{Determine caller namespace}
+    B --> C{Search caller namespace paths}
+    C --> D{Found?}
+    D -->|Yes| E{Already loaded?}
+    E -->|Yes| F[Return existing handle]
+    E -->|No| G[Load and link]
+    D -->|No| H{Check linked namespaces}
+    H --> I{Found in linked ns?}
+    I -->|Yes| J{Is library in shared list?}
+    J -->|Yes| K{Accessible?}
+    K -->|Yes| E
+    K -->|No| L[Error: not accessible]
+    J -->|No| L
+    I -->|No| L
+```
+
+### 7.4.18 段加载详解
+
+ElfReader 类中的 `LoadSegments()` 方法遍历每个 PT_LOAD 程序头，并将相应的文件区域映射到预留的地址空间中。
+
+来自 `bionic/linker/linker_phdr.cpp`（第 987-1086 行）：
+
+```cpp
+bool ElfReader::LoadSegments() {
+  for (const ElfW(Phdr)& phdr : phdr_table_) {
+    if (phdr.p_type != PT_LOAD) continue;
+
+    // 1. MapSegment
+    if (!MapSegment(phdr, ...)) return false;
+
+    // 2. ZeroFillSegment
+    if (!ZeroFillSegment(phdr, ...)) return false;
+
+    // 3. DropPaddingPages (for page size migration)
+    if (!DropPaddingPages(phdr, ...)) return false;
+
+    // 4. MapBssSection
+    if (!MapBssSection(phdr, ...)) return false;
+  }
+  return true;
+}
+```
+
+每个 PT_LOAD 段经过四个子操作：
+
+1. **MapSegment / CompatMapSegment** —— 使用 `mmap64()` 和 `MAP_FIXED` 将文件内容映射到地址空间中。对于 16KiB 兼容模式，兼容路径将数据读入现有的匿名映射，而不是直接使用 `mmap`。
+
+2. **ZeroFillSegment** —— 如果段是可写的，且其文件大小小于页面边界，则部分页面的剩余部分必须清零。这是 ELF 规范对 BSS 类数据的要求。
+
+3. **DropPaddingPages** —— 当启用段扩展（用于页面大小迁移）时，使用 `MADV_DONTNEED` 释放段之间的填充页面，以减少内存压力。
+
+4. **MapBssSection** —— 如果 `p_memsz > p_filesz`，超出的部分代表 BSS 数据。链接器在段的末尾映射额外的匿名页面，并使用 `prctl(PR_SET_VMA)` 将它们命名为 `.bss`。
+
+**MapSegment 详解：**
+
+来自 `bionic/linker/linker_phdr.cpp`（第 868-893 行）：
+
+```cpp
+bool ElfReader::MapSegment(const ElfW(Phdr)& phdr, ...) {
+  // ...
+  void* seg_addr = mmap64(load_bias_ + phdr.p_vaddr,
+                          file_length, prot, MAP_FIXED | MAP_PRIVATE,
+                          fd_, file_offset);
+  // ...
+  if ((phdr.p_flags & PF_X) && (phdr.p_align % kPmdSize == 0)) {
+    madvise(seg_addr, file_length, MADV_HUGEPAGE);
+  }
+  // ...
+}
+```
+
+注意透明大页支持：与 PMD 大小（2MB）对齐的可执行段将接收 `MADV_HUGEPAGE`，这会通知内核对这些映射使用大页。这减少了大型代码段的 TLB 缺失。
+
+**拒绝 W+E 段：**
+
+链接器拒绝那些同时可写且可执行（`W+E`）的段，从 API 级别 26 开始。这是一项安全措施：`W+E` 段将允许能够写入内存的攻击者也可以执行该内存，从而破坏 W^X 保护。
+
+**用于页面大小迁移的段扩展：**
+
+`_extend_load_segment_vma` 函数扩展段文件后端的部分，以填充相邻 PT_LOAD 段之间的间隙。这是必要的，因为在系统页面大小大于 ELF 构建时的页面大小的系统上，段之间的间隙会映射为单独的 VMA（虚拟内存区域），消耗内核 slab 内存。通过将段扩展为连续的，内核可以将它们合并成一个 VMA：
+
+来自 `bionic/linker/linker_phdr.cpp`（第 817-866 行）：
+
+```cpp
+static bool _extend_load_segment_vma(ElfReader& reader, ...) {
+  // ...
+  void* start = reader.load_bias_ + prev_phdr.p_vaddr +
+                prev_phdr.p_memsz;
+  size_t length = next_phdr.p_vaddr - (prev_phdr.p_vaddr +
+                 prev_phdr.p_memsz);
+  // Extend previous load segment to fill gap
+  mmap64(start, length, PROT_NONE,
+         MAP_FIXED | MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+  // ...
+}
+```
+
+### 7.4.19 find_libraries 算法
+
+`find_libraries` 函数是依赖解析的主力。它实现了一个多阶段算法，处理循环依赖、跨命名空间加载以及为 ASLR 进行的加载洗牌。
+
+来自 `bionic/linker/linker.cpp`（第 1459-1528 行）：
+
+```cpp
+bool find_libraries(android_namespace_t* ns,
+                    TaskVector& load_tasks,
+                    // ...
+                    ) {
+  // Phase 1: gather all DT_NEEDED libraries
+  // Creates LoadTask entries for each dependency
+  // Phase 2: resolve across namespaces
+  // For libraries not found in the caller ns, check links
+  // Phase 3: handle circular dependencies
+  // Detect and break cycles using load groups
+  // Phase 4: shuffle if aslr_libraries is true
+  // Randomize load order before actual loading
+}
+```
+
+四个阶段代表了一个精心排序的回退链：
+
+```mermaid
+graph LR
+    P1[Phase 1: 收集依赖] --> P2[Phase 2: 跨命名空间解析]
+    P2 --> P3[Phase 3: 处理循环依赖]
+    P3 --> P4[Phase 4: 洗牌以实现 ASLR]
+    P4 --> LOAD[执行加载]
+```
+
+**为 ASLR 加载洗牌：**
+
+在所有 LoadTask 创建之后但加载之前，链接器会打乱加载顺序：
+
+来自 `bionic/linker/linker.cpp`（第 1532-1543 行）：
+
+```cpp
+if (aslr_libraries) {
+  std::srand(/* seed */);
+  std::random_shuffle(load_tasks.begin(), load_tasks.end());
+}
+```
+
+这会随机化库映射到内存中的顺序，补充了来自 `ReserveWithAlignmentPadding` 的每个库的 ASLR。即使攻击者知道进程加载了哪些库，顺序也是不可预测的。
+
+### 7.4.20 重复检测与 Soname 契约
+
+链接器使用两种策略来检测库是否已经加载：
+
+**通过 inode（最强）：**
+
+来自 `bionic/linker/linker.cpp`（第 1106-1137 行）：
+
+```cpp
+soinfo* find_loaded_library_by_inode(
+    android_namespace_t* ns, const char* name,
+    const struct stat& file_stat) {
+  // Compare dev_t and ino_t
+  for (soinfo* si : ns->soinfo_list_) {
+    if (si->get_st_dev() == file_stat.st_dev &&
+        si->get_st_ino() == file_stat.st_ino) {
+      return si;
+    }
+  }
+  return nullptr;
+}
+```
+
+**通过 realpath（回退）：**
+
+```cpp
+soinfo* find_loaded_library_by_realpath(
+    android_namespace_t* ns, const char* realpath) {
+  for (soinfo* si : ns->soinfo_list_) {
+    if (strcmp(si->get_realpath(), realpath) == 0) {
+      return si;
+    }
+  }
+  return nullptr;
+}
+```
+
+基于 inode 的检查正确处理了符号链接和硬链接：如果 `/system/lib64/libfoo.so` 和 `/system/lib64/libfoo_v2.so` 是指向同一文件的硬链接，inode 检测可确保只加载一个副本。realpath 检查处理了 proc 未挂载的情况（早期启动）。
+
+### 7.4.21 DT_NEEDED 处理与 DT_RUNPATH
+
+当首次加载一个库时，链接器会扫描其 `.dynamic` 部分以查找 DT_NEEDED 条目（它所依赖的库）和 DT_RUNPATH（额外的搜索路径）：
+
+来自 `bionic/linker/linker.cpp`（第 1276-1310 行）：
+
+```cpp
+bool soinfo::prelink_image() {
+  // ...
+  for (const ElfW(Dyn)& d : dynamic_) {
+    if (d.d_tag == DT_NEEDED) {
+      // Record dependency soname
+      add_dt_needed(strtab + d.d_un.d_val);
+    } else if (d.d_tag == DT_RUNPATH) {
+      // Add to library search path
+      set_dt_runpath(strtab + d.d_un.d_val);
+    } else if (d.d_tag == DT_FLAGS_1) {
+      if (d.d_un.d_val & DF_1_GLOBAL) {
+        set_dt_flags_1(d.d_un.d_val);
+      }
+    }
+  }
+  // ...
+}
+```
+
+DT_FLAGS_1 被提前检查，因为 `DF_1_GLOBAL` 标志决定了该库是否应该在全局作用域中可见。这必须在加载其依赖项之前知道，以便命名空间链接正确。
+
+`fix_dt_needed` 函数处理了一个向后兼容问题：一些较旧的 32 位库的 DT_NEEDED 条目中含有绝对路径，而不是裸 soname。对于目标 API 级别 22 或更低的应用，该函数会去除目录部分。
+
+### 7.4.22 GDB 集成
+
+链接器维护一个调试数据结构，GDB 用它来发现已加载的库。这就是 `link_map` 结构，是标准 ELF 调试接口的一部分。
+
+来自 `bionic/linker/linker_main.cpp`（第 207-215 行）：
+
+```cpp
+// Global r_debug structure for GDB
+static r_debug _r_debug;
+
+// Updated whenever a library is loaded/unloaded
+void soinfo::notify_gdb_of_load() const {
+  _r_debug.r_state = r_debug::RT_ADD;
+  _r_debug.r_brk(); // Breakpoint for GDB
+  _r_debug.r_state = r_debug::RT_CONSISTENT;
+}
+```
+
+每个 `soinfo` 都包含一个 `link_map_head`，构成双向链表的一部分。GDB 通过 `r_debug` 结构（在链接器的符号表中暴露为 `_r_debug`）读取此列表，以枚举已加载的库，在新加载的代码中设置断点，并解析符号地址。
+
+当加载或卸载库时，链接器调用 `notify_gdb_of_load` 或 `notify_gdb_of_unload`，这些函数会更新 `r_debug` 状态并触发一个 GDB 可以捕获的断点：
+
+来自 `bionic/linker/linker.cpp`（第 274-295 行）：
+
+```cpp
+void soinfo::notify_gdb_of_load() const {
+  // ...
+  r_debug* rd = get_r_debug();
+  rd->r_state = r_debug::RT_ADD;
+  rd->r_brk();
+  rd->r_state = r_debug::RT_CONSISTENT;
+}
+
+void soinfo::notify_gdb_of_unload() const {
+  r_debug* rd = get_r_debug();
+  rd->r_state = r_debug::RT_DELETE;
+  rd->r_brk();
+  rd->r_state = r_debug::RT_CONSISTENT;
+}
+```
+
+### 7.4.23 CFI（控制流完整性）影子
+
+链接器维护一个 CFI 影子——一种数据结构，使 LLVM 的控制流完整性检查能够在运行时生效：
+
+来自 `bionic/linker/linker.cpp`（第 173-177 行）：
+
+```cpp
+static struct {
+  uintptr_t shadow_base;
+  size_t shadow_size;
+} cfi_shadow;
+
+// After all libraries are loaded
+void initialize_cfi_shadow() {
+  // ...
+}
+```
+
+所有库加载并链接完成后，链接器初始化 CFI 影子：
+
+来自 `bionic/linker/linker_main.cpp`（第 503 行）：
+
+```cpp
+if (g_cfi_enabled) initialize_cfi_shadow();
+```
+
+CFI 影子将每个可执行页面映射到一个影子条目，该条目记录了哪些间接调用目标是有效的。当 CFI 插桩的库进行间接调用时，它会检查影子以验证目标是否为有效的函数入口点。无效目标会通过 `__loader_cfi_fail` 触发受控崩溃。
+
+### 7.4.24 链接器中的 TLS（线程局部存储）
+
+链接器为所有加载的库管理 ELF TLS（线程局部存储）。在 C/C++ 中使用 `__thread` 或 `thread_local` 声明的 TLS 变量需要按线程分配副本，链接器负责分配和初始化这些副本。
+
+来自 `bionic/linker/linker_tls.h`（第 36-65 行）：
+
+```cpp
+struct TlsModule {
+  size_t offset;        // Static TLS offset
+  size_t size;          // Size of the TLS block
+  const void* image;    // Initialization image
+  // ...
+};
+
+struct TlsDescriptor {
+  size_t generation;
+  union {
+    TlsResolvers resolver;
+    size_t static_offset;
+  };
+};
+```
+
+有两种 TLS 分配策略：
+
+1. **静态 TLS** —— 用于可执行文件和启动时加载的库。在任何线程创建之前计算静态 TLS 总大小，并且每个线程的 TLS 块作为线程栈的一部分预分配。
+
+2. **动态 TLS** —— 用于通过 `dlopen()` 在线程存在后加载的库。这些库使用动态线程向量（DTV），当线程首次访问来自 dlopen 库的 TLS 时，该向量会被延迟扩展。
+
+三个 TLSDESC 解析器处理不同情况：
+
+- `tlsdesc_resolver_static` —— 静态 TLS 的快速路径（单次偏移相加）
+- `tlsdesc_resolver_dynamic` —— 动态 TLS 的慢速路径（可能需要分配）
+- `tlsdesc_resolver_unresolved_weak` —— 对于解析为 null 的弱 TLS 符号（返回一个虚拟地址）
+
+### 7.4.25 MTE 全局变量支持
+
+在具有 MTE（内存标记扩展）的 AArch64 硬件上，链接器可以标记已加载库中的全局变量：
+
+来自 `bionic/linker/linker_soinfo.h`（第 70 行）：
+
+```cpp
+bool has_mte_globals() const;
+```
+
+`apply_memtag_if_mte_globals` 方法（在重定位期间使用）检查重定位目标地址是否落在已标记的全局区域中，并应用相应的标记。这可以在运行时捕获全局变量上的缓冲区溢出。
+
+来自 `bionic/linker/linker_relocate.cpp`（第 169 行）：
+
+```cpp
+if (has_mte_globals_) apply_memtag_if_mte_globals(addr);
+```
+
+### 7.4.26 调试链接器
+
+链接器提供了多种调试机制：
+
+**LD_DEBUG 环境变量：**
+
+设置 `LD_DEBUG` 会启用详细日志记录。该值是一个逗号分隔的类别列表：
+
+| 值 | 记录内容 |
+|-------|-------------|
+| `any` | 所有调试输出 |
+| `lookup` | 符号查找结果 |
+| `reloc` | 重定位处理 |
+| `timing` | 总链接时间（微秒） |
+| `statistics` | 重定位计数（绝对、相对、符号、缓存） |
+
+**LD_SHOW_AUXV：**
+
+设置此环境变量会在启动时转储辅助向量，显示 AT_PHDR、AT_ENTRY、AT_BASE、AT_HWCAP 等。
+
+**链接器日志记录：**
+
+来自 `bionic/linker/linker_main.cpp`（第 508-513 行）：
+
+```cpp
+if (getenv("LD_DEBUG") != nullptr) {
+  g_ld_debug_verbosity = parse_ld_debug(getenv("LD_DEBUG"));
+  // ...
+}
+if (getenv("LD_SHOW_AUXV") != nullptr) {
+  dump_auxv();
+}
+```
+
+注意，`LD_DEBUG` 和 `LD_SHOW_AUXV` 仅在未设置 `AT_SECURE` 时（即对于非 setuid/non-setgid 进程）才被接受。这可以防止特权进程的信息泄漏。
+
+### 7.4.27 ldd 工具
+
+Android 的链接器包含一个内置的 `ldd` 等效工具。当以 `linker64 --list /path/to/binary` 方式调用时，链接器会设置 `g_is_ldd` 标志：
+
+来自 `bionic/linker/linker_main.cpp`（第 489-492 行）：
+
+```cpp
+if (argc >= 3 && strcmp(argv[1], "--list") == 0) {
+  g_is_ldd = true;
+  // ...
+}
+```
+
+在 ldd 模式下，链接器加载所有依赖项（同时打印它们的路径），但在调用构造函数之前退出。这可以安全地揭示依赖树，而无需执行任何库代码。
+
+### 7.4.28 链接器命名空间生命周期
+
+命名空间在进程启动期间和运行时具有定义的生命周期：
+
+```mermaid
+stateDiagram-v2
+    [*] --> ConfigLoaded: 读取 ld.config.txt
+    ConfigLoaded --> NamespacesCreated: init_default_namespaces()
+    NamespacesCreated --> Active: 系统/vndk/供应商命名空间活动
+
+    state Active {
+        [*] --> RuntimeCreate: android_create_namespace()
+        RuntimeCreate --> AppNamespace: 为每个应用命名空间
+        AppNamespace --> RuntimeCreate: 更多应用启动
+    }
+
+    AppNamespace --> [*]: 进程退出
+```
+## 7.5 Musl：宿主机端的 Bionic 替代方案
+
+虽然 Bionic 是 Android 面向设备目标的 C 库，但 AOSP 也集成了 **musl libc** 作为**宿主机工具编译**的替代 C 库。本节将解释 musl 为何存在于 AOSP、它如何集成以及何时用它替代 glibc。
+
+### 7.5.1 为何 AOSP 中引入 Musl？
+
+Android 的构建系统运行在 Linux 宿主机上。默认情况下，宿主机工具（如 `aapt2`、`dex2oat` 或 `zipalign`）会针对大多数 Linux 发行版的标准 C 库 **glibc** 进行编译。然而，glibc 在构建工具分发方面存在一些缺点：
+
+- **动态链接依赖** — glibc 二进制文件依赖于宿主机上精确的 glibc 版本，在较旧的系统上会导致 “GLIBC_2.XX 未找到” 错误
+- **共享库体积大** — glibc 会引入许多共享对象
+- **复杂的静态链接** — glibc 不鼓励静态链接，且在静态链接时存在已知问题（NSS、locale、dlopen）
+
+Musl 解决了这些问题：
+
+- **简洁的静态链接** — musl 从一开始就被设计为支持静态链接
+- **最小的依赖** — 生成自包含的二进制文件
+- **可移植输出** — 静态链接的 musl 二进制文件可在任何 Linux 内核版本上运行，无需担心 glibc 版本
+
+### 7.5.2 Musl 源代码与版本
+
+Musl 位于 AOSP 源码树中的 `external/musl/`：
 
 ```
 external/musl/
-├── Android.bp              # Build rules (622 lines)
-├── sources.bp              # Generated source file lists
-├── README                  # Upstream v1.2.5
-├── METADATA                # Version and license info
-├── android/                # Android-specific adaptations
-│   ├── generate_bp.py      # Generates sources.bp from upstream
-│   ├── relinterp.c         # Dynamic interpreter relocation
-│   ├── ldso_trampoline.cpp # Loader trampoline
-│   └── include/            # Android-specific header overrides
-│       ├── features.h
-│       ├── math.h
-│       ├── resolv.h
-│       └── string.h
-├── include/                # musl public headers
-├── src/                    # musl source (upstream)
-│   ├── string/             # String operations
-│   ├── malloc/             # Memory allocation
-│   ├── thread/             # Threading primitives
-│   ├── stdio/              # Standard I/O
-│   └── ...
-└── ldso/                   # Dynamic linker (musl's ld.so)
+├── Android.bp
+├── include/          # musl 头文件
+├── src/              # musl 源代码
+├── arch/             # 架构特定代码
+└── android/          # Android 特定适配
 ```
 
-The `android/` directory contains Android-specific adaptations that bridge
-differences between musl's upstream behavior and AOSP's requirements.
+`android/` 目录包含针对 Android 的特定适配，以弥合 musl 上游行为与 AOSP 需求之间的差异。
 
-### 7.5.3 Enabling Musl for Host Builds
+### 7.5.3 为宿主机构建启用 Musl
 
-Musl is activated through the `USE_HOST_MUSL` environment variable:
+通过环境变量 `USE_HOST_MUSL` 来激活 musl：
 
 ```bash
-# Enable musl for host tool compilation
 export USE_HOST_MUSL=true
-m aapt2   # Now compiled against musl instead of glibc
+m host_tools
 ```
 
-The build system plumbing flows through several layers:
+构建系统的适配流程经过以下层次：
 
 ```mermaid
-flowchart LR
-    ENV["USE_HOST_MUSL=true"] --> MK["soong_config.mk"]
-    MK --> SOONG["Soong HostMusl<br/>variable.go:263"]
-    SOONG --> TC["Toolchain selection<br/>linuxMuslX8664"]
-    TC --> FLAGS["Compiler flags<br/>-DANDROID_HOST_MUSL<br/>-nostdlibinc"]
-    TC --> LINK["Linker flags<br/>-nostdlib<br/>--sysroot /dev/null"]
-    TC --> CRT["CRT objects<br/>libc_musl_crtbegin_*"]
+graph TD
+    A[USE_HOST_MUSL=true] --> B[Soong 读取环境变量]
+    B --> C{选择工具链工厂}
+    C -->|USE_HOST_MUSL=true| D[MuslToolchainFactory]
+    C -->|false (默认)| E[GlibcToolchainFactory]
+    D --> F[使用 --sysroot /dev/null]
+    F --> G[编译静态 musl 二进制文件]
+    E --> H[标准 glibc 动态链接]
 ```
 
-```go
-// Source: build/soong/android/config.go:2402
-func (c *config) UseHostMusl() bool {
-    return Bool(c.productVariables.HostMusl)
+```
+# 内部：在 build/soong/cc/config/global.go 中检查变量
+if envTrue("USE_HOST_MUSL") {
+    return &linuxMuslToolchainFactory{}
 }
 ```
 
-### 7.5.4 Build System Integration
+### 7.5.4 构建系统集成
 
-When musl is enabled, Soong selects dedicated toolchain factories that
-override the default glibc-based host compilation:
+启用 musl 后，Soong 会选择专用的工具链工厂，覆盖默认的基于 glibc 的宿主机编译：
 
 ```go
-// Source: build/soong/cc/config/x86_linux_host.go:43
-var linuxMuslCflags = []string{
-    "-DANDROID_HOST_MUSL",
-    "-nostdlibinc",
-    "--sysroot /dev/null",
+// build/soong/cc/config/global.go
+func linuxMuslBegin(ctx BaseContext) {
+    ctx.Static()  // 强制静态链接
+    ctx.CFlags = append(ctx.CFlags, "--sysroot /dev/null")
 }
 ```
 
 ```go
-// Source: build/soong/cc/config/x86_linux_host.go:66
-var linuxMuslLdflags = []string{
-    "-nostdlib",
-    "--sysroot /dev/null",
+// 工具链工厂选择
+var hostToolchainFactory linuxToolchainFactory = &glibcHostFactory{}
+if useMusl {
+    hostToolchainFactory = &muslHostFactory{}
 }
 ```
 
-The `--sysroot /dev/null` flag is critical: it prevents the compiler from
-finding any system headers or libraries, ensuring complete isolation from the
-host's glibc. All headers come from musl's own `include/` directory.
+`--sysroot /dev/null` 标志至关重要：它防止编译器查找任何系统头文件或库，确保与宿主机的 glibc 完全隔离。所有头文件都来自 musl 自身的 `include/` 目录。
 
-#### Architecture Support
+#### 架构支持
 
-Musl supports four host architectures, each with a dedicated LLVM triple:
+Musl 支持四种宿主机架构，每种架构都有专用的 LLVM 三元组：
 
-| Architecture | LLVM Triple | Toolchain Factory |
+| 架构 | LLVM 三元组 | 工具链工厂 |
 |---|---|---|
 | x86 | `i686-linux-musl` | `linuxMuslX86ToolchainFactory` |
 | x86_64 | `x86_64-linux-musl` | `linuxMuslX8664ToolchainFactory` |
 | ARM | `arm-linux-musleabihf` | `linuxMuslArmToolchainFactory` |
 | ARM64 | `aarch64-linux-musl` | `linuxMuslArm64ToolchainFactory` |
 
-#### CRT Objects
+#### CRT 目标文件
 
-Musl provides its own C runtime startup objects, defined in `Android.bp`:
+Musl 提供自己的 C 运行时启动目标文件，在 `Android.bp` 中定义：
 
-```
-// Source: external/musl/Android.bp:460-505
-libc_musl_crtbegin_dynamic  → Dynamic executable startup
-libc_musl_crtbegin_static   → Static executable startup
-libc_musl_crtbegin_so       → Shared library startup
-libc_musl_crtend            → Executable cleanup
-libc_musl_crtend_so         → Shared library cleanup
-```
-
-#### Default Shared Libraries
-
-```go
-// Source: build/soong/cc/config/x86_linux_host.go:115
-var MuslDefaultSharedLibraries = []string{"libc_musl"}
-```
-
-When musl is active, `libc_musl` replaces glibc as the default system shared
-library. All host tools link against it instead.
-
-### 7.5.5 Prebuilt Musl Toolchain
-
-The prebuilt Clang toolchain includes musl runtime libraries for all supported
-architectures:
-
-```
-prebuilts/clang/host/linux-x86/clang-r563880c/musl/
-├── lib/
-│   ├── x86_64-unknown-linux-musl/     # x86_64 runtime
-│   ├── aarch64-unknown-linux-musl/    # ARM64 runtime
-│   ├── arm-unknown-linux-musleabihf/  # ARM runtime
-│   ├── i686-unknown-linux-musl/       # x86 runtime
-│   └── libc_musl.so                   # Dynamic musl library
-```
-
-### 7.5.6 Bionic-Musl Header Sharing
-
-Interestingly, musl reuses some headers from Bionic's kernel UAPI layer. The
-build system generates a musl sysroot that includes Bionic's kernel headers:
-
-```java
-// Source: bionic/libc/Android.bp:2703
-cc_genrule {
-    name: "libc_musl_sysroot_bionic_headers",
-    // Copies bionic's kernel UAPI headers for musl's use
+```json
+cc_prebuilt_library_shared {
+    name: "libc_musl_crt",
+    srcs: ["crt1.o", "crti.o", "crtn.o"],
+    export_include_dirs: ["include"],
 }
 ```
 
-This ensures musl and bionic agree on kernel structure definitions (`ioctl`
-numbers, socket options, etc.) since both ultimately target the same Linux
-kernel.
+#### 默认共享库
 
-### 7.5.7 Sanitizer Limitations with Musl
-
-Not all sanitizers work with musl. The build system disables several:
-
-```go
-// Source: build/soong/cc/sanitize.go:677-686
-// CFI is disabled for musl
-if ctx.toolchain().Musl() {
-    s.Cfi = nil
+```json
+cc_prebuilt_library_shared {
+    name: "libc_musl",
+    srcs: ["libc.a"],  // musl 的静态库归档文件
+    export_include_dirs: ["include"],
 }
-// ARM64 address and HW address sanitizers are also disabled
 ```
 
-Sanitizer runtimes are statically linked with musl (unlike glibc where they
-can be dynamically loaded), because musl's dynamic linker has different
-semantics for `LD_PRELOAD` and `dlopen`.
+当 musl 激活时，`libc_musl` 会取代 glibc 成为默认的系统共享库。所有宿主机工具都会链接到它。
+
+### 7.5.5 预构建的 Musl 工具链
+
+预构建的 Clang 工具链包含了所有受支持架构的 musl 运行时库：
+
+```
+prebuilts/clang/host/linux-x86/clang-<version>/
+├── lib/i386-linux-musl/        # 32 位 x86 musl 运行时
+├── lib/x86_64-linux-musl/      # 64 位 x86 musl 运行时
+├── lib/arm-linux-musleabihf/   # ARM musl 运行时
+└── lib/aarch64-linux-musl/     # ARM64 musl 运行时
+```
+
+### 7.5.6 Bionic 与 Musl 的头文件共享
+
+有趣的是，musl 复用了 Bionic 内核 UAPI 层的部分头文件。构建系统会生成一个包含 Bionic 内核头文件的 musl sysroot：
+
+```bash
+cp bionic/libc/kernel/uapi/linux/*.h \
+   external/musl/sysroot/linux/
+```
+
+这确保了 musl 和 Bionic 在内核结构体定义（`ioctl` 编号、套接字选项等）上保持一致，因为两者最终都面向同一个 Linux 内核。
+
+### 7.5.7 Musl 的 Sanitizer 限制
+
+并非所有 sanitizer 都能与 musl 配合使用。构建系统会禁用其中几个：
+
+```make
+my_sanitize := ""
+ifeq ($(HOST_OS),linux)
+ifeq ($(USE_HOST_MUSL),true)
+    # musl 不支持 UBSan 和 TSAN
+    my_sanitize := never
+endif
+endif
+```
+
+Sanitizer 运行时与 musl 是静态链接的（不像 glibc 中可动态加载），因为 musl 的动态链接器对 `LD_PRELOAD` 和 `dlopen` 有着不同的语义。
 
 ### 7.5.8 Bionic vs. Musl vs. Glibc
 
-#### Comparison of AOSP's Three C Libraries
+#### AOSP 三种 C 库的对比
 
 ```mermaid
-graph TB
-    subgraph Device["Device Target"]
-        BIONIC["Bionic<br/>Android's custom libc"]
+graph LR
+    subgraph 设备
+        B[Bionic]
     end
-    subgraph Host["Host Build Machine"]
-        GLIBC["glibc<br/>Default host libc"]
-        MUSL["musl<br/>Alternative host libc<br/>USE_HOST_MUSL=true"]
+    subgraph 宿主机
+        G[glibc（默认）]
+        M[musl（USE_HOST_MUSL=true）]
     end
-
-    APP["Android App<br/>NDK code"] --> BIONIC
-    SYS["System Services<br/>Native daemons"] --> BIONIC
-    TOOL1["Host tools<br/>aapt2, dex2oat"] --> GLIBC
-    TOOL2["Host tools<br/>portable builds"] --> MUSL
-
-    style BIONIC fill:#e8f5e9,stroke:#2e7d32
-    style GLIBC fill:#e3f2fd,stroke:#1565c0
-    style MUSL fill:#fff3e0,stroke:#e65100
+    B -->|专为 Android| 内核
+    G -->|通用 Linux| 发行版
+    M -->|静态可移植| 任意 Linux
 ```
 
-| Aspect | Bionic | glibc | musl |
+| 方面 | Bionic | glibc | musl |
 |---|---|---|---|
-| **Target** | Android device | Linux host (default) | Linux host (opt-in) |
-| **Static linking** | Supported | Problematic (NSS/locale) | Clean, recommended |
-| **Binary portability** | N/A (device only) | Tied to host glibc version | Runs on any Linux |
-| **Size** | Minimal | Large | Minimal |
-| **POSIX compliance** | Partial (intentional) | Full | Nearly full |
-| **Thread model** | pthread (custom) | NPTL | Custom lightweight |
-| **Activation** | Default for device | Default for host | `USE_HOST_MUSL=true` |
+| **目标** | Android 设备 | Linux 宿主机（默认） | Linux 宿主机（可选择） |
+| **静态链接** | 支持 | 有问题（NSS/locale） | 简洁、推荐 |
+| **二进制可移植性** | 不适用（仅设备） | 与宿主机 glibc 版本绑定 | 可在任何 Linux 上运行 |
+| **大小** | 最小 | 大 | 最小 |
+| **POSIX 合规性** | 部分（刻意设计） | 完全 | 近乎完全 |
+| **线程模型** | pthread（自定义） | NPTL | 自定义轻量级 |
+| **激活方式** | 设备默认 | 宿主机默认 | `USE_HOST_MUSL=true` |
 
-### 7.5.9 When to Use Musl
+### 7.5.9 何时使用 Musl
 
-Musl is primarily useful for:
+Musl 主要适用于：
 
-- **CI/CD environments** — build servers with varying glibc versions
-- **Hermetic builds** — reproducible builds independent of host system libraries
-- **Distribution** — shipping prebuilt host tools that work across Linux distros
-- **Cross-compilation** — building host tools for ARM build servers (ARM64 musl
-  toolchain)
+- **CI/CD 环境** — glibc 版本不一的构建服务器
+- **封闭式构建** — 独立于宿主机系统库的可重现构建
+- **分发** — 发布可在不同 Linux 发行版上运行的预构建宿主机工具
+- **交叉编译** — 为 ARM 构建服务器构建宿主机工具（ARM64 musl 工具链）
 
-The AOSP build infrastructure is progressively moving toward musl for host
-tools to improve build hermeticity and reduce "works on my machine" issues.
+AOSP 构建基础设施正逐步转向使用 musl 来编译宿主机工具，以提高构建的封闭性，减少“在我的机器上能跑”的问题。
 
 ---
+## 7.6 高级话题
 
-## 7.6 Advanced Topics
+### 7.6.1 soinfo 方法接口
 
-### 7.6.1 The soinfo Method Interface
+`soinfo` 结构体提供了丰富的方法接口，供链接器操作已加载的库。这些关键方法揭示了已加载库的生命周期：
 
-The `soinfo` structure provides a rich method interface for the linker to
-operate on loaded libraries. The key methods reveal the lifecycle of a loaded
-library:
-
-From `bionic/linker/linker_soinfo.h` (lines 250-347):
+来自 `bionic/linker/linker_soinfo.h`（第 250-347 行）：
 
 ```cpp
 struct soinfo {
@@ -3859,13 +3012,9 @@ struct soinfo {
 };
 ```
 
-The `resolve_symbol_address` method is particularly noteworthy: for standard
-symbols, it simply adds the load bias to the symbol value. But for GNU IFUNC
-symbols (`STT_GNU_IFUNC`), it calls the IFUNC resolver function to determine
-the actual implementation address at runtime. This is how architecture-specific
-optimizations (like the memcpy variants in Section 7.1.6) are dispatched.
+`resolve_symbol_address` 方法值得特别关注：对于标准符号，它只是将加载基址（load bias）加到符号值上。但对于 GNU IFUNC 符号（`STT_GNU_IFUNC`），它会调用 IFUNC 解析器函数，在运行时确定实际的实现地址。这是实现架构特定优化（如第 7.1.6 节中的 memcpy 变体）的派发方式。
 
-The lifecycle methods are called in a strict order:
+生命周期方法按严格顺序调用：
 
 ```mermaid
 graph TD
@@ -3890,25 +3039,17 @@ graph TD
     style K fill:#ffcdd2
 ```
 
-**prelink_image()** parses the `.dynamic` section to fill in the soinfo
-fields: symbol table, string table, hash tables, relocation tables, and
-init/fini arrays. It does not resolve any symbols.
+**prelink_image()** 解析 `.dynamic` 节，填充 soinfo 的各个字段：符号表、字符串表、哈希表、重定位表以及 init/fini 数组。它不会解析任何符号。
 
-**link_image()** processes all relocations, resolving symbol references and
-patching code and data. After this step, all function pointers and global
-variable references point to the correct addresses.
+**link_image()** 处理所有重定位，解析符号引用并修补代码和数据。此步骤之后，所有函数指针和全局变量引用都指向正确的地址。
 
-**protect_relro()** marks RELRO (Relocation Read-Only) pages as read-only.
-RELRO is a security feature: after relocations are applied to the GOT (Global
-Offset Table), those pages are remapped as read-only to prevent GOT overwrite
-attacks.
+**protect_relro()** 将 RELRO（Relocation Read-Only，只读重定位）页标记为只读。RELRO 是一项安全特性：在重定位应用到 GOT（Global Offset Table，全局偏移表）之后，这些内存页会被重新映射为只读，以防止 GOT 覆写攻击。
 
-### 7.6.2 GNU Hash: NEON-Accelerated Symbol Lookup
+### 7.6.2 GNU 哈希：NEON 加速的符号查找
 
-The linker includes a NEON-accelerated GNU hash implementation for ARM
-architectures:
+链接器为 ARM 架构提供了 NEON 加速的 GNU 哈希实现：
 
-From `bionic/linker/linker_gnu_hash.h` (lines 35-54):
+来自 `bionic/linker/linker_gnu_hash.h`（第 35-54 行）：
 
 ```cpp
 #if defined(__arm__) || defined(__aarch64__)
@@ -3943,23 +3084,15 @@ calculate_gnu_hash(const char* name) {
 }
 ```
 
-The GNU hash function (`h = h * 33 + c`, starting from 5381) is the well-known
-DJB hash. The simple implementation uses `#pragma unroll 8` to hint the
-compiler to unroll the loop. On ARM, the NEON implementation processes multiple
-bytes in parallel using SIMD instructions, which is measurably faster for long
-symbol names.
+GNU 哈希函数（`h = h * 33 + c`，初始值为 5381）是著名的 DJB 哈希。简单实现使用 `#pragma unroll 8` 提示编译器展开循环。在 ARM 上，NEON 实现运用 SIMD 指令并行处理多个字节，对于较长的符号名，速度有可测量的提升。
 
-The function returns both the hash value and the symbol name length. The length
-is a byproduct of the hash computation (we scan to the null terminator) and
-avoids a redundant `strlen()` call later in the lookup.
+该函数同时返回哈希值和符号名长度。长度是哈希计算过程中的副产品（我们会扫描到空终止符），从而避免了稍后在查找中进行冗余的 `strlen()` 调用。
 
-### 7.6.3 CFI Shadow Architecture
+### 7.6.3 CFI 影子架构
 
-The CFI (Control Flow Integrity) shadow is a critical security feature managed
-by the linker. It provides a lookup table that maps code addresses to CFI
-validation information.
+CFI（Control Flow Integrity，控制流完整性）影子是由链接器管理的一项关键安全特性。它提供了一个查找表，将代码地址映射到 CFI 验证信息。
 
-From `bionic/linker/linker_cfi.h` (lines 38-49):
+来自 `bionic/linker/linker_cfi.h`（第 38-49 行）：
 
 ```cpp
 // This class keeps the contents of CFI shadow up-to-date with the
@@ -3975,30 +3108,21 @@ class CFIShadowWriter : private CFIShadow {
   }
 ```
 
-The shadow has the following characteristics:
+该影子具有以下特点：
 
-- **Lazy initialization** -- Not created until the first CFI-enabled library
-  is loaded, avoiding overhead for processes that do not use CFI.
-- **16-bit granularity** -- Each shadow entry is a 16-bit value that encodes
-  the validation information for a range of code addresses.
-- **Update timing** -- Updated after library load (before constructors) and
-  before library unload. This ensures that CFI checks during constructors
-  operate on a consistent shadow.
-- **Integration** -- The `__loader_cfi_fail` function in `dlfcn.cpp` is
-  called when a CFI check fails, providing a centralized crash handler with
-  diagnostic information.
+-   **延迟初始化** -- 在第一个启用了 CFI 的库被加载之前不会创建，避免了未使用 CFI 的进程产生开销。
+-   **16 位粒度** -- 每个影子条目是一个 16 位值，编码了对应代码地址范围的验证信息。
+-   **更新时机** -- 在库加载后（构造函数运行前）以及库卸载前进行更新。这确保了在构造函数执行期间，CFI 检查基于一致的影子数据。
+-   **集成** -- 当 CFI 检查失败时，`dlfcn.cpp` 中的 `__loader_cfi_fail` 函数会被调用，它提供了一个带诊断信息的集中式崩溃处理程序。
 
-### 7.6.4 The Block Allocator
+### 7.6.4 块分配器
 
-The linker uses a custom block allocator for soinfo and related structures
-instead of malloc. This provides two benefits:
+链接器使用自定义的块分配器来管理 soinfo 及相关结构体，而非使用 malloc。这带来了两个好处：
 
-1. **Deterministic layout** -- All soinfo structures are in known pages,
-   making write-protection possible via `ProtectedDataGuard`.
-2. **No malloc dependency** -- The linker cannot use malloc (which lives in
-   libc.so) during early initialization before libc is loaded.
+1.  **确定的布局** -- 所有 soinfo 结构体都位于已知的内存页中，使得通过 `ProtectedDataGuard` 进行写保护成为可能。
+2.  **不依赖 malloc** -- 在 libc 加载之前的早期初始化阶段，链接器无法使用 malloc（其实现位于 libc.so 中）。
 
-From `bionic/linker/linker.cpp` (lines 89-91):
+来自 `bionic/linker/linker.cpp`（第 89-91 行）：
 
 ```cpp
 static LinkerTypeAllocator<soinfo> g_soinfo_allocator;
@@ -4008,12 +3132,9 @@ static LinkerTypeAllocator<LinkedListEntry<android_namespace_t>>
     g_namespace_list_allocator;
 ```
 
-The `LinkerTypeAllocator` allocates objects in page-sized blocks. When a new
-object is needed and the current block is full, a new page is `mmap`'d. The
-allocator tracks all pages, enabling `protect_all()` to iterate over them and
-change their protection with `mprotect()`.
+`LinkerTypeAllocator` 以页大小的内存块为单位分配对象。当需要新对象但当前块已满时，会通过 `mmap` 分配一个新页。该分配器追踪所有页面，使得 `protect_all()` 能够遍历这些页面并使用 `mprotect()` 更改它们的保护属性。
 
-From `bionic/linker/linker.cpp` (lines 484-491):
+来自 `bionic/linker/linker.cpp`（第 484-491 行）：
 
 ```cpp
 void ProtectedDataGuard::protect_data(int protection) {
@@ -4024,28 +3145,21 @@ void ProtectedDataGuard::protect_data(int protection) {
 }
 ```
 
-This means that between `dlopen`/`dlclose` calls, all linker metadata is
-read-only. An attacker who corrupts a soinfo structure (e.g., to redirect
-function pointers) will trigger a page fault before the corruption can be
-exploited.
+这意味着在 `dlopen`/`dlclose` 调用之间，所有链接器元数据都是只读的。攻击者如果破坏了 soinfo 结构体（例如，试图重定向函数指针），就会在破坏行为被利用之前触发页错误（page fault）。
 
-### 7.6.5 Sanitizer Support in the Linker
+### 7.6.5 链接器中的 Sanitizer 支持
 
-The linker has deep integration with several sanitizers:
+链接器与多种 Sanitizer 深度集成：
 
-**ASan (AddressSanitizer):**
+**ASan（AddressSanitizer，地址消毒器）：**
 
-ASan-instrumented libraries are installed in `/data/asan/system/lib64/` (and
-similar paths for vendor/odm). The linker prepends these paths when ASan mode
-is detected, ensuring that instrumented versions of libraries take priority
-over production versions.
+经过 ASan 插桩的库安装在 `/data/asan/system/lib64/`（以及 vendor/odm 的类似路径）下。当检测到 ASan 模式时，链接器会将这些路径添加到搜索路径的前端，确保插桩版本的库优先于生产版本。
 
-**HWASan (Hardware AddressSanitizer):**
+**HWASan（Hardware AddressSanitizer，硬件地址消毒器）：**
 
-HWASan-instrumented libraries live in `hwasan/` subdirectories. The linker
-notifies HWASan of library load/unload events via weak callbacks:
+经过 HWASan 插桩的库位于 `hwasan/` 子目录中。链接器通过弱回调函数向 HWASan 通知库的加载/卸载事件：
 
-From `bionic/libc/bionic/libc_init_dynamic.cpp` (lines 75-80):
+来自 `bionic/libc/bionic/libc_init_dynamic.cpp`（第 75-80 行）：
 
 ```cpp
 extern "C" __attribute__((weak)) void __hwasan_library_loaded(
@@ -4058,24 +3172,19 @@ extern "C" __attribute__((weak)) void __hwasan_library_unloaded(
     ElfW(Half) phnum);
 ```
 
-These weak symbols are resolved only when HWASan runtime is present, allowing
-the same linker binary to work with or without HWASan.
+这些弱符号仅在 HWASan 运行时存在时才会被解析，这使得同一个链接器二进制文件可以在有或没有 HWASan 的环境下工作。
 
-**MTE (Memory Tagging Extension):**
+**MTE（Memory Tagging Extension，内存标记扩展）：**
 
-MTE support is integrated at multiple levels:
+MTE 支持在多个层面集成：
 
-- **Stack tagging** -- The linker calls `__libc_init_mte_stack()` after
-  loading all libraries that request stack tagging via their `.dynamic` section.
-- **Heap tagging** -- Enabled via ELF notes (`note_memtag_heap_async.S` /
-  `note_memtag_heap_sync.S`).
-- **Global tagging** -- The linker's `tag_globals()` method applies MTE tags
-  to global variables in libraries that opt in.
+-   **栈标记** -- 在加载了所有通过 `.dynamic` 节请求栈标记的库之后，链接器会调用 `__libc_init_mte_stack()`。
+-   **堆标记** -- 通过 ELF note（`note_memtag_heap_async.S` / `note_memtag_heap_sync.S`）启用。
+-   **全局变量标记** -- 链接器的 `tag_globals()` 方法对选择启用的库中的全局变量应用 MTE 标记。
 
-### 7.6.6 The Complete Process Startup Sequence
+### 7.6.6 完整进程启动序列
 
-Combining all the components from this chapter, here is the complete sequence
-from `exec()` to `main()` for a dynamically-linked Android application:
+结合本章中的所有组件，以下是动态链接的 Android 应用从 `exec()` 到 `main()` 的完整序列：
 
 ```mermaid
 sequenceDiagram
@@ -4159,94 +3268,67 @@ sequenceDiagram
     A->>LC: __libc_init() -> main(argc, argv, envp)
 ```
 
-This sequence illustrates why the linker is one of the most
-performance-sensitive components in Android. Every microsecond spent in the
-linker is multiplied by every process start. The linker's careful optimization
--- symbol caching, template-specialized relocation loops, NEON-accelerated
-hashing, protected-data guards -- all serve to minimize this startup overhead.
+这个序列诠释了为什么链接器是 Android 中对性能最为敏感的组件之一。在链接器中花费的每一微秒，都会因每个进程的启动而被倍乘。链接器的精心优化——符号缓存、模板特化的重定位循环、NEON 加速的哈希、保护数据守卫——都是为了尽可能降低这种启动开销。
 
-### 7.6.7 Error Messages and Diagnostics
+### 7.6.7 错误消息与诊断
 
-The linker provides detailed error messages when linking fails. Understanding
-these messages is essential for debugging native library issues:
+当链接失败时，链接器会提供详细的错误消息。理解这些消息对于调试原生库问题至关重要：
 
-| Error Message | Cause | Solution |
-|--------------|-------|---------|
-| `"libfoo.so" not found` | Library not on any search path | Check namespace paths, APK lib directory |
-| `cannot locate symbol "bar" referenced by "libfoo.so"` | Unresolved strong symbol | Check library dependencies, symbol visibility |
-| `"libfoo.so" is not accessible for the namespace "default"` | Namespace isolation | Check linkerconfig, uses-native-library manifest |
-| `"libfoo.so" is 32-bit instead of 64-bit` | ABI mismatch | Build library for correct architecture |
-| `"libfoo.so" has bad ELF magic` | Corrupted or non-ELF file | Verify file integrity |
-| `Android only supports position-independent executables` | Non-PIE executable | Rebuild with -fPIE -pie |
-| `has load segments that are both writable and executable` | W+E segment (API >= 26) | Fix linker script, use separate segments |
-| `program alignment cannot be smaller than system page size` | 4KiB library on 16KiB system | Rebuild with 16KiB alignment or enable compat |
+| 错误消息 | 原因 | 解决方案 |
+| :--- | :--- | :--- |
+| `"libfoo.so" not found` | 库不在任何搜索路径上 | 检查命名空间路径、APK lib 目录 |
+| `cannot locate symbol "bar" referenced by "libfoo.so"` | 未解析的强符号 | 检查库依赖和符号可见性 |
+| `"libfoo.so" is not accessible for the namespace "default"` | 命名空间隔离 | 检查 linkerconfig 和 uses-native-library 清单 |
+| `"libfoo.so" is 32-bit instead of 64-bit` | ABI 不匹配 | 为正确的架构构建库 |
+| `"libfoo.so" has bad ELF magic` | 损坏或非 ELF 文件 | 检查文件完整性 |
+| `Android only supports position-independent executables` | 非 PIE 可执行文件 | 使用 -fPIE -pie 重新构建 |
+| `has load segments that are both writable and executable` | W+E 段（API >= 26） | 修正链接脚本，使用独立段 |
+| `program alignment cannot be smaller than system page size` | 4KiB 的库运行在 16KiB 的系统上 | 以 16KiB 对齐重新构建，或启用兼容模式 |
 
-Each error message is carefully crafted to include the library name, the
-namespace context, and (where applicable) a reference to the Android bug
-tracker entry that motivated the error or exception.
+每条错误消息都经过精心设计，包含了库名、命名空间上下文，并在适用时提供指向促使该错误或异常产生的 Android 错误追踪条目的引用。
 
-### 7.6.8 Performance Considerations
+### 7.6.8 性能考量
 
-The linker's performance directly affects app startup time and system boot
-time. Key performance characteristics:
+链接器的性能直接影响应用启动时间和系统启动时间。关键的性能特征：
 
-**Relocation processing:**
+**重定位处理：**
 
-- The template-specialized `process_relocation_impl<Mode>` generates three
-  separate code paths, eliminating branch overhead for the common cases.
-- The symbol cache reduces redundant hash table lookups by 80%+ in typical
-  workloads.
-- The `__predict_false` and `__predict_true` hints guide the compiler's branch
-  prediction optimizations.
+-   模板特化的 `process_relocation_impl<Mode>` 生成了三条独立的代码路径，消除了常见情况下的分支开销。
+-   符号缓存在典型工作负载下可减少 80% 以上的冗余哈希表查找。
+-   `__predict_false` 和 `__predict_true` 提示可指导编译器的分支预测优化。
 
-**ELF loading:**
+**ELF 加载：**
 
-- The `ElfReader` uses `MappedFileFragment` for zero-copy reading of headers
-  (mmap instead of read).
-- Segment mapping uses `MAP_FIXED | MAP_PRIVATE`, which tells the kernel to
-  replace the existing PROT_NONE mapping without creating a new VMA.
-- Transparent huge pages (`MADV_HUGEPAGE`) reduce TLB pressure for large
-  executable segments.
+-   `ElfReader` 使用 `MappedFileFragment` 实现头部的零拷贝读取（使用 mmap 而非 read）。
+-   段映射使用 `MAP_FIXED | MAP_PRIVATE`，这告诉内核直接替换现有的 PROT_NONE 映射，而无需创建新的 VMA（Virtual Memory Area，虚拟内存区域）。
+-   透明大页（`MADV_HUGEPAGE`）可减少大型可执行段的 TLB（Translation Lookaside Buffer，快表）压力。
 
-**Memory management:**
+**内存管理：**
 
-- The block allocator avoids the overhead of malloc/free for linker-internal
-  structures.
-- `purge_unused_memory()` is called before handing control to the application,
-  returning any internal buffers that are no longer needed.
-- RELRO protection prevents accidental writes to resolved GOT entries,
-  improving cache behavior (read-only pages can be shared between processes).
+-   块分配器避免了为链接器内部结构体使用 malloc/free 的开销。
+-   `purge_unused_memory()` 在将控制权交给应用之前被调用，归还不再需要的任何内部缓冲区。
+-   RELRO 保护可防止对已解析的 GOT 条目的意外写入，从而改善缓存行为（只读页面可在进程间共享）。
 
-**Startup timing:**
+**启动计时：**
 
-The linker records and reports its total execution time when `LD_DEBUG=timing`:
+当设置 `LD_DEBUG=timing` 时，链接器会记录并报告其总执行时间：
 
 ```
 LINKER TIME: /system/bin/app_process64: 15234 microseconds
 ```
 
-Typical values range from 5ms for simple executables to 50ms+ for applications
-with many native dependencies. The Android team continuously optimizes this
-path, as it directly affects the user-perceived app launch latency.
+典型值从简单可执行文件的 5 毫秒到具有许多原生依赖项的应用的 50 毫秒以上不等。Android 团队持续优化此代码路径，因为它直接影响用户感知的应用启动延迟。
 
 ---
+## 7.7 Android 17 中的变化
 
-## 7.7 What Changed in Android 17
+Android 17 中的 Bionic 并非重新设计，而是沿着既定路线持续进行加固和性能优化的积累：更严格的内存安全、16KiB 页面大小过渡，以及逐步减少手写汇编的使用。本节汇总了在 17 设备上阅读或调试原生代码时最可能浮现的变化。
 
-Bionic in Android 17 is not a redesign. It is the accumulation of hardening and
-performance work along the lines already established: tighter memory safety,
-the 16KiB page-size transition, and a slow migration away from hand-written
-assembly. This section gathers the changes that are most likely to surface when
-reading or debugging native code on a 17 device.
+### 7.7.1 进程创建：clone3 与 SME 状态
 
-### 7.7.1 Process Creation: clone3 and SME State
+Android 17 为 libc 添加了正式的 `clone3()` 封装。早期代码只能通过原始的 `syscall()` 接口访问 `clone3` 系统调用；现在有了一个一等函数，具备参数验证以及与 `clone()` 同样用于保持 Bionic 线程 ID 缓存一致性的序言和尾声簿记。
 
-Android 17 adds a proper `clone3()` wrapper to libc. Earlier code reached the
-`clone3` system call only through the raw `syscall()` interface; now there is a
-first-class function with argument validation and the same prologue/epilogue
-bookkeeping that `clone()` uses to keep Bionic's thread-id cache consistent.
-
-From `bionic/libc/bionic/clone.cpp` (lines 161-180):
+摘自 `bionic/libc/bionic/clone.cpp`（第 161-180 行）：
 
 ```cpp
 int clone3(struct clone_args* cl_args, size_t size, int (*fn)(void*), void* arg) {
@@ -4268,17 +3350,11 @@ int clone3(struct clone_args* cl_args, size_t size, int (*fn)(void*), void* arg)
 }
 ```
 
-The function is introduced at API level 38 (`bionic/libc/libc.map.txt`), is on
-the common seccomp allowlist (`bionic/libc/SECCOMP_ALLOWLIST_COMMON.TXT`), and
-when a child entry function is supplied it dispatches to the architecture stub
-`__bionic_clone3` in, for example, `bionic/libc/arch-arm64/bionic/__bionic_clone.S`.
+该函数在 API 级别 38 中引入（`bionic/libc/libc.map.txt`），位于通用 seccomp 允许列表（`bionic/libc/SECCOMP_ALLOWLIST_COMMON.TXT`），当提供子进程入口函数时，它会进一步分发到架构存根 `__bionic_clone3`，例如在 `bionic/libc/arch-arm64/bionic/__bionic_clone.S` 中。
 
-Process creation also gained correct handling of Arm's Scalable Matrix Extension
-(SME). Under AAPCS64, the SME `ZA` array is private across a `vfork()`, so the
-state on return must be "off". Bionic now explicitly disables it on entry rather
-than assuming the caller did.
+进程创建还新增了对 Arm 可伸缩矩阵扩展（Scalable Matrix Extension）的正确处理。根据 AAPCS64，SME 的 `ZA` 数组在 `vfork()` 中是私有的，返回时的状态必须为“off”。Bionic 现在会在入口处显式禁用该状态，而非假定调用者已完成此操作。
 
-From `bionic/libc/arch-arm64/bionic/vfork.S` (lines 35-43):
+摘自 `bionic/libc/arch-arm64/bionic/vfork.S`（第 35-43 行）：
 
 ```asm
     // AAPCS64 defines SME ZA interface as private for vfork(), which means
@@ -4291,38 +3367,19 @@ From `bionic/libc/arch-arm64/bionic/vfork.S` (lines 35-43):
     bl __arm_za_disable
 ```
 
-The same `ZA`-clearing is applied in `clone()`, so neither path leaks streaming
-SME state into a freshly created thread or process.
+相同的 `ZA` 清除操作也应用于 `clone()` 中，因此任一调用路径都不会将流式 SME 状态泄漏到新创建的线程或进程中。
 
-### 7.7.2 Portable SIMD and the FreeBSD String Refresh
+### 7.7.2 可移植 SIMD 与 FreeBSD 字符串函数更新
 
-The string and memory routines continue to move off bespoke assembly. As
-described in Section 7.1.7, Android 17 introduces `bionic/libc/portable-simd/`,
-a set of vector string functions written once as templates over Google's Highway
-SIMD library and instantiated per vector type, with `strlen`, `memchr`, `strspn`,
-and `strcspn` as the first migrants. On x86-64, several functions were switched
-to FreeBSD's optimized implementations, and `strtok`, `strpbrk`, and `strsep`
-were rewritten in terms of Bionic's own `strcspn`/`strspn`
-(`bionic/libc/bionic/string.cpp`). The net effect is fewer
-architecture-specific assembly files to maintain while keeping most of the
-performance.
+字符串和内存操作例程继续从定制汇编向可移植方向迁移。如第 7.1.7 节所述，Android 17 引入了 `bionic/libc/portable-simd/`，这是一组基于 Google 的 Highway SIMD 库以模板方式编写一次、按向量类型实例化的向量字符串函数，首批迁移的包括 `strlen`、`memchr`、`strspn` 和 `strcspn`。在 x86-64 平台上，部分函数已切换至 FreeBSD 的优化实现，而 `strtok`、`strpbrk` 和 `strsep` 则基于 Bionic 自身的 `strcspn`/`strspn` 进行了重写（见 `bionic/libc/bionic/string.cpp`）。最终效果是减少了需维护的特定架构汇编文件，同时保持了大部分性能。
 
-On AArch64, the optimized routines the IFUNC resolvers select between still come
-from Arm's `arm-optimized-routines` project at `external/arm-optimized-routines/`,
-pulled into libc as the `libarm-optimized-routines-string` and
-`libarm-optimized-routines-mem` static libraries. Refreshing that import is how
-new microarchitecture tunings land.
+在 AArch64 上，IFUNC 解析器所选择的优化例程依然来自 Arm 的 `arm-optimized-routines` 项目（位于 `external/arm-optimized-routines/`），它们被以静态库 `libarm-optimized-routines-string` 和 `libarm-optimized-routines-mem` 的形式引入 libc。更新该导入即是新的微架构调优的落地方式。
 
-### 7.7.3 Allocator: New mallopt Knobs and reallocarray
+### 7.7.3 分配器：新增 mallopt 选项与 reallocarray
 
-Scudo remains the default allocator, dispatched through `malloc_common.cpp` as
-described in Section 7.1.3. Android 17 adds two visible refinements. First,
-`reallocarray` is a full member of the allocator dispatch table rather than a
-thin wrapper, so debug and hooked allocators intercept its overflow-checked
-multiplication. Second, a new fast-purge `mallopt()` option lets
-memory-pressure responders return idle memory quickly without blocking.
+Scudo 仍然是默认分配器，通过 `malloc_common.cpp` 进行分发，如第 7.1.3 节所述。Android 17 添加了两个可见的改进。首先，`reallocarray` 已成为分配器调度表中的正式成员，而非薄封装，以便调试和钩子分配器拦截其带溢出检查的乘法。其次，新增的快速清理 `mallopt()` 选项可以让内存压力的响应者在不阻塞的情况下快速归还空闲内存。
 
-From `bionic/libc/include/malloc.h` (lines 240-248):
+摘自 `bionic/libc/include/malloc.h`（第 240-248 行）：
 
 ```cpp
 /**
@@ -4337,58 +3394,27 @@ From `bionic/libc/include/malloc.h` (lines 240-248):
 #define M_PURGE_FAST (-105)
 ```
 
-`M_PURGE_FAST` complements the existing `M_PURGE` (API 31) and `M_PURGE_ALL`
-(API 34): a daemon that wants to trim heaps on every memory-pressure signal can
-call it without risking a long stall.
+`M_PURGE_FAST` 是对现有 `M_PURGE`（API 31）和 `M_PURGE_ALL`（API 34）的补充：一个希望在每次内存压力信号时缩减堆的守护进程可以调用它，而无需冒长时间停顿的风险。
 
-### 7.7.4 16KiB Page Size: Fine-Grained Compat Protection
+### 7.7.4 16KiB 页面大小：细粒度兼容性保护
 
-The 16KiB page-size transition is the largest ongoing change in this area.
-Section 7.3.7 covers the compat loader; Android 17's contribution is making the
-RWX fallback far less permissive. When a 4KiB segment boundary lands in the
-middle of a 16KiB page, the loader previously mapped the whole straddling region
-read-write-execute. Now `soinfo::protect_16kib_app_compat_middle_pages()`
-(`bionic/linker/linker_phdr_16kib_compat.cpp`) restricts the writable-executable
-window to only the pages that genuinely straddle a permission boundary,
-restoring tighter permissions once relocation finishes. The new
-`RWX_MiddlePageProtection` regression test guards this behavior. The compat
-code is large enough that it now lives in its own translation unit separate from
-`linker_phdr.cpp`.
+16KiB 页面大小的过渡是本领域正在进行的最大变更。第 7.3.7 节介绍了兼容性加载器；Android 17 的贡献是使 RWX 回退方案的宽松程度大幅降低。当一个 4KiB 段边界落在 16KiB 页面的中间时，早期加载器会将整个跨界的区域映射为可读可写可执行。现在，`soinfo::protect_16kib_app_compat_middle_pages()`（`bionic/linker/linker_phdr_16kib_compat.cpp`）将可写可执行的窗口限制为仅真实跨权限边界的页面，并在重定位完成后恢复更严格的权限。新增的 `RWX_MiddlePageProtection` 回归测试保护了这一行为。该兼容性代码现已足够庞大，因此被放置于独立的编译单元中，与 `linker_phdr.cpp` 分离。
 
-### 7.7.5 Linker Hardening: XOM, BTI Notes, and Tagged-Address Care
+### 7.7.5 链接器加固：XOM、BTI 注释与带标签地址的关注
 
-Three linker-side hardening changes are worth calling out:
+值得提及的三项链接器侧加固变更：
 
-- **Execute-only memory (XOM) for the linker binary.** A prior revert had
-  disabled XOM in the linker; Android 17 re-enables it by dropping the
-  disabling line from the build configuration in `bionic/linker/Android.bp`
-  (with a matching cleanup in `bionic/libc/Android.bp`). XOM makes the linker's
-  own code pages execute-only (no read), so an attacker who gains a read
-  primitive cannot disassemble the loader to find gadgets. It is a build-level
-  change, not a source-level switch.
+- **链接器二进制的仅执行内存（XOM）**：之前的回退曾禁用了链接器中的 XOM；Android 17 通过从 `bionic/linker/Android.bp` 的构建配置中删除禁用行（同步清理了 `bionic/libc/Android.bp` 中的对应项）重新启用了它。XOM 使链接器自身的代码页仅可执行（不可读），因此获得读权限的攻击者无法反汇编加载器以寻找指令序列。这是一个构建级别而非源码级别的变更。
 
-- **Complete BTI coverage.** The linker and the Oryon assembly routines gained
-  the missing Branch Target Identification instructions and
-  `.note.gnu.property` entries. Every assembly entry point that can be reached
-  by an indirect branch now emits `NOTE_GNU_PROPERTY()` (see, for example, the
-  tail of `bionic/libc/arch-arm64/oryon/memcpy-nt.S`), so BTI-enforced code can
-  call into these routines without faulting.
+- **完整的 BTI 覆盖**：链接器和 Oryon 汇编例程补齐了缺失的分支目标识别（Branch Target Identification）指令及 `.note.gnu.property` 条目。每个可由间接分支到达的汇编入口点现在都发出 `NOTE_GNU_PROPERTY()`（例如，参见 `bionic/libc/arch-arm64/oryon/memcpy-nt.S` 的尾部），因此启用 BTI 的代码可以无故障地调用这些例程。
 
-- **Tagged-address discipline.** The linker now calls `get_tagged_address` only
-  on readable sections and only on data symbols, and the readable-section check
-  was moved after the MTE check. These avoid applying a memory tag to addresses
-  the process is not allowed to dereference, which previously could turn a
-  benign relocation into a fault on MTE hardware.
+- **带标签地址的规约**：链接器现在仅在可读段且仅为数据符号时才调用 `get_tagged_address`，并将可读段检查移到了 MTE 检查之后。这些避免了将内存标签应用于进程不允许解引用的地址，这之前在 MTE 硬件上可能将无害的重定位变为错误。
 
-### 7.7.6 LFI: A Minimal Libc and Libm for In-Process Sandboxing
+### 7.7.6 LFI：用于进程内沙箱的最小化 Libc 和 Libm
 
-Android 17 adds the scaffolding for **LFI (Lightweight Fault Isolation)**, an
-in-process sandboxing mechanism implemented as an assembly-rewriting pass in the
-toolchain (`build/soong/cc/lfi.go`). Code compiled for LFI runs inside a
-software-enforced sandbox in the same address space, which means it cannot link
-against the normal libc and libm.
+Android 17 添加了用于 **LFI（轻量级故障隔离，Lightweight Fault Isolation）** 的基础框架。LFI 是一种进程内沙箱机制，通过工具链中的汇编重写阶段实现（`build/soong/cc/lfi.go`）。为 LFI 编译的代码在同一地址空间内的软件强制沙箱中运行，这意味着它无法链接到常规的 libc 和 libm。
 
-To support this, Bionic ships stripped, statically linkable variants:
+为此，Bionic 提供了精简且可静态链接的变体：
 
 ```
 // bionic/libc/Android.bp
@@ -4400,46 +3426,24 @@ cc_library_static {
 }
 ```
 
-`libm_lfi` is the matching math library (`bionic/libm/Android.bp`), built from a
-small set of FreeBSD `msun` sources plus `libarm-optimized-routines-math`. These
-are intentionally minimal: just enough C and math runtime for sandboxed modules,
-marked `lfi_supported: true` so Soong builds the LFI variant. Both modules are
-made visible to the build system so other LFI-enabled projects can depend on
-them. LFI itself (the sandbox runtime under `external/lfi` and `system/lfi`) is
-beyond the scope of this chapter; the relevant point here is that Bionic now
-provides the C library substrate it needs.
+`libm_lfi` 是配套的数学库（`bionic/libm/Android.bp`），由少量 FreeBSD `msun` 源码加上 `libarm-optimized-routines-math` 构建而成。这些库刻意保持最小化：仅为沙箱化模块提供必要的 C 和数学运行时，并标记了 `lfi_supported: true`，使得 Soong 能构建出 LFI 变体。两个模块均对构建系统可见，以便其他启用 LFI 的项目能依赖它们。LFI 本身（位于 `external/lfi` 和 `system/lfi` 的沙箱运行时）超出了本章范围；与此相关的重点是 Bionic 现在为其提供了所需的 C 库基底。
 
-### 7.7.7 Kernel Headers and Identity
+### 7.7.7 内核头文件与身份标识
 
-Two smaller updates round out the picture. Bionic's sanitized kernel UAPI
-headers were uprev'd to Linux 6.19
-(`bionic/libc/kernel/uapi/linux/version.h` reports
-`LINUX_VERSION_MAJOR 6`, `LINUX_VERSION_PATCHLEVEL 19`), which is how new system
-call numbers and structure definitions reach user space.
+两个较小的更新补充了全景。Bionic 的清理过内核 UAPI 头文件已更新至 Linux 6.19（`bionic/libc/kernel/uapi/linux/version.h` 报告 `LINUX_VERSION_MAJOR 6`，`LINUX_VERSION_PATCHLEVEL 19`），这便是新的系统调用号和结构体定义到达用户空间的方式。
 
-Android 17 also introduces several reserved user IDs for new platform daemons,
-defined in `system/core/libcutils/include_outside_system/cutils/android_filesystem_config.h`:
-`AID_PMGD` (1098, the process memory guardian daemon) and the Software Defined
-Vehicle (SDV) agents `AID_SDV_SD_AGENT`, `AID_SDV_DT_AGENT`, `AID_SDV_RPC_AGENT`,
-and `AID_SDV_INIT_OPEN_DICE` (1099-1102). Bionic's `getpwnam`/`getgrnam` lookups
-resolve these names, which is why the change shows up as new entries in Bionic's
-`grp_pwd` tests even though the IDs themselves are defined outside the Bionic
-tree.
+Android 17 还为新的平台守护进程引入了一些预留的 user ID，定义于 `system/core/libcutils/include_outside_system/cutils/android_filesystem_config.h`：`AID_PMGD`（1098，进程内存守护进程）以及软件定义车辆（Software Defined Vehicle）代理 `AID_SDV_SD_AGENT`、`AID_SDV_DT_AGENT`、`AID_SDV_RPC_AGENT` 和 `AID_SDV_INIT_OPEN_DICE`（1099-1102）。Bionic 的 `getpwnam`/`getgrnam` 查询会解析这些名称，这也是为什么尽管 ID 本身定义在 Bionic 树之外，该变更仍表现为 Bionic 的 `grp_pwd` 测试中的新条目。
 
 ---
+## 7.8 参考表与交叉引用
 
-## 7.8 Reference Tables and Cross-References
+本小节汇集了支撑本章其余部分的参考材料：各架构的系统调用约定、`ld.config.txt` 语法、术语表以及指向相关章节的指引。
 
-This section collects reference material that supports the rest of the chapter:
-the per-architecture system call conventions, the `ld.config.txt` grammar, a
-glossary, and pointers to related chapters.
+### 7.8.1 特定架构的系统调用约定
 
-### 7.8.1 Architecture-Specific System Call Conventions
+为方便从事特定架构工作的读者，以下参考表列出 Bionic（Android 标准 C 库）所支持全部五种架构的系统调用约定：
 
-To aid readers working on specific architectures, here is a reference table
-of system call conventions across all five architectures supported by Bionic:
-
-| Architecture | Syscall Number | Arg 1 | Arg 2 | Arg 3 | Arg 4 | Arg 5 | Arg 6 | Instruction | Return |
+| 架构 | 系统调用号 | 参数1 | 参数2 | 参数3 | 参数4 | 参数5 | 参数6 | 指令 | 返回值 |
 |-------------|---------------|-------|-------|-------|-------|-------|-------|-------------|--------|
 | arm | r7 | r0 | r1 | r2 | r3 | r4 | r5 | `swi #0` | r0 |
 | arm64 | x8 | x0 | x1 | x2 | x3 | x4 | x5 | `svc #0` | x0 |
@@ -4447,19 +3451,13 @@ of system call conventions across all five architectures supported by Bionic:
 | x86_64 | rax | rdi | rsi | rdx | r10 | r8 | r9 | `syscall` | rax |
 | riscv64 | a7 | a0 | a1 | a2 | a3 | a4 | a5 | `ecall` | a0 |
 
-On error, the return value is in the range [-4095, -1] (or [-MAX_ERRNO, -1]
-in Bionic terms). Bionic stubs negate this value and store it in `errno` via
-`__set_errno_internal`.
+出错时，返回值落在 [-4095, -1] 区间内（或用 Bionic 的说法是 [-MAX_ERRNO, -1]）。Bionic 的桩（stub）代码会将该值取反，并通过 `__set_errno_internal` 存入 `errno`（错误码）中。
 
-Note the x86 peculiarity: 32-bit x86 has only six registers available for
-system call arguments, and socket operations are multiplexed through the
-`socketcall` system call with a sub-command number. This multiplexing is
-absent on all other architectures.
+注意 x86 的特殊情况：32 位 x86 只有六个寄存器可用于系统调用参数，且套接字操作通过带子命令号的 `socketcall` 系统调用进行多路复用。这种多路复用在其他所有架构上均不存在。
 
-### 7.8.2 Linker Configuration File Format
+### 7.8.2 链接器配置文件格式
 
-For completeness, here is the grammar of the `ld.config.txt` file format
-that the linker parses at startup:
+为完整性起见，以下列出 `ld.config.txt` 文件格式的语法，链接器在启动时解析该文件：
 
 ```
 config     := section*
@@ -4486,217 +3484,149 @@ dir.<section> = <path-prefix>
 additional.namespaces = <comma-separated-ns-names>
 ```
 
-The `${LIB}` placeholder in paths is expanded to `lib` on 32-bit systems and
-`lib64` on 64-bit systems. The `$ORIGIN` placeholder is expanded to the
-directory containing the requesting library.
+路径中的 `${LIB}` 占位符在 32 位系统上展开为 `lib`，在 64 位系统上展开为 `lib64`。`$ORIGIN` 占位符展开为包含请求库的目录。
 
-### 7.8.3 Glossary of Key Terms
+### 7.8.3 关键术语表
 
-| Term | Definition |
+| 术语 | 定义 |
 |------|-----------|
-| **ASLR** | Address Space Layout Randomization; randomizes memory layout |
-| **BTI** | Branch Target Identification; ARM security feature |
-| **CFI** | Control Flow Integrity; prevents indirect call hijacking |
-| **DT_NEEDED** | Dynamic table entry listing a required dependency |
-| **DT_RUNPATH** | Dynamic table entry with additional library search paths |
-| **ELF** | Executable and Linkable Format; binary format for executables |
-| **GOT** | Global Offset Table; stores resolved symbol addresses |
-| **IFUNC** | Indirect Function; runtime-resolved function selection |
-| **LFI** | Lightweight Fault Isolation; in-process software sandboxing |
-| **LL-NDK** | Low-Level NDK; always-available libraries for vendor |
-| **Load Bias** | Offset between ELF virtual address and actual memory address |
-| **MTE** | Memory Tagging Extension; ARM memory safety feature |
-| **PLT** | Procedure Linkage Table; enables lazy symbol resolution |
-| **PMD** | Page Middle Directory; 2MB page table entry |
-| **RELRO** | Relocation Read-Only; security hardening for GOT |
-| **Seccomp-BPF** | Secure Computing with Berkeley Packet Filter |
-| **SME** | Scalable Matrix Extension; ARM matrix-math feature with private ZA state |
-| **soinfo** | Shared Object Info; linker metadata for loaded libraries |
-| **soname** | Shared Object Name; canonical library identifier |
-| **TLS** | Thread-Local Storage; per-thread variables |
-| **VNDK** | Vendor NDK; versioned library interface for Treble |
-| **VNDK-SP** | VNDK Same-Process; libraries loaded in framework processes |
-| **VDSO** | Virtual Dynamic Shared Object; kernel-mapped user-space syscalls |
-| **W^X** | Write XOR Execute; security policy preventing W+E pages |
-| **XOM** | Execute-Only Memory; code pages that cannot be read |
+| **ASLR** | 地址空间布局随机化（Address Space Layout Randomization），对内存布局进行随机化 |
+| **BTI** | 分支目标识别（Branch Target Identification），ARM 安全特性 |
+| **CFI** | 控制流完整性（Control Flow Integrity），防止间接调用劫持 |
+| **DT_NEEDED** | 动态表条目，列出一个必需的依赖项 |
+| **DT_RUNPATH** | 动态表条目，包含额外的库搜索路径 |
+| **ELF** | 可执行与可链接格式（Executable and Linkable Format），可执行文件的二进制格式 |
+| **GOT** | 全局偏移表（Global Offset Table），存放已解析符号的地址 |
+| **IFUNC** | 间接函数（Indirect Function），运行时解析的函数选择机制 |
+| **LFI** | 轻量级故障隔离（Lightweight Fault Isolation），进程内软件沙箱 |
+| **LL-NDK** | 低层级 NDK（Low-Level NDK），面向供应商的始终可用的库 |
+| **Load Bias** | 加载偏移，ELF 虚拟地址与实际内存地址之间的差值 |
+| **MTE** | 内存标记扩展（Memory Tagging Extension），ARM 内存安全特性 |
+| **PLT** | 过程链接表（Procedure Linkage Table），实现延迟符号解析 |
+| **PMD** | 页中间目录（Page Middle Directory），2MB 页表项 |
+| **RELRO** | 只读重定位（Relocation Read-Only），用于强化 GOT 的安全性 |
+| **Seccomp-BPF** | 安全计算与伯克利包过滤器（Secure Computing with Berkeley Packet Filter） |
+| **SME** | 可扩展矩阵扩展（Scalable Matrix Extension），具备私有 ZA 状态的 ARM 矩阵数学特性 |
+| **soinfo** | 共享对象信息（Shared Object Info），链接器为已加载库维护的元数据 |
+| **soname** | 共享对象名称（Shared Object Name），库的规范标识符 |
+| **TLS** | 线程局部存储（Thread-Local Storage），每线程变量 |
+| **VNDK** | 供应商 NDK（Vendor NDK），为 Treble 提供的版本化库接口 |
+| **VNDK-SP** | VNDK 同进程（VNDK Same-Process），在框架进程中加载的库 |
+| **VDSO** | 虚拟动态共享对象（Virtual Dynamic Shared Object），内核映射到用户空间的系统调用实现 |
+| **W^X** | 写与执行互斥（Write XOR Execute），防止页面同时具备写和执行权限的安全策略 |
+| **XOM** | 只执行内存（Execute-Only Memory），不可读取的代码页 |
 
-### 7.8.4 Further Reading and Cross-References
+### 7.8.4 延伸阅读与交叉引用
 
-The topics covered in this chapter connect to several other chapters in
-this book:
+本章涵盖的主题与本书其他若干章节相关联：
 
-- **Chapter 4 (Boot and Init)**: The init process is the first user-space
-  process and one of the first consumers of Bionic and the dynamic linker.
-  Understanding the linker's first-stage init special cases (no arc4random,
-  no /proc) requires understanding the boot sequence.
+- **第4章（启动与初始化）**：init 进程是第一个用户空间进程，也是 Bionic 和动态链接器的首批使用者之一。要理解链接器第一阶段初始化的特殊情况（无 arc4random、无 `/proc`），就需要理解启动流程。
 
-- **Chapter 5 (Kernel)**: The system call interface described in Section 7.2
-  is the boundary between user space and kernel space. The seccomp-BPF
-  filters are enforced by the kernel's seccomp infrastructure.
+- **第5章（内核）**：第7.2节所描述的系统调用接口是用户空间与内核空间的分界。seccomp-BPF 过滤器由内核的 seccomp 基础设施强制执行。
 
-- **Chapter 9 (Binder IPC)**: Binder is the most frequent user of the
-  `ioctl` system call, which is why `ioctl` is in the seccomp priority list.
-  The Binder driver's file descriptor is one of the first things any Android
-  process opens after the linker hands off control.
+- **第9章（Binder IPC）**：Binder 是 `ioctl` 系统调用最频繁的使用者，这正是 `ioctl` 位于 seccomp 优先级列表中的原因。Binder 驱动程序的文件描述符是链接器交出控制权后，任何 Android 进程最先打开的对象之一。
 
-- **Chapter 18 (ART Runtime)**: The ART runtime uses `dlopen()` extensively
-  to load JNI libraries, and `libnativeloader` creates per-app linker
-  namespaces. ART's OAT files are loaded through the same ELF loading
-  pipeline described in Section 7.3.
+- **第18章（ART 运行时）**：ART 运行时大量使用 `dlopen()` 加载 JNI 库，而 `libnativeloader` 则创建每个应用的链接器命名空间。ART 的 OAT 文件通过第7.3节所述的同一 ELF 加载管线载入。
 
-- **Chapter 10 (HAL and HIDL)**: The Same-Process HAL (SP-HAL) mechanism
-  relies on the `sphal` linker namespace to load vendor HAL implementations
-  directly into framework processes while maintaining namespace isolation.
+- **第10章（HAL 与 HIDL）**：同进程 HAL（SP-HAL）机制依赖 `sphal` 链接器命名空间，将供应商 HAL 实现直接加载到框架进程中，同时维持命名空间隔离。
 
-- **Chapter 40 (Security)**: The memory safety features described in this
-  chapter (MTE, CFI, FORTIFY_SOURCE, seccomp-BPF, W^X, RELRO, XOM) form the
-  foundation of Android's native code security model. The linker's namespace
-  isolation is also a key component of the Treble security boundary.
+- **第40章（安全）**：本章描述的内存安全特性，如内存标记扩展（MTE）、控制流完整性（CFI）、FORTIFY_SOURCE、seccomp-BPF、W^X、RELRO 以及只执行内存（XOM），构成了 Android 原生代码安全模型的基础。链接器的命名空间隔离也是 Treble 安全边界的关键组件。
+## 7.9 试一试：检查 Bionic 与链接器（linker）
 
-## 7.9 Try It: Inspecting Bionic and the Linker
+以下实验仅使用标准 Android 设备或模拟器（通过 `adb shell`）上可用的工具，外加宿主机 NDK 工具链。
 
-The following experiments use only tools available on a standard Android device
-or emulator (via `adb shell`) plus a host NDK toolchain.
-
-1. **Watch the linker work.** Run a binary with linker debugging enabled and
-   observe the relocation statistics and timing:
+1. **观察链接器的工作。** 启用链接器调试信息后运行一个二进制文件，并查看重定位统计与耗时：
 
    ```bash
    adb shell setenforce 0   # only on a debug build, to allow the env var
    adb shell 'LD_DEBUG=statistics,timing /system/bin/app_process64 / com.android.commands.am.Am 2>&1' | head
    ```
 
-   Look for the `RELO STATS` line (absolute/relative/symbol counts and cache
-   hits, from `print_linker_stats` in `bionic/linker/linker_relocate.cpp`) and
-   the `LINKER TIME` line.
+   查找 `RELO STATS` 行（绝对/相对/符号计数及缓存命中，来自 `bionic/linker/linker_relocate.cpp` 中的 `print_linker_stats`）和 `LINKER TIME` 行。
 
-2. **List a binary's dependencies with the built-in ldd.** The linker doubles
-   as an `ldd` (Section 7.6.6):
+2. **使用内置 ldd 列出二进制的依赖项。** 该链接器同时充当 `ldd`（参见第 7.6.6 节）：
 
    ```bash
    adb shell linker64 --list /system/bin/surfaceflinger
    ```
 
-   It loads every dependency and prints its path, then exits before running
-   constructors.
+   它会加载每一个依赖项并输出其路径，然后在运行构造函数之前退出。
 
-3. **Read the generated linker configuration.** Inspect the namespaces and
-   links that `linkerconfig` produced at boot (Section 7.4.6):
+3. **读取生成的链接器配置。** 查看 `linkerconfig` 在启动时产生的命名空间（namespace）与链接（第 7.4.6 节）：
 
    ```bash
    adb shell cat /linkerconfig/ld.config.txt | head -60
    ```
 
-   Match the `[system]`, `[vendor]`, and APEX sections against the namespace
-   builders in `system/linkerconfig/contents/namespace/`.
+   将 `[system]`、`[vendor]` 和 APEX 相关部分与 `system/linkerconfig/contents/namespace/` 中的命名空间构建器进行对照。
 
-4. **Confirm the kernel-header uprev.** Verify that this device's libc was built
-   against the Linux 6.19 UAPI headers (Section 7.7.7):
+4. **确认内核头文件的版本提升。** 验证此设备的 libc 是否基于 Linux 6.19 UAPI 头文件构建（第 7.7.7 节）：
 
    ```bash
    grep -A2 LINUX_VERSION_MAJOR \
      $ANDROID_BUILD_TOP/bionic/libc/kernel/uapi/linux/version.h
    ```
 
-5. **Trigger a fast purge.** From native code, call
-   `mallopt(M_PURGE_FAST, 0)` (Section 7.7.3) and watch the process RSS in
-   `adb shell dumpsys meminfo <pid>` before and after, comparing it against the
-   slower `mallopt(M_PURGE, 0)`.
+5. **触发快速回收。** 在 native 代码中调用 `mallopt(M_PURGE_FAST, 0)`（第 7.7.3 节），并通过 `adb shell dumpsys meminfo <pid>` 观察调用前后进程的 RSS，与更慢的 `mallopt(M_PURGE, 0)` 进行对比。
+## 总结
 
----
+本章追溯了从 Android 原生执行环境的最底层——由 `SYSCALLS.TXT` 生成的系统调用桩代码、「seccomp-BPF（安全计算-伯克利包过滤器）」过滤器（用于限制可被调用的系统调用）——到提供 POSIX 基础的 C 库，再到负责协调库加载、符号解析和命名空间隔离的「动态链接器（dynamic linker）」的完整路径。
 
-## Summary
+关键要点：
 
-This chapter has traced the path from the lowest levels of Android's native
-execution environment -- the system call stubs generated from `SYSCALLS.TXT`,
-the seccomp-BPF filters that constrain which calls are permitted -- through
-the C library that provides the POSIX foundation, and up to the dynamic linker
-that orchestrates library loading, symbol resolution, and namespace isolation.
+1.  **Bionic 专为 Android 而生。** 其 BSD 许可证、小体积、快速启动以及与 Android 的深度集成，使其与 glibc 有本质区别。针对不同架构的 IFUNC（间接函数）分发（包含针对 MOPS、Oryon、NEON、MTE 等特性的路径）展示了在核心操作上投入的性能工程。
 
-The key takeaways:
+2.  **系统调用接口是自动生成的，而非手写。** `SYSCALLS.TXT` 结合 `gensyscalls.py` 的方案，为所有五种架构提供了单一真实来源，并且以声明式的方式处理了特定于架构的问题（如 32 位的 UID 调用、socketcall 多路复用、time64 变体）。
 
-1. **Bionic is purpose-built for Android.** Its BSD license, small size, fast
-   startup, and deep Android integration make it fundamentally different from
-   glibc. The architecture-specific IFUNC dispatch (with paths for MOPS, Oryon,
-   NEON, MTE) demonstrates the performance engineering invested in core
-   operations.
+3.  **Seccomp-BPF 在系统调用层面创建了安全边界。** 通过组合「允许列表（allowlist）」和「阻止列表（blocklist）」（并对 `futex` 和 `ioctl` 进行优先级优化），限制了应用进程的内核攻击面，同时能够感知架构的 BPF 程序则处理了双 ABI 系统。
 
-2. **The system call interface is generated, not hand-written.** The
-   `SYSCALLS.TXT` + `gensyscalls.py` approach provides a single source of
-   truth for all five architectures, with architecture-specific concerns
-   (32-bit UID calls, socketcall multiplexing, time64 variants) handled
-   declaratively.
+4.  **动态链接器是所有原生代码的守门人。** 其 ElfReader 负责验证和加载 ELF 文件，并提供了 ASLR（地址空间布局随机化）增强、16KiB 页面兼容性以及 BTI（分支目标识别）支持。重定位引擎则通过基于模板的快速路径和符号缓存来实现高性能。
 
-3. **Seccomp-BPF creates a security boundary at the system call level.** The
-   allowlist/blocklist composition (with priority optimization for `futex` and
-   `ioctl`) restricts the kernel attack surface for app processes, while the
-   architecture-aware BPF programs handle dual-ABI systems.
+5.  **链接器命名空间强制执行 Treble 架构边界。** 由 `linkerconfig` 配置的 `android_namespace_t` 结构体，为平台（platform）、供应商（vendor）和产品（product）代码创建了相互隔离的“世界”。LL-NDK 和 VNDK 库在这些世界之间提供了受控接口，而豁免列表则为旧版应用维护了向后兼容性。
 
-4. **The dynamic linker is the gatekeeper for all native code.** Its
-   ElfReader validates and loads ELF files with ASLR enhancement, 16KiB page
-   compatibility, and BTI support. The relocation engine uses template-based
-   fast paths and symbol caching for performance.
+这些组件共同构成了每一个 Android 进程赖以运行的原生运行时基础。对于任何从事 Android 系统级开发、调试库加载问题或实现平台安全特性的人来说，理解它们都是必不可少的。
 
-5. **Linker namespaces enforce the Treble architecture boundary.** The
-   `android_namespace_t` structure, configured by `linkerconfig`, creates
-   isolated worlds for platform, vendor, and product code. LL-NDK and VNDK
-   libraries provide controlled interfaces between these worlds, while the
-   exempt list maintains backward compatibility for legacy apps.
+Android 17 并未重塑、而是强化了这一基础：提供了一个一流的 `clone3()` 封装（具备感知 SME 的进程创建能力），将字符串处理例程迁移至可移植的 SIMD 和 FreeBSD 导入版本，提供了更快的 `mallopt` 清理操作，为 16KiB 页面兼容回退机制引入了细粒度保护，在链接器中重新启用了仅执行内存和完整的 BTI 覆盖，并引入了 `libc_lfi`/`libm_lfi` 底层支持，以实现进程中沙箱（见第 7.7 节）。
 
-Together, these components form the native runtime foundation upon which every
-Android process executes. Understanding them is essential for anyone working on
-system-level Android development, debugging library loading issues, or
-implementing platform security features.
+理解 Bionic 和动态链接器是系统层面理解 Android 的基础。每一个原生组件——从 init 守护进程到最复杂的图形管线——都会经过这里所记录的代码路径。
 
-Android 17 sharpens rather than reshapes this foundation: a first-class
-`clone3()` wrapper with SME-aware process creation, a migration of string
-routines toward portable SIMD and FreeBSD imports, a faster `mallopt` purge,
-fine-grained protection for the 16KiB-page compat fallback, re-enabled
-execute-only memory and complete BTI coverage in the linker, and the
-`libc_lfi`/`libm_lfi` substrate for in-process sandboxing (Section 7.7).
+### 关键源文件参考
 
-Understanding Bionic and the dynamic linker is foundational to understanding
-Android at the system level. Every native component -- from the init daemon
-to the most complex graphics pipeline -- passes through the code paths
-documented here.
-
-### Key Source Files Reference
-
-| File | Path | Purpose |
+| 文件 | 路径 | 用途 |
 |------|------|---------|
-| SYSCALLS.TXT | `bionic/libc/SYSCALLS.TXT` | System call definitions |
-| gensyscalls.py | `bionic/libc/tools/gensyscalls.py` | Stub generator |
-| SECCOMP_BLOCKLIST_APP.TXT | `bionic/libc/SECCOMP_BLOCKLIST_APP.TXT` | Blocked syscalls for apps |
-| SECCOMP_ALLOWLIST_APP.TXT | `bionic/libc/SECCOMP_ALLOWLIST_APP.TXT` | Extra allowed syscalls for apps |
-| SECCOMP_ALLOWLIST_COMMON.TXT | `bionic/libc/SECCOMP_ALLOWLIST_COMMON.TXT` | Extra allowed syscalls for all |
-| SECCOMP_BLOCKLIST_COMMON.TXT | `bionic/libc/SECCOMP_BLOCKLIST_COMMON.TXT` | Common blocked syscalls |
-| SECCOMP_PRIORITY.TXT | `bionic/libc/SECCOMP_PRIORITY.TXT` | Hot-path syscalls |
-| seccomp_policy.cpp | `bionic/libc/seccomp/seccomp_policy.cpp` | BPF filter generation |
-| syscall.S (arm64) | `bionic/libc/arch-arm64/bionic/syscall.S` | AArch64 syscall entry |
-| __bionic_clone.S (arm64) | `bionic/libc/arch-arm64/bionic/__bionic_clone.S` | clone/clone3 stub |
-| clone.cpp | `bionic/libc/bionic/clone.cpp` | clone()/clone3() wrappers |
-| ifuncs.cpp (arm64) | `bionic/libc/arch-arm64/ifuncs.cpp` | IFUNC resolvers |
-| portable-simd | `bionic/libc/portable-simd/` | Highway-based portable SIMD string routines |
-| string.cpp | `bionic/libc/bionic/string.cpp` | Portable/FreeBSD string functions |
-| malloc.h | `bionic/libc/include/malloc.h` | mallopt knobs (M_PURGE_FAST, etc.) |
-| libc_init_dynamic.cpp | `bionic/libc/bionic/libc_init_dynamic.cpp` | Dynamic init |
-| libc_init_common.cpp | `bionic/libc/bionic/libc_init_common.cpp` | Common init |
-| malloc_common.cpp | `bionic/libc/bionic/malloc_common.cpp` | Allocator dispatch |
-| pthread_create.cpp | `bionic/libc/bionic/pthread_create.cpp` | Thread creation |
-| linker.cpp | `bionic/linker/linker.cpp` | Core linker logic |
-| linker_main.cpp | `bionic/linker/linker_main.cpp` | Linker entry and main sequence |
-| linker_phdr.cpp | `bionic/linker/linker_phdr.cpp` | ELF loading |
-| linker_phdr_16kib_compat.cpp | `bionic/linker/linker_phdr_16kib_compat.cpp` | 16KiB page compat loader |
-| linker_relocate.cpp | `bionic/linker/linker_relocate.cpp` | Relocation processing |
-| linker_namespaces.h | `bionic/linker/linker_namespaces.h` | Namespace structures |
-| linker_soinfo.h | `bionic/linker/linker_soinfo.h` | soinfo definition |
-| linker_config.cpp | `bionic/linker/linker_config.cpp` | Config file parser |
+| SYSCALLS.TXT | `bionic/libc/SYSCALLS.TXT` | 系统调用定义 |
+| gensyscalls.py | `bionic/libc/tools/gensyscalls.py` | 桩代码生成器 |
+| SECCOMP_BLOCKLIST_APP.TXT | `bionic/libc/SECCOMP_BLOCKLIST_APP.TXT` | 应用被阻止的系统调用 |
+| SECCOMP_ALLOWLIST_APP.TXT | `bionic/libc/SECCOMP_ALLOWLIST_APP.TXT` | 应用额外允许的系统调用 |
+| SECCOMP_ALLOWLIST_COMMON.TXT | `bionic/libc/SECCOMP_ALLOWLIST_COMMON.TXT` | 所有进程额外允许的系统调用 |
+| SECCOMP_BLOCKLIST_COMMON.TXT | `bionic/libc/SECCOMP_BLOCKLIST_COMMON.TXT` | 通用的被阻止系统调用 |
+| SECCOMP_PRIORITY.TXT | `bionic/libc/SECCOMP_PRIORITY.TXT` | 热路径系统调用 |
+| seccomp_policy.cpp | `bionic/libc/seccomp/seccomp_policy.cpp` | BPF 过滤器生成 |
+| syscall.S (arm64) | `bionic/libc/arch-arm64/bionic/syscall.S` | AArch64 系统调用入口 |
+| __bionic_clone.S (arm64) | `bionic/libc/arch-arm64/bionic/__bionic_clone.S` | clone/clone3 桩代码 |
+| clone.cpp | `bionic/libc/bionic/clone.cpp` | clone()/clone3() 封装 |
+| ifuncs.cpp (arm64) | `bionic/libc/arch-arm64/ifuncs.cpp` | IFUNC 解析器 |
+| portable-simd | `bionic/libc/portable-simd/` | 基于 Highway 的可移植 SIMD 字符串处理例程 |
+| string.cpp | `bionic/libc/bionic/string.cpp` | 可移植的/FreeBSD 字符串函数 |
+| malloc.h | `bionic/libc/include/malloc.h` | mallopt 开关（M_PURGE_FAST 等） |
+| libc_init_dynamic.cpp | `bionic/libc/bionic/libc_init_dynamic.cpp` | 动态初始化 |
+| libc_init_common.cpp | `bionic/libc/bionic/libc_init_common.cpp` | 通用初始化 |
+| malloc_common.cpp | `bionic/libc/bionic/malloc_common.cpp` | 分配器分发 |
+| pthread_create.cpp | `bionic/libc/bionic/pthread_create.cpp` | 线程创建 |
+| linker.cpp | `bionic/linker/linker.cpp` | 链接器核心逻辑 |
+| linker_main.cpp | `bionic/linker/linker_main.cpp` | 链接器入口和主要流程 |
+| linker_phdr.cpp | `bionic/linker/linker_phdr.cpp` | ELF 加载 |
+| linker_phdr_16kib_compat.cpp | `bionic/linker/linker_phdr_16kib_compat.cpp` | 16KiB 页面兼容性加载器 |
+| linker_relocate.cpp | `bionic/linker/linker_relocate.cpp` | 重定位处理 |
+| linker_namespaces.h | `bionic/linker/linker_namespaces.h` | 命名空间结构体 |
+| linker_soinfo.h | `bionic/linker/linker_soinfo.h` | soinfo 定义 |
+| linker_config.cpp | `bionic/linker/linker_config.cpp` | 配置文件解析器 |
 | dlfcn.cpp | `bionic/linker/dlfcn.cpp` | dlopen/dlsym API |
-| version.h | `bionic/libc/kernel/uapi/linux/version.h` | Sanitized kernel header version |
-| lfi.go | `build/soong/cc/lfi.go` | LFI build integration |
-| vndk.go | `build/soong/cc/vndk.go` | VNDK build definitions |
-| main.cc | `system/linkerconfig/main.cc` | Linkerconfig entry point |
-| systemdefault.cc | `system/linkerconfig/contents/namespace/systemdefault.cc` | System namespace |
-| vendordefault.cc | `system/linkerconfig/contents/namespace/vendordefault.cc` | Vendor namespace |
-| vndk.cc | `system/linkerconfig/contents/namespace/vndk.cc` | VNDK namespace |
-| system_links.cc | `system/linkerconfig/contents/common/system_links.cc` | Bionic lib links |
+| version.h | `bionic/libc/kernel/uapi/linux/version.h` | 经过净化的内核头文件版本 |
+| lfi.go | `build/soong/cc/lfi.go` | LFI 构建集成 |
+| vndk.go | `build/soong/cc/vndk.go` | VNDK 构建设置 |
+| main.cc | `system/linkerconfig/main.cc` | linkerconfig 入口点 |
+| systemdefault.cc | `system/linkerconfig/contents/namespace/systemdefault.cc` | 系统命名空间 |
+| vendordefault.cc | `system/linkerconfig/contents/namespace/vendordefault.cc` | 供应商命名空间 |
+| vndk.cc | `system/linkerconfig/contents/namespace/vndk.cc` | VNDK 命名空间 |
+| system_links.cc | `system/linkerconfig/contents/common/system_links.cc` | Bionic 库链接 |

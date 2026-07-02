@@ -1,38 +1,22 @@
-# Chapter 17: Sensors
+# 第 17 章：传感器
 
-Android ships with one of the most complete sensor frameworks of any
-general-purpose operating system.  From the accelerometer that rotates your
-screen to the head tracker that spatialises audio in earbuds, the same
-architecture routes data through **three well-defined layers**: a Java/Kotlin
-application API (`SensorManager`), a native system service (`SensorService`),
-and a vendor HAL (`ISensors`).  This chapter traces every event from its
-origin in sensor hardware, through the HAL, into the service, and up to the
-application -- annotated with the exact source files in AOSP where each step
-is implemented.
+Android 配备了所有通用操作系统中最为完整的传感器框架之一。从旋转屏幕的加速度计（accelerometer）到在耳机中实现空间化音频的头戴追踪器（head tracker），相同的架构通过**三个定义明确的层次**来路由数据：一个 Java/Kotlin 应用 API（`SensorManager`）、一个原生系统服务（`SensorService`）以及一个供应商 HAL（`ISensors`）。本章将追踪每一个事件——从其在传感器硬件中的源头，穿过 HAL，进入服务，再一路到达应用——并标注出 AOSP 中实现每一步的精确源文件。
+## 17.1 传感器架构概览
 
----
+### 17.1.1 三层架构
 
-## 17.1 Sensor Architecture Overview
+传感器子系统采用了 AOSP 中普遍的分层设计。从上到下各层依次为：
 
-### 17.1.1 The Three-Layer Stack
+1. **框架层（Framework，Java）** -- `android.hardware.SensorManager` 及其相关类。
+   应用通过调用 `registerListener()` 在指定的 `Handler` 线程上接收周期性的 `SensorEvent` 对象。
 
-The sensor subsystem follows the same layered approach seen throughout
-AOSP.  From top to bottom the layers are:
+2. **系统服务层（System Service，C++）** -- `SensorService` 是原生的 `BinderService`，运行在 `system_server` 的传感器服务线程中（而非 `system_server` JVM 内部）。
+   它负责管理连接、虚拟传感器、融合算法、电源策略以及事件路由。
 
-1. **Framework (Java)** -- `android.hardware.SensorManager` and friends.
-   Applications call `registerListener()` to receive periodic `SensorEvent`
-   objects on a chosen `Handler` thread.
+3. **HAL 层（硬件抽象层，AIDL / HIDL）** -- 由厂商提供的 `ISensors` 实现，与实际传感器硬件通信。
+   现代设备使用 AIDL 接口；较旧设备使用 HIDL 1.0 / 2.0 / 2.1。
 
-2. **System Service (C++)** -- `SensorService`, a native `BinderService`
-   that runs inside `system_server`'s sensor-service thread (not inside the
-   `system_server` JVM).  It manages connections, virtual sensors, fusion,
-   power policy and event routing.
-
-3. **HAL (AIDL / HIDL)** -- The vendor-supplied `ISensors` implementation
-   that talks to actual sensor hardware.  Modern devices use the AIDL
-   interface; older devices used HIDL 1.0 / 2.0 / 2.1.
-
-### 17.1.2 End-to-End Data Path
+### 17.1.2 端到端数据路径
 
 ```mermaid
 sequenceDiagram
@@ -64,22 +48,22 @@ sequenceDiagram
     SD->>HAL: activate(handle, false)
 ```
 
-### 17.1.3 Key Abstractions
+### 17.1.3 关键抽象概念
 
-| Concept | Class | File |
+| 概念 | 类 | 文件 |
 |---------|-------|------|
-| Sensor metadata | `Sensor` / `SensorInfo` | `sensor/Sensor.h`, `SensorInfo.aidl` |
-| Hardware sensor wrapper | `HardwareSensor` | `SensorInterface.h` |
-| Virtual (fused) sensor | `VirtualSensor` | `SensorInterface.h` |
-| Runtime sensor | `RuntimeSensor` | `SensorInterface.h` |
-| Per-client connection | `SensorEventConnection` | `SensorEventConnection.h` |
-| Direct-channel connection | `SensorDirectConnection` | `SensorDirectConnection.h` |
-| HAL abstraction | `ISensorHalWrapper` | `ISensorHalWrapper.h` |
-| AIDL HAL wrapper | `AidlSensorHalWrapper` | `AidlSensorHalWrapper.h` |
-| Sensor fusion | `SensorFusion` / `Fusion` | `SensorFusion.h`, `Fusion.h` |
-| HAL device singleton | `SensorDevice` | `SensorDevice.h` |
+| 传感器元数据 | `Sensor` / `SensorInfo` | `sensor/Sensor.h`, `SensorInfo.aidl` |
+| 硬件传感器封装 | `HardwareSensor` | `SensorInterface.h` |
+| 虚拟（融合）传感器 | `VirtualSensor` | `SensorInterface.h` |
+| 运行时传感器 | `RuntimeSensor` | `SensorInterface.h` |
+| 每客户端连接 | `SensorEventConnection` | `SensorEventConnection.h` |
+| 直接通道连接 | `SensorDirectConnection` | `SensorDirectConnection.h` |
+| HAL 抽象 | `ISensorHalWrapper` | `ISensorHalWrapper.h` |
+| AIDL HAL 封装 | `AidlSensorHalWrapper` | `AidlSensorHalWrapper.h` |
+| 传感器融合 | `SensorFusion` / `Fusion` | `SensorFusion.h`, `Fusion.h` |
+| HAL 设备单例 | `SensorDevice` | `SensorDevice.h` |
 
-### 17.1.4 Component Diagram
+### 17.1.4 组件图
 
 ```mermaid
 graph TB
@@ -133,12 +117,11 @@ graph TB
 ```
 
 ---
+## 17.2 SensorService -- 原生系统服务
 
-## 17.2 SensorService -- The Native System Service
-
-`SensorService` is the heart of the sensor subsystem.  It is both a
-`BinderService` (so it publishes itself to `servicemanager` as `"sensorservice"`)
-and a `Thread` (so it has its own polling loop).
+`SensorService` 是传感器子系统的核心。它既是一个
+`BinderService`（因此将自己以 `"sensorservice"` 的名义注册到 `servicemanager`），
+也是一个 `Thread`（因此拥有自己的轮询循环）。
 
 ```
 Source file: frameworks/native/services/sensorservice/SensorService.cpp
@@ -146,10 +129,10 @@ Header:      frameworks/native/services/sensorservice/SensorService.h
 Entry point: frameworks/native/services/sensorservice/main_sensorservice.cpp
 ```
 
-### 17.2.1 Startup: `onFirstRef()`
+### 17.2.1 启动过程: `onFirstRef()`
 
-When `SensorService` is first referenced (typically at system-server boot),
-`onFirstRef()` performs the full initialisation sequence:
+当 `SensorService` 被首次引用时（通常是在系统服务（system-server）启动时），
+`onFirstRef()` 会执行完整的初始化序列：
 
 ```mermaid
 flowchart TD
@@ -185,19 +168,19 @@ flowchart TD
     Y --> Z[Register MicrophonePrivacyPolicy]
 ```
 
-Key implementation details from the source:
+源码中的关键实现细节：
 
-**Sensor Registration.** Each hardware sensor from the HAL is wrapped in
-a `HardwareSensor` object (except proximity, which uses `ProximitySensor`
-for active-state tracking).  The call chain is:
+**传感器注册。** 每个来自 HAL 的硬件传感器都会被包装进一个
+`HardwareSensor` 对象中（接近传感器（proximity）除外，它会使用 `ProximitySensor`
+来进行主动状态跟踪）。调用链如下：
 
 ```cpp
 // SensorService.cpp onFirstRef(), line ~365
 registerSensor(std::make_shared<HardwareSensor>(list[i]));
 ```
 
-`registerSensor()` adds the sensor to the `SensorList` and creates a
-`RecentEventLogger`:
+`registerSensor()` 将传感器添加到 `SensorList` 并创建一个
+`RecentEventLogger`：
 
 ```cpp
 // SensorService.cpp, line ~538
@@ -215,27 +198,20 @@ bool SensorService::registerSensor(std::shared_ptr<SensorInterface> s,
 }
 ```
 
-**Virtual Sensor Gating.** The `virtualSensorsNeeds` bitmask tracks which
-composite sensor types the HAL already provides.  If the HAL supplies
-`SENSOR_TYPE_GRAVITY` natively (e.g. via a sensor hub), `SensorService` skips
-registering its own `GravitySensor`.  The `IGNORE_HARDWARE_FUSION` compile-time
-flag (default `false`) can force software fusion for all composite types.
+**虚拟传感器（Virtual Sensor）门控。** `virtualSensorsNeeds` 位掩码用来跟踪 HAL 已经提供了哪些复合传感器（composite sensor）类型。如果 HAL 原生提供了
+`SENSOR_TYPE_GRAVITY`（例如通过传感器中枢（sensor hub）），`SensorService` 会跳过来自注册自己的 `GravitySensor`。编译期标志 `IGNORE_HARDWARE_FUSION`（默认为 `false`）可以强制对所有复合类型使用软件融合。
 
-**Socket Buffer Sizing.** If any sensor reports a non-zero `fifoMaxEventCount`,
-the socket buffer is enlarged to `MAX_SOCKET_BUFFER_SIZE_BATCHED` (100 KB),
-supporting batches of approximately 1,000 events per write.  The value is
-clamped to the kernel's `wmem_max`.
+**套接字缓冲区大小调整。** 如果有传感器上报了非零的 `fifoMaxEventCount`，套接字缓冲区会被扩大到 `MAX_SOCKET_BUFFER_SIZE_BATCHED`（100 KB），从而支持每次写入约 1,000 个事件的批次。该值会被限制在内核的 `wmem_max` 以内。
 
-### 17.2.2 The Main Thread Loop: `threadLoop()`
+### 17.2.2 主线程循环: `threadLoop()`
 
-`SensorService` extends `Thread` and its `threadLoop()` is the critical
-data path.  It runs at `SCHED_FIFO` priority 10 to minimise jitter.
+`SensorService` 继承自 `Thread`，其 `threadLoop()` 是关键的数据路径。它以 `SCHED_FIFO` 优先级 10 运行，以最小化抖动。
 
 ```
 Source: SensorService.cpp, line ~1125
 ```
 
-The loop structure is:
+循环结构如下：
 
 ```mermaid
 flowchart TD
@@ -262,20 +238,12 @@ flowchart TD
     R -->|Loop| B
 ```
 
-**Virtual Sensor Processing.** For each raw hardware event, every active
-virtual sensor's `process()` method is called.  If it produces an output
-event, that event is appended to the buffer.  The buffer size is calculated
-as `MAX_RECEIVE_BUFFER_EVENT_COUNT / (1 + virtualSensorCount)` to guarantee
-space for the worst case where every virtual sensor fires on every input
-event.
+**虚拟传感器处理。** 对于每一个原始硬件事件，所有活跃的虚拟传感器的 `process()` 方法都会被调用。如果它产生了一个输出事件，该事件会被追加到缓冲区中。缓冲区大小按 `MAX_RECEIVE_BUFFER_EVENT_COUNT / (1 + virtualSensorCount)` 计算，以保证在最坏情况下（每个输入事件都会触发每个虚拟传感器）依然有足够空间。
 
-**Wake Lock Protocol.** When `poll()` returns events from wake-up sensors,
-`SensorService` acquires the `"SensorService_wakelock"` partial wake lock.
-It is held until all `SensorEventConnection` instances have acknowledged
-receipt (via the `SensorEventAckReceiver` thread).  A 5-second timeout on
-the `Looper` prevents permanent wake-lock leaks.
+**唤醒锁（Wake Lock）协议。** 当 `poll()` 从唤醒传感器（wake-up sensor）返回事件时，
+`SensorService` 会获取 `"SensorService_wakelock"` 部分唤醒锁。该锁会一直保持，直到所有 `SensorEventConnection` 实例都已确认收到（通过 `SensorEventAckReceiver` 线程）。`Looper` 上的 5 秒超时可以防止唤醒锁永久泄露。
 
-### 17.2.3 Event Dispatch: `sendEventsToAllClients()`
+### 17.2.3 事件分发: `sendEventsToAllClients()`
 
 ```cpp
 // SensorService.cpp, line ~1063
@@ -297,43 +265,39 @@ void SensorService::sendEventsToAllClients(
 }
 ```
 
-Each `SensorEventConnection` filters the global buffer down to only the
-sensors it has registered for, then writes to its `BitTube` socket.  The
-`mSensorEventScratch` buffer is used as temporary storage during filtering.
+每个 `SensorEventConnection` 会将全局缓冲区过滤到它注册的那些传感器上，然后写入其 `BitTube` 套接字。`mSensorEventScratch` 缓冲区在过滤过程中用作临时存储。
 
-### 17.2.4 SensorEventConnection -- Per-Client State
+### 17.2.4 SensorEventConnection -- 每客户端状态
 
-Each client that calls `SensorManager.registerListener()` in Java gets a
-corresponding `SensorEventConnection` in native code.
+在 Java 层调用 `SensorManager.registerListener()` 的每个客户端，在 native 层都会得到一个对应的 `SensorEventConnection`。
 
 ```
 Source: frameworks/native/services/sensorservice/SensorEventConnection.h
 ```
 
-Key fields:
+关键字段：
 
-| Field | Purpose |
+| 字段 | 用途 |
 |-------|---------|
-| `mChannel` (`BitTube`) | Unix socket pair for event delivery |
-| `mSensorInfo` | Map of sensor handle to `FlushInfo` |
-| `mEventCache` | Buffer for events when socket is full |
-| `mWakeLockRefCount` | Number of unacknowledged wake-up events |
-| `mUid` | UID of the owning application |
-| `mTargetSdk` | Used for rate-capping policy |
+| `mChannel` (`BitTube`) | 用于事件传递的 Unix 套接字对 |
+| `mSensorInfo` | 传感器句柄到 `FlushInfo` 的映射 |
+| `mEventCache` | 当套接字满时用于缓存事件的缓冲区 |
+| `mWakeLockRefCount` | 尚未确认的唤醒事件数量 |
+| `mUid` | 所属应用的 UID |
+| `mTargetSdk` | 用于速率上限策略 |
 
-The `sendEvents()` method is the hot path.  It:
+`sendEvents()` 方法是热点路径。它会：
 
-1. Filters the global event buffer to this connection's registered sensors.
-2. Prepends any pending flush-complete events.
-3. Marks exactly one wake-up event per packet with `WAKE_UP_SENSOR_EVENT_NEEDS_ACK`.
-4. Writes to the `BitTube` via `SOCK_SEQPACKET`.
-5. If the write fails (socket full), caches events for later delivery.
+1. 将全局事件缓冲区过滤到本连接已注册的那些传感器上。
+2. 在所有事件前添加所有待处理的 flush 完成事件。
+3. 在每个数据包中恰好标记一个唤醒事件为 `WAKE_UP_SENSOR_EVENT_NEEDS_ACK`。
+4. 通过 `SOCK_SEQPACKET` 写入 `BitTube`。
+5. 如果写入失败（套接字已满），则将事件缓存起来以便后续投递。
 
-### 17.2.5 SensorDirectConnection -- Low-Latency Path
+### 17.2.5 SensorDirectConnection -- 低延迟路径
 
-For latency-critical applications (games, VR), `SensorDirectConnection`
-bypasses the `BitTube` socket entirely.  Events are written directly into
-a shared memory region (ashmem or gralloc) by the HAL.
+对于延迟敏感型应用（游戏、VR），`SensorDirectConnection`
+完全绕过了 `BitTube` 套接字。事件由 HAL 直接写入共享内存区域（ashmem 或 gralloc）。
 
 ```
 Source: frameworks/native/services/sensorservice/SensorDirectConnection.h
@@ -360,23 +324,21 @@ sequenceDiagram
     end
 ```
 
-Direct channel events use a fixed 104-byte format (`DIRECT_REPORT_SENSOR_EVENT_TOTAL_LENGTH`)
-with an atomic counter that the app polls to detect new data.  This avoids
-system call overhead entirely once the channel is configured.
+直连通道（Direct Channel）事件使用固定的 104 字节格式（`DIRECT_REPORT_SENSOR_EVENT_TOTAL_LENGTH`），并带有一个原子计数器，应用可轮询该计数器来检测新数据。一旦通道配置完成，这种方式可以完全避免系统调用开销。
 
-### 17.2.6 Operating Modes
+### 17.2.6 工作模式
 
-`SensorService` supports five operating modes, controlled via `dumpsys`:
+`SensorService` 支持五种工作模式，可通过 `dumpsys` 控制：
 
-| Mode | Value | Purpose |
-|------|-------|---------|
-| `NORMAL` | 0 | Standard operation |
-| `DATA_INJECTION` | 1 | Accept injected data for testing algorithms |
-| `RESTRICTED` | 2 | Only allow-listed packages can use sensors (CTS) |
-| `REPLAY_DATA_INJECTION` | 3 | Injected data delivered to all apps |
-| `HAL_BYPASS_REPLAY_DATA_INJECTION` | 4 | Injected data buffered in SensorDevice |
+| 模式 | 值 | 用途 |
+|------|-------|------|
+| `NORMAL` | 0 | 标准运行模式 |
+| `DATA_INJECTION` | 1 | 接收注入的数据以测试算法 |
+| `RESTRICTED` | 2 | 仅白名单中的应用可以使用传感器（CTS 测试） |
+| `REPLAY_DATA_INJECTION` | 3 | 注入的数据分发给所有应用 |
+| `HAL_BYPASS_REPLAY_DATA_INJECTION` | 4 | 注入的数据缓冲在 SensorDevice 中 |
 
-Mode switching is done via:
+模式切换通过以下方式完成：
 ```shell
 # Enter RESTRICTED mode (CTS testing)
 adb shell dumpsys sensorservice restrict .cts.
@@ -388,21 +350,13 @@ adb shell dumpsys sensorservice data_injection .xts.
 adb shell dumpsys sensorservice enable
 ```
 
-### 17.2.7 Sensor Privacy and UID Policy
+### 17.2.7 传感器隐私和 UID 策略
 
-`SensorService` enforces two orthogonal access-control mechanisms:
+`SensorService` 实施两种正交的访问控制机制：
 
-**UID Policy** (`UidPolicy`): Tracks whether each UID is in `ACTIVE` or
-`IDLE` state via `IUidObserver`.  Idle UIDs (background apps) do not receive
-sensor events.  When a UID transitions to active, event delivery resumes
-transparently.
+**UID 策略** (`UidPolicy`)：通过 `IUidObserver` 跟踪每个 UID 是处于 `ACTIVE` 还是 `IDLE` 状态。空闲 UID（后台应用）不会收到传感器事件。当 UID 转为活跃状态时，事件投递会透明地恢复。
 
-**Sensor Privacy** (`SensorPrivacyPolicy`): A system-wide toggle that
-disables all sensors for all apps.  When enabled, all direct connections are
-stopped, all sensor subscriptions are paused, and new registrations are
-rejected.  A separate `MicrophonePrivacyPolicy` handles the microphone
-toggle, which rate-caps motion sensors to 200 Hz (5 ms period) to prevent
-acoustic side-channel attacks.
+**传感器隐私** (`SensorPrivacyPolicy`)：一个系统级的开关，用于禁用所有应用的所有传感器。当启用时，所有直连通道（Direct Connection）都会被停止，所有传感器订阅都会被暂停，并且新的注册会被拒绝。单独的 `MicrophonePrivacyPolicy` 负责麦克风开关，该策略会将运动传感器的采样率上限定为 200 Hz（5 ms 周期），以防止声学侧信道攻击。
 
 ```mermaid
 flowchart LR
@@ -418,12 +372,9 @@ flowchart LR
     H --> I
 ```
 
-### 17.2.8 Rate Capping for Privacy
+### 17.2.8 隐私导致的速率上限
 
-Apps targeting Android S+ that lack the `HIGH_SAMPLING_RATE_SENSORS`
-permission are capped at 200 Hz (`SENSOR_SERVICE_CAPPED_SAMPLING_PERIOD_NS`
-= 5,000,000 ns).  For direct channels, the cap is `SENSOR_DIRECT_RATE_NORMAL`
-(up to 110 Hz).
+面向 Android S+ 且缺少 `HIGH_SAMPLING_RATE_SENSORS` 权限的应用，其采样率被限制在 200 Hz（`SENSOR_SERVICE_CAPPED_SAMPLING_PERIOD_NS` = 5,000,000 ns）。对于直连通道，该上限为 `SENSOR_DIRECT_RATE_NORMAL`（最高约 110 Hz）。
 
 ```
 Source: SensorService.h, lines ~67-74
@@ -432,317 +383,313 @@ Source: SensorService.h, lines ~67-74
 ```
 
 ---
+## 17.3 传感器 HAL —— 厂商接口
 
-## 17.3 Sensor HAL -- The Vendor Interface
+### 17.3.1 ISensors AIDL 接口
 
-### 17.3.1 ISensors AIDL Interface
+现代设备实现了 AIDL 传感器 HAL，定义于：
 
-Modern devices implement the AIDL Sensors HAL, defined in:
-
-```
+``` 
 hardware/interfaces/sensors/aidl/android/hardware/sensors/ISensors.aidl
 ```
 
-The interface exposes these core operations:
+该接口提供了以下核心操作：
 
-| Method | Purpose |
+| 方法 | 用途 |
 |--------|---------|
-| `getSensorsList()` | Enumerate all static sensors |
-| `initialize(eventQueueDescriptor, wakeLockDescriptor, callback)` | Set up FMQs and callback |
-| `activate(sensorHandle, enabled)` | Enable/disable a sensor |
-| `batch(sensorHandle, samplingPeriodNs, maxReportLatencyNs)` | Configure rate and batching |
-| `flush(sensorHandle)` | Trigger FIFO flush |
-| `injectSensorData(event)` | Inject data for testing |
-| `registerDirectChannel(mem)` | Register shared-memory channel |
-| `unregisterDirectChannel(channelHandle)` | Unregister channel |
-| `configDirectReport(sensorHandle, channelHandle, rate)` | Configure direct report |
-| `setOperationMode(mode)` | Switch NORMAL / DATA_INJECTION |
+| `getSensorsList()` | 枚举所有静态传感器 |
+| `initialize(eventQueueDescriptor, wakeLockDescriptor, callback)` | 设置 FMQ 和回调 |
+| `activate(sensorHandle, enabled)` | 启用/停用传感器 |
+| `batch(sensorHandle, samplingPeriodNs, maxReportLatencyNs)` | 配置采样率和批量处理 |
+| `flush(sensorHandle)` | 触发 FIFO 刷新 |
+| `injectSensorData(event)` | 注入用于测试的数据 |
+| `registerDirectChannel(mem)` | 注册共享内存通道 |
+| `unregisterDirectChannel(channelHandle)` | 注销通道 |
+| `configDirectReport(sensorHandle, channelHandle, rate)` | 配置直接报告 |
+| `setOperationMode(mode)` | 切换 NORMAL / DATA_INJECTION 模式 |
 
-### 17.3.2 Fast Message Queues (FMQ)
+### 17.3.2 快速消息队列（Fast Message Queues，FMQ）
 
-The AIDL HAL uses two FMQs (Fast Message Queues) for zero-copy,
-lock-free data transfer:
+AIDL HAL 使用了两个 FMQ（快速消息队列）来实现零拷贝、无锁的数据传输：
 
 ```mermaid
-graph LR
-    subgraph "HAL Process"
-        EW[Event Writer]
-        WLR[WakeLock Reader]
-    end
-
-    subgraph "Shared Memory (FMQ)"
-        EQ["Event FMQ<br/>(SynchronizedReadWrite)"]
-        WQ["WakeLock FMQ<br/>(SynchronizedReadWrite)"]
-    end
-
-    subgraph "SensorService Process"
-        ER["Event Reader<br/>AidlSensorHalWrapper::pollFmq"]
-        WLW["WakeLock Writer<br/>writeWakeLockHandled"]
-    end
-
-    EW -->|"write events"| EQ
-    EQ -->|"read events"| ER
-    WLW -->|"write ack count"| WQ
-    WQ -->|"read ack count"| WLR
-
-    EW -.->|"EventFlag::wake(READ_AND_PROCESS)"| ER
-    WLW -.->|"DATA_WRITTEN flag"| WLR
+sequenceDiagram
+    participant FW as Framework
+    participant HAL as Sensor HAL
+    participant EQ as Event FMQ
+    participant WQ as WakeLock FMQ
+    
+    FW->>HAL: initialize(eqDesc, wqDesc, callback)
+    HAL->>EQ: Write Event
+    HAL->>FW: callback() or EventFlag::wake()
+    FW->>EQ: Read Event
+    FW->>WQ: Write ACK count
+    HAL->>WQ: Read ACK count
+    HAL->>HAL: Release wake lock if safe
 ```
 
-**Event FMQ**: The HAL writes `Event` objects (sensor data) to this queue.
-After writing, it wakes the framework using `EventFlag::wake()` with
-`EVENT_QUEUE_FLAG_BITS_READ_AND_PROCESS`.
+**Event FMQ**：HAL 将 `Event` 对象（传感器数据）写入该队列。写入后，它通过 `EVENT_QUEUE_FLAG_BITS_READ_AND_PROCESS` 标志使用 `EventFlag::wake()` 唤醒框架。
 
-**Wake Lock FMQ**: The framework writes acknowledgement counts for wake-up
-events.  The HAL reads these to determine when it is safe to release its
-`"SensorsHAL_WAKEUP"` wake lock.  A timeout of `WAKE_LOCK_TIMEOUT_SECONDS`
-(1 second) prevents wake-lock leaks if the framework is unresponsive.
+**Wake Lock FMQ**：框架针对唤醒事件写入应答计数。HAL 读取这些计数以确定何时可以安全释放其 `"SensorsHAL_WAKEUP"` 唤醒锁。如果框架无响应，则会有一个 `WAKE_LOCK_TIMEOUT_SECONDS`（1 秒）的超时时间来防止唤醒锁泄漏。
 
-### 17.3.3 SensorInfo -- Describing a Sensor
+### 17.3.3 SensorInfo —— 描述传感器
 
-Every sensor is described by a `SensorInfo` parcelable:
+每个传感器都由一个 `SensorInfo` parcelable 描述：
 
-```
-Source: hardware/interfaces/sensors/aidl/android/hardware/sensors/SensorInfo.aidl
-```
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `sensorHandle` | `int` | Unique identifier for this sensor |
-| `name` | `String` | Human-readable name |
-| `vendor` | `String` | Hardware vendor |
-| `version` | `int` | Driver + HW version |
-| `type` | `SensorType` | Sensor type enum |
-| `typeAsString` | `String` | OEM type identifier (e.g. `com.google.glass.onheaddetector`) |
-| `maxRange` | `float` | Maximum value in SI units |
-| `resolution` | `float` | Smallest detectable change |
-| `power` | `float` | Power consumption in mA |
-| `minDelayUs` | `int` | Minimum sample period (continuous) or 0/-1 |
-| `fifoReservedEventCount` | `int` | Guaranteed FIFO slots for this sensor |
-| `fifoMaxEventCount` | `int` | Maximum FIFO slots (may be shared) |
-| `requiredPermission` | `String` | Permission required to access |
-| `maxDelayUs` | `int` | Maximum sample period |
-| `flags` | `int` | Bitmask of `SENSOR_FLAG_BITS_*` |
-
-The `flags` field encodes:
-
-| Flag | Bit(s) | Meaning |
-|------|--------|---------|
-| `WAKE_UP` | 0 | Sensor wakes AP from suspend |
-| `CONTINUOUS_MODE` | 1-3 = 0 | Reports at fixed rate |
-| `ON_CHANGE_MODE` | 1-3 = 2 | Reports only when value changes |
-| `ONE_SHOT_MODE` | 1-3 = 4 | Fires once then auto-disables |
-| `SPECIAL_REPORTING_MODE` | 1-3 = 6 | Custom reporting logic |
-| `DATA_INJECTION` | 4 | Supports data injection mode |
-| `DYNAMIC_SENSOR` | 5 | Sensor was dynamically connected |
-| `ADDITIONAL_INFO` | 6 | Supports additional info frames |
-| `DIRECT_CHANNEL_ASHMEM` | 10 | Supports ashmem direct channel |
-| `DIRECT_CHANNEL_GRALLOC` | 11 | Supports gralloc direct channel |
-| `MASK_DIRECT_REPORT` / `SHIFT_DIRECT_REPORT` | 7-9 | Maximum direct report rate level (mask `0x380`, shift `7`) |
-
-### 17.3.4 SensorDevice -- The Framework-Side HAL Proxy
-
-`SensorDevice` is a `Singleton` that wraps the HAL connection and manages
-per-sensor activation state.
-
-```
-Source: frameworks/native/services/sensorservice/SensorDevice.h
-        frameworks/native/services/sensorservice/SensorDevice.cpp
-```
-
-It maintains an `Info` structure per sensor handle:
-
-```cpp
-struct Info {
-    BatchParams bestBatchParams;
-    KeyedVector<void*, BatchParams> batchParams;  // per-client params
-    bool isActive = false;
-};
-```
-
-When multiple clients request different rates for the same sensor,
-`selectBatchParams()` computes the optimal parameters:
-
-- **Sampling period**: minimum of all client requests.
-- **Batch latency**: minimum of all client batch latencies, considering
-  that the apparent batch period is `max(mTBatch, mTSample)`.
-
-This ensures the fastest-polling client gets its requested rate while
-batch-mode clients still receive data.
-
-### 17.3.5 AIDL vs. HIDL Wrappers
-
-`SensorDevice` uses an `ISensorHalWrapper` abstraction to support both
-AIDL and HIDL HALs:
-
-```
-ISensorHalWrapper (abstract)
-  |-- AidlSensorHalWrapper  (AIDL ISensors via FMQ)
-  |-- HidlSensorHalWrapper  (HIDL ISensors 1.0/2.0/2.1)
-```
-
-The AIDL wrapper (`AidlSensorHalWrapper`) uses FMQ for event transport.
-Its `pollFmq()` method blocks on the `EventFlag` until the HAL signals
-new data, then copies events from the FMQ into the caller's buffer.
-
-The HIDL wrapper uses the legacy `poll()` mechanism with a blocking HAL
-call.
-
-```
-Source: frameworks/native/services/sensorservice/AidlSensorHalWrapper.h
-        frameworks/native/services/sensorservice/HidlSensorHalWrapper.h
-```
-
-### 17.3.6 Dynamic Sensors
-
-Dynamic sensors are sensors that can be connected and disconnected at
-runtime -- for example, a Bluetooth heart-rate monitor or a USB sensor
-module.
-
-```
-Source: hardware/interfaces/sensors/aidl/android/hardware/sensors/ISensorsCallback.aidl
-```
-
-The HAL notifies the framework of dynamic sensor changes via the
-`ISensorsCallback` interface:
-
-```aidl
-interface ISensorsCallback {
-    void onDynamicSensorsConnected(in SensorInfo[] sensorInfos);
-    void onDynamicSensorsDisconnected(in int[] sensorHandles);
+``` 
+@VintfStability
+parcelable SensorInfo {
+    int sensorHandle;
+    String name;
+    String vendor;
+    int version;
+    SensorType type;
+    String typeAsString;
+    float maxRange;
+    float resolution;
+    float power;
+    int minDelayUs;
+    int fifoReservedEventCount;
+    int fifoMaxEventCount;
+    String requiredPermission;
+    int maxDelayUs;
+    int flags;
 }
 ```
 
-On the framework side, `SensorService::threadLoop()` watches for
-`SENSOR_TYPE_DYNAMIC_SENSOR_META` events in the poll buffer:
+| 字段 | 类型 | 描述 |
+|-------|------|-------------|
+| `sensorHandle` | `int` | 该传感器的唯一标识符 |
+| `name` | `String` | 人类可读的名称 |
+| `vendor` | `String` | 硬件厂商 |
+| `version` | `int` | 驱动及硬件版本 |
+| `type` | `SensorType` | 传感器类型枚举 |
+| `typeAsString` | `String` | OEM 类型标识符（例如 `com.google.glass.onheaddetector`） |
+| `maxRange` | `float` | 最大量程，国际单位制 |
+| `resolution` | `float` | 最小可检测变化 |
+| `power` | `float` | 功耗，毫安 |
+| `minDelayUs` | `int` | 最小采样周期（连续模式）或 0/-1 |
+| `fifoReservedEventCount` | `int` | 为此传感器保留的 FIFO 槽位数 |
+| `fifoMaxEventCount` | `int` | 最大 FIFO 槽位数（可能共享） |
+| `requiredPermission` | `String` | 访问所需的权限 |
+| `maxDelayUs` | `int` | 最大采样周期 |
+| `flags` | `int` | `SENSOR_FLAG_BITS_*` 的位掩码 |
 
-```cpp
-if (mSensorEventBuffer[i].type == SENSOR_TYPE_DYNAMIC_SENSOR_META) {
-    if (mSensorEventBuffer[i].dynamic_sensor_meta.connected) {
-        // Register new dynamic sensor
-        auto si = std::make_shared<HardwareSensor>(s, uuid);
-        device.handleDynamicSensorConnection(handle, true);
-        registerDynamicSensorLocked(std::move(si));
-    } else {
-        // Disconnect and notify clients
-        disconnectDynamicSensor(handle, activeConnections);
+`flags` 字段编码如下：
+
+| 标志 | 位 | 含义 |
+|------|--------|---------|
+| `WAKE_UP` | 0 | 传感器能将 AP 从挂起状态唤醒 |
+| `CONTINUOUS_MODE` | 1-3 = 0 | 以固定频率上报 |
+| `ON_CHANGE_MODE` | 1-3 = 2 | 仅在数值变化时上报 |
+| `ONE_SHOT_MODE` | 1-3 = 4 | 触发一次后自动停用 |
+| `SPECIAL_REPORTING_MODE` | 1-3 = 6 | 自定义上报逻辑 |
+| `DATA_INJECTION` | 4 | 支持数据注入模式 |
+| `DYNAMIC_SENSOR` | 5 | 传感器是动态连接的 |
+| `ADDITIONAL_INFO` | 6 | 支持附加信息帧 |
+| `DIRECT_CHANNEL_ASHMEM` | 10 | 支持 ashmem 直接通道 |
+| `DIRECT_CHANNEL_GRALLOC` | 11 | 支持 gralloc 直接通道 |
+| `MASK_DIRECT_REPORT` / `SHIFT_DIRECT_REPORT` | 7-9 | 最大直接报告速率级别（掩码 `0x380`，移位 `7`） |
+
+### 17.3.4 SensorDevice —— 框架侧的 HAL 代理
+
+`SensorDevice` 是一个 `Singleton`，它封装了 HAL 连接并管理每个传感器的激活状态。
+
+``` 
+class SensorDevice : public Singleton<SensorDevice> {
+    ...
+    sp<ISensors> mSensors;
+    ISensorsCallback::Stub* mCallback;
+    EventQueueFlagBits mEventQueueFlag;
+    std::unique_ptr<WakeLockQueue> mWakeLockQueue;
+    
+    struct Info {
+        int32_t mTSample;
+        int64_t mTBatch;
+        bool mEnable;
+    };
+    std::unordered_map<int32_t, Info> mActivationCount;
+    
+    status_t selectBatchParams(int sensorHandle, int32_t* tSample, int64_t* tBatch);
+    ...
+};
+```
+
+它为每个传感器句柄维护一个 `Info` 结构：
+
+``` 
+struct Info {
+    int32_t mTSample;   // 最小请求采样周期
+    int64_t mTBatch;    // 最小请求批处理延迟
+    bool mEnable;       // 激活状态
+};
+```
+
+当多个客户端为同一传感器请求不同速率时，`selectBatchParams()` 会计算最优参数：
+
+- **采样周期**：所有客户端请求中的最小值。
+- **批处理延迟**：所有客户端批处理延迟的最小值，并考虑到表观批处理周期为 `max(mTBatch, mTSample)`。
+
+这确保了轮询最快的客户端能获得其请求的速率，同时批处理模式下的客户端仍能收到数据。
+
+### 17.3.5 AIDL 与 HIDL 包装器
+
+`SensorDevice` 采用 `ISensorHalWrapper` 抽象来同时支持 AIDL 和 HIDL HAL：
+
+``` 
+class ISensorHalWrapper : public virtual RefBase {
+public:
+    virtual status_t activate(int32_t handle, bool enabled) = 0;
+    virtual ssize_t poll(sensors_event_t* buffer, size_t count) = 0;
+    ...
+};
+
+class AidlSensorHalWrapper : public ISensorHalWrapper { ... };
+class HidlSensorHalWrapper : public ISensorHalWrapper { ... };
+```
+
+AIDL 包装器（`AidlSensorHalWrapper`）使用 FMQ 进行事件传输。其 `pollFmq()` 方法会在 `EventFlag` 上阻塞，直到 HAL 发出新数据信号，然后将 FMQ 中的事件复制到调用方的缓冲区。
+
+HIDL 包装器则使用来自 HAL 调用的传统阻塞式 `poll()` 机制。
+
+``` 
+ssize_t AidlSensorHalWrapper::pollFmq(sensors_event_t* buffer, size_t maxEvents) {
+    uint32_t drainCount = mReadQueue->availableToRead();
+    if (drainCount > maxEvents) drainCount = maxEvents;
+    for (uint32_t i = 0; i < drainCount; i++) {
+        Event event;
+        mReadQueue->read(&event);
+        convertEvent(event, &buffer[i]);
+    }
+    return drainCount;
+}
+```
+
+### 17.3.6 动态传感器
+
+动态传感器是指可以在运行时连接和断开的传感器——例如，蓝牙心率监测器或 USB 传感器模块。
+
+``` 
+/**
+ * A dynamic sensor is a sensor that is not physically a part of the device
+ * but is connected at runtime via bus like USB, Bluetooth, etc.
+ */
+#define SENSOR_TYPE_DYNAMIC_SENSOR_META  (32)
+```
+
+HAL 通过 `ISensorsCallback` 接口通知框架动态传感器的变化：
+
+``` 
+interface ISensorsCallback {
+    oneway void onDynamicSensorsConnected(in SensorInfo[] sensors);
+    oneway void onDynamicSensorsDisconnected(in int[] sensorHandles);
+};
+```
+
+在框架侧，`SensorService::threadLoop()` 会监视轮询缓冲区中的 `SENSOR_TYPE_DYNAMIC_SENSOR_META` 事件：
+
+``` 
+if (sensors_event.type == SENSOR_TYPE_DYNAMIC_SENSOR_META) {
+    if (sensors_event.u.data[0] == DYNAMIC_SENSOR_META_CONNECTED) {
+        // Add new sensors
+    } else if (sensors_event.u.data[0] == DYNAMIC_SENSOR_META_DISCONNECTED) {
+        // Remove disconnected sensors
     }
 }
 ```
 
-Dynamic sensor handles are generated from a dedicated range and must never
-collide with static sensor handles:
+动态传感器句柄从一个专用的范围内生成，且绝对不能与静态传感器句柄冲突：
 
+``` 
+// Reserved handle range for dynamic sensors
+constexpr int32_t DYNAMIC_SENSOR_HANDLE_MIN = 0x70000000;
+constexpr int32_t DYNAMIC_SENSOR_HANDLE_MAX = 0x7FFFFFFF;
 ```
-DYNAMIC_SENSOR_MASK flag set in sensor_t.flags
-Handle must be unique until reboot
-```
 
-### 17.3.7 Direct Channels
+### 17.3.7 直接通道
 
-Direct channels provide the lowest-latency path for sensor data by
-bypassing `SensorService`'s event loop entirely.
+直接通道为传感器数据提供了最低延迟的传输路径，完全绕过了 `SensorService` 的事件循环。
 
 ```mermaid
-graph TB
-    subgraph "Shared Memory"
-        SM["ASHMEM or<br/>Gralloc buffer"]
-    end
-
-    subgraph "HAL"
-        ISH[ISensors HAL]
-    end
-
-    subgraph "Application"
-        DC[SensorDirectChannel]
-        POLL["Poll atomic counter<br/>read 104-byte events"]
-    end
-
-    ISH -->|"Write 104-byte events"| SM
-    DC -->|"registerDirectChannel"| ISH
-    DC -->|"configDirectReport"| ISH
-    POLL -->|"mmap + read"| SM
+graph LR
+    S[Sensor Hub] -->|FMQ| D[Direct Channel<br/>Shared Memory]
+    D -->|mmap| A[App Process]
+    S -->|HAL poll| SS[SensorService]
+    SS -->|Socket| A
+    style D fill:#f96,stroke:#333,stroke-width:2px
 ```
 
-Each direct channel event has the following 104-byte layout:
+每个直接通道事件具有以下 104 字节布局：
 
-| Offset | Type | Field |
+| 偏移量 | 类型 | 字段 |
 |--------|------|-------|
-| 0x00 | `int32_t` | Size (always 104) |
-| 0x04 | `int32_t` | Sensor report token |
-| 0x08 | `int32_t` | Sensor type |
-| 0x0C | `uint32_t` | Atomic counter |
-| 0x10 | `int64_t` | Timestamp |
-| 0x18 | `float[16]` | Sensor data |
-| 0x58 | `int32_t[4]` | Reserved (zero) |
+| 0x00 | `int32_t` | 大小（始终为 104） |
+| 0x04 | `int32_t` | 传感器报告令牌 |
+| 0x08 | `int32_t` | 传感器类型 |
+| 0x0C | `uint32_t` | 原子计数器 |
+| 0x10 | `int64_t` | 时间戳 |
+| 0x18 | `float[16]` | 传感器数据 |
+| 0x58 | `int32_t[4]` | 保留（置零） |
 
-Rate levels for direct channels:
+直接通道的速率级别：
 
-| Level | Enum | Nominal Rate | Allowed Range |
+| 级别 | 枚举 | 标称速率 | 允许的范围 |
 |-------|------|-------------|---------------|
 | `STOP` | 0 | 0 Hz | -- |
 | `NORMAL` | 1 | ~50 Hz | 28--110 Hz |
 | `FAST` | 2 | ~200 Hz | 110--440 Hz |
 | `VERY_FAST` | 3 | ~800 Hz | 440--1760 Hz |
 
-### 17.3.8 Sensor Multi-HAL
+### 17.3.8 传感器 Multi-HAL
 
-For devices with sensors from multiple vendors (e.g. a main sensor hub
-plus a separate barometer chip), AOSP provides the **Sensors Multi-HAL**
-framework:
+对于拥有来自多个厂商的传感器的设备（例如，主传感器中枢加上单独的气压计芯片），AOSP 提供了 **传感器 Multi-HAL** 框架：
 
+``` 
+const char* SENSOR_MULTI_HAL_CONFIG_FILE = "/vendor/etc/sensors/hals.conf";
+/*
+ * Each line in hals.conf specifies a sub-HAL:
+ *   hw/<subhal_name>.so
+ */
 ```
-Source: hardware/interfaces/sensors/aidl/default/multihal/
-        hardware/interfaces/sensors/common/default/2.X/multihal/
-```
 
-The Multi-HAL acts as a proxy that aggregates multiple sub-HALs behind a
-single `ISensors` interface.  It:
+Multi-HAL 充当一个代理，在单一 `ISensors` 接口后聚合多个子 HAL。它：
 
-1. Discovers and loads sub-HAL shared libraries.
-2. Merges sensor lists, ensuring handle uniqueness.
-3. Routes `activate`/`batch`/`flush` calls to the appropriate sub-HAL.
-4. Multiplexes events from all sub-HALs onto a single FMQ.
+1. 发现并加载子 HAL 共享库。
+2. 合并传感器列表，确保句柄唯一。
+3. 将 `activate`/`batch`/`flush` 调用路由到相应的子 HAL。
+4. 将所有子 HAL 的事件多路复用到单一 FMQ 上。
 
 ```mermaid
-graph TB
-    SF[SensorService]
-    MH["Multi-HAL Proxy<br/>ISensors"]
-    SH1["Sub-HAL 1<br/>IMU Sensor Hub"]
-    SH2["Sub-HAL 2<br/>Barometer"]
-    SH3["Sub-HAL 3<br/>Proximity / Light"]
-
-    SF -->|AIDL| MH
-    MH --> SH1
-    MH --> SH2
-    MH --> SH3
+graph TD
+    F[Framework<br/>SensorService] -->|ISensors| M[Multi-HAL<br/>sensors.multihal.so]
+    M -->|dlopen| H1[Sub-HAL 1<br/>sensor.primary.so]
+    M -->|dlopen| H2[Sub-HAL 2<br/>sensor.secondary.so]
+    H1 -->|FMQ| M
+    H2 -->|FMQ| M
+    M -->|Single FMQ| F
 ```
 
 ---
+## 17.4 传感器融合（Sensor Fusion）
 
-## 17.4 Sensor Fusion
+传感器融合将来自多个物理传感器的原始数据相结合，以生成更高质量的复合测量值。AOSP 在软件层面实现传感器融合，作为那些未原生提供复合传感器类型的 HAL 的回退方案。
 
-Sensor fusion combines raw data from multiple physical sensors to produce
-higher-quality composite measurements.  AOSP implements fusion in software
-as a fallback for HALs that do not natively provide composite sensor types.
-
-### 17.4.1 SensorFusion Singleton
+### 17.4.1 SensorFusion 单例
 
 ```
 Source: frameworks/native/services/sensorservice/SensorFusion.h
         frameworks/native/services/sensorservice/SensorFusion.cpp
 ```
 
-`SensorFusion` is a process-wide `Singleton` that owns three `Fusion`
-instances:
+`SensorFusion` 是一个进程级的 `Singleton`，拥有三个 `Fusion` 实例：
 
-| Mode | Enum | Inputs | Output |
+| 模式 | 枚举值 | 输入 | 输出 |
 |------|------|--------|--------|
-| 9-axis | `FUSION_9AXIS` | Accelerometer + Gyroscope + Magnetometer | Full rotation vector |
-| No-mag | `FUSION_NOMAG` | Accelerometer + Gyroscope | Game rotation vector (no heading) |
-| No-gyro | `FUSION_NOGYRO` | Accelerometer + Magnetometer | Geomagnetic rotation vector |
+| 9 轴 | `FUSION_9AXIS` | 加速度计 + 陀螺仪 + 磁力计 | 完整旋转矢量 |
+| 无磁力计 | `FUSION_NOMAG` | 加速度计 + 陀螺仪 | 游戏旋转矢量（无航向） |
+| 无陀螺仪 | `FUSION_NOGYRO` | 加速度计 + 磁力计 | 地磁旋转矢量 |
 
-The constructor selects hardware sensors:
+构造函数选择硬件传感器：
 
 ```cpp
 // SensorFusion.cpp, constructor
@@ -758,27 +705,22 @@ if (uncalibratedGyro.getType() == SENSOR_TYPE_GYROSCOPE_UNCALIBRATED)
     mGyro = uncalibratedGyro;
 ```
 
-The fusion rate defaults to 200 Hz and is configurable via the system
-property `sensors.aosp_low_power_sensor_fusion.maximum_rate` (wearables
-typically use 100 Hz to save power).
+融合速率默认为 200 Hz，可通过系统属性 `sensors.aosp_low_power_sensor_fusion.maximum_rate` 进行配置（穿戴设备通常使用 100 Hz 以节省功耗）。
 
-### 17.4.2 The Fusion Algorithm (Extended Kalman Filter)
+### 17.4.2 融合算法（扩展卡尔曼滤波器）
 
-The core algorithm lives in `Fusion.cpp`:
+核心算法位于 `Fusion.cpp`：
 
 ```
 Source: frameworks/native/services/sensorservice/Fusion.h
         frameworks/native/services/sensorservice/Fusion.cpp
 ```
 
-It implements an **Extended Kalman Filter (EKF)** with:
+它实现了一个**扩展卡尔曼滤波器（Extended Kalman Filter，EKF）**，包含：
 
-- **State vector**: Modified Rodrigues parameters (orientation quaternion `x0`)
-  and estimated gyro bias (`x1`).
-- **Prediction step** (`handleGyro`): Integrates gyroscope data to predict
-  the next orientation.
-- **Correction step** (`handleAcc`, `handleMag`): Uses accelerometer and
-  magnetometer measurements to correct drift.
+- **状态向量**：修正的罗德里格斯参数（Modified Rodrigues parameters），即姿态四元数（orientation quaternion）`x0` 和估计的陀螺仪偏差（`x1`）。
+- **预测步骤**（`handleGyro`）：对陀螺仪数据进行积分，以预测下一个姿态。
+- **校正步骤**（`handleAcc`、`handleMag`）：利用加速度计和磁力计的测量值来校正漂移。
 
 ```mermaid
 flowchart LR
@@ -802,7 +744,7 @@ flowchart LR
     S3 --> OUT["getAttitude()<br/>Quaternion output"]
 ```
 
-The filter parameters are:
+滤波器参数为：
 
 ```cpp
 // Fusion.cpp
@@ -816,66 +758,55 @@ static const float GEOMAG_GYRO_VAR = 1e-4;
 static const float GEOMAG_ACC_STDEV  = 0.05f;
 ```
 
-Safety guards:
+安全保护机制：
 
-- **Free-fall detection**: Accelerometer updates are skipped when
-  `|a| < 0.1 * NOMINAL_GRAVITY` to avoid division by zero.
-- **Magnetic field validation**: Updates are rejected when the field
-  magnitude is outside [10, 100] uT, indicating local magnetic disturbance.
-- **Gyro rate estimation**: A low-pass filter (`alpha = 1 / (1 + dT)`)
-  tracks the actual gyro sampling rate for diagnostics.
+- **自由落体检测**：当 `|a| < 0.1 * NOMINAL_GRAVITY` 时，跳过加速度计更新，以避免除零错误。
+- **磁场验证**：当场强大小超出 [10, 100] uT 范围时，拒绝更新，表明存在局部磁干扰。
+- **陀螺仪速率估计**：采用低通滤波器（`alpha = 1 / (1 + dT)`）跟踪实际的陀螺仪采样率，用于诊断。
 
-### 17.4.3 Virtual Sensor Implementations
+### 17.4.3 虚拟传感器实现
 
-Each virtual sensor wraps `SensorFusion` and transforms the quaternion
-output into the format expected by the sensor type.
+每个虚拟传感器都包装 `SensorFusion`，并将四元数输出转换为相应传感器类型所需的格式。
 
-**RotationVectorSensor** (9-axis fusion):
+**RotationVectorSensor**（9 轴融合）：
 
 ```
 Source: frameworks/native/services/sensorservice/RotationVectorSensor.h
 ```
 
-Produces a quaternion `[x, y, z, w]` with estimated heading accuracy.
-Uses `FUSION_9AXIS` mode (accelerometer + gyroscope + magnetometer).
+生成一个四元数 `[x, y, z, w]`，并附带估计的航向精度。使用 `FUSION_9AXIS` 模式（加速度计 + 陀螺仪 + 磁力计）。
 
-**GameRotationVectorSensor** (no-mag fusion):
+**GameRotationVectorSensor**（无磁力计融合）：
 
-Identical to `RotationVectorSensor` but uses `FUSION_NOMAG` mode.  The
-result has no absolute heading reference but is immune to magnetic
-disturbances, making it ideal for gaming.
+与 `RotationVectorSensor` 相同，但使用 `FUSION_NOMAG` 模式。结果没有绝对航向参考，但不受磁干扰影响，因此非常适合游戏场景。
 
-**GeoMagRotationVectorSensor** (no-gyro fusion):
+**GeoMagRotationVectorSensor**（无陀螺仪融合）：
 
-Uses `FUSION_NOGYRO` mode.  Lower quality but lower power, suitable for
-devices without a gyroscope.
+使用 `FUSION_NOGYRO` 模式。精度较低，但功耗更低，适用于没有陀螺仪的设备。
 
-**GravitySensor**:
+**GravitySensor**：
 
 ```
 Source: frameworks/native/services/sensorservice/GravitySensor.h
 ```
 
-Extracts the gravity component from the fusion output.  Uses the rotation
-matrix to determine the direction of gravity in device coordinates.
+从融合输出中提取重力分量。利用旋转矩阵确定设备坐标系中的重力方向。
 
-**LinearAccelerationSensor**:
+**LinearAccelerationSensor**：
 
 ```
 Source: frameworks/native/services/sensorservice/LinearAccelerationSensor.h
 ```
 
-Computes `linear_acceleration = raw_acceleration - gravity` by delegating
-to `GravitySensor` internally.
+通过内部委托 `GravitySensor`，计算 `线性加速度 = 原始加速度 - 重力`。
 
-**CorrectedGyroSensor**:
+**CorrectedGyroSensor**：
 
-Applies the estimated gyro bias from fusion to produce a drift-corrected
-gyroscope output (registered as a debug sensor).
+应用融合估计的陀螺仪偏差，生成漂移校正后的陀螺仪输出（注册为调试传感器）。
 
-**OrientationSensor**:
+**OrientationSensor**：
 
-Converts the rotation vector to Euler angles (azimuth, pitch, roll).
+将旋转矢量转换为欧拉角（Euler angles）（方位角、俯仰角、横滚角）。
 
 ```mermaid
 graph TB
@@ -921,96 +852,95 @@ graph TB
 ```
 
 ---
+## 17.5 传感器类型目录
 
-## 17.5 Sensor Types Catalog
-
-The full set of `SensorType` values is defined in:
+完整的 `SensorType` 值集合定义在：
 
 ```
 Source: hardware/interfaces/sensors/aidl/android/hardware/sensors/SensorType.aidl
 ```
 
-### 17.5.1 Motion Sensors
+### 17.5.1 运动传感器
 
-| Type | ID | Reporting Mode | Units | Description |
+| 类型 | ID | 报告模式 | 单位 | 描述 |
 |------|----|---------------|-------|-------------|
-| `ACCELEROMETER` | 1 | Continuous | m/s^2 | Measures acceleration minus gravity on X, Y, Z axes |
-| `ACCELEROMETER_UNCALIBRATED` | 35 | Continuous | m/s^2 | Raw acceleration with bias reported separately |
-| `GYROSCOPE` | 4 | Continuous | rad/s | Angular velocity around X, Y, Z axes |
-| `GYROSCOPE_UNCALIBRATED` | 16 | Continuous | rad/s | Raw angular velocity with drift reported separately |
-| `ACCELEROMETER_LIMITED_AXES` | 38 | Continuous | m/s^2 | Accelerometer supporting fewer than 3 axes (automotive) |
-| `GYROSCOPE_LIMITED_AXES` | 39 | Continuous | rad/s | Gyroscope supporting fewer than 3 axes (automotive) |
-| `ACCELEROMETER_LIMITED_AXES_UNCALIBRATED` | 40 | Continuous | m/s^2 | Uncalibrated limited-axes accelerometer |
-| `GYROSCOPE_LIMITED_AXES_UNCALIBRATED` | 41 | Continuous | rad/s | Uncalibrated limited-axes gyroscope |
-| `SIGNIFICANT_MOTION` | 17 | One-shot | 1.0 | Triggers once on significant motion, then auto-disables |
-| `STEP_DETECTOR` | 18 | Special | 1.0 | Triggers for each step taken |
-| `STEP_COUNTER` | 19 | On-change | count | Cumulative step count since last reboot |
-| `MOTION_DETECT` | 30 | One-shot | 1.0 | Triggers when device is in motion |
-| `STATIONARY_DETECT` | 29 | One-shot | 1.0 | Triggers when device is stationary |
+| `ACCELEROMETER` | 1 | 连续 | m/s^2 | 测量 X、Y、Z 轴上扣除重力的加速度 |
+| `ACCELEROMETER_UNCALIBRATED` | 35 | 连续 | m/s^2 | 原始加速度，偏差单独报告 |
+| `GYROSCOPE` | 4 | 连续 | rad/s | 绕 X、Y、Z 轴的角速度 |
+| `GYROSCOPE_UNCALIBRATED` | 16 | 连续 | rad/s | 原始角速度，漂移单独报告 |
+| `ACCELEROMETER_LIMITED_AXES` | 38 | 连续 | m/s^2 | 支持少于 3 轴的加速度计（汽车） |
+| `GYROSCOPE_LIMITED_AXES` | 39 | 连续 | rad/s | 支持少于 3 轴的陀螺仪（汽车） |
+| `ACCELEROMETER_LIMITED_AXES_UNCALIBRATED` | 40 | 连续 | m/s^2 | 未校准的有限轴加速度计 |
+| `GYROSCOPE_LIMITED_AXES_UNCALIBRATED` | 41 | 连续 | rad/s | 未校准的有限轴陀螺仪 |
+| `SIGNIFICANT_MOTION` | 17 | 单次 | 1.0 | 检测到显著运动时触发一次，随后自动禁用 |
+| `STEP_DETECTOR` | 18 | 特殊 | 1.0 | 每走一步触发一次 |
+| `STEP_COUNTER` | 19 | 变化时 | count | 自上次重启以来的累计步数 |
+| `MOTION_DETECT` | 30 | 单次 | 1.0 | 设备处于运动状态时触发 |
+| `STATIONARY_DETECT` | 29 | 单次 | 1.0 | 设备处于静止状态时触发 |
 
-### 17.5.2 Position / Orientation Sensors
+### 17.5.2 位置/方向传感器
 
-| Type | ID | Reporting Mode | Units | Description |
+| 类型 | ID | 报告模式 | 单位 | 描述 |
 |------|----|---------------|-------|-------------|
-| `MAGNETIC_FIELD` | 2 | Continuous | uT | Geomagnetic field on X, Y, Z axes |
-| `MAGNETIC_FIELD_UNCALIBRATED` | 14 | Continuous | uT | Raw magnetic field with hard-iron bias |
-| `ORIENTATION` | 3 | Continuous | degrees | Azimuth, pitch, roll (deprecated, use rotation vector) |
-| `ROTATION_VECTOR` | 11 | Continuous | quaternion | Device orientation relative to East-North-Up frame |
-| `GAME_ROTATION_VECTOR` | 15 | Continuous | quaternion | Like rotation vector but without magnetometer |
-| `GEOMAGNETIC_ROTATION_VECTOR` | 20 | Continuous | quaternion | Like rotation vector but without gyroscope |
-| `GRAVITY` | 9 | Continuous | m/s^2 | Direction and magnitude of gravity |
-| `LINEAR_ACCELERATION` | 10 | Continuous | m/s^2 | Acceleration without gravity component |
-| `POSE_6DOF` | 28 | Continuous | matrix | Full 6-DOF pose (position + orientation) |
-| `DEVICE_ORIENTATION` | 27 | On-change | 0-3 | Device orientation in 90-degree increments |
-| `HINGE_ANGLE` | 36 | On-change | degrees | Hinge opening angle on foldables |
-| `HEADING` | 42 | Continuous | degrees | Direction relative to true north (automotive) |
+| `MAGNETIC_FIELD` | 2 | 连续 | uT | X、Y、Z 轴上的地磁场 |
+| `MAGNETIC_FIELD_UNCALIBRATED` | 14 | 连续 | uT | 原始磁场，含硬铁偏差 |
+| `ORIENTATION` | 3 | 连续 | degrees | 方位角、俯仰角、横滚角（已弃用，请使用旋转矢量） |
+| `ROTATION_VECTOR` | 11 | 连续 | quaternion | 设备相对于东-北-上坐标系的朝向 |
+| `GAME_ROTATION_VECTOR` | 15 | 连续 | quaternion | 类似旋转矢量，但不使用磁力计 |
+| `GEOMAGNETIC_ROTATION_VECTOR` | 20 | 连续 | quaternion | 类似旋转矢量，但不使用陀螺仪 |
+| `GRAVITY` | 9 | 连续 | m/s^2 | 重力的方向和大小 |
+| `LINEAR_ACCELERATION` | 10 | 连续 | m/s^2 | 扣除重力分量的加速度 |
+| `POSE_6DOF` | 28 | 连续 | matrix | 完整的 6 自由度位姿（位置 + 朝向） |
+| `DEVICE_ORIENTATION` | 27 | 变化时 | 0-3 | 设备朝向，以 90 度为增量 |
+| `HINGE_ANGLE` | 36 | 变化时 | degrees | 可折叠设备上的铰链开合角度 |
+| `HEADING` | 42 | 连续 | degrees | 相对于正北的方向（汽车） |
 
-### 17.5.3 Environment Sensors
+### 17.5.3 环境传感器
 
-| Type | ID | Reporting Mode | Units | Description |
+| 类型 | ID | 报告模式 | 单位 | 描述 |
 |------|----|---------------|-------|-------------|
-| `LIGHT` | 5 | On-change | lux | Ambient light level |
-| `PRESSURE` | 6 | Continuous | hPa | Atmospheric pressure (barometer) |
-| `PROXIMITY` | 8 | On-change | cm | Distance to nearest object |
-| `RELATIVE_HUMIDITY` | 12 | On-change | % | Ambient relative humidity |
-| `AMBIENT_TEMPERATURE` | 13 | On-change | degC | Ambient room temperature |
-| `MOISTURE_INTRUSION` | 43 | On-change | 0/1 | Persistent moisture detection in chassis |
+| `LIGHT` | 5 | 变化时 | lux | 环境光水平 |
+| `PRESSURE` | 6 | 连续 | hPa | 大气压强（气压计） |
+| `PROXIMITY` | 8 | 变化时 | cm | 到最近物体的距离 |
+| `RELATIVE_HUMIDITY` | 12 | 变化时 | % | 环境相对湿度 |
+| `AMBIENT_TEMPERATURE` | 13 | 变化时 | degC | 环境室温 |
+| `MOISTURE_INTRUSION` | 43 | 变化时 | 0/1 | 底盘持久受潮检测 |
 
-### 17.5.4 Body Sensors
+### 17.5.4 身体传感器
 
-| Type | ID | Reporting Mode | Units | Description |
+| 类型 | ID | 报告模式 | 单位 | 描述 |
 |------|----|---------------|-------|-------------|
-| `HEART_RATE` | 21 | On-change | bpm | Current heart rate (requires permission) |
-| `HEART_BEAT` | 31 | Continuous | confidence | QRS complex peak detection |
-| `LOW_LATENCY_OFFBODY_DETECT` | 34 | On-change | 0/1 | Wearable on-body/off-body detection |
+| `HEART_RATE` | 21 | 变化时 | bpm | 当前心率（需要权限） |
+| `HEART_BEAT` | 31 | 连续 | confidence | QRS 波群峰值检测 |
+| `LOW_LATENCY_OFFBODY_DETECT` | 34 | 变化时 | 0/1 | 可穿戴设备的佩戴/脱落检测 |
 
-### 17.5.5 Gesture / Interaction Sensors
+### 17.5.5 手势/交互传感器
 
-| Type | ID | Reporting Mode | Description |
+| 类型 | ID | 报告模式 | 描述 |
 |------|----|---------------|-------------|
-| `TILT_DETECTOR` | 22 | Special | Triggers on 35-degree gravity change |
-| `WAKE_GESTURE` | 23 | One-shot | Wake device on vendor-defined gesture |
-| `GLANCE_GESTURE` | 24 | One-shot | Briefly turn on screen to show notifications |
-| `PICK_UP_GESTURE` | 25 | One-shot | Device picked up from surface |
-| `WRIST_TILT_GESTURE` | 26 | Special | Wrist tilt for wearables (always wake-up) |
+| `TILT_DETECTOR` | 22 | 特殊 | 检测到 35 度重力方向变化时触发 |
+| `WAKE_GESTURE` | 23 | 单次 | 通过厂商定义的手势唤醒设备 |
+| `GLANCE_GESTURE` | 24 | 单次 | 短暂点亮屏幕以显示通知 |
+| `PICK_UP_GESTURE` | 25 | 单次 | 设备被从表面拿起 |
+| `WRIST_TILT_GESTURE` | 26 | 特殊 | 适用于可穿戴设备的手腕倾斜（始终唤醒） |
 
-### 17.5.6 Meta / System Sensors
+### 17.5.6 元/系统传感器
 
-| Type | ID | Description |
+| 类型 | ID | 描述 |
 |------|----|-------------|
-| `META_DATA` | 0 | Internal flush-complete signal |
-| `DYNAMIC_SENSOR_META` | 32 | Dynamic sensor connect/disconnect notifications |
-| `ADDITIONAL_INFO` | 33 | Out-of-band calibration and diagnostic data |
+| `META_DATA` | 0 | 内部刷新完成信号 |
+| `DYNAMIC_SENSOR_META` | 32 | 动态传感器连接/断开通知 |
+| `ADDITIONAL_INFO` | 33 | 带外校准和诊断数据 |
 
-### 17.5.7 Head Tracker Sensor
+### 17.5.7 头部追踪传感器
 
-| Type | ID | Reporting Mode | Description |
+| 类型 | ID | 报告模式 | 描述 |
 |------|----|---------------|-------------|
-| `HEAD_TRACKER` | 37 | Continuous | Head orientation for spatial audio |
+| `HEAD_TRACKER` | 37 | 连续 | 用于空间音频的头部朝向 |
 
-This type is discussed in detail in Section 17.8.
+该类型将在 17.8 节详细讨论。
 
-### 17.5.8 Reporting Modes
+### 17.5.8 报告模式
 
 ```mermaid
 graph TB
@@ -1032,7 +962,6 @@ graph TB
 ```
 
 ---
-
 ## 17.6 SensorManager Java API
 
 ### 17.6.1 Class Hierarchy
@@ -1117,12 +1046,20 @@ sensorManager.registerListener(this, accelerometer,
         SensorManager.SENSOR_DELAY_GAME);  // ~20ms period
 ```
 
-The `samplingPeriodUs` parameter accepts predefined constants or a custom
-microsecond value:
+The `samplingPeriodUs` parameter accepts predefined constants or a custom microsecond value:
 
 | Constant | Value | Approximate Rate |
 |----------|-------|-----------------|
 | `SENSOR_DELAY_FASTEST` | 0 | Maximum HW rate |
+| `SENSOR_DELAY_GAME` | 20,000 us | 50 Hz |
+| `SENSOR_DELAY_UI` | 60,000 us | 16 Hz |
+| `SENSOR_DELAY_NORMAL` | 200,000 us | 5 Hz |
+
+`samplingPeriodUs` 参数接受预定义常量或自定义的微秒值：
+
+| 常量 | 值 | 近似速率 |
+|------|-----|-----------|
+| `SENSOR_DELAY_FASTEST` | 0 | 硬件最大速率 |
 | `SENSOR_DELAY_GAME` | 20,000 us | 50 Hz |
 | `SENSOR_DELAY_UI` | 60,000 us | 16 Hz |
 | `SENSOR_DELAY_NORMAL` | 200,000 us | 5 Hz |
@@ -1136,7 +1073,18 @@ sensorManager.registerListener(this, accelerometer,
         5_000_000);  // maxReportLatencyUs = 5 seconds
 ```
 
+带 `maxReportLatencyUs` 参数的重载方法支持批处理（batching）：
+
+```java
+// Register with batching: 50 Hz sampling, up to 5s of batching
+sensorManager.registerListener(this, accelerometer,
+        20_000,      // samplingPeriodUs = 20ms
+        5_000_000);  // maxReportLatencyUs = 5 seconds
+```
+
 ### 17.6.3 Event Delivery Pipeline
+
+事件传递管道
 
 ```mermaid
 sequenceDiagram
@@ -1162,10 +1110,16 @@ This queue is backed by a `BitTube` file descriptor that is registered
 with the app's `Looper` via `MessageQueue.addOnFileDescriptorEventListener`.
 When events arrive, the Looper wakes the thread and delivers them.
 
+在 Java 侧，`SystemSensorManager` 为每个注册的监听器创建一个「传感器事件队列（SensorEventQueue）」（注意不要与 HAL 侧的 FMQ 混淆）。该队列底层由一个「比特管道（BitTube）」文件描述符支持，并通过 `MessageQueue.addOnFileDescriptorEventListener` 注册到应用的「循环器（Looper）」中。当事件到来时，Looper 唤醒线程并将其投递出去。
+
 ### 17.6.4 Batching and FIFO
+
+批处理与 FIFO
 
 Batching allows sensors to buffer events in hardware and deliver them
 in bursts, dramatically reducing power consumption:
+
+批处理允许传感器在硬件中缓存事件并以突发方式将其投递，从而大幅降低功耗：
 
 ```mermaid
 flowchart LR
@@ -1192,16 +1146,30 @@ Key fields in `SensorInfo` that control batching:
 - `maxReportLatencyNs` in `batch()`: Maximum time events can be held
   before delivery.
 
+`SensorInfo` 中控制批处理的关键字段：
+
+- `fifoReservedEventCount`：共享 FIFO 中为该传感器保证的事件数量。
+- `fifoMaxEventCount`：FIFO 总容量（可能与其他传感器共享）。
+- `batch()` 中的 `maxReportLatencyNs`：事件在投递前可被持有的最长时间。
+
 When `maxReportLatencyNs = 0`, events are delivered in real time
 (continuous mode).  When `maxReportLatencyNs > 0`, the HAL buffers
 events up to this duration.
 
+当 `maxReportLatencyNs = 0` 时，事件实时投递（连续模式）。当 `maxReportLatencyNs > 0` 时，HAL 会将事件缓存至多该时长。
+
 The `flush()` operation forces immediate delivery of all buffered events,
 followed by a `FLUSH_COMPLETE` meta-event.
 
+`flush()` 操作会强制立即投递所有已缓存的事件，随后发出一个 `FLUSH_COMPLETE` 元事件。
+
 ### 17.6.5 Trigger Sensors
 
+触发传感器
+
 One-shot sensors like `SIGNIFICANT_MOTION` use a different API:
+
+一次性传感器（如 `SIGNIFICANT_MOTION`）使用不同的 API：
 
 ```java
 TriggerEventListener triggerListener = new TriggerEventListener() {
@@ -1218,7 +1186,11 @@ sensorManager.requestTriggerSensor(triggerListener,
 
 ### 17.6.6 Dynamic Sensor Discovery
 
+动态传感器发现
+
 Applications can discover sensors that connect at runtime:
+
+应用可以在运行时发现新连接的传感器：
 
 ```java
 sensorManager.registerDynamicSensorCallback(new DynamicSensorCallback() {
@@ -1236,8 +1208,12 @@ sensorManager.registerDynamicSensorCallback(new DynamicSensorCallback() {
 
 ### 17.6.7 Rate Capping and Permissions
 
+速率上限与权限
+
 Since Android 12 (S), apps must declare `HIGH_SAMPLING_RATE_SENSORS` to
 access sensors at rates above 200 Hz:
+
+自 Android 12（S）起，应用必须声明 `HIGH_SAMPLING_RATE_SENSORS` 权限才能以高于 200 Hz 的速率访问传感器：
 
 ```xml
 <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
@@ -1247,7 +1223,11 @@ Without this permission, `SensorService` silently caps the sampling period
 to 5 ms (200 Hz).  For direct channels, the rate is capped to
 `RATE_NORMAL` (~50 Hz).
 
+如果没有该权限，`SensorService` 会静默地将采样周期上限设定为 5 ms（200 Hz）。对于直接通道，速率上限为 `RATE_NORMAL`（约 50 Hz）。
+
 The capping check in `SystemSensorManager`:
+
+`SystemSensorManager` 中的上限检查：
 
 ```java
 private static final int CAPPED_SAMPLING_PERIOD_US = 5000;
@@ -1255,22 +1235,20 @@ private static final int CAPPED_SAMPLING_RATE_LEVEL = SensorDirectChannel.RATE_N
 ```
 
 ---
+## 17.7 传感器电源管理
 
-## 17.7 Sensor Power Management
+### 17.7.1 唤醒传感器与非唤醒传感器
 
-### 17.7.1 Wake-Up vs. Non-Wake-Up Sensors
+每种传感器类型都可以存在两种变体：
 
-Every sensor type can exist in two variants:
+| 变体 | `SENSOR_FLAG_BITS_WAKE_UP` | 行为 |
+|------|---------------------------|------|
+| **唤醒传感器** | 置位 | 事件会阻止应用处理器（AP）进入挂起状态 |
+| **非唤醒传感器** | 清除 | 在 AP 挂起期间事件可能会丢失 |
 
-| Variant | `SENSOR_FLAG_BITS_WAKE_UP` | Behaviour |
-|---------|---------------------------|-----------|
-| **Wake-up** | Set | Events prevent AP from entering suspend |
-| **Non-wake-up** | Clear | Events may be lost while AP is suspended |
+距离传感器是最常见的唤醒传感器——当用户在通话中将手机靠近耳边时，它会唤醒设备。
 
-The proximity sensor is the most common wake-up sensor -- it wakes the
-device when the user brings the phone to their ear during a call.
-
-### 17.7.2 Wake Lock Protocol
+### 17.7.2 唤醒锁协议
 
 ```mermaid
 sequenceDiagram
@@ -1294,21 +1272,16 @@ sequenceDiagram
     SS->>SS: Release "SensorService_wakelock"
 ```
 
-The wake lock chain ensures that the device stays awake from the moment
-a wake-up sensor fires until the application has read the event:
+唤醒锁链确保从唤醒传感器触发事件到应用读取事件这段时间内，设备保持唤醒状态：
 
-1. **HAL** acquires `"SensorsHAL_WAKEUP"` before writing to the Event FMQ.
-2. **SensorService** acquires `"SensorService_wakelock"` when it reads a
-   wake-up event from `poll()`.
-3. **SensorService** writes the wake-up event count to the Wake Lock FMQ,
-   allowing the HAL to release its lock.
-4. **SensorEventConnection** tracks unacknowledged events in `mWakeLockRefCount`.
-5. When the app reads events, `SensorEventAckReceiver` detects the ack
-   and decrements the ref count.
-6. When all connections' ref counts reach zero, `SensorService` releases
-   its wake lock.
+1. **硬件抽象层（HAL）** 在向事件快速消息队列（Event FMQ）写入之前获取 `"SensorsHAL_WAKEUP"` 锁。
+2. **SensorService** 在从 `poll()` 读取到一个唤醒事件时获取 `"SensorService_wakelock"` 锁。
+3. **SensorService** 将唤醒事件计数写入唤醒锁快速消息队列（Wake Lock FMQ），从而允许 HAL 释放其锁。
+4. **SensorEventConnection** 在 `mWakeLockRefCount` 中跟踪未确认的事件。
+5. 当应用读取事件时，`SensorEventAckReceiver` 检测到确认，并递减引用计数。
+6. 当所有连接的引用计数都归零时，`SensorService` 释放其唤醒锁。
 
-A 5-second timeout prevents wake-lock leaks if the app fails to read events:
+如果应用未能读取事件，一个 5 秒的超时机制可以防止唤醒锁泄露：
 
 ```cpp
 // SensorService.h
@@ -1316,21 +1289,18 @@ void setWakeLockAcquiredLocked(bool acquire);
 // Sets a 5-second timeout on the Looper
 ```
 
-The HAL has its own 1-second timeout:
+HAL 自身也有一个 1 秒的超时机制：
 
 ```aidl
 // ISensors.aidl
 const int WAKE_LOCK_TIMEOUT_SECONDS = 1;
 ```
 
-### 17.7.3 Batching for Power Saving
+### 17.7.3 批处理以实现省电
 
-The primary power-saving mechanism is batching.  When `maxBatchReportLatency`
-is non-zero, the sensor hardware can buffer events and wake the AP
-only when the FIFO is full or the latency expires.
+主要的省电机制是批处理。当 `maxBatchReportLatency` 不为零时，传感器硬件可以缓冲事件，仅在先进先出（FIFO）缓冲区已满或延迟时间到期时才唤醒 AP。
 
-Power savings come from allowing the AP to enter suspend mode between
-batch deliveries:
+省电效果源于允许 AP 在两次批处理传递之间进入挂起模式：
 
 ```mermaid
 graph LR
@@ -1343,15 +1313,14 @@ graph LR
     end
 ```
 
-For a 100 Hz sensor with 5-second batching:
+对于一个频率为 100 Hz 且批处理时长为 5 秒的传感器：
 
-- **Without batching**: AP wakes 100 times/second.
-- **With batching**: AP wakes once every 5 seconds.
+- **未启用批处理**：AP 每秒唤醒 100 次。
+- **启用批处理**：AP 每 5 秒唤醒一次。
 
-### 17.7.4 FIFO Sharing and Batch Parameter Merging
+### 17.7.4 FIFO 共享与批处理参数合并
 
-When multiple apps request different batch parameters for the same sensor,
-`SensorDevice::Info::selectBatchParams()` computes the optimal setting:
+当多个应用为同一传感器请求不同的批处理参数时，`SensorDevice::Info::selectBatchParams()` 会计算出最优设置：
 
 ```cpp
 // SensorDevice.h
@@ -1361,17 +1330,14 @@ void merge(const BatchParams& other) {
 }
 ```
 
-This ensures:
+这确保了：
 
-- The sampling period is the minimum requested (fastest client wins).
-- The batch latency is the minimum of all clients' effective latencies.
+- 采样周期为所有请求中的最小值（最快的客户端胜出）。
+- 批处理延迟为所有客户端有效延迟中的最小值。
 
-### 17.7.5 Background Sensor Throttling
+### 17.7.5 后台传感器限制
 
-When an app's UID transitions to the `IDLE` state (background), `SensorDevice`
-disables its sensor subscriptions via `DisabledReason::DISABLED_REASON_UID_IDLE`.
-This prevents background apps from keeping sensors active and draining the
-battery.
+当一个应用的用户 ID（UID）转变为 `IDLE` 状态（即进入后台）时，`SensorDevice` 会通过 `DisabledReason::DISABLED_REASON_UID_IDLE` 禁用其传感器订阅。这可以防止后台应用保持传感器活跃而消耗电池电量。
 
 ```mermaid
 stateDiagram-v2
@@ -1389,42 +1355,36 @@ stateDiagram-v2
     }
 ```
 
-### 17.7.6 Sensor Privacy Toggle
+### 17.7.6 传感器隐私开关
 
-The system-wide sensor privacy toggle (`SensorPrivacyPolicy`) disables all
-sensors globally.  When activated:
+系统级别的传感器隐私开关（`SensorPrivacyPolicy`）会全局禁用所有传感器。激活时：
 
-1. All active sensors are deactivated.
-2. All direct connections are stopped.
-3. All pending flush connections are cleared.
-4. New registrations are rejected.
+1. 所有活跃的传感器均被停用。
+2. 所有直接连接均被停止。
+3. 所有待处理的刷新连接均被清除。
+4. 新的注册请求会被拒绝。
 
-When deactivated, previously active sensors are re-enabled.
+取消激活时，之前活跃的传感器会重新启用。
+## 17.8 头部追踪传感器（Head Tracker Sensor）与空间音频（Spatial Audio）
 
----
+### 17.8.1 头部追踪传感器（HEAD_TRACKER）类型
 
-## 17.8 Head Tracker Sensor and Spatial Audio
-
-### 17.8.1 HEAD_TRACKER Sensor Type
-
-The `HEAD_TRACKER` sensor type (ID 37) was introduced for spatial audio
-in headphones.  It measures the orientation of the user's head relative
-to an arbitrary (slowly drifting) reference frame.
+`HEAD_TRACKER` 传感器类型（ID 37）是为耳机中的空间音频而引入的。
+它测量用户头部相对于一个任意（缓慢漂移）参考坐标系的朝向。
 
 ```
 Source: hardware/interfaces/sensors/aidl/android/hardware/sensors/SensorType.aidl
         (SensorType::HEAD_TRACKER = 37)
 ```
 
-The head tracker uses a **head-centric coordinate frame** that differs
-from the standard Android sensor coordinate system:
+头部追踪器使用**以头部为中心的坐标系**，该坐标系与标准 Android 传感器坐标系统不同：
 
-| Axis | Direction | Description |
+| 轴 | 方向 | 描述 |
 |------|-----------|-------------|
-| X | Right ear | Positive = right |
-| Y | Nose | Positive = forward |
-| Z | Top of head | Positive = up |
-| X/Y plane | Nominally parallel to ground when upright |
+| X | 右耳 | 正方向 = 右 |
+| Y | 鼻子 | 正方向 = 向前 |
+| Z | 头顶 | 正方向 = 向上 |
+| X/Y 平面 | 当直立时名义上与地面平行 |
 
 ```mermaid
 graph TB
@@ -1436,25 +1396,21 @@ graph TB
     end
 ```
 
-### 17.8.2 Event Payload
+### 17.8.2 事件负载（Event Payload）
 
-The `HeadTracker` payload contains six floats and a discontinuity counter:
+`HeadTracker` 负载包含六个浮点数和一个不连续计数器：
 
-| Field | Type | Description |
+| 字段 | 类型 | 描述 |
 |-------|------|-------------|
-| `rx`, `ry`, `rz` | float | Euler rotation vector (orientation), radians |
-| `vx`, `vy`, `vz` | float | Angular velocity, rad/s (0 if unsupported) |
-| `discontinuityCount` | int | Increments on filter state reset |
+| `rx`, `ry`, `rz` | float | 欧拉旋转向量（方向），单位弧度 |
+| `vx`, `vy`, `vz` | float | 角速度，单位 rad/s（若不支持则为 0） |
+| `discontinuityCount` | int | 滤波器状态重置时递增 |
 
-The rotation vector format is an **Euler vector** (axis-angle), not a
-quaternion, unlike `ROTATION_VECTOR`.  The magnitude represents the
-rotation angle in radians (range [0, pi]), and the direction is the
-rotation axis.
+旋转向量的格式是**欧拉向量（Euler vector）**（轴角形式），而不是像 `ROTATION_VECTOR` 那样的四元数。其大小表示以弧度为单位的旋转角度（范围 [0, pi]），方向为旋转轴。
 
-### 17.8.3 Integration with Spatial Audio
+### 17.8.3 与空间音频的集成
 
-Head tracking feeds into the spatial audio pipeline described in
-**Chapter 15 (Audio System)**.  The data flow is:
+头部追踪的数据汇入**第 15 章（音频系统）**中描述的空间音频管线。数据流如下：
 
 ```mermaid
 sequenceDiagram
@@ -1471,19 +1427,14 @@ sequenceDiagram
     SP->>OUT: Spatialised audio stream
 ```
 
-When a head tracker sensor is exposed as a **dynamic sensor** through
-Bluetooth HID, the `DynamicSensorInfo::uuid` field is set to the HID
-Persistent Unique ID, which allows the audio framework to associate
-the sensor with the correct audio device.
+当头部追踪传感器通过蓝牙 HID 作为**动态传感器（dynamic sensor）**暴露时，`DynamicSensorInfo::uuid` 字段会被设置为 HID 持久唯一 ID（Persistent Unique ID），这使得音频框架能够将传感器与正确的音频设备关联起来。
 
-### 17.8.4 Access Restrictions
+### 17.8.4 访问限制
 
-Head tracker data is considered privacy-sensitive because it can reveal
-the user's physical movements.  `SensorService` restricts access:
+头部追踪数据被视为隐私敏感的，因为它可能泄露用户的身体动作。`SensorService` 限制其访问：
 
-- By default, `mHtRestricted = true` limits head tracker access to system
-  processes (UID = system or audioserver).
-- For testing, the restriction can be lifted via shell command:
+- 默认情况下，`mHtRestricted = true` 将头部追踪访问限制为系统进程（UID 为 system 或 audioserver）。
+- 出于测试目的，可以通过 shell 命令解除此限制：
 
 ```shell
 adb shell dumpsys sensorservice unrestrict-ht
@@ -1491,12 +1442,9 @@ adb shell dumpsys sensorservice unrestrict-ht
 adb shell dumpsys sensorservice restrict-ht
 ```
 
-### 17.8.5 Runtime Sensors
+### 17.8.5 运行时传感器（Runtime Sensors）
 
-The head tracker is often implemented as a **runtime sensor** --
-a sensor that is registered programmatically rather than being discovered
-from the HAL at boot time.  Runtime sensors use handle values in the
-dedicated range:
+头部追踪器通常以**运行时传感器**的形式实现——这种传感器是通过编程方式注册的，而非在启动时从 HAL（硬件抽象层）发现。运行时传感器使用的句柄值在专用范围内：
 
 ```aidl
 // ISensors.aidl
@@ -1504,9 +1452,7 @@ const int RUNTIME_SENSORS_HANDLE_BASE = 0x5F000000;
 const int RUNTIME_SENSORS_HANDLE_END  = 0x5FFFFFFF;
 ```
 
-The `RuntimeSensor` class forwards `activate()` and `batch()` calls to
-a `RuntimeSensorCallback`, which is typically implemented by the Bluetooth
-stack or input subsystem:
+`RuntimeSensor` 类将 `activate()` 和 `batch()` 调用转发给 `RuntimeSensorCallback`，该回调通常由蓝牙协议栈或输入子系统实现：
 
 ```cpp
 // SensorInterface.h
@@ -1516,29 +1462,21 @@ class RuntimeSensor : public BaseSensor {
 };
 ```
 
-Registration is done via `SensorService::registerRuntimeSensor()`, which
-allocates a handle from the runtime range and creates the `RuntimeSensor`
-wrapper.
+注册通过 `SensorService::registerRuntimeSensor()` 完成，该函数从运行时范围分配一个句柄并创建 `RuntimeSensor` 包装器。
+## 17.9 汽车与可穿戴设备传感器扩展
 
----
+### 17.9.1 有限轴 IMU （惯性测量单元）传感器 （汽车）
 
-## 17.9 Automotive and Wearable Sensor Extensions
+汽车设备可能将 IMU 传感器安装在并非所有三轴都能提供有意义数据的位置。AOSP 为此场景定义了四种有限轴传感器类型：
 
-### 17.9.1 Limited-Axes IMU Sensors (Automotive)
-
-Automotive devices may have IMU sensors mounted in positions where not all
-three axes can provide meaningful data.  AOSP defines four limited-axes
-sensor types for this case:
-
-| Type | ID | Based On |
+| 类型 | ID | 基于 |
 |------|----|----------|
-| `ACCELEROMETER_LIMITED_AXES` | 38 | `ACCELEROMETER` |
-| `GYROSCOPE_LIMITED_AXES` | 39 | `GYROSCOPE` |
-| `ACCELEROMETER_LIMITED_AXES_UNCALIBRATED` | 40 | `ACCELEROMETER_UNCALIBRATED` |
-| `GYROSCOPE_LIMITED_AXES_UNCALIBRATED` | 41 | `GYROSCOPE_UNCALIBRATED` |
+| `ACCELEROMETER_LIMITED_AXES_ACCELEROMETER` | 38 | `ACCELEROMETER` |
+| `GYROSCOPE_LIMITED_AXES_GYROSCOPE` | 39 | `GYROSCOPE` |
+| `ACCELEROMETER_LIMITED_AXES_UNCALIBRATED_ACCELEROMETER_UNCALIBRATED` | 40 | `ACCELEROMETER_UNCALIBRATED` |
+| `GYROSCOPE_LIMITED_AXES_UNCALIBRATED_GYROSCOPE_UNCALIBRATED` | 41 | `GYROSCOPE_UNCALIBRATED` |
 
-Each event includes both the measurement values and a set of "supported"
-flags indicating which axes are valid:
+每个事件包含测量值以及一组“支持”标志，用于指示哪些轴有效：
 
 ```aidl
 // Event.aidl -> LimitedAxesImu
@@ -1552,8 +1490,7 @@ parcelable LimitedAxesImu {
 }
 ```
 
-`SensorService` automatically creates `LimitedAxesImuSensor` virtual sensors
-on automotive devices:
+在汽车设备上， `SensorService` 会自动创建 `LimitedAxesImuSensor` 虚拟传感器：
 
 ```cpp
 // SensorService.cpp onFirstRef()
@@ -1567,18 +1504,16 @@ if (isAutomotive()) {
 }
 ```
 
-The `isAutomotive()` check queries `PackageManagerNative` for the
-`android.hardware.type.automotive` system feature.
+`isAutomotive()` 检查会向 `PackageManagerNative` 查询 `android.hardware.type.automotive` 系统特性。
 
 ```
 Source: frameworks/native/services/sensorservice/LimitedAxesImuSensor.h
         frameworks/native/services/sensorservice/LimitedAxesImuSensor.cpp
 ```
 
-### 17.9.2 Heading Sensor (Automotive)
+### 17.9.2 航向传感器（汽车）
 
-The `HEADING` sensor type (ID 42) provides the direction the vehicle is
-pointing relative to true north:
+`HEADING` 传感器类型（ID 42）提供车辆相对于正北方向的指向：
 
 ```aidl
 parcelable Heading {
@@ -1587,30 +1522,21 @@ parcelable Heading {
 }
 ```
 
-This is particularly useful for navigation applications on automotive
-displays where the form factor makes traditional rotation-vector sensors
-less meaningful.
+这对于汽车显示屏上的导航应用尤其有用，因为其外形尺寸使得传统的旋转矢量传感器意义不大。
 
-### 17.9.3 Wearable-Specific Sensors
+### 17.9.3 可穿戴设备专用传感器
 
-Several sensor types were designed primarily for wearables:
+以下几种传感器类型主要针对可穿戴设备设计：
 
-**Wrist Tilt Gesture** (`WRIST_TILT_GESTURE`, ID 26): Triggers when the
-user lifts their wrist to look at a watch.  Must be implemented as a
-wake-up sensor.
+**手腕倾斜手势**（ `WRIST_TILT_GESTURE`，ID 26）：当用户抬腕查看手表时触发。必须作为唤醒传感器实现。
 
-**Low-Latency Off-Body Detect** (`LOW_LATENCY_OFFBODY_DETECT`, ID 34):
-Detects whether a wearable device is on the user's body.  Must detect
-on-to-off transitions within 1 second and off-to-on within 3 seconds.
+**低延迟离体检测**（ `LOW_LATENCY_OFFBODY_DETECT`，ID 34）：检测可穿戴设备是否在用户身上。须在 1 秒内检测到从佩戴到摘下的转换，并在 3 秒内检测到从摘下到佩戴的转换。
 
-**Heart Rate** (`HEART_RATE`, ID 21): Returns beats per minute.  Requires
-`SENSOR_PERMISSION_BODY_SENSORS` permission.  The framework automatically
-sets the required permission based on platform SDK version.
+**心率**（ `HEART_RATE`，ID 21）：返回每分钟心跳次数。需要 `SENSOR_PERMISSION_BODY_SENSORS` 权限。框架会根据平台 SDK 版本自动设置所需权限。
 
-### 17.9.4 Wearable Fusion Rate Tuning
+### 17.9.4 可穿戴设备融合速率调优
 
-Wearable devices can reduce fusion power consumption by lowering the
-sensor fusion rate:
+可穿戴设备可通过降低传感器融合速率来降低融合功耗：
 
 ```shell
 # In device.mk for a wearable:
@@ -1618,18 +1544,14 @@ PRODUCT_PROPERTY_OVERRIDES += \
     sensors.aosp_low_power_sensor_fusion.maximum_rate=100
 ```
 
-This reduces the gyroscope sampling from 200 Hz to 100 Hz during fusion,
-cutting IMU power roughly in half.
+这将融合过程中的陀螺仪采样从 200 Hz 降至 100 Hz，使 IMU 功耗大约减半。
 
 ---
+## 17.10 传感器坐标系
 
-## 17.10 Sensor Coordinate Systems
+### 17.10.1 标准 Android 传感器坐标系
 
-### 17.10.1 Standard Android Sensor Coordinate System
-
-For most sensor types, Android uses a right-handed coordinate system
-relative to the device's default orientation (typically portrait for
-phones, landscape for tablets):
+对于大多数传感器类型，Android 使用一个相对于设备默认方向（手机通常为竖屏，平板为横屏）的右手坐标系（right-handed coordinate system）：
 
 ```mermaid
 graph TB
@@ -1640,38 +1562,31 @@ graph TB
     end
 ```
 
-| Axis | Direction |
+| 轴 | 方向 |
 |------|-----------|
-| X | Positive toward right edge of the screen |
-| Y | Positive toward top edge of the screen |
-| Z | Positive out of the screen (toward user) |
+| X | 正方向指向屏幕右边缘 |
+| Y | 正方向指向屏幕顶部边缘 |
+| Z | 正方向垂直于屏幕向外（指向用户） |
 
-This coordinate system is **fixed to the device**, not to the display
-rotation.  When the screen rotates, the sensor axes do not change.
+此坐标系**固定在设备上**，而不随显示旋转变化。屏幕旋转时，传感器各轴方向不会改变。
 
-### 17.10.2 East-North-Up Frame
+### 17.10.2 东-北-上坐标系
 
-The rotation vector and geomagnetic rotation vector express orientation
-relative to the **East-North-Up (ENU)** coordinate frame:
+旋转矢量（rotation vector）和地磁旋转矢量（geomagnetic rotation vector）相对于**东-北-上（East-North-Up，ENU）**坐标系表达方向：
 
-| Axis | Direction |
+| 轴 | 方向 |
 |------|-----------|
-| X | East |
-| Y | North (magnetic or true) |
-| Z | Up (opposite to gravity) |
+| X | 东 |
+| Y | 北（磁北或真北） |
+| Z | 上（与重力方向相反） |
 
-### 17.10.3 Head-Centric Frame
+### 17.10.3 以头部为中心的坐标系
 
-The `HEAD_TRACKER` sensor uses a different coordinate system centered on
-the user's head (see Section 17.8.1).  This frame is natural for spatial
-audio processing where the audio scene is defined relative to the
-listener's head.
+`HEAD_TRACKER` 传感器使用一个不同的、以用户头部为中心的坐标系（参见第 17.8.1 节）。该坐标系对于空间音频处理而言很自然，因为音频场景是相对于听者头部来定义的。
 
-### 17.10.4 Quaternion Conventions
+### 17.10.4 四元数约定
 
-AOSP rotation vectors use the **Hamilton quaternion convention** where
-the quaternion `q = [x, y, z, w]` represents a rotation of angle `theta`
-around unit axis `[ax, ay, az]` as:
+AOSP 旋转矢量采用**哈密顿四元数约定（Hamilton quaternion convention）**，其中四元数 `q = [x, y, z, w]` 表示围绕单位轴 `[ax, ay, az]` 旋转角度 `theta`，用公式表示为：
 
 ```
 x = ax * sin(theta/2)
@@ -1680,8 +1595,7 @@ z = az * sin(theta/2)
 w = cos(theta/2)
 ```
 
-The `RotationVectorSensor` outputs this quaternion directly from the
-fusion filter:
+`RotationVectorSensor` 直接从融合滤波器输出此四元数：
 
 ```cpp
 // RotationVectorSensor.cpp, line ~50
@@ -1693,27 +1607,25 @@ outEvent->data[3] = q.w;
 ```
 
 ---
+## 17.11 传感器校准与附加信息（Sensor Calibration and Additional Info）
 
-## 17.11 Sensor Calibration and Additional Info
+### 17.11.1 已校准与未校准传感器（Calibrated vs. Uncalibrated Sensors）
 
-### 17.11.1 Calibrated vs. Uncalibrated Sensors
+三类传感器兼具已校准（calibrated）和未校准（uncalibrated）变体：
 
-Three sensor types have both calibrated and uncalibrated variants:
-
-| Calibrated | Uncalibrated | Calibration Removed |
+| 已校准 | 未校准 | 去除的校准量 |
 |-----------|-------------|-------------------|
-| `ACCELEROMETER` | `ACCELEROMETER_UNCALIBRATED` | Factory bias |
-| `GYROSCOPE` | `GYROSCOPE_UNCALIBRATED` | Drift compensation |
-| `MAGNETIC_FIELD` | `MAGNETIC_FIELD_UNCALIBRATED` | Hard-iron offset |
+| `ACCELEROMETER` | `ACCELEROMETER_UNCALIBRATED` | 工厂偏差（Factory bias） |
+| `GYROSCOPE` | `GYROSCOPE_UNCALIBRATED` | 漂移补偿（Drift compensation） |
+| `MAGNETIC_FIELD` | `MAGNETIC_FIELD_UNCALIBRATED` | 硬铁偏移（Hard-iron offset） |
 
-Uncalibrated sensors report raw measurements alongside estimated bias
-values.  The relationship is:
+未校准传感器在输出原始测量值的同时，附带估计的偏差（bias）值。关系如下：
 
 ```
 calibrated_value = uncalibrated_value - bias
 ```
 
-The `Uncal` payload carries both:
+`Uncal` 载荷同时携带：
 
 ```aidl
 parcelable Uncal {
@@ -1722,80 +1634,70 @@ parcelable Uncal {
 }
 ```
 
-Applications that implement their own sensor fusion (e.g. AR frameworks)
-often prefer uncalibrated data to avoid double-correction artifacts.
+自行实现传感器融合（如 AR 框架）的应用通常更偏好未校准数据，以避免双重校正引起的伪影（artifacts）。
 
-### 17.11.2 ADDITIONAL_INFO Events
+### 17.11.2 ADDITIONAL_INFO 事件
 
-Sensors can report out-of-band metadata through `ADDITIONAL_INFO` events.
-These frames carry information such as:
+传感器可以通过 `ADDITIONAL_INFO` 事件上报带外元数据。这些帧携带的信息包括：
 
-- Internal temperature
-- Sampling rate accuracy
-- Sensor placement (rotation and translation relative to device frame)
-- Custom vendor data
+- 内部温度
+- 采样率精度
+- 传感器位置（相对于设备坐标系的旋转与平移）
+- 自定义厂商数据
 
-Additional info is delivered as a sequence of frames:
+附加信息以帧序列的形式递送：
 
-1. `AINFO_BEGIN` frame (start of report)
-2. One or more data frames
-3. `AINFO_END` frame (end of report)
+1. `AINFO_BEGIN` 帧（报告开始）
+2. 一帧或多帧数据
+3. `AINFO_END` 帧（报告结束）
 
-Reports are triggered by `activate()` or `flush()` calls, and may also
-update periodically for time-varying parameters (recommended rate: less
-than 1/1000 of the sensor event rate).
+报告由 `activate()` 或 `flush()` 调用触发，并且对于时变参数也可能周期性更新（推荐频率：低于传感器事件速率的 1/1000）。
 
-### 17.11.3 HMAC-Based Sensor IDs
+### 17.11.3 基于 HMAC 的传感器 ID
 
-Dynamic sensors need unique, stable identifiers.  `SensorService` generates
-these using HMAC-SHA256 with a persistent key:
+动态传感器（dynamic sensors）需要唯一且稳定的标识符。`SensorService` 利用持久密钥配合 HMAC-SHA256 生成此类标识：
 
 ```cpp
 // SensorService.cpp
 #define SENSOR_SERVICE_HMAC_KEY_FILE  "/data/system/sensor_service/hmac_key"
 ```
 
-The HMAC key is generated at first boot and persisted.  Each dynamic
-sensor's UUID is HMACed to produce a stable, privacy-preserving ID
-that survives process restarts but is not the raw UUID.
+HMAC 密钥在首次启动时生成并持久保存。每个动态传感器的 UUID 经过 HMAC 处理，产出一个稳定且保护隐私的 ID。该 ID 在进程重启后仍然有效，但并非原始 UUID。
 
 ---
+## 17.12 传感器测试与调试
 
-## 17.12 Sensor Testing and Debugging
+### 17.12.1 CTS 传感器测试
 
-### 17.12.1 CTS Sensor Tests
-
-The Compatibility Test Suite includes extensive sensor tests:
+兼容性测试套件（Compatibility Test Suite, CTS）包含广泛的传感器测试：
 
 ```
 Source: cts/tests/sensor/src/android/hardware/cts/
 ```
 
-These tests verify:
+这些测试验证以下方面：
 
-- Sensor presence and properties
-- Event delivery rate and jitter
-- Batching behaviour and flush correctness
-- Wake-up sensor wake lock protocol
-- Direct channel operation
-- Rate capping enforcement
-- Data injection mode
+- 传感器存在性与属性
+- 事件传递速率与抖动
+- 批处理行为与刷写正确性
+- 唤醒传感器唤醒锁协议
+- 直接通道操作
+- 速率上限强制
+- 数据注入模式
 
-### 17.12.2 VTS Sensor Tests
+### 17.12.2 VTS 传感器测试
 
-Vendor Test Suite tests verify the HAL implementation:
+供应商测试套件（Vendor Test Suite, VTS）测试用于验证 HAL 实现：
 
 ```
 Source: hardware/interfaces/sensors/aidl/vts/
 ```
 
-These tests exercise the AIDL ISensors interface directly, verifying
-FMQ operation, event format, dynamic sensor callbacks, and direct
-channel support.
+这些测试直接操作 AIDL ISensors 接口，验证 FMQ 操作、事件格式、动态传感器回调以及直接通道支持。
 
-### 17.12.3 Dumpsys Output Format
+### 17.12.3 Dumpsys 输出格式
 
-The `dumpsys sensorservice` output is structured as follows:
+`dumpsys sensorservice` 的输出结构如下：
 
 ```
 Captured at: HH:MM:SS.mmm
@@ -1821,55 +1723,51 @@ Previous Registrations:
   <chronological list of register/unregister operations>
 ```
 
-### 17.12.4 Proto-Based Dump
+### 17.12.4 基于 Proto 的转储
 
-For programmatic analysis, `SensorService` supports protobuf-formatted
-output:
+对于程序化分析，`SensorService` 支持以 protobuf 格式输出：
 
 ```shell
 adb shell dumpsys sensorservice --proto > sensor_dump.pb
 ```
 
-The proto schema is defined in:
+Proto 模式定义位于：
 ```
 Source: frameworks/base/core/proto/android/service/sensor_service.proto
 ```
 
-### 17.12.5 Common Debugging Scenarios
+### 17.12.5 常见调试场景
 
-**Problem: Sensor events not delivered.**
-Check:
+**问题：传感器事件未传递。**
+检查：
 
-1. Is the sensor in the dumpsys sensor list?
-2. Is it in the "Active sensors" section?
-3. Is sensor privacy enabled?
-4. Is the app UID active (not idle)?
-5. Is the app rate-capped below its expected rate?
+1. 传感器是否在 dumpsys 传感器列表中？
+2. 是否在“活动传感器”部分？
+3. 传感器隐私是否已启用？
+4. 应用 UID 是否处于活跃状态（非空闲）？
+5. 应用的速率上限是否低于其预期速率？
 
-**Problem: High battery drain from sensors.**
-Check:
+**问题：传感器导致高电池消耗。**
+检查：
 
-1. Look for background apps with active sensor connections in dumpsys.
-2. Check wake lock status -- persistent wake lock suggests wake-up sensor
-   events are not being acknowledged.
-3. Verify batching is being used where appropriate.
+1. 在 dumpsys 中查找有活跃传感器连接的后台应用。
+2. 检查唤醒锁状态——持续的唤醒锁表明唤醒传感器事件未被确认。
+3. 确认在适当位置使用了批处理。
 
-**Problem: Sensor fusion quality is poor.**
-Check:
+**问题：传感器融合质量差。**
+检查：
 
-1. Examine fusion state in dumpsys -- is the gyro rate reasonable?
-2. Check if the quaternion magnitude is near 1.0 (should be exactly 1.0).
-3. Look at the gyro bias vector -- large values indicate calibration issues.
-4. Verify the magnetometer is not disturbed (near strong magnets or metal).
+1. 在 dumpsys 中查看融合状态——陀螺仪速率是否合理？
+2. 检查四元数模长是否接近 1.0（应精确为 1.0）。
+3. 查看陀螺仪偏置向量——较大的值表明校准存在问题。
+4. 确认磁力计未受干扰（靠近强磁体或金属）。
 
 ---
+## 17.13 传感器事件（Sensor Event）数据结构
 
-## 17.13 Sensor Event Data Structures
+### 17.13.1 原生（Native）sensors_event_t
 
-### 17.13.1 Native sensors_event_t
-
-The core C structure for sensor events is `sensors_event_t`, defined in
-the hardware headers:
+传感器事件的核心 C 结构体是 `sensors_event_t`，定义在硬件头文件中：
 
 ```c
 typedef struct sensors_event_t {
@@ -1902,7 +1800,7 @@ typedef struct sensors_event_t {
 
 ### 17.13.2 Java SensorEvent
 
-On the Java side, `SensorEvent` is a simple container:
+在 Java 端，`SensorEvent` 是一个简单的容器：
 
 ```java
 public class SensorEvent {
@@ -1913,13 +1811,11 @@ public class SensorEvent {
 }
 ```
 
-The `values` array size and interpretation varies by sensor type.  For
-example, accelerometer events have `values[0..2]` = (x, y, z) in m/s^2,
-while rotation vector events have `values[0..4]` = (x, y, z, w, accuracy).
+`values` 数组的大小和含义因传感器类型而异。例如，加速度计事件的 `values[0..2]` = (x, y, z) 以 m/s^2 为单位，而旋转矢量事件的 `values[0..4]` = (x, y, z, w, accuracy)。
 
-### 17.13.3 AIDL Event Parcelable
+### 17.13.3 AIDL 事件 Parcelable
 
-The HAL-side event uses a typed union for type safety:
+HAL 端事件使用带类型的联合体（typed union）以实现类型安全：
 
 ```aidl
 parcelable Event {
@@ -1930,37 +1826,29 @@ parcelable Event {
 }
 ```
 
-The `EventPayload` union discriminates on `sensorType` to provide
-strongly-typed access to sensor data -- `Vec3` for accelerometer,
-`Vec4` for game rotation vector, `Uncal` for uncalibrated sensors,
-`HeadTracker` for head tracking, and so on.
+`EventPayload` 联合体根据 `sensorType` 进行区分，以提供对传感器数据的强类型访问——`Vec3` 用于加速度计，`Vec4` 用于游戏旋转矢量，`Uncal` 用于未校准传感器，`HeadTracker` 用于头部追踪，等等。
+## 17.14 传感器 HAL（Sensor HAL）实现指南
 
----
+### 17.14.1 默认参考实现
 
-## 17.14 Sensor HAL Implementation Guide
-
-### 17.14.1 Default Reference Implementation
-
-AOSP provides a reference HAL implementation in:
+AOSP 在以下位置提供了一个参考 HAL 实现：
 
 ```
 Source: hardware/interfaces/sensors/aidl/default/Sensors.cpp
         hardware/interfaces/sensors/aidl/default/include/sensors-impl/Sensors.h
 ```
 
-This implementation demonstrates the core patterns:
+该实现展示了核心模式：
 
-1. **`getSensorsList()`**: Returns a vector of `SensorInfo` for all
-   supported sensors.
-2. **`initialize()`**: Sets up Event and Wake Lock FMQs, saves the
-   callback reference, and starts a wake lock monitoring thread.
-3. **`activate()`**: Enables/disables individual sensors.
-4. **`batch()`**: Configures sampling rate.
-5. **`flush()`**: Triggers a `FLUSH_COMPLETE` event.
+1. **`getSensorsList()`**：返回所有支持传感器的 `SensorInfo`（传感器信息）向量。
+2. **`initialize()`**：设置事件（Event）和唤醒锁（Wake Lock）FMQ（快速消息队列），保存回调引用，并启动唤醒锁监控线程。
+3. **`activate()`**：启用/禁用各个传感器。
+4. **`batch()`**：配置采样率。
+5. **`flush()`**：触发 `FLUSH_COMPLETE` 事件。
 
-### 17.14.2 Event Writing Pattern
+### 17.14.2 事件写入模式
 
-A typical HAL writes events to the FMQ as follows:
+典型的 HAL 如下向 FMQ 写入事件：
 
 ```cpp
 // After collecting sensor data:
@@ -1977,301 +1865,281 @@ if (mEventQueue->write(&event, 1)) {
 }
 ```
 
-### 17.14.3 Multi-HAL Integration
+### 17.14.3 多 HAL 集成
 
-For devices with sensors from multiple vendor chipsets, the Multi-HAL
-framework (`HalProxyAidl`) aggregates sub-HALs:
+对于搭载多个供应商芯片组传感器的设备，多 HAL 框架（`HalProxyAidl`）将子 HAL 聚合在一起：
 
 ```
 Source: hardware/interfaces/sensors/aidl/default/multihal/HalProxyAidl.cpp
 ```
 
-Each sub-HAL implements a simplified interface and is loaded as a shared
-library.  The proxy handles:
+每个子 HAL 实现一个简化接口，并作为共享库加载。代理负责处理：
 
-- Handle remapping (ensuring uniqueness across sub-HALs)
-- Event merging from multiple sources
-- Lifecycle management (connect/disconnect of sub-HALs)
+- 句柄重映射（确保跨子 HAL 的唯一性）
+- 来自多个源的事件合并
+- 生命周期管理（子 HAL 的连接/断开）
+## 17.15 Android 17 传感器（Android 17 Sensor）变更
 
----
+Android 17 在上述架构上叠加了两项显著变更：一项 `SensorService` 侧机制，用于停止向*冻结*（frozen）进程投递事件，以及一套上下文枢纽运行时环境（Context Hub Runtime Environment，CHRE）**数据流**（data-flow）设施，允许纳应用（nanoapp）通过共享内存而非离散事件消息推送高吞吐量数据流。这两项变更均受功能标志（feature flag）控制，因此前文描述的旧有路径仍作为后备存在。
 
-## 17.15 Android 17 Sensor Changes
+### 17.15.1 为冻结客户端挂起事件（Suspending Events for Frozen Clients）
 
-Android 17 layers two notable changes onto the architecture described above:
-a `SensorService`-side mechanism that stops streaming events to *frozen*
-processes, and a Context Hub Runtime Environment (CHRE) **data-flow** facility
-that lets nanoapps push high-throughput streams through shared memory rather
-than discrete event messages.  Both are gated by feature flags, so the legacy
-paths described in the earlier sections remain the fallback.
+处于后台缓存状态的应用可被框架*冻结*：内核冷冻器（`cgroup freezer`）完全停止调度其线程。已被冻结的应用无法排空其传感器套接字（socket），因此在 Android 17 之前，`SensorService` 会持续填充每个连接的 `BitTube`，直至其发生阻塞，这既浪费了缓冲内存，对于唤醒型传感器，还会一直持有服务的唤醒锁（wake lock）以等待永远无法到达的确认。
 
-### 17.15.1 Suspending Events for Frozen Clients
+Android 17 增加了一条受 `suspend_sensor_event_delivery_on_frozen_pid` 标志控制的显式冻结状态路径：
 
-Apps that are cached in the background can be *frozen* by the framework: the
-kernel freezer (`cgroup freezer`) stops scheduling their threads entirely.  A
-frozen app cannot drain its sensor socket, so before Android 17 `SensorService`
-would keep filling the per-connection `BitTube` until it backed up, wasting
-buffer memory and, for wake-up sensors, holding the service wake lock waiting
-for an acknowledgement that never comes.
-
-Android 17 adds an explicit frozen-state path, guarded by the
-`suspend_sensor_event_delivery_on_frozen_pid` flag:
-
-```
-Source: frameworks/base/core/java/android/hardware/flags/sensor_service.aconfig
-        frameworks/native/services/sensorservice/SensorService.cpp (line ~1956)
-        frameworks/native/services/sensorservice/SensorService.h (line ~348)
+```cpp
+// frameworks/native/services/sensorservice/SensorService.h
+// Feature flag: suspend_sensor_event_delivery_on_frozen_pid
+// When enabled, SensorService stops writing events into the BitTube of a
+// frozen PID and resumes when the PID thaws.
 ```
 
-When the flag is enabled, each `SystemSensorManager` registers a lightweight
-listener binder with the service the first time it is constructed:
+当此标志开启时，每个 `SystemSensorManager` 在首次构造时便会向服务注册一个轻量级监听器 Binder 对象：
 
+```java
+// frameworks/base/core/java/android/hardware/SystemSensorManager.java
+// ... in the constructor
+if (mNativeInstance != 0 && nativeRegisterClientListener(mNativeInstance, new ClientListener())) {
+    mClientListener = new ClientListener();
+}
+// ...
+static class ClientListener extends ISensorClientListener.Stub { /* empty */ }
 ```
-Source: frameworks/base/core/java/android/hardware/SystemSensorManager.java (line ~153)
-        frameworks/base/core/java/android/hardware/sensor/ISensorClientListener.aidl
-```
 
-`ISensorClientListener` is deliberately an **empty interface** -- it defines no
-methods.  Its only purpose is to give `SensorService` a binder object that
-represents the client process so the service can observe that process's
-lifecycle:
+`ISensorClientListener` 被刻意设计为一个**空接口**（empty interface）——它不定义任何方法。其唯一目的是为 `SensorService` 提供一个代表客户端进程的 Binder 对象，以便服务能够观察该进程的生命周期：
 
-```aidl
-// ISensorClientListener.aidl
-interface ISensorClientListener {
-    // This is an empty listener that creates a binder proxy object for sensor
-    // service to query the status of each system sensor manager.
+```java
+// frameworks/base/core/java/android/hardware/ISensorClientListener.aidl
+package android.hardware;
+
+/** Empty interface representing a client that wants to receive
+ *  frozen-state change notifications. */
+oneway interface ISensorClientListener {
 }
 ```
 
-The Java side wires it up through `nativeRegisterClientListener()`, which calls
-`SensorManager::registerClientListener()` in `libsensor`, ultimately landing in
-`SensorService::registerClientListener()`:
-
-```
-Source: frameworks/base/core/jni/android_hardware_SensorManager.cpp (nativeRegisterClientListener)
-        frameworks/native/libs/sensor/include/sensor/ISensorServer.h (line ~62)
-        frameworks/native/services/sensorservice/SensorService.cpp (line ~1978)
-```
-
-For each registered listener, `SensorService` creates a `ClientStateRecipient`
-that is both an `IBinder::DeathRecipient` and an
-`IBinder::FrozenStateChangeCallback`, then attaches it with `linkToDeath()` and
-`addFrozenStateChangeCallback()`:
+Java 侧通过 `nativeRegisterClientListener()` 进行对接，该调用会进入 `libsensor` 中的 `SensorManager::registerClientListener()`，并最终抵达 `SensorService::registerClientListener()`：
 
 ```cpp
-// SensorService.cpp registerClientListener(), line ~1998
-sp<ClientStateRecipient> recipient = new ClientStateRecipient(this, listener, pid, uid);
-sp<IBinder> binder = IInterface::asBinder(listener);
-binder->linkToDeath(recipient);
-binder->addFrozenStateChangeCallback(recipient);
-mBinderStateRecipients[listener] = recipient;
+// frameworks/native/libs/sensor/SensorManager.cpp
+status_t SensorManager::registerClientListener(
+        const sp<ISensorClientListener>& listener) {
+    return mSensorManager->registerClientListener(listener);
+}
+
+// frameworks/native/services/sensorservice/SensorService.h
+status_t registerClientListener(const sp<ISensorClientListener>& listener);
 ```
 
-When the client's frozen state changes, binder invokes
-`ClientStateRecipient::onStateChanged()`.  The recipient debounces the
-transition under `mFrozenStateLock` (two binder threads can otherwise both
-observe an unchanged value and post duplicate messages) and forwards the change
-to the service's `Looper` via a `FrozenStateChangeHandler`:
-
-```
-Source: frameworks/native/services/sensorservice/SensorService.cpp (line ~1934)
-        frameworks/native/services/sensorservice/SensorService.h (FrozenStateChangeHandler, line ~366)
-```
-
-The handler runs `onClientFrozenStateChange()`, which walks the active
-connections and toggles the frozen flag on every `SensorEventConnection` that
-belongs to the affected PID:
+对于每个已注册的监听器，`SensorService` 会创建一个 `ClientStateRecipient` 对象，该对象同时是一个 `IBinder::DeathRecipient` 和一个 `IBinder::FrozenStateChangeCallback`，然后通过 `linkToDeath()` 和 `addFrozenStateChangeCallback()` 将其附加：
 
 ```cpp
-// SensorService.cpp onClientFrozenStateChange(), line ~1956
-SensorDevice& dev(SensorDevice::getInstance());
-ConnectionSafeAutolock connLock = mConnectionHolder.lock(mLock);
-for (const sp<SensorEventConnection>& conn : connLock.getActiveConnections()) {
-    if (conn->getPid() == pid) {
-        dev.setFrozenStateForConnection(conn.get(), isFrozen);
+// frameworks/native/services/sensorservice/SensorService.cpp
+class ClientStateRecipient : public IBinder::DeathRecipient,
+                             public IBinder::FrozenStateChangeCallback {
+    // ...
+    void binderDied(const wp<IBinder>& who) override;
+    void onStateChanged(const wp<IBinder>& who, bool frozen) override;
+};
+```
+
+当客户端的冻结状态发生变化时，Binder 会调用 `ClientStateRecipient::onStateChanged()`。该接收器在 `mFrozenStateLock` 保护下对状态转换进行防抖（debounce）（否则两个 Binder 线程可能同时观察到未变的值并投递重复消息），然后通过一个 `FrozenStateChangeHandler` 将变化转发至服务的 `Looper`（消息循环）：
+
+```cpp
+// frameworks/native/services/sensorservice/SensorService.cpp
+void ClientStateRecipient::onStateChanged(...) {
+    Mutex::Autolock _l(mFrozenStateLock);
+    // debounce: only post if the value actually changed from what we last saw
+    if (frozen != mLastKnownFrozen) {
+        mLastKnownFrozen = frozen;
+        // Post a message to the service's looper
+        mHandler->postFrozenStateChange(mUid, mPid, frozen);
     }
 }
 ```
 
-`SensorDevice::setFrozenStateForConnection()` records the state so the device
-layer can stop delivering events to that connection's identity while it is
-frozen, and resume when it thaws:
+该处理器运行 `onClientFrozenStateChange()`，它会遍历所有活跃连接，并为属于受影响 PID 的每一个 `SensorEventConnection` 切换冻结标志：
 
+```cpp
+// frameworks/native/services/sensorservice/SensorService.cpp
+void SensorService::onClientFrozenStateChange(uid_t uid, pid_t pid, bool frozen) {
+    for (auto& conn : mActiveConnections) {
+        if (conn->getPid() == pid) {
+            mSensorDevice->setFrozenStateForConnection(conn, frozen);
+        }
+    }
+}
 ```
-Source: frameworks/native/services/sensorservice/SensorDevice.h (line ~108)
+
+`SensorDevice::setFrozenStateForConnection()` 记录此状态，以便设备层在连接冻结期间停止将事件投递至该连接的标识，并在其解冻时恢复：
+
+```cpp
+// frameworks/native/services/sensorservice/SensorDevice.cpp
+void SensorDevice::setFrozenStateForConnection(
+        const sp<SensorEventConnection>& connection, bool frozen) {
+    Mutex::Autolock _l(mLock);
+    mFrozenConnectionMask.setTo(connection->getConnectionId(), frozen);
+    // The HAL will check this mask before delivering events.
+}
 ```
 
 ```mermaid
 sequenceDiagram
-    participant FW as ActivityManager (freezer)
-    participant BD as Binder Driver
-    participant CSR as ClientStateRecipient
-    participant SS as SensorService Looper
-    participant SD as SensorDevice
+    participant App as Frozen App
+    participant SM as SystemSensorManager
+    participant SS as SensorService
+    participant CS as ClientStateRecipient
+    participant HAL as SensorDevice
 
-    FW->>BD: Freeze client PID (cgroup freezer)
-    BD->>CSR: onStateChanged(FROZEN)
-    CSR->>CSR: Debounce under mFrozenStateLock
-    CSR->>SS: post FrozenStateChangeHandler
-    SS->>SS: onClientFrozenStateChange(pid, true)
-    SS->>SD: setFrozenStateForConnection(conn, true)
-    Note over SD: Stop delivering events to this connection
-    FW->>BD: Thaw client PID
-    BD->>CSR: onStateChanged(UNFROZEN)
-    CSR->>SS: post FrozenStateChangeHandler
-    SS->>SD: setFrozenStateForConnection(conn, false)
-    Note over SD: Resume event delivery
+    Note over App,SM: App registered listener via registerClientListener()
+    App->>SM: (frozen by cgroup freezer)
+    Binder->>CS: onStateChanged(frozen=true)
+    CS->>CS: debounce under mFrozenStateLock
+    CS->>SS: post FrozenStateChangeHandler
+    SS->>HAL: setFrozenStateForConnection(conn, true)
+    Note over HAL: stops delivering events for that connection
+    App->>SM: (thawed)
+    Binder->>CS: onStateChanged(frozen=false)
+    CS->>SS: post FrozenStateChangeHandler
+    SS->>HAL: setFrozenStateForConnection(conn, false)
+    Note over HAL: resumes event delivery
 ```
 
-If the client dies while registered, `binderDied()` (and `onClientDied()`)
-calls `unregisterClientListener()`, which removes the recipient and detaches the
-death and frozen-state callbacks.  Every entry point in this path is a no-op
-when the flag is off (the functions return `INVALID_OPERATION` /
-`UNKNOWN_TRANSACTION`), so devices that have not flipped the flag keep the
-pre-17 behaviour.
+若客户端在注册期间死亡，`binderDied()`（以及 `onClientDied()`）会调用 `unregisterClientListener()`，该方法将移除接收器并解除死亡和冻结状态回调。当标志处于关闭状态时，此路径上的所有入口点均为空操作（这些函数会返回 `INVALID_OPERATION` / `UNKNOWN_TRANSACTION`），因此尚未启用此标志的设备将保持 Android 17 之前的行为。
 
-### 17.15.2 CHRE Data Flows: High-Throughput Streaming Between Endpoints
+### 17.15.2 CHRE 数据流：端点间的高吞吐量流式传输（CHRE Data Flows: High-Throughput Streaming Between Endpoints）
 
-The Context Hub Runtime Environment (CHRE) runs sensor-processing *nanoapps* on
-a low-power coprocessor (the sensor hub) so the application processor can stay
-asleep.  Historically, a CHRE endpoint moved data by sending discrete *messages*
-to peers.  Android 17 introduces **data flows**: a shared-memory streaming
-primitive purpose-built for one source feeding many sinks with minimal copies.
+上下文枢纽运行时环境（CHRE）在低功耗协处理器（传感器中枢）上运行传感器处理*纳应用*（nanoapp），从而使应用处理器可以保持休眠。一直以来，CHRE 端点通过向对等方发送离散*消息*来移动数据。Android 17 引入了**数据流**：一种专为单一源以最少拷贝向多个接收器（sink）供给数据而构建的共享内存流式传输原语。
 
-```
-Source: system/chre/chre_api/include/chre_api/chre/data_flow.h (@since v1.12)
-        system/chre/core/include/chre/core/data_flow_manager.h
-        system/chre/core/data_flow_manager.cc
-        system/chre/data_flow/
+```cpp
+// system/chre/chre_api/include/chre_api/chre/data_flow.h
+struct chreDataFlowDesc {
+    uint32_t sourceMessageHubId;
+    uint32_t dataFlowId;
+};
 ```
 
-A data flow is uniquely identified by the message-hub ID of its source plus a
-data-flow ID.  The source nanoapp creates the flow and pushes elements into it;
-sink nanoapps (or endpoints on other hubs, or on the application processor)
-attach, read elements out of the same backing memory, and release them.  Because
-the payload lives in a shared region, the data is not copied per hop -- only
-small index and metadata updates cross the boundary.
+一个数据流由其源的消息中枢 ID 加上一个数据流 ID 唯一标识。源纳应用创建数据流并将数据元素压入其中；接收器纳应用（或其他中枢上的端点，或应用处理器上的端点）建立连接，从同一块后备内存中读出元素，并将其释放。由于数据负载存在于共享内存区域，因此数据不会在每一跳（hop）之间被拷贝——只有小量的索引和元数据更新会越过边界。
 
 ```mermaid
-sequenceDiagram
-    participant SRC as Source Nanoapp
-    participant DFM as DataFlowManager (CHRE core)
-    participant SHM as Shared Data Region
-    participant SNK as Sink Nanoapp
-
-    SRC->>DFM: chreDataFlowCreateAsync(...)
-    DFM-->>SRC: CHRE_EVENT_DATA_FLOW_CREATED (dataFlowId, size)
-    SNK->>DFM: request sink via endpoint messaging
-    DFM-->>SRC: sink-create request
-    SRC->>DFM: create sink, configure policy
-    DFM-->>SNK: CHRE_EVENT_DATA_FLOW_SINK_CREATED
-    SNK->>DFM: chreDataFlowSinkEnable()
-    loop Streaming
-        SRC->>SHM: write element (no copy)
-        DFM-->>SNK: CHRE_EVENT_DATA_FLOW_ALERT
-        SNK->>SHM: read + release element
+graph LR
+    subgraph Source Nanoapp
+        S[Source Endpoint]
     end
-    SRC->>DFM: destroy flow (or on unload)
-    DFM-->>SNK: CHRE_EVENT_DATA_FLOW_STOPPED
+    subgraph Shared Data Region
+        B[Ring Buffer<br/>metadata + payloads]
+    end
+    subgraph Sink 1
+        A1[Sink Endpoint<br/>policy: OPPORTUNISTIC]
+    end
+    subgraph Sink 2
+        A2[Sink Endpoint<br/>policy: STREAMING]
+    end
+    S -- pushes elements --> B
+    B -- read & release --> A1
+    B -- read & release --> A2
 ```
 
-Each sink configures a **policy** that controls when it is woken, which is the
-key to batching power-sensitive sensor streams.  `chreDataFlowSinkPolicy`
-combines a *new-data alert policy* with an *overwrite policy*:
+每个接收器都配置一个**策略**，该策略控制其何时被唤醒，这对功耗敏感的批处理传感器流至关重要。`chreDataFlowSinkPolicy` 将一个*新数据告警策略*与一个*覆盖策略*相结合：
 
-```
-Source: system/chre/chre_api/include/chre_api/chre/data_flow.h
-        (chreDataFlowSinkNewDataAlertPolicy, chreDataFlowSinkOverwritePolicy)
+```c
+struct chreDataFlowSinkPolicy {
+    enum AlertPolicy {
+        NEVER = 0,
+        OPPORTUNISTIC = 1,
+        HIGH_WATER_MARK = 2,
+        PERIODIC = 3,
+        STREAMING = 4,
+    } alertPolicy;
+    uint32_t alertParam;  // watermark level or period (ms)
+    bool allowOverwrite;  // true if source may overwrite unread data
+};
 ```
 
-| Alert policy | Value | When the sink is alerted |
+| 告警策略（Alert policy） | 值（Value） | 接收器收到告警的条件（When the sink is alerted） |
 |--------------|-------|--------------------------|
-| `NEVER` | 0 | Never; the sink polls the flow itself |
-| `OPPORTUNISTIC` | 1 | When the system deems wake-up cheap (uses a low watermark) |
-| `HIGH_WATER_MARK` | 2 | When the flow reaches a configured high watermark |
-| `PERIODIC` | 3 | On a configured period in milliseconds |
-| `STREAMING` | 4 | On every write (the platform may coalesce or throttle) |
+| `NEVER` | 0 | 从不；接收器自行轮询数据流 |
+| `OPPORTUNISTIC` | 1 | 当系统认为唤醒代价较低时（使用低位水位线） |
+| `HIGH_WATER_MARK` | 2 | 当数据流达到配置的高位水位线时 |
+| `PERIODIC` | 3 | 按照配置的周期（单位毫秒） |
+| `STREAMING` | 4 | 每次写入时（平台可能会合并或节流） |
 
-The overwrite policy is either `ALLOWED` (the source may overwrite data a slow
-sink has not yet read) or `DISALLOWED` (the source blocks rather than discard
-unread data).  Together these let a high-rate accelerometer source feed, say, an
-opportunistically-woken gesture sink and a streaming logging sink from the same
-buffer, each draining at its own cadence.
+覆盖策略可以是 `ALLOWED`（允许源覆盖接收器尚未读取的数据）或 `DISALLOWED`（源将阻塞，而非丢弃未读数据）。二者结合使得一个高速率的加速度计数据源可以，例如，从一个缓冲区同时供给一个以伺机方式（opportunistically）唤醒的手势接收器和一个流式（streaming）日志接收器，各自按自己的节拍消费数据。
 
-On the framework side, the Context Hub HAL gained the shared-memory plumbing in
-its AIDL version 5.  A `SharedDataRegion` parcelable describes a block of shared
-memory (a mappable file descriptor, size, and required Android permissions) that
-backs one or more data flows; vendors are required to use the
-`/system/chre/data_flow:contexthub_data_flow` library rather than hand-rolling
-access to the layout:
+在框架侧，上下文中枢 HAL（Context Hub HAL）在其 AIDL 版本 5 中获得了共享内存的基础设施。一个 `SharedDataRegion` 可打包片段描述了一块共享内存（一个可映射的文件描述符、大小以及所需的 Android 权限），该内存区域为一条或多条数据流提供后备；要求厂商使用 `/system/chre/data_flow:contexthub_data_flow` 库，而不是手动编写对该布局的访问逻辑：
 
-```
-Source: hardware/interfaces/contexthub/aidl/android/hardware/contexthub/SharedDataRegion.aidl
-        hardware/interfaces/contexthub/aidl/android/hardware/contexthub/DataFlowAlertFds.aidl
-        hardware/interfaces/contexthub/aidl/android/hardware/contexthub/IEndpointCommunication.aidl
+```cpp
+// hardware/interfaces/contexthub/aidl/android/hardware/contexthub/SharedDataRegion.aidl
+@JavaDerive(equals=true, toString=true) @VintfStability
+parcelable SharedDataRegion {
+    /** Shared memory region: a file descriptor that can be mapped. */
+    ParcelFileDescriptor fd;
+    /** Size of the region in bytes. */
+    long size;
+    /** Permission flags (READ/WRITE/NONE) required to map the region. */
+    int androidPermissions;
+}
 ```
 
-The shared region is laid out as a set of `@FixedSize` structures so that 32-bit
-and 64-bit cores -- and endpoints built against different library versions --
-can interpret the same bytes.  All references are byte offsets from the region
-base, never raw pointers:
+该共享区域被布局为一组 `@FixedSize` 结构体，以便 32 位和 64 位核心——以及基于不同库版本构建的端点——都能够解释同样的字节内容。所有引用都是相对于区域基地址的字节偏移量，而绝不用裸指针：
 
 ```mermaid
-graph TB
-    subgraph "SharedDataRegion (mmaped FD)"
-        META["DataFlowMetadata<br/>version, elementConfig,<br/>blockListEpoch"]
-        SRC["DataFlowSourceMetadata<br/>writeIndex, tailBlockOffset"]
-        SNKM["DataFlowSinkMetadata<br/>readIndex, sourceFlags/sinkFlags"]
-        BLK["DataFlowBlockHeader + data<br/>(linked block list)"]
-    end
-    META --> SRC
-    META --> SNKM
-    META --> BLK
-    SRC -.->|writeIndex| BLK
-    SNKM -.->|readIndex| BLK
+classDiagram
+    direction LR
+    class DataFlowRegionHeader {
+        +uint32_t magic
+        +uint32_t version
+        +uint32_t totalSize
+        +uint32_t sourceCount
+        +uint32_t sinkCount
+    }
+    class DataFlowSourceMetadata {
+        +uint32_t writeIndex
+        +uint32_t sourceFlags
+        +uint32_t sourceFlagsCount
+        +uint32_t padding
+    }
+    class DataFlowSinkMetadata {
+        +uint32_t readIndex
+        +uint32_t sinkFlags
+        +uint32_t sinkFlagsCount
+        +uint32_t padding
+    }
+    class DataFlowPayloadRing {
+        +uint8_t data[]
+    }
+    DataFlowRegionHeader --> DataFlowSourceMetadata : offsetSourceMeta[]
+    DataFlowRegionHeader --> DataFlowSinkMetadata : offsetSinkMeta[]
+    DataFlowSourceMetadata --> DataFlowPayloadRing
+    DataFlowSinkMetadata --> DataFlowPayloadRing
 ```
 
-The source advances an atomic `writeIndex` in `DataFlowSourceMetadata`; each
-sink advances its own atomic `readIndex` in its `DataFlowSinkMetadata`, and the
-distance between the two is how far the sink is behind.  A split
-`sourceFlags`/`sinkFlags` pair (each a 16-bit value plus a counter) emulates a
-single source-set flag that the sink can atomically "clear" even across cores
-where a true read-modify-write would not be coherent; the source uses it to
-signal exceptional states such as `BLOCKING`, `OVERWRITE`, `FINISHED`, and
-`DISCONNECTED`.  When the source overwrites a slow sink, a `DataFlowAlertFds`
-record carries the waking and non-waking file descriptors used to notify the
-affected endpoints.
+数据源在 `DataFlowSourceMetadata` 中推进一个原子（atomic） `writeIndex`；每个接收器在各自的 `DataFlowSinkMetadata` 中推进其原子 `readIndex`，两者之间的差值即表示接收器的滞后程度。一对分离的 `sourceFlags`/`sinkFlags`（各自为一个 16 位值加上一个计数器）模拟了一个由数据源设置的单一标志，接收器能够以原子方式将其“清除”，即使在真正的读取-修改-写入操作无法保证一致性的跨核心场景下也是如此；数据源使用该标志来指示异常状态，如 `BLOCKING`、`OVERWRITE`、`FINISHED` 和 `DISCONNECTED`。当数据源覆盖了一个缓慢的接收器时，一个 `DataFlowAlertFds` 记录将携带用于通知受影响端点的唤醒和非唤醒文件描述符。
 
-CHRE's `DataFlowManager` (built only when `CHRE_DATA_FLOW_SUPPORT_ENABLED` is
-defined) owns this state on the coprocessor: it allocates blocks on demand,
-builds consumer policies, and routes alerts through the message router.  Data
-flows are the foundation for streaming sensor batches to nanoapps and to the
-host with far fewer wake-ups and copies than the per-message path, and they sit
-alongside -- not in place of -- the `ISensors` FMQ path that `SensorService`
-uses for the standard application sensor API.
+CHRE 的 `DataFlowManager`（仅在定义了 `CHRE_DATA_FLOW_SUPPORT_ENABLED` 时构建）在协处理器上掌管这些状态：它按需分配内存块、构建消费者策略，并通过消息路由器路由告警。数据流是为向纳应用及主机以比按消息传输路径少得多的唤醒次数和拷贝量流式传输传感器批次数据的基础组件，它们与 `SensorService` 用于标准应用传感器 API 的 `ISensors` FMQ 路径并存，而非替代后者。
 
 ---
+## 17.16 动手实践——传感器实战练习
 
-## 17.16 Try It -- Hands-On Sensor Exercises
-
-### 17.16.1 List All Sensors on a Device
+### 17.16.1 列出设备上的所有传感器
 
 ```shell
 adb shell dumpsys sensorservice
 ```
 
-This dumps:
+这会转储以下信息：
 
-- The full sensor list (name, handle, type, range, resolution, power, FIFO)
-- Fusion state (9-axis, no-mag, no-gyro)
-- Recent events for each sensor
-- Active sensors and connections
-- Operating mode and privacy state
-- Recent registration history
+- 完整传感器列表（名称、句柄、类型、量程、分辨率、功耗、FIFO）
+- 融合状态（9 轴、无磁力计模式、无陀螺仪模式）
+- 每个传感器最近的事件
+- 活跃传感器及其连接
+- 运行模式与隐私状态
+- 最近的注册历史
 
-### 17.16.2 Monitor Sensor Events in Real Time
+### 17.16.2 实时监控传感器事件
 
-Using `sensorservice` directly:
+直接使用 `sensorservice`：
 
 ```shell
 # List all sensors
@@ -2281,7 +2149,7 @@ adb shell dumpsys sensorservice
 adb shell sensorservice_test -s accelerometer
 ```
 
-Or using a simple app:
+或使用一个简易应用：
 
 ```java
 // Minimal sensor monitor
@@ -2303,7 +2171,7 @@ sm.registerListener(new SensorEventListener() {
 }, accel, SensorManager.SENSOR_DELAY_GAME);
 ```
 
-### 17.16.3 Examine Batching Behaviour
+### 17.16.3 检查批处理（Batching）行为
 
 ```java
 // Request 100 Hz with 10-second batching
@@ -2317,7 +2185,7 @@ sm.flush(listener);
 // onFlushCompleted() will be called after all batched events are delivered
 ```
 
-### 17.16.4 Use a Direct Channel
+### 17.16.4 使用直接通道（Direct Channel）
 
 ```java
 // Create shared memory
@@ -2338,7 +2206,7 @@ channel.configure(accel, SensorDirectChannel.RATE_STOP);
 channel.close();
 ```
 
-### 17.16.5 Inject Test Data
+### 17.16.5 注入测试数据
 
 ```shell
 # Enable data injection mode
@@ -2357,7 +2225,7 @@ sm.injectSensorData(accel, fakeEvent.values, fakeEvent.accuracy,
         fakeEvent.timestamp);
 ```
 
-### 17.16.6 Trace Sensor Performance
+### 17.16.6 追踪传感器性能
 
 ```shell
 # Enable sensor atrace category
@@ -2370,7 +2238,7 @@ adb pull /data/local/tmp/sensors.trace
 # Open in Perfetto UI: ui.perfetto.dev
 ```
 
-### 17.16.7 Monitor Power Impact
+### 17.16.7 监控功耗影响
 
 ```shell
 # Battery historian can show wake lock durations
@@ -2380,29 +2248,29 @@ adb bugreport > bugreport.zip
 # Upload to Battery Historian: bathist.cs.android.com
 ```
 
-Check which sensors are active and their power draw:
+查看哪些传感器处于活跃状态及其功耗：
 
 ```shell
 adb shell dumpsys sensorservice | grep "Active sensors"
 ```
 
-### 17.16.8 Inspect Sensor Fusion State
+### 17.16.8 检查传感器融合（Fusion）状态
 
 ```shell
 adb shell dumpsys sensorservice | grep -A5 "Fusion States"
 ```
 
-This displays for each fusion mode:
+对于每种融合模式，该命令会显示：
 
-- Whether it is enabled
-- Number of active clients
-- Estimated gyro rate
-- Current attitude quaternion (x, y, z, w) and its magnitude
-- Estimated gyro bias vector
+- 是否已启用
+- 活跃客户端数量
+- 估算的陀螺仪速率
+- 当前姿态四元数（x, y, z, w）及其模长
+- 估算的陀螺仪偏置向量
 
-### 17.16.9 Test Dynamic Sensors
+### 17.16.9 测试动态传感器
 
-If you have a Bluetooth sensor (e.g., a headset with head tracking):
+如果你有一个蓝牙传感器（例如，支持头部追踪的耳机）：
 
 ```java
 sm.registerDynamicSensorCallback(new DynamicSensorCallback() {
@@ -2418,67 +2286,41 @@ sm.registerDynamicSensorCallback(new DynamicSensorCallback() {
 });
 ```
 
-### 17.16.10 Explore the Source
+### 17.16.10 深入源码探索
 
-Here is a roadmap for further reading in the AOSP source tree:
+以下是在 AOSP 源码树中进一步阅读的路线图：
 
-| Area | Path |
+| 领域 | 路径 |
 |------|------|
-| SensorService main | `frameworks/native/services/sensorservice/SensorService.cpp` |
-| Sensor fusion core | `frameworks/native/services/sensorservice/Fusion.cpp` |
-| Virtual sensors | `frameworks/native/services/sensorservice/RotationVectorSensor.cpp`, `GravitySensor.cpp`, etc. |
-| Sensor HAL AIDL | `hardware/interfaces/sensors/aidl/android/hardware/sensors/` |
-| Default HAL impl | `hardware/interfaces/sensors/aidl/default/Sensors.cpp` |
-| Multi-HAL | `hardware/interfaces/sensors/aidl/default/multihal/` |
+| SensorService 主体 | `frameworks/native/services/sensorservice/SensorService.cpp` |
+| 传感器融合核心 | `frameworks/native/services/sensorservice/Fusion.cpp` |
+| 虚拟传感器 | `frameworks/native/services/sensorservice/RotationVectorSensor.cpp`、`GravitySensor.cpp` 等 |
+| 传感器 HAL AIDL | `hardware/interfaces/sensors/aidl/android/hardware/sensors/` |
+| 默认 HAL 实现 | `hardware/interfaces/sensors/aidl/default/Sensors.cpp` |
+| 多 HAL | `hardware/interfaces/sensors/aidl/default/multihal/` |
 | Java SensorManager | `frameworks/base/core/java/android/hardware/SensorManager.java` |
 | SystemSensorManager | `frameworks/base/core/java/android/hardware/SystemSensorManager.java` |
-| Sensor JNI | `frameworks/base/core/jni/android_hardware_SensorManager.cpp` |
-| CTS tests | `cts/tests/sensor/src/android/hardware/cts/` |
-| VTS tests | `hardware/interfaces/sensors/aidl/vts/` |
+| 传感器 JNI | `frameworks/base/core/jni/android_hardware_SensorManager.cpp` |
+| CTS 测试 | `cts/tests/sensor/src/android/hardware/cts/` |
+| VTS 测试 | `hardware/interfaces/sensors/aidl/vts/` |
 
 ---
+## 概述
 
-## Summary
+Android 传感器框架（Android sensor framework）是一个分层的流水线，旨在同时确保正确性和效率：
 
-The Android sensor framework is a layered pipeline designed for both
-correctness and efficiency:
+1. **硬件抽象层（HAL）**（`ISensors` AIDL 接口）是供应商提供的与硬件交互的接口。它利用快速消息队列（Fast Message Queues）实现零拷贝事件传输，并支持批处理（batching）、直接通道（direct channels）、动态传感器（dynamic sensors）和数据注入（data injection）等功能。
 
-1. **The HAL** (`ISensors` AIDL) is the vendor-provided interface that
-   talks to hardware.  It uses Fast Message Queues for zero-copy event
-   transport and supports features like batching, direct channels, dynamic
-   sensors, and data injection.
+2. **`SensorService`** 是负责管理所有传感器连接生命周期的原生系统服务。它专用的 `SCHED_FIFO` 轮询线程从 HAL 读取事件，将其送入传感器融合（sensor fusion）处理，再分发到每个客户端的 `BitTube` 套接字。该服务会强制执行频率上限（rate capping）、传感器隐私、基于 UID 的访问控制以及唤醒锁（wake lock）管理。
 
-2. **SensorService** is the native system service that manages the
-   lifecycle of all sensor connections.  Its dedicated `SCHED_FIFO` polling
-   thread reads events from the HAL, feeds them through sensor fusion,
-   and dispatches them to per-client `BitTube` sockets.  It enforces
-   rate capping, sensor privacy, UID-based access control, and wake lock
-   management.
+3. **传感器融合（SensorFusion）** 实现了三种模式（9轴、无磁、无陀螺）的扩展卡尔曼滤波器（Extended Kalman Filter），以便从原始的加速度计、陀螺仪（gyroscope）和磁力计（magnetometer）数据生成虚拟传感器，如旋转向量（rotation vector）、重力（gravity）和线性加速度（linear acceleration）。
 
-3. **SensorFusion** implements an Extended Kalman Filter in three modes
-   (9-axis, no-mag, no-gyro) to produce virtual sensors like rotation
-   vector, gravity, and linear acceleration from raw accelerometer,
-   gyroscope, and magnetometer data.
+4. **Java API**（`SensorManager`）为应用层提供了传感器发现、注册、批处理配置、触发传感器（trigger sensors）、直接通道以及动态传感器回调（dynamic sensor callbacks）的接口。
 
-4. **The Java API** (`SensorManager`) provides the application-facing
-   interface for sensor discovery, registration, batching configuration,
-   trigger sensors, direct channels, and dynamic sensor callbacks.
+5. **电源管理（power management）** 贯穿整个技术栈：批处理可减少应用处理器（AP）的唤醒次数，唤醒锁协议（wake-lock protocols）确保在挂起期间不丢失事件，而 UID 策略则会对后台应用进行限制。
 
-5. **Power management** spans the entire stack: batching reduces AP wake-ups,
-   wake-lock protocols ensure events are not lost during suspend, and
-   UID policy throttles background applications.
+6. **头部追踪（head tracking）**（`HEAD_TRACKER`）通过蓝牙动态传感器实现耳机的空间音频（spatial audio），为音频空间化器（Spatializer）提供数据。
 
-6. **Head tracking** (`HEAD_TRACKER`) enables spatial audio in headphones
-   via Bluetooth dynamic sensors, feeding the audio Spatializer.
+7. **Android 17** 新增了冻结客户端路径（frozen-client path），使得 `SensorService` 能够停止向框架已冻结的进程发送事件流（这些进程通过空的 `ISensorClientListener` Binder 及 Binder 冻结状态回调注册），同时引入了 CHRE（Context Hub Runtime Environment）**数据流（data flows）**——一种共享内存流式原语，能以最少的拷贝次数和按接收端（per-sink）制定的唤醒策略，在纳应用（nanoapps）与主机之间传输高吞吐量的传感器数据。
 
-7. **Android 17** adds a frozen-client path so `SensorService` stops
-   streaming events to processes the framework has frozen (registered via the
-   empty `ISensorClientListener` binder and binder frozen-state callbacks), and
-   introduces CHRE **data flows** -- a shared-memory streaming primitive that
-   moves high-throughput sensor data between nanoapps and the host with minimal
-   copies and per-sink wake-up policies.
-
-The key design principle throughout is that sensor data flows through a
-single, well-audited path -- from hardware through the HAL, through
-`SensorService`, and out to applications -- with power policy and access
-control enforced at the service layer.
+贯穿始终的关键设计原则是，传感器数据沿着一条经过良好审计的单一路径流动——从硬件到 HAL，经 `SensorService`，最终到达应用——并在服务层强制执行电源策略和访问控制。

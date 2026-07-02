@@ -1,46 +1,23 @@
-# Chapter 25: View System and Input Dispatch
+# 第25章：视图系统与输入分发
 
-The Android **View System** is the client-side rendering and event-handling
-framework that transforms declarative XML (or programmatic construction) into
-the interactive pixels on screen.  It occupies the application process -- in
-contrast to the server-side WindowManagerService discussed in Chapter 23 --
-and communicates with the server through the bridge object `ViewRootImpl`.
+Android 的**视图系统（View System）**是一个客户端渲染和事件处理框架，它将声明式 XML（或程序化构建）转化为屏幕上的交互像素。它驻留在应用进程中——与第 23 章讨论的服务器端 WindowManagerService 相对——并通过桥接对象 `ViewRootImpl` 与服务器通信。
 
-Every button press, scroll gesture, keyboard navigation event, and
-accessibility query flows through the view hierarchy.  Every animation frame
-is orchestrated by the `Choreographer`, funneled through `ViewRootImpl`'s
-`performTraversals()`, and ultimately rasterized by HWUI on a dedicated
-render thread.
+每一次按钮按压、滚动手势、键盘导航事件以及可访问性查询都流经视图层次结构。每个动画帧都由 `Choreographer` 编排，通过 `ViewRootImpl` 的 `performTraversals()` 汇聚，最终由 HWUI 在专用渲染线程上栅格化。
 
-This chapter provides an exhaustive, source-level tour of the view system.
-We will trace the full lifecycle from XML inflation to hardware-accelerated
-rendering, dissect the touch dispatch algorithm in exact detail, and examine
-the machinery behind focus, accessibility, window insets, and custom views.
+本章提供了对视图系统详尽且基于源代码的讲解。我们将追踪从 XML 解析到硬件加速渲染的完整生命周期，精确详尽地剖析触摸分发算法，并检视焦点、可访问性、窗口插页（window insets）和自定义视图背后的机制。
 
 ---
+## 25.1 视图层次：View、ViewGroup、ViewRootImpl
 
-## 25.1 View Hierarchy: View, ViewGroup, ViewRootImpl
+### 25.1.1 基本类
 
-### 25.1.1 The Fundamental Classes
+Android 视图（View）系统构建于三大支柱之上：
 
-The Android view system is built on three pillars:
+1. **`View`** —— 原子构建块。屏幕上每个可见元素（Button、TextView、ImageView、自定义控件）都是 `View` 的子类。`View.java` 超过 35,000 行，是 Android 框架中最大的文件之一，负责处理测量、布局、绘制、触摸事件、焦点、无障碍、动画等。
 
-1. **`View`** -- the atomic building block.  Every visible element on screen
-   (Button, TextView, ImageView, custom widgets) is a `View` subclass.  At
-   over 35,000 lines, `View.java` is one of the largest files in the Android
-   framework, handling measurement, layout, drawing, touch events, focus,
-   accessibility, animations, and more.
+2. **`ViewGroup`** —— 复合容器。`ViewGroup extends View` 并可以持有一个有序的子 `View` 对象列表。诸如 `LinearLayout`、`FrameLayout`、`ConstraintLayout` 和 `RecyclerView` 等布局都是 `ViewGroup` 的子类。
 
-2. **`ViewGroup`** -- the composite container.  `ViewGroup extends View` and
-   can hold an ordered list of child `View` objects.  Layouts like
-   `LinearLayout`, `FrameLayout`, `ConstraintLayout`, and `RecyclerView` are
-   all `ViewGroup` subclasses.
-
-3. **`ViewRootImpl`** -- the bridge.  A single `ViewRootImpl` instance sits
-   at the top of each window's view hierarchy, connecting the application's
-   view tree to the `WindowManagerService` in `system_server`.  It owns the
-   `Surface`, manages the `Choreographer` callback, and drives the entire
-   measure-layout-draw cycle through `performTraversals()`.
+3. **`ViewRootImpl`** —— 桥梁。每个窗口的视图层次顶层都有一个 `ViewRootImpl` 实例，它将应用的视图树连接到 `system_server` 中的 `WindowManagerService`。它拥有 `Surface`、管理 `Choreographer` 回调，并通过 `performTraversals()` 驱动整个测量-布局-绘制循环。
 
 ```
 Source: frameworks/base/core/java/android/view/ViewGroup.java (line 142)
@@ -54,7 +31,7 @@ Source: frameworks/base/core/java/android/view/ViewGroup.java (line 142)
     }
 ```
 
-### 25.1.2 Class Hierarchy
+### 25.1.2 类层次结构
 
 ```mermaid
 classDiagram
@@ -113,11 +90,9 @@ classDiagram
     ViewRootImpl --> Surface : mSurface
 ```
 
-### 25.1.3 The Window-View Relationship
+### 25.1.3 窗口与视图的关系
 
-Each window in Android corresponds to exactly one `ViewRootImpl` instance.
-When `WindowManagerImpl.addView()` is called (e.g., when an Activity's
-`DecorView` is first displayed), the following chain executes:
+Android 中每个窗口对应一个 `ViewRootImpl` 实例。当调用 `WindowManagerImpl.addView()` 时（例如，当 Activity 的 `DecorView` 首次显示时），将执行以下链式调用：
 
 ```
 WindowManagerImpl.addView(decorView, layoutParams)
@@ -126,7 +101,7 @@ WindowManagerImpl.addView(decorView, layoutParams)
        -> viewRootImpl.setView(decorView, layoutParams, panelParent)
 ```
 
-Inside `ViewRootImpl.setView()` (line 1649):
+在 `ViewRootImpl.setView()` 内部（第 1649 行）：
 
 ```
 Source: frameworks/base/core/java/android/view/ViewRootImpl.java
@@ -150,18 +125,15 @@ Source: frameworks/base/core/java/android/view/ViewRootImpl.java
                 ...
 ```
 
-Key points from this code:
+从这段代码中得出的关键点：
 
-- The `ViewRootImpl` stores the root view in `mView`.
-- `requestLayout()` is called *before* the window is added to the server, so
-  the first measure/layout pass happens before any input events arrive.
-- An `InputChannel` is created to receive input events from the
-  `InputDispatcher` running in the system server.
+- `ViewRootImpl` 将根视图存储在 `mView` 中。
+- `requestLayout()` 在窗口添加到服务器*之前*被调用，因此第一次测量/布局过程会在任何输入事件到达之前完成。
+- 创建一个 `InputChannel` 来接收从系统服务器中运行的 `InputDispatcher` 发送的输入事件。
 
-### 25.1.4 The AttachInfo Structure
+### 25.1.4 AttachInfo 结构
 
-When a `View` is attached to a window, it receives an `AttachInfo` object that
-contains per-window state shared by every view in the tree:
+当 `View` 附加到窗口时，它会收到一个 `AttachInfo` 对象，该对象包含树中每个视图共享的每窗口状态：
 
 ```mermaid
 graph TB
@@ -178,16 +150,11 @@ graph TB
     View -->|receives via dispatchAttachedToWindow| AttachInfo
 ```
 
-Each view in the hierarchy holds a reference to this single `AttachInfo`,
-giving it access to the handler for posting messages, the renderer for
-hardware acceleration, the window visibility state, and the tree observer
-for layout-change callbacks.
+层次结构中的每个视图都持有对这一个 `AttachInfo` 的引用，从而可以访问用于发布消息的处理程序、用于硬件加速的渲染器、窗口可见性状态以及用于布局更改回调的树观察者。
 
-### 25.1.5 View Identity and the View Tree
+### 25.1.5 视图标识与视图树
 
-Every view has a numeric ID (set via `android:id` in XML or `setId()` in
-code) and an optional transient name.  The `findViewById()` method performs
-a depth-first search through the view tree to locate a view by ID:
+每个视图都有一个数字 ID（通过 XML 中的 `android:id` 或代码中的 `setId()` 设置）和一个可选的临时名称。`findViewById()` 方法对视图树执行深度优先搜索以按 ID 定位视图：
 
 ```mermaid
 graph TD
@@ -205,7 +172,7 @@ graph TD
     LinearLayout --> ImageView
 ```
 
-The tree is stored as an array inside each `ViewGroup`:
+树在每个 `ViewGroup` 内存储为数组：
 
 ```
 Source: frameworks/base/core/java/android/view/ViewGroup.java
@@ -214,36 +181,33 @@ Source: frameworks/base/core/java/android/view/ViewGroup.java
     private int mChildrenCount;
 ```
 
-Children are drawn in array order (index 0 is drawn first, behind later
-children), though `getChildDrawingOrder()` can customize this.
+子视图按数组顺序绘制（索引 0 先绘制，位于后面子视图之后），不过 `getChildDrawingOrder()` 可以自定义此顺序。
 
-### 25.1.6 Private Flags: The Internal State Machine
+### 25.1.6 私有标志：内部状态机
 
-`View` maintains its state through a set of private flag bitmasks stored in
-`mPrivateFlags`, `mPrivateFlags2`, `mPrivateFlags3`, and `mPrivateFlags4`.
-These flags control nearly every aspect of the view lifecycle:
+`View` 通过存储在 `mPrivateFlags`、`mPrivateFlags2`、`mPrivateFlags3` 和 `mPrivateFlags4` 中的一组私有标志位掩码来维护其状态。这些标志控制视图生命周期的几乎每个方面：
 
-| Flag | Field | Hex | Meaning |
-|------|-------|-----|---------|
-| `PFLAG_WANTS_FOCUS` | mPrivateFlags | `0x00000001` | View requested focus during layout |
-| `PFLAG_FOCUSED` | mPrivateFlags | `0x00000002` | View currently has focus |
-| `PFLAG_SELECTED` | mPrivateFlags | `0x00000004` | View is selected |
-| `PFLAG_HAS_BOUNDS` | mPrivateFlags | `0x00000010` | View has been assigned bounds |
-| `PFLAG_DRAWN` | mPrivateFlags | `0x00000020` | View has been drawn at least once |
-| `PFLAG_DRAW_ANIMATION` | mPrivateFlags | `0x00000040` | View is being animated |
-| `PFLAG_SKIP_DRAW` | mPrivateFlags | `0x00000080` | View has no drawing content |
-| `PFLAG_REQUEST_TRANSPARENT_REGIONS` | mPrivateFlags | `0x00000200` | Requests transparent regions |
-| `PFLAG_DRAWABLE_STATE_DIRTY` | mPrivateFlags | `0x00000400` | Drawable state needs refresh |
-| `PFLAG_MEASURED_DIMENSION_SET` | mPrivateFlags | `0x00000800` | setMeasuredDimension() was called |
-| `PFLAG_FORCE_LAYOUT` | mPrivateFlags | `0x00001000` | Force next measure/layout |
-| `PFLAG_LAYOUT_REQUIRED` | mPrivateFlags | `0x00002000` | Layout needed after measure |
-| `PFLAG_PRESSED` | mPrivateFlags | `0x00004000` | View is pressed (touch down) |
-| `PFLAG_DRAWING_CACHE_VALID` | mPrivateFlags | `0x00008000` | Drawing cache is valid |
-| `PFLAG_DIRTY` | mPrivateFlags | `0x00200000` | View needs redrawing |
-| `PFLAG_INVALIDATED` | mPrivateFlags | `0x80000000` | View is invalidated |
-| `PFLAG_PREPRESSED` | mPrivateFlags | `0x02000000` | Pre-pressed state (tap delay) |
+| 标志 | 字段 | 十六进制 | 含义 |
+|------|-------|---------|------|
+| `PFLAG_WANTS_FOCUS` | mPrivateFlags | `0x00000001` | 视图在布局期间请求焦点 |
+| `PFLAG_FOCUSED` | mPrivateFlags | `0x00000002` | 视图当前拥有焦点 |
+| `PFLAG_SELECTED` | mPrivateFlags | `0x00000004` | 视图被选中 |
+| `PFLAG_HAS_BOUNDS` | mPrivateFlags | `0x00000010` | 视图已被分配边界 |
+| `PFLAG_DRAWN` | mPrivateFlags | `0x00000020` | 视图至少被绘制过一次 |
+| `PFLAG_DRAW_ANIMATION` | mPrivateFlags | `0x00000040` | 视图正在动画中 |
+| `PFLAG_SKIP_DRAW` | mPrivateFlags | `0x00000080` | 视图没有绘制内容 |
+| `PFLAG_REQUEST_TRANSPARENT_REGIONS` | mPrivateFlags | `0x00000200` | 请求透明区域 |
+| `PFLAG_DRAWABLE_STATE_DIRTY` | mPrivateFlags | `0x00000400` | 可绘制状态需要刷新 |
+| `PFLAG_MEASURED_DIMENSION_SET` | mPrivateFlags | `0x00000800` | 已调用 setMeasuredDimension() |
+| `PFLAG_FORCE_LAYOUT` | mPrivateFlags | `0x00001000` | 强制进行下一次测量/布局 |
+| `PFLAG_LAYOUT_REQUIRED` | mPrivateFlags | `0x00002000` | 测量后需要布局 |
+| `PFLAG_PRESSED` | mPrivateFlags | `0x00004000` | 视图被按压（触摸按下） |
+| `PFLAG_DRAWING_CACHE_VALID` | mPrivateFlags | `0x00008000` | 绘制缓存有效 |
+| `PFLAG_DIRTY` | mPrivateFlags | `0x00200000` | 视图需要重新绘制 |
+| `PFLAG_INVALIDATED` | mPrivateFlags | `0x80000000` | 视图已失效 |
+| `PFLAG_PREPRESSED` | mPrivateFlags | `0x02000000` | 预按压状态（触摸延迟） |
 
-The lifecycle of these flags during a single frame:
+这些标志在单帧期间的生命周期：
 
 ```mermaid
 stateDiagram-v2
@@ -260,9 +224,7 @@ stateDiagram-v2
     CacheValid --> [*]: Frame complete
 ```
 
-Understanding these flags is essential for debugging -- when a view refuses
-to draw, the flags reveal exactly where in the pipeline it got stuck.  The
-`View.toString()` method outputs a compact representation:
+理解这些标志对于调试至关重要——当视图拒绝绘制时，标志会揭示它在流水线中的具体卡住位置。`View.toString()` 方法输出一个紧凑的表示：
 
 ```
 // Example output from View.toString() debug mode:
@@ -270,9 +232,9 @@ to draw, the flags reveal exactly where in the pipeline it got stuck.  The
 // | | flags: V=VISIBLE, E=ENABLED, F=FOCUSED, etc.
 ```
 
-### 25.1.7 View Coordinate Systems
+### 25.1.7 视图坐标系
 
-Views use multiple coordinate systems that can be confusing:
+视图使用多个可能令人混淆的坐标系：
 
 ```mermaid
 graph TB
@@ -302,37 +264,32 @@ graph TB
     LC --> SAC
 ```
 
-| Coordinate System | Origin | Used By |
-|-------------------|--------|---------|
-| Screen | Top-left of physical display | `getLocationOnScreen()`, accessibility |
-| Window | Top-left of window surface | `getLocationInWindow()`, touch events |
-| Parent | View's position in parent | `mLeft`, `mTop`, `getX()`, `getY()` |
-| Local | Top-left of view's content area | `onDraw()`, `onTouchEvent()` |
-| Scroll | Offset by scroll position | Canvas in `onDraw()` |
+| 坐标系 | 原点 | 用途 |
+|---------|------|------|
+| 屏幕（Screen） | 物理显示屏的左上角 | `getLocationOnScreen()`，无障碍 |
+| 窗口（Window） | 窗口表面的左上角 | `getLocationInWindow()`，触摸事件 |
+| 父布局（Parent） | 视图在父布局中的位置 | `mLeft`，`mTop`，`getX()`，`getY()` |
+| 局部（Local） | 视图内容区域的左上角 | `onDraw()`，`onTouchEvent()` |
+| 滚动（Scroll） | 按滚动位置偏移 | `onDraw()` 中的 Canvas |
 
-The `getX()` and `getY()` methods return the visual position including
-translation: `getX() = mLeft + getTranslationX()`.  This is important for
-views being animated -- `getLeft()` returns the layout position, while
-`getX()` returns the actual visual position.
+`getX()` 和 `getY()` 方法返回包含平移的可视位置：`getX() = mLeft + getTranslationX()`。这对于正在动画的视图很重要——`getLeft()` 返回布局位置，而 `getX()` 返回实际的可视位置。
 
 ### 25.1.8 ViewTreeObserver
 
-Each view hierarchy has a `ViewTreeObserver` that provides callbacks for
-global layout events:
+每个视图层次都有一个 `ViewTreeObserver`，提供全局布局事件的回调：
 
-| Callback | When Fired |
-|----------|------------|
-| `OnGlobalLayoutListener` | After layout pass completes |
-| `OnPreDrawListener` | Just before drawing; can cancel the draw |
-| `OnDrawListener` | During each draw pass |
-| `OnScrollChangedListener` | When any view scrolls |
-| `OnGlobalFocusChangeListener` | When focus moves between views |
-| `OnWindowAttachListener` | When view tree attaches/detaches from window |
-| `OnWindowFocusChangeListener` | When window gains/loses focus |
-| `OnTouchModeChangeListener` | When touch mode changes |
+| 回调 | 触发时机 |
+|------|----------|
+| `OnGlobalLayoutListener` | 布局过程完成后 |
+| `OnPreDrawListener` | 即将绘制前；可以取消绘制 |
+| `OnDrawListener` | 每次绘制过程中 |
+| `OnScrollChangedListener` | 当任何视图滚动时 |
+| `OnGlobalFocusChangeListener` | 当焦点在视图之间移动时 |
+| `OnWindowAttachListener` | 当视图树附加/分离窗口时 |
+| `OnWindowFocusChangeListener` | 当窗口获得/失去焦点时 |
+| `OnTouchModeChangeListener` | 当触摸模式改变时 |
 
-`OnGlobalLayoutListener` is commonly used to measure views after they have
-been laid out, since `getWidth()` / `getHeight()` return 0 before layout:
+`OnGlobalLayoutListener` 通常用于在视图布局完成后测量它们，因为在布局前 `getWidth()` / `getHeight()` 返回 0：
 
 ```java
 view.getViewTreeObserver().addOnGlobalLayoutListener(
@@ -350,15 +307,11 @@ view.getViewTreeObserver().addOnGlobalLayoutListener(
 ```
 
 ---
+## 25.2 测量-布局-绘制循环
 
-## 25.2 Measure-Layout-Draw Cycle
+Android 视图系统的核心渲染循环是**测量-布局-绘制**循环，由 `ViewRootImpl.performTraversals()` 驱动。当 UI 需要更新时，该方法在每一帧调用一次，由 `Choreographer` 在下一个 VSYNC 触发。
 
-The core rendering loop of the Android view system is the
-**measure-layout-draw** cycle, driven by `ViewRootImpl.performTraversals()`.
-This method is called once per frame when the UI needs updating, triggered
-by `Choreographer` on the next VSYNC.
-
-### 25.2.1 The Three Phases
+### 25.2.1 三个阶段
 
 ```mermaid
 sequenceDiagram
@@ -393,11 +346,9 @@ sequenceDiagram
     Child->>Child: draw(canvas)
 ```
 
-### 25.2.2 MeasureSpec: The Constraint Protocol
+### 25.2.2 MeasureSpec：约束协议
 
-The measurement system communicates constraints from parent to child using
-`MeasureSpec`, a packed 32-bit integer that encodes both a **mode** and a
-**size** in a single `int`:
+测量系统使用 `MeasureSpec`（一个打包的 32 位整数，将**模式**和**大小**编码在一个 `int` 中）从父视图向子视图传递约束：
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 31989)
@@ -424,16 +375,15 @@ Source: frameworks/base/core/java/android/view/View.java (line 31989)
     }
 ```
 
-The three modes and their meaning:
+三种模式及其含义：
 
-| Mode | Value | Meaning | Triggered by |
+| 模式 | 值 | 含义 | 触发条件 |
 |------|-------|---------|-------------|
-| `EXACTLY` | `0x40000000` | Child must be exactly this size | `match_parent` or explicit dp/px |
-| `AT_MOST` | `0x80000000` | Child can be up to this size | `wrap_content` |
-| `UNSPECIFIED` | `0x00000000` | No constraint; child decides | ScrollView measuring its child |
+| `EXACTLY` | `0x40000000` | 子视图必须精确为此大小 | `match_parent` 或显式 dp/px |
+| `AT_MOST` | `0x80000000` | 子视图可以最大为此大小 | `wrap_content` |
+| `UNSPECIFIED` | `0x00000000` | 无约束；子视图自行决定 | ScrollView 测量其子视图 |
 
-The two high bits store the mode and the remaining 30 bits store the size,
-giving a maximum measurable dimension of 2^30 - 1 = 1,073,741,823 pixels.
+高两位存储模式，剩余 30 位存储大小，最大可测量维度为 2^30 - 1 = 1,073,741,823 像素。
 
 ```mermaid
 graph LR
@@ -447,21 +397,13 @@ graph LR
     Bits31_30 -->|"10"| AT_MOST
 ```
 
-### 25.2.3 View.measure() -- The Entry Point
+### 25.2.3 View.measure() —— 入口点
 
-`View.measure()` is declared `final` -- subclasses cannot override it.
-Instead they override `onMeasure()`.  The `measure()` method handles:
+`View.measure()` 被声明为 `final`——子类不能重写它，而是重写 `onMeasure()`。`measure()` 方法处理：
 
-1. **Measure cache** -- a `LongSparseLongArray` keyed by the concatenation
-   of width and height MeasureSpecs.  If the same constraints were used
-   before and the view has not been force-laid-out, the cached dimensions
-   are reused without calling `onMeasure()`.
-
-2. **Force layout flag** -- `PFLAG_FORCE_LAYOUT` forces a new measurement
-   regardless of cache state.
-
-3. **Optical bounds** -- adjustments for views with optical insets (e.g.,
-   shadows in 9-patch backgrounds).
+1. **测量缓存**——一个 `LongSparseLongArray`，以宽度和高度 MeasureSpec 的拼接为键。如果之前使用过相同的约束且视图未被强制布局，则直接复用缓存的尺寸，而不调用 `onMeasure()`。
+2. **强制布局标志**——`PFLAG_FORCE_LAYOUT` 强制进行新的测量，忽略缓存状态。
+3. **光学边界**——针对具有光学插入（例如 9-patch 背景中的阴影）的视图进行的调整。
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 28787)
@@ -498,13 +440,11 @@ Source: frameworks/base/core/java/android/view/View.java (line 28787)
     }
 ```
 
-The contract is strict: if you override `onMeasure()`, you **must** call
-`setMeasuredDimension()`.  Failure to do so throws an `IllegalStateException`.
+约定很严格：如果重写 `onMeasure()`，**必须**调用 `setMeasuredDimension()`，否则会抛出 `IllegalStateException`。
 
-### 25.2.4 The Default onMeasure()
+### 25.2.4 默认的 onMeasure()
 
-The base `View.onMeasure()` simply picks the larger of the background size
-and the minimum size:
+基本的 `View.onMeasure()` 仅选择背景大小和最小大小中较大的一个：
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 28917)
@@ -516,41 +456,33 @@ Source: frameworks/base/core/java/android/view/View.java (line 28917)
     }
 ```
 
-`getDefaultSize()` returns the spec size for EXACTLY and AT_MOST, and the
-suggested minimum for UNSPECIFIED.  This is why a bare custom `View` with
-`wrap_content` fills its parent unless `onMeasure()` is overridden.
+`getDefaultSize()` 对于 EXACTLY 和 AT_MOST 模式返回规范大小，对于 UNSPECIFIED 模式返回建议的最小值。这就是为什么一个未经重写 `onMeasure()` 的裸自定义 `View` 使用 `wrap_content` 时会填充其父视图。
 
-### 25.2.5 ViewGroup Measurement
+### 25.2.5 ViewGroup 测量
 
-`ViewGroup` does not override `onMeasure()` directly -- it is abstract.
-Instead it provides helper methods for subclasses:
+`ViewGroup` 不直接重写 `onMeasure()`——它是抽象的，而是为子类提供辅助方法：
 
-- **`measureChild(child, parentWidthSpec, parentHeightSpec)`** -- creates
-  child specs from parent specs minus padding, then calls `child.measure()`.
-- **`measureChildWithMargins(child, parentWidthSpec, widthUsed,
-  parentHeightSpec, heightUsed)`** -- like `measureChild` but also accounts
-  for the child's margins and space already consumed by other children.
-- **`getChildMeasureSpec(parentSpec, padding, childDimension)`** -- the
-  core algorithm that combines a parent's constraint with a child's
-  `LayoutParams` dimension to produce the child's `MeasureSpec`.
+- **`measureChild(child, parentWidthSpec, parentHeightSpec)`**——根据父视图规范减去内边距创建子视图规范，然后调用 `child.measure()`。
+- **`measureChildWithMargins(child, parentWidthSpec, widthUsed, parentHeightSpec, heightUsed)`**——类似于 `measureChild`，但额外考虑子视图的外边距以及已被其他子视图占用的空间。
+- **`getChildMeasureSpec(parentSpec, padding, childDimension)`**——核心算法，将父视图的约束与子视图的 `LayoutParams` 维度结合，生成子视图的 `MeasureSpec`。
 
-The spec-combination table:
+规范组合表：
 
-| Parent Mode | Child LayoutParams | Result Mode | Result Size |
+| 父模式 | 子 LayoutParams | 结果模式 | 结果大小 |
 |-------------|-------------------|-------------|-------------|
-| EXACTLY | exact dp | EXACTLY | child size |
-| EXACTLY | match_parent | EXACTLY | parent size - padding |
-| EXACTLY | wrap_content | AT_MOST | parent size - padding |
-| AT_MOST | exact dp | EXACTLY | child size |
-| AT_MOST | match_parent | AT_MOST | parent size - padding |
-| AT_MOST | wrap_content | AT_MOST | parent size - padding |
-| UNSPECIFIED | exact dp | EXACTLY | child size |
+| EXACTLY | 精确 dp | EXACTLY | 子视图大小 |
+| EXACTLY | match_parent | EXACTLY | 父视图大小 - 内边距 |
+| EXACTLY | wrap_content | AT_MOST | 父视图大小 - 内边距 |
+| AT_MOST | 精确 dp | EXACTLY | 子视图大小 |
+| AT_MOST | match_parent | AT_MOST | 父视图大小 - 内边距 |
+| AT_MOST | wrap_content | AT_MOST | 父视图大小 - 内边距 |
+| UNSPECIFIED | 精确 dp | EXACTLY | 子视图大小 |
 | UNSPECIFIED | match_parent | UNSPECIFIED | 0 |
 | UNSPECIFIED | wrap_content | UNSPECIFIED | 0 |
 
-### 25.2.6 View.layout() -- Positioning
+### 25.2.6 View.layout() —— 定位
 
-After measurement, `performLayout()` positions the root view at (0, 0):
+测量之后，`performLayout()` 将根视图定位在 (0, 0)：
 
 ```
 Source: frameworks/base/core/java/android/view/ViewRootImpl.java (line 5554)
@@ -558,7 +490,7 @@ Source: frameworks/base/core/java/android/view/ViewRootImpl.java (line 5554)
     host.layout(0, 0, host.getMeasuredWidth(), host.getMeasuredHeight());
 ```
 
-`View.layout()` (line 26040) stores the position and calls `onLayout()`:
+`View.layout()`（第 26040 行）存储位置并调用 `onLayout()`：
 
 ```
 Source: frameworks/base/core/java/android/view/View.java
@@ -594,13 +526,11 @@ Source: frameworks/base/core/java/android/view/View.java
     }
 ```
 
-Notice the re-measurement guard: if the view was served from the measure
-cache (`PFLAG3_MEASURE_NEEDED_BEFORE_LAYOUT`), `onMeasure()` is called
-again before layout to ensure a fresh measurement.
+注意重新测量的保护：如果视图是从测量缓存中提供的（`PFLAG3_MEASURE_NEEDED_BEFORE_LAYOUT`），则在布局之前再次调用 `onMeasure()` 以确保测量是最新的。
 
-### 25.2.7 View.draw() -- The Seven Steps
+### 25.2.7 View.draw() —— 七个步骤
 
-`View.draw()` (line 25493) executes drawing in a precisely defined order:
+`View.draw()`（第 25493 行）按精确定义的顺序执行绘制：
 
 ```
 Source: frameworks/base/core/java/android/view/View.java
@@ -642,16 +572,11 @@ graph TD
     style D fill:#e8f5e9
 ```
 
-For `ViewGroup`, `dispatchDraw()` iterates over children and calls
-`drawChild()` for each, which in turn calls `child.draw(canvas, this, ...)`.
+对于 `ViewGroup`，`dispatchDraw()` 遍历子视图并对每个子视图调用 `drawChild()`，进而调用 `child.draw(canvas, this, ...)`。
 
-### 25.2.8 The PFLAG_SKIP_DRAW Optimization
+### 25.2.8 PFLAG_SKIP_DRAW 优化
 
-Many `ViewGroup` subclasses (like `LinearLayout`, `FrameLayout`) have no
-custom drawing of their own -- they merely contain children.  When a
-`ViewGroup` has no background, no foreground, and no custom drawing, the
-framework sets `PFLAG_SKIP_DRAW`, and `updateDisplayListIfDirty()` bypasses
-`draw()` entirely, calling `dispatchDraw()` directly:
+许多 `ViewGroup` 子类（如 `LinearLayout`、`FrameLayout`）自身没有自定义绘制——它们仅仅包含子视图。当 `ViewGroup` 没有背景、没有前景、也没有自定义绘制时，框架会设置 `PFLAG_SKIP_DRAW`，并且 `updateDisplayListIfDirty()` 会绕过 `draw()`，直接调用 `dispatchDraw()`：
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 24771)
@@ -667,17 +592,13 @@ Source: frameworks/base/core/java/android/view/View.java (line 24771)
     }
 ```
 
-This optimization is significant: in a typical deep view hierarchy, many
-intermediate `ViewGroup` nodes skip most of the draw pipeline.
+此优化非常重要：在典型的深层视图层次结构中，许多中间的 `ViewGroup` 节点跳过了大部分绘制管道。
 
-### 25.2.9 requestLayout() and invalidate()
+### 25.2.9 requestLayout() 和 invalidate()
 
-Two methods trigger re-rendering, but they serve different purposes:
+这两个方法触发重新渲染，但用途不同：
 
-**`requestLayout()`** -- signals that the view's dimensions or position may
-have changed.  It walks up the parent chain, setting `PFLAG_FORCE_LAYOUT`
-on each ancestor until reaching `ViewRootImpl`, which calls
-`scheduleTraversals()`.  This triggers a full measure-layout-draw cycle.
+**`requestLayout()`** —— 表示视图的尺寸或位置可能已更改。它会向上遍历父视图链，在每个祖先上设置 `PFLAG_FORCE_LAYOUT`，直到到达 `ViewRootImpl`，然后调用 `scheduleTraversals()`。这会触发完整的测量-布局-绘制循环。
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 28723)
@@ -697,7 +618,7 @@ Source: frameworks/base/core/java/android/view/View.java (line 28723)
     }
 ```
 
-The propagation up the parent chain into a full measure-layout-draw cycle:
+向上传播到父视图链，触发完整的测量-布局-绘制循环：
 
 ```mermaid
 graph TB
@@ -708,9 +629,7 @@ graph TB
     RL5 --> RL6["MEASURE + LAYOUT + DRAW"]
 ```
 
-**`invalidate()`** -- signals that the view's appearance has changed but its
-size and position have not.  It propagates a dirty rectangle up to
-`ViewRootImpl`, triggering only a draw pass (no measure or layout).
+**`invalidate()`** —— 表示视图的外观已更改，但尺寸和位置未变。它会将脏矩形向上传播到 `ViewRootImpl`，仅触发绘制阶段（无需测量或布局）。
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 21431, 21453)
@@ -737,7 +656,7 @@ Source: frameworks/base/core/java/android/view/View.java (line 21431, 21453)
     }
 ```
 
-The damage-rectangle propagation up to `ViewRootImpl`, triggering a draw-only pass:
+损坏矩形向上传播到 `ViewRootImpl`，触发仅绘制阶段：
 
 ```mermaid
 graph TB
@@ -748,13 +667,9 @@ graph TB
     INV5 --> INV6["DRAW only"]
 ```
 
-### 25.2.10 performTraversals() -- The Orchestrator
+### 25.2.10 performTraversals() —— 编排者
 
-`ViewRootImpl.performTraversals()` (line 3924) is the single largest method
-in the view system, spanning hundreds of lines.  It orchestrates the entire
-rendering pipeline.  In Android 17 it takes the frame's VSYNC timestamp
-(`performTraversals(long frameTimeNanos)`) so that animation, choreographer,
-and frame-rate-voting work can be pinned to a single consistent frame time:
+`ViewRootImpl.performTraversals()`（第 3924 行）是视图系统中最大的单个方法，跨越数百行。它编排整个渲染管道。在 Android 17 中，它接收帧的 VSYNC 时间戳（`performTraversals(long frameTimeNanos)`），以便动画、Choreographer 和帧率投票工作可以绑定到一个一致的帧时间：
 
 ```
 Source: frameworks/base/core/java/android/view/ViewRootImpl.java
@@ -800,15 +715,11 @@ Source: frameworks/base/core/java/android/view/ViewRootImpl.java
     }
 ```
 
-The critical subtlety is that `performTraversals()` may call
-`measureHierarchy()` *twice* -- once before relayout and once after -- if
-the window size changed as a result of measurement.  This two-pass behavior
-ensures that views see the final window dimensions during their last
-measurement.
+一个关键的微妙之处是 `performTraversals()` 可能调用 `measureHierarchy()` **两次**——一次在重新布局之前，一次在之后——如果窗口大小因测量而改变。这种两阶段行为确保视图在最后一次测量时看到最终的窗口尺寸。
 
-### 25.2.11 performMeasure, performLayout, and draw
+### 25.2.11 performMeasure、performLayout 和 draw
 
-These are thin wrappers that add tracing:
+这些是添加了跟踪的薄包装方法：
 
 ```
 Source: frameworks/base/core/java/android/view/ViewRootImpl.java (line 5472)
@@ -849,23 +760,16 @@ Source: frameworks/base/core/java/android/view/ViewRootImpl.java (line 5538)
     }
 ```
 
-The second layout pass handles the case where a view calls `requestLayout()`
-during `onLayout()`.  This is logged as a warning but is tolerated for
-backward compatibility.
+第二次布局阶段处理视图在 `onLayout()` 期间调用 `requestLayout()` 的情况。这种情况会记录为警告，但为了向后兼容性而被容忍。
 
 ---
+## 25.3 触摸事件分发
 
-## 25.3 Touch Event Dispatch
+Android 中的触摸分发机制是框架中最微妙的组成部分之一。理解它需要追踪事件从系统服务中的 `InputDispatcher` 经过 `ViewRootImpl` 直到最深层子视图的完整路径。
 
-The touch dispatch mechanism in Android is one of the most nuanced parts of
-the framework.  Understanding it requires following the event from the
-`InputDispatcher` in the system server through `ViewRootImpl` to the
-deepest child view.
+### 25.3.1 MotionEvent 结构剖析
 
-### 25.3.1 MotionEvent Anatomy
-
-Before tracing the dispatch chain, we must understand `MotionEvent` -- the
-object that carries all touch information:
+在跟踪分发链之前，我们必须理解 `MotionEvent` —— 承载所有触摸信息的对象：
 
 ```
 Source: frameworks/base/core/java/android/view/MotionEvent.java (line 199)
@@ -873,36 +777,30 @@ Source: frameworks/base/core/java/android/view/MotionEvent.java (line 199)
     public final class MotionEvent extends InputEvent implements Parcelable {
 ```
 
-A single `MotionEvent` can contain data for **multiple pointers** (fingers)
-simultaneously.  Each pointer has:
+单个 `MotionEvent` 可以同时包含**多个指针**（手指）的数据。每个指针具有：
 
-- **Pointer ID** -- stable identifier for the lifetime of the touch
-  (persists across MOVE events).
-- **Pointer Index** -- position in the current event's pointer array
-  (can change between events).
-- **X, Y coordinates** -- position in the receiving view's coordinate space.
-- **Pressure, Size, Touch Major/Minor** -- physical characteristics.
-- **Tool Type** -- `TOOL_TYPE_FINGER`, `TOOL_TYPE_STYLUS`, `TOOL_TYPE_MOUSE`,
-  `TOOL_TYPE_ERASER`, or `TOOL_TYPE_PALM`.
+- **指针 ID（Pointer ID）** —— 触摸生命周期的稳定标识符（在移动事件间保持不变）。
+- **指针索引（Pointer Index）** —— 当前事件指针数组中的位置（可在事件间变化）。
+- **X、Y 坐标** —— 在接收视图坐标空间中的位置。
+- **压力、尺寸、触摸主轴/次轴（Pressure, Size, Touch Major/Minor）** —— 物理特性。
+- **工具类型（Tool Type）** —— `TOOL_TYPE_FINGER`、`TOOL_TYPE_STYLUS`、`TOOL_TYPE_MOUSE`、`TOOL_TYPE_ERASER` 或 `TOOL_TYPE_PALM`。
 
-**Action codes:**
+**动作码：**
 
-| Action | Value | Meaning |
-|--------|-------|---------|
-| `ACTION_DOWN` | 0 | First finger touches the screen |
-| `ACTION_UP` | 1 | Last finger lifts off |
-| `ACTION_MOVE` | 2 | One or more fingers moved |
-| `ACTION_CANCEL` | 3 | Gesture canceled (e.g., parent intercepted) |
-| `ACTION_OUTSIDE` | 4 | Touch outside the window bounds |
-| `ACTION_POINTER_DOWN` | 5 + (index << 8) | Additional finger touches |
-| `ACTION_POINTER_UP` | 6 + (index << 8) | Non-last finger lifts off |
-| `ACTION_HOVER_MOVE` | 7 | Pointer moved while not touching |
-| `ACTION_HOVER_ENTER` | 9 | Pointer entered view bounds |
-| `ACTION_HOVER_EXIT` | 10 | Pointer exited view bounds |
+| 动作 | 值 | 含义 |
+|------|----|------|
+| `ACTION_DOWN` | 0 | 第一根手指触摸屏幕 |
+| `ACTION_UP` | 1 | 最后一根手指抬起 |
+| `ACTION_MOVE` | 2 | 一根或多根手指移动 |
+| `ACTION_CANCEL` | 3 | 手势取消（例如父视图拦截） |
+| `ACTION_OUTSIDE` | 4 | 触摸发生在窗口边界外 |
+| `ACTION_POINTER_DOWN` | 5 + (索引 << 8) | 额外手指触摸 |
+| `ACTION_POINTER_UP` | 6 + (索引 << 8) | 非最后一根手指抬起 |
+| `ACTION_HOVER_MOVE` | 7 | 指针在不触摸时移动 |
+| `ACTION_HOVER_ENTER` | 9 | 指针进入视图边界 |
+| `ACTION_HOVER_EXIT` | 10 | 指针离开视图边界 |
 
-The `ACTION_POINTER_DOWN` and `ACTION_POINTER_UP` actions encode the pointer
-index in the upper 8 bits.  Use `getActionMasked()` to strip the index, and
-`getActionIndex()` to retrieve it:
+`ACTION_POINTER_DOWN` 和 `ACTION_POINTER_UP` 动作将指针索引编码在高 8 位。使用 `getActionMasked()` 去除索引，使用 `getActionIndex()` 获取索引：
 
 ```java
 int actionMasked = event.getActionMasked();  // e.g., ACTION_POINTER_DOWN
@@ -910,9 +808,7 @@ int pointerIndex = event.getActionIndex();   // e.g., 1
 int pointerId = event.getPointerId(pointerIndex);  // Stable ID
 ```
 
-**Batching**: For efficiency, multiple `ACTION_MOVE` samples between VSYNC
-frames are batched into a single `MotionEvent`.  The latest coordinates are
-in the main event; historical samples are accessible via:
+**批处理（Batching）**：为了提高效率，在垂直同步帧之间的多个 `ACTION_MOVE` 样本会批处理到一个 `MotionEvent` 中。最新坐标在主事件中，历史样本可通过以下方式访问：
 
 ```java
 int historySize = event.getHistorySize();
@@ -923,45 +819,42 @@ for (int h = 0; h < historySize; h++) {
 }
 ```
 
-### 25.3.2 ViewConfiguration Touch Constants
+### 25.3.2 ViewConfiguration 触摸常量
 
-`ViewConfiguration` provides density-scaled constants that control touch
-behavior throughout the framework:
+`ViewConfiguration` 提供了经过密度缩放的常量，用于控制整个框架中的触摸行为：
 
 ```
 Source: frameworks/base/core/java/android/view/ViewConfiguration.java (line 50)
 ```
 
-| Constant | Default Value | Purpose |
-|----------|:------------:|---------|
-| `TAP_TIMEOUT` | 100 ms | Delay before confirming a tap (vs. scroll) |
-| `DOUBLE_TAP_TIMEOUT` | 300 ms | Max interval between double-tap events |
-| `DOUBLE_TAP_MIN_TIME` | 40 ms | Min interval (filter accidental double-taps) |
-| `LONG_PRESS_TIMEOUT` | 400 ms | Duration before long-press fires |
-| `PRESSED_STATE_DURATION` | 64 ms | Duration of pressed visual feedback |
-| `MULTI_PRESS_TIMEOUT` | 300 ms | Interval for multi-press detection |
-| `KEY_REPEAT_TIMEOUT` | 400 ms | Delay before key repeat starts |
-| `KEY_REPEAT_DELAY` | 50 ms | Interval between key repeats |
-| `SCROLL_BAR_FADE_DURATION` | 250 ms | Scrollbar fade-out animation time |
-| `SCROLL_BAR_DEFAULT_DELAY` | 300 ms | Delay before scrollbar fades |
+| 常量 | 默认值 | 用途 |
+|------|:------:|------|
+| `TAP_TIMEOUT` | 100 毫秒 | 确认轻触（与滚动区分）之前的延迟 |
+| `DOUBLE_TAP_TIMEOUT` | 300 毫秒 | 双击事件之间的最大间隔 |
+| `DOUBLE_TAP_MIN_TIME` | 40 毫秒 | 最小间隔（过滤意外双击） |
+| `LONG_PRESS_TIMEOUT` | 400 毫秒 | 长按触发前的持续时间 |
+| `PRESSED_STATE_DURATION` | 64 毫秒 | 按压视觉反馈的持续时间 |
+| `MULTI_PRESS_TIMEOUT` | 300 毫秒 | 多击检测的间隔 |
+| `KEY_REPEAT_TIMEOUT` | 400 毫秒 | 按键重复开始前的延迟 |
+| `KEY_REPEAT_DELAY` | 50 毫秒 | 按键重复之间的间隔 |
+| `SCROLL_BAR_FADE_DURATION` | 250 毫秒 | 滚动条淡出动画时间 |
+| `SCROLL_BAR_DEFAULT_DELAY` | 300 毫秒 | 滚动条淡出前的延迟 |
 
-Scaled (density-dependent) constants:
+经过缩放（与密度相关）的常量：
 
-| Method | Default (mdpi) | Purpose |
-|--------|:--------------:|---------|
-| `getScaledTouchSlop()` | 8 dp | Min movement before recognizing a drag |
-| `getScaledDoubleTapSlop()` | 100 dp | Max distance between double-tap events |
-| `getScaledMinimumFlingVelocity()` | 50 dp/s | Min velocity for a fling gesture |
-| `getScaledMaximumFlingVelocity()` | 8000 dp/s | Max capped fling velocity |
-| `getScaledOverscrollDistance()` | 0 dp | Overscroll distance |
-| `getScaledOverflingDistance()` | 6 dp | Overfling distance |
-| `getScaledPagingTouchSlop()` | 16 dp | Slop for paging gestures |
+| 方法 | 默认值 (mdpi) | 用途 |
+|------|:-------------:|------|
+| `getScaledTouchSlop()` | 8 dp | 识别为拖动前的最小移动距离 |
+| `getScaledDoubleTapSlop()` | 100 dp | 双击事件之间的最大距离 |
+| `getScaledMinimumFlingVelocity()` | 50 dp/s | 快速滑动手势的最小速度 |
+| `getScaledMaximumFlingVelocity()` | 8000 dp/s | 快速滑动的最大上限速度 |
+| `getScaledOverscrollDistance()` | 0 dp | 过度滚动距离 |
+| `getScaledOverflingDistance()` | 6 dp | 过度快速滑动距离 |
+| `getScaledPagingTouchSlop()` | 16 dp | 分页手势的触摸斜率 |
 
-These constants are used throughout `View.onTouchEvent()`,
-`ScrollView.onInterceptTouchEvent()`, `RecyclerView`, `ViewPager`, etc. to
-make gesture recognition behave consistently across different screen densities.
+这些常量在整个 `View.onTouchEvent()`、`ScrollView.onInterceptTouchEvent()`、`RecyclerView`、`ViewPager` 等中被使用，使手势识别在不同屏幕密度下表现一致。
 
-### 25.3.3 The MotionEvent Journey
+### 25.3.3 MotionEvent 的旅程
 
 ```mermaid
 sequenceDiagram
@@ -987,10 +880,9 @@ sequenceDiagram
     V->>V: onTouchEvent(event)
 ```
 
-### 25.3.4 ViewRootImpl Input Pipeline
+### 25.3.4 ViewRootImpl 输入管道
 
-`ViewRootImpl` processes input events through a chain of **InputStage**
-objects, each responsible for a different category:
+`ViewRootImpl` 通过一系列 **InputStage** 对象处理输入事件，每个对象负责不同类别：
 
 ```mermaid
 graph LR
@@ -1002,13 +894,11 @@ graph LR
     F --> G["SyntheticInputStage"]
 ```
 
-Touch events flow through `ViewPostImeInputStage`, which calls
-`mView.dispatchPointerEvent(event)`, ultimately invoking the root view's
-`dispatchTouchEvent()`.
+触摸事件流经 `ViewPostImeInputStage`，它调用 `mView.dispatchPointerEvent(event)`，最终调用根视图的 `dispatchTouchEvent()`。
 
 ### 25.3.5 View.dispatchTouchEvent()
 
-For leaf `View` objects, the dispatch is straightforward:
+对于叶子 `View` 对象，分发过程直接了当：
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 16932)
@@ -1030,13 +920,11 @@ Source: frameworks/base/core/java/android/view/View.java (line 16932)
     }
 ```
 
-`performOnTouchCallback()` implements the priority chain:
+`performOnTouchCallback()` 实现了优先级链：
 
-1. **ScrollBar dragging** -- if the event is on a scrollbar, handle it.
-2. **`OnTouchListener.onTouch()`** -- if set and the view is enabled, call
-   the listener.  If it returns `true`, the event is consumed.
-3. **`onTouchEvent()`** -- the default handling for clicks, long-presses,
-   etc.
+1. **滚动条拖动** —— 如果事件发生在滚动条上，则处理。
+2. **`OnTouchListener.onTouch()`** —— 如果设置了监听器且视图启用，则调用监听器。如果返回 `true`，则事件被消费。
+3. **`onTouchEvent()`** —— 对点击、长按等的默认处理。
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 16978)
@@ -1057,13 +945,11 @@ Source: frameworks/base/core/java/android/view/View.java (line 16978)
     }
 ```
 
-### 25.3.6 ViewGroup.dispatchTouchEvent() -- The Full Algorithm
+### 25.3.6 ViewGroup.dispatchTouchEvent() —— 完整算法
 
-`ViewGroup.dispatchTouchEvent()` (line 2756) implements the complete touch
-dispatch algorithm.  This is the most critical event-handling code in
-Android:
+`ViewGroup.dispatchTouchEvent()`（第 2756 行）实现了完整的触摸分发算法。这是 Android 中最关键的事件处理代码：
 
-**Step 1: Reset on ACTION_DOWN**
+**第一步：在 ACTION_DOWN 时重置**
 
 ```
 Source: frameworks/base/core/java/android/view/ViewGroup.java
@@ -1074,9 +960,9 @@ Source: frameworks/base/core/java/android/view/ViewGroup.java
     }
 ```
 
-Every new gesture starts clean -- the old touch targets are cleared.
+每个新手势都会干净地开始——旧的触摸目标被清除。
 
-**Step 2: Check for interception**
+**第二步：检查是否拦截**
 
 ```
     final boolean intercepted;
@@ -1095,13 +981,9 @@ Every new gesture starts clean -- the old touch targets are cleared.
     }
 ```
 
-The interception check only runs on `ACTION_DOWN` or when a child is
-already receiving events.  The child can call
-`parent.requestDisallowInterceptTouchEvent(true)` to prevent the parent
-from intercepting (e.g., a horizontal `ViewPager` inside a vertical
-`ScrollView`).
+拦截检查仅在 `ACTION_DOWN` 或子视图已经在接收事件时运行。子视图可以调用 `parent.requestDisallowInterceptTouchEvent(true)` 来阻止父视图拦截（例如，垂直 `ScrollView` 内部的水平 `ViewPager`）。
 
-**Step 3: Find a touch target (on DOWN)**
+**第三步：查找触摸目标（在 DOWN 时）**
 
 ```
     if (!canceled && !intercepted) {
@@ -1128,11 +1010,9 @@ from intercepting (e.g., a horizontal `ViewPager` inside a vertical
     }
 ```
 
-Children are scanned **front to back** (highest Z-order first, which is
-the highest index in the children array).  The first child that returns
-`true` from `dispatchTransformedTouchEvent()` becomes the touch target.
+子视图按**从前往后**的顺序扫描（最高 Z 序优先，即子视图数组中索引最高的）。第一个从 `dispatchTransformedTouchEvent()` 返回 `true` 的子视图成为触摸目标。
 
-**Step 4: Dispatch to touch targets**
+**第四步：分发给触摸目标**
 
 ```
     if (mFirstTouchTarget == null) {
@@ -1159,10 +1039,9 @@ the highest index in the children array).  The first child that returns
     }
 ```
 
-The `TouchTarget` linked list allows multi-touch: different pointers can be
-routed to different children.
+`TouchTarget` 链表支持多点触摸：不同的指针可以路由到不同的子视图。
 
-### 25.3.7 The Complete Dispatch Flow
+### 25.3.7 完整分发流程
 
 ```mermaid
 flowchart TD
@@ -1206,8 +1085,7 @@ flowchart TD
 
 ### 25.3.8 onInterceptTouchEvent()
 
-The default `ViewGroup.onInterceptTouchEvent()` almost always returns
-`false`:
+默认的 `ViewGroup.onInterceptTouchEvent()` 几乎总是返回 `false`：
 
 ```
 Source: frameworks/base/core/java/android/view/ViewGroup.java (line 3421)
@@ -1223,13 +1101,11 @@ Source: frameworks/base/core/java/android/view/ViewGroup.java (line 3421)
     }
 ```
 
-Scrolling containers like `ScrollView` and `RecyclerView` override this to
-detect scroll gestures and intercept them from their children.
+滚动容器如 `ScrollView` 和 `RecyclerView` 会重写此方法以检测滚动手势，并从其子视图处拦截。
 
-### 25.3.9 onTouchEvent() -- Click and Long-Press Handling
+### 25.3.9 onTouchEvent() —— 点击与长按处理
 
-`View.onTouchEvent()` (line 18447) implements the built-in gesture
-recognition for clicks, long-presses, and touch feedback:
+`View.onTouchEvent()`（第 18447 行）实现了内置的点击、长按和触摸反馈手势识别：
 
 ```
 Source: frameworks/base/core/java/android/view/View.java
@@ -1294,23 +1170,15 @@ Source: frameworks/base/core/java/android/view/View.java
     }
 ```
 
-Key behaviors:
+关键行为：
 
-- **PREPRESSED** state: Inside a scrolling container, the pressed visual
-  feedback is delayed by `ViewConfiguration.getTapTimeout()` (100ms) to
-  distinguish taps from scroll starts.
-- **Long-press** detection: A `CheckForLongPress` Runnable is posted with
-  `ViewConfiguration.getLongPressTimeout()`, whose default is
-  `DEFAULT_LONG_PRESS_TIMEOUT = 400` ms (overridable via the
-  `Settings.Secure.LONG_PRESS_TIMEOUT` accessibility setting).
-- **Click** is posted via `PerformClick` Runnable rather than called directly,
-  allowing the view's visual state to update before the click handler runs.
+- **预按压（PREPRESSED）状态**：在滚动容器内部，按下视觉反馈会延迟 `ViewConfiguration.getTapTimeout()`（100 毫秒），以区分轻触与滚动开始。
+- **长按检测**：通过 `CheckForLongPress` Runnable 在 `ViewConfiguration.getLongPressTimeout()` 后发布，其默认值为 `DEFAULT_LONG_PRESS_TIMEOUT = 400` 毫秒（可通过 `Settings.Secure.LONG_PRESS_TIMEOUT` 辅助功能设置覆盖）。
+- **点击**：通过 `PerformClick` Runnable 发布而非直接调用，使得在点击处理器运行之前视图的视觉状态能够更新。
 
-### 25.3.10 Multi-Touch and Pointer Splitting
+### 25.3.10 多点触摸与指针分裂
 
-When `FLAG_SPLIT_MOTION_EVENTS` is set (the default since API 11),
-`ViewGroup` can route different pointer IDs to different children.  The
-`TouchTarget` linked list stores pointer ID bitmasks per target:
+当设置了 `FLAG_SPLIT_MOTION_EVENTS`（自 API 11 以来默认设置）时，`ViewGroup` 可以将不同的指针 ID 路由到不同的子视图。`TouchTarget` 链表存储每个目标的指针 ID 位掩码：
 
 ```mermaid
 graph LR
@@ -1322,14 +1190,11 @@ graph LR
     mFirstTouchTarget --> T1
 ```
 
-When dispatching, `dispatchTransformedTouchEvent()` splits the
-`MotionEvent`, creating a new event with only the relevant pointers for
-each target child.
+在分发时，`dispatchTransformedTouchEvent()` 会分裂 `MotionEvent`，为每个目标子视图创建一个只包含相关指针的新事件。
 
-### 25.3.11 Nested Scrolling
+### 25.3.11 嵌套滚动
 
-Modern Android uses the **nested scrolling** protocol for coordinating
-scroll between parent and child:
+现代 Android 使用**嵌套滚动**协议来协调父视图与子视图之间的滚动：
 
 ```mermaid
 sequenceDiagram
@@ -1353,19 +1218,14 @@ sequenceDiagram
     Child->>Parent: stopNestedScroll()
 ```
 
-This protocol allows, for example, a `RecyclerView` inside a
-`CoordinatorLayout` to share scroll with a collapsing toolbar.
+该协议允许例如 `CoordinatorLayout` 内部的 `RecyclerView` 与可折叠工具栏共享滚动。
 
 ---
+## 25.4 ViewRootImpl：通往 WMS 的桥梁
 
-## 25.4 ViewRootImpl: The Bridge to WMS
+`ViewRootImpl` 是客户端视图系统中最重要的类。它实现了 `ViewParent` 作为视图层次结构的最终父级，并通过 Binder 接口与 WindowManagerService 通信。
 
-`ViewRootImpl` is the most important class in the client-side view system.
-It implements `ViewParent`, serving as the ultimate parent of the view
-hierarchy, and communicates with WindowManagerService through a Binder
-interface.
-
-### 25.4.1 Lifecycle
+### 25.4.1 生命周期
 
 ```mermaid
 stateDiagram-v2
@@ -1380,9 +1240,9 @@ stateDiagram-v2
     Dying --> [*]: doDie
 ```
 
-### 25.4.2 scheduleTraversals() and Choreographer
+### 25.4.2 scheduleTraversals() 与 Choreographer
 
-`scheduleTraversals()` is the gateway to the rendering pipeline:
+`scheduleTraversals()` 是通往渲染管线的入口：
 
 ```
 Source: frameworks/base/core/java/android/view/ViewRootImpl.java (line 3307)
@@ -1401,24 +1261,17 @@ Source: frameworks/base/core/java/android/view/ViewRootImpl.java (line 3307)
     }
 ```
 
-Three critical actions happen here:
+此处发生了三个关键动作：
 
-1. **Sync barrier** -- `mQueue.postSyncBarrier()` inserts a barrier into the
-   `MessageQueue`, preventing synchronous messages from running.  Only
-   asynchronous messages (like VSYNC callbacks) can proceed.  This ensures
-   traversals happen before any other handler messages.
+1. **同步屏障** —— `mQueue.postSyncBarrier()` 在 `MessageQueue` 中插入一个屏障，阻止同步消息运行。只有异步消息（如 VSYNC 回调）可以继续执行。这确保遍历在其他任何 handler 消息之前发生。
 
-2. **Choreographer callback** -- The traversal is posted as a
-   `CALLBACK_TRAVERSAL` type, which runs after input and animation callbacks
-   in the Choreographer's frame processing.
+2. **Choreographer 回调** —— 遍历以 `CALLBACK_TRAVERSAL` 类型发布，该类型在 Choreographer 的帧处理中会在输入和动画回调之后执行。
 
-3. **Renderer notification** -- `notifyRendererOfFramePending()` tells HWUI
-   a frame is coming, allowing it to prepare.
+3. **渲染器通知** —— `notifyRendererOfFramePending()` 告知 HWUI 即将产生一帧，使其能够做好准备。
 
-### 25.4.3 Choreographer Frame Processing
+### 25.4.3 Choreographer 帧处理
 
-The `Choreographer` coordinates all frame-related work through five callback
-types, executed in strict order:
+`Choreographer` 通过五种回调类型协调所有与帧相关的工作，并按严格顺序执行：
 
 ```
 Source: frameworks/base/core/java/android/view/Choreographer.java (line 1201)
@@ -1445,21 +1298,19 @@ graph LR
     Traversal --> Commit["CALLBACK_COMMIT<br/>(frame finalization)"]
 ```
 
-| Callback Type | Value | Purpose |
+| 回调类型 | 值 | 用途 |
 |---------------|-------|---------|
-| `CALLBACK_INPUT` | 0 | Process pending input events |
-| `CALLBACK_ANIMATION` | 1 | Run `ValueAnimator` frame updates |
-| `CALLBACK_INSETS_ANIMATION` | 2 | Inset animation updates (e.g., IME transition) |
-| `CALLBACK_TRAVERSAL` | 3 | `performTraversals()` -- measure, layout, draw |
-| `CALLBACK_COMMIT` | 4 | Frame commit; jitter correction |
+| `CALLBACK_INPUT` | 0 | 处理待处理的输入事件 |
+| `CALLBACK_ANIMATION` | 1 | 运行 `ValueAnimator` 的帧更新 |
+| `CALLBACK_INSETS_ANIMATION` | 2 | 嵌条动画更新（例如输入法过渡） |
+| `CALLBACK_TRAVERSAL` | 3 | `performTraversals()` —— 测量、布局、绘制 |
+| `CALLBACK_COMMIT` | 4 | 帧提交；抖动修正 |
 
-The ordering matters: input is processed first so animations and traversals
-reflect the latest user interaction.
+顺序很重要：输入先被处理，以便动画和遍历能反映最新的用户交互。
 
-### 25.4.4 The doTraversal() Bridge
+### 25.4.4 doTraversal() 桥梁
 
-When the Choreographer fires `CALLBACK_TRAVERSAL`, it invokes
-`mTraversalRunnable`:
+当 Choreographer 触发 `CALLBACK_TRAVERSAL` 时，它会调用 `mTraversalRunnable`：
 
 ```
 Source: frameworks/base/core/java/android/view/ViewRootImpl.java (line 3347)
@@ -1473,18 +1324,13 @@ Source: frameworks/base/core/java/android/view/ViewRootImpl.java (line 3347)
     }
 ```
 
-In Android 17 `doTraversal()` carries the VSYNC frame time supplied by the
-`Choreographer` (extracted from the frame data) and forwards it to
-`performTraversals(long)`, so that the entire traversal -- including
-frame-rate voting -- works against a single, consistent frame timestamp.
+在 Android 17 中，`doTraversal()` 携带由 `Choreographer` 提供的 VSYNC 帧时间（从帧数据中提取），并将其转发给 `performTraversals(long)`，以便整个遍历过程（包括帧率投票）使用单一、一致的帧时间戳。
 
-The sync barrier is removed *before* `performTraversals()` runs, allowing
-normal messages to be processed once the traversal completes.
+同步屏障在 `performTraversals()` 运行*之前*被移除，允许遍历完成后处理正常消息。
 
-### 25.4.5 Window Relayout
+### 25.4.5 窗口重新布局
 
-During `performTraversals()`, if the window size has changed, ViewRootImpl
-calls `relayoutWindow()`, which is a Binder call to `WindowManagerService`:
+在 `performTraversals()` 期间，如果窗口大小发生改变，ViewRootImpl 会调用 `relayoutWindow()`，这是一个对 `WindowManagerService` 的 Binder 调用：
 
 ```mermaid
 sequenceDiagram
@@ -1500,13 +1346,11 @@ sequenceDiagram
     VRI->>VRI: Continue with measure/layout/draw
 ```
 
-The result includes the new window frame, insets, and possibly a new
-`Surface` if the window was newly created or recreated.
+结果中包含新的窗口框架、嵌条，以及如果窗口是新创建或重新创建时可能的新 `Surface`。
 
-### 25.4.6 RequestLayout During Layout
+### 25.4.6 布局期间的 RequestLayout
 
-`ViewRootImpl` handles the pathological case where `requestLayout()` is
-called during an ongoing layout pass:
+`ViewRootImpl` 处理一种特殊情况：在布局过程中调用了 `requestLayout()`：
 
 ```
 Source: frameworks/base/core/java/android/view/ViewRootImpl.java (line 5519)
@@ -1523,21 +1367,16 @@ Source: frameworks/base/core/java/android/view/ViewRootImpl.java (line 5519)
     }
 ```
 
-In `performLayout()`, after the first `host.layout()` call, any views that
-called `requestLayout()` during layout are collected and a **second layout
-pass** is triggered.  If any *still* request layout during the second pass,
-their requests are posted to the next frame to prevent infinite loops.
+在 `performLayout()` 中，第一次 `host.layout()` 调用之后，任何在布局期间调用 `requestLayout()` 的视图都会被收集，并触发**第二次布局传递**。如果在第二次传递中仍有视图请求布局，它们的请求会被发布到下一帧，以防止无限循环。
 
-### 25.4.7 Input Event Delivery Pipeline in Detail
+### 25.4.7 输入事件传递管道详解
 
-The input pipeline in `ViewRootImpl` deserves deeper examination.  When an
-input event arrives from the `InputDispatcher`, it passes through a chain
-of `InputStage` objects.  Each stage can:
+`ViewRootImpl` 中的输入管道值得深入分析。当输入事件从 `InputDispatcher` 到达时，它会经过一系列 `InputStage` 对象。每个阶段可以：
 
-1. **Forward** the event to the next stage.
-2. **Finish** the event (mark as handled).
+1. **转发**事件到下一阶段。
+2. **结束**事件（标记为已处理）。
 
-The stages are constructed in `setView()`:
+这些阶段在 `setView()` 中构建：
 
 ```mermaid
 graph TD
@@ -1560,23 +1399,17 @@ graph TD
     S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7
 ```
 
-For touch events, `ViewPostImeInputStage` is the critical stage.  Its
-`processPointerEvent()` method calls:
+对于触摸事件，`ViewPostImeInputStage` 是关键阶段。其 `processPointerEvent()` 方法调用：
 
-1. `mView.dispatchPointerEvent(event)` -- dispatches to the view hierarchy.
-2. If the event is a `DOWN`, it schedules a check for potential pointer
-   capture.
-3. If hardware acceleration is enabled and the event involves drawing, it
-   uses `mAttachInfo.mThreadedRenderer` to signal the render thread.
+1. `mView.dispatchPointerEvent(event)` —— 分发到视图层次结构。
+2. 如果事件是 `DOWN`，则安排检查潜在指针捕获。
+3. 如果启用了硬件加速并且事件涉及绘制，则使用 `mAttachInfo.mThreadedRenderer` 通知渲染线程。
 
-For key events, the pipeline allows the IME to consume keys before the view
-hierarchy sees them.  This is why typing in an `EditText` does not trigger
-`onKeyDown()` on the `Activity` -- the IME stage intercepts the key first.
+对于按键事件，管道允许输入法在视图层次结构之前消耗按键。这就是为什么在 `EditText` 中输入不会触发 `Activity` 的 `onKeyDown()` —— 输入法阶段首先拦截了按键。
 
-### 25.4.8 Sync Barrier Mechanism
+### 25.4.8 同步屏障机制
 
-The sync barrier is a subtle but load-bearing mechanism.  Here is the
-detailed timeline:
+同步屏障是一种微妙但承担负载的机制。以下是详细的时间线：
 
 ```mermaid
 sequenceDiagram
@@ -1605,19 +1438,11 @@ sequenceDiagram
     Note over App: textView.getWidth() returns correct value
 ```
 
-This guarantees that any `Runnable` posted to the handler *after*
-`scheduleTraversals()` will execute *after* the traversal completes.  The
-AOSP source contains a comment inside `scheduleTraversals()` (around line
-3315) that explicitly calls this behavior "load-bearing for public API
-correctness," with a worked `textView.setText(...)` / `getHandler().post(...)`
-example demonstrating the contract.
+这保证任何在 `scheduleTraversals()` *之后* 发布到 handler 的 `Runnable` 都将在遍历完成*之后*执行。AOSP 源码中，`scheduleTraversals()` 内部（大约第 3315 行）有一条注释明确指出此行为“对公共 API 的正确性承担负载”，并以 `textView.setText(...)` / `getHandler().post(...)` 的实例演示了该契约。
 
-### 25.4.9 Frame Rate Voting
+### 25.4.9 帧率投票
 
-`ViewRootImpl` participates in frame-rate voting for Variable Refresh Rate
-(VRR) and Adaptive Refresh Rate (ARR) displays -- a story Android 17 expands
-considerably (see Section 25.13).  An app can hint the refresh rate it wants
-through the public `View.setRequestedFrameRate(float)` API:
+`ViewRootImpl` 参与可变刷新率（Variable Refresh Rate, VRR）和自适应刷新率（Adaptive Refresh Rate, ARR）显示的帧率投票——Android 17 大大扩展了这一故事（参见第 25.13 节）。应用可以通过公开 API `View.setRequestedFrameRate(float)` 提示期望的刷新率：
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 35127)
@@ -1636,9 +1461,7 @@ view.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH);
 view.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT);
 ```
 
-The `View`-side category constants are *negative float sentinels*, distinct
-from the *integer* `Surface.FRAME_RATE_CATEGORY_*` values that the votes are
-resolved into:
+`View` 侧的类别常量是*负浮点数哨兵值*，与投票被解析成的*整型* `Surface.FRAME_RATE_CATEGORY_*` 值不同：
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 5958)
@@ -1650,34 +1473,24 @@ Source: frameworks/base/core/java/android/view/View.java (line 5958)
     public static final float REQUESTED_FRAME_RATE_CATEGORY_HIGH          = -4;
 ```
 
-During `performTraversals()`, `ViewRootImpl` aggregates the per-view votes
-into `mPreferredFrameRateCategory` / `mPreferredFrameRate` (fields declared
-around line 1228 of `ViewRootImpl.java`) and resolves them to one of the
-`Surface` integer categories before reporting to SurfaceFlinger:
+在 `performTraversals()` 期间，`ViewRootImpl` 将每个视图的投票汇总为 `mPreferredFrameRateCategory` / `mPreferredFrameRate`（在 `ViewRootImpl.java` 第 1228 行附近声明的字段），并在报告给 SurfaceFlinger 之前将其解析为 `Surface` 整型类别之一：
 
-| `Surface` category | Value | Typical use |
+| `Surface` 类别 | 值 | 典型用途 |
 |--------------------|-------|-------------|
-| `FRAME_RATE_CATEGORY_NO_PREFERENCE` | 1 | No opinion |
-| `FRAME_RATE_CATEGORY_LOW` | 2 | Static content, clock widgets |
-| `FRAME_RATE_CATEGORY_NORMAL` | 3 | General UI interaction |
-| `FRAME_RATE_CATEGORY_HIGH_HINT` | 4 | Hint toward high (intermediate) |
-| `FRAME_RATE_CATEGORY_HIGH` | 5 | Active scrolling, animation |
+| `FRAME_RATE_CATEGORY_NO_PREFERENCE` | 1 | 无意见 |
+| `FRAME_RATE_CATEGORY_LOW` | 2 | 静态内容、时钟小部件 |
+| `FRAME_RATE_CATEGORY_NORMAL` | 3 | 常规 UI 交互 |
+| `FRAME_RATE_CATEGORY_HIGH_HINT` | 4 | 提示高（中间）刷新率 |
+| `FRAME_RATE_CATEGORY_HIGH` | 5 | 活动滚动、动画 |
 
-These integer values are defined in
-`frameworks/base/core/java/android/view/Surface.java` (lines 315-346).  The
-mechanism reduces power consumption by lowering the refresh rate when the
-screen content is static, while still ramping up for scrolling and animation.
+这些整型值定义在 `frameworks/base/core/java/android/view/Surface.java`（第 315-346 行）。该机制通过当屏幕内容静止时降低刷新率来减少功耗，同时在滚动和动画时提升刷新率。
 
 ---
+## 25.5 硬件加速：RenderNode 与 HWUI
 
-## 25.5 Hardware Acceleration: RenderNode and HWUI
+自 Android 3.0 起（从 4.0 起对大多数窗口成为强制），Android 通过 **HWUI** 库（用 C++ 编写，位于 `frameworks/base/libs/hwui/`）实现**硬件加速渲染**。Java 侧的 API 围绕 `RenderNode` 和 `ThreadedRenderer` 构建。
 
-Since Android 3.0 (and mandatory since 4.0 for most windows), Android uses
-**hardware-accelerated rendering** via the **HWUI** library (written in C++
-in `frameworks/base/libs/hwui/`).  The Java-side API is built around
-`RenderNode` and `ThreadedRenderer`.
-
-### 25.5.1 Architecture Overview
+### 25.5.1 架构概述
 
 ```mermaid
 graph TB
@@ -1707,16 +1520,12 @@ graph TB
     SF --> Display
 ```
 
-### 25.5.2 RenderNode -- The Display List Node
+### 25.5.2 RenderNode —— 显示列表节点
 
-Each `View` has a `RenderNode` stored in `mRenderNode`.  A `RenderNode`
-holds:
+每个 `View` 在 `mRenderNode` 中存储一个 `RenderNode`。`RenderNode` 包含：
 
-- A **display list** -- a recorded sequence of draw operations (draw rect,
-  draw text, draw bitmap, etc.) captured by a `RecordingCanvas`.
-- **Properties** -- transform (translation, rotation, scale), alpha, clip,
-  elevation, pivot point, etc.  These can be changed *without* re-recording
-  the display list.
+- **显示列表** —— 由 `RecordingCanvas` 捕获的一系列已录制的绘制操作（绘制矩形、绘制文本、绘制位图等）。
+- **属性** —— 变换（平移、旋转、缩放）、透明度（alpha）、裁剪、高度（elevation）、枢轴点等。这些属性可以 *无需* 重新录制显示列表而更改。
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 5804, 6034)
@@ -1728,10 +1537,9 @@ Source: frameworks/base/core/java/android/view/View.java (line 5804, 6034)
         new ViewAnimationHostBridge(this));
 ```
 
-### 25.5.3 updateDisplayListIfDirty() -- Recording Draw Commands
+### 25.5.3 updateDisplayListIfDirty() —— 录制绘制命令
 
-When a view needs redrawing, `updateDisplayListIfDirty()` re-records its
-display list:
+当某个视图需要重绘时，`updateDisplayListIfDirty()` 会重新录制其显示列表：
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 24306)
@@ -1772,19 +1580,11 @@ Source: frameworks/base/core/java/android/view/View.java (line 24306)
     }
 ```
 
-The key insight: `RecordingCanvas` does not actually draw to a bitmap.
-Instead it records the draw commands into the `RenderNode`'s display list.
-Later, on the render thread, HWUI replays these commands using
-Vulkan or OpenGL.
+关键点：`RecordingCanvas` 实际上并不绘制到位图。取而代之的是，它将绘制命令记录到 `RenderNode` 的显示列表中。随后，在渲染线程上，HWUI 使用 Vulkan 或 OpenGL 重放这些命令。
 
-### 25.5.4 Property Animations Without Redraw
+### 25.5.4 无需重绘的属性动画
 
-Because `RenderNode` stores transform properties separately from the display
-list, property animations can update translation, alpha, rotation, etc.
-without re-recording the display list.  This is why
-`View.setTranslationX()`, `View.setAlpha()`, `View.setRotation()`, etc. are
-so efficient -- they update `RenderNode` properties directly, and the render
-thread applies them during compositing.
+由于 `RenderNode` 将变换属性与显示列表分开存储，属性动画可以更新平移、透明度、旋转等，而无需重新录制显示列表。这就是为什么 `View.setTranslationX()`、`View.setAlpha()`、`View.setRotation()` 等方法如此高效 —— 它们直接更新 `RenderNode` 属性，渲染线程在合成时应用这些属性。
 
 ```mermaid
 graph LR
@@ -1804,8 +1604,7 @@ graph LR
 
 ### 25.5.5 ThreadedRenderer
 
-`ThreadedRenderer` (line 67 of `ThreadedRenderer.java`) extends
-`HardwareRenderer` and manages the render thread:
+`ThreadedRenderer`（在 `ThreadedRenderer.java` 的第 67 行）继承自 `HardwareRenderer`，负责管理渲染线程：
 
 ```
 Source: frameworks/base/core/java/android/view/ThreadedRenderer.java
@@ -1822,15 +1621,14 @@ Source: frameworks/base/core/java/android/view/ThreadedRenderer.java
     public final class ThreadedRenderer extends HardwareRenderer {
 ```
 
-The separation is fundamental:
+这种分离是根本性的：
 
-- **UI thread**: measures, lays out, records display lists.
-- **Render thread**: executes OpenGL/Vulkan commands, manages the GPU.
+- **UI 线程**：执行测量、布局、录制显示列表。
+- **渲染线程**：执行 OpenGL/Vulkan 命令，管理 GPU。
 
-### 25.5.6 The draw() Method in ViewRootImpl
+### 25.5.6 ViewRootImpl 中的 draw() 方法
 
-`ViewRootImpl.draw()` (line 6161) decides between hardware and software
-rendering:
+`ViewRootImpl.draw()`（第 6161 行）在硬件渲染和软件渲染之间进行选择：
 
 ```
 Source: frameworks/base/core/java/android/view/ViewRootImpl.java
@@ -1856,19 +1654,15 @@ Source: frameworks/base/core/java/android/view/ViewRootImpl.java
     }
 ```
 
-In the hardware-accelerated path:
+在硬件加速路径中：
 
-1. The root `RenderNode` is invalidated.
-2. `ThreadedRenderer.draw()` calls `updateRootDisplayList()`, which invokes
-   `mView.updateDisplayListIfDirty()` to rebuild dirty display lists.
-3. `syncAndDrawFrame()` syncs the display list tree to the render thread and
-   kicks off GPU rendering.
+1. 根 `RenderNode` 被标记为无效。
+2. `ThreadedRenderer.draw()` 调用 `updateRootDisplayList()`，后者进而调用 `mView.updateDisplayListIfDirty()` 以重建脏显示列表。
+3. `syncAndDrawFrame()` 将显示列表树同步到渲染线程，并启动 GPU 渲染。
 
-### 25.5.7 Software Rendering Fallback
+### 25.5.7 软件渲染回退
 
-When hardware acceleration is unavailable (e.g., for `LAYER_TYPE_SOFTWARE`
-views or certain canvas operations), `drawSoftware()` locks the `Surface`
-to get a `Canvas` backed by a CPU-side bitmap buffer:
+当硬件加速不可用时（例如，对于 `LAYER_TYPE_SOFTWARE` 视图或某些画布操作），`drawSoftware()` 会锁定 `Surface` 以获取由 CPU 侧位图缓冲区支持的 `Canvas`：
 
 ```mermaid
 graph TB
@@ -1890,29 +1684,22 @@ graph TB
     SW5 --> SF
 ```
 
-### 25.5.8 Layer Types
+### 25.5.8 图层类型
 
-Views support three layer types:
+视图支持三种图层类型：
 
-| Layer Type | Value | Behavior |
+| 图层类型 | 值 | 行为 |
 |------------|-------|----------|
-| `LAYER_TYPE_NONE` | 0 | No off-screen buffer (default) |
-| `LAYER_TYPE_SOFTWARE` | 1 | Rendered into a CPU bitmap |
-| `LAYER_TYPE_HARDWARE` | 2 | Rendered into a GPU texture |
+| `LAYER_TYPE_NONE` | 0 | 无离屏缓冲区（默认） |
+| `LAYER_TYPE_SOFTWARE` | 1 | 渲染到 CPU 位图中 |
+| `LAYER_TYPE_HARDWARE` | 2 | 渲染到 GPU 纹理中 |
 
-Hardware layers are useful for complex views that are animated (e.g., alpha
-fade, translation) -- the view is rendered once into a texture, then the
-texture is composited with different transform properties each frame, avoiding
-re-recording the display list.
-
----
-
-## 25.6 Window Insets and Cutouts
+硬件图层对于正在动画化（例如，淡入淡出透明度、平移）的复杂视图非常有用 —— 该视图被渲染一次到纹理中，然后每帧使用不同的变换属性对该纹理进行合成，从而避免重新录制显示列表。
+## 25.6 窗口插入与裁切区域
 
 ### 25.6.1 WindowInsets
 
-`WindowInsets` encapsulates the areas of a window that are partially
-obscured by system UI (status bar, navigation bar, IME, display cutout):
+`WindowInsets` 封装了窗口中被系统界面（状态栏、导航栏、输入法、显示裁切区域）部分遮挡的区域：
 
 ```
 Source: frameworks/base/core/java/android/view/WindowInsets.java (line 80)
@@ -1928,10 +1715,9 @@ Source: frameworks/base/core/java/android/view/WindowInsets.java (line 80)
     }
 ```
 
-### 25.6.2 Inset Types
+### 25.6.2 插入类型
 
-The `WindowInsets.Type` class (line 1891) defines all inset categories as
-bit flags:
+`WindowInsets.Type` 类（第1891行）将所有插入类别定义为位标志：
 
 ```
 Source: frameworks/base/core/java/android/view/WindowInsets.java
@@ -1964,9 +1750,9 @@ graph TD
     end
 ```
 
-### 25.6.3 Insets Dispatch Chain
+### 25.6.3 插入分发链
 
-Insets flow down the view hierarchy from `ViewRootImpl`:
+插入从 `ViewRootImpl` 沿视图层级向下流动：
 
 ```mermaid
 sequenceDiagram
@@ -1986,7 +1772,7 @@ sequenceDiagram
     AppView->>AppView: onApplyWindowInsets(remaining)
 ```
 
-The dispatch uses `View.dispatchApplyWindowInsets()`:
+分发使用 `View.dispatchApplyWindowInsets()` 方法：
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 13081)
@@ -2007,14 +1793,11 @@ Source: frameworks/base/core/java/android/view/View.java (line 13081)
     }
 ```
 
-The listener takes priority over the default `onApplyWindowInsets()`.  This
-is the mechanism used by `ViewCompat.setOnApplyWindowInsetsListener()` from
-the Jetpack library.
+监听器的优先级高于默认的 `onApplyWindowInsets()`。这是 Jetpack 库中 `ViewCompat.setOnApplyWindowInsetsListener()` 所使用的机制。
 
-### 25.6.4 Edge-to-Edge and the Modern Insets API
+### 25.6.4 全屏显示与现代插入 API
 
-Starting with Android 15, the system enforces edge-to-edge rendering.  Apps
-must handle insets explicitly using the modern API:
+从 Android 15 开始，系统强制使用全屏（edge-to-edge）渲染。应用必须使用现代 API 显式处理插入：
 
 ```java
 // Modern approach (API 30+)
@@ -2027,11 +1810,9 @@ ViewCompat.setOnApplyWindowInsetsListener(view, (v, insets) -> {
 });
 ```
 
-### 25.6.5 Display Cutout
+### 25.6.5 显示裁切区域
 
-`DisplayCutout` (defined in `DisplayCutout.java`, line 68) describes the
-non-functional areas of a display where a camera notch, punch-hole, or other
-hardware intrusion exists:
+`DisplayCutout`（定义于 `DisplayCutout.java`，第68行）描述了显示屏上摄像头凹口、打孔或其他硬件侵入所造成的非功能区域：
 
 ```mermaid
 graph TD
@@ -2052,20 +1833,18 @@ graph TD
     Cutout --> BoundingRects
 ```
 
-The `layoutInDisplayCutoutMode` attribute controls how windows interact with
-cutouts:
+`layoutInDisplayCutoutMode` 属性控制窗口如何与裁切区域交互：
 
-| Mode | Behavior |
-|------|----------|
-| `DEFAULT` | Content is not laid out in cutout area in portrait |
-| `SHORT_EDGES` | Content extends into cutout on short edges |
-| `NEVER` | Content never extends into cutout area |
-| `ALWAYS` | Content always extends into cutout area |
+| 模式 | 行为 |
+|------|------|
+| `DEFAULT` | 竖屏时内容不布局在裁切区域 |
+| `SHORT_EDGES` | 内容延伸到短边上的裁切区域 |
+| `NEVER` | 内容从不延伸到裁切区域 |
+| `ALWAYS` | 内容始终延伸到裁切区域 |
 
-### 25.6.6 WindowInsetsAnimation
+### 25.6.6 WindowInsets 动画
 
-Inset changes (e.g., IME showing/hiding) can be animated.  Views register
-`WindowInsetsAnimation.Callback` to participate:
+插入变化（例如输入法显示/隐藏）可以动画化。视图注册 `WindowInsetsAnimation.Callback` 以参与动画：
 
 ```mermaid
 sequenceDiagram
@@ -2089,11 +1868,9 @@ sequenceDiagram
     Note over View: Finalize state
 ```
 
-### 25.6.7 Rounded Corners and Display Shape
+### 25.6.7 圆角与显示屏形状
 
-Modern devices have rounded display corners.  The `RoundedCorners` object
-inside `WindowInsets` provides the corner radii, and `DisplayShape` provides
-the actual shape path of the display:
+现代设备拥有圆角显示屏。`WindowInsets` 内部的 `RoundedCorners` 对象提供圆角半径，`DisplayShape` 提供显示屏的实际形状路径：
 
 ```java
 WindowInsets insets = view.getRootWindowInsets();
@@ -2106,18 +1883,14 @@ if (topLeft != null) {
 ```
 
 ---
+## 25.7 焦点与键盘导航
 
-## 25.7 Focus and Keyboard Navigation
+### 25.7.1 焦点模型（Focus Model）
 
-### 25.7.1 Focus Model
+Android 的焦点系统支持两种模式：
 
-Android's focus system supports two modes:
-
-1. **Touch mode** -- no view has visible focus; tapping directly activates
-   views.  Only views that are `focusableInTouchMode` can gain focus.
-2. **Non-touch mode** (D-pad, keyboard, trackball) -- a single view has
-   visible focus, indicated by a highlight.  Arrow keys move focus between
-   views.
+1. **触摸模式（Touch mode）**——没有视图拥有可见焦点；轻触可直接激活视图。只有设置了 `focusableInTouchMode` 的视图才能获得焦点。
+2. **非触摸模式（Non-touch mode）**（D-pad、键盘、轨迹球）——单个视图拥有可见焦点，以高亮显示。方向键在视图之间移动焦点。
 
 ```mermaid
 stateDiagram-v2
@@ -2138,11 +1911,9 @@ stateDiagram-v2
     }
 ```
 
-### 25.7.2 Focus Search with FocusFinder
+### 25.7.2 使用 FocusFinder 进行焦点搜索
 
-When the user presses a directional key, `View.focusSearch()` delegates to
-`FocusFinder`, which implements a spatial algorithm to find the next
-focusable view:
+当用户按下方向键时，`View.focusSearch()` 将工作委托给 `FocusFinder`，后者采用空间算法查找下一个可聚焦视图：
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 15022)
@@ -2156,17 +1927,15 @@ Source: frameworks/base/core/java/android/view/View.java (line 15022)
     }
 ```
 
-`FocusFinder` (line 38 of `FocusFinder.java`) uses the following algorithm:
+`FocusFinder`（`FocusFinder.java` 第 38 行）使用以下算法：
 
-1. Collect all focusable views in the hierarchy.
-2. For each candidate, compute a **distance metric** based on the spatial
-   relationship to the currently focused view.
-3. The metric considers:
-   - Whether the candidate is in the search direction.
-   - The "beam" -- the rectangle projected from the current focus in the
-     search direction.
-   - The distance between edges/centers of the two rectangles.
-4. The nearest candidate wins.
+1. 收集层级结构中的所有可聚焦视图。
+2. 对于每个候选视图，基于与当前焦点视图的空间关系计算一个**距离度量（distance metric）**。
+3. 该度量考虑：
+   - 候选视图是否在搜索方向上。
+   - "射束（beam）"——从当前焦点沿搜索方向投射出的矩形。
+   - 两个矩形边缘/中心之间的距离。
+4. 最近的候选视图胜出。
 
 ```mermaid
 graph TB
@@ -2184,20 +1953,20 @@ graph TB
     InBeam --> Closest
 ```
 
-### 25.7.3 Focus Direction Constants
+### 25.7.3 焦点方向常量
 
-| Constant | Value | Direction |
+| 常量 | 值 | 方向 |
 |----------|-------|-----------|
-| `FOCUS_LEFT` | 17 | Left |
-| `FOCUS_UP` | 33 | Up |
-| `FOCUS_RIGHT` | 66 | Right |
-| `FOCUS_DOWN` | 130 | Down |
-| `FOCUS_FORWARD` | 2 | Next in tab order |
-| `FOCUS_BACKWARD` | 1 | Previous in tab order |
+| `FOCUS_LEFT` | 17 | 左 |
+| `FOCUS_UP` | 33 | 上 |
+| `FOCUS_RIGHT` | 66 | 右 |
+| `FOCUS_DOWN` | 130 | 下 |
+| `FOCUS_FORWARD` | 2 | 按 Tab 顺序的下一个 |
+| `FOCUS_BACKWARD` | 1 | 按 Tab 顺序的上一个 |
 
-### 25.7.4 ViewGroup Focus Strategy
+### 25.7.4 ViewGroup 焦点策略（Focus Strategy）
 
-`ViewGroup` provides three focus strategies via `setDescendantFocusability()`:
+`ViewGroup` 通过 `setDescendantFocusability()` 提供三种焦点策略：
 
 ```
 Source: frameworks/base/core/java/android/view/ViewGroup.java (line 3446)
@@ -2223,17 +1992,15 @@ Source: frameworks/base/core/java/android/view/ViewGroup.java (line 3446)
     }
 ```
 
-| Strategy | Behavior |
+| 策略 | 行为 |
 |----------|----------|
-| `FOCUS_BEFORE_DESCENDANTS` | Parent tries to take focus before children |
-| `FOCUS_AFTER_DESCENDANTS` | Children are offered focus first (default) |
-| `FOCUS_BLOCK_DESCENDANTS` | Children never get focus |
+| `FOCUS_BEFORE_DESCENDANTS` | 父视图优先于子视图尝试获得焦点 |
+| `FOCUS_AFTER_DESCENDANTS` | 子视图优先获得焦点（默认） |
+| `FOCUS_BLOCK_DESCENDANTS` | 子视图永远不会获得焦点 |
 
-### 25.7.5 Keyboard Navigation Clusters
+### 25.7.5 键盘导航群组（Keyboard Navigation Clusters）
 
-API 26 introduced **keyboard navigation clusters** for grouping related
-views.  When the user presses Tab, focus moves between clusters.  Within a
-cluster, arrow keys navigate between individual views:
+API 26 引入了**键盘导航群组（keyboard navigation clusters）**，用于对相关视图进行分组。当用户按下 Tab 键时，焦点在群组之间移动。在群组内部，方向键在单个视图之间导航：
 
 ```mermaid
 graph LR
@@ -2258,24 +2025,18 @@ graph LR
     ClusterC -->|Tab| ClusterA
 ```
 
-A `ViewGroup` becomes a cluster by setting
-`android:keyboardNavigationCluster="true"`.
+通过设置 `android:keyboardNavigationCluster="true"`，`ViewGroup` 可以成为一个群组。
 
-### 25.7.6 Default Focus
+### 25.7.6 默认焦点
 
-Within a cluster (or the entire hierarchy), a view can be marked as the
-**default focus** with `android:focusedByDefault="true"`.  When focus enters
-a cluster, it goes to the default-focus view first.
+在群组（或整个层级结构）内，可以通过 `android:focusedByDefault="true"` 将某个视图标记为**默认焦点（default focus）**。当焦点进入一个群组时，会首先移动到默认焦点视图。
 
 ---
+## 25.8 无障碍功能集成
 
-## 25.8 Accessibility Integration
+### 25.8.1 无障碍桥接器（The Accessibility Bridge）
 
-### 25.8.1 The Accessibility Bridge
-
-Android's accessibility system builds a parallel tree of
-`AccessibilityNodeInfo` objects from the view hierarchy.  Accessibility
-services (TalkBack, Switch Access, etc.) read and interact with this tree:
+Android 的无障碍系统从视图层次结构构建一个并行的 `AccessibilityNodeInfo` 对象树。无障碍服务（TalkBack、Switch Access 等）读取并与该树交互：
 
 ```mermaid
 graph TB
@@ -2301,7 +2062,7 @@ graph TB
 
 ### 25.8.2 createAccessibilityNodeInfo()
 
-Each view creates its accessibility representation on demand:
+每个视图按需创建其无障碍表示：
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 9564)
@@ -2330,7 +2091,7 @@ Source: frameworks/base/core/java/android/view/View.java (line 9564)
 
 ### 25.8.3 onInitializeAccessibilityNodeInfo()
 
-The base implementation sets many properties from the view's state:
+基础实现从视图状态中设置许多属性：
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 9620)
@@ -2344,17 +2105,15 @@ Source: frameworks/base/core/java/android/view/View.java (line 9620)
     }
 ```
 
-Subclasses override this to add domain-specific information:
+子类重写此方法以添加特定领域的信息：
 
-- `TextView` adds text content, selection, input type.
-- `SeekBar` adds range info (min, max, current).
-- `RecyclerView` adds collection info (row/column counts).
+- `TextView` 添加文本内容、选择、输入类型。
+- `SeekBar` 添加范围信息（最小值、最大值、当前值）。
+- `RecyclerView` 添加集合信息（行/列数）。
 
 ### 25.8.4 AccessibilityNodeProvider
 
-For views that represent complex virtual hierarchies (e.g., a custom
-calendar grid, a custom number picker), `AccessibilityNodeProvider` allows
-exposing virtual child nodes that do not correspond to real `View` objects:
+对于表示复杂虚拟层次结构的视图（例如自定义日历网格、自定义数字选择器），`AccessibilityNodeProvider` 允许公开不对应实际 `View` 对象的虚拟子节点：
 
 ```mermaid
 graph TD
@@ -2372,43 +2131,41 @@ graph TD
     RealView -->|AccessibilityNodeProvider| VP30
 ```
 
-### 25.8.5 Accessibility Actions
+### 25.8.5 无障碍操作（Accessibility Actions）
 
-Views expose actions that accessibility services can perform:
+视图公开无障碍服务可以执行的操作：
 
-| Action | Description |
-|--------|-------------|
-| `ACTION_CLICK` | Performs a click |
-| `ACTION_LONG_CLICK` | Performs a long-click |
-| `ACTION_SCROLL_FORWARD` | Scrolls content forward |
-| `ACTION_SCROLL_BACKWARD` | Scrolls content backward |
-| `ACTION_SET_TEXT` | Sets text in an editable view |
-| `ACTION_SELECT` | Selects the view |
-| `ACTION_FOCUS` | Requests input focus |
-| `ACTION_ACCESSIBILITY_FOCUS` | Requests accessibility focus |
+| 操作 | 描述 |
+|------|------|
+| `ACTION_CLICK` | 执行点击 |
+| `ACTION_LONG_CLICK` | 执行长按 |
+| `ACTION_SCROLL_FORWARD` | 向前滚动内容 |
+| `ACTION_SCROLL_BACKWARD` | 向后滚动内容 |
+| `ACTION_SET_TEXT` | 在可编辑视图中设置文本 |
+| `ACTION_SELECT` | 选择视图 |
+| `ACTION_FOCUS` | 请求输入焦点 |
+| `ACTION_ACCESSIBILITY_FOCUS` | 请求无障碍焦点 |
 
-Custom actions can be added for domain-specific interactions:
+可以为特定领域的交互添加自定义操作：
 
 ```java
 info.addAction(new AccessibilityAction(
     R.id.action_archive, "Archive message"));
 ```
 
-### 25.8.6 Content Descriptions and Live Regions
+### 25.8.6 内容描述和活动区域（Live Regions）
 
-Two key accessibility attributes:
+两个关键的无障碍属性：
 
-- **`contentDescription`** -- a text label for views without inherent text
-  (e.g., ImageButton).  TalkBack reads this aloud.
-- **`accessibilityLiveRegion`** -- marks views whose content changes
-  dynamically and should be announced:
-  - `ACCESSIBILITY_LIVE_REGION_NONE` (default) -- no announcements.
-  - `ACCESSIBILITY_LIVE_REGION_POLITE` -- announced when idle.
-  - `ACCESSIBILITY_LIVE_REGION_ASSERTIVE` -- announced immediately.
+- **`contentDescription`** —— 为没有固有文本的视图（例如 `ImageButton`）提供的文本标签。TalkBack 会读出此内容。
+- **`accessibilityLiveRegion`** —— 标记内容动态变化且应被播报的视图。活动区域（Live Regions）分以下类型：
+  - `ACCESSIBILITY_LIVE_REGION_NONE`（默认）—— 不播报。
+  - `ACCESSIBILITY_LIVE_REGION_POLITE` —— 空闲时播报。
+  - `ACCESSIBILITY_LIVE_REGION_ASSERTIVE` —— 立即播报。
 
-### 25.8.7 Accessibility Events
+### 25.8.7 无障碍事件（Accessibility Events）
 
-Views send accessibility events to notify services of state changes:
+视图发送无障碍事件以通知服务状态变化：
 
 ```mermaid
 sequenceDiagram
@@ -2424,23 +2181,20 @@ sequenceDiagram
     Service->>Service: Announce "Button, double-tap to activate"
 ```
 
-Common event types:
+常见事件类型：
 
-- `TYPE_VIEW_CLICKED` -- view was clicked.
-- `TYPE_VIEW_FOCUSED` -- view gained focus.
-- `TYPE_VIEW_TEXT_CHANGED` -- text in an editable view changed.
-- `TYPE_WINDOW_CONTENT_CHANGED` -- the view hierarchy changed.
-- `TYPE_VIEW_SCROLLED` -- a scrollable view was scrolled.
+- `TYPE_VIEW_CLICKED` —— 视图被点击。
+- `TYPE_VIEW_FOCUSED` —— 视图获得焦点。
+- `TYPE_VIEW_TEXT_CHANGED` —— 可编辑视图中的文本发生变化。
+- `TYPE_WINDOW_CONTENT_CHANGED` —— 视图层次结构发生变化。
+- `TYPE_VIEW_SCROLLED` —— 可滚动视图被滚动。
 
 ---
+## 25.9 LayoutInflater: XML 到视图
 
-## 25.9 LayoutInflater: XML to Views
+### 25.9.1 概述
 
-### 25.9.1 Overview
-
-`LayoutInflater` converts XML layout resources into `View` objects at
-runtime.  It is the bridge between the declarative XML files in `res/layout/`
-and the programmatic view hierarchy in memory.
+`LayoutInflater`（布局填充器）在运行时将 XML 布局资源转换为 `View`（视图）对象。它是 `res/layout/` 中声明式 XML 文件与内存中程序化视图层次结构之间的桥梁。
 
 ```
 Source: frameworks/base/core/java/android/view/LayoutInflater.java (line 74)
@@ -2454,7 +2208,7 @@ Source: frameworks/base/core/java/android/view/LayoutInflater.java (line 74)
     }
 ```
 
-### 25.9.2 The Inflation Process
+### 25.9.2 填充过程
 
 ```mermaid
 sequenceDiagram
@@ -2489,7 +2243,7 @@ sequenceDiagram
     LI-->>App: Inflated View hierarchy
 ```
 
-### 25.9.3 The inflate() Method
+### 25.9.3 `inflate()` 方法
 
 ```
 Source: frameworks/base/core/java/android/view/LayoutInflater.java (line 509)
@@ -2531,29 +2285,21 @@ Source: frameworks/base/core/java/android/view/LayoutInflater.java (line 509)
     }
 ```
 
-Key behaviors:
+关键行为：
 
-- If `root` is provided and `attachToRoot` is `true`, the inflated view is
-  added to `root` via `addView()`.
-- If `root` is provided but `attachToRoot` is `false`, `root` is used only
-  to generate correct `LayoutParams`.
-- If `root` is `null`, the inflated view gets no `LayoutParams` -- a common
-  source of bugs.
+- 如果提供了 `root` 且 `attachToRoot` 为 `true`，则通过 `addView()` 将填充后的视图添加到 `root` 中。
+- 如果提供了 `root` 但 `attachToRoot` 为 `false`，则 `root` 仅用于生成正确的 `LayoutParams`（布局参数）。
+- 如果 `root` 为 `null`，则填充后的视图没有 `LayoutParams` —— 这是常见的 Bug 来源。
 
-### 25.9.4 View Construction
+### 25.9.4 视图构造
 
-`createViewFromTag()` resolves a tag name to a `View` class and instantiates
-it.  The resolution order:
+`createViewFromTag()` 将标签名称解析为 `View` 类并进行实例化。解析顺序如下：
 
-1. **`Factory2.onCreateView()`** -- if a `Factory2` is set (e.g., by
-   `AppCompatActivity`), it gets first chance.  This is how `<Button>` in
-   XML becomes `AppCompatButton` at runtime.
-2. **`Factory.onCreateView()`** -- legacy callback.
-3. **`mPrivateFactory`** -- used by the system for internal views.
-4. **`onCreateView()`** -- handles views without a package prefix by
-   prepending `"android.view."` or `"android.widget."`.
-5. **`createView()`** -- uses reflection to find a constructor matching
-   `(Context, AttributeSet)` and caches it in `sConstructorMap`.
+1. **`Factory2.onCreateView()`** —— 如果设置了 `Factory2`（例如由 `AppCompatActivity` 设置），则优先调用。这就是 XML 中的 `<Button>` 在运行时变成 `AppCompatButton` 的方式。
+2. **`Factory.onCreateView()`** —— 遗留回调。
+3. **`mPrivateFactory`** —— 系统内部视图使用。
+4. **`onCreateView()`** —— 处理没有包前缀的视图，通过添加前缀 `"android.view."` 或 `"android.widget."` 实现。
+5. **`createView()`** —— 使用反射查找匹配 `(Context, AttributeSet)` 的构造函数，并将其缓存到 `sConstructorMap` 中。
 
 ```
 Source: frameworks/base/core/java/android/view/LayoutInflater.java
@@ -2565,25 +2311,21 @@ Source: frameworks/base/core/java/android/view/LayoutInflater.java
         sConstructorMap = new HashMap<>();
 ```
 
-The constructor cache (`sConstructorMap`) is static and shared across all
-`LayoutInflater` instances in the process, making subsequent inflations
-faster.
+构造函数缓存（`sConstructorMap`）是静态的，在进程中的所有 `LayoutInflater` 实例之间共享，这使得后续填充操作更快。
 
-### 25.9.5 Special Tags
+### 25.9.5 特殊标签
 
-| Tag | Behavior |
-|-----|----------|
-| `<merge>` | Flattens children directly into the parent, avoiding an extra nesting level |
-| `<include>` | Includes another layout file inline |
-| `<requestFocus>` | Requests focus for the parent view |
-| `<tag>` | Sets a tag on the parent view |
-| `<blink>` | Easter egg from 1995 -- creates a blinking container |
+| 标签 | 行为 |
+|-----|------|
+| `<merge>` | 将子视图直接扁平化到父视图中，避免额外嵌套层级 |
+| `<include>` | 内联包含另一个布局文件 |
+| `<requestFocus>` | 请求父视图获取焦点 |
+| `<tag>` | 在父视图上设置标签 |
+| `<blink>` | 1995 年的彩蛋 —— 创建一个闪烁容器 |
 
-### 25.9.6 Async Layout Inflation
+### 25.9.6 异步布局填充
 
-`AsyncLayoutInflater` (from Jetpack) performs inflation on a background
-thread, delivering the result to the UI thread via a callback.  This avoids
-janking the main thread for complex layouts:
+`AsyncLayoutInflater`（来自 Jetpack）在后台线程执行填充，并通过回调将结果传递到 UI 线程。这可以避免复杂布局导致主线程卡顿：
 
 ```java
 AsyncLayoutInflater inflater = new AsyncLayoutInflater(this);
@@ -2593,13 +2335,11 @@ inflater.inflate(R.layout.complex_layout, container,
     });
 ```
 
-Limitations: async inflation cannot be used with views that access the
-`Looper` during construction, or with `<merge>` tags, or with layouts that
-use `Factory` callbacks requiring the UI thread.
+局限性：异步填充不能用于在构造期间访问 `Looper` 的视图，不能与 `<merge>` 标签一起使用，也不能与需要 UI 线程的 `Factory` 回调一起使用。
 
-### 25.9.7 rInflate() and Recursive Processing
+### 25.9.7 `rInflate()` 与递归处理
 
-The recursive inflation is handled by `rInflate()` and `rInflateChildren()`:
+递归填充由 `rInflate()` 和 `rInflateChildren()` 处理：
 
 ```mermaid
 flowchart TD
@@ -2624,18 +2364,16 @@ flowchart TD
     Loop -->|No| Done["return"]
 ```
 
-Each child element triggers recursive descent.  The `XmlPullParser` tracks
-depth automatically, so the recursion naturally matches the XML nesting.
+每个子元素都会触发递归下降。`XmlPullParser` 自动跟踪深度，因此递归自然地匹配 XML 嵌套结构。
 
-### 25.9.8 The Include Tag and Layout Reuse
+### 25.9.8 Include 标签与布局复用
 
-The `<include>` tag merges another layout file inline.  The include processing:
+`<include>` 标签内联合并另一个布局文件。包含处理过程：
 
-1. Read the `layout` attribute to get the referenced layout resource.
-2. Obtain the `XmlResourceParser` for the included layout.
-3. Apply any overriding attributes (e.g., `android:layout_width` on the
-   `<include>` overrides the root element of the included layout).
-4. Recursively inflate the included layout into the current parent.
+1. 读取 `layout` 属性以获取引用的布局资源。
+2. 获取所包含布局的 `XmlResourceParser`。
+3. 应用任何覆盖属性（例如，`<include>` 上的 `android:layout_width` 覆盖所包含布局的根元素）。
+4. 递归地将所包含布局填充到当前父视图中。
 
 ```xml
 <!-- main_layout.xml -->
@@ -2653,13 +2391,11 @@ The `<include>` tag merges another layout file inline.  The include processing:
     android:layout_height="?attr/actionBarSize" />
 ```
 
-Important: `<include>` does not create an extra view node -- the root of the
-included layout replaces the `<include>` tag directly.
+重要：`<include>` 不会创建额外的视图节点 —— 所包含布局的根元素直接替换 `<include>` 标签。
 
-### 25.9.9 The Merge Tag and Hierarchy Flattening
+### 25.9.9 Merge 标签与层级扁平化
 
-The `<merge>` tag is used to eliminate an unnecessary root `ViewGroup` in
-included layouts:
+`<merge>` 标签用于消除被包含布局中不必要的根 `ViewGroup`：
 
 ```xml
 <!-- Without merge: adds extra FrameLayout -->
@@ -2675,17 +2411,13 @@ included layouts:
 </merge>
 ```
 
-When a `<merge>` layout is included into a parent, its children are added
-directly to the parent without an intermediate container.  This reduces the
-depth of the view hierarchy and improves measure/layout performance.
+当 `<merge>` 布局被包含到父布局中时，其子视图直接添加到父视图中，没有中间容器。这减少了视图层次结构的深度，提高了测量/布局性能。
 
-Constraint: `<merge>` can only be used as the root tag of a layout file,
-and it requires `attachToRoot=true` when inflating.
+约束：`<merge>` 只能用作布局文件的根标签，并且在填充时需要设置 `attachToRoot=true`。
 
-### 25.9.10 Theme Overlays During Inflation
+### 25.9.10 填充期间的主题覆盖
 
-Each view tag can specify a `android:theme` attribute that creates a
-`ContextThemeWrapper` for that subtree:
+每个视图标签都可以指定 `android:theme` 属性，为该子树创建一个 `ContextThemeWrapper`：
 
 ```xml
 <Button
@@ -2693,26 +2425,13 @@ Each view tag can specify a `android:theme` attribute that creates a
     android:text="Dark Button" />
 ```
 
-During inflation, if a `theme` attribute is found, the inflater creates a
-new `ContextThemeWrapper` and uses it for constructing the view.  This allows
-different parts of the same layout to have different themes (e.g., a dark
-toolbar in a light activity).
+在填充期间，如果找到 `theme` 属性，填充器会创建一个新的 `ContextThemeWrapper` 并用于构造视图。这使得同一布局的不同部分可以具有不同主题（例如，在浅色 Activity 中的深色工具栏）。
 
-### 25.9.11 Precompiled Layouts (Removed)
+### 25.9.11 预编译布局（已移除）
 
-Around Android 10, AOSP experimented with *precompiled layouts*: at build
-time a tool would generate code that inflated a layout directly, skipping the
-runtime `XmlPullParser` and reflection-based view construction.  At runtime
-`LayoutInflater` would call into the generated inflater and fall back to XML
-parsing if it was unavailable.
+大约在 Android 10 中，AOSP 尝试了*预编译布局*：在构建时，一个工具会生成直接填充布局的代码，跳过运行时的 `XmlPullParser` 和基于反射的视图构造。在运行时，`LayoutInflater` 会调用生成的填充器，如果不可用则回退到 XML 解析。
 
-That feature never became broadly useful and has since been **removed** from
-the platform.  The vestige in the current source is a comment on the
-`@hide` `createView(Context, String, String, AttributeSet)` overload in
-`frameworks/base/core/java/android/view/LayoutInflater.java` (around line
-930), which notes it was "originally for internal use by precompiled layouts,
-which have since been removed."  In Android 17 every inflation therefore goes
-through the standard `XmlPullParser` path described in this section:
+该功能从未广泛使用，此后已从平台中**移除**。当前源码中残留的痕迹是 `frameworks/base/core/java/android/view/LayoutInflater.java`（大约在第 930 行）中的一个关于 `@hide` 的 `createView(Context, String, String, AttributeSet)` 重载的注释，其中提到它「最初供预编译布局内部使用，但预编译布局已被删除」。因此，在 Android 17 中，每次填充都通过本节描述的标准 `XmlPullParser` 路径进行：
 
 ```mermaid
 graph LR
@@ -2722,30 +2441,23 @@ graph LR
     Factory --> ViewTree["View Hierarchy"]
 ```
 
-The practical takeaway for inflation performance is unchanged: the framework
-relies on the static `sConstructorMap` cache (Section 25.9.4) plus tools like
-View Binding (Section 25.9.12) rather than a precompiled-layout fast path.
+对于填充性能的实际结论并未改变：框架依赖静态的 `sConstructorMap` 缓存（第 25.9.4 节）以及诸如 View Binding（第 25.9.12 节）之类的工具，而不是预编译布局的快速路径。
 
-### 25.9.12 View Binding and Data Binding
+### 25.9.12 View Binding 与 Data Binding
 
-Modern Android development often avoids raw `findViewById()` by using:
+现代 Android 开发通常避免直接使用 `findViewById()`，而是采用：
 
-- **View Binding** -- generates a binding class per layout file with typed
-  references to all views with IDs.  No reflection, no runtime cost.
-- **Data Binding** -- generates binding code that observes `LiveData` or
-  `Observable` objects and updates views automatically.
+- **View Binding（视图绑定）** —— 为每个布局文件生成一个绑定类，其中包含所有具有 ID 的视图的类型化引用。无反射，无运行时开销。
+- **Data Binding（数据绑定）** —— 生成绑定代码，观察 `LiveData` 或 `Observable` 对象，并自动更新视图。
 
-Both compile-time tools generate code that calls `LayoutInflater.inflate()`
-under the hood, then casts and caches view references.
+这两种编译时工具都会在底层调用 `LayoutInflater.inflate()`，然后进行类型转换并缓存视图引用。
 
 ---
+## 25.10 自定义视图
 
-## 25.10 Custom Views
+### 25.10.1 自定义视图契约
 
-### 25.10.1 The Custom View Contract
-
-Creating a custom `View` requires understanding and implementing the
-correct callbacks.  The minimal contract:
+创建自定义「视图（View）」需要理解并实现正确的回调。最小契约：
 
 ```mermaid
 graph TD
@@ -2768,9 +2480,9 @@ graph TD
     end
 ```
 
-### 25.10.2 Constructor Patterns
+### 25.10.2 构造器模式
 
-Custom views need at least two constructors for XML inflation to work:
+自定义视图在 XML 填充时需要至少两个构造器：
 
 ```java
 public class PieChart extends View {
@@ -2810,10 +2522,9 @@ public class PieChart extends View {
 }
 ```
 
-### 25.10.3 Custom onMeasure()
+### 25.10.3 自定义 `onMeasure()`
 
-The default `onMeasure()` makes a `wrap_content` view fill its parent.
-Custom views should measure themselves properly:
+默认的 `onMeasure()` 会使 `wrap_content` 的视图填满其父容器。自定义视图应正确测量自身：
 
 ```java
 @Override
@@ -2828,13 +2539,12 @@ protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
 }
 ```
 
-`View.resolveSize()` is a helper that returns:
+`View.resolveSize()` 是一个辅助方法，返回：
+- 对于 `EXACTLY`：规格尺寸。
+- 对于 `AT_MOST`：期望尺寸与规格尺寸中的较小值。
+- 对于 `UNSPECIFIED`：期望尺寸。
 
-- The spec size for `EXACTLY`.
-- The smaller of desired size and spec size for `AT_MOST`.
-- The desired size for `UNSPECIFIED`.
-
-A more detailed implementation handling all three modes:
+一个更详细的实现，处理所有三种模式：
 
 ```java
 private int measureDimension(int desiredSize, int measureSpec) {
@@ -2858,9 +2568,9 @@ private int measureDimension(int desiredSize, int measureSpec) {
 }
 ```
 
-### 25.10.4 Custom onDraw()
+### 25.10.4 自定义 `onDraw()`
 
-The `Canvas` and `Paint` objects are the core drawing primitives:
+`Canvas` 和 `Paint` 对象是核心绘图原语：
 
 ```java
 @Override
@@ -2892,40 +2602,40 @@ protected void onDraw(Canvas canvas) {
 }
 ```
 
-### 25.10.5 Canvas Drawing Primitives
+### 25.10.5 Canvas 绘图原语
 
-| Method | Description |
+| 方法 | 描述 |
 |--------|-------------|
-| `drawRect(left, top, right, bottom, paint)` | Draw a rectangle |
-| `drawCircle(cx, cy, radius, paint)` | Draw a circle |
-| `drawArc(oval, startAngle, sweepAngle, useCenter, paint)` | Draw an arc |
-| `drawLine(startX, startY, stopX, stopY, paint)` | Draw a line |
-| `drawPath(path, paint)` | Draw an arbitrary path |
-| `drawText(text, x, y, paint)` | Draw text |
-| `drawBitmap(bitmap, left, top, paint)` | Draw a bitmap |
-| `drawRoundRect(rect, rx, ry, paint)` | Draw a rounded rectangle |
+| `drawRect(left, top, right, bottom, paint)` | 绘制矩形 |
+| `drawCircle(cx, cy, radius, paint)` | 绘制圆形 |
+| `drawArc(oval, startAngle, sweepAngle, useCenter, paint)` | 绘制弧线 |
+| `drawLine(startX, startY, stopX, stopY, paint)` | 绘制直线 |
+| `drawPath(path, paint)` | 绘制任意路径 |
+| `drawText(text, x, y, paint)` | 绘制文本 |
+| `drawBitmap(bitmap, left, top, paint)` | 绘制位图 |
+| `drawRoundRect(rect, rx, ry, paint)` | 绘制圆角矩形 |
 
-### 25.10.6 Paint Configuration
+### 25.10.6 Paint 配置
 
-`Paint` controls how drawing operations are rendered:
+`Paint` 控制绘制操作如何渲染：
 
-| Property | Effect |
+| 属性 | 效果 |
 |----------|--------|
-| `setColor(int)` | Fill/stroke color |
-| `setStyle(Style)` | `FILL`, `STROKE`, or `FILL_AND_STROKE` |
-| `setStrokeWidth(float)` | Stroke width in pixels |
-| `setAntiAlias(boolean)` | Enable anti-aliasing |
-| `setTextSize(float)` | Text size in pixels |
-| `setTypeface(Typeface)` | Font family |
-| `setShader(Shader)` | Gradient or bitmap shader |
-| `setMaskFilter(MaskFilter)` | Blur or emboss filter |
-| `setPathEffect(PathEffect)` | Dash, corner, etc. |
-| `setXfermode(Xfermode)` | Porter-Duff compositing mode |
-| `setShadowLayer(radius, dx, dy, color)` | Drop shadow |
+| `setColor(int)` | 填充/描边颜色 |
+| `setStyle(Style)` | `FILL`、`STROKE` 或 `FILL_AND_STROKE` |
+| `setStrokeWidth(float)` | 描边宽度（像素） |
+| `setAntiAlias(boolean)` | 启用抗锯齿 |
+| `setTextSize(float)` | 文本大小（像素） |
+| `setTypeface(Typeface)` | 字体族 |
+| `setShader(Shader)` | 渐变或位图着色器 |
+| `setMaskFilter(MaskFilter)` | 模糊或浮雕滤镜 |
+| `setPathEffect(PathEffect)` | 虚线、圆角等 |
+| `setXfermode(Xfermode)` | Porter-Duff 合成模式 |
+| `setShadowLayer(radius, dx, dy, color)` | 阴影 |
 
-### 25.10.7 invalidate() vs requestLayout() for Custom Views
+### 25.10.7 自定义视图中的 `invalidate()` 与 `requestLayout()`
 
-The choice between these two methods is critical for performance:
+这两种方法的选择对性能至关重要：
 
 ```mermaid
 graph TB
@@ -2937,7 +2647,7 @@ graph TB
     RL --> FullCycle["Measure + Layout + Draw<br/>(slower)"]
 ```
 
-**Best practice**: In a custom view, when updating a property:
+**最佳实践**：在自定义视图中，更新属性时：
 
 ```java
 public void setSweepAngle(float angle) {
@@ -2956,9 +2666,9 @@ public void setLabel(String label) {
 }
 ```
 
-### 25.10.8 Saving and Restoring State
+### 25.10.8 保存和恢复状态
 
-Custom views should save their state across configuration changes:
+自定义视图应在配置更改时保存其状态：
 
 ```java
 @Override
@@ -2979,10 +2689,9 @@ protected void onRestoreInstanceState(Parcelable state) {
 }
 ```
 
-### 25.10.9 Custom ViewGroup
+### 25.10.9 自定义 ViewGroup
 
-Creating a custom `ViewGroup` requires implementing `onLayout()` to position
-children:
+创建自定义 `ViewGroup` 需要实现 `onLayout()` 来定位子视图：
 
 ```java
 public class SimpleFlowLayout extends ViewGroup {
@@ -3050,9 +2759,9 @@ public class SimpleFlowLayout extends ViewGroup {
 }
 ```
 
-### 25.10.10 Custom Attributes in attrs.xml
+### 25.10.10 自定义属性（`attrs.xml`）
 
-Custom views define their own XML attributes in `res/values/attrs.xml`:
+自定义视图在 `res/values/attrs.xml` 中定义自己的 XML 属性：
 
 ```xml
 <!-- res/values/attrs.xml -->
@@ -3065,7 +2774,7 @@ Custom views define their own XML attributes in `res/values/attrs.xml`:
 </declare-styleable>
 ```
 
-Reading these in the constructor:
+在构造器中读取这些属性：
 
 ```java
 private void init(Context context, AttributeSet attrs) {
@@ -3088,7 +2797,7 @@ private void init(Context context, AttributeSet attrs) {
 }
 ```
 
-Usage in XML:
+在 XML 中使用：
 
 ```xml
 <com.example.PieChart
@@ -3101,25 +2810,24 @@ Usage in XML:
     app:sliceAngle="162" />
 ```
 
-Supported attribute formats:
+支持的属性格式：
 
-| Format | Example | Java Type |
+| 格式 | 示例 | Java 类型 |
 |--------|---------|-----------|
 | `boolean` | `true` / `false` | `boolean` |
 | `color` | `#FF0000` / `@color/red` | `int` (ARGB) |
-| `dimension` | `16dp` / `24sp` | `float` (pixels) |
+| `dimension` | `16dp` / `24sp` | `float` (像素) |
 | `float` | `0.5` | `float` |
 | `fraction` | `50%` / `50%p` | `float` |
 | `integer` | `42` | `int` |
 | `string` | `"Hello"` | `String` |
-| `reference` | `@drawable/icon` | resource ID (`int`) |
-| `enum` | defined values | `int` |
-| `flag` | combinable values | `int` (bitfield) |
+| `reference` | `@drawable/icon` | 资源 ID (`int`) |
+| `enum` | 已定义的值 | `int` |
+| `flag` | 可组合的值 | `int` (位域) |
 
-### 25.10.11 Touch Handling in Custom Views
+### 25.10.11 自定义视图中的触摸处理
 
-Custom views that need to handle touch gestures should use
-`GestureDetector` or implement `onTouchEvent()` directly:
+需要处理触摸手势的自定义视图应使用 `GestureDetector` 或直接实现 `onTouchEvent()`：
 
 ```java
 public class SwipeView extends View {
@@ -3165,20 +2873,15 @@ public class SwipeView extends View {
 }
 ```
 
-Key rules for custom touch handling:
+自定义触摸处理的关键规则：
 
-1. **Return `true` from `onDown()`** in `GestureDetector` or from
-   `ACTION_DOWN` in `onTouchEvent()`.  Returning `false` means the view
-   does not want subsequent events for this gesture.
+1. **在 `GestureDetector` 的 `onDown()` 中返回 `true`**，或在 `onTouchEvent()` 的 `ACTION_DOWN` 中返回 `true`。返回 `false` 意味着视图不想要该手势的后续事件。
 
-2. **Call `parent.requestDisallowInterceptTouchEvent(true)`** when your
-   view takes ownership of a gesture to prevent parents from stealing it.
+2. **当视图获取手势所有权时，调用 `parent.requestDisallowInterceptTouchEvent(true)`**，以防止父视图拦截。
 
-3. **Handle `ACTION_CANCEL`** -- always reset your gesture state.  The
-   parent can intercept at any time, sending a `CANCEL` to the child.
+3. **处理 `ACTION_CANCEL`**——始终重置手势状态。父视图可随时拦截，并向子视图发送 `CANCEL` 事件。
 
-4. **Use `VelocityTracker`** for fling detection if not using
-   `GestureDetector`:
+4. **使用 `VelocityTracker` 进行甩动检测**（如果不使用 `GestureDetector`）：
 
 ```java
 VelocityTracker tracker = VelocityTracker.obtain();
@@ -3191,11 +2894,9 @@ if (event.getAction() == MotionEvent.ACTION_UP) {
 }
 ```
 
-### 25.10.12 Custom Drawables and the Drawable-View Relationship
+### 25.10.12 自定义 Drawable 与 Drawable-View 关系
 
-Views can have a background `Drawable`, a foreground `Drawable`, and any
-number of custom drawables drawn in `onDraw()`.  The relationship between
-`View` and `Drawable` is bidirectional:
+视图可以有背景 `Drawable`、前景 `Drawable` 以及在 `onDraw()` 中绘制的任意数量自定义 drawable。`View` 与 `Drawable` 之间的关系是双向的：
 
 ```mermaid
 graph LR
@@ -3205,21 +2906,15 @@ graph LR
     View -->|"invalidateDrawable()"| Redraw
 ```
 
-When a `Drawable` needs to redraw (e.g., an animation frame), it calls
-`invalidateSelf()`, which calls `Drawable.Callback.invalidateDrawable()` on
-the view.  The view then calls `invalidate()` to trigger a redraw.
+当 `Drawable` 需要重绘时（例如动画帧），它会调用 `invalidateSelf()`，进而调用视图上的 `Drawable.Callback.invalidateDrawable()`。视图接着调用 `invalidate()` 触发重绘。
 
-This callback mechanism is important: if you hold a reference to a
-`Drawable` without setting its callback to a view, animated drawables will
-not update.  Conversely, if a drawable's callback references a view that has
-been detached, it can leak the view.
+此回调机制很重要：如果你持有 `Drawable` 的引用但未将其回调设置为某个视图，则动画 drawable 将不会更新。反之，如果 drawable 的回调引用了已分离的视图，则可能导致视图泄露。
 
-### 25.10.13 Compound Views vs. Custom Layouts
+### 25.10.13 复合视图与自定义布局
 
-There are two approaches to complex custom UI:
+创建复杂的自定义 UI 有两种方法：
 
-**Compound View** -- extends `LinearLayout` (or similar), inflates an XML
-layout in the constructor, and exposes a high-level API:
+**复合视图**——继承 `LinearLayout`（或类似布局），在构造器中填充 XML 布局，并暴露高级 API：
 
 ```java
 public class UserCard extends LinearLayout {
@@ -3240,100 +2935,72 @@ public class UserCard extends LinearLayout {
 }
 ```
 
-**Custom Layout** -- extends `ViewGroup` and implements `onMeasure()` /
-`onLayout()` for full control over child positioning (as shown in the
-`SimpleFlowLayout` example above).
+**自定义布局**——继承 `ViewGroup` 并实现 `onMeasure()` / `onLayout()`，以完全控制子视图的定位（如上面 `SimpleFlowLayout` 示例所示）。
 
-| Aspect | Compound View | Custom Layout |
+| 方面 | 复合视图 | 自定义布局 |
 |--------|--------------|--------------|
-| Complexity | Low | High |
-| Flexibility | Limited to XML layout | Full control |
-| Performance | Extra nesting layer | Optimal |
-| Reusability | Good | Excellent |
-| Use case | Simple combinations | Complex arrangements |
+| 复杂度 | 低 | 高 |
+| 灵活性 | 受限于 XML 布局 | 完全控制 |
+| 性能 | 额外的嵌套层级 | 最优 |
+| 可复用性 | 良好 | 极佳 |
+| 使用场景 | 简单组合 | 复杂排列 |
 
-### 25.10.14 Performance Best Practices for Custom Views
+### 25.10.14 自定义视图性能最佳实践
 
-1. **Avoid allocations in `onDraw()`** -- pre-create `Paint`, `Path`,
-   `RectF` objects in the constructor or `init()`.
+1. **避免在 `onDraw()` 中分配对象**——在构造器或 `init()` 中预先创建 `Paint`、`Path`、`RectF` 对象。
 
-2. **Use `clipRect()` to limit drawing** -- when only a portion of the view
-   is dirty, the canvas clip rect limits the area that needs rendering.
+2. **使用 `clipRect()` 限制绘制区域**——当只有视图的一部分区域失效时，画布裁剪矩形可限制需要渲染的区域。
 
-3. **Use hardware layers for animations** -- set
-   `setLayerType(LAYER_TYPE_HARDWARE, null)` during animation, then
-   `LAYER_TYPE_NONE` when done.
+3. **动画时使用硬件层**——动画期间设置 `setLayerType(LAYER_TYPE_HARDWARE, null)`，完成后设置 `LAYER_TYPE_NONE`。
 
-4. **Minimize overdraw** -- avoid stacking opaque backgrounds.  Use
-   `canvas.clipRect()` or `RenderNode` clip to prevent drawing under
-   opaque siblings.
+4. **减少过度绘制**——避免堆叠不透明背景。使用 `canvas.clipRect()` 或 `RenderNode` 裁剪来防止在不透明兄弟视图下方绘制。
 
-5. **Profile with GPU rendering profiler** -- use "Profile GPU rendering"
-   in Developer Options to identify slow frames.
+5. **使用 GPU 渲染分析器**——在开发者选项中启用「Profile GPU rendering」来识别慢帧。
 
-6. **Avoid deep hierarchies** -- each level adds measure/layout cost.
-   Prefer `ConstraintLayout` or flat custom layouts.
+6. **避免过深的层级**——每增加一层都会增加测量/布局成本。优先使用 `ConstraintLayout` 或扁平的自定义布局。
 
 ---
+## 25.11 关键源文件快速参考
 
-## 25.11 Key Source File Quick Reference
-
-| Concept | Primary File | Key Method/Class |
+| 概念 | 主要文件 | 关键方法/类 |
 |---------|-------------|-----------------|
-| View measurement | `View.java:28787` | `measure()`, `onMeasure()` |
-| View layout | `View.java:26040` | `layout()`, `onLayout()` |
-| View drawing | `View.java:25493` | `draw()`, `onDraw()` |
-| MeasureSpec | `View.java:31989` | `MeasureSpec` inner class |
-| Touch dispatch (View) | `View.java:16932` | `dispatchTouchEvent()` |
-| Touch dispatch (ViewGroup) | `ViewGroup.java:2756` | `dispatchTouchEvent()` |
-| Touch interception | `ViewGroup.java:3421` | `onInterceptTouchEvent()` |
-| Touch handling | `View.java:18447` | `onTouchEvent()` |
-| Traversal orchestration | `ViewRootImpl.java:3924` | `performTraversals(long)` |
-| Schedule traversals | `ViewRootImpl.java:3307` | `scheduleTraversals()` |
-| Measure entry | `ViewRootImpl.java:5472` | `performMeasure()` |
-| Layout entry | `ViewRootImpl.java:5538` | `performLayout()` |
-| Draw entry | `ViewRootImpl.java:6161` | `draw()` |
-| Display list recording | `View.java:24306` | `updateDisplayListIfDirty()` |
-| Invalidation | `View.java:21431` | `invalidate()` |
-| Layout request | `View.java:28723` | `requestLayout()` |
-| Choreographer frame | `Choreographer.java:1201` | `doCallbacks()` |
-| Frame-rate request | `View.java:35127` | `setRequestedFrameRate()` |
-| Window insets | `WindowInsets.java:80` | `WindowInsets`, `Type` |
-| Insets dispatch | `View.java:13081` | `dispatchApplyWindowInsets()` |
-| Accessibility | `View.java:9564` | `createAccessibilityNodeInfo()` |
-| Layout inflation | `LayoutInflater.java:509` | `inflate()` |
-| ThreadedRenderer | `ThreadedRenderer.java:67` | `ThreadedRenderer` |
-| Focus search | `FocusFinder.java:38` | `FocusFinder` |
-| ViewRootImpl setup | `ViewRootImpl.java:1649` | `setView()` |
+| 视图测量 | `View.java:28787` | `measure()`, `onMeasure()` |
+| 视图布局 | `View.java:26040` | `layout()`, `onLayout()` |
+| 视图绘制 | `View.java:25493` | `draw()`, `onDraw()` |
+| 测量规范（MeasureSpec） | `View.java:31989` | 内部类 `MeasureSpec` |
+| 触摸分发（View） | `View.java:16932` | `dispatchTouchEvent()` |
+| 触摸分发（ViewGroup） | `ViewGroup.java:2756` | `dispatchTouchEvent()` |
+| 触摸拦截 | `ViewGroup.java:3421` | `onInterceptTouchEvent()` |
+| 触摸处理 | `View.java:18447` | `onTouchEvent()` |
+| 遍历编排 | `ViewRootImpl.java:3924` | `performTraversals(long)` |
+| 调度遍历 | `ViewRootImpl.java:3307` | `scheduleTraversals()` |
+| 测量入口 | `ViewRootImpl.java:5472` | `performMeasure()` |
+| 布局入口 | `ViewRootImpl.java:5538` | `performLayout()` |
+| 绘制入口 | `ViewRootImpl.java:6161` | `draw()` |
+| 显示列表记录 | `View.java:24306` | `updateDisplayListIfDirty()` |
+| 使无效（Invalidation） | `View.java:21431` | `invalidate()` |
+| 布局请求 | `View.java:28723` | `requestLayout()` |
+| 编舞者帧（Choreographer） | `Choreographer.java:1201` | `doCallbacks()` |
+| 帧率请求 | `View.java:35127` | `setRequestedFrameRate()` |
+| 窗口插入（Window Insets） | `WindowInsets.java:80` | `WindowInsets`、`Type` |
+| 插入分发 | `View.java:13081` | `dispatchApplyWindowInsets()` |
+| 无障碍功能 | `View.java:9564` | `createAccessibilityNodeInfo()` |
+| 布局膨胀 | `LayoutInflater.java:509` | `inflate()` |
+| 线程化渲染器（ThreadedRenderer） | `ThreadedRenderer.java:67` | `ThreadedRenderer` |
+| 焦点搜索 | `FocusFinder.java:38` | `FocusFinder` |
+| ViewRootImpl 设置 | `ViewRootImpl.java:1649` | `setView()` |
 
 ---
+## 25.12 Android 17 视图系统更新
 
-## 25.12 Android 17 View System Updates
+视图系统已相当成熟，因此 Android 17 的变更更多是渐进式的，而非结构性的。在 `frameworks/base` 中涉及视图、输入和 HWUI 代码的 16→17 差异中，有三个主要线程：更深入的「自适应刷新率（Adaptive Refresh Rate，ARR）」帧率处理、窗口插值动画同步成为默认行为，以及持续将 HWUI 渲染工作移出应用进程的投入。本部分将把这些内容融入上述机制中。
 
-The view system is mature, so Android 17's changes are evolutionary rather
-than structural.  Three threads dominate the 16->17 delta in
-`frameworks/base` for the view, input, and HWUI code: a much deeper
-Adaptive Refresh Rate (ARR) frame-rate story, synchronized window-insets
-animations becoming the default, and continued investment in moving HWUI
-rendering work out of the app process.  This section folds those into the
-machinery covered above.
+### 25.12.1 自适应刷新率与视图速度 API
 
-### 25.12.1 Adaptive Refresh Rate and the View Velocity API
+第 25.4.9 节介绍了帧率投票机制。Android 17 将其构建为完整的「自适应刷新率（Adaptive Refresh Rate，ARR）」管道，允许工具包为每一帧选择合适的刷新率，而不是始终以面板的最高频率运行。相关代码均位于 `frameworks/base/core/java/android/view/View.java`：
 
-Section 25.4.9 introduced frame-rate voting.  Android 17 builds it out into a
-full **Adaptive Refresh Rate (ARR)** pipeline that lets the toolkit pick a
-sensible refresh rate per frame instead of always running the panel at its
-peak.  The relevant pieces, all in
-`frameworks/base/core/java/android/view/View.java`:
-
-- **`setRequestedFrameRate(float)`** (line 35127) -- an app's explicit vote,
-  either a positive Hz value or one of the negative
-  `REQUESTED_FRAME_RATE_CATEGORY_*` sentinels (line 5958).
-- **`setFrameContentVelocity(float)`** / **`getFrameContentVelocity()`**
-  (line 35083) -- the *View Velocity* API.  A scrolling container reports how
-  fast its content is moving (pixels/second); HWUI and the platform map that
-  velocity to a frame-rate category, so fast flings get a high refresh rate
-  and slow drifts get a lower one.
+- **`setRequestedFrameRate(float)`**（第 35127 行）——应用的显式投票，可以是正数 Hz 值，也可以是负数 `REQUESTED_FRAME_RATE_CATEGORY_*` 哨兵值（第 5958 行）。
+- **`setFrameContentVelocity(float)`** / **`getFrameContentVelocity()`**（第 35083 行）——「视图速度（View Velocity）」API。滚动容器报告其内容移动的速度（像素/秒）；HWUI 和平台将该速度映射到帧率类别，因此快速滑动获得高刷新率，慢速漂移获得较低刷新率。
 
 ```
 Source: frameworks/base/core/java/android/view/View.java (line 35083)
@@ -3342,17 +3009,9 @@ Source: frameworks/base/core/java/android/view/View.java (line 35083)
     public void setFrameContentVelocity(float pixelsPerSecond) { ... }
 ```
 
-`ViewRootImpl` aggregates these signals into `mPreferredFrameRateCategory`,
-`mPreferredFrameRate`, and an `mIsFrameRateBoosting` flag (fields declared
-around line 1228 of
-`frameworks/base/core/java/android/view/ViewRootImpl.java`) and resolves them
-to the integer `Surface.FRAME_RATE_CATEGORY_*` values during the traversal
-before reporting to SurfaceFlinger.  This is also why `performTraversals()`
-and `doTraversal()` now carry the VSYNC `frameTimeNanos` (Sections 25.2.10 and
-25.4.4): the frame time pins the velocity-to-rate mapping to a single,
-consistent frame.
+`ViewRootImpl` 将这些信号汇总为 `mPreferredFrameRateCategory`、`mPreferredFrameRate` 和一个 `mIsFrameRateBoosting` 标志（在 `frameworks/base/core/java/android/view/ViewRootImpl.java` 的第 1228 行附近声明），并在遍历期间将其解析为整数 `Surface.FRAME_RATE_CATEGORY_*` 值，然后报告给 SurfaceFlinger。这也是为什么 `performTraversals()` 和 `doTraversal()` 现在携带 VSYNC `frameTimeNanos`（第 25.2.10 节和第 25.4.4 节）：帧时间将速度到频率的映射锁定到单个一致的帧。
 
-How the per-frame decision flows:
+每帧决策的流程如下：
 
 ```mermaid
 graph TD
@@ -3362,21 +3021,13 @@ graph TD
     SF --> Panel["Display driver picks<br/>refresh rate"]
 ```
 
-On Multiple-Refresh-Rate (MRR) panels the platform skips the
-`setFrameRateCategory` calls (gated by a `hasArrSupport` check), so the same
-toolkit code is a no-op on hardware that cannot vary its refresh rate.
+在「多刷新率（Multiple-Refresh-Rate，MRR）」面板上，平台跳过 `setFrameRateCategory` 调用（通过 `hasArrSupport` 检查进行门控），因此相同的工具包代码在无法改变刷新率的硬件上不起作用。
 
-### 25.12.2 Synchronized Window Insets Animations
+### 25.12.2 同步窗口插值动画
 
-The inset-animation callback API (Section 25.6.6) describes how a view
-interpolates its layout as the IME or system bars slide in and out.  In
-Android 17 the platform adds a **synchronized insets animation**: the system
-window's geometry and the app's animated frame advance together, so the IME
-and the content it pushes up stay visually locked instead of drifting apart
-during the transition.
+插值动画回调 API（第 25.6.6 节）描述了当 IME 或系统栏滑入和滑出时视图如何插值其布局。在 Android 17 中，平台新增了「同步插值动画（synchronized insets animation）」：系统窗口的几何形状和应用动画帧同步推进，因此 IME 及其推开的内容在过渡期间保持视觉锁定，而不是漂移分开。
 
-The default-on behavior is exposed to the inset-controller host through
-`usesSyncedInsetsAnimationByDefault()`:
+该默认开启的行为通过 `usesSyncedInsetsAnimationByDefault()` 暴露给插值控制器宿主：
 
 ```
 Source: frameworks/base/core/java/android/view/InsetsController.java (line 244)
@@ -3390,56 +3041,26 @@ Source: frameworks/base/core/java/android/view/InsetsController.java (line 244)
     }
 ```
 
-Because perfectly synced animation depends on the render pipeline keeping up,
-the feature is disabled on devices without high-end graphics, and there is an
-activity-level opt-out for apps that drive their own inset animations and do
-not want the synchronized path.  From an app's perspective the
-`WindowInsetsAnimation.Callback` contract in Section 25.6.6 is unchanged --
-the synchronization happens below the callback, inside `InsetsController` and
-`ViewRootImpl`.
+由于完全同步的动画依赖于渲染管线的跟上，该功能在无高端图形设备的设备上被禁用，并且对于驱动自身插值动画且不希望使用同步路径的应用，提供了活动级别的退出选项。从应用的角度来看，第 25.6.6 节中的 `WindowInsetsAnimation.Callback` 契约未变——同步发生在回调之下，在 `InsetsController` 和 `ViewRootImpl` 内部。
 
-### 25.12.3 HWUI: Moving Rendering Out of the App Process
+### 25.12.3 HWUI：将渲染移出应用进程
 
-Section 25.5 described HWUI's UI-thread / render-thread split inside the app
-process.  Android 17 continues a longer-running effort to push parts of that
-work *out* of the app process entirely -- rendering some `RenderNode` layers
-remotely (in SurfaceFlinger) rather than on the app's own render thread.  The
-goal is better isolation and the ability to composite app-recorded display
-lists without round-tripping every layer through the app.
+第 25.5 节描述了 HWUI 在应用进程内的 UI 线程/渲染线程分离。Android 17 延续了一项长期努力，将部分工作完全移出应用进程——即远程渲染某些 `RenderNode` 层（在 SurfaceFlinger 中），而不是在应用自己的渲染线程上进行。目标是实现更好的隔离性，并能够合成应用记录的显示列表，而无需将每个层都通过应用进行往返。
 
-This work is staged behind HWUI aconfig flags in
-`frameworks/base/libs/hwui/aconfig/hwui_flags.aconfig` and touches the
-`CanvasContext` / render-pipeline abstractions (for example, allowing drawing
-without a `Surface` and plumbing a separate rendering size through to HWUI).
-For app developers the surface stays the same: you still record display lists
-with a `RecordingCanvas` into a `RenderNode` (Section 25.5.3) and the
-`ThreadedRenderer` still drives `syncAndDrawFrame()`.  Where the GPU work
-ultimately executes is becoming an implementation detail the platform can
-relocate without changing the recording API.
+这项工作被搁置在 `frameworks/base/libs/hwui/aconfig/hwui_flags.aconfig` 中的 HWUI aconfig 标志之后，并涉及 `CanvasContext` / 渲染管线抽象（例如，允许在没有 `Surface` 的情况下绘图，并通过管道向 HWUI 传递单独的渲染尺寸）。对应用开发者而言，表面层保持不变：你仍然使用 `RecordingCanvas` 将显示列表记录到 `RenderNode`（第 25.5.3 节），并且 `ThreadedRenderer` 仍然驱动 `syncAndDrawFrame()`。GPU 工作最终在何处执行正成为一个平台可以在不更改记录 API 的情况下重新定位的实现细节。
 
-A smaller but visible HWUI change in this release is that `ViewRootImpl`
-abstracts the rounded-corner radii callback *through* HWUI rather than
-computing it directly, keeping the `RoundedCorners` / `DisplayShape` data
-(Section 25.6.7) consistent with what the render pipeline actually clips.
+本版本中一个较小但可见的 HWUI 更改是，`ViewRootImpl` 通过 HWUI 抽象了圆角半径回调，而不是直接计算，从而使 `RoundedCorners` / `DisplayShape` 数据（第 25.6.7 节）与渲染管线实际裁剪的内容保持一致。
 
-### 25.12.4 What Did Not Change
+### 25.12.4 未变化的内容
 
-It is worth being explicit about continuity, because the fundamentals carry
-across releases.  The measure-layout-draw contract (Section 25.2), the
-`MeasureSpec` bit packing, the `ViewGroup.dispatchTouchEvent()` algorithm
-(Section 25.3.6), the `InputStage` pipeline (Section 25.4.7), the
-`RenderNode` display-list model (Section 25.5), and the typed
-`WindowInsets.Type` flags (Section 25.6.2) are all unchanged in Android 17.
-The deltas above are refinements layered on top of that stable core, which is
-why the bulk of this chapter remains accurate release over release.
+明确指出连续性是有必要的，因为基本原理跨版本保持不变。测量-布局-绘制契约（第 25.2 节）、`MeasureSpec` 位打包、`ViewGroup.dispatchTouchEvent()` 算法（第 25.3.6 节）、`InputStage` 管道（第 25.4.7 节）、`RenderNode` 显示列表模型（第 25.5 节）以及类型化的 `WindowInsets.Type` 标志（第 25.6.2 节）在 Android 17 中均未改变。上述差异是建立在该稳定核心之上的细化，这就是为什么本章的大部分内容在多个版本中仍保持准确。
 
 ---
+## 25.13 动手实践：亲身体验实验
 
-## 25.13 Try It: Hands-On Experiments
+### 实验 25.1：追踪测量-布局-绘制周期
 
-### Experiment 25.1: Trace the Measure-Layout-Draw Cycle
-
-Create a custom `View` that logs each lifecycle callback:
+创建一个自定义 `View` 来记录每个生命周期回调：
 
 ```java
 public class TracingView extends View {
@@ -3476,7 +3097,7 @@ public class TracingView extends View {
 }
 ```
 
-**Expected logcat output** (on first display):
+**预期的 logcat 输出**（首次显示时）：
 ```
 D/TracingView: onMeasure: width=EXACTLY 1080 height=AT_MOST 1920
 D/TracingView:   -> measured: 1080x1920
@@ -3484,14 +3105,13 @@ D/TracingView: onLayout: changed=true l=0 t=0 r=1080 b=1920
 D/TracingView: onDraw: canvas=1080x1920
 ```
 
-**Exercise**: Add the view to a `ScrollView` and observe how the measure
-spec mode changes to `UNSPECIFIED` for the height.
+**练习**：将该视图添加到 `ScrollView` 中，并观察高度的测量规格模式如何变为 `UNSPECIFIED`。
 
 ---
 
-### Experiment 25.2: Observe Touch Dispatch
+### 实验 25.2：观察触摸事件分发
 
-Create a layout with nested `ViewGroup` interceptors:
+创建一个包含嵌套 `ViewGroup` 拦截器的布局：
 
 ```java
 public class LoggingLinearLayout extends LinearLayout {
@@ -3525,7 +3145,7 @@ public class LoggingLinearLayout extends LinearLayout {
 }
 ```
 
-Build a hierarchy: Outer -> Inner -> Button.  Observe the dispatch order:
+构建层级结构：Outer -> Inner -> Button。观察分发顺序：
 
 ```
 D/Touch: Outer.dispatchTouchEvent: ACTION_DOWN
@@ -3540,14 +3160,13 @@ D/Touch: Inner.onInterceptTouchEvent: ACTION_UP
 D/Touch: [Button handles ACTION_UP -> onClick]
 ```
 
-**Exercise**: Make the Outer `onInterceptTouchEvent()` return `true` on
-`ACTION_MOVE` and observe how the child receives `ACTION_CANCEL`.
+**练习**：让 Outer 的 `onInterceptTouchEvent()` 在 `ACTION_MOVE` 时返回 `true`，并观察子视图如何接收到 `ACTION_CANCEL`。
 
 ---
 
-### Experiment 25.3: Visualize Hardware Acceleration
+### 实验 25.3：可视化硬件加速
 
-Compare software and hardware rendering of a complex path:
+比较复杂路径的软件渲染和硬件渲染：
 
 ```java
 public class PerformanceTestView extends View {
@@ -3578,15 +3197,13 @@ public class PerformanceTestView extends View {
 }
 ```
 
-**Exercise**: Toggle the layer type between `LAYER_TYPE_NONE`,
-`LAYER_TYPE_SOFTWARE`, and `LAYER_TYPE_HARDWARE` and compare frame times.
-Use `adb shell dumpsys gfxinfo <package>` to see the frame statistics.
+**练习**：在 `LAYER_TYPE_NONE`、`LAYER_TYPE_SOFTWARE` 和 `LAYER_TYPE_HARDWARE` 之间切换图层类型，并比较帧时间。使用 `adb shell dumpsys gfxinfo <package>` 查看帧统计信息。
 
 ---
 
-### Experiment 25.4: Insets Handling
+### 实验 25.4：边距处理
 
-Build an edge-to-edge activity and handle insets:
+构建一个边缘到边缘（edge-to-edge）的 Activity 并处理边距：
 
 ```java
 public class InsetsActivity extends Activity {
@@ -3625,14 +3242,13 @@ public class InsetsActivity extends Activity {
 }
 ```
 
-**Exercise**: Show a soft keyboard and observe how the IME insets change.
-Try animating the content in response using `WindowInsetsAnimation.Callback`.
+**练习**：显示软键盘并观察 IME 边距如何变化。尝试使用 `WindowInsetsAnimation.Callback` 响应式地动画化内容。
 
 ---
 
-### Experiment 25.5: Focus Navigation with Systrace
+### 实验 25.5：使用 Systrace 进行焦点导航
 
-Test directional focus navigation:
+测试方向性焦点导航：
 
 ```xml
 <LinearLayout
@@ -3652,16 +3268,13 @@ Test directional focus navigation:
 </LinearLayout>
 ```
 
-**Exercise**: Connect a physical keyboard or use `adb shell input keyevent`
-to send `KEYCODE_DPAD_DOWN` (20) and `KEYCODE_TAB` (61).  Observe focus
-movement through logcat.  Use `adb shell dumpsys activity <package>` to
-inspect the current focus state.
+**练习**：连接物理键盘或使用 `adb shell input keyevent` 发送 `KEYCODE_DPAD_DOWN` (20) 和 `KEYCODE_TAB` (61)。通过 logcat 观察焦点移动。使用 `adb shell dumpsys activity <package>` 检查当前焦点状态。
 
 ---
 
-### Experiment 25.6: Build a Custom AnalogClock View
+### 实验 25.6：构建自定义 AnalogClock 视图
 
-Combine all concepts into a custom analog clock:
+将所有概念整合到一个自定义模拟时钟中：
 
 ```java
 public class AnalogClockView extends View {
@@ -3779,28 +3392,23 @@ public class AnalogClockView extends View {
 }
 ```
 
-**Exercises**:
+**练习**：
 
-1. Add `onSaveInstanceState()` / `onRestoreInstanceState()` to preserve
-   the display mode (analog/digital) across rotation.
+1. 添加 `onSaveInstanceState()` / `onRestoreInstanceState()` 以在屏幕旋转时保留显示模式（模拟/数字）。
 
-2. Add custom XML attributes (`app:hourHandColor`, `app:showSeconds`) and
-   read them in the constructor via `TypedArray`.
+2. 添加自定义 XML 属性（`app:hourHandColor`、`app:showSeconds`）并通过 `TypedArray` 在构造函数中读取它们。
 
-3. Make the view announce time changes via `ACCESSIBILITY_LIVE_REGION_POLITE`
-   so TalkBack reads the time periodically.
+3. 让视图通过 `ACCESSIBILITY_LIVE_REGION_POLITE` 播报时间变化，以便 TalkBack 定期读取时间。
 
-4. Use `Choreographer.postFrameCallback()` instead of `Handler.postDelayed()`
-   for smoother animation synchronized with VSYNC.
+4. 使用 `Choreographer.postFrameCallback()` 替代 `Handler.postDelayed()`，以实现与 VSYNC 同步的更平滑动画。
 
-5. Profile the view using `adb shell dumpsys gfxinfo <package> framestats`
-   and identify if any frames exceed the 16ms budget.
+5. 使用 `adb shell dumpsys gfxinfo <package> framestats` 分析视图，并判断是否有任何帧超过 16ms 预算。
 
 ---
 
-### Experiment 25.7: Systrace / Perfetto Analysis
+### 实验 25.7：Systrace / Perfetto 分析
 
-Record a Perfetto trace while scrolling a `RecyclerView`:
+在滚动 `RecyclerView` 时记录一次 Perfetto trace：
 
 ```bash
 # Record a 5-second trace with view-related categories
@@ -3824,23 +3432,20 @@ data_sources: {
 EOF
 ```
 
-Open the trace in `ui.perfetto.dev` and look for:
+在 `ui.perfetto.dev` 中打开 trace，并查找：
 
-1. **measure** / **layout** / **draw** slices on the UI thread.
-2. **DrawFrame** slices on the RenderThread.
-3. **deliverInputEvent** showing input-to-display latency.
-4. **Choreographer#doFrame** showing the frame callback execution order.
+1. UI 线程上的 **measure** / **layout** / **draw** 片段。
+2. RenderThread 上的 **DrawFrame** 片段。
+3. 显示输入到显示延迟的 **deliverInputEvent**。
+4. 显示帧回调执行顺序的 **Choreographer#doFrame**。
 
-**Exercise**: Introduce a deliberate 20ms sleep in `onBindViewHolder()` and
-observe the jank in the trace.  Then move the slow work to a background
-thread and verify the jank disappears.
+**练习**：在 `onBindViewHolder()` 中故意插入 20ms 的睡眠，并在 trace 中观察卡顿。然后将耗时操作移至后台线程，并验证卡顿消失。
 
 ---
 
-### Experiment 25.8: LayoutInflater Factory
+### 实验 25.8：LayoutInflater Factory
 
-Intercept view creation to replace all `Button` instances with custom
-styled buttons:
+拦截视图创建，将所有的 `Button` 实例替换为自定义样式的按钮：
 
 ```java
 LayoutInflater inflater = getLayoutInflater();
@@ -3866,15 +3471,13 @@ inflater.setFactory2(new LayoutInflater.Factory2() {
 });
 ```
 
-**Exercise**: Inspect how `AppCompatActivity` uses `Factory2` to replace
-`Button` with `AppCompatButton`, `TextView` with `AppCompatTextView`, etc.
-Read `AppCompatViewInflater.java` from the AndroidX source.
+**练习**：检查 `AppCompatActivity` 如何使用 `Factory2` 将 `Button` 替换为 `AppCompatButton`，将 `TextView` 替换为 `AppCompatTextView` 等。阅读 AndroidX 源码中的 `AppCompatViewInflater.java`。
 
 ---
 
-### Experiment 25.9: Measure Performance of View Hierarchies
+### 实验 25.9：测量视图层级的性能
 
-Compare the performance of different layout strategies:
+比较不同布局策略的性能：
 
 ```java
 public class MeasureBenchmark {
@@ -3928,34 +3531,28 @@ public class MeasureBenchmark {
 }
 ```
 
-**Exercise**: Run this benchmark and compare.  Then increase the depth/count
-to 50 and 100.  Graph the results to see how measure time scales linearly
-with flat hierarchies but can grow exponentially with nested ones (especially
-when `wrap_content` is used at each level).
+**练习**：运行此基准测试并比较结果。然后将深度/数量增加至 50 和 100。将结果绘制成图表，观察扁平层级如何线性扩展测量时间，而嵌套层级（尤其是当每一层都使用 `wrap_content` 时）则可能呈指数级增长。
 
 ---
 
-### Experiment 25.10: Debug Drawing with Developer Options
+### 实验 25.10：使用开发者选项调试绘制
 
-Android provides several developer options for debugging the view system:
+Android 提供了多个用于调试视图系统的开发者选项：
 
-1. **Show layout bounds** (`Settings > Developer Options > Show layout bounds`):
-   Draws magenta clip bounds, blue margins, and green padding for every view.
+1. **显示布局边界**（`设置 > 开发者选项 > 显示布局边界`）：为每个视图绘制洋红色裁剪边界、蓝色外边距和绿色内边距。
 
-2. **Profile GPU rendering** (`Developer Options > Profile GPU rendering`):
-   Shows a bar chart overlay with per-frame timing broken into:
-   - **Blue**: Draw (recording display lists)
-   - **Green**: Sync & upload (syncing display lists to render thread)
-   - **Red**: Execute (GPU execution)
-   - **Orange**: Process (swap buffers)
+2. **GPU 渲染分析**（`开发者选项 > GPU 渲染分析`）：显示叠加的柱状图，每帧时间分解为：
+   - **蓝色**：绘制（录制显示列表）
+   - **绿色**：同步和上传（将显示列表同步到渲染线程）
+   - **红色**：执行（GPU 执行）
+   - **橙色**：处理（交换缓冲区）
 
-3. **Debug GPU overdraw** (`Developer Options > Debug GPU overdraw`):
-   Colors pixels by how many times they are drawn:
-   - **No color**: drawn once (optimal)
-   - **Blue**: drawn twice (acceptable)
-   - **Green**: drawn 3 times (concerning)
-   - **Pink**: drawn 4 times (problematic)
-   - **Red**: drawn 5+ times (critical)
+3. **调试 GPU 过度绘制**（`开发者选项 > 调试 GPU 过度绘制`）：根据像素的绘制次数着色：
+   - **无色**：绘制一次（最优）
+   - **蓝色**：绘制两次（可接受）
+   - **绿色**：绘制三次（需关注）
+   - **粉色**：绘制四次（有问题）
+   - **红色**：绘制五次以上（严重）
 
 ```bash
 # Enable layout bounds programmatically (for debugging)
@@ -3969,19 +3566,17 @@ adb shell dumpsys gfxinfo com.example.app framestats
 adb shell setprop debug.hwui.overdraw show
 ```
 
-**Exercise**: Run an app with complex layouts and identify overdraw hotspots.
-Fix them by:
+**练习**：运行一个具有复杂布局的应用，识别过度绘制热点。通过以下方式修复：
 
-- Removing unnecessary backgrounds.
-- Using `canvas.clipRect()` in custom views.
-- Setting `android:background="@null"` on views that inherit unwanted
-  backgrounds.
+- 移除不必要的背景。
+- 在自定义视图中使用 `canvas.clipRect()`。
+- 在继承不期望背景的视图上设置 `android:background="@null"`。
 
 ---
 
-### Experiment 25.11: Implement a VelocityTracker-Based Fling
+### 实验 25.11：实现基于 VelocityTracker 的快速滑动
 
-Build a view that tracks finger velocity and performs a fling animation:
+构建一个视图，追踪手指速度并执行快速滑动动画：
 
 ```java
 public class FlingView extends View {
@@ -4075,25 +3670,21 @@ public class FlingView extends View {
 }
 ```
 
-**Exercises**:
+**练习**：
 
-1. Add friction by using `OverScroller` instead of `Scroller` and setting
-   friction via `setFriction()`.
+1. 使用 `OverScroller` 替代 `Scroller` 并通过 `setFriction()` 设置摩擦系数，从而增加摩擦力。
 
-2. Add boundary constraints so the circle bounces off the view edges.
+2. 添加边界约束，使圆形在视图边缘反弹。
 
-3. Log the velocity values and compare with
-   `getScaledMinimumFlingVelocity()` and `getScaledMaximumFlingVelocity()`.
+3. 记录速度值并与 `getScaledMinimumFlingVelocity()` 和 `getScaledMaximumFlingVelocity()` 进行比较。
 
-4. Use `postInvalidateOnAnimation()` instead of `invalidate()` in
-   `computeScroll()` for VSYNC-synchronized updates.
+4. 在 `computeScroll()` 中使用 `postInvalidateOnAnimation()` 替代 `invalidate()` 以实现 VSYNC 同步的更新。
 
 ---
 
-### Experiment 25.12: ViewOverlay for Transient Effects
+### 实验 25.12：ViewOverlay 用于临时效果
 
-`ViewOverlay` allows drawing on top of a view without modifying the view
-hierarchy.  This is useful for temporary visual effects:
+`ViewOverlay` 允许在视图上方绘制，而不修改视图层级。这对于临时视觉效果非常有用：
 
 ```java
 // Add a red circle overlay
@@ -4115,19 +3706,15 @@ fade.addListener(new AnimatorListenerAdapter() {
 fade.start();
 ```
 
-`ViewGroupOverlay` extends `ViewOverlay` to support adding entire `View`
-objects.  This is used internally by the framework for shared element
-transitions -- the transitioning view is reparented to the overlay of the
-window's `DecorView` during the animation.
+`ViewGroupOverlay` 扩展了 `ViewOverlay`，支持添加整个 `View` 对象。框架内部使用它来实现共享元素过渡——在动画期间，过渡视图会被重新父级化到窗口 `DecorView` 的覆盖层（overlay）。
 
-**Exercise**: Use `ViewGroupOverlay` to animate a `View` across two
-different parent `ViewGroup` objects without re-parenting.
+**练习**：使用 `ViewGroupOverlay` 在两个不同的父 `ViewGroup` 对象之间动画化一个 `View`，而无需进行重新父级化。
 
 ---
 
-### Experiment 25.13: Window Insets Animation
+### 实验 25.13：窗口边距动画
 
-Implement a synchronized keyboard animation:
+实现一个同步的键盘动画：
 
 ```java
 public class InsetsAnimActivity extends Activity {
@@ -4211,62 +3798,23 @@ public class InsetsAnimActivity extends Activity {
 }
 ```
 
-**Exercise**: Modify the animation to also translate the `EditText` upward
-using `setTranslationY()` for a parallax effect as the keyboard appears.
+**练习**：修改动画，同时也使用 `setTranslationY()` 将 `EditText` 向上平移，以实现键盘出现时的视差效果。
+## 总结
+
+本章对 Android 视图系统（View System）进行了全面的源码级讲解，涵盖了以下内容：
+
+- **视图层级（View Hierarchy）**（第 25.1 节）：构成每个 Android UI 基础的 `View` / `ViewGroup` / `ViewRootImpl` 三件套。
+- **测量-布局-绘制（Measure-Layout-Draw）**（第 25.2 节）：由 `performTraversals()` 驱动的三阶段渲染管线，以 `MeasureSpec` 作为约束协议，`requestLayout()` / `invalidate()` 作为触发机制。
+- **触摸事件分发（Touch Dispatch）**（第 25.3 节）：`dispatchTouchEvent()` / `onInterceptTouchEvent()` / `onTouchEvent()` 链，通过层级路由触摸事件，支持多点触控拆分和嵌套滚动（nested scrolling）。
+- **ViewRootImpl**（第 25.4 节）：通往 `WindowManagerService` 的桥接，管理 `Choreographer` 集成、同步屏障（sync barriers）、窗口重布局以及整个帧生命周期。
+- **硬件加速（Hardware Acceleration）**（第 25.5 节）：`RenderNode` 显示列表（display lists）、`ThreadedRenderer`、UI 线程 / 渲染线程（Render Thread）分离，以及属性动画为何快速。
+- **窗口内嵌（Window Insets）**（第 25.6 节）：带有类型化内嵌类别（typed inset categories）、显示切口（display cutouts）、圆角（rounded corners）和内嵌动画（inset animations）的现代内嵌 API。
+- **焦点导航（Focus Navigation）**（第 25.7 节）：触摸模式（Touch mode）与非触摸模式、`FocusFinder` 空间算法、键盘集群（keyboard clusters）和焦点策略（focus strategies）。
+- **无障碍（Accessibility）**（第 25.8 节）：`AccessibilityNodeInfo` 树生成、虚拟节点提供者（virtual node providers）、操作（actions）、事件（events）和内容描述（content descriptions）。
+- **LayoutInflater**（第 25.9 节）：XML 解析、`Factory` / `Factory2` 钩子、通过反射缓存（reflection caching）构建视图，以及特殊标签（special tags）。
+- **自定义视图（Custom Views）**（第 25.10 节）：完整的自定义视图契约（custom view contract）、`Canvas` / `Paint` 基本元素、性能最佳实践，以及自定义 `ViewGroup` 布局。
+- **Android 17 更新**（第 25.12 节）：扩展的自适应刷新率（Adaptive Refresh Rate）管道和视图速度 API（View Velocity API）、默认同步的窗口内嵌动画，以及 HWUI 向进程外渲染（out-of-process rendering）的演进——所有这些都是在原本稳定的核心之上的优化。
+
+视图系统是每一行应用程序 UI 代码最终执行的地方。理解其内部机制——从 `MeasureSpec` 的位打包（bit packing）到 `Choreographer` 的 VSYNC 同步，再到 `RenderNode` 的显示列表记录——对于构建高性能 Android 应用以及诊断复杂 UI 中出现微妙的布局和渲染问题至关重要。
 
 ---
-
-## Summary
-
-This chapter has provided a comprehensive source-level tour of the Android
-View System, covering:
-
-- **View Hierarchy** (Section 25.1): The `View` / `ViewGroup` / `ViewRootImpl`
-  triad that forms the foundation of every Android UI.
-
-- **Measure-Layout-Draw** (Section 25.2): The three-phase rendering pipeline
-  driven by `performTraversals()`, with `MeasureSpec` as the constraint
-  protocol and `requestLayout()` / `invalidate()` as the trigger mechanisms.
-
-- **Touch Dispatch** (Section 25.3): The `dispatchTouchEvent()` /
-  `onInterceptTouchEvent()` / `onTouchEvent()` chain that routes touch events
-  through the hierarchy, with multi-touch splitting and nested scrolling.
-
-- **ViewRootImpl** (Section 25.4): The bridge to `WindowManagerService`,
-  managing `Choreographer` integration, sync barriers, window relayout, and
-  the entire frame lifecycle.
-
-- **Hardware Acceleration** (Section 25.5): `RenderNode` display lists,
-  `ThreadedRenderer`, the UI thread / Render Thread split, and why property
-  animations are fast.
-
-- **Window Insets** (Section 25.6): The modern insets API with typed inset
-  categories, display cutouts, rounded corners, and inset animations.
-
-- **Focus Navigation** (Section 25.7): Touch mode vs. non-touch mode,
-  `FocusFinder` spatial algorithm, keyboard clusters, and focus strategies.
-
-- **Accessibility** (Section 25.8): `AccessibilityNodeInfo` tree generation,
-  virtual node providers, actions, events, and content descriptions.
-
-- **LayoutInflater** (Section 25.9): XML parsing, `Factory` / `Factory2`
-  hooks, view construction via reflection caching, and special tags.
-
-- **Custom Views** (Section 25.10): The complete custom view contract,
-  `Canvas` / `Paint` primitives, performance best practices, and custom
-  `ViewGroup` layout.
-
-- **Android 17 Updates** (Section 25.12): The expanded Adaptive Refresh Rate
-  pipeline and View Velocity API, default synchronized window-insets
-  animations, and HWUI's move toward out-of-process rendering -- all
-  refinements on top of an otherwise stable core.
-
-The view system is where every line of application UI code ultimately
-executes.  Understanding its internals -- from the `MeasureSpec` bit packing
-to the `Choreographer` VSYNC synchronization to the `RenderNode` display
-list recording -- is essential for building high-performance Android
-applications and for diagnosing the subtle layout and rendering issues that
-arise in complex UIs.
-
----
-

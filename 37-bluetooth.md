@@ -1,24 +1,11 @@
-# Chapter 37: Bluetooth
+# 第 37 章：蓝牙
 
-Bluetooth is one of the most feature-rich subsystems in AOSP, encompassing
-classic Bluetooth (BR/EDR), Bluetooth Low Energy (BLE), dozens of profiles, a
-full native HCI stack, and deep integration with the audio and telephony
-frameworks. Android's Bluetooth implementation lives primarily in
-`packages/modules/Bluetooth/`, shipped as an updatable APEX module
-(`com.android.bt`). This chapter traces every layer from the Java framework API
-down through the native Gabeldorsche/Fluoride stack to the AIDL HAL that talks
-to the controller firmware.
+蓝牙是 AOSP 中功能最丰富的子系统之一，涵盖经典蓝牙（BR/EDR）、低功耗蓝牙（BLE）、数十种配置文件（Profile）、完整的原生 HCI 协议栈，以及与音频和电话框架的深度集成。Android 的蓝牙实现主要位于 `packages/modules/Bluetooth/` 中，以可更新的 APEX 模块（`com.android.bt`）形式交付。本章将从 Java 框架 API 逐层向下，贯穿原生 Gabeldorsche/Fluoride 协议栈，直至与控制器固件通信的 AIDL HAL 层。
+## 37.1 蓝牙架构
 
----
+### 37.1.1 高层概述
 
-## 37.1 Bluetooth Architecture
-
-### 37.1.1 High-Level Overview
-
-Android's Bluetooth stack is organized as a vertical set of layers. An
-application at the top uses public SDK classes; those delegate through AIDL
-binder calls to a privileged system service; the service drives a native C++/
-Rust stack that speaks HCI to the hardware through a vendor HAL.
+Android 的蓝牙协议栈按垂直分层组织。顶层的应用使用公共 SDK 类；这些类通过 AIDL 绑定调用委托给特权系统服务；该服务驱动原生 C++/Rust 协议栈，该协议栈通过供应商 HAL 与硬件进行 HCI 通信。
 
 ```mermaid
 graph TB
@@ -71,11 +58,9 @@ graph TB
 
 ### 37.1.2 BluetoothManager
 
-`BluetoothManager` is the system service entry point for applications. It is
-annotated as `@SystemService(Context.BLUETOOTH_SERVICE)` and is obtained via
-`Context.getSystemService()`.
+`BluetoothManager` 是供应用使用的系统服务入口点。它被注解为 `@SystemService(Context.BLUETOOTH_SERVICE)`，并通过 `Context.getSystemService()` 获取。
 
-Source: `packages/modules/Bluetooth/framework/java/android/bluetooth/BluetoothManager.java`
+来源：`packages/modules/Bluetooth/framework/java/android/bluetooth/BluetoothManager.java`
 
 ```java
 @SystemService(Context.BLUETOOTH_SERVICE)
@@ -98,24 +83,19 @@ public final class BluetoothManager {
 }
 ```
 
-`BluetoothManager` provides three main capabilities:
+`BluetoothManager` 提供三个主要能力：
 
-1. **Adapter access** -- `getAdapter()` returns the singleton `BluetoothAdapter`
-   for the local Bluetooth controller.
-2. **GATT connection state** -- `getConnectionState()` and
-   `getConnectedDevices()` report BLE GATT connection status.
-3. **GATT server creation** -- `openGattServer()` instantiates a
-   `BluetoothGattServer` for hosting local services.
+1. **适配器访问** —— `getAdapter()` 返回本地蓝牙控制器的单例 `BluetoothAdapter`。
+2. **GATT 连接状态** —— `getConnectionState()` 和 `getConnectedDevices()` 报告 BLE GATT 连接状态。
+3. **GATT 服务器创建** —— `openGattServer()` 实例化一个 `BluetoothGattServer`，用于托管本地服务。
 
 ### 37.1.3 BluetoothAdapter
 
-`BluetoothAdapter` (5,500+ lines) is the central API class for all Bluetooth
-operations. It represents the local Bluetooth radio and is the starting point
-for discovery, bonding, profile connections, and BLE operations.
+`BluetoothAdapter`（5500+ 行）是所有蓝牙操作的核心 API 类。它代表本地蓝牙无线电，是发现、配对、配置文件连接和 BLE 操作的起点。
 
-Source: `packages/modules/Bluetooth/framework/java/android/bluetooth/BluetoothAdapter.java`
+来源：`packages/modules/Bluetooth/framework/java/android/bluetooth/BluetoothAdapter.java`
 
-Key state constants define the adapter lifecycle:
+关键状态常量定义了适配器生命周期：
 
 ```java
 public static final int STATE_OFF = 10;
@@ -127,9 +107,7 @@ public static final int STATE_BLE_ON = 15;            // @SystemApi
 public static final int STATE_BLE_TURNING_OFF = 16;   // @hide
 ```
 
-The adapter state machine has two levels of "on": `STATE_BLE_ON` enables only
-the BLE subsystem (advertising, scanning), while `STATE_ON` additionally
-activates the classic BR/EDR transport and all profiles.
+适配器状态机有两个级别的「开启」：`STATE_BLE_ON` 仅启用 BLE 子系统（广播、扫描），而 `STATE_ON` 额外激活经典 BR/EDR 传输层和所有配置文件。
 
 ```mermaid
 stateDiagram-v2
@@ -144,28 +122,26 @@ stateDiagram-v2
     STATE_BLE_TURNING_OFF --> STATE_OFF : complete
 ```
 
-Key methods on `BluetoothAdapter`:
+`BluetoothAdapter` 的关键方法：
 
-| Method | Purpose |
+| 方法 | 用途 |
 |--------|---------|
-| `enable()` / `disable()` | Turn Bluetooth on/off (requires `BLUETOOTH_CONNECT`) |
-| `startDiscovery()` | Begin scanning for nearby BR/EDR devices |
-| `getBondedDevices()` | Return the set of paired devices |
-| `getBluetoothLeScanner()` | Obtain the BLE scanner |
-| `getBluetoothLeAdvertiser()` | Obtain the BLE advertiser |
-| `listenUsingRfcommWithServiceRecord()` | Create an RFCOMM server socket |
-| `listenUsingL2capChannel()` | Create an L2CAP CoC server socket |
-| `getProfileProxy()` | Bind to a profile service (A2DP, HFP, etc.) |
-| `getRemoteDevice()` | Create a `BluetoothDevice` from a MAC address |
-| `nameForState()` | Convert state integer to human-readable string |
+| `enable()` / `disable()` | 开启/关闭蓝牙（需要 `BLUETOOTH_CONNECT` 权限） |
+| `startDiscovery()` | 开始扫描附近的 BR/EDR 设备 |
+| `getBondedDevices()` | 返回已配对设备的集合 |
+| `getBluetoothLeScanner()` | 获取 BLE 扫描器 |
+| `getBluetoothLeAdvertiser()` | 获取 BLE 广播器 |
+| `listenUsingRfcommWithServiceRecord()` | 创建 RFCOMM 服务器套接字 |
+| `listenUsingL2capChannel()` | 创建 L2CAP CoC 服务器套接字 |
+| `getProfileProxy()` | 绑定到配置文件服务（A2DP、HFP 等） |
+| `getRemoteDevice()` | 根据 MAC 地址创建 `BluetoothDevice` |
+| `nameForState()` | 将状态整数值转换为人类可读的字符串 |
 
-### 37.1.4 BluetoothManagerService and BluetoothService
+### 37.1.4 BluetoothManagerService 和 BluetoothService
 
-On the system server side, `BluetoothService` (Kotlin) boots the Bluetooth
-subsystem. It is a `SystemService` that creates a handler thread, constructs a
-`BluetoothSupervisor`, and publishes the binder service.
+在系统服务器端，`BluetoothService`（Kotlin）启动蓝牙子系统。它是一个 `SystemService`，创建处理线程、构造 `BluetoothSupervisor`，并发布绑定服务。
 
-Source: `packages/modules/Bluetooth/service/src/BluetoothService.kt`
+来源：`packages/modules/Bluetooth/service/src/BluetoothService.kt`
 
 ```kotlin
 class BluetoothService(context: Context) : SystemService(context) {
@@ -190,34 +166,20 @@ class BluetoothService(context: Context) : SystemService(context) {
 }
 ```
 
-A feature flag (`Flags.systemServerMigrateBmsToKotlin()`, aconfig
-`system_server_migrate_bms_to_kotlin`) selects between the new and legacy
-supervisor implementations while the Kotlin migration lands. `BluetoothComponent`
-holds the resolved Bluetooth app package/component name and validates the device
-configuration; user-restriction handling lives in the separate
-`BluetoothRestriction` class, initialized alongside it.
+在 Kotlin 迁移落地期间，一个功能标记（`Flags.systemServerMigrateBmsToKotlin()`，aconfig `system_server_migrate_bms_to_kotlin`）在新建与旧版监督者实现之间进行选择。`BluetoothComponent` 持有解析后的蓝牙应用包/组件名称并验证设备配置；用户限制处理位于独立的 `BluetoothRestriction` 类中，与其一起初始化。
 
-`BluetoothManagerService` is the Java class that handles the heavy lifting:
-binding to the `AdapterService`, managing enable/disable state transitions,
-crash recovery (up to 6 retries), airplane mode integration, and user switching.
+`BluetoothManagerService` 是处理繁重工作的 Java 类：绑定到 `AdapterService`、管理启用/禁用状态转换、崩溃恢复（最多 6 次重试）、飞行模式集成和用户切换。
 
-Source: `packages/modules/Bluetooth/service/src/com/android/server/bluetooth/BluetoothManagerService.java`
+来源：`packages/modules/Bluetooth/service/src/com/android/server/bluetooth/BluetoothManagerService.java`
 
-Key design features of `BluetoothManagerService`:
+`BluetoothManagerService` 的关键设计特性：
 
-- **Crash recovery**: Tracks crash timestamps in `mCrashTimestamps`, restarts
-  the service up to `MAX_ERROR_RESTART_RETRIES` (6) times with a
-  `SERVICE_RESTART_DELAY` (`Duration.ofMillis(400)`) backoff, multiplied by the
-  retry counter.
-- **State management**: Uses `BluetoothAdapterState` (Kotlin flow-based) to
-  track and wait on adapter state transitions with timeout support.
-- **Handler messages**: All state transitions are serialized through
-  `BluetoothHandler` messages like `MESSAGE_BLUETOOTH_SERVICE_CONNECTED`,
-  `MESSAGE_BLUETOOTH_STATE_CHANGE`, `MESSAGE_TIMEOUT_BIND`.
-- **Airplane mode**: Integrates with `AirplaneModeListener` and
-  `SatelliteModeListener` for radio state management.
+- **崩溃恢复**：在 `mCrashTimestamps` 中记录崩溃时间戳，最多重启服务 `MAX_ERROR_RESTART_RETRIES`（6）次，退避策略为 `SERVICE_RESTART_DELAY`（`Duration.ofMillis(400)`）乘以重试计数。
+- **状态管理**：使用 `BluetoothAdapterState`（基于 Kotlin 流）跟踪并等待适配器状态转换，支持超时。
+- **处理消息**：所有状态转换通过 `BluetoothHandler` 消息串行化，如 `MESSAGE_BLUETOOTH_SERVICE_CONNECTED`、`MESSAGE_BLUETOOTH_STATE_CHANGE`、`MESSAGE_TIMEOUT_BIND`。
+- **飞行模式**：与 `AirplaneModeListener` 和 `SatelliteModeListener` 集成以管理无线电状态。
 
-Source: `packages/modules/Bluetooth/service/src/AdapterState.kt`
+来源：`packages/modules/Bluetooth/service/src/AdapterState.kt`
 
 ```kotlin
 class BluetoothAdapterState {
@@ -243,14 +205,11 @@ class BluetoothAdapterState {
 
 ### 37.1.5 AdapterService
 
-`AdapterService` is the Android `Service` running inside the Bluetooth APK
-(`com.android.bluetooth`). It is the bridge between the Java world and the
-native C++ stack. Every profile service registers with it, and it manages the
-overall lifecycle of the Bluetooth stack.
+`AdapterService` 是运行在蓝牙 APK（`com.android.bluetooth`）内部的 Android `Service`。它是 Java 世界与原生 C++ 协议栈之间的桥梁。每个配置文件服务都向它注册，它管理蓝牙协议栈的整体生命周期。
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/btservice/AdapterService.java`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/btservice/AdapterService.java`
 
-`AdapterService` imports and coordinates all profile services:
+`AdapterService` 导入并协调所有配置文件服务：
 
 ```java
 import com.android.bluetooth.a2dp.A2dpService;
@@ -270,36 +229,32 @@ import com.android.bluetooth.hid.HidHostService;
 // ... and more
 ```
 
-### 37.1.6 The Bluetooth APEX Module
+### 37.1.6 蓝牙 APEX 模块
 
-Since Android 12, the Bluetooth stack ships as an updatable mainline module in
-an APEX container (`com.android.bt`). This allows Google to push Bluetooth
-security patches and feature updates via Google Play system updates without a
-full OTA.
+自 Android 12 起，蓝牙协议栈以 APEX 容器（`com.android.bt`）的形式作为可更新的主线模块发布。这使得 Google 能够通过 Google Play 系统更新推送蓝牙安全补丁和功能更新，而无需完整的 OTA 更新。
 
-Directory: `packages/modules/Bluetooth/apex/`
+目录：`packages/modules/Bluetooth/apex/`
 
-The APEX bundles:
+APEX 捆绑了以下内容：
 
-- Framework JARs (the `android.bluetooth` package)
-- The Bluetooth APK (`com.android.bluetooth`)
-- The native shared libraries (the C++/Rust stack)
-- Configuration files (`bt_did.conf`, etc.)
-- The system service (`BluetoothService`)
+- 框架 JAR（`android.bluetooth` 包）
+- 蓝牙 APK（`com.android.bluetooth`）
+- 原生共享库（C++/Rust 协议栈）
+- 配置文件（`bt_did.conf` 等）
+- 系统服务（`BluetoothService`）
 
-### 37.1.7 Permissions Model
+### 37.1.7 权限模型
 
-Android 12+ introduced granular Bluetooth permissions to replace the legacy
-`BLUETOOTH` and `BLUETOOTH_ADMIN` permissions:
+Android 12+ 引入了细粒度的蓝牙权限，以取代传统的 `BLUETOOTH` 和 `BLUETOOTH_ADMIN` 权限：
 
-| Permission | Purpose |
+| 权限 | 用途 |
 |------------|---------|
-| `BLUETOOTH_CONNECT` | Connect to bonded devices, access device info |
-| `BLUETOOTH_SCAN` | Discover nearby devices (may derive location) |
-| `BLUETOOTH_ADVERTISE` | Make the device visible to others |
-| `BLUETOOTH_PRIVILEGED` | System-only privileged operations |
+| `BLUETOOTH_CONNECT` | 连接已配对设备，访问设备信息 |
+| `BLUETOOTH_SCAN` | 发现附近设备（可能推导出位置） |
+| `BLUETOOTH_ADVERTISE` | 使设备对其他设备可见 |
+| `BLUETOOTH_PRIVILEGED` | 仅系统可用的特权操作 |
 
-The framework API classes use custom annotations to enforce these:
+框架 API 类使用自定义注解来强制执行这些权限：
 
 ```java
 @RequiresBluetoothConnectPermission
@@ -308,20 +263,15 @@ public Set<BluetoothDevice> getBondedDevices() { ... }
 ```
 
 ---
+## 37.2 蓝牙栈（Bluetooth Stack）
 
-## 37.2 Bluetooth Stack
+### 37.2.1 栈的演进：从 Fluoride 到 Gabeldorsche
 
-### 37.2.1 Stack Evolution: Fluoride to Gabeldorsche
+Android 的原生蓝牙栈（Bluetooth native stack）经历了重大的架构演进：
 
-Android's Bluetooth native stack has undergone a major architectural evolution:
+**Fluoride**（Android 13 之前）是原始的 C++ 蓝牙栈，由 Broadcom 的 BlueDroid 演化而来。它采用单体设计，各层紧密耦合，并依赖全局状态。
 
-**Fluoride** (pre-Android 13) was the original C++ Bluetooth stack, evolved from
-Broadcom's BlueDroid. It used a monolithic design with tightly coupled layers
-and global state.
-
-**Gabeldorsche** (GD) is the modern replacement, designed with a modular
-architecture. GD modules progressively replace Fluoride components from the
-bottom up (HCI layer first, then ACL management, then profiles).
+**Gabeldorsche**（GD）是现代的替代方案，采用模块化架构设计。GD 模块从底层向上逐步替换 Fluoride 组件（先替换 HCI 层，然后是 ACL 管理，最后是配置文件（profiles））。
 
 ```mermaid
 graph LR
@@ -348,12 +298,11 @@ graph LR
     F_BTIF --> F_BTA
 ```
 
-The shim layer in `main/shim/` provides the bridge, allowing Fluoride code to
-call into GD modules for functionality that has been migrated.
+位于 `main/shim/` 中的薄层（shim layer）提供了桥梁，使得 Fluoride 代码可以调用已迁移到 GD 模块的功能。
 
-### 37.2.2 Source Tree Layout
+### 37.2.2 源码树布局
 
-The native Bluetooth stack lives in `packages/modules/Bluetooth/system/`:
+原生蓝牙栈位于 `packages/modules/Bluetooth/system/`：
 
 ```
 system/
@@ -410,18 +359,15 @@ system/
   common/        # Common utilities
 ```
 
-### 37.2.3 Gabeldorsche (GD) Module Details
+### 37.2.3 Gabeldorsche (GD) 模块详情
 
-The GD modules in `system/gd/` use a consistent design pattern: each module
-defines abstract interfaces, with separate implementations for Android
-(production) and host (testing).
+位于 `system/gd/` 中的 GD 模块采用一致的设计模式：每个模块定义抽象接口，并为 Android（生产环境）和主机（测试环境）提供独立的实现。
 
-#### GD HAL Module
+#### GD HAL 模块
 
-The HAL module abstracts the transport between the stack and the controller. It
-supports two backends: AIDL (modern) and HIDL (legacy).
+HAL 模块抽象了栈与控制器之间的传输层。它支持两种后端：AIDL（现代）和 HIDL（旧式）。
 
-Source: `packages/modules/Bluetooth/system/gd/hal/hci_backend.h`
+源文件：`packages/modules/Bluetooth/system/gd/hal/hci_backend.h`
 
 ```cpp
 namespace bluetooth::hal {
@@ -443,10 +389,9 @@ public:
 }  // namespace bluetooth::hal
 ```
 
-The `HciHal` class (defined in `hci_hal.h`) wraps the backend and provides the
-interface the rest of the stack uses:
+`HciHal` 类（定义于 `hci_hal.h`）封装了后端，并提供了栈其余部分所使用的接口：
 
-Source: `packages/modules/Bluetooth/system/gd/hal/hci_hal.h`
+源文件：`packages/modules/Bluetooth/system/gd/hal/hci_hal.h`
 
 ```cpp
 class HciHal {
@@ -460,7 +405,7 @@ public:
 };
 ```
 
-The callback interface mirrors the HAL:
+回调接口与 HAL 镜像对应：
 
 ```cpp
 class HciHalCallbacks {
@@ -473,15 +418,13 @@ public:
 };
 ```
 
-#### GD HCI Module
+#### GD HCI 模块
 
-The HCI module handles controller initialization, feature discovery, and
-provides managers for various HCI subsystems.
+HCI 模块负责控制器初始化、特性发现，并为各种 HCI 子系统提供管理器。
 
-Source: `packages/modules/Bluetooth/system/gd/hci/controller_impl.h`
+源文件：`packages/modules/Bluetooth/system/gd/hci/controller_impl.h`
 
-`ControllerImpl` queries the controller's capabilities through HCI commands and
-exposes them as boolean feature flags:
+`ControllerImpl` 通过 HCI 命令查询控制器的能力，并将其以布尔特性标志（boolean feature flags）的形式暴露：
 
 ```cpp
 class ControllerImpl : public Controller {
@@ -511,7 +454,7 @@ public:
 };
 ```
 
-The LE event masks are version-gated to avoid setting unsupported bits:
+低功耗事件掩码（LE event masks）按版本控制，以避免设置不支持的位：
 
 ```cpp
 static constexpr uint64_t kLeEventMask53 = 0x00000007ffffffff;  // BT 5.3
@@ -520,27 +463,26 @@ static constexpr uint64_t kLeEventMask51 = 0x0000000000ffffff;  // BT 5.1
 static constexpr uint64_t kLeEventMask50 = 0x00000000000fffff;  // BT 5.0
 ```
 
-The GD HCI module also provides specialized managers:
+GD HCI 模块还提供了专门的管理器：
 
-| Manager | Source | Purpose |
-|---------|--------|---------|
-| `LeAdvertisingManagerImpl` | `hci/le_advertising_manager_impl.h` | BLE advertising set management |
-| `LeScanningManagerImpl` | `hci/le_scanning_manager_impl.h` | BLE scan management with filters |
-| `AclManagerClassicImpl` | `hci/acl_manager/acl_manager_classic_impl.h` | Classic ACL connections |
-| `AclManagerLeImpl` | `hci/acl_manager/acl_manager_le_impl.h` | BLE ACL connections |
-| `LeAddressManager` | `hci/le_address_manager.h` | RPA rotation and address management |
-| `DistanceMeasurementManagerImpl` | `hci/distance_measurement_manager_impl.h` | Channel sounding / ranging |
+| 管理器 | 源文件 | 用途 |
+|--------|--------|------|
+| `LeAdvertisingManagerImpl` | `hci/le_advertising_manager_impl.h` | BLE 广播集管理 |
+| `LeScanningManagerImpl` | `hci/le_scanning_manager_impl.h` | 带滤波器的 BLE 扫描管理 |
+| `AclManagerClassicImpl` | `hci/acl_manager/acl_manager_classic_impl.h` | 经典 ACL 连接 |
+| `AclManagerLeImpl` | `hci/acl_manager/acl_manager_le_impl.h` | BLE ACL 连接 |
+| `LeAddressManager` | `hci/le_address_manager.h` | RPA 轮换和地址管理 |
+| `DistanceMeasurementManagerImpl` | `hci/distance_measurement_manager_impl.h` | 信道探测/测距 |
 
-#### GD Storage Module
+#### GD 存储模块
 
-The storage module persists bonding information, device properties, and adapter
-configuration. It uses a config file format (INI-style) stored on disk.
+存储模块持久化绑定信息、设备属性和适配器配置。它使用存储在磁盘上的配置文件格式（INI 风格）。
 
-Source: `packages/modules/Bluetooth/system/gd/storage/storage_module.h`
+源文件：`packages/modules/Bluetooth/system/gd/storage/storage_module.h`
 
-The storage keys are defined as preprocessor macros:
+存储键被定义为预处理器宏：
 
-Source: `packages/modules/Bluetooth/system/gd/storage/config_keys.h`
+源文件：`packages/modules/Bluetooth/system/gd/storage/config_keys.h`
 
 ```cpp
 #define BTIF_STORAGE_SECTION_ADAPTER "Adapter"
@@ -554,11 +496,9 @@ Source: `packages/modules/Bluetooth/system/gd/storage/config_keys.h`
 // ... many more
 ```
 
-### 37.2.4 Rust Components
+### 37.2.4 Rust 组件
 
-Android is progressively introducing Rust into the Bluetooth stack for memory
-safety, and Android 17 reorganized those components. The Rust tree under
-`packages/modules/Bluetooth/system/rust/` now holds three pieces:
+Android 正逐渐将 Rust 引入蓝牙栈以提高内存安全性，Android 17 重新组织了这些组件。位于 `packages/modules/Bluetooth/system/rust/` 下的 Rust 源码树现在包含三个部分：
 
 ```
 rust/
@@ -567,14 +507,11 @@ rust/
   macros/       # procedural-macro support
 ```
 
-#### The Rust GATT server (private_gatt)
+#### Rust GATT 服务器（private_gatt）
 
-The Rust GATT server shares the ATT bearer with the existing C++ GATT client.
-In Android 17 it moved from `system/rust/src/` into its own crate at
-`system/rust/private_gatt/`, and its global state was removed so it no longer
-relies on static singletons.
+Rust GATT 服务器与现有的 C++ GATT 客户端共享 ATT 承载层（ATT bearer）。在 Android 17 中，它从 `system/rust/src/` 移入了自己的 crate `system/rust/private_gatt/`，并移除了全局状态，因此不再依赖静态单例（static singletons）。
 
-Source: `packages/modules/Bluetooth/system/rust/private_gatt/src/gatt.rs`
+源文件：`packages/modules/Bluetooth/system/rust/private_gatt/src/gatt.rs`
 
 ```rust
 //! This module is a simple GATT server that shares the ATT channel with the
@@ -592,18 +529,13 @@ mod opcode_types;
 mod server;
 ```
 
-The `arbiter` decides which side (C++ or Rust) handles each incoming ATT PDU
-by inspecting its handle range, the `mtu` module implements ATT MTU exchange,
-and `ffi` provides the C++ interop bindings (`stack/arbiter/acl_arbiter.h` on
-the C++ side).
+`arbiter` 通过检查每个传入 ATT PDU 的句柄范围来决定由哪一侧（C++ 或 Rust）处理；`mtu` 模块实现了 ATT MTU 交换；`ffi` 提供了 C++ 互操作绑定（C++ 侧为 `stack/arbiter/acl_arbiter.h`）。
 
-#### The Rust LE Audio module
+#### Rust LE Audio 模块
 
-The bigger Android 17 addition is the `le_audio` module of the `bluetooth_rs`
-crate (`system/rust/`, alongside the `pdl` and `types` modules), declared from
-`lib.rs`:
+Android 17 中更大的新增功能是 `bluetooth_rs` crate（位于 `system/rust/`，与 `pdl` 和 `types` 模块并列）中的 `le_audio` 模块，从 `lib.rs` 中声明：
 
-Source: `packages/modules/Bluetooth/system/rust/src/lib.rs`
+源文件：`packages/modules/Bluetooth/system/rust/src/lib.rs`
 
 ```rust
 pub mod le_audio;
@@ -611,56 +543,44 @@ pub mod pdl;
 pub mod types;
 ```
 
-`le_audio` contains two isochronous-transport managers that the LE Audio
-profiles build on, each split into a `traits.rs` (interface), a `manager.rs`
-(implementation), and an `ffi.rs` (`#[cxx::bridge]` to a C++ shim):
+`le_audio` 包含两个等时传输管理器（isochronous-transport managers），LE Audio 配置文件（profiles）基于它们构建。每个管理器分为 `traits.rs`（接口）、`manager.rs`（实现）和 `ffi.rs`（`#[cxx::bridge]` 连接到 C++ 薄层）：
 
-| Module | Source | Purpose |
-|--------|--------|---------|
-| ISO Manager | `system/rust/src/le_audio/iso_manager/` | Manage CIG/CIS (connected) and BIG/BIS (broadcast) isochronous groups and streams |
-| Periodic Advertising Sync | `system/rust/src/le_audio/periodic_advertising_sync/` | Synchronize to periodic advertising trains (PAST/PA sync) and deliver BIGInfo reports |
+| 模块 | 源文件 | 用途 |
+|------|--------|------|
+| ISO 管理器 | `system/rust/src/le_audio/iso_manager/` | 管理 CIG/CIS（连接式）和 BIG/BIS（广播式）等时组和流 |
+| 周期性广播同步 | `system/rust/src/le_audio/periodic_advertising_sync/` | 同步到周期性广播序列（PAST/PA sync）并传递 BIGInfo 报告 |
 
-Both managers are built on Tokio async primitives: `oneshot`/`mpsc`/`broadcast`
-channels coordinate command completions and event streams, and `Drop`
-implementations on the Arc-wrapped resources trigger asynchronous teardown
-(RAII). Handle types (`CigId`, `CisId`, `BigHandle`, `SyncHandle`,
-`IsoConnectionHandle`) are newtype wrappers that mask the controller's reserved
-bits, and time values such as the periodic-advertising interval are modeled as
-`std::time::Duration` rather than raw HCI 1.25 ms units. This dual-language
-approach exemplifies Android's incremental memory-safety strategy: new
-transport managers are written in Rust and bridged to the C++ stack through
-`cxx` shims rather than rewriting the whole stack at once.
+两个管理器都基于 Tokio 异步原语：`oneshot`/`mpsc`/`broadcast` 通道协调命令完成和事件流，废弃资源上的 `Drop` 实现触发异步清理（RAII）。句柄类型（`CigId`、`CisId`、`BigHandle`、`SyncHandle`、`IsoConnectionHandle`）是封装控制器保留位的新类型包装器（newtype wrappers），时间值（如周期性广播间隔）被建模为 `std::time::Duration` 而不是原始 HCI 1.25 毫秒单位。这种双语言方法体现了 Android 渐进式内存安全策略：新的传输管理器用 Rust 编写，并通过 `cxx` 薄层桥接到 C++ 栈，而不是一次性重写整个栈。
 
-### 37.2.5 BTIF: The JNI Bridge
+### 37.2.5 BTIF：JNI 桥接层
 
-The Bluetooth Interface layer (`btif/`) bridges the Java `AdapterService` and
-the native C++ stack via JNI. Each profile has a corresponding `btif_*.cc` file.
+Bluetooth 接口层（`btif/`）通过 JNI 桥接 Java 层的 `AdapterService` 和原生 C++ 栈。每个配置文件（profile）都有一个对应的 `btif_*.cc` 文件。
 
-Source: `packages/modules/Bluetooth/system/btif/src/`
+源文件：`packages/modules/Bluetooth/system/btif/src/`
 
-Key BTIF files:
+关键的 BTIF 文件：
 
-| File | Purpose |
-|------|---------|
-| `btif_core.cc` | Core initialization, enable/disable |
-| `btif_dm.cc` | Device Management: discovery, bonding |
-| `btif_av.cc` | A2DP audio/video |
-| `btif_hf.cc` | Hands-Free Profile (audio gateway) |
-| `btif_hh.cc` | HID Host |
-| `btif_hd.cc` | HID Device |
-| `btif_gatt.cc` | GATT operations |
-| `btif_gatt_client.cc` | GATT client operations |
-| `btif_gatt_server.cc` | GATT server operations |
-| `btif_ble_scanner.cc` | BLE scanning |
-| `btif_pan.cc` | Personal Area Networking |
-| `btif_rc.cc` | AVRCP remote control |
-| `btif_storage.cc` | Persistent storage (bonding data) |
-| `btif_sock.cc` | RFCOMM/L2CAP socket management |
+| 文件 | 用途 |
+|------|------|
+| `btif_core.cc` | 核心初始化、启用/禁用 |
+| `btif_dm.cc` | 设备管理：发现、绑定 |
+| `btif_av.cc` | A2DP 音频/视频 |
+| `btif_hf.cc` | 免提配置文件（音频网关） |
+| `btif_hh.cc` | HID 主机 |
+| `btif_hd.cc` | HID 设备 |
+| `btif_gatt.cc` | GATT 操作 |
+| `btif_gatt_client.cc` | GATT 客户端操作 |
+| `btif_gatt_server.cc` | GATT 服务器操作 |
+| `btif_ble_scanner.cc` | BLE 扫描 |
+| `btif_pan.cc` | 个人区域网络 |
+| `btif_rc.cc` | AVRCP 远程控制 |
+| `btif_storage.cc` | 持久化存储（绑定数据） |
+| `btif_sock.cc` | RFCOMM/L2CAP 套接字管理 |
 | `btif_le_audio.cc` | LE Audio |
-| `btif_config.cc` | Configuration file management |
-| `stack_manager.cc` | Stack initialization sequence |
+| `btif_config.cc` | 配置文件管理 |
+| `stack_manager.cc` | 栈初始化序列 |
 
-`btif_core.cc` reads its configuration from the APEX:
+`btif_core.cc` 从 APEX 读取其配置：
 
 ```cpp
 #if defined(__ANDROID__)
@@ -668,9 +588,9 @@ Key BTIF files:
 #endif
 ```
 
-### 37.2.6 Stack Initialization Sequence
+### 37.2.6 栈初始化序列
 
-When `BluetoothManagerService` requests enable, the following sequence unfolds:
+当 `BluetoothManagerService` 请求启用时，执行以下序列：
 
 ```mermaid
 sequenceDiagram
@@ -698,9 +618,9 @@ sequenceDiagram
     BMS-->>App: ACTION_STATE_CHANGED(STATE_ON)
 ```
 
-The stack initialization in `stack_manager.cc` follows a specific order:
+`stack_manager.cc` 中的栈初始化遵循特定顺序：
 
-Source: `packages/modules/Bluetooth/system/btif/src/stack_manager.cc`
+源文件：`packages/modules/Bluetooth/system/btif/src/stack_manager.cc`
 
 ```cpp
 // Stack components are initialized in dependency order:
@@ -717,46 +637,35 @@ Source: `packages/modules/Bluetooth/system/btif/src/stack_manager.cc`
 // 11. BTA system manager
 ```
 
-### 37.2.7 The Shim Layer
+### 37.2.7 薄层（Shim Layer）
 
-The shim layer (`main/shim/`) is a critical architectural component that allows
-the legacy Fluoride code to gradually adopt GD modules. Instead of a big-bang
-rewrite, each GD module provides a shim that presents the same interface the
-Fluoride code expects, while internally delegating to the new implementation.
+薄层（`main/shim/`）是一个关键的架构组件，它允许旧的 Fluoride 代码逐步采用 GD 模块。这种设计不是一次性重写，而是每个 GD 模块提供一个薄层，该薄层呈现 Fluoride 代码所期望的相同接口，同时在内部委托给新的实现。
 
-Source: `packages/modules/Bluetooth/system/main/shim/`
+源文件：`packages/modules/Bluetooth/system/main/shim/`
 
-This design enables incremental migration:
+这种设计支持渐进式迁移：
 
-1. Write a new GD module with modern design
-2. Create a shim that adapts the GD API to the legacy interface
-3. Redirect the legacy code path through the shim
-4. Eventually remove the shim when all consumers are migrated
+1. 使用现代设计编写一个新的 GD 模块
+2. 创建一个薄层，将 GD API 适配为旧接口
+3. 通过薄层重定向旧代码路径
+4. 当所有消费者都迁移后，最终移除薄层
 
-The entry points used by the BTIF layer to access GD modules are centralized:
+BTIF 层用于访问 GD 模块的入口点是集中化的：
 
-Source: `packages/modules/Bluetooth/system/main/shim/entry.h`
+源文件：`packages/modules/Bluetooth/system/main/shim/entry.h`
 
-### 37.2.8 Floss: The Linux Bluetooth Stack
+### 37.2.8 Floss：Linux 蓝牙栈
 
-AOSP also includes **Floss** (`packages/modules/Bluetooth/floss/`), a Linux-
-oriented Bluetooth stack that reuses the same native code but targets desktop
-Linux environments instead of Android. Floss replaces BlueZ for ChromeOS and
-other Google platforms, sharing the same codebase while using D-Bus instead of
-Binder for IPC.
+AOSP 还包含 **Floss**（`packages/modules/Bluetooth/floss/`），这是一个面向 Linux 的蓝牙栈，它重用相同的原生代码，但目标是桌面 Linux 环境而非 Android。Floss 为 ChromeOS 和其他 Google 平台替代了 BlueZ，共享相同的代码库，但使用 D-Bus 代替 Binder 进行进程间通信（IPC）。
 
 ---
+## 37.3 蓝牙规范（Bluetooth Profiles）
 
-## 37.3 Bluetooth Profiles
+蓝牙规范定义了特定使用场景下的流程和数据格式。AOSP 在三个层次上实现规范：Java 服务类（位于蓝牙 APK 中）、C++ 的 BTA（蓝牙应用）处理程序，以及协议栈中的协议层代码。
 
-Bluetooth profiles define the procedures and data formats for specific use
-cases. AOSP implements profiles in three layers: Java service classes (in the
-Bluetooth APK), BTA (Bluetooth Application) handlers in C++, and protocol-level
-code in the stack.
+### 37.3.1 规范架构（Profile Architecture）
 
-### 37.3.1 Profile Architecture
-
-Each profile follows a consistent pattern:
+每个规范都遵循一致的模式：
 
 ```mermaid
 graph TB
@@ -779,9 +688,9 @@ graph TB
     BTA_X --> STACK_X
 ```
 
-Profile services in the Bluetooth APK:
+蓝牙 APK 中的规范服务：
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/`
 
 ```
 a2dp/          -- A2dpService, A2dpStateMachine
@@ -813,13 +722,11 @@ tbs/           -- Telephone Bearer Service
 vc/            -- Volume Control
 ```
 
-### 37.3.2 A2DP -- Advanced Audio Distribution Profile
+### 37.3.2 A2DP —— 高级音频分发规范（Advanced Audio Distribution Profile）
 
-A2DP enables high-quality audio streaming from a source (typically a phone) to
-a sink (headphones, speakers). It uses AVDTP (Audio/Video Distribution
-Transport Protocol) for stream management.
+A2DP 支持从源设备（通常是手机）向接收设备（耳机、扬声器）传输高质量音频。它使用 AVDTP（音频/视频分发传输协议）进行流管理。
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/a2dp/A2dpService.java`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/a2dp/A2dpService.java`
 
 ```java
 public class A2dpService extends ConnectableProfile {
@@ -837,23 +744,18 @@ public class A2dpService extends ConnectableProfile {
 }
 ```
 
-Key A2DP architecture points:
+A2DP 架构的要点：
 
-- **State machines**: Each connected device gets its own `A2dpStateMachine`
-  instance (up to `MAX_A2DP_STATE_MACHINES = 50`).
-- **Active device**: Only one device at a time is the active audio sink
-  (`mActiveDevice`), protected by `mActiveSwitchingGuard`.
-- **Codec negotiation**: `A2dpCodecConfig` manages codec selection and
-  configuration (see Section 37.7).
-- **Offload support**: `mA2dpOffloadEnabled` indicates whether the SoC handles
-  encoding in hardware.
+- **状态机**：每个已连接设备拥有自己的 `A2dpStateMachine` 实例（最多 `MAX_A2DP_STATE_MACHINES = 50`）。
+- **活动设备**：同一时间只有一个设备是活动音频接收端（`mActiveDevice`），由 `mActiveSwitchingGuard` 保护。
+- **编解码器协商**：`A2dpCodecConfig` 管理编解码器的选择与配置（见第 37.7 节）。
+- **卸载支持**：`mA2dpOffloadEnabled` 指示 SoC 是否在硬件中处理编码。
 
-#### A2DP State Machine
+#### A2DP 状态机
 
-Each remote A2DP device is managed by an `A2dpStateMachine` instance. The
-comment at the top of the source file documents the complete state diagram:
+每个远程 A2DP 设备由 `A2dpStateMachine` 实例管理。源文件顶部的注释记录了完整的状态图：
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/a2dp/A2dpStateMachine.java`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/a2dp/A2dpStateMachine.java`
 
 ```java
 // Bluetooth A2DP StateMachine. There is one instance per remote device.
@@ -907,10 +809,9 @@ stateDiagram-v2
     Disconnecting --> Connecting : CONNECT from remote
 ```
 
-#### A2DP Protocol Stack
+#### A2DP 协议栈
 
-A2DP uses AVDTP (Audio/Video Distribution Transport Protocol) for signaling
-and media transport, which itself runs over L2CAP:
+A2DP 使用 AVDTP（音频/视频分发传输协议）进行信令和媒体传输，而 AVDTP 本身运行于 L2CAP 之上：
 
 ```mermaid
 graph TB
@@ -931,23 +832,21 @@ graph TB
     L2CAP_MEDIA --> ACL
 ```
 
-The native A2DP and AVDTP implementations:
+原生 A2DP 和 AVDTP 实现：
 
-* Source: `packages/modules/Bluetooth/system/stack/a2dp/` (codec handling)
-* Source: `packages/modules/Bluetooth/system/stack/avdt/` (AVDTP protocol)
-* Source: `packages/modules/Bluetooth/system/bta/av/` (A2DP application layer)
+* 来源：`packages/modules/Bluetooth/system/stack/a2dp/`（编解码器处理）
+* 来源：`packages/modules/Bluetooth/system/stack/avdt/`（AVDTP 协议）
+* 来源：`packages/modules/Bluetooth/system/bta/av/`（A2DP 应用层）
 
-### 37.3.3 HFP -- Hands-Free Profile
+### 37.3.3 HFP —— 免提规范（Hands-Free Profile）
 
-HFP enables hands-free phone calls over Bluetooth, typically used in car kits
-and headsets. Android implements the Audio Gateway (AG) role.
+HFP 支持通过蓝牙进行免提通话，通常用于车载套件和耳机。Android 实现音频网关（AG）角色。
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/hfp/HeadsetService.java`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/hfp/HeadsetService.java`
 
-The `HeadsetStateMachine` manages per-device connection state. Unlike A2DP,
-HFP has additional states for SCO audio connection management:
+`HeadsetStateMachine` 管理每个设备的连接状态。与 A2DP 不同，HFP 有额外的状态用于 SCO 音频连接管理：
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/hfp/HeadsetStateMachine.java`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/hfp/HeadsetStateMachine.java`
 
 ```java
 class HeadsetStateMachine extends StateMachine {
@@ -975,8 +874,7 @@ class HeadsetStateMachine extends StateMachine {
 }
 ```
 
-The HFP state machine has 7 states, reflecting the dual nature of HFP
-connections (service-level connection + audio connection):
+HFP 状态机有 7 个状态，反映了 HFP 连接的双重性质（服务级连接 + 音频连接）：
 
 ```mermaid
 stateDiagram-v2
@@ -993,36 +891,31 @@ stateDiagram-v2
     Disconnecting --> Disconnected : DISCONNECTED
 ```
 
-Key HFP features:
+HFP 的主要功能：
 
-- **AT command processing**: Phone status, call control, DTMF, caller ID
-- **SCO audio connection management**: Separate from the service-level ACL
-  connection
-- **Wideband speech**: mSBC (16 kHz) and LC3 (32 kHz) codec support
-- **Phone state synchronization**: Call state, signal strength, battery level,
-  roaming status
-- **In-band ring tone**: Ring audio played through the headset
-- **Voice recognition activation**: Trigger voice assistant from headset button
-- **CLCC responses**: Current List of Calls, reported via AT+CLCC
+- **AT 命令处理**：电话状态、呼叫控制、DTMF、来电显示
+- **SCO 音频连接管理**：与服务级的 ACL 连接相分离
+- **宽带语音**：支持 mSBC（16 kHz）和 LC3（32 kHz）编解码器
+- **电话状态同步**：呼叫状态、信号强度、电池电量、漫游状态
+- **带内振铃**：通过耳机播放振铃音频
+- **语音识别激活**：通过耳机按键触发语音助手
+- **CLCC 响应**：当前呼叫列表，通过 AT+CLCC 上报
 
-The HFP native interface is in `btif_hf.cc`, which implements the AG role
-callbacks. HFP uses RFCOMM for the AT command channel and SCO for the audio
-channel.
+HFP 原生接口位于 `btif_hf.cc`，其中实现了 AG 角色回调。HFP 使用 RFCOMM 进行 AT 命令通道通信，使用 SCO 进行音频通道通信。
 
-#### HFP Audio Codecs
+#### HFP 音频编解码器
 
-| Codec | Sample Rate | Bandwidth | Quality |
-|-------|------------|-----------|---------|
-| CVSD | 8 kHz | 64 kbps | Narrowband (mandatory) |
-| mSBC | 16 kHz | 64 kbps | Wideband (HFP 1.6+) |
-| LC3 | 32 kHz | Variable | Super wideband (HFP 1.9+) |
+| 编解码器 | 采样率 | 带宽 | 质量 |
+|---------|--------|------|------|
+| CVSD | 8 kHz | 64 kbps | 窄带（强制） |
+| mSBC | 16 kHz | 64 kbps | 宽带（HFP 1.6+） |
+| LC3 | 32 kHz | 可变 | 超宽带（HFP 1.9+） |
 
-### 37.3.4 AVRCP -- Audio/Video Remote Control Profile
+### 37.3.4 AVRCP —— 音频/视频远程控制规范（Audio/Video Remote Control Profile）
 
-AVRCP allows remote control of media playback. Android implements both the
-Target (TG) and Controller (CT) roles.
+AVRCP 允许远程控制媒体播放。Android 同时实现目标（TG）和控制器（CT）角色。
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/avrcp/AvrcpTargetService.java`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/avrcp/AvrcpTargetService.java`
 
 ```java
 public class AvrcpTargetService extends ProfileService {
@@ -1032,24 +925,22 @@ public class AvrcpTargetService extends ProfileService {
 }
 ```
 
-AVRCP Target features:
+AVRCP 目标功能：
 
-- Now-playing metadata (title, artist, album, duration)
-- Play status (playing, paused, position)
-- Player application settings (repeat, shuffle)
-- Media player browsing
-- Cover art (BIP -- Basic Imaging Profile)
-- Volume synchronization (absolute volume)
+- 当前播放元数据（标题、艺术家、专辑、时长）
+- 播放状态（播放中、暂停、进度）
+- 播放器应用设置（重复、随机播放）
+- 媒体播放器浏览
+- 封面艺术（BIP —— 基本图像规范）
+- 音量同步（绝对音量）
 
-The controller side (`AvrcpControllerService`) connects to remote targets and
-relays media information back to the Android media framework.
+控制器端（`AvrcpControllerService`）连接远程目标，并将媒体信息转发回 Android 媒体框架。
 
-### 37.3.5 Profile Identifiers
+### 37.3.5 规范标识符（Profile Identifiers）
 
-The `BluetoothProfile` interface defines numeric identifiers for every
-supported profile:
+`BluetoothProfile` 接口为每个支持的规范定义了数字标识符：
 
-Source: `packages/modules/Bluetooth/framework/java/android/bluetooth/BluetoothProfile.java`
+来源：`packages/modules/Bluetooth/framework/java/android/bluetooth/BluetoothProfile.java`
 
 ```java
 public interface BluetoothProfile {
@@ -1071,35 +962,29 @@ public interface BluetoothProfile {
 }
 ```
 
-All profile state transitions are broadcast via `Intent` with extras
-`EXTRA_STATE` (new state) and `EXTRA_PREVIOUS_STATE` (old state), allowing
-applications to monitor profile connection changes.
+所有规范状态转换均通过带有 `EXTRA_STATE`（新状态）和 `EXTRA_PREVIOUS_STATE`（旧状态）附加信息的 `Intent` 广播，使应用程序能够监控规范连接变化。
 
-### 37.3.6 HID -- Human Interface Device
+### 37.3.6 HID —— 人机接口设备（Human Interface Device）
 
-HID supports Bluetooth keyboards, mice, game controllers, and other input
-devices. AOSP implements both roles:
+HID 支持蓝牙键盘、鼠标、游戏手柄及其他输入设备。AOSP 实现两种角色：
 
-- **HID Host** (`HidHostService`): Receives input from remote HID devices
-- **HID Device** (`HidDeviceService`): Makes the Android device act as a HID
-  peripheral (e.g., a virtual keyboard)
+- **HID 主机**（`HidHostService`）：接收来自远程 HID 设备的输入
+- **HID 设备**（`HidDeviceService`）：使 Android 设备充当 HID 外设（如虚拟键盘）
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/hid/HidHostService.java`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/hid/HidHostService.java`
 
-HID uses the L2CAP protocol with two channels:
+HID 使用 L2CAP 协议，包含两个通道：
 
-- **Control channel** (PSM 0x0011): For HID control commands
-- **Interrupt channel** (PSM 0x0013): For input reports
+- **控制通道**（PSM 0x0011）：用于 HID 控制命令
+- **中断通道**（PSM 0x0013）：用于输入报告
 
-The native implementation in `stack/hid/` handles HID descriptor parsing, report
-mode management, and the low-level L2CAP connections.
+`stack/hid/` 中的原生实现处理 HID 描述符解析、报告模式管理和底层 L2CAP 连接。
 
-### 37.3.7 PAN -- Personal Area Networking
+### 37.3.7 PAN —— 个人区域网络（Personal Area Networking）
 
-PAN enables IP networking over Bluetooth. Android supports both PANU (Personal
-Area Network User) and NAP (Network Access Point) roles.
+PAN 支持通过蓝牙进行 IP 网络连接。Android 支持 PANU（个人区域网络用户）和 NAP（网络接入点）两种角色。
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/pan/PanService.java`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/pan/PanService.java`
 
 ```java
 public class PanService extends ConnectableProfile {
@@ -1112,20 +997,18 @@ public class PanService extends ConnectableProfile {
 }
 ```
 
-PAN uses BNEP (Bluetooth Network Encapsulation Protocol) over L2CAP to
-transport Ethernet frames. The `BluetoothTetheringNetworkFactory` integrates
-with Android's connectivity framework to provide Bluetooth tethering.
+PAN 使用 BNEP（蓝牙网络封装协议）运行于 L2CAP 之上，传输以太网帧。`BluetoothTetheringNetworkFactory` 与 Android 的连接框架集成，提供蓝牙网络共享。
 
-Key PAN architecture points:
+PAN 架构要点：
 
-- Up to 5 simultaneous PAN connections (`BLUETOOTH_MAX_PAN_CONNECTIONS`)
-- Integration with `TetheringManager` for Android tethering
-- `PanNativeInterface` bridges to `btif_pan.cc` via JNI
-- BNEP protocol encapsulates Ethernet frames over L2CAP
+- 最多 5 个并发 PAN 连接（`BLUETOOTH_MAX_PAN_CONNECTIONS`）
+- 与 `TetheringManager` 集成用于 Android 网络共享
+- `PanNativeInterface` 通过 JNI 桥接到 `btif_pan.cc`
+- BNEP 协议将以太网帧封装于 L2CAP 之上
 
-The stack enforces PAN support at compile time:
+协议栈在编译时强制 PAN 支持：
 
-Source: `packages/modules/Bluetooth/system/btif/src/stack_manager.cc`
+来源：`packages/modules/Bluetooth/system/btif/src/stack_manager.cc`
 
 ```cpp
 static_assert(BTA_PAN_INCLUDED,
@@ -1136,7 +1019,7 @@ static_assert(PAN_SUPPORTS_ROLE_PANU,
     "Pan profile always supports user as a client");
 ```
 
-#### PAN Protocol Stack
+#### PAN 协议栈
 
 ```mermaid
 graph TB
@@ -1152,18 +1035,15 @@ graph TB
     L2CAP_PAN --> ACL_PAN
 ```
 
-### 37.3.8 Core Protocol Stack
+### 37.3.8 核心协议栈（Core Protocol Stack）
 
-Before diving into the remaining profiles, it is useful to understand the core
-protocol layers that all profiles share.
+在深入了解其余规范之前，理解所有规范共享的核心协议层非常有用。
 
-#### L2CAP (Logical Link Control and Adaptation Protocol)
+#### L2CAP（逻辑链路控制和适配协议）
 
-L2CAP is the fundamental multiplexing layer for Bluetooth. All higher-level
-protocols and profiles run over L2CAP channels identified by Protocol/Service
-Multiplexer (PSM) values.
+L2CAP 是蓝牙的基础复用层。所有高层协议和规范都运行在由协议/服务复用器（PSM）值标识的 L2CAP 通道上。
 
-Source: `packages/modules/Bluetooth/system/stack/l2cap/`
+来源：`packages/modules/Bluetooth/system/stack/l2cap/`
 
 ```
 l2c_main.cc          -- L2CAP initialization and main loop
@@ -1176,42 +1056,38 @@ l2c_fcr.cc           -- Flow Control and Retransmission modes
 l2c_int.h            -- Internal definitions
 ```
 
-Key L2CAP PSM assignments:
+关键 L2CAP PSM 分配：
 
-| PSM | Protocol |
-|-----|----------|
-| 0x0001 | SDP |
-| 0x0003 | RFCOMM |
-| 0x000F | BNEP |
-| 0x0011 | HID Control |
-| 0x0013 | HID Interrupt |
-| 0x0017 | AVCTP (AVRCP) |
-| 0x0019 | AVDTP (A2DP) |
-| 0x001B | AVCTP Browse |
-| 0x001F | ATT (GATT/BLE) |
-| 0x0025 | LE L2CAP CoC |
+| PSM    | 协议               |
+|--------|--------------------|
+| 0x0001 | SDP                |
+| 0x0003 | RFCOMM             |
+| 0x000F | BNEP               |
+| 0x0011 | HID 控制           |
+| 0x0013 | HID 中断           |
+| 0x0017 | AVCTP (AVRCP)      |
+| 0x0019 | AVDTP (A2DP)       |
+| 0x001B | AVCTP 浏览         |
+| 0x001F | ATT (GATT/BLE)     |
+| 0x0025 | LE L2CAP CoC       |
 
 #### RFCOMM
 
-RFCOMM emulates serial port connections over L2CAP. It provides a simple
-stream-oriented interface used by profiles like HFP, SPP, and OPP.
+RFCOMM 在 L2CAP 之上模拟串行端口连接。它提供简单的流式接口，被 HFP、SPP 和 OPP 等规范使用。
 
-Source: `packages/modules/Bluetooth/system/stack/rfcomm/`
+来源：`packages/modules/Bluetooth/system/stack/rfcomm/`
 
-#### SDP (Service Discovery Protocol)
+#### SDP（服务发现协议）
 
-SDP enables devices to discover what services are available on a remote device.
-Each profile registers an SDP record describing its capabilities.
+SDP 使设备能够发现远程设备上可用的服务。每个规范都会注册一个 SDP 记录，描述其能力。
 
-Source: `packages/modules/Bluetooth/system/stack/sdp/`
+来源：`packages/modules/Bluetooth/system/stack/sdp/`
 
-### 37.3.9 GATT -- Generic Attribute Profile
+### 37.3.9 GATT —— 通用属性规范（Generic Attribute Profile）
 
-GATT is the foundation of BLE communication. It defines a client/server model
-where devices expose services containing characteristics (data values) and
-descriptors (metadata).
+GATT 是 BLE 通信的基础。它定义了一个客户端/服务器模型，其中设备公开包含特征（数据值）和描述符（元数据）的服务。
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/gatt/GattService.java`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/gatt/GattService.java`
 
 ```java
 public class GattService extends ProfileService {
@@ -1222,59 +1098,48 @@ public class GattService extends ProfileService {
 }
 ```
 
-GATT is covered in detail in Section 37.4 (BLE).
+GATT 在第 37.4 节（BLE）中有详细说明。
 
-### 37.3.10 MAP -- Message Access Profile
+### 37.3.10 MAP —— 消息访问规范（Message Access Profile）
 
-MAP enables access to messages (SMS, MMS, email) on a remote device. This is
-commonly used by car head units to display phone messages.
+MAP 允许访问远程设备上的消息（SMS、MMS、电子邮件）。这通常由车载信息娱乐系统用于显示手机消息。
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/map/`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/map/`
 
-MAP uses OBEX (Object Exchange) over RFCOMM or L2CAP for message transfer,
-with a Message Notification Service (MNS) for push updates when new messages
-arrive.
+MAP 使用 OBEX（对象交换）通过 RFCOMM 或 L2CAP 进行消息传输，并具有消息通知服务（MNS）用于在新消息到达时推送更新。
 
-### 37.3.11 PBAP -- Phone Book Access Profile
+### 37.3.11 PBAP —— 电话簿访问规范（Phone Book Access Profile）
 
-PBAP allows a remote device to access the phone book. Car head units use this
-to sync contacts for hands-free calling and caller ID display.
+PBAP 允许远程设备访问电话簿。车载信息娱乐系统使用它同步联系人以便免提通话和来电显示。
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/pbapclient/PbapClientService.java`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/pbapclient/PbapClientService.java`
 
-PBAP transfers vCard-formatted contact data over OBEX, supporting features like
-photo transfer and search.
+PBAP 通过 OBEX 传输 vCard 格式的联系人数据，支持照片传输和搜索等功能。
 
-### 37.3.12 OPP -- Object Push Profile
+### 37.3.12 OPP —— 对象推送规范（Object Push Profile）
 
-OPP provides simple file transfer capabilities ("Bluetooth share"). It is the
-simplest OBEX-based profile, supporting push and pull of files.
+OPP 提供简单的文件传输能力（「蓝牙共享」）。它是最简单的基于 OBEX 的规范，支持文件的推送和拉取。
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/opp/`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/opp/`
 
-### 37.3.13 LE Audio Profiles
+### 37.3.13 LE 音频规范（LE Audio Profiles）
 
-LE Audio is a profile family introduced in Bluetooth 5.2. Historically AOSP
-implemented only the *Unicast Client* (central/initiator) side, where the phone
-drives earbuds and hearing aids. Android 17 added the *Peripheral* (acceptor)
-side as well, letting the phone itself act as an LE Audio sink and source for a
-peer host; that role is covered in Section 37.3.14.
+LE 音频是随蓝牙 5.2 引入的一系列规范。历史上 AOSP 仅实现单播客户端（中心/发起方）侧，即手机驱动耳塞和助听器。Android 17 新增了外设（接收方）侧，使手机本身能够充当 LE 音频接收端和发送端用于对等主机；该角色在第 37.3.14 节中说明。
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/le_audio/LeAudioService.java`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/le_audio/LeAudioService.java`
 
-LE Audio includes:
+LE 音频包括：
 
-- **BAP** (Basic Audio Profile): Core audio streaming over LE
-- **LC3** codec: Mandatory high-quality low-complexity codec
-- **CIS** (Connected Isochronous Streams): Point-to-point audio
-- **BIS** (Broadcast Isochronous Streams): One-to-many audio
-- **CSIP** (Coordinated Set): Group management for multi-device setups
-  (e.g., left/right earbuds)
-- **VCP** (Volume Control): Distributed volume management
-- **MCP** (Media Control): Media control for LE Audio devices
-- **TBS** (Telephone Bearer Service): Call control for LE Audio
-- **HAP** (Hearing Access Profile): Hearing aid support
-- **BASS** (Broadcast Audio Scan Service): Broadcast audio discovery
+- **BAP**（基本音频规范）：基于 LE 的核心音频流
+- **LC3** 编解码器：强制性的高质量低复杂度编解码器
+- **CIS**（连接等时流）：点对点音频
+- **BIS**（广播等时流）：一对多音频
+- **CSIP**（协调集合）：用于多设备设置（如左右耳塞）的组管理
+- **VCP**（音量控制）：分布式音量管理
+- **MCP**（媒体控制）：用于 LE 音频设备的媒体控制
+- **TBS**（电话承载服务）：用于 LE 音频的呼叫控制
+- **HAP**（助听访问规范）：助听器支持
+- **BASS**（广播音频扫描服务）：广播音频发现
 
 ```mermaid
 graph TB
@@ -1302,27 +1167,17 @@ graph TB
     BASS --> BIS
 ```
 
-### 37.3.14 LE Audio Peripheral (BAP Acceptor) Role
+### 37.3.14 LE 音频外设（BAP 接收方）角色
 
-Through Android 16, AOSP's LE Audio implementation was a *Unicast Client*: the
-phone acts as the BAP *Initiator* and *Audio Source/Sink Client*, driving
-earbuds and hearing aids. Android 17 adds the complementary *Peripheral* role,
-where the phone is the BAP *Acceptor* (server). A peer host (for example a PC,
-a car head unit, or a smart display) connects to the phone, discovers its
-Published Audio Capabilities, and streams audio to or from it. The phone
-becomes an LE Audio speaker, microphone, or both.
+截至 Android 16，AOSP 的 LE 音频实现是单播客户端：手机充当 BAP 发起方和音频源/接收端客户端，驱动耳塞和助听器。Android 17 新增了互补的外设角色，其中手机是 BAP 接收方（服务器）。对等主机（例如 PC、车载信息娱乐系统或智能显示器）连接到手机，发现其公布的音频能力，并向它流式传输音频或从中接收音频。手机成为 LE 音频扬声器、麦克风或两者。
 
-The peripheral stack is a separate, self-contained implementation under
-`packages/modules/Bluetooth/system/bta/le_audio/server/`, with its own
-framework profile (`BluetoothProfile.LE_AUDIO_PERIPHERAL = 33`).
+外设协议栈是一个独立的、自包含的实现，位于 `packages/modules/Bluetooth/system/bta/le_audio/server/`，拥有自己的框架规范（`BluetoothProfile.LE_AUDIO_PERIPHERAL = 33`）。
 
-#### Native server: LeAudioServer
+#### 原生服务器：LeAudioServer
 
-The native entry point is the `LeAudioServer` interface, whose static methods
-the JNI layer calls. The implementation, `LeAudioServerImpl`, composes the
-GATT-level audio services and the ASE machinery.
+原生入口点是 `LeAudioServer` 接口，其静态方法由 JNI 层调用。实现类 `LeAudioServerImpl` 组合了 GATT 级别的音频服务和 ASE 机制。
 
-Source: `packages/modules/Bluetooth/system/bta/include/bta_le_audio_server_api.h`
+来源：`packages/modules/Bluetooth/system/bta/include/bta_le_audio_server_api.h`
 
 ```cpp
 class LeAudioServer {
@@ -1337,8 +1192,7 @@ public:
 };
 ```
 
-The server is assembled from injectable factories (`LeAudioServerDependencies`),
-which keeps the components testable in isolation:
+服务器由可注入工厂 (`LeAudioServerDependencies`) 组装而成，使组件可独立测试：
 
 ```cpp
 struct LeAudioServerDependencies {
@@ -1353,9 +1207,9 @@ struct LeAudioServerDependencies {
 };
 ```
 
-`LeAudioServerImpl` implements both `Pacs::Callbacks` and `AseManager::Callbacks`:
+`LeAudioServerImpl` 同时实现了 `Pacs::Callbacks` 和 `AseManager::Callbacks`：
 
-Source: `packages/modules/Bluetooth/system/bta/le_audio/server/server.cc`
+来源：`packages/modules/Bluetooth/system/bta/le_audio/server/server.cc`
 
 ```cpp
 class LeAudioServerImpl : public LeAudioServer,
@@ -1367,21 +1221,20 @@ class LeAudioServerImpl : public LeAudioServer,
 };
 ```
 
-#### The GATT services and ASE machinery
+#### GATT 服务和 ASE 机制
 
-The acceptor role is built from the BAP server-side GATT services and a set of
-per-endpoint state machines:
+接收方角色由 BAP 服务器端 GATT 服务和一组每个端点的状态机构建而成：
 
-| Component | Source | Role |
-|-----------|--------|------|
-| PACS | `system/bta/le_audio/pacs/pacs.h` | Published Audio Capabilities Service: exposes sink/source codec capabilities, audio locations, and supported/available audio contexts to the client |
-| ASCS | `system/bta/le_audio/ascs/ascs.h` | Audio Stream Control Service: receives the client's ASE Control Point writes (Config Codec, Config QoS, Enable, Release, Update Metadata) |
-| ASE Manager | `system/bta/le_audio/ascs/ase_manager.h` | Owns one ASE state machine per Audio Stream Endpoint and drives codec/QoS negotiation |
-| ASE state machine | `system/bta/le_audio/ascs/ase_state_machine.h` | Per-ASE BAP state machine (IDLE, CODEC_CONFIGURED, QOS_CONFIGURED, ENABLING, STREAMING, DISABLING, RELEASING) |
-| Config manager | `system/bta/le_audio/server/le_audio_server_config_manager.h` | Translates Audio HAL capabilities into PAC records and decides the ISO data path (software vs. offload) |
-| Peripheral Audio HAL client | `system/bta/le_audio/audio_hal_client/peripheral_audio_hal_client.h` | `PeripheralAudioHalDecoder` (ISO to speaker) and `PeripheralAudioHalEncoder` (mic to ISO) |
+| 组件 | 来源 | 角色 |
+|------|------|------|
+| PACS | `system/bta/le_audio/pacs/pacs.h` | 公布音频能力服务：向客户端暴露接收端/发送端编解码器能力、音频位置以及支持/可用的音频上下文 |
+| ASCS | `system/bta/le_audio/ascs/ascs.h` | 音频流控制服务：接收客户端的 ASE 控制点写入（配置编解码器、配置 QoS、启用、释放、更新元数据） |
+| ASE 管理器 | `system/bta/le_audio/ascs/ase_manager.h` | 为每个音频流端点拥有一个 ASE 状态机，并驱动编解码器/QoS 协商 |
+| ASE 状态机 | `system/bta/le_audio/ascs/ase_state_machine.h` | 每个 ASE 的 BAP 状态机（空闲、编解码器已配置、QoS 已配置、正在启用、流式传输、正在禁用、正在释放） |
+| 配置管理器 | `system/bta/le_audio/server/le_audio_server_config_manager.h` | 将音频 HAL 能力转换为 PAC 记录，并决定 ISO 数据路径（软件 vs. 卸载） |
+| 外设音频 HAL 客户端 | `system/bta/le_audio/audio_hal_client/peripheral_audio_hal_client.h` | `PeripheralAudioHalDecoder`（ISO 到扬声器）和 `PeripheralAudioHalEncoder`（麦克风到 ISO） |
 
-The per-ASE state machine follows the BAP/ASCS Audio Stream Endpoint lifecycle:
+每个 ASE 状态机遵循 BAP/ASCS 音频流端点生命周期：
 
 ```mermaid
 stateDiagram-v2
@@ -1398,29 +1251,23 @@ stateDiagram-v2
     CodecConfigured --> Idle : RELEASE
 ```
 
-#### Framework profile
+#### 框架规范
 
-On the Java/Kotlin side the role is exposed as a profile service. Unlike the
-heavyweight Unicast `LeAudioService`, the peripheral service is a thin
-orchestrator that delegates policy to a dedicated manager.
+在 Java/Kotlin 侧，该角色被暴露为一个规范服务。与重量级的单播 `LeAudioService` 不同，外设服务是一个轻量级编排器，将策略委托给一个专用管理器。
 
-| Class | Source | Role |
-|-------|--------|------|
-| `BluetoothLeAudioPeripheral` | `framework/java/android/bluetooth/BluetoothLeAudioPeripheral.java` | `@SystemApi` profile proxy (guarded by `Flags.FLAG_LEAUDIO_PERIPHERAL_FEATURE`) |
-| `LeAudioPeripheralService` | `android/app/src/com/android/bluetooth/le_audio/LeAudioPeripheralService.kt` | `ProfileService` for `LE_AUDIO_PERIPHERAL`; owns the policy manager and native interface |
-| `PeripheralPolicyManager` | `android/app/src/com/android/bluetooth/le_audio/PeripheralPolicyManager.kt` | Arbitrates stream requests, tracks the active sink/source device and per-peer stream state |
-| `LeAudioPeripheralNativeInterface` | `android/app/src/com/android/bluetooth/le_audio/LeAudioPeripheralNativeInterface.kt` | JNI bridge to the native `LeAudioServer` |
-| `LeAudioPeripheralServiceBinder` | `android/app/src/com/android/bluetooth/le_audio/LeAudioPeripheralServiceBinder.kt` | Permission-checked binder (`BLUETOOTH_CONNECT`, `BLUETOOTH_PRIVILEGED`) |
+| 类 | 来源 | 角色 |
+|-----|------|------|
+| `BluetoothLeAudioPeripheral` | `framework/java/android/bluetooth/BluetoothLeAudioPeripheral.java` | `@SystemApi` 规范代理（受 `Flags.FLAG_LEAUDIO_PERIPHERAL_FEATURE` 保护） |
+| `LeAudioPeripheralService` | `android/app/src/com/android/bluetooth/le_audio/LeAudioPeripheralService.kt` | `LE_AUDIO_PERIPHERAL` 的 `ProfileService`；拥有策略管理器和原生接口 |
+| `PeripheralPolicyManager` | `android/app/src/com/android/bluetooth/le_audio/PeripheralPolicyManager.kt` | 仲裁流请求，跟踪活动接收端/发送端设备和每个对等设备的流状态 |
+| `LeAudioPeripheralNativeInterface` | `android/app/src/com/android/bluetooth/le_audio/LeAudioPeripheralNativeInterface.kt` | 到原生 `LeAudioServer` 的 JNI 桥接 |
+| `LeAudioPeripheralServiceBinder` | `android/app/src/com/android/bluetooth/le_audio/LeAudioPeripheralServiceBinder.kt` | 经过权限检查的 Binder（`BLUETOOTH_CONNECT`、`BLUETOOTH_PRIVILEGED`） |
 
-`AdapterService` reports peripheral devices through the standard active-device
-plumbing: Android 17 extended `getActiveDevices()` to handle the
-`LE_AUDIO_PERIPHERAL` profile.
+`AdapterService` 通过标准的活动设备管道报告外设设备：Android 17 扩展了 `getActiveDevices()` 以处理 `LE_AUDIO_PERIPHERAL` 规范。
 
-#### Stream-start request flow
+#### 流启动请求流程
 
-A stream is initiated by the *remote* host (the client), not the phone, so the
-acceptor's job is to admit or reject the request. The decision crosses from the
-native ASCS up to the policy manager and back:
+流由远程主机（客户端）发起，而非手机，因此接收方的工作是允许或拒绝请求。该决策从原生 ASCS 跨越到策略管理器再返回：
 
 ```mermaid
 sequenceDiagram
@@ -1441,22 +1288,12 @@ sequenceDiagram
     Server-->>Policy: OnStreamStarted (JNI callback)
 ```
 
-The isochronous transport for these streams runs through the native ISO
-manager (and, where the Rust path is used, the Rust ISO/periodic-sync managers
-described in Section 37.2.4). Call control and media control for the peripheral
-are handled by dedicated CCP and MCP clients under `system/bta/ccp/` and
-`system/bta/mcp/`.
+这些流的等时传输通过原生 ISO 管理器运行（如果使用 Rust 路径，则通过第 37.2.4 节描述的 Rust ISO/周期性同步管理器运行）。外设的呼叫控制和媒体控制由 `system/bta/ccp/` 和 `system/bta/mcp/` 下的专用 CCP 和 MCP 客户端处理。
+## 37.4 低功耗蓝牙（BLE）
 
----
+### 37.4.1 AOSP 中的 BLE 架构
 
-## 37.4 BLE (Bluetooth Low Energy)
-
-### 37.4.1 BLE Architecture in AOSP
-
-Bluetooth Low Energy operates on its own set of channels (37, 38, 39 for
-advertising; 0-36 for data) and has a fundamentally different connection model
-from classic Bluetooth. In AOSP, BLE functionality spans three major areas:
-advertising, scanning, and GATT client/server operations.
+低功耗蓝牙（Bluetooth Low Energy，简称 BLE）在其独立的一组信道上运行（广播信道：37、38、39；数据信道：0-36），其连接模型与经典蓝牙（classic Bluetooth）有着根本性的不同。在 AOSP 中，BLE 功能涵盖三大领域：广播（advertising）、扫描（scanning）以及 GATT 客户端/服务器操作。
 
 ```mermaid
 graph TB
@@ -1503,13 +1340,11 @@ graph TB
     GD_SCAN --> GD_ACL
 ```
 
-### 37.4.2 BLE Advertising
+### 37.4.2 BLE 广播
 
-BLE advertising makes a device discoverable to nearby scanners. AOSP supports
-both legacy advertising (31-byte PDU) and extended advertising (up to 255 bytes
-per fragment, multiple advertising sets).
+BLE 广播使设备能被附近的扫描仪发现。AOSP 支持传统广播（legacy advertising，31 字节 PDU）和扩展广播（extended advertising，每个片段最多 255 字节，支持多个广播集）。
 
-Source: `packages/modules/Bluetooth/system/gd/hci/le_advertising_manager_impl.h`
+来源：`packages/modules/Bluetooth/system/gd/hci/le_advertising_manager_impl.h`
 
 ```cpp
 class LeAdvertisingManagerImpl : public LeAdvertisingManager {
@@ -1533,7 +1368,7 @@ public:
 };
 ```
 
-The advertising lifecycle:
+广播生命周期如下：
 
 ```mermaid
 sequenceDiagram
@@ -1557,24 +1392,23 @@ sequenceDiagram
     GattSvc-->>App: onStartSuccess(settingsInEffect)
 ```
 
-Advertising parameters include:
+广播参数包括：
 
-| Parameter | Description |
+| 参数 | 描述 |
 |-----------|-------------|
-| Advertising interval | Min/max time between advertisements (20 ms - 10.24 s) |
-| Advertising type | Connectable, scannable, non-connectable, directed |
-| TX power level | Transmission power (-127 to +20 dBm) |
-| Primary PHY | 1M, Coded (for extended range) |
-| Secondary PHY | 1M, 2M, Coded |
-| Advertising SID | Set identifier for extended advertising |
-| Own address type | Public, random, RPA |
+| 广播间隔 | 广播之间的最小/最大时间（20 毫秒 - 10.24 秒） |
+| 广播类型 | 可连接、可扫描、不可连接、定向 |
+| 发射功率级别 | 发射功率（-127 至 +20 dBm） |
+| 主 PHY | 1M、Coded（用于扩展距离） |
+| 次 PHY | 1M、2M、Coded |
+| 广播 SID | 扩展广播的集标识符 |
+| 自身地址类型 | 公共、随机、可解析私有地址（RPA） |
 
-### 37.4.3 BLE Scanning
+### 37.4.3 BLE 扫描
 
-BLE scanning discovers nearby advertising devices. AOSP provides sophisticated
-filtering capabilities to reduce power consumption.
+BLE 扫描用于发现附近正在广播的设备。AOSP 提供了精密的过滤能力，以降低功耗。
 
-Source: `packages/modules/Bluetooth/system/gd/hci/le_scanning_manager_impl.h`
+来源：`packages/modules/Bluetooth/system/gd/hci/le_scanning_manager_impl.h`
 
 ```cpp
 class LeScanningManagerImpl : public LeScanningManager {
@@ -1601,16 +1435,16 @@ public:
 };
 ```
 
-AOSP scan modes trade off latency vs. power consumption:
+AOSP 的扫描模式在延迟与功耗之间进行权衡：
 
-| Scan Mode | Behavior |
+| 扫描模式 | 行为 |
 |-----------|----------|
-| `SCAN_MODE_LOW_POWER` | Scan window ~512 ms every ~5120 ms |
-| `SCAN_MODE_BALANCED` | Scan window ~1024 ms every ~4096 ms |
-| `SCAN_MODE_LOW_LATENCY` | Continuous scanning |
-| `SCAN_MODE_OPPORTUNISTIC` | No own scan; piggyback on other scans |
+| `SCAN_MODE_LOW_POWER` | 扫描窗口约 512 毫秒，每约 5120 毫秒一次 |
+| `SCAN_MODE_BALANCED` | 扫描窗口约 1024 毫秒，每约 4096 毫秒一次 |
+| `SCAN_MODE_LOW_LATENCY` | 持续扫描 |
+| `SCAN_MODE_OPPORTUNISTIC` | 不发起自身扫描，复用其他扫描结果 |
 
-Scan filter types (APCF -- Android Platform Content Filtering):
+扫描过滤器类型（APCF——Android 平台内容过滤方法）：
 
 ```mermaid
 graph TB
@@ -1624,25 +1458,22 @@ graph TB
     SF --> TRANSPORT["Transport Block"]
 ```
 
-Hardware scan filtering (APCF) offloads filter matching to the Bluetooth
-controller, allowing the host processor to sleep while the controller watches
-for matching advertisements.
+硬件扫描过滤（APCF）将过滤匹配工作卸载到蓝牙控制器（Bluetooth controller），当控制器监测匹配的广播时，主机处理器可以休眠。
 
-### 37.4.4 GATT Client
+### 37.4.4 GATT 客户端
 
-The GATT client discovers and interacts with services on remote BLE devices.
+GATT 客户端用于发现并操作远程 BLE 设备上的服务。
 
-Key operations:
+关键操作：
 
-1. **Service discovery**: `discoverServices()` enumerates all services,
-   characteristics, and descriptors on the remote device
-2. **Read/Write**: Read or write characteristic and descriptor values
-3. **Notifications/Indications**: Subscribe to value change notifications
-4. **MTU negotiation**: Request a larger ATT MTU for efficiency
+1. **服务发现**：`discoverServices()` 枚举远程设备上的所有服务、特征（characteristic）和描述符（descriptor）
+2. **读/写**：读取或写入特征与描述符的值
+3. **通知/指示**：订阅值变更通知
+4. **MTU 协商**：请求更大的 ATT MTU 以提高效率
 
-The GATT protocol stack in native code:
+原生代码中的 GATT 协议栈：
 
-Source: `packages/modules/Bluetooth/system/stack/gatt/`
+来源：`packages/modules/Bluetooth/system/stack/gatt/`
 
 ```
 gatt_main.cc   -- GATT module initialization
@@ -1682,13 +1513,11 @@ sequenceDiagram
     GS-->>App: onCharacteristicRead(char, value)
 ```
 
-### 37.4.5 GATT Server
+### 37.4.5 GATT 服务器
 
-The GATT server hosts local services that remote devices can discover and
-interact with. Applications use `BluetoothManager.openGattServer()` to create
-a server instance.
+GATT 服务器托管本地服务，供远程设备发现和交互。应用程序使用 `BluetoothManager.openGattServer()` 创建服务器实例。
 
-Source: `packages/modules/Bluetooth/framework/java/android/bluetooth/BluetoothManager.java`
+来源：`packages/modules/Bluetooth/framework/java/android/bluetooth/BluetoothManager.java`
 
 ```java
 public BluetoothGattServer openGattServer(
@@ -1702,23 +1531,20 @@ public BluetoothGattServer openGattServer(
 }
 ```
 
-GATT server operations:
+GATT 服务器操作：
 
-- Add services with characteristics and descriptors
-- Handle read/write requests from remote clients
-- Send notifications/indications to subscribed clients
-- Manage multiple simultaneous client connections
+- 添加包含特征和描述符的服务
+- 处理来自远程客户端的读/写请求
+- 向已订阅的客户端发送通知/指示
+- 管理多个并发的客户端连接
 
-The Rust GATT server (`system/rust/private_gatt/src/gatt.rs`) uses an arbiter to
-share the ATT bearer with the C++ implementation, enabling both to coexist on
-the same connection. Android 17 moved this server into its own `private_gatt`
-crate and removed its static global state.
+Rust 实现的 GATT 服务器（`system/rust/private_gatt/src/gatt.rs`）使用仲裁器（arbiter）与 C++ 实现共享 ATT 承载（bearer），使两者能在同一连接上共存。Android 17 将该服务器移到了独立的 `private_gatt` crate 中，并移除了其静态全局状态。
 
-### 37.4.6 BLE Connection Management
+### 37.4.6 BLE 连接管理
 
-BLE connections use the LE ACL manager in the GD stack:
+BLE 连接使用 GD 栈中的 LE ACL 管理器：
 
-Source: `packages/modules/Bluetooth/system/gd/hci/acl_manager/`
+来源：`packages/modules/Bluetooth/system/gd/hci/acl_manager/`
 
 ```
 acl_manager_le.h              -- LE ACL manager interface
@@ -1727,23 +1553,20 @@ acl_connection.cc              -- ACL connection base class
 acl_scheduler.cc               -- Connection scheduling
 ```
 
-Connection parameters managed by the stack:
+由栈管理的连接参数：
 
-- **Connection interval**: How often the devices communicate (7.5 ms - 4 s)
-- **Peripheral latency**: Number of connection events a peripheral can skip
-- **Supervision timeout**: Time before a lost connection is declared
-- **Connection PHY**: 1M, 2M (faster), or Coded (longer range)
+- **连接间隔**：设备通信的频率（7.5 毫秒 - 4 秒）
+- **从设备延迟**：从设备可以跳过多少个连接事件
+- **监控超时**：在丢失连接之前等待的时间
+- **连接 PHY**：1M、2M（更快）或 Coded（更长距离）
 
-### 37.4.7 LE Address Privacy
+### 37.4.7 LE 地址隐私
 
-BLE uses Resolvable Private Addresses (RPAs) to prevent tracking. The
-`LeAddressManager` in GD handles RPA rotation:
+BLE 使用可解析私有地址（Resolvable Private Addresses，RPA）来防止追踪。GD 中的 `LeAddressManager` 负责 RPA 的轮换：
 
-Source: `packages/modules/Bluetooth/system/gd/hci/le_address_manager.h`
+来源：`packages/modules/Bluetooth/system/gd/hci/le_address_manager.h`
 
-RPAs are generated from an Identity Resolving Key (IRK) and a random number,
-then rotated periodically (typically every 15 minutes). Only devices that
-possess the IRK can resolve the RPA back to the device's identity.
+RPA 由身份解析密钥（Identity Resolving Key，IRK）和一个随机数生成，然后定期轮换（通常每 15 分钟）。只有拥有 IRK 的设备才能将 RPA 解析回设备的身份。
 
 ```mermaid
 graph TB
@@ -1772,19 +1595,18 @@ graph TB
     COMPARE --> RESULT
 ```
 
-Address types in BLE:
+BLE 中的地址类型：
 
-| Type | Description |
+| 类型 | 描述 |
 |------|-------------|
-| Public | Fixed IEEE 802 address (like classic BT) |
-| Random Static | Random address, fixed for a power cycle |
-| Random Private Resolvable | Rotated periodically, resolvable with IRK |
-| Random Private Non-Resolvable | Rotated periodically, cannot be resolved |
+| 公共地址（Public） | 固定的 IEEE 802 地址（类似经典蓝牙） |
+| 随机静态地址（Random Static） | 随机地址，在电源周期内固定 |
+| 随机私有可解析地址（Random Private Resolvable） | 定期轮换，可用 IRK 解析 |
+| 随机私有不可解析地址（Random Private Non-Resolvable） | 定期轮换，无法解析 |
 
-The native code in `stack/btm/btm_ble_int.h` provides the low-level BLE
-management functions:
+`stack/btm/btm_ble_int.h` 中的原生代码提供了底层的 BLE 管理函数：
 
-Source: `packages/modules/Bluetooth/system/stack/btm/btm_ble_int.h`
+来源：`packages/modules/Bluetooth/system/stack/btm/btm_ble_int.h`
 
 ```cpp
 void btm_ble_init(void);
@@ -1798,66 +1620,54 @@ void btm_ble_scanner_init(void);
 void btm_ble_scanner_cleanup(void);
 ```
 
-### 37.4.8 BLE Framework API Classes
+### 37.4.8 BLE 框架 API 类
 
-The BLE framework API is organized in the `android.bluetooth.le` package:
+BLE 框架 API 位于 `android.bluetooth.le` 包中：
 
-Source: `packages/modules/Bluetooth/framework/java/android/bluetooth/le/`
+来源：`packages/modules/Bluetooth/framework/java/android/bluetooth/le/`
 
-| Class | Purpose |
+| 类 | 用途 |
 |-------|---------|
-| `BluetoothLeScanner` | Start/stop BLE scans |
-| `BluetoothLeAdvertiser` | Start/stop BLE advertising |
-| `ScanSettings` | Configure scan parameters (mode, callback type) |
-| `ScanFilter` | Filter scan results (name, UUID, address, etc.) |
-| `ScanResult` | Represents a discovered BLE device |
-| `ScanRecord` | Parsed advertising data |
-| `ScanCallback` | Callback for scan events |
-| `AdvertiseSettings` | Configure legacy advertising parameters |
-| `AdvertisingSetParameters` | Configure extended advertising parameters |
-| `AdvertiseData` | Advertising payload data |
-| `AdvertiseCallback` | Callback for advertising events |
-| `PeriodicAdvertisingManager` | Periodic advertising sync |
-| `DistanceMeasurementManager` | Channel sounding / ranging |
-| `ChannelSoundingParams` | Parameters for distance measurement |
+| `BluetoothLeScanner` | 开始/停止 BLE 扫描 |
+| `BluetoothLeAdvertiser` | 开始/停止 BLE 广播 |
+| `ScanSettings` | 配置扫描参数（模式、回调类型） |
+| `ScanFilter` | 过滤扫描结果（名称、UUID、地址等） |
+| `ScanResult` | 表示发现的 BLE 设备 |
+| `ScanRecord` | 解析后的广播数据 |
+| `ScanCallback` | 扫描事件的回调 |
+| `AdvertiseSettings` | 配置传统广播参数 |
+| `AdvertisingSetParameters` | 配置扩展广播参数 |
+| `AdvertiseData` | 广播有效载荷数据 |
+| `AdvertiseCallback` | 广播事件的回调 |
+| `PeriodicAdvertisingManager` | 周期性广播同步 |
+| `DistanceMeasurementManager` | 信道探测/测距 |
+| `ChannelSoundingParams` | 测距参数 |
 
-### 37.4.9 EATT (Enhanced ATT)
+### 37.4.9 增强型 ATT（EATT）
 
-Bluetooth 5.2 introduced Enhanced ATT, which allows multiple ATT bearers over
-a single LE connection. This enables parallel GATT operations without head-of-
-line blocking.
+蓝牙 5.2 引入了增强型 ATT（Enhanced ATT，简称 EATT），允许在单个 LE 连接上使用多个 ATT 承载。这实现了并行 GATT 操作，避免了行首阻塞（head-of-line blocking）。
 
-Source: `packages/modules/Bluetooth/system/stack/eatt/`
+来源：`packages/modules/Bluetooth/system/stack/eatt/`
 
-EATT uses L2CAP Credit-Based Flow Control (CoC) channels, with each channel
-acting as an independent ATT bearer. The `eattSupport` parameter in
-`BluetoothManager.openGattServer()` controls whether the server uses EATT
-for notifications.
+EATT 使用 L2CAP 基于信用的流控（Credit-Based Flow Control，CoC）信道，每个信道作为独立的 ATT 承载。`BluetoothManager.openGattServer()` 中的 `eattSupport` 参数控制服务器是否在通知中使用 EATT。
 
-### 37.4.10 Channel Sounding and Distance Measurement
+### 37.4.10 信道探测与距离测量
 
-Bluetooth 6.0 introduced *Channel Sounding* (CS), a ranging technique that
-measures the distance between two LE devices using phase-based and round-trip
-timing measurements across many radio channels. AOSP exposes it through a
-*distance measurement* API that can fall back to RSSI-based estimation when the
-controller does not support CS. Android 17 built this feature out
-substantially: it tightened the security model, added power/RSSI reporting in
-results, and migrated the service-side glue to Kotlin.
+蓝牙 6.0 引入了**信道探测**（Channel Sounding，简称 CS），这是一种测量两个 LE 设备之间距离的测距技术，它使用基于相位和往返时间的测量，跨越多个无线电信道。AOSP 通过**距离测量**（distance measurement）API 来暴露该功能，当控制器不支持 CS 时，可回退到基于 RSSI 的估计。Android 17 大幅完善了此功能：加强了安全模型，在结果中添加了功率/RSSI 报告，并将服务端胶水代码迁移到了 Kotlin。
 
-The host capability is gated on a controller feature bit:
+主机能力受控制器功能位控制：
 
-Source: `packages/modules/Bluetooth/system/gd/hci/controller.h`
+来源：`packages/modules/Bluetooth/system/gd/hci/controller.h`
 
 ```cpp
 virtual bool SupportsBleChannelSounding() const = 0;
 ```
 
-#### Native distance measurement manager
+#### 原生距离测量管理器
 
-The native engine is `DistanceMeasurementManager` in the GD HCI layer. It
-supports three methods and drives the CS HCI command sequence.
+原生引擎是 GD HCI 层的 `DistanceMeasurementManager`。它支持三种方法，并驱动 CS HCI 命令序列。
 
-Source: `packages/modules/Bluetooth/system/gd/hci/distance_measurement_manager.h`
+来源：`packages/modules/Bluetooth/system/gd/hci/distance_measurement_manager.h`
 
 ```cpp
 enum DistanceMeasurementMethod {
@@ -1875,9 +1685,7 @@ void StopDistanceMeasurement(const Address& address, uint16_t connection_handle,
                              DistanceMeasurementMethod method);
 ```
 
-For a CS session the implementation
-(`distance_measurement_manager_impl.cc`) walks a per-connection state machine
-that issues the LE Channel Sounding HCI commands in order:
+对于一个 CS 会话，其实现（`distance_measurement_manager_impl.cc`）会驱动一个按连接维护的状态机，按顺序发出 LE 信道探测 HCI 命令：
 
 ```mermaid
 sequenceDiagram
@@ -1898,61 +1706,43 @@ sequenceDiagram
     DMM-->>App: OnDistanceMeasurementResult(...)
 ```
 
-A result carries far more than a raw distance. The callback reports distance
-and error in centimetres, azimuth/altitude angles, delay spread, a confidence
-level, a Normalized Attack Detector Metric (NADM) attack level, relative
-velocity, and (new in Android 17) the remote TX power and reflector RSSI.
+结果携带的信息远不止原始距离。回调报告的距离和误差以厘米为单位，还包括方位/仰角、延迟扩展、置信度、归一化攻击检测度量（NADM）攻击级别、相对速度，以及（Android 17 新增的）远程发射功率和反射器 RSSI。
 
-#### Security enforcement for ranging
+#### 测距的安全性强制
 
-Channel Sounding can leak proximity information, so Android 17 added the
-`enforce_security_for_ranging` flag that requires an *encrypted, LE Secure
-Connections* link before a session can start. The flag is defined alongside the
-power/RSSI result flag in the ranging aconfig:
+信道探测可能泄露邻近信息，因此 Android 17 添加了 `enforce_security_for_ranging` 标志，要求会话开始前必须建立**加密的 LE 安全连接**（LE Secure Connections）链路。该标志与功率/RSSI 结果标志一同定义在测距 aconfig 中：
 
-Source: `packages/modules/Bluetooth/flags/ranging.aconfig`
+来源：`packages/modules/Bluetooth/flags/ranging.aconfig`
 
-When the flag is set, the service-side manager's `checkLinkRequirements()`
-rejects the session unless the device is bonded with the Secure Connections
-pairing algorithm and the LE link is currently encrypted with AES and a 16-byte
-key:
+当该标志被设置时，服务端管理器的 `checkLinkRequirements()` 会拒绝会话，除非设备已使用安全连接配对算法进行绑定，并且 LE 链路当前已使用 AES 和 16 字节密钥加密：
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/gatt/DistanceMeasurementManager.java`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/gatt/DistanceMeasurementManager.java`
 
-In the native stack the same guarantee is enforced over the air: the state
-machine sends `LE CS Security Enable` and waits for its completion before
-issuing `LE CS Procedure Enable`, so ranging never runs on an unencrypted link.
+在原生栈中，空中接口也强制执行同样的保证：状态机会先发送 `LE CS Security Enable`，待其完成后才发出 `LE CS Procedure Enable`，因此测距永远不会在未加密的链路上运行。
 
-#### Framework and service surface
+#### 框架与服务端接口
 
-The public API lives in `android.bluetooth.le`:
+公共 API 位于 `android.bluetooth.le` 中：
 
-| Class | Source | Purpose |
+| 类 | 来源 | 用途 |
 |-------|--------|---------|
-| `DistanceMeasurementManager` | `framework/java/android/bluetooth/le/DistanceMeasurementManager.java` | Start a session, query supported methods |
-| `DistanceMeasurementParams` | `.../le/DistanceMeasurementParams.java` | Device, duration, frequency, method id, CS params |
-| `ChannelSoundingParams` | `.../le/ChannelSoundingParams.java` | Sight type, location type, CS security level (1-4) |
-| `DistanceMeasurementResult` | `.../le/DistanceMeasurementResult.java` | Distance, angles, NADM, velocity, TX power, RSSI |
-| `DistanceMeasurementSession` | `.../le/DistanceMeasurementSession.java` | Session handle with `Callback` (onStarted/onResult/onStopped) |
-| `DistanceMeasurementMethod` | `.../le/DistanceMeasurementMethod.java` | Describes a method (AUTO/RSSI/CHANNEL_SOUNDING) |
+| `DistanceMeasurementManager` | `framework/java/android/bluetooth/le/DistanceMeasurementManager.java` | 启动会话，查询支持的方法 |
+| `DistanceMeasurementParams` | `.../le/DistanceMeasurementParams.java` | 设备、持续时间、频率、方法 ID、CS 参数 |
+| `ChannelSoundingParams` | `.../le/ChannelSoundingParams.java` | 视线类型、位置类型、CS 安全级别（1-4） |
+| `DistanceMeasurementResult` | `.../le/DistanceMeasurementResult.java` | 距离、角度、NADM、速度、发射功率、RSSI |
+| `DistanceMeasurementSession` | `.../le/DistanceMeasurementSession.java` | 会话句柄，包含 `Callback`（onStarted/onResult/onStopped） |
+| `DistanceMeasurementMethod` | `.../le/DistanceMeasurementMethod.java` | 描述一种方法（AUTO/RSSI/CHANNEL_SOUNDING） |
 
-The service side sits inside `GattService`. Android 17 converted its native
-glue to Kotlin: `DistanceMeasurementNativeInterface.kt` (JNI calls),
-`DistanceMeasurementNativeCallback.kt` (native to framework callbacks), and
-`DistanceMeasurementBinder.kt` (the IPC entry point), all under
-`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/gatt/`.
+服务端位于 `GattService` 内部。Android 17 将其原生胶水代码转换为 Kotlin：`DistanceMeasurementNativeInterface.kt`（JNI 调用）、`DistanceMeasurementNativeCallback.kt`（原生到框架的回调）和 `DistanceMeasurementBinder.kt`（IPC 入口点），均位于 `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/gatt/` 下。
 
 ---
+## 37.5 蓝牙硬件抽象层（Bluetooth HAL）
 
-## 37.5 Bluetooth HAL
+### 37.5.1 HAL 接口设计
 
-### 37.5.1 HAL Interface Design
+蓝牙硬件抽象层（Bluetooth HAL）在供应商特定的控制器固件与通用 AOSP 蓝牙协议栈之间提供了一个清晰的边界。该接口在主机控制器接口（HCI）层级运作，仅处理 HCI 数据包。
 
-The Bluetooth HAL provides a clean boundary between the vendor-specific
-controller firmware and the generic AOSP Bluetooth stack. The interface operates
-at the HCI (Host Controller Interface) level, dealing only in HCI packets.
-
-Source: `hardware/interfaces/bluetooth/aidl/android/hardware/bluetooth/IBluetoothHci.aidl`
+源文件：`hardware/interfaces/bluetooth/aidl/android/hardware/bluetooth/IBluetoothHci.aidl`
 
 ```java
 @VintfStability
@@ -1966,23 +1756,22 @@ interface IBluetoothHci {
 }
 ```
 
-The interface is deliberately minimal -- six methods that cover the complete HCI
-transport:
+该接口设计得极为精简——仅包含覆盖完整 HCI 传输的六个方法：
 
-| Method | HCI Packet Type | Direction |
+| 方法 | HCI 数据包类型 | 方向 |
 |--------|----------------|-----------|
-| `sendHciCommand()` | Command (0x01) | Host -> Controller |
-| `sendAclData()` | ACL Data (0x02) | Host -> Controller |
-| `sendScoData()` | SCO Data (0x03) | Host -> Controller |
-| `sendIsoData()` | ISO Data (0x05) | Host -> Controller |
-| `initialize()` | Setup | Host -> Controller |
-| `close()` | Teardown | Host -> Controller |
+| `sendHciCommand()` | 命令（0x01） | 主机 → 控制器 |
+| `sendAclData()` | ACL 数据（0x02） | 主机 → 控制器 |
+| `sendScoData()` | SCO 数据（0x03） | 主机 → 控制器 |
+| `sendIsoData()` | ISO 数据（0x05） | 主机 → 控制器 |
+| `initialize()` | 设置 | 主机 → 控制器 |
+| `close()` | 拆除 | 主机 → 控制器 |
 
-### 37.5.2 HAL Callbacks
+### 37.5.2 HAL 回调
 
-The callback interface handles packets from the controller to the host:
+回调接口负责处理从控制器到主机的数据包：
 
-Source: `hardware/interfaces/bluetooth/aidl/android/hardware/bluetooth/IBluetoothHciCallbacks.aidl`
+源文件：`hardware/interfaces/bluetooth/aidl/android/hardware/bluetooth/IBluetoothHciCallbacks.aidl`
 
 ```java
 @VintfStability
@@ -1995,9 +1784,9 @@ interface IBluetoothHciCallbacks {
 }
 ```
 
-### 37.5.3 HAL Status Codes
+### 37.5.3 HAL 状态码
 
-Source: `hardware/interfaces/bluetooth/aidl/android/hardware/bluetooth/Status.aidl`
+源文件：`hardware/interfaces/bluetooth/aidl/android/hardware/bluetooth/Status.aidl`
 
 ```java
 @VintfStability
@@ -2011,11 +1800,11 @@ enum Status {
 }
 ```
 
-### 37.5.4 AIDL Backend Implementation
+### 37.5.4 AIDL 后端实现
 
-The GD stack connects to the HAL via the AIDL backend:
+GD 协议栈通过 AIDL 后端与 HAL 连接：
 
-Source: `packages/modules/Bluetooth/system/gd/hal/hci_backend_aidl.cc`
+源文件：`packages/modules/Bluetooth/system/gd/hal/hci_backend_aidl.cc`
 
 ```cpp
 class AidlHci : public HciBackend {
@@ -2036,14 +1825,14 @@ public:
 };
 ```
 
-The AIDL service name used to connect to the HAL:
+用于连接到 HAL 的 AIDL 服务名称：
 
 ```cpp
 static constexpr char kBluetoothAidlHalInterfaceName[] =
     "android.hardware.bluetooth.IBluetoothHci";
 ```
 
-The `AidlHciCallbacks` class bridges HAL callbacks into the GD stack:
+`AidlHciCallbacks` 类将 HAL 回调桥接到 GD 协议栈中：
 
 ```cpp
 class AidlHciCallbacks : public BnBluetoothHciCallbacks {
@@ -2065,9 +1854,9 @@ public:
 };
 ```
 
-### 37.5.5 HCI Packet Flow
+### 37.5.5 HCI 数据包流
 
-The complete packet flow through the stack:
+完整的协议栈数据包流向：
 
 ```mermaid
 graph LR
@@ -2096,67 +1885,57 @@ graph LR
     L2CAP -->|"L2CAP SDU"| APP
 ```
 
-### 37.5.6 Bluetooth Audio HAL
+### 37.5.6 蓝牙音频 HAL（Bluetooth Audio HAL）
 
-In addition to the HCI HAL, Bluetooth audio uses a separate Audio HAL interface
-for streaming audio data. This is particularly important for A2DP and LE Audio.
+除 HCI HAL 之外，蓝牙音频还使用独立的音频 HAL 接口来传输音频数据。这对于 A2DP 和低功耗音频（LE Audio）尤为重要。
 
-Source: `hardware/interfaces/bluetooth/audio/aidl/`
+源文件：`hardware/interfaces/bluetooth/audio/aidl/`
 
-The Bluetooth Audio HAL supports multiple session types:
+蓝牙音频 HAL 支持多种会话类型：
 
-- A2DP software encoding/decoding
-- A2DP hardware offload encoding/decoding
-- LE Audio software encoding/decoding
-- LE Audio hardware offload
-- LE Audio broadcast
-- HFP software encoding/decoding
+- A2DP 软件编码/解码
+- A2DP 硬件卸载编码/解码
+- 低功耗音频（LE Audio）软件编码/解码
+- 低功耗音频（LE Audio）硬件卸载
+- 低功耗音频（LE Audio）广播
+- 免提协议（HFP）软件编码/解码
 
-The audio data flows through a Fast Message Queue (FMQ) shared between the
-Bluetooth stack and the Audio HAL, avoiding the overhead of Binder IPC for
-bulk audio data transfer.
+音频数据通过蓝牙协议栈与音频 HAL 之间共享的快速消息队列（FMQ）传输，避免了批量音频数据传输时的 Binder IPC 开销。
 
-### 37.5.7 Snoop Logger
+### 37.5.7 嗅探日志（Snoop Logger）
 
-The HAL layer includes a snoop logger that captures all HCI traffic for
-debugging:
+HAL 层包含一个嗅探日志器，用于捕获所有 HCI 流量以进行调试：
 
-Source: `packages/modules/Bluetooth/system/gd/hal/snoop_logger.h`
+源文件：`packages/modules/Bluetooth/system/gd/hal/snoop_logger.h`
 
-Snoop logging modes (configured via developer options):
+嗅探日志模式（通过开发者选项配置）：
 
-| Mode | Constant | Description |
+| 模式 | 常量 | 描述 |
 |------|----------|-------------|
-| Disabled | `BT_SNOOP_LOG_MODE_DISABLED` | No logging |
-| Filtered | `BT_SNOOP_LOG_MODE_FILTERED` | Log headers only, strip data |
-| Full | `BT_SNOOP_LOG_MODE_FULL` | Complete packet capture |
+| 已禁用 | `BT_SNOOP_LOG_MODE_DISABLED` | 不记录日志 |
+| 已过滤 | `BT_SNOOP_LOG_MODE_FILTERED` | 仅记录头部，剥离数据 |
+| 完整 | `BT_SNOOP_LOG_MODE_FULL` | 完整数据包捕获 |
 
-The snoop log is written in BTSnoop format, compatible with Wireshark for
-analysis.
+嗅探日志以 BTSnoop 格式写入，兼容 Wireshark 进行分析。
 
 ---
+## 37.6 配对与绑定
 
-## 37.6 Pairing and Bonding
+### 37.6.1 配对 vs 绑定
 
-### 37.6.1 Pairing vs. Bonding
+**配对（Pairing）** 是在两个设备之间建立临时安全关系的过程，涉及身份验证和密钥生成。
 
-**Pairing** is the process of establishing a temporary security relationship
-between two devices. It involves authentication and key generation.
+**绑定（Bonding）** 通过持久化存储已生成的密钥来扩展配对，使设备无需重新配对即可安全地重新连接。
 
-**Bonding** extends pairing by storing the generated keys persistently, so
-devices can reconnect securely without re-pairing.
+### 37.6.2 安全管理器协议（SMP）
 
-### 37.6.2 Security Manager Protocol (SMP)
+SMP 负责处理 BLE 连接的配对过程，其实现位于 `stack/smp/` 目录下。
 
-SMP handles the pairing process for BLE connections. The implementation is in
-the `stack/smp/` directory.
+来源：`packages/modules/Bluetooth/system/stack/smp/smp_int.h`
 
-Source: `packages/modules/Bluetooth/system/stack/smp/smp_int.h`
+#### 关联模型（Association Models）
 
-#### Association Models
-
-SMP defines multiple pairing methods based on the I/O capabilities of each
-device:
+SMP 根据每个设备的 I/O 能力定义了多种配对方式：
 
 ```cpp
 typedef enum : uint8_t {
@@ -2174,7 +1953,7 @@ typedef enum : uint8_t {
 } tSMP_ASSO_MODEL;
 ```
 
-The association model is selected based on the I/O capability exchange:
+关联模型基于 I/O 能力交换来选择：
 
 ```mermaid
 graph TB
@@ -2199,11 +1978,11 @@ graph TB
     S_IO -->|"One has Display, other Keyboard"| S_PK["Passkey Entry (SC)"]
 ```
 
-#### SMP State Machine
+#### SMP 状态机
 
-Source: `packages/modules/Bluetooth/system/stack/smp/smp_main.cc`
+来源：`packages/modules/Bluetooth/system/stack/smp/smp_main.cc`
 
-The SMP state machine has 17 states:
+SMP 状态机包含 17 个状态：
 
 ```cpp
 const char* const smp_state_name[] = {
@@ -2228,7 +2007,7 @@ const char* const smp_state_name[] = {
 };
 ```
 
-And 41 events that drive transitions:
+以及驱动状态转换的 41 个事件：
 
 ```cpp
 const char* const smp_event_name[] = {
@@ -2251,7 +2030,7 @@ const char* const smp_event_name[] = {
 };
 ```
 
-#### SMP Commands (OTA Opcodes)
+#### SMP 命令（OTA 操作码）
 
 ```cpp
 typedef enum : uint8_t {
@@ -2268,11 +2047,9 @@ typedef enum : uint8_t {
 } tSMP_OPCODE;
 ```
 
-### 37.6.3 Secure Connections Pairing Flow
+### 37.6.3 安全连接配对流程
 
-Secure Connections (introduced in Bluetooth 4.2) uses ECDH (Elliptic Curve
-Diffie-Hellman) for key exchange, providing protection against passive
-eavesdropping.
+安全连接（Secure Connections，蓝牙 4.2 引入）使用 ECDH（椭圆曲线 Diffie-Hellman）进行密钥交换，提供针对被动窃听的保护。
 
 ```mermaid
 sequenceDiagram
@@ -2314,18 +2091,18 @@ sequenceDiagram
     R->>I: Identity Address
 ```
 
-### 37.6.4 Key Distribution
+### 37.6.4 密钥分发
 
-SMP distributes several types of keys during bonding:
+SMP 在绑定过程中分发以下几种密钥：
 
-| Key | Purpose |
-|-----|---------|
-| **LTK** (Long Term Key) | Encrypts future connections |
-| **IRK** (Identity Resolving Key) | Resolves Resolvable Private Addresses |
-| **CSRK** (Connection Signature Resolving Key) | Signs unencrypted data |
-| **Link Key** (BR/EDR) | Cross-transport key derivation |
+| 密钥 | 用途 |
+|-----|------|
+| **LTK**（Long Term Key，长期密钥） | 加密后续连接 |
+| **IRK**（Identity Resolving Key，身份解析密钥） | 解析可解析的私有地址 |
+| **CSRK**（Connection Signature Resolving Key，连接签名解析密钥） | 对未加密数据进行签名 |
+| **Link Key**（链路密钥，BR/EDR） | 跨传输密钥衍生 |
 
-Source: `packages/modules/Bluetooth/system/stack/smp/smp_act.cc`
+来源：`packages/modules/Bluetooth/system/stack/smp/smp_act.cc`
 
 ```cpp
 const tSMP_ACT smp_distribute_act[] = {
@@ -2336,28 +2113,22 @@ const tSMP_ACT smp_distribute_act[] = {
 };
 ```
 
-### 37.6.5 Classic Bluetooth Pairing
+### 37.6.5 经典蓝牙配对
 
-Classic Bluetooth uses a different pairing mechanism managed by the Bluetooth
-Manager (BTM) layer in `stack/btm/`. The Secure Simple Pairing (SSP) protocol
-supports:
+经典蓝牙使用不同的配对机制，由 `stack/btm/` 中的蓝牙管理器（BTM）层管理。安全简单配对（SSP）协议支持：
 
-1. **Numeric Comparison**: Both devices display a 6-digit number; user confirms
-   they match
-2. **Passkey Entry**: User enters a passkey displayed on one device into the
-   other
-3. **Just Works**: Automatic pairing with no user interaction (no MITM
-   protection)
-4. **Out of Band (OOB)**: Key exchange via an alternate channel (NFC, QR code)
+1. **数字比较（Numeric Comparison）**：两台设备显示 6 位数字，用户确认匹配
+2. **口令输入（Passkey Entry）**：用户将一台设备上显示的口令输入到另一台设备
+3. **只需工作（Just Works）**：自动配对，无需用户交互（无 MITM 保护）
+4. **带外（OOB）**：通过替代通道（NFC、二维码）进行密钥交换
 
-### 37.6.6 Bond State Management
+### 37.6.6 绑定状态管理
 
-The Device Manager (`btif_dm.cc`) coordinates the pairing process between the
-Java layer and the native stack:
+设备管理器（`btif_dm.cc`）协调 Java 层与原生栈之间的配对过程：
 
-Source: `packages/modules/Bluetooth/system/btif/src/btif_dm.cc`
+来源：`packages/modules/Bluetooth/system/btif/src/btif_dm.cc`
 
-Bond state transitions are broadcast to applications:
+绑定状态转换广播给应用程序：
 
 ```mermaid
 stateDiagram-v2
@@ -2368,27 +2139,25 @@ stateDiagram-v2
     BOND_BONDED --> BOND_NONE : removeBond
 ```
 
-### 37.6.7 Key Storage
+### 37.6.7 密钥存储
 
-Bonding keys are stored persistently in the Bluetooth config file
-(`/data/misc/bluedroid/bt_config.conf` or through the GD storage module).
+绑定密钥持久存储在蓝牙配置文件中（`/data/misc/bluedroid/bt_config.conf` 或通过 GD 存储模块）。
 
-Source: `packages/modules/Bluetooth/system/gd/storage/`
+来源：`packages/modules/Bluetooth/system/gd/storage/`
 
-The storage module manages:
+存储模块管理：
+- 按蓝牙地址区分的每个设备分区
+- 密钥材料（LTK、IRK、CSRK、Link Key）
+- 设备属性（名称、类别、类型、特性）
+- 配置文件特定数据（GATT 缓存、HFP 版本、AVRCP 特性）
 
-- Per-device sections identified by Bluetooth address
-- Key material (LTK, IRK, CSRK, Link Key)
-- Device properties (name, class, type, features)
-- Profile-specific data (GATT cache, HFP version, AVRCP features)
+密钥存储使用 `BluetoothKeystoreService` 进行安全密钥管理：
 
-Key storage uses the `BluetoothKeystoreService` for secure key management:
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/btservice/bluetoothkeystore/BluetoothKeystoreService.java`
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/btservice/bluetoothkeystore/BluetoothKeystoreService.java`
+存储键在集中式头文件中定义：
 
-The storage keys are defined in a centralized header:
-
-Source: `packages/modules/Bluetooth/system/gd/storage/config_keys.h`
+来源：`packages/modules/Bluetooth/system/gd/storage/config_keys.h`
 
 ```cpp
 #define BTIF_STORAGE_SECTION_ADAPTER "Adapter"
@@ -2404,8 +2173,7 @@ Source: `packages/modules/Bluetooth/system/gd/storage/config_keys.h`
 // ... many more per-profile keys
 ```
 
-The config file uses a simple INI-style format where each bonded device has
-its own section:
+配置文件使用简单的 INI 风格格式，每个绑定的设备都有自己的分区：
 
 ```ini
 [Adapter]
@@ -2426,41 +2194,31 @@ AvrcpControllerVersion = 259
 GattClientSupportedFeatures = 03
 ```
 
-### 37.6.8 Cross-Transport Key Derivation
+### 37.6.8 跨传输密钥衍生
 
-Bluetooth 4.2 introduced Cross-Transport Key Derivation (CTKD), which allows
-a device that bonds over one transport (LE or BR/EDR) to automatically derive
-keys for the other transport. This means a single pairing operation can secure
-both classic and BLE connections.
+蓝牙 4.2 引入了跨传输密钥衍生（CTKD），允许通过一种传输（LE 或 BR/EDR）绑定的设备自动为另一种传输衍生密钥。这意味着一次配对操作即可同时保护经典和 BLE 连接。
 
-The SMP state machine handles CTKD via the `SMP_SEC_KEY_TYPE_LK` key type,
-using the `smp_set_derive_link_key` action to generate a BR/EDR Link Key from
-the LE LTK.
+SMP 状态机通过 `SMP_SEC_KEY_TYPE_LK` 密钥类型处理 CTKD，使用 `smp_set_derive_link_key` 动作从 LE LTK 生成 BR/EDR 链路密钥。
 
-### 37.6.9 Security Levels
+### 37.6.9 安全级别
 
-Bluetooth defines multiple security levels:
+蓝牙定义了多种安全级别：
 
-| Level | Name | Authentication | Encryption | Requirements |
-|-------|------|----------------|------------|--------------|
-| 1 | No Security | No | No | None |
-| 2 | Unauthenticated | No | Yes | Encryption only |
-| 3 | Authenticated | Yes | Yes | MITM protection |
-| 4 | Authenticated (SC) | Yes | Yes | Secure Connections + MITM |
+| 级别 | 名称 | 身份验证 | 加密 | 要求 |
+|------|------|---------|------|------|
+| 1 | 无安全 | 否 | 否 | 无 |
+| 2 | 未验证 | 否 | 是 | 仅加密 |
+| 3 | 已验证 | 是 | 是 | MITM 保护 |
+| 4 | 已验证（SC） | 是 | 是 | 安全连接 + MITM |
 
-Services can specify their required security level. For example, a payment
-service would require Level 4, while a generic data service might accept
-Level 2.
+服务可以指定所需的安全级别。例如，支付服务需要级别 4，而一般数据服务可能接受级别 2。
 
 ---
+## 37.7 蓝牙音频（Bluetooth Audio）
 
-## 37.7 Bluetooth Audio
+### 37.7.1 音频架构概述（Audio Architecture Overview）
 
-### 37.7.1 Audio Architecture Overview
-
-Bluetooth audio in AOSP involves three major subsystems: the Bluetooth stack
-(codec negotiation, stream management), the Audio HAL (audio data path), and
-AudioFlinger (Android's audio server).
+AOSP 中的蓝牙音频涉及三个主要子系统：蓝牙协议栈（Bluetooth stack，负责编解码器协商、流管理）、音频 HAL（Audio HAL，负责音频数据路径），以及 AudioFlinger（Android 音频服务器）。
 
 ```mermaid
 graph TB
@@ -2495,14 +2253,13 @@ graph TB
     DSP -.->|"Encoded Audio"| L2CAP_A
 ```
 
-### 37.7.2 A2DP Codec Negotiation
+### 37.7.2 A2DP 编解码器协商（A2DP Codec Negotiation）
 
-A2DP codec selection is a multi-step process involving capability exchange,
-user preferences, and hardware support.
+A2DP（Advanced Audio Distribution Profile）编解码器的选择是一个多步骤过程，涉及能力交换、用户偏好和硬件支持。
 
-Source: `packages/modules/Bluetooth/system/stack/a2dp/a2dp_codec_config.cc`
+来源：`packages/modules/Bluetooth/system/stack/a2dp/a2dp_codec_config.cc`
 
-The codec framework supports both standard and vendor-specific codecs:
+编解码器框架支持标准编解码器和供应商自定义编解码器：
 
 ```cpp
 #include "a2dp_aac.h"
@@ -2520,7 +2277,7 @@ The codec framework supports both standard and vendor-specific codecs:
 #endif
 ```
 
-Codec identification from OTA capabilities:
+从 OTA 能力中识别编解码器：
 
 ```cpp
 std::optional<CodecId> ParseCodecId(uint8_t const media_codec_capabilities[]) {
@@ -2541,21 +2298,21 @@ std::optional<CodecId> ParseCodecId(uint8_t const media_codec_capabilities[]) {
 }
 ```
 
-### 37.7.3 Supported A2DP Codecs
+### 37.7.3 支持的 A2DP 编解码器
 
-| Codec | Type | Bitrate | Features |
-|-------|------|---------|----------|
-| **SBC** | Mandatory | 198-345 kbps | Universal compatibility |
-| **AAC** | Standard | Up to 320 kbps | Better quality at same bitrate as SBC |
-| **aptX** | Vendor (Qualcomm) | 352 kbps | Low latency, better quality |
-| **aptX HD** | Vendor (Qualcomm) | 576 kbps | 24-bit high-resolution audio |
-| **LDAC** | Vendor (Sony) | 330/660/990 kbps | Highest quality, adaptive bitrate |
-| **Opus** | Vendor | Variable | Open-source, versatile |
-| **LC3** | Standard (LE Audio) | Variable | New standard for LE Audio |
+| 编解码器 | 类型 | 比特率 | 特性 |
+|----------|------|--------|------|
+| **SBC** | 强制 | 198–345 kbps | 通用兼容性 |
+| **AAC** | 标准 | 最高 320 kbps | 相同码率下质量优于 SBC |
+| **aptX** | 供应商（Qualcomm） | 352 kbps | 低延迟，质量更佳 |
+| **aptX HD** | 供应商（Qualcomm） | 576 kbps | 24 位高分辨率音频 |
+| **LDAC** | 供应商（Sony） | 330/660/990 kbps | 最高质量，自适应码率 |
+| **Opus** | 供应商 | 可变 | 开源，通用 |
+| **LC3** | 标准（LE Audio） | 可变 | LE Audio 新标准 |
 
-Each codec has its own source files:
+每种编解码器有其对应的源文件：
 
-Source: `packages/modules/Bluetooth/system/stack/a2dp/`
+来源：`packages/modules/Bluetooth/system/stack/a2dp/`
 
 ```
 a2dp_sbc.cc                  -- SBC codec handling
@@ -2572,7 +2329,7 @@ a2dp_vendor_opus.cc          -- Opus codec handling
 a2dp_vendor_opus_encoder.cc  -- Opus encoding
 ```
 
-### 37.7.4 Codec Negotiation Flow
+### 37.7.4 编解码器协商流程（Codec Negotiation Flow）
 
 ```mermaid
 sequenceDiagram
@@ -2600,9 +2357,9 @@ sequenceDiagram
     SRC->>SNK: Media Packets (encoded audio)
 ```
 
-The Audio HAL participates in codec selection through the provider interface:
+音频 HAL 通过提供者接口参与编解码器选择：
 
-Source: `packages/modules/Bluetooth/system/audio_hal_interface/a2dp_encoding.h`
+来源：`packages/modules/Bluetooth/system/audio_hal_interface/a2dp_encoding.h`
 
 ```cpp
 namespace bluetooth::audio::a2dp::provider {
@@ -2625,19 +2382,15 @@ tA2DP_STATUS parse_a2dp_configuration(
 }  // namespace provider
 ```
 
-### 37.7.5 Software vs. Hardware Offload Encoding
+### 37.7.5 软件编码与硬件卸载编码（Software vs. Hardware Offload Encoding）
 
-AOSP supports two audio data paths:
+AOSP 支持两种音频数据路径：
 
-**Software Encoding**: PCM audio flows from AudioFlinger through the Bluetooth
-Audio HAL's FMQ to the Bluetooth stack, which encodes it using a software codec
-(SBC, AAC, LDAC, etc.) and sends the encoded data over L2CAP.
+**软件编码**：PCM 音频从 AudioFlinger 经过蓝牙音频 HAL 的 FMQ 流向蓝牙协议栈，协议栈使用软件编解码器（SBC、AAC、LDAC 等）进行编码，并通过 L2CAP 发送编码后的数据。
 
-**Hardware Offload**: PCM audio is routed directly from the audio DSP to the
-Bluetooth controller's hardware encoder, bypassing the host CPU. This reduces
-power consumption and latency.
+**硬件卸载编码**：PCM 音频直接从音频 DSP 路由至蓝牙控制器的硬件编码器，绕过主机 CPU。这降低了功耗和延迟。
 
-Source: `packages/modules/Bluetooth/system/audio_hal_interface/a2dp_encoding.h`
+来源：`packages/modules/Bluetooth/system/audio_hal_interface/a2dp_encoding.h`
 
 ```cpp
 // Check if new bluetooth_audio is running with offloading encoders
@@ -2648,7 +2401,7 @@ bool init(bluetooth::common::MessageLoopThread* message_loop,
           StreamCallbacks const* stream_callbacks, bool offload_enabled);
 ```
 
-The `StreamCallbacks` interface manages the audio lifecycle:
+`StreamCallbacks` 接口管理音频生命周期：
 
 ```cpp
 class StreamCallbacks {
@@ -2660,11 +2413,11 @@ public:
 };
 ```
 
-### 37.7.6 Audio HAL AIDL Interface
+### 37.7.6 音频 HAL AIDL 接口（Audio HAL AIDL Interface）
 
-The Bluetooth Audio HAL uses AIDL interfaces for communication:
+蓝牙音频 HAL 使用 AIDL 接口进行通信：
 
-Source: `packages/modules/Bluetooth/system/audio_hal_interface/aidl/`
+来源：`packages/modules/Bluetooth/system/audio_hal_interface/aidl/`
 
 ```
 client_interface_aidl.h          -- Client interface to Audio HAL
@@ -2679,13 +2432,11 @@ hfp_client_interface_aidl.cc    -- Implementation
 hearing_aid_software_encoding_aidl.h -- Hearing aid audio
 ```
 
-### 37.7.7 Audio Routing Integration
+### 37.7.7 音频路由集成（Audio Routing Integration）
 
-When a Bluetooth audio device is connected, the audio policy service routes
-audio to it. `A2dpService` registers with the `AudioManager` for device
-callbacks:
+当蓝牙音频设备连接时，音频策略服务会将音频路由到该设备。`A2dpService` 向 `AudioManager` 注册以接收设备回调：
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/a2dp/A2dpService.java`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/a2dp/A2dpService.java`
 
 ```java
 public class A2dpService extends ConnectableProfile {
@@ -2699,7 +2450,7 @@ public class A2dpService extends ConnectableProfile {
 }
 ```
 
-The complete audio routing chain:
+完整的音频路由链：
 
 ```mermaid
 graph LR
@@ -2739,24 +2490,22 @@ graph LR
     L2CAP --> HCI
 ```
 
-### 37.7.8 LE Audio
+### 37.7.8 LE Audio（Low Energy Audio）
 
-LE Audio represents a generational leap in Bluetooth audio, introducing:
+LE Audio 代表了蓝牙音频的代际飞跃，引入了：
 
-- **LC3 codec**: Mandatory codec with better quality than SBC at half the
-  bitrate
-- **Multi-stream audio**: Independent streams to left/right earbuds
-- **Broadcast audio**: Auracast -- one source, many listeners
-- **Isochronous channels**: Guaranteed timing for audio delivery
+- **LC3 编解码器**：强制使用的编解码器，在码率减半的情况下仍能提供优于 SBC 的质量
+- **多流音频**：独立传输至左右耳塞的音频流
+- **广播音频**：Auracast——一个源，多个听众
+- **等时信道**：保证音频传输的时序
 
-Source: `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/le_audio/LeAudioService.java`
+来源：`packages/modules/Bluetooth/android/app/src/com/android/bluetooth/le_audio/LeAudioService.java`
 
-LE Audio uses Connected Isochronous Streams (CIS) for point-to-point audio and
-Broadcast Isochronous Streams (BIS) for one-to-many broadcast.
+LE Audio 使用连接等时流（CIS，Connected Isochronous Streams）进行点对点音频传输，使用广播等时流（BIS，Broadcast Isochronous Streams）进行一对多广播。
 
-The native audio interfaces for LE Audio:
+LE Audio 的本地音频接口：
 
-Source: `packages/modules/Bluetooth/system/audio_hal_interface/`
+来源：`packages/modules/Bluetooth/system/audio_hal_interface/`
 
 ```
 le_audio_software.h          -- LE Audio software encoding interface
@@ -2765,66 +2514,57 @@ le_audio_software_aidl.h     -- AIDL-based implementation
 le_audio_software_aidl.cc    -- Implementation
 ```
 
-### 37.7.9 HFP Audio
+### 37.7.9 免提配置文件音频（HFP Audio）
 
-HFP audio uses SCO (Synchronous Connection-Oriented) links for voice calls.
-The HFP client interface manages the audio connection:
+HFP（Hands-Free Profile）音频使用面向同步连接（SCO，Synchronous Connection-Oriented）链路进行语音通话。HFP 客户端接口管理音频连接：
 
-Source: `packages/modules/Bluetooth/system/audio_hal_interface/hfp_client_interface.h`
+来源：`packages/modules/Bluetooth/system/audio_hal_interface/hfp_client_interface.h`
 
-HFP audio supports:
+HFP 音频支持：
 
-- **CVSD**: Narrowband codec (8 kHz, mandatory)
-- **mSBC**: Wideband codec (16 kHz, optional but widely supported)
-- **LC3**: Super wideband codec (32 kHz, new in Bluetooth 5.3)
+- **CVSD**：窄带编解码器（8 kHz，强制）
+- **mSBC**：宽带编解码器（16 kHz，可选但广泛支持）
+- **LC3**：超宽带编解码器（32 kHz，蓝牙 5.3 新增）
 
-#### SCO vs. ISO for Voice
+#### 用于语音的 SCO 与 ISO 对比
 
-Classic HFP uses SCO links for bidirectional voice audio. SCO provides:
+经典 HFP 使用 SCO 链路进行双向语音音频。SCO 提供：
 
-- Fixed 64 kbps bandwidth
-- Guaranteed periodic time slots
-- Low latency (~10 ms)
+- 固定 64 kbps 带宽
+- 保证的周期性时隙
+- 低延迟（约 10 ms）
 
-LE Audio uses ISO (Isochronous) channels instead, which provide:
+LE Audio 改用 ISO（Isochronous，等时）信道，提供：
 
-- Variable bandwidth
-- Better error resilience
-- Support for multiple streams
-- Broadcast capability
+- 可变带宽
+- 更好的错误恢复能力
+- 支持多流
+- 广播能力
 
-In Android 17 the audio framework, not the Bluetooth stack, decides when the
-HFP SCO link comes up. The HFP profile (`HeadsetService` and `HeadsetStateMachine`)
-consults `HeadsetSystemInterface.isScoManagedByAudioEnabled()` and, when it is
-set, defers SCO audio start to the audio framework's communication-device routing
-rather than driving it from the profile. The framework side of that handoff -- the deprecated
-`startBluetoothSco()` path, `setCommunicationDevice()`, and the audio HAL
-`IBluetooth.setScoConfig()` call -- is covered in Chapter 15, Section 15.12.
+在 Android 17 中，由音频框架（而非蓝牙协议栈）决定 HFP SCO 链路何时建立。HFP 配置文件（`HeadsetService` 和 `HeadsetStateMachine`）会查询 `HeadsetSystemInterface.isScoManagedByAudioEnabled()`，当返回 true 时，将 SCO 音频启动推迟到音频框架的通信设备路由，而非由配置文件驱动。该移交的框架端（已废弃的 `startBluetoothSco()` 路径、`setCommunicationDevice()` 以及音频 HAL `IBluetooth.setScoConfig()` 调用）在第 15 章第 15.12 节中介绍。
 
-### 37.7.10 Audio Latency and Quality
+### 37.7.10 音频延迟与质量（Audio Latency and Quality）
 
-Bluetooth audio involves inherent latency from encoding, buffering, and
-wireless transmission. AOSP provides mechanisms to minimize this:
+蓝牙音频在编码、缓冲和无线传输过程中存在固有延迟。AOSP 提供了最小化延迟的机制：
 
-Source: `packages/modules/Bluetooth/system/audio_hal_interface/a2dp_encoding.h`
+来源：`packages/modules/Bluetooth/system/audio_hal_interface/a2dp_encoding.h`
 
 ```cpp
 // Set low latency buffer mode allowed or disallowed
 void set_audio_low_latency_mode_allowed(bool allowed);
 ```
 
-Typical latency ranges:
+典型延迟范围：
 
-| Transport | Codec | Typical Latency |
-|-----------|-------|----------------|
-| A2DP | SBC | 150-250 ms |
-| A2DP | aptX Low Latency | 40-80 ms |
-| A2DP | AAC | 100-200 ms |
-| LE Audio | LC3 | 20-40 ms |
-| HFP | mSBC | 30-50 ms |
+| 传输方式 | 编解码器 | 典型延迟 |
+|----------|----------|----------|
+| A2DP | SBC | 150–250 ms |
+| A2DP | aptX 低延迟 | 40–80 ms |
+| A2DP | AAC | 100–200 ms |
+| LE Audio | LC3 | 20–40 ms |
+| HFP | mSBC | 30–50 ms |
 
-The Dynamic Audio Buffer feature (DAB) allows runtime adjustment of buffer
-sizes:
+动态音频缓冲区（DAB，Dynamic Audio Buffer）功能允许运行时调整缓冲区大小：
 
 ```cpp
 virtual uint32_t GetDabSupportedCodecs() const override;
@@ -2833,26 +2573,22 @@ virtual const std::array<DynamicAudioBufferCodecCapability, 32>&
 virtual void SetDabAudioBufferTime(uint16_t buffer_time_ms) override;
 ```
 
-### 37.7.11 Codec Extensibility
+### 37.7.11 编解码器可扩展性（Codec Extensibility）
 
-AOSP supports hardware-defined codec extensions through the Audio HAL provider:
+AOSP 通过音频 HAL 提供者支持硬件定义的编解码器扩展：
 
-Source: `packages/modules/Bluetooth/system/audio_hal_interface/aidl/provider_info.h`
+来源：`packages/modules/Bluetooth/system/audio_hal_interface/aidl/provider_info.h`
 
-This allows SoC vendors to add proprietary codecs without modifying the
-Bluetooth stack. The provider reports its supported codecs, and the stack
-queries the provider during codec negotiation to determine if a hardware-
-accelerated codec is available for the connected device.
+这使得 SoC 供应商无需修改蓝牙协议栈即可添加专有编解码器。提供者报告其支持的编解码器，协议栈在编解码器协商期间查询提供者，以确定已连接设备是否有硬件加速编解码器可用。
 
 ---
+## 37.8 动手实践
 
-## 37.8 Try It
+本节提供探索蓝牙协议栈的实用练习。
 
-This section provides practical exercises for exploring the Bluetooth stack.
+### 37.8.1 通过 ADB 检查蓝牙状态
 
-### 37.8.1 Inspecting Bluetooth State via ADB
-
-Check the current Bluetooth adapter state:
+查看当前蓝牙适配器状态：
 
 ```bash
 # Check if Bluetooth is enabled
@@ -2868,9 +2604,9 @@ adb shell dumpsys bluetooth_manager
 adb shell dumpsys bluetooth_manager AdapterService
 ```
 
-### 37.8.2 Capturing HCI Logs
+### 37.8.2 捕获 HCI 日志
 
-Enable full HCI snoop logging for analysis:
+启用完整的 HCI 探听日志以便分析：
 
 ```bash
 # Enable HCI snoop log via developer options
@@ -2887,9 +2623,9 @@ adb pull /data/misc/bluetooth/logs/btsnoop_hci.log
 wireshark btsnoop_hci.log
 ```
 
-### 37.8.3 Listing Bonded Devices
+### 37.8.3 列出已配对设备
 
-Use the `bt_config.conf` file to inspect stored bonding information:
+使用 `bt_config.conf` 文件查看存储的配对信息：
 
 ```bash
 # View the Bluetooth config file (requires root)
@@ -2897,7 +2633,7 @@ adb root
 adb shell cat /data/misc/bluedroid/bt_config.conf
 ```
 
-The config file uses INI format with per-device sections:
+该配置文件使用 INI 格式，每个设备有独立段落：
 
 ```ini
 [Adapter]
@@ -2913,9 +2649,9 @@ LinkKey = 0123456789abcdef0123456789abcdef
 LinkKeyType = 4
 ```
 
-### 37.8.4 Exploring Profile Connections
+### 37.8.4 探索 Profile 连接
 
-Query active Bluetooth profile connections:
+查询活跃的蓝牙 Profile 连接：
 
 ```bash
 # List connected A2DP devices
@@ -2928,10 +2664,9 @@ adb shell dumpsys bluetooth_manager HeadsetService
 adb shell dumpsys bluetooth_manager GattService
 ```
 
-### 37.8.5 BLE Scanning from the Command Line
+### 37.8.5 从命令行进行 BLE 扫描
 
-Use the `btmgmt` or `bluetoothctl` tools (available in AOSP eng builds) for
-low-level BLE operations:
+使用 `btmgmt` 或 `bluetoothctl` 工具（在 AOSP eng 编译版本中可用）执行底层 BLE 操作：
 
 ```bash
 # Using Android's internal BLE scanning (requires root)
@@ -2941,9 +2676,9 @@ adb shell cmd bluetooth_manager le-scan start
 adb logcat -s BtGatt.ScanManager
 ```
 
-### 37.8.6 Monitoring Bluetooth Events
+### 37.8.6 监控蓝牙事件
 
-Watch Bluetooth state changes and profile events in real time:
+实时查看蓝牙状态变化和 Profile 事件：
 
 ```bash
 # Filter logcat for Bluetooth events
@@ -2960,9 +2695,9 @@ adb logcat -s bluetooth-a2dp bt_btif_av
 adb logcat -s BtGatt
 ```
 
-### 37.8.7 Building and Testing Bluetooth Changes
+### 37.8.7 构建与测试蓝牙修改
 
-Build just the Bluetooth module:
+仅构建蓝牙模块：
 
 ```bash
 # Build the Bluetooth APEX
@@ -2976,9 +2711,9 @@ atest --host bluetooth_test_gd
 atest BluetoothInstrumentationTests
 ```
 
-### 37.8.8 Using the Bluetooth Shell Command
+### 37.8.8 使用蓝牙 Shell 命令
 
-The Bluetooth service exposes a shell interface for testing:
+蓝牙服务提供用于测试的 Shell 接口：
 
 ```bash
 # Access the Bluetooth shell
@@ -2990,9 +2725,9 @@ adb shell cmd bluetooth_manager disable
 adb shell cmd bluetooth_manager get-state
 ```
 
-### 37.8.9 Analyzing A2DP Codec Configuration
+### 37.8.9 分析 A2DP 编解码器配置
 
-Inspect the current A2DP codec configuration:
+查看当前 A2DP 编解码器配置：
 
 ```bash
 # Dump A2DP codec status
@@ -3003,9 +2738,9 @@ adb shell getprop persist.bluetooth.a2dp_offload.disabled
 adb shell getprop ro.bluetooth.a2dp_offload.supported
 ```
 
-### 37.8.10 Writing a Simple BLE Scanner
+### 37.8.10 编写简单的 BLE 扫描器
 
-A minimal BLE scanning application:
+一个极简的 BLE 扫描应用：
 
 ```java
 public class BleScanActivity extends Activity {
@@ -3043,9 +2778,9 @@ public class BleScanActivity extends Activity {
 }
 ```
 
-### 37.8.11 Writing a GATT Server
+### 37.8.11 编写 GATT 服务器
 
-A minimal GATT server that exposes a custom service:
+一个暴露自定义服务的极简 GATT 服务器：
 
 ```java
 public class GattServerActivity extends Activity {
@@ -3098,19 +2833,17 @@ public class GattServerActivity extends Activity {
 }
 ```
 
-### 37.8.12 Experimenting with Pandora
+### 37.8.12 体验 Pandora
 
-AOSP includes the Pandora Bluetooth testing framework, which provides a gRPC-
-based interface for automated Bluetooth testing:
+AOSP 包含 Pandora 蓝牙测试框架，它提供基于 gRPC 的接口用于自动化蓝牙测试：
 
-Directory: `packages/modules/Bluetooth/pandora/`
+目录：`packages/modules/Bluetooth/pandora/`
 
-Pandora enables programmatic control of Bluetooth operations for conformance
-testing, including pairing, profile connections, and data transfer.
+Pandora 允许对蓝牙操作进行程序化控制，用于一致性测试，包括配对、Profile 连接和数据传输。
 
-### 37.8.13 Tracing the Full Stack
+### 37.8.13 追踪完整协议栈
 
-To trace a Bluetooth operation from Java to HCI, enable logging at each layer:
+要追踪从 Java 到 HCI 的蓝牙操作，可在每一层启用日志记录：
 
 ```bash
 # Framework layer
@@ -3131,9 +2864,9 @@ adb shell setprop persist.bluetooth.btsnooplogmode full
 adb logcat -b all > bluetooth_trace.log
 ```
 
-### 37.8.14 Understanding the Bluetooth Config File
+### 37.8.14 理解蓝牙配置文件
 
-Inspect and understand the persistent Bluetooth configuration:
+查看并理解持久化的蓝牙配置：
 
 ```bash
 # Location of the config file
@@ -3147,9 +2880,9 @@ adb shell grep -c '^\[' /data/misc/bluedroid/bt_config.conf
 adb shell grep '^\[.*:.*:.*\]' /data/misc/bluedroid/bt_config.conf
 ```
 
-### 37.8.15 Debugging Pairing Issues
+### 37.8.15 调试配对问题
 
-When Bluetooth pairing fails, use these debugging techniques:
+当蓝牙配对失败时，使用以下调试技巧：
 
 ```bash
 # Watch SMP events in real-time
@@ -3164,16 +2897,16 @@ adb pull /data/misc/bluetooth/logs/btsnoop_hci.log
 # 4. Open in Wireshark, filter: "btsmp"
 ```
 
-Common pairing failure reasons:
+常见配对失败原因：
 
-- **Timeout** (30 seconds): One device did not respond in time
-- **Authentication failure**: Passkey mismatch or user rejection
-- **Encryption failure**: Key generation or exchange error
-- **Repeated attempts**: Too many failed attempts, device is temporarily blocked
+- **超时**（30 秒）：一个设备未及时响应
+- **认证失败**：密钥不匹配或用户拒绝
+- **加密失败**：密钥生成或交换错误
+- **重复尝试**：失败尝试过多，设备被临时阻止
 
-### 37.8.16 Monitoring LE Audio
+### 37.8.16 监控 LE Audio
 
-LE Audio introduces new concepts that can be debugged with specific filters:
+LE Audio 引入了可通过特定过滤器调试的新概念：
 
 ```bash
 # Monitor LE Audio service
@@ -3195,9 +2928,9 @@ adb logcat -s LeAudioPeripheralService PeripheralPolicyManager
 adb logcat -s DistanceMeasurementManager DistanceMeasurementNativeCallback
 ```
 
-### 37.8.17 Bluetooth System Properties
+### 37.8.17 蓝牙系统属性
 
-Key system properties that control Bluetooth behavior:
+控制蓝牙行为的关键系统属性：
 
 ```bash
 # Check all Bluetooth-related properties
@@ -3212,11 +2945,11 @@ adb shell getprop bluetooth.profile.hfp.ag.enabled     # HFP AG
 adb shell getprop bluetooth.profile.gatt.enabled       # GATT
 ```
 
-### 37.8.18 Custom Profile Development
+### 37.8.18 自定义 Profile 开发
 
-To implement a custom Bluetooth profile in an application:
+要在应用中实现自定义蓝牙 Profile：
 
-1. **For classic Bluetooth**: Use RFCOMM server sockets:
+1. **对于经典蓝牙**：使用 RFCOMM 服务器套接字：
 
 ```java
 BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
@@ -3231,9 +2964,9 @@ OutputStream out = socket.getOutputStream();
 // ... handle data
 ```
 
-2. **For BLE**: Use GATT server/client (see Sections 37.8.10 and 37.8.11)
+2. **对于 BLE**：使用 GATT 服务器/客户端（参见第 37.8.10 节和第 37.8.11 节）
 
-3. **For L2CAP CoC** (Connection-oriented Channels):
+3. **对于 L2CAP CoC**（面向连接信道）：
 
 ```java
 // Server side
@@ -3247,16 +2980,13 @@ BluetoothSocket l2capClient =
 l2capClient.connect();
 ```
 
-### 37.8.19 Rootcanal: The Virtual Bluetooth Controller
+### 37.8.19 Rootcanal：虚拟蓝牙控制器
 
-AOSP includes Rootcanal, a virtual Bluetooth controller for testing on
-emulators. Rootcanal simulates a Bluetooth controller without requiring real
-hardware, allowing developers to test Bluetooth functionality on the Android
-Emulator.
+AOSP 包含 Rootcanal，一个用于在模拟器上测试的虚拟蓝牙控制器。Rootcanal 模拟蓝牙控制器，无需真实硬件，允许开发者在 Android 模拟器上测试蓝牙功能。
 
-The GD HAL has a specific Rootcanal backend:
+GD HAL 有一个特定的 Rootcanal 后端：
 
-Source: `packages/modules/Bluetooth/system/gd/hal/hci_hal_impl_host_rootcanal.cc`
+源代码：`packages/modules/Bluetooth/system/gd/hal/hci_hal_impl_host_rootcanal.cc`
 
 ```bash
 # Run tests with Rootcanal
@@ -3264,104 +2994,67 @@ atest --host bluetooth_test_gd -- --rootcanal
 ```
 
 ---
+## 概述
 
-## Summary
+Android 的蓝牙子系统是一个多层、多语言的堆栈，从框架 SDK（`BluetoothManager`、`BluetoothAdapter`）向下经过系统服务（`BluetoothManagerService`、`AdapterService`），再通过原生的 Gabeldorsche/Fluoride C++/Rust 堆栈，直到与蓝牙控制器固件交互的 AIDL HAL。
 
-Android's Bluetooth subsystem is a multi-layered, multi-language stack that
-spans from the framework SDK (`BluetoothManager`, `BluetoothAdapter`) through
-the system service (`BluetoothManagerService`, `AdapterService`), down through
-the native Gabeldorsche/Fluoride C++/Rust stack, to the AIDL HAL that
-interfaces with the Bluetooth controller firmware.
+关键架构亮点：
 
-Key architectural highlights:
+- **可更新的 APEX 模块**：整个蓝牙堆栈以 `com.android.bt` 的形式提供，可通过 Google Play 系统更新独立于完整的 OTA 更新进行升级。
+- **Gabeldorsche 迁移**：原生堆栈正逐步从传统的 Fluoride（源自 Broadcom）架构现代化为模块化的 Gabeldorsche 设计，从最底层（HCI、ACL）开始向上推进。
+- **Rust 集成**：通过 `cxx` FFI 桥接，内存安全组件与 C++ 共存。Rust GATT 服务器（现在位于独立的 `private_gatt` crate 中）使用仲裁器与 C++ 客户端共享 ATT 承载器，Android 17 新增了一个 Rust LE Audio crate，其中包含等时（CIG/CIS、BIG/BIS）和周期性广播同步管理器。
+- **AIDL HAL**：蓝牙 HAL 在 HCI 级别运行，仅提供六个方法（`initialize`、`close`，以及四个用于 HCI 命令、ACL、SCO 和 ISO 数据包的发送方法），实现了清晰的供应商抽象。
+- **丰富的 Profile 支持**：实现了超过 25 个蓝牙 Profile，从经典的 A2DP/HFP 到现代 LE Audio（包含 BAP、CSIP、VCP、MCP 和 TBS）。Android 17 新增了 LE Audio 外设（BAP 接受者）角色，使手机自身可以充当面向对等主机的 LE Audio 扬声器/麦克风。
+- **测距**：Android 17 内置了信道探测（Channel Sounding）距离测量功能，采用强制性的 LE 安全连接（LE Secure Connections）安全模型，并提供更丰富的结果（NADM 攻击级别、远端 TX 功率、RSSI）。
+- **硬件卸载**：音频编码可卸载到 SoC 的 DSP 以提升能效，音频 HAL 通过快速消息队列（Fast Message Queues）提供独立的数据通路。
+- **全面安全**：SMP 实现所有蓝牙配对模型，包含 17 个状态的状态机，支持传统配对和安全连接配对、跨传输密钥派生（Cross-Transport Key Derivation）以及基于 RPA 的隐私保护。
 
-- **Updatable APEX module**: The entire Bluetooth stack ships as `com.android.bt`,
-  updatable via Google Play system updates independently of full OTA updates.
-- **Gabeldorsche migration**: The native stack is progressively modernizing from
-  the legacy Fluoride (Broadcom-derived) architecture to the modular
-  Gabeldorsche design, starting with the lowest layers (HCI, ACL) and working
-  up.
-- **Rust integration**: Memory-safe components coexist with C++ through `cxx`
-  FFI bridges. The Rust GATT server (now in its own `private_gatt` crate) uses
-  an arbiter to share the ATT bearer with the C++ client, and Android 17 added a
-  Rust LE Audio crate housing the isochronous (CIG/CIS, BIG/BIS) and
-  periodic-advertising-sync managers.
-- **AIDL HAL**: The Bluetooth HAL operates at the HCI level, providing a clean
-  vendor abstraction with just six methods (`initialize`, `close`, plus four
-  send methods for HCI command, ACL, SCO, and ISO packets).
-- **Rich profile support**: Over 25 Bluetooth profiles are implemented, from
-  classic A2DP/HFP to modern LE Audio with BAP, CSIP, VCP, MCP, and TBS. Android
-  17 added the LE Audio Peripheral (BAP acceptor) role, letting the phone itself
-  act as an LE Audio speaker/microphone for a peer host.
-- **Ranging**: Channel Sounding distance measurement is built out in Android 17
-  with an enforced LE Secure Connections security model and richer results
-  (NADM attack level, remote TX power, RSSI).
-- **Hardware offload**: Audio encoding can be offloaded to the SoC's DSP for
-  power efficiency, with the Audio HAL providing a separate data path via
-  Fast Message Queues.
-- **Comprehensive security**: SMP implements all Bluetooth pairing models with
-  a 17-state state machine, supporting Legacy and Secure Connections pairing,
-  Cross-Transport Key Derivation, and RPA-based privacy.
+蓝牙代码库展示了诸多 AOSP 模式：框架与服务之间的 binder IPC、连接原生代码的 JNI 桥接、用于协议管理的状态机（A2DP 有 4 个状态；HFP 有 7 个；SMP 有 17 个），以及用于硬件可移植性的 HAL 抽象。理解此堆栈有助于深入了解 Android 如何在其安全与权限框架内管理复杂的实时无线协议。
 
-The Bluetooth codebase demonstrates many AOSP patterns: binder IPC between
-framework and service, JNI bridging to native code, state machines for protocol
-management (A2DP has 4 states; HFP has 7; SMP has 17), and HAL abstraction for
-hardware portability. Understanding this stack provides insight into how Android
-manages complex, real-time wireless protocols within its security and permission
-framework.
+### 关键源码路径
 
-### Key Source Paths
-
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
-| Framework API | `packages/modules/Bluetooth/framework/java/android/bluetooth/` |
+| 框架 API | `packages/modules/Bluetooth/framework/java/android/bluetooth/` |
 | BLE API | `packages/modules/Bluetooth/framework/java/android/bluetooth/le/` |
-| System Service | `packages/modules/Bluetooth/service/src/` |
-| Bluetooth APK | `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/` |
+| 系统服务 | `packages/modules/Bluetooth/service/src/` |
+| 蓝牙 APK | `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/` |
 | AdapterService | `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/btservice/` |
-| Profile Services | `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/{a2dp,hfp,gatt,...}/` |
+| Profile 服务 | `packages/modules/Bluetooth/android/app/src/com/android/bluetooth/{a2dp,hfp,gatt,...}/` |
 | Gabeldorsche (GD) | `packages/modules/Bluetooth/system/gd/` |
 | GD HAL | `packages/modules/Bluetooth/system/gd/hal/` |
 | GD HCI | `packages/modules/Bluetooth/system/gd/hci/` |
-| GD Storage | `packages/modules/Bluetooth/system/gd/storage/` |
-| BTIF (JNI Bridge) | `packages/modules/Bluetooth/system/btif/` |
-| BTA (App Layer) | `packages/modules/Bluetooth/system/bta/` |
-| Stack Core | `packages/modules/Bluetooth/system/stack/` |
+| GD 存储 | `packages/modules/Bluetooth/system/gd/storage/` |
+| BTIF（JNI 桥接） | `packages/modules/Bluetooth/system/btif/` |
+| BTA（应用层） | `packages/modules/Bluetooth/system/bta/` |
+| 堆栈核心 | `packages/modules/Bluetooth/system/stack/` |
 | L2CAP | `packages/modules/Bluetooth/system/stack/l2cap/` |
 | SMP | `packages/modules/Bluetooth/system/stack/smp/` |
 | GATT | `packages/modules/Bluetooth/system/stack/gatt/` |
-| A2DP Codecs | `packages/modules/Bluetooth/system/stack/a2dp/` |
-| Rust GATT server | `packages/modules/Bluetooth/system/rust/private_gatt/` |
-| Rust LE Audio (ISO, PA sync) | `packages/modules/Bluetooth/system/rust/src/le_audio/` |
-| LE Audio Peripheral (native) | `packages/modules/Bluetooth/system/bta/le_audio/server/` |
-| Distance Measurement (CS) | `packages/modules/Bluetooth/system/gd/hci/distance_measurement_manager.h` |
-| Audio HAL Interface | `packages/modules/Bluetooth/system/audio_hal_interface/` |
-| Bluetooth AIDL HAL | `hardware/interfaces/bluetooth/aidl/` |
-| Bluetooth Audio HAL | `hardware/interfaces/bluetooth/audio/aidl/` |
-| APEX Configuration | `packages/modules/Bluetooth/apex/` |
-| Floss (Linux) | `packages/modules/Bluetooth/floss/` |
-| Pandora Testing | `packages/modules/Bluetooth/pandora/` |
+| A2DP 编解码器 | `packages/modules/Bluetooth/system/stack/a2dp/` |
+| Rust GATT 服务器 | `packages/modules/Bluetooth/system/rust/private_gatt/` |
+| Rust LE Audio（ISO、PA 同步） | `packages/modules/Bluetooth/system/rust/src/le_audio/` |
+| LE Audio 外设（原生） | `packages/modules/Bluetooth/system/bta/le_audio/server/` |
+| 距离测量（CS） | `packages/modules/Bluetooth/system/gd/hci/distance_measurement_manager.h` |
+| 音频 HAL 接口 | `packages/modules/Bluetooth/system/audio_hal_interface/` |
+| 蓝牙 AIDL HAL | `hardware/interfaces/bluetooth/aidl/` |
+| 蓝牙音频 HAL | `hardware/interfaces/bluetooth/audio/aidl/` |
+| APEX 配置 | `packages/modules/Bluetooth/apex/` |
+| Floss（Linux） | `packages/modules/Bluetooth/floss/` |
+| Pandora 测试 | `packages/modules/Bluetooth/pandora/` |
 
-### Further Reading
+### 延伸阅读
 
-The Bluetooth specification itself is freely available from the Bluetooth SIG
-at https://www.bluetooth.com/specifications/specs/. Key specification documents
-relevant to AOSP:
+蓝牙规范本身可从蓝牙 SIG 官网 https://www.bluetooth.com/specifications/specs/ 免费获取。与 AOSP 相关的关键规范文档包括：
 
-- **Core Specification 6.0**: The foundational Bluetooth specification
-  defining the radio, baseband, L2CAP, SDP, GAP, and GATT protocols, and the
-  Channel Sounding feature that AOSP's distance-measurement API builds on.
-- **A2DP 1.4**: Advanced Audio Distribution Profile specification, defining
-  audio streaming procedures and SBC codec requirements.
-- **HFP 1.9**: Hands-Free Profile specification with LC3 super wideband
-  audio support.
-- **AVRCP 1.6.2**: Audio/Video Remote Control Profile with browsing and
-  cover art support.
-- **LE Audio (BAP, CSIP, VCP, etc.)**: The family of specifications for
-  next-generation Bluetooth audio over LE transport.
+- **核心规范 6.0**：基础蓝牙规范，定义了射频、基带、L2CAP、SDP、GAP 和 GATT 协议，以及 AOSP 距离测量 API 所基于的信道探测功能。
+- **A2DP 1.4**：高级音频分发 Profile 规范，定义了音频流过程和 SBC 编解码器要求。
+- **HFP 1.9**：免提 Profile 规范，支持 LC3 超宽带音频。
+- **AVRCP 1.6.2**：音视频遥控 Profile，支持浏览和封面艺术。
+- **LE Audio（BAP、CSIP、VCP 等）**：针对 LE 传输的下一代蓝牙音频的系列规范。
 
-Within AOSP, the Bluetooth team maintains documentation in:
+在 AOSP 内部，蓝牙团队在以下位置维护文档：
 
-- `packages/modules/Bluetooth/system/doc/` -- Native stack design documents
-- `packages/modules/Bluetooth/system/gd/docs/` -- Gabeldorsche design docs
-- `packages/modules/Bluetooth/system/gd/README.md` -- GD overview
+- `packages/modules/Bluetooth/system/doc/` —— 原生堆栈设计文档
+- `packages/modules/Bluetooth/system/gd/docs/` —— Gabeldorsche 设计文档
+- `packages/modules/Bluetooth/system/gd/README.md` —— GD 概述

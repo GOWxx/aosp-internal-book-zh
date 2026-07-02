@@ -1,37 +1,23 @@
-# Chapter 33: Location Services
+# 第33章：位置服务
 
-Location services form one of the most privacy-sensitive yet indispensable
-subsystems in Android.  They unite satellite receivers, cell-tower databases,
-Wi-Fi fingerprinting engines, and sensor fusion algorithms behind a single
-framework API -- `LocationManager` -- while enforcing a multi-tier permission
-model that distinguishes fine, coarse, foreground, and background access.  This
-chapter traces every layer of that stack, from the public SDK surface through
-`LocationManagerService`, the GNSS HAL AIDL contract, the fused and network
-location providers, geofencing, geocoding, and the GeoTZ module that converts
-a position into a time-zone identifier.  It covers the state of the subsystem in
-Android 17, where the GNSS HAL has reached AIDL version 7, the structured GNSS
-assistance interface has replaced opaque PSDS blobs for new hardware, and a
-sweep of feature-flag removals has turned several once-experimental behaviors
-(population-density coarsening, GNSS assistance injection) into the default
-code path.
+位置服务构成了 Android 中最具隐私敏感性却又不可或缺的子系统之一。它将卫星接收器、基站数据库、Wi-Fi 指纹引擎和传感器融合算法统一到单个框架 API —— `LocationManager` —— 背后，同时强制执行一个多层权限模型，区分精细、粗略、前台和后台访问。本章追踪该栈的每一层，从公开 SDK 表面，经过 `LocationManagerService`、GNSS HAL AIDL 契约、融合和网络位置提供者、地理围栏、地理编码，以及将位置转换为时区标识符的 GeoTZ 模块。它涵盖了 Android 17 中该子系统的状态：GNSS HAL 已达到 AIDL 版本 7；结构化 GNSS 辅助接口已取代了新硬件的不透明 PSDS 数据块；一系列功能标志的移除将若干曾经实验性的行为（人口密度粗化、GNSS 辅助注入）转变为默认代码路径。
 
-All source paths are relative to the AOSP root unless stated otherwise.
+除非另有说明，所有源代码路径均相对于 AOSP 根目录。
 
 ---
+## 33.1  位置架构
 
-## 33.1  Location Architecture
+### 33.1.1  三大支柱
 
-### 33.1.1  The Three Pillars
+Android 的位置子系统构建在三个概念性支柱之上：
 
-Android's location subsystem is built on three conceptual pillars:
-
-| Pillar | Purpose | Key Artifact |
+| 支柱 | 用途 | 关键构件 |
 |--------|---------|--------------|
-| **Provider abstraction** | Hides the diversity of positioning engines behind a common interface | `AbstractLocationProvider` |
-| **Request multiplexing** | Collapses hundreds of app requests into one optimal request per provider | `LocationProviderManager` |
-| **Permission enforcement** | Gates every data flow with fine/coarse/background checks | `LocationPermissions` |
+| **提供者抽象层** | 通过统一接口屏蔽定位引擎的多样性 | `AbstractLocationProvider` |
+| **请求复用** | 将数百个应用请求合并为每个提供者的一个最优请求 | `LocationProviderManager` |
+| **权限强制执行** | 通过精细/粗略/后台检查管控每个数据流 | `LocationPermissions` |
 
-### 33.1.2  Layer Diagram
+### 33.1.2  层次图
 
 ```mermaid
 graph TB
@@ -74,26 +60,24 @@ graph TB
     L --> M
 ```
 
-**Source:** `frameworks/base/location/java/android/location/LocationManager.java` --
-the public SDK class annotated `@SystemService(Context.LOCATION_SERVICE)`.
+**来源:** `frameworks/base/location/java/android/location/LocationManager.java` ——
+标注为 `@SystemService(Context.LOCATION_SERVICE)` 的公共 SDK 类。
 
-### 33.1.3  Provider Names
+### 33.1.3  提供者名称
 
-`LocationManagerService` defines well-known string constants that label each
-provider.  They match the constants in `LocationManager`:
+`LocationManagerService` 定义了用于标识每个提供者的众所周知字符串常量。它们与 `LocationManager` 中的常量对应：
 
-| Constant | Value | Description |
+| 常量 | 值 | 描述 |
 |----------|-------|-------------|
-| `GPS_PROVIDER` | `"gps"` | Satellite-based (GNSS) |
-| `NETWORK_PROVIDER` | `"network"` | Cell/Wi-Fi based |
-| `FUSED_PROVIDER` | `"fused"` | Sensor-fused best estimate |
-| `PASSIVE_PROVIDER` | `"passive"` | Listens to all updates, no active fix |
-| `GPS_HARDWARE_PROVIDER` | `"gps_hardware"` | Raw GNSS HAL, requires `LOCATION_HARDWARE` |
+| `GPS_PROVIDER` | `"gps"` | 基于卫星（GNSS） |
+| `NETWORK_PROVIDER` | `"network"` | 基于蜂窝/Wi-Fi |
+| `FUSED_PROVIDER` | `"fused"` | 传感器融合最佳估算 |
+| `PASSIVE_PROVIDER` | `"passive"` | 监听所有更新，不主动定位 |
+| `GPS_HARDWARE_PROVIDER` | `"gps_hardware"` | 原始GNSS硬件抽象层，要求 `LOCATION_HARDWARE` |
 
-### 33.1.4  Startup Sequence
+### 33.1.4  启动顺序
 
-`LocationManagerService.Lifecycle` extends `SystemService`.  Its boot-phase
-callbacks reveal the precise order:
+`LocationManagerService.Lifecycle` 继承自 `SystemService`。其启动阶段的回调揭示了精确的顺序：
 
 ```
 onStart()
@@ -118,38 +102,22 @@ onBootPhase(PHASE_THIRD_PARTY_APPS_CAN_START)
         8. bind GeofenceProxy -> GeofenceHardwareService
 ```
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java`,
-`onSystemThirdPartyAppsCanStart()` at lines 495-638.
+**来源:** `frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java`，
+第 495-638 行的 `onSystemThirdPartyAppsCanStart()` 方法。
 
-The network provider is created *before* the GNSS provider because, as the
-comment in the source states:
+网络提供者会在 GNSS 提供者**之前**创建，正如源代码中的注释所述：
 
-> "network provider should always be initialized before the gps provider since
-> the gps provider has unfortunate hard dependencies on the network provider"
+> "网络提供者应始终在GPS提供者之前初始化，因为GPS提供者对网络提供者存在不幸的硬依赖"
 
-Three details changed by Android 17 are worth calling out here:
+这里需要指出 Android 17 引入的三项细节变化：
 
-- **The GNSS provider can be a proxy overlay.** When
-  `config_useGnssHardwareProvider` is false, LMS first tries to bind an
-  external GNSS provider via `ProxyLocationProvider.create(..., ACTION_GNSS_PROVIDER,
-  config_enableGnssLocationOverlay, ...)` and only falls back to the in-process
-  `GnssLocationProvider` if no overlay is installed.  If an overlay *is* present,
-  the raw HAL is still exposed separately under `GPS_HARDWARE_PROVIDER` (guarded
-  by `LOCATION_HARDWARE`), because the GNSS HAL supports only a single client.
-- **Population density is no longer flag-gated.**  The
-  `ProxyPopulationDensityProvider` is registered unconditionally; the
-  `population_density_provider` and `density_based_coarse_locations` flags that
-  used to gate it were cleaned up, so the only condition is whether a provider
-  service exists on the device (§33.5.8).
-- **The GNSS assistance proxy moved into the GNSS subsystem.**  Rather than
-  being bound from `onSystemThirdPartyAppsCanStart()`, the
-  `ProxyGnssAssistanceProvider` is now registered inside
-  `GnssManagerService.onSystemReady()` (§33.10.5).
+- **GNSS 提供者可以是一个代理覆盖层。** 当 `config_useGnssHardwareProvider` 为 false 时，LMS 首先尝试通过 `ProxyLocationProvider.create(..., ACTION_GNSS_PROVIDER, config_enableGnssLocationOverlay, ...)` 绑定外部 GNSS 提供者，仅当未安装覆盖层时才回退到进程内的 `GnssLocationProvider`。如果**确实**存在覆盖层，原始 HAL 仍会作为单独的 `GPS_HARDWARE_PROVIDER` 暴露（受 `LOCATION_HARDWARE` 保护），因为 GNSS HAL 仅支持单个客户端。
+- **人口密度不再受标志位控制。** `ProxyPopulationDensityProvider` 无条件注册；之前用于控制它的 `population_density_provider` 和 `density_based_coarse_locations` 标志位已被清理，因此唯一条件是设备上是否存在提供者服务（§33.5.8）。
+- **GNSS 辅助代理已移入 GNSS 子系统。** `ProxyGnssAssistanceProvider` 不再从 `onSystemThirdPartyAppsCanStart()` 中绑定，而是现在在 `GnssManagerService.onSystemReady()` 内部注册（§33.10.5）。
 
-### 33.1.5  Source File Map
+### 33.1.5  源文件映射
 
-The location subsystem spans several directories.  Here is a complete
-source-tree map:
+位置子系统跨越多个目录。以下是完整的源文件树映射：
 
 ```
 frameworks/base/
@@ -266,7 +234,7 @@ packages/modules/GeoTZ/
     output_data/                     -- tzs2.dat binary
 ```
 
-### 33.1.6  Class Hierarchy
+### 33.1.6  类层次结构
 
 ```mermaid
 classDiagram
@@ -316,28 +284,22 @@ classDiagram
     DelegateLocationProvider <|-- StationaryThrottlingLocationProvider
 ```
 
-The control surface for any provider is the package-private
-`LocationProviderController` interface (`setRequest`, `start`, `stop`, `flush`,
-`sendExtraCommand`); `AbstractLocationProvider` exposes its state to
-`LocationProviderManager` through an inner `Controller` that implements it.
+任何提供者的控制接口是包私有的 `LocationProviderController` 接口（`setRequest`、`start`、`stop`、`flush`、`sendExtraCommand`）；`AbstractLocationProvider` 通过内部实现该接口的 `Controller` 将其状态暴露给 `LocationProviderManager`。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/provider/`
-(`AbstractLocationProvider.java`, `DelegateLocationProvider.java`,
-`StationaryThrottlingLocationProvider.java`, `MockableLocationProvider.java`,
-`LocationProviderController.java`).
+**来源:** `frameworks/base/services/core/java/com/android/server/location/provider/`
+（`AbstractLocationProvider.java`、`DelegateLocationProvider.java`、
+`StationaryThrottlingLocationProvider.java`、`MockableLocationProvider.java`、
+`LocationProviderController.java`）。
 
 ---
-
 ## 33.2  LocationManagerService
 
-`LocationManagerService` (LMS) is the single system service behind every
-`LocationManager` call.  It implements `ILocationManager.Stub` -- the Binder
-interface that apps invoke via `Context.getSystemService(Context.LOCATION_SERVICE)`.
+`LocationManagerService` (LMS) 是每个 `LocationManager` 调用背后的单一系统服务。它实现了 `ILocationManager.Stub`——应用通过 `Context.getSystemService(Context.LOCATION_SERVICE)` 调用的 Binder 接口。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java`
-(2073 lines in Android 17).
+**源码：** `frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java`
+（在 Android 17 中为 2073 行）。
 
-### 33.2.1  Fields and Data Structures
+### 33.2.1  字段与数据结构
 
 ```java
 public class LocationManagerService extends ILocationManager.Stub
@@ -357,14 +319,11 @@ public class LocationManagerService extends ILocationManager.Stub
 }
 ```
 
-The `mProviderManagers` list contains one `LocationProviderManager` per
-registered provider.  The `CopyOnWriteArrayList` pattern allows lock-free
-reads during the frequent `getLocationProviderManager(name)` lookups.
+`mProviderManagers` 列表包含每个已注册提供者的一个 `LocationProviderManager`。`CopyOnWriteArrayList` 模式允许在频繁的 `getLocationProviderManager(name)` 查找中实现无锁读取。
 
-### 33.2.2  The Injector Pattern
+### 33.2.2  Injector 模式
 
-LMS uses an `Injector` interface to decouple itself from Android system
-services.  This makes it testable without a full system-server environment.
+LMS 使用一个 `Injector` 接口来解耦自身与 Android 系统服务。这使得它可以在没有完整系统服务环境的情况下进行测试。
 
 ```mermaid
 graph LR
@@ -387,16 +346,14 @@ graph LR
     LMS[LocationManagerService] --> Injector
 ```
 
-Each helper has a `System*` concrete implementation (e.g.,
-`SystemSettingsHelper`, `SystemEmergencyHelper`) that wraps actual system
-APIs.
+每个辅助类都有一个包装了实际系统 API 的 `System*` 具体实现（例如 `SystemSettingsHelper`、`SystemEmergencyHelper`）。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/injector/`
-(20+ files).
+**源码：** `frameworks/base/services/core/java/com/android/server/location/injector/`
+（20+ 个文件）。
 
-### 33.2.3  Provider Management
+### 33.2.3  提供者管理
 
-#### Adding a provider
+#### 添加提供者
 
 ```java
 void addLocationProviderManager(
@@ -430,22 +387,11 @@ void addLocationProviderManager(
 }
 ```
 
-The `StationaryThrottlingLocationProvider` decorator reduces fix frequency
-when the device is in doze and the accelerometer indicates it is stationary,
-replaying the last known location at a long interval instead of asking the
-hardware for new fixes.
+当设备处于休眠状态且加速度计表明设备静止时，`StationaryThrottlingLocationProvider` 装饰器会降低修复频率，以长间隔重放最后已知位置，而不是向硬件请求新修复。
 
-The gating logic was simplified in Android 17.  The old
-`Flags.disableStationaryThrottling()` flag was removed, and the throttling
-decorator is now applied to **only** the GPS provider, and only when both
-`Flags.keepGnssStationaryThrottling()` is enabled and the
-`Settings.Global.LOCATION_ENABLE_STATIONARY_THROTTLE` setting is on.  That
-setting defaults to 1 (on) on phones but 0 (off) on Wear OS devices
-(`FEATURE_WATCH`), where the small form factor makes stationary detection
-less reliable.  In other words, network and fused providers are no longer
-wrapped, which is a behavior change from earlier releases.
+在 Android 17 中，门控逻辑得到了简化。旧的 `Flags.disableStationaryThrottling()` 标志已被移除，节流装饰器现在仅应用于 **仅** GPS 提供者，并且仅在同时启用 `Flags.keepGnssStationaryThrottling()` 且 `Settings.Global.LOCATION_ENABLE_STATIONARY_THROTTLE` 设置为开启时生效。该设置在手机上默认为 1（开启），但在 Wear OS 设备（`FEATURE_WATCH`）上默认为 0（关闭），因为小尺寸外观使得静止检测可靠性较低。换句话说，网络和融合提供者不再被包装，这是与早期版本的行为变化。
 
-#### Removing a provider
+#### 移除提供者
 
 ```java
 private void removeLocationProviderManager(LocationProviderManager manager) {
@@ -458,10 +404,9 @@ private void removeLocationProviderManager(LocationProviderManager manager) {
 }
 ```
 
-### 33.2.4  Request Handling
+### 33.2.4  请求处理
 
-When an application calls `LocationManager.requestLocationUpdates()`, the
-Binder call arrives at `registerLocationListener()`:
+当应用调用 `LocationManager.requestLocationUpdates()` 时，Binder 调用到达 `registerLocationListener()`：
 
 ```mermaid
 sequenceDiagram
@@ -484,66 +429,58 @@ sequenceDiagram
     LMS-->>App: ILocationListener.onLocationChanged(Location)
 ```
 
-The `validateLocationRequest()` method sanitizes and checks every field:
+`validateLocationRequest()` 方法会对每个字段进行清理和检查：
 
-1. **WorkSource** -- requires `UPDATE_DEVICE_STATS` permission.
-2. **Low-power mode** -- requires `LOCATION_HARDWARE` permission.
-3. **Hidden from AppOps** -- requires `UPDATE_APP_OPS_STATS`.
-4. **ADAS GNSS bypass** -- automotive only, GPS provider only.
-5. **Ignore location settings** -- requires bypass permission.
+1. **WorkSource** —— 需要 `UPDATE_DEVICE_STATS` 权限。
+2. **低功耗模式** —— 需要 `LOCATION_HARDWARE` 权限。
+3. **对 AppOps 隐藏** —— 需要 `UPDATE_APP_OPS_STATS`。
+4. **ADAS GNSS 旁路** —— 仅限汽车领域，仅限 GPS 提供者。
+5. **忽略位置设置** —— 需要旁路权限。
 
-### 33.2.5  Current Location Requests
+### 33.2.5  当前位置请求
 
-The `getCurrentLocation()` method is a one-shot variant.  LMS delegates to
-`LocationProviderManager.getCurrentLocation()` which returns an
-`ICancellationSignal` that the app can use to cancel the pending request.
+`getCurrentLocation()` 方法是一种一次性变体。LMS 委托给 `LocationProviderManager.getCurrentLocation()`，后者返回一个 `ICancellationSignal`，应用可以使用它来取消待处理的请求。
 
-### 33.2.6  Last Known Location
+### 33.2.6  最后已知位置
 
-`getLastLocation()` returns the most recent cached `Location` for the
-specified provider.  It goes through `LocationProviderManager.getLastLocation()`
-which applies the same permission checks and coarse-location fudging.
+`getLastLocation()` 返回指定提供者最近的缓存 `Location`。它经过 `LocationProviderManager.getLastLocation()`，该函数应用相同的权限检查和粗略位置模糊处理。
 
-### 33.2.7  Location Settings
+### 33.2.7  位置设置
 
-The enabled/disabled state of location per user is managed through
-`Settings.Secure.LOCATION_MODE`.  LMS listens for changes:
+每个用户的位置启用/禁用状态通过 `Settings.Secure.LOCATION_MODE` 管理。LMS 监听变化：
 
 ```java
 mInjector.getSettingsHelper().addOnLocationEnabledChangedListener(
     this::onLocationModeChanged);
 ```
 
-When the mode changes, LMS:
+当模式改变时，LMS：
 
-1. Invalidates the `LocationManager` local caches.
-2. Logs the event.
-3. Broadcasts `LocationManager.MODE_CHANGED_ACTION`.
-4. Refreshes AppOps restrictions for the affected user.
+1. 使 `LocationManager` 本地缓存失效。
+2. 记录事件。
+3. 广播 `LocationManager.MODE_CHANGED_ACTION`。
+4. 刷新受影响用户的 AppOps 限制。
 
-### 33.2.8  The LocationProviderManager
+### 33.2.8  LocationProviderManager
 
-`LocationProviderManager` (LPM) is the heart of the request-multiplexing
-logic.  At 3123 lines, it is the largest single class in the location package.
-Each instance manages a single named provider.
+`LocationProviderManager` (LPM) 是请求复用逻辑的核心。它包含 3123 行，是位置包中最大的单个类。每个实例管理一个指定名称的提供者。
 
-Key responsibilities:
+关键职责：
 
-| Responsibility | Mechanism |
-|----------------|-----------|
-| Merge N app requests into 1 provider request | `mergeRegistrations()` |
-| Track per-registration state (active, permission) | `Registration` inner class |
-| Deliver locations to matching registrations | `deliverToListeners()` |
-| Apply coarse-location fudging for COARSE clients | `LocationFudger` |
-| Handle mock providers for testing | `setMockProvider()` |
-| Support provider-request listeners for diagnostics | `addProviderRequestListener()` |
+| 职责 | 机制 |
+|------|------|
+| 将 N 个应用请求合并为 1 个提供者请求 | `mergeRegistrations()` |
+| 跟踪每个注册的状态（活跃、权限） | `Registration` 内部类 |
+| 向匹配的注册分发位置信息 | `deliverToListeners()` |
+| 为 COARSE 客户端应用粗略位置模糊处理 | `LocationFudger` |
+| 处理用于测试的模拟提供者 | `setMockProvider()` |
+| 支持用于诊断的提供者请求监听器 | `addProviderRequestListener()` |
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/provider/LocationProviderManager.java`
+**源码：** `frameworks/base/services/core/java/com/android/server/location/provider/LocationProviderManager.java`
 
-### 33.2.9  LocationProviderManager Constants and Thresholds
+### 33.2.9  LocationProviderManager 常量与阈值
 
-LPM defines several constants that control its behavior.  Understanding
-them is essential for diagnosing location-delivery issues:
+LPM 定义了多个控制其行为的常量。理解这些常量对于诊断位置分发问题至关重要：
 
 ```java
 // Fastest interval for coarse-location clients (10 minutes)
@@ -574,60 +511,49 @@ private static final long WAKELOCK_TIMEOUT_MS = 30 * 1000;
 private static final long TEMPORARY_APP_ALLOWLIST_DURATION_MS = 10 * 1000;
 ```
 
-The `MIN_COARSE_INTERVAL_MS` of 10 minutes is a hard floor for coarse
-clients.  Even if an app requests 1-second updates with only
-`ACCESS_COARSE_LOCATION`, LPM will clamp the effective interval to
-10 minutes.  This is a privacy measure to prevent coarse-location apps
-from inferring fine location through rapid position deltas.
+`MIN_COARSE_INTERVAL_MS` 为 10 分钟，是粗略客户端的硬性下限。即使一个应用仅使用 `ACCESS_COARSE_LOCATION` 请求每秒更新一次，LPM 也会将有效间隔限制为 10 分钟。这是一项隐私措施，防止粗略位置应用通过快速位置增量推断出精细位置。
 
-These constants are unchanged in Android 17, and were re-verified against
-`LocationProviderManager.java` lines 155-180.
+这些常量在 Android 17 中未改变，并已根据 `LocationProviderManager.java` 第 155-180 行重新验证。
 
-### 33.2.10  LPM Power Save Modes
+### 33.2.10  LPM 省电模式
 
-`LocationProviderManager` integrates with Android's battery-saver through
-the `LocationPowerSaveModeHelper`.  Four modes are defined:
+`LocationProviderManager` 通过 `LocationPowerSaveModeHelper` 与 Android 的省电模式集成。定义了四种模式：
 
-| Mode | Constant | Behavior |
-|------|----------|----------|
-| No change | `LOCATION_MODE_NO_CHANGE` | Normal operation |
-| GPS disabled screen-off | `LOCATION_MODE_GPS_DISABLED_WHEN_SCREEN_OFF` | GPS stops when screen is off |
-| All disabled screen-off | `LOCATION_MODE_ALL_DISABLED_WHEN_SCREEN_OFF` | All providers stop when screen off |
-| Foreground only | `LOCATION_MODE_FOREGROUND_ONLY` | Only foreground apps get updates |
-| Throttle screen-off | `LOCATION_MODE_THROTTLE_REQUESTS_WHEN_SCREEN_OFF` | Reduce frequency when screen off |
+| 模式 | 常量 | 行为 |
+|------|------|------|
+| 无变化 | `LOCATION_MODE_NO_CHANGE` | 正常运行 |
+| 屏幕关闭时禁用 GPS | `LOCATION_MODE_GPS_DISABLED_WHEN_SCREEN_OFF` | 屏幕关闭时 GPS 停止 |
+| 屏幕关闭时禁用所有 | `LOCATION_MODE_ALL_DISABLED_WHEN_SCREEN_OFF` | 屏幕关闭时所有提供者停止 |
+| 仅前台 | `LOCATION_MODE_FOREGROUND_ONLY` | 只有前台应用获得更新 |
+| 屏幕关闭时节流 | `LOCATION_MODE_THROTTLE_REQUESTS_WHEN_SCREEN_OFF` | 屏幕关闭时降低频率 |
 
-LPM listens for screen-interactive changes:
+LPM 监听屏幕交互状态变化：
 
 ```java
 mScreenInteractiveHelper.addListener(mScreenInteractiveChangedListener);
 ```
 
-When the screen turns off in `LOCATION_MODE_GPS_DISABLED_WHEN_SCREEN_OFF`
-mode and this is the GPS provider, the merged request is suppressed.
+当屏幕在 `LOCATION_MODE_GPS_DISABLED_WHEN_SCREEN_OFF` 模式下关闭且此提供者为 GPS 提供者时，合并请求被抑制。
 
-### 33.2.11  LPM Registration Types
+### 33.2.11  LPM 注册类型
 
-LPM supports three kinds of registrations:
+LPM 支持三种注册类型：
 
-1. **Listener registrations**: `ILocationListener` Binder callbacks for
-   continuous updates.
-2. **PendingIntent registrations**: Fires a `PendingIntent` with extras
-   containing the `Location`.
-3. **Current-location requests**: One-shot requests with an
-   `ICancellationSignal`, serviced by `getCurrentLocation()`.
+1. **监听器注册**：`ILocationListener` Binder 回调，用于持续更新。
+2. **PendingIntent 注册**：触发包含 `Location` 额外数据的 `PendingIntent`。
+3. **当前位置请求**：一次性请求，带 `ICancellationSignal`，由 `getCurrentLocation()` 处理。
 
-Each registration tracks:
+每个注册跟踪：
 
-- The `LocationRequest` (interval, quality, duration, etc.)
-- The `CallerIdentity` (uid, pid, package, attribution tag)
-- The `@PermissionLevel` (FINE, COARSE, or NONE)
-- Whether the calling process is in the foreground
-- Whether the registration is active (all preconditions met)
+- `LocationRequest`（间隔、质量、持续时间等）
+- `CallerIdentity`（uid、pid、包名、归属标签）
+- `@PermissionLevel`（FINE、COARSE 或 NONE）
+- 调用进程是否在前台
+- 注册是否活跃（所有前置条件满足）
 
-### 33.2.12  LPM Location Delivery Pipeline
+### 33.2.12  LPM 位置分发管道
 
-When a provider reports a new `LocationResult`, LPM processes it through
-a multi-stage pipeline:
+当提供者报告新的 `LocationResult` 时，LPM 通过一个多阶段管道处理它：
 
 ```mermaid
 graph TB
@@ -659,112 +585,69 @@ graph TB
     J -->|No| K
 ```
 
-The `AltitudeConverter` (when available) converts WGS84 ellipsoidal height
-to mean-sea-level altitude, improving the user experience for apps that
-display elevation.
+`AltitudeConverter`（可用时）将 WGS84 椭球高度转换为平均海平面高度，从而改善显示海拔的应用的用户体验。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/altitude/AltitudeService.java`
+**源码：** `frameworks/base/services/core/java/com/android/server/location/altitude/AltitudeService.java`
 
-### 33.2.13  Location Fudging Detail
+### 33.2.13  位置模糊处理细节
 
-When delivering to coarse-permission clients, `LocationFudger` obfuscates
-the true position.  The algorithm:
+当向具有粗略权限的客户端分发时，`LocationFudger` 会混淆真实位置。算法如下：
 
-1. Snaps the true coordinates to a grid whose cell width is `mAccuracyM`.
-   That width comes from `Settings.Secure` via
-   `SettingsHelper.getCoarseLocationAccuracyM()` and defaults to
-   `DEFAULT_COARSE_LOCATION_ACCURACY_M = 2000.0f` (2 km), floored at
-   `MIN_ACCURACY_M = 200.0f`.
-2. Adds a slowly-drifting random offset.  The offset is seeded from a
-   `SecureRandom` at construction (effectively per-boot) and is nudged by
-   `CHANGE_PER_INTERVAL` (3%) every `OFFSET_UPDATE_INTERVAL_MS` (1 hour) so
-   that the fudged position is not perfectly static yet does not reveal
-   movement faster than the grid resolution.
-3. The reported location is the grid-snapped position plus the offset, with
-   the reported accuracy set to `mAccuracyM`.
+1. 将真实坐标捕捉到一个网格中，网格的单元格宽度为 `mAccuracyM`。该宽度来自 `Settings.Secure`，通过 `SettingsHelper.getCoarseLocationAccuracyM()` 获取，默认值为 `DEFAULT_COURSE_LOCATION_ACCURACY_M = 2000.0f`（2 公里），下限为 `MIN_ACCURACY_M = 200.0f`。
+2. 添加一个缓慢漂移的随机偏移。该偏移在构造时由 `SecureRandom` 播种（实际上每次启动），并且每 `OFFSET_UPDATE_INTERVAL_MS`（1 小时）按 `CHANGE_PER_INTERVAL`（3%）进行调整，使模糊后的位置并非完全静止，但也无法揭示快于网格分辨率的移动。
+3. 报告的位置是网格捕捉位置加上偏移量，报告精度设置为 `mAccuracyM`。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/fudger/LocationFudger.java`
-and `injector/SystemSettingsHelper.java`.
+**源码：** `frameworks/base/services/core/java/com/android/server/location/fudger/LocationFudger.java`
+和 `injector/SystemSettingsHelper.java`。
 
-Since Android 14, `LocationFudger` can instead use the S2-cell density path,
-where `LocationFudgerCache` consults `ProxyPopulationDensityProvider` to pick a
-coarsening level per S2 cell.  In dense urban areas the cells are smaller
-(higher precision); in rural areas they are larger (stronger privacy
-protection).  In Android 17 this path is no longer flag-gated: the
-`density_based_coarse_locations` and `population_density_provider` flags were
-cleaned up, so the density algorithm runs whenever the cache has been populated
-from a non-null population-density provider, falling back to the legacy grid
-algorithm otherwise.
+自 Android 14 起，`LocationFudger` 可以改用 S2 单元密度路径，其中 `LocationFudgerCache` 咨询 `ProxyPopulationDensityProvider` 为每个 S2 单元选择粗化级别。在密集的城市区域，单元格较小（精度更高）；在农村区域，单元格较大（隐私保护更强）。在 Android 17 中，该路径不再受标志控制：`density_based_coarse_locations` 和 `population_density_provider` 标志已被清理，因此当缓存已从非空的种群密度提供者中填充时，密度算法会运行，否则回退到传统的网格算法。
 
-### 33.2.14  Event Logging
+### 33.2.14  事件日志
 
-LPM logs significant events to `LocationEventLog`:
+LPM 将重要事件记录到 `LocationEventLog`：
 
 ```java
 EVENT_LOG.logLocationEnabled(userId, enabled);
 EVENT_LOG.logAdasLocationEnabled(userId, enabled);
 ```
 
-These logs are visible through:
+这些日志可通过以下方式查看：
 
 ```bash
 adb shell dumpsys location
 ```
 
-The dump output includes:
+dump 输出包括：
 
-- Per-provider state (allowed, properties, identity)
-- All active registrations with their parameters
-- Recent location deliveries
-- Request merge results
+- 每个提供者的状态（允许、属性、标识）
+- 所有活跃的注册及其参数
+- 最近的位置分发
+- 请求合并结果
 
-### 33.2.15  Passive Provider
+### 33.2.15  被动提供者
 
-The `PassiveLocationProvider` receives a copy of every location that any
-other provider produces.  It never actively requests fixes.  Apps use
-`LocationManager.PASSIVE_PROVIDER` when they want opportunistic updates
-(e.g., a weather app that benefits from any movement detection without
-paying the battery cost of GPS).
+`PassiveLocationProvider` 接收其他任何提供者产生的每个位置的副本。它从不主动请求修复。应用在使用 `LocationManager.PASSIVE_PROVIDER` 时，希望获得机会性更新（例如，一个天气应用无需支付 GPS 的电量成本即可从任何移动检测中受益）。
 
-`PassiveLocationProviderManager` overrides the base `LocationProviderManager`
-to propagate locations from all other managers.
+`PassiveLocationProviderManager` 重写基础 `LocationProviderManager`，以传播来自所有其他管理器的位置。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/provider/PassiveLocationProvider.java`
+**源码：** `frameworks/base/services/core/java/com/android/server/location/provider/PassiveLocationProvider.java`
 
-### 33.2.16  Mock Location Providers
+### 33.2.16  模拟位置提供者
 
-`LocationManagerService` exposes `addTestProvider()` and
-`setTestProviderLocation()` for instrumentation and development.  Under the
-hood these install a `MockLocationProvider` that replaces the real provider
-until `removeTestProvider()` is called.  Mock providers require the
-`android.permission.ACCESS_MOCK_LOCATION` permission, which is only
-grantable on debug builds or to the selected mock-location app in Developer
-Settings.
+`LocationManagerService` 暴露了 `addTestProvider()` 和 `setTestProviderLocation()` 方法，用于插桩和开发。在内部，它们安装一个 `MockLocationProvider`，替换真实的提供者，直到调用 `removeTestProvider()` 为止。模拟提供者需要 `android.permission.ACCESS_MOCK_LOCATION` 权限，该权限仅可在调试版本或开发者设置中选定的模拟位置应用上授予。
 
 ---
-
 ## 33.3  GNSS HAL
 
-The Global Navigation Satellite System (GNSS) HAL is the primary hardware
-abstraction for satellite-based positioning.  Since Android 12 it uses the
-AIDL HAL interface; the legacy HIDL interfaces in `hardware/interfaces/gnss/1.0`
-through `2.1` are deprecated.
+全球导航卫星系统（Global Navigation Satellite System, GNSS）HAL 是基于卫星定位的主要硬件抽象层。自 Android 12 起，它使用 AIDL HAL 接口；位于 `hardware/interfaces/gnss/1.0` 到 `2.1` 的旧版 HIDL 接口已弃用。
 
-The AIDL interface is versioned and frozen per release.  As of Android 17 the
-current frozen version is **V7** (`android.hardware.gnss-V7`); the framework
-generates its stubs against the latest version through the `gnss_use_latest_hal`
-defaults in `hardware/interfaces/gnss/aidl/Android.bp`.  The Android 17
-compatibility matrix accepts GNSS HAL versions 2 through 7.  V7 adds the
-`CAPABILITY_ENGINE_RESTART_AFTER_POWER_MODE_CHANGE` capability (§33.3.9) and
-additive fields to the structured assistance parcelables; the structured GNSS
-assistance interface itself (§33.10.5) first appeared in V5.
+AIDL 接口按版本发布并冻结。截至 Android 17，当前冻结版本为 **V7**（`android.hardware.gnss-V7`）；框架通过 `hardware/interfaces/gnss/aidl/Android.bp` 中的 `gnss_use_latest_hal` 默认值，针对最新版本生成其桩代码。Android 17 兼容性矩阵接受 GNSS HAL 版本 2 至 7。V7 新增了 `CAPABILITY_ENGINE_RESTART_AFTER_POWER_MODE_CHANGE` 能力（§33.3.9）以及结构化辅助数据包（structured assistance parcelables）的附加字段；结构化 GNSS 辅助接口本身（§33.10.5）首次出现在 V5 中。
 
-**Source directory:** `hardware/interfaces/gnss/aidl/android/hardware/gnss/`
+**源目录：** `hardware/interfaces/gnss/aidl/android/hardware/gnss/`
 
-### 33.3.1  The IGnss Root Interface
+### 33.3.1  IGnss 根接口
 
-`IGnss.aidl` is the VINTF-stable root interface that every GNSS HAL
-implementation must expose.
+`IGnss.aidl` 是 VINTF 稳定的根接口，每个 GNSS HAL 实现都必须暴露该接口。
 
 ```mermaid
 graph TB
@@ -785,36 +668,28 @@ graph TB
     IGnss --> IGnssAssistanceInterface
 ```
 
-Each sub-interface in the diagram is reached through a `getExtension*` accessor
-on `IGnss` (for example `getExtensionGnssMeasurement()`,
-`getExtensionGnssConfiguration()`, `getExtensionGnssAssistanceInterface()`); the
-nullable ones (`getExtensionPsds()`, `getExtensionGnssBatching()`,
-`getExtensionGnssGeofence()`, `getExtensionGnssNavigationMessage()`,
-`getExtensionMeasurementCorrections()`) return null on hardware that does not
-implement them.
+图中的每个子接口通过 `IGnss` 上的 `getExtension*` 访问器访问（例如 `getExtensionGnssMeasurement()`、`getExtensionGnssConfiguration()`、`getExtensionGnssAssistanceInterface()`）；可空接口（`getExtensionPsds()`、`getExtensionGnssBatching()`、`getExtensionGnssGeofence()`、`getExtensionGnssNavigationMessage()`、`getExtensionMeasurementCorrections()`）在未实现的硬件上返回 null。
 
-**Source:** `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnss.aidl`
+**源：** `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnss.aidl`
 
-The key methods on `IGnss`:
+`IGnss` 上的关键方法：
 
-| Method | Purpose |
+| 方法 | 用途 |
 |--------|---------|
-| `setCallback(IGnssCallback)` | Register the framework callback |
-| `close()` | Tear down the session |
-| `start()` / `stop()` | Begin / stop location output |
-| `startSvStatus()` / `stopSvStatus()` | Begin / stop SV-status reporting |
-| `startNmea()` / `stopNmea()` | Begin / stop NMEA output |
-| `setPositionMode(PositionModeOptions)` | Configure recurrence, interval, accuracy, mode |
-| `injectTime(long timeMs, long timeReferenceMs, int uncertaintyMs)` | Inject NTP time |
-| `injectLocation(GnssLocation)` | Inject network location |
-| `injectBestLocation(GnssLocation)` | Inject best available location |
-| `deleteAidingData(GnssAidingData)` | Clear ephemeris/almanac for cold start |
+| `setCallback(IGnssCallback)` | 注册框架回调 |
+| `close()` | 拆除会话 |
+| `start()` / `stop()` | 开始/停止位置输出 |
+| `startSvStatus()` / `stopSvStatus()` | 开始/停止卫星状态报告 |
+| `startNmea()` / `stopNmea()` | 开始/停止 NMEA 输出 |
+| `setPositionMode(PositionModeOptions)` | 配置重复方式、间隔、精度、模式 |
+| `injectTime(long timeMs, long timeReferenceMs, int uncertaintyMs)` | 注入 NTP 时间 |
+| `injectLocation(GnssLocation)` | 注入网络位置 |
+| `injectBestLocation(GnssLocation)` | 注入最佳可用位置 |
+| `deleteAidingData(GnssAidingData)` | 清除星历/历书以实现冷启动 |
 
-`setPositionMode` takes a single `PositionModeOptions` parcelable rather than
-loose primitives; the parcelable bundles `mode`, `recurrence`, `minIntervalMs`,
-`preferredAccuracyMeters`, `preferredTimeMs`, and `lowPowerMode`.
+`setPositionMode` 接收一个 `PositionModeOptions` 数据包，而不是松散的原始类型；该数据包包含了 `mode`、`recurrence`、`minIntervalMs`、`preferredAccuracyMeters`、`preferredTimeMs` 和 `lowPowerMode`。
 
-### 33.3.2  Position Modes
+### 33.3.2  定位模式
 
 ```java
 @Backing(type="int")
@@ -825,19 +700,13 @@ enum GnssPositionMode {
 }
 ```
 
-In MS_BASED mode, the GNSS chipset downloads satellite orbit data (ephemeris,
-almanac) from assistance servers to accelerate time-to-first-fix (TTFF).  The
-HAL documents that `setPositionMode` should be passed only `MS_BASED` or
-`STANDALONE`, and recommends that implementations fall back to `MS_BASED` when
-`MS_ASSISTED` is requested and `MS_BASED` is supported.
+在 MS_BASED 模式下，GNSS 芯片组从辅助服务器下载卫星轨道数据（星历、历书），以加快首次定位时间（Time-To-First-Fix, TTFF）。HAL 文档指出，`setPositionMode` 应仅传入 `MS_BASED` 或 `STANDALONE`，并建议在请求 `MS_ASSISTED` 且支持 `MS_BASED` 时，实现回退到 `MS_BASED`。
 
-**Source:** `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnss.aidl`
-(`GnssPositionMode` enum).
+**源：** `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnss.aidl`（`GnssPositionMode` 枚举）。
 
-### 33.3.3  Satellite Constellations
+### 33.3.3  卫星星座
 
-Android supports all major GNSS constellations through the
-`GnssConstellationType` enum:
+Android 通过 `GnssConstellationType` 枚举支持所有主要的 GNSS 星座：
 
 ```java
 enum GnssConstellationType {
@@ -852,26 +721,24 @@ enum GnssConstellationType {
 }
 ```
 
-**Source:** `hardware/interfaces/gnss/aidl/android/hardware/gnss/GnssConstellationType.aidl`
+**源：** `hardware/interfaces/gnss/aidl/android/hardware/gnss/GnssConstellationType.aidl`
 
-Each satellite fix reports per-SV information through `GnssSvInfo`:
+每个卫星定位报告通过 `GnssSvInfo` 提供每颗卫星的信息：
 
-| Field | Type | Description |
+| 字段 | 类型 | 描述 |
 |-------|------|-------------|
-| `svid` | `int` | Satellite vehicle ID (1-63 depending on constellation) |
-| `constellation` | `GnssConstellationType` | Which GNSS system |
-| `cN0Dbhz` | `float` | Carrier-to-noise at antenna port (0-63 dB-Hz) |
-| `basebandCN0DbHz` | `float` | C/N0 at baseband |
-| `elevationDegrees` | `float` | Elevation above horizon |
-| `azimuthDegrees` | `float` | Azimuth from north |
-| `carrierFrequencyHz` | `long` | Carrier frequency (e.g., L1=1575.45 MHz) |
-| `svFlag` | `int` | Bitmask: has ephemeris, almanac, used in fix, has carrier freq |
+| `svid` | `int` | 卫星车辆 ID（取决于星座，1-63） |
+| `constellation` | `GnssConstellationType` | 属于哪个 GNSS 系统 |
+| `cN0Dbhz` | `float` | 天线端口的载波噪声比（0-63 dB-Hz） |
+| `basebandCN0DbHz` | `float` | 基带处的 C/N0 |
+| `elevationDegrees` | `float` | 相对于地平线的仰角 |
+| `azimuthDegrees` | `float` | 从北向起的方位角 |
+| `carrierFrequencyHz` | `long` | 载波频率（例如 L1=1575.45 MHz） |
+| `svFlag` | `int` | 位掩码：是否有星历、历书、用于定位、是否有载波频率 |
 
-### 33.3.4  GNSS Measurements
+### 33.3.4  GNSS 测量值
 
-The `GnssMeasurement` parcelable provides raw GNSS observables for
-applications performing their own position computation (e.g., PPP or RTK
-solutions).
+`GnssMeasurement` 数据包为执行自身位置计算（例如 PPP 或 RTK 解决方案）的应用程序提供原始 GNSS 观测值。
 
 ```mermaid
 graph LR
@@ -885,22 +752,21 @@ graph LR
     GnssMeasurement1 --> Fields1["svid<br>signalType<br>receivedSvTimeInNs<br>pseudorangeRateMps<br>accumulatedDeltaRangeM<br>antennaCN0DbHz<br>state"]
 ```
 
-**Source:** `hardware/interfaces/gnss/aidl/android/hardware/gnss/GnssMeasurement.aidl`
+**源：** `hardware/interfaces/gnss/aidl/android/hardware/gnss/GnssMeasurement.aidl`
 
-Key measurement fields:
+关键的测量字段：
 
-| Field | Description |
+| 字段 | 描述 |
 |-------|-------------|
-| `svid` | Satellite vehicle ID |
-| `signalType` | `GnssSignalType` (constellation + frequency + code type) |
-| `receivedSvTimeInNs` | Received satellite TOW in nanoseconds |
-| `pseudorangeRateMps` | Pseudorange rate (Doppler) in m/s |
-| `accumulatedDeltaRangeM` | Carrier phase accumulation in meters |
-| `antennaCN0DbHz` | C/N0 at antenna port |
-| `state` | Bit field indicating sync state (CODE_LOCK, BIT_SYNC, etc.) |
+| `svid` | 卫星车辆 ID |
+| `signalType` | `GnssSignalType`（星座 + 频率 + 码类型） |
+| `receivedSvTimeInNs` | 接收到的卫星帧内时间（纳秒） |
+| `pseudorangeRateMps` | 伪距率（多普勒），单位 m/s |
+| `accumulatedDeltaRangeM` | 载波相位累积，单位米 |
+| `antennaCN0DbHz` | 天线端口的 C/N0 |
+| `state` | 指示同步状态的位字段（CODE_LOCK、BIT_SYNC 等） |
 
-The measurement state is a progressive bit field.  As the receiver acquires
-the signal, more bits become set:
+测量状态是一个递进的位字段。随着接收机捕获信号，更多位被设置：
 
 ```
 STATE_UNKNOWN         -> 0
@@ -911,22 +777,17 @@ STATE_TOW_DECODED     -> full time-of-week
 STATE_TOW_KNOWN       -> TOW from any source
 ```
 
-### 33.3.5  Assisted GNSS (A-GNSS)
+### 33.3.5  辅助 GNSS (A-GNSS)
 
-A-GNSS reduces TTFF by providing the receiver with orbit predictions,
-reference time, and approximate position.  Without assistance, a cold
-start can take 30-60 seconds; with A-GNSS, TTFF can be reduced to
-under 5 seconds.
+A-GNSS 通过向接收机提供轨道预测、参考时间和近似位置来缩短 TTFF。无辅助时，冷启动可能需要 30-60 秒；使用 A-GNSS，TTFF 可缩短至 5 秒以下。
 
-The AIDL interface defines several assistance mechanisms:
+AIDL 接口定义了若干辅助机制：
 
-#### PSDS (Predicted Satellite Data Service)
+#### PSDS（预测卫星数据服务）
 
-Formerly called XTRA (Qualcomm proprietary name), PSDS provides
-multi-day orbit prediction files that allow the receiver to predict
-satellite positions without decoding the broadcast ephemeris.
+以前称为 XTRA（高通专有名称），PSDS 提供多天轨道预测文件，允许接收机无需解码广播星历即可预测卫星位置。
 
-The `IGnssPsds` interface:
+`IGnssPsds` 接口：
 
 ```java
 interface IGnssPsds {
@@ -935,45 +796,33 @@ interface IGnssPsds {
 }
 ```
 
-Note the parameter order: `psdsType` precedes `psdsData`.  The `PsdsType` enum
-is 1-based, not 0-based:
+注意参数顺序：`psdsType` 在 `psdsData` 之前。`PsdsType` 枚举基于 1 而非 0：
 
-| Type | Value | Description | Validity |
+| 类型 | 值 | 描述 | 有效期 |
 |------|-------|-------------|----------|
-| `LONG_TERM` | 1 | Extended orbit predictions | 1-14 days |
-| `NORMAL` | 2 | Standard orbit predictions | 1-3 days |
-| `REALTIME` | 3 | Real-time corrections | Minutes |
+| `LONG_TERM` | 1 | 扩展轨道预测 | 1-14 天 |
+| `NORMAL` | 2 | 标准轨道预测 | 1-3 天 |
+| `REALTIME` | 3 | 实时修正 | 分钟 |
 
-**Source:** `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnssPsds.aidl`
-and `PsdsType.aidl`.
+**源：** `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnssPsds.aidl` 和 `PsdsType.aidl`。
 
-The framework downloads PSDS data from servers configured in
-`gps_debug.conf` and injects it through `GnssNative.injectPsdsData()`.
+框架从 `gps_debug.conf` 中配置的服务器下载 PSDS 数据，并通过 `GnssNative.injectPsdsData()` 注入。
 
-#### AGNSS via RIL
+#### 通过 RIL 的 AGNSS
 
-The `IAGnss` and `IAGnssRil` interfaces provide data-plane and
-control-plane A-GNSS using the cellular radio.  This is used for:
+`IAGnss` 和 `IAGnssRil` 接口提供使用蜂窝无线电的数据平面和控制平面 A-GNSS。这用于：
 
-1. **SUPL (Secure User Plane Location)**: Location assistance data
-   delivered over the data plane (TCP/IP).
-2. **Control plane**: Assistance data delivered through cellular
-   signaling channels (for E911).
+1. **SUPL（安全用户平面定位）**：通过数据平面（TCP/IP）传送的定位辅助数据。
+2. **控制平面**：通过蜂窝信令信道传送的辅助数据（用于 E911）。
 
-The `IAGnssRil` interface provides the HAL with cellular identity
-information (cell ID, LAC/TAC, MCC/MNC) that it uses to obtain
-assistance data from the network.
+`IAGnssRil` 接口向 HAL 提供蜂窝身份信息（小区 ID、LAC/TAC、MCC/MNC），HAL 利用这些信息从网络获取辅助数据。
 
-#### Time and Location Injection
+#### 时间和位置注入
 
-Two simpler forms of assistance:
+两种更简单的辅助形式：
 
-1. **Time injection**: `injectTime(timeMs, timeReferenceMs, uncertaintyMs)`
-   provides NTP-synchronized time to reduce the search space.
-
-2. **Location injection**: `injectLocation(GnssLocation)` or
-   `injectBestLocation(GnssLocation)` provides an approximate
-   position from cell/Wi-Fi positioning.
+1. **时间注入**：`injectTime(timeMs, timeReferenceMs, uncertaintyMs)` 提供 NTP 同步的时间，以减少搜索空间。
+2. **位置注入**：`injectLocation(GnssLocation)` 或 `injectBestLocation(GnssLocation)` 提供来自小区/Wi-Fi 定位的近似位置。
 
 ```mermaid
 graph TB
@@ -1005,10 +854,9 @@ graph TB
     GLP -->|injectBestLocation| HAL
 ```
 
-### 33.3.6  The GnssNative JNI Bridge
+### 33.3.6  GnssNative JNI 桥接层
 
-The framework-side entry point for GNSS HAL interaction is `GnssNative`,
-a Java class with native method bindings via JNI.
+框架侧 GNSS HAL 交互的入口点是 `GnssNative`，这是一个通过 JNI 绑定本地方法的 Java 类。
 
 ```mermaid
 graph LR
@@ -1018,36 +866,33 @@ graph LR
     libgnss_jni.so -->|Binder| IGnss_HAL[IGnss HAL Process]
 ```
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/gnss/hal/GnssNative.java`
-(1762 lines in Android 17).
+**源：** `frameworks/base/services/core/java/com/android/server/location/gnss/hal/GnssNative.java`
+（Android 17 中为 1762 行）。
 
-`GnssNative` defines callback interfaces that components register to
-receive HAL events:
+`GnssNative` 定义了回调接口，组件通过注册这些接口来接收 HAL 事件：
 
-| Callback Interface | Events |
+| 回调接口 | 事件 |
 |-------------------|--------|
-| `BaseCallbacks` | `onHalStarted`, `onHalRestarted`, `onCapabilitiesChanged` |
-| `StatusCallbacks` | `onReportStatus`, `onReportFirstFix` |
+| `BaseCallbacks` | `onHalStarted`、`onHalRestarted`、`onCapabilitiesChanged` |
+| `StatusCallbacks` | `onReportStatus`、`onReportFirstFix` |
 | `SvStatusCallbacks` | `onReportSvStatus(GnssStatus)` |
-| `LocationCallbacks` | `onReportLocation`, `onReportLocations` |
+| `LocationCallbacks` | `onReportLocation`、`onReportLocations` |
 | `NmeaCallbacks` | `onReportNmea(timestamp)` |
 | `MeasurementCallbacks` | `onReportMeasurements(GnssMeasurementsEvent)` |
 | `NavigationMessageCallbacks` | `onReportNavigationMessage(GnssNavigationMessage)` |
 | `AntennaInfoCallbacks` | `onReportAntennaInfo(List<GnssAntennaInfo>)` |
-| `GeofenceCallbacks` | transition, status, add/remove/pause/resume |
-| `AGpsCallbacks` | data-connection requests |
-| `PsdsCallbacks` | PSDS download requests |
-| `TimeCallbacks` | NTP time injection requests |
-| `LocationRequestCallbacks` | Location injection requests from HAL |
-| `NotificationCallbacks` | non-framework (NFW) location notifications |
-| `PowerStatsCallback` | asynchronous `GnssPowerStats` delivery |
-| `GnssAssistanceCallbacks` | structured GNSS assistance injection requests |
+| `GeofenceCallbacks` | 转换、状态、添加/移除/暂停/继续 |
+| `AGpsCallbacks` | 数据连接请求 |
+| `PsdsCallbacks` | PSDS 下载请求 |
+| `TimeCallbacks` | NTP 时间注入请求 |
+| `LocationRequestCallbacks` | 来自 HAL 的位置注入请求 |
+| `NotificationCallbacks` | 非框架 (NFW) 位置通知 |
+| `PowerStatsCallback` | 异步 `GnssPowerStats` 交付 |
+| `GnssAssistanceCallbacks` | 结构化 GNSS 辅助注入请求 |
 
-The `GnssAssistanceCallbacks` interface is the framework hook for the V5+
-structured-assistance HAL: `GnssManagerService` implements it and registers
-through `GnssNative.setGnssAssistanceCallbacks()` (§33.10.5).
+`GnssAssistanceCallbacks` 接口是框架用于 V5+ 结构化辅助 HAL 的钩子：`GnssManagerService` 实现该接口并通过 `GnssNative.setGnssAssistanceCallbacks()` 注册（§33.10.5）。
 
-Position-mode constants defined in `GnssNative`:
+`GnssNative` 中定义的定位模式常量：
 
 ```java
 public static final int GNSS_POSITION_MODE_STANDALONE  = 0;
@@ -1055,7 +900,7 @@ public static final int GNSS_POSITION_MODE_MS_BASED    = 1;
 public static final int GNSS_POSITION_MODE_MS_ASSISTED = 2;
 ```
 
-Aiding-data flags for `deleteAidingData()`:
+用于 `deleteAidingData()` 的辅助数据标志：
 
 ```java
 public static final int GNSS_AIDING_TYPE_EPHEMERIS    = 0x0001;
@@ -1067,16 +912,14 @@ public static final int GNSS_AIDING_TYPE_ALL          = 0xFFFF;
 
 ### 33.3.7  GnssLocationProvider
 
-`GnssLocationProvider` extends `AbstractLocationProvider` and implements
-a dozen callback interfaces from `GnssNative`.  It is the concrete provider
-that LMS registers under `GPS_PROVIDER`.
+`GnssLocationProvider` 继承自 `AbstractLocationProvider` 并实现了来自 `GnssNative` 的十几个回调接口。它是 LMS 在 `GPS_PROVIDER` 下注册的具体提供者。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/gnss/GnssLocationProvider.java`
-(1883 lines in Android 17).
+**源：** `frameworks/base/services/core/java/com/android/server/location/gnss/GnssLocationProvider.java`
+（Android 17 中为 1883 行）。
 
-#### Provider Properties
+#### 提供者属性
 
-The GNSS provider declares itself as follows:
+GNSS 提供者声明自身如下：
 
 ```java
 private static final ProviderProperties PROPERTIES = new ProviderProperties.Builder()
@@ -1089,11 +932,9 @@ private static final ProviderProperties PROPERTIES = new ProviderProperties.Buil
     .build();
 ```
 
-This tells the framework that this provider requires satellite visibility
-(outdoor use), provides altitude/speed/bearing, consumes high power, and
-offers fine accuracy.
+这告诉框架该提供者需要卫星可见性（户外使用），提供高度/速度/方向，消耗高功率，并提供精细精度。
 
-#### Key Timing Constants
+#### 关键时序常量
 
 ```java
 // Location update minimum interval
@@ -1120,15 +961,13 @@ private static final long MAX_RETRY_INTERVAL = 4 * 60 * 60 * 1000;
 private static final long MAX_BATCH_LENGTH_MS = DateUtils.DAY_IN_MILLIS;
 ```
 
-#### GPS Duty Cycling
+#### GPS 占空循环
 
-When the requested fix interval exceeds `GPS_POLLING_THRESHOLD_INTERVAL`
-(10 seconds), `GnssLocationProvider` enters a duty-cycling mode:
+当请求的定位间隔超过 `GPS_POLLING_THRESHOLD_INTERVAL`（10 秒）时，`GnssLocationProvider` 进入占空循环模式：
 
-1. **Navigating phase**: GPS hardware is powered on, acquiring a fix.
-2. **Hibernation phase**: GPS hardware is powered off (or in low-power mode).
-3. **Wake-up alarm**: An `AlarmManager` alarm fires to start the next
-   navigating phase.
+1. **导航阶段**：GPS 硬件通电，获取定位。
+2. **休眠阶段**：GPS 硬件断电（或处于低功耗模式）。
+3. **唤醒闹钟**：`AlarmManager` 闹钟触发以开始下一个导航阶段。
 
 ```mermaid
 stateDiagram-v2
@@ -1143,13 +982,11 @@ stateDiagram-v2
     TimedOut --> Hibernate : retry
 ```
 
-The wakelock management uses `mWakeLock` (a `PARTIAL_WAKE_LOCK` tagged
-`*location*:GnssLocationProvider`) to prevent the device from suspending
-during active navigation and fix delivery.
+唤醒锁管理使用 `mWakeLock`（一个标记为 `*location*:GnssLocationProvider` 的 `PARTIAL_WAKE_LOCK`），以防止设备在主动导航和定位交付期间挂起。
 
-#### Location Extras
+#### 位置附加信息
 
-Every GNSS fix includes extras in the `Bundle`:
+每个 GNSS 定位在 `Bundle` 中都包含附加信息：
 
 ```java
 class LocationExtras {
@@ -1159,26 +996,18 @@ class LocationExtras {
 }
 ```
 
-These are accessible via `location.getExtras().getInt("satellites")` etc.
+可通过 `location.getExtras().getInt("satellites")` 等访问这些信息。
 
-Key behaviors:
+关键行为：
 
-1. **Position-mode selection**: Prefers `MS_BASED` for faster TTFF;
-   falls back to `STANDALONE` if the HAL does not support it.
-2. **PSDS download**: When the HAL requests assistance data via
-   `GnssNative.PsdsCallbacks`, the provider downloads the file over
-   HTTP using `GnssPsdsDownloader` and injects it.
-3. **NTP time injection**: `NetworkTimeHelper` obtains NTP time and
-   injects it through `GnssNative.injectTime()`.
-4. **Satellite blocklist**: `GnssSatelliteBlocklistHelper` lets operators
-   block specific SVIDs by constellation.
-5. **Automotive suspend**: `setAutomotiveGnssSuspended()` halts GNSS
-   entirely for power savings on parked vehicles.
-6. **Batching**: If the HAL supports it, locations are batched on-chip
-   and flushed periodically, avoiding frequent application-processor
-   wakes.
+1. **定位模式选择**：优先使用 `MS_BASED` 以获得更快的 TTFF；如果 HAL 不支持，则回退到 `STANDALONE`。
+2. **PSDS 下载**：当 HAL 通过 `GnssNative.PsdsCallbacks` 请求辅助数据时，提供者使用 `GnssPsdsDownloader` 通过 HTTP 下载文件并注入。
+3. **NTP 时间注入**：`NetworkTimeHelper` 获取 NTP 时间并通过 `GnssNative.injectTime()` 注入。
+4. **卫星黑名单**：`GnssSatelliteBlocklistHelper` 允许运营商按星座阻止特定的 SVID。
+5. **汽车挂起**：`setAutomotiveGnssSuspended()` 完全停止 GNSS 以节省停车车辆的功耗。
+6. **批处理**：如果 HAL 支持，位置在芯片上分批缓存并定期刷新，避免频繁唤醒应用处理器。
 
-#### PSDS Download Flow
+#### PSDS 下载流程
 
 ```mermaid
 sequenceDiagram
@@ -1200,7 +1029,7 @@ sequenceDiagram
     GLP->>GLP: Release mDownloadPsdsWakeLock
 ```
 
-PSDS server URLs are configured in `gps_debug.conf`:
+PSDS 服务器 URL 在 `gps_debug.conf` 中配置：
 
 ```
 LONGTERM_PSDS_SERVER_1=https://...
@@ -1209,35 +1038,33 @@ NORMAL_PSDS_SERVER=https://...
 REALTIME_PSDS_SERVER=https://...
 ```
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/gnss/gps_debug.conf`
+**源：** `frameworks/base/services/core/java/com/android/server/location/gnss/gps_debug.conf`
 
-#### Carrier Configuration Integration
+#### 运营商配置集成
 
-`GnssConfiguration` loads properties from multiple sources in priority order:
+`GnssConfiguration` 按优先级顺序从多个来源加载属性：
 
-1. `/vendor/etc/gps_debug.conf` -- vendor-specific GNSS configuration.
-2. `/etc/gps_debug.conf` -- system default.
-3. Carrier configuration via `CarrierConfigManager`.
+1. `/vendor/etc/gps_debug.conf` -- 供应商特定的 GNSS 配置。
+2. `/etc/gps_debug.conf` -- 系统默认值。
+3. 通过 `CarrierConfigManager` 的运营商配置。
 
-Key configuration properties:
+关键配置属性：
 
-| Property | Description |
+| 属性 | 描述 |
 |----------|-------------|
-| `SUPL_HOST` | SUPL (Secure User Plane Location) server hostname |
-| `SUPL_PORT` | SUPL server port |
-| `SUPL_MODE` | SUPL mode (MSA=0x02, MSB=0x01) |
-| `SUPL_VER` | SUPL protocol version |
-| `LPP_PROFILE` | LTE Positioning Protocol profile |
-| `GPS_LOCK` | GPS lock bitmask |
-| `ES_EXTENSION_SEC` | Emergency session extension (max 300s) |
-| `NFW_PROXY_APPS` | Non-framework proxy apps for visibility control |
-| `ENABLE_PSDS_PERIODIC_DOWNLOAD` | Periodic PSDS refresh |
+| `SUPL_HOST` | SUPL（安全用户平面定位）服务器主机名 |
+| `SUPL_PORT` | SUPL 服务器端口 |
+| `SUPL_MODE` | SUPL 模式（MSA=0x02, MSB=0x01） |
+| `SUPL_VER` | SUPL 协议版本 |
+| `LPP_PROFILE` | LTE 定位协议配置文件 |
+| `GPS_LOCK` | GPS 锁定位掩码 |
+| `ES_EXTENSION_SEC` | 紧急会话扩展（最长 300 秒） |
+| `NFW_PROXY_APPS` | 用于可见性控制的非框架代理应用 |
+| `ENABLE_PSDS_PERIODIC_DOWNLOAD` | 定期 PSDS 更新 |
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/gnss/GnssConfiguration.java`
+**源：** `frameworks/base/services/core/java/com/android/server/location/gnss/GnssConfiguration.java`
 
-When the SIM card changes (subscription or carrier config changed),
-`GnssLocationProvider` reloads the configuration to apply carrier-specific
-SUPL and LPP settings:
+当 SIM 卡发生变化（订阅或运营商配置更改）时，`GnssLocationProvider` 重新加载配置以应用运营商特定的 SUPL 和 LPP 设置：
 
 ```java
 private void subscriptionOrCarrierConfigChanged() {
@@ -1251,16 +1078,13 @@ private void subscriptionOrCarrierConfigChanged() {
 }
 ```
 
-#### Network-Initiated Location
+#### 网络发起的位置请求
 
-The `GpsNetInitiatedHandler` handles Network-Initiated (NI) location
-requests from the cellular network (e.g., for E911 positioning).  NI
-sessions can override user location settings during emergency calls.
+`GpsNetInitiatedHandler` 处理来自蜂窝网络的网络发起（Network-Initiated, NI）位置请求（例如用于 E911 定位）。NI 会话可以在紧急通话期间覆盖用户位置设置。
 
 ### 33.3.8  GnssManagerService
 
-`GnssManagerService` sits between `LocationManagerService` and
-`GnssNative`.  It manages all GNSS-specific listener APIs:
+`GnssManagerService` 位于 `LocationManagerService` 和 `GnssNative` 之间。它管理所有 GNSS 特定的监听器 API：
 
 ```java
 public class GnssManagerService implements GnssNative.GnssAssistanceCallbacks {
@@ -1278,100 +1102,78 @@ public class GnssManagerService implements GnssNative.GnssAssistanceCallbacks {
 }
 ```
 
-`GnssManagerService` implements `GnssNative.GnssAssistanceCallbacks`.  In its
-`onSystemReady()` it binds the `ProxyGnssAssistanceProvider` and, if one is
-present, registers itself with `mGnssNative.setGnssAssistanceCallbacks(this)` so
-the HAL can request structured assistance data (§33.10.5).
+`GnssManagerService` 实现了 `GnssNative.GnssAssistanceCallbacks`。在其 `onSystemReady()` 中，它绑定 `ProxyGnssAssistanceProvider`，如果存在的话，通过 `mGnssNative.setGnssAssistanceCallbacks(this)` 注册自身，以便 HAL 可以请求结构化辅助数据（§33.10.5）。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/gnss/GnssManagerService.java`
-(465 lines).
+**源：** `frameworks/base/services/core/java/com/android/server/location/gnss/GnssManagerService.java`
+（465 行）。
 
-The GNSS-specific APIs that pass through `GnssManagerService`:
+通过 `GnssManagerService` 的 GNSS 特定 API：
 
-| API | Permission Required |
+| API | 所需权限 |
 |-----|-------------------|
 | `registerGnssStatusCallback` | `ACCESS_FINE_LOCATION` |
 | `registerGnssNmeaCallback` | `ACCESS_FINE_LOCATION` |
-| `addGnssMeasurementsListener` | `ACCESS_FINE_LOCATION` (+ `LOCATION_HARDWARE` for correlation vectors) |
+| `addGnssMeasurementsListener` | `ACCESS_FINE_LOCATION`（+ 对于相关向量需要 `LOCATION_HARDWARE`） |
 | `addGnssNavigationMessageListener` | `ACCESS_FINE_LOCATION` |
-| `addGnssAntennaInfoListener` | none (antenna info is not PII) |
+| `addGnssAntennaInfoListener` | 无（天线信息不是 PII） |
 | `injectGnssMeasurementCorrections` | `LOCATION_HARDWARE` + `ACCESS_FINE_LOCATION` |
 
-### 33.3.9  GNSS Capabilities
+### 33.3.9  GNSS 能力
 
-The HAL reports its capabilities through a bitmask.  The framework wraps
-this in `GnssCapabilities`:
+HAL 通过位掩码报告其能力。框架将其封装在 `GnssCapabilities` 中：
 
-| Capability Bit | Value | Meaning |
+| 能力位 | 值 | 含义 |
 |---------------|-------|---------|
-| `CAPABILITY_SCHEDULING` | 1 << 0 | HAL can schedule periodic fixes |
-| `CAPABILITY_MSB` | 1 << 1 | MS-Based AGNSS supported |
-| `CAPABILITY_MSA` | 1 << 2 | MS-Assisted AGNSS supported |
-| `CAPABILITY_SINGLE_SHOT` | 1 << 3 | Single-shot fixes supported |
-| `CAPABILITY_ON_DEMAND_TIME` | 1 << 4 | Periodic time injection requested |
-| `CAPABILITY_GEOFENCING` | 1 << 5 | Hardware geofencing |
-| `CAPABILITY_MEASUREMENTS` | 1 << 6 | Raw measurements |
-| `CAPABILITY_NAV_MESSAGES` | 1 << 7 | Navigation messages |
-| `CAPABILITY_LOW_POWER_MODE` | 1 << 8 | Low power mode |
-| `CAPABILITY_SATELLITE_BLOCKLIST` | 1 << 9 | Satellite blocklisting |
-| `CAPABILITY_MEASUREMENT_CORRECTIONS` | 1 << 10 | Measurement corrections |
-| `CAPABILITY_ANTENNA_INFO` | 1 << 11 | Antenna information |
-| `CAPABILITY_CORRELATION_VECTOR` | 1 << 12 | Correlation vectors |
-| `CAPABILITY_SATELLITE_PVT` | 1 << 13 | Satellite PVT data |
-| `CAPABILITY_MEASUREMENT_CORRECTIONS_FOR_DRIVING` | 1 << 14 | Driving corrections |
-| `CAPABILITY_ACCUMULATED_DELTA_RANGE` | 1 << 15 | ADR (carrier phase) |
-| `CAPABILITY_ENGINE_RESTART_AFTER_POWER_MODE_CHANGE` | 1 << 16 | Engine restart after power-mode change (new in V7) |
+| `CAPABILITY_SCHEDULING` | 1 << 0 | HAL 可以调度定期定位 |
+| `CAPABILITY_MSB` | 1 << 1 | 支持基于 MS 的 AGNSS |
+| `CAPABILITY_MSA` | 1 << 2 | 支持 MS 辅助的 AGNSS |
+| `CAPABILITY_SINGLE_SHOT` | 1 << 3 | 支持单次定位 |
+| `CAPABILITY_ON_DEMAND_TIME` | 1 << 4 | 请求定期时间注入 |
+| `CAPABILITY_GEOFENCING` | 1 << 5 | 硬件地理围栏 |
+| `CAPABILITY_MEASUREMENTS` | 1 << 6 | 原始测量值 |
+| `CAPABILITY_NAV_MESSAGES` | 1 << 7 | 导航消息 |
+| `CAPABILITY_LOW_POWER_MODE` | 1 << 8 | 低功耗模式 |
+| `CAPABILITY_SATELLITE_BLOCKLIST` | 1 << 9 | 卫星黑名单 |
+| `CAPABILITY_MEASUREMENT_CORRECTIONS` | 1 << 10 | 测量值修正 |
+| `CAPABILITY_ANTENNA_INFO` | 1 << 11 | 天线信息 |
+| `CAPABILITY_CORRELATION_VECTOR` | 1 << 12 | 相关向量 |
+| `CAPABILITY_SATELLITE_PVT` | 1 << 13 | 卫星 PVT 数据 |
+| `CAPABILITY_MEASUREMENT_CORRECTIONS_FOR_DRIVING` | 1 << 14 | 驾驶修正 |
+| `CAPABILITY_ACCUMULATED_DELTA_RANGE` | 1 << 15 | ADR（载波相位） |
+| `CAPABILITY_ENGINE_RESTART_AFTER_POWER_MODE_CHANGE` | 1 << 16 | 电源模式更改后引擎重启（V7 新增） |
 
-**Source:** `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnssCallback.aidl`
+**源：** `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnssCallback.aidl`
 
-Bit 16, `CAPABILITY_ENGINE_RESTART_AFTER_POWER_MODE_CHANGE`, is the capability
-added in the Android 17 GNSS HAL (V7).  It tells the framework that the engine
-restarts when its power mode changes, which the framework surfaces through
-`GnssCapabilities.hasGnssEngineRestartAfterPowerModeChange()` (gated by the
-`gnss_capability_restart_engine_after_power_mode_change` flag).
+位 16，`CAPABILITY_ENGINE_RESTART_AFTER_POWER_MODE_CHANGE`，是 Android 17 GNSS HAL（V7）新增的能力。它告知框架引擎在其电源模式更改时会重启，框架通过 `GnssCapabilities.hasGnssEngineRestartAfterPowerModeChange()` 暴露此信息（受 `gnss_capability_restart_engine_after_power_mode_change` 标志控制）。
 
-When capabilities change, `GnssManagerService` broadcasts
-`ACTION_GNSS_CAPABILITIES_CHANGED` to all registered receivers.
+当能力发生变化时，`GnssManagerService` 向所有已注册的接收者广播 `ACTION_GNSS_CAPABILITIES_CHANGED`。
 
-### 33.3.10  GNSS Signal Types
+### 33.3.10  GNSS 信号类型
 
-The `GnssSignalType` parcelable combines constellation, carrier frequency,
-and code type into a single structure.  The HAL reports its supported signal
-types at initialization through `gnssSetSignalTypeCapabilitiesCb()`, enabling
-the framework to understand the receiver's multi-frequency capabilities
-(e.g., L1 + L5 dual-frequency GPS).
+`GnssSignalType` 数据包将星座、载波频率和码类型组合成一个结构。HAL 在初始化时通过 `gnssSetSignalTypeCapabilitiesCb()` 报告其支持的信号类型，使框架能够了解接收机的多频能力（例如 L1 + L5 双频 GPS）。
 
-Common signal types:
+常见的信号类型：
 
-| Constellation | Signal | Frequency | Code | Use |
+| 星座 | 信号 | 频率 | 码 | 用途 |
 |--------------|--------|-----------|------|-----|
-| GPS | L1 C/A | 1575.42 MHz | C | Legacy civil |
-| GPS | L1C | 1575.42 MHz | L1C | Modernized civil |
-| GPS | L5 | 1176.45 MHz | L5Q | High accuracy |
-| Galileo | E1 | 1575.42 MHz | E1B/E1C | Primary civil |
-| Galileo | E5a | 1176.45 MHz | E5aQ | High accuracy |
-| GLONASS | L1 OF | ~1602 MHz | L1OF | Legacy civil |
-| BeiDou | B1I | 1561.098 MHz | B1I | Civil |
-| BeiDou | B1C | 1575.42 MHz | B1C | Modernized |
-| QZSS | L1 C/A | 1575.42 MHz | C | Japan regional |
-| IRNSS | L5 | 1176.45 MHz | L5C | India regional |
+| GPS | L1 C/A | 1575.42 MHz | C | 传统民用 |
+| GPS | L1C | 1575.42 MHz | L1C | 现代化民用 |
+| GPS | L5 | 1176.45 MHz | L5Q | 高精度 |
+| Galileo | E1 | 1575.42 MHz | E1B/E1C | 主要民用 |
+| Galileo | E5a | 1176.45 MHz | E5aQ | 高精度 |
+| GLONASS | L1 OF | ~1602 MHz | L1OF | 传统民用 |
+| BeiDou | B1I | 1561.098 MHz | B1I | 民用 |
+| BeiDou | B1C | 1575.42 MHz | B1C | 现代化 |
+| QZSS | L1 C/A | 1575.42 MHz | C | 日本区域 |
+| IRNSS | L5 | 1176.45 MHz | L5C | 印度区域 |
 
-Multi-frequency receivers (L1 + L5 or similar) provide significant
-accuracy improvements through ionospheric-delay correction, as the
-ionosphere affects different frequencies differently.  The dual-frequency
-combination can eliminate the ionospheric error term entirely.
+多频接收机（L1 + L5 或类似）通过电离层延迟修正提供显著的精度提升，因为电离层对不同频率的影响不同。双频组合可以完全消除电离层误差项。
 
-`GnssSignalType.codeType` is a single-letter string drawn from the HAL's
-`CODE_TYPE_*` constants (`"A"`, `"B"`, `"C"`, ... `"Z"`, plus
-`CODE_TYPE_UNKNOWN`).  Several of those code-type strings document NavIC L1
-usage (data, pilot, and data+pilot), reflecting the NavIC (IRNSS) L1 signal
-support that Android 17 exposes at the SDK level through the new
-`gnss_api_navic_l1` flag (it adds `GnssNavigationMessage.TYPE_IRN_L1 = 0x0703`
-alongside the existing `TYPE_IRN_L5`).
+`GnssSignalType.codeType` 是一个单字母字符串，来自 HAL 的 `CODE_TYPE_*` 常量（`"A"`、`"B"`、`"C"`、... `"Z"`，加上 `CODE_TYPE_UNKNOWN`）。其中几个码类型字符串记录了 NavIC L1 的使用（数据、导频以及数据+导频），反映了 Android 17 通过新 `gnss_api_navic_l1` 标志在 SDK 层面暴露的 NavIC（IRNSS）L1 信号支持（它在现有的 `TYPE_IRN_L5` 旁边添加了 `GnssNavigationMessage.TYPE_IRN_L1 = 0x0703`）。
 
-### 33.3.11  GNSS Power Statistics
+### 33.3.11  GNSS 功耗统计
 
-The `IGnssPowerIndication` interface reports power consumption metrics:
+`IGnssPowerIndication` 接口报告功耗指标：
 
 ```java
 interface IGnssPowerIndication {
@@ -1380,51 +1182,43 @@ interface IGnssPowerIndication {
 }
 ```
 
-The `GnssPowerStats` include:
+`GnssPowerStats` 包括：
 
-| Metric | Description |
+| 指标 | 描述 |
 |--------|-------------|
-| `elapsedRealtime` | Timestamp of the report |
-| `totalEnergyMilliJoule` | Total energy consumed since boot |
-| `singlebandTrackingModeEnergyMilliJoule` | Energy in single-band tracking |
-| `multibandTrackingModeEnergyMilliJoule` | Energy in multi-band tracking |
-| `singlebandAcquisitionModeEnergyMilliJoule` | Energy in single-band acquisition |
-| `multibandAcquisitionModeEnergyMilliJoule` | Energy in multi-band acquisition |
-| `otherModesEnergyMilliJoule` | Energy in other modes per signal type |
+| `elapsedRealtime` | 报告的时间戳 |
+| `totalEnergyMilliJoule` | 自启动以来消耗的总能量 |
+| `singlebandTrackingModeEnergyMilliJoule` | 单频跟踪模式下的能量 |
+| `multibandTrackingModeEnergyMilliJoule` | 多频跟踪模式下的能量 |
+| `singlebandAcquisitionModeEnergyMilliJoule` | 单频捕获模式下的能量 |
+| `multibandAcquisitionModeEnergyMilliJoule` | 多频捕获模式下的能量 |
+| `otherModesEnergyMilliJoule` | 其他模式（按信号类型）下的能量 |
 
-These statistics are used by `GnssMetrics` for system health monitoring
-and are accessible through:
+这些统计数据被 `GnssMetrics` 用于系统健康监控，并可通过以下方式访问：
 
 ```bash
 adb shell dumpsys location
 ```
 
-### 33.3.12  GNSS Debug Interface
+### 33.3.12  GNSS 调试接口
 
-The `IGnssDebug` interface provides debugging information about the
-GNSS engine's internal state.  This includes:
+`IGnssDebug` 接口提供关于 GNSS 引擎内部状态的调试信息。这包括：
 
-- Current satellite ephemeris data
-- Time model information
-- Position estimates
-- Satellite health information
+- 当前卫星星历数据
+- 时间模型信息
+- 位置估计
+- 卫星健康信息
 
-This interface is primarily used for GNSS HAL conformance testing
-through VTS (Vendor Test Suite) tests.
+该接口主要用于通过 VTS（供应商测试套件）测试进行 GNSS HAL 一致性测试。
 
 ---
+## 33.4  融合位置提供器（Fused Location Provider）
 
-## 33.4  Fused Location Provider
+### 33.4.1  概述
 
-### 33.4.1  Overview
+融合位置提供器（Fused Location Provider，FLP）将来自全球导航卫星系统（GNSS）、无线网络（Wi-Fi）、蜂窝基站、气压传感器和惯性测量单元（IMU）的信号整合为单一、优化后的位置估算。在通过 Google 认证的设备上，此功能由 Google 移动服务（Google Play Services，GMS）实现；在 AOSP 中，它是一个可插拔的绑定服务（pluggable bound service）。
 
-The Fused Location Provider (FLP) combines signals from GNSS, Wi-Fi, cell
-towers, barometric pressure sensors, and inertial measurement units into a
-single, optimized position estimate.  On Google-certified devices, this is
-implemented by Google Play Services (GMS); on AOSP it is a pluggable bound
-service.
-
-### 33.4.2  How LMS Binds the FLP
+### 33.4.2  LMS 如何绑定 FLP
 
 ```java
 ProxyLocationProvider fusedProvider = ProxyLocationProvider.create(
@@ -1436,9 +1230,7 @@ ProxyLocationProvider fusedProvider = ProxyLocationProvider.create(
         com.android.internal.R.bool.config_fusedLocationOverlayUnstableFallback);
 ```
 
-The `ProxyLocationProvider` discovers the service by intent action
-`com.android.location.service.FusedProvider`.  The framework requires a
-direct-boot-aware fused provider to be present:
+`ProxyLocationProvider` 通过意图动作（intent action）`com.android.location.service.FusedProvider` 发现该服务。框架要求存在一个支持直接启动（direct-boot-aware）的融合提供器：
 
 ```java
 Preconditions.checkState(!mContext.getPackageManager()
@@ -1449,17 +1241,16 @@ Preconditions.checkState(!mContext.getPackageManager()
     "Unable to find a direct boot aware fused location provider");
 ```
 
-### 33.4.3  ProxyLocationProvider Binding
+### 33.4.3  ProxyLocationProvider 绑定过程
 
-The `ProxyLocationProvider` class handles the complexities of binding to
-an external location provider service.  It uses `ServiceWatcher` to:
+`ProxyLocationProvider` 类处理绑定到外部位置提供器服务的复杂性。它使用 `ServiceWatcher` 来：
 
-1. Discover the best matching service (system-only, highest version).
-2. Bind to it with appropriate flags.
-3. Automatically rebind if the service crashes or is updated.
-4. Marshal `ProviderRequest` objects across the Binder interface.
+1. 发现最佳匹配的服务（仅系统服务、最高版本）。
+2. 使用适当的标志绑定到该服务。
+3. 如果服务崩溃或更新，自动重新绑定。
+4. 通过 Binder 接口编组 `ProviderRequest` 对象。
 
-The binding sequence:
+绑定顺序：
 
 ```mermaid
 sequenceDiagram
@@ -1481,12 +1272,9 @@ sequenceDiagram
     FLP_Svc-->>PLP: reportLocation(LocationResult)
 ```
 
-When the service disconnects unexpectedly, `ServiceWatcher` automatically
-attempts to rebind.  During the disconnected period, the provider reports
-itself as not-allowed, and `LocationProviderManager` stops delivering
-updates to registered clients.
+当服务意外断开时，`ServiceWatcher` 会自动尝试重新绑定。在断开期间，该提供器报告自身为不允许状态（not-allowed），并且 `LocationProviderManager` 停止向已注册的客户端分发更新。
 
-### 33.4.4  FLP Architecture
+### 33.4.4  FLP 架构
 
 ```mermaid
 graph TB
@@ -1521,95 +1309,57 @@ graph TB
     FLP -->|LocationResult| LPM_F
 ```
 
-### 33.4.5  Power Efficiency
+### 33.4.5  功耗效率
 
-The FLP dynamically selects the cheapest positioning source that satisfies
-the merged request.  For a low-accuracy, long-interval request (e.g., a
-weather app requesting updates every 30 minutes), the FLP may rely entirely
-on cell-tower positioning without activating GNSS or Wi-Fi scanning.  For
-a navigation app requesting 1-second updates, it engages the full sensor
-suite including GNSS.
+FLP 会动态选择满足合并请求要求的最便宜的定位源。对于低精度、长间隔的请求（例如，天气应用每 30 分钟请求一次更新），FLP 可能完全依赖蜂窝基站定位，而不激活 GNSS 或 Wi-Fi 扫描。对于导航应用请求每秒更新一次的情况，它会启用包括 GNSS 在内的完整传感器套件。
 
-### 33.4.6  FLP Request Priorities
+### 33.4.6  FLP 请求优先级
 
-The `LocationRequest` API exposes a `quality` parameter that the FLP uses:
+`LocationRequest` API 暴露了一个 `quality` 参数，FLP 会使用该参数：
 
-| Quality | Constant | Behavior |
+| 质量等级 | 常量 | 行为 |
 |---------|----------|----------|
-| High accuracy | `QUALITY_HIGH_ACCURACY` | GNSS + Wi-Fi + cell |
-| Balanced | `QUALITY_BALANCED_POWER_ACCURACY` | Wi-Fi + cell |
-| Low power | `QUALITY_LOW_POWER` | Cell only |
-| Passive | `QUALITY_LOW_POWER` + passive | No active scanning |
+| 高精度 | `QUALITY_HIGH_ACCURACY` | GNSS + Wi-Fi + 蜂窝 |
+| 平衡 | `QUALITY_BALANCED_POWER_ACCURACY` | Wi-Fi + 蜂窝 |
+| 低功耗 | `QUALITY_LOW_POWER` | 仅蜂窝 |
+| 被动 | `QUALITY_LOW_POWER` + 被动 | 无主动扫描 |
 
-### 33.4.7  Stationary Throttling
+### 33.4.7  静止节流（Stationary Throttling）
 
-When the device is stationary (detected via accelerometer), the
-`StationaryThrottlingLocationProvider` wrapper reduces the effective fix
-rate.  This is a power optimization that the FLP cooperates with.
+当设备静止时（通过加速度计检测），`StationaryThrottlingLocationProvider` 封装器会降低有效定位更新率。这是一种功耗优化措施，FLP 配合其工作。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/provider/StationaryThrottlingLocationProvider.java`
+**源代码：** `frameworks/base/services/core/java/com/android/server/location/provider/StationaryThrottlingLocationProvider.java`
 
-The stationary detection uses `DeviceStationaryHelper`, which monitors
-the accelerometer for sustained stillness.  When stationary:
+静止检测使用 `DeviceStationaryHelper`，该助手通过加速度计监测持续静止状态。当设备静止时：
 
-1. The merged request interval is increased.
-2. Fewer fixes are requested from the underlying provider.
-3. Battery consumption drops significantly.
+1. 合并请求的间隔增大。
+2. 向底层提供器请求的定位更新减少。
+3. 电池消耗显著下降。
 
-The feature is controlled by:
+该特性由以下配置控制：
 
 ```java
 Settings.Global.LOCATION_ENABLE_STATIONARY_THROTTLE
 ```
 
-It defaults to enabled (1) on phones but disabled (0) on Wear OS devices
-where the small form factor makes stationary detection less reliable.
+在手机上默认启用（1），但在 Wear OS 设备上默认禁用（0），因为其较小的外形使静止检测不可靠。
 
-As described in §33.2.3, the gating was simplified in Android 17: the old
-`Flags.disableStationaryThrottling()` flag was removed, and the
-`StationaryThrottlingLocationProvider` wrapper is now applied to the **GPS
-provider only**, and only when `Flags.keepGnssStationaryThrottling()` is on and
-the setting above is enabled.  The fused provider is therefore no longer wrapped
-in the throttling decorator; an FLP implementation that wants to throttle while
-stationary now does so internally.
+如第 33.2.3 节所述，在 Android 17 中，门控逻辑已简化：旧的 `Flags.disableStationaryThrottling()` 标志已移除，并且 `StationaryThrottlingLocationProvider` 封装器现在仅应用于 **GPS 提供器**，且仅在 `Flags.keepGnssStationaryThrottling()` 开启且上述设置启用时生效。因此，融合提供器不再被节流装饰器包裹；希望实现静止节流的 FLP 实现现在在其内部完成。
 
-### 33.4.8  Altitude Conversion
+### 33.4.8  海拔转换
 
-Android provides an `AltitudeConverter` (in `android.location.altitude`) that
-converts GPS ellipsoidal height (WGS84) to mean-sea-level (MSL) altitude using a
-geoid model.  The geoid heights come from a bundled S2-cell map
-(`MapParamsProto`, keyed by `S2CellIdUtils`), not from a HAL.  The same
-converter is integrated into the location delivery pipeline in
-`LocationProviderManager` so apps that read `Location.getMslAltitudeMeters()`
-get a populated value.
+Android 提供了一个 `AltitudeConverter`（位于 `android.location.altitude`），该转换器使用大地水准面模型（geoid model）将 GPS 椭球高（WGS84）转换为平均海平面（MSL）海拔。大地水准面高度来自打包的 S2 单元地图（`MapParamsProto`，由 `S2CellIdUtils` 索引），而非来自硬件抽象层（HAL）。同一转换器已集成到 `LocationProviderManager` 中的位置分发管道中，因此读取 `Location.getMslAltitudeMeters()` 的应用会获得填充后的值。
 
-The conversion matters because GPS receivers natively report height above
-the WGS84 ellipsoid, which can differ from actual elevation above sea level
-by up to 100 meters in some locations.  Apps displaying elevation to users
-need MSL altitude for meaningful results.
+该转换很重要，因为 GPS 接收器原生报告的是相对于 WGS84 椭球的高度，在某些地点可能与实际海平面高程相差高达 100 米。向用户显示高程的应用需要 MSL 海拔才能获得有意义的结果。
 
-`AltitudeService` is the system-server side of this.  It is an
-`IAltitudeService.Stub` (published by `AltitudeService.Lifecycle` from
-`SystemServer`) that exposes `addMslAltitudeToLocation()` and
-`getGeoidHeight()` so that **vendor HAL clients** can request the same
-framework-side geoid conversions; both methods delegate to the
-`AltitudeConverter`.  The direction is the framework *serving* conversions to
-vendors, not the framework reading geoid heights from a HAL.  A
-`geoid_heights_via_altitude_hal` flag is defined in Android 17 to make geoid
-heights available via the Altitude HAL, but it is not yet wired into the
-service.
+`AltitudeService` 是系统服务端对应组件。它是一个 `IAltitudeService.Stub`（由 `SystemServer` 中的 `AltitudeService.Lifecycle` 发布），暴露了 `addMslAltitudeToLocation()` 和 `getGeoidHeight()` 方法，以便 **供应商 HAL 客户端** 可以请求相同框架端的大地水准面转换；这两个方法都委托给 `AltitudeConverter`。方向是框架 *向供应商提供* 转换服务，而非框架从 HAL 读取大地水准面高度。在 Android 17 中定义了一个 `geoid_heights_via_altitude_hal` 标志，用于通过海拔 HAL 提供大地水准面高度，但该标志尚未连接到服务中。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/altitude/AltitudeService.java`
+**源代码：** `frameworks/base/services/core/java/com/android/server/location/altitude/AltitudeService.java`
+## 33.5  网络位置提供者（Network Location Provider）
 
----
+### 33.5.1  概述
 
-## 33.5  Network Location Provider
-
-### 33.5.1  Overview
-
-The Network Location Provider (NLP) determines position using cell-tower
-and Wi-Fi access-point databases.  Like the FLP, it is a bound service
-discovered by intent action:
+网络位置提供者（Network Location Provider，NLP）利用基站和 Wi-Fi 接入点数据库来确定位置。与 FLP 类似，它是一个通过 Intent 动作发现并绑定的服务：
 
 ```java
 ProxyLocationProvider networkProvider = ProxyLocationProvider.create(
@@ -1620,64 +1370,46 @@ ProxyLocationProvider networkProvider = ProxyLocationProvider.create(
     com.android.internal.R.string.config_networkLocationProviderPackageName);
 ```
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java`,
-`onSystemThirdPartyAppsCanStart()` at lines 498-510.
+**来源：**`frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java`，
+`onSystemThirdPartyAppsCanStart()` 第 498–510 行。
 
-### 33.5.2  NLP vs. FLP
+### 33.5.2  NLP 与 FLP 对比
 
-| Aspect | Network Provider | Fused Provider |
-|--------|-----------------|----------------|
-| Intent action | `ACTION_NETWORK_PROVIDER` | `ACTION_FUSED_PROVIDER` |
-| Uses GNSS | No | Yes |
-| Typical accuracy | 20-200 m | 3-50 m |
-| Power cost | Low | Variable |
-| Primary use case | Coarse location for COARSE-permission apps | Best available location |
+| 方面           | 网络提供者（Network Provider） | 融合提供者（Fused Provider） |
+|----------------|-------------------------------|------------------------------|
+| Intent 动作    | `ACTION_NETWORK_PROVIDER`     | `ACTION_FUSED_PROVIDER`      |
+| 使用 GNSS      | 否                           | 是                           |
+| 典型精度       | 20–200 米                    | 3–50 米                      |
+| 功耗           | 低                           | 可变                         |
+| 主要使用场景   | 为 COARSE 权限应用提供粗略位置 | 提供最佳可用位置             |
 
-### 33.5.3  Cell-Tower Positioning
+### 33.5.3  基站定位
 
-The NLP uses `TelephonyManager` to obtain the current `CellInfo` list, which
-contains cell identities (MCC, MNC, LAC/TAC, CID).  These are looked up
-against a database (either local or server-side) to obtain an approximate
-position.
+NLP 使用 `TelephonyManager` 获取当前的 `CellInfo` 列表，其中包含小区标识（MCC、MNC、LAC/TAC、CID）。这些信息会与数据库（本地或服务器端）进行匹配，从而获得近似位置。
 
-### 33.5.4  Wi-Fi Positioning
+### 33.5.4  Wi-Fi 定位
 
-The NLP triggers Wi-Fi scans and collects BSSID/RSSI pairs.  These are
-matched against a Wi-Fi fingerprint database to triangulate position.  This
-typically achieves 10-50 meter accuracy in urban environments.
+NLP 触发 Wi-Fi 扫描并收集 BSSID/RSSI 对。将这些数据与 Wi-Fi 指纹数据库进行匹配，以三角测量出位置。在城市环境中，通常可实现 10–50 米的精度。
 
 ### 33.5.5  ProxyLocationProvider
 
-`ProxyLocationProvider` extends `AbstractLocationProvider` and uses
-`ServiceWatcher` to bind to the external service.  It marshals
-`ProviderRequest` objects to the bound service and receives
-`LocationResult` callbacks.
+`ProxyLocationProvider` 继承自 `AbstractLocationProvider`，并使用 `ServiceWatcher` 绑定到外部服务。它负责将 `ProviderRequest` 对象封送（marshal）给绑定的服务，并接收 `LocationResult` 回调。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/provider/proxy/ProxyLocationProvider.java`
+**来源：**`frameworks/base/services/core/java/com/android/server/location/provider/proxy/ProxyLocationProvider.java`
 
-### 33.5.6  ServiceWatcher Architecture
+### 33.5.6  ServiceWatcher 架构
 
-Both the NLP and FLP use the same `ServiceWatcher` infrastructure for
-service discovery and binding.  `ServiceWatcher` provides:
+NLP 和 FLP 都使用相同的 `ServiceWatcher` 基础设施进行服务发现与绑定。`ServiceWatcher` 提供以下功能：
 
-1. **Intent-based discovery**: Finds services matching a specific action.
-2. **Overlay support**: The config resources
-   `config_enableNetworkLocationOverlay` and
-   `config_networkLocationProviderPackageName` allow OEMs to overlay
-   the default provider package.
-3. **Version selection**: When multiple services match, the highest
-   version is chosen.
-4. **Current-user binding**: Services are bound in the context of the
-   current user.
-5. **Auto-reconnection**: If the service dies, `ServiceWatcher`
-   automatically rebinds.
+1. **基于 Intent 的发现**：查找匹配特定动作的服务。
+2. **覆盖（Overlay）支持**：配置资源 `config_enableNetworkLocationOverlay` 和 `config_networkLocationProviderPackageName` 允许 OEM 覆盖默认提供者包。
+3. **版本选择**：当有多个服务匹配时，选择版本最高的。
+4. **当前用户绑定**：服务在当前用户的上下文中绑定。
+5. **自动重连**：如果服务异常终止，`ServiceWatcher` 会自动重新绑定。
 
 ### 33.5.7  MockableLocationProvider
 
-Each real provider is wrapped in a `MockableLocationProvider` that
-allows seamless injection of mock locations for testing.  When
-`setMockProvider()` is called, the `MockableLocationProvider` redirects
-all requests to the `MockLocationProvider` instead of the real provider.
+每个真实的提供者都被包装在一个 `MockableLocationProvider` 中，该包装允许无缝注入模拟位置用于测试。当调用 `setMockProvider()` 时，`MockableLocationProvider` 会将所有请求重定向到 `MockLocationProvider` 而非真实提供者。
 
 ```mermaid
 graph LR
@@ -1686,50 +1418,33 @@ graph LR
     MLP -->|mock mode| MP[MockLocationProvider]
 ```
 
-This architecture means mock locations pass through the exact same
-delivery pipeline as real locations -- same permission checks, same
-fudging, same interval enforcement.
+这种架构意味着模拟位置会经过与真实位置完全相同的数据传递管道——同样的权限检查、同样的小数位调整（fudging）、同样的间隔强制。
 
-### 33.5.8  Population Density Provider
+### 33.5.8  人口密度提供者（Population Density Provider）
 
-Android 14 introduced the `ProxyPopulationDensityProvider`, bound via:
+Android 14 引入了 `ProxyPopulationDensityProvider`，通过以下方式绑定：
 
 ```java
 setProxyPopulationDensityProvider(
         ProxyPopulationDensityProvider.createAndRegister(mContext));
 ```
 
-This provider supplies population density data used by the
-`LocationFudgerCache` to implement density-based coarse-location fudging.
-In areas with high population density (cities), the fudging cells
-are smaller, maintaining reasonable utility for coarse-location apps.
-In rural areas, cells are larger for stronger privacy guarantees.
+该提供者提供人口密度数据，供 `LocationFudgerCache` 使用，以实现基于密度（density-based）的粗略位置小数位调整。在人口密度高的区域（城市），调整单元格较小，使得粗略位置应用仍具有合理的实用性。在农村地区，单元格较大，以提供更强的隐私保障。
 
-In Android 17 the binding is unconditional.  The
-`population_density_provider` and `density_based_coarse_locations` flags that
-used to gate this were cleaned up, so the only check is whether the device
-ships a population-density provider service: if `createAndRegister()` returns
-non-null, LMS installs a `LocationFudgerCache` over it and the density
-algorithm runs; otherwise it falls back to the legacy grid (§33.2.13).  LMS
-also logs `POPULATION_DENSITY_PROVIDER_LOADING_REPORTED` with the load time.
+在 Android 17 中，绑定是无条件的。曾经用于控制该功能的 `population_density_provider` 和 `density_based_coarse_locations` 标记已被清理，因此唯一的检查是设备是否提供了人口密度提供者服务：如果 `createAndRegister()` 返回非空，则 LMS 在其上安装 `LocationFudgerCache` 并运行密度算法；否则回退到传统的网格（§33.2.13）。LMS 还会记录 `POPULATION_DENSITY_PROVIDER_LOADING_REPORTED` 及其加载时间。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/provider/proxy/ProxyPopulationDensityProvider.java`
+**来源：**`frameworks/base/services/core/java/com/android/server/location/provider/proxy/ProxyPopulationDensityProvider.java`
 
 ---
+## 33.6  地理围栏（Geofencing）
 
-## 33.6  Geofencing
+地理围栏（Geofencing）允许应用程序定义地理区域，并在设备进入或离开这些区域时接收通知。Android 支持两层地理围栏：基于软件（位于 `GeofenceManager` 中）和硬件加速（通过 GNSS HAL）。
 
-Geofencing allows applications to define geographical regions and receive
-notifications when the device enters or exits them.  Android supports two
-geofencing layers: software-based (in `GeofenceManager`) and hardware-
-accelerated (through the GNSS HAL).
+### 33.6.1  软件地理围栏——GeofenceManager
 
-### 33.6.1  Software Geofencing -- GeofenceManager
+**源代码：** `frameworks/base/services/core/java/com/android/server/location/geofence/GeofenceManager.java`
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/geofence/GeofenceManager.java`
-
-`GeofenceManager` extends `ListenerMultiplexer` and implements
-`LocationListener`.  It monitors geofences using the fused provider:
+`GeofenceManager` 继承自 `ListenerMultiplexer` 并实现了 `LocationListener`。它使用融合提供程序（fused provider）监控地理围栏：
 
 ```java
 @Override
@@ -1741,7 +1456,7 @@ protected boolean registerWithService(LocationRequest locationRequest,
 }
 ```
 
-#### Key constants
+#### 关键常量
 
 ```java
 private static final int MAX_SPEED_M_S = 100;          // 360 km/hr
@@ -1749,10 +1464,9 @@ private static final long MAX_LOCATION_AGE_MS = 5 * 60 * 1000L;  // 5 minutes
 private static final long MAX_LOCATION_INTERVAL_MS = 2 * 60 * 60 * 1000;  // 2 hours
 ```
 
-#### Adaptive polling interval
+#### 自适应轮询间隔
 
-The polling interval is dynamically computed based on the device's distance
-to the nearest geofence boundary:
+轮询间隔是根据设备与最近地理围栏边界的距离动态计算的：
 
 ```java
 intervalMs = Math.min(MAX_LOCATION_INTERVAL_MS,
@@ -1761,11 +1475,9 @@ intervalMs = Math.min(MAX_LOCATION_INTERVAL_MS,
         minFenceDistanceM * 1000 / MAX_SPEED_M_S));
 ```
 
-When the device is far from any geofence, the interval is long (up to 2
-hours).  As it approaches a boundary, the interval decreases for timely
-detection.
+当设备远离任何地理围栏时，间隔较长（最多 2 小时）。当设备接近边界时，间隔减小以确保及时检测。
 
-#### Geofence state machine
+#### 地理围栏状态机
 
 ```mermaid
 stateDiagram-v2
@@ -1778,13 +1490,11 @@ stateDiagram-v2
     OUTSIDE --> [*] : expired/removed
 ```
 
-When transitioning from UNKNOWN/OUTSIDE to INSIDE, a `PendingIntent` is
-fired with `KEY_PROXIMITY_ENTERING = true`.  When transitioning from INSIDE
-to OUTSIDE, the intent fires with `KEY_PROXIMITY_ENTERING = false`.
+当从 UNKNOWN/OUTSIDE 转换到 INSIDE 时，会触发一个 `PendingIntent`，其 `KEY_PROXIMITY_ENTERING = true`。当从 INSIDE 转换到 OUTSIDE 时，该 intent 触发时 `KEY_PROXIMITY_ENTERING = false`。
 
-### 33.6.2  GeofenceRegistration
+### 33.6.2  GeofenceRegistration（地理围栏注册）
 
-Each geofence registration tracks:
+每个地理围栏注册跟踪：
 
 ```java
 class GeofenceRegistration extends PendingIntentListenerRegistration {
@@ -1797,19 +1507,16 @@ class GeofenceRegistration extends PendingIntentListenerRegistration {
 }
 ```
 
-The `mWakeLock` ensures the device stays awake long enough to deliver the
-transition notification.  It auto-releases after `WAKELOCK_TIMEOUT_MS`
-(30 seconds).
+`mWakeLock` 确保设备保持唤醒足够长的时间以传递转换通知。它会在 `WAKELOCK_TIMEOUT_MS`（30 秒）后自动释放。
 
-### 33.6.3  Hardware Geofencing -- GeofenceProxy
+### 33.6.3  硬件地理围栏——GeofenceProxy
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/geofence/GeofenceProxy.java`
+**源代码：** `frameworks/base/services/core/java/com/android/server/location/geofence/GeofenceProxy.java`
 
-`GeofenceProxy` bridges between the framework and the hardware-geofence
-service.  It binds to:
+`GeofenceProxy` 是框架与硬件地理围栏服务之间的桥梁。它绑定到：
 
-1. A `GeofenceProvider` service (action `com.android.location.service.GeofenceProvider`).
-2. The `GeofenceHardwareService` system service.
+1. 一个 `GeofenceProvider` 服务（`com.android.location.service.GeofenceProvider` 动作）。
+2. `GeofenceHardwareService` 系统服务。
 
 ```mermaid
 graph TB
@@ -1822,12 +1529,11 @@ graph TB
     GnssNative --> IGnssGeofence[IGnssGeofence HAL]
 ```
 
-### 33.6.4  IGnssGeofence HAL Interface
+### 33.6.4  IGnssGeofence HAL 接口
 
-**Source:** `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnssGeofence.aidl`
+**源代码：** `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnssGeofence.aidl`
 
-The hardware geofence HAL supports circular geofences directly on the
-GNSS chipset:
+硬件地理围栏 HAL 支持直接在 GNSS 芯片组上定义圆形地理围栏：
 
 ```java
 interface IGnssGeofence {
@@ -1843,14 +1549,11 @@ interface IGnssGeofence {
 }
 ```
 
-Hardware geofences are significantly more power-efficient than software
-geofences because the application processor can remain in deep sleep while
-the GNSS chipset monitors boundaries autonomously.
+硬件地理围栏的能效显著高于软件地理围栏，因为应用处理器可以在 GNSS 芯片组自主监控边界时保持深度睡眠。
 
 ### 33.6.5  GnssGeofenceHalModule
 
-The `GnssGeofenceHalModule` inner class in `GnssManagerService` receives
-HAL geofence callbacks and translates them to `GeofenceHardwareImpl` calls:
+`GnssManagerService` 中的内部类 `GnssGeofenceHalModule` 接收 HAL 地理围栏回调，并将其转换为对 `GeofenceHardwareImpl` 的调用：
 
 ```java
 @Override
@@ -1864,9 +1567,9 @@ public void onReportGeofenceTransition(int geofenceId, Location location,
 }
 ```
 
-Geofence status translations:
+地理围栏状态转换：
 
-| HAL Status | Framework Status |
+| HAL 状态 | 框架状态 |
 |-----------|-----------------|
 | `GEOFENCE_STATUS_OPERATION_SUCCESS` | `GEOFENCE_SUCCESS` |
 | `GEOFENCE_STATUS_ERROR_GENERIC` | `GEOFENCE_FAILURE` |
@@ -1875,14 +1578,11 @@ Geofence status translations:
 | `GEOFENCE_STATUS_ERROR_ID_UNKNOWN` | `GEOFENCE_ERROR_ID_UNKNOWN` |
 
 ---
+## 33.7 地理编码（Geocoding）
 
-## 33.7  Geocoding
+地理编码在人类可读的地址和地理坐标之间进行转换。Android 通过 `Geocoder` 类提供正向地理编码（地址转经纬度）和反向地理编码（经纬度转地址）两种功能。
 
-Geocoding converts between human-readable addresses and geographic
-coordinates.  Android provides both forward geocoding (address to lat/lng)
-and reverse geocoding (lat/lng to address) through the `Geocoder` class.
-
-### 33.7.1  Client API
+### 33.7.1 客户端 API（Client API）
 
 ```java
 Geocoder geocoder = new Geocoder(context, Locale.getDefault());
@@ -1895,20 +1595,13 @@ geocoder.getFromLocationName("1600 Amphitheatre Pkwy", 1,
         addresses -> { /* ... */ });
 ```
 
-The blocking `getFromLocation(lat, lng, maxResults)` and
-`getFromLocationName(name, maxResults)` overloads still exist, but they are
-deprecated in favor of the `GeocodeListener` callback forms, which avoid
-blocking the calling thread while the request crosses Binder to the geocode
-provider.  Internally the deprecated overloads call the listener variant and
-wait on a `SynchronousGeocoder`.
+阻塞式的 `getFromLocation(lat, lng, maxResults)` 和 `getFromLocationName(name, maxResults)` 重载仍然存在，但已弃用，推荐使用采用 `GeocodeListener` 回调形式的重载，这些回调可避免在请求通过 Binder 到达地理编码提供者期间阻塞调用线程。在内部，已弃用的重载会调用监听器变体，并在 `SynchronousGeocoder` 上等待。
 
-**Source:** `frameworks/base/location/java/android/location/Geocoder.java`.
+**来源：** `frameworks/base/location/java/android/location/Geocoder.java`
 
-### 33.7.2  Server-Side Implementation
+### 33.7.2 服务端实现（Server-Side Implementation）
 
-The `Geocoder` class delegates to `ILocationManager.reverseGeocode()` and
-`ILocationManager.forwardGeocode()`, which pass through to a
-`ProxyGeocodeProvider`:
+`Geocoder` 类将请求委托给 `ILocationManager.reverseGeocode()` 和 `ILocationManager.forwardGeocode()`，这些方法再传递至 `ProxyGeocodeProvider`：
 
 ```mermaid
 sequenceDiagram
@@ -1928,24 +1621,15 @@ sequenceDiagram
     Geocoder-->>App: List<Address>
 ```
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/provider/proxy/ProxyGeocodeProvider.java`
+**来源：** `frameworks/base/services/core/java/com/android/server/location/provider/proxy/ProxyGeocodeProvider.java`
 
-`ProxyGeocodeProvider` discovers its backing service via `ServiceWatcher` on
-the action `GeocodeProviderBase.ACTION_GEOCODE_PROVIDER`.  The
-`ForwardGeocodeRequest` / `ReverseGeocodeRequest` parcelables and the
-`GeocodeProviderBase` base class (in `android.location.provider`) are the
-modern, structured geocode provider SDK surface gated by the Android 17
-`new_geocoder` flag.  Note that this flag gates the *provider*-side classes;
-the client-side `Geocoder` `GeocodeListener` overloads (§33.7.1) are available
-independently of it.
+`ProxyGeocodeProvider` 通过 `ServiceWatcher` 在动作 `GeocodeProviderBase.ACTION_GEOCODE_PROVIDER` 上发现其后台服务。`ForwardGeocodeRequest` / `ReverseGeocodeRequest` 的可打包类以及 `GeocodeProviderBase` 基类（位于 `android.location.provider` 中）是由 Android 17 的 `new_geocoder` 标志控制的现代、结构化的地理编码提供者 SDK 接口。请注意，此标志控制的是提供者端类；客户端 `Geocoder` 的 `GeocodeListener` 重载（第 33.7.1 节）不依赖于此标志即可使用。
 
-### 33.7.3  Availability
+### 33.7.3 可用性（Availability）
 
-`Geocoder.isPresent()` returns `true` only if a geocode provider service
-is bound.  On AOSP without GMS, this may return `false`, in which case
-geocoding calls fail gracefully.
+`Geocoder.isPresent()` 仅在地理编码提供者服务已绑定时返回 `true`。在不带 GMS 的 AOSP 上，此方法可能返回 `false`，此时地理编码调用将优雅地失败。
 
-LMS checks availability:
+LMS（位置管理服务）检查可用性：
 
 ```java
 @Override
@@ -1954,9 +1638,9 @@ public boolean isGeocodeAvailable() {
 }
 ```
 
-### 33.7.4  Forward Geocode Flow
+### 33.7.4 正向地理编码流程（Forward Geocode Flow）
 
-Forward geocoding (address-to-coordinates) follows a similar path:
+正向地理编码（地址转坐标）遵循类似的路径：
 
 ```java
 @Override
@@ -1977,24 +1661,23 @@ public void forwardGeocode(ForwardGeocodeRequest request, IGeocodeCallback callb
 }
 ```
 
-The `ForwardGeocodeRequest` contains:
+`ForwardGeocodeRequest` 包含以下字段：
 
-| Field | Description |
+| 字段 | 描述 |
 |-------|-------------|
-| `locationName` | The address string to geocode |
-| `maxResults` | Maximum number of results to return |
-| `lowerLeftLatitude/Longitude` | Optional bounding box lower-left |
-| `upperRightLatitude/Longitude` | Optional bounding box upper-right |
-| `locale` | Locale for the response |
-| `callingPackage` | Package requesting the geocode |
-| `callingUid` | UID of the requester |
+| `locationName` | 要进行地理编码的地址字符串 |
+| `maxResults` | 返回的最大结果数 |
+| `lowerLeftLatitude/Longitude` | 可选的边界框左下角 |
+| `upperRightLatitude/Longitude` | 可选的边界框右上角 |
+| `locale` | 响应使用的区域设置 |
+| `callingPackage` | 请求地理编码的软件包 |
+| `callingUid` | 请求者的 UID |
 
-The bounding box allows apps to bias results toward a geographic region,
-improving relevance for ambiguous address queries.
+边界框允许应用程序将结果偏向某个地理区域，从而提高模糊地址查询的相关性。
 
-### 33.7.5  Geocode Error Handling
+### 33.7.5 地理编码错误处理（Geocode Error Handling）
 
-The `IGeocodeCallback` interface reports results or errors:
+`IGeocodeCallback` 接口报告结果或错误：
 
 ```java
 interface IGeocodeCallback {
@@ -2003,44 +1686,38 @@ interface IGeocodeCallback {
 }
 ```
 
-When the geocode provider is unavailable (`mGeocodeProvider == null`),
-`onError(null)` is called.  The `Geocoder` client-side class translates
-this into an `IOException` for the app.
+当地理编码提供者不可用（`mGeocodeProvider == null`）时，会调用 `onError(null)`。客户端 `Geocoder` 类将此转换为 `IOException` 抛给应用程序。
 
-Common failure scenarios:
+常见的失败场景：
 
-- No geocode provider bound (AOSP without GMS)
-- Network unavailable (server-side geocoding)
-- Invalid address query
-- Provider service crashed
+- 未绑定地理编码提供者（不带 GMS 的 AOSP）
+- 网络不可用（服务端地理编码）
+- 无效的地址查询
+- 提供者服务崩溃
 
-### 33.7.6  The Address Object
+### 33.7.6 地址对象（The Address Object）
 
-The `Address` class contains:
+`Address` 类包含以下字段：
 
-| Field | Description |
+| 字段 | 描述 |
 |-------|-------------|
-| `latitude`, `longitude` | Geographic coordinates |
-| `featureName` | Name of the place |
-| `thoroughfare` | Street name |
-| `subThoroughfare` | Street number |
-| `locality` | City name |
-| `adminArea` | State/province |
-| `postalCode` | ZIP/postal code |
-| `countryCode` | ISO country code |
-| `countryName` | Full country name |
-| `locale` | Locale used for the response |
+| `latitude`, `longitude` | 地理坐标 |
+| `featureName` | 地点名称 |
+| `thoroughfare` | 街道名称 |
+| `subThoroughfare` | 街道号码 |
+| `locality` | 城市名称 |
+| `adminArea` | 州/省 |
+| `postalCode` | 邮政编码 |
+| `countryCode` | ISO 国家代码 |
+| `countryName` | 完整国家名称 |
+| `locale` | 响应的区域设置 |
 
 ---
+## 33.8  位置权限（Location Permissions）
 
-## 33.8  Location Permissions
+Android 的位置权限模型是平台中最精细的之一。它区分了四个维度：精度（精细 vs 粗略）、时效性（前台 vs 后台）、紧急性（正常 vs 紧急）以及绕过（覆盖设置的系统组件）。
 
-Android's location permission model is one of the most granular in the
-platform.  It distinguishes four axes: precision (fine vs. coarse),
-temporality (foreground vs. background), urgency (normal vs. emergency),
-and bypass (system components that override settings).
-
-### 33.8.1  Permission Hierarchy
+### 33.8.1  权限层次结构（Permission Hierarchy）
 
 ```mermaid
 graph TB
@@ -2058,11 +1735,11 @@ graph TB
     HW -->|adds| BYPASS
 ```
 
-### 33.8.2  The LocationPermissions Utility
+### 33.8.2  LocationPermissions 工具类（Utility）
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/LocationPermissions.java`
+**源代码：**`frameworks/base/services/core/java/com/android/server/location/LocationPermissions.java`
 
-The `LocationPermissions` class defines three permission levels:
+`LocationPermissions` 类定义了三个权限级别：
 
 ```java
 public static final int PERMISSION_NONE   = 0;
@@ -2070,7 +1747,7 @@ public static final int PERMISSION_COARSE = 1;
 public static final int PERMISSION_FINE   = 2;
 ```
 
-The `getPermissionLevel()` method checks permissions in decreasing order:
+`getPermissionLevel()` 方法按递减顺序检查权限：
 
 ```java
 public static int getPermissionLevel(Context context, int uid, int pid) {
@@ -2084,51 +1761,34 @@ public static int getPermissionLevel(Context context, int uid, int pid) {
 }
 ```
 
-### 33.8.3  Fine vs. Coarse Location
+### 33.8.3  精细位置（Fine） vs. 粗略位置（Coarse）
 
-| Aspect | Fine | Coarse |
-|--------|------|--------|
-| Permission | `ACCESS_FINE_LOCATION` | `ACCESS_COARSE_LOCATION` |
-| Accuracy | Exact GPS coordinates | Fudged to a ~2 km grid (default) |
-| Provider access | All providers | All providers (results fudged) |
-| GNSS raw data | Yes | No |
+| 方面        | 精细（Fine）                         | 粗略（Coarse）                       |
+|-----------|-----------------------------------|-----------------------------------|
+| 权限        | `ACCESS_FINE_LOCATION`            | `ACCESS_COARSE_LOCATION`          |
+| 精度        | 精确的 GPS 坐标                     | 模糊化到约 2 公里网格（默认）            |
+| 提供方访问    | 所有提供方                          | 所有提供方（结果被模糊化）               |
+| GNSS 原始数据 | 是                                | 否                                |
 
-When an app holds only `ACCESS_COARSE_LOCATION`, `LocationProviderManager`
-applies `LocationFudger` to obfuscate the exact position.  The fudging snaps
-coordinates to a grid whose cell width defaults to 2 km
-(`DEFAULT_COARSE_LOCATION_ACCURACY_M`, floored at 200 m) and adds a
-slowly-drifting random offset, so the fudged location stays stable for small
-movements (§33.2.13).
+当应用仅持有 `ACCESS_COARSE_LOCATION` 时，`LocationProviderManager` 会应用 `LocationFudger` 来混淆精确位置。模糊化过程将坐标捕获到一个网格中，单元格宽度默认为 2 公里（`DEFAULT_COARSE_LOCATION_ACCURACY_M`，下限为 200 米），并添加一个缓慢漂移的随机偏移量，使得模糊后的位置在小范围移动时保持稳定（§33.2.13）。
 
-Since Android 14, a population-density-based fudging mode is available.  A
-`ProxyPopulationDensityProvider` supplies density data, and the
-`LocationFudgerCache` picks the S2-cell coarsening level by density -- larger
-cells in rural areas and smaller cells in dense urban areas.  As of Android 17
-this mode is no longer flag-gated (`density_based_coarse_locations` and
-`population_density_provider` were cleaned up); it runs whenever a
-population-density provider is present.
+自 Android 14 起，提供了基于人口密度的模糊化模式。`ProxyPopulationDensityProvider` 提供密度数据，`LocationFudgerCache` 根据密度选择 S2 单元格的粗化级别——在农村区域使用较大的单元格，在密集城市区域使用较小的单元格。截至 Android 17，该模式不再受标志控制（`density_based_coarse_locations` 和 `population_density_provider` 已被清理）；只要存在人口密度提供方，就会运行。
 
-### 33.8.4  Background Location
+### 33.8.4  后台位置（Background Location）
 
-Starting with Android 10 (API 29), `ACCESS_BACKGROUND_LOCATION` is a
-separate permission.  Apps must hold it to receive location updates when
-not in the foreground.  This permission is granted as a separate step in
-the runtime permission dialog.
+从 Android 10（API 29）开始，`ACCESS_BACKGROUND_LOCATION` 是一个单独的权限。应用必须持有该权限才能在前台之外接收位置更新。此权限在运行时权限对话框中作为单独步骤授予。
 
-The background throttling mechanism is implemented via `SettingsHelper`:
+后台节流机制通过 `SettingsHelper` 实现：
 
 ```java
 mInjector.getSettingsHelper().getBackgroundThrottlePackageWhitelist()
 ```
 
-System-exempt packages (whitelisted) are not subject to background
-throttling.
+系统豁免包（白名单）不受后台节流限制。
 
-### 33.8.5  Location Bypass
+### 33.8.5  位置绕过（Location Bypass）
 
-System components (e.g., emergency dialer, automotive location services)
-may need location even when the user has disabled location settings.  The
-`LOCATION_BYPASS` permission grants this capability:
+系统组件（例如紧急拨号器、汽车位置服务）即使当用户禁用了位置设置，也可能需要位置信息。`LOCATION_BYPASS` 权限授予了此能力：
 
 ```java
 public static void enforceBypassPermission(Context context, int uid, int pid) {
@@ -2139,16 +1799,11 @@ public static void enforceBypassPermission(Context context, int uid, int pid) {
 }
 ```
 
-In Android 17 this enforcement is a plain permission check with no flag gate;
-the `location_bypass` flag (still defined in `location.aconfig`) is no longer
-consulted at runtime, and the old `enable_location_bypass` flag was removed.
-A separate `READ_LOCATION_BYPASS_ALLOWLIST` permission now guards reading the
-bypass allowlist (`LocationPermissions.enforceReadLocationBypassAllowlist*`).
+在 Android 17 中，此强制执行是一个单纯的权限检查，没有标志门控；`location_bypass` 标志（仍在 `location.aconfig` 中定义）在运行时不再被查阅，旧的 `enable_location_bypass` 标志已被移除。一个单独的 `READ_LOCATION_BYPASS_ALLOWLIST` 权限现在保护对绕过白名单的读取（`LocationPermissions.enforceReadLocationBypassAllowlist*`）。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/LocationPermissions.java`.
+**源代码：**`frameworks/base/services/core/java/com/android/server/location/LocationPermissions.java`
 
-The bypass also extends to ADAS (Advanced Driver-Assistance Systems) on
-automotive devices, which can access GPS even with location disabled:
+绕过机制还扩展到汽车设备上的 ADAS（高级驾驶辅助系统），即使位置被禁用，也能访问 GPS：
 
 ```java
 if (request.isAdasGnssBypass()) {
@@ -2159,35 +1814,23 @@ if (request.isAdasGnssBypass()) {
 }
 ```
 
-### 33.8.6  AppOps Integration
+### 33.8.6  AppOps 集成（AppOps Integration）
 
-Beyond runtime permissions, location access is further gated by AppOps.
-The `AppOpsHelper` tracks `OP_FINE_LOCATION` and `OP_COARSE_LOCATION`
-operations, allowing the user to revoke location access for specific apps
-through Settings without removing the permission entirely.
+除了运行时权限之外，位置访问还受到 AppOps 的进一步门控。`AppOpsHelper` 跟踪 `OP_FINE_LOCATION` 和 `OP_COARSE_LOCATION` 操作，允许用户通过设置撤销特定应用的位置访问权限，而无需完全移除权限。
 
-### 33.8.7  Emergency Location
+### 33.8.7  紧急位置（Emergency Location）
 
-During emergency calls (e.g., E911), Android relaxes location restrictions.
-The `EmergencyHelper` tracks emergency state, and LMS checks it through:
+在紧急呼叫（例如 E911）期间，Android 会放宽位置限制。`EmergencyHelper` 跟踪紧急状态，LMS 通过以下方式检查它：
 
 ```java
 mInjector.getEmergencyHelper().isInEmergency(Long.MIN_VALUE)
 ```
 
-The GNSS HAL callback surfaces as `onRequestLocation(independentFromGnss,
-isUserEmergency)` on the framework's `LocationRequestCallbacks`, propagating the
-emergency flag down from the hardware layer.
+GNSS HAL 回调以框架的 `LocationRequestCallbacks` 上的 `onRequestLocation(independentFromGnss, isUserEmergency)` 形式呈现，将紧急标志从硬件层向下传播。
 
-Android 17 tightened how emergency state interacts with AppOps restrictions
-through several flags: `fix_app_ops_restriction_for_emergency_mode` refreshes
-AppOps restrictions on emergency-state transitions (so the ignore-setting
-allowlist is excluded only while in emergency mode), `cache_emergency_callback_mode`
-caches the emergency-callback-mode broadcast value to avoid querying
-`TelephonyManager` on the hot path, and `check_bypass_permission_before_emergency_mode`
-checks the bypass permission first to skip an unnecessary IPC.
+Android 17 通过几个标志加强了紧急状态与 AppOps 限制的交互方式：`fix_app_ops_restriction_for_emergency_mode` 在紧急状态转换时刷新 AppOps 限制（因此仅在紧急模式下排除忽略设置的白名单），`cache_emergency_callback_mode` 缓存紧急回调模式的广播值以避免在热路径上查询 `TelephonyManager`，`check_bypass_permission_before_emergency_mode` 优先检查绕过权限以跳过不必要的 IPC。
 
-### 33.8.8  Permission Enforcement Flow
+### 33.8.8  权限执行流程（Permission Enforcement Flow）
 
 ```mermaid
 graph TB
@@ -2210,11 +1853,9 @@ graph TB
     FUDGE -->|Yes| COARSE_LOC
 ```
 
-### 33.8.9  Foreground Service Requirement
+### 33.8.9  前台服务要求（Foreground Service Requirement）
 
-Starting with Android 12, apps that need continuous background location
-must use a foreground service of type `location`.  LMS tracks foreground
-service API usage:
+从 Android 12 开始，需要持续后台位置的应用必须使用类型为 `location` 的前台服务。LMS 跟踪前台服务 API 的使用：
 
 ```java
 ActivityManagerInternal managerInternal =
@@ -2226,15 +1867,11 @@ if (managerInternal != null) {
 }
 ```
 
-When the listener is unregistered, the corresponding `logFgsApiEnd()` is
-called.  This tracking enables the system to show users which apps are
-actively using location in the background.
+当监听器被注销时，会调用相应的 `logFgsApiEnd()`。此跟踪使系统能够向用户显示哪些应用正在后台积极使用位置。
 
-### 33.8.10  PendingIntent Security
+### 33.8.10  PendingIntent 安全性（PendingIntent Security）
 
-PendingIntent-based location requests are subject to additional restrictions.
-Since apps cannot be tracked for permission changes after a PendingIntent is
-registered (the process may be dead), system APIs are blocked:
+基于 PendingIntent 的位置请求受到额外限制。由于注册 PendingIntent 后无法跟踪应用权限变化（进程可能已死亡），系统 API 被阻止：
 
 ```java
 if (isChangeEnabled(BLOCK_PENDING_INTENT_SYSTEM_API_USAGE, identity.getUid())) {
@@ -2249,14 +1886,11 @@ if (isChangeEnabled(BLOCK_PENDING_INTENT_SYSTEM_API_USAGE, identity.getUid())) {
 }
 ```
 
-### 33.8.11  Location Indicators
+### 33.8.11  位置指示器（Location Indicators）
 
-Android 12 introduced persistent indicators showing when apps access
-location.  The `AppOpsManager` tracks location operations and the
-SystemUI displays a green dot or status-bar icon when any app holds an
-active location note.
+Android 12 引入了持续指示器，显示应用何时访问位置。`AppOpsManager` 跟踪位置操作，当任何应用持有活跃的位置注释时，SystemUI 会显示一个绿点或状态栏图标。
 
-The `AppOpsHelper` in the location service coordinates with `AppOpsManager`:
+位置服务中的 `AppOpsHelper` 与 `AppOpsManager` 协调：
 
 ```java
 // Track OP_FINE_LOCATION and OP_COARSE_LOCATION
@@ -2269,27 +1903,22 @@ appOps.startWatchingNoted(
     });
 ```
 
-This watchdog is only installed on debug builds to detect potential
-framework bugs where location operations occur while location is
-disabled.
+此看门狗仅安装在调试版本上，用于检测在位置禁用时发生位置操作的潜在框架错误。
 
-### 33.8.12  Attribution Tags
+### 33.8.12  归因标签（Attribution Tags）
 
-Android 11 introduced attribution tags for granular tracking of
-location usage within a single package.  The `CallerIdentity` used
-throughout the location service includes the attribution tag:
+Android 11 引入了归因标签，用于细粒度跟踪单个包内的位置使用情况。整个位置服务中使用的 `CallerIdentity` 包含归因标签：
 
 ```java
 CallerIdentity identity = CallerIdentity.fromBinder(
     mContext, packageName, attributionTag, listenerId);
 ```
 
-Attribution tags appear in the permission dashboard, helping users
-understand which component of a multi-module app is accessing location.
+归因标签出现在权限仪表板中，帮助用户了解多模块应用的哪个组件正在访问位置。
 
-### 33.8.13  Location Setting Per User
+### 33.8.13  按用户设置的位置（Location Setting Per User）
 
-Location can be enabled/disabled per user:
+位置可以按用户启用/禁用：
 
 ```java
 @Override
@@ -2300,21 +1929,16 @@ public void setLocationEnabledForUser(boolean enabled, int userId) {
 }
 ```
 
-The `LocationSettings` class in `frameworks/base/services/core/java/com/android/server/location/settings/`
-persists per-user settings including the ADAS GNSS location enabled state
-for automotive devices.
+`frameworks/base/services/core/java/com/android/server/location/settings/` 中的 `LocationSettings` 类持久化每个用户的设置，包括汽车设备的 ADAS GNSS 位置启用状态。
 
 ---
+## 33.9  GeoTZ —— 基于位置的时区（Timezone from Location）
 
-## 33.9  GeoTZ -- Timezone from Location
+GeoTZ 模块是 Android 对基于位置的时区检测（location-based time-zone detection）的参考实现。它通过离线边界数据库将地理坐标映射为时区标识符（time-zone identifiers），无需网络查询。
 
-The GeoTZ module is Android's reference implementation for location-based
-time-zone detection.  It maps geographic coordinates to time-zone identifiers
-using an offline boundary database, eliminating the need for network queries.
+### 33.9.1  模块结构（Module Structure）
 
-### 33.9.1  Module Structure
-
-**Source:** `packages/modules/GeoTZ/`
+**源码：** `packages/modules/GeoTZ/`
 
 ```
 packages/modules/GeoTZ/
@@ -2330,7 +1954,7 @@ packages/modules/GeoTZ/
     validation/        - Validation tooling
 ```
 
-### 33.9.2  Data Pipeline
+### 33.9.2  数据流水线（Data Pipeline）
 
 ```mermaid
 graph LR
@@ -2340,18 +1964,15 @@ graph LR
     TZS2 --> DEV["Packaged on device<br>in APEX"]
 ```
 
-The data pipeline:
+数据流水线：
 
-1. Downloads boundary data from the
-   [timezone-boundary-builder](https://github.com/evansiroky/timezone-boundary-builder)
-   project (stored in `tzbb_data/`).
-2. Processes the GeoJSON polygons using Google's S2 Geometry library.
-3. Produces `tzs2.dat`, a compact binary file that maps S2 cells to
-   time-zone IDs.
+1. 从 [timezone-boundary-builder](https://github.com/evansiroky/timezone-boundary-builder) 项目下载边界数据（存储在 `tzbb_data/` 目录）。
+2. 使用 Google 的 S2 Geometry 库处理 GeoJSON 多边形。
+3. 生成 `tzs2.dat`，一个将 S2 细胞（S2 cells）映射为时区 ID（time-zone IDs）的紧凑二进制文件。
 
 ### 33.9.3  GeoTimeZonesFinder
 
-The `geotz_lookup` library provides the high-level API:
+`geotz_lookup` 库提供高层 API：
 
 ```java
 try (GeoTimeZonesFinder finder = GeoTimeZonesFinder.create(...)) {
@@ -2361,20 +1982,13 @@ try (GeoTimeZonesFinder finder = GeoTimeZonesFinder.create(...)) {
 }
 ```
 
-The `LocationToken` is a lightweight handle that enables efficient caching --
-if the device has not moved far enough to cross an S2 cell boundary, the
-previous lookup result can be reused.
+`LocationToken` 是一个轻量级句柄，可实现高效缓存——如果设备未移动足够远以致跨越 S2 细胞边界，则可重用之前的查找结果。
 
 ### 33.9.4  OfflineLocationTimeZoneDelegate
 
-**Source:** `packages/modules/GeoTZ/locationtzprovider/src/main/java/com/android/timezone/location/provider/core/OfflineLocationTimeZoneDelegate.java`
+**源码：** `packages/modules/GeoTZ/locationtzprovider/src/main/java/com/android/timezone/location/provider/core/OfflineLocationTimeZoneDelegate.java`
 
-This is the core logic of the GeoTZ provider.  It is built around two
-orthogonal dimensions.  The coarse lifecycle is a four-value `Mode` enum
-(`MODE_STOPPED=1`, `MODE_STARTED=2`, `MODE_DESTROYED=3`, `MODE_FAILED=4`,
-defined in `.../provider/core/Mode.java`).  Only while in `MODE_STARTED` does a
-second field, `mListenMode`, choose between `LOCATION_LISTEN_MODE_ACTIVE` and
-`LOCATION_LISTEN_MODE_PASSIVE`:
+这是 GeoTZ 提供者的核心逻辑。它围绕两个正交维度构建。粗粒度生命周期是一个四值`Mode`枚举（`MODE_STOPPED=1`、`MODE_STARTED=2`、`MODE_DESTROYED=3`、`MODE_FAILED=4`，定义在 `.../provider/core/Mode.java`）。仅当处于 `MODE_STARTED` 状态时，第二个字段 `mListenMode` 才在 `LOCATION_LISTEN_MODE_ACTIVE` 和 `LOCATION_LISTEN_MODE_PASSIVE` 之间选择：
 
 ```mermaid
 stateDiagram-v2
@@ -2391,30 +2005,29 @@ stateDiagram-v2
     MODE_STOPPED --> MODE_DESTROYED : onDestroy
 ```
 
-**ACTIVE listen mode** (`LOCATION_LISTEN_MODE_ACTIVE`):
+**主动监听模式（ACTIVE listen mode）**（`LOCATION_LISTEN_MODE_ACTIVE`）：
 
-- Short-duration, high-power listening.
-- May activate GNSS.
-- Returns exactly one location or a "location unknown" result.
+- 短时、高功耗监听。
+- 可能激活 GNSS。
+- 返回恰好一个位置或“位置未知”结果。
 
-**PASSIVE listen mode** (`LOCATION_LISTEN_MODE_PASSIVE`):
+**被动监听模式（PASSIVE listen mode）**（`LOCATION_LISTEN_MODE_PASSIVE`）：
 
-- Long-duration, low-power listening.
-- Only receives opportunistic location updates.
-- No guarantee of receiving a location.
+- 长时、低功耗监听。
+- 仅接收机会式位置更新（opportunistic location updates）。
+- 不保证能接收到位置。
 
-The `LocationListeningAccountant` manages a budget system:
+`LocationListeningAccountant` 管理一个预算系统：
 
-1. Passive listening accrues active-listening budget.
-2. Active listening consumes budget.
-3. This ensures the provider does not abuse GNSS power by spending most
-   of its time in passive mode.
+1. 被动监听累积主动监听预算。
+2. 主动监听消耗预算。
+3. 这确保提供者不会滥用 GNSS 功耗，因为大部分时间处于被动模式。
 
 ### 33.9.5  OfflineLocationTimeZoneProviderService
 
-**Source:** `packages/modules/GeoTZ/locationtzprovider/src/main/java/com/android/timezone/location/provider/OfflineLocationTimeZoneProviderService.java`
+**源码：** `packages/modules/GeoTZ/locationtzprovider/src/main/java/com/android/timezone/location/provider/OfflineLocationTimeZoneProviderService.java`
 
-This is the `TimeZoneProviderService` entry point:
+这是 `TimeZoneProviderService` 的入口点：
 
 ```java
 public final class OfflineLocationTimeZoneProviderService
@@ -2439,15 +2052,15 @@ public final class OfflineLocationTimeZoneProviderService
 }
 ```
 
-The service reports three types of results:
+该服务报告三种类型的结果：
 
-| Result Type | Meaning |
+| 结果类型（Result Type） | 含义（Meaning） |
 |-------------|---------|
-| `RESULT_TYPE_SUGGESTION` | Time zone IDs determined from location |
-| `RESULT_TYPE_UNCERTAIN` | Unable to determine time zone |
-| `RESULT_TYPE_PERMANENT_FAILURE` | Unrecoverable error (e.g., corrupt data file) |
+| `RESULT_TYPE_SUGGESTION` | 从位置确定的时区 ID（Time zone IDs determined from location） |
+| `RESULT_TYPE_UNCERTAIN` | 无法确定时区（Unable to determine time zone） |
+| `RESULT_TYPE_PERMANENT_FAILURE` | 不可恢复的错误（例如数据文件损坏） |
 
-### 33.9.6  Location-to-Timezone Flow
+### 33.9.6  位置到时区流程（Location-to-Timezone Flow）
 
 ```mermaid
 sequenceDiagram
@@ -2469,58 +2082,42 @@ sequenceDiagram
     LTZP->>Platform: reportSuggestion(tzIds, elapsedRealtime)
 ```
 
-### 33.9.7  S2 Geometry Storage
+### 33.9.7  S2 几何存储（S2 Geometry Storage）
 
-The `s2storage` and `tzs2storage` libraries implement efficient spatial
-indexing based on Google's S2 Geometry library.  S2 cells divide the Earth's
-surface into a hierarchical grid.  Each cell at a given level covers a
-fixed area, and the binary file maps cell IDs to time-zone identifier sets.
+`s2storage` 和 `tzs2storage` 库基于 Google 的 S2 Geometry 库实现了高效的空间索引。S2 细胞将地球表面划分为一个层级网格。每个给定级别的细胞覆盖一个固定区域，二进制文件将细胞 ID 映射到时区标识符集合。
 
-This approach has several advantages:
+这种方法有几个优点：
 
-- **Compact**: The `tzs2.dat` file is only a few megabytes.
-- **Fast lookups**: O(log n) binary search on cell IDs.
-- **Offline**: No network access required.
-- **Updateable**: The file can be updated through the APEX module update
-  mechanism.
+- **紧凑（Compact）**：`tzs2.dat` 文件仅有几 MB。
+- **快速查找（Fast lookups）**：对细胞 ID 进行 O(log n) 二分查找。
+- **离线（Offline）**：无需网络访问。
+- **可更新（Updateable）**：可通过 APEX 模块更新机制更新该文件。
 
 ### 33.9.8  GeoDataFileManager
 
-The `GeoDataFileManager` handles loading and caching the `tzs2.dat` file
-on the device.  The file is packaged inside the GeoTZ APEX module:
+`GeoDataFileManager` 负责在设备上加载和缓存 `tzs2.dat` 文件。该文件打包在 GeoTZ APEX 模块内部：
 
 ```
 /apex/com.android.geotz/etc/tzs2.dat
 ```
 
-When the APEX is updated through Mainline, the data file is automatically
-refreshed without a full OTA update.  This is critical because time-zone
-boundaries change periodically (countries occasionally reorganize their
-time zones or shift daylight saving rules).
+当通过 Mainline 更新 APEX 时，数据文件会自动刷新，无需完整 OTA 更新。这至关重要，因为时区边界会定期变化（国家偶尔会重新组织其时区或调整夏令时规则）。
 
-### 33.9.9  Error Handling and Resilience
+### 33.9.9  错误处理和弹性（Error Handling and Resilience）
 
-The delegate handles several failure scenarios:
+委托（delegate）处理若干故障场景：
 
-1. **Initialization timeout**: If no location is available within the
-   initialization period, an uncertain result is reported.  The
-   `time_zone_detector` falls back to other sources.
+1. **初始化超时（Initialization timeout）**：如果在初始化周期内没有可用位置，则报告不确定结果。`time_zone_detector` 会回退到其他来源。
 
-2. **IOException during lookup**: If the `tzs2.dat` file is corrupt or
-   missing, the delegate enters `MODE_FAILED` and reports a permanent
-   failure.
+2. **查找期间发生 IOException**：如果 `tzs2.dat` 文件损坏或缺失，委托进入 `MODE_FAILED` 状态并报告永久失败。
 
-3. **Location unavailable in passive mode**: When passive listening
-   times out without receiving a location, the delegate may switch to
-   active listening (consuming budget) to obtain a fix.
+3. **被动模式下位置不可用（Location unavailable in passive mode）**：当被动监听超时且未接收到位置时，委托可能切换到主动监听（消耗预算）以获取定位。
 
-4. **User change**: When the current user changes, `onStopUpdates()` is
-   called.  The delegate clears all location state to prevent
-   cross-user location leakage.
+4. **用户切换（User change）**：当当前用户发生变化时，会调用 `onStopUpdates()`。委托清除所有位置状态，以防止跨用户位置泄露。
 
-### 33.9.10  Power Budget Management
+### 33.9.10  功耗预算管理（Power Budget Management）
 
-The `LocationListeningAccountant` enforces a strict power budget:
+`LocationListeningAccountant` 强制执行严格的功耗预算：
 
 ```mermaid
 graph LR
@@ -2534,29 +2131,25 @@ graph LR
     AL -->|unused time returned| Budget
 ```
 
-For every hour of passive listening, a small amount of active listening
-budget is accrued.  This ensures that active (high-power) listening is
-limited to a small fraction of the total runtime.
+每被动监听一小时，就会累积少量主动监听预算。这确保主动（高功耗）监听仅限于总运行时间的一小部分。
 
-The accountant also considers:
+该会计师还考虑：
 
-- The age of the last known location.
-- Whether an initialization timeout is pending.
-- The configured minimum and maximum listening durations.
+- 最后已知位置的时间戳。
+- 是否有待处理的初始化超时。
+- 配置的最小和最大监听持续时间。
 
-### 33.9.11  Integration with Time Zone Detection
+### 33.9.11  与时区检测的集成（Integration with Time Zone Detection）
 
-The GeoTZ provider is one of several signals consumed by Android's
-`time_zone_detector` service.  The detector weighs suggestions from:
+GeoTZ 提供者是 Android 的 `time_zone_detector` 服务消费的若干信号之一。检测器权衡以下来源的建议：
 
-1. Telephony (MCC-based).
-2. Location (GeoTZ).
-3. Manual user selection.
+1. 电话（基于 MCC）。
+2. 位置（GeoTZ）。
+3. 手动用户选择。
 
-The location-based provider has higher priority than telephony in regions
-where cell towers serve multiple time zones (e.g., near borders).
+在蜂窝基站覆盖多个时区的区域（例如边界附近），基于位置的提供者优先级高于电话。
 
-The detection priority chain:
+检测优先级链：
 
 ```mermaid
 graph TB
@@ -2572,53 +2165,35 @@ graph TB
     TZD --> SystemClock[System Time Zone Setting]
 ```
 
-The `time_zone_detector` service manages the priority between these sources.
-When location detection is enabled in Settings, the GeoTZ provider's
-suggestions take precedence over telephony-based detection.  This is
-important near international borders where a single cell tower's MCC
-may not reflect the user's actual time zone.
+`time_zone_detector` 服务管理这些来源之间的优先级。当在设置中启用位置检测时，GeoTZ 提供者的建议优先于基于电话的检测。这在国际边界附近尤为重要，因为单个基站的 MCC 可能无法反映用户的实际时区。
 
-GeoTZ is especially valuable in regions like:
+GeoTZ 在以下区域尤其有价值：
 
-- **India/Nepal border**: India has a single time zone (IST, UTC+5:30)
-  while Nepal uses UTC+5:45.
-- **China/Central Asia border**: China uses a single time zone while
-  neighboring countries have different offsets.
-- **US state borders**: Arizona does not observe daylight saving time
-  while neighboring states do.
+- **印度/尼泊尔边境**：印度使用单个时区（IST，UTC+5:30），而尼泊尔使用 UTC+5:45。
+- **中国/中亚边境**：中国使用单个时区，而邻国使用不同的偏移量。
+- **美国州界**：亚利桑那州不实行夏令时，而邻近的州实行。
 
-### 33.9.12  APEX Module Update
+### 33.9.12  APEX 模块更新（APEX Module Update）
 
-The GeoTZ module is distributed as a Mainline APEX (`com.android.geotz`),
-enabling updates through Google Play system updates independently of
-full OS OTA updates.
+GeoTZ 模块作为 Mainline APEX（`com.android.geotz`）分发，可通过 Google Play 系统更新独立于完整 OS OTA 进行更新。
 
-The APEX contains:
+APEX 包含：
 
-| Component | Path | Purpose |
+| 组件（Component） | 路径（Path） | 用途（Purpose） |
 |-----------|------|---------|
-| `tzs2.dat` | `etc/tzs2.dat` | Time-zone boundary data |
-| Provider APK | `app/` | The `OfflineLocationTimeZoneProviderService` |
-| Libraries | `lib/` | `geotz_lookup` and `s2storage` shared libraries |
-| License files | `etc/` | Attribution for timezone-boundary-builder data |
+| `tzs2.dat` | `etc/tzs2.dat` | 时区边界数据 |
+| 提供者 APK | `app/` | `OfflineLocationTimeZoneProviderService` |
+| 库 | `lib/` | `geotz_lookup` 和 `s2storage` 共享库 |
+| 许可证文件 | `etc/` | timezone-boundary-builder 数据的署名 |
 
-When a time-zone boundary change occurs (e.g., a country changes its
-time zone), Google can push an updated APEX containing a new `tzs2.dat`
-file.  The provider automatically picks up the new data on the next
-lookup without requiring any service restart.
+当时区边界发生变化（例如某个国家更改时区）时，Google 可以推送包含新 `tzs2.dat` 文件的更新版 APEX。提供者会在下一次查找时自动获取新数据，无需重新启动任何服务。
+## 33.10  高级主题
 
----
+### 33.10.1  GNSS 测量修正
 
-## 33.10  Advanced Topics
+对于汽车和高精度应用，Android 通过 `GnssMeasurementCorrections` 支持 GNSS 测量修正。这允许 3D 地图修正服务注入建筑物反射信息，帮助 GNSS 芯片组补偿城市峡谷中的多径效应。
 
-### 33.10.1  GNSS Measurement Corrections
-
-For automotive and high-precision applications, Android supports GNSS
-measurement corrections through `GnssMeasurementCorrections`.  This allows
-a 3D mapping correction service to inject building reflection information
-that helps the GNSS chipset compensate for multipath in urban canyons.
-
-The flow:
+流程如下：
 
 ```mermaid
 sequenceDiagram
@@ -2638,69 +2213,49 @@ sequenceDiagram
     HAL->>HAL: Apply corrections to position solution
 ```
 
-This requires `LOCATION_HARDWARE` + `ACCESS_FINE_LOCATION` permissions.
+这需要 `LOCATION_HARDWARE` + `ACCESS_FINE_LOCATION` 权限。
 
-The HAL capability `CAPABILITY_MEASUREMENT_CORRECTIONS` indicates support,
-and `CAPABILITY_MEASUREMENT_CORRECTIONS_FOR_DRIVING` indicates the
-automotive variant.
+HAL 能力 `CAPABILITY_MEASUREMENT_CORRECTIONS` 表示支持，而 `CAPABILITY_MEASUREMENT_CORRECTIONS_FOR_DRIVING` 表示汽车变体。
 
-### 33.10.2  GNSS Visibility Control
+### 33.10.2  GNSS 可见性控制
 
-The `IGnssVisibilityControl` HAL interface manages which apps are
-authorized to receive non-framework-initiated (NFW) location data.
-NFW location refers to location data generated by the GNSS chipset
-in response to network-initiated requests (e.g., from cellular
-carriers for E911).
+`IGnssVisibilityControl` HAL 接口管理哪些应用被授权接收非框架发起（NFW）的位置数据。NFW 位置是指由 GNSS 芯片组响应网络发起请求（例如，来自蜂窝运营商用于 E911）而生成的位置数据。
 
-The `GnssVisibilityControl` class manages a list of proxy apps
-(configured via `NFW_PROXY_APPS` in `gps_debug.conf`) that are
-authorized to receive NFW location data.
+`GnssVisibilityControl` 类管理一个代理应用列表（通过 `gps_debug.conf` 中的 `NFW_PROXY_APPS` 配置），这些应用被授权接收 NFW 位置数据。
 
-### 33.10.3  GNSS Navigation Messages
+### 33.10.3  GNSS 导航消息
 
-The `IGnssNavigationMessageInterface` provides access to raw navigation
-messages (ephemeris data) broadcast by satellites.  This is used by
-research and specialized positioning applications that need to decode
-the full satellite navigation message.
+`IGnssNavigationMessageInterface` 提供对卫星广播的原始导航消息（星历数据）的访问。这用于需要解码完整卫星导航消息的研究和专业定位应用。
 
-Navigation message types include:
+导航消息类型包括：
 
-| Type | Description |
-|------|-------------|
-| GPS L1 C/A | Standard GPS civil navigation message |
-| GPS L2 CNAV | GPS modernized civil navigation |
-| GPS L5 CNAV | GPS L5 signal navigation |
-| GLONASS | GLONASS navigation frames |
-| BeiDou D1/D2 | BeiDou navigation data |
-| Galileo I/NAV/F/NAV | Galileo navigation messages |
+| 类型 | 描述 |
+|------|------|
+| GPS L1 C/A | 标准 GPS 民用导航消息 |
+| GPS L2 CNAV | GPS 现代化民用导航 |
+| GPS L5 CNAV | GPS L5 信号导航 |
+| GLONASS | GLONASS 导航帧 |
+| BeiDou D1/D2 | 北斗导航数据 |
+| Galileo I/NAV/F/NAV | Galileo 导航消息 |
 
-### 33.10.4  GNSS Antenna Information
+### 33.10.4  GNSS 天线信息
 
-The `IGnssAntennaInfo` interface provides information about the GNSS
-antenna's phase center offset and variation.  This data is essential for
-millimeter-level precision applications (e.g., surveying).
+`IGnssAntennaInfo` 接口提供关于 GNSS 天线相位中心偏移和变化的信息。这些数据对于毫米级精度应用（例如，测量）至关重要。
 
-The framework exposes this through `GnssAntennaInfo`:
+框架通过 `GnssAntennaInfo` 暴露这些信息：
 
-| Field | Description |
-|-------|-------------|
-| `carrierFrequencyMHz` | Carrier frequency for this antenna data |
-| `phaseCenterOffset` | 3D offset of phase center from antenna reference |
-| `phaseCenterVariationCorrections` | Corrections for phase center variation |
-| `signalGainCorrections` | Antenna gain pattern |
+| 字段 | 描述 |
+|------|------|
+| `carrierFrequencyMHz` | 该天线数据的载波频率 |
+| `phaseCenterOffset` | 相位中心相对于天线参考点的 3D 偏移 |
+| `phaseCenterVariationCorrections` | 相位中心变化的修正 |
+| `signalGainCorrections` | 天线增益方向图 |
 
-### 33.10.5  GNSS Assistance (Structured Interface)
+### 33.10.5  GNSS 辅助（结构化接口）
 
-The structured GNSS assistance mechanism is exposed through the
-`IGnssAssistanceInterface` HAL (reached via
-`IGnss.getExtensionGnssAssistanceInterface()`), which first appeared in GNSS
-HAL V5 and is part of the Android 17 (V7) surface.  It supplements the legacy
-opaque-PSDS approach with a richly typed assistance model.
+结构化 GNSS 辅助机制通过 `IGnssAssistanceInterface` HAL 暴露（通过 `IGnss.getExtensionGnssAssistanceInterface()` 访问），该接口首次出现在 GNSS HAL V5 中，是 Android 17（V7）面的一部分。它用丰富类型化的辅助模型补充了传统的 opaque-PSDS 方法。
 
-In Android 17 the registration is **unconditional**.  The
-`gnss_assistance_interface_jni` flag that used to gate the JNI path was removed,
-so `GnssManagerService.onSystemReady()` simply binds the proxy provider and, if
-present, registers its assistance callbacks:
+在 Android 17 中，注册是**无条件的**。之前用于控制 JNI 路径的 `gnss_assistance_interface_jni` 标志已被移除，因此 `GnssManagerService.onSystemReady()` 简单地绑定代理提供程序，如果存在，则注册其辅助回调：
 
 ```java
 public void onSystemReady() {
@@ -2715,45 +2270,24 @@ public void onSystemReady() {
 }
 ```
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/gnss/GnssManagerService.java`,
-`onSystemReady()` at lines 106-115.
+**来源：** `frameworks/base/services/core/java/com/android/server/location/gnss/GnssManagerService.java`，`onSystemReady()` 第 106-115 行。
 
-When the HAL fires `GnssAssistanceCallbacks.onRequestGnssAssistanceInject()`,
-`GnssManagerService` queries the proxy provider for a `GnssAssistance` object.
-The HAL's `GnssAssistance` parcelable nests per-constellation assistance
-(`GpsAssistance`, `GalileoAssistance`, `GlonassAssistance`, `QzssAssistance`,
-`BeidouAssistance`) plus an optional `IonexAssistance`.  Each per-constellation
-record references its own ephemeris parcelable
-(`GpsSatelliteEphemeris`, `GalileoSatelliteEphemeris`,
-`BeidouSatelliteEphemeris`, `GlonassSatelliteEphemeris`,
-`QzssSatelliteEphemeris`), almanac (`GnssAlmanac`/`GlonassAlmanac`),
-ionospheric models (`KlobucharIonosphericModel`, `GalileoIonosphericModel`),
-plus `LeapSecondsModel`, `UtcModel`, `TimeModel`, `RealTimeIntegrityModel`, and
-`AuxiliaryInformation`.  This structured format allows more fine-grained and
-efficient assistance delivery than opaque PSDS binary blobs.  Android 17 also
-adds the `support_ionex_assistance` and `support_toa_in_gnss_satellite_almanac`
-SDK flags for the corresponding `IonexAssistance` and almanac time-of-applicability
-fields.
+当 HAL 触发 `GnssAssistanceCallbacks.onRequestGnssAssistanceInject()` 时，`GnssManagerService` 向代理提供程序查询一个 `GnssAssistance` 对象。HAL 的 `GnssAssistance` 可打包对象嵌套了每个星座的辅助信息（`GpsAssistance`、`GalileoAssistance`、`GlonassAssistance`、`QzssAssistance`、`BeidouAssistance`）以及一个可选的 `IonexAssistance`。每个星座的记录引用其自己的星历可打包对象（`GpsSatelliteEphemeris`、`GalileoSatelliteEphemeris`、`BeidouSatelliteEphemeris`、`GlonassSatelliteEphemeris`、`QzssSatelliteEphemeris`）、历书（`GnssAlmanac`/`GlonassAlmanac`）、电离层模型（`KlobucharIonosphericModel`、`GalileoIonosphericModel`），以及 `LeapSecondsModel`、`UtcModel`、`TimeModel`、`RealTimeIntegrityModel` 和 `AuxiliaryInformation`。这种结构化格式允许比不透明的 PSDS 二进制 blob 更精细、更高效的辅助传递。Android 17 还添加了 `support_ionex_assistance` 和 `support_toa_in_gnss_satellite_almanac` SDK 标志，用于相应的 `IonexAssistance` 和历书适用时间字段。
 
-**Source:** `hardware/interfaces/gnss/aidl/android/hardware/gnss/gnss_assistance/`.
+**来源：** `hardware/interfaces/gnss/aidl/android/hardware/gnss/gnss_assistance/`。
 
-### 33.10.6  GNSS Batching
+### 33.10.6  GNSS 批处理
 
-For applications that need continuous location tracking without keeping
-the application processor awake (e.g., fitness tracking), the GNSS HAL
-supports on-chip batching through `IGnssBatching`.
+对于需要连续位置跟踪但不需要保持应用处理器唤醒的应用（例如，健身跟踪），GNSS HAL 通过 `IGnssBatching` 支持片上批处理。
 
-Batching works as follows:
+批处理的工作方式如下：
 
-1. The framework requests a batch size from the HAL.
-2. Locations accumulate in the GNSS chipset's memory.
-3. When the batch is full (or a flush is requested), all locations
-   are delivered at once.
-4. The application processor can remain in deep sleep between batches.
+1. 框架向 HAL 请求一个批处理大小。
+2. 位置数据累积在 GNSS 芯片组的内存中。
+3. 当批处理满时（或请求刷新时），所有位置数据一次性传递。
+4. 应用处理器可以在批处理之间保持深度睡眠。
 
-LMS exposes deprecated batch APIs (`startGnssBatch`, `flushGnssBatch`,
-`stopGnssBatch`) that are internally mapped to regular
-`registerLocationListener` calls with `setMaxUpdateDelayMillis()`:
+LMS 暴露了已弃用的批处理 API（`startGnssBatch`、`flushGnssBatch`、`stopGnssBatch`），这些 API 内部映射为带有 `setMaxUpdateDelayMillis()` 的常规 `registerLocationListener` 调用：
 
 ```java
 registerLocationListener(
@@ -2766,163 +2300,109 @@ registerLocationListener(
     listener, packageName, attributionTag, listenerId);
 ```
 
-### 33.10.7  Country Detection
+### 33.10.7  国家检测
 
-Android includes a `CountryDetector` service that determines the current
-country using location and other signals.  While not strictly part of the
-location service, it consumes location data:
+Android 包含一个 `CountryDetector` 服务，它使用位置和其他信号确定当前国家。虽然严格来说不属于位置服务的一部分，但它会消费位置数据：
 
 ```
 frameworks/base/services/core/java/com/android/server/location/countrydetector/
 ```
 
-The detector uses multiple strategies:
+检测器使用多种策略：
 
-1. Location-based: Use the current GPS/network location to look up the
-   country.
-2. SIM-based: Use the SIM card's MCC (Mobile Country Code).
-3. Locale-based: Fall back to the device's locale setting.
+1. 基于位置：使用当前的 GPS/网络位置查找国家。
+2. 基于 SIM 卡：使用 SIM 卡的 MCC（移动国家码）。
+3. 基于区域设置：回退到设备的区域设置。
 
-### 33.10.8  Location Event Log
+### 33.10.8  位置事件日志
 
-The `LocationEventLog` class maintains a circular buffer of significant
-location events for debugging:
+`LocationEventLog` 类维护一个重要的位置事件循环缓冲区，用于调试：
 
 ```
 frameworks/base/services/core/java/com/android/server/location/eventlog/LocationEventLog.java
 ```
 
-Events logged include:
+记录的事件包括：
 
-- Location enabled/disabled per user
-- Provider state changes
-- Location deliveries
-- Permission changes
-- Emergency state transitions
-- ADAS GNSS enabled/disabled
+- 按用户启用/禁用位置
+- 提供程序状态更改
+- 位置传递
+- 权限更改
+- 紧急状态转换
+- ADAS GNSS 启用/禁用
 
-The log is accessible through `adb shell dumpsys location` and is
-invaluable for post-hoc debugging of location-related issues.
+该日志可通过 `adb shell dumpsys location` 访问，对于事后调试位置相关问题非常宝贵。
 
-### 33.10.9  Context Hub Integration
+### 33.10.9  Context Hub 集成
 
-The `HardwareActivityRecognitionProxy` (started during
-`onSystemThirdPartyAppsCanStart` unless `Flags.disableHardwareAr()` is set)
-bridges between the location service and the Context Hub for
-hardware-accelerated activity recognition.  Android 17 adds the
-`disable_hardware_ar` flag described in §33.11.1 to turn off this legacy code
-path.
+`HardwareActivityRecognitionProxy`（在 `onSystemThirdPartyAppsCanStart` 期间启动，除非设置了 `Flags.disableHardwareAr()`）在位置服务和 Context Hub 之间搭建桥梁，用于硬件加速的活动识别。Android 17 添加了 §33.11.1 中描述的 `disable_hardware_ar` 标志，以关闭此遗留代码路径。
 
-Activity recognition (walking, running, driving, etc.) uses the same
-sensor data that location services consume, and the results can influence
-location provider behavior (e.g., the FLP may weight different sources
-differently based on detected activity).
+活动识别（步行、跑步、驾驶等）使用与位置服务相同的传感器数据，其结果可以影响位置提供程序的行为（例如，FLP 可能根据检测到的活动对不同来源进行不同加权）。
 
-The Context Hub itself is hosted in this package
-(`com.android.server.location.contexthub`), and in Android 17 it gained a
-data-flow / endpoint model with a per-connection permission `PccAccessList`,
-covered in Chapter 17 (Sensors and Context Hub).
+Context Hub 本身托管在此包中（`com.android.server.location.contexthub`），在 Android 17 中，它获得了数据流/端点模型，具有每个连接的权限 `PccAccessList`，详见第 17 章（传感器和 Context Hub）。
 
 ---
+## 33.11  Android 17 位置子系统变更
 
-## 33.11  Android 17 Location Changes
+本节汇总了Android 17对位置（location）子系统带来的变更。每一项均对照Android 17源代码树进行了验证；相关标志（flag）及源代码引用已内联给出。
 
-This section consolidates the changes that Android 17 brought to the location
-subsystem.  Each item was verified against the Android 17 source tree; the
-relevant flag and source references are given inline.
+### 33.11.1  特性标志清理（行为现为默认）
 
-### 33.11.1  Feature-Flag Cleanups (Behaviors Now Default)
+16到17版本间位置子系统的多数改动为标志移除：早期版本中通过`android.location.flags`标志控制的行为现已成为默认代码路径，而失效的标志已被删除。以下标志在运行时不再控制任何行为：
 
-A large fraction of the 16-to-17 location churn is flag removal: behaviors that
-shipped behind `android.location.flags` flags in earlier releases became the
-default code path, and the dead flags were deleted.  The flags below no longer
-gate anything at runtime:
+| 已移除/清理的标志 | 移除后的效果 |
+|-------------------|--------------|
+| `disable_stationary_throttling` | 静止节流（stationary throttling）仅由`keep_gnss_stationary_throttling` + `LOCATION_ENABLE_STATIONARY_THROTTLE`设置控制，且仅适用于GPS提供程序（§33.2.3） |
+| `density_based_coarse_locations` | 密度粗粒度位置（density-based coarse fudging）在存在人口密度提供程序时始终运行（§33.2.13，§33.8.3） |
+| `population_density_provider` | `ProxyPopulationDensityProvider`无条件绑定（§33.5.8） |
+| `gnss_assistance_interface_jni` | 结构化GNSS辅助代理在`GnssManagerService.onSystemReady()`中无条件注册（§33.10.5） |
+| `enable_location_bypass` | `LOCATION_BYPASS`执行改为普通权限检查（§33.8.5） |
 
-| Removed / cleaned-up flag | Effect now that it is gone |
-|---------------------------|----------------------------|
-| `disable_stationary_throttling` | Stationary throttling is governed only by `keep_gnss_stationary_throttling` + the `LOCATION_ENABLE_STATIONARY_THROTTLE` setting, and applies to the GPS provider only (§33.2.3) |
-| `density_based_coarse_locations` | Density-based coarse fudging runs whenever a population-density provider is present (§33.2.13, §33.8.3) |
-| `population_density_provider` | `ProxyPopulationDensityProvider` is bound unconditionally (§33.5.8) |
-| `gnss_assistance_interface_jni` | The structured GNSS assistance proxy is registered unconditionally in `GnssManagerService.onSystemReady()` (§33.10.5) |
-| `enable_location_bypass` | `LOCATION_BYPASS` enforcement is a plain permission check (§33.8.5) |
+仍活跃的`disable_hardware_ar`标志作用相反：设置后，它会**关闭**旧版硬件活动识别代理（§33.10.9）。
 
-The still-active `disable_hardware_ar` flag works in the opposite direction:
-when set, it turns *off* the legacy hardware activity-recognition proxy
-(§33.10.9).
+### 33.11.2  新GNSS HAL接口（AIDL V7）
 
-### 33.11.2  New GNSS HAL Surface (AIDL V7)
+GNSS HAL在Android 17中达到**V7**（`android.hardware.gnss-V7`；兼容性矩阵接受版本2至7）。可见新增项如下：
 
-The GNSS HAL reached **V7** in Android 17 (`android.hardware.gnss-V7`; the
-compatibility matrix accepts versions 2 through 7).  The visible additions:
+- **`CAPABILITY_ENGINE_RESTART_AFTER_POWER_MODE_CHANGE`（第16位）** 定义于`IGnssCallback.aidl`（§33.3.3），通过`GnssCapabilities.hasGnssEngineRestartAfterPowerModeChange()`暴露，SDK侧由`gnss_capability_restart_engine_after_power_mode_change`标志控制。
+- 位于`hardware/interfaces/gnss/aidl/android/hardware/gnss/gnss_assistance/`下的结构化辅助数据包（parcelables）新增字段，对应SDK标志`support_ionex_assistance`和`support_toa_in_gnss_satellite_almanac`（§33.10.5）。
 
-- **`CAPABILITY_ENGINE_RESTART_AFTER_POWER_MODE_CHANGE` (bit 16)** in
-  `IGnssCallback.aidl` (§33.3.9), surfaced through
-  `GnssCapabilities.hasGnssEngineRestartAfterPowerModeChange()` and gated on the
-  SDK side by `gnss_capability_restart_engine_after_power_mode_change`.
-- Additive fields on the structured-assistance parcelables under
-  `hardware/interfaces/gnss/aidl/android/hardware/gnss/gnss_assistance/`, with
-  matching SDK flags `support_ionex_assistance` and
-  `support_toa_in_gnss_satellite_almanac` (§33.10.5).
+### 33.11.3  新GNSS SDK API
 
-### 33.11.3  New GNSS SDK APIs
+Android 17暴露了多个新的GNSS SDK接口，每个接口均在`frameworks/base/location/java/android/location/flags/location.aconfig`中由对应标志控制：
 
-Android 17 exposes several new GNSS SDK surfaces, each behind a flag in
-`frameworks/base/location/java/android/location/flags/location.aconfig`:
-
-| Flag | New API |
+| 标志 | 新增API |
 |------|---------|
-| `gnss_api_navic_l1` | `GnssNavigationMessage.TYPE_IRN_L1 = 0x0703` (NavIC L1 navigation message), complementing `TYPE_IRN_L5` |
-| `support_codetype_in_gnss_status` | `GnssStatus.hasCodeType()/getCodeType()` and `hasElapsedRealtimeNanos()/getElapsedRealtimeNanos()` |
-| `gnss_qzss_svid_range_extension` | `GnssStatus.getSvid()` QZSS range extended from 183-206 to 183-212 |
+| `gnss_api_navic_l1` | `GnssNavigationMessage.TYPE_IRN_L1 = 0x0703`（NavIC L1导航电文），与`TYPE_IRN_L5`互补 |
+| `support_codetype_in_gnss_status` | `GnssStatus.hasCodeType()/getCodeType()` 以及 `hasElapsedRealtimeNanos()/getElapsedRealtimeNanos()` |
+| `gnss_qzss_svid_range_extension` | `GnssStatus.getSvid()` 的QZSS范围从183-206扩展至183-212 |
 | `gnss_capability_restart_engine_after_power_mode_change` | `GnssCapabilities.hasGnssEngineRestartAfterPowerModeChange()` |
 | `gnss_api_measurement_request_work_source` | `GnssMeasurementRequest.getWorkSource()` |
-| `gnss_assistance_interface` | The `GnssAssistance`, `GnssAlmanac`, and `IonexAssistance` SDK classes |
+| `gnss_assistance_interface` | `GnssAssistance`、`GnssAlmanac`和`IonexAssistance` SDK类 |
 
-Note that the QZSS SVID range is inconsistent across surfaces: the legacy
-`GnssSvInfo` HAL doc and `GnssStatus` use 183-212, while the newer
-`gnss_assistance` parcelables and `android.location.GnssAssistance` use
-183-206.
+请注意：不同接口间的QZSS SVID范围不一致。传统`GnssSvInfo` HAL文档与`GnssStatus`使用183-212，而较新的`gnss_assistance`数据包和`android.location.GnssAssistance`使用183-206。
 
-**Source:** `frameworks/base/location/java/android/location/GnssStatus.java`,
-`GnssNavigationMessage.java`, `GnssCapabilities.java`,
-`GnssMeasurementRequest.java`.
+**来源：** `frameworks/base/location/java/android/location/GnssStatus.java`、`GnssNavigationMessage.java`、`GnssCapabilities.java`、`GnssMeasurementRequest.java`。
 
-### 33.11.4  Modernized Geocoder Provider Surface
+### 33.11.4  现代化地理编码器提供程序接口
 
-The `new_geocoder` flag introduces the structured provider-side geocode API
-(`android.location.provider.GeocodeProviderBase` and the
-`ForwardGeocodeRequest` / `ReverseGeocodeRequest` parcelables) that
-`ProxyGeocodeProvider` binds to (§33.7.2).  On the client side, the async
-`Geocoder.getFromLocation(..., GeocodeListener)` /
-`getFromLocationName(..., GeocodeListener)` overloads are now the preferred form,
-with the blocking overloads deprecated (§33.7.1).
+`new_geocoder`标志引入了结构化的提供程序端地理编码API（`android.location.provider.GeocodeProviderBase`以及`ForwardGeocodeRequest` / `ReverseGeocodeRequest`数据包），`ProxyGeocodeProvider`将绑定至此API（§33.7.2）。在客户端，异步`Geocoder.getFromLocation(..., GeocodeListener)` / `getFromLocationName(..., GeocodeListener)`重载现为首选形式，阻塞式重载已被弃用（§33.7.1）。
 
-### 33.11.5  Emergency-Mode AppOps Refinements
+### 33.11.5  紧急模式AppOps改进
 
-Android 17 reworked how emergency state interacts with AppOps restrictions and
-the location bypass path (§33.8.5, §33.8.7):
+Android 17重新设计了紧急状态如何与AppOps限制及位置绕过（bypass）路径交互（§33.8.5、§33.8.7）：
 
-- `fix_app_ops_restriction_for_emergency_mode` refreshes AppOps restrictions on
-  emergency-state transitions, so the ignore-setting allowlist is excluded only
-  while in emergency mode.
-- `cache_emergency_callback_mode` caches the emergency-callback-mode broadcast
-  extra instead of querying `TelephonyManager` on the hot path.
-- `check_bypass_permission_before_emergency_mode` checks the bypass permission
-  before the emergency-mode check to skip an unnecessary IPC.
-- A new `READ_LOCATION_BYPASS_ALLOWLIST` permission guards reading the bypass
-  allowlist, alongside the `change_get_adas_allowlist_from_hidden_to_system`
-  flag that promotes `getAdasAllowlist` from hidden to a system API.
+- `fix_app_ops_restriction_for_emergency_mode`：在紧急状态转换时刷新AppOps限制，使忽略设置的允许列表仅在紧急模式下被排除。
+- `cache_emergency_callback_mode`：缓存紧急回调模式的广播附加信息，而非在热路径上查询`TelephonyManager`。
+- `check_bypass_permission_before_emergency_mode`：在紧急模式检查之前先检查绕过权限，以跳过不必要的IPC。
+- 新增`READ_LOCATION_BYPASS_ALLOWLIST`权限，用于保护绕过白名单的读取，同时`change_get_adas_allowlist_from_hidden_to_system`标志将`getAdasAllowlist`从隐藏API提升为系统API。
 
-**Source:** `frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java`
-and `LocationPermissions.java`.
+**来源：** `frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java` 和 `LocationPermissions.java`。
+## 33.12  动手实践——练习
 
----
+### 33.12.1  练习1：查询所有位置提供程序
 
-## 33.12  Try It -- Practical Exercises
-
-### 33.12.1  Exercise 1: Query All Location Providers
-
-Write a simple app that lists all available providers and their properties:
+编写一个简单的应用，列出所有可用的提供程序及其属性：
 
 ```java
 LocationManager lm = (LocationManager) getSystemService(LOCATION_SERVICE);
@@ -2936,12 +2416,11 @@ for (String provider : lm.getAllProviders()) {
 }
 ```
 
-Use `adb shell dumpsys location` to compare your results with the system's
-internal state.
+使用 `adb shell dumpsys location` 将你的结果与系统的内部状态进行比较。
 
-### 33.12.2  Exercise 2: Observe GNSS Satellite Status
+### 33.12.2  练习2：观察 GNSS 卫星状态
 
-Register a `GnssStatus.Callback` and display satellite information:
+注册一个 `GnssStatus.Callback` 并显示卫星信息：
 
 ```java
 LocationManager lm = (LocationManager) getSystemService(LOCATION_SERVICE);
@@ -2960,12 +2439,11 @@ lm.registerGnssStatusCallback(getMainExecutor(), new GnssStatus.Callback() {
 });
 ```
 
-Run this outdoors and observe the diversity of constellations (GPS, GLONASS,
-Galileo, BeiDou) reported by a modern multi-constellation receiver.
+在户外运行此应用，观察现代多星座接收器报告的星座多样性（GPS、GLONASS、Galileo、BeiDou）。
 
-### 33.12.3  Exercise 3: Dump GNSS Metrics
+### 33.12.3  练习3：导出 GNSS 指标
 
-Use the shell command to examine GNSS performance:
+使用 shell 命令检查 GNSS 性能：
 
 ```bash
 # Dump full location service state
@@ -2975,16 +2453,16 @@ adb shell dumpsys location
 adb shell dumpsys location --gnssmetrics
 ```
 
-The output includes:
+输出包括：
 
-- Capabilities bitmap
-- Hardware model name
-- Status/measurement/navigation-message provider states
-- Power statistics
+- 能力位图
+- 硬件型号名称
+- 状态/测量/导航消息提供程序状态
+- 电量统计
 
-### 33.12.4  Exercise 4: Software Geofence
+### 33.12.4  练习4：软件地理围栏
 
-Create a geofence around your current location and observe transitions:
+在当前位置周围创建一个地理围栏，并观察过渡事件：
 
 ```java
 LocationManager lm = (LocationManager) getSystemService(LOCATION_SERVICE);
@@ -2998,16 +2476,16 @@ PendingIntent pi = PendingIntent.getBroadcast(
 lm.addGeofence(fence, pi);
 ```
 
-Register a `BroadcastReceiver` that checks `KEY_PROXIMITY_ENTERING`:
+注册一个检查 `KEY_PROXIMITY_ENTERING` 的 `BroadcastReceiver`：
 
 ```java
 boolean entering = intent.getBooleanExtra(
     LocationManager.KEY_PROXIMITY_ENTERING, false);
 ```
 
-### 33.12.5  Exercise 5: Examine GeoTZ Data
+### 33.12.5  练习5：检查 GeoTZ 数据
 
-On a device with the GeoTZ module installed:
+在安装了 GeoTZ 模块的设备上：
 
 ```bash
 # Dump the GeoTZ provider state
@@ -3017,9 +2495,9 @@ adb shell dumpsys time_zone_detector
 adb shell ls -la /apex/com.android.geotz/etc/
 ```
 
-### 33.12.6  Exercise 6: Mock Location Provider
+### 33.12.6  练习6：模拟位置提供程序
 
-Use the shell to inject mock locations:
+使用 shell 注入模拟位置：
 
 ```bash
 # Enable mock location in developer settings first
@@ -3031,16 +2509,16 @@ adb shell cmd location set-location-enabled true
 # Alternatively, use the setTestProviderLocation API from a test app
 ```
 
-Write a test app that:
+编写一个测试应用，完成以下步骤：
 
-1. Calls `LocationManager.addTestProvider("test", ...)`.
-2. Enables it with `setTestProviderEnabled("test", true)`.
-3. Injects locations with `setTestProviderLocation("test", location)`.
-4. Verifies that another component receives the injected location.
+1. 调用 `LocationManager.addTestProvider("test", ...)`。
+2. 使用 `setTestProviderEnabled("test", true)` 启用它。
+3. 使用 `setTestProviderLocation("test", location)` 注入位置。
+4. 验证另一个组件接收到了注入的位置。
 
-### 33.12.7  Exercise 7: Explore GNSS Raw Measurements
+### 33.12.7  练习7：探索 GNSS 原始测量值
 
-Register a `GnssMeasurementsEvent.Callback` and log pseudorange data:
+注册一个 `GnssMeasurementsEvent.Callback` 并记录伪距数据：
 
 ```java
 GnssMeasurementRequest request = new GnssMeasurementRequest.Builder()
@@ -3064,25 +2542,20 @@ lm.registerGnssMeasurementsCallback(request, getMainExecutor(),
     });
 ```
 
-This data can be used with open-source GNSS processing software to compute
-a position fix independently of the HAL's built-in positioning engine.
+这些数据可以与开源 GNSS 处理软件一起使用，独立于 HAL 内置的定位引擎计算位置修正。
 
-### 33.12.8  Exercise 8: Permission Behavior Comparison
+### 33.12.8  练习8：权限行为比较
 
-Build two variants of a location app:
+构建两个变体的位置应用：
 
-1. **Variant A**: Requests only `ACCESS_COARSE_LOCATION`.
-2. **Variant B**: Requests `ACCESS_FINE_LOCATION`.
+1. **变体 A**：仅请求 `ACCESS_COARSE_LOCATION`。
+2. **变体 B**：请求 `ACCESS_FINE_LOCATION`。
 
-Compare the locations received by each.  Variant A should receive locations
-fudged to a grid whose default cell width is ~2 km (or finer in dense areas
-where the population-density path is active).  Verify by logging the raw
-coordinates and computing the distance between the two variants' reported
-positions.
+比较每个变体接收到的位置。变体 A 应接收被模糊到网格上的位置，默认网格单元宽度约为 2 公里（在人口密度路径启用的密集区域可能更细）。通过记录原始坐标并计算两个变体报告位置之间的距离来进行验证。
 
-### 33.12.9  Exercise 9: Trace the Provider Initialization
+### 33.12.9  练习9：跟踪提供程序初始化
 
-Enable verbose logging and trace the full startup sequence:
+启用详细日志记录并追踪完整的启动序列：
 
 ```bash
 adb shell setprop log.tag.LocationManagerService VERBOSE
@@ -3093,17 +2566,17 @@ adb shell setprop log.tag.GnssLocationProvider VERBOSE
 adb logcat -b all | grep -E "(LocationManagerService|GnssManager|GnssLocationProvider)"
 ```
 
-Identify the exact timestamps for:
+识别以下事件的确切时间戳：
 
-- Passive provider registration
-- Network provider binding
-- Fused provider binding
-- GNSS HAL initialization
-- GeofenceProxy binding
+- 被动提供程序注册
+- 网络提供程序绑定
+- 融合提供程序绑定
+- GNSS HAL 初始化
+- GeofenceProxy 绑定
 
-### 33.12.10  Exercise 10: Monitor Geofence Polling
+### 33.12.10  练习10：监控地理围栏轮询
 
-Observe how `GeofenceManager` adapts its polling interval:
+观察 `GeofenceManager` 如何调整其轮询间隔：
 
 ```bash
 # Add a geofence via your app, then monitor the location requests
@@ -3113,15 +2586,15 @@ adb shell dumpsys location
 # The interval should decrease as you approach the geofence boundary
 ```
 
-Study the output to identify:
+研究输出以识别：
 
-- The current polling interval.
-- The distance to the nearest geofence boundary.
-- The `WorkSource` showing which apps' geofences are being serviced.
+- 当前轮询间隔。
+- 到最近地理围栏边界的距离。
+- 显示哪些应用的地理围栏正在被服务的 `WorkSource`。
 
-### 33.12.11  Exercise 11: Compare GNSS Constellations
+### 33.12.11  练习11：比较 GNSS 星座
 
-Write an app that categorizes satellites by constellation:
+编写一个按星座分类卫星的应用：
 
 ```java
 lm.registerGnssStatusCallback(getMainExecutor(), new GnssStatus.Callback() {
@@ -3161,9 +2634,9 @@ lm.registerGnssStatusCallback(getMainExecutor(), new GnssStatus.Callback() {
 });
 ```
 
-### 33.12.12  Exercise 12: Analyze Location Power Usage
+### 33.12.12  练习12：分析位置电量使用情况
 
-Use Battery Historian to analyze location power impact:
+使用 Battery Historian 分析位置对电量的影响：
 
 ```bash
 # Reset battery stats
@@ -3175,24 +2648,24 @@ adb shell dumpsys batterystats --reset
 adb bugreport bugreport.zip
 ```
 
-Open the bug report in Battery Historian and look for:
+在 Battery Historian 中打开 bug 报告，查找：
 
-- GPS on/off periods.
-- Wakelock durations tagged with `*location*`.
-- App-attributed location usage.
+- GPS 开启/关闭时间段。
+- 标记有 `*location*` 的唤醒锁持续时间。
+- 归属于应用的定位使用情况。
 
-Compare the power profiles of different location request configurations:
+比较不同位置请求配置的功耗概况：
 
-| Configuration | Expected Impact |
+| 配置 | 预期影响 |
 |---------------|----------------|
-| GPS 1-second interval | Highest: continuous GNSS |
-| Fused balanced 30-second | Medium: duty-cycled GNSS + Wi-Fi |
-| Network only 5-minute | Low: cell-tower only |
-| Passive only | Minimal: no active requests |
+| GPS 1 秒间隔 | 最高：连续 GNSS |
+| 融合平衡 30 秒 | 中等：占空比 GNSS + Wi-Fi |
+| 仅网络 5 分钟 | 低：仅蜂窝基站 |
+| 仅被动模式 | 最小：无主动请求 |
 
-### 33.12.13  Exercise 13: Inspect the GNSS Configuration
+### 33.12.13  练习13：检查 GNSS 配置
 
-Examine the GNSS configuration on a device:
+检查设备上的 GNSS 配置：
 
 ```bash
 # View the GNSS configuration file
@@ -3204,17 +2677,16 @@ adb shell getprop | grep -i gps
 adb shell getprop persist.sys.gps.lpp
 ```
 
-Identify:
+识别：
 
-- SUPL server configuration.
-- PSDS server URLs.
-- LPP profile settings.
-- Emergency extension duration.
+- SUPL 服务器配置。
+- PSDS 服务器 URL。
+- LPP 配置文件设置。
+- 紧急扩展持续时间。
 
-### 33.12.14  Exercise 14: Location Shell Commands
+### 33.12.14  练习14：位置 Shell 命令
 
-The `LocationManagerService` registers a shell command handler that
-provides useful debugging tools:
+`LocationManagerService` 注册了一个 shell 命令处理器，提供有用的调试工具：
 
 ```bash
 # List all providers and their states
@@ -3231,12 +2703,11 @@ adb shell cmd location set-location-enabled false
 adb shell cmd location send-extra-command gps delete_aiding_data
 ```
 
-The `delete_aiding_data` extra command triggers a cold start on the GNSS
-receiver, useful for TTFF benchmarking.
+`delete_aiding_data` 额外命令会触发 GNSS 接收器的冷启动，适用于 TTFF 基准测试。
 
-### 33.12.15  Exercise 15: Build a Custom Location Provider
+### 33.12.15  练习15：构建自定义位置提供程序
 
-Create a minimal `LocationProviderBase` implementation:
+创建一个最小化的 `LocationProviderBase` 实现：
 
 ```java
 public class MyProvider extends LocationProviderBase {
@@ -3260,13 +2731,11 @@ public class MyProvider extends LocationProviderBase {
 }
 ```
 
-Declare it in the manifest with the appropriate intent filter and install
-it as a system app.  Use `adb shell dumpsys location` to verify it appears
-in the provider list.
+在清单文件中使用适当的 intent 过滤器声明它，并将其作为系统应用安装。使用 `adb shell dumpsys location` 验证它是否出现在提供程序列表中。
 
-### 33.12.16  Exercise 16: Geocoding Availability
+### 33.12.16  练习16：地理编码可用性
 
-Test geocoding on a device with and without GMS:
+在有和没有 GMS 的设备上测试地理编码：
 
 ```java
 Geocoder geocoder = new Geocoder(context, Locale.getDefault());
@@ -3284,13 +2753,11 @@ if (Geocoder.isPresent()) {
 }
 ```
 
-On AOSP without GMS, `Geocoder.isPresent()` returns `false`.  This
-exercise demonstrates the provider-based architecture: geocoding is
-a pluggable service, not built into the framework.
+在没有 GMS 的 AOSP 上，`Geocoder.isPresent()` 返回 `false`。此练习演示了基于提供程序的架构：地理编码是一个可插拔的服务，而非内置于框架中。
 
-### 33.12.17  Exercise 17: Location Event Log Analysis
+### 33.12.17  练习17：位置事件日志分析
 
-Capture and analyze the location event log:
+捕获并分析位置事件日志：
 
 ```bash
 # Full dump includes event log
@@ -3303,91 +2770,51 @@ adb shell dumpsys location
 # - Permission changes
 ```
 
-Write a script to parse the dump output and extract:
+编写一个脚本解析转储输出，并提取：
 
-- Average time between location deliveries per provider.
-- Number of active registrations per provider.
-- Permission-level distribution of registered clients.
+- 每个提供程序平均位置递送间隔。
+- 每个提供程序的活跃注册数。
+- 已注册客户端的权限级别分布。
 
 ---
+## 总结
 
-## Summary
+本章深入探讨了 Android 的定位服务，从公开的 `LocationManager` API 向下深入到系统服务实现 `LocationManagerService`、GNSS HAL AIDL 合同，以及地理围栏、地理编码和时区检测等辅助子系统。
 
-This chapter explored Android's location services from the public
-`LocationManager` API down through the system-server implementation in
-`LocationManagerService`, the GNSS HAL AIDL contract, and the
-auxiliary subsystems for geofencing, geocoding, and time-zone detection.
+关键架构见解如下：
 
-The key architectural insights are:
+1. **请求复用（Request multiplexing）**：`LocationProviderManager` 将数百个应用请求合并为一个最优的硬件请求，直接在电池续航与定位精度之间进行权衡。
+2. **提供者抽象（Provider abstraction）**：`AbstractLocationProvider` 清晰地将框架与多种定位技术分离——卫星接收器、Wi-Fi 扫描器、蜂窝数据库和传感器融合引擎都可互换地使用同一接口。
+3. **GNSS HAL**：`IGnss` AIDL 提供了一个丰富的、能力驱动的接口，支持从基本位置定位到适用于厘米级定位的原始载波相位测量等所有功能。
+4. **权限模型（Permission model）**：实现了纵深防御——运行时权限、AppOps、前台/后台分离、按用户设置、紧急覆盖以及 ADAS 旁路，构成了位置数据流的多个独立关口。
+5. **地理围栏（Geofencing）**：在两层上运行：软件 `GeofenceManager` 根据与围栏边界的接近程度动态调整轮询间隔，以及硬件 `IGnssGeofence` HAL 将边界监控卸载到 GNSS 芯片组，以实现最小功耗。
+6. **GeoTZ**：展示了 Android 的模块化架构——一个通过 APEX 交付的模块，使用离线 S2 几何数据库将位置转换为时区标识符，无需依赖网络服务。其双模式监听策略（主动/被动，带有功耗预算）体现了贯穿定位子系统的能效模式。
+7. **地理编码（Geocoding）**：完全基于提供者——框架定义了 API 合同，但将所有实际地址解析委托给一个绑定服务，使其可替换且可选。
+8. **运营商集成（Carrier integration）**：`GnssConfiguration` 展示了 GNSS 行为如何适应蜂窝环境——SUPL 服务器地址、LPP 配置文件和紧急 PDN 设置均可由运营商配置。
+9. **Android 17**：主要通过将实验性功能变为默认设置来推进该子系统：GNSS HAL 达到 AIDL V7（增加了引擎重启能力和结构化辅助字段），结构化 GNSS 辅助接口和基于人口密度的粗略模糊处理因门控标志移除而变为无条件，静止节流缩小到 GPS 提供者，新的 GNSS SDK 功能（NavIC L1、GNSS 状态码类型、QZSS SVID 扩展）在标志后面落地（§33.11）。
 
-1. **Request multiplexing** in `LocationProviderManager` collapses
-   hundreds of app requests into a single optimal hardware request,
-   directly trading battery life for accuracy.
+本章涉及的源文件：
 
-2. **The provider abstraction** (`AbstractLocationProvider`) cleanly
-   separates the framework from diverse positioning technologies --
-   satellite receivers, Wi-Fi scanners, cell databases, and sensor
-   fusion engines are all interchangeable behind the same interface.
-
-3. **The GNSS HAL** (`IGnss` AIDL) provides a rich, capability-driven
-   interface that supports everything from basic position fixes to raw
-   carrier-phase measurements suitable for centimeter-level positioning.
-
-4. **The permission model** implements defense-in-depth: runtime
-   permissions, AppOps, foreground/background separation, per-user
-   settings, emergency overrides, and ADAS bypass form multiple
-   independent gates on location data flow.
-
-5. **Geofencing** operates at two layers: a software `GeofenceManager`
-   that dynamically adjusts its polling interval based on proximity to
-   fence boundaries, and a hardware `IGnssGeofence` HAL that offloads
-   boundary monitoring to the GNSS chipset for minimal power consumption.
-
-6. **GeoTZ** demonstrates Android's modular architecture -- an APEX-
-   delivered module that converts location into time-zone identifiers
-   using an offline S2-geometry database, with no dependency on network
-   services.  Its dual-mode listening strategy (active/passive with power
-   budgeting) exemplifies the power-efficiency patterns that pervade the
-   location subsystem.
-
-7. **Geocoding** is entirely provider-based -- the framework defines the
-   API contract but delegates all actual address resolution to a bound
-   service, making it replaceable and optional.
-
-8. **The carrier integration** in `GnssConfiguration` shows how GNSS
-   behavior adapts to the cellular environment -- SUPL server addresses,
-   LPP profiles, and emergency PDN settings are all carrier-configurable.
-
-9. **Android 17** advanced the subsystem mainly by turning experiments into
-   defaults: the GNSS HAL reached AIDL V7 (adding the engine-restart
-   capability and structured-assistance fields), the structured GNSS
-   assistance interface and population-density coarse fudging became
-   unconditional as their gating flags were removed, stationary throttling
-   narrowed to the GPS provider, and new GNSS SDK surfaces (NavIC L1, GNSS
-   status code types, the QZSS SVID extension) landed behind flags (§33.11).
-
-The source files explored in this chapter are:
-
-| Path | Description |
-|------|-------------|
-| `frameworks/base/location/java/android/location/LocationManager.java` | Public SDK API |
-| `frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java` | Core system service |
-| `frameworks/base/services/core/java/com/android/server/location/provider/LocationProviderManager.java` | Request multiplexer |
-| `frameworks/base/services/core/java/com/android/server/location/provider/AbstractLocationProvider.java` | Provider base class |
-| `frameworks/base/services/core/java/com/android/server/location/gnss/GnssManagerService.java` | GNSS management |
-| `frameworks/base/services/core/java/com/android/server/location/gnss/GnssLocationProvider.java` | GNSS provider |
-| `frameworks/base/services/core/java/com/android/server/location/gnss/hal/GnssNative.java` | JNI bridge to GNSS HAL |
-| `frameworks/base/services/core/java/com/android/server/location/geofence/GeofenceManager.java` | Software geofencing |
-| `frameworks/base/services/core/java/com/android/server/location/geofence/GeofenceProxy.java` | Hardware geofence bridge |
-| `frameworks/base/services/core/java/com/android/server/location/LocationPermissions.java` | Permission utilities |
-| `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnss.aidl` | GNSS HAL root interface |
-| `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnssCallback.aidl` | GNSS HAL callbacks |
-| `hardware/interfaces/gnss/aidl/android/hardware/gnss/GnssConstellationType.aidl` | Constellation definitions |
-| `hardware/interfaces/gnss/aidl/android/hardware/gnss/GnssMeasurement.aidl` | Raw measurement structure |
-| `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnssGeofence.aidl` | Hardware geofence HAL |
-| `hardware/interfaces/gnss/aidl/android/hardware/gnss/gnss_assistance/IGnssAssistanceInterface.aidl` | Structured GNSS assistance HAL (V5+) |
-| `frameworks/base/services/core/java/com/android/server/location/fudger/LocationFudger.java` | Coarse-location fudging |
-| `frameworks/base/services/core/java/com/android/server/location/altitude/AltitudeService.java` | MSL altitude conversion service |
-| `frameworks/base/location/java/android/location/flags/location.aconfig` | Location feature flags |
-| `packages/modules/GeoTZ/locationtzprovider/` | GeoTZ provider service |
-| `packages/modules/GeoTZ/geotz_lookup/` | Time-zone lookup library |
+| 路径 | 描述 |
+|------|------|
+| `frameworks/base/location/java/android/location/LocationManager.java` | 公共 SDK API |
+| `frameworks/base/services/core/java/com/android/server/location/LocationManagerService.java` | 核心系统服务 |
+| `frameworks/base/services/core/java/com/android/server/location/provider/LocationProviderManager.java` | 请求复用器 |
+| `frameworks/base/services/core/java/com/android/server/location/provider/AbstractLocationProvider.java` | 提供者基类 |
+| `frameworks/base/services/core/java/com/android/server/location/gnss/GnssManagerService.java` | GNSS 管理 |
+| `frameworks/base/services/core/java/com/android/server/location/gnss/GnssLocationProvider.java` | GNSS 提供者 |
+| `frameworks/base/services/core/java/com/android/server/location/gnss/hal/GnssNative.java` | 到 GNSS HAL 的 JNI 桥接 |
+| `frameworks/base/services/core/java/com/android/server/location/geofence/GeofenceManager.java` | 软件地理围栏 |
+| `frameworks/base/services/core/java/com/android/server/location/geofence/GeofenceProxy.java` | 硬件地理围栏桥接 |
+| `frameworks/base/services/core/java/com/android/server/location/LocationPermissions.java` | 权限工具类 |
+| `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnss.aidl` | GNSS HAL 根接口 |
+| `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnssCallback.aidl` | GNSS HAL 回调 |
+| `hardware/interfaces/gnss/aidl/android/hardware/gnss/GnssConstellationType.aidl` | 星座定义 |
+| `hardware/interfaces/gnss/aidl/android/hardware/gnss/GnssMeasurement.aidl` | 原始测量结构 |
+| `hardware/interfaces/gnss/aidl/android/hardware/gnss/IGnssGeofence.aidl` | 硬件地理围栏 HAL |
+| `hardware/interfaces/gnss/aidl/android/hardware/gnss/gnss_assistance/IGnssAssistanceInterface.aidl` | 结构化 GNSS 辅助 HAL（V5+） |
+| `frameworks/base/services/core/java/com/android/server/location/fudger/LocationFudger.java` | 粗略位置模糊处理 |
+| `frameworks/base/services/core/java/com/android/server/location/altitude/AltitudeService.java` | 平均海平面（MSL）海拔转换服务 |
+| `frameworks/base/location/java/android/location/flags/location.aconfig` | 位置功能标志 |
+| `packages/modules/GeoTZ/locationtzprovider/` | GeoTZ 提供者服务 |
+| `packages/modules/GeoTZ/geotz_lookup/` | 时区查找库 |

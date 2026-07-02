@@ -1,23 +1,13 @@
-# Chapter 28: Notification System
+# 第 28 章：通知系统
 
-The Android notification system is one of the platform's most complex subsystems.
-A single `notify()` call from an application triggers a cascade of permission checks,
-channel lookups, signal extraction, ranking, Do Not Disturb filtering, listener
-dispatch, and finally UI rendering inside SystemUI. In Android 17 the core
-service `NotificationManagerService.java` alone exceeds 16,500 lines of code and
-coordinates with over 70 helper classes. This chapter traces the full lifecycle of a
-notification from the public API down through the server-side pipeline, ranking
-engine, attention effects, and into the SystemUI shade, then closes with the new
-notification surfaces Android 17 adds: rich ongoing notifications, system-managed
-notification rules and contextual modes, polite notifications, and AI summarization.
+Android 通知系统是平台中最复杂的子系统之一。应用中的一次 `notify()` 调用会触发一连串操作：权限检查、频道查找、信号提取、排序、「勿扰模式」过滤、监听器分发，最后在 SystemUI 中进行 UI 渲染。在 Android 17 中，核心服务 `NotificationManagerService.java` 单独就超过 16,500 行代码，并与 70 多个辅助类协调工作。本章将从公开 API 出发，追踪通知从「服务器端管道（server-side pipeline）」、「排序引擎（ranking engine）」、「注意力效果（attention effects）」到「SystemUI 阴影（SystemUI shade）」的完整生命周期，最后介绍 Android 17 新增的通知表面：「丰富持续通知（rich ongoing notifications）」、「系统管理通知规则与情境模式（system-managed notification rules and contextual modes）」、「礼貌通知（polite notifications）」以及「AI 摘要（AI summarization）」。
 
 ---
+## 28.1 通知架构
 
-## 28.1 Notification Architecture
+### 28.1.1 高层概述
 
-### 28.1.1 High-Level Overview
-
-Android's notification subsystem spans four distinct layers:
+Android 的通知子系统跨越四个不同层级：
 
 ```
 Applications
@@ -42,14 +32,11 @@ NotificationManagerService (system_server)                  <-- policy engine
 SystemUI (notification shade, heads-up, bubbles, status bar icons)
 ```
 
-The Binder interface that connects apps to the service is defined as
-`INotificationManager.aidl`. Every `notify()` and `cancel()` call from
-`NotificationManager` crosses the Binder into `system_server` where
-`NotificationManagerService` runs.
+连接应用与服务的 Binder 接口定义为 `INotificationManager.aidl`。从 `NotificationManager` 发出的每一次 `notify()` 和 `cancel()` 调用都通过 Binder 进入 `system_server`，并在其中运行 `NotificationManagerService`。
 
-Source files:
+源文件：
 
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
 | `NotificationManager` | `frameworks/base/core/java/android/app/NotificationManager.java` |
 | `INotificationManager` | `frameworks/base/core/java/android/app/INotificationManager.aidl` |
@@ -58,25 +45,23 @@ Source files:
 | `NotificationChannel` | `frameworks/base/core/java/android/app/NotificationChannel.java` |
 | `StatusBarNotification` | `frameworks/base/core/java/android/service/notification/StatusBarNotification.java` |
 
-### 28.1.2 The Notification Object
+### 28.1.2 Notification 对象
 
-A `Notification` object is the core data structure. It carries:
+`Notification` 对象是核心数据结构。它包含：
 
-- **Small icon** (mandatory) -- displayed in the status bar and the shade header.
-- **Content title and text** -- the primary textual content.
-- **Channel ID** (mandatory since API 26) -- the channel that governs behavior.
-- **PendingIntent** -- the tap action (`contentIntent`) and optionally a `deleteIntent`.
-- **Actions** -- up to three buttons (including inline reply).
-- **Style** -- one of `BigTextStyle`, `BigPictureStyle`, `InboxStyle`, `MessagingStyle`,
-  `MediaStyle`, `CallStyle`, `DecoratedCustomViewStyle`, or `DecoratedMediaCustomViewStyle`.
-- **Extras** -- a `Bundle` for arbitrary key-value pairs.
-- **BubbleMetadata** -- optional metadata for bubble presentation.
-- **Flags** -- bit flags like `FLAG_FOREGROUND_SERVICE`, `FLAG_AUTO_CANCEL`,
-  `FLAG_GROUP_SUMMARY`, `FLAG_BUBBLE`, `FLAG_ONGOING_EVENT`, `FLAG_NO_CLEAR`.
+- **小图标**（必需）—— 显示在状态栏和通知栏头中。
+- **内容标题和文本**—— 主要的文本内容。
+- **通道 ID**（自 API 26 起必需）—— 控制行为的通道。
+- **PendingIntent**—— 点击操作（`contentIntent`）以及可选的 `deleteIntent`。
+- **操作（Actions）**—— 最多三个按钮（包括内联回复）。
+- **样式（Style）**—— 可以是 `BigTextStyle`、`BigPictureStyle`、`InboxStyle`、`MessagingStyle`、`MediaStyle`、`CallStyle`、`DecoratedCustomViewStyle` 或 `DecoratedMediaCustomViewStyle` 之一。
+- **附加数据（Extras）**—— 一个 `Bundle`，用于存放任意键值对。
+- **BubbleMetadata**—— 气泡展示的可选元数据。
+- **标志（Flags）**—— 位标志，如 `FLAG_FOREGROUND_SERVICE`、`FLAG_AUTO_CANCEL`、`FLAG_GROUP_SUMMARY`、`FLAG_BUBBLE`、`FLAG_ONGOING_EVENT`、`FLAG_NO_CLEAR`。
 
-### 28.1.3 Key Constants and Limits
+### 28.1.3 关键常量与限制
 
-From `NotificationManagerService`:
+来自 `NotificationManagerService`：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/notification/
@@ -85,10 +70,9 @@ static final int MAX_PACKAGE_NOTIFICATIONS = 50;
 static final float DEFAULT_MAX_NOTIFICATION_ENQUEUE_RATE = 5f;
 ```
 
-A single package may have at most 50 active notifications. The enqueue rate is
-limited to 5 notifications per second to prevent flooding.
+单个包最多可拥有 50 条活跃通知。入队速率限制为每秒 5 条通知，以防止泛滥。
 
-Additional limits enforced by `PreferencesHelper`:
+`PreferencesHelper` 实施的其他限制：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/notification/
@@ -97,7 +81,7 @@ static final int NOTIFICATION_CHANNEL_COUNT_LIMIT = 5000;
 static final int NOTIFICATION_CHANNEL_GROUP_COUNT_LIMIT = 6000;
 ```
 
-### 28.1.4 Architecture Diagram
+### 28.1.4 架构图
 
 ```mermaid
 graph TB
@@ -141,11 +125,9 @@ graph TB
     NL -->|"onNotificationPosted()"| SBI
 ```
 
-### 28.1.5 Threading Model
+### 28.1.5 线程模型
 
-`NotificationManagerService` uses a dedicated worker thread for most operations.
-The Binder calls from apps arrive on the Binder thread pool, but the actual
-processing is posted to a handler thread:
+`NotificationManagerService` 使用专用工作线程处理大多数操作。来自应用的 Binder 调用到达 Binder 线程池，但实际处理会被投递到处理程序线程：
 
 ```java
 // NotificationManagerService.java (lines 500-506)
@@ -158,7 +140,7 @@ static final int MESSAGE_FINISH_TOKEN_TIMEOUT = 7;
 static final int MESSAGE_ON_PACKAGE_CHANGED = 8;
 ```
 
-There is also a separate ranking thread:
+此外，还有一个独立的排序线程：
 
 ```java
 // NotificationManagerService.java (lines 511-512)
@@ -167,17 +149,16 @@ private static final int MESSAGE_RECONSIDER_RANKING = 1000;
 private static final int MESSAGE_RANKING_SORT = 1001;
 ```
 
-The critical synchronization primitive is `mNotificationLock`:
+关键的同步原语是 `mNotificationLock`：
 
 ```java
 // All reads/writes to mNotificationList, mNotificationsByKey, mSummaryByGroupKey,
 // and mEnqueuedNotifications must hold mNotificationLock.
 ```
 
-### 28.1.6 Signal Extractor Pipeline
+### 28.1.6 信号提取器管道
 
-The ranking pipeline is driven by a chain of `NotificationSignalExtractor`
-implementations, configured in XML and loaded reflectively:
+排序管道由一系列 `NotificationSignalExtractor` 实现驱动，这些实现通过 XML 配置并通过反射加载：
 
 ```xml
 <!-- frameworks/base/core/res/res/values/config.xml (line 3845) -->
@@ -195,7 +176,7 @@ implementations, configured in XML and loaded reflectively:
 </string-array>
 ```
 
-The interface is minimal:
+接口非常精简：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/notification/
@@ -208,9 +189,7 @@ public interface NotificationSignalExtractor {
 }
 ```
 
-Each extractor runs in sequence on every notification. If an extractor returns a
-non-null `RankingReconsideration`, it is posted to the ranking thread for deferred
-re-evaluation (used by `ValidateNotificationPeople` for asynchronous contact lookup).
+每个提取器按顺序对每条通知执行。如果提取器返回非空的 `RankingReconsideration`，则会被投递到排序线程进行延迟重新评估（由 `ValidateNotificationPeople` 用于异步联系人查询）。
 
 ```mermaid
 graph LR
@@ -227,10 +206,9 @@ graph LR
     E10 --> SORTED[Sorted NotificationList]
 ```
 
-### 28.1.7 The NotificationRecord
+### 28.1.7 NotificationRecord
 
-`NotificationRecord` is the server-side wrapper around `StatusBarNotification`.
-It holds all the intermediate state produced by the signal extractors:
+`NotificationRecord` 是 `StatusBarNotification` 的服务端包装器。它保存了信号提取器产生的所有中间状态：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/notification/
@@ -258,23 +236,20 @@ public final class NotificationRecord {
 }
 ```
 
-The Javadoc on the class states the critical threading rule:
+该类的 Javadoc 说明了关键的线程规则：
 
-> These objects should not be mutated unless the code is synchronized on
-> `NotificationManagerService.mNotificationLock`, and any modification should
-> be followed by a sorting of that list.
+> 除非代码在 `NotificationManagerService.mNotificationLock` 上同步，否则不应修改这些对象；任何修改之后都应立即对该列表进行排序。
 
 ---
+## 28.2 NotificationManagerService：入队（Enqueue）、发布（Post）、取消（Cancel）
 
-## 28.2 NotificationManagerService: Enqueue, Post, Cancel
+### 28.2.1 通知生命周期概述
 
-### 28.2.1 Overview of the Notification Lifecycle
+通知在服务端经历三个截然不同的阶段：
 
-A notification goes through three distinct phases in the server:
-
-1. **Enqueue** -- validation, channel lookup, rate limiting, `NotificationRecord` creation.
-2. **Post** -- signal extraction, ranking sort, attention effects, listener dispatch.
-3. **Cancel** -- removal from the list, listener notification, history archival.
+1. **入队（Enqueue）** ——验证、渠道查找、速率限制、创建 `NotificationRecord`。
+2. **发布（Post）** ——信号提取、排序、注意效果、监听器分发。
+3. **取消（Cancel）** ——从列表中移除、通知监听器、历史归档。
 
 ```mermaid
 sequenceDiagram
@@ -304,9 +279,9 @@ sequenceDiagram
     Listeners->>SysUI: onNotificationPosted()
 ```
 
-### 28.2.2 Phase 1: Enqueue
+### 28.2.2 阶段 1：入队
 
-The entry point for the Binder call is the inner `INotificationManager.Stub`:
+Binder 调用的入口是内部的 `INotificationManager.Stub`：
 
 ```java
 // NotificationManagerService.java (line 4616)
@@ -318,10 +293,9 @@ public void enqueueNotificationWithTag(String pkg, String opPkg, String tag,
 }
 ```
 
-The private `enqueueNotificationInternal()` method (starting at line 9346) performs
-the following steps:
+私有方法 `enqueueNotificationInternal()`（起始行 9346）执行以下步骤：
 
-**Step 1 -- Validation:**
+**步骤 1 ——验证：**
 ```java
 if (pkg == null || notification == null) {
     throw new IllegalArgumentException("null not allowed: pkg=" + pkg
@@ -329,13 +303,13 @@ if (pkg == null || notification == null) {
 }
 ```
 
-**Step 2 -- User resolution:**
+**步骤 2 ——用户解析：**
 ```java
 final int userId = ActivityManager.handleIncomingUser(callingPid,
         callingUid, incomingUserId, true, false, "enqueueNotification", pkg);
 ```
 
-**Step 3 -- UID resolution and security check:**
+**步骤 3 ——UID 解析与安全检查：**
 ```java
 notificationUid = resolveNotificationUid(opPkg, pkg, callingUid, userId);
 if (notificationUid == INVALID_UID) {
@@ -344,21 +318,21 @@ if (notificationUid == INVALID_UID) {
 }
 ```
 
-**Step 4 -- Foreground service policy check:**
+**步骤 4 ——前台服务策略检查：**
 ```java
 final ServiceNotificationPolicy policy = mAmi.applyForegroundServiceNotification(
         notification, tag, id, pkg, userId);
 ```
 
-**Step 5 -- Fix the notification:**
-The `fixNotification()` method sanitizes the notification by:
+**步骤 5 ——修正通知：**
+`fixNotification()` 方法通过以下方式清理通知：
 
-- Stripping invalid actions.
-- Enforcing maximum text lengths.
-- Setting the `FLAG_NO_CLEAR` flag for foreground service notifications.
-- Ensuring the notification has a valid channel ID.
+- 移除无效操作。
+- 强制最大文本长度。
+- 为前台服务通知设置 `FLAG_NO_CLEAR` 标志。
+- 确保通知具有有效的渠道 ID。
 
-**Step 6 -- Channel lookup:**
+**步骤 6 ——渠道查找：**
 ```java
 // getNotificationChannelRestoreDeleted() is defined at line 9571; it is
 // called from enqueueNotificationInternal() around line 9447.
@@ -369,7 +343,7 @@ if (channel == null) {
 }
 ```
 
-**Step 7 -- Create NotificationRecord:**
+**步骤 7 ——创建 NotificationRecord：**
 ```java
 final NotificationRecord r = new NotificationRecord(getContext(), n, channel);
 r.setIsAppImportanceLocked(mPermissionHelper.isPermissionUserSet(pkg, userId));
@@ -378,9 +352,8 @@ r.setFlagBubbleRemoved(false);
 r.setPkgAllowedAsConvo(mMsgPkgsAllowedAsConvos.contains(pkg));
 ```
 
-**Step 8 -- FGS importance floor:**
-If the notification belongs to a foreground service or user-initiated job and
-the channel importance is MIN or NONE, it is elevated to LOW:
+**步骤 8 ——前台服务重要度下限：**
+如果通知属于前台服务或用户启动的任务，且渠道重要度为 MIN 或 NONE，则提升至 LOW：
 
 ```java
 if (notification.isFgsOrUij()) {
@@ -391,19 +364,18 @@ if (notification.isFgsOrUij()) {
 }
 ```
 
-**Step 9 -- Acquire wake lock and schedule EnqueueNotificationRunnable:**
+**步骤 9 ——获取唤醒锁并调度 EnqueueNotificationRunnable：**
 ```java
 PostNotificationTracker tracker = acquireWakeLockForPost(pkg, callingUid);
 ```
 
-The wake lock timeout is 30 seconds (`POST_WAKE_LOCK_TIMEOUT`), ensuring the
-device stays awake long enough to complete posting.
+唤醒锁超时时间为 30 秒（`POST_WAKE_LOCK_TIMEOUT`），确保设备保持唤醒足够长的时间以完成发布。
 
-### 28.2.3 The EnqueueNotificationRunnable
+### 28.2.3 EnqueueNotificationRunnable
 
-Source: `NotificationManagerService.java`, line 10715.
+来源：`NotificationManagerService.java`，第 10715 行。
 
-This runnable executes on the handler thread, under `mNotificationLock`:
+此 runnable 在 handler 线程中执行，持有 `mNotificationLock`：
 
 ```java
 protected class EnqueueNotificationRunnable implements Runnable {
@@ -412,10 +384,9 @@ protected class EnqueueNotificationRunnable implements Runnable {
     // ...
 ```
 
-Key operations:
+关键操作：
 
-1. **Snooze check** -- If the notification key was previously snoozed and the
-   snooze timer has not elapsed, re-snooze it immediately:
+1. **贪睡检查** ——如果通知键之前已被贪睡且贪睡定时器尚未到期，则立即重新贪睡：
    ```java
    final long snoozeAt = mSnoozeHelper.getSnoozeTimeForUnpostedNotification(
            r.getUser().getIdentifier(), r.getSbn().getPackageName(), r.getSbn().getKey());
@@ -426,8 +397,7 @@ Key operations:
    }
    ```
 
-2. **Copy ranking from existing record** -- If this is an update to an existing
-   notification, ranking information is preserved:
+2. **从现有记录复制排序信息** ——如果是现有通知的更新，则保留排序信息：
    ```java
    NotificationRecord old = mNotificationsByKey.get(n.getKey());
    if (old != null) {
@@ -435,24 +405,23 @@ Key operations:
    }
    ```
 
-3. **Add to enqueue list:**
+3. **添加到入队列表：**
    ```java
    mEnqueuedNotifications.add(r);
    mTtlHelper.scheduleTimeoutLocked(r, SystemClock.elapsedRealtime());
    ```
 
-4. **Bubble flags update:**
+4. **气泡标志更新：**
    ```java
    updateNotificationBubbleFlags(r, isAppForeground);
    ```
 
-5. **Group handling:**
+5. **分组处理：**
    ```java
    handleGroupedNotificationLocked(r, old, callingUid, callingPid);
    ```
 
-6. **Dispatch to PostNotificationRunnable**, either immediately or with a
-   200 ms delay if the Notification Assistant Service (NAS) is enabled:
+6. **分发至 PostNotificationRunnable**，如果通知助手服务（NAS）已启用，则立即分发或延迟 200 毫秒：
    ```java
    if (mAssistants.isEnabled()) {
        mAssistants.onNotificationEnqueuedLocked(r);
@@ -464,13 +433,13 @@ Key operations:
    }
    ```
 
-### 28.2.4 The PostNotificationRunnable
+### 28.2.4 PostNotificationRunnable
 
-Source: `NotificationManagerService.java`, line 10885.
+来源：`NotificationManagerService.java`，第 10885 行。
 
-This is where the notification becomes visible. Under `mNotificationLock`:
+此处使通知变为可见。在 `mNotificationLock` 下：
 
-**Step 1 -- Find the enqueued record:**
+**步骤 1 ——查找入队记录：**
 ```java
 NotificationRecord r = findNotificationByListLocked(mEnqueuedNotifications, key);
 if (r == null) {
@@ -479,7 +448,7 @@ if (r == null) {
 }
 ```
 
-**Step 2 -- Block check:**
+**步骤 2 ——阻止检查：**
 ```java
 if (!(notification.isMediaNotification() || isCallNotificationAndCorrectStyle)
         && (appBanned || isRecordBlockedLocked(r))) {
@@ -487,10 +456,9 @@ if (!(notification.isMediaNotification() || isCallNotificationAndCorrectStyle)
     return false;
 }
 ```
-Media and call-style notifications bypass the block check. All others are
-suppressed if the app's notifications are disabled or the channel is blocked.
+媒体和通话样式的通知绕过阻止检查。如果应用的通知被禁用或渠道被阻止，则所有其他通知都会被抑制。
 
-**Step 3 -- Add to the main notification list:**
+**步骤 3 ——添加到主通知列表：**
 ```java
 int index = indexOfNotificationLocked(n.getKey());
 if (index < 0) {
@@ -504,8 +472,8 @@ if (index < 0) {
 mNotificationsByKey.put(n.getKey(), r);
 ```
 
-**Step 4 -- Auto-grouping:**
-The `GroupHelper.onNotificationPosted()` method decides whether to auto-group:
+**步骤 4 ——自动分组：**
+`GroupHelper.onNotificationPosted()` 方法决定是否自动分组：
 ```java
 boolean willBeAutogrouped = mGroupHelper.onNotificationPosted(
         r, hasAutoGroupSummaryLocked(r));
@@ -514,13 +482,13 @@ if (willBeAutogrouped) {
 }
 ```
 
-**Step 5 -- Signal extraction and sort:**
+**步骤 5 ——信号提取与排序：**
 ```java
 mRankingHelper.extractSignals(r);
 mRankingHelper.sort(mNotificationList);
 ```
 
-**Step 6 -- Attention effects (buzz-beep-blink):**
+**步骤 6 ——注意效果（嗡嗡声-哔哔声-闪烁）：**
 ```java
 buzzBeepBlinkLoggingCode = mAttentionHelper.buzzBeepBlinkLocked(r,
         new NotificationAttentionHelper.Signals(
@@ -528,7 +496,7 @@ buzzBeepBlinkLoggingCode = mAttentionHelper.buzzBeepBlinkLocked(r,
                 mListenerHints));
 ```
 
-**Step 7 -- Listener dispatch:**
+**步骤 7 ——监听器分发：**
 ```java
 if (notification.getSmallIcon() != null) {
     notifyListenersPostedAndLogLocked(r, old, mTracker, maybeReport);
@@ -538,10 +506,9 @@ if (notification.getSmallIcon() != null) {
 }
 ```
 
-A notification *must* have a small icon to be posted. Without one, it is rejected
-at this stage.
+通知*必须*有一个小图标才能发布。如果没有，则在此阶段被拒绝。
 
-**Step 8 -- Clean up enqueue list:**
+**步骤 8 ——清理入队列表：**
 ```java
 for (int i = 0; i < N; i++) {
     final NotificationRecord enqueued = mEnqueuedNotifications.get(i);
@@ -552,31 +519,27 @@ for (int i = 0; i < N; i++) {
 }
 ```
 
-### 28.2.5 Phase 3: Cancel
+### 28.2.5 阶段 3：取消
 
-Cancellation can originate from many sources:
+取消可能来自多种来源：
 
-| Cancel Reason | Constant | Trigger |
-|---------------|----------|---------|
-| `REASON_CLICK` | 1 | User taps the notification |
-| `REASON_CANCEL` | 2 | User swipes to dismiss |
-| `REASON_CANCEL_ALL` | 3 | User taps "Clear all" |
-| `REASON_APP_CANCEL` | 8 | App calls `cancel()` |
-| `REASON_APP_CANCEL_ALL` | 9 | App calls `cancelAll()` |
+| 取消原因 | 常量 | 触发条件 |
+|----------|------|----------|
+| `REASON_CLICK` | 1 | 用户点击通知 |
+| `REASON_CANCEL` | 2 | 用户滑动关闭 |
+| `REASON_CANCEL_ALL` | 3 | 用户点击“清除所有” |
+| `REASON_APP_CANCEL` | 8 | 应用调用 `cancel()` |
+| `REASON_APP_CANCEL_ALL` | 9 | 应用调用 `cancelAll()` |
 | `REASON_LISTENER_CANCEL` | 10 | `NotificationListenerService.cancelNotification()` |
-| `REASON_PACKAGE_BANNED` | 7 | Notifications disabled for package |
-| `REASON_CHANNEL_BANNED` | 17 | Channel importance set to NONE |
-| `REASON_SNOOZED` | 18 | User snoozes the notification |
-| `REASON_TIMEOUT` | 19 | TTL expired (3-day default) |
-| `REASON_GROUP_OPTIMIZATION` | 13 | Notification re-grouped |
+| `REASON_PACKAGE_BANNED` | 7 | 包的通知被禁用 |
+| `REASON_CHANNEL_BANNED` | 17 | 渠道重要度设置为 NONE |
+| `REASON_SNOOZED` | 18 | 用户贪睡通知 |
+| `REASON_TIMEOUT` | 19 | TTL 到期（默认 3 天） |
+| `REASON_GROUP_OPTIMIZATION` | 13 | 通知重新分组 |
 
-(The reason constants are defined in
-`frameworks/base/core/java/android/service/notification/NotificationListenerService.java`,
-lines 234-291. See the full table in section 28.17.)
+（取消原因常量定义在 `frameworks/base/core/java/android/service/notification/NotificationListenerService.java` 的第 234-291 行。完整表格见第 28.17 节。）
 
-The cancel path runs on the handler thread inside `CancelNotificationRunnable`
-(line 10530), which is scheduled from the various `cancelNotification()` entry
-points. A representative one is the public Binder method:
+取消路径在 handler 线程内 `CancelNotificationRunnable`（第 10530 行）中运行，由各个 `cancelNotification()` 入口点调度。一个有代表性的入口是公共 Binder 方法：
 
 ```java
 // NotificationManagerService.java (line 8890)
@@ -586,72 +549,71 @@ public void cancelNotification(String pkg, String opPkg, int callingUid,
 }
 ```
 
-The private `cancelNotificationLocked()` method (line 12037) performs:
+私有方法 `cancelNotificationLocked()`（第 12037 行）执行：
 
-1. **Send delete intent** if the notification has a `deleteIntent`:
+1. **发送删除 Intent**，如果通知具有 `deleteIntent`：
    ```java
    if (sendDelete) {
        sendDeleteIntent(r.getNotification().deleteIntent, r.getSbn().getPackageName());
    }
    ```
 
-2. **Notify listeners** of the removal:
+2. **通知监听器**移除通知：
    ```java
    mListeners.notifyRemovedLocked(r, reason, r.getStats());
    ```
 
-3. **Notify GroupHelper** for potential un-grouping:
+3. **通知 GroupHelper**可能取消分组：
    ```java
    mGroupHelper.onNotificationRemoved(r, mNotificationList, sendDelete);
    ```
 
-4. **Clear attention effects:**
+4. **清除注意效果：**
    ```java
    mAttentionHelper.clearEffectsLocked(canceledKey);
    ```
 
-5. **Update group summary tracking:**
+5. **更新组摘要跟踪：**
    ```java
    if (groupSummary != null && groupSummary.getKey().equals(canceledKey)) {
        mSummaryByGroupKey.remove(groupKey);
    }
    ```
 
-6. **Archive for history:**
+6. **归档历史：**
    ```java
    if (reason != REASON_CHANNEL_REMOVED) {
        mArchive.record(getSbnForArchive(r, reason), reason);
    }
    ```
 
-### 28.2.6 TTL and Notification Timeout
+### 28.2.6 TTL 与通知超时
 
-Notifications have a 3-day time-to-live by default:
+通知默认具有 3 天的生存时间：
 
 ```java
 // NotificationManagerService.java (line 682)
 static final long NOTIFICATION_TTL = Duration.ofDays(3).toMillis();
 ```
 
-Notifications older than 14 days at the time of posting are rejected:
+在发布时超过 14 天的通知将被拒绝：
 
 ```java
 // NotificationManagerService.java (line 684)
 static final long NOTIFICATION_MAX_AGE_AT_POST = Duration.ofDays(14).toMillis();
 ```
 
-The `TimeToLiveHelper` class schedules an alarm to cancel each notification after
-its TTL expires. This prevents zombie notifications from lingering indefinitely.
+`TimeToLiveHelper` 类调度一个闹钟，以便在每条通知的 TTL 到期后将其取消。这可以防止僵尸通知无限期地残留。
 
-### 28.2.7 Rate Limiting
+### 28.2.7 速率限制
 
-The service enforces per-package rate limiting to prevent notification storms:
+该服务对每个包强制执行速率限制，以防止通知风暴：
 
 ```java
 static final float DEFAULT_MAX_NOTIFICATION_ENQUEUE_RATE = 5f;
 ```
 
-Toast posting has even stricter rate limits:
+Toast 发布的速率限制更为严格：
 
 ```java
 // NotificationManagerService.java (lines 559-563)
@@ -662,7 +624,7 @@ private static final MultiRateLimiter.RateLimit[] TOAST_RATE_LIMITS = {
 };
 ```
 
-### 28.2.8 The Full Post Flow Diagram
+### 28.2.8 完整发布流程示意图
 
 ```mermaid
 flowchart TD
@@ -701,56 +663,50 @@ flowchart TD
 ```
 
 ---
+## 28.3 通知渠道与分组
 
-## 28.3 Notification Channels and Groups
+### 28.3.1 渠道简介
 
-### 28.3.1 Introduction to Channels
+从 Android 8.0（API 26）开始，每条通知都必须归属到一个 `NotificationChannel`。渠道让用户可以精细控制通知的行为——每项渠道均可独立配置重要性、声音、振动、指示灯以及角标可见性。渠道一旦创建，其行为设置就归用户所有：应用无法通过编程方式修改这些设置。
 
-Since Android 8.0 (API 26), every notification must be assigned to a
-`NotificationChannel`. Channels give users fine-grained control over notification
-behavior -- importance, sound, vibration, lights, and badge visibility can all
-be configured per-channel. Once created, the channel's behavioral settings
-become user-owned: the app cannot programmatically change them.
-
-Source:
+来源：
 `frameworks/base/core/java/android/app/NotificationChannel.java`
 
-### 28.3.2 Channel Properties
+### 28.3.2 渠道属性
 
-A `NotificationChannel` has these key properties:
+`NotificationChannel` 具有以下关键属性：
 
-| Property | Method | Description |
-|----------|--------|-------------|
-| ID | `getId()` | Immutable string identifier |
-| Name | `getName()` | User-visible name |
-| Description | `getDescription()` | User-visible description |
-| Importance | `getImportance()` | Controls interruption level |
-| Sound | `getSound()` | Custom notification sound URI |
-| Vibration pattern | `getVibrationPattern()` | Custom vibration |
-| Light color | `getLightColor()` | LED color |
-| Show badge | `canShowBadge()` | App icon badge |
-| Bypass DND | `canBypassDnd()` | Override Do Not Disturb |
-| Lockscreen visibility | `getLockscreenVisibility()` | PUBLIC / PRIVATE / SECRET |
-| Conversation ID | `getConversationId()` | Links to a parent channel for conversations |
-| Bubble preference | `getAllowBubbles()` | Whether bubbles are allowed |
+| 属性 | 方法 | 描述 |
+|------|------|------|
+| ID | `getId()` | 不可变的字符串标识符 |
+| 名称 | `getName()` | 用户可见的名称 |
+| 描述 | `getDescription()` | 用户可见的描述 |
+| 重要性 | `getImportance()` | 控制中断级别 |
+| 声音 | `getSound()` | 自定义通知声音 URI |
+| 振动模式 | `getVibrationPattern()` | 自定义振动 |
+| 指示灯颜色 | `getLightColor()` | LED 灯颜色 |
+| 显示角标 | `canShowBadge()` | 应用图标角标 |
+| 绕过免打扰 | `canBypassDnd()` | 覆盖「勿扰」模式 |
+| 锁屏可见性 | `getLockscreenVisibility()` | 公开/私密/秘密 |
+| 会话 ID | `getConversationId()` | 链接到父渠道以支持会话 |
+| 气泡偏好 | `getAllowBubbles()` | 是否允许气泡 |
 
-### 28.3.3 Importance Levels
+### 28.3.3 重要性级别
 
-Importance is the single most consequential property:
+重要性是最关键的属性：
 
-| Level | Constant | Value | Behavior |
-|-------|----------|-------|----------|
-| None | `IMPORTANCE_NONE` | 0 | Blocked -- not shown anywhere |
-| Min | `IMPORTANCE_MIN` | 1 | Silent, no status bar icon |
-| Low | `IMPORTANCE_LOW` | 2 | Silent, shown in shade |
-| Default | `IMPORTANCE_DEFAULT` | 3 | Makes sound |
-| High | `IMPORTANCE_HIGH` | 4 | Makes sound, heads-up display |
-| Max | `IMPORTANCE_MAX` | 5 | Urgent, full-screen intent allowed |
+| 级别 | 常量 | 值 | 行为 |
+|------|------|----|------|
+| 无 | `IMPORTANCE_NONE` | 0 | 阻止——不显示在任何位置 |
+| 最低 | `IMPORTANCE_MIN` | 1 | 静默，无状态栏图标 |
+| 低 | `IMPORTANCE_LOW` | 2 | 静默，在通知抽屉中显示 |
+| 默认 | `IMPORTANCE_DEFAULT` | 3 | 发出声音 |
+| 高 | `IMPORTANCE_HIGH` | 4 | 发出声音，横幅显示 |
+| 最高 | `IMPORTANCE_MAX` | 5 | 紧急，允许全屏 intent |
 
-### 28.3.4 Channel Groups
+### 28.3.4 渠道分组
 
-`NotificationChannelGroup` lets apps organize related channels. Each group can
-be independently blocked by the user, which blocks all channels within it.
+`NotificationChannelGroup` 让应用可以将相关渠道组织在一起。用户可以独立阻止每个分组，从而阻止分组内的所有渠道。
 
 ```java
 // App code
@@ -764,11 +720,9 @@ channel.setGroup("social");
 notificationManager.createNotificationChannel(channel);
 ```
 
-### 28.3.5 System Reserved Channels
+### 28.3.5 系统保留渠道
 
-The `NotificationChannel.SYSTEM_RESERVED_IDS` list prevents apps from creating
-channels with the IDs that the system reserves for its automatic classification
-bundles. Attempting to create a channel with a reserved ID is silently ignored.
+`NotificationChannel.SYSTEM_RESERVED_IDS` 列表阻止应用创建系统为其自动分类包所保留的 ID 的渠道。尝试使用保留 ID 创建渠道会被静默忽略。
 
 ```java
 // frameworks/base/core/java/android/app/NotificationChannel.java (lines 93-115)
@@ -781,9 +735,9 @@ public static final ArrayList<String> SYSTEM_RESERVED_IDS = new ArrayList<>(
         List.of(NEWS_ID, SOCIAL_MEDIA_ID, PROMOTIONS_ID, RECS_ID));
 ```
 
-### 28.3.6 Channel Storage: PreferencesHelper
+### 28.3.6 渠道存储：PreferencesHelper
 
-Server-side channel management lives in `PreferencesHelper`:
+服务端渠道管理位于 `PreferencesHelper` 中：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/notification/
@@ -798,14 +752,11 @@ public class PreferencesHelper implements RankingConfig {
 }
 ```
 
-Channel preferences are serialized to XML and stored per-user. When a channel
-is deleted, it is retained (soft-deleted) for 30 days to preserve user settings
-in case the app re-creates it.
+渠道偏好被序列化为 XML 并按用户存储。当渠道被删除时，会保留（软删除）30 天，以便在应用重新创建该渠道时保留用户设置。
 
-### 28.3.7 The NotificationChannelExtractor
+### 28.3.7 NotificationChannelExtractor
 
-The first extractor in the pipeline is `NotificationChannelExtractor`. It looks
-up the channel from `PreferencesHelper` and attaches it to the `NotificationRecord`:
+流水线中的第一个提取器是 `NotificationChannelExtractor`。它从 `PreferencesHelper` 中查找渠道并将其附加到 `NotificationRecord` 上：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/notification/
@@ -815,14 +766,11 @@ public class NotificationChannelExtractor implements NotificationSignalExtractor
 }
 ```
 
-This must run first because all subsequent extractors depend on channel properties
-(importance, DND bypass, visibility, etc.).
+此提取器必须最先运行，因为后续所有提取器都依赖渠道属性（重要性、DND 绕过、可见性等）。
 
-### 28.3.8 Classification Channels
+### 28.3.8 分类渠道
 
-Android 16 introduced automatic classification channels for bundling
-notifications by type, and Android 17 keeps them as the four reserved channel
-IDs listed in section 28.3.5:
+Android 16 引入了自动分类渠道，用于按类型对通知进行分组，Android 17 则保持了第 28.3.5 节中列出的四个保留渠道 ID：
 
 ```java
 // frameworks/base/core/java/android/app/NotificationChannel.java (lines 93-111)
@@ -832,16 +780,9 @@ public static final String NEWS_ID = "android.app.news";
 public static final String RECS_ID = "android.app.recs";
 ```
 
-When the Notification Assistant Service classifies a notification with the
-`Adjustment.KEY_TYPE` adjustment (for example as news or promotions), the system
-maps that type onto one of these reserved channels (see `getClassificationType()`
-in `NotificationChannel.java`, around lines 1614-1618) for more consistent user
-control. Apps cannot create channels with these IDs, so the classification
-bundles always belong to the system. Android 17 also adds the inverse
-`Adjustment.KEY_UNCLASSIFY` key so the assistant can pull a notification back out
-of a classification bundle when it decides the classification was wrong.
+当通知助手服务通过 `Adjustment.KEY_TYPE` 调整（例如将通知分类为新闻或促销）时，系统会将该类型映射到这些保留渠道之一（参见 `NotificationChannel.java` 中 `getClassificationType()` 方法，大约在第 1614-1618 行），以实现更一致的用户控制。应用无法使用这些 ID 创建渠道，因此分类包始终属于系统。Android 17 还增加了反向的 `Adjustment.KEY_UNCLASSIFY` 键，以便助手在判断分类错误时可以将通知从分类包中拉出。
 
-### 28.3.9 Channel Lifecycle Diagram
+### 28.3.9 渠道生命周期图
 
 ```mermaid
 stateDiagram-v2
@@ -860,22 +801,18 @@ stateDiagram-v2
 ```
 
 ---
+## 28.4 通知排序（Notification Ranking）
 
-## 28.4 Notification Ranking
+### 28.4.1 概述
 
-### 28.4.1 Overview
+通知排序决定了通知在通知栏中的显示顺序以及哪些通知可以打扰用户。排序管道（pipeline）包含两个阶段：
 
-Notification ranking determines the order in which notifications appear in the
-shade and which ones get to interrupt the user. The ranking pipeline has two
-stages:
+1. **信号提取（Signal extraction）**——每个 `NotificationSignalExtractor` 将信号写入 `NotificationRecord`。
+2. **排序（Sorting）**——比较器（comparator）利用这些信号生成最终排序。
 
-1. **Signal extraction** -- Each `NotificationSignalExtractor` writes signals
-   onto the `NotificationRecord`.
-2. **Sorting** -- The comparator uses these signals to produce a final ordering.
+源代码：`frameworks/base/services/core/java/com/android/server/notification/RankingHelper.java`
 
-Source: `frameworks/base/services/core/java/com/android/server/notification/RankingHelper.java`
-
-### 28.4.2 RankingHelper: The Orchestrator
+### 28.4.2 RankingHelper：编排器（Orchestrator）
 
 ```java
 // RankingHelper.java (line 37)
@@ -885,7 +822,7 @@ public class RankingHelper {
     private final GlobalSortKeyComparator mFinalComparator = new GlobalSortKeyComparator();
 ```
 
-The `extractSignals()` method runs every extractor in order:
+`extractSignals()` 方法按顺序运行每个提取器（extractor）：
 
 ```java
 // RankingHelper.java (line 100)
@@ -905,7 +842,7 @@ public void extractSignals(NotificationRecord r) {
 }
 ```
 
-The `sort()` method performs a two-pass sort:
+`sort()` 方法执行两次排序：
 
 ```java
 // RankingHelper.java (line 115)
@@ -926,7 +863,7 @@ public void sort(ArrayList<NotificationRecord> notificationList) {
 
 ### 28.4.3 NotificationTimeComparator
 
-The preliminary comparator sorts by ranking time (most recent first):
+初级比较器按排序时间（最新优先）排序：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/notification/
@@ -939,32 +876,28 @@ public class NotificationTimeComparator implements Comparator<NotificationRecord
 }
 ```
 
-### 28.4.4 Global Sort Key
+### 28.4.4 全局排序键（Global Sort Key）
 
-After preliminary sorting, `RankingHelper.sort()` assigns a global sort key to
-each notification. The key encodes multiple dimensions:
+在初级排序之后，`RankingHelper.sort()` 为每个通知分配一个全局排序键。该键编码了多个维度：
 
 ```
 is_recently_intrusive : group_rank : is_group_summary : group_sort_key : rank
 ```
 
-This multi-level key ensures:
+这种多层键确保：
 
-- Recently-interrupted notifications appear at the top.
-- Grouped notifications stay together.
-- Within a group, the summary appears before children.
-- Within children, the developer-provided sort key is honored.
+- 最近被打扰的通知显示在顶部。
+- 被分组（grouped）的通知保持在一起。
+- 在组内，摘要（summary）显示在子通知之前。
+- 在子通知内，遵循开发者提供的排序键。
 
-### 28.4.5 The Extractors in Detail
+### 28.4.5 提取器详解
 
 #### NotificationChannelExtractor
-Resolves the `NotificationChannel` from `PreferencesHelper` and sets it on the
-record. All downstream extractors depend on this.
+从 `PreferencesHelper` 解析出 `NotificationChannel` 并设置到记录中。所有下游提取器都依赖于此。
 
 #### NotificationAdjustmentExtractor
-Applies adjustments from the Notification Assistant Service (NAS). Adjustments
-can modify importance, people references, smart actions, smart replies, and
-classification type.
+应用来自通知助手服务（Notification Assistant Service，NAS）的调整。调整可以修改重要性、人员引用、智能操作、智能回复和分类类型。
 
 ```java
 // Adjustment keys allowed by default (NotificationManagerService.java, line 530)
@@ -985,25 +918,17 @@ static final String[] DEFAULT_ALLOWED_ADJUSTMENTS = new String[] {
 };
 ```
 
-The full set of adjustment keys the assistant may emit is declared in
-`frameworks/base/core/java/android/service/notification/Adjustment.java`. Android
-17 expands it well beyond the defaults above: `KEY_GROUP_KEY` (reassign a
-notification's group), `KEY_UNCLASSIFY` (undo a classification), `KEY_DYNAMIC_BUNDLE`
-(place a notification into a dynamic bundle), and the contextual-mode keys
-`KEY_NOTIFICATION_RULES`, `KEY_SOUND`, `KEY_LIGHT`, `KEY_HIGHLIGHT`,
-`KEY_MODE_BREAKTHROUGH_LIST`, and `KEY_BREAKTHROUGH_ALL_MODES`. The contextual
-keys are guarded by the `nm_contextual_display_launch` flag and are covered in
-section 28.21.
+助手可能发出的完整调整键集合声明在 `frameworks/base/core/java/android/service/notification/Adjustment.java` 中。Android 17 在此基础上扩展了许多：`KEY_GROUP_KEY`（重新分配通知的组）、`KEY_UNCLASSIFY`（撤销分类）、`KEY_DYNAMIC_BUNDLE`（将通知放入动态捆绑包），以及上下文模式键 `KEY_NOTIFICATION_RULES`、`KEY_SOUND`、`KEY_LIGHT`、`KEY_HIGHLIGHT`、`KEY_MODE_BREAKTHROUGH_LIST` 和 `KEY_BREAKTHROUGH_ALL_MODES`。上下文键受 `nm_contextual_display_launch` 标志保护，在第 28.21 节中介绍。
 
 #### BubbleExtractor
-Determines whether a notification can be presented as a bubble. Requirements:
+判断通知是否可以气泡（bubble）形式展示。要求：
 
-- Device supports bubbles (`config_supportsBubble`).
-- Not a low-RAM device.
-- The notification is a conversation.
-- It has a valid `ShortcutInfo`.
-- It is not a foreground service or user-initiated job notification.
-- User has enabled bubbles globally and per-app.
+- 设备支持气泡（`config_supportsBubble`）。
+- 非低 RAM 设备。
+- 通知为会话（conversation）类型。
+- 具有有效的 `ShortcutInfo`。
+- 非前台服务或用户发起的作业通知。
+- 用户在全局和每个应用中均启用了气泡。
 
 ```java
 // BubbleExtractor.java (line 86)
@@ -1015,8 +940,7 @@ boolean notifCanPresentAsBubble = canPresentAsBubble(record)
 ```
 
 #### ValidateNotificationPeople
-Resolves people references (URIs, phone numbers, email addresses) against the
-Contacts database. Sets the `contactAffinity` on the record:
+根据联系人数据库解析人员引用（URI、电话号码、电子邮件地址）。在记录上设置 `contactAffinity`：
 
 ```java
 // ValidateNotificationPeople.java (lines 83-95)
@@ -1025,20 +949,16 @@ static final float VALID_CONTACT = 0.5f;
 static final float STARRED_CONTACT = 1f;
 ```
 
-This extractor can return a `RankingReconsideration` for asynchronous contact
-resolution, which re-sorts notifications once the lookup completes.
+该提取器可以返回一个 `RankingReconsideration` 用于异步联系人解析，查找完成后会重新排序通知。
 
 #### PriorityExtractor
-Sets the package priority based on channel configuration.
+根据频道配置设置包优先级。
 
 #### ZenModeExtractor
-Consults `ZenModeHelper.shouldIntercept()` to determine if the notification
-should be suppressed by DND. Sets `mIntercept` and `mSuppressedVisualEffects`
-on the record.
+咨询 `ZenModeHelper.shouldIntercept()` 以确定通知是否应被 DND 抑制。在记录上设置 `mIntercept` 和 `mSuppressedVisualEffects`。
 
 #### ImportanceExtractor
-Calls `record.calculateImportance()`, which resolves the final importance from
-the channel importance, system importance override, and assistant importance:
+调用 `record.calculateImportance()`，该方法从频道重要性、系统重要性覆盖值和助手重要性中解析出最终重要性：
 
 ```java
 // ImportanceExtractor.java (line 44)
@@ -1046,21 +966,17 @@ record.calculateImportance();
 ```
 
 #### VisibilityExtractor
-Sets the lockscreen visibility based on channel settings and system-wide
-sensitive content policies.
+根据频道设置和系统范围的敏感内容策略设置锁屏可见性。
 
 #### BadgeExtractor
-Determines whether the notification should produce an app icon badge, consulting
-the channel's `canShowBadge()` setting and DND suppression.
+根据频道的 `canShowBadge()` 设置和 DND 抑制，确定通知是否应产生应用图标徽章。
 
 #### CriticalNotificationExtractor
-Marks automotive and critical system notifications for priority placement above
-all other notifications.
+将汽车和关键系统通知标记为优先级，置于所有其他通知之上。
 
-### 28.4.6 Ranking Reconsideration
+### 28.4.6 排序重新考虑（Ranking Reconsideration）
 
-Some extractors cannot complete synchronously. The `RankingReconsideration`
-mechanism allows deferred re-evaluation:
+某些提取器无法同步完成。`RankingReconsideration` 机制允许延迟重新评估：
 
 ```java
 // RankingHelper.java, inside extractSignals() (around line 106)
@@ -1069,11 +985,9 @@ if (recon != null) {
 }
 ```
 
-The reconsideration runs on the ranking thread (`MESSAGE_RECONSIDER_RANKING = 1000`).
-After it completes, a sort update (`MESSAGE_RANKING_SORT = 1001`) is triggered
-and listeners are notified of the ranking change.
+重新考虑在排序线程上运行（`MESSAGE_RECONSIDER_RANKING = 1000`）。完成后，触发排序更新（`MESSAGE_RANKING_SORT = 1001`），并通知监听器排序变化。
 
-### 28.4.7 Ranking Pipeline Diagram
+### 28.4.7 排序管道图
 
 ```mermaid
 flowchart LR
@@ -1103,38 +1017,28 @@ flowchart LR
     RECON -.->|re-sort| GSK
 ```
 
-### 28.4.8 Interruptiveness
+### 28.4.8 打扰性（Interruptiveness）
 
-A notification is considered "visually interruptive" if it is new or if its
-content has changed meaningfully. The `isVisuallyInterruptive()` method
-(line 11165) compares old and new extras for changes in title, text, progress,
-and large icon. Interruptive notifications get their ranking time reset, pushing
-them to the top of the shade.
+如果通知是新的或其内容发生了重大变化，则被视为「视觉上具有打扰性」（visually interruptive）。`isVisuallyInterruptive()` 方法（第 11165 行）比较新旧附加数据在标题、文本、进度和大图标方面的变化。具有打扰性的通知会重置其排序时间，从而推送到通知栏顶部。
+## 28.5 勿扰模式（ZenModeHelper 和 ZenPolicy）
 
----
+### 28.5.1 概述
 
-## 28.5 Do Not Disturb (ZenModeHelper and ZenPolicy)
+Android 中的「勿扰模式（Do Not Disturb，DND）」由 `ZenModeHelper` 管理，它维护 DND 状态机、评估规则并告知通知管道哪些通知需要拦截。DND 并非简单的开/关切换——它支持多个并发规则，每个规则都有自己的策略。
 
-### 28.5.1 Overview
+源文件：
 
-Do Not Disturb (DND) in Android is managed by `ZenModeHelper`, which maintains
-the DND state machine, evaluates rules, and tells the notification pipeline which
-notifications to intercept. DND is not a simple on/off switch -- it supports
-multiple simultaneous rules, each with its own policy.
-
-Source files:
-
-| File | Role |
+| 文件 | 作用 |
 |------|------|
-| `ZenModeHelper.java` | Central DND state management |
-| `ZenModeFiltering.java` | Notification intercept logic |
-| `ZenModeConditions.java` | Rule condition evaluation |
-| `ZenModeExtractor.java` | Signal extractor integration |
-| `ZenModeConfig.java` | Configuration data model |
-| `ZenPolicy.java` | Per-rule policy specification |
-| `ConditionProviders.java` | Manages condition provider services |
+| `ZenModeHelper.java` | 中央 DND 状态管理 |
+| `ZenModeFiltering.java` | 通知拦截逻辑 |
+| `ZenModeConditions.java` | 规则条件评估 |
+| `ZenModeExtractor.java` | 信号提取器集成 |
+| `ZenModeConfig.java` | 配置数据模型 |
+| `ZenPolicy.java` | 单规则策略说明 |
+| `ConditionProviders.java` | 管理条件提供者服务 |
 
-### 28.5.2 Zen Modes
+### 28.5.2 勿扰模式
 
 ```java
 // Settings.Global
@@ -1144,7 +1048,7 @@ ZEN_MODE_NO_INTERRUPTIONS = 2;       // Total silence
 ZEN_MODE_ALARMS = 3;                 // Alarms only
 ```
 
-### 28.5.3 ZenModeHelper Architecture
+### 28.5.3 ZenModeHelper 架构
 
 ```java
 // ZenModeHelper.java (lines 175-211, summarized)
@@ -1159,47 +1063,44 @@ public class ZenModeHelper {
 }
 ```
 
-The `mConsolidatedPolicy` merges all active rules into a single effective policy.
-This consolidated policy is what `ZenModeFiltering` uses to make intercept
-decisions.
+`mConsolidatedPolicy` 将所有活跃规则合并为一个有效的策略。`ZenModeFiltering` 使用此合并策略做出拦截决策。
 
-### 28.5.4 ZenModeConfig and Rules
+### 28.5.4 ZenModeConfig 和规则
 
-The `ZenModeConfig` holds:
+`ZenModeConfig` 包含：
 
-- The manual rule (user-activated DND).
-- A map of `AutomaticZenRule` objects keyed by rule ID.
-- Per-rule conditions (time-based, event-based, driving, etc.).
+- 手动规则（用户激活的 DND）。
+- 一个以规则 ID 为键的 `AutomaticZenRule` 对象映射表。
+- 各规则的条件（基于时间、基于事件、驾驶模式等）。
 
-Each `AutomaticZenRule` has:
+每个 `AutomaticZenRule` 包含：
 
-- An owner package.
-- A `ConditionProvider` component.
-- A `ZenPolicy` that describes what the rule allows.
-- A trigger description.
+- 所有者应用包名。
+- 一个 `ConditionProvider` 组件。
+- 一个描述该规则允许内容的 `ZenPolicy`。
+- 一个触发条件描述。
 
-Rule limit per package:
+每个应用包的规则数量限制：
 ```java
 // ZenModeHelper.java (line 156)
 static final int RULE_LIMIT_PER_PACKAGE = 100;
 ```
 
-### 28.5.5 Automatic Zen Rules and Conditions
+### 28.5.5 自动勿扰规则和条件
 
-Automatic rules are activated by `ConditionProvider` services. Built-in providers:
+自动规则由 `ConditionProvider` 服务激活。内置提供者：
 
-| Provider | Class | Trigger |
-|----------|-------|---------|
-| Schedule | `ScheduleConditionProvider` | Time-of-day schedules |
-| Event | `EventConditionProvider` | Calendar events |
-| Countdown | `CountdownConditionProvider` | Timed DND (e.g., "1 hour") |
+| 提供者 | 类 | 触发条件 |
+|--------|-------|---------|
+| 排程 | `ScheduleConditionProvider` | 每日时间排程 |
+| 事件 | `EventConditionProvider` | 日历事件 |
+| 倒计时 | `CountdownConditionProvider` | 定时 DND（例如“1 小时”） |
 
-Apps can register their own `ConditionProviderService` to create custom rules
-(e.g., "DND when driving").
+应用可以注册自己的 `ConditionProviderService` 以创建自定义规则（例如“驾驶时启用 DND”）。
 
 ### 28.5.6 ZenPolicy
 
-`ZenPolicy` (API 29+) gives fine-grained control per rule:
+`ZenPolicy`（API 29+）为每个规则提供细粒度控制：
 
 ```java
 // android.service.notification.ZenPolicy
@@ -1216,10 +1117,9 @@ public final class ZenPolicy {
 }
 ```
 
-### 28.5.7 The Filtering Decision
+### 28.5.7 过滤决策
 
-`ZenModeFiltering.shouldIntercept()` is the core decision function. It is called
-from `ZenModeExtractor.process()` during signal extraction:
+`ZenModeFiltering.shouldIntercept()` 是核心决策函数。在信号提取阶段，它从 `ZenModeExtractor.process()` 中被调用：
 
 ```mermaid
 flowchart TD
@@ -1249,36 +1149,34 @@ flowchart TD
     W -->|No| Y[Intercept]
 ```
 
-### 28.5.8 Repeat Caller Detection
+### 28.5.8 重复来电者检测
 
-When DND allows repeat callers, the system tracks recent calls:
+当 DND 允许重复来电者时，系统会跟踪最近的来电：
 
 ```java
 // ZenModeFiltering.java (line 48)
 static final RepeatCallers REPEAT_CALLERS = new RepeatCallers();
 ```
 
-If the same caller calls twice within a threshold period (default 15 minutes),
-the second call is allowed through even if the caller does not match the
-priority filter.
+如果同一来电者在阈值时间内（默认 15 分钟）再次来电，则第二个来电会被放行，即使该来电者不匹配优先级过滤器。
 
-### 28.5.9 Device Effects
+### 28.5.9 设备效果
 
-Since Android 15, DND rules can specify `ZenDeviceEffects`:
+自 Android 15 起，DND 规则可以指定 `ZenDeviceEffects`：
 
 ```java
 // ZenModeHelper.java (line 198)
 private ZenDeviceEffects mConsolidatedDeviceEffects = new ZenDeviceEffects.Builder().build();
 ```
 
-Device effects include:
+设备效果包括：
 
-- Grayscale display.
-- Suppress ambient display.
-- Dim wallpaper.
-- Night mode override.
+- 灰度显示。
+- 抑制环境显示。
+- 壁纸变暗。
+- 夜间模式覆盖。
 
-These are applied through a `DeviceEffectsApplier`, which is set by SystemUI:
+这些效果通过 `DeviceEffectsApplier` 应用，该应用由 SystemUI 设置：
 
 ```java
 // ZenModeHelper.java (line 347)
@@ -1288,11 +1186,9 @@ void setDeviceEffectsApplier(@NonNull DeviceEffectsApplier deviceEffectsApplier)
 }
 ```
 
-### 28.5.10 Implicit Rules (Android 15+)
+### 28.5.10 隐式规则（Android 15+）
 
-Starting with Android V (API 35), app calls to `setInterruptionFilter()` and
-`setNotificationPolicy()` create implicit `AutomaticZenRule` objects instead of
-directly modifying the global DND state:
+从 Android V（API 35）开始，应用调用 `setInterruptionFilter()` 和 `setNotificationPolicy()` 时会创建隐式的 `AutomaticZenRule` 对象，而非直接修改全局 DND 状态：
 
 ```java
 // NotificationManagerService.java (line 678)
@@ -1301,59 +1197,47 @@ directly modifying the global DND state:
 static final long MANAGE_GLOBAL_ZEN_VIA_IMPLICIT_RULES = 308670109L;
 ```
 
-This change allows the system to properly track which app activated DND and
-prevents apps from accidentally overriding each other's DND settings. It is
-gated on the app's target SDK (`VANILLA_ICE_CREAM`, API 35), so an app keeps the
-legacy global-DND behavior until it targets Android 15 or newer; Android 17
-continues to enforce it. Android 17 also tightened the bookkeeping around these
-transitions: the "zenOrigin" recorded for `setInterruptionFilter()` and
-`setZenMode()` was corrected so the audit trail attributes each DND change to the
-right caller (see the `zenOrigin` handling in `ZenModeHelper.java`).
+此变更允许系统正确追踪是哪个应用激活了 DND，并防止应用意外覆盖彼此的 DND 设置。该行为受应用目标 SDK（`VANILLA_ICE_CREAM`，API 35）控制，因此应用在将目标 SDK 升级至 Android 15 或更新版本之前，仍保留传统的全局 DND 行为；Android 17 会继续强制实施此行为。Android 17 还加强了这些变更的记账逻辑：修正了 `setInterruptionFilter()` 和 `setZenMode()` 记录的 "zenOrigin"，使得审计追踪能够将每次 DND 变更正确归因于调用方（参见 `ZenModeHelper.java` 中的 `zenOrigin` 处理）。
 
-### 28.5.11 Suppressed Visual Effects
+### 28.5.11 抑制的视觉效果
 
-DND can suppress specific visual effects while still allowing the notification
-to exist. The suppressed effects bitmap:
+DND 可以在允许通知存在的同时抑制特定的视觉效果。抑制效果位图：
 
-| Effect | Constant | Description |
+| 效果 | 常量 | 描述 |
 |--------|----------|-------------|
-| Screen off effects | `SUPPRESSED_EFFECT_SCREEN_OFF` | Suppress when screen off |
-| Screen on effects | `SUPPRESSED_EFFECT_SCREEN_ON` | Suppress when screen on |
-| Full-screen intent | `SUPPRESSED_EFFECT_FULL_SCREEN_INTENT` | Block FSI |
-| Peek (heads-up) | `SUPPRESSED_EFFECT_PEEK` | No heads-up |
-| Status bar | `SUPPRESSED_EFFECT_STATUS_BAR` | No status bar icon |
-| Badge | `SUPPRESSED_EFFECT_BADGE` | No app badge |
-| Ambient | `SUPPRESSED_EFFECT_AMBIENT` | No ambient display |
-| Notification list | `SUPPRESSED_EFFECT_NOTIFICATION_LIST` | Hide from shade |
-| Lights | `SUPPRESSED_EFFECT_LIGHTS` | No LED |
+| 屏幕关闭效果 | `SUPPRESSED_EFFECT_SCREEN_OFF` | 屏幕关闭时抑制 |
+| 屏幕开启效果 | `SUPPRESSED_EFFECT_SCREEN_ON` | 屏幕开启时抑制 |
+| 全屏意图 | `SUPPRESSED_EFFECT_FULL_SCREEN_INTENT` | 阻止全屏意图 |
+| 顶部弹出提示 | `SUPPRESSED_EFFECT_PEEK` | 无顶部弹出 |
+| 状态栏 | `SUPPRESSED_EFFECT_STATUS_BAR` | 无状态栏图标 |
+| 应用角标 | `SUPPRESSED_EFFECT_BADGE` | 无应用角标 |
+| 环境显示 | `SUPPRESSED_EFFECT_AMBIENT` | 无环境显示 |
+| 通知列表 | `SUPPRESSED_EFFECT_NOTIFICATION_LIST` | 从通知栏隐藏 |
+| 指示灯 | `SUPPRESSED_EFFECT_LIGHTS` | 无 LED 提示 |
 
 ---
+## 28.6 通知监听服务（Notification Listeners，NotificationListenerService）
 
-## 28.6 Notification Listeners (NotificationListenerService)
+### 28.6.1 概述
 
-### 28.6.1 Overview
+`NotificationListenerService` 是应用（包括 SystemUI）接收通知事件的机制。它是一个由 `ManagedServices` 框架管理的绑定服务。当监听器（listener）启用时，NMS 会绑定到该服务，并分发通知发布、移除以及排名更新事件。
 
-`NotificationListenerService` is the mechanism by which apps (including SystemUI)
-receive notification events. It is a bound service managed by the
-`ManagedServices` framework. When a listener is enabled, NMS binds to it and
-dispatches notification posted, removed, and ranking update events.
+源文件：
 
-Source files:
-
-| File | Role |
+| 文件 | 作用 |
 |------|------|
-| `NotificationListenerService.java` | SDK API (app-side) |
-| `ManagedServices.java` | Service lifecycle management |
-| `NotificationListeners` (inner class in NMS) | Server-side dispatch |
+| `NotificationListenerService.java` | SDK API（应用侧） |
+| `ManagedServices.java` | 服务生命周期管理 |
+| `NotificationListeners`（NMS 内部类） | 服务端分发 |
 
-### 28.6.2 The ManagedServices Framework
+### 28.6.2 ManagedServices 框架
 
-`NotificationListeners` extends `ManagedServices`, which handles:
+`NotificationListeners` 继承自 `ManagedServices`，后者负责处理：
 
-- Service discovery via `PackageManager` queries.
-- Binding and unbinding.
-- User profile awareness (which users the listener serves).
-- Persistent configuration in Secure settings.
+- 通过 `PackageManager` 查询进行服务发现。
+- 绑定和解绑。
+- 用户配置文件感知（监听器服务于哪些用户）。
+- 持久化配置（存储在 Secure 设置中）。
 
 ```java
 // NotificationManagerService.java (line 14607)
@@ -1363,7 +1247,7 @@ public class NotificationListeners extends ManagedServices {
 }
 ```
 
-The config for listeners:
+监听器的配置：
 
 ```java
 // NotificationListeners (line 14736)
@@ -1379,9 +1263,9 @@ protected Config getConfig() {
 }
 ```
 
-### 28.6.3 Binding Flags
+### 28.6.3 绑定标志
 
-Notification listeners use specific binding flags to manage memory pressure:
+通知监听器使用特定的绑定标志来管理内存压力：
 
 ```java
 // NotificationListeners (line 14722)
@@ -1394,13 +1278,11 @@ protected long getBindFlags() {
 }
 ```
 
-The `BIND_NOT_PERCEPTIBLE` flag is notable: it tells the system that too many
-third-party listeners could cause memory pressure, so they should be treated
-as lower priority for OOM adjustment purposes.
+`BIND_NOT_PERCEPTIBLE` 标志值得关注：它通知系统，过多的第三方监听器可能导致内存压力，因此在 OOM 调整时应将其视为较低优先级。
 
-### 28.6.4 Listener Callbacks
+### 28.6.4 监听器回调
 
-The listener receives these key callbacks:
+监听器接收以下关键回调：
 
 ```java
 // NotificationListenerService.java (SDK API)
@@ -1414,9 +1296,9 @@ public void onNotificationChannelModified(String pkg, UserHandle user,
         NotificationChannel channel, int modificationType);
 ```
 
-### 28.6.5 Filter Types
+### 28.6.5 过滤类型
 
-Listeners can request to receive only specific categories of notifications:
+监听器可以请求仅接收特定类别的通知：
 
 ```java
 // NotificationListenerService.java
@@ -1426,22 +1308,20 @@ static final int FLAG_FILTER_TYPE_SILENT = 4;
 static final int FLAG_FILTER_TYPE_ONGOING = 8;
 ```
 
-### 28.6.6 Trim Levels
+### 28.6.6 修剪级别
 
-To reduce IPC overhead, listeners can request trimmed notification data:
+为减少 IPC 开销，监听器可以请求修剪后的通知数据：
 
 ```java
 static final int TRIM_FULL = 0;   // all data
 static final int TRIM_LIGHT = 1;  // no extras, no large icon
 ```
 
-SystemUI uses `TRIM_FULL` because it needs all notification content for rendering.
-Third-party listeners typically use `TRIM_LIGHT`.
+SystemUI 使用 `TRIM_FULL`，因为它需要完整的通知内容进行渲染。第三方监听器通常使用 `TRIM_LIGHT`。
 
-### 28.6.7 Trusted vs. Untrusted Listeners
+### 28.6.7 受信任与不受信任的监听器
 
-Recent AOSP versions introduce the concept of "trusted" listeners for sensitive
-content redaction:
+在较新版本的 AOSP 中，引入了“受信任”监听器的概念，用于敏感内容的编辑：
 
 ```java
 // NotificationListeners (line 14638)
@@ -1449,17 +1329,13 @@ content redaction:
 private final ArraySet<Integer> mTrustedListenerUids = new ArraySet<>();
 ```
 
-When the `redactSensitiveNotificationsFromUntrustedListeners` flag is enabled,
-listeners not in the trusted set receive redacted notification content. SystemUI
-is always trusted due to its `STATUS_BAR_SERVICE` permission.
+当 `redactSensitiveNotificationsFromUntrustedListeners` 标志启用时，不在受信任集合中的监听器会收到编辑过的通知内容。SystemUI 由于其 `STATUS_BAR_SERVICE` 权限始终是受信任的。
 
-### 28.6.8 The Notification Assistant Service (NAS)
+### 28.6.8 通知辅助服务（Notification Assistant Service，NAS）
 
-`NotificationAssistantService` is a special type of listener that can modify
-notifications before they are posted. Only one NAS can be active at a time
-(typically the system-provided intelligence service).
+`NotificationAssistantService` 是一种特殊类型的监听器，可以在通知发布前对其进行修改。同一时刻只能有一个 NAS 处于活动状态（通常是由系统提供的智能服务）。
 
-The NAS flow:
+NAS 流程：
 
 ```mermaid
 sequenceDiagram
@@ -1474,35 +1350,30 @@ sequenceDiagram
     NMS->>Listeners: onNotificationPosted(sbn, ranking)
 ```
 
-Supported adjustment keys:
+支持的调整键：
 
-| Key | Effect |
+| 键 | 效果 |
 |-----|--------|
-| `KEY_IMPORTANCE` | Override importance |
-| `KEY_IMPORTANCE_PROPOSAL` | Suggest importance (user can override) |
-| `KEY_PEOPLE` | Attach people references |
-| `KEY_SNOOZE_CRITERIA` | Suggest snooze options |
-| `KEY_USER_SENTIMENT` | Set user sentiment (positive/neutral/negative) |
-| `KEY_CONTEXTUAL_ACTIONS` | Add smart actions |
-| `KEY_TEXT_REPLIES` | Add smart replies |
-| `KEY_RANKING_SCORE` | Set ranking score |
-| `KEY_SENSITIVE_CONTENT` | Mark as sensitive |
-| `KEY_NOT_CONVERSATION` | Override conversation detection |
-| `KEY_TYPE` | Classify (news, promotions, recommendations) |
-| `KEY_SUMMARIZATION` | AI-generated summary |
-| `KEY_GROUP_KEY` | Reassign the notification's group (Android 17) |
-| `KEY_UNCLASSIFY` | Undo a previous classification (Android 17) |
-| `KEY_NOTIFICATION_RULES` | Rule IDs the notification matches (Android 17) |
-| `KEY_DYNAMIC_BUNDLE` | Place into a dynamic bundle (Android 17) |
+| `KEY_IMPORTANCE` | 覆盖重要性 |
+| `KEY_IMPORTANCE_PROPOSAL` | 建议重要性（用户可覆盖） |
+| `KEY_PEOPLE` | 附加人员引用 |
+| `KEY_SNOOZE_CRITERIA` | 建议延迟选项 |
+| `KEY_USER_SENTIMENT` | 设置用户情绪（正面/中性/负面） |
+| `KEY_CONTEXTUAL_ACTIONS` | 添加智能操作 |
+| `KEY_TEXT_REPLIES` | 添加智能回复 |
+| `KEY_RANKING_SCORE` | 设置排名分数 |
+| `KEY_SENSITIVE_CONTENT` | 标记为敏感 |
+| `KEY_NOT_CONVERSATION` | 覆盖对话检测 |
+| `KEY_TYPE` | 分类（新闻、促销、推荐） |
+| `KEY_SUMMARIZATION` | AI 生成的摘要 |
+| `KEY_GROUP_KEY` | 重新分配通知组（Android 17） |
+| `KEY_UNCLASSIFY` | 撤销先前的分类（Android 17） |
+| `KEY_NOTIFICATION_RULES` | 通知匹配的规则 ID（Android 17） |
+| `KEY_DYNAMIC_BUNDLE` | 放入动态捆绑包（Android 17） |
 
-The Android 17 contextual keys (`KEY_NOTIFICATION_RULES`, `KEY_SOUND`,
-`KEY_LIGHT`, `KEY_HIGHLIGHT`, `KEY_MODE_BREAKTHROUGH_LIST`,
-`KEY_BREAKTHROUGH_ALL_MODES`) are described in section 28.21. The system also
-"undoes" an adjustment automatically when the key it depends on is no longer
-supported, so a stale assistant suggestion does not keep affecting a
-notification after a feature flag is turned off.
+Android 17 的上下文键（`KEY_NOTIFICATION_RULES`、`KEY_SOUND`、`KEY_LIGHT`、`KEY_HIGHLIGHT`、`KEY_MODE_BREAKTHROUGH_LIST`、`KEY_BREAKTHROUGH_ALL_MODES`）在第 28.21 节中描述。系统还会在调整所依赖的键不再受支持时自动“撤销”该调整，因此过时的助手建议不会在功能开关关闭后继续影响通知。
 
-### 28.6.9 Listener Lifecycle Diagram
+### 28.6.9 监听器生命周期图
 
 ```mermaid
 stateDiagram-v2
@@ -1519,25 +1390,21 @@ stateDiagram-v2
 ```
 
 ---
+## 28.7 对话通知（Conversation Notifications）
 
-## 28.7 Conversation Notifications
+### 28.7.1 概述
 
-### 28.7.1 Overview
+对话通知代表真实人物发送的消息。它们在通知栏中享有特殊待遇：一个专属分区、能够成为气泡（bubbles）、以及更丰富的呈现方式（包括发送者的头像）。
 
-Conversation notifications represent messages from real people. They receive
-special treatment in the notification shade: a dedicated section, the ability
-to become bubbles, and richer presentation including the sender's avatar.
+以下条件满足时，通知可被视为对话：
 
-A notification qualifies as a conversation if:
+1. 使用了 `MessagingStyle`。
+2. 通过 `setShortcutId()` 引用了一个有效的分享快捷方式（sharing shortcut）。
+3. 该快捷方式附带有 `Person` 数据。
 
-1. It uses `MessagingStyle`.
-2. It references a valid sharing shortcut via `setShortcutId()`.
-3. The shortcut has `Person` data attached.
+### 28.7.2 ShortcutInfo 集成
 
-### 28.7.2 ShortcutInfo Integration
-
-The `ShortcutHelper` class manages the lifecycle of shortcuts referenced by
-notifications:
+`ShortcutHelper` 类管理被通知引用的快捷方式的生命周期：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/notification/
@@ -1548,7 +1415,7 @@ public class ShortcutHelper {
 }
 ```
 
-When a notification is posted, `ShortcutHelper` queries the shortcut service:
+当一条通知被发布时，`ShortcutHelper` 会向快捷方式服务查询：
 
 ```java
 // ShortcutHelper uses these query flags:
@@ -1558,13 +1425,11 @@ FLAG_MATCH_DYNAMIC        // match dynamic shortcuts
 FLAG_MATCH_PINNED_BY_ANY_LAUNCHER  // match pinned shortcuts
 ```
 
-The helper also listens for shortcut removal events to clean up associated
-bubbles.
+该辅助类还会监听快捷方式移除事件，以便清理关联的气泡。
 
 ### 28.7.3 ValidateNotificationPeople
 
-The `ValidateNotificationPeople` extractor resolves people references against
-the contacts database. It uses an LRU cache for performance:
+`ValidateNotificationPeople` 解析器将人物引用与联系人数据库进行比对。它使用 LRU 缓存来提升性能：
 
 ```java
 // ValidateNotificationPeople.java (lines 73-74)
@@ -1572,16 +1437,15 @@ private static final int MAX_PEOPLE = 10;
 private static final int PEOPLE_CACHE_SIZE = 200;
 ```
 
-Contact affinity levels:
+联系人亲密度（Contact affinity）级别：
 
-- `NONE (0f)` -- no valid contact reference.
-- `VALID_CONTACT (0.5f)` -- references a real contact.
-- `STARRED_CONTACT (1f)` -- references a starred/favorite contact.
+- `NONE (0f)`——无有效联系人引用。
+- `VALID_CONTACT (0.5f)`——引用了真实联系人。
+- `STARRED_CONTACT (1f)`——引用了星标/收藏联系人。
 
-These affinity values feed into DND filtering decisions (starred contacts
-can bypass DND) and ranking.
+这些亲密度值会输入到「请勿打扰（DND）」过滤决策（星标联系人可绕过 DND）和排序逻辑中。
 
-### 28.7.4 Conversation Detection in NotificationRecord
+### 28.7.4 NotificationRecord 中的对话检测
 
 ```java
 // NotificationRecord.java (relevant fields)
@@ -1592,18 +1456,16 @@ private boolean mHasSentValidMsg;
 private boolean mAppDemotedFromConvo;
 ```
 
-A notification is considered a conversation when:
+以下条件满足时，通知被视为对话：
 
-- It has `MessagingStyle`.
-- It has a valid shortcut.
-- The NAS has not overridden it with `KEY_NOT_CONVERSATION`.
-- The app has not been demoted from conversation status.
+- 使用了 `MessagingStyle`。
+- 具有有效的快捷方式。
+- NAS（通知辅助服务）未通过 `KEY_NOT_CONVERSATION` 将其覆盖。
+- 应用未被从对话状态降级。
 
-### 28.7.5 Conversation Channels
+### 28.7.5 对话渠道（Conversation Channels）
 
-Each conversation can have its own derived channel. When a user customizes a
-conversation's notification settings, the system creates a child channel
-linked to the parent via `conversationId`:
+每个对话都可以拥有自己派生的渠道。当用户自定义某个对话的通知设置时，系统会创建一个子渠道，并通过 `conversationId` 与父渠道关联：
 
 ```java
 // frameworks/base/core/java/android/app/NotificationChannel.java
@@ -1612,15 +1474,11 @@ public @Nullable String getParentChannelId();   // the parent channel's ID
 public @Nullable String getConversationId();     // the conversation shortcut ID
 ```
 
-Both accessors return the *IDs* as strings, not channel objects: a conversation
-channel is a real `NotificationChannel` whose `parentChannelId` points at the
-app's original channel and whose `conversationId` is the conversation's shortcut
-ID. This allows per-conversation customization (different sound for different
-contacts) without affecting the parent channel.
+两个访问器均以字符串形式返回 **ID**，而非渠道对象：对话渠道是一个真实的 `NotificationChannel`，其 `parentChannelId` 指向应用的原始渠道，`conversationId` 则为该对话的快捷方式 ID。这使得在不影响父渠道的前提下，能够对每个对话进行独立自定义（例如为不同联系人设置不同的提示音）。
 
-### 28.7.6 MessagingStyle Requirements
+### 28.7.6 MessagingStyle 要求
 
-For optimal conversation display, `MessagingStyle` should include:
+为了获得最佳的对话显示效果，`MessagingStyle` 应包含以下内容：
 
 ```java
 Notification.MessagingStyle style = new Notification.MessagingStyle(sender)
@@ -1629,16 +1487,16 @@ Notification.MessagingStyle style = new Notification.MessagingStyle(sender)
     .setGroupConversation(true);  // for group chats
 ```
 
-The `Person` objects must have:
+`Person` 对象必须包含：
 
-- A name.
-- Optionally an icon (avatar).
-- Optionally a URI pointing to a contact.
-- A unique key for identity tracking.
+- 名称。
+- 可选：图标（头像）。
+- 可选：指向联系人的 URI。
+- 用于身份追踪的唯一键（key）。
 
-### 28.7.7 Conversation Priority Sections
+### 28.7.7 对话优先级分区
 
-In SystemUI, the notification shade divides notifications into sections:
+在 SystemUI 中，通知栏将通知划分为多个分区：
 
 ```mermaid
 graph TD
@@ -1649,27 +1507,22 @@ graph TD
     A --> F[Minimized / Ambient]
 ```
 
-Priority conversations (those the user has marked as "priority" in settings)
-appear above all other notifications. This is controlled by the
-`NotificationSectionsManager` in SystemUI.
+优先级对话（即用户在设置中标记为“优先级”的对话）出现在所有其他通知之上。此行为由 SystemUI 中的 `NotificationSectionsManager` 控制。
 
 ---
+## 28.8 气泡通知（Bubble Notifications）
 
-## 28.8 Bubble Notifications
+### 28.8.1 概述（Overview）
 
-### 28.8.1 Overview
+气泡通知允许对话通知以圆形图标的形式浮现在屏幕上，点击后展开为一个小窗口。气泡系统横跨三个层级：
 
-Bubble notifications allow conversation notifications to float as circular
-icons on the screen, expanding into a mini-window when tapped. The bubble
-system spans three layers:
+1. **NMS** —— `BubbleExtractor` 判断资格。
+2. **SystemUI** —— 将通知事件桥接到 Shell 气泡控制器。
+3. **WM Shell** —— `BubbleController` 管理气泡 UI 与任务生命周期。
 
-1. **NMS** -- `BubbleExtractor` determines eligibility.
-2. **SystemUI** -- Bridges notification events to the shell bubble controller.
-3. **WM Shell** -- `BubbleController` manages the bubble UI and task lifecycle.
+### 28.8.2 气泡资格（Bubble Eligibility，BubbleExtractor）
 
-### 28.8.2 Bubble Eligibility (BubbleExtractor)
-
-The `BubbleExtractor` (a `NotificationSignalExtractor`) evaluates:
+`BubbleExtractor`（一个 `NotificationSignalExtractor`）评估如下内容：
 
 ```java
 // BubbleExtractor.java (line 86)
@@ -1680,25 +1533,25 @@ boolean notifCanPresentAsBubble = canPresentAsBubble(record)
         && !record.getNotification().isFgsOrUij();
 ```
 
-Additional checks:
+额外检查：
 
-- `userEnabledBubbles` -- global setting.
-- `appPreference` -- per-app bubble preference (NONE, SELECTED, ALL).
-- Channel-level `getAllowBubbles()` setting.
+- `userEnabledBubbles` —— 全局设置。
+- `appPreference` —— 每个应用的气泡偏好（NONE、SELECTED、ALL）。
+- 频道级别的 `getAllowBubbles()` 设置。
 
-The decision matrix:
+决策矩阵：
 
-| App Pref | Channel Pref | Result |
+| 应用偏好 | 频道偏好 | 结果 |
 |----------|-------------|--------|
-| ALL | ON or default | Allowed |
-| ALL | OFF | Denied |
-| SELECTED | ON | Allowed |
-| SELECTED | OFF or default | Denied |
-| NONE | any | Denied |
+| ALL | ON 或默认 | 允许 |
+| ALL | OFF | 拒绝 |
+| SELECTED | ON | 允许 |
+| SELECTED | OFF 或默认 | 拒绝 |
+| NONE | 任意 | 拒绝 |
 
 ### 28.8.3 BubbleMetadata
 
-Apps specify bubble behavior through `Notification.BubbleMetadata`:
+应用通过 `Notification.BubbleMetadata` 指定气泡行为：
 
 ```java
 Notification.BubbleMetadata metadata = new Notification.BubbleMetadata.Builder(
@@ -1709,37 +1562,37 @@ Notification.BubbleMetadata metadata = new Notification.BubbleMetadata.Builder(
     .build();
 ```
 
-Key properties:
+关键属性：
 
-- `PendingIntent` -- the activity to launch inside the bubble.
-- `Icon` -- the bubble icon.
-- `desiredHeight` -- preferred expanded height.
-- `autoExpandBubble` -- expand immediately on creation.
-- `suppressNotification` -- hide from the shade (show only as bubble).
+- `PendingIntent` —— 在气泡内启动的 Activity。
+- `Icon` —— 气泡图标。
+- `desiredHeight` —— 展开后的首选高度。
+- `autoExpandBubble` —— 创建时立即展开。
+- `suppressNotification` —— 隐藏在通知面板中（仅以气泡形式显示）。
 
-### 28.8.4 WM Shell BubbleController
+### 28.8.4 WM Shell 中的 BubbleController
 
-The actual bubble UI lives in the WindowManager Shell module:
+实际的气泡 UI 位于 WindowManager Shell 模块中：
 
 ```
 frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/bubbles/
 ```
 
-Key classes:
+关键类：
 
-| Class | Role |
+| 类 | 角色 |
 |-------|------|
-| `BubbleController.java` | Main coordinator |
-| `BubbleData.java` | Data model for active bubbles |
-| `Bubble.java` | Single bubble state |
-| `BubbleExpandedView.java` | Expanded view with embedded task |
-| `BubbleTaskView.kt` | Task view for the embedded activity |
-| `BubblePositioner.java` | Position calculations |
-| `BubbleDataRepository.kt` | Persistence |
-| `BubbleStackViewManager.kt` | Stack UI management |
-| `BubbleBarLayerView.java` | Bubble bar for launcher integration |
+| `BubbleController.java` | 主协调器 |
+| `BubbleData.java` | 活跃气泡的数据模型 |
+| `Bubble.java` | 单个气泡状态 |
+| `BubbleExpandedView.java` | 包含嵌入任务的展开视图 |
+| `BubbleTaskView.kt` | 嵌入 Activity 的任务视图 |
+| `BubblePositioner.java` | 位置计算 |
+| `BubbleDataRepository.kt` | 持久化 |
+| `BubbleStackViewManager.kt` | 堆栈 UI 管理 |
+| `BubbleBarLayerView.java` | 用于启动器集成的气泡栏 |
 
-### 28.8.5 Bubble Lifecycle
+### 28.8.5 气泡生命周期（Bubble Lifecycle）
 
 ```mermaid
 stateDiagram-v2
@@ -1757,11 +1610,9 @@ stateDiagram-v2
     Denied --> ShadeOnly: shade only
 ```
 
-### 28.8.6 Bubble-to-Task Mapping
+### 28.8.6 气泡到任务的映射（Bubble-to-Task Mapping）
 
-Each expanded bubble hosts an embedded `Activity` in a task. The `BubbleTaskView`
-creates a virtual display or uses task embedding to render the activity within
-the bubble's expanded view:
+每个展开的气泡在一个任务中托管一个嵌入的 `Activity`。`BubbleTaskView` 创建一个虚拟显示屏或使用任务嵌入，在气泡的展开视图中渲染 Activity：
 
 ```java
 // BubbleExpandedView.java
@@ -1770,19 +1621,17 @@ the bubble's expanded view:
 // bubble display.
 ```
 
-The bubble activity must:
+气泡 Activity 必须：
 
-- Be declared `resizeableActivity="true"`.
-- Allow embedding.
-- Have a valid `PendingIntent` that resolves to an activity.
+- 声明 `resizeableActivity="true"`。
+- 允许嵌入。
+- 拥有一个能解析到 Activity 的有效 `PendingIntent`。
 
-### 28.8.7 Bubble Persistence
+### 28.8.7 气泡持久化（Bubble Persistence）
 
-The `BubbleDataRepository` persists bubble state across reboots for ongoing
-conversations. This allows bubbles to reappear after a device restart without
-the app needing to re-post the notification.
+`BubbleDataRepository` 会跨重启持久化持续对话的气泡状态。这使得设备重启后气泡能够重新出现，而无需应用重新发送通知。
 
-### 28.8.8 Bubble Integration Flow
+### 28.8.8 气泡集成流程（Bubble Integration Flow）
 
 ```mermaid
 sequenceDiagram
@@ -1808,17 +1657,13 @@ sequenceDiagram
 ```
 
 ---
+## 28.9 SystemUI 中的通知界面（Notification UI）
 
-## 28.9 Notification UI in SystemUI
+### 28.9.1 概览（Overview）
 
-### 28.9.1 Overview
+SystemUI 是通知事件的主要消费者。它实现了一个「通知监听服务（NotificationListenerService）」，接收所有通知的发布、移除和排名更新回调。通知面板、顶部弹出（heads-up）显示、状态栏图标和锁屏通知均由 SystemUI 渲染。
 
-SystemUI is the primary consumer of notification events. It implements a
-`NotificationListenerService` that receives all notification posted, removed,
-and ranking update callbacks. The notification shade, heads-up display, status
-bar icons, and lock screen notifications are all rendered by SystemUI.
-
-Key directories:
+关键目录：
 
 ```
 frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notification/
@@ -1827,10 +1672,9 @@ frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notificatio
 frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notification/collection/
 ```
 
-### 28.9.2 The Notification Pipeline in SystemUI
+### 28.9.2 SystemUI 中的通知管道（Notification Pipeline）
 
-SystemUI uses a modern notification pipeline (sometimes called "new pipeline"
-or "notif pipeline") for processing notifications. The pipeline stages are:
+SystemUI 使用现代化的通知管道（有时称为“新管道”或“notif pipeline”）来处理通知。管道阶段如下：
 
 ```mermaid
 graph TD
@@ -1846,8 +1690,7 @@ graph TD
 
 ### 28.9.3 NotificationStackScrollLayout
 
-The `NotificationStackScrollLayout` is the main scrollable container for
-notifications in the shade:
+`NotificationStackScrollLayout` 是通知面板中主要的可滚动容器：
 
 ```java
 // frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/
@@ -1863,50 +1706,49 @@ public class NotificationStackScrollLayout extends ViewGroup {
 }
 ```
 
-Its controller:
+它的控制器：
 
 ```java
 // NotificationStackScrollLayoutController.java
 // Bridges the view with the notification pipeline data
 ```
 
-### 28.9.4 StackScrollAlgorithm
+### 28.9.4 堆叠滚动算法（StackScrollAlgorithm）
 
-The `StackScrollAlgorithm` computes the position, scale, and alpha of each
-notification row based on the current scroll position and shade expansion:
+`StackScrollAlgorithm` 根据当前滚动位置和面板展开程度计算每个通知行的位置、缩放比例和透明度：
 
 ```java
 // frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/
 //   notification/stack/StackScrollAlgorithm.java
 ```
 
-This algorithm handles:
+该算法处理：
 
-- Stacking effect where partially-hidden notifications peek from behind.
-- Smooth transitions during shade expansion.
-- Gap calculations between sections.
-- Rounded corner management for top and bottom items.
+- 堆叠效果：部分隐藏的通知从后方露出。
+- 面板展开时的平滑过渡。
+- 各部分之间的间距计算。
+- 顶部和底部项目的圆角管理。
 
-### 28.9.5 Notification Sections
+### 28.9.5 通知分区（Notification Sections）
 
-Notifications are divided into sections (priority buckets):
+通知被划分为多个区域（优先级桶）：
 
 ```kotlin
 // frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/
 //   notification/stack/NotificationPriorityBucket.kt
 ```
 
-The sections in order from top to bottom:
+从上到下的区域依次为：
 
-1. **Heads-Up / Incoming** -- currently alerting notifications.
-2. **People (Priority Conversations)** -- conversations marked as priority.
-3. **Alerting** -- importance HIGH and DEFAULT.
-4. **Silent** -- importance LOW and MIN.
-5. **Minimized** -- rarely shown.
+1. **顶部弹出（Heads-Up）/ 传入（Incoming）** —— 当前正在提醒的通知。
+2. **联系人（优先会话）** —— 标记为优先的会话。
+3. **提醒（Alerting）** —— 重要性为 HIGH 和 DEFAULT 的通知。
+4. **静默（Silent）** —— 重要性为 LOW 和 MIN 的通知。
+5. **最小化（Minimized）** —— 极少显示。
 
-### 28.9.6 Notification Row Views
+### 28.9.6 通知行视图（Notification Row Views）
 
-Each notification is rendered as an `ExpandableNotificationRow`:
+每条通知渲染为一个 `ExpandableNotificationRow`：
 
 ```
 ExpandableNotificationRow
@@ -1926,63 +1768,57 @@ ExpandableNotificationRow
             +-- child ExpandableNotificationRows
 ```
 
-### 28.9.7 Notification Styles and Templates
+### 28.9.7 通知样式与模板（Notification Styles and Templates）
 
-The `Notification.Style` subclasses produce different `RemoteViews` layouts:
+`Notification.Style` 的子类生成不同的「远程视图（RemoteViews）」布局：
 
-| Style | Collapsed | Expanded | Heads-Up |
+| 样式（Style） | 折叠（Collapsed） | 展开（Expanded） | 顶部弹出（Heads-Up） |
 |-------|-----------|----------|----------|
-| Default | Title + text | Same | Title + text |
-| BigTextStyle | Title + text | Full text | Title + text |
-| BigPictureStyle | Title + text | Large image | Title + text |
-| InboxStyle | Title + text | Multi-line list | Title + text |
-| MessagingStyle | Last message | Conversation history | Last message |
-| MediaStyle | Title + text | Up to 5 actions | Title + text |
-| CallStyle | Caller info | Call controls | Caller info |
-| DecoratedCustomViewStyle | Custom view | Custom view | Custom view |
+| 默认（Default） | 标题 + 文本 | 相同 | 标题 + 文本 |
+| BigTextStyle | 标题 + 文本 | 完整文本 | 标题 + 文本 |
+| BigPictureStyle | 标题 + 文本 | 大图 | 标题 + 文本 |
+| InboxStyle | 标题 + 文本 | 多行列表 | 标题 + 文本 |
+| MessagingStyle | 最后一条消息 | 会话历史 | 最后一条消息 |
+| MediaStyle | 标题 + 文本 | 最多 5 个操作 | 标题 + 文本 |
+| CallStyle | 呼叫方信息 | 呼叫控制 | 呼叫方信息 |
+| DecoratedCustomViewStyle | 自定义视图 | 自定义视图 | 自定义视图 |
 
-### 28.9.8 Heads-Up Notifications
+### 28.9.8 顶部弹出通知（Heads-Up Notifications）
 
-Notifications with importance HIGH or above trigger heads-up display. The
-heads-up manager handles:
+重要性为 HIGH 或以上的通知会触发顶部弹出显示。顶部弹出管理器处理：
 
-- Display duration (typically 5 seconds).
-- Multiple heads-up queueing.
-- Touch interaction (expand, dismiss).
-- Auto-dismiss on user interaction with the device.
+- 显示持续时间（通常为 5 秒）。
+- 多个顶部弹出排队。
+- 触摸交互（展开、忽略）。
+- 用户与设备交互后自动忽略。
 
-Heads-up display is suppressed when:
+在以下情况下会抑制顶部弹出显示：
 
-- The notification shade is already expanded.
-- DND suppresses the `SUPPRESSED_EFFECT_PEEK` effect.
-- The app is in the foreground (configurable).
-- The device is in "do not disturb" mode.
+- 通知面板已展开。
+- 「请勿打扰（DND）」抑制了 `SUPPRESSED_EFFECT_PEEK` 效果。
+- 应用在前台（可配置）。
+- 设备处于“请勿打扰”模式。
 
-### 28.9.9 Lock Screen Notifications
+### 28.9.9 锁屏通知（Lock Screen Notifications）
 
-On the lock screen, notification visibility is controlled by:
+在锁屏上，通知可见性由以下因素控制：
 
-1. **Global setting**: Show all, hide sensitive, or show none.
-2. **Per-channel visibility**: PUBLIC, PRIVATE, or SECRET.
-3. **Work profile policy**: Admin can force-hide work notifications.
+1. **全局设置**：显示全部、隐藏敏感内容或不显示。
+2. **每个通知渠道的可见性**：PUBLIC、PRIVATE 或 SECRET。
+3. **工作资料策略**：管理员可强制隐藏工作通知。
 
-When content is hidden, the notification shows a generic "Contents hidden"
-message. `DynamicPrivacyController` in SystemUI manages the transition
-between public and private content as the user unlocks.
+当内容隐藏时，通知会显示通用的“内容已隐藏”消息。SystemUI 中的 `DynamicPrivacyController` 在用户解锁时管理公开与私有内容之间的过渡。
 
-### 28.9.10 Notification Inflation
+### 28.9.10 通知视图填充（Notification Inflation）
 
-Notification `RemoteViews` are inflated asynchronously to avoid janking the
-UI thread. The inflation process:
+通知的「远程视图（RemoteViews）」采用异步填充，以避免阻塞 UI 线程。填充过程：
 
-1. `RemoteViews` are extracted from the notification.
-2. An async task inflates the views off the main thread.
-3. The inflated views are applied to the `NotificationContentView`.
-4. If inflation fails (e.g., custom view too large), a fallback minimal
-   layout is shown.
+1. 从通知中提取 `RemoteViews`。
+2. 异步任务在主线程之外填充视图。
+3. 将填充后的视图应用到 `NotificationContentView`。
+4. 如果填充失败（例如自定义视图过大），则显示回退的最小布局。
 
-Memory limits for custom views are enforced to prevent apps from causing OOM
-in SystemUI:
+对自定义视图强制执行内存限制，以防止应用导致 SystemUI 出现 OOM：
 
 ```kotlin
 // CustomViewMemorySizeExceededException.kt
@@ -1990,40 +1826,25 @@ in SystemUI:
 ```
 
 `NotificationCustomContentMemoryVerifier`
-(`frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/NotificationCustomContentMemoryVerifier.kt`)
-implements the check. After a custom view is inflated, `satisfiesMemoryLimits()`
-walks the view hierarchy and sums the byte size of every `ImageView`'s drawable
-(`computeViewHierarchyImageViewSize()`); bitmaps count their
-`allocationByteCount`, other drawables are estimated as `width * height * 4`.
-Two thresholds, both read from `config.xml`, govern the outcome:
+（`frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/NotificationCustomContentMemoryVerifier.kt`）实现了检查。在自定义视图填充后，`satisfiesMemoryLimits()` 会遍历视图层次结构，汇总每个 `ImageView` 的可绘制对象的字节大小（`computeViewHierarchyImageViewSize()`）；位图计算其 `allocationByteCount`，其他可绘制对象估算为 `width * height * 4`。两个阈值均从 `config.xml` 读取，决定结果：
 
-| Threshold | Config integer | Default | Effect |
+| 阈值 | 配置整数 | 默认值 | 效果 |
 |-----------|----------------|---------|--------|
-| Warn | `config_notificationWarnRemoteViewSizeBytes` | 2,000,000 (~2 MB) | Logs a warning; notification still posts |
-| Strip | `config_notificationStripRemoteViewSizeBytes` | 5,000,000 (~5 MB) | Notification dropped for apps targeting SDK 37 (warning only otherwise; see SDK gate below) |
+| 警告（Warn） | `config_notificationWarnRemoteViewSizeBytes` | 2,000,000 (~2 MB) | 记录警告；通知仍然发布 |
+| 截断（Strip） | `config_notificationStripRemoteViewSizeBytes` | 5,000,000 (~5 MB) | 对于目标 SDK 为 37 的应用，通知被丢弃（否则仅给出警告；参见下方的 SDK 门控） |
 
-Android 17 (SDK 37) makes the strip threshold enforceable. For apps targeting
-SDK 37 (`Build.VERSION_CODES.CINNAMON_BUN`) a custom view that exceeds the strip
-limit causes the notification to be dropped; apps targeting an earlier SDK only
-get a logcat warning that the notification "WILL be dropped when targetSdk is set
-to" SDK 37. The gate is the compatibility change
-`CHECK_SIZE_OF_INFLATED_CUSTOM_VIEWS` (`@EnabledAfter(targetSdkVersion =
-Build.VERSION_CODES.BAKLAVA)`,
-`frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/NotificationCustomContentCompat.java`),
-checked per UID with `CompatChanges.isChangeEnabled(...)`. The whole check is
-also held behind the `notification_custom_view_uri_restriction` aconfig flag, so
-it is inert until both the flag and the per-app target SDK gate are satisfied.
+Android 17（SDK 37）使截断阈值可执行。对于目标 SDK 为 37（`Build.VERSION_CODES.CINNAMON_BUN`）的应用，自定义视图超过截断限制会导致通知被丢弃；目标 SDK 更早的应用仅会在 logcat 中收到一条警告，提示该通知“在 targetSdk 设置为 SDK 37 时将被丢弃”。门控是兼容性变更 `CHECK_SIZE_OF_INFLATED_CUSTOM_VIEWS`（`@EnabledAfter(targetSdkVersion = Build.VERSION_CODES.BAKLAVA)`，`frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/NotificationCustomContentCompat.java`），按 UID 通过 `CompatChanges.isChangeEnabled(...)` 检查。整个检查还受 `notification_custom_view_uri_restriction` aconfig 标志控制，因此只有当该标志和应用目标 SDK 门控同时满足时才生效。
 
-### 28.9.11 Swipe to Dismiss
+### 28.9.11 滑动忽略（Swipe to Dismiss）
 
-The `NotificationSwipeHelper` handles swipe gestures:
+`NotificationSwipeHelper` 处理滑动手势：
 
-- Horizontal swipe dismisses the notification.
-- The dismiss sends a `REASON_CANCEL` back to NMS.
-- Grouped notifications can be dismissed individually or as a group.
-- Ongoing and foreground service notifications resist dismissal.
+- 水平滑动忽略通知。
+- 忽略操作向「通知管理器服务（NMS）」发送 `REASON_CANCEL`。
+- 分组通知可以单独或整体忽略。
+- 持续通知和前台服务通知抵制忽略操作。
 
-### 28.9.12 Notification Shade Architecture Diagram
+### 28.9.12 通知面板架构图（Notification Shade Architecture Diagram）
 
 ```mermaid
 graph TB
@@ -2057,37 +1878,28 @@ graph TB
 ```
 
 ---
+## 28.10 通知注意效果
 
-## 28.10 Notification Attention Effects
+### 28.10.1 概述
 
-### 28.10.1 Overview
+当发布一条通知时，系统会决定是否播放声音、振动设备或闪烁 LED。该逻辑位于 `NotificationAttentionHelper` 中：
 
-When a notification is posted, the system decides whether to play a sound,
-vibrate the device, or flash the LED. This logic lives in
-`NotificationAttentionHelper`:
+源文件：`frameworks/base/services/core/java/com/android/server/notification/NotificationAttentionHelper.java`
 
-Source: `frameworks/base/services/core/java/com/android/server/notification/NotificationAttentionHelper.java`
+### 28.10.2 buzzBeepBlink 决策
 
-### 28.10.2 The buzzBeepBlink Decision
+`buzzBeepBlinkLocked()` 方法是核心决策点，它会评估多项条件：
 
-The `buzzBeepBlinkLocked()` method is the central decision point. It evaluates
-many conditions:
+1. **通知是否被「勿扰（DND）」拦截？** 若被拦截，大多数效果会被抑制。
+2. **通知是否已经提醒过？** `FLAG_ONLY_ALERT_ONCE` 标志可防止在更新时再次提醒。
+3. **通知是否属于群组？** 群组提醒行为可将提醒委托给摘要或子通知。
+4. **监听器提示是什么？** SystemUI 可通过 `HINT_HOST_DISABLE_EFFECTS` 禁用效果。
+5. **手机是否处于通话中？** 通话通知可能会抑制其他提醒。
+6. **重要性如何？** 仅「高（HIGH）」及以上触发「抬头通知（heads-up）」；仅「默认（DEFAULT）」及以上触发声音。
 
-1. **Is the notification intercepted by DND?** If intercepted, most effects
-   are suppressed.
-2. **Has the notification already alerted?** The `FLAG_ONLY_ALERT_ONCE` flag
-   prevents re-alerting on updates.
-3. **Is the notification in a group?** Group alert behavior can delegate
-   alerting to the summary or children.
-4. **What are the listener hints?** SystemUI can disable effects via
-   `HINT_HOST_DISABLE_EFFECTS`.
-5. **Is the phone in a call?** Call notifications may suppress other alerts.
-6. **What is the importance?** Only HIGH and above trigger heads-up; only
-   DEFAULT and above trigger sound.
+### 28.10.3 声音
 
-### 28.10.3 Sound
-
-Sound playback uses the `IRingtonePlayer` service:
+声音播放使用 `IRingtonePlayer` 服务：
 
 ```java
 // NotificationAttentionHelper uses:
@@ -2096,18 +1908,17 @@ Sound playback uses the `IRingtonePlayer` service:
 // - System default notification sound as fallback
 ```
 
-Sound is suppressed when:
+在以下情况下声音会被抑制：
 
-- Importance is below DEFAULT.
-- The notification has `FLAG_ONLY_ALERT_ONCE` and has already alerted.
-- DND suppresses the notification.
-- The screen is off and `SUPPRESSED_EFFECT_SCREEN_OFF` is active.
-- A phone call is active and listener hints disable notification effects.
+- 重要性低于 DEFAULT。
+- 通知带有 `FLAG_ONLY_ALERT_ONCE` 且已提醒过。
+- DND 抑制了该通知。
+- 屏幕关闭且 `SUPPRESSED_EFFECT_SCREEN_OFF` 处于激活状态。
+- 正在通话且监听器提示禁用了通知效果。
 
-### 28.10.4 Vibration
+### 28.10.4 振动
 
-Vibration follows a similar decision tree. The vibration pattern comes from
-the `NotificationRecord`, which resolves it from the channel:
+振动遵循类似的决策树。振动模式来自 `NotificationRecord`，后者从渠道解析得到：
 
 ```java
 // NotificationRecord.java (line 392)
@@ -2127,12 +1938,11 @@ private VibrationEffect getVibrationForChannel(
 }
 ```
 
-The `FLAG_INSISTENT` flag causes the vibration to repeat indefinitely until the
-user acknowledges it.
+`FLAG_INSISTENT` 标志会使振动无限重复，直到用户确认通知为止。
 
 ### 28.10.5 LED
 
-LED notification lights are controlled through the `LightsManager` service:
+LED 通知灯通过 `LightsManager` 服务控制：
 
 ```java
 // NotificationRecord.java (line 359)
@@ -2145,25 +1955,21 @@ private Light calculateLights() {
 }
 ```
 
-Many modern devices no longer have LED indicators, but the API persists for
-devices that do support them (and for custom ROM developers).
+许多现代设备已不再配备 LED 指示灯，但该 API 仍保留给支持 LED 的设备（以及自定义 ROM 开发者使用）。
 
-### 28.10.6 Full-Screen Intent
+### 28.10.6 全屏 intent
 
-Notifications with importance HIGH or MAX can include a full-screen intent:
+重要性为 HIGH 或 MAX 的通知可以包含一个「全屏 intent（full-screen intent）」：
 
 ```java
 notification.setFullScreenIntent(pendingIntent, true /* highPriority */);
 ```
 
-Full-screen intents launch an activity over the lock screen (e.g., for incoming
-calls or alarms). The system may suppress the full-screen intent and show a
-heads-up notification instead if the user is actively using the device.
+全屏 intent 会在锁屏上方启动一个 Activity（例如用于来电或闹钟）。如果用户正在活跃使用设备，系统可能会抑制全屏 intent，转而显示一条抬头通知。
 
-Starting from Android 14, the `USE_FULL_SCREEN_INTENT` permission is required
-and can be revoked by the user.
+从 Android 14 开始，需要 `USE_FULL_SCREEN_INTENT` 权限，并且用户可撤销该权限。
 
-### 28.10.7 Attention Effects Flow
+### 28.10.7 注意效果流程
 
 ```mermaid
 flowchart TD
@@ -2195,19 +2001,18 @@ flowchart TD
 ```
 
 ---
+## 28.11 通知历史与持久化
 
-## 28.11 Notification History and Persistence
+### 28.11.1 通知历史
 
-### 28.11.1 Notification History
-
-Android maintains a history of dismissed and cancelled notifications:
+Android 维护了已消除和取消的通知的历史记录：
 
 ```java
 // NotificationManagerService.java (line 822)
 private Archive mArchive;
 ```
 
-The `Archive` class maintains a bounded ring buffer:
+`Archive` 类维护了一个有界环形缓冲区：
 
 ```java
 // NotificationManagerService.java (line 904)
@@ -2218,7 +2023,7 @@ static class Archive {
 }
 ```
 
-When a notification is cancelled, it is recorded in the archive:
+当通知被取消时，它会被记录到存档中：
 
 ```java
 // cancelNotificationLocked (line 12037)
@@ -2229,8 +2034,7 @@ if (reason != REASON_CHANNEL_REMOVED) {
 
 ### 28.11.2 NotificationHistoryManager
 
-Beyond the in-memory archive, `NotificationHistoryManager` provides persistent
-history using a SQLite database:
+除了内存中的存档，「通知历史管理器（NotificationHistoryManager）」还通过 SQLite 数据库提供了持久化历史记录：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/notification/
@@ -2238,38 +2042,37 @@ history using a SQLite database:
 //   NotificationHistoryDatabase.java
 ```
 
-The history database stores:
+历史数据库存储以下内容：
 
-- Package name
-- Channel ID
-- Notification title and text
-- Icons (as bitmaps, with a cleanup job)
-- Post time
-- Conversation shortcut ID
+- 包名
+- 频道 ID
+- 通知标题和文本
+- 图标（以位图形式存储，并附带清理任务）
+- 发布时间
+- 对话快捷方式 ID
 
-The `NotificationHistoryJobService` runs periodic cleanup to remove old entries
-and reclaim storage.
+`NotificationHistoryJobService` 会定期运行清理任务，以移除旧条目并回收存储空间。
 
-### 28.11.3 Policy File Persistence
+### 28.11.3 策略文件持久化
 
-NMS persists its configuration to an XML policy file:
+NMS 将其配置持久化到一个 XML 策略文件中：
 
 ```java
 // NotificationManagerService.java (line 825)
 private AtomicFile mPolicyFile;
 ```
 
-The policy file contains:
+策略文件包含：
 
-- Zen mode configuration (DND rules, policies).
-- Channel and group preferences (via `PreferencesHelper`).
-- Enabled notification listeners.
-- Enabled notification assistant.
-- Enabled condition providers.
-- Snoozed notification state.
-- Lockscreen secure notification preference.
+- 禅定模式（Zen mode）配置（勿扰（DND）规则、策略）。
+- 频道和组偏好（通过 `PreferencesHelper`）。
+- 已启用的通知监听器。
+- 已启用的通知助理。
+- 已启用的条件提供者。
+- 已暂闭（snoozed）的通知状态。
+- 锁屏安全通知偏好。
 
-The file is loaded during boot:
+该文件在启动期间加载：
 
 ```java
 // NotificationManagerService.java (line 1420)
@@ -2281,28 +2084,25 @@ protected void loadPolicyFile() {
 }
 ```
 
-### 28.11.4 Backup and Restore
+### 28.11.4 备份与恢复
 
-Notification settings participate in Android's backup/restore framework. When
-a user sets up a new device from backup:
+通知设置参与了 Android 的备份/恢复框架。当用户通过备份设置新设备时：
 
-1. The policy XML is restored.
-2. Channel preferences are restored per-app.
-3. DND rules are restored.
-4. Listener and assistant permissions are restored.
-5. Managed services are re-enabled.
+1. 策略 XML 被恢复。
+2. 每个应用的频道偏好被恢复。
+3. 勿扰规则被恢复。
+4. 监听器和助理权限被恢复。
+5. 托管服务被重新启用。
 
-The `NotificationBackupHelper` coordinates this process, and
-`BackupRestoreEventLogger` tracks success/failure metrics.
+`NotificationBackupHelper` 负责协调此过程，而 `BackupRestoreEventLogger` 跟踪成功/失败指标。
 
 ---
+## 28.12 通知延迟（Notification Snooze）
 
-## 28.12 Notification Snooze
+### 28.12.1 概述
 
-### 28.12.1 Overview
-
-Snoozing temporarily removes a notification and re-posts it after a delay.
-The `SnoozeHelper` manages this:
+延迟功能会暂时移除一条通知，并在一定延迟后重新发布它。
+`SnoozeHelper` 负责管理这一流程：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/notification/
@@ -2313,13 +2113,12 @@ public final class SnoozeHelper {
 }
 ```
 
-### 28.12.2 Snooze Mechanisms
+### 28.12.2 延迟机制
 
-There are two types of snooze:
+有两种类型的延迟：
 
-1. **Duration-based**: The notification re-appears after a specified time.
-2. **Criterion-based**: The notification re-appears when a condition is met
-   (e.g., arriving at a location).
+1. **基于时长**：通知在指定时间后重新出现。
+2. **基于条件**：当某个条件满足时（例如到达某个位置），通知重新出现。
 
 ```java
 // SnoozeHelper manages:
@@ -2328,9 +2127,9 @@ There are two types of snooze:
 // - Persistence across reboots via XML
 ```
 
-### 28.12.3 Snooze during Enqueue
+### 28.12.3 入队期间的延迟
 
-When a notification is enqueued, the system checks if it was previously snoozed:
+当一条通知被入队时，系统会检查它之前是否曾被延迟：
 
 ```java
 // EnqueueNotificationRunnable (line 10093)
@@ -2344,62 +2143,58 @@ if (snoozeAt > currentTime) {
 }
 ```
 
-This prevents a notification from appearing briefly before being re-snoozed.
+这可以防止通知在短暂出现后又被重新延迟的情况。
 
-### 28.12.4 Snooze Persistence
+### 28.12.4 延迟持久化
 
-Snoozed notifications survive reboots. The `SnoozeHelper` persists state to XML:
+被延迟的通知在重启后依然存在。`SnoozeHelper` 将状态持久化到 XML 中：
 
 ```java
 protected static final String XML_TAG_NAME = "snoozed-notifications";
 ```
 
-On boot, the snoozed notification data is read from the policy file, and alarms
-are re-scheduled for any still-pending snoozes.
+在启动时，从策略文件中读取被延迟的通知数据，并为任何仍处于待处理的延迟重新安排闹钟。
 
 ---
+## 28.13 自动分组（Auto-Grouping）和强制分组（Force Grouping）
 
-## 28.13 Auto-Grouping and Force Grouping
+### 28.13.1 传统自动分组
 
-### 28.13.1 Traditional Auto-Grouping
-
-When an app posts multiple notifications without explicitly grouping them,
-NMS auto-groups them under a synthetic group summary. The `GroupHelper` decides:
+当应用发布多条通知而未明确分组时，
+NMS 会将它们自动分组在合成的组摘要（synthetic group summary）下。`GroupHelper` 决定：
 
 ```java
 // GroupHelper.java (line 75)
 protected static final String AUTOGROUP_KEY = "ranker_group";
 ```
 
-Auto-grouping triggers when a package has more than `AUTOGROUP_AT_COUNT_DEFAULT`
-(2) ungrouped notifications.
+当某个包有超过 `AUTOGROUP_AT_COUNT_DEFAULT`（2）条未分组的通知时，会触发自动分组。
 
-### 28.13.2 Force Grouping (Android 16+)
+### 28.13.2 强制分组（Android 16+）
 
-Force grouping is a newer mechanism (behind the `notificationForceGrouping` flag)
-that aggressively bundles notifications:
+强制分组是一种较新的机制（位于 `notificationForceGrouping` 标志之后），
+它会激进地捆绑通知：
 
 ```java
 // GroupHelper.java (line 87)
 protected static final String AGGREGATE_GROUP_KEY = "Aggregate_";
 ```
 
-Force grouping:
+强制分组：
 
-- Groups sparse groups (packages with many small groups) into aggregate groups.
-- Triggers when a package has more than
-  `AUTOGROUP_SPARSE_GROUPS_AT_COUNT` (6) sparse groups.
-- Uses a 3-second delay after posting/removing to let apps complete their
-  group structure before regrouping.
+- 将稀疏组（包含许多小分组的包）聚合为更大的组。
+- 当某个包有超过
+  `AUTOGROUP_SPARSE_GROUPS_AT_COUNT`（6）个稀疏组时触发。
+- 在发布/移除通知后使用 3 秒延迟，以便应用在重新分组之前完成其分组结构。
 
 ```java
 // NotificationManagerService.java (line 587)
 private static final long DELAY_FORCE_REGROUP_TIME = 3000;
 ```
 
-### 28.13.3 Auto-Group Summary Properties
+### 28.13.3 自动分组摘要的属性
 
-The auto-group summary inherits properties from its children:
+自动分组摘要从其子项继承属性：
 
 ```java
 // GroupHelper.java (lines 80-85)
@@ -2412,16 +2207,15 @@ private static final int ALL_CHILDREN_FLAGS = FLAG_AUTO_CANCEL | FLAG_SILENT;
 private static final int ANY_CHILDREN_FLAGS = FLAG_ONGOING_EVENT | FLAG_NO_CLEAR;
 ```
 
-(Android 17 added `FLAG_SILENT` to `ALL_CHILDREN_FLAGS`, so an auto-group summary
-is silent only when every child notification is silent.)
+（Android 17 将 `FLAG_SILENT` 添加到了 `ALL_CHILDREN_FLAGS` 中，因此只有当每个子通知都是静默时，自动分组摘要才是静默的。）
 
-### 28.13.4 Classification-Based Regrouping
+### 28.13.4 基于分类的重新分组
 
-When the NAS classifies notifications (as news, promotions, etc.), the system
-may regroup them into classification-specific bundles. This is controlled by
-the `notificationRegroupOnClassification` flag.
+当 NAS 对通知进行分类（如新闻、促销等）时，系统
+可能将它们重新分组为特定分类的捆绑包。这由
+`notificationRegroupOnClassification` 标志控制。
 
-### 28.13.5 Grouping Decision Diagram
+### 28.13.5 分组决策图
 
 ```mermaid
 flowchart TD
@@ -2442,10 +2236,9 @@ flowchart TD
 ```
 
 ---
+## 28.14 关键数据结构（Key Data Structures）
 
-## 28.14 Key Data Structures
-
-### 28.14.1 Core Collections in NMS
+### 28.14.1 NMS 核心集合（Core Collections in NMS）
 
 ```java
 // NotificationManagerService.java (lines 731-746)
@@ -2466,190 +2259,173 @@ final ArrayMap<Integer, ArrayMap<String, String>> mAutobundledSummaries;
 final ArrayMap<String, NotificationRecord> mSummaryByGroupKey;
 ```
 
-### 28.14.2 Notification Key Format
+### 28.14.2 通知键格式（Notification Key Format）
 
-The notification key uniquely identifies a notification:
+通知键唯一标识一条通知：
 
 ```
 <userId>|<packageName>|<id>|<tag>|<uid>
 ```
 
-For example: `0|com.example.app|1|null|10088`
+例如：`0|com.example.app|1|null|10088`
 
-### 28.14.3 Group Key Format
+### 28.14.3 组键格式（Group Key Format）
 
-The group key uniquely identifies a notification group:
+组键唯一标识一个通知分组：
 
 ```
 <userId>|<packageName>|<groupId>
 ```
 
-If the notification has an explicit group set via `setGroup()`, `groupId` is that
-string. Otherwise, it is the notification key itself (each notification is its
-own group of one).
+如果通知通过 `setGroup()` 设置了显式分组，则 `groupId` 即为该字符串。否则，`groupId` 为通知键本身（每条通知自成一个分组）。
 
-### 28.14.4 The NotificationRecord Field Map
+### 28.14.4 NotificationRecord 字段映射（The NotificationRecord Field Map）
 
-| Field | Source | Extractor | Used By |
+| 字段（Field） | 来源（Source） | 提取器（Extractor） | 用途（Used By） |
 |-------|--------|-----------|---------|
-| `mChannel` | `PreferencesHelper` | `NotificationChannelExtractor` | Importance, sound, vibration |
-| `mContactAffinity` | Contacts DB | `ValidateNotificationPeople` | DND filtering, ranking |
-| `mIntercept` | DND policy | `ZenModeExtractor` | Listener dispatch |
-| `mImportance` | Channel + system + assistant | `ImportanceExtractor` | Ranking, attention |
-| `mPackagePriority` | Channel | `PriorityExtractor` | DND bypass |
-| `mAllowBubble` | User + app + channel prefs | `BubbleExtractor` | Bubble presentation |
-| `mShowBadge` | Channel | `BadgeExtractor` | App icon badge |
-| `mPackageVisibility` | Channel | `VisibilityExtractor` | Lockscreen |
-| `mCriticality` | System policy | `CriticalNotificationExtractor` | Top-of-shade placement |
-| `mRankingScore` | NAS | `NotificationAdjustmentExtractor` | Ranking |
-| `mUserSentiment` | NAS | `NotificationAdjustmentExtractor` | Smart actions |
-| `mShortcutInfo` | `ShortcutHelper` | Post processing | Conversations, bubbles |
-| `mSuppressedVisualEffects` | DND policy | `ZenModeExtractor` | Attention effects |
+| `mChannel` | `PreferencesHelper` | `NotificationChannelExtractor` | 重要性、声音、振动（Importance, sound, vibration） |
+| `mContactAffinity` | 联系人数据库（Contacts DB） | `ValidateNotificationPeople` | 免打扰过滤、排名（DND filtering, ranking） |
+| `mIntercept` | 免打扰策略（DND policy） | `ZenModeExtractor` | 监听器分发（Listener dispatch） |
+| `mImportance` | 渠道 + 系统 + 助手（Channel + system + assistant） | `ImportanceExtractor` | 排名、提醒（Ranking, attention） |
+| `mPackagePriority` | 渠道（Channel） | `PriorityExtractor` | 免打扰绕过（DND bypass） |
+| `mAllowBubble` | 用户 + 应用 + 渠道偏好（User + app + channel prefs） | `BubbleExtractor` | 气泡展示（Bubble presentation） |
+| `mShowBadge` | 渠道（Channel） | `BadgeExtractor` | 应用图标角标（App icon badge） |
+| `mPackageVisibility` | 渠道（Channel） | `VisibilityExtractor` | 锁屏（Lockscreen） |
+| `mCriticality` | 系统策略（System policy） | `CriticalNotificationExtractor` | 遮罩层顶部放置（Top-of-shade placement） |
+| `mRankingScore` | `NAS` | `NotificationAdjustmentExtractor` | 排名（Ranking） |
+| `mUserSentiment` | `NAS` | `NotificationAdjustmentExtractor` | 智能操作（Smart actions） |
+| `mShortcutInfo` | `ShortcutHelper` | 后处理（Post processing） | 对话、气泡（Conversations, bubbles） |
+| `mSuppressedVisualEffects` | 免打扰策略（DND policy） | `ZenModeExtractor` | 提醒效果（Attention effects） |
 
 ---
+## 28.15 完整提取器管道参考
 
-## 28.15 Complete Extractor Pipeline Reference
+下表记录了每个信号提取器（Extractor）、其依赖项以及它在 `NotificationRecord` 上修改的字段：
 
-The following table documents every signal extractor, its dependencies, and
-the fields it modifies on `NotificationRecord`:
-
-| # | Extractor | Depends On | Modifies | May Defer |
-|---|-----------|------------|----------|-----------|
-| 1 | `NotificationChannelExtractor` | None | `mChannel` | No |
-| 2 | `NotificationAdjustmentExtractor` | Channel | `mImportance`, `mRankingScore`, `mUserSentiment`, smart actions/replies, classification | No |
-| 3 | `BubbleExtractor` | Channel, Adjustment | `mAllowBubble` | No |
-| 4 | `ValidateNotificationPeople` | Adjustment (for people overrides) | `mContactAffinity`, `mPeopleOverride`, phone numbers | Yes (async contact lookup) |
-| 5 | `PriorityExtractor` | Channel | `mPackagePriority` | No |
-| 6 | `ZenModeExtractor` | Priority | `mIntercept`, `mSuppressedVisualEffects` | No |
-| 7 | `ImportanceExtractor` | Channel, System, Assistant | `mImportance` (final) | No |
-| 8 | `VisibilityExtractor` | Importance | `mPackageVisibility` | No |
-| 9 | `BadgeExtractor` | ZenMode | `mShowBadge` | No |
-| 10 | `CriticalNotificationExtractor` | None | `mCriticality` | No |
+| # | 提取器 | 依赖项 | 修改的字段 | 可能延迟 |
+|---|--------|--------|------------|----------|
+| 1 | `NotificationChannelExtractor` | 无 | `mChannel` | 否 |
+| 2 | `NotificationAdjustmentExtractor` | 渠道（Channel） | `mImportance`, `mRankingScore`, `mUserSentiment`, 智能操作/回复, 分类 | 否 |
+| 3 | `BubbleExtractor` | 渠道, 调整（Adjustment） | `mAllowBubble` | 否 |
+| 4 | `ValidateNotificationPeople` | 调整（用于人员覆盖） | `mContactAffinity`, `mPeopleOverride`, 电话号码 | 是（异步联系人查询） |
+| 5 | `PriorityExtractor` | 渠道 | `mPackagePriority` | 否 |
+| 6 | `ZenModeExtractor` | 优先级（Priority） | `mIntercept`, `mSuppressedVisualEffects` | 否 |
+| 7 | `ImportanceExtractor` | 渠道, 系统, 助手（Assistant） | `mImportance`（最终） | 否 |
+| 8 | `VisibilityExtractor` | 重要性（Importance） | `mPackageVisibility` | 否 |
+| 9 | `BadgeExtractor` | 禅模式（ZenMode） | `mShowBadge` | 否 |
+| 10 | `CriticalNotificationExtractor` | 无 | `mCriticality` | 否 |
 
 ---
+## 28.16 通知标志参考（Notification Flags Reference）
 
-## 28.16 Notification Flags Reference
+取值来自 `frameworks/base/core/java/android/app/Notification.java`
+（Android 17 中的第 636-799 行）。
 
-Values are from `frameworks/base/core/java/android/app/Notification.java`
-(lines 636-799 in Android 17).
-
-| Flag | Value | Description |
+| 标志（Flag） | 值（Value） | 描述（Description） |
 |------|-------|-------------|
-| `FLAG_SHOW_LIGHTS` | 0x00000001 | Legacy: request LED |
-| `FLAG_ONGOING_EVENT` | 0x00000002 | Cannot be cleared by user |
-| `FLAG_INSISTENT` | 0x00000004 | Repeat sound/vibration until acknowledged |
-| `FLAG_ONLY_ALERT_ONCE` | 0x00000008 | Alert only on first post, not updates |
-| `FLAG_AUTO_CANCEL` | 0x00000010 | Cancel on tap |
-| `FLAG_NO_CLEAR` | 0x00000020 | Cannot be cleared by "Clear all" |
-| `FLAG_FOREGROUND_SERVICE` | 0x00000040 | Associated with a foreground service |
-| `FLAG_HIGH_PRIORITY` | 0x00000080 | Legacy: high priority (use importance instead) |
-| `FLAG_LOCAL_ONLY` | 0x00000100 | Do not bridge to remote devices |
-| `FLAG_GROUP_SUMMARY` | 0x00000200 | This is a group summary |
-| `FLAG_AUTOGROUP_SUMMARY` | 0x00000400 | System-generated group summary |
-| `FLAG_CAN_COLORIZE` | 0x00000800 | May colorize its background (e.g. media) |
-| `FLAG_BUBBLE` | 0x00001000 | Eligible for bubble presentation |
-| `FLAG_NO_DISMISS` | 0x00002000 | Cannot be dismissed at all |
-| `FLAG_FSI_REQUESTED_BUT_DENIED` | 0x00004000 | Full-screen intent was requested but denied |
-| `FLAG_USER_INITIATED_JOB` | 0x00008000 | Associated with a user-initiated job |
-| `FLAG_LIFETIME_EXTENDED_BY_DIRECT_REPLY` | 0x00010000 | Kept alive after user reply |
-| `FLAG_SILENT` | 0x00020000 | Forced silent (no sound/vibration); `1 << 17` |
-| `FLAG_PROMOTED_ONGOING` | 0x00040000 | Promoted ongoing (rich ongoing); set by system |
-| `FLAG_COMPUTER_CONTROL` | 0x00080000 | Associated with a Computer Control session; system-only (Android 17) |
+| `FLAG_SHOW_LIGHTS` | 0x00000001 | 旧版：请求LED |
+| `FLAG_ONGOING_EVENT` | 0x00000002 | 用户无法清除 |
+| `FLAG_INSISTENT` | 0x00000004 | 重复声音/振动直至确认 |
+| `FLAG_ONLY_ALERT_ONCE` | 0x00000008 | 仅在首次发布时提醒，更新时不提醒 |
+| `FLAG_AUTO_CANCEL` | 0x00000010 | 点击后自动取消 |
+| `FLAG_NO_CLEAR` | 0x00000020 | 无法通过「全部清除」清除 |
+| `FLAG_FOREGROUND_SERVICE` | 0x00000040 | 与前台服务关联 |
+| `FLAG_HIGH_PRIORITY` | 0x00000080 | 旧版：高优先级（请改用重要性） |
+| `FLAG_LOCAL_ONLY` | 0x00000100 | 不桥接到远程设备 |
+| `FLAG_GROUP_SUMMARY` | 0x00000200 | 这是一个群组摘要 |
+| `FLAG_AUTOGROUP_SUMMARY` | 0x00000400 | 系统生成的群组摘要 |
+| `FLAG_CAN_COLORIZE` | 0x00000800 | 可对其背景上色（例如媒体） |
+| `FLAG_BUBBLE` | 0x00001000 | 适合气泡展示 |
+| `FLAG_NO_DISMISS` | 0x00002000 | 完全不可取消 |
+| `FLAG_FSI_REQUESTED_BUT_DENIED` | 0x00004000 | 请求了全屏 Intent 但被拒绝 |
+| `FLAG_USER_INITIATED_JOB` | 0x00008000 | 与用户发起的工作（user-initiated job）关联 |
+| `FLAG_LIFETIME_EXTENDED_BY_DIRECT_REPLY` | 0x00010000 | 在用户回复后保持活跃 |
+| `FLAG_SILENT` | 0x00020000 | 强制静音（无声/无振动）；`1 << 17` |
+| `FLAG_PROMOTED_ONGOING` | 0x00040000 | 提升的持续通知（rich ongoing）；由系统设置 |
+| `FLAG_COMPUTER_CONTROL` | 0x00080000 | 与计算机控制（Computer Control）会话关联；仅系统可设置（Android 17） |
 
-Two of these values shifted in recent releases, so they are easy to get wrong:
-`FLAG_LIFETIME_EXTENDED_BY_DIRECT_REPLY` is `0x00010000`, `FLAG_SILENT` is
-`0x00020000` (`1 << 17`), and `FLAG_PROMOTED_ONGOING` is `0x00040000`. The last
-two flags are set only by the system: `FLAG_PROMOTED_ONGOING` marks a rich
-ongoing notification (section 28.20) and `FLAG_COMPUTER_CONTROL` (new in Android
-17) marks a notification tied to a Computer Control session. Applications cannot
-set either flag directly.
+其中两个值在最近的版本中发生了移位，因此容易弄错：
+`FLAG_LIFETIME_EXTENDED_BY_DIRECT_REPLY` 是 `0x00010000`，`FLAG_SILENT` 是
+`0x00020000`（`1 << 17`），`FLAG_PROMOTED_ONGOING` 是 `0x00040000`。最后两个
+标志仅由系统设置：`FLAG_PROMOTED_ONGOING` 标记一个丰富的持续通知（第 28.20 节），
+`FLAG_COMPUTER_CONTROL`（Android 17 新增）标记一个与计算机控制会话绑定的通知。
+应用程序无法直接设置这两个标志。
 
 ---
+## 28.17 取消原因常量
 
-## 28.17 Cancel Reason Constants
-
-| Constant | Value | Description |
+| 常量 | 值 | 描述 |
 |----------|-------|-------------|
-| `REASON_CLICK` | 1 | User tapped the notification |
-| `REASON_CANCEL` | 2 | User swiped to dismiss |
-| `REASON_CANCEL_ALL` | 3 | User tapped "Clear all" |
-| `REASON_ERROR` | 4 | Notification was invalid |
-| `REASON_PACKAGE_CHANGED` | 5 | Package was updated |
-| `REASON_USER_STOPPED` | 6 | User was stopped |
-| `REASON_PACKAGE_BANNED` | 7 | Package notifications disabled |
-| `REASON_APP_CANCEL` | 8 | App called `cancel()` |
-| `REASON_APP_CANCEL_ALL` | 9 | App called `cancelAll()` |
-| `REASON_LISTENER_CANCEL` | 10 | Listener cancelled the notification |
-| `REASON_LISTENER_CANCEL_ALL` | 11 | Listener cancelled all |
-| `REASON_GROUP_SUMMARY_CANCELED` | 12 | Group summary removed |
-| `REASON_GROUP_OPTIMIZATION` | 13 | Regrouping optimization |
-| `REASON_PACKAGE_SUSPENDED` | 14 | Package was suspended |
-| `REASON_PROFILE_TURNED_OFF` | 15 | User profile turned off |
-| `REASON_UNAUTOBUNDLED` | 16 | Removed from auto-bundle |
-| `REASON_CHANNEL_BANNED` | 17 | Channel importance set to NONE |
-| `REASON_SNOOZED` | 18 | User snoozed the notification |
-| `REASON_TIMEOUT` | 19 | TTL expired |
-| `REASON_CHANNEL_REMOVED` | 20 | Channel was deleted |
-| `REASON_CLEAR_DATA` | 21 | App data was cleared |
-| `REASON_ASSISTANT_CANCEL` | 22 | NAS cancelled the notification |
-| `REASON_LOCKDOWN` | 23 | Device entered lockdown mode |
-| `REASON_BUNDLE_DISMISSED` | 24 | Bundle was dismissed |
+| `REASON_CLICK` | 1 | 用户点击了通知 |
+| `REASON_CANCEL` | 2 | 用户滑动清除通知 |
+| `REASON_CANCEL_ALL` | 3 | 用户点击了「全部清除」 |
+| `REASON_ERROR` | 4 | 通知无效 |
+| `REASON_PACKAGE_CHANGED` | 5 | 软件包已更新 |
+| `REASON_USER_STOPPED` | 6 | 用户已停止 |
+| `REASON_PACKAGE_BANNED` | 7 | 软件包通知已禁用 |
+| `REASON_APP_CANCEL` | 8 | 应用调用了 `cancel()` |
+| `REASON_APP_CANCEL_ALL` | 9 | 应用调用了 `cancelAll()` |
+| `REASON_LISTENER_CANCEL` | 10 | 监听器取消了该通知 |
+| `REASON_LISTENER_CANCEL_ALL` | 11 | 监听器取消了所有通知 |
+| `REASON_GROUP_SUMMARY_CANCELED` | 12 | 群组摘要被移除 |
+| `REASON_GROUP_OPTIMIZATION` | 13 | 重新分组优化 |
+| `REASON_PACKAGE_SUSPENDED` | 14 | 软件包被挂起 |
+| `REASON_PROFILE_TURNED_OFF` | 15 | 用户配置文件已关闭 |
+| `REASON_UNAUTOBUNDLED` | 16 | 从自动捆绑中移除 |
+| `REASON_CHANNEL_BANNED` | 17 | 频道重要性设为「无」 |
+| `REASON_SNOOZED` | 18 | 用户将通知延后 |
+| `REASON_TIMEOUT` | 19 | TTL 已过期 |
+| `REASON_CHANNEL_REMOVED` | 20 | 频道已被删除 |
+| `REASON_CLEAR_DATA` | 21 | 应用数据已被清除 |
+| `REASON_ASSISTANT_CANCEL` | 22 | NAS 取消了该通知 |
+| `REASON_LOCKDOWN` | 23 | 设备进入锁定模式 |
+| `REASON_BUNDLE_DISMISSED` | 24 | 捆绑通知被解散 |
 
 ---
+## 28.18 重要性等级行为矩阵
 
-## 28.18 Importance Level Behavioral Matrix
+| 重要性 | 声音 | 震动 | 悬浮通知 | 状态栏图标 | 通知栏 | 角标 | 全屏意图 |
+|--------|------|------|----------|------------|--------|------|----------|
+| 无（0） | 否 | 否 | 否 | 否 | 否 | 否 | 否 |
+| 最低（1） | 否 | 否 | 否 | 否 | 是（折叠） | 否 | 否 |
+| 低（2） | 否 | 否 | 否 | 是 | 是 | 是 | 否 |
+| 默认（3） | 是 | 是 | 否 | 是 | 是 | 是 | 否 |
+| 高（4） | 是 | 是 | 是 | 是 | 是 | 是 | 如果已授予 |
+| 最高（5） | 是 | 是 | 是 | 是 | 是 | 是 | 是 |
 
-| Importance | Sound | Vibration | Heads-Up | Status Bar Icon | Shade | Badge | Full-Screen Intent |
-|-----------|-------|-----------|----------|----------------|-------|-------|-------------------|
-| NONE (0) | No | No | No | No | No | No | No |
-| MIN (1) | No | No | No | No | Yes (collapsed) | No | No |
-| LOW (2) | No | No | No | Yes | Yes | Yes | No |
-| DEFAULT (3) | Yes | Yes | No | Yes | Yes | Yes | No |
-| HIGH (4) | Yes | Yes | Yes | Yes | Yes | Yes | If granted |
-| MAX (5) | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+注意：
 
-Notes:
-
-- Vibration follows the system vibration setting and channel configuration.
-- Heads-up may be suppressed by DND, listener hints, or active shade expansion.
-- Full-screen intent requires the `USE_FULL_SCREEN_INTENT` permission on
-  Android 14+.
-- Badge visibility also depends on the launcher implementation.
+- 震动行为遵循系统震动设置和渠道配置。
+- 悬浮通知可能被「请勿打扰」模式、监听器提示或通知栏展开状态所抑制。
+- 全屏意图在 Android 14+ 上需要 `USE_FULL_SCREEN_INTENT` 权限。
+- 角标的可见性还取决于启动器的实现。
 
 ---
+## 28.19 通知系统的演变
 
-## 28.19 Evolution of the Notification System
-
-| Android Version | Key Changes |
-|----------------|-------------|
-| 1.0 (API 1) | Basic notifications with icon, title, text |
-| 3.0 (API 11) | `Notification.Builder` introduced |
-| 4.1 (API 16) | Expandable notifications, `BigTextStyle`, `InboxStyle` |
+| Android 版本 | 主要变更 |
+|-------------|---------|
+| 1.0 (API 1) | 基本通知，包含图标、标题、文本 |
+| 3.0 (API 11) | 引入 `Notification.Builder` |
+| 4.1 (API 16) | 可展开通知，`BigTextStyle`，`InboxStyle` |
 | 4.3 (API 18) | `NotificationListenerService` API |
-| 5.0 (API 21) | Heads-up notifications, lockscreen notifications, `CATEGORY_*`, visibility |
-| 7.0 (API 24) | Inline reply, bundled notifications, `MessagingStyle` |
-| 8.0 (API 26) | **Notification Channels** (mandatory), notification dots, snooze |
-| 9.0 (API 28) | `MessagingStyle` improvements, `Person` class |
-| 10 (API 29) | Bubble notifications, `ZenPolicy`, conversation shortcuts |
-| 11 (API 30) | Conversation section in shade, conversation channels, notification history |
-| 12 (API 31) | Custom notification styles restricted, notification trampoline blocked |
-| 13 (API 33) | `POST_NOTIFICATIONS` runtime permission |
-| 14 (API 34) | `USE_FULL_SCREEN_INTENT` permission, FGS type requirements |
-| 15 (API 35) | Implicit zen rules, `ZenDeviceEffects`, sensitive content redaction |
-| 16 (API 36) | Force grouping, notification classification, AI summarization |
-| 17 (API 37) | Rich ongoing notifications (`ProgressStyle`, `FLAG_PROMOTED_ONGOING`), polite notifications, contextual modes + system notification rules, expanded `Adjustment` keys, Computer Control notification flag |
+| 5.0 (API 21) | 横幅通知（Heads-up notifications）、锁屏通知、`CATEGORY_*`、可见性（visibility） |
+| 7.0 (API 24) | 内联回复（Inline reply）、通知分组（bundled notifications）、`MessagingStyle` |
+| 8.0 (API 26) | **通知渠道（Notification Channels）**（强制要求）、通知圆点（notification dots）、稍后提醒（snooze） |
+| 9.0 (API 28) | `MessagingStyle` 改进、`Person` 类 |
+| 10 (API 29) | 气泡通知（Bubble notifications）、`ZenPolicy`、对话快捷方式（conversation shortcuts） |
+| 11 (API 30) | 通知栏中的对话分区（Conversation section in shade）、对话渠道（conversation channels）、通知历史 |
+| 12 (API 31) | 限制自定义通知样式、禁止通知弹射（notification trampoline） |
+| 13 (API 33) | `POST_NOTIFICATIONS` 运行时权限 |
+| 14 (API 34) | `USE_FULL_SCREEN_INTENT` 权限、前台服务类型要求 |
+| 15 (API 35) | 隐式免打扰规则（Implicit zen rules）、`ZenDeviceEffects`、敏感内容遮蔽（sensitive content redaction） |
+| 16 (API 36) | 强制分组（Force grouping）、通知分类（notification classification）、AI 摘要 |
+| 17 (API 37) | 丰富的持续通知（`ProgressStyle`、`FLAG_PROMOTED_ONGOING`）、礼貌通知（polite notifications）、上下文模式 + 系统通知规则、扩展的 `Adjustment` 键、电脑控制通知标志 |
+## 28.20 富持续通知（Android 17）
 
----
+### 28.20.1 概述
 
-## 28.20 Rich Ongoing Notifications (Android 17)
-
-### 28.20.1 Overview
-
-Android 17 promotes "rich ongoing notifications" (RONs) from a flagged
-experiment to a first-class surface. A RON is an ongoing notification that the
-system can *promote* out of the regular shade and onto more prominent surfaces:
-the status bar chip, the always-on display (AOD), and the lock screen. The
-feature is guarded by the `api_rich_ongoing` flag:
+Android 17 将「富持续通知（Rich Ongoing Notifications，RONs）」从带标记的实验性功能提升为一等交互界面。RON 是一种持续通知，系统可将其从常规通知面板*提升*至更显眼的界面上：状态栏芯片、始终显示（Always-on Display，AOD）和锁屏。该功能由 `api_rich_ongoing` 标记保护：
 
 ```
 // frameworks/base/core/java/android/app/notification.aconfig (lines 224-229)
@@ -2662,11 +2438,7 @@ flag {
 
 ### 28.20.2 ProgressStyle
 
-The headline new API is `Notification.ProgressStyle`, a style for trackable
-progress such as a rideshare pickup or a food-delivery order. Unlike the old
-`Builder.setProgress(max, progress, indeterminate)` call, `ProgressStyle` models
-the progress bar as a list of colored *segments* with optional *points* along
-the track:
+最引人注目的新 API 是 `Notification.ProgressStyle`，一种用于可追踪进度（如拼车接送或外卖订单）的样式。与旧的 `Builder.setProgress(max, progress, indeterminate)` 调用不同，`ProgressStyle` 将进度条建模为一组带颜色的*分段*，并可沿轨道标记*点*：
 
 ```java
 // frameworks/base/core/java/android/app/Notification.java
@@ -2682,18 +2454,11 @@ Notification.ProgressStyle style = new Notification.ProgressStyle()
         .setProgressTrackerIcon(Icon.createWithResource(ctx, R.drawable.ic_car));
 ```
 
-The public surface of `ProgressStyle` includes `setProgressSegments()` /
-`addProgressSegment()`, `setProgressPoints()` / `addProgressPoint()`,
-`setProgress()`, `setProgressIndeterminate()`, `setStyledByProgress()`, and the
-tracker/start/end icon setters. Internal limits cap the model at
-`MAX_PROGRESS_SEGMENT_LIMIT = 10` segments and `MAX_PROGRESS_POINT_LIMIT = 4`
-points. Note the javadoc warning: the extras set by `Builder.setProgress()` are
-*overridden* by the style, so the two progress APIs are not combined.
+`ProgressStyle` 的公开接口包括 `setProgressSegments()` / `addProgressSegment()`、`setProgressPoints()` / `addProgressPoint()`、`setProgress()`、`setProgressIndeterminate()`、`setStyledByProgress()`，以及追踪器/开始/结束图标的设置方法。内部限制将模型上限设为 `MAX_PROGRESS_SEGMENT_LIMIT = 10` 个分段和 `MAX_PROGRESS_POINT_LIMIT = 4` 个点。注意 javadoc 警告：`Builder.setProgress()` 设置的附加信息会被样式*覆盖*，因此两种进度 API 不能合并使用。
 
-### 28.20.3 Requesting Promotion
+### 28.20.3 请求提升
 
-An app asks for promotion by calling `Builder.setRequestPromotedOngoing(true)`,
-which stores the `EXTRA_REQUEST_PROMOTED_ONGOING` extra:
+应用通过调用 `Builder.setRequestPromotedOngoing(true)` 来请求提升，该调用会存储 `EXTRA_REQUEST_PROMOTED_ONGOING` 附加信息：
 
 ```java
 // frameworks/base/core/java/android/app/Notification.java (lines 1838, 6044)
@@ -2705,9 +2470,7 @@ public Builder setRequestPromotedOngoing(boolean requestPromotedOngoing) {
 }
 ```
 
-The request is only a request. The system decides whether to actually set
-`FLAG_PROMOTED_ONGOING` (value `0x00040000`; see section 28.16) using
-`hasPromotableCharacteristics()`:
+该请求仅为请求。系统使用 `hasPromotableCharacteristics()` 决定是否实际设置 `FLAG_PROMOTED_ONGOING`（值 `0x00040000`；见第 28.16 节）：
 
 ```java
 // frameworks/base/core/java/android/app/Notification.java (line 3738)
@@ -2722,58 +2485,30 @@ public boolean hasPromotableCharacteristics() {
 }
 ```
 
-A notification therefore qualifies for promotion only if it requested it, is an
-ongoing event, has a title, uses a promotable style (`BigTextStyle`,
-`CallStyle`, `ProgressStyle`, or `MetricStyle`), is not a group summary, has no
-custom `RemoteViews`, and is not colorized. Even when these hold, user and
-channel preferences can still deny promotion, which is why
-`hasPromotableCharacteristics()` is documented as necessary but not sufficient.
+因此，只有当通知满足以下条件时才有资格被提升：已请求提升、是持续事件、包含标题、使用可提升样式（`BigTextStyle`、`CallStyle`、`ProgressStyle` 或 `MetricStyle`）、不是群组摘要、没有自定义 `RemoteViews`，且未着色。即使满足这些条件，用户和频道偏好仍可能拒绝提升，这就是 `hasPromotableCharacteristics()` 被文档描述为“必要但不充分”的原因。
 
-### 28.20.4 The Promoted-Notification Rule
+### 28.20.4 提升通知规则
 
-System surfaces drive promotion through a reserved notification rule rather than
-ad hoc checks. `NotificationRule.RESERVED_ID_PROMOTED` (id 201) is the OS-owned
-rule that "highlights promoted notifications"; `RESERVED_ID_PRIORITY_CONVERSATIONS`
-(202) covers priority conversations. These reserved IDs are defined in
-`frameworks/base/core/java/android/app/NotificationRule.java` (lines 69-82) and
-tie the rich-ongoing feature into the contextual-rules engine described next.
+系统界面通过一个保留的通知规则（而非临时检查）来驱动提升。`NotificationRule.RESERVED_ID_PROMOTED`（ID 201）是操作系统拥有的规则，用于“突出显示提升的通知”；`RESERVED_ID_PRIORITY_CONVERSATIONS`（ID 202）涵盖优先对话。这些保留 ID 定义在 `frameworks/base/core/java/android/app/NotificationRule.java`（第 69-82 行）中，并将富持续功能连接到下节所述的上下文规则引擎。
 
-### 28.20.5 Semantic Color Annotations
+### 28.20.5 语义颜色标注
 
-Live Updates can tag spans of notification text with a *meaning* rather than a raw
-color, leaving the system to choose a palette that survives theming and
-accessibility transforms. `Notification.createSemanticStyleAnnotation(int)`
-(`frameworks/base/core/java/android/app/Notification.java:1039`, gated by the
-`api_notification_semantic_style` flag) returns a text `Annotation` carrying one of
-five semantic roles:
+实时更新（Live Updates）可以用*含义*（而非原始颜色）标记通知文本的跨度，由系统选择一套能适应主题化和无障碍转换的配色方案。`Notification.createSemanticStyleAnnotation(int)`（`frameworks/base/core/java/android/app/Notification.java:1039`，由 `api_notification_semantic_style` 标记控制）返回一个携带五种语义角色之一的文本 `Annotation`：
 
-| Constant | Value | Meaning |
-|----------|-------|---------|
-| `SEMANTIC_STYLE_UNSPECIFIED` | 0 | no semantic role |
-| `SEMANTIC_STYLE_INFO` | 1 | neutral informational (blue) |
-| `SEMANTIC_STYLE_SAFE` | 2 | safe / success (green) |
-| `SEMANTIC_STYLE_CAUTION` | 3 | caution / physical hazard (orange) |
-| `SEMANTIC_STYLE_DANGER` | 4 | danger / stop (red) |
+| 常量 | 值 | 含义 |
+|------|-----|------|
+| `SEMANTIC_STYLE_UNSPECIFIED` | 0 | 无语义角色 |
+| `SEMANTIC_STYLE_INFO` | 1 | 中性信息（蓝色） |
+| `SEMANTIC_STYLE_SAFE` | 2 | 安全/成功（绿色） |
+| `SEMANTIC_STYLE_CAUTION` | 3 | 警告/物理危险（橙色） |
+| `SEMANTIC_STYLE_DANGER` | 4 | 危险/停止（红色） |
 
-(Constants at `Notification.java:967`-1009.) An app wraps text in a
-`SpannableStringBuilder` carrying these annotations; because the app names the
-*role* and not an RGB value, the platform maps each role to a palette that stays
-legible under Material You theming, dark mode, and high-contrast accessibility
-settings. It pairs naturally with the `ProgressStyle` rich-ongoing template
-(Section 28.20.2): a navigation or safety Live Update can render "DANGER" red and
-"SAFE" green consistently across every device surface.
+（常量位于 `Notification.java` 第 967-1009 行。）应用在 `SpannableStringBuilder` 中包裹带有这些标注的文本；由于应用命名的是*角色*而非 RGB 值，平台会将每个角色映射到在 Material You 主题、深色模式和高对比度无障碍设置下仍清晰可读的配色方案。该功能与 `ProgressStyle` 富持续模板（第 28.20.2 节）自然搭配：导航或安全类的实时更新可以在每个设备界面上一致地将“DANGER”渲染为红色，将“SAFE”渲染为绿色。
+## 28.21 通知规则与情境模式（Android 17）
 
----
+### 28.21.1 概述
 
-## 28.21 Notification Rules and Contextual Modes (Android 17)
-
-### 28.21.1 Overview
-
-Android 17 introduces a system-managed *notification rule* framework that lets
-the user (and reserved system/assistant owners) change how a notification is
-presented based on contextual conditions. The framework is guarded by the
-`nm_contextual_display_launch` flag, described as "Changes notification
-appearance based on user created rules":
+Android 17 引入了一个系统管理的「通知规则（NotificationRule）」框架，允许用户（以及保留的系统/通知助手所有者）根据情境条件更改通知的呈现方式。该框架由 `nm_contextual_display_launch` 标志保护，描述为“根据用户创建的规则更改通知外观”：
 
 ```
 // frameworks/base/core/java/android/app/notification.aconfig (lines 299-304)
@@ -2786,7 +2521,7 @@ flag {
 
 ### 28.21.2 NotificationRule
 
-A `NotificationRule` is a parcelable rule object exposed under the flag:
+`NotificationRule` 是一个在标志下公开的可序列化规则对象：
 
 ```java
 // frameworks/base/core/java/android/app/NotificationRule.java (line 62)
@@ -2800,29 +2535,18 @@ public final class NotificationRule implements Parcelable {
 }
 ```
 
-Each rule carries:
+每条规则包含：
 
-- **Filters** (`getFilters()`): a list of `Filter` objects. A notification
-  matches the rule if it matches *any* filter (logical OR); within one filter,
-  all conditions must hold (logical AND). Filters can match included/excluded
-  packages, contact and conversation levels, categories, shortcut IDs, and
-  keywords.
-- **Conditions** (`getConditions()`): time-of-day and location conditions that
-  gate when the rule is active.
-- **An Action** (`getAction()`): what to do with matching notifications --
-  override sound, set a light color, allow the notification to break through
-  contextual modes, or route it into a dynamic bundle.
-- **Identity**: an integer id (user-owned rules use ids 100-200; ids 201-204 are
-  reserved for the OS and the notification assistant) plus an `editIntentAction`
-  so Settings can deep-link into the rule's editor.
+- **过滤器**（`getFilters()`）：一组 `Filter` 对象。如果通知匹配*任何一个*过滤器（逻辑 OR），则匹配该规则；在一个过滤器内，所有条件必须同时成立（逻辑 AND）。过滤器可以匹配包含/排除的包、联系人和会话级别、类别、快捷方式 ID 以及关键字。
+- **条件**（`getConditions()`）：控制规则何时激活的时段和位置条件。
+- **操作**（`getAction()`）：对匹配的通知执行的操作——覆盖声音、设置灯光颜色、允许通知突破情境模式，或将其路由到动态分组中。
+- **身份标识**：一个整数 ID（用户拥有的规则使用 ID 100-200；ID 201-204 为操作系统和通知助手保留），外加一个 `editIntentAction`，以便设置可以深层链接到规则的编辑器。
 
-Rules are fully persisted and participate in backup and restore, so a user's
-custom rules survive reboots and device migration.
+规则完全持久化，并参与备份与恢复，因此用户的自定义规则能够在重启和设备迁移后保持不变。
 
 ### 28.21.3 ContextualMode
 
-The DND side of this work is `ContextualMode`, the public class that represents
-a contextually-activated mode:
+这部分在「勿扰（DND）」方面的体现是 `ContextualMode`，它是一个公开类，表示一个情境激活的模式：
 
 ```java
 // frameworks/base/core/java/android/app/modes/ContextualMode.java (line 44)
@@ -2834,34 +2558,25 @@ public final class ContextualMode implements Parcelable {
 }
 ```
 
-A contextual mode is a generalization of the older `AutomaticZenRule`: each mode
-has an id, a type, and an activation state, and notifications can be granted
-permission to "break through" specific modes.
+情境模式是旧版 `AutomaticZenRule` 的抽象化：每个模式都有一个 ID、一个类型和一个激活状态，并且通知可以被授予“突破”特定模式的权限。
 
-### 28.21.4 Breakthrough and the New Adjustment Keys
+### 28.21.4 突破机制与新的调整键
 
-The notification assistant influences rules and modes through the new
-`Adjustment` keys added in Android 17 (see section 28.4.5). The key ones for
-contextual display are:
+通知助手通过 Android 17 新增的「调整（Adjustment）」键（见第 28.4.5 节）来影响规则和模式。与情境显示相关的关键键如下：
 
-| Key | Type | Effect |
+| 键 | 类型 | 说明 |
 |-----|------|--------|
-| `KEY_NOTIFICATION_RULES` | List of rule IDs | Rules this notification currently matches |
-| `KEY_MODE_BREAKTHROUGH_LIST` | List of mode IDs | Modes this notification may bypass |
-| `KEY_BREAKTHROUGH_ALL_MODES` | Boolean | Bypass every active mode |
-| `KEY_SOUND` | Uri | Sound/vibration to play if applied before the notification alerts |
-| `KEY_LIGHT` | ColorInt | Notification light color to flash |
-| `KEY_HIGHLIGHT` | Boolean | Whether the notification should be highlighted |
-| `KEY_DYNAMIC_BUNDLE` | DynamicBundle | Dynamic bundle to add the notification to |
+| `KEY_NOTIFICATION_RULES` | 规则 ID 列表 | 此通知当前匹配的规则 |
+| `KEY_MODE_BREAKTHROUGH_LIST` | 模式 ID 列表 | 此通知可跳过的模式 |
+| `KEY_BREAKTHROUGH_ALL_MODES` | 布尔值 | 跳过所有激活的模式 |
+| `KEY_SOUND` | Uri | 在通知提醒前播放的声音/振动 |
+| `KEY_LIGHT` | ColorInt | 闪烁的通知灯光颜色 |
+| `KEY_HIGHLIGHT` | 布尔值 | 通知是否应高亮显示 |
+| `KEY_DYNAMIC_BUNDLE` | DynamicBundle | 将通知添加到的动态分组 |
 
-These keys are declared in
-`frameworks/base/core/java/android/service/notification/Adjustment.java`
-(lines 246-300) and are all annotated `@FlaggedApi(FLAG_NM_CONTEXTUAL_DISPLAY_LAUNCH)`.
-When a contextual key becomes unsupported -- for example its feature flag is
-turned off -- NMS undoes the adjustment so a stale suggestion does not keep
-affecting the notification.
+这些键在 `frameworks/base/core/java/android/service/notification/Adjustment.java`（第 246-300 行）中声明，并且都带有 `@FlaggedApi(FLAG_NM_CONTEXTUAL_DISPLAY_LAUNCH)` 注解。当某个情境键不再受支持（例如其功能标志被关闭）时，NMS 会撤消该调整，以防止过时的建议持续影响通知。
 
-### 28.21.5 Rules Pipeline Diagram
+### 28.21.5 规则管道图
 
 ```mermaid
 flowchart TD
@@ -2879,14 +2594,11 @@ flowchart TD
 ```
 
 ---
+## 28.22 礼貌通知（Polite Notifications）（Android 17）
 
-## 28.22 Polite Notifications (Android 17)
+### 28.22.1 概述
 
-### 28.22.1 Overview
-
-Polite notifications make a stream of notifications progressively quieter so a
-burst of alerts does not repeatedly blast the user at full volume. The logic is
-implemented inside `NotificationAttentionHelper` as a `PolitenessStrategy`:
+礼貌通知使通知流逐渐变安静，以便突发的提醒不会反复以便最大音量打扰用户。该逻辑在 `NotificationAttentionHelper` 中实现为一个「礼貌策略（PolitenessStrategy）」：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/notification/
@@ -2899,46 +2611,25 @@ abstract static class PolitenessStrategy {
 }
 ```
 
-A notification in `POLITE_STATE_POLITE` alerts at a reduced volume, while
-`POLITE_STATE_MUTED` suppresses the sound and vibration entirely. The attention
-helper consults `getPolitenessState(record)` while deciding whether to buzz,
-beep, or blink (section 28.10).
+状态为 `POLITE_STATE_POLITE` 的通知会以降低的音量发出提醒，而 `POLITE_STATE_MUTED` 则完全抑制声音和振动。注意力辅助工具在决定是否振动、发出声音或闪烁（第28.10节）时会调用 `getPolitenessState(record)`。
 
-### 28.22.2 Strategies
+### 28.22.2 策略
 
-`NotificationAttentionHelper` builds its strategy in `createPolitenessStrategy()`
-(line 286). Two concrete strategies exist:
+`NotificationAttentionHelper` 在 `createPolitenessStrategy()`（第286行）中构建其策略。存在两种具体策略：
 
-- **`StrategyPerApp`** (line 1550): tracks politeness per app (and per channel),
-  so a chatty app is muted independently of others.
-- **`StrategyAvalanche`** (line 1611): wraps the per-app strategy and adds
-  cross-app "avalanche" handling. When the device detects an avalanche of
-  notifications (for example after reconnecting from airplane mode), it applies a
-  shared `cross_app_common_key` so the whole burst is calmed together rather than
-  each app independently.
+- **`StrategyPerApp`**（第1550行）：按应用（以及按渠道）跟踪礼貌状态，因此某个健谈的应用会被独立于其他应用而静音。
+- **`StrategyAvalanche`**（第1611行）：包装了按应用策略，并增加了跨应用的「雪崩（Avalanche）」处理。当设备检测到通知雪崩（例如从飞行模式重新连接后），它会应用一个共享的 `cross_app_common_key`，以便整个突发的通知被共同平息，而不是每个应用独立处理。
 
-The avalanche timeout and the polite/muted volume levels are configurable; the
-strategy is selected at construction time based on device configuration.
+雪崩超时以及礼貌/静音的音量级别是可配置的；在构造时根据设备配置选择策略。
 
-### 28.22.3 Graduation in Android 17
+### 28.22.3 在 Android 17 中的正式化
 
-Polite notifications shipped behind several flags that Android 17 removed,
-graduating the feature to always-on. The 16-to-17 changeset removes
-`polite_notifications_attn_update` and `cross_app_polite_notifications` and drops
-the test-only disabling of `FLAG_POLITE_NOTIFICATIONS`, confirming the feature is
-now the default behavior rather than an experiment.
+礼貌通知在多个标志下推出，Android 17 移除了这些标志，将该功能正式化为始终开启。16 到 17 的变更集移除了 `polite_notifications_attn_update` 和 `cross_app_polite_notifications`，并去掉了仅用于测试的 `FLAG_POLITE_NOTIFICATIONS` 禁用，确认该功能现在是默认行为而非实验性功能。
+## 28.23 AI 摘要（Android 17）
 
----
+### 28.23.1 概述
 
-## 28.23 AI Summarization (Android 17)
-
-### 28.23.1 Overview
-
-Android 17 lets the Notification Assistant Service summarize notifications --
-collapsing a long thread or a verbose alert into a short, AI-generated summary.
-The capability is guarded by the `nm_summarization` flag ("Allows the NAS to
-summarize notifications") and delivered through the `KEY_SUMMARIZATION`
-adjustment key:
+Android 17 允许「通知助理服务（Notification Assistant Service）」对通知进行摘要——将冗长的对话或繁复的提醒折叠为一段由 AI 生成的简短摘要。该功能受 `nm_summarization` 标志（「允许 NAS 对通知进行摘要」）保护，并通过 `KEY_SUMMARIZATION` 调整键传递：
 
 ```
 // frameworks/base/core/java/android/app/notification.aconfig (lines 166-171)
@@ -2949,28 +2640,20 @@ flag {
 }
 ```
 
-### 28.23.2 The Summarization Adjustment
+### 28.23.2 摘要调整
 
-The assistant attaches a summary by emitting an `Adjustment` with
-`Adjustment.KEY_SUMMARIZATION`:
+助理通过发出一个包含 `Adjustment.KEY_SUMMARIZATION` 的 `Adjustment` 来附加摘要：
 
 ```java
 // frameworks/base/core/java/android/service/notification/Adjustment.java (line 239)
 public static final String KEY_SUMMARIZATION = "key_summarization";
 ```
 
-`KEY_SUMMARIZATION` is one of the keys allowed by default
-(`DEFAULT_ALLOWED_ADJUSTMENTS`, section 28.4.5), so a privileged NAS can emit it
-without extra opt-in. On the SystemUI side a `SummarizationDecorator` renders the
-summary; the changeset notes that summaries may be up to five lines tall and
-includes onboarding for the feature on first use. A companion `nm_summarization_all`
-flag extends summarization to a broader set of notifications.
+`KEY_SUMMARIZATION` 是默认允许的键之一（`DEFAULT_ALLOWED_ADJUSTMENTS`，第 28.4.5 节），因此有特权的 NAS 无需额外选择加入即可使用它。在 SystemUI 端，`SummarizationDecorator` 负责渲染摘要；变更集注明了摘要最多可显示五行，并在首次使用时包含该功能的引导教程。配套的 `nm_summarization_all` 标志将摘要功能扩展至更广泛的通知集。
 
-### 28.23.3 Computer Control Notifications
+### 28.23.3 计算机控制通知
 
-Android 17 also adds `FLAG_COMPUTER_CONTROL` (value `0x00080000`) on
-`Notification`, set by the system when a notification is associated with a
-Computer Control session:
+Android 17 还在 `Notification` 上新增了 `FLAG_COMPUTER_CONTROL`（值 `0x00080000`），当通知与计算机控制（Computer Control）会话关联时由系统设置：
 
 ```java
 // frameworks/base/core/java/android/app/Notification.java (line 799)
@@ -2978,64 +2661,59 @@ Computer Control session:
 public static final int FLAG_COMPUTER_CONTROL = 0x00080000;
 ```
 
-The flag is internal -- applications cannot set it directly -- and lets the
-shade and downstream surfaces recognize notifications produced on behalf of a
-Computer Control session so they can be presented and audited consistently.
+该标志是内部使用的——应用无法直接设置——它让通知栏及下游界面能够识别代表计算机控制会话生成的通知，从而可以一致地展示和审计这些通知。
+## 28.24 动手实践
 
----
+### 28.24.1 通过 ADB 查看活跃通知
 
-## 28.24 Try It
-
-### 28.24.1 Inspecting Active Notifications via ADB
-
-Dump the current notification state:
+转储当前通知状态：
 
 ```bash
 adb shell dumpsys notification
 ```
 
-This produces extensive output including:
+该命令会输出大量信息，包括：
 
-- All active notifications with their keys, channels, and importance.
-- Ranking information.
-- Listener state.
-- DND configuration.
-- Snooze state.
+- 所有活跃通知及其键、频道和重要性。
+- 排名信息。
+- 监听器状态。
+- 请勿打扰（Do Not Disturb，DND）配置。
+- 贪睡（Snooze）状态。
 
-To see just the notification list:
+若仅查看通知列表：
 
 ```bash
 adb shell dumpsys notification --noredact | grep -A 5 "NotificationRecord"
 ```
 
-### 28.24.2 Dumping Notification Channels
+### 28.24.2 转储通知频道
 
 ```bash
 adb shell dumpsys notification channels
 ```
 
-Or for a specific package:
+或针对特定软件包：
 
 ```bash
 adb shell dumpsys notification channels com.example.myapp
 ```
 
-### 28.24.3 Inspecting Do Not Disturb State
+### 28.24.3 查看请勿打扰（DND）状态
 
 ```bash
 adb shell dumpsys notification zen
 ```
 
-Or through the settings command:
+或通过设置命令：
 
 ```bash
 adb shell settings get global zen_mode
 # 0 = off, 1 = priority, 2 = total silence, 3 = alarms
 ```
 
-### 28.24.4 Using the Notification Shell Command
+### 28.24.4 使用通知 Shell 命令
 
-NMS includes a shell command interface:
+通知管理器服务（NotificationManagerService，NMS）包含一个 shell 命令接口：
 
 ```bash
 # List all notification channels for a package
@@ -3051,9 +2729,9 @@ adb shell cmd notification snooze --for 60000 <key>
 adb shell cmd notification unsnooze <key>
 ```
 
-Source: `frameworks/base/services/core/java/com/android/server/notification/NotificationShellCmd.java`
+源码：`frameworks/base/services/core/java/com/android/server/notification/NotificationShellCmd.java`
 
-### 28.24.5 Posting a Notification from Code
+### 28.24.5 从代码发送通知
 
 ```java
 // Minimal notification with a channel
@@ -3073,7 +2751,7 @@ Notification notification = new Notification.Builder(this, "demo_channel")
 nm.notify(1, notification);
 ```
 
-### 28.24.6 Posting a Conversation Notification
+### 28.24.6 发送会话通知
 
 ```java
 // 1. Create a sharing shortcut
@@ -3113,7 +2791,7 @@ Notification notification = new Notification.Builder(this, "messages")
 nm.notify(100, notification);
 ```
 
-### 28.24.7 Creating a Bubble Notification
+### 28.24.7 创建气泡通知
 
 ```java
 // Build upon the conversation notification above
@@ -3140,7 +2818,7 @@ Notification notification = new Notification.Builder(this, "messages")
 nm.notify(100, notification);
 ```
 
-### 28.24.8 Implementing a NotificationListenerService
+### 28.24.8 实现 NotificationListenerService
 
 ```java
 public class MyNotificationListener extends NotificationListenerService {
@@ -3166,7 +2844,7 @@ public class MyNotificationListener extends NotificationListenerService {
 }
 ```
 
-AndroidManifest.xml:
+AndroidManifest.xml：
 ```xml
 <service
     android:name=".MyNotificationListener"
@@ -3179,10 +2857,9 @@ AndroidManifest.xml:
 </service>
 ```
 
-The user must manually enable the listener in **Settings > Notifications >
-Notification access**.
+用户必须在 **设置 > 通知 > 通知访问权限** 中手动启用该监听器。
 
-### 28.24.9 Programmatically Managing DND
+### 28.24.9 通过编程管理 DND
 
 ```java
 NotificationManager nm = getSystemService(NotificationManager.class);
@@ -3203,9 +2880,9 @@ if (nm.isNotificationPolicyAccessGranted()) {
 }
 ```
 
-### 28.24.10 Tracing the Notification Pipeline
+### 28.24.10 追踪通知管道
 
-Enable verbose logging for the notification service:
+为通知服务启用详细日志：
 
 ```bash
 adb shell setprop log.tag.NotificationService VERBOSE
@@ -3215,24 +2892,24 @@ adb shell setprop log.tag.NotifAttentionHelper DEBUG
 adb shell setprop log.tag.RankingHelper DEBUG
 ```
 
-Then monitor with:
+然后通过以下命令监控：
 
 ```bash
 adb logcat -s NotificationService NotificationRecord ZenModeHelper \
     NotifAttentionHelper RankingHelper
 ```
 
-### 28.24.11 Inspecting Notification History
+### 28.24.11 查看通知历史记录
 
-Android 11+ stores notification history:
+Android 11+ 存储了通知历史：
 
 ```bash
 adb shell dumpsys notification history
 ```
 
-Or via the Settings UI: **Settings > Notifications > Notification history**.
+或通过设置界面：**设置 > 通知 > 通知历史记录**。
 
-### 28.24.12 Testing Snooze Behavior
+### 28.24.12 测试贪睡行为
 
 ```bash
 # Snooze a notification for 60 seconds
@@ -3242,7 +2919,7 @@ adb shell cmd notification snooze --for 60000 "0|com.example.app|1|null|10088"
 adb shell dumpsys notification snoozed
 ```
 
-### 28.24.13 Debugging Bubble Issues
+### 28.24.13 调试气泡问题
 
 ```bash
 # Check if bubbles are enabled globally
@@ -3256,19 +2933,18 @@ adb shell setprop log.tag.BubbleExtractor DEBUG
 adb shell setprop log.tag.Bubbles DEBUG
 ```
 
-### 28.24.14 Observing Attention Effects
+### 28.24.14 观察通知效果
 
-To debug why a notification does or does not make sound/vibrate:
+调试通知为何发出声音/振动或未发出：
 
 ```bash
 adb shell setprop log.tag.NotifAttentionHelper VERBOSE
 adb logcat -s NotifAttentionHelper
 ```
 
-The attention helper logs detailed reasons for its buzz-beep-blink decisions,
-including DND suppression, listener hints, and "alert once" flags.
+通知注意力辅助程序（Attention Helper）会详细记录其嗡嗡-哔哔-闪烁决策的原因，包括 DND 抑制、监听器提示和“仅提醒一次”标志。
 
-### 28.24.15 Notification Architecture Exploration Script
+### 28.24.15 通知架构探索脚本
 
 ```bash
 #!/bin/bash
@@ -3292,51 +2968,45 @@ ls $NOTIF_DIR/*.java | wc -l
 echo "files in the notification server package"
 ```
 
-### 28.24.16 Summary of Key Source Files
+### 28.24.16 关键源文件汇总
 
-| File | Lines | Role |
+| 文件 | 行数 | 角色 |
 |------|-------|------|
-| `NotificationManagerService.java` | ~16,500 | Central service |
-| `NotificationRecord.java` | ~2,200 | Server-side notification wrapper |
-| `PreferencesHelper.java` | ~3,300 | Channel and group storage |
-| `ZenModeHelper.java` | ~3,000 | DND state machine |
-| `ZenModeFiltering.java` | ~570 | DND intercept decisions |
-| `RankingHelper.java` | ~200 | Signal extraction orchestrator |
-| `NotificationAttentionHelper.java` | ~2,000 | Sound, vibration, LED, polite strategy |
-| `GroupHelper.java` | ~2,100 | Auto-grouping / force-grouping logic |
-| `SnoozeHelper.java` | ~630 | Snooze state management |
-| `ShortcutHelper.java` | ~350 | Conversation shortcut queries |
-| `ManagedServices.java` | ~2,500 | Listener/assistant lifecycle |
-| `ValidateNotificationPeople.java` | ~720 | Contact resolution |
-| `BubbleExtractor.java` | ~230 | Bubble eligibility |
-| `ImportanceExtractor.java` | ~58 | Importance calculation |
-| `ZenModeExtractor.java` | ~67 | DND intercept signal |
-| `NotificationShellCmd.java` | ~800 | ADB shell interface |
-| `NotificationStackScrollLayout.java` | ~5,000+ | SystemUI shade container |
-| `BubbleController.java` | ~2,000+ | WM Shell bubble management |
+| `NotificationManagerService.java` | ~16,500 | 核心服务 |
+| `NotificationRecord.java` | ~2,200 | 服务端通知封装 |
+| `PreferencesHelper.java` | ~3,300 | 频道与群组存储 |
+| `ZenModeHelper.java` | ~3,000 | DND 状态机 |
+| `ZenModeFiltering.java` | ~570 | DND 拦截决策 |
+| `RankingHelper.java` | ~200 | 信号提取编排器 |
+| `NotificationAttentionHelper.java` | ~2,000 | 声音、振动、指示灯、礼貌策略 |
+| `GroupHelper.java` | ~2,100 | 自动分组/强制分组逻辑 |
+| `SnoozeHelper.java` | ~630 | 贪睡状态管理 |
+| `ShortcutHelper.java` | ~350 | 会话快捷方式查询 |
+| `ManagedServices.java` | ~2,500 | 监听器/辅助服务生命周期 |
+| `ValidateNotificationPeople.java` | ~720 | 联系人解析 |
+| `BubbleExtractor.java` | ~230 | 气泡资格判定 |
+| `ImportanceExtractor.java` | ~58 | 重要性计算 |
+| `ZenModeExtractor.java` | ~67 | DND 拦截信号 |
+| `NotificationShellCmd.java` | ~800 | ADB shell 接口 |
+| `NotificationStackScrollLayout.java` | ~5,000+ | SystemUI 通知面板容器 |
+| `BubbleController.java` | ~2,000+ | WM Shell 气泡管理 |
 
 ---
 
-### 28.24.17 Monitoring Auto-Grouping
+### 28.24.17 监控自动分组
 
-Auto-grouping bundles notifications from the same package when there are too
-many individual groups. To observe this:
+当单个软件包中的独立群组过多时，自动分组会将同一软件包的通知合并为一个组。观察此行为：
 
 ```bash
 adb shell setprop log.tag.GroupHelper DEBUG
 adb logcat -s GroupHelper
 ```
 
-Auto-grouping triggers when a package has more than
-`AUTOGROUP_SPARSE_GROUPS_AT_COUNT` (6) sparse groups each with fewer than 3
-children. The auto-group summary uses the key `"ranker_group"` (or an
-aggregate group key with the prefix `"Aggregate_"` when force grouping is
-active).
+当某个软件包的稀疏群组数量超过 `AUTOGROUP_SPARSE_GROUPS_AT_COUNT`（值为6），且每个群组的子项少于3个时，会自动触发分组。自动分组摘要使用键 `"ranker_group"`（或当强制分组激活时，使用前缀为 `"Aggregate_"` 的聚合群组键）。
 
-### 28.24.18 Verifying Channel Configuration
+### 28.24.18 验证频道配置
 
-To verify that your app's notification channels are correctly configured, use
-the Settings shell command:
+要验证应用的通知频道是否正确配置，请使用设置 shell 命令：
 
 ```bash
 # List all channels for a package and user
@@ -3346,16 +3016,15 @@ adb shell cmd notification list_channels <package_name> <user_id>
 adb shell cmd notification list_channels com.google.android.gm 0
 ```
 
-You can also check channel importance directly:
+你也可以直接检查频道重要性：
 
 ```bash
 adb shell dumpsys notification | grep -A 10 "com.your.package"
 ```
 
-### 28.24.19 Testing the Full Pipeline with a Custom Extractor
+### 28.24.19 使用自定义提取器测试完整管道
 
-While the signal extractor pipeline is not extensible by third-party apps, you
-can modify the configuration for testing purposes on an eng build:
+虽然第三方应用无法扩展信号提取器管道，但你可以在 eng 构建版本上为测试目的修改配置：
 
 ```xml
 <!-- Modify frameworks/base/core/res/res/values/config.xml -->
@@ -3367,111 +3036,66 @@ can modify the configuration for testing purposes on an eng build:
 </string-array>
 ```
 
-Your custom extractor must implement `NotificationSignalExtractor` and live in
-the `system_server` classpath.
+自定义提取器必须实现 `NotificationSignalExtractor`，并位于 `system_server` 类路径中。
 
-### 28.24.20 Foreground Service Notification Constraints
+### 28.24.20 前台服务通知约束
 
-Foreground service (FGS) notifications have special constraints:
+前台服务（Foreground Service, FGS）通知具有特殊约束：
 
 ```bash
 # Check FGS notification flags
 adb shell dumpsys notification | grep "FLAG_FOREGROUND_SERVICE"
 ```
 
-Key behaviors:
+关键行为：
 
-- FGS notifications cannot be dismissed by the user (they get `FLAG_NO_CLEAR`).
-- If the channel importance is MIN or NONE, it is elevated to LOW.
-- FGS notifications cannot be cancelled by the app while the service runs.
-- Starting from Android 14, the system enforces that FGS notifications must
-  be visible (importance > NONE) or the FGS start is rejected.
+- 用户无法关闭 FGS 通知（它们带有 `FLAG_NO_CLEAR` 标志）。
+- 如果频道重要性为 MIN 或 NONE，则提升至 LOW。
+- 在服务运行期间，应用无法取消 FGS 通知。
+- 从 Android 14 开始，系统强制要求 FGS 通知必须可见（重要性 > NONE），否则会拒绝启动 FGS。
 
-### 28.24.21 Notification Permission (Android 13+)
+### 28.24.21 通知权限（Android 13+）
 
-Since Android 13 (API 33), posting notifications requires the
-`POST_NOTIFICATIONS` runtime permission. The `PermissionHelper` tracks this:
+从 Android 13（API 33）开始，发布通知需要 `POST_NOTIFICATIONS` 运行时权限。`PermissionHelper` 负责跟踪该权限：
 
 ```bash
 # Check if a package has notification permission
 adb shell dumpsys notification permissions | grep "com.your.package"
 ```
 
-Apps targeting API 33+ must request this permission at runtime. Pre-existing
-apps (upgraded from older API levels) get the permission granted automatically
-if they had existing notification channels.
+目标 API 33+ 的应用必须在运行时请求此权限。已存在（从旧 API 级别升级）的应用如果已有通知频道，则会自动获得权限授予。
+## 总结
 
----
+Android 通知系统是一个深度分层的管道，它将简单的 `notify()` 调用转化为经过精心排序、策略过滤、注意力管理的用户体验。本章的关键架构见解如下：
 
-## Summary
+1. **通知管理器服务（NotificationManagerService）** 是核心枢纽。它超过 16500 行代码，协调权限检查、频道（channel）查找、信号提取、排序、免打扰（Do Not Disturb, DND）过滤、注意力效果以及监听器分发。
 
-The Android notification system is a deeply layered pipeline that transforms a
-simple `notify()` call into a carefully ranked, policy-filtered, attention-managed
-user experience. The key architectural insights from this chapter:
+2. **信号提取器（signal extractor）管道** 提供了模块化、可扩展的架构。每个提取器将特定信号写入 `NotificationRecord`，并且系统可以通过向 XML 配置中添加新的提取器来扩展。
 
-1. **NotificationManagerService** is the central hub. At over 16,500 lines, it
-   coordinates permission checks, channel lookups, signal extraction, ranking,
-   DND filtering, attention effects, and listener dispatch.
+3. **通知频道（Notification channels）** 将控制权转移到用户手中。一旦创建，频道设置归用户所有，应用程序无法以编程方式覆盖它们。
 
-2. **The signal extractor pipeline** provides a modular, extensible architecture.
-   Each extractor writes a specific signal onto the `NotificationRecord`, and the
-   system can be extended by adding new extractors to the XML configuration.
+4. **免打扰（Do Not Disturb）** 并非单个开关，而是一个规则引擎。多个 `AutomaticZenRule` 对象可以同时激活，每个对象都有自己的 `ZenPolicy`。`ZenModeHelper` 将它们合并为一个单一的有效策略。
 
-3. **Notification channels** shift control to users. Once created, channel settings
-   are user-owned, and apps cannot programmatically override them.
+5. **对话通知（Conversation notifications）** 通过 `MessagingStyle` + 共享快捷方式（sharing shortcuts）+ `Person` 数据获得一流待遇，从而支持优先级区域和气泡（bubbles）等功能。
 
-4. **Do Not Disturb** is not a single switch but a rule engine. Multiple
-   `AutomaticZenRule` objects can be active simultaneously, each with its own
-   `ZenPolicy`. The `ZenModeHelper` consolidates them into a single effective policy.
+6. **气泡（Bubbles）** 桥接了通知系统和窗口管理器。资格判定在 NMS 中完成，但 UI 生命周期由 WM Shell 的 `BubbleController` 管理。
 
-5. **Conversation notifications** receive first-class treatment through
-   `MessagingStyle` + sharing shortcuts + `Person` data, enabling features like
-   priority sections and bubbles.
+7. **系统 UI（SystemUI）的通知管道** 通过一系列协调器、过滤器、排序器和 `NotificationStackScrollLayout`，将原始的 `StatusBarNotification` 对象转换为渲染后的通知面板（shade）。
 
-6. **Bubbles** bridge the notification system and the window manager. Eligibility
-   is determined in NMS, but the UI lifecycle is managed by WM Shell's
-   `BubbleController`.
+8. **线程模型** 经过精心设计：Binder 调用到达 Binder 池，处理在 `mNotificationLock` 下的处理程序线程（handler thread）上进行，重新排序考虑在单独线程上运行。这防止了通知系统阻塞主线程或导致死锁。
 
-7. **SystemUI's notification pipeline** transforms raw `StatusBarNotification`
-   objects into a rendered shade through a series of coordinators, filters,
-   sorters, and the `NotificationStackScrollLayout`.
+9. **自动分组（Auto-grouping）** 和 **强制分组（force grouping）** 确保即使应用程序未正确分组其通知，通知面板也能保持整洁。`GroupHelper` 处理传统的自动分组（2 条以上未分组通知）和激进的强制分组（6 个以上稀疏组）。
 
-8. **The threading model** is carefully designed: Binder calls arrive on the
-   Binder pool, processing happens on the handler thread under `mNotificationLock`,
-   and ranking reconsideration runs on a separate thread. This prevents the
-   notification system from blocking the main thread or causing deadlocks.
+10. **注意力效果（Attention effects）**（声音、振动、LED、横幅通知）由 `NotificationAttentionHelper` 中的复杂决策树确定，该树考虑了重要性、DND 状态、监听器提示、组提醒行为以及 `FLAG_ONLY_ALERT_ONCE` 标志。
 
-9. **Auto-grouping** and **force grouping** ensure a clean notification shade
-   even when apps do not properly group their notifications. The `GroupHelper`
-   handles both traditional auto-grouping (2+ ungrouped notifications) and
-   aggressive force-grouping (6+ sparse groups).
+11. **通知历史（Notification history）** 在两个层级维护：用于 `getHistoricalNotifications()` 的内存环形缓冲区存档，以及用于设置通知历史 UI 的持久化 SQLite 数据库。
 
-10. **Attention effects** (sound, vibration, LED, heads-up) are determined by
-    a complex decision tree in `NotificationAttentionHelper` that considers
-    importance, DND state, listener hints, group alert behavior, and the
-    `FLAG_ONLY_ALERT_ONCE` flag.
+12. **Android 17 新增了四个层面。** 丰富的持续通知（`Notification.ProgressStyle` 和系统设置的 `FLAG_PROMOTED_ONGOING`）将可追踪的持续通知提升到状态栏、AOD 和锁屏。礼貌通知（`NotificationAttentionHelper` 中的 `PolitenessStrategy`）逐步静默爆发式提醒。通知规则和上下文模式框架（`NotificationRule`、`ContextualMode` 以及扩展的 `Adjustment` 键）允许用户和助手根据上下文更改呈现方式。AI 摘要（`KEY_SUMMARIZATION`）折叠冗长的通知，而 `FLAG_COMPUTER_CONTROL` 标记由计算机控制会话产生的通知。
+## 源文件索引
 
-11. **Notification history** is maintained at two levels: an in-memory ring
-    buffer archive for `getHistoricalNotifications()` and a persistent SQLite
-    database for the Settings notification history UI.
+为方便查阅，本章讨论的完整源文件集合如下：
 
-12. **Android 17 adds four new surfaces.** Rich ongoing notifications
-    (`Notification.ProgressStyle` and the system-set `FLAG_PROMOTED_ONGOING`)
-    promote trackable ongoing notifications to the status bar, AOD, and lock
-    screen. Polite notifications (`PolitenessStrategy` in
-    `NotificationAttentionHelper`) progressively quiet bursts of alerts. The
-    notification-rules and contextual-mode framework (`NotificationRule`,
-    `ContextualMode`, and the expanded `Adjustment` keys) lets users and the
-    assistant change presentation based on context. AI summarization
-    (`KEY_SUMMARIZATION`) collapses verbose notifications, and
-    `FLAG_COMPUTER_CONTROL` marks notifications produced by a Computer Control
-    session.
-
-## Source File Index
-
-For quick reference, the complete set of source files discussed in this chapter:
-
-**Server-side (system_server):**
+**服务端（system_server）：**
 ```
 frameworks/base/services/core/java/com/android/server/notification/
     NotificationManagerService.java        -- Central service (16,500+ lines)
@@ -3514,7 +3138,7 @@ frameworks/base/services/core/java/com/android/server/notification/
     VibratorHelper.java                   -- Vibration effect creation
 ```
 
-**SDK API (app-side):**
+**SDK API（应用端）：**
 ```
 frameworks/base/core/java/android/app/
     Notification.java                     -- Notification data model (ProgressStyle, RON flags)
@@ -3536,7 +3160,7 @@ frameworks/base/core/java/android/service/notification/
     Adjustment.java                       -- NAS adjustment data (expanded keys in Android 17)
 ```
 
-**SystemUI:**
+**SystemUI：**
 ```
 frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notification/
     stack/NotificationStackScrollLayout.java   -- Main shade container
@@ -3548,7 +3172,7 @@ frameworks/base/packages/SystemUI/src/com/android/systemui/statusbar/notificatio
     DynamicPrivacyController.java              -- Lockscreen privacy
 ```
 
-**WM Shell Bubbles:**
+**WM Shell 气泡：**
 ```
 frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/bubbles/
     BubbleController.java                      -- Main bubble coordinator
@@ -3560,7 +3184,7 @@ frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/bubbles/
     BubbleDataRepository.kt                    -- Persistence
 ```
 
-**Configuration:**
+**配置：**
 ```
 frameworks/base/core/res/res/values/config.xml
     config_notificationSignalExtractors     -- Extractor pipeline order

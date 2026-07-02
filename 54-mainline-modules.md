@@ -1,83 +1,55 @@
-# Chapter 54: Mainline Modules
+# 第54章：Mainline 模块
 
-Android has historically shipped operating-system updates as monolithic OTA
-images.  Every security patch, every bug fix, every API improvement had to flow
-through the device manufacturer, wait for carrier certification, and finally
-reach the user -- a pipeline that often took months.  Project Mainline
-fundamentally changes this model by carving the platform into *independently
-updatable modules* that Google can push directly to devices through the Google
-Play infrastructure.  This chapter dissects the architecture that makes that
-possible: the **APEX** container format, the **apexd** daemon that activates
-modules at boot, the catalog of 40+ Mainline modules shipped in AOSP, and the
-SDK Extensions mechanism that lets apps discover which module versions are
-present at runtime.  Android 17 (API level 37, codename CINNAMON_BUN) continues
-the trend: it adds a new "C" SDK-extension axis, ships fresh modules
-(`com.android.npumanager`, `com.android.webapp`, and the bootstrap APEXes), and
-teaches `apexd` to mount EROFS payloads directly from the APEX file without a
-loop device.  A new top-level `tools/mainline` repository now carries the
-open-source "train build" tooling that assembles those modules into the bundles
-shipped through Google Play.
+历史上，Android 以单体 OTA 镜像的形式推送操作系统更新。每一个安全补丁、每一个错误修复、每一个 API 改进都必须经由设备制造商、等待运营商认证，最后才能到达用户手中——这一流程通常需要数月之久。Project Mainline 通过将平台拆分为*可独立更新的模块*，从根本上改变了这一模式，Google 可以直接通过 Google Play 基础设施将这些模块推送到设备上。本章深入剖析实现这一架构的细节：**APEX** 容器格式、在启动时激活模块的 **apexd** 守护进程、AOSP 中随附的 40 多个 Mainline 模块目录，以及让应用在运行时发现当前模块版本的 SDK Extensions 机制。Android 17（API 级别 37，代号 CINNAMON_BUN）延续了这一趋势：它新增了一个“C”SDK 扩展轴，带来了新的模块（`com.android.npumanager`、`com.android.webapp` 以及引导 APEX 包），并让 `apexd` 能够直接从 APEX 文件中挂载 EROFS 负载而无需回环设备（loop device）。新增了一个顶级仓库 `tools/mainline`，其中包含开源的“列车构建”（train build）工具，用于将这些模块组装成通过 Google Play 推送的捆绑包。
 
 ---
+## 54.1 Project Mainline（主线项目）
 
-## 54.1  Project Mainline
+### 54.1.1 问题：碎片化与过时的安全补丁
 
-### 54.1.1  The Problem: Fragmentation and Stale Security Fixes
+在 Android 10（Q）之前，每个平台组件的更新生命周期大致相同：
 
-Before Android 10 (Q), the update lifecycle for every platform component looked
-roughly the same:
+1. Google 工程师将补丁提交至 AOSP。
+2. 各 OEM（原始设备制造商）将补丁挑选至自己的 BSP（板级支持包）分支。
+3. OEM 构建完整的系统镜像。
+4. 运营商认证镜像。
+5. OTA 更新到达终端用户设备。
 
-1. Google engineers commit a fix to AOSP.
-2. Each OEM cherry-picks the fix into their own BSP branch.
-3. The OEM builds a full system image.
-4. Carriers certify the image.
-5. The OTA reaches end-user devices.
+对于 DNS 解析器或媒体编解码栈中的关键 CVE（常见漏洞与暴露），该流程可能需要三个月，甚至**永远无法**推送，具体取决于 OEM 的承诺和设备的使用年限。结果是碎片化的生态系统，数十亿设备运行着过时且危险的平台代码。
 
-For a critical CVE in, say, the DNS resolver or the media codec stack, this
-pipeline could take anywhere from three months to *never*, depending on the
-OEM's commitment and the device's age.  The result was a fragmented ecosystem
-where billions of devices ran dangerously outdated platform code.
+### 54.1.2 解决方案：模块化、可更新的组件
 
-### 54.1.2  The Solution: Modular, Updatable Components
+Project Mainline（主线项目）在 Android 10 中引入，并在后续每个版本中扩展，它将平台分割为**模块**，这些模块可独立于基础系统镜像进行更新。每个模块以以下格式之一打包：
 
-Project Mainline, introduced in Android 10 and expanded in every subsequent
-release, slices the platform into **modules** that can be updated independently
-of the base system image.  Each module is packaged as either:
+- **APEX**（Android Pony EXpress）——一种新的容器格式，用于原生代码、Java 库和配置文件。
+- 标准 **APK**——用于纯 Java/Kotlin 的模块。
 
-- An **APEX** (Android Pony EXpress) -- a new container format for native
-  code, Java libraries, and configuration files.
+Google 通过 **Google Play 系统更新**机制（设备上标记为“Google Play 系统更新”）推送模块更新，使得关键安全补丁能够在数天内（而非数月）到达**所有**支持的设备。
 
-- A standard **APK** -- for modules that are pure Java / Kotlin.
+### 54.1.3 设计目标
 
-Google pushes module updates through the **Google Play system update**
-mechanism (branded "Google Play system updates" on devices), allowing
-security-critical fixes to reach *all* supported devices within days rather
-than months.
+| 目标 | 机制 |
+|------|------|
+| 无需完整 OTA 即可更新原生代码 | 使用带 dm-verity 负载的 APEX 文件格式 |
+| 跨版本保持 ABI 稳定性 | `@SystemApi`、隐藏 API 强制执行、稳定的 AIDL |
+| 确保回滚安全 | 分段会话、apexd 中的检查点/恢复 |
+| 最小化 OEM 影响 | 模块预装；更新为增量式 |
+| 同时支持新旧设备 | 每个模块设置 `min_sdk_version`，通过 SDK Extensions 进行运行时检查 |
 
-### 54.1.3  Design Goals
+### 54.1.4 历史时间线
 
-| Goal | Mechanism |
-|------|-----------|
-| Update native code without a full OTA | APEX file format with dm-verity payload |
-| Maintain ABI stability across releases | `@SystemApi`, hidden-API enforcement, stable AIDL |
-| Ensure rollback safety | Staged sessions, checkpoint/restore in apexd |
-| Minimize OEM disruption | Modules ship pre-installed; updates are incremental |
-| Support old and new devices alike | `min_sdk_version` per module, SDK Extensions for runtime checks |
+| 版本 | 代号 | Mainline 里程碑 |
+|------|------|----------------|
+| Android 10 | Q（2019） | 初始发布，约 12 个 APEX 模块 |
+| Android 11 | R（2020） | 引入 `min_sdk_version` 强制检查；压缩 APEX（CAPEX） |
+| Android 12 | S（2021） | SDK Extensions；ART 模块变为可更新 |
+| Android 13 | T（2022） | AdServices、AppSearch、OnDevicePersonalization 模块 |
+| Android 14 | U（2023） | ConfigInfrastructure、HealthFitness 模块 |
+| Android 15 | V（2024） | NeuralNetworks、ThreadNetwork、Profiling 模块 |
+| Android 16 | B / Baklava（2025） | UprobeStats；apexd 中全新的 APEX 支持 |
+| Android 17 | C / CinnamonBun（2026） | NpuManager、WebApp；新的“C”SDK 扩展轴；基于 EROFS 文件支持的 APEX 挂载 |
 
-### 54.1.4  Historical Timeline
-
-| Release | Codename | Mainline Milestone |
-|---------|----------|-------------------|
-| Android 10 | Q (2019) | Initial launch with ~12 APEX modules |
-| Android 11 | R (2020) | Added `min_sdk_version` enforcement; compressed APEX (CAPEX) |
-| Android 12 | S (2021) | SDK Extensions; ART module becomes updatable |
-| Android 13 | T (2022) | AdServices, AppSearch, OnDevicePersonalization modules |
-| Android 14 | U (2023) | ConfigInfrastructure, HealthFitness modules |
-| Android 15 | V (2024) | NeuralNetworks, ThreadNetwork, Profiling modules |
-| Android 16 | B / Baklava (2025) | UprobeStats; brand-new APEX support in apexd |
-| Android 17 | C / CinnamonBun (2026) | NpuManager, WebApp; new "C" SDK-extension axis; EROFS file-backed APEX mounts |
-
-### 54.1.5  The Update Flow (High Level)
+### 54.1.5 更新流程（高级）
 
 ```mermaid
 sequenceDiagram
@@ -97,37 +69,27 @@ sequenceDiagram
     Apexd->>Apexd: SetProperty("apexd.status", "ready")
 ```
 
-The key insight is that APEX updates are *staged* -- they are downloaded and
-verified before a reboot, then atomically activated during the next boot.  If
-activation fails, apexd rolls back to the pre-installed version.
+关键要点是 APEX 更新是**分段**的——它们在重启前下载并验证，然后在下次启动时原子化激活。如果激活失败，apexd 会回滚到预装版本。
 
 ---
+## 54.2 APEX 格式
 
-## 54.2  APEX Format
+APEX 文件格式是 Project Mainline 的基石。它解决了 APK 无法解决的问题：将**原生共享库**、**可执行文件**、**配置文件**和 **Java 启动类路径片段**打包成一个单独的、经过签名和完整性验证的单元。
 
-The APEX file format is the cornerstone of Project Mainline.  It solves a
-problem that APKs cannot: packaging and updating **native shared libraries**,
-**executables**, **configuration files**, and **Java bootclasspath fragments**
-as a single, signed, integrity-verified unit.
+### 54.2.1 为什么不用 APK？
 
-### 54.2.1  Why Not Just APK?
+APK 是专为 Dalvik/ART 应用设计的 ZIP 归档文件。它们包含 DEX 字节码、资源和原生库（`lib/<abi>/`）。但 APK 缺乏：
 
-APKs are ZIP archives designed for Dalvik/ART applications.  They carry DEX
-bytecode, resources, and native libraries (`lib/<abi>/`).  But they lack:
+- 对载荷镜像的 **dm-verity 保护**。
+- **环回设备挂载**，使内核能够将载荷视为真正的文件系统。
+- 在 zygote 启动之前的 **启动时激活**。
+- 替换平台级原生库（如 `libc++` 或 `libcrypto`）的能力。
 
-- **dm-verity protection** for the payload image.
-- **Loop-device mounting** that allows the kernel to treat the payload as a
-  real filesystem.
+APEX 解决了所有这些问题。
 
-- **Boot-time activation** before zygote starts.
-- The ability to replace platform-level native libraries like `libc++` or
-  `libcrypto`.
+### 54.2.2 文件结构
 
-APEX addresses all of these.
-
-### 54.2.2  File Structure
-
-An APEX file (`.apex`) is a ZIP archive containing:
+APEX 文件（`.apex`）是一个 ZIP 归档文件，包含：
 
 ```
 my_module.apex (ZIP)
@@ -138,12 +100,9 @@ my_module.apex (ZIP)
 +-- META-INF/                  # JAR signing (v2/v3 APK signature)
 ```
 
-The critical component is `apex_payload.img`.  This is a real filesystem image
--- ext4, f2fs, or erofs -- containing the module's files laid out exactly as
-they will appear when mounted at `/apex/<module_name>/`.
+关键组件是 `apex_payload.img`。这是一个真实的文件系统镜像——ext4、f2fs 或 erofs——包含模块的文件，这些文件在挂载到 `/apex/<module_name>/` 时原样排列。
 
-The `apex_file.cpp` implementation in `system/apex/apexd/` recognizes all three
-filesystem types by their magic bytes:
+`system/apex/apexd/` 中的 `apex_file.cpp` 实现通过魔数识别所有三种文件系统类型：
 
 ```cpp
 // Source: system/apex/apexd/apex_file.cpp
@@ -165,10 +124,9 @@ constexpr const FsMagic kFsType[] = {
 };
 ```
 
-### 54.2.3  APEX Manifest (Protobuf)
+### 54.2.3 APEX 清单（Protobuf）
 
-Every APEX carries a protobuf manifest defined in
-`system/apex/proto/apex_manifest.proto`:
+每个 APEX 都携带一个在 `system/apex/proto/apex_manifest.proto` 中定义的 protobuf 清单：
 
 ```protobuf
 // Source: system/apex/proto/apex_manifest.proto
@@ -209,16 +167,11 @@ message ApexManifest {
 }
 ```
 
-The `provideNativeLibs` and `requireNativeLibs` fields are particularly
-important: they allow apexd and the linker configuration system to construct
-correct shared-library namespaces at boot time.
+`provideNativeLibs` 和 `requireNativeLibs` 字段尤其重要：它们允许 apexd 和链接器配置系统在启动时构建正确的共享库命名空间。
 
-### 54.2.4  Compressed APEX (CAPEX)
+### 54.2.4 压缩 APEX（CAPEX）
 
-Starting in Android 11, APEXes can be **compressed** on the system partition to
-save space.  A compressed APEX has the suffix `.capex` and contains the original
-APEX inside, compressed.  At boot, apexd decompresses it to
-`/data/apex/decompressed/`:
+从 Android 11 开始，APEX 可以在系统分区上**压缩**以节省空间。压缩后的 APEX 后缀为 `.capex`，内部包含原始的（已压缩的）APEX。在启动时，apexd 将其解压缩到 `/data/apex/decompressed/`：
 
 ```
 // Source: system/apex/apexd/apex_constants.h
@@ -229,13 +182,11 @@ static constexpr const char* kDecompressedApexPackageSuffix =
     ".decompressed.apex";
 ```
 
-The `ApexFile::IsCompressed()` method detects whether an APEX is compressed,
-and `ApexFile::Decompress()` handles the decompression.
+`ApexFile::IsCompressed()` 方法检测 APEX 是否被压缩，`ApexFile::Decompress()` 处理解压缩。
 
-### 54.2.5  The ApexFile Class
+### 54.2.5 ApexFile 类
 
-The C++ `ApexFile` class (`system/apex/apexd/apex_file.h`) is the primary
-abstraction for working with APEX packages at runtime:
+C++ `ApexFile` 类（`system/apex/apexd/apex_file.h`）是在运行时处理 APEX 包的主要抽象：
 
 ```cpp
 // Source: system/apex/apexd/apex_file.h
@@ -272,7 +223,7 @@ class ApexFile {
 };
 ```
 
-The `ApexVerityData` struct carries the information needed to set up dm-verity:
+`ApexVerityData` 结构体携带设置 dm-verity 所需的信息：
 
 ```cpp
 // Source: system/apex/apexd/apex_file.h
@@ -285,17 +236,14 @@ struct ApexVerityData {
 };
 ```
 
-The `Open()` factory method performs the following steps:
+`Open()` 工厂方法执行以下步骤：
 
-1. Opens the file as a ZIP archive using `libziparchive`.
-2. Reads the `apex_manifest.pb` entry and parses the protobuf.
-3. Reads the `apex_pubkey` entry (the AVB public key).
-4. Locates the `apex_payload.img` entry and records its offset and size within
-   the ZIP.
-
-5. Detects the filesystem type by reading magic bytes from the payload image.
-6. Checks whether this is a compressed APEX (contains `original_apex` instead
-   of `apex_payload.img`).
+1. 使用 `libziparchive` 将文件作为 ZIP 归档打开。
+2. 读取 `apex_manifest.pb` 条目并解析 protobuf。
+3. 读取 `apex_pubkey` 条目（AVB 公钥）。
+4. 定位 `apex_payload.img` 条目并记录其在 ZIP 中的偏移量和大小。
+5. 通过读取载荷镜像的魔数来检测文件系统类型。
+6. 检查这是否是一个压缩的 APEX（包含 `original_apex` 而不是 `apex_payload.img`）。
 
 ```cpp
 // Source: system/apex/apexd/apex_file.cpp (Open method, simplified)
@@ -328,18 +276,14 @@ Result<ApexFile> ApexFile::Open(const std::string& path) {
 }
 ```
 
-### 54.2.6  Signing
+### 54.2.6 签名
 
-APEX uses two layers of signing:
+APEX 使用两层签名：
 
-1. **Payload signing (AVB)**: The `apex_payload.img` is signed with
-   [Android Verified Boot](https://source.android.com/security/verifiedboot)
-   using `avbtool`.  The public key is bundled as `apex_pubkey` inside the ZIP.
+1. **载荷签名（AVB）**：`apex_payload.img` 使用 [Android Verified Boot](https://source.android.com/security/verifiedboot) 和 `avbtool` 签名。公钥作为 `apex_pubkey` 打包在 ZIP 内部。
+2. **容器签名（APK 签名方案 v2/v3）**：外部 ZIP 像常规 APK 一样签名，以便 Google Play 基础设施可以验证它。
 
-2. **Container signing (APK Signature Scheme v2/v3)**: The outer ZIP is signed
-   like a regular APK, so the Google Play infrastructure can verify it.
-
-The build system defines keys using the `apex_key` module type:
+构建系统使用 `apex_key` 模块类型定义密钥：
 
 ```
 // Source: packages/modules/SdkExtensions/Android.bp
@@ -356,7 +300,7 @@ android_app_certificate {
 }
 ```
 
-The Soong implementation in `build/soong/apex/key.go` resolves these keys:
+`build/soong/apex/key.go` 中的 Soong 实现解析这些密钥：
 
 ```go
 // Source: build/soong/apex/key.go
@@ -369,13 +313,11 @@ type apexKeyProperties struct {
 }
 ```
 
-Key resolution follows a fallback chain: first the global apex key directory
-(configurable), then the local module directory.
+密钥解析遵循回退链：首先全局 apex 密钥目录（可配置），然后是本地模块目录。
 
-### 54.2.7  Build-Time Construction: The `apexer` Tool
+### 54.2.7 构建时构造：`apexer` 工具
 
-The `apexer` tool (`system/apex/apexer/apexer.py`) is the command-line utility
-that assembles an APEX file from a directory of contents:
+`apexer` 工具（`system/apex/apexer/apexer.py`）是一个命令行实用程序，它从一个内容目录组装 APEX 文件：
 
 ```python
 # Source: system/apex/apexer/apexer.py (line 16-20)
@@ -387,8 +329,7 @@ Typical usage: apexer input_dir output.apex
 """
 ```
 
-The Soong build rule that invokes `apexer` is defined in
-`build/soong/apex/builder.go`:
+调用 `apexer` 的 Soong 构建规则定义在 `build/soong/apex/builder.go` 中：
 
 ```go
 // Source: build/soong/apex/builder.go
@@ -407,16 +348,14 @@ apexRule = pctx.StaticRule("apexRule", blueprint.RuleParams{
 })
 ```
 
-The process:
+流程：
 
-1. Collect all native libraries, binaries, Java libraries, and config files.
-2. Copy them into a staging directory (`${image_dir}`).
-3. Create a filesystem image (ext4/f2fs/erofs) using `mke2fs`, `make_f2fs`, or
-   `mkfs.erofs`.
-
-4. Sign the image with `avbtool`.
-5. Package everything into a ZIP with `soong_zip`.
-6. Sign the ZIP with APK Signature Scheme.
+1. 收集所有原生库、二进制文件、Java 库和配置文件。
+2. 将它们复制到暂存目录（`${image_dir}`）。
+3. 使用 `mke2fs`、`make_f2fs` 或 `mkfs.erofs` 创建文件系统镜像（ext4/f2fs/erofs）。
+4. 使用 `avbtool` 签名镜像。
+5. 使用 `soong_zip` 将所有内容打包成 ZIP。
+6. 使用 APK 签名方案对 ZIP 进行签名。
 
 ```mermaid
 flowchart LR
@@ -429,9 +368,9 @@ flowchart LR
     G --> H[module.apex]
 ```
 
-### 54.2.8  APEX Module Definition in Soong
+### 54.2.8 Soong 中的 APEX 模块定义
 
-The `apex` module type is registered in `build/soong/apex/apex.go`:
+`apex` 模块类型在 `build/soong/apex/apex.go` 中注册：
 
 ```go
 // Source: build/soong/apex/apex.go
@@ -447,7 +386,7 @@ func registerApexBuildComponents(ctx android.RegistrationContext) {
 }
 ```
 
-A typical APEX definition in an `Android.bp` file looks like:
+`Android.bp` 文件中典型的 APEX 定义如下：
 
 ```
 // Source: packages/modules/SdkExtensions/Android.bp
@@ -468,8 +407,7 @@ apex {
 }
 ```
 
-The `apexBundleProperties` struct in `apex.go` exposes the full set of
-configurable properties:
+`apex.go` 中的 `apexBundleProperties` 结构体公开了完整的一组可配置属性：
 
 ```go
 // Source: build/soong/apex/apex.go (selected properties)
@@ -496,7 +434,7 @@ type apexBundleProperties struct {
 }
 ```
 
-The dependency properties allow an APEX to include different types of content:
+依赖属性允许 APEX 包含不同类型的内容：
 
 ```go
 // Source: build/soong/apex/apex.go
@@ -512,11 +450,9 @@ type ApexNativeDependencies struct {
 }
 ```
 
-### 54.2.9  Activation at Boot: The apexd Daemon
+### 54.2.9 启动时激活：apexd 守护进程
 
-The `apexd` daemon (`system/apex/apexd/`) is the system service responsible
-for activating APEX modules at boot time.  It runs as three distinct service
-configurations defined in `apexd.rc`:
+`apexd` 守护进程（`system/apex/apexd/`）是负责在启动时激活 APEX 模块的系统服务。它作为在 `apexd.rc` 中定义的三种不同服务配置运行：
 
 ```
 # Source: system/apex/apexd/apexd.rc
@@ -547,18 +483,17 @@ service apexd-snapshotde /system/bin/apexd --snapshotde
     capabilities CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER
 ```
 
-Three service configurations serve distinct phases:
+三种服务配置对应不同的阶段：
 
-| Service | Phase | Purpose |
-|---------|-------|---------|
-| `apexd-bootstrap` | Early boot | Mount critical APEXes (runtime, tzdata, i18n) before `/data` |
-| `apexd` | After `/data` mount | Mount all remaining APEXes, process staged sessions |
-| `apexd-snapshotde` | After activation | Snapshot/restore DE data for rollback safety |
+| 服务 | 阶段 | 目的 |
+|---------|-------|--------|
+| `apexd-bootstrap` | 早期启动 | 在挂载 `/data` 之前挂载关键 APEX（runtime、tzdata、i18n） |
+| `apexd` | 挂载 `/data` 之后 | 挂载所有剩余的 APEX，处理暂存的会话 |
+| `apexd-snapshotde` | 激活之后 | 为回滚安全性的快照/恢复 DE 数据 |
 
-#### Boot-Time Activation Flow
+#### 启动时激活流程
 
-The `MountPackageImpl` function in `apexd.cpp` implements the five-step
-mounting process:
+`apexd.cpp` 中的 `MountPackageImpl` 函数实现了五步挂载过程：
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp (MountPackageImpl)
@@ -573,10 +508,7 @@ mounting process:
 // 5. verify the mount
 ```
 
-Step 2 creates the block device that backs the payload.  As of Android 17,
-`MountPackageImpl` picks one of three strategies, in priority order: a
-`dm-linear` device for a *pinned* APEX, a **file-backed EROFS mount** that
-skips the block device entirely, or the classic loop device:
+步骤 2 创建支持载荷的块设备。从 Android 17 开始，`MountPackageImpl` 按照优先级顺序选择三种策略之一：用于**固定** APEX 的 `dm-linear` 设备、完全跳过块设备的 **文件支持 EROFS 挂载**，或者经典的环回设备：
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp (MountPackageImpl)
@@ -599,15 +531,9 @@ if (UsesPinnedApex() && GetImageManager()->IsPinnedApex(apex)) {
 }
 ```
 
-The EROFS file-backed branch is the headline change here (covered in detail in
-Section 54.11): when the `erofs_file_backed_mount` flag is on and a
-pre-installed EROFS APEX does not need its own dm-verity layer, `apexd` mounts
-the payload straight from the `.apex` file using the kernel's `fsoffset=` mount
-option, with no loop device involved.
+这里的 EROFS 文件支持分支是重点变更（详见第 54.11 节）：当 `erofs_file_backed_mount` 标志开启且预安装的 EROFS APEX 不需要自己的 dm-verity 层时，apexd 直接从 `.apex` 文件挂载载荷，使用内核的 `fsoffset=` 挂载选项，不涉及环回设备。
 
-Step 3 wraps the block device with dm-verity for integrity verification.  Pre-
-installed APEXes on dm-verity-protected partitions (like `/system`) can skip
-this additional layer:
+步骤 3 用 dm-verity 包装块设备以实现完整性验证。位于受 dm-verity 保护的分区（如 `/system`）上的预安装 APEX 可以跳过这一附加层：
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp
@@ -617,10 +543,9 @@ const bool mount_on_verity = !instance.IsPreInstalledApex(apex) ||
                              instance.IsBlockApex(apex);
 ```
 
-#### dm-verity Table Construction
+#### dm-verity 表构造
 
-The `CreateVerityTable` function constructs the device-mapper verity table
-from the AVB hashtree descriptor embedded in the APEX:
+`CreateVerityTable` 函数从嵌入在 APEX 中的 AVB 哈希树描述符构建设备映射器验证表：
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp
@@ -661,23 +586,19 @@ std::unique_ptr<DmTable> CreateVerityTable(
 }
 ```
 
-Key dm-verity parameters:
+关键的 dm-verity 参数：
 
-- **Data block size** and **hash block size** -- Typically 4096 bytes each.
-- **Hash algorithm** -- Usually SHA-256.
-- **Root digest** -- The top-level hash that chains to all data blocks.
-- **Salt** -- Random data mixed into the hash computation.
-- **restart_on_corruption** -- If set, the kernel reboots if a verity
-  corruption is detected (as opposed to returning I/O errors).
+- **数据块大小**和**哈希块大小**——通常每个都是 4096 字节。
+- **哈希算法**——通常是 SHA-256。
+- **根摘要**——链接到所有数据块的顶级哈希。
+- **盐值**——混入哈希计算的随机数据。
+- **restart_on_corruption**——如果设置，内核在检测到验证损坏时会重启（而不是返回 I/O 错误）。
 
-For pre-installed APEXes on `/system` (which is already dm-verity protected),
-the additional dm-verity layer is skipped to avoid double-verification
-overhead.  Updated APEXes on `/data` always get their own dm-verity device.
+对于 `/system` 上已受 dm-verity 保护的预安装 APEX，跳过额外的 dm-verity 层以避免双重验证开销。`/data` 上的更新 APEX 始终有自己的 dm-verity 设备。
 
-#### Filesystem Mounting
+#### 文件系统挂载
 
-After the dm-verity device is created, the payload is mounted as a read-only
-filesystem:
+创建 dm-verity 设备后，载荷作为只读文件系统挂载：
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp
@@ -692,15 +613,15 @@ mount(block_device.c_str(), mount_point.c_str(),
       apex.GetFsType().value().c_str(), mount_flags, nullptr);
 ```
 
-The mount flags enforce:
+挂载标志强制执行：
 
-- `MS_RDONLY` -- Read-only (APEXes are immutable once activated).
-- `MS_NOATIME` -- Don't update access times (performance).
-- `MS_NODEV` -- Don't allow device nodes.
-- `MS_DIRSYNC` -- Synchronous directory updates.
-- `MS_NOEXEC` -- Disallow execution (for `noCode` APEXes like tzdata).
+- `MS_RDONLY`——只读（APEX 一旦激活就不可变）。
+- `MS_NOATIME`——不更新访问时间（性能）。
+- `MS_NODEV`——不允许设备节点。
+- `MS_DIRSYNC`——同步目录更新。
+- `MS_NOEXEC`——禁止执行（对于 `noCode` APEX，如 tzdata）。
 
-After mounting, Step 5 verifies the mounted image matches the manifest:
+挂载后，步骤 5 验证挂载的镜像与清单匹配：
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp
@@ -713,8 +634,7 @@ if (!status.ok()) {
 }
 ```
 
-The `ActivatePackageImpl` function then bind-mounts the latest version to
-`/apex/<package_name>`:
+然后 `ActivatePackageImpl` 函数将最新版本绑定挂载到 `/apex/<package_name>`：
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp
@@ -731,8 +651,7 @@ Result<void> ActivatePackageImpl(const ApexFile& apex_file, ...) {
 }
 ```
 
-After all packages are activated, apexd sets system properties to signal
-readiness:
+所有包激活后，apexd 设置系统属性以表示就绪：
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp
@@ -749,7 +668,7 @@ void OnAllPackagesReady() {
 }
 ```
 
-Other services can wait on these properties:
+其他服务可以等待这些属性：
 
 ```
 // In an init .rc file:
@@ -757,7 +676,7 @@ on property:apexd.status=ready
     start my_service_that_needs_apex
 ```
 
-The following diagram shows the complete boot-time activation flow:
+下图显示了完整的启动时激活流程：
 
 ```mermaid
 flowchart TD
@@ -793,12 +712,11 @@ flowchart TD
     apexd.status = ready"]
 ```
 
-### 54.2.10  The OnBootstrap and OnStart Lifecycle
+### 54.2.10 OnBootstrap 和 OnStart 生命周期
 
-The `apexd` daemon has two primary entry points corresponding to two boot
-phases.  Understanding this split is critical for diagnosing boot failures.
+`apexd` 守护进程有两个主要入口点，对应两个启动阶段。理解这种划分对于诊断启动失败至关重要。
 
-**Phase 1: OnBootstrap (before /data)**
+**阶段 1：OnBootstrap（在 /data 之前）**
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp
@@ -844,15 +762,13 @@ int OnBootstrap() {
 }
 ```
 
-Bootstrap APEXes (those with `bootstrap: true` in their manifest) must be
-available before `/data` is mounted because other early services depend on
-them.  Examples include:
+引导 APEX（清单中 `bootstrap: true` 的 APEX）必须在挂载 `/data` 之前可用，因为其他早期服务依赖它们。例如：
 
-- `com.android.art` -- The runtime itself must be active for zygote.
-- `com.android.i18n` -- ICU data is needed for text processing.
-- `com.android.tzdata` -- Time zone data is needed for clock display.
+- `com.android.art`——运行时本身必须在 zygote 之前激活。
+- `com.android.i18n`——文本处理需要 ICU 数据。
+- `com.android.tzdata`——时钟显示需要时区数据。
 
-**Phase 2: OnStart (after /data)**
+**阶段 2：OnStart（挂载 /data 之后）**
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp
@@ -883,9 +799,7 @@ void OnStart() {
 }
 ```
 
-The `ActivateApexesOnStart()` function first processes any pending staged
-sessions, then scans `/data/apex/active/` for updated APEXes, and activates
-the best version of each module:
+`ActivateApexesOnStart()` 函数首先处理任何待处理的暂存会话，然后扫描 `/data/apex/active/` 以查找更新的 APEX，并激活每个模块的最佳版本：
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp
@@ -907,12 +821,11 @@ void ActivateApexesOnStart() {
 }
 ```
 
-The `SelectApexForActivation()` method compares pre-installed and data APEXes
-and picks the highest version for each module name.
+`SelectApexForActivation()` 方法比较预安装和数据的 APEX，并为每个模块名称选择最高版本。
 
-**Session Processing**
+**会话处理**
 
-The `ProcessSessions()` function handles pending staged sessions:
+`ProcessSessions()` 函数处理待处理的暂存会话：
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp
@@ -937,9 +850,7 @@ void ProcessSessions(ActivationContext& ctx) {
 }
 ```
 
-This is the core logic that makes Mainline updates work across reboots: a
-session is "staged" before reboot, and then on the next boot, `ProcessSessions`
-activates it.
+这是使 Mainline 更新在重启间生效的核心逻辑：会话在重启前“暂存”，然后在下次启动时，`ProcessSessions` 激活它。
 
 ```mermaid
 flowchart TD
@@ -958,18 +869,16 @@ flowchart TD
     RESTORE --> DONE3["Reverted to previous version"]
 ```
 
-### 54.2.11  The Rebootless Update Path
+### 54.2.11 无重启更新路径
 
-Starting in Android 13, APEXes that declare `supportsRebootlessUpdate: true`
-in their manifest can be updated without a device reboot.  The
-`installAndActivatePackage()` AIDL method implements this:
+从 Android 13 开始，在清单中声明 `supportsRebootlessUpdate: true` 的 APEX 可以在不重启设备的情况下进行更新。`installAndActivatePackage()` AIDL 方法实现了这一点：
 
-1. Verify the new APEX package.
-2. Unload the current APEX from init (stop services, unload init scripts).
-3. Unmount the currently active APEX.
-4. Hard-link the new APEX to `/data/apex/active/`.
-5. Activate (mount) the new APEX.
-6. Reload the APEX into init (restart services, re-read init scripts).
+1. 验证新的 APEX 包。
+2. 从 init 卸载当前 APEX（停止服务，卸载 init 脚本）。
+3. 卸载当前活动的 APEX。
+4. 将新 APEX 硬链接到 `/data/apex/active/`。
+5. 激活（挂载）新 APEX。
+6. 将 APEX 重新加载到 init（重启服务，重新读取 init 脚本）。
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp (rebootless update, simplified)
@@ -992,19 +901,13 @@ link(package_path.c_str(), target_file.c_str());
 ActivatePackageImpl(*new_apex, loop::kFreeLoopId, new_id, false);
 ```
 
-This is particularly useful for modules that contain only configuration data
-or that can gracefully restart their services.
+这对于仅包含配置数据或可以优雅重启其服务的模块特别有用。
 
-### 54.2.12  Brand-New APEX Support
+### 54.2.12 全新 APEX 支持
 
-Android 16 (Baklava) introduced the concept of **brand-new APEXes** -- APEXes
-that can be installed on a device even if they were not pre-installed.  This
-allows Google to add entirely new modules to existing devices through Play
-updates, and it remains the backstop in Android 17 for shipping new modules
-(like `com.android.npumanager` and `com.android.webapp`, both flag-gated) to
-fleets that did not factory-install them.
+Android 16（Baklava）引入了**全新 APEX** 的概念——即使设备上未预安装，也可以安装的 APEX。这允许 Google 通过 Play 更新向现有设备添加全新模块，并且它仍然是 Android 17 中向未工厂安装的设备推送新模块（如 `com.android.npumanager` 和 `com.android.webapp`，两者都受标志控制）的后备方案。
 
-The key infrastructure files:
+关键的基础设施文件：
 
 ```cpp
 // Source: system/apex/apexd/apex_constants.h
@@ -1015,12 +918,12 @@ static constexpr const char* kBrandNewApexConfigSystemDir =
     "/system/etc/brand_new_apex";
 ```
 
-Each partition can provide a configuration directory containing:
+每个分区可以提供一个配置目录，包含：
 
-- **Public keys** (`.avbpubkey` files) -- Trusted keys for verifying new APEXes.
-- **Blocklists** (`blocklist.json`) -- APEXes that should not be installed.
+- **公钥**（`.avbpubkey` 文件）——用于验证新 APEX 的可信密钥。
+- **阻止列表**（`blocklist.json`）——不应安装的 APEX。
 
-The `ApexFileRepository` handles brand-new APEX verification:
+`ApexFileRepository` 处理全新 APEX 的验证：
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp (AddPreinstalledData)
@@ -1031,11 +934,9 @@ if (ApexFileRepository::IsBrandNewApexEnabled()) {
 }
 ```
 
-### 54.2.13  Prebuilt APEX and the Deapexer
+### 54.2.13 预构建 APEX 和 Deapexer
 
-In addition to building APEXes from source, the build system supports
-**prebuilt APEXes**.  This is common when a module is built in a separate
-build pipeline and the result is checked into the tree as a binary:
+除了从源代码构建 APEX，构建系统还支持**预构建 APEX**。当模块在单独的构建管道中构建，结果作为二进制文件检入树时，这种情况很常见：
 
 ```go
 // Source: build/soong/apex/prebuilt.go
@@ -1062,7 +963,7 @@ var (
 )
 ```
 
-A prebuilt APEX is declared as:
+预构建 APEX 声明如下：
 
 ```
 prebuilt_apex {
@@ -1072,9 +973,7 @@ prebuilt_apex {
 }
 ```
 
-When the build system needs to access the contents of a prebuilt APEX (e.g., to
-compile against a bootclasspath fragment's JAR files), it uses the `deapexer`
-tool to extract the contents:
+当构建系统需要访问预构建 APEX 的内容时（例如，针对启动类路径片段的 JAR 文件进行编译），它使用 `deapexer` 工具提取内容：
 
 ```bash
 # Extract all contents
@@ -1087,13 +986,9 @@ $ deapexer list com.android.art.apex
 $ deapexer info com.android.art.apex
 ```
 
-The `deapexer` tool understands the APEX format at a low level: it opens the
-ZIP, finds the payload image, mounts or reads it (using `debugfs` for ext4 or
-`fsck.erofs` for erofs), and extracts the files.
+`deapexer` 工具在底层理解 APEX 格式：它打开 ZIP，找到载荷镜像，挂载或读取它（对于 ext4 使用 `debugfs`，对于 erofs 使用 `fsck.erofs`），并提取文件。
 
-This two-way flow -- building APEXes with `apexer` and decomposing them with
-`deapexer` -- enables the modular development workflow where different teams
-can work on different modules and integrate through prebuilt artifacts.
+这种双向流程——用 `apexer` 构建 APEX，用 `deapexer` 分解它们——支持模块化开发工作流，其中不同团队可以在不同模块上工作，并通过预构建的工件集成。
 
 ```mermaid
 flowchart LR
@@ -1111,10 +1006,9 @@ flowchart LR
     end
 ```
 
-### 54.2.14  APEX Mutation and Variants
+### 54.2.14 APEX 变异和变体
 
-The Soong build system creates APEX-specific variants of all modules that are
-included in an APEX.  This is handled by the `apexTransitionMutator`:
+Soong 构建系统为 APEX 中包含的所有模块创建特定于 APEX 的变体。这由 `apexTransitionMutator` 处理：
 
 ```go
 // Source: build/soong/apex/apex.go
@@ -1129,23 +1023,21 @@ func RegisterPostDepsMutators(ctx android.RegisterMutatorsContext) {
 }
 ```
 
-This mutator creates separate build variants for each library: one for the
-platform and one for each APEX that includes it.  The APEX variant may have
-different compilation flags, particularly:
+该变异器为每个库创建单独的构建变体：一个用于平台，一个用于包含它的每个 APEX。APEX 变体可能具有不同的编译标志，特别是：
 
-- Different `min_sdk_version` restrictions.
-- Different symbol visibility (for NDK compliance in updatable modules).
-- Different linking behavior (static vs. dynamic for DCLA).
+- 不同的 `min_sdk_version` 限制。
+- 不同的符号可见性（对于可更新模块中的 NDK 合规性）。
+- 不同的链接行为（对于 DCLA 的静态 vs 动态）。
 
-For example, `libc++` might have:
+例如，`libc++` 可能有：
 
-- A **platform variant** linking against system `libc`.
-- A **com.android.tethering variant** compiled for `min_sdk_version: 30`.
-- A **com.android.art variant** compiled for `min_sdk_version: 31`.
+- 链接到系统 `libc` 的**平台变体**。
+- 为 `min_sdk_version: 30` 编译的 **com.android.tethering 变体**。
+- 为 `min_sdk_version: 31` 编译的 **com.android.art 变体**。
 
-### 54.2.15  APEX Directory Layout on Device
+### 54.2.15 设备上的 APEX 目录布局
 
-When an APEX is activated, its contents become visible under `/apex/`:
+当 APEX 被激活时，其内容在 `/apex/` 下可见：
 
 ```
 /apex/
@@ -1165,13 +1057,11 @@ When an APEX is activated, its contents become visible under `/apex/`:
 +-- ...
 ```
 
-The versioned mount point (`@<version>`) preserves the actual mounted
-filesystem.  The unversioned path (`/apex/com.android.sdkext/`) is a bind
-mount pointing to the highest-version mount point.
+带版本的挂载点（`@<version>`）保留了实际挂载的文件系统。不带版本的路径（`/apex/com.android.sdkext/`）是指向最高版本挂载点的绑定挂载。
 
-### 54.2.16  APEX Partition Locations
+### 54.2.16 APEX 分区位置
 
-APEX files can be pre-installed on multiple partitions:
+APEX 文件可以预安装在多个分区上：
 
 ```cpp
 // Source: system/apex/apexd/apex_constants.h
@@ -1183,7 +1073,7 @@ static constexpr const char* kApexPackageVendorDir = "/vendor/apex";
 static constexpr const char* kApexPackageOdmDir = "/odm/apex";
 ```
 
-Updated APEXes (from Google Play or `adb install`) are stored in:
+更新的 APEX（来自 Google Play 或 `adb install`）存储在：
 
 ```cpp
 // Source: system/apex/apexd/apex_constants.h
@@ -1192,8 +1082,7 @@ static constexpr const char* kActiveApexPackagesDataDir = "/data/apex/active";
 static constexpr const char* kApexBackupDir = "/data/apex/backup";
 ```
 
-The `ApexFileRepository` class (`system/apex/apexd/apex_file_repository.h`)
-manages the mapping between pre-installed and updated APEXes:
+`ApexFileRepository` 类（`system/apex/apexd/apex_file_repository.h`）管理预安装和更新 APEX 之间的映射：
 
 ```cpp
 // Source: system/apex/apexd/apex_file_repository.h
@@ -1214,21 +1103,14 @@ class ApexFileRepository final {
 };
 ```
 
-### 54.2.17  Rollback and Safety
+### 54.2.17 回滚与安全性
 
-If an updated APEX fails to activate, apexd supports rollback:
+如果更新的 APEX 激活失败，apexd 支持回滚：
 
-1. **Backup**: Before staging, `BackupActiveApexes()` copies current active
-   APEXes to `/data/apex/backup/`.
-
-2. **Verification**: `VerifyPackagesStagedInstall()` validates signatures and
-   compatibility before any activation.
-
-3. **Checkpoint**: On devices with filesystem checkpoint support (via vold),
-   the entire `/data` state can be rolled back.
-
-4. **Revert-on-failure**: If `reboot_on_failure` triggers, the next boot
-   skips the failed update and uses the pre-installed version.
+1. **备份**：在暂存之前，`BackupActiveApexes()` 将当前活动的 APEX 复制到 `/data/apex/backup/`。
+2. **验证**：`VerifyPackagesStagedInstall()` 在任何激活之前验证签名和兼容性。
+3. **检查点**：在支持文件系统检查点的设备上（通过 vold），可以回滚整个 `/data` 状态。
+4. **失败时恢复**：如果触发了 `reboot_on_failure`，下一次启动将跳过失败的更新并使用预安装版本。
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp (SubmitStagedSession)
@@ -1240,140 +1122,121 @@ auto result = OR_RETURN(VerifyPackagesStagedInstall(ret));
 ```
 
 ---
+## 54.3  模块目录（Module Catalog）
 
-## 54.3  Module Catalog
+AOSP 中的 `packages/modules/` 目录包含所有主线（Mainline）模块的源代码。每个模块通常生成一个或多个 APEX 包。
 
-The `packages/modules/` directory in AOSP contains the source code for all
-Mainline modules.  Each module typically produces one or more APEX packages.
+### 54.3.1  完整模块清单
 
-### 54.3.1  Complete Module Inventory
+下表列出了截至 Android 17 时 `packages/modules/` 中的每个模块目录及其 APEX 包名、该模块变为可更新的 Android 版本，以及其所提供功能的摘要。并非每个目录都能生成 APEX：有些是 APK，有些是纯代码位置，而 Android 17 新增的模块（`NpuManager`、`WebApp`、`WebViewBootstrap`）则受版本标志控制。
 
-The following table lists every module directory in `packages/modules/` as of
-Android 17, its APEX package name(s), the Android release in which it became
-updatable, and a summary of what it provides.  Not every directory produces an
-APEX: some are APKs, some are pure code locations, and the Android 17 newcomers
-(`NpuManager`, `WebApp`, `WebViewBootstrap`) are gated behind release flags.
-
-| # | Module Directory | APEX Name | Launch | Description |
+| # | 模块目录 | APEX 名称 | 起始版本 | 描述 |
 |---|-----------------|-----------|--------|-------------|
-| 1 | `AdServices` | `com.android.adservices` | T (13) | Privacy Sandbox: Topics, Attribution, FLEDGE |
-| 2 | `AppSearch` | `com.android.appsearch` | T (13) | On-device structured search indexing engine |
-| 3 | `ArtPrebuilt` | `com.android.art` | S (12) | Android Runtime (ART), DEX compiler, core libraries |
-| 4 | `Bluetooth` | `com.android.bt` | B (16) | Bluetooth stack (Gabeldorsche / Fluoride) |
-| 5 | `CaptivePortalLogin` | *(APK in Connectivity)* | R (11) | Captive portal detection & sign-in UI |
-| 6 | `CellBroadcastService` | `com.android.cellbroadcast` | R (11) | Emergency alert message handling (CMAS/ETWS) |
-| 7 | `ConfigInfrastructure` | `com.android.configinfrastructure` | U (14) | Device configuration framework (`DeviceConfig`) |
-| 8 | `Connectivity` | `com.android.tethering` | R (11) | Tethering, Connectivity, Cronet HTTP stack |
-| 9 | `CrashRecovery` | `com.android.crashrecovery` | V (15) | System crash detection and recovery |
-| 10 | `DeviceLock` | `com.android.devicelock` | U (14) | Device financing/locking framework |
-| 11 | `DnsResolver` | `com.android.resolv` | Q (10) | DNS resolution (DNS-over-TLS, private DNS) |
-| 12 | `ExtServices` | `com.android.extservices` | R (11) | Extension services (notification ranking, autofill) |
-| 13 | `GenericBootstrappingArchitecture` | *(APK: `GbaService`)* | C (17) | GBA (Generic Bootstrapping Architecture) carrier auth service |
-| 14 | `GeoTZ` | `com.android.geotz` | S (12) | Geolocation-based time zone detection |
-| 15 | `Gki` | `com.android.gki.*` | S (12) | Generic Kernel Image support modules |
-| 16 | `HealthFitness` | `com.android.healthfitness` | U (14) | Health Connect: health/fitness data platform |
-| 17 | `IPsec` | `com.android.ipsec` | R (11) | IKEv2/IPsec VPN framework |
-| 18 | `ImsMedia` | *(in Telephony)* | T (13) | IMS media handling for VoLTE/VoNR |
-| 19 | `ImsStack` | *(code location, no APEX)* | -- | IMS stack libraries (Java + native), not an APEX |
-| 20 | `IntentResolver` | *(APK)* | T (13) | Chooser/intent resolution UI |
-| 21 | `Media` | `com.android.media` / `com.android.media.swcodec` | Q (10) | Media framework, software codecs |
-| 22 | `ModuleMetadata` | *(APK)* | Q (10) | Module metadata provider |
-| 23 | `NetworkStack` | *(updatable APK)* | Q (10) | Network connectivity evaluation, DHCP client |
-| 24 | `NeuralNetworks` | `com.android.neuralnetworks` | R (11) | NNAPI runtime and HAL |
-| 25 | `Nfc` | `com.android.nfcservices` | B (16) | NFC stack and services |
-| 26 | `NpuManager` | `com.android.npumanager` | C (17) | NPU access arbitration (flag-gated, `min_sdk 36`) |
-| 27 | `OnDevicePersonalization` | `com.android.ondevicepersonalization` | T (13) | On-device ML personalization framework |
-| 28 | `Permission` | `com.android.permission` | R (11) | Permission controller, role manager, SafetyCenter |
-| 29 | `Profiling` | `com.android.profiling` | V (15) | System profiling infrastructure |
-| 30 | `RemoteKeyProvisioning` | `com.android.rkpd` | U (14) | Remote key provisioning for KeyStore |
-| 31 | `RuntimeI18n` | `com.android.i18n` | Q (10) | ICU internationalization library |
-| 32 | `Scheduling` | `com.android.scheduling` | S (12) | Job scheduling infrastructure |
-| 33 | `SdkExtensions` | `com.android.sdkext` | R (11) | SDK extension version management |
-| 34 | `StatsD` | `com.android.os.statsd` | R (11) | Metrics collection daemon |
-| 35 | `Telecom` | `com.android.telecom` | V (15) | Telecom call management framework |
-| 36 | `Telephony` | `com.android.telephonycore` | U (14) | Telephony core (call/SMS framework, RIL bits) |
-| 37 | `ThreadNetwork` | `com.android.threadnetwork` | V (15) | Thread / Matter smart home networking |
-| 38 | `UprobeStats` | `com.android.uprobestats` | B (16) | eBPF-based uprobe statistics collection |
-| 39 | `Uwb` | `com.android.uwb` | T (13) | Ultra-Wideband ranging framework |
-| 40 | `Virtualization` | `com.android.virt` | T (13) | Android Virtualization Framework (pKVM, Microdroid) |
-| 41 | `WebApp` | `com.android.webapp` | C (17) | Progressive Web App (PWA) install/management (flag-gated) |
-| 42 | `WebViewBootstrap` | `com.android.webview.bootstrap` | V (15) | Empty bootstrap APEX reserving the WebView mount point |
-| 43 | `Wifi` | `com.android.wifi` | R (11) | Wi-Fi framework and services |
-| 44 | `adb` | `com.android.adbd` | R (11) | Android Debug Bridge daemon |
-| 45 | `desktop` | *(code location)* | V (15) | Desktop windowing serviceability code |
+| 1 | `AdServices` | `com.android.adservices` | T (13) | 隐私沙盒：Topics、Attribution、FLEDGE |
+| 2 | `AppSearch` | `com.android.appsearch` | T (13) | 设备端结构化搜索索引引擎 |
+| 3 | `ArtPrebuilt` | `com.android.art` | S (12) | Android 运行时（ART）、DEX 编译器、核心库 |
+| 4 | `Bluetooth` | `com.android.bt` | B (16) | 蓝牙协议栈（Gabeldorsche / Fluoride） |
+| 5 | `CaptivePortalLogin` | *（Connectivity 中的 APK）* | R (11) | 强制门户检测及登录 UI |
+| 6 | `CellBroadcastService` | `com.android.cellbroadcast` | R (11) | 紧急警报消息处理（CMAS/ETWS） |
+| 7 | `ConfigInfrastructure` | `com.android.configinfrastructure` | U (14) | 设备配置框架（`DeviceConfig`） |
+| 8 | `Connectivity` | `com.android.tethering` | R (11) | 网络共享、连接性、Cronet HTTP 协议栈 |
+| 9 | `CrashRecovery` | `com.android.crashrecovery` | V (15) | 系统崩溃检测与恢复 |
+| 10 | `DeviceLock` | `com.android.devicelock` | U (14) | 设备金融/锁定框架 |
+| 11 | `DnsResolver` | `com.android.resolv` | Q (10) | DNS 解析（DNS-over-TLS、私有 DNS） |
+| 12 | `ExtServices` | `com.android.extservices` | R (11) | 扩展服务（通知排序、自动填充） |
+| 13 | `GenericBootstrappingArchitecture` | *（APK：`GbaService`）* | C (17) | GBA（Generic Bootstrapping Architecture）运营商认证服务 |
+| 14 | `GeoTZ` | `com.android.geotz` | S (12) | 基于地理位置的时区检测 |
+| 15 | `Gki` | `com.android.gki.*` | S (12) | 通用内核映像（Generic Kernel Image）支持模块 |
+| 16 | `HealthFitness` | `com.android.healthfitness` | U (14) | Health Connect：健康/健身数据平台 |
+| 17 | `IPsec` | `com.android.ipsec` | R (11) | IKEv2/IPsec VPN 框架 |
+| 18 | `ImsMedia` | *（Telephony 中）* | T (13) | 用于 VoLTE/VoNR 的 IMS 媒体处理 |
+| 19 | `ImsStack` | *（代码位置，非 APEX）* | -- | IMS 协议栈库（Java + 原生），非 APEX |
+| 20 | `IntentResolver` | *（APK）* | T (13) | 选择器/意图解析 UI |
+| 21 | `Media` | `com.android.media` / `com.android.media.swcodec` | Q (10) | 媒体框架、软件编解码器 |
+| 22 | `ModuleMetadata` | *（APK）* | Q (10) | 模块元数据提供者 |
+| 23 | `NetworkStack` | *（可更新 APK）* | Q (10) | 网络连接评估、DHCP 客户端 |
+| 24 | `NeuralNetworks` | `com.android.neuralnetworks` | R (11) | NNAPI 运行时与 HAL |
+| 25 | `Nfc` | `com.android.nfcservices` | B (16) | NFC 协议栈与服务 |
+| 26 | `NpuManager` | `com.android.npumanager` | C (17) | NPU 访问仲裁（标志控制，`min_sdk 36`） |
+| 27 | `OnDevicePersonalization` | `com.android.ondevicepersonalization` | T (13) | 设备端机器学习个性化框架 |
+| 28 | `Permission` | `com.android.permission` | R (11) | 权限控制器、角色管理器、SafetyCenter |
+| 29 | `Profiling` | `com.android.profiling` | V (15) | 系统性能分析基础设施 |
+| 30 | `RemoteKeyProvisioning` | `com.android.rkpd` | U (14) | 远程密钥配置（用于 KeyStore） |
+| 31 | `RuntimeI18n` | `com.android.i18n` | Q (10) | ICU 国际化库 |
+| 32 | `Scheduling` | `com.android.scheduling` | S (12) | 作业调度基础设施 |
+| 33 | `SdkExtensions` | `com.android.sdkext` | R (11) | SDK 扩展版本管理 |
+| 34 | `StatsD` | `com.android.os.statsd` | R (11) | 指标收集守护进程 |
+| 35 | `Telecom` | `com.android.telecom` | V (15) | 电信呼叫管理框架 |
+| 36 | `Telephony` | `com.android.telephonycore` | U (14) | 电话核心（呼叫/SMS 框架、RIL 相关） |
+| 37 | `ThreadNetwork` | `com.android.threadnetwork` | V (15) | Thread / Matter 智能家居网络 |
+| 38 | `UprobeStats` | `com.android.uprobestats` | B (16) | 基于 eBPF 的 uprobe 统计收集 |
+| 39 | `Uwb` | `com.android.uwb` | T (13) | 超宽带测距框架 |
+| 40 | `Virtualization` | `com.android.virt` | T (13) | Android 虚拟化框架（pKVM、Microdroid） |
+| 41 | `WebApp` | `com.android.webapp` | C (17) | 渐进式 Web 应用（PWA）安装/管理（标志控制） |
+| 42 | `WebViewBootstrap` | `com.android.webview.bootstrap` | V (15) | 空白引导 APEX，预留 WebView 挂载点 |
+| 43 | `Wifi` | `com.android.wifi` | R (11) | Wi-Fi 框架与服务 |
+| 44 | `adb` | `com.android.adbd` | R (11) | Android 调试桥守护进程 |
+| 45 | `desktop` | *（代码位置）* | V (15) | 桌面窗口化服务能力代码 |
 
-A few notes on Android 17 specifics in this table:
+关于此表中 Android 17 特有内容的一些说明：
 
-- **`com.android.telephonycore`** is the only Telephony APEX in 17.  Earlier
-  drafts of this chapter referenced a separate `com.android.telephonymodules`;
-  `packages/modules/Telephony/apex/Android.bp` now defines a single
-  `com.android.telephonycore` APEX with `com.android.telephony-*` classpath
-  fragments.
-- **`NpuManager`** and **`WebApp`** are the genuinely new Android 17 modules.
-  Both are gated behind release flags (`RELEASE_NPUMANAGER_MODULE`,
-  `RELEASE_WEBAPP_MODULE`) and inherit `b-launched-apex-module` defaults
-  (`min_sdk_version: "36"`).  `NpuManager` has its own coverage in
-  Chapter 53 (NPU Manager); `WebApp` interacts with the package manager
-  (Chapter 26).
-- **`ImsStack`** is a code location (Java, native libs, flags) but produces no
-  APEX of its own; its output is consumed by the telephony stack.
-- **`GenericBootstrappingArchitecture`** ships an `android_app` named
-  `GbaService`, not an APEX.
+- **`com.android.telephonycore`** 是 Android 17 中唯一的电话 APEX。本章早期草稿中曾提及一个单独的 `com.android.telephonymodules`；现在 `packages/modules/Telephony/apex/Android.bp` 定义了一个单一的 `com.android.telephonycore` APEX，其中包含 `com.android.telephony-*` 类路径片段。
+- **`NpuManager`** 和 **`WebApp`** 是真正新增的 Android 17 模块。两者都受版本标志控制（`RELEASE_NPUMANAGER_MODULE`、`RELEASE_WEBAPP_MODULE`），并继承 `b-launched-apex-module` 默认值（`min_sdk_version: "36"`）。`NpuManager` 在第 53 章（NPU 管理器）中单独介绍；`WebApp` 与包管理器交互（第 26 章）。
+- **`ImsStack`** 是一个代码位置（Java、原生库、标志），但本身不生成 APEX；其输出由电话协议栈使用。
+- **`GenericBootstrappingArchitecture`** 发布了一个名为 `GbaService` 的 `android_app`，而不是 APEX。
 
-In addition to `packages/modules/`, several APEX modules are defined elsewhere
-in the tree:
+除了 `packages/modules/`，树中的其他位置也定义了几个 APEX 模块：
 
-| APEX Name | Source Location | Description |
+| APEX 名称 | 源代码位置 | 描述 |
 |-----------|----------------|-------------|
-| `com.android.media` | `frameworks/av/apex/` | Media framework (extractors, codecs) |
-| `com.android.media.swcodec` | `frameworks/av/apex/` | Software codec process |
-| `com.android.conscrypt` | `external/conscrypt/` | TLS/SSL provider (BoringSSL wrapper) |
-| `com.android.mediaprovider` | `packages/providers/MediaProvider/` | MediaStore content provider |
-| `com.android.tzdata` | `system/timezone/` | Time zone data |
+| `com.android.media` | `frameworks/av/apex/` | 媒体框架（提取器、编解码器） |
+| `com.android.media.swcodec` | `frameworks/av/apex/` | 软件编解码器进程 |
+| `com.android.conscrypt` | `external/conscrypt/` | TLS/SSL 提供者（BoringSSL 包装器） |
+| `com.android.mediaprovider` | `packages/providers/MediaProvider/` | MediaStore 内容提供者 |
+| `com.android.tzdata` | `system/timezone/` | 时区数据 |
 
-### 54.3.2  Module Classification by Content Type
+### 54.3.2  按内容类型分类的模块
 
-Mainline modules can be classified by what they primarily contain:
+主线（Mainline）模块可根据其主要包含的内容进行分类：
 
-**Native-heavy modules** (primarily C/C++ shared libraries and binaries):
+**以原生为主的模块**（主要是 C/C++ 共享库和二进制文件）：
 
-| Module | APEX Name | Key Native Components |
+| 模块 | APEX 名称 | 关键原生组件 |
 |--------|-----------|----------------------|
 | DnsResolver | `com.android.resolv` | `libnetd_resolv.so` |
-| NeuralNetworks | `com.android.neuralnetworks` | NNAPI runtime, HAL client |
-| adb | `com.android.adbd` | `adbd` binary |
-| RuntimeI18n | `com.android.i18n` | ICU libraries |
+| NeuralNetworks | `com.android.neuralnetworks` | NNAPI 运行时、HAL 客户端 |
+| adb | `com.android.adbd` | `adbd` 二进制文件 |
+| RuntimeI18n | `com.android.i18n` | ICU 库 |
 
-**Java-heavy modules** (primarily JAR files with bootclasspath/systemserver
-contributions):
+**以 Java 为主的模块**（主要是 JAR 文件，包含启动类路径/系统服务器贡献）：
 
-| Module | APEX Name | Key Java Components |
+| 模块 | APEX 名称 | 关键 Java 组件 |
 |--------|-----------|-------------------|
-| Permission | `com.android.permission` | `framework-permission.jar`, PermissionController app |
-| AppSearch | `com.android.appsearch` | `framework-appsearch.jar`, `service-appsearch.jar` |
+| Permission | `com.android.permission` | `framework-permission.jar`、PermissionController 应用 |
+| AppSearch | `com.android.appsearch` | `framework-appsearch.jar`、`service-appsearch.jar` |
 | SdkExtensions | `com.android.sdkext` | `framework-sdkextensions.jar` |
-| AdServices | `com.android.adservices` | Privacy Sandbox Java framework |
+| AdServices | `com.android.adservices` | 隐私沙盒 Java 框架 |
 | ConfigInfrastructure | `com.android.configinfrastructure` | `framework-configinfrastructure.jar` |
 
-**Mixed modules** (both native and Java components):
+**混合模块**（同时包含原生和 Java 组件）：
 
-| Module | APEX Name | Key Mixed Components |
+| 模块 | APEX 名称 | 关键混合组件 |
 |--------|-----------|---------------------|
 | Connectivity | `com.android.tethering` | `framework-connectivity.jar` + `libnetd_updatable.so` |
-| Media | `com.android.media` | `framework-media.jar` + media extractors (native) |
-| Wifi | `com.android.wifi` | `framework-wifi.jar` + native HAL bridge |
-| Bluetooth | `com.android.bt` | `framework-bluetooth.jar` + native stack |
-| Telephony | `com.android.telephonycore` | `framework-telephony.jar` + RIL components |
-| Virtualization | `com.android.virt` | VirtualizationService + native hypervisor support |
+| Media | `com.android.media` | `framework-media.jar` + 媒体提取器（原生） |
+| Wifi | `com.android.wifi` | `framework-wifi.jar` + 原生 HAL 桥接 |
+| Bluetooth | `com.android.bt` | `framework-bluetooth.jar` + 原生协议栈 |
+| Telephony | `com.android.telephonycore` | `framework-telephony.jar` + RIL 组件 |
+| Virtualization | `com.android.virt` | VirtualizationService + 原生虚拟机管理程序支持 |
 
-**Data-only modules** (configuration/data with `noCode: true`):
+**纯数据模块**（配置/数据，`noCode: true`）：
 
-| Module | APEX Name | Content |
+| 模块 | APEX 名称 | 内容 |
 |--------|-----------|---------|
-| GeoTZ | `com.android.geotz` | Geolocation time zone database |
-| tzdata | `com.android.tzdata` | IANA time zone data |
+| GeoTZ | `com.android.geotz` | 地理位置时区数据库 |
+| tzdata | `com.android.tzdata` | IANA 时区数据 |
 
-### 54.3.3  Module Architecture Diagram
+### 54.3.3  模块架构图
 
 ```mermaid
 graph TB
@@ -1431,11 +1294,9 @@ graph TB
     APEXD --> |"mount /apex/..."| PERM
 ```
 
-### 54.3.4  Deep Dive: Connectivity Module
+### 54.3.4  深入剖析：Connectivity 模块
 
-The Connectivity module (`com.android.tethering`) is one of the most complex
-Mainline modules.  Despite its APEX name referencing "tethering," it actually
-encompasses the entire connectivity stack:
+Connectivity 模块（`com.android.tethering`）是最复杂的主线（Mainline）模块之一。尽管其 APEX 名称中有“tethering”，但它实际上包含了整个连接性协议栈：
 
 ```
 // Source: packages/modules/Connectivity/Tethering/apex/Android.bp
@@ -1471,19 +1332,17 @@ apex {
 }
 ```
 
-Key components within this module:
+该模块中的关键组件：
 
-- **Tethering service**: USB, Wi-Fi, Bluetooth, and Ethernet tethering
-- **Connectivity service fragments**: `framework-connectivity` and
-  `service-connectivity`
+- **网络共享服务**：USB、Wi-Fi、蓝牙和以太网网络共享
+- **连接性服务片段**：`framework-connectivity` 和 `service-connectivity`
+- **Cronet**：Google 的 HTTP 协议栈（可选择捆绑）
+- **clatd**：CLAT NAT64 转换器（原生二进制文件）
+- **Thread Network**：IEEE 802.15.4 Thread 支持（JNI 库）
 
-- **Cronet**: Google's HTTP stack (optionally bundled)
-- **clatd**: CLAT NAT64 translator (native binary)
-- **Thread Network**: IEEE 802.15.4 Thread support (JNI library)
+### 54.3.5  深入剖析：Permission 模块
 
-### 54.3.5  Deep Dive: Permission Module
-
-The Permission module manages the runtime permission subsystem:
+Permission 模块管理运行时权限子系统：
 
 ```
 // Source: packages/modules/Permission/Android.bp
@@ -1503,16 +1362,15 @@ apex_defaults {
 }
 ```
 
-This module contains:
+此模块包含：
 
-- **PermissionController**: The system app that manages permission grants
-- **Role Manager**: The system for declaring and assigning default apps
-- **Safety Center**: The unified security & privacy dashboard (Android 13+)
+- **PermissionController**：管理系统权限授予的系统应用
+- **角色管理器**：声明和分配默认应用的系统
+- **SafetyCenter**：统一的安全与隐私仪表盘（Android 13+）
 
-### 54.3.6  Deep Dive: Virtualization Module
+### 54.3.6  深入剖析：Virtualization 模块
 
-The Virtualization module (`com.android.virt`) is notable for its conditional
-build configuration:
+Virtualization 模块（`com.android.virt`）因其条件构建配置而值得注意：
 
 ```
 // Source: packages/modules/Virtualization/apex/Android.bp
@@ -1538,15 +1396,11 @@ apex_defaults {
 }
 ```
 
-Unlike most Mainline modules, the Virtualization APEX is explicitly **not
-updatable** today (`updatable: false`), and it uses `platform_apis: true` to
-access internal platform APIs.  It contains the pKVM (protected KVM)
-hypervisor support, Microdroid filesystem images, and the
-VirtualizationService.
+与大多数主线（Mainline）模块不同，Virtualization APEX 目前明确**不可更新**（`updatable: false`），并且使用 `platform_apis: true` 来访问内部平台 API。它包含 pKVM（受保护 KVM）虚拟机管理程序支持、Microdroid 文件系统映像以及 VirtualizationService。
 
-### 54.3.7  Deep Dive: StatsD Module
+### 54.3.7  深入剖析：StatsD 模块
 
-The StatsD module (`com.android.os.statsd`) is the metrics collection daemon:
+StatsD 模块（`com.android.os.statsd`）是指标收集守护进程：
 
 ```
 // Source: packages/modules/StatsD/apex/Android.bp
@@ -1564,20 +1418,18 @@ apex_defaults {
 }
 ```
 
-StatsD is responsible for:
+StatsD 负责：
 
-- Collecting system metrics (CPU, memory, battery, network statistics).
-- Processing metric subscriptions from apps and system services.
-- Providing the `android.app.StatsManager` API.
-- Forwarding metrics to the server-side analytics pipeline.
+- 收集系统指标（CPU、内存、电池、网络统计）。
+- 处理来自应用和系统服务的指标订阅。
+- 提供 `android.app.StatsManager` API。
+- 将指标转发到服务器端分析管道。
 
-Its launch in R (Android 11) was significant because it moved a core platform
-service into a Mainline module, allowing Google to fix metrics collection bugs
-and add new atom definitions without a full platform OTA.
+它在 R（Android 11）中启动意义重大，因为它将核心平台服务移入主线（Mainline）模块，使 Google 能够修复指标收集错误并添加新的原子定义，而无需完整的平台 OTA。
 
-### 54.3.8  Deep Dive: DnsResolver Module
+### 54.3.8  深入剖析：DnsResolver 模块
 
-The DNS resolver was one of the original Mainline modules in Android 10:
+DNS 解析器是 Android 10 中最早的主线（Mainline）模块之一：
 
 ```
 // Source: packages/modules/DnsResolver/apex/Android.bp
@@ -1589,22 +1441,18 @@ apex {
 }
 ```
 
-This module contains `libnetd_resolv.so`, the native library that handles all
-DNS resolution on the device.  Key features updatable through Mainline:
+此模块包含 `libnetd_resolv.so`，这是处理设备上所有 DNS 解析的原生库。可通过主线（Mainline）更新的关键功能：
 
-- DNS-over-TLS (DoT) support.
-- DNS-over-HTTPS (DoH) support.
-- Private DNS configuration.
-- Bug fixes for DNS cache poisoning vulnerabilities.
+- DNS-over-TLS（DoT）支持。
+- DNS-over-HTTPS（DoH）支持。
+- 私有 DNS 配置。
+- DNS 缓存中毒漏洞的修复。
 
-Being a pure native module (no Java code), `com.android.resolv` is one of the
-simpler APEX structures -- it contains only shared libraries and no
-bootclasspath fragments.
+作为一个纯原生模块（无 Java 代码），`com.android.resolv` 是结构较简单的 APEX 之一——它仅包含共享库，没有启动类路径片段。
 
-### 54.3.9  Deep Dive: Profiling Module
+### 54.3.9  深入剖析：Profiling 模块
 
-The Profiling module, launched in Baklava, demonstrates a modern module
-definition with conditional enablement:
+Profiling 模块在 Baklava 中推出，展示了具有条件启用功能的现代模块定义：
 
 ```
 // Source: packages/modules/Profiling/apex/Android.bp
@@ -1633,24 +1481,16 @@ apex {
 }
 ```
 
-Notable aspects:
+值得注意的方面：
 
-- **Conditional build**: Uses `select(release_flag(...))` to enable/disable
-  based on a release flag, allowing the module to be excluded from certain
-  build configurations.
+- **条件构建**：使用 `select(release_flag(...))` 根据版本标志启用/禁用，从而使该模块可以从某些构建配置中排除。
+- **原生二进制文件**：包含 `trace_redactor`，一个用于从系统跟踪中删除个人身份信息（PII）的工具。
+- **两个类路径片段**：同时贡献给启动类路径和系统服务器类路径。
+- **B 版启动**：使用 `b-launched-apex-module` 默认值，即 `min_sdk_version: "36"`。
 
-- **Native binary**: Includes `trace_redactor`, a tool for redacting PII from
-  system traces.
+### 54.3.10  深入剖析：adb 模块
 
-- **Both classpath fragments**: Contributes to both the boot classpath and the
-  system server classpath.
-
-- **B-launched**: Uses the `b-launched-apex-module` defaults, meaning
-  `min_sdk_version: "36"`.
-
-### 54.3.10  Deep Dive: adb Module
-
-The ADB daemon module is notable for using DCLA (Dynamic Common Lib APEX):
+ADB 守护进程模块因其使用了 DCLA（动态公共库 APEX，Dynamic Common Lib APEX）而值得注意：
 
 ```
 // Source: packages/modules/adb/apex/Android.bp
@@ -1665,14 +1505,11 @@ apex {
 }
 ```
 
-By using DCLA, the adb APEX can share common libraries (like `libc++`) with
-other APEXes instead of bundling its own copy, reducing the total on-device
-storage footprint.
+通过使用 DCLA，adb APEX 可以与其他 APEX 共享公共库（如 `libc++`），而无需捆绑自己的副本，从而减少设备上的总存储占用。
 
-### 54.3.11  Module Lifecycle Across Releases
+### 54.3.11  跨版本的模块生命周期
 
-The following diagram shows how the number of Mainline modules has grown
-across Android releases:
+下图显示了主线（Mainline）模块数量随 Android 版本增长的情况：
 
 ```mermaid
 gantt
@@ -1708,9 +1545,9 @@ gantt
     NpuManager, WebApp : 2026, 1y
 ```
 
-### 54.3.12  Deep Dive: Media Module
+### 54.3.12  深入剖析：Media 模块
 
-The Media module is split across two APEXes defined in `frameworks/av/apex/`:
+Media 模块分布在 `frameworks/av/apex/` 中定义的两个 APEX 上：
 
 ```
 // Source: frameworks/av/apex/Android.bp
@@ -1730,45 +1567,29 @@ apex {
 }
 ```
 
-- `com.android.media` -- The main media APEX containing extractors, the media
-  framework service, and `framework-media.jar`.
+- `com.android.media` —— 主媒体 APEX，包含提取器、媒体框架服务和 `framework-media.jar`。
+- `com.android.media.swcodec` —— 用于软件编解码器的单独进程（通过 `mediaswcodec` 服务进行安全隔离）。
 
-- `com.android.media.swcodec` -- A separate process for software codecs
-  (isolated for security via `mediaswcodec` service).
+这种分离是一种安全措施：软件编解码器错误（通常由不可信媒体文件触发）被限制在单独的沙盒进程中。
+## 54.4  SDK 扩展（SDK Extensions）
 
-This separation is a security measure: software codec bugs (often triggered by
-untrusted media files) are contained in a separate, sandboxed process.
+### 54.4.1  问题：运行时的 API 可用性
 
----
+主线模块（Mainline modules）独立于平台进行更新。这意味着运行 Android 12（S）的设备可能包含 R 时代的模块，也可能包含更新的模块。应用如何知道哪些 API 实际可用？
 
-## 54.4  SDK Extensions
+传统的 `Build.VERSION.SDK_INT` 检查会告诉你*平台*版本，但对*模块*版本却只字未提。**SDK 扩展（SDK Extensions）** 机制填补了这一空白。
 
-### 54.4.1  The Problem: API Availability at Runtime
+### 54.4.2  工作原理
 
-Mainline modules are updated independently of the platform.  This means a
-device running Android 12 (S) might have an R-era module or a much newer one.
-How can an app know which APIs are actually available?
+每个 Android 版本都定义了一个**扩展版本（extension version）**——一个整数，当该"列车"中的模块一起更新时，该整数随之递增。该版本在启动时由 `derive_sdk` 二进制文件推导得出，它会检查已安装模块的实际版本。
 
-Traditional `Build.VERSION.SDK_INT` checks tell you the *platform* version but
-say nothing about the *module* version.  The **SDK Extensions** mechanism fills
-this gap.
+`derive_sdk` 的处理过程：
 
-### 54.4.2  How It Works
+1. 从每个挂载的 APEX（位于 `/apex/<name>/etc/sdkinfo.pb`）读取 `sdkinfo.pb`。
+2. 读取 `extensions_db`（一个版本要求的 protobuf 数据库）。
+3. 对于每个扩展（R、S、T、U、V、B、C、ad_services），计算满足所有模块要求的最高版本。
 
-Each Android release defines an **extension version** -- an integer that
-advances as modules in that "train" are updated together.  The version is
-derived at boot time by the `derive_sdk` binary, which inspects the actual
-versions of installed modules.
-
-The `derive_sdk` process:
-
-1. Reads `sdkinfo.pb` from each mounted APEX (at `/apex/<name>/etc/sdkinfo.pb`).
-2. Reads the `extensions_db` (a protobuf database of version requirements).
-3. For each extension (R, S, T, U, V, B, C, ad_services), calculates the
-   highest version where all module requirements are met.
-
-4. Sets system properties: `build.version.extensions.r`, `.s`, `.t`, ...,
-   `.c`.
+4. 设置系统属性：`build.version.extensions.r`、`.s`、`.t`、...、`.c`。
 
 ```cpp
 // Source: packages/modules/SdkExtensions/derive_sdk/derive_sdk.cpp
@@ -1794,7 +1615,7 @@ static const std::unordered_map<std::string, SdkModule> kApexNameToModule = {
 };
 ```
 
-Each extension train is associated with a set of modules:
+每个扩展列车都与一组模块关联：
 
 ```cpp
 // Source: packages/modules/SdkExtensions/derive_sdk/derive_sdk.cpp
@@ -1827,16 +1648,11 @@ static const std::unordered_set<SdkModule> kBModules = {SdkModule::NEURAL_NETWOR
 static const std::unordered_set<SdkModule> kCModules = {};
 ```
 
-Android 17 adds the `kCModules` set for the new "C" extension train.  It is
-empty today: the C axis exists so that *future* module updates can declare
-APIs targeting "Android 17 and up," but no module currently moves the C
-extension on its own.  The same pattern held for V (`kVModules` was, and still
-is, empty).
+Android 17 为新的「C」扩展列车添加了 `kCModules` 集合。目前它是空的：C 轴的存在是为了让*未来*的模块更新可以声明针对「Android 17 及以上版本」的 API，但目前还没有模块自行推动 C 扩展。同样的模式也适用于 V（`kVModules` 过去是、现在仍然是空的）。
 
-### 54.4.3  Version Derivation Algorithm
+### 54.4.3  版本推导算法
 
-The `GetSdkLevel` function determines the highest extension version whose
-requirements are all met:
+`GetSdkLevel` 函数确定满足所有要求的最高扩展版本：
 
 ```cpp
 // Source: packages/modules/SdkExtensions/derive_sdk/derive_sdk.cpp
@@ -1856,7 +1672,7 @@ int GetSdkLevel(const ExtensionDatabase& db,
 }
 ```
 
-And `VersionRequirementsMet` checks each module individually:
+而 `VersionRequirementsMet` 则逐个检查每个模块：
 
 ```cpp
 // Source: packages/modules/SdkExtensions/derive_sdk/derive_sdk.cpp
@@ -1879,10 +1695,7 @@ bool VersionRequirementsMet(
 }
 ```
 
-The algorithm: for each extension level (R, S, T, ...), iterate over all
-defined versions in the database.  For each version number, check if every
-required module meets the minimum version threshold.  The highest passing
-version number becomes the extension level.
+算法：对于每个扩展级别（R、S、T、…），遍历数据库中所有定义的版本。对于每个版本号，检查每个必需模块是否满足最低版本阈值。通过的最高版本号即为扩展级别。
 
 ```mermaid
 flowchart TD
@@ -1905,9 +1718,9 @@ flowchart TD
     J --> E
 ```
 
-### 54.4.4  The Java API: SdkExtensions Class
+### 54.4.4  Java API：SdkExtensions 类
 
-Apps query extension versions through `android.os.ext.SdkExtensions`:
+应用通过 `android.os.ext.SdkExtensions` 查询扩展版本：
 
 ```java
 // Source: packages/modules/SdkExtensions/java/android/os/ext/SdkExtensions.java
@@ -1973,9 +1786,9 @@ public class SdkExtensions {
 }
 ```
 
-### 54.4.5  Using Extension Versions in App Code
+### 54.4.5  在应用代码中使用扩展版本
 
-The typical pattern for an app developer:
+应用开发者的典型模式：
 
 ```java
 import android.os.Build;
@@ -1989,7 +1802,7 @@ if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
 }
 ```
 
-The `@RequiresExtension` annotation (from AndroidX) makes this more ergonomic:
+`@RequiresExtension` 注解（来自 AndroidX）使这一过程更加符合人体工程学：
 
 ```java
 @RequiresExtension(extension = Build.VERSION_CODES.TIRAMISU, version = 5)
@@ -1998,12 +1811,11 @@ public void useNewTiramisuApi() {
 }
 ```
 
-### 54.4.6  Worked Example: How Extension Version is Computed
+### 54.4.6  实例：如何计算扩展版本
 
-Let us walk through a concrete example of how `derive_sdk` computes the R
-extension version.
+让我们通过一个具体示例来了解 `derive_sdk` 如何计算 R 扩展版本。
 
-**Input**: The `extensions_db` contains the following (simplified) entries:
+**输入**：`extensions_db` 包含以下（简化后的）条目：
 
 ```
 version: 5
@@ -2021,7 +1833,7 @@ requirements:
   - module: TETHERING,       min_version: 7
 ```
 
-**Installed module versions** (from `sdkinfo.pb` in each APEX):
+**已安装的模块版本**（来自每个 APEX 的 `sdkinfo.pb`）：
 
 ```
 CONSCRYPT: 12
@@ -2030,41 +1842,33 @@ PERMISSIONS: 14
 TETHERING: 6
 ```
 
-**Evaluation**:
+**评估**：
 
-For version 5:
+对于版本 5：
 
-- CONSCRYPT 12 >= 10 -- pass
-- MEDIA 9 >= 8 -- pass
-- PERMISSIONS 14 >= 12 -- pass
-- TETHERING 6 >= 6 -- pass
-- **All met: version 5 is a candidate.**
+- CONSCRYPT 12 >= 10 —— 通过
+- MEDIA 9 >= 8 —— 通过
+- PERMISSIONS 14 >= 12 —— 通过
+- TETHERING 6 >= 6 —— 通过
+- **全部满足：版本 5 是一个候选。**
 
-For version 6:
+对于版本 6：
 
-- CONSCRYPT 12 >= 11 -- pass
-- MEDIA 9 >= 9 -- pass
-- PERMISSIONS 14 >= 14 -- pass
-- TETHERING 6 >= 7 -- **FAIL** (6 < 7)
-- **Not all met: version 6 is rejected.**
+- CONSCRYPT 12 >= 11 —— 通过
+- MEDIA 9 >= 9 —— 通过
+- PERMISSIONS 14 >= 14 —— 通过
+- TETHERING 6 >= 7 —— **失败**（6 < 7）
+- **并非全部满足：版本 6 被拒绝。**
 
-**Result**: R extension version = 5.
+**结果**：R 扩展版本 = 5。
 
-The TETHERING module at version 6 does not meet the minimum requirement of 7
-for extension version 6.  If Google pushes a Connectivity module update that
-brings TETHERING to version 7 or higher, the R extension version would
-automatically advance to 6 on the next reboot.
+TETHERING 模块版本 6 不满足扩展版本 6 的最低要求 7。如果 Google 推送一个连接性模块更新，将 TETHERING 提升到版本 7 或更高，那么在下一次重启时，R 扩展版本将自动前进到 6。
 
-This mechanism ensures that apps can trust extension version checks: if
-`SdkExtensions.getExtensionVersion(R) >= 6`, then *all* modules in the R
-train are at or above the required versions, and all APIs introduced in R
-extension 6 are available.
+这种机制确保应用可以信任扩展版本检查：如果 `SdkExtensions.getExtensionVersion(R) >= 6`，那么 R 列车中的*所有*模块都达到或超过所需版本，并且 R 扩展 6 中引入的所有 API 都可用。
 
-### 54.4.7  Ad Services Extension
+### 54.4.7  Ad Services 扩展
 
-The Ad Services extension is a special case: it has its own independent
-extension track (`AD_SERVICES = 1_000_000`) because the Privacy Sandbox
-APIs evolve on a different cadence from the platform extensions:
+Ad Services 扩展是一个特例：它有自己独立的扩展轨道（`AD_SERVICES = 1_000_000`），因为 Privacy Sandbox API 的演进节奏与平台扩展不同：
 
 ```java
 // Source: packages/modules/SdkExtensions/java/android/os/ext/SdkExtensions.java
@@ -2080,7 +1884,7 @@ if (SdkLevel.isAtLeastT()) {
 }
 ```
 
-Apps that use Privacy Sandbox APIs check:
+使用 Privacy Sandbox API 的应用会检查：
 
 ```java
 if (SdkExtensions.getExtensionVersion(SdkExtensions.AD_SERVICES) >= 4) {
@@ -2088,9 +1892,9 @@ if (SdkExtensions.getExtensionVersion(SdkExtensions.AD_SERVICES) >= 4) {
 }
 ```
 
-### 54.4.8  The SdkExtensions APEX
+### 54.4.8  SdkExtensions APEX
 
-The SdkExtensions module itself is packaged as an APEX:
+SdkExtensions 模块本身被打包为一个 APEX：
 
 ```
 // Source: packages/modules/SdkExtensions/Android.bp
@@ -2113,26 +1917,17 @@ apex {
 }
 ```
 
-It bundles:
+它捆绑了：
 
-- `derive_sdk` -- The binary that computes extension versions at boot.
-- `derive_classpath` -- A binary that generates the DEX2OAT boot classpath
-  configuration based on installed modules.
+- `derive_sdk` —— 在启动时计算扩展版本的二进制文件。
+- `derive_classpath` —— 根据已安装模块生成 DEX2OAT 启动类路径配置的二进制文件。
 
-- `extensions_db` -- The protobuf database of version requirements.
-- `framework-sdkextensions.jar` -- The Java API (`SdkExtensions` class).
+- `extensions_db` —— 版本要求的 protobuf 数据库。
+- `framework-sdkextensions.jar` —— Java API（`SdkExtensions` 类）。
 
-The `extensions_db` source lives in
-`packages/modules/SdkExtensions/gen_sdk/extensions_db.textpb`.  In Android 17
-the highest defined extension is **version 22**, at which most modules (ART,
-Conscrypt, Media, MediaProvider, Permissions, StatsD, Tethering, AppSearch,
-OnDevicePersonalization, ConfigInfrastructure, HealthFitness, NeuralNetworks,
-and others) are pinned.  Two modules are frozen below the current baseline:
-`gen_sdk/gen_sdk.py` lists `AD_SERVICES` and `EXT_SERVICES` in its
-`skipped_modules` set, holding both at version 20 (AdServices is discontinued
-after 20; ExtServices is no longer needed past 20).
+`extensions_db` 的源代码位于 `packages/modules/SdkExtensions/gen_sdk/extensions_db.textpb`。在 Android 17 中，最高定义的扩展是**版本 22**，此时大多数模块（ART、Conscrypt、Media、MediaProvider、Permissions、StatsD、Tethering、AppSearch、OnDevicePersonalization、ConfigInfrastructure、HealthFitness、NeuralNetworks 等）都被固定。有两个模块低于当前基线：`gen_sdk/gen_sdk.py` 在其 `skipped_modules` 集合中列出了 `AD_SERVICES` 和 `EXT_SERVICES`，将两者都保持在版本 20（AdServices 在 20 之后停止发行；ExtServices 在 20 之后不再需要）。
 
-### 54.4.9  Extension Version Lifecycle
+### 54.4.9  扩展版本生命周期
 
 ```mermaid
 sequenceDiagram
@@ -2158,17 +1953,13 @@ sequenceDiagram
 ```
 
 ---
+## 54.5 模块边界（Module Boundaries）
 
-## 54.5  Module Boundaries
+Mainline 模块必须与平台及其他模块共存，同时维持严格的接口边界。本节解释有关模块内可以包含什么、不可以包含什么的规则。
 
-Mainline modules must coexist with both the platform and other modules while
-maintaining strict interface boundaries.  This section explains the rules that
-govern what can and cannot be inside a module.
+### 54.5.1 `apex_available` 属性
 
-### 54.5.1  The `apex_available` Property
-
-Every library, binary, or app that wants to be included in an APEX must declare
-which APEXes it is available for:
+每个想要包含在 APEX 中的库、二进制文件或应用都必须声明它对哪些 APEX 可用：
 
 ```go
 // Source: build/soong/android/apex.go
@@ -2185,8 +1976,7 @@ type ApexProperties struct {
 }
 ```
 
-For example, a library that should be available to both the platform and the
-Connectivity APEX would declare:
+例如，一个应对平台和 Connectivity APEX 都可用的库会声明：
 
 ```
 cc_library {
@@ -2198,15 +1988,11 @@ cc_library {
 }
 ```
 
-The build system enforces that a module cannot be included in an APEX unless
-its `apex_available` list permits it.  This prevents accidental dependency
-bloat and ensures clear ownership.
+构建系统强制要求，除非模块的 `apex_available` 列表允许，否则不能将其包含在 APEX 中。这可以防止意外的依赖膨胀，并确保明确的所有权。
 
-### 54.5.2  API Surface Levels
+### 54.5.2 API 表面层级（API Surface Levels）
 
-Mainline modules interact with the platform and with each other through
-carefully defined API surfaces.  The `java_sdk_library` module type in Soong
-generates multiple API scopes:
+Mainline 模块通过精心定义的 API 表面与平台及其他模块交互。Soong 中的 `java_sdk_library` 模块类型会生成多个 API 作用域：
 
 ```go
 // Source: build/soong/java/sdk_library.go
@@ -2239,15 +2025,15 @@ apiScopeSystemServer = initApiScope(&apiScope{
 })
 ```
 
-These map to five distinct API surfaces:
+这些映射到五个不同的 API 表面：
 
-| Surface | Annotation | Who Can Use It |
+| 表面 | 注解 (Annotation) | 谁可以使用 |
 |---------|-----------|---------------|
-| **Public** | (none) | Any app (stable, CTS-tested) |
-| **System** | `@SystemApi(PRIVILEGED_APPS)` | Privileged apps and system services |
-| **Module-lib** | `@SystemApi(MODULE_LIBRARIES)` | Other Mainline modules only |
-| **System-server** | `@SystemApi(SYSTEM_SERVER)` | System server process only |
-| **Test** | `@TestApi` | CTS and other test suites |
+| **公共 (Public)** | (无) | 任何应用（稳定、CTS 测试） |
+| **系统 (System)** | `@SystemApi(PRIVILEGED_APPS)` | 特权应用和系统服务 |
+| **模块库 (Module-lib)** | `@SystemApi(MODULE_LIBRARIES)` | 仅其他 Mainline 模块 |
+| **系统服务器 (System-server)** | `@SystemApi(SYSTEM_SERVER)` | 仅系统服务器进程 |
+| **测试 (Test)** | `@TestApi` | CTS 及其他测试套件 |
 
 ```mermaid
 graph TB
@@ -2266,19 +2052,14 @@ graph TB
     end
 ```
 
-### 54.5.3  Hidden API Enforcement
+### 54.5.3 隐藏 API 执行（Hidden API Enforcement）
 
-APIs not annotated with any of the above markers are considered **hidden APIs**.
-Mainline modules are subject to hidden-API enforcement just like regular apps:
+没有任何上述标记注解的 API 被视为 **隐藏 API（hidden APIs）**。Mainline 模块与普通应用一样受隐藏 API 执行规则的约束：
 
-- The build system tracks hidden APIs through `hidden_api` stanza in
-  bootclasspath fragment definitions.
+- 构建系统通过引导类路径（bootclasspath）片段定义中的 `hidden_api` 节来跟踪隐藏 API。
+- 在运行时，`libnativeloader` 和 ART 根据调用模块的 API 级别强制执行访问限制。
 
-- At runtime, the `libnativeloader` and ART enforce access restrictions based
-  on the calling module's API level.
-
-A bootclasspath fragment declares which packages it owns and their hidden API
-flags:
+引导类路径片段会声明它拥有哪些包以及它们的隐藏 API 标志：
 
 ```
 bootclasspath_fragment {
@@ -2292,56 +2073,44 @@ bootclasspath_fragment {
 }
 ```
 
-### 54.5.4  What Can Be in a Module
+### 54.5.4 模块中可以包含什么
 
-A Mainline module (APEX) can contain:
+一个 Mainline 模块（APEX）可以包含：
 
-| Content Type | Build Module Type | Property |
+| 内容类型 | 构建模块类型 | 属性 |
 |-------------|------------------|----------|
-| Native shared libraries | `cc_library` | `native_shared_libs` |
-| Native executables | `cc_binary` | `binaries` |
-| JNI libraries | `cc_library` (with `is_jni: true`) | `jni_libs` |
-| Java libraries | `java_library` | `java_libs` |
-| Bootclasspath fragments | `bootclasspath_fragment` | `bootclasspath_fragments` |
-| System server fragments | `systemserverclasspath_fragment` | `systemserverclasspath_fragments` |
-| Android apps (APKs) | `android_app` | `apps` |
-| Shell scripts | `sh_binary` | `sh_binaries` |
-| Configuration files | `prebuilt_etc` | `prebuilts` |
-| Rust dynamic libraries | `rust_library` | `rust_dyn_libs` |
-| Filesystem images | `android_filesystem` | `filesystems` |
-| Runtime resource overlays | `runtime_resource_overlay` | `rros` |
-| Compat config files | `platform_compat_config` | `compat_configs` |
+| 原生共享库 | `cc_library` | `native_shared_libs` |
+| 原生可执行文件 | `cc_binary` | `binaries` |
+| JNI 库 | `cc_library` (带有 `is_jni: true`) | `jni_libs` |
+| Java 库 | `java_library` | `java_libs` |
+| 引导类路径片段 | `bootclasspath_fragment` | `bootclasspath_fragments` |
+| 系统服务器类路径片段 | `systemserverclasspath_fragment` | `systemserverclasspath_fragments` |
+| Android 应用 (APK) | `android_app` | `apps` |
+| Shell 脚本 | `sh_binary` | `sh_binaries` |
+| 配置文件 | `prebuilt_etc` | `prebuilts` |
+| Rust 动态库 | `rust_library` | `rust_dyn_libs` |
+| 文件系统镜像 | `android_filesystem` | `filesystems` |
+| 运行时资源叠加 | `runtime_resource_overlay` | `rros` |
+| 兼容性配置文件 | `platform_compat_config` | `compat_configs` |
 
-### 54.5.5  What Cannot Be in a Module
+### 54.5.5 模块中不能包含什么
 
-Not everything can be modularized.  The following constraints apply:
+并非所有内容都能模块化。适用以下约束：
 
-1. **Kernel modules** -- Kernel code is updated through GKI, not APEX.
-2. **HAL implementations** -- HALs are vendor-specific; they use VINTF
-   manifests and are not part of Mainline (though vendor APEXes exist).
+1. **内核模块** —— 内核代码通过 GKI 更新，而非 APEX。
+2. **HAL 实现** —— HAL 是供应商特定的；它们使用 VINTF 清单，不属于 Mainline（尽管存在供应商 APEX）。
+3. **启动关键 init 脚本** —— 最早期 init 阶段必须在没有任何 APEX 挂载的情况下工作。
+4. **SELinux 策略** —— 基础策略随平台提供；模块仅为其自身的挂载点贡献 `file_contexts`。
+5. **来自 framework-res 的资源** —— 核心框架资源不在 APEX 中（但叠加层是可能的）。
 
-3. **Boot-critical init scripts** -- The very earliest init stages must work
-   without any APEX mounted.
+### 54.5.6 模块依赖与 `min_sdk_version`
 
-4. **SELinux policy** -- Base policy ships with the platform; modules only
-   contribute `file_contexts` for their own mount points.
+每个 APEX 声明一个 `min_sdk_version`，它决定了：
 
-5. **Resources from framework-res** -- Core framework resources are not in an
-   APEX (though overlays are possible).
+- 可以安装该 APEX 的最低平台版本。
+- 模块的原生代码可以使用哪些 NDK/SDK API。
 
-### 54.5.6  Module Dependencies and `min_sdk_version`
-
-Each APEX declares a `min_sdk_version` that determines:
-
-- The minimum platform version on which the APEX can be installed.
-- Which NDK/SDK APIs the module's native code can use.
-
-The `packages/modules/common/sdk/Android.bp` file defines standard defaults
-for each launch window.  The lowest supported `min_sdk_version` is itself a
-release-flag decision in Android 17: `APEX_LOWEST_MIN_SDK_VERSION` is `"30"`
-(R) by default but flips to `"31"` (S) when
-`RELEASE_DEPRECATE_MAINLINE_R_SUPPORT` is set, reflecting the gradual sunset of
-R-era module support:
+文件 `packages/modules/common/sdk/Android.bp` 为每个发布窗口定义了标准默认值。支持的最低 `min_sdk_version` 本身是 Android 17 中的一个发布标志决策：`APEX_LOWEST_MIN_SDK_VERSION` 默认为 `"30"` (R)，但当设置了 `RELEASE_DEPRECATE_MAINLINE_R_SUPPORT` 时，它会翻转为 `"31"` (S)，反映了 R 时代模块支持的逐步淘汰：
 
 ```
 // Source: packages/modules/common/sdk/Android.bp
@@ -2394,12 +2163,9 @@ apex_defaults {
 }
 ```
 
-As of Android 17 the highest launch-window default is still
-`b-launched-apex-module` (`min_sdk_version: "36"`); there is no
-`c-launched-apex-module` yet, so the Android 17 newcomers `NpuManager` and
-`WebApp` both inherit the `b-launched` defaults.
+截至 Android 17，最高的发布窗口默认值仍是 `b-launched-apex-module`（`min_sdk_version: "36"`）；目前还没有 `c-launched-apex-module`，因此 Android 17 的新成员 `NpuManager` 和 `WebApp` 都继承 `b-launched` 默认值。
 
-All updatable APEXes inherit from `any-launched-apex-modules`:
+所有可更新的 APEX 都继承自 `any-launched-apex-modules`：
 
 ```
 // Source: packages/modules/common/sdk/Android.bp
@@ -2410,16 +2176,15 @@ apex_defaults {
 }
 ```
 
-This sets `updatable: true`, which triggers additional build-time checks:
+这会设置 `updatable: true`，从而触发额外的构建时检查：
 
-- All native dependencies must use stable NDK APIs.
-- All Java dependencies must use `sdk_version: "module_current"` or lower.
-- Symbol versioning is enforced for shared libraries.
+- 所有原生依赖必须使用稳定的 NDK API。
+- 所有 Java 依赖必须使用 `sdk_version: "module_current"` 或更低版本。
+- 共享库强制执行符号版本控制。
 
-### 54.5.7  Dynamic Common Lib APEXes (DCLA)
+### 54.5.7 动态公共库 APEX（DCLA）
 
-Some modules use the **DCLA** (Dynamic Common Lib APEX) strategy to share
-native libraries across multiple APEXes without duplicating them:
+一些模块使用 **DCLA**（Dynamic Common Lib APEX，动态公共库 APEX）策略来跨多个 APEX 共享原生库而无需重复：
 
 ```
 // Source: packages/modules/common/sdk/Android.bp
@@ -2440,22 +2205,15 @@ library_linking_strategy_apex_defaults {
 }
 ```
 
-When DCLA is enabled, shared libraries like `libc++` and `libcrypto` are
-loaded from a shared location rather than being duplicated in each APEX.
-This reduces on-device storage but requires API level 31+ for the shared
-library loading infrastructure.
+启用 DCLA 后，像 `libc++` 和 `libcrypto` 这样的共享库会从共享位置加载，而不是在每个 APEX 中重复。这减少了设备上的存储空间，但需要 API 级别 31+ 来支持共享库加载基础设施。
 
-### 54.5.8  Cross-Module Dependencies
+### 54.5.8 跨模块依赖
 
-Modules can depend on each other through:
+模块可以通过以下方式相互依赖：
 
-1. **provideNativeLibs / requireNativeLibs** -- Declared in the APEX manifest,
-   these let one APEX export a native library that another APEX imports.
-
-2. **java_sdk_library** -- Provides stable Java API stubs that other modules
-   compile against.
-
-3. **Stable AIDL** -- For IPC between services in different modules.
+1. **provideNativeLibs / requireNativeLibs** —— 在 APEX 清单中声明，允许一个 APEX 导出原生库供另一个 APEX 导入。
+2. **java_sdk_library** —— 提供稳定的 Java API 存根，其他模块可以针对其进行编译。
+3. **稳定 AIDL（Stable AIDL）** —— 用于不同模块中服务之间的 IPC。
 
 ```mermaid
 graph LR
@@ -2479,11 +2237,9 @@ graph LR
     DS -->|"reads sdkinfo.pb from"| FW_CONN
 ```
 
-### 54.5.9  The `apex_available` Enforcement Mechanism
+### 54.5.9 `apex_available` 强制机制
 
-The build system enforces `apex_available` at the Soong module-graph level.
-The `ApexModule` interface in `build/soong/android/apex.go` defines the
-contract:
+构建系统在 Soong 模块图级别强制 `apex_available`。`build/soong/android/apex.go` 中的 `ApexModule` 接口定义了契约：
 
 ```go
 // Source: build/soong/android/apex.go
@@ -2512,37 +2268,29 @@ type ApexModule interface {
 }
 ```
 
-When an APEX definition references a library (e.g., `native_shared_libs:
-["libfoo"]`), the build system:
+当 APEX 定义引用一个库（例如 `native_shared_libs: ["libfoo"]`）时，构建系统：
 
-1. Creates an APEX variant of `libfoo` through the `apexTransitionMutator`.
-2. Checks that `libfoo`'s `apex_available` list includes the APEX name.
-3. Validates that `libfoo`'s `min_sdk_version` is compatible with the APEX.
-4. Transitively checks all dependencies of `libfoo`.
+1. 通过 `apexTransitionMutator` 创建 `libfoo` 的 APEX 变体。
+2. 检查 `libfoo` 的 `apex_available` 列表是否包含 APEX 名称。
+3. 验证 `libfoo` 的 `min_sdk_version` 与 APEX 兼容。
+4. 传递性地检查 `libfoo` 的所有依赖。
 
-If any check fails, the build aborts with a clear error message indicating
-which module violates the boundary.
+如果任何检查失败，构建将中止，并显示清晰的错误消息，指示哪个模块违反了边界。
 
-### 54.5.10  Linker Namespace Configuration
+### 54.5.10 链接器命名空间配置（Linker Namespace Configuration）
 
-When an APEX is activated, its native libraries need their own linker
-namespace to avoid conflicts with platform libraries and other APEXes.  The
-`linkerconfig` tool generates namespace configuration dynamically based on the
-activated APEXes.
+当 APEX 被激活时，其原生库需要自己的链接器命名空间，以避免与平台库及其他 APEX 冲突。`linkerconfig` 工具会根据激活的 APEX 动态生成命名空间配置。
 
-Each APEX's `apex_manifest.pb` declares:
+每个 APEX 的 `apex_manifest.pb` 声明：
 
-- `provideNativeLibs` -- Libraries this APEX exports to others.
-- `requireNativeLibs` -- Libraries this APEX needs from others.
+- `provideNativeLibs` —— 此 APEX 导出给其他 APEX 的库。
+- `requireNativeLibs` —— 此 APEX 需要从其他 APEX 获取的库。
 
-The linker configuration ensures:
+链接器配置确保：
 
-- Libraries inside an APEX can see each other.
-- Libraries from the platform are accessible only through the platform
-  namespace.
-
-- Cross-APEX library sharing follows explicit `provideNativeLibs` /
-  `requireNativeLibs` declarations.
+- APEX 内的库可以相互可见。
+- 平台上的库只能通过平台命名空间访问。
+- 跨 APEX 库共享遵循显式的 `provideNativeLibs` / `requireNativeLibs` 声明。
 
 ```mermaid
 graph TB
@@ -2564,14 +2312,11 @@ graph TB
     end
 ```
 
-### 54.5.11  Bootclasspath and System Server Classpath
+### 54.5.11 引导类路径和系统服务器类路径
 
-Java-containing Mainline modules participate in the boot classpath through
-**bootclasspath fragments** and **systemserverclasspath fragments**.  These
-fragments define which JAR files from the module should be added to the
-classpath.
+包含 Java 的 Mainline 模块通过 **引导类路径片段（bootclasspath fragments）** 和 **系统服务器类路径片段（systemserverclasspath fragments）** 参与引导类路径。这些片段定义了模块中哪些 JAR 文件应被添加到类路径。
 
-A bootclasspath fragment declaration:
+一个引导类路径片段的声明：
 
 ```
 bootclasspath_fragment {
@@ -2588,24 +2333,20 @@ bootclasspath_fragment {
 }
 ```
 
-At boot time, the `derive_classpath` binary (from the SdkExtensions module)
-reads the active APEXes and generates:
+在启动时，`derive_classpath` 二进制文件（来自 SdkExtensions 模块）读取活动的 APEX 并生成：
 
-- `BOOTCLASSPATH` -- The list of JARs for the boot class loader.
-- `DEX2OATBOOTCLASSPATH` -- The subset compiled ahead-of-time by dex2oat.
-- `SYSTEMSERVERCLASSPATH` -- JARs loaded into the system server process.
+- `BOOTCLASSPATH` —— 引导类加载器的 JAR 列表。
+- `DEX2OATBOOTCLASSPATH` —— 由 dex2oat 预先编译的子集。
+- `SYSTEMSERVERCLASSPATH` —— 加载到系统服务器进程中的 JAR。
 
-This dynamic generation is essential because the set of active modules can
-change with updates, and the classpath must always reflect what is actually
-installed.
+这种动态生成至关重要，因为活动模块集可能随更新而变化，类路径必须始终反映实际安装的内容。
 
 ---
+## 54.6 模块开发（Module Development）
 
-## 54.6  Module Development
+### 54.6.1 构建主模块（Building a Mainline Module）
 
-### 54.6.1  Building a Mainline Module
-
-Building a specific module:
+构建特定模块：
 
 ```bash
 # Build a single APEX
@@ -2618,19 +2359,19 @@ $ m mainline_modules
 $ m com.android.sdkext && adb install out/target/product/generic_arm64/system/apex/com.android.sdkext.apex
 ```
 
-### 54.6.2  Anatomy of a Module Build
+### 54.6.2 模块构建的结构（Anatomy of a Module Build）
 
-A complete module definition typically involves:
+一个完整的模块定义通常包含：
 
-1. **APEX definition** (`Android.bp` in module's `apex/` directory)
-2. **APEX key** (`apex_key` module)
-3. **Certificate** (`android_app_certificate` module)
-4. **Bootclasspath fragment** (for Java-containing modules)
-5. **System server classpath fragment** (for modules with system server code)
-6. **Framework library** (usually `java_sdk_library`)
-7. **Service implementation** (usually `java_library`)
+1. **APEX 定义**（`Android.bp` 位于模块的 `apex/` 目录）
+2. **APEX 密钥**（`apex_key` 模块）
+3. **证书**（`android_app_certificate` 模块）
+4. **启动类路径片段（Bootclasspath fragment）**（针对包含 Java 的模块）
+5. **系统服务类路径片段（System server classpath fragment）**（针对包含系统服务代码的模块）
+6. **框架库（Framework library）**（通常为 `java_sdk_library`）
+7. **服务实现（Service implementation）**（通常为 `java_library`）
 
-Here is the minimal structure, using the SdkExtensions module as an example:
+以下是以 `SdkExtensions` 模块为例的最小结构：
 
 ```
 packages/modules/SdkExtensions/
@@ -2650,11 +2391,11 @@ packages/modules/SdkExtensions/
 +-- javatests/                    # Tests
 ```
 
-### 54.6.3  Creating a New Module from Scratch
+### 54.6.3 从头创建新模块（Creating a New Module from Scratch）
 
-If you were to create a new Mainline module, the steps would be:
+若要新建一个主模块（Mainline module），步骤如下：
 
-**Step 1: Generate signing keys.**
+**步骤 1：生成签名密钥。**
 
 ```bash
 # Generate AVB key pair
@@ -2667,7 +2408,7 @@ $ development/tools/make_key com.android.mymodule \
     '/CN=com.android.mymodule'
 ```
 
-**Step 2: Write the Android.bp.**
+**步骤 2：编写 `Android.bp`。**
 
 ```
 apex {
@@ -2695,7 +2436,7 @@ android_app_certificate {
 }
 ```
 
-**Step 3: Write the APEX manifest.**
+**步骤 3：编写 APEX 清单（manifest）。**
 
 ```json
 {
@@ -2704,7 +2445,7 @@ android_app_certificate {
 }
 ```
 
-**Step 4: Create SELinux file contexts.**
+**步骤 4：创建 SELinux 文件上下文（file contexts）。**
 
 ```
 # system/sepolicy/apex/com.android.mymodule-file_contexts
@@ -2713,7 +2454,7 @@ android_app_certificate {
 /lib(64)?(/.*)?  u:object_r:system_lib_file:s0
 ```
 
-**Step 5: Declare apex_available in all dependencies.**
+**步骤 5：在所有依赖项中声明 `apex_available`。**
 
 ```
 cc_library {
@@ -2726,12 +2467,11 @@ cc_library {
 }
 ```
 
-### 54.6.4  Testing Mainline Modules
+### 54.6.4 测试主模块（Testing Mainline Modules）
 
-#### CTS (Compatibility Test Suite)
+#### CTS（兼容性测试套件，Compatibility Test Suite）
 
-CTS tests verify that the device behaves correctly with the installed module
-versions.  Many module-specific CTS tests live alongside the module source:
+CTS 测试用于验证设备在安装的模块版本下行为是否正确。许多模块特定的 CTS 测试与模块源码位于同一位置：
 
 ```
 packages/modules/SdkExtensions/javatests/
@@ -2739,10 +2479,9 @@ packages/modules/SdkExtensions/javatests/
 +-- com/android/sdkext/extensions/SdkExtensionsHostTest.java
 ```
 
-#### MTS (Mainline Test Suite)
+#### MTS（主模块测试套件，Mainline Test Suite）
 
-MTS is a subset of CTS designed specifically for testing Mainline module
-updates.  It can be run independently:
+MTS 是 CTS 的子集，专门用于测试主模块更新。它可以独立运行：
 
 ```bash
 # Run MTS for a specific module
@@ -2752,9 +2491,9 @@ $ atest --mts com.android.sdkext.tests
 $ cts-tradefed run mts --module SdkExtensionsTests
 ```
 
-#### Unit Tests
+#### 单元测试（Unit Tests）
 
-Individual module components have their own unit tests:
+各个模块组件有自己的单元测试：
 
 ```bash
 # Run apexd unit tests
@@ -2769,8 +2508,7 @@ $ atest derive_sdk_test
 
 #### TEST_MAPPING
 
-Modules use `TEST_MAPPING` files to declare which tests should run during
-pre-submit and post-submit:
+模块使用 `TEST_MAPPING` 文件来声明在提交前（pre-submit）和提交后（post-submit）应运行的测试：
 
 ```json
 {
@@ -2784,27 +2522,25 @@ pre-submit and post-submit:
 }
 ```
 
-### 54.6.5  Installing and Updating on Device
+### 54.6.5 在设备上安装和更新（Installing and Updating on Device）
 
-**Install a locally-built APEX:**
+**安装本地构建的 APEX：**
 
 ```bash
 $ adb install --staged out/target/product/generic_arm64/system/apex/com.android.sdkext.apex
 $ adb reboot
 ```
 
-The `--staged` flag is required for APEXes because they need a reboot to
-activate (unless the APEX supports rebootless update via
-`supportsRebootlessUpdate` in the manifest).
+对于 APEX 文件，必须使用 `--staged` 标志，因为它们需要重启才能激活（除非该 APEX 通过清单中的 `supportsRebootlessUpdate` 支持免重启更新）。
 
-**Revert to the pre-installed version:**
+**恢复到预安装版本：**
 
 ```bash
 $ adb shell cmd -w apexservice revertActiveSession
 $ adb reboot
 ```
 
-**Check installed APEX versions:**
+**检查已安装的 APEX 版本：**
 
 ```bash
 $ adb shell pm list packages --apex-only --show-versioncode
@@ -2823,11 +2559,9 @@ package:com.android.wifi versionCode:370090000
 ...
 ```
 
-(On an Android 17 trunk-staging build the version codes start with `370…`; on
-older builds the leading SDK segment is lower, e.g. `340…` on the
-Tiramisu-era image.)
+（在 Android 17 主干暂存（trunk-staging）构建中，版本号以 `370…` 开头；在较旧的构建中，前导的 SDK 段较低，例如在 Tiramisu 时代的镜像上为 `340…`。）
 
-**Inspect a mounted APEX:**
+**检查已挂载的 APEX：**
 
 ```bash
 $ adb shell ls /apex/com.android.sdkext/
@@ -2838,7 +2572,7 @@ javalib/
 $ adb shell cat /apex/apex-info-list.xml
 ```
 
-**Query extension versions:**
+**查询扩展版本：**
 
 ```bash
 $ adb shell getprop build.version.extensions.r
@@ -2851,16 +2585,16 @@ $ adb shell getprop build.version.extensions.c
 22
 ```
 
-### 54.6.6  Debugging APEX Issues
+### 54.6.6 调试 APEX 问题（Debugging APEX Issues）
 
-**Check apexd logs:**
+**检查 `apexd` 日志：**
 
 ```bash
 $ adb logcat -s apexd
 $ adb logcat -s apexd-bootstrap
 ```
 
-**Examine the APEX database:**
+**检查 APEX 数据库：**
 
 ```bash
 # List all activated APEXes
@@ -2870,23 +2604,23 @@ $ adb shell cmd -w apexservice getActivePackages
 $ adb shell cmd -w apexservice getApexInfo com.android.sdkext
 ```
 
-**Inspect APEX file contents from host:**
+**从宿主机检查 APEX 文件内容：**
 
 ```bash
 $ deapexer list com.android.sdkext.apex
 $ deapexer extract com.android.sdkext.apex output_dir/
 ```
 
-**Check SELinux contexts:**
+**检查 SELinux 上下文：**
 
 ```bash
 $ adb shell ls -Z /apex/com.android.sdkext/
 $ adb shell ls -Z /apex/com.android.sdkext/bin/
 ```
 
-### 54.6.7  Staged Sessions and Update Workflow
+### 54.6.7 暂存会话（Staged Sessions）与更新工作流（Update Workflow）
 
-The complete lifecycle of a Mainline module update:
+主模块更新的完整生命周期：
 
 ```mermaid
 stateDiagram-v2
@@ -2905,7 +2639,7 @@ stateDiagram-v2
     Active --> [*]
 ```
 
-### 54.6.8  The APEX Build Pipeline (Full)
+### 54.6.8 APEX 构建管道（完整）（The APEX Build Pipeline）
 
 ```mermaid
 flowchart TB
@@ -2933,10 +2667,9 @@ flowchart TB
     end
 ```
 
-### 54.6.9  The APEX Service Interface (AIDL)
+### 54.6.9 APEX 服务接口（AIDL）（The APEX Service Interface）
 
-The `apexd` daemon exposes an AIDL service interface that `PackageManager` and
-other system components use to manage APEX packages.  Key methods include:
+守护进程 `apexd` 暴露了一个 AIDL 服务接口，`PackageManager` 和其他系统组件通过该接口管理 APEX 包。关键方法包括：
 
 ```
 // Source: system/apex/apexd/aidl (simplified interface)
@@ -2956,109 +2689,86 @@ interface IApexService {
 }
 ```
 
-The `installAndActivatePackage` method is the entry point for rebootless
-updates.  It validates the caller (must be system or root), verifies the
-package, and performs the activation steps described in Section 54.2.11.
+`installAndActivatePackage` 方法是免重启更新的入口。它会验证调用者（必须是系统或 root 用户）、验证包，并执行第 54.2.11 节中描述的激活步骤。
 
-### 54.6.10  Continuous Integration and Module Testing
+### 54.6.10 持续集成与模块测试（Continuous Integration and Module Testing）
 
-Mainline modules follow a rigorous testing pipeline:
+主模块遵循严格的测试管道：
 
-**Pre-submit (before code lands):**
+**提交前（代码合入前）：**
 
-1. Unit tests (specified in `TEST_MAPPING`).
-2. Build verification (module must build cleanly).
-3. API compatibility checks (no breaking changes to stable APIs).
+1. 单元测试（在 `TEST_MAPPING` 中指定）。
+2. 构建验证（模块必须能够干净构建）。
+3. API 兼容性检查（不对稳定 API 进行破坏性更改）。
 
-**Post-submit (after code lands):**
+**提交后（代码合入后）：**
 
-1. MTS (Mainline Test Suite) runs on multiple device types.
-2. CTS (Compatibility Test Suite) for behavior verification.
-3. Performance benchmarks to catch regressions.
+1. 在多种设备类型上运行 MTS（主模块测试套件）。
+2. 对行为验证运行 CTS（兼容性测试套件）。
+3. 性能基准测试，以捕获回归问题。
 
-**Before module release:**
+**模块发布前：**
 
-1. Full MTS pass on target devices.
-2. Dogfood deployment to internal devices.
-3. Staged rollout (1%, 5%, 25%, 50%, 100%).
-4. Monitoring for crash rates, ANR rates, and metric anomalies.
+1. 在目标设备上通过完整的 MTS。
+2. 在内部设备上执行 Dogfood 部署。
+3. 分阶段推出（1%、5%、25%、50%、100%）。
+4. 监控崩溃率、ANR 率和指标异常。
 
-### 54.6.11  Handling API Evolution in Modules
+### 54.6.11 处理模块中的 API 演进（Handling API Evolution in Modules）
 
-When a Mainline module adds a new API, the process is:
+当主模块添加新 API 时，流程如下：
 
-1. Add the API with appropriate annotations (`@SystemApi`, `@TestApi`, etc.).
-2. Update the API surface files (`current.txt` / `system-current.txt`).
-3. Run `m update-api` to regenerate API tracking files.
-4. Add CTS tests for the new API.
-5. If the API should be gated on extension version, add the module to the
-   appropriate extension train in `derive_sdk.cpp`.
+1. 使用适当的注解（`@SystemApi`、`@TestApi` 等）添加 API。
+2. 更新 API 表面文件（`current.txt` / `system-current.txt`）。
+3. 运行 `m update-api` 重新生成 API 跟踪文件。
+4. 为新 API 添加 CTS 测试。
+5. 如果该 API 应受扩展版本控制，则在 `derive_sdk.cpp` 中将该模块添加到相应的扩展列车（extension train）中。
 
-For example, if a new API was added to the Permission module for the T
-extension train at version 5, the `extensions_db` would be updated to require
-a minimum Permission module version that includes the new API.
+例如，如果为 T 扩展列车（版本 5）的 Permission 模块添加了一个新 API，则需要更新 `extensions_db`，要求最小 Permission 模块版本包含该新 API。
 
-### 54.6.12  Debugging Build Failures
+### 54.6.12 调试构建失败（Debugging Build Failures）
 
-Common build issues with Mainline modules:
+主模块的常见构建问题：
 
-**`apex_available` violations:**
+**`apex_available` 违规：**
 
 ```
 error: "libfoo" is not available for "com.android.mymodule"
     Add "com.android.mymodule" to apex_available of "libfoo"
 ```
 
-Fix: Add the APEX name to the library's `apex_available` property.
+修复：将 APEX 名称添加到库的 `apex_available` 属性中。
 
-**`min_sdk_version` violations:**
+**`min_sdk_version` 违规：**
 
 ```
 error: "libfoo" with min_sdk_version "current" cannot be used
     in "com.android.mymodule" with min_sdk_version "30"
 ```
 
-Fix: Set a concrete `min_sdk_version` on the dependency library.
+修复：在依赖库上设置具体的 `min_sdk_version`。
 
-**Updatable module restrictions:**
+**可更新模块限制（Updatable module restrictions）：**
 
 ```
 error: "com.android.mymodule" is updatable but references "libbar"
     which uses unstable platform APIs
 ```
 
-Fix: Ensure all dependencies use stable API levels (NDK, SDK stubs).
+修复：确保所有依赖项使用稳定的 API 级别（NDK、SDK 桩（stubs））。
 
-### 54.6.13  Module Versioning Strategy
+### 54.6.13 模块版本化策略（Module Versioning Strategy）
 
-At the source level, an APEX simply carries an `int64 version` in its
-`apex_manifest.pb` (see Section 54.2.3), and `SelectApexForActivation()` always
-prefers the higher number.  AOSP builds stamp this with the platform build
-number, so a locally built APEX reports a version code like `370090000` for an
-Android 17 (`bp1a`-style) trunk-staging build.
+在源码层面，APEX 仅在其 `apex_manifest.pb` 中携带一个 `int64 version`（参见第 54.2.3 节），而 `SelectApexForActivation()` 始终优先选择较高的数字。AOSP 构建会将平台构建号打上该版本，因此对于 Android 17（`bp1a` 风格）的主干暂存构建，本地构建的 APEX 报告的版本号类似 `370090000`。
 
-The released-train version codes that Google publishes follow a structured
-`XYYZZZNNN` convention so that newer trains always sort higher: a leading digit
-for the train type, a platform-SDK segment, an incrementing build segment, and
-a trailing variant segment (release vs. development).  This encoding is applied
-by the train-build tooling, not by AOSP's `apexer`; in Android 17 that tooling
-moved into the new `tools/mainline/train_build/` repository
-(`versioning_action.py` bumps the codes, `pack_action.py` packs the result --
-see Section 54.10).  Because the leading SDK segment advances with each
-platform release, an Android 17 train always outranks an Android 16 train of
-the same module, which is exactly what the Play Store update mechanism needs.
+Google 发布的已发布列车版本号遵循结构化的 `XYYZZZNNN` 约定，以便更新列车的版本始终更大：首位数字表示列车类型，平台 SDK 段，递增的构建段，以及末尾的变体段（发布版与开发版）。该编码由列车构建工具（train-build tooling）应用，而非 AOSP 的 `apexer`；在 Android 17 中，该工具已迁移到新的 `tools/mainline/train_build/` 仓库（`versioning_action.py` 更新版本号，`pack_action.py` 打包结果——参见第 54.10 节）。由于前导的 SDK 段会随每个平台版本更新而增加，因此 Android 17 列车中的同一模块始终优于 Android 16 列车，这正是 Play 商店更新机制所需要的。
 
 ---
+## 54.7 深度剖析：HealthFitness（Health Connect）
 
-## 54.7  Deep Dive: HealthFitness (Health Connect)
+HealthFitness 模块（`com.android.healthfitness`）提供了 **Health Connect** 平台——一个集中式、设备本地的健康和健身数据存储库。它允许来自不同发布者（健身追踪器、睡眠监测仪、医疗应用）的应用通过统一 API 共享健康记录，并支持细粒度的、按数据类型划分的权限。
 
-The HealthFitness module (`com.android.healthfitness`) provides the **Health
-Connect** platform -- a centralized, on-device repository for health and
-fitness data.  It allows apps from different publishers (fitness trackers,
-sleep monitors, medical apps) to share health records through a unified API
-with fine-grained, per-data-type permissions.
-
-### 54.7.1  Module Structure
+### 54.7.1 模块结构
 
 ```
 packages/modules/HealthFitness/
@@ -3073,7 +2783,7 @@ packages/modules/HealthFitness/
     tests/              CTS, unit, and integration tests
 ```
 
-The APEX bundles two APKs plus the framework and system server JARs:
+APEX 捆绑了两个 APK 以及框架和系统服务的 JAR 文件：
 
 ```
 // Source: packages/modules/HealthFitness/apex/Android.bp
@@ -3095,7 +2805,7 @@ apex {
 }
 ```
 
-### 54.7.2  Architecture Overview
+### 54.7.2 架构概览
 
 ```mermaid
 graph TB
@@ -3142,44 +2852,34 @@ graph TB
     PERM_H --> PERMS
 ```
 
-### 54.7.3  Data Types
+### 54.7.3 数据类型
 
-Health Connect defines **50+ record types** in the
-`android.health.connect.datatypes` package.  Every record class extends one of
-two base classes:
+Health Connect 在 `android.health.connect.datatypes` 包中定义了 **50 多种记录类型**。每条记录类都继承自以下两个基类之一：
 
-| Base Class | Semantics | Examples |
+| 基类 | 语义 | 示例 |
 |------------|-----------|---------|
-| `InstantRecord` | Single point-in-time measurement | `HeartRateRecord`, `BloodPressureRecord`, `BloodGlucoseRecord`, `OxygenSaturationRecord`, `BodyTemperatureRecord` |
-| `IntervalRecord` | Measurement over a time range | `StepsRecord`, `ExerciseSessionRecord`, `SleepSessionRecord`, `NutritionRecord`, `HydrationRecord`, `DistanceRecord` |
+| `InstantRecord` | 单一点测量 | `HeartRateRecord`、`BloodPressureRecord`、`BloodGlucoseRecord`、`OxygenSaturationRecord`、`BodyTemperatureRecord` |
+| `IntervalRecord` | 时间范围内的测量 | `StepsRecord`、`ExerciseSessionRecord`、`SleepSessionRecord`、`NutritionRecord`、`HydrationRecord`、`DistanceRecord` |
 
-Data types span six categories defined by `HealthDataCategory`:
+数据类型涵盖 `HealthDataCategory` 定义的六大类别：
 
-1. **Activity** -- Steps, distance, calories, exercise sessions, cycling
-   cadence, floors climbed, elevation gained, exercise routes.
+1. **Activity（活动）**——步数、距离、卡路里、运动时段、骑行踏频、爬楼层数、海拔上升、运动路线。
 
-2. **Body measurements** -- Weight, height, body fat, bone mass, lean body
-   mass, basal metabolic rate, body water mass.
+2. **Body measurements（身体测量）**——体重、身高、体脂、骨量、去脂体重、基础代谢率、体内水重。
 
-3. **Cycle tracking** -- Menstruation flow, cervical mucus, ovulation test,
-   intermenstrual bleeding, sexual activity.
+3. **Cycle tracking（周期跟踪）**——月经量、宫颈黏液、排卵测试、经间期出血、性活动。
 
-4. **Nutrition** -- Nutrition records (per-nutrient detail), hydration, meal
-   type.
+4. **Nutrition（营养）**——营养记录（每种营养素的详细信息）、水分摄入、餐食类型。
 
-5. **Sleep** -- Sleep sessions with per-stage breakdown (awake, light, deep,
-   REM).
+5. **Sleep（睡眠）**——睡眠时段，包含各阶段细分（清醒、浅睡、深睡、快速眼动）。
 
-6. **Vitals** -- Heart rate, heart rate variability (RMSSD), blood pressure,
-   blood glucose, oxygen saturation, respiratory rate, body temperature.
+6. **Vitals（生命体征）**——心率、心率变异性（RMSSD）、血压、血糖、血氧饱和度、呼吸频率、体温。
 
-Each record carries `Metadata` (data origin, device info, client record ID,
-last-modified time) enabling deduplication and priority ordering.
+每条记录携带 `Metadata`（数据来源、设备信息、客户端记录 ID、最后修改时间），支持去重和优先级排序。
 
-### 54.7.4  Personal Health Record (FHIR) Support
+### 54.7.4 个人健康记录（FHIR）支持
 
-A major expansion in recent versions is the **Personal Health Record** (PHR)
-API, enabling storage of clinical medical data using the **FHIR R4** standard:
+最近版本的一个重大扩展是 **Personal Health Record（PHR）** API，允许使用 **FHIR R4** 标准存储临床医疗数据：
 
 ```java
 // Source: framework/java/android/health/connect/datatypes/MedicalResource.java
@@ -3200,16 +2900,13 @@ UpsertMedicalResourceRequest upsert =
         .build();
 ```
 
-PHR data requires the `WRITE_MEDICAL_DATA` permission and is structurally
-validated against FHIR R4 specifications using a binary protobuf spec bundled
-in the service JAR.
+PHR 数据需要 `WRITE_MEDICAL_DATA` 权限，并且使用服务 JAR 中捆绑的二进制 protobuf 规范针对 FHIR R4 规范进行结构验证。
 
-### 54.7.5  Permission Model
+### 54.7.5 权限模型
 
-Health Connect uses a two-level permission system:
+Health Connect 使用两级权限系统：
 
-**Per-data-type permissions** -- Each record type has a read and write
-permission defined in `HealthPermissions`:
+**按数据类型权限**——每条记录类型在 `HealthPermissions` 中定义了读写权限：
 
 ```
 android.permission.health.READ_HEART_RATE
@@ -3220,48 +2917,40 @@ android.permission.health.READ_SLEEP
 ...
 ```
 
-**System-level permissions** (signature/privileged):
+**系统级权限**（签名/特权）：
 
-| Permission | Level | Purpose |
+| 权限 | 级别 | 用途 |
 |-----------|-------|---------|
-| `MANAGE_HEALTH_PERMISSIONS` | signature | Grant/revoke health permissions |
-| `MANAGE_HEALTH_DATA` | privileged | Delete records, manage priorities |
-| `START_ONBOARDING` | signature | Launch client onboarding flows |
-| `READ_HEALTH_DATA_IN_BACKGROUND` | privileged | Background reads |
-| `READ_HEALTH_DATA_HISTORY` | privileged | Access historical records |
-| `WRITE_MEDICAL_DATA` | dangerous | Write FHIR medical resources |
+| `MANAGE_HEALTH_PERMISSIONS` | signature | 授予/撤销健康权限 |
+| `MANAGE_HEALTH_DATA` | privileged | 删除记录、管理优先级 |
+| `START_ONBOARDING` | signature | 启动客户端引导流程 |
+| `READ_HEALTH_DATA_IN_BACKGROUND` | privileged | 后台读取 |
+| `READ_HEALTH_DATA_HISTORY` | privileged | 访问历史记录 |
+| `WRITE_MEDICAL_DATA` | dangerous | 写入 FHIR 医疗资源 |
 
-Apps must also declare an activity handling
-`ACTION_VIEW_PERMISSION_USAGE` with the `CATEGORY_HEALTH_PERMISSIONS`
-category to be eligible for health permission grants.
+应用还必须声明一个处理 `ACTION_VIEW_PERMISSION_USAGE` 且类别为 `CATEGORY_HEALTH_PERMISSIONS` 的 activity，才能有资格获得健康权限授予。
 
-### 54.7.6  On-Device Storage
+### 54.7.6 设备本地存储
 
-All health data is stored in a per-user SQLite database managed by
-`HealthConnectDatabase` (extends `SQLiteOpenHelper`).  The database lives in
-credential-encrypted storage, ensuring it is inaccessible when the device is
-locked.
+所有健康数据都存储在由 `HealthConnectDatabase`（继承 `SQLiteOpenHelper`）管理的每个用户独立的 SQLite 数据库中。该数据库位于凭据加密存储中，确保设备锁定时无法访问。
 
-Key storage components:
+关键的存储组件：
 
-| Class | Responsibility |
+| 类 | 职责 |
 |-------|---------------|
-| `TransactionManager` | Executes all SQLite read/write operations within transactions |
-| `DatabaseHelper` | Schema creation and upgrades |
-| `DatabaseUpgradeHelper` | Version migration logic |
-| `FitnessRecordUpsertHelper` | Insert or update fitness records with deduplication |
-| `FitnessRecordReadHelper` | Query records with time filters, pagination, data-origin filters |
-| `FitnessRecordAggregateHelper` | Compute aggregations (sum, avg, min, max) over time windows |
-| `FitnessRecordDeleteHelper` | Delete by ID, time range, or data origin |
+| `TransactionManager` | 在事务内执行所有 SQLite 读/写操作 |
+| `DatabaseHelper` | 模式创建和升级 |
+| `DatabaseUpgradeHelper` | 版本迁移逻辑 |
+| `FitnessRecordUpsertHelper` | 插入或更新健身记录并去重 |
+| `FitnessRecordReadHelper` | 使用时间过滤器、分页、数据源过滤器查询记录 |
+| `FitnessRecordAggregateHelper` | 计算时间窗口上的聚合（总和、平均值、最小值、最大值） |
+| `FitnessRecordDeleteHelper` | 按 ID、时间范围或数据源删除 |
 
-The service enforces per-app **rate limiting** via `RateLimiter` -- each UID
-has a sliding-window quota for read, write, and aggregate operations.
+该服务通过 `RateLimiter` 强制实施每个应用**速率限制**——每个 UID 对读取、写入和聚合操作都有滑动窗口配额。
 
-### 54.7.7  Data Priority and Aggregation
+### 54.7.7 数据优先级与聚合
 
-When multiple apps write the same data type (e.g., both a watch and a phone
-record steps), Health Connect uses a **data origin priority order** to resolve
-conflicts during aggregation.  Users can reorder the priority in Settings.
+当多个应用写入相同数据类型（例如手表和手机都记录步数）时，Health Connect 使用**数据源优先级顺序**在聚合期间解决冲突。用户可以在设置中重新排序优先级。
 
 ```java
 // Source: framework/java/android/health/connect/HealthConnectManager.java
@@ -3278,46 +2967,36 @@ void fetchDataOriginsPriorityOrder(
                     HealthConnectException> callback);
 ```
 
-### 54.7.8  Backup, Restore, and Export
+### 54.7.8 备份、恢复与导出
 
-Health Connect supports three data-portability mechanisms:
+Health Connect 支持三种数据可移植性机制：
 
-1. **Cloud backup/restore** -- The `HealthConnectBackupRestore` APK integrates
-   with Android's backup infrastructure.  Changes are tracked via
-   `BackupChangeTokenHelper` and serialized using Protocol Buffers.
+1. **云备份/恢复**——`HealthConnectBackupRestore` APK 与 Android 的备份基础设施集成。更改通过 `BackupChangeTokenHelper` 跟踪，并使用 Protocol Buffers 序列化。
 
-2. **Device-to-device restore** -- Migration from an older device uses
-   `MigrationEntity` records staged in a separate process.
+2. **设备到设备恢复**——从旧设备迁移时使用 `MigrationEntity` 记录，在单独进程中暂存。
 
-3. **Export/import** -- Users can export their data to external storage via
-   `ExportManager`, which compresses the database into a ZIP archive.  The
-   `ImportManager` and `DatabaseMerger` handle re-importing and deduplication.
+3. **导出/导入**——用户可以通过 `ExportManager` 将数据导出到外部存储，该管理器将数据库压缩为 ZIP 归档。`ImportManager` 和 `DatabaseMerger` 负责重新导入和去重。
 
-### 54.7.9  Key Source Paths
+### 54.7.9 关键源码路径
 
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
-| Public API | `packages/modules/HealthFitness/framework/java/android/health/connect/` |
-| Data types | `packages/modules/HealthFitness/framework/java/android/health/connect/datatypes/` |
-| AIDL interfaces | `packages/modules/HealthFitness/framework/java/android/health/connect/aidl/` |
-| System service | `packages/modules/HealthFitness/service/java/com/android/server/healthconnect/` |
-| Storage layer | `packages/modules/HealthFitness/service/java/com/android/server/healthconnect/storage/` |
-| Backup/restore | `packages/modules/HealthFitness/service/java/com/android/server/healthconnect/backuprestore/` |
-| Export/import | `packages/modules/HealthFitness/service/java/com/android/server/healthconnect/exportimport/` |
-| Settings UI (APK) | `packages/modules/HealthFitness/apk/` |
-| APEX config | `packages/modules/HealthFitness/apex/Android.bp` |
+| 公共 API | `packages/modules/HealthFitness/framework/java/android/health/connect/` |
+| 数据类型 | `packages/modules/HealthFitness/framework/java/android/health/connect/datatypes/` |
+| AIDL 接口 | `packages/modules/HealthFitness/framework/java/android/health/connect/aidl/` |
+| 系统服务 | `packages/modules/HealthFitness/service/java/com/android/server/healthconnect/` |
+| 存储层 | `packages/modules/HealthFitness/service/java/com/android/server/healthconnect/storage/` |
+| 备份/恢复 | `packages/modules/HealthFitness/service/java/com/android/server/healthconnect/backuprestore/` |
+| 导出/导入 | `packages/modules/HealthFitness/service/java/com/android/server/healthconnect/exportimport/` |
+| 设置 UI (APK) | `packages/modules/HealthFitness/apk/` |
+| APEX 配置 | `packages/modules/HealthFitness/apex/Android.bp` |
 
 ---
+## 54.8 深入解析：分析（Profiling）模块
 
-## 54.8  Deep Dive: Profiling Module
+分析模块（`com.android.profiling`）是一个 Mainline 模块，通过 `ProfilingManager` API 提供**应用可访问的系统分析**功能。它在安全、限速且保护隐私的接口背后封装了 Perfetto、heapprofd 和 simpleperf，任何应用无需 root 权限或特殊权限即可调用。
 
-The Profiling module (`com.android.profiling`) is a Mainline module that
-provides **app-accessible system profiling** through the `ProfilingManager`
-API.  It wraps Perfetto, heapprofd, and simpleperf behind a safe,
-rate-limited, privacy-preserving interface that any app can call without root
-access or special permissions.
-
-### 54.8.1  Module Structure
+### 54.8.1 模块结构
 
 ```
 packages/modules/Profiling/
@@ -3330,7 +3009,7 @@ packages/modules/Profiling/
     tests/              CTS tests
 ```
 
-The APEX is feature-flag gated:
+APEX 受到功能标志（feature flag）控制：
 
 ```
 // Source: packages/modules/Profiling/apex/Android.bp
@@ -3350,7 +3029,7 @@ apex {
 }
 ```
 
-### 54.8.2  Architecture
+### 54.8.2 架构
 
 ```mermaid
 graph TB
@@ -3390,22 +3069,18 @@ graph TB
     PM --> APP
 ```
 
-### 54.8.3  Profiling Types
+### 54.8.3 分析类型
 
-`ProfilingManager` supports four profiling types, each backed by a different
-Perfetto data source:
+`ProfilingManager` 支持四种分析类型，每种类型底层对应不同的 Perfetto 数据源：
 
-| Type | Constant | Backend | Output suffix |
-|------|----------|---------|---------------|
-| Java Heap Dump | `PROFILING_TYPE_JAVA_HEAP_DUMP` | `JavaHprofConfig` | `.perfetto-java-heap-dump` |
-| Heap Profile | `PROFILING_TYPE_HEAP_PROFILE` | `HeapprofdConfig` | `.perfetto-heap-profile` |
-| Stack Sampling | `PROFILING_TYPE_STACK_SAMPLING` | `PerfEventConfig` | `.perfetto-stack-sample` |
-| System Trace | `PROFILING_TYPE_SYSTEM_TRACE` | `FtraceConfig` + `ProcessStatsConfig` | `.perfetto-trace` |
+| 类型 | 常量 | 后端 | 输出后缀 |
+|------|--------|---------|---------------|
+| Java 堆转储 | `PROFILING_TYPE_JAVA_HEAP_DUMP` | `JavaHprofConfig` | `.perfetto-java-heap-dump` |
+| 堆分析 | `PROFILING_TYPE_HEAP_PROFILE` | `HeapprofdConfig` | `.perfetto-heap-profile` |
+| 栈采样 | `PROFILING_TYPE_STACK_SAMPLING` | `PerfEventConfig` | `.perfetto-stack-sample` |
+| 系统跟踪 | `PROFILING_TYPE_SYSTEM_TRACE` | `FtraceConfig` + `ProcessStatsConfig` | `.perfetto-trace` |
 
-The `Configs` class (`service/java/.../Configs.java`) translates the
-`ProfilingManager` request parameters into Perfetto `TraceConfig` protobufs.
-Each profiling type has DeviceConfig-controlled bounds for duration, buffer
-size, and sampling rate:
+`Configs` 类（`service/java/.../Configs.java`）将 `ProfilingManager` 的请求参数转换为 Perfetto 的 `TraceConfig` protobuf。每种分析类型通过 DeviceConfig 控制持续时间、缓冲区大小和采样率的上限：
 
 ```java
 // Source: packages/modules/Profiling/service/java/.../Configs.java
@@ -3418,62 +3093,50 @@ sHeapProfileSizeKbDefault      // buffer size
 sHeapProfileSamplingIntervalBytesDefault  // Poisson interval
 ```
 
-### 54.8.4  Rate Limiting
+### 54.8.4 速率限制
 
-The `RateLimiter` uses a **cost-based sliding-window** model to prevent
-abuse:
+`RateLimiter` 采用**基于成本的滑动窗口**模型来防止滥用：
 
-| Window | System-wide default | Per-process default |
+| 窗口 | 系统范围默认值 | 单进程默认值 |
 |--------|-------------------|-------------------|
-| 1 hour | 20 cost units | 10 cost units |
-| 1 day | 50 cost units | 20 cost units |
-| 1 week | 150 cost units | 30 cost units |
+| 1 小时 | 20 成本单位 | 10 成本单位 |
+| 1 天 | 50 成本单位 | 20 成本单位 |
+| 1 周 | 150 成本单位 | 30 成本单位 |
 
-Each profiling session costs 10 units (app-initiated) or 5 units
-(system-triggered).  Rate limiting can be disabled for local testing:
+每次分析会话消耗 10 单位（应用发起）或 5 单位（系统触发）。可在本地测试中禁用速率限制：
 
 ```bash
 adb shell device_config put profiling_testing rate_limiter.disabled true
 ```
 
-### 54.8.5  System-Triggered Profiling
+### 54.8.5 系统触发的分析
 
-Beyond on-demand requests, apps can register **triggers** -- system events
-that automatically produce profiling data:
+除了按需请求外，应用还可以注册**触发器**（trigger）——即能够自动产生分析数据的系统事件：
 
-| Trigger | Constant | When it fires |
+| 触发器 | 常量 | 触发条件 |
 |---------|----------|--------------|
-| App fully drawn | `TRIGGER_TYPE_APP_FULLY_DRAWN` | After `Activity.reportFullyDrawn()` on cold start |
-| ANR | `TRIGGER_TYPE_ANR` | When an ANR is detected for the app |
-| App requests running trace | `TRIGGER_TYPE_APP_REQUEST_RUNNING_TRACE` | On-demand snapshot of background trace |
-| Force stop kill | `TRIGGER_TYPE_KILL_FORCE_STOP` | User force-stops via Settings |
-| Recents kill | `TRIGGER_TYPE_KILL_RECENTS` | User swipes away in Recents |
+| 应用完全绘制 | `TRIGGER_TYPE_APP_FULLY_DRAWN` | 冷启动后 `Activity.reportFullyDrawn()` 执行完毕 |
+| 应用无响应（ANR） | `TRIGGER_TYPE_ANR` | 检测到应用发生 ANR |
+| 应用请求运行中跟踪 | `TRIGGER_TYPE_APP_REQUEST_RUNNING_TRACE` | 按需获取后台跟踪的快照 |
+| 强制停止杀死 | `TRIGGER_TYPE_KILL_FORCE_STOP` | 用户通过设置强制停止应用 |
+| 最近任务杀死 | `TRIGGER_TYPE_KILL_RECENTS` | 用户在最近任务界面中滑动移除应用 |
 
-The system maintains a background trace (configurable via DeviceConfig) and
-clones a snapshot when a trigger fires.  Results are delivered through
-`registerForAllProfilingResults()` callbacks.
+系统维护一个后台跟踪（可通过 DeviceConfig 配置），当触发器被触发时，系统会克隆一份快照。结果通过 `registerForAllProfilingResults()` 回调传递给应用。
 
-### 54.8.6  Trace Redaction and Privacy
+### 54.8.6 跟踪数据编辑与隐私
 
-All profiling output is **redacted** by the `trace_redactor` binary before
-delivery to the app.  Redaction strips data belonging to other processes,
-leaving only information about the requesting app's own UID.  This enables
-unprivileged apps to safely receive system traces.
+所有分析输出在交付给应用之前，都会由 `trace_redactor` 二进制程序进行**编辑**（redact）。编辑会剥离属于其他进程的数据，只保留请求应用自身 UID 的信息。这使得非特权应用能够安全地接收系统跟踪数据。
 
-The redaction pipeline:
+编辑流程如下：
 
-1. Perfetto writes the raw trace to `/data/misc/perfetto-traces/profiling/`.
-2. `ProfilingService` invokes `trace_redactor` to filter the trace.
-3. The redacted output is written to the app's files directory via a
-   `ParcelFileDescriptor` sent over Binder.
+1. Perfetto 将原始跟踪数据写入 `/data/misc/perfetto-traces/profiling/`。
+2. `ProfilingService` 调用 `trace_redactor` 过滤跟踪数据。
+3. 编辑后的输出通过 Binder 发送的 `ParcelFileDescriptor` 写入应用的文件目录。
+4. 临时未编辑的跟踪数据被删除。
 
-4. The temporary unredacted trace is deleted.
+### 54.8.7 异常检测器
 
-### 54.8.7  Anomaly Detector
-
-The Profiling APEX optionally includes the **AnomalyDetectorService**, gated
-behind the `RELEASE_ANOMALY_DETECTOR` flag.  It provides a framework for
-system-level anomaly detection through pluggable `SignalCollector` components:
+Profiling APEX 可选包含 `AnomalyDetectorService`，由 `RELEASE_ANOMALY_DETECTOR` 标志控制。它通过可插拔的 `SignalCollector` 组件为系统级异常检测提供框架：
 
 ```java
 // Source: packages/modules/Profiling/anomaly-detector/service/java/.../
@@ -3485,34 +3148,29 @@ public final class AnomalyDetectorService extends SystemService {
 }
 ```
 
-Signal collectors (e.g., `BinderSpamConfig` / `BinderSpamData`) detect
-anomalous patterns and can trigger profiling automatically.
+信号收集器（例如 `BinderSpamConfig` / `BinderSpamData`）检测异常模式，并可以自动触发分析。
 
-### 54.8.8  Key Source Paths
+### 54.8.8 关键源代码路径
 
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
-| AIDL interface | `packages/modules/Profiling/aidl/android/os/IProfilingService.aidl` |
-| Public API | `packages/modules/Profiling/framework/java/android/os/ProfilingManager.java` |
-| Result class | `packages/modules/Profiling/framework/java/android/os/ProfilingResult.java` |
-| Trigger class | `packages/modules/Profiling/framework/java/android/os/ProfilingTrigger.java` |
-| Service impl | `packages/modules/Profiling/service/java/com/android/os/profiling/ProfilingService.java` |
-| Config gen | `packages/modules/Profiling/service/java/com/android/os/profiling/Configs.java` |
-| Rate limiter | `packages/modules/Profiling/service/java/com/android/os/profiling/RateLimiter.java` |
-| Session state | `packages/modules/Profiling/service/java/com/android/os/profiling/TracingSession.java` |
-| Anomaly detector | `packages/modules/Profiling/anomaly-detector/service/java/.../AnomalyDetectorService.java` |
-| APEX config | `packages/modules/Profiling/apex/Android.bp` |
+| AIDL 接口 | `packages/modules/Profiling/aidl/android/os/IProfilingService.aidl` |
+| 公开 API | `packages/modules/Profiling/framework/java/android/os/ProfilingManager.java` |
+| 结果类 | `packages/modules/Profiling/framework/java/android/os/ProfilingResult.java` |
+| 触发器类 | `packages/modules/Profiling/framework/java/android/os/ProfilingTrigger.java` |
+| 服务实现 | `packages/modules/Profiling/service/java/com/android/os/profiling/ProfilingService.java` |
+| 配置生成 | `packages/modules/Profiling/service/java/com/android/os/profiling/Configs.java` |
+| 速率限制器 | `packages/modules/Profiling/service/java/com/android/os/profiling/RateLimiter.java` |
+| 会话状态 | `packages/modules/Profiling/service/java/com/android/os/profiling/TracingSession.java` |
+| 异常检测器 | `packages/modules/Profiling/anomaly-detector/service/java/.../AnomalyDetectorService.java` |
+| APEX 配置 | `packages/modules/Profiling/apex/Android.bp` |
 
 ---
+## 54.9  深入解析：UWB（超宽带，Ultra-Wideband）
 
-## 54.9  Deep Dive: UWB (Ultra-Wideband)
+UWB 模块（`com.android.uwb`）提供了 Android 的超宽带无线电协议栈——一种用于精确测距（距离测量）、到达角定位以及安全设备间通信的短距离、高带宽无线技术。
 
-The UWB module (`com.android.uwb`) provides Android's Ultra-Wideband radio
-stack -- a short-range, high-bandwidth wireless technology used for precise
-ranging (distance measurement), angle-of-arrival positioning, and secure
-device-to-device communication.
-
-### 54.9.1  Module Structure
+### 54.9.1  模块结构
 
 ```
 packages/modules/Uwb/
@@ -3537,7 +3195,7 @@ packages/modules/Uwb/
     flags/              Feature flags
 ```
 
-### 54.9.2  Protocol Stack Architecture
+### 54.9.2  协议栈架构
 
 ```mermaid
 graph TB
@@ -3589,24 +3247,21 @@ graph TB
     HAL --> RADIO
 ```
 
-### 54.9.3  UWB Protocols
+### 54.9.3  UWB 协议
 
-The module supports three protocol families, each with its own parameter
-builder in the support library:
+该模块支持三种协议族，每种在支持库中都有自己的参数构建器：
 
-| Protocol | Class | Use Case |
-|----------|-------|----------|
-| **FiRA** | `FiraOpenSessionParams`, `FiraParams` | Standardized IEEE 802.15.4z ranging (phones, tags, IoT) |
-| **CCC** (Car Connectivity Consortium) | `CccOpenRangingParams`, `CccParams` | Digital car keys |
-| **ALIRO** | `AliroOpenRangingParams`, `AliroParams` | Access control (door locks, gates) |
+| 协议 | 类 | 用例 |
+|----------|-------|------|
+| **FiRA** | `FiraOpenSessionParams`、`FiraParams` | 标准化的 IEEE 802.15.4z 测距（手机、标签、物联网设备） |
+| **CCC**（Car Connectivity Consortium，汽车连接联盟） | `CccOpenRangingParams`、`CccParams` | 数字车钥匙 |
+| **ALIRO** | `AliroOpenRangingParams`、`AliroParams` | 门禁控制（门锁、大门） |
 
-Additionally, `RadarParams` and `RfTestParams` support UWB radar sensing
-and RF testing modes.
+此外，`RadarParams` 和 `RfTestParams` 支持 UWB 雷达感知和射频测试模式。
 
-### 54.9.4  UCI (UWB Command Interface)
+### 54.9.4  UCI（UWB 命令接口，UWB Command Interface）
 
-The UCI layer is implemented in **Rust** (`libuwb-uci/src/rust/`) and
-provides the low-level command interface to UWB hardware:
+UCI 层采用 **Rust** 实现（`libuwb-uci/src/rust/`），并为 UWB 硬件提供底层命令接口：
 
 ```
 libuwb-uci/src/rust/
@@ -3623,41 +3278,32 @@ libuwb-uci/src/rust/
         uci_hal_android.rs     JNI bridge to Java service
 ```
 
-UCI session states follow the standard state machine:
+UCI 会话状态遵循标准状态机：
 
-| State | Value | Description |
+| 状态 | 值 | 描述 |
 |-------|-------|-------------|
-| `INIT` | 0x00 | Session initialized |
-| `DEINIT` | 0x01 | Session deinitialized |
-| `ACTIVE` | 0x02 | Actively ranging |
-| `IDLE` | 0x03 | Configured but not ranging |
+| `INIT` | 0x00 | 会话已初始化 |
+| `DEINIT` | 0x01 | 会话已反初始化 |
+| `ACTIVE` | 0x02 | 正在主动测距 |
+| `IDLE` | 0x03 | 已配置但未测距 |
 
-Below the UCI layer sits the `android.hardware.uwb` AIDL HAL (`IUwb` /
-`IUwbChip`), and Android 17 ships a reference vendor implementation of it for
-NXP SR1XX silicon at `hardware/nxp/uwb`. The thin AIDL service binary
-(`android.hardware.uwb-service.nxp`, registered as init service
-`vendor.uwb_hal`) bridges into NXP's legacy HAL core under `halimpl/`, which
-handles HBCI firmware download, the SPI TML transport, OTP calibration, and
-session/time-sync. This is what makes hardware UWB ranging work on NXP
-devices feeding the stack described above.
+UCI 层之下是 `android.hardware.uwb` AIDL HAL（`IUwb` / `IUwbChip`），Android 17 附带了一个针对 NXP SR1XX 芯片的参考供应商实现，位于 `hardware/nxp/uwb`。精简的 AIDL 服务二进制文件（`android.hardware.uwb-service.nxp`，注册为 init 服务 `vendor.uwb_hal`）桥接到 NXP 在 `halimpl/` 下的旧版 HAL 核心，该核心处理 HBCI 固件下载、SPI TML 传输、OTP 校准以及会话/时间同步。这就是在 NXP 设备上让硬件 UWB 测距工作起来、并驱动上述协议栈的原理。
 
-### 54.9.5  Ranging Measurements
+### 54.9.5  测距测量值
 
-A `RangingReport` contains one or more `RangingMeasurement` objects, each
-providing:
+`RangingReport` 包含一个或多个 `RangingMeasurement` 对象，每个对象提供：
 
-| Measurement | Class | Data |
+| 测量值 | 类 | 数据 |
 |-------------|-------|------|
-| **Distance** | `DistanceMeasurement` | Distance in meters with confidence |
-| **Angle of Arrival** | `AngleOfArrivalMeasurement` | Azimuth and altitude angles |
-| **Two-Way Measurement** | `UwbTwoWayMeasurement` | Raw ToF data |
-| **OWR AoA** | `UwbOwrAoaMeasurement` | One-way ranging angle |
-| **DL TDoA** | `UwbDlTDoAMeasurement` | Downlink time-difference-of-arrival |
+| **距离** | `DistanceMeasurement` | 以米为单位的距离及置信度 |
+| **到达角** | `AngleOfArrivalMeasurement` | 方位角和仰角 |
+| **双向测量值** | `UwbTwoWayMeasurement` | 原始飞行时间数据 |
+| **OWR 到达角** | `UwbOwrAoaMeasurement` | 单向测距角度 |
+| **DL TDoA** | `UwbDlTDoAMeasurement` | 下行到达时间差 |
 
-### 54.9.6  Generic Ranging API
+### 54.9.6  通用测距 API
 
-The `ranging/` subdirectory introduces a **technology-agnostic Ranging API**
-(`android.ranging.*`) that abstracts over multiple ranging technologies:
+`ranging/` 子目录引入了**技术无关的测距 API**（`android.ranging.*`），它抽象了多种测距技术：
 
 ```
 ranging/
@@ -3667,8 +3313,7 @@ ranging/
     service/        RangingService
 ```
 
-This allows apps to request ranging without binding to a specific technology.
-The bootclasspath fragment conditionally includes `framework-ranging`:
+这使得应用无需绑定特定技术即可请求测距。启动类路径片段有条件地包含 `framework-ranging`：
 
 ```
 // Source: packages/modules/Uwb/apex/Android.bp
@@ -3683,55 +3328,21 @@ soong_config_variables: {
 },
 ```
 
-### 54.9.7  Out-of-Band Ranging Spec (v2/v3)
+### 54.9.7  带外测距规范（v2/v3）
 
-When two devices range with each other they have to agree on which technology to
-use and how to configure it before any ranging frames fly. The generic Ranging
-stack carries that negotiation over an out-of-band (OOB) channel -- typically
-BLE GATT -- using a small message protocol defined in
-`packages/modules/Uwb/ranging/service/oob/oob_packets.pdl`. The `.pdl` file is a
-packet description that the `pdlc` tool compiles into the Java parsers used by
-the OOB initiator and responder
-(`packages/modules/Uwb/ranging/service/java/com/android/server/ranging/oob/`).
-Every message begins with the same two-byte `OobMessage` header: a `version`
-byte and a `MessageId`.
+当两个设备相互测距时，它们必须在使用任何测距帧之前就采用哪种技术以及如何配置达成一致。通用测距协议栈通过带外（OOB）通道（通常是 BLE GATT）进行协商，使用 `packages/modules/Uwb/ranging/service/oob/oob_packets.pdl` 中定义的小型消息协议。`.pdl` 文件是一个数据包描述，`pdlc` 工具将其编译为 OOB 发起方和响应方所使用的 Java 解析器（位于 `packages/modules/Uwb/ranging/service/java/com/android/server/ranging/oob/`）。每条消息都以相同的两字节 `OobMessage` 报头开头：一个 `version` 字节和一个 `MessageId`。
 
-The protocol is versioned. The `Version` enum declares `V1 = 1`, `V2 = 2`, and
-`CURRENT = 3`, so a device advertises which revision it speaks and the two sides
-fall back to the lowest common version. Two later revisions add capabilities on
-top of the v1 baseline:
+该协议是版本化的。`Version` 枚举声明了 `V1 = 1`、`V2 = 2` 和 `CURRENT = 3`，因此设备会通告它支持哪个修订版本，双方将回退到最低的公共版本。两个后来的修订版本在 v1 基础之上增加了能力：
 
-- **v2 -- supported-technology transitioning.** The capabilities exchange can
-  now say whether a device can switch ranging technologies mid-session rather
-  than tearing the session down and starting over. `CapabilitiesResponseV2` adds
-  a `supported_transitioning` field of type `TechnologyTransitioning`, whose
-  values are `NOT_SUPPORTED` and `MAKE_BEFORE_BREAK`. The initiator reads this
-  field to pick a "make before break" engine that brings up the next technology
-  before dropping the current one. (The OOB protocol negotiates several
-  technologies through the `Technology` / `TechnologySet` types: UWB, BLE
-  channel sounding, Wi-Fi NAN RTT, and BLE RSSI.)
+- **v2——支持技术迁移（supported-technology transitioning）。** 能力交换现在可以表明设备是否能在会话中间切换测距技术，而无需拆除会话并重新开始。`CapabilitiesResponseV2` 添加了一个 `supported_transitioning` 字段，类型为 `TechnologyTransitioning`，其值为 `NOT_SUPPORTED` 和 `MAKE_BEFORE_BREAK`。发起方读取此字段以选择一个“先建后断”（make before break）引擎，该引擎在当前技术断开之前启用下一项技术。（OOB 协议通过 `Technology` / `TechnologySet` 类型协商多种技术：UWB、BLE 信道探测、Wi-Fi NAN RTT 和 BLE RSSI。）
 
-- **v3 -- motion notification.** A new `MOTION_NOTIFICATION` message
-  (`MessageId = 0x8`) carries a `Motion` payload reporting detected movement as
-  `NOT_DETECTED`, `SLIGHT`, `MODERATE`, or `LARGE`. Support for it is announced
-  through a `supported_motion` field (type `MotionIndicator`, values
-  `NOT_SUPPORTED` / `SUPPORTED`) added to `ConfigurationRequestV3`. The initiator
-  session handles incoming `MotionNotification` messages in
-  `session/OobInitiatorRangingSession.java` (the `oob/` package only holds the
-  protocol builders and parsers), so an application can react to a peer
-  reporting that it is moving.
+- **v3——运动通知（motion notification）。** 一条新的 `MOTION_NOTIFICATION` 消息（`MessageId = 0x8`）携带一个 `Motion` 负载，报告检测到的移动状态为 `NOT_DETECTED`、`SLIGHT`、`MODERATE` 或 `LARGE`。对它的支持通过添加到 `ConfigurationRequestV3` 中的 `supported_motion` 字段（类型为 `MotionIndicator`，值为 `NOT_SUPPORTED` / `SUPPORTED`）来宣告。发起方会话在 `session/OobInitiatorRangingSession.java` 中处理传入的 `MotionNotification` 消息（`oob/` 包仅包含协议构建器和解析器），因此应用程序可以对报告移动的对等设备做出响应。
 
-The full message set is the `MessageId` enum: capabilities request/response,
-configuration request/response, stop request/response, and the v3 motion
-notification. Because each message type is versioned independently in the PDL
-(for example `CapabilitiesResponseV1` versus `CapabilitiesResponseV2`, and
-`ConfigurationRequestV1` versus `ConfigurationRequestV3`), the generated parser
-selects the right layout from the header version, which is how a v3 device stays
-interoperable with a v1 or v2 peer.
+完整的消息集由 `MessageId` 枚举给出：能力请求/响应、配置请求/响应、停止请求/响应以及 v3 运动通知。由于 PDL 中每个消息类型都是独立版本化的（例如 `CapabilitiesResponseV1` 与 `CapabilitiesResponseV2`，以及 `ConfigurationRequestV1` 与 `ConfigurationRequestV3`），生成的解析器会根据报头版本选择正确的布局，这就是 v3 设备如何与 v1 或 v2 对等设备保持互操作性的原理。
 
-### 54.9.8  Session Management
+### 54.9.8  会话管理
 
-`UwbSessionManager` is the central class for UWB session lifecycle:
+`UwbSessionManager` 是 UWB 会话生命周期的核心类：
 
 ```mermaid
 stateDiagram-v2
@@ -3751,75 +3362,47 @@ stateDiagram-v2
     end note
 ```
 
-The session manager tracks per-session state, handles multicast list updates
-(adding/removing controlees), manages suspend/resume, and routes ranging
-notifications to the correct callback.
+会话管理器跟踪每个会话的状态、处理多播列表更新（添加/移除受控设备）、管理挂起/恢复，并将测距通知路由到正确的回调。
 
-### 54.9.9  Country Code and Regulatory
+### 54.9.9  国家代码与法规
 
-`UwbCountryCode` determines the device's operating country and configures
-channel restrictions accordingly.  It listens for telephony and Wi-Fi country
-code changes, defaulting to the SIM-based country.  Regulatory compliance is
-enforced through channel usage restrictions (`ChannelUsage`).
+`UwbCountryCode` 确定设备的工作国家，并相应配置信道限制。它监听电话和 Wi-Fi 的国家代码变化，默认使用基于 SIM 卡的国家。通过信道使用限制（`ChannelUsage`）来强制法规合规性。
 
-### 54.9.10  Key Source Paths
+### 54.9.10  关键源码路径
 
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
-| Public API | `packages/modules/Uwb/framework/java/android/uwb/` |
+| 公开 API | `packages/modules/Uwb/framework/java/android/uwb/` |
 | UwbManager | `packages/modules/Uwb/framework/java/android/uwb/UwbManager.java` |
 | RangingSession | `packages/modules/Uwb/framework/java/android/uwb/RangingSession.java` |
-| Service core | `packages/modules/Uwb/service/java/com/android/server/uwb/UwbServiceCore.java` |
-| Session manager | `packages/modules/Uwb/service/java/com/android/server/uwb/UwbSessionManager.java` |
-| UCI constants | `packages/modules/Uwb/service/java/com/android/server/uwb/data/UwbUciConstants.java` |
-| Rust UCI core | `packages/modules/Uwb/libuwb-uci/src/rust/uwb_core/src/` |
-| JNI bridge | `packages/modules/Uwb/libuwb-uci/src/rust/uci_hal_android/` |
-| Support library | `packages/modules/Uwb/service/support_lib/` |
-| Generic Ranging API | `packages/modules/Uwb/ranging/framework/` |
-| APEX config | `packages/modules/Uwb/apex/Android.bp` |
+| 服务核心 | `packages/modules/Uwb/service/java/com/android/server/uwb/UwbServiceCore.java` |
+| 会话管理器 | `packages/modules/Uwb/service/java/com/android/server/uwb/UwbSessionManager.java` |
+| UCI 常量 | `packages/modules/Uwb/service/java/com/android/server/uwb/data/UwbUciConstants.java` |
+| Rust UCI 核心 | `packages/modules/Uwb/libuwb-uci/src/rust/uwb_core/src/` |
+| JNI 桥接 | `packages/modules/Uwb/libuwb-uci/src/rust/uci_hal_android/` |
+| 支持库 | `packages/modules/Uwb/service/support_lib/` |
+| 通用测距 API | `packages/modules/Uwb/ranging/framework/` |
+| APEX 配置 | `packages/modules/Uwb/apex/Android.bp` |
+## 54.10  `tools/mainline` 列车构建仓库
 
----
+至此，本章一直将每个模块视为独立的 APEX。实际上，Google 并不会逐个发布模块：相关的模块会被打包成一个**列车（train）**——即一组同时发布、统一版本标记、并通过 Google Play 一起推送的 APEX 和 APK 文件。Android 17 新增了一个顶层仓库 `tools/mainline`，其中包含用于组装这些列车的工具的开源部分。
 
-## 54.10  The `tools/mainline` Train-Build Repository
+### 54.10.1  为何需要独立的仓库
 
-Up to this point the chapter has treated each module as a self-contained APEX.
-In practice Google does not ship modules one at a time: related modules are
-bundled into a **train** -- a set of APEX and APK files released together,
-version-stamped together, and rolled out together through Google Play.  Android
-17 adds a new top-level repository, `tools/mainline`, that carries the
-open-source portion of the tooling that assembles those trains.
+每个模块的 `Android.bp` 文件描述了如何*构建一个 APEX*。将一组刚刚构建好的模块工件转化为已签名、版本正确的列车，是一个独立的跨模块步骤：它必须将每个模块修剪到给定目标所需的架构，构建共享的公共库 APEX，重新标记版本代码以使列车排序高于上一个版本，并将所有内容打包到最终的捆绑包中。历史上，这一逻辑存在于 Google 内部的脚本中。Android 17 将可重用、可在 AOSP 中共享的机制分离到 `tools/mainline/train_build/`，而将私有模拟数据和胶水代码保留在 `vendor/google/train_build`。
 
-### 54.10.1  Why a Separate Repository
+### 54.10.2  `train_build` 管道
 
-The per-module `Android.bp` files describe how to *build one APEX*.  Turning a
-collection of freshly built module artifacts into a signed, correctly versioned
-train is a separate, cross-module step: it must trim each module down to the
-architectures a given target needs, build the shared common-library APEX,
-re-stamp version codes so the train sorts above the previous release, and pack
-everything into the final bundle.  Historically this logic lived in
-Google-internal scripts.  Android 17 splits out the reusable, AOSP-shareable
-machinery into `tools/mainline/train_build/`, leaving the proprietary
-mock data and glue in `vendor/google/train_build`.
+`tools/mainline/train_build/Android.bp` 定义了一组 `python_binary_host` “工作器”二进制文件和 `python_library_host` “操作”库，每个都实现管道的一个阶段，并为每个阶段提供了 `python_test_host` 单元测试：
 
-### 54.10.2  The `train_build` Pipeline
-
-`tools/mainline/train_build/Android.bp` defines a set of `python_binary_host`
-"worker" binaries and `python_library_host` "action" libraries, each
-implementing one stage of the pipeline, plus `python_test_host` unit tests for
-every stage:
-
-| Stage | Action module | Responsibility |
+| 阶段 | 操作模块 | 职责 |
 |-------|--------------|---------------|
-| Trim | `trim_action.py` | Strip a bundled APEX to the ABIs a target needs, mapping module ABIs onto DCLA arch sets |
-| DCLA build | `dcla_build_action.py` | Build the shared common-library APEX that dedupes native libs across modules |
-| Versioning | `versioning_action.py` | Bump per-module version codes so the train sorts above the previous release |
-| Pack | `pack_action.py` | Pack the trimmed, versioned modules into the final train artifact |
+| 修剪（Trim） | `trim_action.py` | 将捆绑的 APEX 裁剪为目标所需的 ABI，将模块 ABI 映射到 DCLA 架构集合 |
+| DCLA 构建 | `dcla_build_action.py` | 构建共享的公共库 APEX，用于去重各模块间的原生库 |
+| 版本控制（Versioning） | `versioning_action.py` | 增加每个模块的版本代码，使列车排序高于上一个版本 |
+| 打包（Pack） | `pack_action.py` | 将裁剪并版本化的模块打包到最终的列车工件中 |
 
-Two orchestrators tie the stages together.  `primary_train_build_action.py`
-builds the **primary** train (and its Go variant), centered on the shared DCLA
-library APEX; `generic_train_build_action.py` builds the other train types.
-Each train is modeled as a `TrainBuildSpec` and dispatched by a `TrainType`
-enum:
+两个编排器将各阶段连接起来。`primary_train_build_action.py` 构建**主**列车（及其 Go 变体），以共享的 DCLA 库 APEX 为核心；`generic_train_build_action.py` 构建其他列车类型。每个列车都被建模为一个 `TrainBuildSpec`，并通过 `TrainType` 枚举进行分派：
 
 ```python
 # Source: tools/mainline/train_build/generic_train_build_action.py
@@ -3836,16 +3419,11 @@ class TrainType(Enum):
   UNKNOWN = 8
 ```
 
-The presence of a dedicated `NPU` train type is itself an Android 17 signal:
-the new `com.android.npumanager` module (Section 54.11) is significant enough to
-ship on its own train cadence.
+专用 `NPU` 列车类型的存在本身就是 Android 17 的一个信号：新的 `com.android.npumanager` 模块（第 54.11 节）足够重要，以至于要以自己的列车节奏发布。
 
-### 54.10.3  The Shared DCLA Library APEX
+### 54.10.3  共享 DCLA 库 APEX
 
-Section 54.5.7 introduced DCLA (Dynamic Common Lib APEX) at the build-rule
-level.  `primary_train_build_action.py` is where the shared library APEX
-actually gets assembled for a train.  It names two well-known shared-library
-APEXes -- the full-Android and the Android Go variant:
+第 54.5.7 节在构建规则层面介绍了 DCLA（动态公共库 APEX）。`primary_train_build_action.py` 是实际为列车组装共享库 APEX 的地方。它指定了两个知名的共享库 APEX——完整版 Android 和 Android Go 变体：
 
 ```python
 # Source: tools/mainline/train_build/primary_train_build_action.py
@@ -3854,15 +3432,11 @@ BIG_ANDROID_DCLA = 'com.google.mainline.primary.libs'
 GO_DCLA = 'com.google.mainline.go.primary.libs'
 ```
 
-`dcla_apex_info.py` records, per module, which DCLA libraries that module
-expects to be provided externally, so the trimming and packing stages can wire
-the shared APEX into the train instead of letting each module bundle its own
-copy of `libc++`, `libcrypto`, and friends.
+`dcla_apex_info.py` 按模块记录了每个模块期望由外部提供的 DCLA 库，以便修剪和打包阶段可以将共享 APEX 接入列车，而不是让每个模块捆绑自己的 `libc++`、`libcrypto` 等副本。
 
-### 54.10.4  Train-Build Flow
+### 54.10.4  列车构建流程
 
-The following diagram shows how per-module artifacts flow through the
-`train_build` stages into a finished train.
+下图展示了每个模块的工件如何通过 `train_build` 各阶段流入最终的列车。
 
 ```mermaid
 flowchart TD
@@ -3879,24 +3453,13 @@ flowchart TD
 ```
 
 ---
+## 54.11 Android 17 apexd 和模块变更
 
-## 54.11  Android 17 apexd and Module Changes
+Android 17 对 Mainline 的运行时侧做出了两项显著变更：`apexd` 获得了一种无需循环设备即可激活 EROFS APEX payload 的方式，同时模块集本身也新增了 `com.android.npumanager` 和 `com.android.webapp` 两个模块。
 
-Android 17 makes two notable changes to the runtime side of Mainline: `apexd`
-gains a way to activate EROFS APEX payloads without a loop device, and the
-module set itself grows with the `com.android.npumanager` and
-`com.android.webapp` newcomers.
+### 54.11.1 EROFS 文件后备挂载
 
-### 54.11.1  EROFS File-Backed Mounts
-
-Every loop device an APEX consumes is a finite kernel resource, and as the
-module count climbs (Section 54.3 now lists more than forty directories), so
-does the loop-device pressure at boot.  Android 17 addresses this for EROFS
-payloads with **file-backed mounting**: when the payload is EROFS and does not
-need its own dm-verity layer, `apexd` mounts the payload directly from the
-`.apex` file using the kernel's `fsoffset=` mount option, with no loop device
-in between.  This is the EROFS branch of `MountPackageImpl` shown earlier in
-Section 54.2.9:
+每个 APEX 消耗的循环设备都是有限的内核资源，随着模块数量不断攀升（第 54.3 节现在列出了超过 40 个目录），启动时的循环设备压力也随之增大。Android 17 针对 EROFS payload 通过**文件后备挂载（file-backed mounting）**解决了这一问题：当 payload 为 EROFS 且无需自己的 dm-verity 层时，`apexd` 会直接使用内核的 `fsoffset=` 挂载选项从 `.apex` 文件中挂载 payload，中间无需经过循环设备。这就是先前第 54.2.9 节中展示的 `MountPackageImpl` 的 EROFS 分支：
 
 ```cpp
 // Source: system/apex/apexd/apexd.cpp (MountPackageImpl, EROFS branch)
@@ -3907,8 +3470,7 @@ Section 54.2.9:
     mount_device = apex.GetPath();
 ```
 
-The feature is guarded by aconfig flags in `system/apex/apexd/apexd.aconfig`
-(package `com.android.apex.flags`):
+该特性由 `system/apex/apexd/apexd.aconfig`（包 `com.android.apex.flags`）中的 aconfig 标志保护：
 
 ```
 // Source: system/apex/apexd/apexd.aconfig
@@ -3926,10 +3488,7 @@ flag {
 }
 ```
 
-Because not every kernel supports file-backed EROFS mounts, `apexd` does not
-trust the flag blindly.  At runtime it performs a one-time **test mount** of a
-bundled empty EROFS image, and caches the result in a property so subsequent
-boots skip the probe:
+由于并非所有内核都支持文件后备的 EROFS 挂载，`apexd` 不会盲目信任该标志。在运行时，它会执行一次性的**测试挂载（test mount）**，挂载一个随附的空 EROFS 镜像，并将结果缓存在一个属性中，以便后续启动跳过探测：
 
 ```cpp
 // Source: system/apex/apexd/apexd_mount.cpp
@@ -3947,11 +3506,7 @@ if (mount(kTestMountImage, kApexTestMountFolder, "erofs", mount_flags,
 }
 ```
 
-The companion `microdroid_no_loop_device` flag lets Microdroid activate *block*
-APEXes through a `dm-linear` device instead of a loop device (the
-`CreateDmLinearForBlockApex` branch of `MountPackageImpl`, compiled in only when
-the flag is built).  Together these two paths shrink the per-APEX loop-device
-cost as the module set keeps growing.
+配套的 `microdroid_no_loop_device` 标志允许 Microdroid 通过 `dm-linear` 设备（`MountPackageImpl` 的 `CreateDmLinearForBlockApex` 分支，仅在该标志构建时编译）激活*块* APEX，而不是使用循环设备。这两条路径共同降低了每个 APEX 的循环设备成本，以适应不断增长的模块集。
 
 ```mermaid
 flowchart TD
@@ -3964,15 +3519,9 @@ flowchart TD
     BLK -->|No| LOOP["Loop device<br/>(classic path)"]
 ```
 
-### 54.11.2  NpuManager Module
+### 54.11.2 NpuManager 模块
 
-`com.android.npumanager` (`packages/modules/NpuManager/apex/Android.bp`) is one
-of the two genuinely new Android 17 modules.  It arbitrates access to on-device
-**Neural Processing Units (NPUs)** across competing apps -- apps do not get raw
-accelerator access; they ask the module's service whether loading a model is
-advisable, and the service answers based on memory budgets and priorities.  The
-APEX is gated behind the `RELEASE_NPUMANAGER_MODULE` release flag and inherits
-`b-launched-apex-module` defaults (`min_sdk_version: "36"`):
+`com.android.npumanager`（`packages/modules/NpuManager/apex/Android.bp`）是 Android 17 中两个真正的新模块之一。它在相互竞争的应用程序之间仲裁对设备上**神经网络处理单元（Neural Processing Units, NPU）**的访问——应用程序无法直接访问底层的加速器；它们会向模块的服务询问加载模型是否可取，服务则根据内存预算和优先级进行回答。该 APEX 受 `RELEASE_NPUMANAGER_MODULE` 发布标志的控制，并继承了 `b-launched-apex-module` 的默认值（`min_sdk_version: "36"`）：
 
 ```
 // Source: packages/modules/NpuManager/apex/Android.bp
@@ -3993,23 +3542,11 @@ apex {
 }
 ```
 
-The bootclasspath fragment contributes `framework-npumanager` (the public
-`NpuManager` API surface), the systemserver fragment contributes
-`service-npumanager` (`NpuManagerService`), and the module ships its own
-`npumanager-module-sdk` so other components can compile against its exported
-APIs.  The detailed admission-control architecture -- the model-loading
-policies, the Rust-backed native buffer management, and the paired
-`android.hardware.npu` vendor HAL -- is covered in Chapter 53.
+其 bootclasspath 片段贡献了 `framework-npumanager`（公共的 `NpuManager` API 面），systemserver 片段贡献了 `service-npumanager`（`NpuManagerService`），并且该模块自带 `npumanager-module-sdk`，以便其他组件能够针对其导出的 API 进行编译。详细的准入控制架构——模型加载策略、基于 Rust 的原生缓冲区管理以及配套的 `android.hardware.npu` 厂商 HAL——在第 53 章中进行了介绍。
 
-### 54.11.3  WebApp Module
+### 54.11.3 WebApp 模块
 
-`com.android.webapp` (`packages/modules/WebApp/apex/Android.bp`) is the second
-Android 17 newcomer.  It installs and manages **Progressive Web Apps (PWAs)** as
-first-class installed entities, exposing a `WebAppManager`
-(`packages/modules/WebApp/framework/java/android/content/pm/webapp/WebAppManager.java`)
-backed by a `WebAppService` APK inside the APEX.  Like NpuManager it is
-flag-gated (`RELEASE_WEBAPP_MODULE`) and inherits `b-launched-apex-module`
-defaults:
+`com.android.webapp`（`packages/modules/WebApp/apex/Android.bp`）是 Android 17 的第二个新模块。它将**渐进式 Web 应用程序（Progressive Web Apps, PWA）**作为一等安装实体进行安装和管理，公开了一个 `WebAppManager`（`packages/modules/WebApp/framework/java/android/content/pm/webapp/WebAppManager.java`），由 APEX 内部的 `WebAppService` APK 支持。与 NpuManager 类似，它也受到标志控制（`RELEASE_WEBAPP_MODULE`）并继承了 `b-launched-apex-module` 的默认值：
 
 ```
 // Source: packages/modules/WebApp/apex/Android.bp
@@ -4028,47 +3565,30 @@ apex {
 }
 ```
 
-The bundled `aapt2` binary and `webapp-template-res` prebuilt let the module
-compile resources at install time to materialize a PWA as an installable
-package -- the package-manager integration is discussed in Chapter 26.
+随附的 `aapt2` 二进制文件和 `webapp-template-res` 预构建资源允许模块在安装时编译资源，从而将 PWA 具体化为一个可安装的包——与包管理器的集成在第 26 章中讨论。
 
-### 54.11.4  Bootstrap and Code-Location Directories
+### 54.11.4 引导（Bootstrap）和代码位置目录
 
-Not every Android 17 addition under `packages/modules/` is an updatable APEX:
+并非 `packages/modules/` 下每个 Android 17 新增内容都是可更新的 APEX：
 
-- `WebViewBootstrap` (`packages/modules/WebViewBootstrap/apex/Android.bp`)
-  defines `com.android.webview.bootstrap`, an essentially **empty** bootstrap
-  APEX (`v-launched-apex-module` defaults) that reserves a mount point; it
-  bundles no apps, libraries, or classpath fragments.
-- `ImsStack` (`packages/modules/ImsStack/`) is a **code location** -- Java,
-  native libs, and feature flags consumed by the telephony stack -- but
-  produces no APEX of its own.
-- `GenericBootstrappingArchitecture`
-  (`packages/modules/GenericBootstrappingArchitecture/`) ships an
-  `android_app` named `GbaService` (Generic Bootstrapping Architecture carrier
-  authentication), not an APEX.
+- `WebViewBootstrap`（`packages/modules/WebViewBootstrap/apex/Android.bp`）定义了 `com.android.webview.bootstrap`，这是一个本质上**空的**引导 APEX（采用 `v-launched-apex-module` 默认值），用于保留挂载点；它不捆绑任何应用、库或 classpath 片段。
+- `ImsStack`（`packages/modules/ImsStack/`）是一个**代码位置（code location）**——包含 Java 代码、原生库和电话栈使用的特性标志——但本身不生成 APEX。
+- `GenericBootstrappingArchitecture`（`packages/modules/GenericBootstrappingArchitecture/`）提供了一个名为 `GbaService`（通用引导架构运营商认证，Generic Bootstrapping Architecture carrier authentication）的 `android_app`，而非 APEX。
 
-Distinguishing these from true APEX modules matters when reasoning about what
-`apexd` actually mounts at boot: only directories whose `Android.bp` declares an
-`apex {` (or `custom_apex {` / `virt_apex {`) stanza contribute a `/apex/<name>`
-mount.
+在判断 `apexd` 在启动时实际挂载什么内容时，必须将上述目录与真正的 APEX 模块区分开来：只有 `Android.bp` 中声明了 `apex {`（或 `custom_apex {` / `virt_apex {`）语句块的目录才会贡献一个 `/apex/<name>` 挂载点。
+## 54.12 动手试试
 
----
+以下练习将引导你检查运行设备上的 Mainline 模块，并理解它们的源码结构。
 
-## 54.12  Try It
+### 练习 54.1：检查已激活的 APEX
 
-The following exercises walk through inspecting Mainline modules on a running
-device and understanding their structure from source.
-
-### Exercise 54.1: Inspect Activated APEXes
-
-List all activated APEXes on a device or emulator:
+在设备或模拟器上列出所有已激活的 APEX：
 
 ```bash
 $ adb shell ls /apex/ | grep -v '@'
 ```
 
-For each APEX, inspect its contents:
+对于每个 APEX，检查其内容：
 
 ```bash
 $ adb shell ls -la /apex/com.android.sdkext/
@@ -4076,55 +3596,50 @@ $ adb shell ls -la /apex/com.android.tethering/
 $ adb shell ls -la /apex/com.android.permission/
 ```
 
-**Question**: Which modules contain native binaries (`bin/` directory)? Which
-contain only Java libraries (`javalib/`)?
+**问题**：哪些模块包含原生二进制文件（`bin/` 目录）？哪些只包含 Java 库（`javalib/`）？
 
-### Exercise 54.2: Read the APEX Info List
+### 练习 54.2：读取 APEX 信息列表
 
-The file `/apex/apex-info-list.xml` contains metadata about every activated
-APEX:
+文件 `/apex/apex-info-list.xml` 包含每个已激活 APEX 的元数据：
 
 ```bash
 $ adb shell cat /apex/apex-info-list.xml
 ```
 
-Parse the XML to answer:
+解析该 XML 以回答：
 
-- Which APEXes are on the `/system` partition vs. `/system_ext`?
-- Which APEXes have been updated from their pre-installed version?
-- What is the version code of each APEX?
+- 哪些 APEX 位于 `/system` 分区，哪些位于 `/system_ext`？
+- 哪些 APEX 已从其预装版本更新？
+- 每个 APEX 的版本号是多少？
 
-### Exercise 54.3: Query Extension Versions
+### 练习 54.3：查询扩展版本
 
-Check all SDK extension versions:
+检查所有 SDK 扩展版本：
 
 ```bash
 $ adb shell getprop | grep build.version.extensions
 ```
 
-Compare the R, S, T, U, V, B, and C extension versions.  Using the
-`kRModules`, `kSModules`, `kTModules` (and the empty `kVModules` / `kCModules`)
-sets from `derive_sdk.cpp`, identify which modules contribute to each extension
-level.
+比较 R、S、T、U、V、B 和 C 扩展版本。使用 `derive_sdk.cpp` 中的 `kRModules`、`kSModules`、`kTModules`（以及空的 `kVModules` / `kCModules`）集合，确定哪些模块贡献到每个扩展级别。
 
-### Exercise 54.4: Examine APEX Build Rules
+### 练习 54.4：检查 APEX 构建规则
 
-Read the APEX module definition for the Permission module:
+读取 Permission 模块的 APEX 模块定义：
 
 ```bash
 $ cat packages/modules/Permission/Android.bp
 ```
 
-Trace the dependency chain:
+追踪依赖链：
 
-1. What defaults does it inherit?
-2. What is its `min_sdk_version`?
-3. What bootclasspath fragments does it include?
-4. What key and certificate does it use?
+1. 它继承了哪些默认项？
+2. 它的 `min_sdk_version` 是什么？
+3. 它包含哪些 bootclasspath 片段？
+4. 它使用哪个密钥和证书？
 
-### Exercise 54.5: Build and Install an APEX
+### 练习 54.5：构建并安装一个 APEX
 
-Build the SdkExtensions module and install it:
+构建 SdkExtensions 模块并安装：
 
 ```bash
 $ source build/envsetup.sh
@@ -4136,15 +3651,15 @@ $ adb install --staged out/target/product/vsoc_x86_64/system/apex/com.android.sd
 $ adb reboot
 ```
 
-After reboot, verify the version changed:
+重启后，验证版本已更改：
 
 ```bash
 $ adb shell pm list packages --apex-only --show-versioncode | grep sdkext
 ```
 
-### Exercise 54.6: Trace the APEX Activation in Logcat
+### 练习 54.6：在 Logcat 中追踪 APEX 激活
 
-Capture boot logs to see apexd in action:
+捕获启动日志以查看 apexd 的运行：
 
 ```bash
 # Reboot and capture logs
@@ -4153,29 +3668,27 @@ $ adb wait-for-device
 $ adb logcat -d -s apexd | head -100
 ```
 
-Look for:
+查找：
 
-- `"Scanning <path>"` messages showing where APEXes are found.
-- `"Successfully activated"` messages for each APEX.
-- The `"Marking APEXd as activated"` and `"Marking APEXd as ready"` milestones.
-- Timing information (`"OnStart done, duration=..."`) for boot performance.
+- `"Scanning <path>"` 消息，显示 APEX 的查找位置。
+- 每个 APEX 的 `"Successfully activated"` 消息。
+- `"Marking APEXd as activated"` 和 `"Marking APEXd as ready"` 里程碑。
+- 启动性能的时间信息（`"OnStart done, duration=..."`）。
 
-### Exercise 54.7: Examine the dm-verity Setup
+### 练习 54.7：检查 dm-verity 设置
 
-For an updated APEX (one in `/data/apex/active/`), the dm-verity layer adds
-integrity protection.  Use `dmsetup` to inspect:
+对于已更新的 APEX（位于 `/data/apex/active/`），dm-verity 层提供了完整性保护。使用 `dmsetup` 检查：
 
 ```bash
 $ adb root
 $ adb shell dmsetup table | grep apex
 ```
 
-This shows the dm-verity parameters: hash algorithm, data block size, hash
-block size, number of blocks, and root hash.
+这将显示 dm-verity 参数：哈希算法、数据块大小、哈希块大小、块数量以及根哈希。
 
-### Exercise 54.8: Compare Pre-installed vs. Updated APEX
+### 练习 54.8：比较预装 APEX 与更新后的 APEX
 
-Find a module that has both a pre-installed version and an updated version:
+找到一个同时存在预装版本和更新版本的模块：
 
 ```bash
 # Pre-installed (factory) version
@@ -4185,7 +3698,7 @@ $ adb shell ls /system/apex/ | grep sdkext
 $ adb shell ls /data/apex/active/ | grep sdkext
 ```
 
-Pull both and compare their manifests:
+拉取两者并比较其清单：
 
 ```bash
 # On host (requires deapexer)
@@ -4193,34 +3706,30 @@ $ deapexer info /path/to/system_version.apex
 $ deapexer info /path/to/data_version.apex
 ```
 
-### Exercise 54.9: Examine Module Boundaries
+### 练习 54.9：检查模块边界
 
-Pick two modules that have a dependency relationship (e.g., `com.android.tethering`
-depends on APIs from `com.android.permission`).
+选择两个具有依赖关系的模块（例如，`com.android.tethering` 依赖于 `com.android.permission` 的 API）。
 
-In the source:
+在源码中：
 
-1. Find the `java_sdk_library` definitions in both modules.
-2. Identify which API scope (`public`, `system`, `module-lib`) is used for
-   the cross-module dependency.
+1. 在两个模块中找到 `java_sdk_library` 定义。
+2. 确定用于跨模块依赖的 API 作用域（`public`、`system`、`module-lib`）。
+3. 检查共享依赖上的 `apex_available` 声明。
 
-3. Check the `apex_available` declarations on shared dependencies.
+### 练习 54.10：编写扩展版本检查
 
-### Exercise 54.10: Write an Extension Version Check
+编写一个小的 Android 应用（或使用带有测试 APK 的 `adb shell am`），实现以下功能：
 
-Write a small Android app (or use `adb shell am` with a test APK) that:
+1. 调用 `SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R)`。
+2. 调用 `SdkExtensions.getAllExtensionVersions()`。
+3. 将所有扩展版本打印到 logcat。
+4. 根据扩展版本有条件地使用 API。
 
-1. Calls `SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R)`.
-2. Calls `SdkExtensions.getAllExtensionVersions()`.
-3. Prints all extension versions to logcat.
-4. Conditionally uses an API based on the extension version.
+这展示了所有应用在针对通过 Mainline 模块引入的 API 时应使用的运行时 API 可用性检查模式。
 
-This demonstrates the runtime API-availability checking pattern that all apps
-should use when targeting APIs introduced through Mainline modules.
+### 练习 54.11：探索 APEX 构建系统
 
-### Exercise 54.11: Explore the APEX Build System
-
-Examine the Soong build rules for APEX construction:
+检查用于 APEX 构建的 Soong 构建规则：
 
 ```bash
 # Look at the APEX module type registration
@@ -4233,13 +3742,11 @@ $ cat build/soong/apex/builder.go | grep -A10 "apexRule ="
 $ cat build/soong/apex/key.go | grep -A10 "apexKeyProperties"
 ```
 
-**Question**: What host tools does the APEX builder depend on? List at least
-ten tools that participate in building an APEX file.
+**问题**：APEX 构建器依赖于哪些主机工具？至少列出十个参与构建 APEX 文件的工具。
 
-### Exercise 54.12: Map Module Dependencies
+### 练习 54.12：绘制模块依赖图
 
-For the Connectivity module (`com.android.tethering`), trace the dependency
-chain:
+对于 Connectivity 模块（`com.android.tethering`），追踪依赖链：
 
 ```bash
 # Find all libraries declared in the APEX
@@ -4252,18 +3759,18 @@ $ grep -r "apex_available" \
     --include="*.bp" | grep tethering
 ```
 
-Draw a dependency graph showing:
+绘制一个依赖图，展示：
 
-1. The APEX package.
-2. Its bootclasspath fragments.
-3. Its system server classpath fragments.
-4. The native shared libraries.
-5. The JNI libraries.
-6. The apps (APKs) inside the APEX.
+1. APEX 包。
+2. 它的 bootclasspath 片段。
+3. 它的系统服务 classpath 片段。
+4. 原生共享库。
+5. JNI 库。
+6. APEX 内的应用（APK）。
 
-### Exercise 54.13: Simulate an APEX Update Rollback
+### 练习 54.13：模拟 APEX 更新回滚
 
-On a userdebug device:
+在 userdebug 设备上：
 
 ```bash
 # 1. Check current APEX versions
@@ -4291,9 +3798,9 @@ $ adb wait-for-device
 $ adb shell pm list packages --apex-only --show-versioncode | grep sdkext
 ```
 
-### Exercise 54.14: Analyze dm-verity Protection
+### 练习 54.14：分析 dm-verity 保护
 
-The dm-verity layer is what makes APEX tamper-proof.  Examine how it works:
+dm-verity 层使得 APEX 防篡改。检查其工作原理：
 
 ```bash
 # 1. List all device-mapper devices
@@ -4309,12 +3816,11 @@ $ adb shell dmsetup table | grep com.android
 # <algorithm> <digest> <salt> [optional_params]
 ```
 
-**Question**: What hash algorithm is used? What happens if a block is
-corrupted (look for `restart_on_corruption` in the table)?
+**问题**：使用了什么哈希算法？如果某个块损坏会发生什么（在表中查找 `restart_on_corruption`）？
 
-### Exercise 54.15: Build the Full Module Test Suite
+### 练习 54.15：构建完整的模块测试套件
 
-Run the test suite for a specific Mainline module:
+为特定 Mainline 模块运行测试套件：
 
 ```bash
 # Run SdkExtensions tests
@@ -4330,16 +3836,15 @@ $ atest derive_sdk_test
 $ atest CtsApexTestCases
 ```
 
-### Exercise 54.16: Examine the apex-info-list.xml Schema
+### 练习 54.16：检查 apex-info-list.xml 模式
 
-The `apex-info-list.xml` file is the authoritative record of all APEXes on the
-device.  Examine its schema:
+`apex-info-list.xml` 文件是设备上所有 APEX 的权威记录。检查其模式：
 
 ```bash
 $ adb shell cat /apex/apex-info-list.xml
 ```
 
-The XML contains entries like:
+XML 包含如下条目：
 
 ```xml
 <apex-info
@@ -4353,17 +3858,17 @@ The XML contains entries like:
     lastUpdateMillis="0" />
 ```
 
-For each entry, identify:
+对于每个条目，识别：
 
-- `isFactory` -- Was this the pre-installed version?
-- `isActive` -- Is this the currently active version?
-- `modulePath` vs. `preinstalledModulePath` -- Has it been updated?
+- `isFactory` —— 这是预装版本吗？
+- `isActive` —— 这是当前激活的版本吗？
+- `modulePath` vs. `preinstalledModulePath` —— 是否已被更新？
 
-### Exercise 54.17: Create a Minimal Test APEX
+### 练习 54.17：创建一个最小的测试 APEX
 
-Create a minimal APEX that contains a single shell script:
+创建一个包含单个 shell 脚本的最小 APEX：
 
-1. Create a directory `packages/modules/MyTest/`:
+1. 创建目录 `packages/modules/MyTest/`：
 
 ```
 MyTest/
@@ -4372,7 +3877,7 @@ MyTest/
 +-- my_script.sh
 ```
 
-2. Write the `Android.bp`:
+2. 编写 `Android.bp`：
 
 ```
 apex {
@@ -4393,19 +3898,18 @@ sh_binary {
 }
 ```
 
-3. Build and inspect:
+3. 构建并检查：
 
 ```bash
 $ m com.android.mytest
 $ deapexer list out/.../com.android.mytest.apex
 ```
 
-**Question**: What files are inside the APEX besides your script? What
-generates them?
+**问题**：除了你的脚本之外，APEX 内部还有哪些文件？它们是由什么生成的？
 
-### Exercise 54.18: Trace derive_sdk Boot Behavior
+### 练习 54.18：追踪 derive_sdk 的启动行为
 
-Monitor what `derive_sdk` does at boot time:
+监控 `derive_sdk` 在启动时的行为：
 
 ```bash
 # Enable verbose logging
@@ -4415,21 +3919,18 @@ $ adb wait-for-device
 $ adb logcat -d -s derive_sdk | head -50
 ```
 
-Match the log output against the code in
-`packages/modules/SdkExtensions/derive_sdk/derive_sdk.cpp`:
+将日志输出与 `packages/modules/SdkExtensions/derive_sdk/derive_sdk.cpp` 中的代码进行匹配：
 
-- Which APEXes were found?
-- What `sdkinfo.pb` versions were read?
-- What extension version was computed for each train (R, S, T, U, V, B)?
+- 找到了哪些 APEX？
+- 读取了哪些 `sdkinfo.pb` 版本？
+- 为每个 train（R、S、T、U、V、B）计算出的扩展版本是多少？
 
 ---
+## 总结
 
-## Summary
+### 架构回顾
 
-### Architecture Recap
-
-The following diagram captures the complete Mainline architecture from build
-time to runtime:
+下图展示了从构建时到运行时的完整 Mainline 架构：
 
 ```mermaid
 graph TB
@@ -4471,72 +3972,51 @@ graph TB
     end
 ```
 
-### Key Data Paths
+### 关键数据路径
 
-| Path | Purpose |
-|------|---------|
-| `/system/apex/` | Pre-installed APEXes (factory image) |
-| `/system_ext/apex/` | System-ext partition APEXes |
-| `/product/apex/` | Product partition APEXes |
-| `/vendor/apex/` | Vendor partition APEXes |
-| `/odm/apex/` | ODM partition APEXes |
-| `/data/apex/active/` | Updated APEXes (from Play or adb) |
-| `/data/apex/backup/` | Backup for rollback |
-| `/data/apex/decompressed/` | Decompressed CAPEXes |
-| `/data/app-staging/` | Staged sessions (pending reboot) |
-| `/apex/<name>/` | Active mount point (bind mount to latest) |
-| `/apex/<name>@<version>/` | Versioned mount point |
-| `/apex/apex-info-list.xml` | Metadata about all activated APEXes |
+| 路径 | 用途 |
+|------|------|
+| `/system/apex/` | 预安装的 APEX（出厂镜像） |
+| `/system_ext/apex/` | system-ext 分区中的 APEX |
+| `/product/apex/` | product 分区中的 APEX |
+| `/vendor/apex/` | vendor 分区中的 APEX |
+| `/odm/apex/` | ODM 分区中的 APEX |
+| `/data/apex/active/` | 更新后的 APEX（来自 Play 或 adb） |
+| `/data/apex/backup/` | 用于回滚的备份 |
+| `/data/apex/decompressed/` | 解压后的 CAPEX |
+| `/data/app-staging/` | 暂存会话（等待重启） |
+| `/apex/<name>/` | 活跃挂载点（绑定挂载到最新版本） |
+| `/apex/<name>@<version>/` | 带版本的挂载点 |
+| `/apex/apex-info-list.xml` | 所有已激活 APEX 的元数据 |
 
-### Key Source Files
+### 关键源文件
 
-Project Mainline represents one of the most significant architectural changes
-in Android's history.  By packaging platform components into independently
-updatable APEX modules, Google can deliver security fixes and feature
-improvements to billions of devices without waiting for the traditional OEM
-update pipeline.
+Project Mainline 代表了 Android 历史上最重大的架构变化之一。通过将平台组件打包为独立可更新的 APEX 模块，Google 可以在不等待传统 OEM 更新流程的情况下，向数十亿台设备提供安全修复和功能改进。
 
-Key takeaways from this chapter:
+本章的关键要点：
 
-- **APEX** is a ZIP containing a dm-verity-signed filesystem image, enabling
-  native code, Java libraries, and configuration to be updated as a single
-  atomic unit.
+- **APEX** 是一个包含 dm-verity 签名文件系统镜像的 ZIP 包，使得原生代码、Java 库和配置可以作为单个原子单元进行更新。
+- **apexd** 管理整个生命周期：在启动时扫描分区，创建 loop 设备（或在 Android 17 中为 dm-linear / 文件支持的 EROFS 设备）和 dm-verity 表，绑定挂载活跃版本，处理暂存更新，并支持回滚。
+- **`packages/modules/` 中的 40 多个模块**涵盖网络、安全、媒体、电话、机器学习等——每个模块都有各自的 APEX 名称、签名密钥和版本生命周期。Android 17 新增了 `com.android.npumanager` 和 `com.android.webapp`（均为标记控制）以及新的 `tools/mainline` train-build 仓库。
+- **SDK Extensions（SDK 扩展）** 通过在实际启动时根据已安装的模块版本计算扩展版本号，解决了运行时 API 可用性问题；Android 17（API 37，CinnamonBun）将扩展数据库基线提升至版本 22，并新增了一个“C”扩展轴。
+- **模块边界** 通过 `apex_available`、API 表面注释（`@SystemApi`）、`min_sdk_version` 以及隐藏 API 策略来强制执行。
 
-- **apexd** manages the full lifecycle: scanning partitions at boot, creating
-  loop (or, in Android 17, dm-linear / file-backed EROFS) devices and dm-verity
-  tables, bind-mounting active versions, processing staged updates, and
-  supporting rollback.
+理解该系统所涉及的核心源文件：
 
-- **40+ modules** in `packages/modules/` cover networking, security, media,
-  telephony, ML, and more -- each with its own APEX name, signing key, and
-  version lifecycle.  Android 17 adds `com.android.npumanager` and
-  `com.android.webapp` (both flag-gated) and the new `tools/mainline`
-  train-build repository.
-
-- **SDK Extensions** solve the runtime API-availability problem by deriving
-  extension version numbers from actual installed module versions at boot time;
-  Android 17 (API 37, CinnamonBun) raises the extension-database baseline to
-  version 22 and adds a new "C" extension axis.
-
-- **Module boundaries** are enforced through `apex_available`, API surface
-  annotations (`@SystemApi`), `min_sdk_version`, and hidden-API policies.
-
-The source files central to understanding this system:
-
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
-| APEX build rules | `build/soong/apex/apex.go`, `builder.go`, `key.go` |
-| APEX tool | `system/apex/apexer/apexer.py` |
-| APEX manifest proto | `system/apex/proto/apex_manifest.proto` |
-| apexd daemon | `system/apex/apexd/apexd.cpp`, `apex_file.cpp`, `apex_constants.h` |
-| apexd EROFS file-backed mount | `system/apex/apexd/apexd_mount.cpp`, `apexd.aconfig` |
-| apexd init config | `system/apex/apexd/apexd.rc` |
-| Module defaults | `packages/modules/common/sdk/Android.bp` |
+| APEX 构建规则 | `build/soong/apex/apex.go`, `builder.go`, `key.go` |
+| APEX 工具 | `system/apex/apexer/apexer.py` |
+| APEX 清单 proto | `system/apex/proto/apex_manifest.proto` |
+| apexd 守护进程 | `system/apex/apexd/apexd.cpp`, `apex_file.cpp`, `apex_constants.h` |
+| apexd EROFS 文件支持挂载 | `system/apex/apexd/apexd_mount.cpp`, `apexd.aconfig` |
+| apexd init 配置 | `system/apex/apexd/apexd.rc` |
+| 模块默认配置 | `packages/modules/common/sdk/Android.bp` |
 | SDK Extensions API | `packages/modules/SdkExtensions/java/android/os/ext/SdkExtensions.java` |
 | derive_sdk | `packages/modules/SdkExtensions/derive_sdk/derive_sdk.cpp` |
-| Extension database | `packages/modules/SdkExtensions/gen_sdk/extensions_db.textpb` |
-| APEX file repository | `system/apex/apexd/apex_file_repository.h` |
-| Train-build tooling | `tools/mainline/train_build/` |
+| 扩展数据库 | `packages/modules/SdkExtensions/gen_sdk/extensions_db.textpb` |
+| APEX 文件仓库 | `system/apex/apexd/apex_file_repository.h` |
+| Train-build 工具 | `tools/mainline/train_build/` |
 | NpuManager APEX | `packages/modules/NpuManager/apex/Android.bp` |
 | WebApp APEX | `packages/modules/WebApp/apex/Android.bp` |
 

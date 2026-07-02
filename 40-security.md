@@ -1,34 +1,20 @@
-# Chapter 40: Security
+# 第 40 章：安全性
 
-Android's security architecture is one of the most comprehensive and layered
-defenses deployed at consumer-device scale.  Every component, from the
-bootloader through the kernel, system services, and application framework,
-participates in a multi-level "defense-in-depth" strategy.  This chapter walks
-through each major subsystem -- SELinux mandatory access control, Verified Boot,
-hardware-backed key storage, the Trusty TEE, biometric authentication, app
-sandboxing, encryption, and network security -- reading the actual AOSP source
-code at every step.
+Android 的安全架构是消费者设备规模下部署的最全面、多层防御体系之一。从引导加载程序到内核、系统服务以及应用框架，每个组件都参与了一种多层次的「深度防御（defense-in-depth）」策略。本章将逐一讲解每个主要子系统——SELinux 强制访问控制、验证启动、硬件支持的密钥存储、Trusty TEE、生物识别认证、应用沙箱、加密以及网络安全——并在每一步阅读实际的 AOSP 源代码。
 
 ---
+## 40.1  Android 安全模型（Security Model）
 
-## 40.1  Android Security Model
+### 40.1.1  设计原则
 
-### 40.1.1  Design Principles
+Android 的安全模型基于以下四个基本原则：
 
-Android's security model rests on four fundamental principles:
+1. **应用沙盒（Application sandboxing）**——每个应用使用自己的 Linux UID 运行，拥有独立的进程和私有数据目录。
+2. **最小权限（Least privilege）**——应用启动时几乎没有权限，必须显式请求这些权限。用户或系统策略会分别授予（或拒绝）每一项权限。
+3. **纵深防御（Defense in depth）**——不信任任何单一机制。内核沙盒、SELinux MAC、seccomp-BPF 以及用户空间权限检查各自作为独立的防护层。
+4. **默认安全（Secure by default）**——新功能在发布时处于锁定状态，必须显式地放宽限制。
 
-1. **Application sandboxing** -- each application runs with its own Linux UID
-   and in its own process, with its own private data directory.
-2. **Least privilege** -- applications start with almost no permissions and must
-   request them explicitly.  The user or system policy grants (or denies) each
-   one.
-3. **Defense in depth** -- no single mechanism is trusted in isolation.  The
-   kernel sandbox, SELinux MAC, seccomp-BPF, and userspace permission checks
-   each serve as independent layers.
-4. **Secure by default** -- new features ship in a locked-down state and must
-   be explicitly relaxed.
-
-### 40.1.2  Layered Defense Overview
+### 40.1.2  分层防御概述
 
 ```mermaid
 graph TB
@@ -79,47 +65,39 @@ graph TB
     Sandbox --> AppSandbox
 ```
 
-### 40.1.3  Application Signing
+### 40.1.3  应用签名
 
-Every APK must be signed before it can be installed.  Android supports multiple
-signature schemes:
+每个 APK 在安装前必须签名。Android 支持多种签名方案：
 
-| Scheme | Introduced | How it works |
-|--------|-----------|--------------|
-| v1 (JAR) | Android 1.0 | Signs individual ZIP entries via `META-INF/` |
-| v2 | Android 7.0 | Signs the entire APK as a binary blob |
-| v3 | Android 9 | Extends v2 with key rotation support |
-| v3.1 | Android 13 | Adds rotation-min-sdk-version |
-| v4 | Android 11 | Produces a separate `.idsig` file for incremental installs |
+| 方案 | 引入版本 | 工作原理 |
+|------|----------|----------|
+| v1 (JAR) | Android 1.0 | 通过 `META-INF/` 对单个 ZIP 条目进行签名 |
+| v2 | Android 7.0 | 将整个 APK 作为二进制块进行签名 |
+| v3 | Android 9 | 在 v2 基础上增加密钥轮换支持 |
+| v3.1 | Android 13 | 添加轮换最小 SDK 版本（rotation-min-sdk-version） |
+| v4 | Android 11 | 生成独立的 `.idsig` 文件用于增量安装 |
 
-The signature establishes the identity of the developer.  The package manager
-uses it for:
+签名确立了开发者的身份。包管理器将其用于：
 
-- **Upgrade verification** -- an update must be signed with the same key as the
-  installed package.
-- **Shared UID** -- two packages signed with the same key can request the same
-  Linux UID and share data.
-- **Signature permissions** -- certain permissions are only grantable to packages
-  signed with the platform key.
+- **升级验证（Upgrade verification）**——更新必须使用与已安装包相同的密钥进行签名。
+- **共享 UID（Shared UID）**——使用相同密钥签名的两个包可以请求相同的 Linux UID 并共享数据。
+- **签名权限（Signature permissions）**——某些权限仅授予使用平台密钥签名的包。
 
-### 40.1.4  Permission Model
+### 40.1.4  权限模型
 
-Android defines three protection levels for permissions:
+Android 为权限定义了三个保护级别：
 
-- **normal** -- granted automatically at install time (e.g. `INTERNET`).
-- **dangerous** -- requires explicit user consent at runtime (e.g. `CAMERA`,
-  `READ_CONTACTS`).
-- **signature** -- only granted to apps signed with the same certificate as
-  the app that declared the permission, or the platform.
+- **普通（normal）**——安装时自动授予（例如 `INTERNET`）。
+- **危险（dangerous）**——运行时需要用户明确同意（例如 `CAMERA`、`READ_CONTACTS`）。
+- **签名（signature）**——仅授予使用与声明该权限的应用（或平台）相同证书签名的应用。
 
-The permission enforcement happens at multiple layers:
+权限的强制检查发生在多个层面：
 
-1. **Framework checks** -- `Context.checkPermission()` in Java/Kotlin code.
-2. **Binder service checks** -- services check the calling UID and PID.
-3. **Kernel-level checks** -- SELinux and Linux DAC prevent unauthorized
-   access even if framework checks are bypassed.
+1. **框架层检查**——Java/Kotlin 代码中的 `Context.checkPermission()`。
+2. **Binder 服务检查**——服务检查调用方的 UID 和 PID。
+3. **内核层检查**——即使框架层检查被绕过，SELinux 和 Linux DAC 也能阻止未授权访问。
 
-### 40.1.5  Trust Chain from Hardware to Application
+### 40.1.5  从硬件到应用的信任链
 
 ```mermaid
 flowchart LR
@@ -130,47 +108,39 @@ flowchart LR
     E --> F["App Sandbox<br/>UID + SELinux + seccomp"]
 ```
 
-The chain of trust starts at non-modifiable hardware (fused public keys in the
-SoC's boot ROM) and extends through every layer until it reaches the
-application.  If any link in this chain is broken, the device can detect it
-and respond (refuse to boot, show a warning, or wipe data depending on policy).
+信任链始于不可修改的硬件（SoC 启动 ROM 中熔断的公钥），并扩展至每一层，最终到达应用。如果该链条中的任何一环被破坏，设备都能检测到并作出响应（根据策略拒绝启动、显示警告或擦除数据）。
 
-### 40.1.6  Security Boundary Definitions
+### 40.1.6  安全边界定义
 
-Understanding Android security requires clear definitions of trust boundaries:
+理解 Android 安全需要明确定义信任边界：
 
-| Boundary | Inside (Trusted) | Outside (Untrusted) |
-|----------|------------------|---------------------|
-| Hardware root of trust | Fused keys, Boot ROM | All software |
-| TEE boundary | Trusty kernel + TAs | Linux kernel, Android framework |
-| Kernel boundary | Kernel code, loaded modules | All userspace processes |
-| System service boundary | system_server, privileged daemons | Apps, untrusted code |
-| App sandbox boundary | App's own process and data | Other apps, system internals |
+| 边界 | 内部（受信任） | 外部（不受信任） |
+|------|----------------|------------------|
+| 硬件信任根（Hardware root of trust） | 熔断密钥、启动 ROM | 所有软件 |
+| TEE 边界 | Trusty 内核 + TA | Linux 内核、Android 框架 |
+| 内核边界 | 内核代码、已加载模块 | 所有用户空间进程 |
+| 系统服务边界 | system_server、特权守护进程 | 应用、不可信代码 |
+| 应用沙盒边界 | 应用自身的进程和数据 | 其他应用、系统内部 |
 
-Each boundary is enforced by a different mechanism:
+每个边界由不同的机制强制实现：
 
-- Hardware root of trust: physical fuses, one-time-programmable memory.
-- TEE boundary: ARM TrustZone hardware (TZASC, secure monitor at EL3).
-- Kernel boundary: CPU privilege rings (EL0 vs EL1), page table isolation.
-- System service boundary: SELinux type enforcement + Linux DAC.
-- App sandbox: UID isolation + SELinux + seccomp-BPF + mount namespaces.
+- 硬件信任根：物理熔丝、一次性可编程存储器。
+- TEE 边界：ARM TrustZone 硬件（TZASC、EL3 安全监控器）。
+- 内核边界：CPU 特权环（EL0 vs EL1）、页表隔离。
+- 系统服务边界：SELinux 类型强制 + Linux DAC。
+- 应用沙盒：UID 隔离 + SELinux + seccomp-BPF + 挂载命名空间。
 
-### 40.1.7  Threat Model
+### 40.1.7  威胁模型
 
-Android's security model considers the following threat actors:
+Android 的安全模型考虑了以下威胁主体：
 
-1. **Malicious apps** -- apps that attempt to steal data from other apps,
-   escalate privileges, or persist after uninstallation.
-2. **Network attackers** -- adversaries who can observe and modify network
-   traffic (e.g., on public WiFi).
-3. **Physical attackers** -- adversaries with physical access to the device
-   (stolen phones, forensic examination).
-4. **Supply chain attackers** -- attempts to inject malicious code into the
-   OS image or bootloader.
-5. **Insider threats** -- compromised vendor code or HALs running with
-   elevated privileges.
+1. **恶意应用（Malicious apps）**——试图窃取其他应用数据、提升权限或在卸载后仍持久存在的应用。
+2. **网络攻击者（Network attackers）**——能够观察并篡改网络流量（例如在公共 WiFi 上）的对手。
+3. **物理攻击者（Physical attackers）**——拥有设备物理访问权限的对手（被盗手机、法医检查）。
+4. **供应链攻击者（Supply chain attackers）**——试图将恶意代码注入操作系统镜像或引导加载程序的行为。
+5. **内部威胁（Insider threats）**——运行在提升权限下的被攻破的供应商代码或 HAL。
 
-Each security subsystem addresses specific threat actors:
+每个安全子系统针对特定的威胁主体：
 
 ```mermaid
 graph LR
@@ -194,84 +164,72 @@ graph LR
     SC --> AVB_d
 ```
 
-### 40.1.8  Multi-User Security
+### 40.1.8  多用户安全
 
-Android supports multiple users on a single device.  Each user gets:
+Android 支持在单台设备上使用多个用户。每个用户拥有：
 
-- A unique `userId` (0, 10, 11, ...).
-- Separate encrypted storage (CE and DE keys per user).
-- Separate installed apps with per-user UIDs (appId + userId * 100000).
-- Independent lock screen credentials.
-- MLS (Multi-Level Security) categories in SELinux to prevent cross-user
-  data access even within the same app.
+- 唯一的 `userId`（0、10、11……）。
+- 独立的加密存储（每个用户的 CE 和 DE 密钥）。
+- 独立的已安装应用，具有按用户区分的 UID（appId + userId * 100000）。
+- 独立的锁屏凭证。
+- SELinux 中的 MLS（多级安全）类别，以防止跨用户数据访问，即使在同一应用内也是如此。
 
-The SELinux MLS categories are assigned based on the user ID, creating
-cryptographic separation between users at the MAC level.
+SELinux MLS 类别根据用户 ID 分配，在 MAC 层为不同用户创建加密隔离。
 
-### 40.1.9  Work Profile Security
+### 40.1.9  工作资料安全
 
-Android's work profile (managed profile) extends multi-user security for
-enterprise use cases:
+Android 的工作资料（托管资料）为企业场景扩展了多用户安全：
 
-- Work apps run with a separate user ID (e.g., user 10).
-- A separate encryption key protects work data.
-- IT administrators can remotely wipe the work profile without affecting
-  personal data.
-- Cross-profile data sharing is controlled by the device policy controller.
-- Work profile apps appear alongside personal apps but are sandboxed.
+- 工作应用使用独立的用户 ID（例如用户 10）运行。
+- 独立的加密密钥保护工作数据。
+- IT 管理员可以远程擦除工作资料，而不影响个人数据。
+- 跨资料数据共享由设备策略控制器控制。
+- 工作资料应用与个人应用并列显示，但位于沙盒中。
 
 ---
-
 ## 40.2  SELinux
 
-SELinux (Security-Enhanced Linux) provides mandatory access control (MAC) on
-Android.  Unlike traditional discretionary access control (DAC) where file
-owners control permissions, SELinux enforces a centralized policy that even
-root processes cannot override.
+SELinux（Security-Enhanced Linux，安全增强型 Linux）在 Android 上提供强制访问控制（MAC）。与传统的自主访问控制（DAC）不同（DAC 中文件所有者控制权限），SELinux 强制执行集中式策略，即使 root 进程也无法绕过。
 
-### 40.2.1  SELinux Architecture on Android
+### 40.2.1  Android 上的 SELinux 架构
 
-Android has shipped with SELinux in enforcing mode since Android 5.0.  The
-policy is compiled at build time from source files under:
+自 Android 5.0 起，Android 已随附处于强制模式的 SELinux。策略在构建时从以下路径下的源文件编译：
 
 ```
 system/sepolicy/
 ```
 
-The directory structure (15 subdirectories) includes:
+目录结构（15 个子目录）包括：
 
-| Directory | Purpose |
+| 目录 | 用途 |
 |-----------|---------|
-| `public/` | Type and attribute definitions visible to vendor policy |
-| `private/` | Platform-private policy (allow, neverallow rules) |
-| `vendor/` | Vendor HAL policies |
-| `contexts/` | File, property, service contexts |
-| `mac_permissions/` | MAC permissions XML for app signing |
-| `build/` | Build system integration |
-| `compat/` | Compatibility mappings between platform versions |
-| `tools/` | Policy analysis tools |
-| `tests/` | CTS-compatible policy tests |
-| `apex/` | APEX-specific policy |
-| `prebuilts/` | Prebuilt policy for API-level compatibility |
-| `reqd_mask/` | Required policy mask |
-| `flagging/` | Feature-flag-gated policy |
-| `microdroid/` | Policy for pVM microdroid |
-| `treble_sepolicy_tests_for_release/` | Treble compatibility tests |
+| `public/` | 对供应商策略可见的类型和属性定义 |
+| `private/` | 平台私有策略（allow、neverallow 规则） |
+| `vendor/` | 供应商 HAL 策略 |
+| `contexts/` | 文件、属性、服务上下文 |
+| `mac_permissions/` | 用于应用签名的 MAC 权限 XML |
+| `build/` | 构建系统集成 |
+| `compat/` | 平台版本之间的兼容性映射 |
+| `tools/` | 策略分析工具 |
+| `tests/` | CTS 兼容的策略测试 |
+| `apex/` | APEX 专用策略 |
+| `prebuilts/` | 用于 API 级别兼容性的预构建策略 |
+| `reqd_mask/` | 必需策略掩码 |
+| `flagging/` | 特性标志控制策略 |
+| `microdroid/` | pVM microdroid 策略 |
+| `treble_sepolicy_tests_for_release/` | Treble 兼容性测试 |
 
-### 40.2.2  Type Enforcement (TE)
+### 40.2.2  类型强制（Type Enforcement，TE）
 
-SELinux type enforcement is the core mechanism.  Every process is assigned a
-**domain** (type) and every object (file, socket, binder, etc.) is assigned a
-**type**.  Access is granted only if an explicit `allow` rule exists.
+SELinux 类型强制是核心机制。每个进程都被分配一个「域（domain）」（类型），每个对象（文件、套接字、Binder 等）都被分配一个「类型」。仅当存在显式的 `allow` 规则时才允许访问。
 
-The fundamental rule syntax is:
+基本规则语法为：
 
 ```
 allow source_domain target_type:object_class permissions;
 ```
 
-For example, here is the base policy for all zygote-spawned apps, from
-`system/sepolicy/public/app.te`:
+例如，以下是来自 `system/sepolicy/public/app.te` 的所有 zygote 生成应用的基础策略：
 
 ```te
 ###
@@ -285,14 +243,11 @@ For example, here is the base policy for all zygote-spawned apps, from
 type appdomain_tmpfs, file_type;
 ```
 
-Note the design comment: `public/` contains only type and attribute
-definitions, never `allow` or `neverallow` statements.  Those go in
-`private/`.
+请注意设计注释：`public/` 只包含类型和属性定义，从不包含 `allow` 或 `neverallow` 语句。这些语句放在 `private/` 中。
 
-### 40.2.3  Domains and Attributes
+### 40.2.3  域和属性
 
-Attributes are groups of types.  They allow writing rules that apply to many
-domains at once.  From `system/sepolicy/public/attributes` (490 lines):
+属性是类型的集合。它们允许编写一次性适用于多个域的规则。来自 `system/sepolicy/public/attributes`（490 行）：
 
 ```te
 # All types used for devices.
@@ -317,8 +272,7 @@ attribute data_file_type;
 attribute app_data_file_type;
 ```
 
-The `domain` attribute is critical -- it is applied to every process type.
-Rules in `private/domain.te` apply to every process on the system:
+`domain` 属性至关重要——它应用于每个进程类型。`private/domain.te` 中的规则适用于系统上的每个进程：
 
 ```te
 # Rules for all domains.
@@ -347,17 +301,16 @@ allow domain self:fd use;
 allow domain proc:dir r_dir_perms;
 ```
 
-### 40.2.4  Type Transitions
+### 40.2.4  类型转换
 
-When a process executes a new binary, SELinux can automatically transition it
-to a new domain.  This is how `init` spawns daemons in the correct domain:
+当进程执行一个新的二进制文件时，SELinux 可以自动将其转换到新域。这就是 `init` 如何将守护进程生成到正确域中的方式：
 
 ```te
 # When init runs /system/bin/vold, transition to vold domain
 domain_auto_trans(init, vold_exec, vold)
 ```
 
-The `domain_auto_trans` macro expands to:
+`domain_auto_trans` 宏展开为：
 
 ```te
 type_transition init vold_exec:process vold;
@@ -365,10 +318,9 @@ allow init vold:process transition;
 allow vold vold_exec:file { read getattr map execute entrypoint };
 ```
 
-### 40.2.5  App Domain Assignment via seapp_contexts
+### 40.2.5  通过 seapp_contexts 进行应用域分配
 
-The file `system/sepolicy/private/seapp_contexts` (216 lines) maps
-applications to SELinux domains based on their properties:
+文件 `system/sepolicy/private/seapp_contexts`（216 行）根据应用的属性将应用映射到 SELinux 域：
 
 ```
 # Input selectors:
@@ -382,9 +334,9 @@ applications to SELinux domains based on their properties:
 #       fromRunAs (boolean)
 ```
 
-Sample mappings:
+示例映射：
 
-| Selector | Domain |
+| 选择器 | 域 |
 |----------|--------|
 | `isSystemServer=true` | `system_server` |
 | `user=system seinfo=platform` | `system_app` |
@@ -395,19 +347,13 @@ Sample mappings:
 | `user=_app minTargetSdkVersion=29` | `untrusted_app_29` |
 | `user=_isolated` | `isolated_app` |
 
-The versioned domains (`untrusted_app_25`, `untrusted_app_27`, etc.) allow
-progressively tighter restrictions on older apps while maintaining backward
-compatibility.  Newer targetSdkVersion apps get the strictest rules.
+版本化域（`untrusted_app_25`、`untrusted_app_27` 等）允许对旧应用逐步施加更严格的限制，同时保持向后兼容性。更新的 targetSdkVersion 应用获得最严格的规则。
 
-### 40.2.6  Neverallow Rules
+### 40.2.6  Neverallow 规则
 
-Neverallow rules are compile-time assertions.  They do not generate runtime
-policy but instead prevent anyone (including vendor policy authors) from
-writing rules that violate the stated invariant.  If a policy change would
-violate a neverallow, the build fails.
+Neverallow 规则是编译时断言。它们不会生成运行时策略，而是防止任何人（包括供应商策略作者）编写违反所述不变量的规则。如果策略更改会违反 neverallow，构建将失败。
 
-From `system/sepolicy/private/app_neverallows.te` (338 lines), here are
-representative neverallow rules:
+来自 `system/sepolicy/private/app_neverallows.te`（338 行），以下是代表性的 neverallow 规则：
 
 ```te
 define(`all_untrusted_apps',`{
@@ -449,21 +395,19 @@ neverallow {
 } { app_data_file privapp_data_file }:file execute_no_trans;
 ```
 
-Key categories of neverallow rules for untrusted apps:
+针对不受信任应用的关键 neverallow 规则类别：
 
-1. **No service registration** -- apps cannot add services to servicemanager.
-2. **No VendorBinder access** -- apps cannot talk directly to vendor HALs.
-3. **No property modification** -- apps cannot set system properties.
-4. **No kernel interface access** -- no uevent sockets, no sysfs writes, no
-   debugfs reads, no /proc sensitive files.
-5. **No W^X violation** -- apps with targetSdk >= 29 cannot execute files in
-   their home directory.
-6. **No hard links** -- prevents installd deletion bypasses.
-7. **Restricted socket types** -- only TCP/UDP/VSOCK permitted, no raw/netlink.
+1. **禁止服务注册**——应用不能向 servicemanager 添加服务。
+2. **禁止 VendorBinder 访问**——应用不能直接与供应商 HAL 通信。
+3. **禁止属性修改**——应用不能设置系统属性。
+4. **禁止内核接口访问**——不能使用 uevent 套接字，不能写入 sysfs，不能读取 debugfs，不能访问 /proc 敏感文件。
+5. **禁止违反 W^X**——targetSdk >= 29 的应用不能在其主目录中执行文件。
+6. **禁止硬链接**——防止绕过 installd 删除。
+7. **限制套接字类型**——只允许 TCP/UDP/VSOCK，不允许原始/网络链路套接字。
 
 ### 40.2.7  HAL Neverallows
 
-HAL servers also face restrictions.  From `system/sepolicy/private/hal_neverallows.te`:
+HAL 服务器也面临限制。来自 `system/sepolicy/private/hal_neverallows.te`：
 
 ```te
 # only HALs responsible for network hardware should have privileged
@@ -480,13 +424,11 @@ neverallow {
 } self:global_capability_class_set { net_admin net_raw };
 ```
 
-This ensures that a compromised audio or camera HAL cannot gain network
-capabilities.
+这确保受损的音频或摄像头 HAL 无法获得网络能力。
 
-### 40.2.8  Vendor Sepolicy Split (Treble)
+### 40.2.8  供应商 Sepolicy 拆分（Treble）
 
-Project Treble introduced the split between platform and vendor sepolicy.
-The split enables independent platform and vendor updates:
+Project Treble 引入了平台和供应商 sepolicy 之间的拆分。该拆分支持独立的平台和供应商更新：
 
 ```mermaid
 graph LR
@@ -509,17 +451,14 @@ graph LR
     Compat --> Vendor
 ```
 
-Rules for the split:
+拆分的规则：
 
-1. **public/** types and attributes are the API surface -- vendor policy can
-   reference these.
-2. **private/** types and rules are invisible to vendor policy.  Vendor policy
-   cannot use `allow` rules targeting private types.
-3. **compat/** contains mapping files that translate old type names to new ones
-   across platform versions.
-4. **vendor/** contains policy specific to the vendor's HAL implementations.
+1. **public/** 中的类型和属性是 API 表面——供应商策略可以引用它们。
+2. **private/** 中的类型和规则对供应商策略不可见。供应商策略不能使用针对私有类型的 `allow` 规则。
+3. **compat/** 包含映射文件，用于跨平台版本将旧类型名称转换为新类型名称。
+4. **vendor/** 包含供应商 HAL 实现特定的策略。
 
-The vendor sepolicy directory contains files like:
+供应商 sepolicy 目录包含如下文件：
 
 ```
 vendor/
@@ -535,11 +474,9 @@ vendor/
   ...
 ```
 
-### 40.2.9  Global Domain Rules
+### 40.2.9  全局域规则
 
-The `private/domain.te` file contains rules that apply to every process on
-the system.  It is one of the most important policy files (hundreds of lines).
-Representative rules from `system/sepolicy/private/domain.te`:
+`private/domain.te` 文件包含适用于系统上每个进程的规则。它是最重要的策略文件之一（数百行）。来自 `system/sepolicy/private/domain.te` 的代表性规则：
 
 ```te
 # Root fs.
@@ -573,18 +510,13 @@ allow domain system_linker_exec:file { execute read open getattr map };
 allow domain system_lib_file:file { execute read open getattr map };
 ```
 
-Note how even the global rules are carefully scoped.  Binder access is
-universal (it is the IPC backbone), but the allowed ioctls are restricted
-to an unprivileged set.  The `hwservicemanager` and `vndservicemanager` are
-explicitly excluded from accessing the standard binder device because they
-use their own (`hwbinder_device`, `vndbinder_device`).
+请注意即使是全局规则也经过精心范围限制。Binder 访问是通用的（它是 IPC 主干），但允许的 ioctl 被限制为非特权集合。`hwservicemanager` 和 `vndservicemanager` 被明确排除在访问标准 binder 设备之外，因为它们使用自己的设备（`hwbinder_device`、`vndbinder_device`）。
 
-### 40.2.10  The App Domain Policy (private/app.te)
+### 40.2.10  应用域策略（private/app.te）
 
-The file `system/sepolicy/private/app.te` (844 lines) defines rules for all
-zygote-spawned app processes.  Key categories of access:
+文件 `system/sepolicy/private/app.te`（844 行）定义了所有 zygote 生成的应用进程的规则。关键访问类别：
 
-**Keystore access:**
+**Keystore 访问：**
 ```te
 allow { appdomain -isolated_app_all -ephemeral_app -sdk_sandbox_all }
     keystore:keystore2_key { delete use get_info grant rebind update };
@@ -592,7 +524,7 @@ allow { appdomain -isolated_app_all -ephemeral_app -sdk_sandbox_all }
 use_keystore({ appdomain -isolated_app_all -ephemeral_app -sdk_sandbox_all })
 ```
 
-**App sandbox file access:**
+**应用沙箱文件访问：**
 ```te
 # App sandbox file accesses.
 allow { appdomain -isolated_app_all -mlstrustedsubject -sdk_sandbox_all } {
@@ -605,7 +537,7 @@ allow { appdomain -isolated_app_all -mlstrustedsubject -sdk_sandbox_all } {
 }:file create_file_perms;
 ```
 
-**Binder IPC:**
+**Binder IPC：**
 ```te
 # Use the Binder.
 binder_use(appdomain)
@@ -617,7 +549,7 @@ binder_call(appdomain, appdomain)
 binder_call(appdomain, ephemeral_app)
 ```
 
-**Neverallow rules in app.te** (excerpts from the ~300 neverallow rules):
+**app.te 中的 Neverallow 规则**（约 300 条 neverallow 规则的摘录）：
 
 ```te
 # Superuser capabilities.
@@ -687,28 +619,20 @@ neverallow appdomain {
 neverallow { appdomain -shell } proc_net_tcp_udp:file *;
 ```
 
-These neverallow rules collectively ensure that even if a framework bug allows
-a code path to be reached, the kernel-level MAC policy blocks the operation.
+这些 neverallow 规则共同确保即使框架漏洞允许某代码路径被执行，内核级的 MAC 策略也会阻止该操作。
 
-### 40.2.11  Policy Compilation and Loading
+### 40.2.11  策略编译与加载
 
-The SELinux policy is compiled at build time and loaded by `init` during
-early boot.  The build process:
+SELinux 策略在构建时编译，并由 `init` 在早期启动过程中加载。构建过程：
 
-1. **m4 preprocessing** -- macros like `domain_auto_trans`, `app_domain`,
-   `net_domain` are expanded.
-2. **Policy compilation** -- `checkpolicy` compiles `.te` files into a binary
-   policy.
-3. **Context compilation** -- `sefcontext_compile` compiles `file_contexts`
-   into binary format.
-4. **CIL compilation** -- since Android 8.0, policy is compiled to CIL
-   (Common Intermediate Language) for the platform/vendor split.
-5. **Policy validation** -- `sepolicy_tests` and neverallow checks run as
-   build-time assertions.
-6. **Loading** -- `init` loads the compiled policy from `/system/etc/selinux/`
-   via `/sys/fs/selinux/load`.
+1. **m4 预处理**——扩展诸如 `domain_auto_trans`、`app_domain`、`net_domain` 等宏。
+2. **策略编译**——`checkpolicy` 将 `.te` 文件编译为二进制策略。
+3. **上下文编译**——`sefcontext_compile` 将 `file_contexts` 编译为二进制格式。
+4. **CIL 编译**——自 Android 8.0 起，策略被编译为 CIL（公共中间语言）以支持平台/供应商拆分。
+5. **策略验证**——`sepolicy_tests` 和 neverallow 检查作为构建时断言运行。
+6. **加载**——`init` 通过 `/sys/fs/selinux/load` 从 `/system/etc/selinux/` 加载已编译的策略。
 
-The split policy loading flow:
+拆分策略加载流程：
 
 ```mermaid
 sequenceDiagram
@@ -728,10 +652,9 @@ sequenceDiagram
     Init->>Init: Set SELinux to enforcing mode
 ```
 
-### 40.2.12  Using audit2allow
+### 40.2.12  使用 audit2allow
 
-When SELinux blocks an operation, it generates an audit log (a "denial").
-The `audit2allow` tool converts these denials into candidate allow rules:
+当 SELinux 阻止操作时，它会生成审计日志（一条「拒绝」记录）。`audit2allow` 工具将这些拒绝记录转换为候选的 allow 规则：
 
 ```bash
 # Capture denials from the device
@@ -744,7 +667,7 @@ audit2allow -i denials.txt
 audit2allow -i denials.txt -M my_module
 ```
 
-Example denial and generated rule:
+示例拒绝记录及生成的规则：
 
 ```
 # Denial:
@@ -757,30 +680,26 @@ avc:  denied  { read } for  pid=1234 comm="my_daemon"
 allow my_daemon system_file:file read;
 ```
 
-However, blindly applying `audit2allow` output is dangerous.  The correct
-approach is usually to create a more specific type for the target file rather
-than granting broad access to `system_file`.
+然而，盲目应用 `audit2allow` 的输出是危险的。正确的方法通常是为目标文件创建更具体的类型，而不是授予对 `system_file` 的广泛访问权限。
 
-### 40.2.13  SELinux Contexts Files
+### 40.2.13  SELinux 上下文文件
 
-Several context files map filesystem paths, properties, and services to
-SELinux labels:
+多个上下文文件将文件系统路径、属性和服务映射到 SELinux 标签：
 
-| File | Purpose |
+| 文件 | 用途 |
 |------|---------|
-| `file_contexts` | Maps filesystem paths to file types |
-| `property_contexts` | Maps system properties to types |
-| `service_contexts` | Maps binder services to types |
-| `hwservice_contexts` | Maps HIDL HW services to types |
-| `seapp_contexts` | Maps apps to domains and data types |
-| `mac_permissions.xml` | Maps app signatures to seinfo tags |
+| `file_contexts` | 将文件系统路径映射到文件类型 |
+| `property_contexts` | 将系统属性映射到类型 |
+| `service_contexts` | 将 binder 服务映射到类型 |
+| `hwservice_contexts` | 将 HIDL 硬件服务映射到类型 |
+| `seapp_contexts` | 将应用映射到域和数据类型 |
+| `mac_permissions.xml` | 将应用签名映射到 seinfo 标签 |
 
-### 40.2.14  Common Debugging Techniques
+### 40.2.14  常见调试技术
 
-When developing new system services or HALs, SELinux denials are common.
-Here is the systematic approach:
+在开发新的系统服务或 HAL 时，SELinux 拒绝很常见。以下是系统的方法：
 
-**Step 1: Identify the denial**
+**步骤 1：识别拒绝**
 ```
 avc:  denied  { write } for  pid=2456 comm="my_service"
   path="/data/misc/my_service/config"
@@ -789,22 +708,22 @@ avc:  denied  { write } for  pid=2456 comm="my_service"
   tclass=file permissive=0
 ```
 
-**Step 2: Analyze the denial components**
+**步骤 2：分析拒绝组件**
 
-- `source`: `my_service` (the process trying to access)
-- `target`: `system_data_file` (the object being accessed)
-- `class`: `file` (the type of object)
-- `permission`: `write` (the operation attempted)
+- `source`：`my_service`（尝试访问的进程）
+- `target`：`system_data_file`（被访问的对象）
+- `class`：`file`（对象类型）
+- `permission`：`write`（尝试的操作）
 
-**Step 3: Determine the correct fix**
+**步骤 3：确定正确的修复方案**
 
-Wrong approach (too broad):
+错误方法（过于宽泛）：
 ```te
 # BAD: Grants access to all system_data_file
 allow my_service system_data_file:file write;
 ```
 
-Correct approach (create specific type):
+正确方法（创建特定类型）：
 ```te
 # In file.te:
 type my_service_data_file, file_type, data_file_type;
@@ -817,29 +736,25 @@ allow my_service my_service_data_file:file create_file_perms;
 allow my_service my_service_data_file:dir create_dir_perms;
 ```
 
-**Step 4: Verify with neverallow checks**
+**步骤 4：使用 neverallow 检查验证**
 
-After writing the policy, rebuild and check that no neverallow rules are
-violated.
+编写策略后，重新构建并检查是否违反任何 neverallow 规则。
 
-### 40.2.15  SELinux MLS/MCS for User Isolation
+### 40.2.15  SELinux MLS/MCS 用于用户隔离
 
-Android uses MLS (Multi-Level Security) categories to isolate users and apps.
-Each app process receives categories based on its user ID and app ID:
+Android 使用 MLS（多级安全）类别来隔离用户和应用。每个应用进程根据其用户 ID 和应用 ID 接收类别：
 
 ```
 u:r:untrusted_app:s0:c42,c256,c512,c768
 ```
 
-The `c42,c256,c512,c768` are MLS categories derived from the UID.  Two
-processes can only access each other's files if their categories are
-compatible.  This provides kernel-level isolation between:
+`c42,c256,c512,c768` 是从 UID 派生的 MLS 类别。两个进程仅在其类别兼容时才能访问彼此的文件。这提供了内核级别的隔离，用于：
 
-- Different Android users (user 0 vs user 10).
-- Different apps within the same user.
-- Work profile apps vs personal apps.
+- 不同的 Android 用户（用户 0 与用户 10）。
+- 同一用户中的不同应用。
+- 工作资料应用与个人应用。
 
-The category assignment is controlled by `seapp_contexts`:
+类别分配由 `seapp_contexts` 控制：
 
 ```
 # levelFrom=all determines the level from both UID and user ID.
@@ -848,21 +763,17 @@ The category assignment is controlled by `seapp_contexts`:
 ```
 
 ---
+## 40.3  验证启动 (AVB)
 
-## 40.3  Verified Boot (AVB)
-
-Android Verified Boot (AVB) ensures that all executed code comes from a trusted
-source rather than from an attacker or corruption.  The implementation lives
-in:
+Android 验证启动（Android Verified Boot，AVB）确保所有执行的代码来自受信任的来源，而非攻击者或损坏所致。其实现位于：
 
 ```
 external/avb/
 ```
 
-### 40.3.1  AVB Architecture
+### 40.3.1  AVB 架构
 
-The Verified Boot process establishes a chain of trust from hardware fuses to
-every partition:
+验证启动过程建立了一条从硬件熔丝到每个分区的信任链：
 
 ```mermaid
 flowchart TD
@@ -879,10 +790,9 @@ flowchart TD
     I --> E
 ```
 
-### 40.3.2  vbmeta Image Format
+### 40.3.2  vbmeta 镜像格式
 
-The vbmeta image is the core data structure.  From
-`external/avb/libavb/avb_vbmeta_image.h`:
+vbmeta 镜像是核心数据结构。来自 `external/avb/libavb/avb_vbmeta_image.h`：
 
 ```c
 /* Size of the vbmeta image header. */
@@ -893,7 +803,7 @@ The vbmeta image is the core data structure.  From
 #define AVB_MAGIC_LEN 4
 ```
 
-The image consists of three blocks:
+该镜像由三个块组成：
 
 ```
 +-----------------------------------------+
@@ -905,7 +815,7 @@ The image consists of three blocks:
 +-----------------------------------------+
 ```
 
-The header structure from the source:
+来自源代码的头结构：
 
 ```c
 typedef struct AvbVBMetaImageHeader {
@@ -957,9 +867,9 @@ typedef struct AvbVBMetaImageHeader {
 } AVB_ATTR_PACKED AvbVBMetaImageHeader;
 ```
 
-### 40.3.3  Verification Result Codes
+### 40.3.3  验证结果码
 
-The verification produces one of several results, defined in the same header:
+验证会产生若干结果之一，定义于同一头文件中：
 
 ```c
 typedef enum {
@@ -972,17 +882,13 @@ typedef enum {
 } AvbVBMetaVerifyResult;
 ```
 
-The bootloader must also verify that the embedded public key matches a known
-trusted key.  As the source comments emphasize:
+引导加载程序还必须验证嵌入的公钥是否与已知的受信任密钥匹配。正如源代码注释所强调的：
 
-> VERY IMPORTANT: Even if `AVB_VBMETA_VERIFY_RESULT_OK` is returned, you
-> still need to check that the public key embedded in the image matches a
-> known key!
+> 非常重要：即使返回 `AVB_VBMETA_VERIFY_RESULT_OK`，你仍然需要检查镜像中嵌入的公钥是否与已知密钥匹配！
 
-### 40.3.4  Slot Verification
+### 40.3.4  插槽验证
 
-The high-level API for verifying a complete slot is `avb_slot_verify()`, from
-`external/avb/libavb/avb_slot_verify.h`:
+用于验证完整插槽的高层 API 是 `avb_slot_verify()`，来自 `external/avb/libavb/avb_slot_verify.h`：
 
 ```c
 AvbSlotVerifyResult avb_slot_verify(
@@ -994,7 +900,7 @@ AvbSlotVerifyResult avb_slot_verify(
     AvbSlotVerifyData** out_data);
 ```
 
-Result codes indicate the nature of any failure:
+结果码指示任何失败的性质：
 
 ```c
 typedef enum {
@@ -1010,8 +916,7 @@ typedef enum {
 } AvbSlotVerifyResult;
 ```
 
-The implementation in `external/avb/libavb/avb_slot_verify.c` defines key
-constants:
+在 `external/avb/libavb/avb_slot_verify.c` 中的实现定义了关键常量：
 
 ```c
 /* Maximum number of partitions that can be loaded with avb_slot_verify(). */
@@ -1024,11 +929,9 @@ constants:
 #define VBMETA_MAX_SIZE (64 * 1024)
 ```
 
-### 40.3.5  Chain Partition Descriptors
+### 40.3.5  链分区描述符
 
-Large systems split vbmeta across multiple partitions.  A chain partition
-descriptor points to another partition's vbmeta, creating a verification
-tree.  From `external/avb/libavb/avb_chain_partition_descriptor.h`:
+大型系统将 vbmeta 分散到多个分区。链分区描述符指向另一个分区的 vbmeta，从而形成验证树。来自 `external/avb/libavb/avb_chain_partition_descriptor.h`：
 
 ```c
 typedef struct AvbChainPartitionDescriptor {
@@ -1041,31 +944,25 @@ typedef struct AvbChainPartitionDescriptor {
 } AVB_ATTR_PACKED AvbChainPartitionDescriptor;
 ```
 
-This allows, for example, the `vendor_boot` partition to have its own
-signing key and rollback index, independent of the main vbmeta.
+例如，这允许 `vendor_boot` 分区拥有自己的签名密钥和回滚索引，独立于主 vbmeta。
 
-### 40.3.6  Rollback Protection
+### 40.3.6  回滚保护
 
-Each vbmeta image contains a `rollback_index` -- a monotonically increasing
-counter.  The bootloader stores the minimum accepted rollback index in tamper-
-evident storage (typically RPMB or fuse-based).  If an attacker tries to flash
-an older (vulnerable) image:
+每个 vbmeta 镜像包含一个 `rollback_index`（单调递增计数器）。引导加载程序将可接受的最小回滚索引存储在防篡改存储（通常是 RPMB 或基于熔丝）中。如果攻击者试图刷入旧版（有漏洞）镜像：
 
-1. The old image's rollback index is lower than the stored value.
-2. `avb_slot_verify()` returns `AVB_SLOT_VERIFY_RESULT_ERROR_ROLLBACK_INDEX`.
-3. The bootloader refuses to boot the image.
+1. 旧镜像的回滚索引低于存储的值。
+2. `avb_slot_verify()` 返回 `AVB_SLOT_VERIFY_RESULT_ERROR_ROLLBACK_INDEX`。
+3. 引导加载程序拒绝启动该镜像。
 
-There are up to 32 rollback index locations:
+最多有 32 个回滚索引位置：
 
 ```c
 #define AVB_MAX_NUMBER_OF_ROLLBACK_INDEX_LOCATIONS 32
 ```
 
-### 40.3.7  The AVB Footer
+### 40.3.7  AVB 页脚
 
-For partitions that contain both image data and vbmeta, the vbmeta is appended
-after the image, and a footer at the very end of the partition points to it.
-From `external/avb/libavb/avb_footer.h`:
+对于同时包含镜像数据和 vbmeta 的分区，vbmeta 附加在镜像之后，分区末尾的页脚指向它。来自 `external/avb/libavb/avb_footer.h`：
 
 ```c
 #define AVB_FOOTER_MAGIC "AVBf"
@@ -1082,14 +979,11 @@ typedef struct AvbFooter {
 } AVB_ATTR_PACKED AvbFooter;
 ```
 
-### 40.3.8  dm-verity for Runtime Protection
+### 40.3.8  用于运行时保护的 dm-verity
 
-Verified Boot would be incomplete without runtime integrity checks.  For
-read-only partitions (system, vendor, product), AVB sets up
-**dm-verity** -- a Linux device-mapper target that verifies each disk block
-against a Merkle tree hash on read.
+没有运行时完整性检查的验证启动是不完整的。对于只读分区（system、vendor、product），AVB 设置 **dm-verity** —— 一个 Linux 设备映射器目标，它在读取时根据 Merkle 树哈希验证每个磁盘块。
 
-The hashtree error modes determine what happens when corruption is detected:
+哈希树错误模式决定了检测到损坏时的行为：
 
 ```c
 typedef enum {
@@ -1102,15 +996,14 @@ typedef enum {
 } AvbHashtreeErrorMode;
 ```
 
-In production, `RESTART_AND_INVALIDATE` is typical: the device invalidates the
-corrupted slot and reboots, falling back to the other A/B slot if available.
+在生产环境中，通常使用 `RESTART_AND_INVALIDATE`：设备会使损坏的插槽失效并重启，如果可用则回退到另一个 A/B 插槽。
 
-### 40.3.9  Locked vs. Unlocked Bootloader
+### 40.3.9  锁定与解锁的引导加载程序
 
-| State | Behavior |
+| 状态 | 行为 |
 |-------|----------|
-| **Locked** | Only images signed with the OEM key boot.  Verification failure = no boot. |
-| **Unlocked** | Verification still runs but failures are permitted.  `ALLOW_VERIFICATION_ERROR` flag is set.  An ORANGE warning screen is shown. |
+| **锁定（Locked）** | 仅启动使用 OEM 密钥签名的镜像。验证失败则无法启动。 |
+| **解锁（Unlocked）** | 验证仍然运行，但允许失败。设置 `ALLOW_VERIFICATION_ERROR` 标志。显示橙色警告屏幕。 |
 
 ```c
 typedef enum {
@@ -1121,17 +1014,15 @@ typedef enum {
 } AvbSlotVerifyFlags;
 ```
 
-When a device is unlocked:
+当设备解锁时：
 
-1. All user data is wiped (factory reset).
-2. The bootloader shows a warning on every boot.
-3. Attestation certificates include the unlocked state, so relying parties
-   (banks, enterprise MDM) know the device may be compromised.
+1. 所有用户数据被擦除（恢复出厂设置）。
+2. 引导加载程序每次启动都显示警告。
+3. 认证证书包含解锁状态，因此依赖方（银行、企业 MDM）知道设备可能已被攻陷。
 
-### 40.3.10  The Verification Implementation
+### 40.3.10  验证实现
 
-The actual verification logic in `avb_slot_verify.c` follows a careful pattern
-of loading and checking each partition:
+`avb_slot_verify.c` 中的实际验证逻辑遵循一种谨慎的模式：加载并检查每个分区：
 
 ```c
 // From external/avb/libavb/avb_slot_verify.c
@@ -1155,12 +1046,9 @@ static inline bool result_should_continue(AvbSlotVerifyResult result) {
 }
 ```
 
-This function determines whether verification should continue when
-`ALLOW_VERIFICATION_ERROR` is set (unlocked bootloader).  Fatal errors (OOM,
-IO, bad metadata) always abort, but verification-related errors are allowed
-to continue so the unlocked device can still boot.
+该函数决定当设置了 `ALLOW_VERIFICATION_ERROR`（解锁的引导加载程序）时是否应继续验证。致命错误（OOM、IO、错误元数据）总是中止，但与验证相关的错误允许继续，以便解锁设备仍可启动。
 
-The verification flow for each partition:
+每个分区的验证流程：
 
 ```mermaid
 flowchart TD
@@ -1191,25 +1079,23 @@ flowchart TD
     X --> Y[RESULT_OK]
 ```
 
-### 40.3.11  Descriptor Types
+### 40.3.11  描述符类型
 
-AVB uses several descriptor types to describe partitions:
+AVB 使用几种描述符类型来描述分区：
 
-| Descriptor | Purpose |
+| 描述符 | 用途 |
 |-----------|---------|
-| **Hash** | Stores the hash of an entire partition (boot, dtbo) |
-| **Hashtree** | Stores the root hash of a Merkle tree (system, vendor) |
-| **Kernel Cmdline** | Adds parameters to the kernel command line |
-| **Chain Partition** | Points to another partition's vbmeta |
-| **Property** | Stores key-value pairs |
+| **哈希（Hash）** | 存储整个分区（boot、dtbo）的哈希值 |
+| **哈希树（Hashtree）** | 存储 Merkle 树的根哈希值（system、vendor） |
+| **内核命令行（Kernel Cmdline）** | 向内核命令行添加参数 |
+| **链分区（Chain Partition）** | 指向另一个分区的 vbmeta |
+| **属性（Property）** | 存储键值对 |
 
-Hash descriptors are used for small partitions where the entire image
-can be verified before use.  Hashtree descriptors are for large partitions
-where block-by-block verification (dm-verity) is necessary.
+哈希描述符用于小分区，在使用前可以验证整个镜像。哈希树描述符用于大分区，需要逐块验证（dm-verity）。
 
-### 40.3.12  dm-verity Merkle Tree
+### 40.3.12  dm-verity Merkle 树
 
-The Merkle tree for dm-verity is structured as follows:
+用于 dm-verity 的 Merkle 树结构如下：
 
 ```
                     Root Hash (stored in vbmeta)
@@ -1222,48 +1108,46 @@ The Merkle tree for dm-verity is structured as follows:
    (4096 B)      (4096 B)      (4096 B)      (4096 B)
 ```
 
-When any block is read from disk:
+当从磁盘读取任何块时：
 
-1. The block's hash is computed (SHA-256).
-2. The hash is verified against its entry in the hash tree.
-3. The hash tree entry is verified against its parent.
-4. This chain continues up to the root hash.
-5. The root hash was already verified during boot by AVB.
+1. 计算该块的哈希值（SHA-256）。
+2. 在哈希树中根据其条目验证该哈希值。
+3. 根据其父条目验证哈希树条目。
+4. 该链一直向上到根哈希值。
+5. 根哈希值在启动期间已由 AVB 验证。
 
-If any block has been tampered with, the hash mismatch is detected and the
-configured error mode determines the response (restart, EIO, logging, panic).
+如果任何块被篡改，则会检测到哈希不匹配，配置的错误模式决定响应（重启、EIO、记录日志、内核恐慌）。
 
-### 40.3.13  avbtool Command Reference
+### 40.3.13  avbtool 命令参考
 
-The `avbtool.py` script at `external/avb/avbtool.py` provides the build-time
-tooling:
+`external/avb/avbtool.py` 中的 `avbtool.py` 脚本提供了构建时的工具：
 
-| Command | Purpose |
+| 命令 | 用途 |
 |---------|---------|
-| `make_vbmeta_image` | Create a standalone vbmeta image |
-| `add_hash_footer` | Add a hash footer to a partition image |
-| `add_hashtree_footer` | Add a hashtree footer to a partition image |
-| `erase_footer` | Remove an AVB footer |
-| `info_image` | Display AVB information about an image |
-| `extract_public_key` | Extract the public key from a private key |
-| `calculate_vbmeta_digest` | Calculate the digest of vbmeta images |
-| `resize_image` | Resize a partition image |
-| `set_ab_metadata` | Set A/B metadata |
+| `make_vbmeta_image` | 创建一个独立的 vbmeta 镜像 |
+| `add_hash_footer` | 向分区镜像添加哈希页脚 |
+| `add_hashtree_footer` | 向分区镜像添加哈希树页脚 |
+| `erase_footer` | 移除 AVB 页脚 |
+| `info_image` | 显示镜像的 AVB 信息 |
+| `extract_public_key` | 从私钥中提取公钥 |
+| `calculate_vbmeta_digest` | 计算 vbmeta 镜像的摘要 |
+| `resize_image` | 调整分区镜像大小 |
+| `set_ab_metadata` | 设置 A/B 元数据 |
 
-### 40.3.14  Kernel Command-Line Parameters
+### 40.3.14  内核命令行参数
 
-AVB sets several `androidboot.vbmeta.*` kernel command-line parameters:
+AVB 设置多个 `androidboot.vbmeta.*` 内核命令行参数：
 
-- `androidboot.veritymode`: `enforcing`, `eio`, `disabled`, or `logging`
-- `androidboot.vbmeta.device_state`: `locked` or `unlocked`
-- `androidboot.vbmeta.hash_alg`, `size`, `digest`: integrity of vbmeta chain
-- `androidboot.vbmeta.invalidate_on_error`: `yes` for restart-and-invalidate mode
-- `androidboot.vbmeta.avb_version`: the AVB library version (e.g., "1.0")
-- `androidboot.vbmeta.device`: PARTUUID of the vbmeta partition
-- `androidboot.vbmeta.public_key_digest`: SHA-256 of the signing public key
-- `androidboot.veritymode.managed`: `yes` if using managed restart-and-EIO
+- `androidboot.veritymode`：`enforcing`、`eio`、`disabled` 或 `logging`
+- `androidboot.vbmeta.device_state`：`locked` 或 `unlocked`
+- `androidboot.vbmeta.hash_alg`、`size`、`digest`：vbmeta 链的完整性
+- `androidboot.vbmeta.invalidate_on_error`：重启并失效模式下为 `yes`
+- `androidboot.vbmeta.avb_version`：AVB 库版本（例如 "1.0"）
+- `androidboot.vbmeta.device`：vbmeta 分区的 PARTUUID
+- `androidboot.vbmeta.public_key_digest`：签名公钥的 SHA-256
+- `androidboot.veritymode.managed`：若使用托管的重启并 EIO 模式则为 `yes`
 
-From the source documentation:
+来自源代码文档：
 
 ```
 androidboot.veritymode: This is set to 'disabled' if the
@@ -1275,12 +1159,11 @@ set to AVB_HASHTREE_ERROR_MODE_EIO, and 'logging' if it's set to
 AVB_HASHTREE_ERROR_MODE_LOGGING.
 ```
 
-These parameters are consumed by the `init` process and Android framework
-to determine the device's integrity state and adjust behavior accordingly.
+这些参数由 `init` 进程和 Android 框架消费，以确定设备的完整性状态并相应调整行为。
 
-### 40.3.15  Managed Verity Mode State Machine
+### 40.3.15  托管验证模式状态机
 
-The `MANAGED_RESTART_AND_EIO` error mode implements a state machine:
+`MANAGED_RESTART_AND_EIO` 错误模式实现了一个状态机：
 
 ```mermaid
 stateDiagram-v2
@@ -1300,33 +1183,26 @@ stateDiagram-v2
     end note
 ```
 
-This design prevents a boot loop: if corruption is persistent, the device
-switches to EIO mode (returning errors to apps) instead of continuously
-restarting.  A RED warning screen is shown to inform the user.
+这种设计防止了启动循环：如果损坏是持续的，设备会切换到 EIO 模式（向应用返回错误），而不是持续重启。显示红色警告屏幕通知用户。
 
-### 40.3.16  Integration with A/B Updates
+### 40.3.16  与 A/B 更新的集成
 
-AVB works closely with the A/B update system:
+AVB 与 A/B 更新系统紧密配合：
 
-1. The current slot (e.g., slot A) is verified and booted.
-2. An OTA update is applied to slot B while A is running.
-3. After update, the bootloader switches the active slot to B.
-4. AVB verifies slot B's vbmeta and all partitions.
-5. If verification succeeds, slot B becomes the new default.
-6. If verification fails, the bootloader falls back to slot A.
-7. After successful boot, the rollback indexes may be updated to prevent
-   rollback to the old version.
+1. 验证并启动当前插槽（例如插槽 A）。
+2. 在 A 运行时，OTA 更新应用于插槽 B。
+3. 更新后，引导加载程序将活动插槽切换到 B。
+4. AVB 验证插槽 B 的 vbmeta 和所有分区。
+5. 如果验证成功，插槽 B 成为新的默认插槽。
+6. 如果验证失败，引导加载程序回退到插槽 A。
+7. 成功启动后，可以更新回滚索引以防止回滚到旧版本。
+## 40.4 密钥存储（Keystore）与密钥铸造（KeyMint）
 
----
+### 40.4.1 概述
 
-## 40.4  Keystore and KeyMint
+Android 密钥存储（Keystore）系统提供硬件支持的密钥存储和加密操作。该实现历经多代演进：
 
-### 40.4.1  Overview
-
-The Android Keystore system provides hardware-backed cryptographic key storage
-and operations.  The implementation has evolved through several generations:
-
-| Generation | Interface | Since |
+| 代次 | 接口 | 起始版本 |
 |-----------|-----------|-------|
 | Keymaster 0.x | C HAL | Android 4.3 |
 | Keymaster 1.0 | HIDL 1.0 | Android 6.0 |
@@ -1337,14 +1213,11 @@ and operations.  The implementation has evolved through several generations:
 | KeyMint 2.0 | AIDL | Android 13 |
 | KeyMint 3.0 | AIDL | Android 14 |
 
-The Keymaster-to-KeyMint transition moved from HIDL to AIDL and introduced
-improvements in attestation, key upgrade, and remote provisioning.
+从 Keymaster 到 KeyMint 的过渡实现了从 HIDL 到 AIDL 的迁移，并在证明（attestation）、密钥升级和远程配置方面引入了改进。
 
-### 40.4.2  Keystore2 Architecture
+### 40.4.2 Keystore2 架构
 
-The Keystore 2.0 service is implemented in Rust at
-`system/security/keystore2/`.  The main library (`src/lib.rs`) exposes these
-modules:
+Keystore 2.0 服务使用 Rust 语言实现，位于 `system/security/keystore2/`。主库（`src/lib.rs`）暴露以下模块：
 
 ```rust
 //! This crate implements the Android Keystore 2.0 service.
@@ -1415,10 +1288,9 @@ graph TB
     KM -->|TIPC / SMC| TA
 ```
 
-### 40.4.3  Security Levels
+### 40.4.3 安全等级
 
-Keystore2 supports multiple security levels.  The `KeystoreSecurityLevel`
-struct in `system/security/keystore2/src/security_level.rs`:
+Keystore2 支持多种安全等级。`system/security/keystore2/src/security_level.rs` 中的 `KeystoreSecurityLevel` 结构体：
 
 ```rust
 /// Implementation of the IKeystoreSecurityLevel Interface.
@@ -1433,17 +1305,17 @@ pub struct KeystoreSecurityLevel {
 }
 ```
 
-The three security levels are:
+三种安全等级如下：
 
-| Level | Description |
+| 等级 | 描述 |
 |-------|-------------|
-| `SOFTWARE` | Keys stored in software (TEE unavailable) |
-| `TRUSTED_ENVIRONMENT` | Keys in the TEE (ARM TrustZone, etc.) |
-| `STRONGBOX` | Keys in a dedicated secure element |
+| `SOFTWARE` | 密钥存储在软件中（TEE 不可用） |
+| `TRUSTED_ENVIRONMENT` | 密钥存储在 TEE（ARM TrustZone 等）中 |
+| `STRONGBOX` | 密钥存储在专用安全元件中 |
 
-### 40.4.4  Database Module
+### 40.4.4 数据库模块
 
-The database design is documented in `system/security/keystore2/src/database.rs`:
+数据库设计文档位于 `system/security/keystore2/src/database.rs`：
 
 ```rust
 //! This is the Keystore 2.0 database module.
@@ -1466,11 +1338,9 @@ The database design is documented in `system/security/keystore2/src/database.rs`
 //! clients that don't own that key.
 ```
 
-### 40.4.5  Access Control via SELinux
+### 40.4.5 基于 SELinux 的访问控制
 
-Keystore2 uses SELinux for fine-grained access control.  The permission module
-(`system/security/keystore2/src/permission.rs`) defines the `keystore2_key`
-SELinux class:
+Keystore2 使用 SELinux 实现细粒度的访问控制。权限模块（`system/security/keystore2/src/permission.rs`）定义了 `keystore2_key` SELinux 类：
 
 ```rust
 implement_class!(
@@ -1500,23 +1370,16 @@ implement_class!(
 );
 ```
 
-This means every key operation is checked against the caller's SELinux context,
-not just their UID.  A process must have both the right UID (or a valid grant)
-AND the right SELinux permissions.
+这意味着每次密钥操作都会根据调用者的 SELinux 上下文进行检查，而不仅仅是其 UID。进程必须同时拥有正确的 UID（或有效的授权）和正确的 SELinux 权限。
 
-### 40.4.6  Enforcements Module
+### 40.4.6 强制模块
 
-The enforcements module (`system/security/keystore2/src/enforcements.rs`)
-handles authentication requirements for key operations.  Key use can require:
+强制模块（`system/security/keystore2/src/enforcements.rs`）处理密钥操作的认证需求。密钥使用可要求：
 
-- **User authentication** -- a recent unlock (PIN, pattern, password, or
-  biometric) is required before the key can be used.
-- **Per-operation authentication** -- the user must authenticate for each
-  individual cryptographic operation.
-- **Timeout-based authentication** -- authentication is valid for a specified
-  time window.
-- **Boot-level keys** -- keys that become inaccessible after a certain boot
-  phase completes.
+- **用户认证（User authentication）** — 使用密钥前需要最近解锁（PIN、图案、密码或生物识别）。
+- **每次操作认证（Per-operation authentication）** — 用户必须为每次单独的加密操作进行认证。
+- **基于超时的认证（Timeout-based authentication）** — 认证在指定时间窗口内有效。
+- **启动级密钥（Boot-level keys）** — 在特定启动阶段完成后变得不可访问的密钥。
 
 ```rust
 #[derive(Debug)]
@@ -1535,24 +1398,19 @@ struct AuthRequest {
 }
 ```
 
-### 40.4.7  Key Attestation
+### 40.4.7 密钥证明（Key Attestation）
 
-Key attestation proves to a remote party that a key was generated inside
-secure hardware.  The attestation chain consists of:
+密钥证明向远程方证明密钥是在安全硬件内部生成的。证明链包含：
 
-1. **Attestation certificate** -- signed by the TEE's attestation key,
-   containing the key's properties (algorithm, purpose, auth requirements).
-2. **Intermediate certificate(s)** -- linking the TEE's key to a root.
-3. **Root certificate** -- the Google Hardware Attestation Root or the
-   manufacturer's root.
+1. **证明证书（Attestation certificate）** — 由 TEE 的证明密钥签名，包含密钥的属性（算法、用途、认证需求）。
+2. **中间证书（Intermediate certificate(s)）** — 将 TEE 的密钥链接到根证书。
+3. **根证书（Root certificate）** — Google 硬件证明根证书或制造商根证书。
 
-The attestation includes the device's verified boot state (`locked`/`unlocked`)
-and the OS version, enabling relying parties to make trust decisions.
+证明包含设备的已验证启动状态（`locked`/`unlocked`）和操作系统版本，使依赖方能做出信任决策。
 
-### 40.4.8  Operation Lifecycle
+### 40.4.8 操作生命周期（Operation Lifecycle）
 
-Keystore2 manages cryptographic operations with a well-defined lifecycle.
-From `system/security/keystore2/src/operation.rs`:
+Keystore2 使用明确定义的生命周期管理加密操作。来自 `system/security/keystore2/src/operation.rs`：
 
 ```rust
 //! Operations implement the API calls update, finish, and abort.
@@ -1572,8 +1430,7 @@ From `system/security/keystore2/src/operation.rs`:
 //!  * The operation gets pruned.
 ```
 
-The operation pruning strategy is important for devices with limited TEE
-resources.  When a new operation is requested but all slots are full:
+操作修剪策略对于 TEE 资源有限的设备非常重要。当请求新操作但所有槽位已满时：
 
 ```mermaid
 sequenceDiagram
@@ -1594,11 +1451,9 @@ sequenceDiagram
     KS2->>App: CreateOperationResponse
 ```
 
-### 40.4.9  Super Keys and User Authentication
+### 40.4.9 超级密钥与用户认证
 
-The super key module (`system/security/keystore2/src/super_key.rs`) manages
-the keys that protect per-user Keystore data.  There are several types of
-super encryption:
+超级密钥模块（`system/security/keystore2/src/super_key.rs`）管理保护每个用户 Keystore 数据的密钥。超级加密有多种类型：
 
 ```rust
 /// Encryption algorithm used by a particular type of superencryption key
@@ -1618,7 +1473,7 @@ pub enum WipeKeyOption {
 }
 ```
 
-The biometric unlock timeout is carefully tuned:
+生物识别解锁超时经过精心调整：
 
 ```rust
 /// Allow up to 15 seconds between the user unlocking using a biometric, and
@@ -1629,10 +1484,9 @@ The biometric unlock timeout is carefully tuned:
 const BIOMETRIC_AUTH_TIMEOUT_S: i32 = 15; // seconds
 ```
 
-### 40.4.10  Key Garbage Collection
+### 40.4.10 密钥垃圾回收（Key Garbage Collection）
 
-The key garbage collector (`system/security/keystore2/src/gc.rs`) handles
-secure deletion of key material:
+密钥垃圾回收器（`system/security/keystore2/src/gc.rs`）处理密钥材料的安全删除：
 
 ```rust
 //! This module implements the key garbage collector.
@@ -1643,110 +1497,61 @@ secure deletion of key material:
 //! database.
 ```
 
-When a key is deleted:
+删除密钥时：
 
-1. The database entry is marked for deletion.
-2. The GC thread wakes up.
-3. If the key has a hardware-backed blob, the HAL is called to delete it
-   from the TEE.
-4. The database entry and all associated blobs are removed.
-5. The underlying storage blocks are overwritten (secure discard).
+1. 数据库条目被标记为待删除。
+2. GC 线程被唤醒。
+3. 如果密钥有硬件支持的 blob，则会调用 HAL 从 TEE 中删除该 blob。
+4. 数据库条目和所有关联的 blob 被移除。
+5. 底层存储块被覆写（安全丢弃）。
 
-### 40.4.11  Remote Key Provisioning (RKP)
+### 40.4.11 远程密钥配置（RKP）
 
-Starting with Android 12, devices support Remote Key Provisioning.  Instead
-of burning attestation keys in the factory, keys are provisioned from a Google
-backend after the device passes integrity checks.  The relevant modules are:
+从 Android 12 开始，设备支持远程密钥配置。不再在工厂烧录证明密钥，而是在设备通过完整性检查后，从 Google 后端配置密钥。相关模块：
 
 ```
 system/security/keystore2/src/remote_provisioning.rs
 system/security/keystore2/rkpd_client/
 ```
 
-Benefits:
+优点：
 
-- Eliminates factory key injection infrastructure.
-- Supports key rotation and revocation at scale.
-- Reduces the blast radius of key compromise.
+- 消除了工厂密钥注入基础设施。
+- 支持大规模密钥轮换和撤销。
+- 降低了密钥泄露的影响范围。
 
-Keystore2 decides whether to route attestation through RKP in
-`RemProvState::get_rkpd_attestation_key_and_certs`
-(`system/security/keystore2/src/remote_provisioning.rs`).  RKP is attempted
-only for asymmetric keys (`is_asymmetric_key`) bound to an app domain, and
-only when RKP is actually enabled on the device.  The hardening details that
-landed for Android 17 are covered in section 40.10.5.
+Keystore2 在 `RemProvState::get_rkpd_attestation_key_and_certs`（`system/security/keystore2/src/remote_provisioning.rs`）中决定是否通过 RKP 路由证明。仅对绑定到应用域的**非对称密钥**（`is_asymmetric_key`）尝试 RKP，且仅当设备上实际启用了 RKP 时。Android 17 引入的强化细节见第 40.10.5 节。
 
-The Keystore2 logic above is only the consumer.  The work of talking to the
-RKP backend, generating certificate signing requests, and caching the signed
-keys belongs to a separate mainline module described next.
+上述 Keystore2 逻辑仅是消费者。与 RKP 后端通信、生成证书签名请求以及缓存签名密钥的工作属于另一个独立的 mainline 模块，下面介绍该模块。
 
-#### 40.4.11.1  The RKPD Mainline Module
+#### 40.4.11.1 RKPD Mainline 模块
 
-The provisioning daemon is the `com.android.rkpd` APEX, defined in
-`packages/modules/RemoteKeyProvisioning`.  The APEX manifest
-(`apex/manifest.json`) names it `com.android.rkpd`, and the payload is the
-`rkpdapp` Android application under `app/`
-(`com.android.rkpdapp`, registered for preinstall in
-`app/sysconfig/preinstalled-packages-com.android.rkpdapp.xml`).  Packaging the
-daemon as an APEX-bundled app lets the provisioning logic and its server
-protocol ship updates over the network without a full system OTA.
+配置守护进程是 `com.android.rkpd` APEX，定义在 `packages/modules/RemoteKeyProvisioning` 中。APEX 清单（`apex/manifest.json`）将其命名为 `com.android.rkpd`，有效负载是 `app/` 下的 `rkpdapp` Android 应用（`com.android.rkpdapp`，在 `app/sysconfig/preinstalled-packages-com.android.rkpdapp.xml` 中注册为预安装）。将守护进程打包为 APEX 捆绑的应用，使得配置逻辑及其服务器协议可以通过网络推送更新，而无需完整的系统 OTA。
 
-The daemon is split into three pieces:
+守护进程分为三部分：
 
-| Piece | Location | Role |
+| 部分 | 位置 | 角色 |
 |-------|----------|------|
-| `rkpdapp` | `app/src/com/android/rkpdapp/` | The provisioning app: server protocol, CSR generation, key database |
-| system-server shim | `system-server/src/android/security/rkp/service/` | `RegistrationProxy` / `RemotelyProvisionedKey`, the in-process API Keystore2 and other callers bind to |
-| registration util | `util/src/com/android/rkpdapp/` | `RkpRegistrationCheck`, a command-line check of provisioning status |
+| `rkpdapp` | `app/src/com/android/rkpdapp/` | 配置应用：服务器协议、CSR 生成、密钥数据库 |
+| system-server 垫片 | `system-server/src/android/security/rkp/service/` | `RegistrationProxy` / `RemotelyProvisionedKey`，Keystore2 及其他调用者绑定的进程内 API |
+| 注册工具 | `util/src/com/android/rkpdapp/` | `RkpRegistrationCheck`，配置状态的命令行检查 |
 
-The shim exists because `rkpdapp` cannot host a system service itself and needs
-network access that system_server is not allowed to perform.  As the
-`system-server/README.md` explains, system_server hosts a visible service and
-proxies every call through to the `rkpdapp` process, which does the network
-work.  The app exposes two components in `app/AndroidManifest.xml`: the
-`RemoteProvisioningService` bound through the `com.android.rkpdapp.IRemoteProvisioning`
-action, and `PeriodicProvisioner`, a WorkManager `Worker`
-(`app/src/com/android/rkpdapp/provisioner/PeriodicProvisioner.java`) that
-refills the key pool on a schedule.
+垫片的存在是因为 `rkpdapp` 不能自行托管系统服务，且需要 system_server 不允许执行的网络访问。正如 `system-server/README.md` 所解释的，system_server 托管一个可见的服务，并将每个调用代理给执行网络工作的 `rkpdapp` 进程。该应用在 `app/AndroidManifest.xml` 中暴露了两个组件：通过 `com.android.rkpdapp.IRemoteProvisioning` action 绑定的 `RemoteProvisioningService`，以及 `PeriodicProvisioner`，一个 WorkManager 的 `Worker`（`app/src/com/android/rkpdapp/provisioner/PeriodicProvisioner.java`），按计划补充密钥池。
 
-When a caller asks for a registration,
-`RemoteProvisioningService.getRegistration`
-(`app/src/com/android/rkpdapp/service/RemoteProvisioningService.java`) first
-rejects the request if no provisioning URL is configured (`Settings.getDefaultUrl`
-empty), and restricts binders to the system UID and itself.  It then resolves
-the named `IRemotelyProvisionedComponent` through `ServiceManagerInterface` and
-hands back an `IRegistration` backed by `RegistrationBinder`.
+当调用方请求注册时，`RemoteProvisioningService.getRegistration`（`app/src/com/android/rkpdapp/service/RemoteProvisioningService.java`）首先拒绝未配置配置 URL（`Settings.getDefaultUrl` 为空）的请求，并将 binder 限制为系统 UID 和自身。然后，它通过 `ServiceManagerInterface` 解析命名的 `IRemotelyProvisionedComponent`，并返回由 `RegistrationBinder` 支持的 `IRegistration`。
 
-#### 40.4.11.2  The Provisioning Round-Trip
+#### 40.4.11.2 配置往返流程
 
-`Provisioner.provisionKeys`
-(`app/src/com/android/rkpdapp/provisioner/Provisioner.java`) drives the
-end-to-end flow against two collaborators: `SystemInterface`, which wraps the
-KeyMint `IRemotelyProvisionedComponent` HAL, and `ServerInterface`, which speaks
-HTTP to the RKP backend (`app/src/com/android/rkpdapp/interfaces/`).
+`Provisioner.provisionKeys`（`app/src/com/android/rkpdapp/provisioner/Provisioner.java`）驱动与两个协作者的端到端流程：`SystemInterface`（包装 KeyMint `IRemotelyProvisionedComponent` HAL）和 `ServerInterface`（使用 HTTP 与 RKP 后端通信，位于 `app/src/com/android/rkpdapp/interfaces/`）。
 
-The HAL side generates the raw material.  `SystemInterface.generateKey` calls
-`IRemotelyProvisionedComponent.generateEcdsaP256KeyPair`, which returns a
-`MacedPublicKey` (a public key MAC'd by a device-private key the host never
-sees).  A batch of these is then passed to `SystemInterface.generateCsr`, which
-calls `generateCertificateRequestV2` (the v3 HAL path) or the older
-`generateCertificateRequest` plus `DeviceInfo` / `ProtectedData` (v1), producing
-a CBOR certificate signing request.
+HAL 侧生成原始材料。`SystemInterface.generateKey` 调用 `IRemotelyProvisionedComponent.generateEcdsaP256KeyPair`，返回一个 `MacedPublicKey`（由主机永远看不到的设备私钥 MAC 过的公钥）。然后将一批这样的密钥传递给 `SystemInterface.generateCsr`，该函数调用 `generateCertificateRequestV2`（v3 HAL 路径）或较旧的 `generateCertificateRequest` 加上 `DeviceInfo` / `ProtectedData`（v1），生成 CBOR 格式的证书签名请求。
 
-The server side runs in two HTTP operations defined in `ServerInterface`:
+服务器侧在 `ServerInterface` 中定义了两个 HTTP 操作：
 
-1. `fetchGeek` GETs `:fetchEekChain`, retrieving the Google Endpoint Encryption
-   Key chain (GEEK) and a challenge.  The GEEK chain is what the CSR is encrypted
-   to, binding the request to the genuine backend.
-2. `requestSignedCertificates` POSTs the CSR to `:signCertificates`, and the
-   backend returns an X.509 certificate chain for each provisioned key.
+1. `fetchGeek` GET `:fetchEekChain`，检索 Google 端点加密密钥链（GEEK）和一个挑战。GEEK 链是 CSR 加密的对象，用于将请求绑定到真正的后端。
+2. `requestSignedCertificates` 将 CSR POST 到 `:signCertificates`，后端为每个配置的密钥返回 X.509 证书链。
 
-`Provisioner` stores the signed keys in a Room database
-(`app/src/com/android/rkpdapp/database/`, `ProvisionedKeyDao` /
-`ProvisionedKey`) keyed by the owning `IRemotelyProvisionedComponent` and an
-expiration time, so Keystore2 can later draw a pre-attested key from the pool
-without a fresh network round-trip.  `WidevineProvisioner` reuses the same
-machinery for the Widevine DRM component.
+`Provisioner` 将签名密钥存储在 Room 数据库（`app/src/com/android/rkpdapp/database/`，`ProvisionedKeyDao` / `ProvisionedKey`）中，以所属的 `IRemotelyProvisionedComponent` 和过期时间作为键，这样 Keystore2 之后可以从池中提取预证明的密钥，而无需新的网络往返。`WidevineProvisioner` 为 Widevine DRM 组件重用相同的机制。
 
 ```mermaid
 sequenceDiagram
@@ -1769,35 +1574,28 @@ sequenceDiagram
     KS->>SS: getKey() draws pooled key + chain
 ```
 
-Behavior is gated by aconfig flags in `flags/rkpd_flags.aconfig`
-(`com.android.rkpd.flags`), including `enable_feedback_loop` (report cert use
-back to the server via `ConfirmCertificates`), `report_device_reset`, and
-`enable_widevine_multiple_round_trips`.  The post-processing that may rewrite
-the returned chain, and the Keystore2-side gating and concurrency cap, are
-separate and covered in sections 40.10.5 and 40.10.6.
+行为由 `flags/rkpd_flags.aconfig`（`com.android.rkpd.flags`）中的 aconfig 标志控制，包括 `enable_feedback_loop`（通过 `ConfirmCertificates` 向服务器报告证书使用情况）、`report_device_reset` 和 `enable_widevine_multiple_round_trips`。可能重写返回链的后处理以及 Keystore2 侧的限流和并发上限是独立的，在第 40.10.5 节和第 40.10.6 节中介绍。
 
-### 40.4.12  KeyMint AIDL Interface
+### 40.4.12 KeyMint AIDL 接口
 
-The KeyMint HAL is defined in AIDL at
-`hardware/interfaces/security/keymint/aidl/`.  Key AIDL files include:
+KeyMint HAL 在 `hardware/interfaces/security/keymint/aidl/` 中使用 AIDL 定义。主要的 AIDL 文件包括：
 
-| File | Purpose |
+| 文件 | 用途 |
 |------|---------|
-| `IKeyMintDevice.aidl` | Main device interface (generateKey, importKey, begin) |
-| `IKeyMintOperation.aidl` | Per-operation interface (update, finish, abort) |
-| `SecurityLevel.aidl` | TEE, StrongBox, Software levels |
-| `Algorithm.aidl` | RSA, EC, ML_DSA, AES, HMAC, 3DES |
-| `MlDsaVariant.aidl` | Post-quantum ML-DSA-65 / ML-DSA-87 selector (Android 17) |
-| `KeyCharacteristics.aidl` | Key properties returned from generateKey |
-| `KeyCreationResult.aidl` | Key blob + characteristics + certificates |
-| `HardwareAuthToken.aidl` | Authentication token structure |
-| `Tag.aidl` | Key parameter tags (PURPOSE, ALGORITHM, KEY_SIZE, ML_DSA_VARIANT, etc.) |
-| `ErrorCode.aidl` | Detailed error codes (including UNSUPPORTED_ML_DSA_VARIANT) |
+| `IKeyMintDevice.aidl` | 主设备接口（generateKey, importKey, begin） |
+| `IKeyMintOperation.aidl` | 每次操作的接口（update, finish, abort） |
+| `SecurityLevel.aidl` | TEE、StrongBox、软件（Software）等级 |
+| `Algorithm.aidl` | RSA、EC、ML_DSA、AES、HMAC、3DES |
+| `MlDsaVariant.aidl` | 后量子 ML-DSA-65 / ML-DSA-87 选择器（Android 17） |
+| `KeyCharacteristics.aidl` | 从 generateKey 返回的密钥属性 |
+| `KeyCreationResult.aidl` | 密钥 blob + 属性 + 证书 |
+| `HardwareAuthToken.aidl` | 认证令牌结构 |
+| `Tag.aidl` | 密钥参数标签（PURPOSE、ALGORITHM、KEY_SIZE、ML_DSA_VARIANT 等） |
+| `ErrorCode.aidl` | 详细错误代码（包括 UNSUPPORTED_ML_DSA_VARIANT） |
 
-`Algorithm.aidl` gained an `ML_DSA = 4` value in Android 17, introducing the
-first post-quantum key type into the HAL; the full story is in section 40.10.
+`Algorithm.aidl` 在 Android 17 中增加了 `ML_DSA = 4` 值，首次将后量子密钥类型引入 HAL；完整介绍见第 40.10 节。
 
-The `IKeyMintDevice` interface defines these core operations:
+`IKeyMintDevice` 接口定义了以下核心操作：
 
 ```
 interface IKeyMintDevice {
@@ -1828,16 +1626,11 @@ interface IKeyMintDevice {
 }
 ```
 
-`deviceLocked` is marked `@deprecated` in
-`hardware/interfaces/security/keymint/aidl/android/hardware/security/keymint/IKeyMintDevice.aidl`:
-the comment notes the method "has never been used due to design limitations,"
-so implementations should return `ErrorCode::UNIMPLEMENTED`.  The
-`TimeStampToken` argument is therefore vestigial here.  Where authenticated
-timestamps actually come from in Android 17 is described in section 40.10.3.
+`deviceLocked` 在 `hardware/interfaces/security/keymint/aidl/android/hardware/security/keymint/IKeyMintDevice.aidl` 中被标记为 `@deprecated`：注释指出该方法“由于设计限制从未被使用过”，因此实现应返回 `ErrorCode::UNIMPLEMENTED`。因此，`TimeStampToken` 参数在此处是多余的。Android 17 中认证时间戳的实际来源在第 40.10.3 节中描述。
 
-### 40.4.13  Keystore2 Authorization Flow
+### 40.4.13 Keystore2 授权流程
 
-The authorization flow for a key operation involves multiple checks:
+密钥操作的授权流程涉及多层检查：
 
 ```mermaid
 flowchart TD
@@ -1859,48 +1652,38 @@ flowchart TD
     L -->|Yes| N[Return result to app]
 ```
 
-This multi-layer authorization ensures:
+这种多层授权确保：
 
-- SELinux prevents unauthorized access even from root.
-- UID checks prevent cross-app key access.
-- Auth-binding requires recent user authentication.
-- The TEE performs its own validation independent of the framework.
+- SELinux 阻止未授权访问，即使来自 root 用户。
+- UID 检查阻止跨应用的密钥访问。
+- 认证绑定需要最近的用户认证。
+- TEE 独立于框架执行自身的验证。
 
-### 40.4.14  Key Import and Wrapping
+### 40.4.14 密钥导入与包装
 
-Keystore2 supports importing existing keys into hardware:
+Keystore2 支持将现有密钥导入硬件：
 
-- **Plain import**: the key material is sent to the TEE, which wraps it
-  with a device-bound key.  The original plaintext key exists briefly in
-  transit.
-- **Wrapped import**: the key is wrapped by a transport key before leaving
-  the source.  The TEE unwraps it internally, so the plaintext key never
-  exists outside secure hardware.  This is used for bulk key provisioning.
+- **明文导入（Plain import）**：密钥材料发送到 TEE，TEE 将其用设备绑定密钥包装。原始明文密钥在传输过程中短暂存在。
+- **包装导入（Wrapped import）**：密钥在离开源之前由传输密钥包装。TEE 在内部解包，因此明文密钥永远不会离开安全硬件之外。这用于批量密钥配置。
 
-### 40.4.15  StrongBox
+### 40.4.15 StrongBox
 
-StrongBox is a dedicated secure element (SE) that provides the highest security
-level.  Unlike the TEE, which shares the main CPU, StrongBox uses a separate
-processor with its own:
+StrongBox 是一个专用的安全元件（SE），提供最高安全等级。与共享主 CPU 的 TEE 不同，StrongBox 使用独立的处理器，拥有自己的：
 
 - CPU
-- Secure storage
-- True random number generator
-- Tamper-resistance mechanisms
-- Independent clock
+- 安全存储
+- 真随机数生成器
+- 防篡改机制
+- 独立时钟
 
-StrongBox supports a subset of KeyMint algorithms and is mandatory for
-devices launching with Android 9+ (for certain key types).
+StrongBox 支持 KeyMint 算法的一个子集，并且对于搭载 Android 9+ 启动的设备（针对某些密钥类型）是强制要求的。
 
 ---
-
 ## 40.5  TEE: Trusty
 
-### 40.5.1  Overview
+### 40.5.1  概述
 
-Trusty is Google's open-source Trusted Execution Environment (TEE) operating
-system.  It runs alongside Android in the ARM TrustZone secure world (or
-analogous isolation on other architectures).  The source tree is:
+Trusty 是谷歌的开源「可信执行环境（TEE）」操作系统。它在 ARM「信任区（TrustZone）」安全世界（或其他架构上的类似隔离机制）中与 Android 并行运行。源码树位于：
 
 ```
 trusty/
@@ -1912,7 +1695,7 @@ trusty/
   vendor/       - Vendor TAs
 ```
 
-The Android-side integration for communicating with Trusty lives in:
+Android 端与 Trusty 通信的集成代码位于：
 
 ```
 system/core/trusty/
@@ -1927,9 +1710,9 @@ system/core/trusty/
   libtrusty-rs/     - Rust bindings for libtrusty
 ```
 
-### 40.5.2  TrustZone Architecture
+### 40.5.2  TrustZone 架构
 
-ARM TrustZone divides the SoC into two worlds:
+ARM TrustZone 将 SoC 划分为两个世界：
 
 ```mermaid
 graph LR
@@ -1961,18 +1744,13 @@ graph LR
     TrustyKernel --> CUI_TA
 ```
 
-Key properties of TrustZone:
+TrustZone 的关键特性：
 
-- **Hardware-enforced isolation** -- the normal world physically cannot access
-  secure world memory.  The TrustZone Address Space Controller (TZASC) blocks
-  all normal world bus transactions to secure memory regions.
-- **SMC (Secure Monitor Call)** -- the only entry point from normal to secure
-  world.  This is a privileged ARM instruction that traps to EL3 (the secure
-  monitor), which then dispatches to the Trusty kernel.
-- **Separate address spaces** -- Trusty has its own page tables, separate from
-  Linux.
+- **硬件强制隔离**——正常世界物理上无法访问安全世界内存。「信任区地址空间控制器（TZASC）」会阻止所有正常世界总线事务访问安全内存区域。
+- **SMC（安全监控模式调用）**——从正常世界进入安全世界的唯一入口。这是一个特权 ARM 指令，会陷入 EL3（安全监控器），然后调度到 Trusty 内核。
+- **独立的地址空间**——Trusty 拥有自己的页表，与 Linux 的页表分离。
 
-### 40.5.3  The SMC Communication Path
+### 40.5.3  SMC 通信路径
 
 ```mermaid
 sequenceDiagram
@@ -1999,15 +1777,12 @@ sequenceDiagram
     HAL->>App: KeyCreationResult via Binder
 ```
 
-### 40.5.4  libtrusty -- The IPC Library
+### 40.5.4  libtrusty——IPC 库
 
-The `libtrusty` library (`system/core/trusty/libtrusty/trusty.c`) provides the
-normal-world interface for connecting to Trusty TAs.  It supports two
-transport mechanisms:
+`libtrusty` 库（`system/core/trusty/libtrusty/trusty.c`）提供了用于连接 Trusty「可信应用（TA）」的正常世界接口。它支持两种传输机制：
 
-1. **TIPC over kernel driver** -- uses `/dev/trusty-ipc-dev0` and ioctl calls.
-2. **TIPC over VSOCK** -- for virtual machine environments where Trusty runs
-   in a separate VM.
+1. **基于内核驱动程序的 TIPC**——使用 `/dev/trusty-ipc-dev0` 和 ioctl 调用。
+2. **基于 VSOCK 的 TIPC**——适用于 Trusty 运行在单独虚拟机中的虚拟机环境。
 
 ```c
 static bool use_vsock_connection = false;
@@ -2020,10 +1795,9 @@ static int tipc_vsock_connect(const char* type_cid_port_str,
 }
 ```
 
-### 40.5.5  KeyMint HAL in Trusty
+### 40.5.5  Trusty 中的 KeyMint HAL
 
-The Trusty KeyMint HAL (`system/core/trusty/keymint/src/keymint_hal_main.rs`)
-is implemented in Rust.  It connects to the Trusty KeyMint TA over TIPC:
+Trusty KeyMint HAL（`system/core/trusty/keymint/src/keymint_hal_main.rs`）用 Rust 实现。它通过 TIPC 连接到 Trusty KeyMint TA：
 
 ```rust
 const TRUSTY_KEYMINT_RUST_SERVICE_NAME: &str = "com.android.trusty.keymint";
@@ -2046,7 +1820,7 @@ impl SerializedChannel for TipcChannel {
 }
 ```
 
-The main function connects to the TA and registers all HAL services:
+主函数连接到 TA 并注册所有 HAL 服务：
 
 ```rust
 fn inner_main() -> Result<(), HalServiceError> {
@@ -2067,19 +1841,11 @@ fn inner_main() -> Result<(), HalServiceError> {
 }
 ```
 
-The tamper-evident storage that backs counters such as the Keymaster rollback
-state is modeled by the access-controlled NVRAM HAL.  AOSP ships a *reference*
-implementation under `system/nvram/` (`core/` is the portable reference logic; a
-userspace "fake" HAL implements the full API surface for illustration but, as
-its README states, does not meet the persistence and tamper-evidence
-requirements of a real deployment) -- a production device backs these NVRAM
-spaces with hardware such as RPMB or a TEE.
+为 Keymaster 回滚状态等计数器提供支持的防篡改存储，由访问控制的 NVRAM HAL 建模。AOSP 在 `system/nvram/` 下提供了一个*参考*实现（`core/` 是可移植的参考逻辑；一个用户空间的“假”HAL 实现了完整的 API 接口以供演示，但正如其 README 所述，它不满足实际部署所需要的持久性和防篡改要求）——生产设备通过 RPMB 或 TEE 等硬件来支持这些 NVRAM 空间。
 
-### 40.5.6  Confirmation UI
+### 40.5.6  确认 UI
 
-Protected Confirmation (Confirmation UI) displays a trusted prompt to the
-user that cannot be spoofed by malware.  The Trusty implementation lives in
-`system/core/trusty/confirmationui/`.
+受保护确认（Confirmation UI）向用户显示一个无法被恶意软件伪造的可信提示。Trusty 实现位于 `system/core/trusty/confirmationui/`。
 
 ```cpp
 class TrustyConfirmationUI : public BnConfirmationUI {
@@ -2100,76 +1866,51 @@ class TrustyConfirmationUI : public BnConfirmationUI {
 };
 ```
 
-The TA in the secure world controls the display directly (or via a secure
-display path), ensuring the normal world OS cannot modify what the user sees.
-The user's confirmation is signed by the TA, producing a
-`HardwareAuthToken` that cryptographically proves the user approved the
-displayed content.
+安全世界中的 TA 直接（或通过安全显示路径）控制显示，确保正常世界的操作系统无法修改用户看到的内容。用户的确认由 TA 签名，生成一个 `HardwareAuthToken`，该令牌以密码学方式证明用户批准了显示的内容。
 
-The actual on-screen prompt is drawn by a small, dependency-light C++ rendering
-engine, libteeui (`system/teeui/libteeui/`).  It rasterizes the confirmation
-layout -- text labels, buttons, and fonts -- using a bundled FreeType build
-(`libft2.nodep`) so the renderer can run inside the resource-constrained secure
-world with no reliance on the normal-world UI toolkit.  The Trusty
-ConfirmationUI HAL links the `libteeui_hal_support` variant of this library
-(see its `static_libs` in `system/core/trusty/confirmationui/Android.bp`), which
-supplies the message-formatting and secure-input glue around the core renderer.
+实际屏幕上的提示由一个小型、依赖少的 C++ 渲染引擎 libteeui（`system/teeui/libteeui/`）绘制。它使用捆绑的 FreeType 构建（`libft2.nodep`）对确认布局（文本标签、按钮和字体）进行光栅化，以便渲染器可以在资源受限的安全世界中运行，无需依赖正常世界的 UI 工具包。Trusty ConfirmationUI HAL 链接了该库的 `libteeui_hal_support` 变体（参见其在 `system/core/trusty/confirmationui/Android.bp` 中的 `static_libs`），该变体提供了核心渲染器周围的格式化消息和安全输入粘合代码。
 
 ### 40.5.7  SecretKeeper
 
-The SecretKeeper HAL (`system/core/trusty/secretkeeper/`) manages secrets
-for protected Virtual Machines (pVMs).  It ensures that secrets bound to a
-specific VM identity are only released to authenticated VMs, supporting
-the Android Virtualization Framework's security model.
+SecretKeeper HAL（`system/core/trusty/secretkeeper/`）管理受保护虚拟机（pVM）的机密信息。它确保绑定到特定虚拟机身份的机密信息仅被释放给经过身份验证的虚拟机，从而支持 Android 虚拟化框架的安全模型。
 
-### 40.5.8  Trusty Build and Configuration
+### 40.5.8  Trusty 构建与配置
 
-Trusty device configurations live in `trusty/device/` and
-`trusty/vendor/`.  The Android-side build integration is handled by
-makefiles in `system/core/trusty/`:
+Trusty 设备配置位于 `trusty/device/` 和 `trusty/vendor/`。Android 端的构建集成由 `system/core/trusty/` 中的 makefile 处理：
 
-- `trusty-base.mk` -- base Trusty configuration
-- `trusty-storage-cf.mk` -- Cuttlefish (emulator) storage configuration
-- `trusty-storage.mk` -- production storage configuration
-- `trusty-keymint-apex.mk` -- APEX packaging for KeyMint
-- `trusty-keymint.mk` -- KeyMint HAL build rules
-- `trusty-test.mk` -- Test configuration
+- `trusty-base.mk`——Trusty 基础配置
+- `trusty-storage-cf.mk`——Cuttlefish（模拟器）存储配置
+- `trusty-storage.mk`——生产存储配置
+- `trusty-keymint-apex.mk`——KeyMint 的 APEX 打包
+- `trusty-keymint.mk`——KeyMint HAL 构建规则
+- `trusty-test.mk`——测试配置
 
-### 40.5.9  Trusty Kernel Architecture
+### 40.5.9  Trusty 内核架构
 
-The Trusty kernel is based on Little Kernel (LK), a small real-time OS
-designed for resource-constrained environments.  Key properties:
+Trusty 内核基于 Little Kernel（LK），这是一个为资源受限环境设计的小型实时操作系统。关键特性：
 
-- **Microkernel design** -- minimal kernel with IPC, scheduling, and memory
-  management.  TAs run as userspace processes.
-- **Capability-based security** -- TAs request capabilities (storage access,
-  crypto hardware, etc.) at build time.
-- **No dynamic loading** -- all TAs are loaded at boot from a signed image.
-  No runtime code loading is permitted.
-- **Small TCB** -- the Trusted Computing Base is much smaller than Linux,
-  reducing the attack surface.
+- **微内核设计**——最小内核，包含 IPC、调度和内存管理。TA 作为用户空间进程运行。
+- **基于能力的安全性**——TA 在构建时请求能力（存储访问、加密硬件等）。
+- **无动态加载**——所有 TA 在启动时从签名映像加载。不允许运行时加载代码。
+- **小 TCB**——可信计算基远小于 Linux，减少了攻击面。
 
-### 40.5.10  Trusty vs Other TEEs
+### 40.5.10  Trusty 与其他 TEE 的对比
 
-Android supports multiple TEE implementations:
+Android 支持多种 TEE 实现：
 
-| TEE | Provider | Key Properties |
-|-----|----------|---------------|
-| **Trusty** | Google (open source) | LK-based, reference implementation |
-| **OP-TEE** | Linaro (open source) | Linux-style API, widely used in SBCs |
-| **QSEE** | Qualcomm (proprietary) | Used on Snapdragon SoCs |
-| **Kinibi** | Trustonic (proprietary) | Used on Samsung Exynos, MediaTek |
-| **iTrustee** | Huawei (proprietary) | Used on Kirin SoCs |
+| TEE | 提供者 | 关键特性 |
+|-----|--------|----------|
+| **Trusty** | 谷歌（开源） | 基于 LK，参考实现 |
+| **OP-TEE** | Linaro（开源） | Linux 风格 API，广泛用于单板计算机 |
+| **QSEE** | 高通（专有） | 用于骁龙 SoC |
+| **Kinibi** | Trustonic（专有） | 用于三星 Exynos、联发科 |
+| **iTrustee** | 华为（专有） | 用于麒麟 SoC |
 
-The Android HAL interfaces (KeyMint, Gatekeeper, etc.) are TEE-agnostic.
-The HAL implementation translates between the Android AIDL interface and the
-specific TEE's native API.  This is why `system/core/trusty/keymint/` exists
-specifically for Trusty, while other TEE vendors provide their own HAL
-implementations.
+Android HAL 接口（KeyMint、Gatekeeper 等）与 TEE 无关。HAL 实现将 Android AIDL 接口转换为特定 TEE 的原生 API。这就是为什么 `system/core/trusty/keymint/` 专门为了 Trusty 而存在，而其他 TEE 厂商则提供自己的 HAL 实现。
 
-### 40.5.11  TIPC Protocol
+### 40.5.11  TIPC 协议
 
-Trusty IPC (TIPC) is a message-based protocol:
+Trusty IPC（TIPC）是一种基于消息的协议：
 
 ```mermaid
 graph LR
@@ -2196,19 +1937,15 @@ graph LR
     TA -->|SMC return| Driver
 ```
 
-TIPC channels have these properties:
+TIPC 通道具有以下属性：
 
-- Maximum message size of 4000 bytes (as seen in the KeyMint HAL).
-- Messages exceeding this limit are split and reassembled.
-- Channels are authenticated by the Trusty kernel, which knows the
-  normal-world caller's identity.
+- 最大消息大小为 4000 字节（如 KeyMint HAL 所示）。
+- 超过此限制的消息会被拆分并重新组装。
+- 通道由 Trusty 内核进行身份验证，内核知道正常世界调用者的身份。
 
-### 40.5.12  Secure Storage
+### 40.5.12  安全存储
 
-The Trusty Storage proxy (`system/core/trusty/storage/`) provides persistent
-storage for TAs.  Since the secure world typically cannot directly access the
-filesystem, the proxy runs in the normal world and services storage requests
-from TAs through a secure protocol:
+Trusty 存储代理（`system/core/trusty/storage/`）为 TA 提供持久存储。由于安全世界通常无法直接访问文件系统，该代理在正常世界中运行，并通过安全协议处理来自 TA 的存储请求：
 
 ```
 Normal World                    Secure World
@@ -2220,59 +1957,20 @@ Normal World                    Secure World
 +------------------+            +------------------+
 ```
 
-The data is encrypted and integrity-protected by the TA before it crosses
-to the normal world for persistence.
+数据在跨越到正常世界进行持久化之前，由 TA 进行加密和完整性保护。
 
-### 40.5.13  Trusty for the Android Desktop Form Factor
+### 40.5.13  针对 Android 桌面形态因子的 Trusty
 
-Android 17 adds a Trusty build aimed at the "Android Desktop" device class:
-Android running as a desktop OS on PC-class arm64 and x86_64 hardware.  This is
-a form-factor signal in the TEE, separate from desktop *windowing* (freeform
-multi-window, desks, window decorations), which lives in WindowManager and
-WMShell and is covered in chapters 22 and 23.  What Android 17 adds here is the
-secure-world bring-up for that hardware, not any window-management code.
+Android 17 增加了一个针对“Android Desktop”设备类别的 Trusty 构建：将 Android 作为桌面操作系统运行在 PC 级别的 arm64 和 x86_64 硬件上。这是 TEE 中的一个形态因子信号，与桌面*窗口管理*（自由形式多窗口、桌面、窗口装饰）不同，后者位于 WindowManager 和 WMShell 中，并在第 22 章和第 23 章中介绍。Android 17 在此添加的是该硬件在安全世界中的启动代码，而不是任何窗口管理代码。
 
-The device configs live in `trusty/device/desktop/` (copyright 2024).  The
-common include `trusty/device/desktop/common/desktop-inc.mk` is headed
-"Configurations common to Trusty builds for Android Desktop," and two project
-trees build the targets: `trusty/device/desktop/arm64/desktop-arm64/` and
-`trusty/device/desktop/x86_64/desktop-x86_64/`, each with the base project
-makefile plus `_ext_boot`, `-test`, and `-test-debug` variants (for example
-`project/desktop-x86_64.mk` and `project/desktop-arm64_ext_boot.mk`).  The LK
-kernel platform glue for these targets is the Rust code under
-`trusty/kernel/platform/desktop/`.  The desktop Trusty image is signed and
-packaged as a Trusty VM rather than burned into a TrustZone secure world; the
-Android-17 release tooling renames the signing tool to `ResignTrustyVM` for
-this (the desktop Trusty VM is installed under `vm/trusty_vm`, per
-`trusty/vendor/google/aosp/scripts/Android.bp`).
+设备配置位于 `trusty/device/desktop/`（版权 2024）。公共包含文件 `trusty/device/desktop/common/desktop-inc.mk` 的标题是“Android Desktop 的 Trusty 构建通用配置”，两个项目树构建目标：`trusty/device/desktop/arm64/desktop-arm64/` 和 `trusty/device/desktop/x86_64/desktop-x86_64/`，每个都包含基础项目 makefile 以及 `_ext_boot`、`-test` 和 `-test-debug` 变体（例如 `project/desktop-x86_64.mk` 和 `project/desktop-arm64_ext_boot.mk`）。这些目标的 LK 内核平台粘合代码是 `trusty/kernel/platform/desktop/` 下的 Rust 代码。桌面 Trusty 镜像被签名并打包为 Trusty 虚拟机，而不是烧录到 TrustZone 安全世界中；Android 17 发布工具将此签名工具重命名为 `ResignTrustyVM`（桌面 Trusty VM 安装在 `vm/trusty_vm` 下，根据 `trusty/vendor/google/aosp/scripts/Android.bp`）。
 
-The trusted apps for this target are gathered under `trusty/user/desktop/app/`.
-The set is the security stack a desktop device needs: `gsc_svc` is the service
-for the Google Security Chip (a Titan-class security chip); `pinweaver` does
-knowledge-factor throttling; `finger_guard` guards fingerprint enrollment and
-matching; `keymint_provisioning` and `keymint_strongbox` provide KeyMint and
-its StrongBox security level; `secretkeeper` and `weaver` provide the secret
-storage primitives covered in sections 40.5.7 and 40.14; and `hwbcc`, `hwkey`,
-and `vm_rkp` supply boot-certificate, hardware-key, and remote key provisioning
-support for the VM.  The `gsc_svc` app serves the `IGsc` AIDL interface
-(`android.system.desktop.security.gsc.IGsc`, in
-`trusty/user/desktop/interface/gscd/`), whose one method `transmit(byte[])`
-relays a serialized TPM 2.0 command to the GSC firmware and returns the
-response.  Other desktop AIDL interfaces sit alongside it under
-`trusty/user/desktop/interface/` (`pinweaver`, `finger_guard`, `boot_params`,
-`keymint_provisioning`), backed by support libraries under
-`trusty/user/desktop/lib/` such as `gsc_svc_client`, `tpm_commands`,
-`keymint_access_policy`, and `secretkeeper_secure_store`.
+此目标的受信任应用集中在 `trusty/user/desktop/app/` 下。该集合是桌面设备所需的安全栈：`gsc_svc` 是 Google 安全芯片（一种 Titan 级安全芯片）的服务；`pinweaver` 执行知识因子节流；`finger_guard` 保护指纹注册和匹配；`keymint_provisioning` 和 `keymint_strongbox` 提供 KeyMint 及其 StrongBox 安全等级；`secretkeeper` 和 `weaver` 提供第 40.5.7 节和第 40.14 节中所述的秘密存储原语；`hwbcc`、`hwkey` 和 `vm_rkp` 为虚拟机提供启动证书、硬件密钥和远程密钥预置支持。`gsc_svc` 应用服务于 `IGsc` AIDL 接口（`android.system.desktop.security.gsc.IGsc`，位于 `trusty/user/desktop/interface/gscd/`），其唯一方法 `transmit(byte[])` 将序列化的 TPM 2.0 命令转发到 GSC 固件并返回响应。其他桌面 AIDL 接口与其并列位于 `trusty/user/desktop/interface/` 下（`pinweaver`、`finger_guard`、`boot_params`、`keymint_provisioning`），并由 `trusty/user/desktop/lib/` 下的支持库（如 `gsc_svc_client`、`tpm_commands`、`keymint_access_policy` 和 `secretkeeper_secure_store`）支持。
+## 40.6 门卫（Gatekeeper）与生物识别（Biometrics）
 
----
+### 40.6.1 门卫（Gatekeeper）——PIN码/图案/密码验证
 
-## 40.6  Gatekeeper and Biometrics
-
-### 40.6.1  Gatekeeper -- PIN/Pattern/Password Verification
-
-Gatekeeper verifies the user's knowledge factor (PIN, pattern, or password)
-in the TEE.  The Trusty implementation is in
-`system/core/trusty/gatekeeper/`:
+门卫（Gatekeeper）在可信执行环境（TEE）中验证用户的知识因素（PIN码、图案或密码）。Trusty 实现位于 `system/core/trusty/gatekeeper/`：
 
 ```cpp
 class TrustyGateKeeperDevice : public BnGatekeeper {
@@ -2296,7 +1994,7 @@ class TrustyGateKeeperDevice : public BnGatekeeper {
 };
 ```
 
-The flow works as follows:
+流程如下：
 
 ```mermaid
 sequenceDiagram
@@ -2324,31 +2022,26 @@ sequenceDiagram
     end
 ```
 
-Key security properties:
+关键安全属性：
 
-- **Throttling in hardware** -- the TEE enforces exponentially increasing
-  delays after failed attempts (30s after 5 failures, with the wait time
-  doubling).  The normal world cannot bypass this.
-- **Per-user isolation** -- each user has their own enrolled handle, stored
-  in `/data/system_de/<userId>/gatekeeper/`.
-- **Challenge binding** -- the verification challenge prevents replay attacks.
+- **硬件节流**——TEE 在连续失败后强制执行指数增长的延迟（5 次失败后延迟 30 秒，等待时间翻倍）。正常世界无法绕过此机制。
+- **按用户隔离**——每个用户有自己的已注册句柄，存储在 `/data/system_de/<userId>/gatekeeper/` 中。
+- **挑战绑定（Challenge binding）**——验证挑战码防止重放攻击。
 
-### 40.6.2  Enrollment
+### 40.6.2 注册
 
-During enrollment, the TEE:
+注册期间，TEE 执行以下操作：
 
-1. Receives the new password (or a derivative thereof).
-2. Generates an HMAC using a hardware-bound key.
-3. Returns a "password handle" -- the HMAC plus metadata.
-4. The framework stores the handle; the original password is never persisted.
+1. 接收新密码（或其派生值）。
+2. 使用硬件绑定的密钥生成一个 HMAC。
+3. 返回一个「密码句柄」——包含 HMAC 及元数据。
+4. 框架存储该句柄；原始密码从不持久化。
 
-For password changes, the old password must be verified first (to prevent an
-attacker with physical access from simply enrolling a new password).
+对于密码更改，必须先验证旧密码（以防止具有物理访问权限的攻击者直接注册新密码）。
 
-### 40.6.3  Biometrics Framework
+### 40.6.3 生物识别框架（Biometrics Framework）
 
-Android supports multiple biometric modalities through the HAL interfaces in
-`hardware/interfaces/biometrics/`:
+Android 通过 `hardware/interfaces/biometrics/` 中的 HAL 接口支持多种生物识别模态：
 
 ```
 hardware/interfaces/biometrics/
@@ -2363,9 +2056,9 @@ hardware/interfaces/biometrics/
     1.0/          - Legacy HIDL 1.0
 ```
 
-### 40.6.4  Fingerprint HAL
+### 40.6.4 指纹 HAL（Fingerprint HAL）
 
-The AIDL fingerprint interface (`IFingerprint.aidl`) is clean and session-based:
+AIDL 指纹接口（`IFingerprint.aidl`）简洁且基于会话：
 
 ```java
 @VintfStability
@@ -2377,7 +2070,7 @@ interface IFingerprint {
 }
 ```
 
-The `ISession` interface defines all operations:
+`ISession` 接口定义了所有操作：
 
 ```java
 @VintfStability
@@ -2402,29 +2095,28 @@ interface ISession {
 }
 ```
 
-Sensor types supported:
+支持的传感器类型：
 
-| Type | Description |
-|------|-------------|
-| `REAR` | Capacitive sensor on the back |
-| `UNDER_DISPLAY_ULTRASONIC` | Ultrasonic sensor under the display |
-| `UNDER_DISPLAY_OPTICAL` | Optical sensor under the display |
-| `POWER_BUTTON` | Integrated into the power button |
+| 类型 | 描述 |
+|------|------|
+| `REAR` | 背面电容传感器 |
+| `UNDER_DISPLAY_ULTRASONIC` | 屏下超声波传感器 |
+| `UNDER_DISPLAY_OPTICAL` | 屏下光学传感器 |
+| `POWER_BUTTON` | 集成在电源键中 |
 
-### 40.6.5  Sensor Strength Levels
+### 40.6.5 传感器安全强度等级
 
-Biometric sensors are classified by strength:
+生物识别传感器按强度分类：
 
-| Strength | Description | Can unlock Keystore keys? |
-|----------|-------------|--------------------------|
-| `CONVENIENCE` | Spoofable; for UX convenience only | No |
-| `WEAK` | Harder to spoof but no crypto guarantee | No |
-| `STRONG` | Meets CDD requirements; produces HATs | Yes |
+| 强度（Strength） | 描述 | 能否解锁Keystore密钥？ |
+|------------------|------|-------------------------|
+| `CONVENIENCE` | 可欺骗；仅用于 UX 便利性 | 否 |
+| `WEAK` | 较难欺骗，但无加密保证 | 否 |
+| `STRONG` | 满足 CDD 要求；可生成 HAT | 是 |
 
-Only `STRONG` sensors can produce `HardwareAuthToken`s that unlock
-authentication-bound keys in Keystore.
+只有 `STRONG` 等级的传感器才能生成用于解锁 Keystore 中认证绑定密钥的硬件认证令牌（HardwareAuthToken, HAT）。
 
-### 40.6.6  The HardwareAuthToken (HAT) Flow
+### 40.6.6 硬件认证令牌（HardwareAuthToken, HAT）流程
 
 ```mermaid
 flowchart TD
@@ -2438,21 +2130,18 @@ flowchart TD
     H --> I["Auth-bound keys unlocked<br/>for the timeout duration"]
 ```
 
-The HMAC key used to authenticate HATs is established through the
-`ISharedSecret` interface, where all TEE components (KeyMint, Gatekeeper,
-Biometrics) agree on a shared secret at boot time.
+用于认证 HAT 的 HMAC 密钥通过 `ISharedSecret` 接口建立，所有 TEE 组件（KeyMint、门卫、生物识别）在开机时共同协商一个共享密钥。
 
-### 40.6.7  Lockout Policy
+### 40.6.7 锁定策略（Lockout Policy）
 
-The biometrics framework enforces strict lockout:
+生物识别框架强制执行严格的锁定：
 
-- After 5 failed authentication attempts: 30-second timed lockout.
-- After continued failures: lockout duration increases.
-- After 20 cumulative failures: permanent lockout (requires PIN/pattern/
-  password).
-- Lockout persists across reboots (stored in the TA's secure storage).
+- 连续 5 次认证失败后：30 秒定时锁定。
+- 持续失败后：锁定时间增加。
+- 累计 20 次失败后：永久锁定（需要 PIN 码/图案/密码）。
+- 锁定状态在重启后持续（存储在 TA 的安全存储中）。
 
-From the `ISession.aidl`:
+来自 `ISession.aidl`：
 
 ```
 Note that lockout states MUST persist after device reboots, HAL crashes, etc.
@@ -2461,18 +2150,15 @@ See the Android CDD section 7.3.10 for the full set of lockout and
 rate-limiting requirements.
 ```
 
-### 40.6.8  Face Authentication
+### 40.6.8 面部认证（Face Authentication）
 
-The face HAL (`hardware/interfaces/biometrics/face/aidl/`) follows a similar
-pattern to the fingerprint HAL but supports face-specific features:
+面部 HAL（`hardware/interfaces/biometrics/face/aidl/`）遵循与指纹 HAL 类似的模式，但支持面部特有的功能：
 
-- Enrollment types: `DEFAULT` vs `ACCESSIBILITY` (for users who cannot move
-  their head normally).
-- Multiple enrollment stages: the HAL guides the user through head movements.
-- Active vs. passive sensing: some implementations use IR flood illuminators,
-  others use structured light depth cameras.
+- 注册类型：`DEFAULT` 与 `ACCESSIBILITY`（适用于无法正常移动头部的用户）。
+- 多阶段注册：HAL 引导用户进行头部移动。
+- 主动与被动感应：某些实现使用红外泛光照明器，另一些使用结构光深度相机。
 
-### 40.6.9  Authentication Flow Comparison
+### 40.6.9 认证流程对比
 
 ```mermaid
 flowchart TD
@@ -2499,37 +2185,30 @@ flowchart TD
     end
 ```
 
-All three authentication methods produce the same output:
-a `HardwareAuthToken` that Keystore2 can validate.  This unified design
-means auth-bound keys do not need to know which authentication method was
-used -- they just need a valid token.
+三种认证方法产生相同的输出：一个 `HardwareAuthToken`，Keystore2 可以验证该令牌。这种统一设计意味着认证绑定的密钥无需知道使用了哪种认证方法——它们只需要一个有效的令牌即可。
 
-### 40.6.10  Shared Secret Negotiation
+### 40.6.10 共享密钥协商（Shared Secret Negotiation）
 
-At boot time, all authentication-related TAs (KeyMint, Gatekeeper,
-Fingerprint, Face) negotiate a shared HMAC key through the
-`ISharedSecret` interface:
+在开机时，所有与认证相关的 TA（KeyMint、门卫、指纹、面部）通过 `ISharedSecret` 接口协商一个共享的 HMAC 密钥：
 
-1. Each TA generates a random nonce and contributes it.
-2. The `ISharedSecret.computeSharedSecret()` method combines all nonces.
-3. All TAs derive the same HMAC key using a KDF.
-4. This key is used to sign and verify HardwareAuthTokens.
+1. 每个 TA 生成一个随机随机数并贡献出来。
+2. `ISharedSecret.computeSharedSecret()` 方法组合所有随机数。
+3. 所有 TA 使用 KDF 推导出相同的 HMAC 密钥。
+4. 该密钥用于签名和验证硬件认证令牌。
 
-If any TA is compromised, it cannot forge tokens that the others would
-accept, because the shared secret depends on contributions from all TAs.
+如果任何一个 TA 被攻破，它无法伪造其他 TA 会接受的令牌，因为共享密钥依赖于所有 TA 的贡献。
 
-### 40.6.11  Biometric Prompt
+### 40.6.11 生物识别提示（Biometric Prompt）
 
-Android's `BiometricPrompt` API provides a unified UI for biometric
-authentication.  It handles:
+Android 的 `BiometricPrompt` API 为生物识别认证提供了统一的 UI。它处理以下事项：
 
-- Choosing the best available biometric modality.
-- Displaying a consistent system-controlled UI.
-- Falling back to PIN/pattern/password when biometrics fail.
-- Managing lockout states across modalities.
-- Returning a `CryptoObject` for hardware-bound authentication.
+- 选择最合适的可用生物识别模态。
+- 显示一致的、由系统控制的 UI。
+- 当生物识别失败时回退到 PIN 码/图案/密码。
+- 跨模态管理锁定状态。
+- 返回一个 `CryptoObject` 用于硬件绑定的认证。
 
-The BiometricPrompt flow:
+BiometricPrompt 流程：
 
 ```mermaid
 sequenceDiagram
@@ -2557,14 +2236,11 @@ sequenceDiagram
 ```
 
 ---
+## 40.7  App 沙箱（Sandbox）
 
-## 40.7  App Sandbox
+### 40.7.1  按应用分配 UID（UID-per-App）隔离
 
-### 40.7.1  UID-per-App Isolation
-
-Every installed application receives a unique Linux UID.  This UID is assigned
-at install time by the Package Manager and never changes.  The UID forms the
-basis of the sandbox:
+每个已安装的应用都会获得一个唯一的 Linux UID。该 UID 在安装时由软件包管理器（Package Manager）分配，且永远不会改变。UID 构成了沙箱的基础：
 
 ```mermaid
 graph TB
@@ -2590,13 +2266,11 @@ graph TB
     B_Proc -->|Blocked by DAC| A_Data
 ```
 
-The app data directory is created with permissions `0700` and owned by the
-app's UID, so no other (non-root) process can read or write it.
+应用数据目录的权限设置为 `0700`，并由应用的 UID 拥有，因此其他（非 root）进程无法读取或写入。
 
-### 40.7.2  SELinux Domains for Apps
+### 40.7.2  应用的 SELinux 域（Domain）
 
-Apps run in type-specific SELinux domains based on their `targetSdkVersion`
-and other properties.  The domain assignment is driven by `seapp_contexts`:
+应用根据其 `targetSdkVersion` 和其他属性，运行在类型特定的 SELinux 域中。域分配由 `seapp_contexts` 驱动：
 
 ```
 # From system/sepolicy/private/seapp_contexts
@@ -2618,7 +2292,7 @@ user=_app minTargetSdkVersion=30 domain=untrusted_app_30 ...
 user=_isolated domain=isolated_app ...
 ```
 
-The untrusted_app domain (`system/sepolicy/private/untrusted_app.te`):
+`untrusted_app` 域（`system/sepolicy/private/untrusted_app.te`）：
 
 ```te
 ###
@@ -2636,9 +2310,9 @@ net_domain(untrusted_app)
 bluetooth_domain(untrusted_app)
 ```
 
-### 40.7.3  Isolated Processes
+### 40.7.3  隔离进程（Isolated Processes）
 
-The `isolated_app` domain is the most restricted:
+`isolated_app` 域是限制最严格的：
 
 ```te
 typeattribute isolated_app coredomain;
@@ -2647,15 +2321,14 @@ app_domain(isolated_app)
 isolated_app_domain(isolated_app)
 ```
 
-Isolated processes:
+隔离进程：
 
-- Cannot access the network directly (no `net_domain`).
-- Cannot access any content provider or service by default.
-- Cannot read/write any files except those explicitly passed to them via
-  file descriptors.
-- Run as a unique UID each time (drawn from a reserved range).
+- 无法直接访问网络（无 `net_domain`）。
+- 默认情况下无法访问任何内容提供者（Content Provider）或服务。
+- 无法读写任何文件，除非通过文件描述符显式传递。
+- 每次运行使用唯一的 UID（从预留范围中分配）。
 
-From `system/sepolicy/private/isolated_app.te`:
+来自 `system/sepolicy/private/isolated_app.te`：
 
 ```te
 # Allow access to network sockets received over IPC.
@@ -2671,43 +2344,36 @@ allow isolated_app { sdcard_type fuse media_rw_data_file }:file {
 };
 ```
 
-### 40.7.4  seccomp-BPF Filtering
+### 40.7.4  seccomp-BPF 过滤（Filtering）
 
-Android applies seccomp-BPF (Secure Computing mode with Berkeley Packet
-Filter) to app processes.  This restricts which system calls an app can make,
-even before SELinux is consulted.
+Android 对应用进程应用 seccomp-BPF（安全计算模式与伯克利包过滤）。这限制了应用可以进行的系统调用，甚至在查询 SELinux 之前就生效。
 
-The seccomp filter is applied by the Zygote during process specialization.
-Blocked syscalls include:
+seccomp 过滤器由 Zygote 在进程专门化（specialization）过程中应用。被阻止的系统调用包括：
 
-| Category | Examples |
-|----------|---------|
-| **Kernel module loading** | `init_module`, `finit_module`, `delete_module` |
-| **Raw I/O** | `ioperm`, `iopl` |
-| **Process tracing** | `ptrace` (unless debuggable) |
-| **Namespace manipulation** | `unshare`, `setns` |
-| **Clock manipulation** | `clock_settime`, `settimeofday` |
-| **Mount operations** | `mount`, `umount2` |
-| **Swap management** | `swapon`, `swapoff` |
-| **Reboot** | `reboot` |
+| 类别 | 示例 |
+|------|------|
+| **内核模块加载** | `init_module`、`finit_module`、`delete_module` |
+| **原始 I/O** | `ioperm`、`iopl` |
+| **进程跟踪** | `ptrace`（除非是可调试应用） |
+| **命名空间操作** | `unshare`、`setns` |
+| **时钟操作** | `clock_settime`、`settimeofday` |
+| **挂载操作** | `mount`、`umount2` |
+| **交换管理** | `swapon`、`swapoff` |
+| **重启** | `reboot` |
 
-A blocked syscall results in process termination (SIGKILL) or an error return,
-depending on the filter rule.
+被阻止的系统调用会导致进程终止（SIGKILL）或返回错误，具体取决于过滤规则。
 
-### 40.7.5  Namespace Isolation
+### 40.7.5  命名空间隔离（Namespace Isolation）
 
-Starting with Android 10, app processes use Linux mount namespaces to further
-restrict their view of the filesystem:
+从 Android 10 开始，应用进程使用 Linux 挂载命名空间（mount namespace）来进一步限制其对文件系统的视图：
 
-- Each app has its own mount namespace.
-- FUSE-mounted external storage is presented with per-app views.
-- `/proc/net` is filtered to hide network information from apps targeting
-  Android 10+.
+- 每个应用拥有自己的挂载命名空间。
+- 通过 FUSE 挂载的外部存储呈现每个应用特有的视图。
+- `/proc/net` 被过滤，以对目标为 Android 10+ 的应用隐藏网络信息。
 
-### 40.7.6  Zygote Specialization
+### 40.7.6  Zygote 专门化（Specialization）
 
-The Zygote is the parent process for all app processes.  When an app is
-launched, the Zygote forks and then "specializes" the child process:
+Zygote 是所有应用进程的父进程。当启动一个应用时，Zygote 进行 fork，然后“专门化”子进程：
 
 ```mermaid
 sequenceDiagram
@@ -2729,38 +2395,30 @@ sequenceDiagram
     Child->>Child: Load application code
 ```
 
-During specialization:
+专门化过程中：
 
-1. **UID/GID set** -- to the app's assigned UID.
-2. **Supplementary groups** -- set based on permissions (e.g., `inet` group
-   for INTERNET permission, `media_rw` for storage access).
-3. **seccomp filter applied** -- restricts available syscalls.
-4. **SELinux domain transition** -- from `zygote` to the appropriate app
-   domain (e.g., `untrusted_app`).
-5. **Mount namespace** -- isolated mount view created.
-6. **Capabilities dropped** -- no Linux capabilities remain.
-7. **Zygote socket closed** -- the child cannot fork more processes.
+1. **设置 UID/GID** —— 设置为应用分配的 UID。
+2. **设置补充组（Supplementary Groups）** —— 根据权限设置（例如，`inet` 组用于 INTERNET 权限，`media_rw` 用于存储访问）。
+3. **应用 seccomp 过滤器** —— 限制可用的系统调用。
+4. **SELinux 域转换（Domain Transition）** —— 从 `zygote` 转换到适当的应用域（例如 `untrusted_app`）。
+5. **挂载命名空间** —— 创建隔离的挂载视图。
+6. **丢弃能力（Capabilities）** —— 不保留任何 Linux 能力。
+7. **关闭 Zygote 套接字** —— 子进程不能 fork 更多进程。
 
-### 40.7.7  Permission to Group Mapping
+### 40.7.7  权限到组（Group）的映射
 
-The `INTERNET` permission is enforced at the kernel level through group
-membership.  When granted, the app's process gets the `inet` supplementary
-group (GID 3003), which allows it to create AF_INET/AF_INET6 sockets.  The
-kernel's `paranoid_networking` feature restricts socket creation to processes
-in specific groups:
+`INTERNET` 权限通过组成员身份在内核层强制执行。当授予该权限时，应用的进程会获得 `inet` 补充组（GID 3003），从而允许它创建 AF_INET/AF_INET6 套接字。内核的 `paranoid_networking` 特性限制仅有特定组中的进程才能创建套接字：
 
-| Group | GID | Permission |
-|-------|-----|-----------|
-| `inet` | 3003 | Network socket creation |
-| `net_raw` | 3004 | Raw socket creation (ping) |
-| `sdcard_rw` | 1015 | External storage write |
-| `media_rw` | 1023 | Media storage write |
+| 组 | GID | 权限 |
+|----|-----|------|
+| `inet` | 3003 | 网络套接字创建 |
+| `net_raw` | 3004 | 原始套接字创建（ping） |
+| `sdcard_rw` | 1015 | 外部存储写入 |
+| `media_rw` | 1023 | 媒体存储写入 |
 
-### 40.7.8  Detailed seccomp-BPF Policy
+### 40.7.8  详细的 seccomp-BPF 策略
 
-The seccomp-BPF filter is defined per architecture.  For ARM64, the policy
-blocks dangerous syscalls while allowing the hundreds of syscalls needed for
-normal app operation.  The filter structure:
+seccomp-BPF 过滤器按体系结构定义。对于 ARM64，策略阻止危险的系统调用，同时允许正常应用运行所需的数百个系统调用。过滤器结构：
 
 ```mermaid
 flowchart TD
@@ -2772,66 +2430,58 @@ flowchart TD
     F --> G[Default: allow or block based on policy]
 ```
 
-The seccomp policy files are at:
+seccomp 策略文件位于：
 ```
 bionic/libc/seccomp/
 ```
 
-Example blocked syscalls and their security rationale:
+被阻止的系统调用示例及其安全理由：
 
-| Syscall | Rationale for blocking |
-|---------|----------------------|
-| `init_module` | Loading kernel modules would be game-over |
-| `delete_module` | Unloading security modules |
-| `mount` | Mounting new filesystems could bypass sandbox |
-| `umount2` | Unmounting could expose raw block devices |
-| `ptrace` | Debugging other processes leaks data |
-| `unshare` | Namespace manipulation could escape sandbox |
-| `setns` | Entering other namespaces |
-| `reboot` | Denial of service |
-| `swapon/swapoff` | System resource manipulation |
-| `settimeofday` | Clock manipulation affects auth tokens |
-| `pivot_root` | Filesystem root manipulation |
-| `acct` | Process accounting control |
-| `kexec_load` | Loading a new kernel |
+| 系统调用 | 阻止理由 |
+|---------|---------|
+| `init_module` | 加载内核模块会导致彻底失控 |
+| `delete_module` | 卸载安全模块 |
+| `mount` | 挂载新文件系统可能绕过沙箱 |
+| `umount2` | 卸载可能暴露原始块设备 |
+| `ptrace` | 调试其他进程会泄露数据 |
+| `unshare` | 命名空间操作可能逃脱沙箱 |
+| `setns` | 进入其他命名空间 |
+| `reboot` | 拒绝服务 |
+| `swapon/swapoff` | 系统资源操作 |
+| `settimeofday` | 时钟操作影响认证令牌 |
+| `pivot_root` | 文件系统根目录操作 |
+| `acct` | 进程记账控制 |
+| `kexec_load` | 加载新内核 |
 
-### 40.7.9  Process-Level Isolation Details
+### 40.7.9  进程级隔离细节
 
-Each app process has the following isolation properties:
+每个应用进程具有以下隔离属性：
 
-**File descriptor table**: Forked from Zygote but scrubbed of sensitive FDs.
-The Zygote socket FD is closed immediately after fork.
+**文件描述符表**：从 Zygote 进行了 fork，但清除了敏感 FD。Zygote 套接字 FD 在 fork 后立即关闭。
 
-**Signal handling**: Apps can only send signals to processes in the same
-app (same UID), except for SIGCHLD (parent notification) and signal 0
-(existence test).
+**信号处理**：应用只能向同一应用（相同 UID）的进程发送信号，但 SIGCHLD（父进程通知）和信号 0（存在性检测）除外。
 
-**Memory protection**: App processes have ASLR (Address Space Layout
-Randomization), stack canaries, and execute-only memory for code segments.
+**内存保护**：应用进程具有 ASLR（地址空间布局随机化）、栈金丝雀（stack canaries）以及代码段仅可执行内存。
 
-**Resource limits**: `setrlimit` is called to restrict:
+**资源限制**：调用 `setrlimit` 来限制：
 
-- Maximum number of file descriptors
-- Maximum stack size
-- Maximum virtual memory size
-- Core dump size (typically zero)
+- 最大文件描述符数量
+- 最大栈大小
+- 最大虚拟内存大小
+- 核心转储大小（通常为零）
 
-### 40.7.10  Intent-Based Communication Security
+### 40.7.10  基于 Intent 的通信安全
 
-Apps communicate primarily through Intents, which are mediated by
-`system_server`.  The security checks on Intent delivery:
+应用主要通过 Intent 进行通信，并由 `system_server` 中介传递。Intent 传递的安全性检查：
 
-1. **Permission check** -- if the receiver declares a permission, the sender
-   must hold it.
-2. **Export check** -- unexported components cannot be targeted by external
-   apps.
-3. **SELinux check** -- binder_call permissions must allow the IPC.
-4. **App visibility** -- Android 11+ restricts which apps can see each other
-   based on `<queries>` declarations in the manifest.
+1. **权限检查** —— 如果接收方声明了权限，发送方必须持有该权限。
+2. **导出检查** —— 未导出的组件不能被外部应用访问。
+3. **SELinux 检查** —— 必须允许 `binder_call` 权限才能进行 IPC。
+4. **应用可见性** —— Android 11+ 限制应用之间基于清单中 `<queries>` 声明的可见性。
 
-### 40.7.11  Content Provider Security
+### 40.7.11  内容提供者（Content Provider）安全
 
-Content Providers have their own access control:
+内容提供者拥有自己的访问控制：
 
 ```xml
 <provider
@@ -2846,25 +2496,22 @@ Content Providers have their own access control:
 </provider>
 ```
 
-- `exported=false` (default for targetSdk >= 31): only the same app can
-  access it.
-- `readPermission` / `writePermission`: separate read and write permissions.
-- `<path-permission>`: per-path permissions for fine-grained control.
-- URI grants: temporary one-time permission to specific URIs.
+- `exported=false`（targetSdk >= 31 时的默认值）：仅同一应用可访问。
+- `readPermission` / `writePermission`：分别设置读和写权限。
+- `<path-permission>`：按路径设置权限，实现细粒度控制。
+- URI 授权（URI grants）：对特定 URI 的临时一次性权限。
 
-### 40.7.12  SDK Sandbox
+### 40.7.12  SDK 沙箱（SDK Sandbox）
 
-Android 13 introduced the SDK Sandbox, a separate process for running
-advertising and analytics SDKs in isolation from the host app:
+Android 13 引入了 SDK 沙箱，这是一个独立的进程，用于运行广告和分析 SDK，与宿主应用隔离：
 
 ```
 user=_sdksandbox domain=sdk_sandbox type=sdk_sandbox_data_file
 ```
 
-The SDK sandbox runs with its own UID and SELinux domain, preventing SDKs from
-accessing the host app's data or other sensitive system resources.
+SDK 沙箱使用自己的 UID 和 SELinux 域运行，防止 SDK 访问宿主应用的数据或其他敏感系统资源。
 
-The SDK Sandbox architecture:
+SDK 沙箱架构：
 
 ```mermaid
 graph TB
@@ -2891,27 +2538,26 @@ graph TB
     AdSDK -.->|Cannot access| App
 ```
 
-Key restrictions on the SDK Sandbox:
+SDK 沙箱的关键限制：
 
-- No access to the host app's files or shared preferences.
-- Limited network access.
-- Cannot read device identifiers.
-- Cannot access location.
-- Runs with its own separate storage area.
+- 无法访问宿主应用的文件或 SharedPreferences。
+- 网络访问受限。
+- 无法读取设备标识符。
+- 无法访问位置。
+- 使用自己独立的存储区域运行。
 
-### 40.7.13  App Cloning and Profile Security
+### 40.7.13  应用克隆和配置文件安全
 
-Android supports app cloning (running two instances of the same app) through
-the multi-user framework.  Each clone:
+Android 通过多用户框架支持应用克隆（运行同一应用的两个实例）。每个克隆：
 
-- Gets a unique UID in a different user space.
-- Has its own encrypted CE/DE storage.
-- Is isolated by SELinux MLS categories.
-- Cannot access the other clone's data.
+- 在不同用户空间中获取唯一的 UID。
+- 拥有自己加密的 CE/DE 存储。
+- 通过 SELinux MLS 类别进行隔离。
+- 无法访问另一个克隆的数据。
 
-### 40.7.14  WebView Isolation
+### 40.7.14  WebView 隔离
 
-WebView content runs in isolated renderer processes:
+WebView 内容运行在隔离的渲染器进程中：
 
 ```te
 # WebView renderers use isolated_app domain
@@ -2920,28 +2566,22 @@ app_domain(isolated_app)
 isolated_app_domain(isolated_app)
 ```
 
-The WebView process:
+WebView 进程：
 
-- Runs as `isolated_app` with the most restrictive SELinux policy.
-- Cannot open files (only use passed file descriptors).
-- Cannot create network connections (only use passed sockets).
-- Cannot access the parent app's data directory.
-- Is killed when the WebView is destroyed.
+- 作为 `isolated_app` 运行，使用最严格的 SELinux 策略。
+- 无法打开文件（仅使用传递的文件描述符）。
+- 无法创建网络连接（仅使用传递的套接字）。
+- 无法访问父应用的数据目录。
+- 当 WebView 被销毁时，进程被杀死。
 
-This ensures that a compromised renderer (e.g., via a browser exploit)
-has minimal access to the device.
+这确保了受感染的渲染器（例如通过浏览器漏洞）对设备的访问权限最小。
+## 40.8  加密
 
----
+### 40.8.1  基于文件的加密（File-Based Encryption, FBE）
 
-## 40.8  Encryption
+FBE 在 Android 7.0 中引入，自 Android 10 起为强制要求，它使用不同的密钥加密不同的文件，使得每个用户的数据可以独立加密。实现在 `system/vold/FsCrypt.cpp` 中。
 
-### 40.8.1  File-Based Encryption (FBE)
-
-FBE, introduced in Android 7.0 and mandatory since Android 10, encrypts
-different files with different keys, allowing each user's data to be
-encrypted independently.  The implementation is in `system/vold/FsCrypt.cpp`.
-
-FBE uses the kernel's native filesystem encryption (fscrypt) support:
+FBE 使用了内核原生的文件系统加密（fscrypt）支持：
 
 ```cpp
 // system/vold/FsCrypt.cpp
@@ -2949,7 +2589,7 @@ FBE uses the kernel's native filesystem encryption (fscrypt) support:
 #include <libdm/dm.h>
 ```
 
-Key functions from `system/vold/FsCrypt.h`:
+来自 `system/vold/FsCrypt.h` 的关键函数：
 
 ```cpp
 bool fscrypt_initialize_systemwide_keys();
@@ -2965,9 +2605,9 @@ bool fscrypt_prepare_user_storage(const std::string& volume_uuid,
                                   userid_t user_id, int flags);
 ```
 
-### 40.8.2  FBE Key Classes
+### 40.8.2  FBE 密钥类别
 
-FBE uses two classes of encryption keys per user:
+FBE 为每个用户使用两类加密密钥：
 
 ```mermaid
 graph TB
@@ -2991,18 +2631,16 @@ graph TB
     KS --> CE_Key
 ```
 
-| Key Class | Unlocked When | Protects |
-|-----------|--------------|----------|
-| **DE (Device Encrypted)** | Device boots | Alarm, telephony, accessibility settings |
-| **CE (Credential Encrypted)** | User enters credential | App data, contacts, messages |
+| 密钥类别 | 何时解锁 | 保护内容 |
+|-----------|----------|----------|
+| **DE（设备加密，Device Encrypted）** | 设备启动时 | 闹钟、电话、无障碍设置 |
+| **CE（凭据加密，Credential Encrypted）** | 用户输入凭据后 | 应用数据、联系人、消息 |
 
-This design enables Direct Boot: the device can boot and run essential
-services (alarms, phone calls) before the user has entered their credential.
+这种设计支持直接启动（Direct Boot）：设备可以在用户输入凭据之前启动并运行基本服务（闹钟、电话）。
 
-### 40.8.3  FBE Key Path Structure
+### 40.8.3  FBE 密钥路径结构
 
-The encryption keys are organized in a directory hierarchy under
-`/data/misc/vold/user_keys/`.  From `system/vold/FsCrypt.cpp`:
+加密密钥在 `/data/misc/vold/user_keys/` 下按目录层次组织。来自 `system/vold/FsCrypt.cpp`：
 
 ```cpp
 const std::string device_key_dir =
@@ -3016,7 +2654,7 @@ const std::string systemwide_volume_key_dir =
     std::string() + DATA_MNT_POINT + "/misc/vold/volume_keys";
 ```
 
-Key directory layout:
+密钥目录布局：
 
 ```
 /data/misc/vold/user_keys/
@@ -3029,7 +2667,7 @@ Key directory layout:
     10/         # User 10 DE keys
 ```
 
-Helper functions for key path resolution:
+用于解析密钥路径的辅助函数：
 
 ```cpp
 static std::string get_de_key_path(userid_t user_id) {
@@ -3041,7 +2679,7 @@ static std::string get_ce_key_directory_path(userid_t user_id) {
 }
 ```
 
-The internal state tracking uses maps to manage installed encryption policies:
+内部状态跟踪使用映射表来管理已安装的加密策略：
 
 ```cpp
 // The currently installed CE and DE keys for each user.
@@ -3055,9 +2693,9 @@ std::map<userid_t, UserPolicies> s_ce_policies;
 std::map<userid_t, UserPolicies> s_de_policies;
 ```
 
-### 40.8.4  Key Derivation and Storage
+### 40.8.4  密钥派生与存储
 
-From `system/vold/KeyStorage.cpp`:
+来自 `system/vold/KeyStorage.cpp`：
 
 ```cpp
 const KeyAuthentication kEmptyAuthentication{""};
@@ -3073,17 +2711,16 @@ static const char* kHashPrefix_keygen =
     "Android key wrapping key generation SHA512";
 ```
 
-The key storage mechanism:
+密钥存储机制：
 
-1. A random 256-bit encryption key is generated.
-2. The key is wrapped using a key derived from:
-   - The user's credential (for CE keys)
-   - A hardware-bound key from Keystore (bound to the device)
-   - A "secdiscardable" random file (16 KiB) that is securely deleted when
-     the key is no longer needed
-3. The wrapped key is stored in `/data/misc/vold/user_keys/`.
+1. 生成一个随机的 256 位加密密钥。
+2. 使用从以下项派生的密钥来包装该密钥：
+   - 用户的凭据（对于 CE 密钥）
+   - Keystore 中的硬件绑定密钥（绑定到设备）
+   - 一个“安全可丢弃（secdiscardable）”的随机文件（16 KiB），当密钥不再需要时会被安全删除
+3. 包装后的密钥存储在 `/data/misc/vold/user_keys/` 中。
 
-### 40.8.5  Encryption Key Lifecycle
+### 40.8.5  加密密钥生命周期
 
 ```mermaid
 stateDiagram-v2
@@ -3097,21 +2734,17 @@ stateDiagram-v2
     Destroyed --> [*]
 ```
 
-The key installation process uses the kernel's fscrypt API:
+密钥安装过程使用内核的 fscrypt API：
 
-1. The raw key (or hardware-wrapped key) is retrieved from storage.
-2. The key is installed into the kernel's fscrypt keyring using
-   `FS_IOC_ADD_ENCRYPTION_KEY`.
-3. The kernel returns a key identifier.
-4. The identifier is set as the encryption policy for directories using
-   `FS_IOC_SET_ENCRYPTION_POLICY`.
-5. The kernel encrypts/decrypts file contents transparently.
+1. 从存储中检索原始密钥（或硬件包装密钥）。
+2. 使用 `FS_IOC_ADD_ENCRYPTION_KEY` 将密钥安装到内核的 fscrypt 密钥环中。
+3. 内核返回一个密钥标识符。
+4. 使用 `FS_IOC_SET_ENCRYPTION_POLICY` 将该标识符设置为目录的加密策略。
+5. 内核透明地加密/解密文件内容。
 
-### 40.8.6  Metadata Encryption
+### 40.8.6  元数据加密
 
-Metadata encryption protects filesystem metadata (filenames, permissions,
-directory structure) that FBE does not cover.  The implementation is in
-`system/vold/MetadataCrypt.cpp`:
+元数据加密保护 FBE 未覆盖的文件系统元数据（文件名、权限、目录结构）。实现在 `system/vold/MetadataCrypt.cpp` 中：
 
 ```cpp
 // Parsed from metadata options
@@ -3126,50 +2759,38 @@ struct CryptoOptions {
 constexpr CryptoType supported_crypto_types[] = {aes_256_xts, adiantum};
 ```
 
-Metadata encryption uses `dm-default-key`, a device-mapper target that
-transparently encrypts all data written to the underlying block device with
-a single key.  This key is available at boot (not credential-bound) and
-protects data at rest when the device is powered off.
+元数据加密使用 `dm-default-key`，这是一个设备映射器（device-mapper）目标，它使用单个密钥透明地加密写入底层块设备的所有数据。该密钥在启动时可用（不与凭据绑定），并在设备关机时保护静态数据。
 
-Supported ciphers:
+支持的密码：
 
-| Cipher | Performance | Security |
+| 密码 | 性能 | 安全性 |
 |--------|------------|----------|
-| **AES-256-XTS** | Fast with hardware acceleration | Standard choice |
-| **Adiantum** | Fast without hardware acceleration | For low-end devices without AES instructions |
+| **AES-256-XTS** | 硬件加速时快速 | 标准选择 |
+| **Adiantum** | 无硬件加速时快速 | 适用于没有 AES 指令的低端设备 |
 
-### 40.8.7  Full-Disk Encryption (FDE) -- Legacy
+### 40.8.7  全盘加密（Full-Disk Encryption, FDE）—— 遗留
 
-FDE was the encryption model before FBE (Android 5.0-6.0).  It encrypted the
-entire `/data` partition with a single key derived from the user's credential.
-FDE had significant usability issues:
+FDE 是 FBE 之前的加密模型（Android 5.0-6.0）。它使用从用户凭据派生的单个密钥加密整个 `/data` 分区。FDE 存在明显的可用性问题：
 
-- The device could not boot functional services until the user entered their
-  credential.
-- No Direct Boot: alarms, phone calls, and accessibility services were
-  unavailable before unlock.
-- A single key compromise exposed all data.
+- 用户在输入凭据之前，设备无法启动功能性服务。
+- 不支持直接启动：在解锁前无法使用闹钟、电话和无障碍服务。
+- 单个密钥泄露会导致所有数据暴露。
 
-FDE is deprecated and no longer supported on new devices launching with
-Android 10+.
+FDE 已弃用，搭载 Android 10+ 的新设备不再支持。
 
-### 40.8.8  Hardware-Wrapped Keys
+### 40.8.8  硬件包装密钥
 
-For devices with inline encryption engines (common on modern SoCs), keys
-can be "hardware-wrapped":
+对于具有内联加密引擎（常见于现代 SoC）的设备，密钥可以是“硬件包装”的：
 
-1. The key is generated inside the inline crypto engine.
-2. Only an encrypted ("wrapped") version of the key is ever visible to
-   software.
-3. The inline crypto engine unwraps the key internally during I/O.
+1. 密钥在内联加密引擎内部生成。
+2. 只有加密（“包装”）版本的密钥对软件可见。
+3. 在 I/O 期间，内联加密引擎在内部解开密钥。
 
-This means that even a kernel compromise cannot extract the raw encryption key.
-The `use_hw_wrapped_key` option in metadata encryption enables this feature.
+这意味着即使内核被攻破，也无法提取原始加密密钥。元数据加密中的 `use_hw_wrapped_key` 选项可启用此功能。
 
-### 40.8.9  The dm-default-key Implementation
+### 40.8.9  dm-default-key 实现
 
-Metadata encryption uses the `dm-default-key` device-mapper target.  From
-`system/vold/MetadataCrypt.cpp`, the setup involves:
+元数据加密使用 `dm-default-key` 设备映射器目标。来自 `system/vold/MetadataCrypt.cpp`，设置过程包括：
 
 ```cpp
 static bool create_crypto_blk_dev(
@@ -3198,7 +2819,7 @@ static bool create_crypto_blk_dev(
 }
 ```
 
-The metadata encryption layer sits between the filesystem and the block device:
+元数据加密层位于文件系统和块设备之间：
 
 ```
 Filesystem (ext4/f2fs)
@@ -3208,9 +2829,9 @@ Filesystem (ext4/f2fs)
    Raw block device (/dev/block/by-name/userdata)
 ```
 
-### 40.8.10  The Secdiscardable Mechanism
+### 40.8.10  安全可丢弃（Secdiscardable）机制
 
-A unique security feature is the "secdiscardable" file:
+一个独特的安全特性是“安全可丢弃文件”：
 
 ```cpp
 static constexpr size_t SECDISCARDABLE_BYTES = 1 << 14;  // 16384 bytes
@@ -3219,22 +2840,17 @@ static const char* kHashPrefix_secdiscardable =
     "Android secdiscardable SHA512";
 ```
 
-This 16 KiB random file is stored alongside each key.  Its hash is mixed into
-the key derivation.  When a key needs to be permanently destroyed:
+这个 16 KiB 的随机文件与每个密钥一起存储。其哈希值被混入密钥派生过程。当需要永久销毁一个密钥时：
 
-1. The secdiscardable file is securely erased using `BLKDISCARD` or
-   `FITRIM` ioctls.
-2. Even if the encrypted key blob is somehow recovered, the loss of the
-   secdiscardable makes it useless.
-3. On flash storage, the DISCARD command tells the flash controller to
-   erase the physical blocks, making recovery extremely difficult.
+1. 使用 `BLKDISCARD` 或 `FITRIM` ioctl 安全擦除该安全可丢弃文件。
+2. 即使以某种方式恢复了加密的密钥 blob，由于丢失了安全可丢弃文件，该 blob 也变得无用。
+3. 在闪存存储上，DISCARD 命令会告诉闪存控制器擦除物理块，使得恢复极为困难。
 
-This provides a defense against forensic recovery of deleted keys.
+这提供了一种防御机制，防止通过取证恢复已删除的密钥。
 
-### 40.8.11  CE Key Protection with User Credential
+### 40.8.11  使用用户凭据的 CE 密钥保护
 
-When a user sets a credential (PIN, pattern, password), the CE key becomes
-protected by a key derived from the credential.  The protection flow:
+当用户设置凭据（PIN、图案、密码）时，CE 密钥会受到从该凭据派生的密钥的保护。保护流程：
 
 ```mermaid
 sequenceDiagram
@@ -3257,7 +2873,7 @@ sequenceDiagram
     Note over Vold: CE key now requires SP to unlock
 ```
 
-On unlock:
+解锁时：
 
 ```mermaid
 sequenceDiagram
@@ -3276,7 +2892,7 @@ sequenceDiagram
     Note over Vold: CE storage now accessible
 ```
 
-### 40.8.12  Encryption Architecture Diagram
+### 40.8.12  加密架构图
 
 ```mermaid
 graph TB
@@ -3300,25 +2916,15 @@ graph TB
     CE_Locked -->|User enters credential| CE_Unlocked
 ```
 
-### 40.8.13  SecureBox and the Recoverable Key Store
+### 40.8.13  SecureBox 与可恢复密钥库
 
-The encryption subsystems covered above (FBE, metadata encryption, dm-default-key)
-protect data *at rest on the device*. Android also needs to protect keys
-that leave the device — most importantly, the user's lock-screen-protected
-keys when they are backed up to a remote vault for later recovery on a new
-device. The "SecureBox" library at `frameworks/base/libs/securebox/`
-provides the cryptographic primitive that the recoverable key store uses
-to wrap those keys end-to-end.
+上述加密子系统（FBE、元数据加密、dm-default-key）保护的是设备上的**静态**数据。Android 还需要保护离开设备的密钥——最重要的是，当用户将锁屏保护密钥备份到远程存储以便在新设备上恢复时。`frameworks/base/libs/securebox/` 中的“SecureBox”库提供了可恢复密钥库用于端到端包装这些密钥的加密原语。
 
-This subsection walks through the SecureBox v2 wire format, why it is
-shaped the way it is, and how `RecoverableKeyStoreManager` consumes it.
+本小节将详解 SecureBox v2 的线路格式、为什么采用这种形式，以及 `RecoverableKeyStoreManager` 如何使用它。
 
-#### What SecureBox Is
+#### SecureBox 是什么
 
-`com.android.security.SecureBox` is a 461-line, dependency-free Java
-class that implements an authenticated public-key + shared-secret hybrid
-encryption scheme over the NIST P-256 elliptic curve, AES-128-GCM, and
-HKDF-SHA-256. It exposes exactly four public methods:
+`com.android.security.SecureBox` 是一个 461 行、无依赖的 Java 类，实现了基于 NIST P-256 椭圆曲线、AES-128-GCM 和 HKDF-SHA-256 的认证公钥+共享秘密混合加密方案。它正好公开了四个方法：
 
 ```java
 // Source: frameworks/base/libs/securebox/src/com/android/security/SecureBox.java:142
@@ -3335,24 +2941,17 @@ public static byte[]  encodePublicKey(PublicKey publicKey);
 public static PublicKey decodePublicKey(byte[] keyBytes);
 ```
 
-The signatures encode the design contract:
+这些签名体现了设计约定：
 
-- A caller can encrypt with the recipient's **public key**, with a
-  **shared secret**, or with **both** (in which case both are required
-  to decrypt). At least one of the two must be non-null.
-- `header` is authenticated but not encrypted — it travels in cleartext
-  but the GCM tag binds it to the payload, so any modification fails
-  decryption with `AEADBadTagException`.
-- `payload` is the encrypted body. Either input may be null/empty.
+- 调用方可以使用接收方的**公钥**、**共享秘密**或**两者同时**进行加密（这种情况下，两者都需用于解密）。两者中至少有一个不能为 null。
+- `header` 经过认证但未加密——它以明文传输，但 GCM 标签将其绑定到有效载荷，因此任何篡改都会导致解密失败并抛出 `AEADBadTagException`。
+- `payload` 是加密的主体。两个输入都可以为 null 或空。
 
-The library is built as a plain `java_library` with no `static_libs` and
-no Android dependencies beyond `@hide` annotations and an
-`ArrayUtils.concat` helper — a deliberate choice so that the same code
-can be vetted as a self-contained cryptographic unit.
+该库被构建为一个纯 `java_library`，没有 `static_libs`，也没有除 `@hide` 注解和 `ArrayUtils.concat` 辅助方法之外的 Android 依赖——这是有意选择的，以便相同的代码可以作为独立的加密单元进行审查。
 
-#### The SecureBox v2 Wire Format
+#### SecureBox v2 线路格式
 
-The output of `encrypt(...)` is a single byte array with the layout:
+`encrypt(...)` 的输出是一个单一的字节数组，布局如下：
 
 ```
 +--------+----------------+--------+----------------------------+
@@ -3363,19 +2962,12 @@ The output of `encrypt(...)` is a single byte array with the layout:
 +--------+----------------+--------+----------------------------+
 ```
 
-- **VERSION** is the constant `0x02 0x00` — little-endian 2 (the "v2"
-  in SecureBox v2).
-- **sender pubKey** is present *only* in the public-key paths
-  (`theirPublicKey != null`). The sender generates a fresh ephemeral
-  P-256 key pair per `encrypt(...)` call, performs ECDH against the
-  recipient's public key, and emits its own public key in
-  uncompressed-point form (`0x04 || X (32 B) || Y (32 B)`,
-  `EC_PUBLIC_KEY_LEN_BYTES = 65`).
-- **nonce** is 12 freshly-random bytes per call (`SecureRandom`).
-- **AES-GCM body** is the AES-128-GCM ciphertext with the 16-byte
-  authentication tag appended (standard JCE GCM layout).
+- **VERSION** 是常量 `0x02 0x00` ——小端序 2（即 SecureBox v2 中的 "v2"）。
+- **sender pubKey** 仅在公钥路径（`theirPublicKey != null`）中存在。发送方为每次 `encrypt(...)` 调用生成一个临时的 P-256 密钥对，针对接收方的公钥执行 ECDH，并以非压缩点形式（`0x04 || X (32 B) || Y (32 B)`，`EC_PUBLIC_KEY_LEN_BYTES = 65`）输出自己的公钥。
+- **nonce** 是每次调用的 12 字节新鲜随机数（`SecureRandom`）。
+- **AES-GCM body** 是 AES-128-GCM 密文，后跟 16 字节认证标签（标准 JCE GCM 布局）。
 
-The HKDF info string differs by mode:
+HKDF 信息字符串根据模式不同而不同：
 
 ```java
 // Source: frameworks/base/libs/securebox/src/com/android/security/SecureBox.java:77
@@ -3385,24 +2977,17 @@ private static final byte[] HKDF_INFO_WITHOUT_PUBLIC_KEY =
         "SHARED HKDF-SHA-256 AES-128-GCM".getBytes(StandardCharsets.UTF_8);
 ```
 
-Mixing the two info strings is what makes the same library
-unambiguously cover both the ECDH and pure-shared-secret cases — the
-derived AES key is bound to its derivation mode, so a payload encrypted
-in one mode cannot decrypt in the other even if the keying material
-collides.
+混合两个信息字符串使得同一个库能够明确覆盖 ECDH 和纯共享秘密两种情况——派生的 AES 密钥绑定到其派生模式，因此即使密钥材料冲突，一种模式下加密的有效载荷也无法在另一种模式下解密。
 
-The full key-derivation chain is:
+完整的密钥派生链为：
 
-1. `dhSecret = ECDH(senderPrivate, recipientPublic)`  (empty in the
-   pure-shared-secret mode)
+1. `dhSecret = ECDH(senderPrivate, recipientPublic)`（在纯共享秘密模式下为空）
 2. `keyingMaterial = dhSecret || sharedSecret`
 3. `prk = HMAC-SHA-256(salt = "SECUREBOX" || 0x02 0x00, ikm = keyingMaterial)`
-4. `K = first 16 bytes of HMAC-SHA-256(prk, info || 0x01)`  (one HKDF block)
-5. AES-128-GCM with `K`, `nonce`, AAD = `header`
+4. `K = first 16 bytes of HMAC-SHA-256(prk, info || 0x01)`（一个 HKDF 块）
+5. 使用 `K`、`nonce`、AAD = `header` 进行 AES-128-GCM
 
-This is a textbook HKDF construction; the only Android-specific bits
-are the `"SECUREBOX" || 0x02 0x00` salt and the API-37-stable info
-strings.
+这是一个教科书式的 HKDF 构造；唯一 Android 特有的是 `"SECUREBOX" || 0x02 0x00` 盐值和 API-37 稳定的信息字符串。
 
 ```mermaid
 flowchart LR
@@ -3419,12 +3004,9 @@ flowchart LR
     end
 ```
 
-#### Curve Validation on Decode
+#### 解码时的曲线验证
 
-`SecureBox` ships its own P-256 parameters (the canonical NIST p, a, b,
-G, n constants in the static initializer) instead of trusting the JCE
-to resolve them. The reason is `decodePublicKey(...)` validates that
-the received point actually lies on the curve:
+`SecureBox` 自带其 P-256 参数（静态初始化器中的规范 NIST p、a、b、G、n 常量），而不是信任 JCE 来解析它们。原因是 `decodePublicKey(...)` 会验证接收到的点确实位于曲线上：
 
 ```java
 // Source: frameworks/base/libs/securebox/src/com/android/security/SecureBox.java:430
@@ -3446,104 +3028,56 @@ private static void validateEcPoint(BigInteger x, BigInteger y) throws InvalidKe
 }
 ```
 
-This blocks invalid-curve attacks: an attacker who controls the
-`encryptedPayload` cannot smuggle a malicious "public key" that lives
-on a weaker curve and use the resulting ECDH leakage to recover the
-recipient's private key. The check matches IETF / NIST SP 800-56A
-public-key-validation guidance and is performed before the key is
-handed to `KeyAgreement`.
+这阻止了无效曲线攻击：控制 `encryptedPayload` 的攻击者无法偷偷传入位于较弱曲线上的恶意“公钥”，并利用由此产生的 ECDH 泄露来恢复接收方的私钥。此检查符合 IETF / NIST SP 800-56A 公钥验证指南，且在将密钥交给 `KeyAgreement` 之前执行。
 
-The encoded form is also chosen deliberately: uncompressed
-`0x04 || X || Y`, fixed 65 bytes, with `arraycopy` careful about
-two's-complement sign-bit leading zeros (lines 386-398). The fixed-width
-encoding is what `RecoverableKeyStoreManager` later persists into the
-"vault params" blob handed to the recovery service.
+编码形式也是有意选择的：非压缩 `0x04 || X || Y`，固定 65 字节，通过 `arraycopy` 小心处理二进制补码符号位的引导零（第 386-398 行）。固定宽度编码正是 `RecoverableKeyStoreManager` 稍后持久化为“保险库参数”blob 并交给恢复服务的格式。
 
-#### How the Recoverable Key Store Uses It
+#### 可恢复密钥库如何使用它
 
-The principal consumer is the LockSettings recoverable key store
-implementation in `frameworks/base/services/core/java/com/android/server/locksettings/recoverablekeystore/`:
+主要消费者是 LockSettings 可恢复密钥库的实现，位于 `frameworks/base/services/core/java/com/android/server/locksettings/recoverablekeystore/`：
 
-| File | Use of SecureBox |
+| 文件 | SecureBox 的用途 |
 |------|-------------------|
-| `RecoverableKeyStoreManager.java` | Top-level service handling `RecoveryController` AIDLs; uses SecureBox to wrap session keys end-to-end against a recovery agent's public key. |
-| `KeySyncUtils.java` | Computes the locally-stored encrypted snapshot of "application keys + per-user recovery key" using SecureBox with the user's LSKF-derived shared secret. |
-| `storage/RemoteLockscreenValidationSessionStorage.java` | Maintains the ephemeral SecureBox key pair that protects a remote-unlock session (used during Find My Device flows). |
+| `RecoverableKeyStoreManager.java` | 顶层服务，处理 `RecoveryController` AIDL；使用 SecureBox 将会话密钥端到端地包装到恢复代理的公钥。 |
+| `KeySyncUtils.java` | 使用 SecureBox 以用户的 LSKF 派生共享秘密计算本地存储的加密快照（“应用密钥 + 每个用户的恢复密钥”）。 |
+| `storage/RemoteLockscreenValidationSessionStorage.java` | 维护保护远程解锁会话的临时 SecureBox 密钥对（用于“查找我的设备”流程）。 |
 
-The high-level recovery flow:
+高层次恢复流程：
 
-1. On a *source* device, the user opts into Cloud Key Vault backups
-   via Settings. The system derives a recovery key from the
-   lock-screen credential (Gatekeeper-anchored), then uses
-   `SecureBox.encrypt(theirPublicKey = recoveryServicePublicKey,
-   sharedSecret = recoverySalt, ...)` to wrap the user's application
-   keys for the chosen recovery agent.
-2. The wrapped blob travels via the recovery agent (e.g. Google's
-   account-tied cloud service). The cloud service stores it but cannot
-   read it — only the recipient device with the corresponding
-   `recoveryServicePrivateKey` plus the user-derived `sharedSecret`
-   can `SecureBox.decrypt(...)` it.
-3. On a *target* device, after successful lock-screen credential
-   re-entry against the cloud-issued challenge, the system retrieves
-   the wrapped blob and `decrypt(...)`s it, repopulating the keystore
-   with the user's recoverable keys.
+1. 在**源**设备上，用户通过设置选择加入云端密钥库备份。系统从锁屏凭据（Gatekeeper 锚定）派生一个恢复密钥，然后使用 `SecureBox.encrypt(theirPublicKey = recoveryServicePublicKey, sharedSecret = recoverySalt, ...)` 为用户选择的恢复代理包装用户的应用密钥。
+2. 包装后的 blob 通过恢复代理（例如 Google 的账户关联云服务）传输。云服务存储它但无法读取——只有拥有相应 `recoveryServicePrivateKey` 加上用户派生的 `sharedSecret` 的接收设备才能 `SecureBox.decrypt(...)` 它。
+3. 在**目标**设备上，成功通过云发出的挑战重新输入锁屏凭据后，系统检索包装的 blob 并 `decrypt(...)` 它，用用户的可恢复密钥重新填充密钥库。
 
-The `header` argument is used to bind each blob to its context
-(recovery agent ID, vault version, intended slot). Any tampering with
-that context invalidates the GCM tag and fails recovery — exactly the
-property the recovery protocol needs.
+`header` 参数用于将每个 blob 绑定到其上下文（恢复代理 ID、保险库版本、预期槽位）。任何对该上下文的篡改都会使 GCM 标签无效并导致恢复失败——这正是恢复协议所需的属性。
 
-#### The Remote Lock-Screen Validation Variant
+#### 远程锁屏验证变体
 
-`com.android.settings.password.RemoteLockscreenValidationFragment`
-(in `packages/apps/Settings/`) uses the same SecureBox primitive for a
-different flow: a *remote* unlock confirmation during Find My Device
-flows. Settings generates an ephemeral P-256 key pair via
-`SecureBox.genKeyPair()`, sends the public key to the cloud service,
-and decrypts the cloud's challenge response with the private key. The
-public-key path (no shared secret) of `SecureBox.encrypt` is what the
-cloud uses on its end.
+`com.android.settings.password.RemoteLockscreenValidationFragment`（位于 `packages/apps/Settings/`）为不同的流程使用相同的 SecureBox 原语：在“查找我的设备”流程中进行**远程**解锁确认。Settings 通过 `SecureBox.genKeyPair()` 生成一个临时的 P-256 密钥对，将公钥发送给云服务，并使用私钥解密云的挑战响应。公钥路径（无共享秘密）的 `SecureBox.encrypt` 正是云服务在其端使用的。
 
-This second consumer is why `SecureBox` exposes the ECDH-only mode as
-a first-class API path rather than insisting on a shared secret.
+这第二个消费者是 `SecureBox` 将 ECDH 仅模式作为一等 API 路径而不是坚持使用共享秘密的原因。
 
-#### Why a Separate Library Instead of a JCE Provider
+#### 为什么是一个单独的库而不是 JCE Provider
 
-SecureBox could have been shipped as a JCE `Cipher` provider, but it
-is deliberately not:
+SecureBox 本可以作为一个 JCE `Cipher` Provider 发布，但它被刻意避免：
 
-- The wire format is a single fixed shape with an explicit version
-  byte — easier to audit as a sealed primitive than as a configurable
-  algorithm.
-- The library is consumed by `system_server` (LockSettings) and by an
-  app (Settings). Packaging it as a `java_library` with no Android
-  framework dependencies means the same compiled class file is used
-  in both contexts, with no provider-installation differences.
-- The implementation must run on every Android device that supports
-  recoverable key stores. Avoiding a provider lets the code work even
-  when the active JCE provider has been replaced or restricted (e.g.
-  by FIPS-mode builds that disallow generic GCM modes).
+- 线路格式是单一固定形状，带有明确的版本字节——作为一个封闭的原语比作为可配置的算法更容易审计。
+- 该库由 `system_server`（LockSettings）和应用程序（Settings）使用。将其打包为一个没有 Android 框架依赖的 `java_library`，意味着相同的编译类文件在两个上下文中都可以使用，没有 Provider 安装差异。
+- 该实现必须在每个支持可恢复密钥库的 Android 设备上运行。避免使用 Provider 可以让代码在活动 JCE Provider 被替换或限制（例如，禁用通用 GCM 模式的 FIPS 模式构建）时仍然工作。
 
-`SecureBox` is therefore a small, self-contained, intentionally
-boring building block — the boringness is the security argument. The
-v2 format has not changed since the file was added (2017 copyright
-header), and the consumer code can rely on a stable wire shape across
-the entire fleet that supports recoverable key stores.
+因此，`SecureBox` 是一个小巧、自包含、刻意保持简单的基础构建块——简单本身就是安全论证。自文件添加以来（2017 版权标头），v2 格式从未改变，消费者代码可以在整个支持可恢复密钥库的机群中依赖稳定的线路形状。
 
 ---
+## 40.9 网络安全
 
-## 40.9  Network Security
+### 40.9.1 网络安全配置
 
-### 40.9.1  Network Security Config
-
-The Network Security Config system allows apps to declare their network
-security preferences in a declarative XML format.  The implementation is in:
+网络安全配置系统允许应用以声明式 XML 格式声明其网络安全偏好。其实现位于：
 
 ```
 frameworks/base/packages/NetworkSecurityConfig/platform/src/android/security/net/config/
 ```
 
-The main class, `NetworkSecurityConfig.java`, manages:
+主类 `NetworkSecurityConfig.java` 管理：
 
 ```java
 public final class NetworkSecurityConfig {
@@ -3559,23 +3093,23 @@ public final class NetworkSecurityConfig {
 }
 ```
 
-Key source files in the implementation:
+实现中的关键源文件：
 
-| File | Purpose |
+| 文件 | 用途 |
 |------|---------|
-| `NetworkSecurityConfig.java` | Core configuration class |
-| `XmlConfigSource.java` | Parses XML config from AndroidManifest |
-| `ManifestConfigSource.java` | Reads config reference from manifest |
-| `NetworkSecurityTrustManager.java` | TLS trust manager with config awareness |
-| `RootTrustManager.java` | Root trust manager that routes to per-domain configs |
-| `Pin.java` / `PinSet.java` | Certificate pinning support |
-| `Domain.java` | Domain matching for per-domain config |
-| `SystemCertificateSource.java` | System CA certificate provider |
-| `UserCertificateSource.java` | User-installed CA certificate provider |
+| `NetworkSecurityConfig.java` | 核心配置类 |
+| `XmlConfigSource.java` | 解析来自 AndroidManifest 的 XML 配置 |
+| `ManifestConfigSource.java` | 从清单文件读取配置引用 |
+| `NetworkSecurityTrustManager.java` | 具有配置感知能力的 TLS 信任管理器 |
+| `RootTrustManager.java` | 路由到每个域名配置的根信任管理器 |
+| `Pin.java` / `PinSet.java` | 证书锁定支持 |
+| `Domain.java` | 用于每个域名配置的域名匹配 |
+| `SystemCertificateSource.java` | 系统 CA 证书提供方 |
+| `UserCertificateSource.java` | 用户安装的 CA 证书提供方 |
 
-### 40.9.2  XML Configuration Format
+### 40.9.2 XML 配置格式
 
-Apps declare their network security policy in `res/xml/network_security_config.xml`:
+应用在 `res/xml/network_security_config.xml` 中声明其网络安全策略：
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -3609,23 +3143,21 @@ Apps declare their network security policy in `res/xml/network_security_config.x
 </network-security-config>
 ```
 
-### 40.9.3  Cleartext Traffic Restrictions
+### 40.9.3 明文流量限制
 
-Android progressively restricts cleartext (non-TLS) HTTP traffic:
+Android 逐步限制明文（非 TLS）HTTP 流量：
 
-| targetSdkVersion | Default cleartext | Behavior |
+| targetSdkVersion | 默认明文 | 行为 |
 |-----------------|-------------------|----------|
-| <= 23 | Permitted | No restriction |
-| 24-27 | Permitted | Can opt out via config |
-| >= 28 | **Blocked** | Must explicitly opt in for cleartext |
+| <= 23 | 允许 | 无限制 |
+| 24-27 | 允许 | 可通过配置选择退出 |
+| >= 28 | **阻止** | 必须显式选择加入明文 |
 
-When cleartext traffic is blocked, `HttpURLConnection` and OkHttp refuse to
-make HTTP connections, and the system logs a warning.
+当明文流量被阻止时，`HttpURLConnection` 和 OkHttp 拒绝建立 HTTP 连接，系统会记录一条警告。
 
-### 40.9.4  Certificate Pinning
+### 40.9.4 证书锁定
 
-Certificate pinning binds a domain to specific public keys, preventing
-man-in-the-middle attacks even if a CA is compromised:
+证书锁定将域名绑定到特定公钥，即使 CA 被攻破，也能防止中间人攻击：
 
 ```mermaid
 flowchart TD
@@ -3640,17 +3172,14 @@ flowchart TD
     H -->|No| I["Connection rejected<br/>Pin mismatch"]
 ```
 
-Pin-sets have mandatory features:
+锁定集具有强制性特性：
 
-- **Expiration date** -- pins expire so that a wrong pin does not permanently
-  brick the app's connectivity.
-- **Backup pins** -- at least two pins must be specified (one current, one
-  backup) to enable key rotation.
+- **过期日期**——锁定会过期，这样错误的锁定不会永久性地导致应用连接中断。
+- **备用锁定**——必须指定至少两个锁定（一个当前锁定，一个备用锁定），以便能够进行密钥轮换。
 
-### 40.9.5  Certificate Transparency
+### 40.9.5 证书透明度
 
-Starting with Android 16 (Baklava), Certificate Transparency (CT) verification
-is enabled by default for apps targeting the new SDK level:
+从 Android 16（Baklava）开始，针对新 SDK 级别的应用默认启用证书透明度验证：
 
 ```java
 @ChangeId
@@ -3658,24 +3187,21 @@ is enabled by default for apps targeting the new SDK level:
 static final long DEFAULT_ENABLE_CERTIFICATE_TRANSPARENCY = 407952621L;
 ```
 
-CT ensures that certificates issued by CAs are publicly logged, making it
-harder for CAs to issue fraudulent certificates without detection.
+证书透明度确保证书由 CA 颁发后会被公开记录，从而使 CA 更难在未被发现的情况下颁发欺诈性证书。
 
-### 40.9.6  Trust Anchor Configuration
+### 40.9.6 信任锚配置
 
-The Network Security Config supports three certificate sources:
+网络安全配置支持三种证书来源：
 
-| Source | Description |
+| 来源 | 描述 |
 |--------|-------------|
-| `system` | System CA store (`/system/etc/security/cacerts/`) |
-| `user` | User-installed certificates |
-| `@raw/my_ca` | App-bundled CA certificate |
+| `system` | 系统 CA 存储库（`/system/etc/security/cacerts/`） |
+| `user` | 用户安装的证书 |
+| `@raw/my_ca` | 应用绑定的 CA 证书 |
 
-For apps targeting Android 7.0+, user-installed CAs are NOT trusted by
-default.  This prevents enterprise or parental-control proxies from silently
-intercepting app traffic.
+对于针对 Android 7.0 及以上版本的应用，默认情况下**不**信任用户安装的 CA。这可以防止企业或家长控制代理静默拦截应用流量。
 
-### 40.9.7  Network Security Architecture
+### 40.9.7 网络安全架构
 
 ```mermaid
 graph TB
@@ -3709,10 +3235,9 @@ graph TB
     Conscrypt --> UserCA
 ```
 
-### 40.9.8  The XmlConfigSource Parser
+### 40.9.8 XmlConfigSource 解析器
 
-The `XmlConfigSource.java` parses the app's network security configuration
-XML.  The parsing handles nested structures:
+`XmlConfigSource.java` 解析应用的网络安全配置 XML。解析过程处理嵌套结构：
 
 ```xml
 <network-security-config>
@@ -3745,15 +3270,11 @@ XML.  The parsing handles nested structures:
 </network-security-config>
 ```
 
-Domain matching follows a most-specific-match rule: `api.example.com` would
-match the nested config with pinning, while `www.example.com` would match the
-parent config with the custom CA.
+域名匹配遵循最具体匹配规则：`api.example.com` 将匹配具有锁定的嵌套配置，而 `www.example.com` 将匹配具有自定义 CA 的父配置。
 
-### 40.9.9  Certificate Transparency Details
+### 40.9.9 证书透明度细节
 
-Certificate Transparency works by requiring that TLS certificates be logged
-to publicly auditable CT logs before they are accepted.  The verification
-flow:
+证书透明度的工作方式是，要求 TLS 证书在接收之前必须记录到可公开审计的 CT 日志中。验证流程：
 
 ```mermaid
 flowchart TD
@@ -3771,63 +3292,59 @@ flowchart TD
     J -->|Yes| K[Connection accepted]
 ```
 
-SCTs (Signed Certificate Timestamps) can be delivered through three mechanisms:
+SCT（签名证书时间戳）可以通过三种机制交付：
 
-1. **TLS extension** -- the server includes SCTs in the TLS handshake.
-2. **OCSP stapling** -- SCTs are embedded in OCSP responses.
-3. **X.509 extension** -- SCTs are embedded in the certificate itself.
+1. **TLS 扩展**——服务器在 TLS 握手过程中包含 SCT。
+2. **OCSP 封套**——SCT 嵌入在 OCSP 响应中。
+3. **X.509 扩展**——SCT 嵌入在证书本身中。
 
-### 40.9.10  HTTPS Enforcement Evolution
+### 40.9.10 HTTPS 强制执行的演进
 
-Android has progressively tightened HTTPS requirements:
+Android 逐步收紧了 HTTPS 要求：
 
-| Android Version | Change |
+| Android 版本 | 变更 |
 |----------------|--------|
-| 6.0 | `usesCleartextTraffic` manifest attribute introduced |
-| 7.0 | Network Security Config introduced; user CAs not trusted by default |
-| 9.0 | `cleartextTrafficPermitted` defaults to false for targetSdk >= 28 |
-| 10 | TLS 1.3 enabled by default |
-| 14 | System-only CA trust for targetSdk >= 34 |
-| 16 (Baklava) | Certificate Transparency enabled by default |
-| 17 (Cinnamon Bun) | `usesCleartextTraffic` manifest flag deprecated; ignored for targetSdk >= 37 (see ch35 §35.8.10) |
+| 6.0 | 引入 `usesCleartextTraffic` 清单属性 |
+| 7.0 | 引入网络安全配置；默认不信任用户 CA |
+| 9.0 | 对于 targetSdk >= 28，`cleartextTrafficPermitted` 默认为 false |
+| 10 | 默认启用 TLS 1.3 |
+| 14 | 对于 targetSdk >= 34，仅信任系统 CA |
+| 16 (Baklava) | 默认启用证书透明度 |
+| 17 (Cinnamon Bun) | `usesCleartextTraffic` 清单属性已弃用；对于 targetSdk >= 37 忽略（见第35章 §35.8.10） |
 
-### 40.9.11  DNS over TLS / DNS over HTTPS
+### 40.9.11 DNS over TLS / DNS over HTTPS
 
-Android 9+ supports Private DNS (DNS over TLS, port 853).  Android 13+
-adds DNS over HTTPS (DoH).  These prevent network observers from seeing DNS
-queries in plaintext.  The implementation is in the `DnsResolver` module
-(an updatable Mainline module), separate from the app-level Network Security
-Config.
+Android 9+ 支持私有 DNS（DNS over TLS，端口 853）。Android 13+ 增加了 DNS over HTTPS（DoH）。这些功能可防止网络观察者以明文形式看到 DNS 查询。其实现位于可更新的 Mainline 模块 `DnsResolver` 中，与应用级别的网络安全配置分开。
 
-Private DNS modes:
+私有 DNS 模式：
 
-| Mode | Behavior |
+| 模式 | 行为 |
 |------|----------|
-| **Off** | Standard DNS (plaintext UDP port 53) |
-| **Automatic** | Try DoT, fall back to standard DNS |
-| **Private DNS provider** | Always use DoT to specified hostname, fail if unavailable |
+| **关闭** | 标准 DNS（明文 UDP 端口 53） |
+| **自动** | 尝试 DoT，回退到标准 DNS |
+| **私有 DNS 提供商** | 始终使用 DoT 连接到指定主机名，如果不可用则失败 |
 
-The automatic mode discovery works by:
+自动模式发现的工作方式：
 
-1. Attempting a TLS connection to the network-provided DNS server on port 853.
-2. If the server supports DoT and its certificate is valid, using DoT.
-3. If not, falling back to standard DNS.
+1. 尝试对网络提供的 DNS 服务器进行端口 853 上的 TLS 连接。
+2. 如果服务器支持 DoT 且其证书有效，则使用 DoT。
+3. 如果不支持，则回退到标准 DNS。
 
-### 40.9.12  VPN Security Integration
+### 40.9.12 VPN 安全集成
 
-Android's VPN framework integrates with the security model:
+Android 的 VPN 框架与安全模型集成：
 
-- VPN apps receive the `BIND_VPN_SERVICE` permission.
-- VPN traffic is routed through a TUN interface.
-- The VPN app can see all DNS queries and network traffic, but:
-  - It runs in the `untrusted_app` SELinux domain.
-  - It cannot access other apps' files or processes.
-  - It cannot escalate privileges beyond network observation.
-- Always-on VPN can be configured to block all traffic when VPN disconnects.
+- VPN 应用接收 `BIND_VPN_SERVICE` 权限。
+- VPN 流量通过 TUN 接口路由。
+- VPN 应用可以看到所有 DNS 查询和网络流量，但是：
+  - 它在 `untrusted_app` SELinux 域中运行。
+  - 它无法访问其他应用的文件或进程。
+  - 它无法将权限提升到网络观察之外。
+- 始终开启的 VPN 可以配置为在 VPN 断开连接时阻止所有流量。
 
-### 40.9.13  Network Security for System Services
+### 40.9.13 系统服务的网络安全
 
-System services have different network security properties:
+系统服务具有不同的网络安全属性：
 
 ```te
 # From private/app.te - apps cannot access certain network interfaces
@@ -3840,33 +3357,16 @@ neverallowxperm all_untrusted_apps domain:{
 } ioctl priv_sock_ioctls;
 ```
 
-This ensures that even if an app compromises the network stack, it cannot
-use privileged network operations like raw sockets, ICMP manipulation,
-or netlink configuration.
+这确保即使某个应用攻破了网络栈，它也无法使用特权网络操作，例如原始套接字、ICMP 操作或 netlink 配置。
+## 40.10  Android 17 安全更新
 
----
+Android 17 同时从三个方面推进了硬件支持的安全栈：它为 KeyMint 添加了首个后量子密钥算法，将安全时钟接口整合到 KeyMint 可信应用中，并让整个 KeyMint/Gatekeeper 信任域能够运行在通过 `IAccessor` 访问的保护虚拟机中。Keystore2 还增加了一个可选的认证证书后处理钩子和一组远程密钥预配安全限制。本节将这些变更整合到上述架构中。
 
-## 40.10  Android 17 Security Updates
+（Android 17 引入的、与安全无关的进程内原生沙箱将在其关于轻量级故障隔离沙箱的章节中介绍；本章仅说明 KeyMint 和 Gatekeeper 不受其影响。）
 
-Android 17 pushes the hardware-backed security stack in three directions at
-once: it adds the first post-quantum key algorithm to KeyMint, it consolidates
-the secure-clock interface inside the KeyMint trusted application, and it lets
-the whole KeyMint/Gatekeeper trust domain run inside a protected VM reached over
-`IAccessor`.  Keystore2 also gains an optional attestation-certificate
-post-processing hook and a set of Remote Key Provisioning safety limits.  This
-section folds those changes into the architecture described above.
+### 40.10.1  ML-DSA 后量子密钥
 
-(The unrelated in-process native sandbox introduced in Android 17 is covered in
-its own chapter on the Lightweight Fault Isolation sandbox; this chapter only
-notes that KeyMint and Gatekeeper are unaffected by it.)
-
-### 40.10.1  ML-DSA Post-Quantum Keys
-
-The headline cryptographic change is ML-DSA (Module-Lattice Digital Signature
-Algorithm, FIPS 204), the standardized form of CRYSTALS-Dilithium.  It is the
-first post-quantum signature scheme exposed through the KeyMint HAL.  The HAL
-adds it as a new top-level algorithm in
-`hardware/interfaces/security/keymint/aidl/android/hardware/security/keymint/Algorithm.aidl`:
+最重要的密码学变化是 ML-DSA（模格数字签名算法，FIPS 204），即 CRYSTALS-Dilithium 的标准化形式。这是通过 KeyMint HAL 公开的第一个后量子签名方案。HAL 将其作为新的顶级算法添加到 `hardware/interfaces/security/keymint/aidl/android/hardware/security/keymint/Algorithm.aidl` 中：
 
 ```aidl
 enum Algorithm {
@@ -3880,7 +3380,7 @@ enum Algorithm {
 }
 ```
 
-Two parameter sets are supported, selected by `MlDsaVariant.aidl`:
+支持两个参数集，由 `MlDsaVariant.aidl` 选择：
 
 ```aidl
 enum MlDsaVariant {
@@ -3890,31 +3390,13 @@ enum MlDsaVariant {
 }
 ```
 
-Because ML-DSA parameter sets are not described by a single key-size integer
-the way RSA and EC are, the variant is carried by a new tag rather than
-`Tag::KEY_SIZE`.  `Tag.aidl` defines `ML_DSA_VARIANT = TagType.ENUM | 11`, and
-`KeyParameterValue.aidl` adds a matching `MlDsaVariant mlDsaVariant` arm.  The
-contract in
-`hardware/interfaces/security/keymint/aidl/android/hardware/security/keymint/IKeyMintDevice.aidl`
-makes the rules explicit: `Tag::ML_DSA_VARIANT` must be supplied to generate an
-ML-DSA key (otherwise `generateKey` returns
-`ErrorCode::UNSUPPORTED_ML_DSA_VARIANT`, defined as `-87` in `ErrorCode.aidl`);
-no `KEY_SIZE` is passed; TEE implementations must support both ML-DSA-65 and
-ML-DSA-87; StrongBox does not support ML-DSA at all; the only purposes allowed
-are `SIGN` or `ATTEST_KEY` (never both); and the only digest is `Digest::NONE`.
+由于 ML-DSA 参数集不像 RSA 和 EC 那样由单个密钥大小整数描述，因此变体通过新标签而不是 `Tag::KEY_SIZE` 来传递。`Tag.aidl` 定义了 `ML_DSA_VARIANT = TagType.ENUM | 11`，而 `KeyParameterValue.aidl` 添加了相应的 `MlDsaVariant mlDsaVariant` 分支。`hardware/interfaces/security/keymint/aidl/android/hardware/security/keymint/IKeyMintDevice.aidl` 中的约定明确了规则：必须提供 `Tag::ML_DSA_VARIANT` 才能生成 ML-DSA 密钥（否则 `generateKey` 返回 `ErrorCode::UNSUPPORTED_ML_DSA_VARIANT`，在 `ErrorCode.aidl` 中定义为 `-87`）；不传递 `KEY_SIZE`；TEE 实现必须同时支持 ML-DSA-65 和 ML-DSA-87；StrongBox 完全不支持 ML-DSA；允许的唯一用途是 `SIGN` 或 `ATTEST_KEY`（不能同时使用）；唯一的摘要算法是 `Digest::NONE`。
 
-The variant is also recorded in the attestation record.  The
-`AuthorizationList` schema documented in `KeyCreationResult.aidl` carries it as
-`mlDsaVariant [11] EXPLICIT INTEGER OPTIONAL`, the ASN.1 counterpart of the new
-tag.
+该变体也会记录在认证记录中。`KeyCreationResult.aidl` 中记录的 `AuthorizationList` 模式将其作为 `mlDsaVariant [11] EXPLICIT INTEGER OPTIONAL` 携带，这是新标签的 ASN.1 对应项。
 
-The reference KeyMint TA implements the algorithm in
-`system/keymint/common/src/crypto/mldsa.rs`.  Public keys are encoded as a
-`SubjectPublicKeyInfo` whose `AlgorithmIdentifier` OID is
-`2.16.840.1.101.3.4.3.18` for ML-DSA-65 or `2.16.840.1.101.3.4.3.19` for
-ML-DSA-87 (RFC 9881), with absent parameters.
+参考 KeyMint TA 在 `system/keymint/common/src/crypto/mldsa.rs` 中实现了该算法。公钥编码为 `SubjectPublicKeyInfo`，其 `AlgorithmIdentifier` OID 对于 ML-DSA-65 是 `2.16.840.1.101.3.4.3.18`，对于 ML-DSA-87 是 `2.16.840.1.101.3.4.3.19`（RFC 9881），参数为空。
 
-The KeyMint algorithm taxonomy after Android 17 looks like this.
+Android 17 之后的 KeyMint 算法分类如下。
 
 ```mermaid
 flowchart TD
@@ -3932,13 +3414,9 @@ flowchart TD
     E --> E2["ML_DSA_87 = 2"]
 ```
 
-### 40.10.2  ML-DSA Seed Import
+### 40.10.2  ML-DSA 种子导入
 
-An ML-DSA private key is fully determined by a 32-byte seed; the large expanded
-key (4032 bytes for ML-DSA-65, 4896 bytes for ML-DSA-87) is derived from it.
-Android 17 therefore lets a key be imported in seed form rather than as the
-expanded blob.  `system/keymint/common/src/crypto/mldsa.rs` defines
-`SEED_SIZE = 32` and stores the key as the seed itself:
+ML-DSA 私钥完全由 32 字节的种子决定；扩展后的大密钥（ML-DSA-65 为 4032 字节，ML-DSA-87 为 4896 字节）由种子派生而来。因此，Android 17 允许以种子形式而非扩展 blob 导入密钥。`system/keymint/common/src/crypto/mldsa.rs` 定义了 `SEED_SIZE = 32` 并将密钥存储为种子本身：
 
 ```rust
 pub enum Key {
@@ -3947,26 +3425,11 @@ pub enum Key {
 }
 ```
 
-`import_raw_key` accepts a bare 32-byte seed plus a variant, while
-`import_pkcs8_key` accepts the PKCS#8 form defined in RFC 9881 section 6.  That
-PKCS#8 structure has a `CHOICE` of seed / expandedKey / both; the
-implementation supports only the seed alternative.  Because the seed has a
-fixed 32-byte length, the code skips full ASN.1 parsing and instead matches a
-22-byte DER prefix (the SEQUENCE, version, algorithm OID, and the
-context-tagged seed wrapper) followed by the seed bytes.  Any other length or
-prefix is rejected with `InvalidArgument`.  Keystore2 mirrors this on the
-service side: insecure (software) import of an ML-DSA private key expects the
-PKCS#8 seed format.
+`import_raw_key` 接受一个原始的 32 字节种子加上一个变体，而 `import_pkcs8_key` 接受 RFC 9881 第 6 节中定义的 PKCS#8 格式。该 PKCS#8 结构包含 `CHOICE`，可选种子/扩展密钥/两者；实现仅支持种子选项。由于种子长度固定为 32 字节，代码跳过了完整的 ASN.1 解析，而是匹配一个 22 字节的 DER 前缀（SEQUENCE、版本、算法 OID 以及上下文标记的种子包装器），后跟种子字节。任何其他长度或前缀都将被拒绝并返回 `InvalidArgument`。Keystore2 在服务端镜像了这一行为：不安全（软件）导入 ML-DSA 私钥期望使用 PKCS#8 种子格式。
 
-### 40.10.3  The Timestamp Interface Folds Into the KeyMint HAL
+### 40.10.3  时间戳接口整合到 KeyMint HAL
 
-Authenticated timestamps, defined by `ISecureClock` in
-`hardware/interfaces/security/secureclock/aidl/`, are used to bound the freshness
-of `HardwareAuthToken`s.  In Android 17 the secure-clock functionality is served
-by the KeyMint trusted application itself rather than by a separate timestamp
-service.  The KeyMint TA dispatch loop in `system/keymint/ta/src/lib.rs` handles
-the `SecureClockGenerateTimeStamp` request directly, calling
-`generate_timestamp` in `system/keymint/ta/src/clock.rs`:
+由 `hardware/interfaces/security/secureclock/aidl/` 中的 `ISecureClock` 定义的认证时间戳，用于限定 `HardwareAuthToken` 的新鲜度。在 Android 17 中，安全时钟功能由 KeyMint 可信应用本身提供，而不是由单独的时间戳服务提供。位于 `system/keymint/ta/src/lib.rs` 的 KeyMint TA 分发循环直接处理 `SecureClockGenerateTimeStamp` 请求，调用 `system/keymint/ta/src/clock.rs` 中的 `generate_timestamp`：
 
 ```rust
 pub fn generate_timestamp(&self, challenge: i64) -> Result<TimeStampToken, Error> {
@@ -3982,31 +3445,15 @@ pub fn generate_timestamp(&self, challenge: i64) -> Result<TimeStampToken, Error
 }
 ```
 
-Because KeyMint and the secure clock now share the same `device_hmac` shared
-secret, a single trusted application can both issue and verify the timestamp
-token, removing the need for a standalone `hal_timestamp_service`.  The SELinux
-policy was updated to match: `system/sepolicy/private/hal_keymint.te` no longer
-attaches a separate timestamp service attribute, and the documented model is
-that "the keymint HAL serves the timestamp interface also."
+由于 KeyMint 和安全时钟现在共享同一个 `device_hmac` 共享秘密，单个可信应用即可签发和验证时间戳令牌，从而消除了对独立 `hal_timestamp_service` 的需求。SELinux 策略也相应更新：`system/sepolicy/private/hal_keymint.te` 不再附加单独的时间戳服务属性，文档化的模型是“keymint HAL 同时提供时间戳接口”。
 
-This change also explains the deprecation noted in section 40.4.12.  The
-`deviceLocked` method in `IKeyMintDevice.aidl` still takes a `TimeStampToken`
-argument, but it is marked `@deprecated` and its parameters are annotated
-"N/A due to the deprecation," so a conformant implementation returns
-`ErrorCode::UNIMPLEMENTED` and never consumes the token there.
+这一变化也解释了第 40.4.12 节中提到的弃用。`IKeyMintDevice.aidl` 中的 `deviceLocked` 方法仍接受 `TimeStampToken` 参数，但标记为 `@deprecated`，且其参数注释为“因弃用而不适用”，因此符合规范的实现返回 `ErrorCode::UNIMPLEMENTED` 并且从不使用该令牌。
 
-### 40.10.4  KeyMint, Gatekeeper, and RKP Inside a Protected VM
+### 40.10.4  保护虚拟机内的 KeyMint、Gatekeeper 和 RKP
 
-Android 17 extends the protected-VM (Microdroid) model to the hardware-backed
-security HALs.  Instead of a vendor service registered directly with
-`servicemanager`, the KeyMint, Gatekeeper, SecureClock, SharedSecret, and
-Remotely Provisioned Component interfaces can be hosted inside a security VM and
-reached through `android.os.IAccessor` proxies.  `servicemanager` resolves the
-client-visible name to an `IAccessor` that forwards binder traffic into the VM.
+Android 17 将保护虚拟机（Microdroid）模型扩展到硬件支持的安全 HAL。KeyMint、Gatekeeper、SecureClock、SharedSecret 和远程预配组件接口可以托管在安全虚拟机内，并通过 `android.os.IAccessor` 代理访问，而不是直接在 `servicemanager` 中注册厂商服务。`servicemanager` 将客户端可见的名称解析为 `IAccessor`，后者将 binder 流量转发到虚拟机中。
 
-`system/sepolicy/private/service.te` defines a dedicated SELinux type for each
-accessor so the policy can keep the in-VM services distinct from the
-host-registered ones:
+`system/sepolicy/private/service.te` 为每个访问器定义了专用的 SELinux 类型，以便策略可以将虚拟机内服务与主机注册的服务区分开来：
 
 ```
 type accessor_trusty_keymint_comm_service, service_manager_type;
@@ -4018,8 +3465,7 @@ type accessor_trusty_keymint_remotelyprovisionedcomponent_service, service_manag
 type accessor_trusty_keymint_secureclock_service, service_manager_type;
 ```
 
-`system/sepolicy/private/service_contexts` binds the `IAccessor`-namespaced
-names to those types, for example:
+`system/sepolicy/private/service_contexts` 将 `IAccessor` 命名空间下的名称绑定到这些类型，例如：
 
 ```
 android.os.IAccessor/ICommService/security_vm_keymint              u:object_r:accessor_trusty_keymint_comm_service:s0
@@ -4029,16 +3475,9 @@ android.os.IAccessor/ISecureClock/security_vm_keymint             u:object_r:acc
 android.os.IAccessor/IProvisioning/security_vm_keymint            u:object_r:accessor_trusty_keymint_provisioning_thal_service:s0
 ```
 
-The system-side KeyMint HAL is granted `find` on its accessor in
-`system/sepolicy/private/hal_keymint_system.te`, and per-interface accessor
-permissions were added across the keymint-in-vm policy ("keymint-in-vm: Add
-permissions for IRemotelyProvisionedComponent accessor," and the equivalents for
-`ISecureClock`, `IProvisioning`, `ISharedSecret`, and `IGatekeeper").  The
-result is that the entire root-of-trust HAL surface can be isolated inside a
-protected VM while the framework keeps talking to it through ordinary binder
-names.
+系统端的 KeyMint HAL 在 `system/sepolicy/private/hal_keymint_system.te` 中被授予对其访问器的 `find` 权限，并且在 keymint-in-vm 策略中增加了按接口的访问器权限（“keymint-in-vm: Add permissions for IRemotelyProvisionedComponent accessor”，以及 `ISecureClock`、`IProvisioning`、`ISharedSecret` 和 `IGatekeeper` 的等价项）。结果是，整个信任根 HAL 面可以隔离在保护虚拟机内，而框架通过普通的 binder 名称继续与其通信。
 
-The accessor indirection that makes this work is shown below.
+实现这一点的访问器间接机制如下所示。
 
 ```mermaid
 flowchart LR
@@ -4051,31 +3490,15 @@ flowchart LR
     VM --> GK["IGatekeeper"]
 ```
 
-### 40.10.5  Remote Key Provisioning Hardening
+### 40.10.5  远程密钥预配加固
 
-Several RKP changes in Android 17 tighten when and how Keystore2 reaches the
-provisioning daemon (RKPD):
+Android 17 中的几项 RKP 更改收紧了 Keystore2 何时以及如何访问预配守护进程（RKPD）：
 
-- **RKP is gated on a hostname property.**
-  `RemProvState::is_rkp_enabled` in
-  `system/security/keystore2/src/remote_provisioning.rs` now treats RKP as
-  enabled only when `remote_provisioning.hostname` is set to a non-empty value.
-  On an RKP-only device with no hostname configured, key generation fails with
-  `ResponseCode::OUT_OF_KEYS_PERMANENT_ERROR` instead of silently falling back,
-  which surfaces a misconfiguration early rather than handing out unattested
-  keys.
+- **RKP 依赖于主机名属性。** `system/security/keystore2/src/remote_provisioning.rs` 中的 `RemProvState::is_rkp_enabled` 现在仅在 `remote_provisioning.hostname` 设置为非空值时将 RKP 视为启用。在未配置主机名的纯 RKP 设备上，密钥生成将失败并返回 `ResponseCode::OUT_OF_KEYS_PERMANENT_ERROR`，而不是静默回退，从而尽早暴露配置错误，而不是分发未经认证的密钥。
 
-- **ML-DSA counts as an asymmetric algorithm for RKP.**
-  `is_asymmetric_key` matches `Algorithm::RSA`, `Algorithm::EC`, and now
-  `Algorithm::ML_DSA`, so post-quantum keys flow through the same remote
-  attestation path as classical asymmetric keys.
+- **ML-DSA 被视为 RKP 的非对称算法。** `is_asymmetric_key` 匹配 `Algorithm::RSA`、`Algorithm::EC`，现在还包括 `Algorithm::ML_DSA`，因此后量子密钥通过与传统非对称密钥相同的远程认证路径流动。
 
-- **Concurrent RKPD calls are capped.**
-  `system/security/keystore2/rkpd_client/src/lib.rs` defines
-  `RKP_MAX_CONCURRENT_OPERATIONS = 15` and guards each call with a
-  `ConcurrentOperation` RAII counter; exceeding the cap returns
-  `TooManyConcurrentOperations` rather than starving the rest of the system's
-  threads on the network round-trip.
+- **并发 RKPD 调用数量受限。** `system/security/keystore2/rkpd_client/src/lib.rs` 定义了 `RKP_MAX_CONCURRENT_OPERATIONS = 15`，并使用 `ConcurrentOperation` RAII 计数器保护每次调用；超出上限将返回 `TooManyConcurrentOperations`，而不是使系统其余线程因网络往返而饥饿。
 
 ```mermaid
 flowchart TD
@@ -4087,39 +3510,13 @@ flowchart TD
     E -->|Yes| G["Fetch key + cert chain from RKPD"]
 ```
 
-### 40.10.6  Attestation Certificate Post-Processing
+### 40.10.6  认证证书后处理
 
-Keystore2 gained an optional hook to rewrite the RKP attestation certificate
-chain after KeyMint produces it.  When the system property
-`remote_provisioning.use_cert_processor` is true,
-`KeystoreSecurityLevel::generate_key` in
-`system/security/keystore2/src/security_level.rs` routes the freshly generated
-chain through `process_certificate_chain`
-(`system/security/keystore2/postprocessor_client/src/lib.rs`) instead of
-storing the raw chain.  That helper connects to the lazily started binder
-service `rkp_cert_processor.service`, with a 5-second timeout; if the connection
-ever times out, an `AtomicBool` latches the failure so the post-processor is not
-retried until the next reboot.  Critically, any failure falls back to the
-original certificate chain, so post-processing can never block key generation.
+Keystore2 获得了一个可选的钩子，可以在 KeyMint 生成 RKP 认证证书链后重写该链。当系统属性 `remote_provisioning.use_cert_processor` 为 true 时，`system/security/keystore2/src/security_level.rs` 中的 `KeystoreSecurityLevel::generate_key` 会将新生成的链通过 `process_certificate_chain`（位于 `system/security/keystore2/postprocessor_client/src/lib.rs`）路由，而不是存储原始链。该辅助函数连接到延迟启动的 binder 服务 `rkp_cert_processor.service`，超时时间为 5 秒；如果连接超时，则通过 `AtomicBool` 锁存故障，以便在下一次重启之前不再重试后处理器。关键是，任何故障都会回退到原始证书链，因此后处理永远不会阻塞密钥生成。
 
-The post-processor service itself lives in
-`packages/services/DroidfoodAttestationFixer`.  It builds a Rust binary,
-`rkp_cert_processor`, that registers a lazy AIDL service implementing
-`IKeystoreCertificatePostProcessor` (defined in
-`system/security/keystore2/aidl/android/security/postprocessor/`).  Its
-`processKeystoreCertificates` implementation in
-`packages/services/DroidfoodAttestationFixer/src/lib.rs` base64-encodes the leaf
-and remaining chain, sends them to a backend over a small `libcurl` bridge, and
-returns the overwritten chain (falling back to the original on any decode or
-server error).  The whole package is flag-gated: its
-`droidfood_attestation_flags.aconfig` declares
-`droidfood_attestation_bringup` (a `is_fixed_read_only` flag in the
-`android.security.postprocessor` package), and the service is installed to
-`system_ext` and started `disabled` / `oneshot` from
-`packages/services/DroidfoodAttestationFixer/droidfoodattestation.rc`, so it
-runs only when explicitly enabled for the Droidfood (internal dogfood) program.
+后处理器服务本身位于 `packages/services/DroidfoodAttestationFixer` 中。它构建了一个 Rust 二进制文件 `rkp_cert_processor`，该文件注册了一个实现 `IKeystoreCertificatePostProcessor`（定义在 `system/security/keystore2/aidl/android/security/postprocessor/` 中）的延迟 AIDL 服务。其 `processKeystoreCertificates` 实现位于 `packages/services/DroidfoodAttestationFixer/src/lib.rs` 中，将叶子证书和剩余链进行 base64 编码，通过一个小型 `libcurl` 桥接器发送到后端，并返回重写后的链（任何解码或服务器错误时回退到原始链）。整个软件包由标志控制：其 `droidfood_attestation_flags.aconfig` 声明了 `droidfood_attestation_bringup`（`android.security.postprocessor` 包中的一个 `is_fixed_read_only` 标志），并且该服务安装到 `system_ext`，从 `packages/services/DroidfoodAttestationFixer/droidfoodattestation.rc` 启动为 `disabled` / `oneshot`，因此仅在为 Droidfood（内部 dogfood）程序显式启用时运行。
 
-The post-processing flow, including its fail-safe fallback, is shown below.
+后处理流程（包括其故障安全回退）如下所示。
 
 ```mermaid
 flowchart TD
@@ -4134,21 +3531,11 @@ flowchart TD
     H -->|Yes| I["Replace leaf + remaining chain"]
 ```
 
-### 40.10.7  HPKE Hybrid Public-Key Encryption Through JCA
+### 40.10.7  通过 JCA 的 HPKE 混合公钥加密
 
-Hybrid Public Key Encryption (HPKE, RFC 9180) combines a KEM (key
-encapsulation), a KDF, and an AEAD into one scheme: a sender encapsulates a
-fresh symmetric key to the recipient's public key and uses it to seal a
-message, so the recipient needs only its private key to open it. BoringSSL has
-implemented HPKE for a while and Conscrypt exposed it internally, but Android 17
-promotes it to a public API under `android.crypto.hpke`, gated by the
-`com.android.libcore.hpke_public_api` aconfig flag
-(`libcore/libcore.aconfig`).
+混合公钥加密（HPKE，RFC 9180）将 KEM（密钥封装）、KDF 和 AEAD 组合为一个方案：发送方将新的对称密钥封装到接收方的公钥上，并使用该密钥密封消息，因此接收方只需要其私钥即可打开。BoringSSL 已经实现了 HPKE 一段时间，Conscrypt 内部也暴露了它，但 Android 17 将其提升为 `android.crypto.hpke` 下的公共 API，由 `com.android.libcore.hpke_public_api` aconfig 标志（`libcore/libcore.aconfig`）控制。
 
-The public surface lives in libcore at
-`libcore/luni/src/main/java/android/crypto/hpke/`. An app does not talk to a JCA
-`Cipher`; instead the entry point is `Hpke`, which resolves an implementation
-through the JCA Provider mechanism under a custom service type, `ConscryptHpke`:
+公共接口位于 libcore 中的 `libcore/luni/src/main/java/android/crypto/hpke/`。应用不与 JCA `Cipher` 通信；而是以 `Hpke` 为入口点，该入口点通过 JCA 提供者机制，在自定义服务类型 `ConscryptHpke` 下解析实现：
 
 ```java
 // app code
@@ -4159,16 +3546,9 @@ byte[] enc = sender.getEncapsulated();   // send to recipient
 byte[] ct  = sender.seal(plaintext, aad);
 ```
 
-The suite name is a `KEM/KDF/AEAD` triple. The three components are named with
-`AlgorithmParameterSpec` subclasses, each a `java.security.spec.NamedParameterSpec`:
-`KemParameterSpec` (for example `DHKEM_X25519_HKDF_SHA256`), `KdfParameterSpec`
-(`HKDF_SHA256`), and `AeadParameterSpec`, whose constants are
-`AeadParameterSpec.AES_128_GCM`, `AES_256_GCM`, and `CHACHA20POLY1305`.
+套件名称是一个 `KEM/KDF/AEAD` 三元组。三个组件使用 `AlgorithmParameterSpec` 子类命名，每个子类都是 `java.security.spec.NamedParameterSpec`：`KemParameterSpec`（例如 `DHKEM_X25519_HKDF_SHA256`）、`KdfParameterSpec`（`HKDF_SHA256`）和 `AeadParameterSpec`，其常量为 `AeadParameterSpec.AES_128_GCM`、`AES_256_GCM` 和 `CHACHA20POLY1305`。
 
-The provider-facing contract is `HpkeSpi`
-(`libcore/luni/src/main/java/android/crypto/hpke/HpkeSpi.java`), the
-Service-Provider-Interface a crypto provider implements to supply HPKE. Its
-methods mirror the RFC operations:
+面向提供者的契约是 `HpkeSpi`（`libcore/luni/src/main/java/android/crypto/hpke/HpkeSpi.java`），即密码学提供者实现以提供 HPKE 的服务提供者接口。其方法镜像了 RFC 操作：
 
 ```java
 void engineInitSender(PublicKey recipientKey, byte[] info,
@@ -4181,11 +3561,7 @@ byte[] engineExport(int length, byte[] context);
 byte[] getEncapsulated();
 ```
 
-Conscrypt registers the implementations in its provider. `OpenSSLProvider`
-(`external/conscrypt/repackaged/common/src/main/java/com/android/org/conscrypt/OpenSSLProvider.java`)
-puts a `ConscryptHpke.<suite>` entry for each supported KEM/KDF/AEAD triple,
-choosing the adapter class that bridges to `android.crypto.hpke.HpkeSpi` when
-that public interface is present on the platform:
+Conscrypt 在其提供者中注册了这些实现。`OpenSSLProvider`（`external/conscrypt/repackaged/common/src/main/java/com/android/org/conscrypt/OpenSSLProvider.java`）为每个受支持的 KEM/KDF/AEAD 三元组添加一个 `ConscryptHpke.<suite>` 条目，选择适配器类，当平台上存在公共接口 `android.crypto.hpke.HpkeSpi` 时，该适配器类桥接到该接口：
 
 ```java
 String baseClass = classExists("android.crypto.hpke.HpkeSpi")
@@ -4194,64 +3570,23 @@ put("ConscryptHpke.DHKEM_X25519_HKDF_SHA256/HKDF_SHA256/AES_128_GCM",
         baseClass + "$X25519_AES_128");
 ```
 
-`AndroidHpkeSpi`
-(`external/conscrypt/repackaged/platform/src/main/java/com/android/org/conscrypt/AndroidHpkeSpi.java`)
-adapts the public `HpkeSpi` to Conscrypt's internal SPI, and `HpkeImpl`
-(`.../common/src/main/java/com/android/org/conscrypt/HpkeImpl.java`) drives
-BoringSSL through `NativeCrypto.EVP_HPKE_CTX_*`. So `Hpke.getInstance()` ->
-`Provider.getService("ConscryptHpke", suite)` -> `AndroidHpkeSpi` ->
-`HpkeImpl` -> BoringSSL. The current implementation supports the base HPKE mode;
-the PSK and authenticated modes are not yet wired through.
+`AndroidHpkeSpi`（`external/conscrypt/repackaged/platform/src/main/java/com/android/org/conscrypt/AndroidHpkeSpi.java`）将公共 `HpkeSpi` 适配到 Conscrypt 的内部 SPI，而 `HpkeImpl`（`.../common/src/main/java/com/android/org/conscrypt/HpkeImpl.java`）通过 `NativeCrypto.EVP_HPKE_CTX_*` 驱动 BoringSSL。因此，流程为：`Hpke.getInstance()` -> `Provider.getService("ConscryptHpke", suite)` -> `AndroidHpkeSpi` -> `HpkeImpl` -> BoringSSL。当前实现支持基础 HPKE 模式；PSK 和认证模式尚未接入。
 
-### 40.10.8  Lock-Screen Rate-Limiting Rename and Recovery Shortlink
+### 40.10.8  锁屏速率限制重命名和恢复短链接
 
-Two smaller lock-screen changes land in `frameworks/base`. First, the method
-that reports how long primary authentication is throttled was renamed:
-`LockPatternUtils#getLockoutAttemptDeadline(int)` became `getLockoutEndTime(int)`,
-and it now returns a `java.time.Duration` instead of a raw deadline timestamp.
-The value is the time since boot at which the user may attempt PIN, pattern, or
-password again, or `Duration.ZERO` when no lockout is in effect
-(`frameworks/base/core/java/com/android/internal/widget/LockPatternUtils.java`,
-lines 1187-1197). The result is served through a `PropertyInvalidatedCache` and
-backed by `ParcelDuration getLockoutEndTime(int userId)` on the lock-settings
-binder interface (`ILockSettings.aidl`, line 76).
+`frameworks/base` 中有两个较小的锁屏变化。首先，报告主认证被限制多长时间的方法被重命名：`LockPatternUtils#getLockoutAttemptDeadline(int)` 变为 `getLockoutEndTime(int)`，现在返回 `java.time.Duration` 而不是原始截止时间戳。该值是自启动以来用户可以再次尝试 PIN、图案或密码的时间，如果没有锁定限制则返回 `Duration.ZERO`（`frameworks/base/core/java/com/android/internal/widget/LockPatternUtils.java`，第 1187-1197 行）。结果通过 `PropertyInvalidatedCache` 提供，并由锁设置 binder 接口（`ILockSettings.aidl`，第 76 行）上的 `ParcelDuration getLockoutEndTime(int userId)` 支持。
 
-Second, a new string resource `config_lockscreenLockoutShortlink` (default
-`g.co/android/unlock`) gives the bouncer a recovery URL to show once a device is
-locked out (`frameworks/base/core/res/res/values/config.xml`, line 1552, with
-its `java-symbol` in `symbols.xml`). SystemUI substitutes it into the locked-out
-bouncer messages when the `android.security.Flags.lockscreenTimeoutShortlink`
-aconfig flag is set
-(`frameworks/base/packages/SystemUI/src/com/android/systemui/bouncer/shared/model/BouncerMessageStrings.kt`),
-so a user who has forgotten the credential is pointed at the account-recovery
-flow rather than only being told to wait.
+其次，新的字符串资源 `config_lockscreenLockoutShortlink`（默认 `g.co/android/unlock`）为锁屏界面提供了一个恢复 URL，在设备被锁定时显示（`frameworks/base/core/res/res/values/config.xml`，第 1552 行，其 `java-symbol` 在 `symbols.xml` 中）。当设置了 `android.security.Flags.lockscreenTimeoutShortlink` aconfig 标志时，SystemUI 会将其代入锁定界面的消息中（`frameworks/base/packages/SystemUI/src/com/android/systemui/bouncer/shared/model/BouncerMessageStrings.kt`），因此忘记凭据的用户会被引导至帐户恢复流程，而不是仅仅被告知等待。
 
-### 40.10.9  SELinux memfd Class Compatibility
+### 40.10.9  SELinux memfd 类兼容性
 
-Android 17 expects the SELinux policy to treat anonymous memory file descriptors
-as their own object class. The kernel and `libsepol` carry a policy capability
-`memfd_class` (`POLICYDB_CAP_MEMFD_CLASS` in
-`external/selinux/libsepol/src/polcaps.c`); when it is enabled, the kernel labels
-`memfd_create()` descriptors with the `memfd_file` class instead of folding them
-into the generic `file` class. AOSP's userspace policy already defines that class
-(`class memfd_file` in `system/sepolicy/private/security_classes`) and relies on
-it throughout: `domain.te` grants every domain `memfd_file` access to its own
-descriptors and locks down `ioctl` on others, and media, sensor, allocator, and
-zygote domains pass `memfd_file` descriptors across IPC
-(`system/sepolicy/private/domain.te`, `app.te`, `mediaserver.te`).
+Android 17 期望 SELinux 策略将匿名内存文件描述符视为其自己的对象类。内核和 `libsepol` 带有一个策略能力 `memfd_class`（`external/selinux/libsepol/src/polcaps.c` 中的 `POLICYDB_CAP_MEMFD_CLASS`）；启用后，内核将 `memfd_create()` 描述符标记为 `memfd_file` 类，而不是将其归入通用 `file` 类。AOSP 的用户空间策略已经定义了该类（`system/sepolicy/private/security_classes` 中的 `class memfd_file`），并遍布使用：`domain.te` 授予每个域对其自身描述符的 `memfd_file` 访问权限，并锁定其他域的 `ioctl`，媒体、传感器、分配器和 zygote 域通过 IPC 传递 `memfd_file` 描述符（`system/sepolicy/private/domain.te`、`app.te`、`mediaserver.te`）。
 
-Because those allow rules name the `memfd_file` class explicitly, a device whose
-kernel does not enable the `memfd_class` capability would see those descriptors
-labeled `file`, the `memfd_file` rules would never match, and the affected IPC
-would be denied. Devices must therefore enable the `memfd_class` policy
-capability and support the `memfd_file` class so the shipped policy applies as
-written.
+由于这些允许规则显式命名了 `memfd_file` 类，因此如果设备的内核未启用 `memfd_class` 能力，这些描述符将被标记为 `file`，`memfd_file` 规则将永远无法匹配，受影响的 IPC 将被拒绝。因此，设备必须启用 `memfd_class` 策略能力并支持 `memfd_file` 类，以便发布的策略按原样生效。
 
-### 40.10.10  Per-App Keystore Key Limit (API 37)
+### 40.10.10  按应用 Keystore 密钥限制（API 37）
 
-Android 17 caps how many Keystore keys a single app (UID) may hold, so runaway or
-abusive key creation cannot bloat the keystore database. `keystore2` enforces a
-fallback ceiling for every app plus a tighter ceiling for apps targeting API 37:
+Android 17 限制了单个应用（UID）可能持有的 Keystore 密钥数量，以防止失控或滥用密钥创建导致 keystore 数据库膨胀。`keystore2` 为每个应用强制执行一个回退上限，并为针对 API 37 的应用设置更严格的上限：
 
 ```rust
 // system/security/keystore2/src/security_level.rs
@@ -4260,125 +3595,89 @@ const DEFAULT_PER_UID_KEY_LIMIT: i32 = 200_000;   // line 79
 const API_37_PER_UID_KEY_LIMIT: i32 = 50_000;     // line 82
 ```
 
-The check is gated by the `keystore2` aconfig flag `limit_keys_per_uid`
-(`security_level.rs:563`): when it is on, key generation for an app targeting
-Android 17 fails once the app's key count reaches `API_37_PER_UID_KEY_LIMIT` (the
-comparison at line 584), surfacing as a Keystore error to the caller; apps below
-the target keep the looser 200,000 fallback. `keystore2` also tracks per-UID key
-counts for diagnostics -- `dumpsys` prints the worst offenders via
-`KEYS_PER_UID_MAX_UIDS` / `KEYS_PER_UID_MIN_KEY_COUNT`
-(`system/security/keystore2/src/maintenance.rs:436`-440) -- so an OEM can spot apps
-approaching the cap before enforcement bites.
+该检查由 `keystore2` 的 aconfig 标志 `limit_keys_per_uid` 控制（`security_level.rs:563`）：启用后，针对 Android 17 的应用密钥生成在其密钥数达到 `API_37_PER_UID_KEY_LIMIT` 时失败（第 584 行的比较），对调用者显示为 Keystore 错误；低于目标版本的应用保持较宽松的 200,000 回退限制。`keystore2` 还跟踪每个 UID 的密钥计数以用于诊断——`dumpsys` 通过 `KEYS_PER_UID_MAX_UIDS` / `KEYS_PER_UID_MIN_KEY_COUNT`（`system/security/keystore2/src/maintenance.rs:436`-440）打印最严重的违规者——因此 OEM 可以在强制执行生效之前发现接近上限的应用。
+## 40.11  安全态势与版本演进
 
----
+本节从单个子系统退后一步，审视 Android 如何保持其安全性的时效性：可更新组件、补丁级别，以及最终演变为上述 Android 17 特性的长期攻击面缩减历程。
 
-## 40.11  Security Posture and Version Evolution
+### 40.11.1  安全更新与 Mainline 模块
 
-This section steps back from individual subsystems to look at how Android keeps
-its security current: updatable components, patch levels, and the long arc of
-attack-surface reduction that culminates in the Android 17 features above.
+从 Android 10 开始，安全关键组件可以通过 Project Mainline 独立于完整系统更新进行更新：
 
-### 40.11.1  Security Updates and Mainline Modules
-
-Starting with Android 10, security-critical components can be updated
-independently of full OS updates through Project Mainline:
-
-| Module | Security Role |
+| 模块 | 安全角色 |
 |--------|-------------|
-| **Conscrypt** | TLS implementation (certificate validation, cipher suites) |
-| **DNS Resolver** | Private DNS (DoT/DoH) |
-| **Media Codecs** | Prevents media-based exploits |
-| **Networking** | Network stack security patches |
-| **Permission Controller** | Permission management and privacy |
-| **DocumentsUI** | Prevents file manager exploits |
-| **tethering** | Hotspot/tethering security |
+| **Conscrypt** | TLS 实现（证书验证、密码套件） |
+| **DNS 解析器（DNS Resolver）** | 私有 DNS（DoT/DoH） |
+| **媒体编解码器（Media Codecs）** | 防止基于媒体的利用 |
+| **网络（Networking）** | 网络栈安全补丁 |
+| **权限控制器（Permission Controller）** | 权限管理与隐私 |
+| **DocumentsUI** | 防止文件管理器利用 |
+| **网络共享（tethering）** | 热点/网络共享安全 |
 
-These modules are updated via the Play Store as APEX packages, allowing
-Google to push security fixes without waiting for OEM/carrier approval.
+这些模块通过 Play 商店以 APEX 软件包形式更新，使 Google 能够推送安全修复而无需等待 OEM/运营商批准。
 
-### 40.11.2  Monthly Security Patch Levels
+### 40.11.2  月度安全补丁级别
 
-Android uses two security patch levels:
+Android 使用两个安全补丁级别：
 
-1. **Platform SPL** (`ro.build.version.security_patch`): Patches to the
-   Android framework, system libraries, and core.
-2. **Vendor SPL** (`ro.vendor.build.security_patch`): Patches to vendor
-   components, HALs, and kernel.
+1. **平台 SPL**（`ro.build.version.security_patch`）：对 Android 框架、系统库和核心的补丁。
+2. **供应商 SPL**（`ro.vendor.build.security_patch`）：对供应商组件、硬件抽象层（HAL）和内核的补丁。
 
-Both are dates (e.g., `2026-03-05`).  CTS verifies that the device's
-patch level matches its claimed security patches.
+两者均为日期形式（例如 `2026-03-05`）。CTS 验证设备的补丁级别与其声称的安全补丁是否匹配。
 
-The Keystore attestation certificate includes the patch level, allowing
-relying parties to require a minimum patch level before trusting the device.
+密钥库（Keystore）认证证书包含补丁级别，使依赖方能够要求设备达到最低补丁级别后才可信任。
 
-### 40.11.3  Attack Surface Reduction Over Time
+### 40.11.3  攻击面随时间的缩减
 
-Each Android version reduces the attack surface:
+每个 Android 版本都减少了攻击面：
 
-| Version | Key Security Improvements |
+| 版本 | 关键安全改进 |
 |---------|-------------------------|
-| 5.0 | SELinux enforcing, FDE |
-| 6.0 | Runtime permissions, Verified Boot v1 |
-| 7.0 | FBE, Network Security Config, Verified Boot v2 (AVB) |
-| 8.0 | Treble HAL isolation, seccomp for all apps |
-| 9.0 | StrongBox, BiometricPrompt, cleartext default off |
-| 10 | Scoped storage, FBE mandatory, mount namespace per app |
-| 11 | Scoped storage enforced, one-time permissions |
-| 12 | KeyMint AIDL, Remote Key Provisioning |
-| 13 | SDK Sandbox, photo picker |
-| 14 | Credential Manager, improved passkey support |
-| 15 | Per-app locale, tighter intent restrictions |
-| 16 | Advanced Protection mode, Identity Credential maturation |
-| 17 | ML-DSA post-quantum keys, KeyMint/Gatekeeper in protected VMs, RKP hardening |
+| 5.0 | SELinux 强制访问控制、全盘加密（FDE） |
+| 6.0 | 运行时权限、已验证启动 v1（Verified Boot v1） |
+| 7.0 | 基于文件的加密（FBE）、网络安全配置、已验证启动 v2（AVB） |
+| 8.0 | Treble HAL 隔离、所有应用使用 seccomp |
+| 9.0 | StrongBox、生物识别提示（BiometricPrompt）、默认关闭明文 |
+| 10 | 作用域存储（Scoped storage）、强制 FBE、每个应用挂载命名空间 |
+| 11 | 强制作用域存储、一次性权限 |
+| 12 | KeyMint AIDL、远程密钥配置（Remote Key Provisioning） |
+| 13 | SDK 沙箱、照片选择器 |
+| 14 | 凭据管理器（Credential Manager）、改进的通行密钥支持 |
+| 15 | 每应用语言区域、更严格的意图（Intent）限制 |
+| 16 | 高级保护模式、身份凭证成熟度提升 |
+| 17 | ML-DSA 后量子密钥、受保护虚拟机中的 KeyMint/Gatekeeper、RKP 强化 |
 
-### 40.11.4  Security Architecture Principles
+### 40.11.4  安全架构原则
 
-Several cross-cutting principles emerge from the code:
+从代码中涌现出若干横切原则：
 
-1. **No single point of failure** -- every security mechanism is designed to
-   be useful even if other mechanisms are bypassed.  SELinux blocks access
-   even if DAC permissions are wrong.  Encryption protects data even if
-   filesystem permissions are bypassed.  Verified Boot detects tampering even
-   if the attacker has root.
+1. **无单点故障**——每个安全机制的设计目标是在其他机制被绕过时依然有用。即使 DAC 权限错误，SELinux 也能阻止访问；即使文件系统权限被绕过，加密也能保护数据；即使攻击者拥有 root 权限，已验证启动也能检测篡改。
 
-2. **Hardware-anchored trust** -- the most sensitive operations (key storage,
-   authentication verification, boot verification) are anchored in hardware
-   that software cannot modify.  The TEE, StrongBox, and boot ROM fuses
-   provide guarantees that no amount of software compromise can violate.
+2. **硬件锚定的信任**——最敏感的操作（密钥存储、认证验证、启动验证）锚定在软件无法修改的硬件中。TEE、StrongBox 和启动 ROM 熔丝提供了软件入侵无法违背的保证。
 
-3. **Principle of least authority** -- every component runs with the minimum
-   privileges needed.  Apps start with no permissions.  HALs are confined
-   to their specific domain.  Even system services are restricted by SELinux
-   neverallow rules.
+3. **最小权限原则**——每个组件以所需的最低权限运行。应用开始时没有任何权限。HAL 被限定在其特定领域内。甚至系统服务也受到 SELinux 的 neverallow 规则限制。
 
-4. **Defense in depth with independent layers** -- the sandbox is enforced by
-   UID isolation AND SELinux AND seccomp AND mount namespaces.  An attacker
-   must bypass ALL of these simultaneously.
+4. **独立层的纵深防御**——沙箱由 UID 隔离 *和* SELinux *和* seccomp *和* 挂载命名空间共同强制执行。攻击者必须同时绕过所有这些机制。
 
-5. **Progressive tightening** -- each Android version tightens restrictions
-   for apps targeting the new SDK level while maintaining backward compatibility
-   for older apps.  This is visible in the versioned untrusted_app domains
-   and the network security config defaults.
+5. **渐进式收紧**——每个 Android 版本都针对目标新 SDK 级别的应用收紧限制，同时保持对旧应用的向后兼容。这在版本化的 untrusted_app 域和网络安全配置默认值中可见。
 
-6. **Open source verification** -- all security-critical code (SELinux policy,
-   AVB, Keystore2, biometric HALs) is open source, enabling independent
-   audit and verification.
+6. **开源验证**——所有安全关键代码（SELinux 策略、AVB、Keystore2、生物识别 HAL）均为开源，允许独立审计和验证。
 
-### 40.11.5  Security Testing in AOSP
+### 40.11.5  AOSP 中的安全测试
 
-AOSP includes extensive security tests:
+AOSP 包含广泛的安全测试：
 
-| Test Suite | Path | Tests |
+| 测试套件 | 路径 | 测试内容 |
 |-----------|------|-------|
-| SELinux CTS | `system/sepolicy/tests/` | Neverallow validation, context correctness |
-| Keystore VTS | `hardware/interfaces/security/keymint/aidl/vts/` | HAL conformance |
-| ML-DSA VTS | `hardware/interfaces/security/keymint/aidl/vts/functional/MlDsaTest.cpp` | Post-quantum key conformance |
-| Biometric VTS | `hardware/interfaces/biometrics/fingerprint/aidl/vts/` | HAL conformance |
-| AVB tests | `external/avb/test/` | Image verification, signing |
-| Keystore2 unit tests | `system/security/keystore2/src/*/tests.rs` | Rust unit tests |
-| Treble sepolicy tests | `system/sepolicy/treble_sepolicy_tests_for_release/` | Vendor isolation |
+| SELinux CTS | `system/sepolicy/tests/` | Neverallow 验证、上下文正确性 |
+| Keystore VTS | `hardware/interfaces/security/keymint/aidl/vts/` | HAL 一致性 |
+| ML-DSA VTS | `hardware/interfaces/security/keymint/aidl/vts/functional/MlDsaTest.cpp` | 后量子密钥一致性 |
+| 生物识别 VTS | `hardware/interfaces/biometrics/fingerprint/aidl/vts/` | HAL 一致性 |
+| AVB 测试 | `external/avb/test/` | 镜像验证、签名 |
+| Keystore2 单元测试 | `system/security/keystore2/src/*/tests.rs` | Rust 单元测试 |
+| Treble sepolicy 测试 | `system/sepolicy/treble_sepolicy_tests_for_release/` | 供应商隔离 |
 
-Running the SELinux tests:
+运行 SELinux 测试：
 
 ```bash
 # Build the sepolicy tests
@@ -4390,7 +3689,7 @@ python3 system/sepolicy/tests/treble_tests.py \
     -f <compiled_policy>
 ```
 
-Running Keystore2 tests:
+运行 Keystore2 测试：
 
 ```bash
 # Rust unit tests
@@ -4398,54 +3697,22 @@ cd system/security/keystore2
 atest keystore2_test
 ```
 
-For deeper background, the Android Security Bulletin tracks monthly patches and
-CVEs, the Android CDD lists mandatory security requirements, and the in-tree
-READMEs (`external/avb/README.md`, `system/sepolicy/README.md`, and the
-Keystore2 design notes under `system/security/keystore2/`) document each
-subsystem.
+如需更深入的背景信息，请参阅 Android 安全公告（追踪月度补丁和 CVE）、Android CDD（列出强制性安全要求），以及源码树内的 README 文件（`external/avb/README.md`、`system/sepolicy/README.md` 和 `system/security/keystore2/` 下的 Keystore2 设计说明），每个子系统均有详细文档。
 
 ---
+## 40.12 AuthGraph：安全组件间的认证密钥交换
 
-## 40.12  AuthGraph: Authenticated Key Exchange Between Secure Components
+上述多个子系统在不共享 Binder 传输层的两个安全域之间建立了加密且双向认证的通道——例如，运行在受保护虚拟机（protected VM）中的客户端与 TEE 中的 SecretKeeper 服务之间的通信。引导该通道的协议是 AuthGraph，一种带有 AIDL 契约 `IAuthGraphKeyExchange`（`hardware/interfaces/security/authgraph/aidl/android/hardware/security/authgraph/IAuthGraphKeyExchange.aidl`）的认证密钥交换（AKE）协议，其 Rust 参考实现约 7.5K 行，位于 `system/authgraph/` 下。
 
-Several of the subsystems above establish an encrypted, mutually authenticated
-channel between two security domains that do not share a binder transport --
-for example, a client running in a protected VM and the SecretKeeper service in
-a TEE.  The protocol that bootstraps that channel is AuthGraph, an authenticated
-key-exchange (AKE) protocol with an AIDL contract,
-`IAuthGraphKeyExchange` (`hardware/interfaces/security/authgraph/aidl/android/hardware/security/authgraph/IAuthGraphKeyExchange.aidl`),
-and a roughly 7.5K-line Rust reference implementation under `system/authgraph/`.
+### 40.12.1 AuthGraph 提供的功能
 
-### 40.12.1  What AuthGraph Provides
+AuthGraph 在名为 P1（*源端*，通常是客户端）和 P2（*宿端*，通常是服务）的两方之间协商一对对称会话密钥——每个方向一个密钥。每一方必须已持有两样东西（在 AIDL 头部中描述）：一个**持久身份**（签名密钥，其公钥包含在自签名或 DICE 证书链中）和一个**每启动密钥**（内存中的对称密钥，生命周期为一次启动）。输出是两个 256 位 AES 密钥加上一个共享的 `session_id`，此后双方即可交换加密且具有抗重放能力的消息。
 
-AuthGraph negotiates a pair of symmetric session keys -- one per direction --
-between two parties named P1 (the *source*, typically the client) and P2 (the
-*sink*, typically the service).  Each party must already hold two things,
-described in the AIDL header: a **persistent identity** (a signing key whose
-public half is carried in a self-signed or DICE certificate chain) and a
-**per-boot key** (an in-memory symmetric key with the lifetime of one boot).
-The output is two 256-bit AES keys plus a shared `session_id`, after which both
-sides can exchange encrypted, replay-resistant messages.
+整个协议中有两个反复出现的设计选择。首先，派生密钥从不以明文形式返回：它们被包裹在 *arcs*（圆弧）中——这些是经过持有方每启动密钥加密的 CBOR/COSE 数据块，其受保护头部记录了对端身份、会话 ID 以及认证是否已完成。Arc 一方面向普通世界隐藏密钥，另一方面让通信方在调用之间几乎保持无状态。其次，双向认证与密钥材料绑定：每一方使用其持久签名密钥对 `session_id`（基于两个 nonce 的 HMAC）进行签名，对端则使用对端身份中的证书链验证该签名，因此无法生成有效签名的中间人将被拒绝。
 
-Two design choices recur throughout the protocol.  First, derived keys are never
-returned in the clear: they are wrapped in *arcs* -- CBOR/COSE blobs encrypted
-under the holder's per-boot key, with protected headers that record the peer
-identity, the session id, and whether authentication has completed.  An arc both
-hides the key from the normal world and lets a party stay nearly stateless
-between calls.  Second, mutual authentication is bound to the key material: each
-party signs the `session_id` (an HMAC over both nonces) with its persistent
-signing key, and the peer verifies that signature against the certificate chain
-in the peer's identity, so a man-in-the-middle that cannot produce a valid
-signature is rejected.
+### 40.12.2 四方法握手
 
-### 40.12.2  The Four-Method Handshake
-
-The interface defines four methods.  Three run during the handshake -- `create`
-and `finish` on P1, `init` on P2 -- and `authenticationComplete` lets P2 finish
-out-of-band once it has seen P1's signature.  The shared secret itself is an
-ephemeral ECDH agreement on NIST curve P-256: each side generates a fresh P-256
-key pair and a 16-byte nonce, and the Diffie-Hellman result `Z` is run through
-HKDF to derive the session keys.
+接口定义了四个方法。其中三个在握手过程中运行——P1 上的 `create` 和 `finish`，P2 上的 `init`——而 `authenticationComplete` 允许 P2 在看到 P1 的签名后带外完成握手。共享秘密本身是基于 NIST P-256 曲线的临时 ECDH 协议：每一方生成一个新鲜的 P-256 密钥对和一个 16 字节的 nonce，Diffie-Hellman 结果 `Z` 经过 HKDF 派生得到会话密钥。
 
 ```mermaid
 sequenceDiagram
@@ -4460,117 +3727,37 @@ sequenceDiagram
     Note over P2: "verify P1 signature, mark arcs authentication_complete = true"
 ```
 
-The flow follows the AIDL documentation step by step:
+流程按照 AIDL 文档逐步进行：
 
-1. **`create()`** runs on P1.  It produces a `SessionInitiationInfo`: an
-   ephemeral P-256 public key (with the matching private key sealed in an arc
-   under P1's per-boot key), a 16-byte nonce, P1's persistent identity, and the
-   highest protocol (AIDL) version P1 supports.
-2. **`init(peerPubKey, peerId, peerNonce, peerVersion)`** runs on P2.  P2
-   generates its own ephemeral P-256 key pair and nonce, computes the ECDH
-   secret `Z`, and derives a cryptographic secret using the SHA-256 digest of a
-   CBOR `salt_input` (which binds both versions, both public keys, both nonces,
-   and both certificate chains) as the HKDF salt.  From that it derives two
-   AES-256 keys -- contexts `b"KE_ENCRYPTION_KEY_SOURCE_TO_SINK"` and
-   `b"KE_ENCRYPTION_KEY_SINK_TO_SOURCE"` -- and an HMAC key
-   (`b"KE_HMAC_KEY"`).  It HMACs the two nonces to form the `session_id`, signs
-   it with its identity key, and returns everything as a `KeInitResult`, with
-   the two session keys handed back as arcs marked `authentication_complete =
-   false`.
-3. **`finish(peerPubKey, peerId, peerSignature, peerNonce, peerVersion, ownKey)`**
-   runs back on P1.  P1 repeats the same ECDH/HKDF derivation, recomputes the
-   `session_id`, and verifies P2's signature over it (returning
-   `INVALID_SIGNATURE` on failure).  On success P1 re-wraps its own copies of
-   the two session keys as arcs marked `authentication_complete = true` and
-   signs the `session_id` with its identity.
-4. **`authenticationComplete(peerSignature, sharedKeys)`** runs on P2.  P2 takes
-   P1's signature from `finish`, verifies it against the `session_id` recorded in
-   the shared-key arcs, and flips its own arcs to
-   `authentication_complete = true`, completing the mutual authentication.
+1. **`create()`** 在 P1 上运行。它生成一个 `SessionInitiationInfo`：包含临时 P-256 公钥（对应的私钥以 arc 形式密封在 P1 的每启动密钥下）、16 字节 nonce、P1 的持久身份以及 P1 支持的最高协议（AIDL）版本。
+2. **`init(peerPubKey, peerId, peerNonce, peerVersion)`** 在 P2 上运行。P2 生成自己的临时 P-256 密钥对和 nonce，计算 ECDH 秘密 `Z`，并使用 CBOR 格式的 `salt_input`（绑定了两个版本、两个公钥、两个 nonce 以及两个证书链）的 SHA-256 摘要作为 HKDF 的盐值来派生加密秘密。由此派生两个 AES-256 密钥——上下文分别为 `b"KE_ENCRYPTION_KEY_SOURCE_TO_SINK"` 和 `b"KE_ENCRYPTION_KEY_SINK_TO_SOURCE"`——以及一个 HMAC 密钥（`b"KE_HMAC_KEY"`）。它使用 HMAC 对两个 nonce 生成 `session_id`，并用其身份密钥对其进行签名，最后将所有内容作为 `KeInitResult` 返回，其中两个会话密钥以 arc 形式返回，标记为 `authentication_complete = false`。
+3. **`finish(peerPubKey, peerId, peerSignature, peerNonce, peerVersion, ownKey)`** 回到 P1 上运行。P1 重复相同的 ECDH/HKDF 派生过程，重新计算 `session_id`，并验证 P2 在该值上的签名（失败时返回 `INVALID_SIGNATURE`）。成功时，P1 将自己的两个会话密钥副本重新包裹为标记为 `authentication_complete = true` 的 arc，并使用其身份对 `session_id` 进行签名。
+4. **`authenticationComplete(peerSignature, sharedKeys)`** 在 P2 上运行。P2 从 `finish` 中获取 P1 的签名，根据共享密钥 arc 中记录的 `session_id` 对其进行验证，并将自己的 arc 翻转标记为 `authentication_complete = true`，从而完成双向认证。
 
-Version negotiation is built in: P2 returns a negotiated version no higher than
-P1's advertised version, and `finish` rejects a `peerVersion` greater than the
-one P1 offered in `create` with `INCOMPATIBLE_PROTOCOL_VERSION`.
+版本协商是内置的：P2 返回的协商版本不高于 P1 通告的版本，而 `finish` 在 `peerVersion` 大于 P1 在 `create` 中提供的版本时返回 `INCOMPATIBLE_PROTOCOL_VERSION` 并拒绝。
 
-### 40.12.3  The Reference Implementation
+### 40.12.3 参考实现
 
-The Rust crates under `system/authgraph/` factor the protocol so a TEE vendor
-can reuse the protocol logic while swapping in its own primitives:
+`system/authgraph/` 下的 Rust crate 对协议进行了分解，使得 TEE 厂商可以复用协议逻辑，同时替换自己的原语：
 
-- `system/authgraph/core/` holds the cryptography-agnostic protocol engine.
-  `system/authgraph/core/src/keyexchange.rs` implements the `create`/`init`/
-  `finish`/`authenticationComplete` state machine and defines the HKDF context
-  strings shown above; `arc.rs` handles arc sealing, `key.rs` the key and
-  identity types, and `traits.rs` the `Device`, `EcDh`, `Hkdf`, and `Sha256`
-  abstractions a backend must supply.  The crate is `#![no_std]` so it can run
-  inside a secure-world TA.
-- `system/authgraph/boringssl/` provides a default BoringSSL-backed
-  implementation of those crypto traits; a partner can substitute its own
-  AES-GCM, ECDH, and RNG instead.
-- `system/authgraph/hal/` is the glue that exposes the engine as the
-  `IAuthGraphKeyExchange` binder service, converting between the AIDL types and
-  the internal `authgraph_core` types.
-- `system/authgraph/wire/` defines the CBOR wire types and error codes shared
-  across the crates.
+- `system/authgraph/core/` 包含与密码学无关的协议引擎。`system/authgraph/core/src/keyexchange.rs` 实现了 `create`/`init`/`finish`/`authenticationComplete` 状态机，并定义了上面提到的 HKDF 上下文字符串；`arc.rs` 处理 arc 密封，`key.rs` 处理密钥和身份类型，`traits.rs` 定义了后端需要提供的 `Device`、`EcDh`、`Hkdf` 和 `Sha256` 抽象。该 crate 是 `#![no_std]` 的，因此可以运行在安全世界的 TA 内部。
+- `system/authgraph/boringssl/` 提供了基于 BoringSSL 的默认密码学特性实现；合作伙伴可以替换为自己的 AES-GCM、ECDH 和 RNG。
+- `system/authgraph/hal/` 是将引擎暴露为 `IAuthGraphKeyExchange` Binder 服务的胶水层，在 AIDL 类型和内部 `authgraph_core` 类型之间进行转换。
+- `system/authgraph/wire/` 定义了各 crate 共享的 CBOR 有线格式类型和错误码。
 
-### 40.12.4  Who Uses AuthGraph
+### 40.12.4 谁使用 AuthGraph
 
-AuthGraph is not invoked directly by apps; it underpins higher-level secure
-services that need a channel into a different security domain:
+AuthGraph 不直接被应用调用；它支撑着需要进入不同安全域通道的高级安全服务：
 
-- **SecretKeeper.**  The SecretKeeper HAL covered in section 40.5.7 stores pVM
-  secrets in a higher-privilege domain, so its request/response CBOR protocol
-  must be encrypted.  `ISecretkeeper.aidl`
-  (`hardware/interfaces/security/secretkeeper/aidl/android/hardware/security/secretkeeper/ISecretkeeper.aidl`)
-  imports `IAuthGraphKeyExchange` and exposes `getAuthGraphKe()`; the pVM client
-  acts as P1, SecretKeeper as P2, and the resulting session keys protect every
-  subsequent SecretManagement message.  Its reference implementation under
-  `system/secretkeeper/` reuses the `system/authgraph/` crates for exactly this
-  step.
-- **The SEE AuthMgr.**  The Secure Execution Environment authorization manager,
-  `IAuthMgrAuthorization`
-  (`hardware/interfaces/security/see/authmgr/aidl/android/hardware/security/see/authmgr/IAuthMgrAuthorization.aidl`),
-  authenticates and authorizes a pVM client before it may reach trusted HALs
-  hosted in a TEE -- the in-VM root-of-trust model from section 40.10.4.  It
-  does *not* run the AuthGraph AKE handshake.  Instead it authenticates the
-  AuthMgr frontend (in the pVM) to the AuthMgr backend (in the TEE) via a
-  DICE-based challenge-response: `initAuthentication` returns a 32-byte
-  challenge, and `completeAuthentication` verifies the frontend's signature over
-  a `SignedConnectionRequest` (which binds in that challenge) against a stored
-  DICE policy, validating the frontend's DICE certificate chain and enforcing
-  rollback protection.  What it reuses from AuthGraph is the DICE
-  certificate-chain and key *types* -- `authgraph_core::key` items such as
-  `CertChain`, `DiceChainEntry`, `EcSignKey`, `EcVerifyKey`,
-  `InstanceIdentifier`, and `Policy`, plus the `EcDsa`/`Rng` traits -- not the
-  AuthGraph create/init/finish key-exchange, shared-key derivation, or session
-  contexts.
+- **SecretKeeper**。第 40.5.7 节中介绍的 SecretKeeper HAL 将 pVM 秘密存储在更高权限域中，因此其请求/响应 CBOR 协议必须加密。`ISecretkeeper.aidl`（`hardware/interfaces/security/secretkeeper/aidl/android/hardware/security/secretkeeper/ISecretkeeper.aidl`）导入了 `IAuthGraphKeyExchange` 并暴露了 `getAuthGraphKe()`；pVM 客户端充当 P1，SecretKeeper 充当 P2，由此产生的会话密钥保护后续每一条 SecretManagement 消息。其参考实现位于 `system/secretkeeper/`，正是为此步骤复用了 `system/authgraph/` 的 crate。
+- **SEE AuthMgr**。安全执行环境授权管理器 `IAuthMgrAuthorization`（`hardware/interfaces/security/see/authmgr/aidl/android/hardware/security/see/authmgr/IAuthMgrAuthorization.aidl`）在 pVM 客户端能够访问 TEE 中托管的可信 HAL 之前对其进行认证和授权——即第 40.10.4 节中的 VM 内信任根模型。它*不*运行 AuthGraph AKE 握手。相反，它通过基于 DICE 的挑战-响应方式对 AuthMgr 前端（pVM 中）向 AuthMgr 后端（TEE 中）进行认证：`initAuthentication` 返回一个 32 字节的挑战，`completeAuthentication` 验证前端对 `SignedConnectionRequest`（该请求绑定了挑战）的签名是否与存储的 DICE 策略一致，验证前端的 DICE 证书链并执行回滚保护。它从 AuthGraph 复用的是 DICE 证书链和密钥*类型*——`authgraph_core::key` 中的如 `CertChain`、`DiceChainEntry`、`EcSignKey`、`EcVerifyKey`、`InstanceIdentifier` 和 `Policy`，以及 `EcDsa`/`Rng` 特性——而不是 AuthGraph 的 create/init/finish 密钥交换、共享密钥派生或会话上下文。
 
-These two consumers use AuthGraph differently.  SecretKeeper runs the full,
-vendor-pluggable, DICE-aware AKE to let two mutually distrustful Android
-security domains agree on session keys without a shared transport or a
-pre-shared secret.  The SEE AuthMgr borrows only AuthGraph's DICE
-certificate-chain and key types for its own DICE-based authentication protocol.
+这两个消费者以不同方式使用 AuthGraph。SecretKeeper 运行完整的、供应商可插拔的、支持 DICE 的 AKE，使两个互不信任的 Android 安全域无需共享传输层或预共享秘密即可协商会话密钥。SEE AuthMgr 仅借用 AuthGraph 的 DICE 证书链和密钥类型，用于其自身的基于 DICE 的认证协议。
+## 40.13 external/keyattestation：依赖方验证库
 
-## 40.13  external/keyattestation: The Relying-Party Verifier Library
+第 40.4.7 节介绍了密钥证明（key attestation）的*生产者*端：在安全硬件中生成密钥，KeyMint 发出一个证书链，其叶子证书携带一个描述密钥属性和设备已验证启动状态的 `KeyDescription` 扩展。然后，依赖方（relying party）需要*验证*该链：服务器、企业注册后端或其他应用将链验证回受信任根，解析证明扩展，并决定是否信任该密钥。历史上，每个验证方都重新实现了该逻辑，且常常不完美。
 
-Section 40.4.7 covers the *producer* side of key attestation: a key is
-generated inside secure hardware, and KeyMint emits a certificate chain whose
-leaf carries a `KeyDescription` extension describing the key's properties and
-the device's verified-boot state.  The relying party then has to *verify* that
-chain: a server, an enterprise enrollment backend, or another app validates the
-chain back to a trusted root, parses the attestation extension, and decides
-whether to trust the key.  Historically each verifier reimplemented that logic,
-often imperfectly.
-
-`external/keyattestation` is the AOSP home for that verifier side.  It is a
-small Kotlin library (`java_library` named `keyattestation`, declared in
-`external/keyattestation/Android.bp`) that parses and validates Android key
-attestation certificate chains on behalf of a relying party.  The entry point
-is the `Verifier` class
-(`external/keyattestation/src/main/kotlin/Verifier.kt`), constructed with three
-caller-supplied sources (a set of trust anchors, a set of revoked certificate
-serial numbers, and a time source) and exposing a single `verify(chain)`
-method:
+`external/keyattestation` 是 AOSP 中存放该验证方代码的位置。它是一个小型 Kotlin 库（`java_library` 名称为 `keyattestation`，在 `external/keyattestation/Android.bp` 中声明），用于代表依赖方解析和验证 Android 密钥证明证书链。入口点是 `Verifier` 类（`external/keyattestation/src/main/kotlin/Verifier.kt`），通过调用方提供的三个来源（一组信任锚、一组已撤销证书的序列号以及一个时间源）构造，并暴露一个单一的 `verify(chain)` 方法：
 
 ```kotlin
 val verifier = Verifier(
@@ -4581,82 +3768,18 @@ val verifier = Verifier(
 val result = verifier.verify(certificateChain)
 ```
 
-`verify` returns a sealed `VerificationResult`: `Success` (carrying the
-attested public key, the challenge, the security level, the verified-boot
-state, and device identity), or one of several failure states
-(`PathValidationFailure`, `ChainParsingFailure`, `ChallengeMismatch`,
-`ExtensionParsingFailure`, `ExtensionConstraintViolation`).  Beyond plain path
-validation it enforces attestation-specific invariants: the key's `origin` must
-be `GENERATED`, and the attestation security level must equal the KeyMint
-security level.
+`verify` 返回一个密封类 `VerificationResult`：`Success`（携带被证明的公钥、挑战值、安全级别、已验证启动状态和设备身份），或几种失败状态之一（`PathValidationFailure`、`ChainParsingFailure`、`ChallengeMismatch`、`ExtensionParsingFailure`、`ExtensionConstraintViolation`）。除了基本的路径验证外，它还强制执行证明特定的不变量：密钥的 `origin` 必须为 `GENERATED`，且证明安全级别必须等于 KeyMint 安全级别。
 
-Two design choices shape the library.  Validation runs through a custom JCA
-provider instead of the stock PKIX validator.  `KeyAttestationProvider`
-(`external/keyattestation/src/main/kotlin/provider/KeyAttestationProvider.kt`)
-registers a `CertPathValidator` algorithm named `"KeyAttestation"`, backed by
-`KeyAttestationCertPathValidator`
-(`external/keyattestation/src/main/kotlin/provider/KeyAttestationCertPathValidator.kt`).
-That class exists because older devices emit chains that do not fully conform
-to RFC 5280 and so cannot be validated by the JDK's built-in
-`PKIXCertPathValidator`; the custom validator is deliberately more permissive
-about those chains.  Revocation is handled by a `PKIXRevocationChecker`
-subclass, `RevocationChecker`
-(`external/keyattestation/src/main/kotlin/provider/RevocationChecker.kt`), which
-fails any certificate whose hex serial appears in the caller-supplied revoked
-set.  The other choice is what the library leaves out: it ships only the
-verification logic and a set of well-known roots
-(`external/keyattestation/roots.json`).  Fetching the live revocation list
-(from the Android attestation status endpoint) and supplying the trust anchors
-are the caller's job, which keeps the library free of network and policy
-assumptions.
+该库的设计有两个选择。验证通过自定义的 JCA 提供程序（provider）进行，而不是标准的 PKIX 验证器。`KeyAttestationProvider`（`external/keyattestation/src/main/kotlin/provider/KeyAttestationProvider.kt`）注册了一个名为 `"KeyAttestation"` 的 `CertPathValidator` 算法，由 `KeyAttestationCertPathValidator`（`external/keyattestation/src/main/kotlin/provider/KeyAttestationCertPathValidator.kt`）支持。该类之所以存在，是因为较旧的设备发出的链并不完全符合 RFC 5280，因此无法由 JDK 内置的 `PKIXCertPathValidator` 验证；自定义验证器特意对这些链更加宽松。撤销处理由一个 `PKIXRevocationChecker` 子类 `RevocationChecker`（`external/keyattestation/src/main/kotlin/provider/RevocationChecker.kt`）完成，对于任何十六进制序列号出现在调用方提供的已撤销集合中的证书，该检查器都会使其失败。另一个选择是该库省略了什么：它只提供验证逻辑和一组已知的根证书（`external/keyattestation/roots.json`）。获取实时撤销列表（来自 Android 证明状态端点）并提供信任锚是调用方的职责，这使得该库不依赖于网络和策略。
 
-This is the verifier counterpart to the KeyMint producer path.  KeyMint mints
-the chain inside the TEE or StrongBox; `keyattestation` is what a relying party
-links in to check that chain.  The module is visible to
-`frameworks/base/core/java` and to vendor subpackages (per its `Android.bp`
-`visibility` list), so several callers share one implementation instead of each
-writing its own.
+这是与 KeyMint 生产者路径相对应的验证方。KeyMint 在 TEE 或 StrongBox 内生成链；`keyattestation` 是依赖方链接进来检查该链的库。该模块对 `frameworks/base/core/java` 和供应商子包可见（根据其 `Android.bp` 的 `visibility` 列表），因此多个调用方共享一个实现，而不是各自编写。
+## 40.14 Weaver：抗节流（Throttle-Resistant）的机密槽位
 
-## 40.14  Weaver: Throttle-Resistant Secret Slots
+Gatekeeper（第 40.6.1 节）在 TEE 内部验证知识因子并进行节流（throttling）。Weaver 是支撑该节流机制并将凭证与基于文件的加密（file-based encryption）绑定的存储原语。它提供一个固定的 *slot（槽位）* 数组，每个槽位存放一个键值对（key-value pair），只有提供正确的密钥才能读回对应的值。锁屏流程将一个由合成密码派生（synthetic-password-derived）的机密存储为 Weaver 的值，其键由用户凭证派生，因此只有当提供凭证且每槽位的节流机制允许时，加密密钥材料才会被释放。
 
-Gatekeeper (section 40.6.1) verifies a knowledge factor inside the TEE and
-throttles guessing.  Weaver is the storage primitive that backs that throttling
-and ties the credential to file-based encryption.  It provides a fixed array of
-*slots*, each holding a key-value pair, where the value can be read back only by
-presenting the correct key.  The lockscreen flow stores a
-synthetic-password-derived secret as a Weaver value, keyed by a secret derived
-from the user's credential, so that the encryption key material is released
-only when the credential is presented and the per-slot throttle permits it.
+HAL 合约位于 `hardware/interfaces/weaver/aidl/android/hardware/weaver/IWeaver.aidl`。它刻意保持小巧：`getConfig()` 报告槽位数和键/值的大小（建议至少 64 个槽位、16 字节的键和值）；`write()` 幂等地覆写一个槽位；`read(slotId, key)` 返回一个 `WeaverReadResponse`，其 `WeaverReadStatus` 为 `OK`（附带值）、`INCORRECT_KEY`、`THROTTLE` 或 `FAILED`；`getTimeout(slotId)` 报告剩余的节流时间。AIDL 明确规定了实现必须遵守的节流规则：节流是按槽位的，失败计数必须在重启后持久化，被节流的读取不能泄露任何信息且不能改变失败计数，密钥比较必须是恒定时间（constant-time）。有一条规则容易被忽略：失败计数必须在 *检查密钥之前* 递增，并且仅在成功时清零，这样攻击者就无法在不被计数的情况下尝试密钥。
 
-The HAL contract lives in
-`hardware/interfaces/weaver/aidl/android/hardware/weaver/IWeaver.aidl`.  It is
-deliberately small: `getConfig()` reports the slot count and key/value sizes
-(recommended at least 64 slots and 16-byte keys/values); `write()` overwrites a
-slot idempotently; `read(slotId, key)` returns a `WeaverReadResponse` whose
-`WeaverReadStatus` is `OK` (with the value), `INCORRECT_KEY`, `THROTTLE`, or
-`FAILED`; and `getTimeout(slotId)` reports the remaining throttle.  The AIDL
-spells out the throttle rules the implementation must honor: throttling is per
-slot, the failure count must be persisted across reboots, a throttled read must
-reveal nothing and must not change the failure count, and key comparison must
-be constant-time.  One rule is easy to miss: the failure count must be
-incremented *before* the key is checked and reset to zero only on success, so
-an attacker cannot test a key without the attempt being counted.
-
-`system/weaver` is the Rust *reference TA and HAL service* implementing that
-contract (it is not the HAL interface itself, which is under
-`hardware/interfaces/weaver`).  The core logic is `WeaverTa` in
-`system/weaver/ta/src/lib.rs`, which runs inside the secure environment and
-processes CBOR-encoded requests forwarded by the HAL service in
-`system/weaver/hal/src/lib.rs`.  Each `Slot` stores its `slot_key`,
-`slot_value`, a `failure_counter`, and a `last_checked_timestamp`.  The
-throttle policy is the `TIMEOUT_TABLE` in that file: failures 0-4 incur no
-delay, then the timeout grows steeply (1 minute at 5 failures, 5/15/30/90
-minutes, then hours, days, and ultimately years), and once the table is
-exhausted further attempts return a timeout of `i64::MAX`.  Slots are required
-to persist across boots and across an untrusted factory reset (with the value
-cleared), so the throttle cannot be reset by rebooting.  This is the
-hardware-backed counterpart to the in-TEE throttling that section 40.6.1
-describes for Gatekeeper.
+`system/weaver` 是实现该合约的 Rust *参考 TA 和 HAL 服务*（它本身不是 HAL 接口，后者位于 `hardware/interfaces/weaver` 下）。核心逻辑是 `system/weaver/ta/src/lib.rs` 中的 `WeaverTa`，它在安全环境内运行并处理由 `system/weaver/hal/src/lib.rs` 中的 HAL 服务转发的 CBOR 编码请求。每个 `Slot` 存储其 `slot_key`、`slot_value`、`failure_counter` 和 `last_checked_timestamp`。节流策略是该文件中的 `TIMEOUT_TABLE`：失败 0–4 次无延迟，之后超时急剧增长（5 次失败时 1 分钟，然后 5/15/30/90 分钟，接着是小时、天，最终是年），一旦表格用完，后续尝试返回超时 `i64::MAX`。槽位必须在重启后以及不可信恢复出厂设置（值被清除）后仍然持久化，因此无法通过重启来重置节流。这是第 40.6.1 节针对 Gatekeeper 描述的内 TEE 节流的硬件后端对应物。
 
 ```mermaid
 flowchart TD
@@ -4667,60 +3790,16 @@ flowchart TD
     HAL -->|"WeaverReadResponse"| LS
 ```
 
-The newest addition to the contract is `warmUp()`, a `oneway` hint added in
-Weaver AIDL v3 (in `hardware/interfaces/weaver/aidl`, not in `system/weaver`).
-It conveys that a read or write will probably happen within a few seconds (for
-example when the user starts entering their PIN), so an implementation whose
-secure hardware sits in a low-power state can begin transitioning to a ready
-state asynchronously, cutting the latency of the upcoming credential check.  It
-is purely advisory: reads and writes must still work without a preceding
-`warmUp()`, there is no matching cool-down call (implementations re-enter low
-power after an idle timeout, recommended at five seconds), and the method may
-be a no-op where it does not apply.
+合约中最新的新增是 `warmUp()`，一个在 Weaver AIDL v3 中新增的 `oneway` 提示（位于 `hardware/interfaces/weaver/aidl`，而非 `system/weaver` 中）。它传达读或写操作可能在几秒内发生（例如当用户开始输入 PIN 时），因此当安全硬件处于低功耗状态时，实现可以异步地开始过渡到就绪状态，从而减少即将到来的凭证检查的延迟。这纯粹是建议性的：读和写仍然必须能在没有先调用 `warmUp()` 的情况下正常工作，没有对应的冷却调用（实现在空闲超时后重新进入低功耗，建议为五秒），并且在不适用的地方该方法可以是空操作。
+## 40.15 Keystore 证书后处理器（Keystore Certificate Post-Processor）
 
-## 40.15  Keystore Certificate Post-Processor
+第 40.4.7 节描述了 Keystore 为硬件支持的密钥返回的证明证书链，第 40.13 节介绍了 `external/keyattestation`，即依赖方用来验证该链的库。Android 17 在*签发*侧添加了一个挂钩：在 Keystore 组装完证书链后，它可以将该链交给一个已注册的服务，该服务返回一个替换链。平台部分是一个 AIDL 合约加一个服务查找；实际的后处理工作留给任何以固定名称注册的服务。
 
-Section 40.4.7 describes the attestation certificate chain Keystore returns for
-a hardware-backed key, and section 40.13 covers `external/keyattestation`, the
-library a relying party uses to verify that chain.  Android 17 adds a hook on
-the *issuing* side: after Keystore has assembled the chain, it can hand the
-chain to a registered service that returns a replacement chain.  The platform
-piece is an AIDL contract plus a service lookup; the actual post-processing is
-left to whatever service is registered under a fixed name.
+该合约是 `IKeystoreCertificatePostProcessor`，位于包 `android.security.postprocessor` 中（`system/security/keystore2/aidl/android/security/postprocessor/IKeystoreCertificatePostProcessor.aidl`）。它有一个方法 `processKeystoreCertificates(in CertificateChain)`，该方法接受一个 `CertificateChain`（即一个 `leafCertificate` 加上由连接在一起的 DER 编码的中间证书和根证书组成的 `remainingChain`），并返回一个替换的 `CertificateChain`。实现服务派生自生成的 `BnKeystoreCertificatePostProcessor`。
 
-The contract is `IKeystoreCertificatePostProcessor`, in package
-`android.security.postprocessor`
-(`system/security/keystore2/aidl/android/security/postprocessor/IKeystoreCertificatePostProcessor.aidl`).
-It has one method, `processKeystoreCertificates(in CertificateChain)`, which
-takes a `CertificateChain` (a `leafCertificate` plus a `remainingChain` of the
-concatenated DER-encoded intermediates and root) and returns a replacement
-`CertificateChain`.  An implementing service derives from the generated
-`BnKeystoreCertificatePostProcessor`.
+Keystore 实际上会调用此挂钩，但仅在一条狭窄的路径上，并且仅当设置了运行时标志时。该调用位于 `system/security/keystore2/src/security_level.rs` 中处理使用 RKP 提供的证明密钥（`AttestationKeyInfo::RkpdProvisioned`）证明的密钥的分支中。该分支检查系统属性 `remote_provisioning.use_cert_processor`（默认值为 `false`）；当该属性被设置时，它会从 `postprocessor_client` 辅助 crate（`system/security/keystore2/postprocessor_client/src/lib.rs`）调用 `process_certificate_chain`，而不是仅仅将 RKP 链附加到结果中。Keystore 在启动时或对于常见的证明路径不会绑定后处理器；它仅在此处且仅在标志后面按名称查找一个。
 
-Keystore actually invokes this hook, but only on a narrow path and only when a
-runtime flag is set.  The call lives in
-`system/security/keystore2/src/security_level.rs`, in the branch that handles a
-key attested with an RKP-provisioned attestation key
-(`AttestationKeyInfo::RkpdProvisioned`).  That branch checks the system property
-`remote_provisioning.use_cert_processor` (default `false`); when it is set, it
-calls `process_certificate_chain` from the `postprocessor_client` helper crate
-(`system/security/keystore2/postprocessor_client/src/lib.rs`) instead of just
-appending the RKP chain to the result.  Keystore does not bind a post-processor
-at startup or for the common attestation paths; it looks one up by name only at
-this point and only behind the flag.
-
-The helper crate is where the lookup happens.  `process_certificate_chain`
-packs the leaf and remaining certificates into a `CertificateChain`, then calls
-`binder::wait_for_interface("rkp_cert_processor.service")` to find the
-registered post-processor and invokes `processKeystoreCertificates` on it.  The
-service name is hard-coded, the lookup runs on a worker thread with a 5-second
-timeout, and the result is fail-open: on success the returned chain replaces the
-original, and on any error (timeout, missing service, or a service-specific
-error) the helper logs a warning and falls back to the original Keystore chain.
-A timeout latches a process-wide flag so Keystore stops retrying the lookup
-until the next reboot.  So the hook is a registered-service contract that
-Keystore consults by name, not a chain of post-processors or a callback the
-caller supplies.
+辅助 crate 是进行查找的地方。`process_certificate_chain` 将叶证书和剩余证书打包成一个 `CertificateChain`，然后调用 `binder::wait_for_interface("rkp_cert_processor.service")` 来查找已注册的后处理器，并在其上调用 `processKeystoreCertificates`。服务名称是硬编码的，查找在工作线程上运行，超时时间为 5 秒，并且采用故障开放（fail-open）策略：成功时返回的链替换原始链，如果出现任何错误（超时、服务缺失或服务特定错误），辅助工具会记录警告并回退到原始 Keystore 链。超时会锁定一个进程范围的标志，使得 Keystore 停止重试查找，直到下次重启。因此，该挂钩是一个已注册的服务合约，Keystore 按名称查询它，而不是一个后处理器链或由调用者提供的回调。
 
 ```mermaid
 flowchart TD
@@ -4733,43 +3812,18 @@ flowchart TD
     HELPER -->|"timeout / error: fall back"| RESULT
 ```
 
-### 40.15.1  DroidfoodAttestationFixer: A Flag-Gated Reference Consumer
+### 40.15.1 DroidfoodAttestationFixer：一个受标志控制的参考消费者
 
-AOSP ships one consumer of this hook, `packages/services/DroidfoodAttestationFixer`,
-a Rust service that builds the binary `rkp_cert_processor`.  It is meant for
-dogfood and test devices whose factory-provisioned attestation chain needs to be
-fixed up, not for production.  `main.rs` registers the implementation under the
-expected name with `binder::register_lazy_service("rkp_cert_processor.service", ...)`,
-so it starts on demand when Keystore looks the service up.  `lib.rs` implements
-`processKeystoreCertificates` by base64-encoding the existing leaf and chain,
-POSTing them to a server over a small libcurl-backed C++ client (`src/curl`),
-and returning the server's replacement chain; on a decode or server error it
-returns a service-specific error, which leaves Keystore on the original chain.
+AOSP 附带了一个该挂钩的使用者，即 `packages/services/DroidfoodAttestationFixer`，这是一个构建二进制文件 `rkp_cert_processor` 的 Rust 服务。它旨在用于内部测试（dogfood）和测试设备，这些设备的工厂预置证明链需要修复，而非用于生产环境。`main.rs` 使用 `binder::register_lazy_service("rkp_cert_processor.service", ...)` 在预期名称下注册实现，因此当 Keystore 查找该服务时会按需启动。`lib.rs` 实现了 `processKeystoreCertificates`，通过对现有的叶证书和链进行 base64 编码，通过一个基于 libcurl 的小型 C++ 客户端（`src/curl`）将它们 POST 到服务器，并返回服务器的替换链；在解码或服务器错误时，它会返回一个服务特定的错误，这会使 Keystore 保持使用原始链。
 
-The build wires it as a `system_ext` component (`Android.bp`): the
-`rust_binary` is `system_ext_specific`, and its init script
-`droidfoodattestation.rc` installs a service that runs `/system_ext/bin/rkp_cert_processor`,
-declares `interface aidl rkp_cert_processor.service`, and is `oneshot` and
-`disabled` (started lazily by the service manager rather than at boot).  The
-whole package is gated by an aconfig flag,
-`android.security.postprocessor.droidfood_attestation_bringup`
-(`droidfood_attestation_flags.aconfig`, namespace `hardware_backed_security`,
-bug 361877215), declared `is_fixed_read_only` so it is fixed at build time and
-container `system_ext`.  The flag controls the package rollout; the
-`remote_provisioning.use_cert_processor` property controls whether Keystore
-attempts the lookup at all.  DroidfoodAttestationFixer is one reference
-implementation of the post-processor contract; the reusable platform addition is
-the `IKeystoreCertificatePostProcessor` AIDL and the named service lookup in
-Keystore, which any vendor service could implement instead.
+构建将其作为 `system_ext` 组件（`Android.bp`）：`rust_binary` 是 `system_ext_specific`，其初始化脚本 `droidfoodattestation.rc` 安装了一个运行 `/system_ext/bin/rkp_cert_processor` 的服务，声明了 `interface aidl rkp_cert_processor.service`，并且是 `oneshot` 和 `disabled`（由服务管理器按需启动，而非在启动时启动）。整个包受一个 aconfig 标志 `android.security.postprocessor.droidfood_attestation_bringup`（`droidfood_attestation_flags.aconfig`，命名空间 `hardware_backed_security`，bug 361877215）控制，该标志声明为 `is_fixed_read_only`，因此在构建时固定，且容器为 `system_ext`。该标志控制包的发布；`remote_provisioning.use_cert_processor` 属性控制 Keystore 是否尝试查找。DroidfoodAttestationFixer 是后处理器合约的一个参考实现；可重用的平台新增部分是 `IKeystoreCertificatePostProcessor` AIDL 和 Keystore 中的命名服务查找，任何供应商服务都可以替代实现它。
+## 40.16 动手尝试
 
-## 40.16  Try It
+本节提供动手练习，用于探索 Android 的安全子系统。
 
-This section provides hands-on exercises for exploring Android's security
-subsystems.
+### 练习 40.1：检查 SELinux 策略
 
-### Exercise 40.1: Inspect SELinux Policy
-
-Build the sepolicy and inspect its contents:
+构建 sepolicy 并检查其内容：
 
 ```bash
 # In the AOSP source tree
@@ -4785,7 +3839,7 @@ grep -c 'neverallow' private/*.te
 grep 'untrusted_app' private/seapp_contexts
 ```
 
-On a running device:
+在运行的设备上：
 
 ```bash
 # Check SELinux mode
@@ -4801,7 +3855,7 @@ adb shell dmesg | grep 'avc:  denied'
 adb shell ls -Z /data/data/com.example.myapp/
 ```
 
-### Exercise 40.2: Examine Verified Boot State
+### 练习 40.2：检查验证启动状态
 
 ```bash
 # Check the verified boot state from userspace
@@ -4819,7 +3873,7 @@ adb shell getprop ro.boot.vbmeta.device_state
 avbtool info_image --image boot.img
 ```
 
-### Exercise 40.3: Explore Keystore Keys
+### 练习 40.3：探索密钥库（Keystore）密钥
 
 ```bash
 # List all Keystore aliases for the current user
@@ -4840,7 +3894,7 @@ val keyPair = keyGen.generateKeyPair()
 adb shell dumpsys keystore2
 ```
 
-### Exercise 40.4: Verify App Sandbox Isolation
+### 练习 40.4：验证应用沙箱隔离
 
 ```bash
 # Check the UID of a running app
@@ -4859,7 +3913,7 @@ adb shell cat /proc/<pid>/attr/current
 # Output: u:r:untrusted_app:s0:c42,c256,c512,c768
 ```
 
-### Exercise 40.5: Inspect Encryption Status
+### 练习 40.5：检查加密状态
 
 ```bash
 # Check FBE status
@@ -4878,9 +3932,9 @@ adb shell ls /data/system_ce/0/
 adb shell dmctl table userdata
 ```
 
-### Exercise 40.6: Test Network Security Config
+### 练习 40.6：测试网络安全配置
 
-Create a test app with network security config:
+创建一个包含网络安全配置的测试应用：
 
 ```xml
 <!-- res/xml/network_security_config.xml -->
@@ -4904,7 +3958,7 @@ Create a test app with network security config:
     ... >
 ```
 
-Then test:
+然后进行测试：
 
 ```bash
 # HTTP connection should fail (cleartext blocked)
@@ -4912,7 +3966,7 @@ Then test:
 # HTTPS to other hosts should succeed
 ```
 
-### Exercise 40.7: Examine Trusty Services
+### 练习 40.7：检查 Trusty 服务
 
 ```bash
 # On a Trusty-enabled device, check for the Trusty IPC device
@@ -4928,9 +3982,9 @@ adb shell service check android.hardware.security.keymint.IKeyMintDevice/default
 adb shell service check android.hardware.gatekeeper.IGatekeeper/default
 ```
 
-### Exercise 40.8: Audit SELinux Policy Changes
+### 练习 40.8：审计 SELinux 策略变更
 
-Practice the audit2allow workflow:
+练习 audit2allow 工作流程：
 
 ```bash
 # 1. Capture denials
@@ -4950,9 +4004,9 @@ cd system/sepolicy
 mmm .
 ```
 
-### Exercise 40.9: Trace a Key Generation through the Stack
+### 练习 40.9：追踪密钥生成过程（贯穿整个技术栈）
 
-Use system tracing to follow a key generation from app to TEE:
+使用系统追踪来跟踪从应用到 TEE（可信执行环境）的密钥生成过程：
 
 ```bash
 # Enable tracing
@@ -4980,9 +4034,9 @@ duration_ms: 10000
 EOF
 ```
 
-### Exercise 40.10: Build and Flash Custom AVB Keys
+### 练习 40.10：构建并刷写自定义 AVB 密钥
 
-For development purposes only, on an unlocked device:
+仅用于开发目的，在已解锁的设备上：
 
 ```bash
 # Generate a new RSA 4096 key pair
@@ -5011,12 +4065,11 @@ fastboot flash vbmeta vbmeta.img
 fastboot flash boot boot.img
 ```
 
-### Exercise 40.11: Write a Custom SELinux Policy for a New Daemon
+### 练习 40.11：为新守护进程编写自定义 SELinux 策略
 
-This exercise walks through creating SELinux policy from scratch for a
-hypothetical new system daemon called `my_daemon`.
+本练习将逐步指导如何为一个假设的新系统守护进程 `my_daemon` 从头创建 SELinux 策略。
 
-**Step 1: Create the type definition** (`system/sepolicy/public/my_daemon.te`):
+**第 1 步：创建类型定义**（`system/sepolicy/public/my_daemon.te`）：
 ```te
 # Type for the my_daemon process
 type my_daemon, domain;
@@ -5025,7 +4078,7 @@ type my_daemon, domain;
 type my_daemon_exec, exec_type, file_type, system_file_type;
 ```
 
-**Step 2: Create the private policy** (`system/sepolicy/private/my_daemon.te`):
+**第 2 步：创建私有策略**（`system/sepolicy/private/my_daemon.te`）：
 ```te
 # Domain transition from init
 init_daemon_domain(my_daemon)
@@ -5046,27 +4099,27 @@ get_prop(my_daemon, system_prop)
 net_domain(my_daemon)
 ```
 
-**Step 3: Add file_contexts**:
+**第 3 步：添加 file_contexts**：
 ```
 /system/bin/my_daemon  u:object_r:my_daemon_exec:s0
 /data/misc/my_daemon(/.*)? u:object_r:my_daemon_data_file:s0
 ```
 
-**Step 4: Add service_contexts** (if registering a binder service):
+**第 4 步：添加 service_contexts**（如果注册了 Binder 服务）：
 ```
 my_daemon_service  u:object_r:my_daemon_service:s0
 ```
 
-**Step 5: Build and verify**:
+**第 5 步：构建并验证**：
 ```bash
 mmm system/sepolicy
 # Check for neverallow violations
 # Deploy and test
 ```
 
-### Exercise 40.12: Analyze the Authentication Flow
+### 练习 40.12：分析认证流程
 
-Trace the complete flow from screen unlock to key availability:
+追踪从屏幕解锁到密钥可用的完整流程：
 
 ```bash
 # Enable verbose Keystore logging
@@ -5082,9 +4135,9 @@ adb logcat -s keystore2:* GateKeeper:* Fingerprint:*
 # - Super key unlocking
 ```
 
-### Exercise 40.13: Measure the Security Surface
+### 练习 40.13：衡量安全攻击面
 
-Quantify the security-relevant code:
+量化与安全相关的代码量：
 
 ```bash
 # Count SELinux rules
@@ -5102,7 +4155,7 @@ find hardware/interfaces/biometrics -name "*.aidl" | wc -l
 wc -l external/avb/libavb/*.c external/avb/libavb/*.h
 ```
 
-### Exercise 40.14: Examine Verified Boot on a Real Device
+### 练习 40.14：在真实设备上检查验证启动
 
 ```bash
 # Dump the full vbmeta information
@@ -5124,7 +4177,7 @@ adb shell cat /proc/device-mapper/verity/status
 adb shell dmctl status system
 ```
 
-### Exercise 40.15: Explore Hardware-Backed Key Properties
+### 练习 40.15：探索硬件支持的密钥属性
 
 ```java
 // In an Android app, generate a key and inspect its properties
@@ -5160,73 +4213,64 @@ Certificate[] chain = ks.getCertificateChain("test_hwbound_key");
 ```
 
 ---
+## 摘要
 
-## Summary
+Android 的安全性并非单一功能，而是一套环环相扣的机制组合，每一层都提供防御，即使相邻层被攻破：
 
-Android's security is not a single feature but an interlocking set of
-mechanisms, each providing defense even when neighboring layers are
-compromised:
-
-| Layer | Mechanism | Protects Against |
+| 层级 | 机制 | 防御对象 |
 |-------|-----------|-----------------|
-| Hardware | Root of trust, TEE, StrongBox | Physical attacks, key extraction |
-| Boot | AVB, dm-verity | OS tampering, rollback attacks |
-| Kernel | SELinux, seccomp, namespaces | Privilege escalation, policy bypass |
-| Storage | FBE, metadata encryption | Data theft from powered-off device |
-| Framework | Keystore2, permissions, app sandbox | App-to-app attacks, unauthorized access |
-| Network | NSC, certificate pinning, CT | Man-in-the-middle, traffic interception |
-| User auth | Gatekeeper, biometrics | Unauthorized physical access |
+| 硬件 | 信任根、TEE、StrongBox | 物理攻击、密钥提取 |
+| 启动 | AVB、dm-verity | 操作系统篡改、回滚攻击 |
+| 内核 | SELinux、seccomp、命名空间 | 权限提升、策略绕过 |
+| 存储 | FBE、元数据加密 | 关机设备的数据窃取 |
+| 框架 | Keystore2、权限、应用沙箱 | 应用间攻击、未授权访问 |
+| 网络 | NSC、证书绑定、CT | 中间人攻击、流量拦截 |
+| 用户认证 | Gatekeeper、生物识别 | 未授权的物理访问 |
 
-The key insight is that these layers are not alternatives -- they are
-**cumulative**.  An attacker must defeat all of them simultaneously to fully
-compromise a device.  Each layer assumes the layer below it might be
-partially compromised and provides independent protection.  Android 17 extends
-the same philosophy to new fronts: post-quantum signatures hedge against future
-cryptographic breaks, and moving the root-of-trust HALs into protected VMs
-shrinks the host attack surface that can reach them.
+关键洞察在于，这些层级并非互斥——它们是**累积**的。攻击者必须同时攻破所有层级才能完全控制设备。每一层都假设其下层可能部分受损，并提供独立保护。Android 17 将同样的理念延伸至新领域：后量子签名（post-quantum signatures）防范未来的加密破译，将信任根 HAL 移入受保护的 VM 中，缩小了可触及它们的主机攻击面。
 
-### Key Source Files Reference
+### 关键源文件参考
 
-| Path | Component | Language |
+| 路径 | 组件 | 语言 |
 |------|-----------|---------|
-| `system/sepolicy/` | SELinux policy | SELinux TE |
-| `system/sepolicy/public/` | Exported types & attributes | SELinux TE |
-| `system/sepolicy/private/` | Platform-private policy | SELinux TE |
-| `system/sepolicy/vendor/` | Vendor HAL policy | SELinux TE |
-| `external/avb/` | Android Verified Boot | C |
-| `external/avb/libavb/` | Core AVB library | C |
-| `external/avb/avbtool.py` | AVB build tool | Python |
-| `system/security/keystore2/` | Keystore2 service | Rust |
-| `system/security/keystore2/src/` | Keystore2 core modules | Rust |
-| `system/security/keystore2/aidl/` | Keystore2 AIDL interface | AIDL |
-| `system/core/trusty/` | Trusty HAL integrations | Rust/C++ |
-| `system/core/trusty/keymint/` | KeyMint HAL for Trusty | Rust |
-| `system/core/trusty/gatekeeper/` | Gatekeeper HAL for Trusty | C++ |
-| `system/core/trusty/confirmationui/` | Confirmation UI for Trusty | C++ |
+| `system/sepolicy/` | SELinux 策略 | SELinux TE |
+| `system/sepolicy/public/` | 导出的类型与属性 | SELinux TE |
+| `system/sepolicy/private/` | 平台私有策略 | SELinux TE |
+| `system/sepolicy/vendor/` | 供应商 HAL 策略 | SELinux TE |
+| `external/avb/` | Android 验证启动 | C |
+| `external/avb/libavb/` | AVB 核心库 | C |
+| `external/avb/avbtool.py` | AVB 构建工具 | Python |
+| `system/security/keystore2/` | Keystore2 服务 | Rust |
+| `system/security/keystore2/src/` | Keystore2 核心模块 | Rust |
+| `system/security/keystore2/aidl/` | Keystore2 AIDL 接口 | AIDL |
+| `system/core/trusty/` | Trusty HAL 集成 | Rust/C++ |
+| `system/core/trusty/keymint/` | Trusty 的 KeyMint HAL | Rust |
+| `system/core/trusty/gatekeeper/` | Trusty 的 Gatekeeper HAL | C++ |
+| `system/core/trusty/confirmationui/` | Trusty 的确认 UI | C++ |
 | `system/core/trusty/secretkeeper/` | SecretKeeper HAL | Rust |
-| `system/core/trusty/confirmationui/` | Trusty ConfirmationUI HAL (links libteeui) | C++ |
-| `system/teeui/libteeui/` | Protected Confirmation rendering engine | C++ |
-| `system/nvram/` | Access-controlled NVRAM reference HAL | C++ |
-| `hardware/interfaces/security/authgraph/aidl/` | AuthGraph AKE HAL interface | AIDL |
-| `system/authgraph/` | AuthGraph AKE reference implementation | Rust |
-| `system/authgraph/core/src/keyexchange.rs` | AuthGraph handshake state machine | Rust |
-| `system/secretkeeper/` | SecretKeeper reference implementation | Rust |
-| `hardware/interfaces/security/see/authmgr/aidl/` | SEE AuthMgr authorization HAL | AIDL |
-| `system/core/trusty/libtrusty/` | IPC library for Trusty | C |
-| `trusty/` | Trusty TEE OS | C |
-| `trusty/kernel/` | Trusty kernel (Little Kernel) | C |
-| `trusty/user/` | Trusty userspace TAs | C |
-| `system/vold/` | Volume daemon (encryption) | C++ |
-| `system/vold/FsCrypt.cpp` | File-Based Encryption | C++ |
-| `system/vold/MetadataCrypt.cpp` | Metadata encryption | C++ |
-| `system/vold/KeyStorage.cpp` | Key storage and wrapping | C++ |
-| `hardware/interfaces/biometrics/` | Biometric HALs | AIDL/C++ |
-| `hardware/interfaces/biometrics/fingerprint/aidl/` | Fingerprint HAL | AIDL |
-| `hardware/interfaces/biometrics/face/aidl/` | Face HAL | AIDL |
+| `system/core/trusty/confirmationui/` | Trusty ConfirmationUI HAL（链接 libteeui） | C++ |
+| `system/teeui/libteeui/` | 受保护的确认渲染引擎 | C++ |
+| `system/nvram/` | 访问控制的 NVRAM 参考 HAL | C++ |
+| `hardware/interfaces/security/authgraph/aidl/` | AuthGraph AKE HAL 接口 | AIDL |
+| `system/authgraph/` | AuthGraph AKE 参考实现 | Rust |
+| `system/authgraph/core/src/keyexchange.rs` | AuthGraph 握手状态机 | Rust |
+| `system/secretkeeper/` | SecretKeeper 参考实现 | Rust |
+| `hardware/interfaces/security/see/authmgr/aidl/` | SEE AuthMgr 授权 HAL | AIDL |
+| `system/core/trusty/libtrusty/` | Trusty 的 IPC 库 | C |
+| `trusty/` | Trusty TEE 操作系统 | C |
+| `trusty/kernel/` | Trusty 内核（Little Kernel） | C |
+| `trusty/user/` | Trusty 用户空间 TA | C |
+| `system/vold/` | 卷守护进程（加密） | C++ |
+| `system/vold/FsCrypt.cpp` | 基于文件的加密 | C++ |
+| `system/vold/MetadataCrypt.cpp` | 元数据加密 | C++ |
+| `system/vold/KeyStorage.cpp` | 密钥存储与封装 | C++ |
+| `hardware/interfaces/biometrics/` | 生物识别 HAL | AIDL/C++ |
+| `hardware/interfaces/biometrics/fingerprint/aidl/` | 指纹 HAL | AIDL |
+| `hardware/interfaces/biometrics/face/aidl/` | 面部 HAL | AIDL |
 | `hardware/interfaces/security/keymint/aidl/` | KeyMint HAL | AIDL |
-| `system/keymint/common/src/crypto/mldsa.rs` | ML-DSA post-quantum keys (Android 17) | Rust |
-| `system/keymint/ta/src/clock.rs` | KeyMint-hosted secure clock | Rust |
-| `system/security/keystore2/src/remote_provisioning.rs` | RKP routing and gating | Rust |
-| `system/security/keystore2/postprocessor_client/` | Attestation cert post-processing client | Rust |
-| `packages/services/DroidfoodAttestationFixer/` | RKP cert post-processor service | Rust/C++ |
-| `frameworks/base/packages/NetworkSecurityConfig/` | Network security | Java |
+| `system/keymint/common/src/crypto/mldsa.rs` | ML-DSA 后量子密钥（Android 17） | Rust |
+| `system/keymint/ta/src/clock.rs` | KeyMint 托管的安全时钟 | Rust |
+| `system/security/keystore2/src/remote_provisioning.rs` | RKP 路由与门控 | Rust |
+| `system/security/keystore2/postprocessor_client/` | 认证证书后处理客户端 | Rust |
+| `packages/services/DroidfoodAttestationFixer/` | RKP 证书后处理服务 | Rust/C++ |
+| `frameworks/base/packages/NetworkSecurityConfig/` | 网络安全 | Java |

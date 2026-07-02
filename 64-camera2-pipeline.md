@@ -1,42 +1,25 @@
-# Chapter 64: Camera2 Pipeline Deep Dive
+# 第64章：Camera2 Pipeline 深入剖析
 
-The camera subsystem is among the most complex and performance-critical
-pipelines in AOSP.  A single photo capture can involve dozens of metadata
-keys, multiple output surfaces, 3A (auto-exposure, auto-focus,
-auto-white-balance) convergence loops, hardware ISP configuration, and
-multi-frame noise-reduction -- all orchestrated across Java framework code,
-a native C++ `CameraService`, AIDL/HIDL HAL interfaces, and vendor silicon.
+相机子系统是 AOSP 中最复杂且对性能要求最高的管线之一。单次拍照可能涉及数十个元数据（metadata）键、多个输出表面（output surface）、3A（自动曝光、自动对焦、自动白平衡）收敛循环、硬件 ISP 配置以及多帧降噪——所有这些都需要在 Java 框架代码、原生 C++ 的「CameraService」、AIDL/HIDL HAL 接口以及供应商芯片之间协同完成。
 
-This chapter traces the entire path from the application-facing `CameraManager`
-down through `CameraService`, `Camera3Device`, the camera HAL, and back up
-through `CaptureResult` delivery.  Every class, callback, and thread mentioned
-here is annotated with the exact AOSP source file where it lives.
+本章将跟踪从应用层「CameraManager」向下经过「CameraService」、「Camera3Device」、相机 HAL，再向上通过「CaptureResult」交付的完整路径。文中提及的每个类、回调函数和线程都标注了其在 AOSP 源码中的精确文件路径。
 
 ---
+## 64.1 Camera2 架构
 
-## 64.1 Camera2 Architecture
+### 64.1.1 四层栈
 
-### 64.1.1 The Four-Layer Stack
+Camera2 子系统涵盖四层：
 
-The Camera2 subsystem spans four layers:
+1. **框架 Java（Framework Java）** -- `android.hardware.camera2.*`。应用程序与 `CameraManager`、`CameraDevice`、`CameraCaptureSession`、`CaptureRequest` 和 `CaptureResult` 交互。
 
-1. **Framework Java** -- `android.hardware.camera2.*`.  Applications interact
-   with `CameraManager`, `CameraDevice`, `CameraCaptureSession`,
-   `CaptureRequest`, and `CaptureResult`.
+2. **相机服务（Camera Service，C++）** -- 位于 `frameworks/av/services/camera/libcameraservice/` 的 `CameraService`、`CameraDeviceClient` 和 `Camera3Device`。这个原生服务作为 `media.camera` Binder 服务运行，管理客户端连接，强制执行权限，并驱动 HAL。
 
-2. **Camera Service (C++)** -- `CameraService`, `CameraDeviceClient`, and
-   `Camera3Device` in `frameworks/av/services/camera/libcameraservice/`.  This
-   native service runs as the `media.camera` Binder service, manages client
-   connections, enforces permissions, and drives the HAL.
+3. **相机 HAL（Camera HAL）** -- 供应商提供的 `ICameraDevice` / `ICameraDeviceSession` 实现（AIDL 或 HIDL）。HAL 将 Camera2 捕获请求转换为硬件 ISP 寄存器写入。
 
-3. **Camera HAL** -- The vendor-supplied `ICameraDevice` / `ICameraDeviceSession`
-   implementation (AIDL or HIDL).  The HAL translates Camera2 capture requests
-   into hardware ISP register writes.
+4. **硬件 ISP / 传感器（Hardware ISP / Sensor）** -- 实际的图像信号处理器和传感器硅片。
 
-4. **Hardware ISP / Sensor** -- The actual image signal processor and sensor
-   silicon.
-
-### 64.1.2 End-to-End Architecture Diagram
+### 64.1.2 端到端架构图
 
 ```mermaid
 graph TD
@@ -87,28 +70,25 @@ graph TD
     FP -->|CaptureResult| CD
 ```
 
-### 64.1.3 CameraManager -- The Entry Point
+### 64.1.3 CameraManager -- 入口点
 
-`CameraManager` is the system service that applications obtain via
-`Context.getSystemService(Context.CAMERA_SERVICE)`.  It is annotated with
-`@SystemService(Context.CAMERA_SERVICE)` in the source.
+`CameraManager` 是应用程序通过 `Context.getSystemService(Context.CAMERA_SERVICE)` 获取的系统服务。在源代码中，它使用 `@SystemService(Context.CAMERA_SERVICE)` 注解。
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CameraManager.java
 ```
 
-Key responsibilities:
+关键职责：
 
-| Method | Purpose |
-|--------|---------|
-| `getCameraIdList()` | Returns String array of available camera IDs |
-| `getCameraCharacteristics(id)` | Returns static metadata for a camera |
-| `openCamera(id, callback, handler)` | Opens a camera device asynchronously |
-| `registerAvailabilityCallback()` | Notifies when cameras become available/unavailable |
-| `getConcurrentCameraIds()` | Returns sets of camera IDs that can operate simultaneously |
+| 方法 | 用途 |
+|------|------|
+| `getCameraIdList()` | 返回可用相机 ID 的字符串数组 |
+| `getCameraCharacteristics(id)` | 返回相机的静态元数据 |
+| `openCamera(id, callback, handler)` | 异步打开相机设备 |
+| `registerAvailabilityCallback()` | 当相机可用/不可用时通知 |
+| `getConcurrentCameraIds()` | 返回可以同时操作的相机 ID 集合 |
 
-Internally, `CameraManager` obtains a reference to `ICameraService` via
-`ServiceManager.getService("media.camera")` and caches it:
+在内部，`CameraManager` 通过 `ServiceManager.getService("media.camera")` 获取对 `ICameraService` 的引用并缓存它：
 
 ```java
 // Simplified from CameraManager.java
@@ -121,41 +101,35 @@ private ICameraService getCameraServiceLocked() {
 }
 ```
 
-The `CameraManager` maintains three internal caches:
+`CameraManager` 维护三个内部缓存：
 
-1. **Device ID cache** -- The list of camera IDs, updated via
-   `ICameraServiceListener.onStatusChanged()` callbacks.
+1. **设备 ID 缓存（Device ID cache）** -- 相机 ID 列表，通过 `ICameraServiceListener.onStatusChanged()` 回调更新。
 
-2. **Characteristics cache** -- `CameraCharacteristics` objects keyed by
-   camera ID, populated lazily on first `getCameraCharacteristics()` call.
+2. **特性缓存（Characteristics cache）** -- 以相机 ID 为键的 `CameraCharacteristics` 对象，在首次调用 `getCameraCharacteristics()` 时惰性填充。
 
-3. **Multi-resolution configuration cache** -- Maps logical camera IDs to
-   physical camera stream configurations, cached because the computation
-   requires many Binder calls.
+3. **多分辨率配置缓存（Multi-resolution configuration cache）** -- 将逻辑相机 ID 映射到物理相机流配置，由于计算需要多次 Binder 调用而缓存。
 
-### 64.1.4 CameraDevice -- The Device Handle
+### 64.1.4 CameraDevice -- 设备句柄
 
-`CameraDevice` is an abstract class representing an opened camera.  The
-concrete implementation is `CameraDeviceImpl` in the `impl/` package.
+`CameraDevice` 是一个抽象类，代表已打开的相机。具体实现是 `impl/` 包中的 `CameraDeviceImpl`。
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CameraDevice.java
         frameworks/base/core/java/android/hardware/camera2/impl/CameraDeviceImpl.java
 ```
 
-CameraDevice defines the request template constants used to create
-pre-configured capture requests:
+CameraDevice 定义了用于创建预配置捕获请求的请求模板常量：
 
-| Template Constant | Value | Use Case |
-|-------------------|-------|----------|
-| `TEMPLATE_PREVIEW` | 1 | Preview with high frame rate priority |
-| `TEMPLATE_STILL_CAPTURE` | 2 | Still image with quality priority |
-| `TEMPLATE_RECORD` | 3 | Video recording with stable frame rate |
-| `TEMPLATE_VIDEO_SNAPSHOT` | 4 | Still image during video recording |
-| `TEMPLATE_ZERO_SHUTTER_LAG` | 5 | ZSL capture |
-| `TEMPLATE_MANUAL` | 6 | Manual control with all auto disabled |
+| 模板常量 | 值 | 用例 |
+|-----------|-----|------|
+| `TEMPLATE_PREVIEW` | 1 | 预览，高帧率优先 |
+| `TEMPLATE_STILL_CAPTURE` | 2 | 静态图像，质量优先 |
+| `TEMPLATE_RECORD` | 3 | 视频录制，稳定帧率 |
+| `TEMPLATE_VIDEO_SNAPSHOT` | 4 | 视频录制期间拍摄静态图像 |
+| `TEMPLATE_ZERO_SHUTTER_LAG` | 5 | ZSL 捕获 |
+| `TEMPLATE_MANUAL` | 6 | 手动控制，禁用所有自动 |
 
-The `StateCallback` abstract inner class provides the lifecycle notifications:
+`StateCallback` 抽象内部类提供生命周期通知：
 
 ```mermaid
 stateDiagram-v2
@@ -175,31 +149,25 @@ stateDiagram-v2
     Closed --> [*]
 ```
 
-### 64.1.5 CameraDeviceImpl -- The Java-Side Implementation
+### 64.1.5 CameraDeviceImpl -- Java 端实现
 
-`CameraDeviceImpl` is the concrete implementation of the abstract
-`CameraDevice` class.  It lives in the application process and communicates
-with `CameraDeviceClient` in the camera service via the `ICameraDeviceUser`
-Binder interface.
+`CameraDeviceImpl` 是抽象类 `CameraDevice` 的具体实现。它位于应用程序进程中，通过 `ICameraDeviceUser` Binder 接口与相机服务中的 `CameraDeviceClient` 通信。
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/impl/CameraDeviceImpl.java
 ```
 
-Key internal components:
+关键内部组件：
 
-| Component | Purpose |
-|-----------|---------|
-| `ICameraDeviceUser mRemoteDevice` | Binder proxy to CameraDeviceClient |
-| `FrameNumberTracker mFrameNumberTracker` | Orders result delivery |
-| `SparseArray<CaptureCallbackHolder> mCaptureCallbackMap` | Maps sequence IDs to callbacks |
-| `RequestLastFrameNumbersHolder` | Tracks last frame number per request type |
-| `CameraDeviceCallbacks` | Inner class receiving results from service |
+| 组件 | 用途 |
+|---------|-------|
+| `ICameraDeviceUser mRemoteDevice` | 到 CameraDeviceClient 的 Binder 代理 |
+| `FrameNumberTracker mFrameNumberTracker` | 对结果交付进行排序 |
+| `SparseArray<CaptureCallbackHolder> mCaptureCallbackMap` | 将序列 ID 映射到回调 |
+| `RequestLastFrameNumbersHolder` | 跟踪每种请求类型的最后一个帧号 |
+| `CameraDeviceCallbacks` | 从服务接收结果的内部类 |
 
-The `CameraDeviceCallbacks` inner class implements the
-`ICameraDeviceCallbacks` AIDL interface and is the primary result delivery
-path.  When the camera service completes processing a frame, it invokes
-methods on this callback object:
+`CameraDeviceCallbacks` 内部类实现了 `ICameraDeviceCallbacks` AIDL 接口，是主要的结果交付路径。当相机服务完成帧处理时，它会调用此回调对象上的方法：
 
 ```java
 // Simplified from CameraDeviceImpl.CameraDeviceCallbacks
@@ -226,55 +194,45 @@ public class CameraDeviceCallbacks extends ICameraDeviceCallbacks.Stub {
 }
 ```
 
-### 64.1.6 Hardware Support Levels
+### 64.1.6 硬件支持级别
 
-The Camera2 API defines hardware support levels that indicate what features
-a device can provide.  These are queried via
-`CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL`:
+Camera2 API 定义了硬件支持级别，指示设备可以提供哪些功能。这些级别通过 `CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL` 查询：
 
-| Level | Description |
+| 级别 | 描述 |
 |-------|-------------|
-| `LEGACY` | Backward compatibility mode with minimal Camera2 support |
-| `LIMITED` | Roughly equivalent to the deprecated Camera API |
-| `EXTERNAL` | Removable camera (e.g., USB), slightly less than LIMITED |
-| `FULL` | Full Camera2 feature set (manual control, per-frame control, RAW) |
-| `LEVEL_3` | YUV reprocessing + RAW + full manual + all of FULL |
+| `LEGACY` | 向后兼容模式，仅提供最小 Camera2 支持 |
+| `LIMITED` | 大致相当于已废弃的 Camera API |
+| `EXTERNAL` | 可移除相机（例如 USB），略低于 LIMITED |
+| `FULL` | 完整的 Camera2 功能集（手动控制、逐帧控制、RAW） |
+| `LEVEL_3` | YUV 再处理 + RAW + 完整手动 + 所有 FULL 功能 |
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CameraCharacteristics.java
         frameworks/base/core/java/android/hardware/camera2/CameraMetadata.java
 ```
 
-### 64.1.7 CameraCaptureSession -- The Configured Pipeline
+### 64.1.7 CameraCaptureSession -- 已配置的流水线
 
-A `CameraCaptureSession` represents a configured set of output surfaces.
-Creating a session is expensive (hundreds of milliseconds) because the
-camera device must configure its internal pipelines and allocate memory
-buffers.
+`CameraCaptureSession` 表示一组已配置的输出 Surface。创建会话成本较高（数百毫秒），因为相机设备必须配置其内部流水线并分配内存缓冲区。
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CameraCaptureSession.java
         frameworks/base/core/java/android/hardware/camera2/impl/CameraCaptureSessionImpl.java
 ```
 
-The session provides two modes of capture submission:
+会话提供两种捕获提交模式：
 
-1. **Single capture** -- `capture(CaptureRequest, CaptureCallback, Handler)`.
-   Submits one request; used for still photos.
+1. **单次捕获（Single capture）** -- `capture(CaptureRequest, CaptureCallback, Handler)`。提交一个请求；用于静态照片。
 
-2. **Repeating request** -- `setRepeatingRequest(CaptureRequest, CaptureCallback, Handler)`.
-   The request is re-submitted continuously until `stopRepeating()` is called
-   or a new repeating request replaces it.  Used for preview and video.
+2. **重复请求（Repeating request）** -- `setRepeatingRequest(CaptureRequest, CaptureCallback, Handler)`。请求被连续重新提交，直到调用 `stopRepeating()` 或新的重复请求替换它。用于预览和视频。
 
-The session also supports:
+会话还支持：
 
-- **Burst capture** -- `captureBurst(List<CaptureRequest>, ...)` submits
-  multiple requests atomically.
+- **连拍捕获（Burst capture）** -- `captureBurst(List<CaptureRequest>, ...)` 原子地提交多个请求。
 
-- **Buffer pre-allocation** -- `prepare(Surface)` pre-allocates output
-  buffers to avoid first-frame allocation latency.
+- **缓冲区预分配（Buffer pre-allocation）** -- `prepare(Surface)` 预分配输出缓冲区以避免首帧分配延迟。
 
-Session lifecycle callbacks:
+会话生命周期回调：
 
 ```mermaid
 stateDiagram-v2
@@ -291,27 +249,25 @@ stateDiagram-v2
     Closed --> [*]
 ```
 
-### 64.1.8 Session Configuration via OutputConfiguration
+### 64.1.8 通过 OutputConfiguration 进行会话配置
 
-Starting with API 24, sessions are configured using `SessionConfiguration`
-and `OutputConfiguration` objects that provide more control over how output
-streams are set up:
+从 API 24 开始，使用 `SessionConfiguration` 和 `OutputConfiguration` 对象配置会话，这些对象提供了对输出流设置方式的更多控制：
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/params/OutputConfiguration.java
         frameworks/base/core/java/android/hardware/camera2/params/SessionConfiguration.java
 ```
 
-`OutputConfiguration` supports:
+`OutputConfiguration` 支持：
 
-| Feature | Method | Purpose |
+| 特性 | 方法 | 用途 |
 |---------|--------|---------|
-| Surface sharing | `enableSurfaceSharing()` | Multiple consumers on one stream |
-| Physical camera | `setPhysicalCameraId()` | Route stream to specific physical camera |
-| Deferred surface | Constructor with `Size` + `Class` | Configure stream before Surface exists |
-| Group ID | `OutputConfiguration(int, Surface)` | Group related outputs |
+| Surface 共享 | `enableSurfaceSharing()` | 一个流上的多个消费者 |
+| 物理相机 | `setPhysicalCameraId()` | 将流路由到特定物理相机 |
+| 延迟 Surface | 使用 `Size` + `Class` 的构造函数 | 在 Surface 存在之前配置流 |
+| 组 ID | `OutputConfiguration(int, Surface)` | 对相关输出进行分组 |
 
-`SessionConfiguration` wraps the complete configuration:
+`SessionConfiguration` 包装完整的配置：
 
 ```java
 // Example: Creating a SessionConfiguration
@@ -329,15 +285,9 @@ SessionConfiguration config = new SessionConfiguration(
 cameraDevice.createCaptureSession(config);
 ```
 
-### 64.1.9 Updating Output Surfaces Without Reconfiguring (Android 17)
+### 64.1.9 无需重新配置即可更新输出 Surface（Android 17）
 
-Before Android 17 the only way to change which `Surface` an output stream wrote
-to was `finalizeOutputConfigurations()`, and that only filled in a deferred
-surface once. Replacing a surface that already had one, or swapping surfaces to
-move between two preview targets, meant tearing the session down and building a
-new one, which drops frames during the gap. Android 17 adds
-`updateOutputConfigurations()` on `CameraCaptureSession` for in-place surface
-changes:
+在 Android 17 之前，更改输出流写入哪个 `Surface` 的唯一方法是 `finalizeOutputConfigurations()`，而且该方法只能填充一次延迟 Surface。替换已有 Surface 的 Surface，或交换 Surface 以在两个预览目标之间移动，意味着需要拆除会话并构建一个新会话，这会在间隙期间丢弃帧。Android 17 在 `CameraCaptureSession` 上添加了 `updateOutputConfigurations()`，用于就地 Surface 更改：
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CameraCaptureSession.java, line 1072
@@ -350,21 +300,9 @@ public void updateOutputConfigurations(@NonNull List<OutputConfiguration> config
         throws CameraAccessException;
 ```
 
-The list size must equal the number of outputs the session was created with;
-this call replaces surfaces, it does not add or remove streams. Each supplied
-`OutputConfiguration` is matched back to an existing stream by its properties
-(size, format, and so on) rather than by identity, so the new configuration can
-carry a fresh surface added with `OutputConfiguration.addSurface()` or be marked
-deferred again with `makeDeferredAndRemoveSurfaces()`. The method is gated by the
-`FLAG_SEAMLESS_TRANSITIONS` flag and is the API behind seamless use-case
-transitions: an app can swap the preview surface, or fill in a deferred capture
-surface, without re-running `createCaptureSession()`.
+列表大小必须等于创建会话时的输出数量；此调用替换 Surface，不会添加或删除流。每个提供的 `OutputConfiguration` 根据其属性（大小、格式等）而不是身份匹配回现有流，因此新配置可以携带通过 `OutputConfiguration.addSurface()` 添加的新 Surface，或通过 `makeDeferredAndRemoveSurfaces()` 再次标记为延迟。该方法受 `FLAG_SEAMLESS_TRANSITIONS` 标志控制，是无缝用例切换的 API：应用程序可以交换预览 Surface，或填充延迟捕获 Surface，而无需重新运行 `createCaptureSession()`。
 
-The implementation in `CameraDeviceImpl.updateOutputConfigurations()` builds two
-maps of the currently configured outputs, one keyed by the configuration as-is
-and one keyed by its deferred form, then matches each new configuration to a
-stream id. The matched stream ids and new configurations are forwarded over a
-single binder call:
+`CameraDeviceImpl.updateOutputConfigurations()` 的实现构建当前配置输出的两个映射，一个按配置本身键控，另一个按延迟形式键控，然后将每个新配置匹配到流 ID。匹配的流 ID 和新配置通过一次 Binder 调用转发：
 
 ```
 Source: frameworks/av/camera/aidl/android/hardware/camera2/ICameraDeviceUser.aidl, line 260
@@ -374,29 +312,21 @@ Source: frameworks/av/camera/aidl/android/hardware/camera2/ICameraDeviceUser.aid
 void updateOutputConfigurations(in int[] streamIds, in OutputConfiguration[] configurations);
 ```
 
-Active requests that target a replaced surface are stopped by the call. When a
-surface that has in-flight buffers is replaced, the framework holds a weak
-reference to the old surface (`mReplacedOutputs` in `CameraDeviceImpl`) so that
-outstanding buffers can drain and return before the old producer connection is
-torn down. Stale entries are pruned on the next `updateOutputConfigurations()`
-call.
+针对被替换 Surface 的活动请求会被此调用停止。当有正在处理的缓冲区的 Surface 被替换时，框架持有对旧 Surface 的弱引用（`CameraDeviceImpl` 中的 `mReplacedOutputs`），以便在旧生产者连接被拆除之前，未完成的缓冲区可以排空并返回。过时的条目会在下一次 `updateOutputConfigurations()` 调用时被清除。
 
 ---
+## 64.2 CameraService 内部实现
 
-## 64.2 CameraService Internals
+### 64.2.1 CameraService — 原生「Gatekeeper（守护者）」
 
-### 64.2.1 CameraService -- The Native Gatekeeper
-
-`CameraService` is the central native service that mediates all camera
-access.  It runs in its own process (`cameraserver`) and is registered with
-the service manager under the name `"media.camera"`.
+`CameraService` 是协调所有相机访问的核心原生服务。它运行在自己的进程（`cameraserver`）中，并以名称 `"media.camera"` 注册到服务管理器。
 
 ```
 Source: frameworks/av/services/camera/libcameraservice/CameraService.h
         frameworks/av/services/camera/libcameraservice/CameraService.cpp
 ```
 
-The class hierarchy:
+类层次结构：
 
 ```mermaid
 classDiagram
@@ -449,11 +379,9 @@ classDiagram
     CameraDeviceClient --> Camera3Device
 ```
 
-### 64.2.2 Service Startup and Provider Registration
+### 64.2.2 服务启动与「Provider（提供者）」注册
 
-When `cameraserver` starts, `CameraService` enumerates camera providers
-through `CameraProviderManager`.  The provider manager discovers camera
-HAL implementations via the VINTF manifest and establishes connections:
+当 `cameraserver` 启动时，`CameraService` 通过 `CameraProviderManager` 枚举相机提供者。提供者管理器通过 VINTF 清单发现相机 HAL 实现，并建立连接：
 
 ```mermaid
 sequenceDiagram
@@ -481,11 +409,9 @@ Source: frameworks/av/services/camera/libcameraservice/common/CameraProviderMana
         frameworks/av/services/camera/libcameraservice/common/CameraProviderManager.cpp
 ```
 
-### 64.2.3 Client Connection and Eviction
+### 64.2.3 客户端连接与「Eviction（驱逐）」
 
-When an application calls `CameraManager.openCamera()`, the Java framework
-connects to `CameraService` via AIDL.  The service performs several checks
-and may evict existing camera clients:
+当应用程序调用 `CameraManager.openCamera()` 时，Java 框架通过 AIDL 连接到 `CameraService`。该服务执行多项检查，并可能驱逐现有的相机客户端：
 
 ```mermaid
 sequenceDiagram
@@ -508,61 +434,54 @@ sequenceDiagram
     CM-->>App: StateCallback.onOpened(CameraDevice)
 ```
 
-The eviction policy is priority-based:
+驱逐策略基于优先级：
 
-| Priority Level | Description |
-|----------------|-------------|
-| Foreground activity | Highest priority |
-| Foreground service | High priority |
-| Persistent system process | High priority |
-| Top activity (not focused) | Medium priority |
-| Visible activity | Medium priority |
-| Background process | Lowest priority |
+| 优先级级别 | 描述 |
+|------------|------|
+| 前台 Activity | 最高优先级 |
+| 前台 Service | 高优先级 |
+| 持久系统进程 | 高优先级 |
+| 顶部 Activity（未聚焦） | 中优先级 |
+| 可见 Activity | 中优先级 |
+| 后台进程 | 最低优先级 |
 
-When a higher-priority client requests a camera already in use, the
-`ClientManager` evicts the lower-priority client.  The evicted client
-receives `CameraDevice.StateCallback.onDisconnected()`.
+当更高优先级的客户端请求一个已被占用的相机时，`ClientManager` 会驱逐较低优先级的客户端。被驱逐的客户端会收到 `CameraDevice.StateCallback.onDisconnected()`。
 
 ```
 Source: frameworks/av/services/camera/libcameraservice/utils/ClientManager.h
 ```
 
-### 64.2.4 CameraDeviceClient -- The API2 Entry Point
+### 64.2.4 CameraDeviceClient — API2 入口点
 
-`CameraDeviceClient` is the per-client object that implements the
-`ICameraDeviceUser` AIDL interface.  It receives capture requests from the
-Java framework and translates them into `Camera3Device` operations.
+`CameraDeviceClient` 是每个客户端独有的对象，实现了 `ICameraDeviceUser` AIDL 接口。它从 Java 框架接收捕获请求，并将其转换为 `Camera3Device` 操作。
 
 ```
 Source: frameworks/av/services/camera/libcameraservice/api2/CameraDeviceClient.h
         frameworks/av/services/camera/libcameraservice/api2/CameraDeviceClient.cpp
 ```
 
-Key operations:
+关键操作：
 
-| AIDL Method | CameraDeviceClient Method | Description |
-|-------------|---------------------------|-------------|
-| `submitRequestList` | `submitRequestList()` | Submit capture/repeating requests |
-| `beginConfigure` | `beginConfigure()` | Start stream configuration |
-| `endConfigure` | `endConfigure()` | Finalize stream configuration |
-| `createStream` | `createStream()` | Create a new output stream |
-| `deleteStream` | `deleteStream()` | Remove an output stream |
-| `waitUntilIdle` | `waitUntilIdle()` | Block until pipeline drains |
-| `flush` | `flush()` | Abort all pending requests |
+| AIDL 方法 | CameraDeviceClient 方法 | 描述 |
+|-----------|-------------------------|------|
+| `submitRequestList` | `submitRequestList()` | 提交捕获/重复请求 |
+| `beginConfigure` | `beginConfigure()` | 开始流配置 |
+| `endConfigure` | `endConfigure()` | 完成流配置 |
+| `createStream` | `createStream()` | 创建新的输出流 |
+| `deleteStream` | `deleteStream()` | 移除输出流 |
+| `waitUntilIdle` | `waitUntilIdle()` | 阻塞直到管道排空 |
+| `flush` | `flush()` | 中止所有待处理请求 |
 
-### 64.2.5 Camera3Device -- The HAL Interface Driver
+### 64.2.5 Camera3Device — HAL 接口驱动
 
-`Camera3Device` is the core engine that manages the Camera HAL v3+
-interface.  It translates framework requests into HAL capture requests and
-routes HAL results back to the framework.
+`Camera3Device` 是管理 Camera HAL v3+ 接口的核心引擎。它将框架请求转换为 HAL 捕获请求，并将 HAL 结果路由回框架。
 
 ```
 Source: frameworks/av/services/camera/libcameraservice/device3/Camera3Device.h
         frameworks/av/services/camera/libcameraservice/device3/Camera3Device.cpp
 ```
 
-Camera3Device inherits from `CameraDeviceBase` and implements multiple
-interfaces:
+Camera3Device 继承自 `CameraDeviceBase` 并实现多个接口：
 
 ```cpp
 // From Camera3Device.h
@@ -579,14 +498,14 @@ class Camera3Device :
 };
 ```
 
-It has two transport-specific subclasses:
+它有两个与传输方式相关的子类：
 
-- `HidlCamera3Device` -- for HIDL-based camera HALs
-- `AidlCamera3Device` -- for AIDL-based camera HALs
+- `HidlCamera3Device` — 适用于基于 HIDL 的相机 HAL
+- `AidlCamera3Device` — 适用于基于 AIDL 的相机 HAL
 
-### 64.2.6 Camera3Device Internal Threads
+### 64.2.6 Camera3Device 内部线程
 
-Camera3Device operates several internal threads:
+Camera3Device 运行多个内部线程：
 
 ```mermaid
 graph LR
@@ -610,55 +529,45 @@ graph LR
     ST -->|track| STREAMS
 ```
 
-**RequestThread** is the most critical thread.  It runs in a loop:
+**RequestThread** 是最关键的线程。它在一个循环中运行：
 
-1. Dequeues the next `CaptureRequest` from the request queue
-2. Applies any per-frame metadata overrides (3A settings, crop region, etc.)
-3. Applies stream configuration mappers (distortion correction, zoom ratio,
-   rotate-and-crop)
+1. 从请求队列中出队下一个 `CaptureRequest`
+2. 应用任何逐帧元数据覆盖（3A 设置、裁剪区域等）
+3. 应用流配置映射器（畸变校正、缩放比例、旋转与裁剪）
+4. 在 HAL 接口上调用 `processCaptureRequest()`
+5. 在 `InFlightRequest` 映射中跟踪该请求
 
-4. Calls `processCaptureRequest()` on the HAL interface
-5. Tracks the request in the `InFlightRequest` map
+**FrameProcessorBase** 在独立线程中运行，处理 HAL 返回的结果：
 
-**FrameProcessorBase** runs in a separate thread and processes results
-returned by the HAL:
+1. 接收部分和最终的 `CaptureResult` 元数据
+2. 使用帧编号将结果与飞行中的请求匹配
+3. 将结果传递给 `CameraDeviceClient`，由其转发到 Java 层
 
-1. Receives partial and final `CaptureResult` metadata
-2. Matches results to in-flight requests using frame numbers
-3. Delivers results to `CameraDeviceClient` which forwards them to Java
+**StatusTracker** 监控所有流和 HAL 的就绪状态。它会合并状态更新，以避免在“空闲”/“活跃”状态之间频繁切换。
 
-**StatusTracker** monitors the readiness of all streams and the HAL.  It
-coalesces status updates to avoid thrashing the "idle" / "active" state.
+### 64.2.7 元数据映射器
 
-### 64.2.7 Metadata Mappers
+Camera3Device 应用多个元数据映射器，在应用程序坐标空间与 HAL 坐标空间之间转换坐标和数值：
 
-Camera3Device applies several metadata mappers that transform coordinates
-and values between the application coordinate space and the HAL coordinate
-space:
+| 映射器 | 源文件 | 用途 |
+|--------|--------|------|
+| `DistortionMapper` | `device3/DistortionMapper.cpp` | 校正元数据中的镜头畸变 |
+| `ZoomRatioMapper` | `device3/ZoomRatioMapper.cpp` | 将缩放比例转换为裁剪区域 |
+| `RotateAndCropMapper` | `device3/RotateAndCropMapper.cpp` | 调整元数据以适应旋转与裁剪 |
+| `UHRCropAndMeteringRegionMapper` | `device3/UHRCropAndMeteringRegionMapper.cpp` | 超高清裁剪映射 |
 
-| Mapper | Source File | Purpose |
-|--------|-------------|---------|
-| `DistortionMapper` | `device3/DistortionMapper.cpp` | Corrects for lens distortion in metadata |
-| `ZoomRatioMapper` | `device3/ZoomRatioMapper.cpp` | Translates zoom ratio to crop region |
-| `RotateAndCropMapper` | `device3/RotateAndCropMapper.cpp` | Adjusts metadata for rotate-and-crop |
-| `UHRCropAndMeteringRegionMapper` | `device3/UHRCropAndMeteringRegionMapper.cpp` | Ultra-high-resolution crop mapping |
+这些映射器在请求提交（将应用坐标转换为 HAL 坐标）和结果传递（将 HAL 坐标转换回应用坐标）时依次应用。
 
-These mappers are applied in order during both request submission (converting
-app coordinates to HAL coordinates) and result delivery (converting HAL
-coordinates back to app coordinates).
+### 64.2.8 CameraProviderManager — HAL 发现
 
-### 64.2.8 CameraProviderManager -- HAL Discovery
-
-`CameraProviderManager` is responsible for discovering, connecting to, and
-managing camera HAL provider services.  It maintains the mapping between
-camera IDs and their underlying HAL implementations.
+`CameraProviderManager` 负责发现、连接和管理相机 HAL 提供者服务。它维护相机 ID 与其底层 HAL 实现之间的映射。
 
 ```
 Source: frameworks/av/services/camera/libcameraservice/common/CameraProviderManager.h
         frameworks/av/services/camera/libcameraservice/common/CameraProviderManager.cpp
 ```
 
-The provider manager handles both AIDL and HIDL HAL providers:
+提供者管理器同时处理 AIDL 和 HIDL 的 HAL 提供者：
 
 ```mermaid
 graph TD
@@ -688,55 +597,43 @@ graph TD
     HP --> HD1
 ```
 
-For each discovered camera, the provider manager caches:
+对于每个发现的相机，提供者管理器会缓存：
 
-- **Camera characteristics** -- Static metadata (sensor size, capabilities, etc.)
-- **Resource cost** -- An integer indicating the resource consumption of this camera
-- **Conflicting devices** -- Other cameras that cannot operate simultaneously
-- **System camera kind** -- PUBLIC, SYSTEM_ONLY_CAMERA, or HIDDEN_SECURE_CAMERA
+- **相机特性** — 静态元数据（传感器尺寸、能力等）
+- **资源成本** — 表示该相机资源消耗的整数
+- **冲突设备** — 无法同时运行的其他相机
+- **系统相机种类** — PUBLIC、SYSTEM_ONLY_CAMERA 或 HIDDEN_SECURE_CAMERA
 
-### 64.2.9 Camera Flash Control
+### 64.2.9 相机闪光灯控制
 
-`CameraFlashlight` manages the camera flashlight (torch mode) independently
-of the camera capture pipeline:
+`CameraFlashlight` 独立于相机捕获管道管理相机闪光灯（手电筒模式）：
 
 ```
 Source: frameworks/av/services/camera/libcameraservice/CameraFlashlight.h
         frameworks/av/services/camera/libcameraservice/CameraFlashlight.cpp
 ```
 
-Torch mode is controlled through `CameraManager.setTorchMode()` in the
-framework, which translates to `CameraService::setTorchMode()`.  The torch
-can be enabled without opening the camera device.
+手电筒模式通过框架层的 `CameraManager.setTorchMode()` 控制，最终转换为 `CameraService::setTorchMode()`。手电筒可以在不打开相机设备的情况下启用。
 
-When a camera device is opened by an application, any active torch on that
-camera is automatically turned off (since the ISP takes control of the flash
-LED).
+当应用程序打开相机设备时，该相机上任何活跃的手电筒会自动关闭（因为 ISP 接管了闪光灯 LED 的控制权）。
 
-### 64.2.10 CameraService Watchdog
+### 64.2.10 CameraService 看门狗
 
-`CameraServiceWatchdog` is a dedicated thread that monitors camera
-operations for timeouts.  If a camera HAL call takes longer than the
-configured timeout, the watchdog can trigger recovery actions:
+`CameraServiceWatchdog` 是一个专用线程，用于监控相机操作是否超时。如果相机 HAL 调用耗时超过配置的超时阈值，看门狗可以触发恢复操作：
 
 ```
 Source: frameworks/av/services/camera/libcameraservice/CameraServiceWatchdog.h
         frameworks/av/services/camera/libcameraservice/CameraServiceWatchdog.cpp
 ```
 
-The watchdog helps detect and recover from vendor HAL hangs, which are one
-of the most common sources of camera failures on production devices.
+看门狗有助于检测并恢复来自供应商 HAL 的挂起问题，这是生产设备上相机故障最常见的根源之一。
 
 ---
+## 64.3 拍摄管道（Capture Pipeline）
 
-## 64.3 Capture Pipeline
+### 64.3.1 请求-结果模型（Request-Result Model）
 
-### 64.3.1 The Request-Result Model
-
-Camera2 uses a fully asynchronous **request-result pipeline**.  Every frame
-captured by the camera is the result of a `CaptureRequest` submitted by the
-application.  The application never "pulls" frames -- it configures the
-desired output parameters and the camera pushes results back.
+Camera2 采用完全异步的**请求-结果管道**。相机拍摄的每一帧都是由应用提交的 `CaptureRequest` 的结果。应用从不“拉取”帧——它配置所需的输出参数，相机将结果推送回来。
 
 ```mermaid
 sequenceDiagram
@@ -768,23 +665,20 @@ sequenceDiagram
     CDI-->>App: CaptureCallback.onCaptureCompleted()
 ```
 
-### 64.3.2 CaptureRequest in Detail
+### 64.3.2 CaptureRequest 详解
 
-A `CaptureRequest` is an immutable bundle of:
+一个 `CaptureRequest` 是一个不可变的元组，包含：
 
-1. **Target Surfaces** -- The output surfaces that should receive image data
-   for this request.
-
-2. **Metadata Keys** -- Hundreds of camera control parameters.
-3. **Tag** -- An optional application-defined tag for tracking.
-4. **Physical Camera Settings** -- Per-physical-camera overrides for logical
-   multi-camera devices.
+1. **目标 Surface（Target Surfaces）**——该请求应接收图像数据的输出 Surface。
+2. **元数据键（Metadata Keys）**——数百个相机控制参数。
+3. **标签（Tag）**——可选的应用自定义标签，用于跟踪。
+4. **物理相机设置（Physical Camera Settings）**——针对逻辑多相机设备中每个物理相机的覆写设置。
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CaptureRequest.java
 ```
 
-The `CaptureRequest.Builder` is obtained from `CameraDevice`:
+`CaptureRequest.Builder` 从 `CameraDevice` 获取：
 
 ```java
 // Creating a capture request
@@ -798,68 +692,64 @@ builder.set(CaptureRequest.JPEG_ORIENTATION, orientation);
 CaptureRequest request = builder.build();
 ```
 
-Key metadata categories in CaptureRequest:
+CaptureRequest 中的关键元数据类别：
 
-| Category | Example Keys | Description |
+| 类别 | 示例键 | 描述 |
 |----------|-------------|-------------|
-| **3A Control** | `CONTROL_AE_MODE`, `CONTROL_AF_MODE`, `CONTROL_AWB_MODE` | Auto-exposure, focus, white balance |
-| **Sensor** | `SENSOR_EXPOSURE_TIME`, `SENSOR_SENSITIVITY` | Direct sensor control (manual mode) |
-| **Lens** | `LENS_FOCAL_LENGTH`, `LENS_FOCUS_DISTANCE`, `LENS_APERTURE` | Lens control |
-| **Scaler** | `SCALER_CROP_REGION`, `CONTROL_ZOOM_RATIO` | Crop and zoom |
-| **Flash** | `FLASH_MODE`, `CONTROL_AE_PRECAPTURE_TRIGGER` | Flash control |
-| **JPEG** | `JPEG_QUALITY`, `JPEG_ORIENTATION`, `JPEG_THUMBNAIL_SIZE` | JPEG encoding parameters |
-| **Noise Reduction** | `NOISE_REDUCTION_MODE` | Noise reduction level |
-| **Edge Enhancement** | `EDGE_MODE` | Sharpening control |
-| **Color Correction** | `COLOR_CORRECTION_MODE`, `COLOR_CORRECTION_TRANSFORM` | Color processing |
-| **Tonemap** | `TONEMAP_MODE`, `TONEMAP_CURVE` | Tone mapping control |
+| **3A 控制** | `CONTROL_AE_MODE`, `CONTROL_AF_MODE`, `CONTROL_AWB_MODE` | 自动曝光、自动对焦、自动白平衡 |
+| **传感器** | `SENSOR_EXPOSURE_TIME`, `SENSOR_SENSITIVITY` | 直接传感器控制（手动模式） |
+| **镜头** | `LENS_FOCAL_LENGTH`, `LENS_FOCUS_DISTANCE`, `LENS_APERTURE` | 镜头控制 |
+| **缩放器** | `SCALER_CROP_REGION`, `CONTROL_ZOOM_RATIO` | 裁剪与缩放 |
+| **闪光灯** | `FLASH_MODE`, `CONTROL_AE_PRECAPTURE_TRIGGER` | 闪光灯控制 |
+| **JPEG** | `JPEG_QUALITY`, `JPEG_ORIENTATION`, `JPEG_THUMBNAIL_SIZE` | JPEG 编码参数 |
+| **降噪** | `NOISE_REDUCTION_MODE` | 降噪级别 |
+| **边缘增强** | `EDGE_MODE` | 锐化控制 |
+| **色彩校正** | `COLOR_CORRECTION_MODE`, `COLOR_CORRECTION_TRANSFORM` | 色彩处理 |
+| **色调映射** | `TONEMAP_MODE`, `TONEMAP_CURVE` | 色调映射控制 |
 
-### 64.3.3 CaptureResult in Detail
+### 64.3.3 CaptureResult 详解
 
-A `CaptureResult` contains the actual settings used by the camera device for
-a particular frame, plus additional read-only metadata about the capture:
+一个 `CaptureResult` 包含相机设备针对特定帧实际使用的设置，以及关于该次捕获的额外只读元数据：
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CaptureResult.java
         frameworks/base/core/java/android/hardware/camera2/TotalCaptureResult.java
 ```
 
-The distinction between result types:
+结果类型之间的区别：
 
-| Type | Class | Description |
+| 类型 | 类 | 描述 |
 |------|-------|-------------|
-| **Partial** | `CaptureResult` | Subset of result metadata, delivered early |
-| **Total** | `TotalCaptureResult` | Complete result with all available metadata |
+| **部分结果** | `CaptureResult` | 结果元数据的子集，提前交付 |
+| **完整结果** | `TotalCaptureResult` | 包含所有可用元数据的完整结果 |
 
-Partial results allow applications to receive critical metadata (like 3A state)
-before the full result is ready, reducing perceived latency.
+部分结果允许应用在完整结果就绪之前接收关键元数据（如 3A 状态），从而降低感知延迟。
 
-Key read-only result metadata:
+关键只读结果元数据：
 
-| Key | Description |
+| 键 | 描述 |
 |-----|-------------|
-| `SENSOR_TIMESTAMP` | Exact timestamp of frame start-of-exposure |
-| `SENSOR_EXPOSURE_TIME` | Actual exposure time used |
-| `SENSOR_SENSITIVITY` | Actual ISO used |
-| `CONTROL_AE_STATE` | AE convergence state (SEARCHING/CONVERGED/LOCKED) |
-| `CONTROL_AF_STATE` | AF convergence state |
-| `CONTROL_AWB_STATE` | AWB convergence state |
-| `LENS_STATE` | STATIONARY or MOVING |
-| `STATISTICS_FACES` | Detected face rectangles, scores, IDs |
-| `STATISTICS_LENS_SHADING_MAP` | Per-channel lens shading correction map |
+| `SENSOR_TIMESTAMP` | 帧开始曝光的确切时间戳 |
+| `SENSOR_EXPOSURE_TIME` | 实际使用的曝光时间 |
+| `SENSOR_SENSITIVITY` | 实际使用的 ISO |
+| `CONTROL_AE_STATE` | AE 收敛状态（SEARCHING/CONVERGED/LOCKED） |
+| `CONTROL_AF_STATE` | AF 收敛状态 |
+| `CONTROL_AWB_STATE` | AWB 收敛状态 |
+| `LENS_STATE` | 静止或移动中 |
+| `STATISTICS_FACES` | 检测到的人脸矩形、分数、ID |
+| `STATISTICS_LENS_SHADING_MAP` | 每通道镜头阴影校正映射 |
 
-### 64.3.4 Frame Number Tracking
+### 64.3.4 帧号追踪（Frame Number Tracking）
 
-Every request submitted through the pipeline is assigned a monotonically
-increasing **frame number**.  This number ties together:
+通过管道提交的每个请求都被分配一个单调递增的**帧号**。该号码将以下内容关联在一起：
 
-- The `CaptureRequest` submitted by the application
-- The HAL `processCaptureRequest` call
-- The shutter notification (`notify(SHUTTER, frameNumber, timestamp)`)
-- The `CaptureResult` metadata
-- The output image buffers
+- 应用提交的 `CaptureRequest`
+- HAL 的 `processCaptureRequest` 调用
+- 快门通知（`notify(SHUTTER, frameNumber, timestamp)`）
+- `CaptureResult` 元数据
+- 输出图像缓冲区
 
-`CameraDeviceImpl` maintains a `FrameNumberTracker` that ensures results
-are delivered to the application in order:
+`CameraDeviceImpl` 维护一个 `FrameNumberTracker`，确保结果按顺序交付给应用：
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/impl/FrameNumberTracker.java
@@ -883,12 +773,9 @@ graph LR
     HAL_REQ --> BUFFER
 ```
 
-### 64.3.5 3A Convergence Loop
+### 64.3.5 3A 收敛循环（3A Convergence Loop）
 
-One of the most critical aspects of the capture pipeline is the
-**3A convergence loop** -- the process by which auto-exposure (AE),
-auto-focus (AF), and auto-white-balance (AWB) algorithms reach stable
-settings before a photo is taken.
+拍摄管道中最关键的方面之一就是**3A 收敛循环**——即自动曝光（AE）、自动对焦（AF）、自动白平衡（AWB）算法在拍照前达到稳定设置的过程。
 
 ```mermaid
 sequenceDiagram
@@ -920,78 +807,71 @@ sequenceDiagram
     CS-->>App: onCaptureCompleted + JPEG in ImageReader
 ```
 
-The 3A state machines are defined in `CameraMetadata`:
+3A 状态机在 `CameraMetadata` 中定义：
 
-**AF State Machine:**
+**AF 状态机：**
 
-| State | Meaning |
+| 状态 | 含义 |
 |-------|---------|
-| `INACTIVE` | AF is not doing anything |
-| `PASSIVE_SCAN` | Continuous AF is scanning |
-| `PASSIVE_FOCUSED` | Continuous AF has focused |
-| `PASSIVE_UNFOCUSED` | Continuous AF cannot find focus |
-| `ACTIVE_SCAN` | Triggered AF scan in progress |
-| `FOCUSED_LOCKED` | AF locked on target |
-| `NOT_FOCUSED_LOCKED` | AF failed to focus, locked |
+| `INACTIVE` | AF 未进行任何操作 |
+| `PASSIVE_SCAN` | 连续 AF 正在扫描 |
+| `PASSIVE_FOCUSED` | 连续 AF 已对焦 |
+| `PASSIVE_UNFOCUSED` | 连续 AF 无法对焦 |
+| `ACTIVE_SCAN` | 触发式 AF 扫描进行中 |
+| `FOCUSED_LOCKED` | AF 锁定目标 |
+| `NOT_FOCUSED_LOCKED` | AF 对焦失败，已锁定 |
 
-**AE State Machine:**
+**AE 状态机：**
 
-| State | Meaning |
+| 状态 | 含义 |
 |-------|---------|
-| `INACTIVE` | AE is not active |
-| `SEARCHING` | AE is converging |
-| `CONVERGED` | AE has settled on exposure |
-| `LOCKED` | AE is locked (user request) |
-| `FLASH_REQUIRED` | Scene is too dark, needs flash |
-| `PRECAPTURE` | Pre-capture metering in progress |
+| `INACTIVE` | AE 未激活 |
+| `SEARCHING` | AE 正在收敛 |
+| `CONVERGED` | AE 已稳定曝光 |
+| `LOCKED` | AE 已锁定（用户请求） |
+| `FLASH_REQUIRED` | 场景太暗，需要闪光灯 |
+| `PRECAPTURE` | 预捕获测光进行中 |
 
-### 64.3.6 In-Flight Request Management
+### 64.3.6 飞行中请求管理（In-Flight Request Management）
 
-`Camera3Device` maintains an `InFlightRequest` map that tracks every
-request currently being processed by the HAL:
+`Camera3Device` 维护一个 `InFlightRequest` 映射，跟踪 HAL 当前正在处理的每个请求：
 
 ```
 Source: frameworks/av/services/camera/libcameraservice/device3/InFlightRequest.h
 ```
 
-Each `InFlightRequest` stores:
+每个 `InFlightRequest` 存储：
 
-- **Frame number** -- The unique identifier
-- **Request metadata** -- The original CaptureRequest settings
-- **Output buffer tracking** -- Which buffers have been returned
-- **Result metadata** -- Accumulated partial + final metadata
-- **Shutter timestamp** -- When the sensor exposure began
-- **Error state** -- Whether any errors occurred
+- **帧号**——唯一标识符
+- **请求元数据**——原始 CaptureRequest 设置
+- **输出缓冲区追踪**——哪些缓冲区已返回
+- **结果元数据**——累积的部分 + 最终元数据
+- **快门时间戳**——传感器曝光开始时间
+- **错误状态**——是否发生任何错误
 
-An in-flight request is removed from the map only when all of the following
-have been received:
+只有在以下所有条件都满足后，才会从映射中移除一个飞行中的请求：
 
-1. Shutter notification
-2. All partial result metadata
-3. Final result metadata
-4. All output buffers
+1. 快门通知
+2. 所有部分结果元数据
+3. 最终结果元数据
+4. 所有输出缓冲区
 
-### 64.3.7 The HAL Contract
+### 64.3.7 HAL 契约（The HAL Contract）
 
-The camera HAL must satisfy a strict ordering contract:
+相机 HAL 必须满足严格的排序契约：
 
-1. **Shutter notifications** must arrive in frame-number order
-2. **Result metadata** can arrive in any order (partial results may arrive
-   before or after the shutter notification)
-
-3. **Output buffers** may arrive in any order, but the HAL should prioritize
-   returning preview buffers to minimize display latency
-
-4. The HAL must return all outputs for frame N before accepting frame N + `maxPipelineDepth`
+1. **快门通知**必须按照帧号顺序到达
+2. **结果元数据**可以按任意顺序到达（部分结果可能在快门通知之前或之后到达）
+3. **输出缓冲区**可以按任意顺序到达，但 HAL 应优先返回预览缓冲区以最小化显示延迟
+4. HAL 必须在接受帧 N + `maxPipelineDepth` 之前返回帧 N 的所有输出
 
 ```
 Source: hardware/interfaces/camera/device/aidl/android/hardware/camera/device/ICameraDeviceSession.aidl
 ```
 
-### 64.3.8 Reprocessing
+### 64.3.8 重处理（Reprocessing）
 
-Camera2 supports reprocessing -- sending a previously captured image back
-through the ISP for additional processing (e.g., ZSL capture):
+Camera2 支持重处理——将之前捕获的图像送回到 ISP 进行额外处理（例如 ZSL 捕获）：
 
 ```mermaid
 sequenceDiagram
@@ -1013,15 +893,11 @@ sequenceDiagram
     HAL-->>App: High-quality JPEG output
 ```
 
-The key requirement is a **reprocessable capture session**, created with
-`CameraDevice.createReprocessableCaptureSession()`.  This session has both
-an input configuration (for receiving frames to reprocess) and output
-configurations (for the reprocessed results).
+关键要求是**可重处理的捕获会话**，通过 `CameraDevice.createReprocessableCaptureSession()` 创建。该会话既有输入配置（用于接收要重处理的帧），也有输出配置（用于重处理后的结果）。
 
-### 64.3.9 DNG Raw Capture
+### 64.3.9 DNG Raw 捕获（DNG Raw Capture）
 
-Camera2 supports capturing DNG (Digital Negative) raw images for
-professional photography workflows:
+Camera2 支持捕获 DNG（数字负片）原始图像，用于专业摄影工作流：
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/DngCreator.java
@@ -1055,16 +931,11 @@ if (hasRaw) {
 }
 ```
 
-`DngCreator` embeds the camera calibration data, lens correction profiles,
-color matrices, and noise model from `CameraCharacteristics` and
-`CaptureResult` into the DNG file.  This enables desktop RAW processors
-(Lightroom, RawTherapee) to correctly develop the image.
+`DngCreator` 将来自 `CameraCharacteristics` 和 `CaptureResult` 的相机校准数据、镜头校正轮廓、色彩矩阵和噪声模型嵌入到 DNG 文件中。这使得桌面 RAW 处理器（Lightroom、RawTherapee）能够正确显影图像。
 
-### 64.3.10 JPEG/R HDR Photos
+### 64.3.10 JPEG/R HDR 照片（JPEG/R HDR Photos）
 
-Android 14 introduced JPEG/R (also called Ultra HDR), which embeds an
-HDR gain map inside a standard JPEG file.  The camera service implements
-this through `JpegRCompositeStream`:
+Android 14 引入了 JPEG/R（也称为 Ultra HDR），它将 HDR 增益映射嵌入到标准 JPEG 文件中。相机服务通过 `JpegRCompositeStream` 实现此功能：
 
 ```
 Source: frameworks/av/services/camera/libcameraservice/api2/JpegRCompositeStream.h
@@ -1093,20 +964,14 @@ graph LR
     ENC --> IR
 ```
 
-The JPEG/R file is backward-compatible: devices that don't understand HDR
-display the SDR JPEG, while HDR-capable displays use the gain map to
-reconstruct the full HDR content.
+JPEG/R 文件向后兼容：不支持 HDR 的设备显示 SDR JPEG，而支持 HDR 的显示器使用增益映射重建完整的 HDR 内容。
 
-### 64.3.11 Flush and Idle
+### 64.3.11 刷新与空闲（Flush and Idle）
 
-Applications can drain the pipeline using two mechanisms:
+应用可以通过两种机制排空管道：
 
-- **`flush()`** -- Aborts all pending and in-progress requests as quickly as
-  possible.  Partially completed requests return with error status.  Used
-  when switching modes or closing the camera.
-
-- **`waitUntilIdle()`** -- Blocks until all submitted requests have completed
-  normally.  Cannot be called while a repeating request is active.
+- **`flush()`** ——尽快中止所有待处理和处理中的请求。部分完成的请求以错误状态返回。用于切换模式或关闭相机时。
+- **`waitUntilIdle()`** ——阻塞直到所有已提交的请求正常完成。当重复请求处于活动状态时不能调用。
 
 ```
 Source: frameworks/av/services/camera/libcameraservice/device3/Camera3Device.cpp
@@ -1115,14 +980,11 @@ Source: frameworks/av/services/camera/libcameraservice/device3/Camera3Device.cpp
 ```
 
 ---
+## 64.4 图像流（Image Streams）
 
-## 64.4 Image Streams
+### 64.4.1 流架构（Stream Architecture）
 
-### 64.4.1 Stream Architecture
-
-Camera2 delivers image data through **streams**.  Each stream is backed by a
-BufferQueue (producer-consumer pair) and is represented by a
-`Camera3Stream` subclass in the camera service:
+Camera2 通过**流**（streams）传递图像数据。每个流由一个 BufferQueue（生产者-消费者对）支持，并在相机服务中由 `Camera3Stream` 子类表示：
 
 ```
 Source: frameworks/av/services/camera/libcameraservice/device3/Camera3Stream.h
@@ -1133,7 +995,7 @@ Source: frameworks/av/services/camera/libcameraservice/device3/Camera3Stream.h
         frameworks/av/services/camera/libcameraservice/device3/Camera3InputStream.cpp
 ```
 
-Stream types:
+流类型：
 
 ```mermaid
 classDiagram
@@ -1173,8 +1035,7 @@ classDiagram
 
 ### 64.4.2 ImageReader
 
-`ImageReader` is the primary mechanism for applications to receive camera
-image data for processing (as opposed to display):
+`ImageReader` 是应用程序接收相机图像数据以供处理（而非显示）的主要机制：
 
 ```java
 // Creating an ImageReader for JPEG capture
@@ -1196,30 +1057,28 @@ imageReader.setOnImageAvailableListener(reader -> {
 }, backgroundHandler);
 ```
 
-ImageReader supports multiple pixel formats:
+ImageReader 支持多种像素格式：
 
-| Format | `ImageFormat` Constant | Use Case |
+| 格式 | `ImageFormat` 常量 | 用途 |
 |--------|----------------------|----------|
-| JPEG | `JPEG` | Compressed still photos |
-| YUV_420_888 | `YUV_420_888` | Flexible YUV for analysis |
-| RAW_SENSOR | `RAW_SENSOR` | Bayer-pattern raw data |
-| RAW10 | `RAW10` | 10-bit packed raw |
-| DEPTH16 | `DEPTH16` | Depth maps |
-| DEPTH_POINT_CLOUD | `DEPTH_POINT_CLOUD` | Point cloud data |
-| HEIC | `HEIC` | HEIF-encoded still photos |
-| JPEG_R | `JPEG_R` | JPEG with embedded gain map (HDR) |
-| PRIVATE | `PRIVATE` | Opaque format for preview/video |
+| JPEG | `JPEG` | 压缩静止照片 |
+| YUV_420_888 | `YUV_420_888` | 用于分析的灵活 YUV 格式 |
+| RAW_SENSOR | `RAW_SENSOR` | 拜耳模式原始数据 |
+| RAW10 | `RAW10` | 10 位压缩原始数据 |
+| DEPTH16 | `DEPTH16` | 深度图 |
+| DEPTH_POINT_CLOUD | `DEPTH_POINT_CLOUD` | 点云数据 |
+| HEIC | `HEIC` | HEIF 编码的静止照片 |
+| JPEG_R | `JPEG_R` | 包含嵌入式增益图（HDR）的 JPEG |
+| PRIVATE | `PRIVATE` | 用于预览/视频的不透明格式 |
 
 ```
 Source: frameworks/base/core/java/android/media/ImageReader.java
         frameworks/base/core/jni/android_media_ImageReader.cpp
 ```
 
-### 64.4.3 SurfaceTexture for Preview
+### 64.4.3 用于预览的 SurfaceTexture（SurfaceTexture for Preview）
 
-For camera preview, applications typically use `SurfaceTexture` (accessed via
-`TextureView`) or `SurfaceView`.  The camera streams frames in `PRIVATE`
-format, which the GPU can composite directly:
+对于相机预览，应用程序通常使用 `SurfaceTexture`（通过 `TextureView` 访问）或 `SurfaceView`。相机以 `PRIVATE` 格式流式传输帧，GPU 可直接合成：
 
 ```mermaid
 graph LR
@@ -1243,19 +1102,17 @@ graph LR
     TV --> SF
 ```
 
-The preview stream uses the `PRIVATE` format because:
+预览流使用 `PRIVATE` 格式，原因如下：
 
-1. The exact pixel layout is device-specific (GPU-optimized)
-2. No CPU access is needed -- pixels go directly from ISP to display
-3. It avoids the overhead of format conversion
+1. 精确的像素布局是设备特定的（GPU 优化）
+2. 无需 CPU 访问——像素直接从 ISP 传输到显示屏
+3. 避免了格式转换的开销
 
-### 64.4.4 Multiple Simultaneous Streams
+### 64.4.4 多个同时流（Multiple Simultaneous Streams）
 
-Camera2 supports multiple simultaneous output streams.  The guaranteed
-stream combinations depend on the hardware level.  For a `FULL` device,
-the minimum guaranteed combinations include:
+Camera2 支持多个同时输出流。保证的流组合取决于硬件级别。对于 `FULL` 设备，最低保证的组合包括：
 
-| Preview | Still Capture | Recording | Analysis |
+| 预览 | 静止拍摄 | 录制 | 分析 |
 |---------|---------------|-----------|----------|
 | `PRIVATE/MAXIMUM` | | | |
 | `PRIVATE/PREVIEW` | `JPEG/MAXIMUM` | | |
@@ -1265,8 +1122,7 @@ the minimum guaranteed combinations include:
 | `PRIVATE/PREVIEW` | | `PRIVATE/MAXIMUM` | |
 | `PRIVATE/PREVIEW` | `JPEG/MAXIMUM` | `PRIVATE/PREVIEW` | |
 
-Applications can query the exact supported combinations via
-`CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP`:
+应用程序可以通过 `CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP` 查询确切支持的组合：
 
 ```java
 StreamConfigurationMap map = characteristics.get(
@@ -1282,25 +1138,24 @@ Size[] previewSizes = map.getOutputSizes(SurfaceTexture.class);
 long minDuration = map.getOutputMinFrameDuration(ImageFormat.JPEG, jpegSizes[0]);
 ```
 
-### 64.4.5 High Speed Capture
+### 64.4.5 高速拍摄（High Speed Capture）
 
-Camera2 supports high-speed video capture (120fps or 240fps) through
-`CameraConstrainedHighSpeedCaptureSession`:
+Camera2 通过 `CameraConstrainedHighSpeedCaptureSession` 支持高速视频拍摄（120fps 或 240fps）：
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CameraConstrainedHighSpeedCaptureSession.java
         frameworks/base/core/java/android/hardware/camera2/impl/CameraConstrainedHighSpeedCaptureSessionImpl.java
 ```
 
-High-speed sessions have significant constraints:
+高速会话有显著的约束：
 
-| Constraint | Description |
+| 约束 | 描述 |
 |-----------|-------------|
-| Max 2 output surfaces | Preview + recording only |
-| Fixed FPS range | Must use one of the advertised high-speed FPS ranges |
-| No per-frame control | Most metadata settings are fixed across the burst |
-| No still capture | Cannot capture JPEG during high-speed recording |
-| Batch requests | Multiple requests submitted as a single batch |
+| 最多 2 个输出表面 | 仅限预览 + 录制 |
+| 固定 FPS 范围 | 必须使用广告宣传的高速 FPS 范围之一 |
+| 无逐帧控制 | 大部分元数据设置在突发中固定 |
+| 无静止拍摄 | 高速录制期间无法拍摄 JPEG |
+| 批量请求 | 多个请求作为单个批次提交 |
 
 ```java
 // Query high-speed capabilities
@@ -1327,8 +1182,7 @@ SessionConfiguration config = new SessionConfiguration(
 cameraDevice.createCaptureSession(config);
 ```
 
-The `createHighSpeedRequestList()` method generates a batch of requests
-that the HAL processes as a group, enabling the high frame rate:
+`createHighSpeedRequestList()` 方法生成一批请求，由 HAL 作为一个组处理，从而实现高帧率：
 
 ```java
 CaptureRequest.Builder builder =
@@ -1345,42 +1199,40 @@ List<CaptureRequest> highSpeedRequests =
 highSpeedSession.setRepeatingBurst(highSpeedRequests, callback, handler);
 ```
 
-### 64.4.6 Stream Use Cases (Android 13+)
+### 64.4.6 流用例（Stream Use Cases，Android 13+）
 
-Android 13 introduced `StreamUseCase` -- a hint that helps the camera HAL
-optimize stream configuration:
+Android 13 引入了 `StreamUseCase`——一个帮助相机 HAL 优化流配置的提示：
 
-| Use Case | Constant | Optimization |
+| 用例 | 常量 | 优化方向 |
 |----------|----------|-------------|
-| Default | `DEFAULT` | No specific optimization |
-| Preview | `PREVIEW` | Optimized for display |
-| Still Capture | `STILL_CAPTURE` | Optimized for quality |
-| Video Record | `VIDEO_RECORD` | Optimized for encoding |
-| Preview Video Still | `PREVIEW_VIDEO_STILL` | Balanced for all three |
-| Video Call | `VIDEO_CALL` | Optimized for conferencing |
-| Cropped RAW | `CROPPED_RAW` | RAW with crop applied |
+| 默认 | `DEFAULT` | 无特定优化 |
+| 预览 | `PREVIEW` | 针对显示优化 |
+| 静止拍摄 | `STILL_CAPTURE` | 针对质量优化 |
+| 视频录制 | `VIDEO_RECORD` | 针对编码优化 |
+| 预览视频静止 | `PREVIEW_VIDEO_STILL` | 三者均衡优化 |
+| 视频通话 | `VIDEO_CALL` | 针对会议优化 |
+| 裁剪 RAW | `CROPPED_RAW` | 应用裁剪的 RAW 数据 |
 
-### 64.4.7 Buffer Management
+### 64.4.7 缓冲区管理（Buffer Management）
 
-Camera3Device includes a `Camera3BufferManager` that provides two buffer
-management strategies:
+Camera3Device 包含一个 `Camera3BufferManager`，提供两种缓冲区管理策略：
 
 ```
 Source: frameworks/av/services/camera/libcameraservice/device3/Camera3BufferManager.h
         frameworks/av/services/camera/libcameraservice/device3/Camera3BufferManager.cpp
 ```
 
-**Framework-managed buffers** (traditional):
+**框架管理缓冲区**（传统）：
 
-- The camera service allocates buffers and provides them to the HAL
-- `Camera3OutputStream.getBufferLocked()` dequeues from the consumer
-- The service controls buffer allocation timing
+- 相机服务分配缓冲区并提供给 HAL
+- `Camera3OutputStream.getBufferLocked()` 从消费者出队
+- 服务控制缓冲区分配时机
 
-**HAL-managed buffers** (modern):
+**HAL 管理缓冲区**（现代）：
 
-- The HAL requests buffers on demand via `requestStreamBuffers()`
-- Reduces buffer allocation overhead
-- Allows the HAL to optimize buffer usage across streams
+- HAL 按需通过 `requestStreamBuffers()` 请求缓冲区
+- 降低缓冲区分配开销
+- 允许 HAL 优化跨流的缓冲区使用
 
 ```mermaid
 sequenceDiagram
@@ -1410,30 +1262,24 @@ sequenceDiagram
     end
 ```
 
-### 64.4.8 Composite Streams
+### 64.4.8 复合流（Composite Streams）
 
-The camera service implements several **composite streams** that perform
-additional processing on HAL output before delivering to the application:
+相机服务实现了几个**复合流**（composite streams），在对 HAL 输出进行额外处理后交付给应用程序：
 
-| Composite Stream | Source File | Description |
+| 复合流 | 源文件 | 描述 |
 |-----------------|-------------|-------------|
-| `DepthCompositeStream` | `api2/DepthCompositeStream.cpp` | Combines depth + color for dynamic depth JPEG |
-| `HeicCompositeStream` | `api2/HeicCompositeStream.cpp` | Encodes HEIC using MediaCodec |
-| `JpegRCompositeStream` | `api2/JpegRCompositeStream.cpp` | Creates JPEG/R (HDR photo with gain map) |
+| `DepthCompositeStream` | `api2/DepthCompositeStream.cpp` | 结合深度 + 颜色生成动态深度 JPEG |
+| `HeicCompositeStream` | `api2/HeicCompositeStream.cpp` | 使用 MediaCodec 编码 HEIC |
+| `JpegRCompositeStream` | `api2/JpegRCompositeStream.cpp` | 创建 JPEG/R（带增益图的 HDR 照片） |
 
-These composite streams are transparent to the application -- the app
-requests a normal HEIC or DEPTH_JPEG output, and the camera service
-internally sets up the composite processing pipeline.
+这些复合流对应用程序透明——应用程序请求普通的 HEIC 或 DEPTH_JPEG 输出，相机服务内部会设置复合处理管线。
 
 ---
+## 64.5 多摄像头
 
-## 64.5 Multi-Camera
+### 64.5.1 逻辑摄像头架构
 
-### 64.5.1 Logical Camera Architecture
-
-Starting with Android 9 (API 28), Camera2 introduced the **logical
-multi-camera** model.  A logical camera is a virtual camera backed by two or
-more physical cameras:
+从 Android 9（API 28）开始，Camera2 引入了**逻辑多摄像头（logical multi-camera）**模型。逻辑摄像头是由两个或更多物理摄像头支持的虚拟摄像头：
 
 ```mermaid
 graph TD
@@ -1458,11 +1304,11 @@ graph TD
     APP --> LC
 ```
 
-The logical camera:
+逻辑摄像头：
 
-- Has its own `CameraCharacteristics` that represent the combined capabilities
-- Automatically switches between physical cameras based on zoom ratio
-- Handles ISP transitions, white balance matching, and exposure synchronization
+- 拥有自己的 `CameraCharacteristics`，代表组合后的能力
+- 根据变焦比率自动在物理摄像头之间切换
+- 处理 ISP 过渡、白平衡匹配和曝光同步
 
 ```java
 // Query physical camera IDs
@@ -1476,10 +1322,9 @@ boolean isLogicalMultiCamera = Arrays.stream(capabilities)
     .anyMatch(c -> c == CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA);
 ```
 
-### 64.5.2 Physical Camera Access
+### 64.5.2 物理摄像头访问
 
-Applications can access individual physical cameras through the logical
-camera for specialized use cases:
+应用程序可以通过逻辑摄像头访问单个物理摄像头，用于特定场景：
 
 ```java
 // Route a specific stream to a physical camera
@@ -1496,11 +1341,7 @@ SessionConfiguration sessionConfig = new SessionConfiguration(
 );
 ```
 
-Physical camera result metadata is accessed through `TotalCaptureResult`. Older
-code used `getPhysicalCameraResults()`, which returns a `Map<String,
-CaptureResult>`. Android 17 deprecates that method in favor of
-`getPhysicalCameraTotalResults()`, which returns full `TotalCaptureResult`
-objects per physical camera instead of plain `CaptureResult`:
+物理摄像头结果元数据通过 `TotalCaptureResult` 访问。旧代码使用 `getPhysicalCameraResults()`，返回 `Map<String, CaptureResult>`。Android 17 弃用了该方法，推荐使用 `getPhysicalCameraTotalResults()`，它为每个物理摄像头返回完整的 `TotalCaptureResult` 对象，而不是简单的 `CaptureResult`：
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/TotalCaptureResult.java, line 187 (deprecated) and 212
@@ -1515,18 +1356,9 @@ if (physicalResult != null) {
 }
 ```
 
-The full-result form matters for reprocessing: to reprocess a physical-camera
-frame from a `MultiResolutionImageReader`, the app must hand
-`createReprocessCaptureRequest()` the physical camera's `TotalCaptureResult`,
-which the deprecated map could not provide.
+完整结果形式对于重新处理非常重要：要从 `MultiResolutionImageReader` 重新处理物理摄像头帧，应用程序必须将物理摄像头的 `TotalCaptureResult` 传递给 `createReprocessCaptureRequest()`，而弃用的映射无法提供这一点。
 
-By default a logical camera returns physical metadata only for physical streams
-the request actually targeted. Android 17 adds the
-`LOGICAL_MULTI_CAMERA_ADDITIONAL_RESULTS` key (a boolean, present on both
-`CaptureRequest` and `CaptureResult`) that asks the device to also include the
-backing physical cameras' metadata in the result even when no physical stream
-was requested; the app then reads it back through
-`getPhysicalCameraTotalResults()`:
+默认情况下，逻辑摄像头仅返回请求实际针对的物理流的物理元数据。Android 17 增加了 `LOGICAL_MULTI_CAMERA_ADDITIONAL_RESULTS` 键（布尔值，存在于 `CaptureRequest` 和 `CaptureResult` 上），请求设备在未请求物理流时也在结果中包含物理摄像头的元数据；应用程序随后通过 `getPhysicalCameraTotalResults()` 读取：
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CaptureRequest.java, line 4438
@@ -1538,35 +1370,29 @@ Source: frameworks/base/core/java/android/hardware/camera2/CaptureRequest.java, 
 builder.set(CaptureRequest.LOGICAL_MULTI_CAMERA_ADDITIONAL_RESULTS, true);
 ```
 
-The key maps to the `ANDROID_LOGICAL_MULTI_CAMERA_ADDITIONAL_RESULTS` metadata
-tag (HAL version 3.12), defined in
-`system/media/camera/docs/metadata_definitions.xml` and surfaced to vendors as
-the `LogicalMultiCameraAdditionalResults` enum (`OFF`/`ON`) in
-`hardware/interfaces/camera/metadata/aidl/`.
+该键映射到 `ANDROID_LOGICAL_MULTI_CAMERA_ADDITIONAL_RESULTS` 元数据标签（HAL 版本 3.12），定义在 `system/media/camera/docs/metadata_definitions.xml` 中，并作为 `LogicalMultiCameraAdditionalResults` 枚举（`OFF`/`ON`）暴露给供应商，位于 `hardware/interfaces/camera/metadata/aidl/`。
 
-### 64.5.3 Camera Characteristics for Multi-Camera
+### 64.5.3 多摄像头的摄像头特性
 
-The `CameraCharacteristics` for a logical camera includes keys that describe
-the multi-camera relationship:
+逻辑摄像头的 `CameraCharacteristics` 包含描述多摄像头关系的键：
 
-| Key | Description |
+| 键 | 描述 |
 |-----|-------------|
-| `LOGICAL_MULTI_CAMERA_PHYSICAL_IDS` | Set of physical camera IDs |
-| `LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE` | APPROXIMATE or CALIBRATED sync |
-| `LENS_POSE_REFERENCE` | Coordinate origin (PRIMARY_CAMERA or UNDEFINED) |
-| `LENS_POSE_ROTATION` | Rotation relative to reference |
-| `LENS_POSE_TRANSLATION` | Translation relative to reference |
-| `LENS_INTRINSIC_CALIBRATION` | Focal length and principal point |
-| `LENS_DISTORTION` | Radial and tangential distortion coefficients |
+| `LOGICAL_MULTI_CAMERA_PHYSICAL_IDS` | 物理摄像头 ID 集合 |
+| `LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE` | 近似同步或校准同步 |
+| `LENS_POSE_REFERENCE` | 坐标原点（主摄像头或未定义） |
+| `LENS_POSE_ROTATION` | 相对于参考的旋转 |
+| `LENS_POSE_TRANSLATION` | 相对于参考的平移 |
+| `LENS_INTRINSIC_CALIBRATION` | 焦距和主点 |
+| `LENS_DISTORTION` | 径向和切向畸变系数 |
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CameraCharacteristics.java
 ```
 
-### 64.5.4 Multi-Resolution Streams
+### 64.5.4 多分辨率流
 
-For logical multi-cameras where physical cameras have different maximum
-resolutions, `MultiResolutionImageReader` provides a unified interface:
+对于物理摄像头具有不同最大分辨率的逻辑多摄像头，`MultiResolutionImageReader` 提供了统一接口：
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/MultiResolutionImageReader.java
@@ -1591,10 +1417,9 @@ multiResReader.setOnImageAvailableListener(reader -> {
 }, handler);
 ```
 
-### 64.5.5 Physical Camera Streams at the HAL Level
+### 64.5.5 HAL 级别的物理摄像头流
 
-When physical camera streams are requested, the camera service configures
-the HAL with annotated stream configurations:
+当请求物理摄像头流时，摄像头服务使用带注释的流配置配置 HAL：
 
 ```mermaid
 graph TD
@@ -1622,41 +1447,36 @@ graph TD
     SC --> LS
 ```
 
-The HAL receives `StreamConfiguration` entries with the `physicalCameraId`
-field set for physical streams.  The HAL is responsible for:
+HAL 接收到 `StreamConfiguration` 条目，其中物理流的 `physicalCameraId` 字段已设置。HAL 负责：
 
-1. Routing each stream to the correct physical sensor
-2. Synchronizing exposures across physical cameras when
-   `LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE` is `CALIBRATED`
+1. 将每个流路由到正确的物理传感器
+2. 当 `LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE` 为 `CALIBRATED` 时，同步多个物理摄像头的曝光
+3. 应用每个物理摄像头的元数据覆盖
+4. 对不同传感器的输出进行色彩匹配
 
-3. Applying per-physical-camera metadata overrides
-4. Color-matching outputs from different sensors
+### 64.5.6 摄像头姿态与校准
 
-### 64.5.6 Camera Pose and Calibration
+对于增强现实和计算摄影应用，多摄像头框架提供了精确的几何校准数据：
 
-For augmented reality and computational photography applications, the
-multi-camera framework provides precise geometric calibration data:
-
-| Characteristic Key | Type | Description |
+| 特性键 | 类型 | 描述 |
 |--------------------|------|-------------|
-| `LENS_POSE_ROTATION` | float[4] | Quaternion rotation relative to reference |
-| `LENS_POSE_TRANSLATION` | float[3] | Translation in meters |
-| `LENS_POSE_REFERENCE` | int | PRIMARY_CAMERA, GYROSCOPE, or UNDEFINED |
-| `LENS_INTRINSIC_CALIBRATION` | float[5] | fx, fy, cx, cy, s (focal, principal, skew) |
-| `LENS_DISTORTION` | float[6] | Radial k1-k3 and tangential p1-p2 + k4 |
-| `LENS_RADIAL_DISTORTION` | float[6] | Deprecated -- use LENS_DISTORTION |
+| `LENS_POSE_ROTATION` | float[4] | 相对于参考的四元数旋转 |
+| `LENS_POSE_TRANSLATION` | float[3] | 以米为单位的平移 |
+| `LENS_POSE_REFERENCE` | int | 主摄像头、陀螺仪或未定义 |
+| `LENS_INTRINSIC_CALIBRATION` | float[5] | fx、fy、cx、cy、s（焦距、主点、倾斜） |
+| `LENS_DISTORTION` | float[6] | 径向 k1-k3 和切向 p1-p2 + k4 |
+| `LENS_RADIAL_DISTORTION` | float[6] | 弃用——改用 `LENS_DISTORTION` |
 
-These values enable applications to:
+这些值使应用程序能够：
 
-- Compute depth from stereo camera pairs
-- Project 3D points onto camera images
-- Correct lens distortion in software
-- Align images from different physical cameras
+- 从立体摄像头对计算深度
+- 将 3D 点投影到摄像头图像上
+- 在软件中校正镜头畸变
+- 对齐来自不同物理摄像头的图像
 
-### 64.5.7 Concurrent Camera Access
+### 64.5.7 并发摄像头访问
 
-Android 11 (API 30) introduced concurrent camera access, allowing
-applications to open multiple cameras simultaneously:
+Android 11（API 30）引入了并发摄像头访问，允许应用程序同时打开多个摄像头：
 
 ```java
 // Query which cameras can operate concurrently
@@ -1672,7 +1492,7 @@ boolean supported = cameraManager.isConcurrentSessionConfigurationSupported(
 );
 ```
 
-### 64.5.8 Multi-Camera Data Flow
+### 64.5.8 多摄像头数据流
 
 ```mermaid
 sequenceDiagram
@@ -1695,12 +1515,9 @@ sequenceDiagram
     LC-->>App: CaptureResult (ACTIVE_PHYSICAL_ID = "4")
 ```
 
-### 64.5.9 Camera Offline Session
+### 64.5.9 摄像头离线会话
 
-Android 11 introduced `CameraOfflineSession`, which allows an application
-to disconnect from the camera device while preserving in-flight capture
-requests.  This is useful for long-running multi-frame captures (like night
-mode) where the application wants to release the camera for other apps:
+Android 11 引入了 `CameraOfflineSession`，允许应用程序在保留正在进行的捕获请求的同时与摄像头设备断开连接。这对于长时间运行的多帧捕获（如夜景模式）非常有用，应用程序可以释放摄像头以供其他应用使用：
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CameraOfflineSession.java
@@ -1737,15 +1554,11 @@ sequenceDiagram
 ```
 
 ---
+## 64.6 相机扩展
 
-## 64.6 Camera Extensions
+### 64.6.1 扩展架构
 
-### 64.6.1 Extensions Architecture
-
-Camera Extensions (introduced in Android 12, `CameraExtensionSession`)
-provide access to device-specific image processing algorithms that go
-beyond standard Camera2 capabilities.  Extensions typically use multi-frame
-capture and sophisticated post-processing.
+相机扩展（在 Android 12 中引入，`CameraExtensionSession`）提供了对超出标准 Camera2 能力的设备特定图像处理算法的访问。扩展通常使用多帧捕获和复杂的后处理。
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CameraExtensionSession.java
@@ -1754,18 +1567,17 @@ Source: frameworks/base/core/java/android/hardware/camera2/CameraExtensionSessio
         frameworks/base/core/java/android/hardware/camera2/impl/CameraExtensionSessionImpl.java
 ```
 
-### 64.6.2 Supported Extension Types
+### 64.6.2 支持的扩展类型
 
-| Extension Type | Constant | Value | Description |
+| 扩展类型 | 常量 | 值 | 描述 |
 |---------------|----------|-------|-------------|
-| Auto | `EXTENSION_AUTOMATIC` | 0 | Device-selected best mode |
-| Face Retouch | `EXTENSION_FACE_RETOUCH` | 1 | Skin smoothing and beautification |
-| Bokeh | `EXTENSION_BOKEH` | 2 | Background blur / portrait mode |
-| HDR | `EXTENSION_HDR` | 3 | High dynamic range merging |
-| Night Mode | `EXTENSION_NIGHT` | 4 | Multi-frame low-light enhancement |
+| 自动 | `EXTENSION_AUTOMATIC` | 0 | 设备选择的最佳模式 |
+| 面部修饰 | `EXTENSION_FACE_RETOUCH` | 1 | 皮肤平滑和美颜 |
+| 虚化 | `EXTENSION_BOKEH` | 2 | 背景模糊/人像模式 |
+| HDR | `EXTENSION_HDR` | 3 | 高动态范围合并 |
+| 夜景模式 | `EXTENSION_NIGHT` | 4 | 多帧弱光增强 |
 
-These five public constants are defined in `CameraExtensionCharacteristics.java`;
-OEM-defined extensions start at `EXTENSION_VENDOR_START` (`0x4000`).
+这五个公共常量定义在 `CameraExtensionCharacteristics.java` 中；OEM 定义的扩展从 `EXTENSION_VENDOR_START`（`0x4000`）开始。
 
 ```java
 // Query supported extensions
@@ -1780,9 +1592,9 @@ for (int extension : supportedExtensions) {
 }
 ```
 
-### 64.6.3 Extension Session Lifecycle
+### 64.6.3 扩展会话生命周期
 
-Creating an extension session replaces the standard `CameraCaptureSession`:
+创建扩展会话会取代标准的 `CameraCaptureSession`：
 
 ```mermaid
 sequenceDiagram
@@ -1812,22 +1624,22 @@ sequenceDiagram
     EXT-->>App: ExtensionCaptureCallback.onCaptureResultAvailable()
 ```
 
-### 64.6.4 Extension Implementation Architecture
+### 64.6.4 扩展实现架构
 
-Extensions have two implementation models:
+扩展有两种实现模型：
 
-**Basic Extender** (legacy):
+**基本扩展器**（旧版）：
 
-- Uses `IImageCaptureExtenderImpl` and `IPreviewExtenderImpl`
-- Framework manages the capture pipeline
-- Extension processes individual frames
+- 使用 `IImageCaptureExtenderImpl` 和 `IPreviewExtenderImpl`
+- 框架管理捕获管线
+- 扩展处理单个帧
 
-**Advanced Extender** (modern):
+**高级扩展器**（现代）：
 
-- Uses `IAdvancedExtenderImpl`
-- Extension controls the entire camera pipeline
-- Can issue its own capture requests
-- More flexible, preferred for complex algorithms
+- 使用 `IAdvancedExtenderImpl`
+- 扩展控制整个相机管线
+- 可以发出自己的捕获请求
+- 更灵活，适合复杂算法
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/extension/IAdvancedExtenderImpl.aidl
@@ -1835,16 +1647,15 @@ Source: frameworks/base/core/java/android/hardware/camera2/extension/IAdvancedEx
         frameworks/base/core/java/android/hardware/camera2/extension/IPreviewExtenderImpl.aidl
 ```
 
-### 64.6.5 Extension Proxy Service
+### 64.6.5 扩展代理服务
 
-Camera extensions are delivered by OEM-provided APKs that expose their
-functionality through a proxy service:
+相机扩展由 OEM 提供的 APK 交付，这些 APK 通过代理服务暴露其功能：
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/extension/ICameraExtensionsProxyService.aidl
 ```
 
-The extension discovery process:
+扩展发现过程：
 
 ```mermaid
 graph TD
@@ -1858,10 +1669,9 @@ graph TD
     F -->|false| H[Extension unavailable]
 ```
 
-### 64.6.6 Extension Capture Callbacks
+### 64.6.6 扩展捕获回调
 
-`CameraExtensionSession.ExtensionCaptureCallback` provides extension-specific
-lifecycle callbacks:
+`CameraExtensionSession.ExtensionCaptureCallback` 提供了扩展特定的生命周期回调：
 
 ```java
 ExtensionCaptureCallback callback = new ExtensionCaptureCallback() {
@@ -1892,10 +1702,9 @@ ExtensionCaptureCallback callback = new ExtensionCaptureCallback() {
 };
 ```
 
-### 64.6.7 Extension Metadata Support
+### 64.6.7 扩展元数据支持
 
-Starting with Android 14, extensions can report and accept a subset of
-Camera2 metadata keys:
+从 Android 14 开始，扩展可以报告并接受 Camera2 元数据键的子集：
 
 ```java
 // Query supported request keys for an extension
@@ -1914,15 +1723,9 @@ Set<CaptureResult.Key> resultKeys =
 // - JPEG_ORIENTATION
 ```
 
-### 64.6.8 Extension Strength Control (Android 15+)
+### 64.6.8 扩展强度控制（Android 15+）
 
-Android 15 added extension strength control, allowing applications to
-adjust the intensity of extension effects.  Strength is a per-request
-control, `CaptureRequest.EXTENSION_STRENGTH`, a single integer in the range
-`0` to `100` where `0` means "apply no post-processing, return a regular
-frame" and `100` is the maximum effect.  It is only available when the key
-appears in the extension's `getAvailableCaptureRequestKeys()` list, so an
-application must check that list rather than assume the control exists:
+Android 15 增加了扩展强度控制，允许应用程序调整扩展效果的强度。强度是每个请求的控制项，即 `CaptureRequest.EXTENSION_STRENGTH`，为 `0` 到 `100` 范围内的单个整数，其中 `0` 表示“不应用后处理，返回普通帧”，`100` 表示最大效果。仅当该键出现在扩展的 `getAvailableCaptureRequestKeys()` 列表中时可用，因此应用程序必须检查该列表，而不是假定该控制存在：
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CaptureRequest.java
@@ -1942,17 +1745,11 @@ if (requestKeys.contains(CaptureRequest.EXTENSION_STRENGTH)) {
 }
 ```
 
-The interpretation depends on the extension: for `EXTENSION_BOKEH` strength
-controls the amount of blur; for `EXTENSION_HDR` and `EXTENSION_NIGHT` it
-controls how many frames are fused and the brightness of the result; for
-`EXTENSION_FACE_RETOUCH` it controls the amount of cosmetic smoothing.  If
-the client omits the value, the extension picks a default and reports it back
-in the corresponding capture result.
+其解释取决于扩展：对于 `EXTENSION_BOKEH`，强度控制模糊量；对于 `EXTENSION_HDR` 和 `EXTENSION_NIGHT`，它控制合并的帧数和结果的亮度；对于 `EXTENSION_FACE_RETOUCH`，它控制化妆平滑量。如果客户端省略该值，扩展会选择一个默认值，并在相应的捕获结果中返回。
 
-### 64.6.9 Extension Postview
+### 64.6.9 扩展后置预览
 
-Postview provides a quick, lower-resolution preview image while the
-extension processes the full-resolution output:
+后置预览提供快速、较低分辨率的预览图像，同时扩展处理全分辨率输出：
 
 ```mermaid
 sequenceDiagram
@@ -1971,12 +1768,11 @@ sequenceDiagram
     Note over App: Replace postview with final image
 ```
 
-This pattern is visible in Google Camera and similar apps -- a slightly
-blurred preview appears immediately, then sharpens when processing completes.
+此模式可见于 Google 相机和类似应用中——稍显模糊的预览会立即显示，然后在处理完成时变清晰。
 
-### 64.6.10 Extension Latency
+### 64.6.10 扩展延迟
 
-Extensions can report their expected capture latency:
+扩展可以报告其预期的捕获延迟：
 
 ```java
 // Get estimated capture latency range (milliseconds)
@@ -1986,18 +1782,14 @@ Range<Long> latencyRange = extChars.getEstimatedCaptureLatencyRangeMillis(
 // e.g., Range(2000, 5000) means 2-5 seconds for night mode
 ```
 
-This allows the application to display a progress indicator during the
-multi-frame capture and post-processing phase.
+这允许应用程序在多帧捕获和后处理阶段显示进度指示器。
 
 ---
+## 64.7 Camera NDK（相机 NDK）
 
-## 64.7 Camera NDK
+### 64.7.1 NDK Camera API 概述
 
-### 64.7.1 NDK Camera API Overview
-
-The Camera NDK (`libcamera2ndk.so`) provides C-language access to the
-Camera2 pipeline for native applications.  It mirrors the Java API structure
-with C function prefixes:
+Camera NDK（`libcamera2ndk.so`）为原生应用提供了对 Camera2 pipeline（相机2管线）的 C 语言访问接口。它通过 C 函数前缀镜像了 Java API 的结构：
 
 ```
 Source: frameworks/av/camera/ndk/NdkCameraManager.cpp
@@ -2007,7 +1799,7 @@ Source: frameworks/av/camera/ndk/NdkCameraManager.cpp
         frameworks/av/camera/ndk/NdkCameraMetadata.cpp
 ```
 
-Headers:
+头文件：
 
 ```
 Source: frameworks/av/camera/ndk/include/camera/NdkCameraManager.h
@@ -2018,18 +1810,18 @@ Source: frameworks/av/camera/ndk/include/camera/NdkCameraManager.h
         frameworks/av/camera/ndk/include/camera/NdkCameraError.h
 ```
 
-### 64.7.2 NDK API Mapping
+### 64.7.2 NDK API 映射
 
-| Java API | NDK Struct / Function Prefix | Header |
+| Java API | NDK 结构体 / 函数前缀 | 头文件 |
 |----------|------------------------------|--------|
 | `CameraManager` | `ACameraManager_*` | `NdkCameraManager.h` |
 | `CameraDevice` | `ACameraDevice_*` | `NdkCameraDevice.h` |
 | `CameraCaptureSession` | `ACameraCaptureSession_*` | `NdkCameraCaptureSession.h` |
 | `CaptureRequest` | `ACaptureRequest_*` | `NdkCaptureRequest.h` |
 | `CameraMetadata` | `ACameraMetadata_*` | `NdkCameraMetadata.h` |
-| `CaptureResult` | Uses `ACameraMetadata` | `NdkCameraMetadata.h` |
+| `CaptureResult` | 使用 `ACameraMetadata` | `NdkCameraMetadata.h` |
 
-### 64.7.3 NDK Camera Lifecycle
+### 64.7.3 NDK 相机生命周期
 
 ```c
 // 1. Get camera manager
@@ -2083,7 +1875,7 @@ ACameraDevice_createCaptureSession(device, outputs, &sessionCallbacks, &session)
 ACameraCaptureSession_setRepeatingRequest(session, NULL, 1, &request, NULL);
 ```
 
-### 64.7.4 NDK Capture Callbacks
+### 64.7.4 NDK 捕获回调
 
 ```c
 ACameraCaptureSession_captureCallbacks captureCallbacks = {
@@ -2108,10 +1900,9 @@ void onCaptureCompleted(void* context,
 }
 ```
 
-### 64.7.5 NDK to Framework Mapping
+### 64.7.5 NDK 到 Framework 的映射
 
-Internally, the NDK camera calls go through the same `CameraService` as the
-Java API.  The NDK implementation wraps `ICameraDeviceUser`:
+在内部，NDK 相机调用与 Java API 一样，都经过相同的 `CameraService`。NDK 实现封装了 `ICameraDeviceUser`：
 
 ```mermaid
 graph TD
@@ -2135,18 +1926,15 @@ graph TD
     CDC --> C3D
 ```
 
-The NDK uses the same request templates, the same metadata tag space
-(prefixed with `ACAMERA_` instead of `CaptureRequest.`), and the same
-error codes (mapped to `camera_status_t` enum values).
+NDK 使用相同的请求模板（request templates）、相同的元数据标签空间（metadata tag space，前缀为 `ACAMERA_` 而非 `CaptureRequest.`）以及相同的错误码（映射为 `camera_status_t` 枚举值）。
 
-### 64.7.6 NDK Window Targets
+### 64.7.6 NDK Window 目标（Window Targets）
 
-The NDK camera uses `ANativeWindow` as the surface abstraction.  This is
-typically obtained from:
+NDK 相机使用 `ANativeWindow` 作为曲面（surface）抽象。通常从以下方式获取：
 
-- `ANativeWindow_fromSurface()` -- from a Java `Surface` passed via JNI
-- `ASurfaceTexture_acquireANativeWindow()` -- from an `ASurfaceTexture`
-- `AImageReader_getWindow()` -- from an `AImageReader` for CPU processing
+- `ANativeWindow_fromSurface()` —— 通过 JNI 传入的 Java `Surface`
+- `ASurfaceTexture_acquireANativeWindow()` —— 从 `ASurfaceTexture` 获取
+- `AImageReader_getWindow()` —— 从用于 CPU 处理的 `AImageReader` 获取
 
 ```c
 // Using AImageReader with NDK camera
@@ -2164,9 +1952,9 @@ AImageReader_getWindow(imageReader, &readerWindow);
 // Use readerWindow as a capture target
 ```
 
-### 64.7.7 NDK Physical Camera Access
+### 64.7.7 NDK 物理相机访问（Physical Camera Access）
 
-The NDK camera API also supports multi-camera features (API level 29+):
+NDK 相机 API 也支持多相机特性（API 级别 29+）：
 
 ```c
 // Get physical camera IDs
@@ -2193,14 +1981,11 @@ ACaptureRequest_setEntry_physicalCamera_u8(
     request, "2", ACAMERA_CONTROL_AE_MODE, 1, &aeMode);
 ```
 
-The chapter's earlier Java example used `OutputConfiguration.setPhysicalCameraId()`
-to bind a whole stream to a sensor; at the NDK level the same routing is done
-by adding the output target normally and supplying per-physical settings
-through the `_physicalCamera_*` setters.
+本章之前的 Java 示例使用 `OutputConfiguration.setPhysicalCameraId()` 将整个流（stream）绑定到某个传感器；在 NDK 层，相同的路由通过正常添加输出目标，并使用 `_physicalCamera_*` 设置器（setters）提供每个物理相机的设置来实现。
 
-### 64.7.8 NDK Metadata Access
+### 64.7.8 NDK 元数据访问（Metadata Access）
 
-The NDK provides typed metadata access through tag constants:
+NDK 通过标签常量（tag constants）提供类型化的元数据访问：
 
 ```c
 // Read characteristics
@@ -2238,50 +2023,41 @@ ACaptureRequest_setEntry_float(request,
     ACAMERA_CONTROL_ZOOM_RATIO, 1, &zoomRatio);
 ```
 
-### 64.7.9 NDK Error Handling
+### 64.7.9 NDK 错误处理（Error Handling）
 
-The NDK camera returns `camera_status_t` error codes:
+NDK 相机返回 `camera_status_t` 错误码：
 
-| Error Code | Value | Meaning |
+| 错误码 | 值 | 含义 |
 |------------|-------|---------|
-| `ACAMERA_OK` | 0 | Success |
-| `ACAMERA_ERROR_UNKNOWN` | -10000 | Unspecified failure (`ACAMERA_ERROR_BASE`) |
-| `ACAMERA_ERROR_INVALID_PARAMETER` | -10001 | Invalid argument |
-| `ACAMERA_ERROR_CAMERA_DISCONNECTED` | -10002 | Camera disconnected |
-| `ACAMERA_ERROR_NOT_ENOUGH_MEMORY` | -10003 | Memory allocation failure |
-| `ACAMERA_ERROR_METADATA_NOT_FOUND` | -10004 | Metadata key not in result |
-| `ACAMERA_ERROR_CAMERA_DEVICE` | -10005 | Fatal camera device error |
-| `ACAMERA_ERROR_CAMERA_SERVICE` | -10006 | Camera service error |
-| `ACAMERA_ERROR_SESSION_CLOSED` | -10007 | Capture session closed |
-| `ACAMERA_ERROR_INVALID_OPERATION` | -10008 | Invalid internal operation |
-| `ACAMERA_ERROR_STREAM_CONFIGURE_FAIL` | -10009 | Stream configuration unsupported |
-| `ACAMERA_ERROR_CAMERA_IN_USE` | -10010 | Camera already open |
-| `ACAMERA_ERROR_MAX_CAMERA_IN_USE` | -10011 | Max simultaneous cameras |
-| `ACAMERA_ERROR_CAMERA_DISABLED` | -10012 | Camera disabled by policy |
-| `ACAMERA_ERROR_PERMISSION_DENIED` | -10013 | No camera permission |
-| `ACAMERA_ERROR_UNSUPPORTED_OPERATION` | -10014 | Operation not supported |
+| `ACAMERA_OK` | 0 | 成功 |
+| `ACAMERA_ERROR_UNKNOWN` | -10000 | 未指定的失败（`ACAMERA_ERROR_BASE`） |
+| `ACAMERA_ERROR_INVALID_PARAMETER` | -10001 | 无效参数 |
+| `ACAMERA_ERROR_CAMERA_DISCONNECTED` | -10002 | 相机断开连接 |
+| `ACAMERA_ERROR_NOT_ENOUGH_MEMORY` | -10003 | 内存分配失败 |
+| `ACAMERA_ERROR_METADATA_NOT_FOUND` | -10004 | 元数据键未在结果中 |
+| `ACAMERA_ERROR_CAMERA_DEVICE` | -10005 | 致命的相机设备错误 |
+| `ACAMERA_ERROR_CAMERA_SERVICE` | -10006 | 相机服务错误 |
+| `ACAMERA_ERROR_SESSION_CLOSED` | -10007 | 捕获会话已关闭 |
+| `ACAMERA_ERROR_INVALID_OPERATION` | -10008 | 无效的内部操作 |
+| `ACAMERA_ERROR_STREAM_CONFIGURE_FAIL` | -10009 | 不支持的流配置 |
+| `ACAMERA_ERROR_CAMERA_IN_USE` | -10010 | 相机已打开 |
+| `ACAMERA_ERROR_MAX_CAMERA_IN_USE` | -10011 | 同时使用的相机达到上限 |
+| `ACAMERA_ERROR_CAMERA_DISABLED` | -10012 | 相机被策略禁用 |
+| `ACAMERA_ERROR_PERMISSION_DENIED` | -10013 | 无相机权限 |
+| `ACAMERA_ERROR_UNSUPPORTED_OPERATION` | -10014 | 不支持的操作 |
 
 ```
 Source: frameworks/av/camera/ndk/include/camera/NdkCameraError.h
 ```
 
 ---
+## 64.8 多客户端共享会话（Android 17）
 
-## 64.8 Multi-Client Shared Sessions (Android 17)
+在 Android 17 之前，相机是一种独占资源：恰好一个客户端持有给定的相机 ID，更高优先级的客户端只能通过驱逐当前所有者来获取它（第 64.2.3 节）。Android 17 新增了可选加入的 **共享模式（shared mode）**，在此模式下多个客户端可以同时持有同一台相机，并遵循单一的共享流配置。这适用于大屏视频会议等场景，系统「特效」层和应用层需要同时获取相同的传感器帧。
 
-Until Android 17 a camera was an exclusive resource: exactly one client held
-a given camera ID, and a higher-priority client could only take it by evicting
-the current owner (Section 64.2.3).  Android 17 adds an opt-in **shared mode**
-in which several clients can hold the same camera at once, observing a single
-shared stream configuration.  This is aimed at scenarios such as large-screen
-video conferencing, where a system "effects" surface and an app surface want
-the same sensor frames simultaneously.
+### 64.8.1 在共享模式下打开相机
 
-### 64.8.1 Opening a Camera in Shared Mode
-
-Shared mode is a privileged, opt-in capability.  An application first asks
-whether the device supports it, then opens with the shared variant of
-`openCamera`:
+共享模式是一项特权功能，需要客户端主动选择。应用首先询问设备是否支持该功能，然后通过 `openCamera` 的共享变体打开：
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CameraManager.java
@@ -2309,78 +2085,49 @@ if (cameraManager.isCameraDeviceSharingSupported(cameraId)) {
 }
 ```
 
-`openSharedCamera` is rejected with `UnsupportedOperationException` when
-`isCameraDeviceSharingSupported` returns false, and requires both
-`android.permission.SYSTEM_CAMERA` and `android.permission.CAMERA`.  The two
-new `StateCallback` hooks, `onOpenedInSharedMode()` and
-`onClientSharedAccessPriorityChanged()`, are defined in
-`frameworks/base/core/java/android/hardware/camera2/CameraDevice.java`.
+当 `isCameraDeviceSharingSupported` 返回 false 时，`openSharedCamera` 会被拒绝并抛出 `UnsupportedOperationException`，并且它同时需要 `android.permission.SYSTEM_CAMERA` 和 `android.permission.CAMERA` 权限。两个新的 `StateCallback` 钩子——`onOpenedInSharedMode()` 和 `onClientSharedAccessPriorityChanged()`——定义在 `frameworks/base/core/java/android/hardware/camera2/CameraDevice.java` 中。
 
-### 64.8.2 Primary and Secondary Clients
+### 64.8.2 主客户端与次要客户端
 
-Among all clients that have opened a camera in shared mode, exactly one is the
-**primary** client and the rest are **secondary**.  Priority is computed from
-the same two signals the eviction policy uses, the process state and the
-out-of-memory score, so a foreground or system client outranks a background
-one.  As clients come and go the primary can change, and every client is told
-via `onClientSharedAccessPriorityChanged()`.
+在所有以共享模式打开相机的客户端中，恰好有一个是 **主（primary）** 客户端，其余都是 **次要（secondary）** 客户端。优先级的计算基于与驱逐策略相同的两个信号：进程状态和内存不足评分，因此前台或系统客户端的优先级高于后台客户端。随着客户端加入或离开，主客户端可能发生变化，每个客户端都会通过 `onClientSharedAccessPriorityChanged()` 收到通知。
 
-The capabilities differ sharply between the two roles:
+两种角色的能力差异显著：
 
-| Capability | Primary client | Secondary client |
-|------------|----------------|------------------|
-| Create capture requests, set any capture parameter | Yes | No |
-| `capture` / `setRepeatingRequest` / `stopRepeating` | Yes | No |
-| `startStreaming` / `stopStreaming` (default params) | Yes | Yes |
-| `captureBurst` / `setRepeatingBurst` / `switchToOffline` / `prepare` | No (unsupported in shared sessions) | No |
+| 能力 | 主客户端 | 次要客户端 |
+|------|----------|------------|
+| 创建捕获请求，设置任意捕获参数 | 是 | 否 |
+| `capture` / `setRepeatingRequest` / `stopRepeating` | 是 | 否 |
+| `startStreaming` / `stopStreaming`（默认参数） | 是 | 是 |
+| `captureBurst` / `setRepeatingBurst` / `switchToOffline` / `prepare` | 否（共享会话中不支持） | 否 |
 
-Secondary clients cannot author capture requests; they can only ask the
-session to stream frames to their own surfaces with default parameters via
-`startStreaming(List<Surface>)`, and stop with `stopStreaming()`.
+次要客户端不能创建捕获请求；它们只能通过 `startStreaming(List<Surface>)` 要求会话使用默认参数将帧传输到自己的 Surface，并通过 `stopStreaming()` 停止。
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CameraSharedCaptureSession.java
   → startStreaming(List<Surface>, ...) / stopStreaming()
 ```
 
-### 64.8.3 The Shared Capture Session
+### 64.8.3 共享捕获会话
 
-When a camera is opened in shared mode, the only legal session type is
-`SessionConfiguration.SESSION_SHARED`; any other value throws
-`IllegalArgumentException`.  The resulting `CameraCaptureSession` is castable
-to `CameraSharedCaptureSession`.
+当以共享模式打开相机时，唯一合法的会话类型是 `SessionConfiguration.SESSION_SHARED`；任何其他值都会抛出 `IllegalArgumentException`。得到的 `CameraCaptureSession` 可以转换为 `CameraSharedCaptureSession`。
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/params/SessionConfiguration.java
   → SESSION_SHARED = CameraDevice.SESSION_OPERATION_MODE_SHARED
 ```
 
-Crucially, a shared session does not let each client pick its own stream
-geometry.  Every client must use the single, device-published configuration
-exposed through `CameraCharacteristics.SHARED_SESSION_CONFIGURATION`
-(Section 64.9.1); supplying any other output configuration fails session
-creation.  The framework synthesizes that key from a vendor XML file parsed by
-the camera service:
+至关重要的是，共享会话不允许每个客户端选择自己的流几何参数。每个客户端必须使用通过 `CameraCharacteristics.SHARED_SESSION_CONFIGURATION`（第 64.9.1 节）公开的单一设备发布配置；提供任何其他输出配置都会导致会话创建失败。框架根据相机服务解析的供应商 XML 文件合成该键：
 
 ```
 Source: frameworks/av/services/camera/libcameraservice/config/SharedSessionConfigReader.h
         frameworks/av/services/camera/libcameraservice/config/SharedSessionConfigUtils.h
 ```
 
-`SharedSessionConfigReader::SharedSessionConfig` captures one allowed output:
-surface type, width, height, optional physical camera ID, stream use case,
-timestamp base, mirror mode, readout-timestamp flag, format, usage, and
-dataspace, all parsed from the shared-session XML by
-`parseSharedSessionConfig()`.
+`SharedSessionConfigReader::SharedSessionConfig` 捕获一个允许的输出：Surface 类型、宽度、高度、可选的物理相机 ID、流用例、时间戳基准、镜像模式、读出时间戳标志、格式、用途和数据空间，全部由 `parseSharedSessionConfig()` 从共享会话 XML 中解析得到。
 
-### 64.8.4 Shared Mode Through the Service
+### 64.8.4 通过服务的共享模式
 
-The Binder surface gained an explicit `sharedMode` flag.
-`ICameraService.connectDevice()` now takes a trailing `boolean sharedMode`,
-and `ICameraDeviceUser` exposes `isPrimaryClient()` so a client can query its
-role; `ICameraDeviceCallbacks` carries the
-`onClientSharedAccessPriorityChanged(boolean primaryClient)` notification back
-to the framework.
+Binder 接口新增了显式的 `sharedMode` 标志。`ICameraService.connectDevice()` 现在接受一个尾随的 `boolean sharedMode` 参数，`ICameraDeviceUser` 公开了 `isPrimaryClient()` 方法供客户端查询自己的角色；`ICameraDeviceCallbacks` 则将 `onClientSharedAccessPriorityChanged(boolean primaryClient)` 通知传回框架。
 
 ```
 Source: frameworks/av/camera/aidl/android/hardware/ICameraService.aidl
@@ -2391,10 +2138,7 @@ Source: frameworks/av/camera/aidl/android/hardware/ICameraService.aidl
   → onClientSharedAccessPriorityChanged(boolean primaryClient)
 ```
 
-Inside the camera service, `CameraService` threads the `sharedMode` flag
-through every connect path, tracks the set of PIDs sharing each camera, and
-keeps their relative priorities in sync.  The diagram below shows the full
-shared-mode connect with a secondary client joining later:
+在相机服务内部，`CameraService` 将 `sharedMode` 标志贯穿所有连接路径，跟踪共享每台相机的 PID 集合，并保持它们的相对优先级同步。下图显示了完整的共享模式连接过程，次要客户端稍后加入：
 
 ```mermaid
 sequenceDiagram
@@ -2422,28 +2166,16 @@ sequenceDiagram
     CS-->>A2: onClientSharedAccessPriorityChanged(true)
 ```
 
-`CameraService` provides the supporting machinery, including
-`getHighestPrioritySharedClient()`, `addSharedClientPid()` /
-`removeSharedClientPid()`, `updateSharedClientAccessPriorities()`, and
-`notifySharedClientPrioritiesChanged()`, all declared in
-`frameworks/av/services/camera/libcameraservice/CameraService.h`.  On the
-per-client side, `CameraDeviceClient` tracks the shared streaming request and
-the shared request map (`mSharedStreamingRequest`, `mSharedRequestMap`) and
-implements `isPrimaryClient()`.
+`CameraService` 提供了支持机制，包括 `getHighestPrioritySharedClient()`、`addSharedClientPid()` / `removeSharedClientPid()`、`updateSharedClientAccessPriorities()` 和 `notifySharedClientPrioritiesChanged()`，全部声明在 `frameworks/av/services/camera/libcameraservice/CameraService.h` 中。在客户端一侧，`CameraDeviceClient` 跟踪共享流式请求和共享请求映射（`mSharedStreamingRequest`、`mSharedRequestMap`），并实现 `isPrimaryClient()`。
 
 ```
 Source: frameworks/av/services/camera/libcameraservice/api2/CameraDeviceClient.h
   → isPrimaryClient(), matchSharedStreamingRequest(), matchSharedCaptureRequest()
 ```
 
-### 64.8.5 Shared Mode in the NDK
+### 64.8.5 NDK 中的共享模式
 
-The native API mirrors the Java surface.
-`ACameraManager_isCameraDeviceSharingSupported()` reports support,
-`ACameraManager_openSharedCamera()` opens in shared mode, and secondary
-clients drive frames with `ACameraCaptureSessionShared_startStreaming()` /
-`ACameraCaptureSessionShared_stopStreaming()` (with a logical-multi-camera
-variant, `ACameraCaptureSessionShared_logicalCamera_startStreaming()`).
+原生 API 与 Java 层镜像。`ACameraManager_isCameraDeviceSharingSupported()` 报告支持情况，`ACameraManager_openSharedCamera()` 以共享模式打开相机，次要客户端通过 `ACameraCaptureSessionShared_startStreaming()` / `ACameraCaptureSessionShared_stopStreaming()`（以及逻辑多相机变体 `ACameraCaptureSessionShared_logicalCamera_startStreaming()`）驱动帧传输。
 
 ```
 Source: frameworks/av/camera/ndk/include/camera/NdkCameraManager.h
@@ -2453,15 +2185,9 @@ Source: frameworks/av/camera/ndk/include/camera/NdkCameraManager.h
 ```
 
 ---
+## 64.9 新的相机元数据区段（Android 17）
 
-## 64.9 New Camera Metadata Sections (Android 17)
-
-The camera metadata tag space is partitioned into numbered **sections** (one
-per subsystem: control, sensor, lens, scaler, and so on), each occupying a
-16-bit slice of the tag namespace.  Android 17 appends two new sections to the
-master enumeration in
-`system/media/camera/include/system/camera_metadata_tags.h`, immediately
-before `ANDROID_SECTION_COUNT`:
+相机元数据标签空间被划分为编号的**区段**（每个子系统一个：控制、传感器、镜头、缩放器等），每个区段占据标签命名空间的16位空间。Android 17 在 `system/media/camera/include/system/camera_metadata_tags.h` 的全局枚举中新增了两个区段，紧接在 `ANDROID_SECTION_COUNT` 之前：
 
 ```
 Source: system/media/camera/include/system/camera_metadata_tags.h
@@ -2470,26 +2196,18 @@ Source: system/media/camera/include/system/camera_metadata_tags.h
   → <section name="sharedSession">, <section name="desktopEffects">
 ```
 
-The same two sections are mirrored into the HAL's metadata AIDL
-(`hardware/interfaces/camera/metadata/aidl/.../CameraMetadataSection.aidl`),
-keeping the framework and HAL tag namespaces aligned.
+这两个相同的区段被镜像到 HAL 的元数据 AIDL 中（`hardware/interfaces/camera/metadata/aidl/.../CameraMetadataSection.aidl`），以保持框架和 HAL 标签命名空间一致。
 
-### 64.9.1 The sharedSession Section
+### 64.9.1 sharedSession 区段
 
-This section backs the shared-session feature from Section 64.8.  It defines
-the device's single allowed shared configuration:
+该区段支持第64.8节中的共享会话功能。它定义了设备允许的单一共享配置：
 
-| Tag | Type | Visibility | Purpose |
+| 标签 | 类型 | 可见性 | 用途 |
 |-----|------|-----------|---------|
-| `ANDROID_SHARED_SESSION_COLOR_SPACE` | enum | framework-only | Color space all shared outputs use (`UNSPECIFIED`, `SRGB`, `DISPLAY_P3`, `BT2020_HLG`) |
-| `ANDROID_SHARED_SESSION_OUTPUT_CONFIGURATIONS` | int64[] | framework-only | Packed list of allowed shared outputs (surface type, size, format, mirror mode, readout-timestamp flag, timestamp base, dataspace, usage, stream use case, physical ID) |
+| `ANDROID_SHARED_SESSION_COLOR_SPACE` | 枚举 | 仅框架 | 所有共享输出使用的色彩空间（`UNSPECIFIED`、`SRGB`、`DISPLAY_P3`、`BT2020_HLG`） |
+| `ANDROID_SHARED_SESSION_OUTPUT_CONFIGURATIONS` | int64[] | 仅框架 | 允许的共享输出打包列表（表面类型、尺寸、格式、镜像模式、读取时间戳标志、时间戳基准、数据空间、用途、流用例、物理ID） |
 
-Neither raw tag is set by the HAL: both are generated by the Android camera
-framework when a camera can be opened in shared mode.  They are then surfaced
-to system clients as the synthetic, `@SystemApi` key
-`CameraCharacteristics.SHARED_SESSION_CONFIGURATION`, whose value is a
-`SharedSessionConfiguration` object that enumerates the permitted output
-configurations.
+这两个原始标签均不由 HAL 设置：它们由 Android 相机框架在相机可以以共享模式打开时生成。然后，它们作为合成的 `@SystemApi` 键 `CameraCharacteristics.SHARED_SESSION_CONFIGURATION` 暴露给系统客户端，其值是一个 `SharedSessionConfiguration` 对象，列举了允许的输出配置。
 
 ```
 Source: frameworks/base/core/java/android/hardware/camera2/CameraCharacteristics.java
@@ -2498,24 +2216,17 @@ Source: frameworks/base/core/java/android/hardware/camera2/CameraCharacteristics
         frameworks/base/core/java/android/hardware/camera2/params/SharedSessionConfiguration.java
 ```
 
-### 64.9.2 The desktopEffects Section
+### 64.9.2 desktopEffects 区段
 
-The `desktopEffects` section exposes large-screen video-conferencing effects
-applied by the camera device itself, behind the `desktop_effects` aconfig
-flag.  All of its tags are `system` visibility, so they are not part of the
-public SDK.  A device advertises which effects it can apply through
-`ANDROID_DESKTOP_EFFECTS_CAPABILITIES`:
+`desktopEffects` 区段暴露了由相机设备本身应用的大屏视频会议特效，位于 `desktop_effects` aconfig 标志之后。其所有标签均为 `system` 可见性，因此不属于公共 SDK 的一部分。设备通过 `ANDROID_DESKTOP_EFFECTS_CAPABILITIES` 告知它可以应用哪些特效：
 
-| Capability | Control tag | Modes |
+| 能力 | 控制标签 | 模式 |
 |-----------|-------------|-------|
-| `BACKGROUND_BLUR` | `ANDROID_DESKTOP_EFFECTS_BACKGROUND_BLUR_MODE` | `OFF`, `LIGHT`, `FULL` |
-| `FACE_RETOUCH` | `ANDROID_DESKTOP_EFFECTS_FACE_RETOUCH_MODE` (+ `_FACE_RETOUCH_STRENGTH`) | `OFF`, `ON` |
-| `PORTRAIT_RELIGHT` | `ANDROID_DESKTOP_EFFECTS_PORTRAIT_RELIGHT_MODE` | `OFF`, `ON` |
+| `BACKGROUND_BLUR` | `ANDROID_DESKTOP_EFFECTS_BACKGROUND_BLUR_MODE` | `OFF`、`LIGHT`、`FULL` |
+| `FACE_RETOUCH` | `ANDROID_DESKTOP_EFFECTS_FACE_RETOUCH_MODE`（+ `_FACE_RETOUCH_STRENGTH`） | `OFF`、`ON` |
+| `PORTRAIT_RELIGHT` | `ANDROID_DESKTOP_EFFECTS_PORTRAIT_RELIGHT_MODE` | `OFF`、`ON` |
 
-The static `ANDROID_DESKTOP_EFFECTS_BACKGROUND_BLUR_MODES` array lists which
-blur modes a device supports; that key only exists when `BACKGROUND_BLUR`
-appears in the capabilities list.  Face retouch carries an optional
-`ANDROID_DESKTOP_EFFECTS_FACE_RETOUCH_STRENGTH` byte.
+静态数组 `ANDROID_DESKTOP_EFFECTS_BACKGROUND_BLUR_MODES` 列出了设备支持的模糊模式；只有当 `BACKGROUND_BLUR` 出现在能力列表中时，该键才存在。面部修饰带有一个可选的 `ANDROID_DESKTOP_EFFECTS_FACE_RETOUCH_STRENGTH` 字节。
 
 ```
 Source: system/media/camera/docs/metadata_definitions.xml
@@ -2525,19 +2236,14 @@ Source: system/media/camera/docs/metadata_definitions.xml
     DesktopEffectsFaceRetouchMode.aidl, DesktopEffectsPortraitRelightMode.aidl
 ```
 
-Because these effects run inside the camera device rather than in an
-application-side extension, they are distinct from the Camera Extensions of
-Section 64.6: the same conceptual operations (blur, retouch, relight) here
-become first-class, HAL-reported metadata controls intended for system
-conferencing surfaces.
+由于这些特效在相机设备内部运行，而非在应用端扩展中，它们与第64.6节中的相机扩展不同：这里相同的概念性操作（模糊、修饰、补光）成为一级、由 HAL 报告的元数据控制，专用于系统会议表面。
 
 ---
+## 64.10 动手做
 
-## 64.10 Try It
+### 练习 64.1：相机设备枚举
 
-### Exercise 64.1: Camera Device Enumeration
-
-Enumerate all cameras on the device and print their characteristics:
+枚举设备上的所有相机并打印其特性：
 
 ```java
 import android.hardware.camera2.*;
@@ -2603,17 +2309,17 @@ public class CameraEnumerator {
 }
 ```
 
-**What to observe:**
+**观察要点：**
 
-- How logical cameras report physical camera IDs
-- The relationship between hardware level and available features
-- Zoom ratio ranges that indicate multi-camera stitching
+- 逻辑相机如何报告物理相机 ID
+- 「硬件等级（hardware level）」与可用功能之间的关系
+- 指示多相机拼接的变焦比例范围
 
 ---
 
-### Exercise 64.2: Preview + Still Capture Pipeline
+### 练习 64.2：预览 + 静态拍照流水线
 
-Build a minimal preview + still capture pipeline:
+构建一个最小的预览 + 静态拍照流水线：
 
 ```java
 import android.hardware.camera2.*;
@@ -2738,18 +2444,18 @@ public class MinimalCameraCapture {
 }
 ```
 
-**What to observe:**
+**观察要点：**
 
-- The asynchronous nature of every operation
-- Preview runs as a repeating request; capture is a one-shot
-- The session must be configured with ALL surfaces upfront
-- JPEG images are received through `ImageReader`
+- 每个操作的异步特性
+- 预览作为重复请求运行；拍照是一次性请求
+- 必须事先使用所有「Surface」配置会话
+- JPEG 图像通过 `ImageReader` 接收
 
 ---
 
-### Exercise 64.3: YUV Frame Analysis Pipeline
+### 练习 64.3：YUV 帧分析流水线
 
-Add real-time frame analysis using a YUV stream alongside preview:
+在预览的同时添加使用 YUV 流的实时帧分析：
 
 ```java
 // Create YUV ImageReader for real-time analysis
@@ -2788,18 +2494,18 @@ analysisReader.setOnImageAvailableListener(reader -> {
 }, backgroundHandler);
 ```
 
-**What to observe:**
+**观察要点：**
 
-- YUV_420_888 guarantees a device-independent YUV format
-- PixelStride and RowStride must be respected (not always contiguous)
-- `acquireLatestImage()` drops old frames, preventing pipeline backup
-- `image.close()` is mandatory -- failing to close leaks buffers
+- `YUV_420_888` 保证了一种与设备无关的 YUV 格式
+- 必须遵守「像素步长（PixelStride）」和「行步长（RowStride）」（并非总是连续的）
+- `acquireLatestImage()` 会丢弃旧帧，防止流水线堵塞
+- `image.close()` 是必须的——不关闭会泄漏缓冲区
 
 ---
 
-### Exercise 64.4: Manual Exposure Control
+### 练习 64.4：手动曝光控制
 
-Implement a manual exposure control demonstrating per-frame metadata:
+实现手动曝光控制，演示逐帧元数据：
 
 ```java
 // Check if manual sensor control is available
@@ -2850,18 +2556,18 @@ if (hasManualSensor) {
 }
 ```
 
-**What to observe:**
+**观察要点：**
 
-- Manual control requires `MANUAL_SENSOR` capability (FULL or higher)
-- `CONTROL_AE_MODE` must be set to `OFF` for manual exposure
-- The result reports ACTUAL values used, which may differ from requested
-- Per-frame control means each frame can have different settings
+- 手动控制需要 `MANUAL_SENSOR` 能力（FULL 或更高）
+- 手动曝光必须将 `CONTROL_AE_MODE` 设置为 `OFF`
+- 结果报告的是使用的实际值，可能与请求值不同
+- 逐帧控制意味着每帧可以有不同的设置
 
 ---
 
-### Exercise 64.5: Multi-Camera Zoom
+### 练习 64.5：多相机变焦
 
-Demonstrate smooth zoom across physical cameras:
+演示跨越物理相机的平滑变焦：
 
 ```java
 // Get zoom ratio range
@@ -2901,18 +2607,18 @@ for (int i = 0; i <= steps; i++) {
 }
 ```
 
-**What to observe:**
+**观察要点：**
 
-- The logical camera automatically switches physical cameras as zoom changes
-- `LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID` reveals which sensor is active
-- The transition between cameras is seamless (ISP handles color/exposure matching)
-- Zoom ratios below 1.0 indicate ultra-wide (if supported)
+- 逻辑相机在变焦变化时自动切换物理相机
+- `LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID` 揭示当前激活的传感器
+- 相机之间的过渡是无缝的（ISP 处理颜色/曝光匹配）
+- 小于 1.0 的变焦比例表示超广角（如果支持）
 
 ---
 
-### Exercise 64.6: Camera Extensions -- Night Mode
+### 练习 64.6：相机扩展——夜景模式
 
-Use camera extensions to capture a night mode photo:
+使用相机扩展拍摄夜景模式照片：
 
 ```java
 // Check if night mode extension is available
@@ -2974,18 +2680,18 @@ if (extChars.getSupportedExtensions().contains(
 }
 ```
 
-**What to observe:**
+**观察要点：**
 
-- Extension sessions replace standard capture sessions entirely
-- Night mode may take several seconds due to multi-frame capture
-- The extension handles all the complexity of frame stacking and noise reduction
-- Not all devices support extensions; always check `getSupportedExtensions()`
+- 扩展会话完全替代标准拍摄会话
+- 夜景模式可能需要几秒钟（由于多帧采集）
+- 扩展处理了帧叠加和降噪的所有复杂性
+- 并非所有设备都支持扩展；始终检查 `getSupportedExtensions()`
 
 ---
 
-### Exercise 64.7: NDK Camera Preview
+### 练习 64.7：NDK 相机预览
 
-Implement a minimal NDK camera preview using the C API:
+使用 C API 实现一个最小的 NDK 相机预览：
 
 ```c
 #include <camera/NdkCameraManager.h>
@@ -3093,18 +2799,18 @@ void stopNdkPreview() {
 }
 ```
 
-**What to observe:**
+**观察要点：**
 
-- The NDK API mirrors the Java API pattern exactly
-- Resource cleanup is manual (no garbage collection)
-- All operations are still asynchronous via callbacks
-- The same `CameraService` is used under the hood
+- NDK API 与 Java API 模式完全镜像
+- 资源清理是手动的（没有垃圾回收）
+- 所有操作仍通过回调实现异步
+- 底层使用的是同一个 `CameraService`
 
 ---
 
-### Exercise 64.8: Tracing the Camera Pipeline with dumpsys
+### 练习 64.8：使用 dumpsys 追踪相机流水线
 
-Use `dumpsys` to inspect the running camera state:
+使用 `dumpsys` 检查运行中的相机状态：
 
 ```bash
 # List camera devices and their status
@@ -3134,18 +2840,18 @@ adb pull /data/local/tmp/trace.txt
 adb shell dumpsys SurfaceFlinger --latency <surface-name>
 ```
 
-**What to observe:**
+**观察要点：**
 
-- Active client information (package name, PID, priority)
-- Stream configuration details (resolution, format, usage flags)
-- 3A convergence state in real-time
-- Frame delivery latency from HAL to display
+- 活跃客户端信息（包名、PID、优先级）
+- 流配置详情（分辨率、格式、使用标志）
+- 3A 收敛状态实时情况
+- 从 HAL 到显示的帧交付延迟
 
 ---
 
-### Exercise 64.9: Source Code Exploration
+### 练习 64.9：源码探索
 
-Explore the camera source code to understand the architecture:
+探索相机源码以理解架构：
 
 ```bash
 # Count classes in the Camera2 framework API
@@ -3172,53 +2878,34 @@ find hardware/interfaces/camera/device/ -name "ICameraDeviceSession.aidl"
 ls frameworks/av/services/camera/libcameraservice/api2/*CompositeStream*
 ```
 
-**What to observe:**
+**观察要点：**
 
-- The sheer scale of the camera subsystem (>100K lines of code)
-- The number of metadata keys available for per-frame control
-- The multiple composite stream implementations for different output formats
-- How the AIDL HAL interface maps to the framework concepts
+- 相机子系统的庞大规模（超过 10 万行代码）
+- 可用于逐帧控制的元数据键数量
+- 针对不同输出格式的多种复合流实现
+- AIDL HAL 接口如何映射到框架概念
 
 ---
+## 总结
 
-## Summary
+Camera2 管道是 AOSP 中最复杂的子系统之一。本章的关键架构洞见如下：
 
-The Camera2 pipeline is one of AOSP's most sophisticated subsystems.  The
-key architectural insights from this chapter:
+1. **请求-结果模型（Request-result model）**——每一帧都显式请求，结果以异步方式到达，并附带精确的逐帧元数据。
 
-1. **Request-result model** -- Every frame is explicitly requested, and results
-   arrive asynchronously with precise per-frame metadata.
+2. **三个进程边界（Three process boundaries）**——从 Java 框架到 `cameraserver`（Binder），从 `cameraserver` 到相机 HAL（AIDL/HIDL），再从 HAL 到硬件。
 
-2. **Three process boundaries** -- Java framework to `cameraserver` (Binder),
-   `cameraserver` to camera HAL (AIDL/HIDL), HAL to hardware.
+3. **Camera3Device 是引擎**——它通过专用线程（RequestThread、FrameProcessor、StatusTracker）管理 HAL 生命周期、请求排队、结果路由和流管理。
 
-3. **Camera3Device is the engine** -- It manages the HAL lifecycle,
-   request queuing, result routing, and stream management through dedicated
-   threads (RequestThread, FrameProcessor, StatusTracker).
+4. **流（Streams）本质上是 BufferQueue**——每个输出表面都映射到一个 Camera3OutputStream，该输出后端由生产者-消费者缓冲队列支持。
 
-4. **Streams are BufferQueues** -- Every output surface maps to a
-   Camera3OutputStream backed by a producer-consumer buffer queue.
+5. **元数据映射器（Metadata mappers）**——应用与 HAL 之间的坐标空间变换（畸变校正、缩放、旋转）以透明方式应用。
 
-5. **Metadata mappers** -- Coordinate space transformations (distortion,
-   zoom, rotation) are applied transparently between the app and HAL.
+6. **扩展（Extensions）在无需替换的前提下扩展**——相机扩展构建于 Camera2 之上，使用相同的基础设施，但增加了 OEM 专用的多帧算法。
 
-6. **Extensions extend without replacing** -- Camera Extensions build on top
-   of Camera2, using the same infrastructure but adding OEM-specific
-   multi-frame algorithms.
+7. **NDK 对等（NDK parity）**——NDK 相机 API 通过同一底层服务提供与 Java API 完全相同的功能。
 
-7. **NDK parity** -- The NDK camera API provides identical functionality to
-   the Java API through the same underlying service.
+8. **共享模式打破单一所有者规则（Shared mode breaks the single-owner rule）**——Android 17 允许若干特权客户端通过 `openSharedCamera` 同时持有一台相机，其中一个主要客户端驱动拍摄，其余辅助客户端根据单个设备发布的配置使用默认参数进行流式传输。
 
-8. **Shared mode breaks the single-owner rule** -- Android 17 lets several
-   privileged clients hold one camera at once through `openSharedCamera`, with
-   one primary client driving capture and secondaries streaming with default
-   parameters against a single device-published configuration.
+9. **元数据标签空间扩大**——Android 17 新增了 `sharedSession` 和 `desktopEffects` 部分，后者将系统侧的视频会议效果（背景虚化、面部修饰、人像补光）作为 HAL 报告的控件暴露出来。
 
-9. **The metadata tag space grew** -- Android 17 appends the `sharedSession`
-   and `desktopEffects` sections, the latter exposing system-side conferencing
-   effects (background blur, face retouch, portrait relight) as HAL-reported
-   controls.
-
-The next chapter is the Custom ROM Guide -- the capstone that ties
-together everything in the book by walking through how to build,
-customize, and ship your own Android distribution.
+下一章是「自定义 ROM 指南」——这是全书的收官之作，通过讲解如何构建、定制和发布你自己的 Android 发行版，将书中的所有内容串联起来。

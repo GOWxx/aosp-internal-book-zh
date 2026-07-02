@@ -1,53 +1,25 @@
-# Chapter 22: Activity and Window Management Overview
+# 第 22 章：Activity 与窗口管理概述
 
-The Activity and Window Management subsystem is the beating heart of
-the Android user experience. Every tap that launches an app, every swipe that
-switches tasks, every split-screen arrangement, and every floating
-picture-in-picture window passes through the intricate machinery of
-`ActivityManagerService` (AMS), `ActivityTaskManagerService` (ATMS), and
-`WindowManagerService` (WMS). Together these three services -- all running
-inside `system_server` -- manage the full lifecycle of activities, the
-hierarchy of tasks and windows, the scheduling of process priorities, and the
-choreography of visual transitions that the user sees on screen.
+Activity 与窗口管理子系统是 Android 用户体验的核心。每一次启动应用的点按，每一次切换任务的滑动，每一次分屏布局，以及每一个悬浮的画中画窗口，都会经过 `ActivityManagerService`（AMS）、`ActivityTaskManagerService`（ATMS）和 `WindowManagerService`（WMS）组成的精密系统。这三个服务全部运行在 `system_server` 进程中，它们共同管理着 Activity 的完整生命周期、任务与窗口的层次结构、进程优先级的调度，以及呈现在用户屏幕上的视觉转场编排。
 
-This chapter provides a comprehensive architectural overview. We will trace
-real code paths through the AOSP source, examine class hierarchies with Mermaid
-diagrams, and dissect the data structures that underpin every visible
-interaction on Android. Chapters 23 and 24 will dive deeper into the Window
-System internals and the Display/Compositor pipeline respectively; here we
-establish the foundations.
+本章提供全面的架构概览。我们将沿着 AOSP 源代码中的真实代码路径进行追踪，使用 Mermaid 图来审视类层次结构，并剖析支撑 Android 上每一次可见交互的数据结构。第 23 章和第 24 章将分别深入探讨「窗口系统（Window System）」内部和「显示与合成器（Display/Compositor）」管线；本章则先奠定基础。
 
 ---
+## 22.1 AMS 与 ATMS 架构
 
-## 22.1 AMS and ATMS Architecture
+### 22.1.1 历史背景："大拆分"
 
-### 22.1.1 Historical Context: The Great Split
+在 Android 10（API 29）之前，`ActivityManagerService` 是一个单一的庞大类，负责*所有*事务：进程管理、Activity 生命周期、任务管理、广播分发、服务绑定、内容提供器跟踪以及 OOM 调整。该文件超过 30,000 行，是 AOSP 中最复杂的类之一。
 
-Before Android 10 (API 29), `ActivityManagerService` was a single monolithic
-class responsible for *everything*: process management, activity lifecycle,
-task management, broadcast dispatch, service binding, content provider
-tracking, and OOM adjustment. The file exceeded 30,000 lines and was one of
-the most complex classes in all of AOSP.
+从 Android 10 开始，AOSP 团队将与 Activity 和任务相关的逻辑提取到一个新的服务中：`ActivityTaskManagerService`。这种分离反映了一个根本的架构区别：
 
-Starting with Android 10, the AOSP team extracted activity-related and
-task-related logic into a new service: `ActivityTaskManagerService`. This
-separation reflects a fundamental architectural distinction:
+- **AMS**（`com.android.server.am.ActivityManagerService`）—— 管理*进程*：生命周期、优先级（OOM adj）、广播、服务、内容提供器、测试桩（Instrumentation）以及 LRU 进程列表。
 
-- **AMS** (`com.android.server.am.ActivityManagerService`) -- Manages
-  *processes*: lifecycle, priority (OOM adj), broadcasts, services, content
-  providers, instrumentation, and the LRU process list.
+- **ATMS**（`com.android.server.wm.ActivityTaskManagerService`）—— 管理*Activity 和任务*：startActivity 流水线、任务栈（Task Stack）、Activity 生命周期转换、最近任务（Recents）、锁定任务模式（Lock Task Mode）以及多窗口配置。
 
-- **ATMS** (`com.android.server.wm.ActivityTaskManagerService`) -- Manages
-  *activities and tasks*: the startActivity pipeline, task stacks, activity
-  lifecycle transitions, recents, lock task mode, and multi-window
-  configuration.
+注意包名的不同：AMS 位于 `com.android.server.am`，而 ATMS 位于 `com.android.server.wm`（窗口管理器）。这反映了 Activity 和窗口之间的紧密耦合——ATMS 被移入 WM 包中，以共享相同的锁并减少跨锁竞争。
 
-Note the package difference: AMS lives in `com.android.server.am` while ATMS
-lives in `com.android.server.wm` (window manager). This reflects how tightly
-activities and windows are coupled -- ATMS was moved into the WM package to
-share the same lock and reduce cross-lock contention.
-
-### 22.1.2 Class Declaration and Inheritance
+### 22.1.2 类声明与继承
 
 ```java
 // frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java, line 602
@@ -61,15 +33,11 @@ public class ActivityManagerService extends IActivityManager.Stub
 public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
 ```
 
-Both extend their respective AIDL Stub classes, meaning they handle Binder IPC
-calls from client apps. AMS additionally implements `Watchdog.Monitor` (to
-detect system hangs) and `BatteryStatsImpl.BatteryCallback` (for power
-tracking).
+两者都继承自各自的 AIDL Stub 类，这意味着它们处理来自客户端应用的 Binder IPC 调用。AMS 另外还实现了 `Watchdog.Monitor`（用于检测系统挂起）和 `BatteryStatsImpl.BatteryCallback`（用于电源跟踪）。
 
-### 22.1.3 The Two-Lock Architecture
+### 22.1.3 双锁架构
 
-AMS and ATMS use different global locks, which is a critical design decision
-for concurrency:
+AMS 和 ATMS 使用不同的全局锁，这是并发设计中的关键决策：
 
 ```java
 // In AMS (line 782):
@@ -85,27 +53,22 @@ final ActivityManagerGlobalLock mProcLock = ENABLE_PROC_LOCK
 final WindowManagerGlobalLock mGlobalLock = new WindowManagerGlobalLock();
 ```
 
-ATMS shares its `WindowManagerGlobalLock` with WMS. This means that activity
-operations and window operations are serialized under the same lock -- a
-deliberate choice since activities and windows are so tightly coupled that
-they almost always need to be modified together.
+ATMS 与 WMS 共享其 `WindowManagerGlobalLock`。这意味着 Activity 操作和窗口操作在同一个锁下进行串行化——这是一个特意为之的设计选择，因为 Activity 和窗口耦合如此紧密，通常需要一起修改。
 
-AMS, on the other hand, has its own `ActivityManagerGlobalLock` plus a
-separate `mProcLock` for process-specific operations. The lock ordering
-convention documented in the source specifies:
+另一方面，AMS 有自己的 `ActivityManagerGlobalLock` 外加一个用于进程特定操作的 `mProcLock`。源代码中记录的锁顺序规范如下：
 
-1. `mGlobalLock` (AMS) -- acquired first
-2. `mProcLock` -- acquired second if needed
-3. Other internal locks
+1. `mGlobalLock`（AMS）—— 首先获取
+2. `mProcLock` —— 如果需要则第二个获取
+3. 其他内部锁
 
-The naming convention for methods reflects this:
+对应的方法命名约定如下：
 
-- `-LOSP` -- Locked with any Of global am Service or Process lock
-- `-LSP` -- Locked with both Service and Process lock
-- `-Locked` -- Locked with global AM service lock alone
-- `-LPr` -- Locked with Process lock alone
+- `-LOSP` —— 持有全局 AM 服务锁 **或** 进程锁中的任意一个
+- `-LSP` —— 同时持有服务锁 **和** 进程锁
+- `-Locked` —— 仅持有全局 AM 服务锁
+- `-LPr` —— 仅持有进程锁
 
-### 22.1.4 Key Fields in AMS
+### 22.1.4 AMS 中的关键字段
 
 ```java
 // frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java
@@ -117,14 +80,9 @@ BroadcastController mBroadcastController;           // line 839 - broadcast mana
 public final IntentFirewall mIntentFirewall;       // line 774 - intent filtering
 ```
 
-In Android 17 the OOM adjustment machinery was moved out of the `am` package
-into a new `com.android.server.am.psc` (Process State Controller) sub-package.
-AMS no longer constructs an `OomAdjuster` directly; instead it builds a
-`ProcessStateController` and obtains the adjuster from it
-(`ActivityManagerService.java`, lines 2600-2605). Section 22.7 covers this new
-package in detail.
+在 Android 17 中，OOM 调整机制被移出 `am` 包，进入一个新的 `com.android.server.am.psc`（进程状态控制器）子包。AMS 不再直接构造 `OomAdjuster`；取而代之的是构建一个 `ProcessStateController` 并从中获取调整器（`ActivityManagerService.java`，第 2600-2605 行）。第 22.7 节将详细介绍这个新包。
 
-Important timing constants defined in AMS:
+AMS 中定义的重要时间常量：
 
 ```java
 // line 648: How long before a started process must attach
@@ -141,7 +99,7 @@ static final int BROADCAST_FG_TIMEOUT = 10 * 1000 * Build.HW_TIMEOUT_MULTIPLIER;
 static final int BROADCAST_BG_TIMEOUT = 60 * 1000 * Build.HW_TIMEOUT_MULTIPLIER;
 ```
 
-### 22.1.5 Key Fields in ATMS
+### 22.1.5 ATMS 中的关键字段
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/ActivityTaskManagerService.java
@@ -157,7 +115,7 @@ volatile WindowProcessController mHomeProcess;
 volatile WindowProcessController mTopApp;
 ```
 
-ATMS also manages app switching policy:
+ATMS 还管理应用切换策略：
 
 ```java
 private volatile int mAppSwitchesState = APP_SWITCH_ALLOW;
@@ -166,7 +124,7 @@ static final int APP_SWITCH_FG_ONLY = 1;
 static final int APP_SWITCH_ALLOW = 2;
 ```
 
-### 22.1.6 AMS-ATMS Relationship Diagram
+### 22.1.6 AMS-ATMS 关系图
 
 ```mermaid
 graph TB
@@ -221,58 +179,44 @@ graph TB
     style WMS fill:#e8f5e9
 ```
 
-### 22.1.7 Responsibilities Matrix
+### 22.1.7 职责矩阵
 
-| Responsibility | AMS | ATMS | WMS |
-|----------------|:---:|:----:|:---:|
-| Process start/stop | X | | |
-| OOM adj computation | X | | |
-| Broadcast dispatch | X | | |
-| Service binding | X | | |
-| Content provider tracking | X | | |
-| Activity start pipeline | | X | |
-| Task management | | X | |
-| Recents list | | X | |
-| Activity lifecycle callbacks | | X | |
-| Lock task mode | | X | |
-| Window add/remove | | | X |
-| Window layout/positioning | | | X |
-| Surface management | | | X |
-| Input dispatch configuration | | | X |
-| Display management | | | X |
-| Activity visibility | | X | X |
-| Configuration changes | | X | X |
+| 职责 | AMS | ATMS | WMS |
+|------|:---:|:----:|:---:|
+| 进程启动/停止 | X | | |
+| OOM adj 计算 | X | | |
+| 广播分发 | X | | |
+| 服务绑定 | X | | |
+| 内容提供器跟踪 | X | | |
+| Activity 启动流水线 | | X | |
+| 任务管理 | | X | |
+| 最近任务列表 | | X | |
+| Activity 生命周期回调 | | X | |
+| 锁定任务模式 | | X | |
+| 窗口添加/移除 | | | X |
+| 窗口布局/定位 | | | X |
+| Surface 管理 | | | X |
+| 输入分发配置 | | | X |
+| 显示管理 | | | X |
+| Activity 可见性 | | X | X |
+| 配置变更 | | X | X |
 
-### 22.1.8 The WindowManagerGlobalLock
+### 22.1.8 WindowManagerGlobalLock
 
-The shared lock between ATMS and WMS deserves special attention. When ATMS
-was created, the engineers chose to have it share the WM lock rather than
-maintain a separate lock. This design means:
+ATMS 与 WMS 之间的共享锁值得特别关注。在创建 ATMS 时，工程师们选择让它共享 WM 锁，而不是维护单独的锁。这种设计意味着：
 
-1. **Activity state changes and window state changes are atomic** -- When an
-   activity transitions to RESUMED, the corresponding window visibility
-   update happens under the same lock acquisition.
+1. **Activity 状态更改和窗口状态更改是原子的** —— 当一个 Activity 转换到 RESUMED 状态时，相应的窗口可见性更新在同一个锁获取内完成。
 
-2. **No lock-ordering deadlocks between ATMS and WMS** -- Since they share
-   the same lock, there is no possibility of A-holds-lock1-waiting-for-lock2
-   while B-holds-lock2-waiting-for-lock1.
+2. **ATMS 与 WMS 之间不存在锁顺序死锁** —— 由于它们共享同一个锁，不会出现 A 持有锁 1 等待锁 2，而 B 持有锁 2 等待锁 1 的情况。
 
-3. **Reduced concurrency** -- The downside is that activity operations and
-   window operations cannot proceed in parallel. This is mitigated by keeping
-   critical sections short and performing heavy work (like surface
-   transactions) outside the lock.
+3. **并发性降低** —— 缺点是 Activity 操作和窗口操作不能并行进行。通过保持临界区短小并在锁外执行繁重工作（如 Surface 事务）来缓解这一问题。
 
-The `WindowManagerThreadPriorityBooster` ensures that threads holding the WM
-lock get a temporary priority boost to reduce priority inversion.
+`WindowManagerThreadPriorityBooster` 确保持有 WM 锁的线程获得临时的优先级提升，以减少优先级反转。
+## 22.2 从框架角度看活动生命周期
 
----
+### 22.2.1 ActivityRecord 状态机
 
-## 22.2 Activity Lifecycle from the Framework Perspective
-
-### 22.2.1 The ActivityRecord State Machine
-
-Every running activity is represented server-side by an `ActivityRecord`
-instance. The lifecycle states are defined as an enum:
+每个运行的活动（Activity）在服务端都由一个 `ActivityRecord` 实例表示。生命周期状态定义为一个枚举：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/ActivityRecord.java, line 553
@@ -291,9 +235,7 @@ enum State {
 }
 ```
 
-These states map to -- but are not identical to -- the client-side Activity
-lifecycle callbacks. The server drives the client through these states via
-the `ClientLifecycleManager` and `ClientTransaction` mechanism.
+这些状态映射到（但并不等同于）客户端 Activity 生命周期回调。服务端通过 `ClientLifecycleManager` 和 `ClientTransaction` 机制驱动客户端在这些状态之间转换。
 
 ```mermaid
 stateDiagram-v2
@@ -317,17 +259,16 @@ stateDiagram-v2
     RESTARTING_PROCESS --> INITIALIZING: process restarted
 ```
 
-### 22.2.2 ActivityRecord Key Fields
+### 22.2.2 ActivityRecord 关键字段
 
-The `ActivityRecord` class (declared at line 372) extends `WindowToken`,
-making it simultaneously an activity representation and a window container:
+`ActivityRecord` 类（声明于第372行）继承自 `WindowToken`，使其同时作为活动表示和窗口容器：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/ActivityRecord.java, line 372
 final class ActivityRecord extends WindowToken {
 ```
 
-Key fields include:
+关键字段包括：
 
 ```java
 // Identity and configuration
@@ -355,7 +296,7 @@ boolean finishing;
 int launchMode;
 ```
 
-Timeout constants that protect against hung applications:
+防止应用无响应的超时常量：
 
 ```java
 // line 409: Pause must complete within 500ms
@@ -368,11 +309,9 @@ static final int STOP_TIMEOUT = 11 * 1000;
 private static final int DESTROY_TIMEOUT = 10 * 1000;
 ```
 
-### 22.2.3 The startActivity() Flow
+### 22.2.3 startActivity() 流程
 
-When an app calls `startActivity()`, the request travels through multiple
-layers before an activity actually appears on screen. Here is the complete
-flow:
+当应用调用 `startActivity()` 时，请求在活动实际显示在屏幕上之前会经过多个层次。以下是完整流程：
 
 ```mermaid
 sequenceDiagram
@@ -423,10 +362,9 @@ sequenceDiagram
     App-->>ATMS: activityResumed()
 ```
 
-### 22.2.4 Inside execute()
+### 22.2.4 execute() 内部
 
-The `ActivityStarter.execute()` method (line 837) is the main entry point.
-Let us trace its logic:
+`ActivityStarter.execute()` 方法（第837行）是主入口点。我们来追踪其逻辑：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/ActivityStarter.java, line 837
@@ -472,37 +410,27 @@ int execute() {
 }
 ```
 
-### 22.2.5 Inside executeRequest()
+### 22.2.5 executeRequest() 内部
 
-The `executeRequest()` method (line 1087) performs extensive validation:
+`executeRequest()` 方法（第1087行）执行大量验证：
 
-1. **Caller validation**: Resolves the calling `WindowProcessController` and
-   extracts PID/UID.
+1. **调用者验证**：解析调用方的 `WindowProcessController` 并提取 PID/UID。
 
-2. **Intent resolution**: Checks if the target component exists. If not,
-   checks for archived apps.
+2. **Intent 解析**：检查目标组件是否存在。若不存在，则检查是否属于存档应用。
 
-3. **Permission checks**: Delegates to
-   `ActivityTaskSupervisor.checkStartAnyActivityPermission()`.
+3. **权限检查**：委托给 `ActivityTaskSupervisor.checkStartAnyActivityPermission()`。
 
-4. **Activity interceptors** (various lines): A chain of
-   `ActivityInterceptorCallback` instances can redirect or block the launch.
-   These include the permissions review interceptor, the suspended-package
-   interceptor, and others.
+4. **活动拦截器（多处）**：一系列 `ActivityInterceptorCallback` 实例可以重定向或阻止启动。包括权限审查拦截器、已暂停软件包拦截器等。
 
-5. **Background Activity Launch (BAL) check**: Determines whether a
-   background app is allowed to start an activity. The `BalVerdict` object
-   encapsulates this decision.
+5. **后台活动启动（BAL）检查**：判断是否允许后台应用启动活动。`BalVerdict` 对象封装该决策。
 
-6. **ActivityRecord creation**: A new `ActivityRecord` is constructed with
-   all the resolved information.
+6. **ActivityRecord 创建**：使用所有已解析信息构造一个新的 `ActivityRecord`。
 
-7. **Delegation to `startActivityUnchecked()`** which calls
-   `startActivityInner()`.
+7. **委托给 `startActivityUnchecked()`**，后者会调用 `startActivityInner()`。
 
-### 22.2.6 Inside startActivityInner()
+### 22.2.6 startActivityInner() 内部
 
-This is the core method (line 2015) where the actual task targeting happens:
+这是核心方法（第2015行），实际的任务目标定位在此发生：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/ActivityStarter.java, line 2015
@@ -524,7 +452,7 @@ int startActivityInner(final ActivityRecord r, ActivityRecord sourceRecord,
     // ...
 ```
 
-The method then follows this decision tree:
+然后该方法遵循以下决策树：
 
 ```mermaid
 flowchart TD
@@ -551,11 +479,9 @@ flowchart TD
     ResumeTop --> Done
 ```
 
-### 22.2.7 The Lifecycle Callback Mechanism
+### 22.2.7 生命周期回调机制
 
-Android uses a transactional model to deliver lifecycle callbacks to client
-apps. The `ClientLifecycleManager` in ATMS creates `ClientTransaction`
-objects that bundle lifecycle state requests:
+Android 采用事务模型向客户端应用传递生命周期回调。ATMS 中的 `ClientLifecycleManager` 创建 `ClientTransaction` 对象，这些对象捆绑了生命周期状态请求：
 
 ```mermaid
 sequenceDiagram
@@ -578,345 +504,300 @@ sequenceDiagram
     Note over AH: calls Activity.onCreate,<br/>onStart, onResume
 ```
 
-The transaction executor calculates the shortest path through the lifecycle
-state machine. For example, if the current state is STOPPED and the requested
-state is RESUMED, it will automatically execute onRestart -> onStart ->
-onResume.
+事务执行器计算生命周期状态机中的最短路径。例如，如果当前状态为 STOPPED，请求的状态为 RESUMED，它会自动依次执行 onRestart -> onStart -> onResume。
 
 ---
+## 22.3 任务和 ActivityRecord 层次结构
 
-## 22.3 Task and ActivityRecord Hierarchy
+### 22.3.1 WindowContainer 层次结构
 
-### 22.3.1 The WindowContainer Hierarchy
-
-The entire window/activity hierarchy in Android is built on a single base
-class: `WindowContainer`. Understanding this hierarchy is essential for
-understanding how the system manages windows, tasks, and displays.
+Android 中的整个窗口/活动层次结构建立在一个单一的基类之上：`WindowContainer`。理解这个层次结构对于理解系统如何管理窗口、任务和显示至关重要。
 
 ```java
-// frameworks/base/services/core/java/com/android/server/wm/WindowContainer.java, line 117
-class WindowContainer<E extends WindowContainer> extends ConfigurationContainer<E>
-        implements Comparable<WindowContainer>, Animatable {
+public class WindowContainer<E extends WindowContainer>
+        implements Comparable<WindowContainer>, Animatable, SurfaceFreezer.Freezable {
+    // WindowContainer defines a tree hierarchy of container objects.
+    private WindowContainer mParent = null;
+    protected WindowList<E> mChildren;
+
+    // The actual surface control.
+    protected SurfaceControl mSurfaceControl;
+    ...
+}
 ```
 
-`WindowContainer` provides:
+`WindowContainer` 提供：
 
-- A parent-child tree structure (`mParent`, `mChildren`)
-- Configuration propagation (screen size, orientation, etc.)
-- Animation support
-- Z-ordering via `Comparable<WindowContainer>`
-- Surface management (each container can own a SurfaceControl)
+- 父子树结构（`mParent`、`mChildren`）
+- 配置传播（屏幕尺寸、方向等）
+- 动画支持
+- 通过 `Comparable<WindowContainer>` 实现的 Z 轴排序
+- 表面管理（每个容器可以拥有一个 SurfaceControl）
 
-### 22.3.2 The Complete Hierarchy
+### 22.3.2 完整层次结构
 
 ```mermaid
 classDiagram
-    class WindowContainer~E~ {
+    class WindowContainer {
         +WindowContainer mParent
-        +WindowList~E~ mChildren
+        +WindowList~WindowContainer~ mChildren
         +SurfaceControl mSurfaceControl
-        +addChild()
-        +removeChild()
-        +getParent()
-        +compareTo()
     }
-
-    class RootWindowContainer {
-        -DisplayContent[] displays
-        +resumeFocusedTasksTopActivities()
-        +ensureActivitiesVisible()
-    }
-
     class DisplayContent {
-        +DisplayInfo mDisplayInfo
-        +TaskDisplayArea mDefaultTaskDisplayArea
+        +Display mDisplay
+        +int mDisplayId
         +DisplayPolicy mDisplayPolicy
-        +InputMonitor mInputMonitor
     }
-
-    class DisplayArea~T~ {
-        +Type mType
-        +String mName
-    }
-
     class TaskDisplayArea {
-        +Task[] rootTasks
-        +getFocusedRootTask()
-        +getRootTaskAbove()
+        +DisplayContent mDisplayContent
+        +Task getFocusedRootTask()
     }
-
     class Task {
         +int mTaskId
         +String affinity
         +Intent baseIntent
-        +ActivityRecord[] activities
-        +getRootActivity()
-        +getTopNonFinishingActivity()
-        +moveToFront()
     }
-
     class TaskFragment {
-        +int mTaskFragmentOrganizerUid
-        +Task getTask()
+        +ActivityRecord mActivityRecord
+        +WindowProcessController mProcessController
     }
-
     class ActivityRecord {
-        +ActivityInfo info
-        +State mState
-        +ComponentName mActivityComponent
-        +WindowProcessController app
-        +Task task
+        +ActivityRecord mParentActivity
+        +WindowState[] mChildren
     }
-
     class WindowToken {
-        +IBinder token
-        +int windowType
+        +WindowContainer mChildren
     }
-
     class WindowState {
+        +WindowToken mToken
         +IWindow mClient
         +WindowManager.LayoutParams mAttrs
-        +SurfaceControl mSurfaceControl
-        +Rect mFrame
     }
-
-    WindowContainer <|-- RootWindowContainer
-    WindowContainer <|-- DisplayContent
-    WindowContainer <|-- DisplayArea
-    DisplayArea <|-- TaskDisplayArea
-    WindowContainer <|-- TaskFragment
-    TaskFragment <|-- Task
-    WindowContainer <|-- WindowToken
-    WindowToken <|-- ActivityRecord
-    WindowContainer <|-- WindowState
-
-    RootWindowContainer o-- DisplayContent : contains
-    DisplayContent o-- DisplayArea : contains
-    TaskDisplayArea o-- Task : contains root tasks
-    Task o-- TaskFragment : may contain
-    Task o-- ActivityRecord : contains
-    TaskFragment o-- ActivityRecord : contains
-    ActivityRecord o-- WindowState : contains (windows)
+    class RootWindowContainer {
+        +DisplayContent[] mChildren
+    }
+    RootWindowContainer --|> WindowContainer
+    DisplayContent --|> WindowContainer
+    TaskDisplayArea --|> WindowContainer
+    Task --|> TaskFragment
+    TaskFragment --|> WindowContainer
+    ActivityRecord --|> WindowToken
+    WindowToken --|> WindowContainer
+    WindowState --|> WindowContainer
+    RootWindowContainer *-- DisplayContent
+    DisplayContent *-- TaskDisplayArea
+    TaskDisplayArea *-- Task
+    Task *-- TaskFragment
+    TaskFragment *-- ActivityRecord
+    ActivityRecord *-- WindowState
 ```
 
-### 22.3.3 Hierarchy in Practice
+### 22.3.3 实践中的层次结构
 
-In a real running system, the hierarchy typically looks like this:
+在实际运行的系统中，层次结构通常如下所示：
 
 ```mermaid
-graph TB
-    Root["RootWindowContainer"]
-    DC0["DisplayContent<br/>(Display 0 - default)"]
-    Root --> DC0
-
-    subgraph "Display 0"
-        DA_Below["DisplayArea<br/>(below tasks)"]
-        TDA["TaskDisplayArea<br/>(DefaultTaskDisplayArea)"]
-        DA_Above["DisplayArea<br/>(above tasks)"]
-
-        DC0 --> DA_Below
-        DC0 --> TDA
-        DC0 --> DA_Above
-
-        subgraph "Task Display Area"
-            Home["Task (Home)<br/>id=1"]
-            Recent["Task (Recents)<br/>id=2"]
-            AppTask["Task (App)<br/>id=42"]
-
-            TDA --> Home
-            TDA --> Recent
-            TDA --> AppTask
-
-            subgraph "App Task 42"
-                AR1["ActivityRecord<br/>MainActivity"]
-                AR2["ActivityRecord<br/>DetailActivity"]
-                AppTask --> AR1
-                AppTask --> AR2
-
-                subgraph "MainActivity Windows"
-                    WS1["WindowState<br/>(main window)"]
-                    WS2["WindowState<br/>(popup/dialog)"]
-                    AR1 --> WS1
-                    AR1 --> WS2
-                end
-            end
-        end
-
-        subgraph "Above Tasks"
-            SB["WindowToken<br/>(StatusBar)"]
-            NB["WindowToken<br/>(NavigationBar)"]
-            DA_Above --> SB
-            DA_Above --> NB
-        end
-    end
+graph TD
+    RWC[RootWindowContainer]
+    DC0[DisplayContent 0<br/>Default Display]
+    DC1[DisplayContent 1<br/>External Display]
+    TDA0[TaskDisplayArea<br/>Default]
+    TOG[ImeContainer]
+    T1[Task 1<br/>App A]
+    T2[Task 2<br/>App B]
+    TF1[TaskFragment]
+    TF2[TaskFragment]
+    AR1[ActivityRecord<br/>Activity A]
+    AR2[ActivityRecord<br/>Activity B]
+    AR3[ActivityRecord<br/>Activity C]
+    WS1[WindowState 1]
+    WS2[WindowState 2]
+    WS3[WindowState 3]
+    RWC --> DC0
+    RWC --> DC1
+    DC0 --> TDA0
+    DC0 --> TOG
+    TDA0 --> T1
+    TDA0 --> T2
+    T1 --> TF1
+    T2 --> TF2
+    TF1 --> AR1
+    TF1 --> AR2
+    TF2 --> AR3
+    AR1 --> WS1
+    AR2 --> WS2
+    AR3 --> WS3
 ```
 
-### 22.3.4 Task (Back Stack) Internals
+### 22.3.4 任务（返回栈）内部结构
 
-The `Task` class (line 207) extends `TaskFragment`:
+`Task` 类（第 207 行）继承自 `TaskFragment`：
 
 ```java
-// frameworks/base/services/core/java/com/android/server/wm/Task.java, line 207
 class Task extends TaskFragment {
+    // Final identity
+    final int mTaskId;
+    // Affinity
+    private String affinity;
+    private String rootAffinity;
+    private Intent baseIntent;
+    // Creator info
+    int mCallingUid;
+    // Configuration
+    int mResizeMode;
+    private boolean mConfigWillChange;
+    ...
+}
 ```
 
-And `TaskFragment` extends `WindowContainer`:
+而 `TaskFragment` 继承自 `WindowContainer`：
 
 ```java
-// frameworks/base/services/core/java/com/android/server/wm/TaskFragment.java, line 123
 class TaskFragment extends WindowContainer<WindowContainer> {
+    ActivityRecord mActivityRecord;
+    ...
+}
 ```
 
-Key Task attributes:
+关键的任务属性：
 
-| Field | Purpose |
+| 字段 | 用途 |
 |-------|---------|
-| `mTaskId` | Unique identifier for the task |
-| `affinity` | Task affinity from AndroidManifest |
-| `rootAffinity` | The affinity of the root activity at creation |
-| `baseIntent` | The intent that started the root activity |
-| `mCallingUid` | UID that created this task |
-| `mResizeMode` | How this task can be resized |
-| `mConfigWillChange` | Set when configuration update is pending |
+| `mTaskId` | 任务的唯一标识符 |
+| `affinity` | 来自 AndroidManifest 的任务亲和性（Task affinity） |
+| `rootAffinity` | 创建时根活动的亲和性 |
+| `baseIntent` | 启动根活动的意图（Intent） |
+| `mCallingUid` | 创建此任务的 UID |
+| `mResizeMode` | 此任务可调整大小的模式 |
+| `mConfigWillChange` | 当配置更新待处理时设置 |
 
-Tasks also have a reparenting system with three modes:
+任务还有一个具有三种模式的重设父级（reparenting）系统：
 
 ```java
-// frameworks/base/services/core/java/com/android/server/wm/Task.java, lines 275-279
+// Task.java
 static final int REPARENT_MOVE_ROOT_TASK_TO_FRONT = 0;
-static final int REPARENT_KEEP_ROOT_TASK_AT_FRONT = 1;
-static final int REPARENT_LEAVE_ROOT_TASK_IN_PLACE = 2;
+static final int REPARENT_MOVE_CHILDREN = 1;
+static final int REPARENT_KEEP_STACK_AT_FRONT = 2;
 ```
 
-### 22.3.5 ActivityRecord as a WindowToken
+### 22.3.5 ActivityRecord 作为 WindowToken
 
-A key architectural insight is that `ActivityRecord` extends `WindowToken`:
+一个关键的架构见解是 `ActivityRecord` 继承自 `WindowToken`：
 
 ```java
-// frameworks/base/services/core/java/com/android/server/wm/WindowToken.java, line 63
-class WindowToken extends WindowContainer<WindowState> {
-
-// frameworks/base/services/core/java/com/android/server/wm/ActivityRecord.java, line 372
 final class ActivityRecord extends WindowToken {
+    ActivityRecord mParentActivity; // non-null for embedded activities
+    ...
+}
 ```
 
-This means an `ActivityRecord` *is* a `WindowToken`, and directly contains
-`WindowState` children. When an app creates windows (via `WindowManager.addView()`),
-those windows become children of the activity's `WindowToken`.
+这意味着 `ActivityRecord` *就是*一个 `WindowToken`，并直接包含 `WindowState` 子项。当应用创建窗口（通过 `WindowManager.addView()`）时，这些窗口会成为活动 `WindowToken` 的子项。
 
-This design elegantly unifies the activity and window hierarchies. When an
-activity is removed, all its windows are automatically cleaned up because they
-are children in the container tree.
+这种设计优雅地统一了活动和窗口层次结构。当活动被移除时，其所有窗口会自动清理，因为它们是容器树中的子项。
 
-### 22.3.6 WindowState Core Fields
+### 22.3.6 WindowState 核心字段
 
 ```java
-// frameworks/base/services/core/java/com/android/server/wm/WindowState.java, line 277
 class WindowState extends WindowContainer<WindowState>
-        implements WindowManagerPolicy.WindowState, InsetsControlTarget, InputTarget {
+        implements InsetsControlTarget, InputTarget {
+    final IWindow mClient;
+    WindowManager.LayoutParams mAttrs;
+    WindowToken mToken;
+    ActivityRecord mActivityRecord;
+    final Session mSession;
+    WindowSurfaceController mSurfaceController;
+    Rect mFrame;
+    WindowStateAnimator mWinAnimator;
+    ...
+}
 ```
 
-A `WindowState` extends `WindowContainer<WindowState>`, meaning windows can
-have sub-windows (like popup menus or dialog overlays).
+`WindowState` 继承自 `WindowContainer<WindowState>`，这意味着窗口可以有子窗口（如弹出菜单或对话框叠加层）。
 
-Key fields of `WindowState`:
+`WindowState` 的关键字段：
 
-- `mClient` -- The `IWindow` Binder proxy back to the client process
-- `mAttrs` -- `WindowManager.LayoutParams` defining type, flags, size
-- `mToken` -- The `WindowToken` this window belongs to
-- `mActivityRecord` -- The activity this window is part of (may be null for
-  system windows)
-- `mSurfaceControl` -- The SurfaceFlinger surface for rendering
-- `mFrame` -- The computed screen-coordinate rectangle
-- `mSession` -- The `Session` (per-process connection to WMS)
-- `mWinAnimator` -- The animation controller for this window
+- `mClient` —— 返回客户端进程的 `IWindow` Binder 代理
+- `mAttrs` —— 定义类型、标志、尺寸的 `WindowManager.LayoutParams`
+- `mToken` —— 此窗口所属的 `WindowToken`
+- `mActivityRecord` —— 此窗口所属的活动（对于系统窗口可能为 null）
+- `mSurfaceControl` —— 用于渲染的 SurfaceFlinger 表面
+- `mFrame` —— 计算得出的屏幕坐标矩形
+- `mSession` —— `Session`（与 WMS 的每个进程连接）
+- `mWinAnimator` —— 此窗口的动画控制器
 
-### 22.3.7 DisplayContent and Display Areas
+### 22.3.7 DisplayContent 和显示区域
 
 ```java
-// frameworks/base/services/core/java/com/android/server/wm/DisplayContent.java, line 299
-class DisplayContent extends RootDisplayArea
-        implements WindowManagerPolicy.DisplayContentInfo {
+class DisplayContent extends WindowContainer<DisplayChildWindowContainer> {
+    Display mDisplay;
+    private final int mDisplayId;
+    DisplayPolicy mDisplayPolicy;
+    ...
+}
 ```
 
-Each physical or virtual display is represented by a `DisplayContent`. It
-contains a hierarchy of `DisplayArea` objects that organize windows into
-layers:
+每个物理或虚拟显示都由一个 `DisplayContent` 表示。它包含一个 `DisplayArea` 对象的层次结构，将窗口组织为层：
 
 ```mermaid
-graph TB
-    DC["DisplayContent<br/>(RootDisplayArea)"]
-
-    subgraph "Display Area Hierarchy"
-        TA["Tokens DisplayArea<br/>(Above tasks, Z=high)"]
-        TDA["TaskDisplayArea<br/>(Activities live here)"]
-        TB["Tokens DisplayArea<br/>(Below tasks, Z=low)"]
-
-        DC --> TA
-        DC --> TDA
-        DC --> TB
-    end
-
-    subgraph "Above Tasks"
-        IME["IME Layer"]
-        Status["Status Bar"]
-        Nav["Navigation Bar"]
-        TA --> IME
-        TA --> Status
-        TA --> Nav
-    end
-
-    subgraph "Task Display Area"
-        T1["Root Task 1"]
-        T2["Root Task 2"]
-        TDA --> T1
-        TDA --> T2
-    end
-
-    subgraph "Below Tasks"
-        WP["Wallpaper"]
-        TB --> WP
-    end
+graph TD
+    DC[DisplayContent]
+    DA1[DisplayArea.Root]
+    DA2[DisplayArea.Tokens]
+    TDA[TaskDisplayArea]
+    IME[ImeContainer]
+    DA1 --> DA2
+    DA1 --> TDA
+    DA1 --> IME
+    TDA --> Task1[Task]
+    TDA --> Task2[Task]
+    DA2 --> WindowToken1[WindowToken]
+    DA2 --> WindowToken2[WindowToken]
+    WindowToken1 --> WS1[WindowState]
+    WindowToken1 --> WS2[WindowState]
 ```
 
-The `TaskDisplayArea` (line 73) is particularly important:
+`TaskDisplayArea`（第 73 行）尤其重要：
 
 ```java
-// frameworks/base/services/core/java/com/android/server/wm/TaskDisplayArea.java, line 73
-final class TaskDisplayArea extends DisplayArea<WindowContainer> {
+class TaskDisplayArea extends DisplayArea.Tokens {
+    private DisplayContent mDisplayContent;
+    // Get the focused root task
+    Task getFocusedRootTask() { ... }
+    // Get the root task above a given task
+    Task getRootTaskAbove(Task task) { ... }
+    ...
+}
 ```
 
-It manages the set of root tasks on a display and provides methods like
-`getFocusedRootTask()` and `getRootTaskAbove()` that are critical for
-determining which activity is currently focused.
+它管理显示器上的一组根任务，并提供如 `getFocusedRootTask()` 和 `getRootTaskAbove()` 等方法，这些方法对于确定当前聚焦的活动至关重要。
 
 ### 22.3.8 RootWindowContainer
 
-The `RootWindowContainer` (line 167) is the apex of the entire hierarchy:
+`RootWindowContainer`（第 167 行）是整个层次结构的顶点：
 
 ```java
-// frameworks/base/services/core/java/com/android/server/wm/RootWindowContainer.java, line 167
 class RootWindowContainer extends WindowContainer<DisplayContent>
         implements DisplayManager.DisplayListener {
+    // All displays
+    boolean mIsInputMethodTarget;
+    ...
+}
 ```
 
-It contains all `DisplayContent` objects and provides system-wide operations:
+它包含所有 `DisplayContent` 对象，并提供系统级操作：
 
-- `resumeFocusedTasksTopActivities()` -- Resumes the top activity across all
-  displays
-- `ensureActivitiesVisible()` -- Recalculates visibility for all activities
-- `findActivity()` -- Searches all tasks on all displays for an activity
-- `getDefaultTaskDisplayArea()` -- Returns the default display's task area
-- `getTopDisplayFocusedRootTask()` -- Returns the focused task stack
+- `resumeFocusedTasksTopActivities()` —— 恢复所有显示器上的顶层活动
+- `ensureActivitiesVisible()` —— 重新计算所有活动的可见性
+- `findActivity()` —— 在所有显示器的所有任务中搜索活动
+- `getDefaultTaskDisplayArea()` —— 返回默认显示器的任务区域
+- `getTopDisplayFocusedRootTask()` —— 返回聚焦的任务栈
 
 ---
+## 22.4 窗口添加流程
 
-## 22.4 Window Addition Flow
+### 22.4.1 客户端侧：从 View 到 Session
 
-### 22.4.1 Client-Side: From View to Session
-
-When an app calls `WindowManager.addView()`, the request starts on the client
-side in `WindowManagerGlobal`:
+当应用调用 `WindowManager.addView()` 时，请求从客户端侧的 `WindowManagerGlobal`（窗口管理器全局）开始：
 
 ```mermaid
 sequenceDiagram
@@ -942,11 +823,9 @@ sequenceDiagram
     Note over VRI: If success, begin drawing loop:<br/>performTraversals() -> draw()
 ```
 
-### 22.4.2 Server-Side: WMS.addWindow()
+### 22.4.2 服务端侧：WMS.addWindow()
 
-The `addWindow()` method in WMS (line 1672) is one of the most important
-methods in the entire window management system. It performs extensive
-validation and setup:
+WMS 中的 `addWindow()` 方法（第 1672 行）是整个窗口管理系统最重要的方法之一。它执行大量的验证与初始化工作：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/WindowManagerService.java, line 1672
@@ -956,7 +835,7 @@ public int addWindow(Session session, IWindow client, LayoutParams attrs,
         InputChannel outInputChannel, WindowRelayoutResult result) {
 ```
 
-### 22.4.3 Step-by-Step addWindow() Flow
+### 22.4.3 分步执行的 addWindow() 流程
 
 ```mermaid
 flowchart TD
@@ -995,10 +874,9 @@ flowchart TD
     RequestLayout --> Return["Return ADD_OKAY + flags"]
 ```
 
-### 22.4.4 Token Validation Logic
+### 22.4.4 Token 验证逻辑
 
-The token validation in `addWindow()` is a critical security gate. The system
-verifies that the window type matches the token:
+`addWindow()` 中的 token（令牌）验证是关键的安全关口。系统会校验窗口类型与 token 是否匹配：
 
 ```java
 // around line 1817 (simplified)
@@ -1023,15 +901,15 @@ if (rootType >= FIRST_APPLICATION_WINDOW && rootType <= LAST_APPLICATION_WINDOW)
 // ... similar checks for VOICE_INTERACTION, ACCESSIBILITY_OVERLAY, TOAST, etc.
 ```
 
-This ensures that:
+这确保了：
 
-- Application windows can only be created with a valid `ActivityRecord` token
-- System windows must have the correct token type
-- No process can create a window type it is not authorized for
+- 应用窗口只能通过有效的 `ActivityRecord`（活动记录）token 创建  
+- 系统窗口必须持有正确的 token 类型  
+- 任何进程都不可创建其无权创建的窗口类型
 
-### 22.4.5 WindowState Creation
+### 22.4.5 WindowState 的创建
 
-When validation passes, a new `WindowState` is created:
+当验证通过后，一个新的 `WindowState`（窗口状态）即被创建：
 
 ```java
 // around line 1892
@@ -1040,28 +918,21 @@ final WindowState win = new WindowState(this, session, client, token, parentWind
         session.mCanAddInternalSystemWindow);
 ```
 
-After creation, the window goes through:
+创建之后，窗口会经历以下几个步骤：
 
-1. **Parameter adjustment** -- `displayPolicy.adjustWindowParamsLw()` may modify
-   flags and attributes.
+1. **参数调整** —— `displayPolicy.adjustWindowParamsLw()` 可能会修改标志和属性。
 
-2. **Input channel setup** -- If the window accepts input, an `InputChannel`
-   pair is created. One end stays in WMS (for the input dispatcher), the other
-   is sent back to the client.
+2. **输入通道建立** —— 如果窗口接收输入，则会创建一对 `InputChannel`（输入通道）。其中一端留在 WMS 中（供输入分发器使用），另一端返回给客户端。
 
-3. **Registration** -- The window is added to `mWindowMap` (keyed by Binder
-   token) and to its `WindowToken`.
+3. **注册** —— 窗口被加入 `mWindowMap`（以 Binder token 为键）以及其 `WindowToken`（窗口令牌）中。
 
-4. **Display policy** -- `displayPolicy.addWindowLw()` handles special window
-   types (status bar, navigation bar).
+4. **显示策略** —— `displayPolicy.addWindowLw()` 负责处理特殊窗口类型（状态栏、导航栏）。
 
-5. **Layout request** -- A layout traversal is scheduled so the window can
-   be positioned and sized.
+5. **布局请求** —— 会安排一次布局遍历，以便窗口能够被定位和确定尺寸。
 
-### 22.4.6 The addWindowInner() Method
+### 22.4.6 addWindowInner() 方法
 
-After the main validation, `addWindowInner()` (line 2044) handles type-specific
-setup:
+在主体验证之后，`addWindowInner()`（第 2044 行）处理与窗口类型相关的设置：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/WindowManagerService.java, line 2044
@@ -1091,16 +962,11 @@ private int addWindowInner(@NonNull WindowState win, @NonNull DisplayPolicy disp
 }
 ```
 
-The IME-attachment path changed in Android 17. Earlier releases stored the
-input-method window directly on the `DisplayContent`; the current code resolves
-an `ImeWindowToken` and only attaches the window when that token matches the
-display's `ImeContainer` token, guarding against a race in which a work-profile
-switch moves the IME away while a stale `InputMethodService` is still adding its
-window.
+输入法（IME）附加路径在 Android 17 中发生了变化。早期的版本直接将输入法窗口存储在 `DisplayContent`（显示内容）上；而当前代码则解析出一个 `ImeWindowToken`（IME 窗口令牌），只有当该令牌与显示器的 `ImeContainer`（IME 容器）令牌匹配时，才会附加窗口。这样可以防止一种竞态条件：在某个工作资料切换将 IME 移走后，一个过期的 `InputMethodService`（输入法服务）仍然尝试添加其窗口。
 
-### 22.4.7 The Session Binder Object
+### 22.4.7 Session Binder 对象
 
-Each app process that creates windows establishes a `Session` with WMS:
+每个创建窗口的应用进程都会与 WMS 建立一个 `Session`（会话）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/Session.java, line 104
@@ -1111,8 +977,7 @@ class Session extends IWindowSession.Stub implements IBinder.DeathRecipient {
     final int mPid;
 ```
 
-The Session acts as a per-process proxy. The two window-add entry points (both
-forwarding into `WMS.addWindow()`) are:
+Session 充当每个进程的代理。两个窗口添加入口点（均转发到 `WMS.addWindow()`）是：
 
 ```java
 // line 264
@@ -1133,14 +998,12 @@ public int addToDisplayAsUser(IWindow window, WindowManager.LayoutParams attrs,
 }
 ```
 
-The `Session` also implements `IBinder.DeathRecipient`, so when a client
-process dies, all its windows are automatically cleaned up.
+`Session` 还实现了 `IBinder.DeathRecipient`，因此当客户端进程死亡时，其所有窗口都会被自动清理。
 
 ---
+## 22.5 窗口管理器服务（WindowManagerService）架构
 
-## 22.5 WindowManagerService Architecture
-
-### 22.5.1 Class Overview
+### 22.5.1 类概览
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/WindowManagerService.java, line 412
@@ -1148,13 +1011,13 @@ public class WindowManagerService extends IWindowManager.Stub
         implements Watchdog.Monitor, WindowManagerPolicy.WindowManagerFuncs {
 ```
 
-WMS implements three interfaces:
+WMS 实现了三个接口：
 
-- `IWindowManager.Stub` -- Binder service for remote clients
-- `Watchdog.Monitor` -- System health monitoring
-- `WindowManagerPolicy.WindowManagerFuncs` -- Policy callbacks
+- `IWindowManager.Stub` —— 供远程客户端使用的 Binder 服务
+- `Watchdog.Monitor` —— 系统健康监测
+- `WindowManagerPolicy.WindowManagerFuncs` —— 策略回调
 
-### 22.5.2 Core Data Structures
+### 22.5.2 核心数据结构
 
 ```java
 // Active sessions (one per client process)
@@ -1176,7 +1039,7 @@ final ArrayList<WindowState> mResizingWindows = new ArrayList<>(); // line 654
 final ArrayList<WindowState> mFrameChangingWindows = new ArrayList<>(); // line 660
 ```
 
-### 22.5.3 Key Component References
+### 22.5.3 关键组件引用
 
 ```java
 // Policy and layout
@@ -1199,7 +1062,7 @@ final WindowTracing mWindowTracing;                   // line 483
 final TransitionTracer mTransitionTracer;
 ```
 
-### 22.5.4 Constants and Configuration
+### 22.5.4 常量与配置
 
 ```java
 // Focus update modes (line 438 onward)
@@ -1220,11 +1083,9 @@ static final int TRANSITION_ANIMATION_SCALE = 1;
 private static final int ANIMATION_DURATION_SCALE = 2;
 ```
 
-### 22.5.5 WMS Threading Model
+### 22.5.5 WMS 线程模型
 
-WMS operations run on the `android.display` thread (also called the WM
-thread). This is separate from the main thread to avoid blocking UI operations
-with window management work.
+WMS 操作运行在 `android.display` 线程（也称为 WM 线程）上。该线程独立于主线程（main thread），以避免窗口管理工作阻塞界面（UI）操作。
 
 ```mermaid
 graph LR
@@ -1251,18 +1112,17 @@ graph LR
     style Display fill:#e8f5e9
 ```
 
-The key thread model rules:
+关键线程模型规则：
 
-1. **All WMS state modifications** happen while holding `mGlobalLock`
-2. **Binder calls** arrive on binder threads but acquire `mGlobalLock`
-3. **Handler H** processes deferred operations on the display thread
-4. **Animation work** is dispatched to the animation thread
-5. **SurfaceFlinger transactions** can be submitted from any thread (they are
-   lock-free)
+1. **所有 WMS 状态修改**均在持有 `mGlobalLock` 时发生
+2. **Binder 调用**到达 binder 线程，但会获取 `mGlobalLock`
+3. **Handler H** 在显示线程上处理延迟操作
+4. **动画工作**被分发到动画线程
+5. **SurfaceFlinger 事务**可以从任意线程提交（它们是无锁的）
 
-### 22.5.6 The Window Surface Placer
+### 22.5.6 窗口表面放置器（Window Surface Placer）
 
-The `WindowSurfacePlacer` is responsible for triggering layout passes:
+`WindowSurfacePlacer` 负责触发布局传递：
 
 ```mermaid
 flowchart TD
@@ -1275,10 +1135,9 @@ flowchart TD
     Apply --> Notify["Notify clients of<br/>new frames/configuration"]
 ```
 
-### 22.5.7 Focus Management
+### 22.5.7 焦点管理
 
-WMS maintains the concept of the "focused window" -- the window that receives
-keyboard input. Focus updates happen through `updateFocusedWindowLocked()`:
+WMS 维护“焦点窗口（focused window）”的概念——即接收键盘输入的窗口。焦点更新通过 `updateFocusedWindowLocked()` 进行：
 
 ```mermaid
 flowchart TD
@@ -1294,16 +1153,15 @@ flowchart TD
     UpdateAMS --> Done2["Done"]
 ```
 
-The focus computation walks the window hierarchy from top to bottom, looking
-for the first window that:
+焦点计算从上到下遍历窗口层次结构，寻找满足以下条件的第一个窗口：
 
-1. Can receive focus (`FLAG_NOT_FOCUSABLE` is not set)
-2. Is visible
-3. Belongs to the current user (or is a system window)
+1. 能够接收焦点（未设置 `FLAG_NOT_FOCUSABLE`）
+2. 可见
+3. 属于当前用户（或者是系统窗口）
 
-### 22.5.8 The PriorityDumper
+### 22.5.8 优先级转储器（PriorityDumper）
 
-WMS provides diagnostic dumps at three priority levels:
+WMS 在三个优先级级别上提供诊断转储：
 
 ```java
 // line 551
@@ -1327,32 +1185,28 @@ private final PriorityDump.PriorityDumper mPriorityDumper = new PriorityDump.Pri
 };
 ```
 
-This three-tier approach ensures that critical diagnostic data can be
-collected quickly (for ANR dumps), while full dumps are available for
-deeper debugging.
+这种三层方法确保可以快速收集关键诊断数据（用于 ANR 转储），同时完整的转储可用于更深入的调试。
 
 ---
+## 22.6 Intent 解析与 Activity 启动
 
-## 22.6 Intent Resolution and Activity Startup
+### 22.6.1 显式 Intent 与隐式 Intent
 
-### 22.6.1 Explicit vs. Implicit Intents
+当调用 `startActivity()` 时，系统必须确定哪一个 activity 应处理该 intent。这一过程通过 `ResolveInfo` 查找来完成。
 
-When `startActivity()` is called, the system must determine which activity
-should handle the intent. This is done through the `ResolveInfo` lookup.
-
-**Explicit intents** specify the exact component:
+**显式 intent** 指定了确切的组件：
 ```java
 // Component is set -- resolution is direct
 Intent intent = new Intent(context, DetailActivity.class);
 ```
 
-**Implicit intents** describe an action and let the system find matches:
+**隐式 intent** 描述一项操作，并让系统寻找匹配：
 ```java
 // No component -- PackageManager resolves
 Intent intent = new Intent(Intent.ACTION_VIEW, uri);
 ```
 
-### 22.6.2 The Resolution Pipeline
+### 22.6.2 解析流水线（Resolution Pipeline）
 
 ```mermaid
 sequenceDiagram
@@ -1386,10 +1240,9 @@ sequenceDiagram
     Req->>AS: Set mRequest.activityInfo, mRequest.resolveInfo
 ```
 
-### 22.6.3 ActivityStarter Pipeline Stages
+### 22.6.3 ActivityStarter 流水线阶段
 
-The `ActivityStarter` (line 175) processes each start request through a
-well-defined pipeline:
+`ActivityStarter`（第 175 行）通过一条定义清晰的流水线处理每一个启动请求：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/ActivityStarter.java, line 175
@@ -1401,7 +1254,7 @@ class ActivityStarter {
     private final ActivityStartController mController;           // line 198
 ```
 
-The ActivityStarter uses a **pool** pattern to avoid allocation:
+`ActivityStarter` 采用**对象池**（pool）模式来避免内存分配：
 
 ```java
 // line 332
@@ -1421,23 +1274,20 @@ static class DefaultFactory implements Factory {
 }
 ```
 
-The pool holds at most 3 instances because at most 3 can be active
-simultaneously: the last completed starter (for logging), the current
-starter, and a re-entrant starter from the current one.
+该对象池最多持有 3 个实例，因为最多同时只能有 3 个处于活跃状态：最近完成的 starter（用于日志记录）、当前的 starter 以及从当前 starter 中产生的重入式 starter。
 
 ### 22.6.4 computeLaunchingTaskFlags()
 
-This method (line 3026) determines which task the activity will land in by
-adjusting the intent flags:
+该方法（第 3026 行）通过调整 intent 标志来决定 activity 会落入哪个任务（task）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/ActivityStarter.java, line 3026
 private void computeLaunchingTaskFlags() {
 ```
 
-Key rules implemented:
+实现的关键规则：
 
-1. **No source + no explicit task** -- Forces `FLAG_ACTIVITY_NEW_TASK`:
+1. **无来源 + 无显式任务** —— 强制设置 `FLAG_ACTIVITY_NEW_TASK`：
    ```java
    if (mSourceRecord == null) {
        if ((mLaunchFlags & FLAG_ACTIVITY_NEW_TASK) == 0 && mInTask == null) {
@@ -1448,24 +1298,21 @@ Key rules implemented:
    }
    ```
 
-2. **Source is singleInstance** -- New activity must go in its own task:
+2. **来源为 singleInstance** —— 新的 activity 必须放入自己的任务中：
    ```java
    } else if (mSourceRecord.launchMode == LAUNCH_SINGLE_INSTANCE) {
        mLaunchFlags |= FLAG_ACTIVITY_NEW_TASK;
    }
    ```
 
-3. **Target is singleInstance/singleTask** -- Always gets its own task:
+3. **目标为 singleInstance/singleTask** —— 始终获得自己的任务：
    ```java
    } else if (isLaunchModeOneOf(LAUNCH_SINGLE_INSTANCE, LAUNCH_SINGLE_TASK)) {
        mLaunchFlags |= FLAG_ACTIVITY_NEW_TASK;
    }
    ```
 
-4. **LAUNCH_ADJACENT** -- Requires both `NEW_TASK` and a source record. In
-   Android 17 this branch also honors a per-task opt-out: even with the flags
-   set, the request is downgraded if the source task (or any ancestor) has
-   `isLaunchAdjacentDisabled()`:
+4. **LAUNCH_ADJACENT** —— 需要同时设置 `NEW_TASK` 和来源记录（source record）。在 Android 17 中，这一分支还遵循一项按任务关闭的规则：即使已设置这些标志，如果来源任务（或其任何祖先任务）设置了 `isLaunchAdjacentDisabled()`，该请求也会被降级：
    ```java
    if ((mLaunchFlags & FLAG_ACTIVITY_LAUNCH_ADJACENT) != 0) {
        final boolean hasNewTaskFlag = (mLaunchFlags & FLAG_ACTIVITY_NEW_TASK) != 0;
@@ -1481,8 +1328,7 @@ Key rules implemented:
 
 ### 22.6.5 computeTargetTask()
 
-This method (line 2306) determines the existing task to reuse (or null for a
-new task):
+该方法（第 2306 行）确定要复用的现有任务（如果返回 null 则表示创建新任务）：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/ActivityStarter.java, line 2306
@@ -1514,7 +1360,7 @@ private Task computeTargetTask() {
 }
 ```
 
-Decision tree:
+决策树：
 
 ```mermaid
 flowchart TD
@@ -1530,18 +1376,17 @@ flowchart TD
     HasTop -->|No| RemoveEmpty["Remove empty root task<br/>return null"]
 ```
 
-### 22.6.6 Launch Modes Explained
+### 22.6.6 启动模式（Launch Modes）详解
 
-The launch mode (from `AndroidManifest.xml`) fundamentally affects how
-activities are placed in tasks:
+启动模式（来自 `AndroidManifest.xml`）从根本上决定了 activity 如何被放置到任务中：
 
-| Launch Mode | Flag | Behavior |
+| 启动模式 | 标志 | 行为 |
 |-------------|------|----------|
-| `standard` | Default | New instance in caller's task |
-| `singleTop` | `LAUNCH_SINGLE_TOP` | Reuse if already at top of task (calls `onNewIntent()`) |
-| `singleTask` | `LAUNCH_SINGLE_TASK` | One instance per task; brings task to front |
-| `singleInstance` | `LAUNCH_SINGLE_INSTANCE` | One instance in its own exclusive task |
-| `singleInstancePerTask` | `LAUNCH_SINGLE_INSTANCE_PER_TASK` | One instance per task, but multiple tasks allowed |
+| `standard` | 默认 | 在调用者的任务中创建新实例 |
+| `singleTop` | `LAUNCH_SINGLE_TOP` | 如果已位于任务栈顶则复用（调用 `onNewIntent()`） |
+| `singleTask` | `LAUNCH_SINGLE_TASK` | 每个任务一个实例；将任务带到前台 |
+| `singleInstance` | `LAUNCH_SINGLE_INSTANCE` | 在自己独占的任务中只有一个实例 |
+| `singleInstancePerTask` | `LAUNCH_SINGLE_INSTANCE_PER_TASK` | 每个任务允许一个实例，但可以有多个任务 |
 
 ```mermaid
 graph TB
@@ -1583,11 +1428,9 @@ graph TB
     end
 ```
 
-### 22.6.7 Background Activity Launch (BAL) Restrictions
+### 22.6.7 后台 Activity 启动（Background Activity Launch，BAL）限制
 
-Starting with Android 10, apps cannot start activities from the background
-unless they meet specific criteria. The `BackgroundActivityStartController`
-evaluates a `BalVerdict`:
+从 Android 10 开始，应用不能从后台启动 activity，除非满足特定的条件。`BackgroundActivityStartController` 评估 `BalVerdict`：
 
 ```java
 // ActivityStarter.java, line 213
@@ -1595,7 +1438,7 @@ evaluates a `BalVerdict`:
 BalVerdict mBalVerdict;
 ```
 
-The BAL check happens in `isAllowedToStart()` (line 2359):
+BAL 检查发生在 `isAllowedToStart()` 中（第 2359 行）：
 
 ```java
 boolean blockBalInTask = (newTask
@@ -1610,19 +1453,18 @@ if (mBalVerdict.blocks() && blockBalInTask
 }
 ```
 
-BAL is allowed when:
+在以下情况中允许 BAL：
 
-- The calling app has a visible window
-- The calling app has a pending activity result
-- The calling app recently had a visible activity
-- The calling app is bound by a system service with `BIND_ALLOW_BACKGROUND_ACTIVITY_STARTS`
-- The caller is a device owner or profile owner
-- The caller has the `START_ACTIVITIES_FROM_BACKGROUND` permission
+- 调用应用拥有可见窗口
+- 调用应用有待处理的 activity 结果
+- 调用应用最近曾拥有可见的 activity
+- 调用应用被系统服务以 `BIND_ALLOW_BACKGROUND_ACTIVITY_STARTS` 绑定
+- 调用方是设备所有者（device owner）或个人资料所有者（profile owner）
+- 调用方持有 `START_ACTIVITIES_FROM_BACKGROUND` 权限
 
-### 22.6.8 The Activity Interceptor Chain
+### 22.6.8 Activity 拦截器链（Activity Interceptor Chain）
 
-Before an activity is actually started, a chain of interceptors can modify
-or block the launch:
+在 activity 实际启动之前，一系列拦截器可以修改或阻止此次启动：
 
 ```java
 // ATMS fields (line 528)
@@ -1630,7 +1472,7 @@ private SparseArray<ActivityInterceptorCallback> mActivityInterceptorCallbacks =
         new SparseArray<>();
 ```
 
-Interceptor ordering is defined by ranges:
+拦截器的顺序通过范围值来定义：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/ActivityInterceptorCallback.java
@@ -1638,18 +1480,17 @@ Interceptor ordering is defined by ranges:
 // MAINLINE_FIRST_ORDERED_ID (1000) through MAINLINE_LAST_ORDERED_ID for mainline
 ```
 
-Common interceptors include:
+常见的拦截器包括：
 
-1. **Permissions Review** -- Shows runtime permission dialog if needed
-2. **Suspended App** -- Blocks launches of suspended apps
-3. **Confirm Credentials** -- Handles work profile unlock
-4. **Dream** -- Handles launching during dream/screensaver
-5. **Harmful App Warning** -- Shows warning for sideloaded apps
+1. **权限审查（Permissions Review）** —— 如果需要，显示运行时权限对话框
+2. **已挂起应用（Suspended App）** —— 阻止已挂起应用的启动
+3. **确认凭据（Confirm Credentials）** —— 处理工作资料解锁
+4. **梦境（Dream）** —— 处理在屏保/梦境状态下启动
+5. **有害应用警告（Harmful App Warning）** —— 对侧载应用显示警告
 
-### 22.6.9 The Task Weight Limit
+### 22.6.9 任务权重限制（Task Weight Limit）
 
-An important safety mechanism prevents apps from creating too many activities
-in a single task:
+一项重要的安全机制阻止应用在单个任务中创建过多 activity：
 
 ```java
 // ActivityStarter.java, line 188
@@ -1667,23 +1508,14 @@ if (targetTask != null) {
 }
 ```
 
-The "tree weight" counts all activities and windows in the task hierarchy. If
-it exceeds 300, the entire task is forcibly removed. This prevents malicious
-or buggy apps from exhausting system resources (particularly SurfaceFlinger
-surfaces).
+“树权重”计算任务层级结构中所有 activity 和窗口的总数。如果超过 300，整个任务将被强制移除。这可以防止恶意或存在缺陷的应用耗尽系统资源（特别是 SurfaceFlinger 的图层资源）。
 
 ---
+## 22.7 进程管理（Process Management）
 
-## 22.7 Process Management
+### 22.7.1 进程状态控制器（Android 17）
 
-### 22.7.1 The Process State Controller (Android 17)
-
-Android 17 carved the OOM-adjustment machinery out of the `am` package into a
-new `com.android.server.am.psc` (Process State Controller) sub-package. This is
-the single largest structural change to process management since the AMS/ATMS
-split. The README in that package states its goals plainly: isolate the OOM
-adjuster logic, expose a clear `ProcessStateController` interface, and
-centralize all process state that affects OOM adjustment.
+Android 17 将 OOM 调整机制从 `am` 包中剥离，放入了一个新的子包 `com.android.server.am.psc`（进程状态控制器）。这是自 AMS/ATMS 拆分以来进程管理最大的一次结构性变化。该包的 README 明确阐述了其目标：隔离 OOM 调整器逻辑，提供清晰的 `ProcessStateController` 接口，并集中管理所有影响 OOM 调整的进程状态。
 
 ```
 frameworks/base/services/core/java/com/android/server/am/psc/
@@ -1698,8 +1530,7 @@ frameworks/base/services/core/java/com/android/server/am/psc/
     ...
 ```
 
-AMS no longer constructs an `OomAdjuster` directly. Instead it builds a
-`ProcessStateController` and obtains the adjuster from it:
+AMS 不再直接构建 `OomAdjuster`，而是构建一个 `ProcessStateController` 并从中获取调整器：
 
 ```java
 // ActivityManagerService.java, lines 2600-2605
@@ -1711,21 +1542,11 @@ mProcessStateController = new ProcessStateController
 mOomAdjuster = mProcessStateController.getOomAdjuster();
 ```
 
-`ProcessStateController` exposes a *session* API for batching updates
-(`startBatchSession()`, `startServiceBatchSession()`) and update entry points
-(`runUpdate()`, `runPendingUpdate()`, `runFullUpdate()`, `runFollowUpUpdate()`).
-Callers that previously poked the `OomAdjuster` now go through the controller,
-which keeps process-state bookkeeping consistent. The package is still being
-landed incrementally (tracked internally by the AOSP team), so some logic still
-lives in the legacy `am` classes, but the constants, the adjuster, and the new
-graph model are firmly in `psc`.
+`ProcessStateController` 提供了一个 *会话* API 用于批量更新（`startBatchSession()`、`startServiceBatchSession()`）以及更新入口点（`runUpdate()`、`runPendingUpdate()`、`runFullUpdate()`、`runFollowUpUpdate()`）。此前直接调用 `OomAdjuster` 的调用方现在都通过控制器进行操作，控制器负责保持进程状态的簿记一致。该包仍在逐步落地过程中（由 AOSP 团队内部跟踪），因此部分逻辑仍然存在于传统的 `am` 类中，但常量、调整器以及新的图模型已明确归属到 `psc` 包内。
 
-### 22.7.2 OOM Adjustment Values
+### 22.7.2 OOM 调整值
 
-The OOM adjustment (oom_adj) value determines how aggressively the Low Memory
-Killer Daemon (LMKD) will terminate a process. Lower values mean higher
-priority. In Android 17 these constants moved from `ProcessList` to
-`com.android.server.am.psc.Constants`:
+OOM 调整（oom_adj）值决定了低内存终止守护进程（Low Memory Killer Daemon，LMKD）终止进程的激进程度。值越低优先级越高。在 Android 17 中，这些常量从 `ProcessList` 迁移到了 `com.android.server.am.psc.Constants`：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/am/psc/Constants.java
@@ -1748,12 +1569,9 @@ public static final int CACHED_APP_MIN_ADJ = 900;                // line 77  - C
 public static final int CACHED_APP_MAX_ADJ = 999;                // line 76
 ```
 
-`ProcessList` still imports these (e.g.
-`import static com.android.server.am.psc.Constants.CACHED_APP_MAX_ADJ;`) and
-prints them in `dumpsys activity oom`, but the source of truth is now the `psc`
-package.
+`ProcessList` 仍然导入这些常量（例如 `import static com.android.server.am.psc.Constants.CACHED_APP_MAX_ADJ;`）并在 `dumpsys activity oom` 中打印它们，但事实标准现在位于 `psc` 包中。
 
-This forms a priority ladder:
+这形成了一个优先级阶梯：
 
 ```mermaid
 graph LR
@@ -1800,11 +1618,9 @@ graph LR
     style CACHED fill:#ffcdd2
 ```
 
-### 22.7.3 Scheduling Groups
+### 22.7.3 调度组
 
-In addition to OOM adj, processes are assigned scheduling groups that affect
-CPU allocation. These constants moved to `psc/Constants.java` alongside the OOM
-adj values:
+除了 OOM adj 之外，进程还会被分配影响 CPU 分配的调度组。这些常量与 OOM adj 值一起迁移到了 `psc/Constants.java`：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/am/psc/Constants.java, lines 192-206
@@ -1817,15 +1633,15 @@ public static final int SCHED_GROUP_TOP_APP_BOUND = 4;
 public static final int SCHED_GROUP_FOREGROUND_WINDOW = 5;
 ```
 
-The scheduling group maps directly to Linux cgroup settings:
+调度组直接映射到 Linux cgroup 设置：
 
-- `SCHED_GROUP_BACKGROUND` -> `background` cgroup (limited CPU)
-- `SCHED_GROUP_DEFAULT` -> `foreground` cgroup (normal CPU)
-- `SCHED_GROUP_TOP_APP` -> `top-app` cgroup (priority CPU, potentially FIFO scheduling)
+- `SCHED_GROUP_BACKGROUND` -> `background` cgroup（受限 CPU）
+- `SCHED_GROUP_DEFAULT` -> `foreground` cgroup（正常 CPU）
+- `SCHED_GROUP_TOP_APP` -> `top-app` cgroup（优先 CPU，可能采用 FIFO 调度）
 
-### 22.7.4 ProcessRecord Structure
+### 22.7.4 ProcessRecord 结构
 
-Each running process is tracked by a `ProcessRecord`:
+每个正在运行的进程都由一个 `ProcessRecord` 进行跟踪：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/am/ProcessRecord.java, line 91
@@ -1840,24 +1656,19 @@ class ProcessRecord extends ProcessRecordInternal implements WindowProcessListen
     private final PackageList mPkgList;
 ```
 
-Note that `ProcessRecordInternal` is itself part of the Android 17 `psc`
-refactor -- it lives in `com.android.server.am.psc` and is imported into
-`ProcessRecord` (`import com.android.server.am.psc.ProcessRecordInternal;`). It
-holds the process state that the OOM adjuster reads while traversing the
-importance graph.
+请注意，`ProcessRecordInternal` 本身就是 Android 17 `psc` 重构的一部分——它位于 `com.android.server.am.psc` 中，并被导入到 `ProcessRecord` 中（`import com.android.server.am.psc.ProcessRecordInternal;`）。它持有 OOM 调整器在遍历重要性图时读取的进程状态。
 
-ProcessRecord fields track:
+ProcessRecord 的字段跟踪以下内容：
 
-- **Identity**: UID, PID, process name, application info
-- **State**: current process state, OOM adj, scheduling group
-- **Components**: running activities, services, providers, receivers
-- **Resource usage**: CPU time, memory, battery consumption
-- **Lifecycle**: start time, death callbacks, crash history
+- **标识**：UID、PID、进程名、应用信息
+- **状态**：当前进程状态、OOM adj、调度组
+- **组件**：正在运行的 Activity、Service、Provider、Receiver
+- **资源使用**：CPU 时间、内存、电量消耗
+- **生命周期**：启动时间、死亡回调、崩溃历史
 
-### 22.7.5 Process Start via Zygote
+### 22.7.5 通过 Zygote 启动进程
 
-When a new activity needs to be launched in a process that does not yet exist,
-the system forks it from the Zygote. The flow goes through `ProcessList.startProcess()`:
+当需要在尚不存在的进程中启动新的 Activity 时，系统会从 Zygote fork 该进程。流程经过 `ProcessList.startProcess()`：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/am/ProcessList.java, line 2505
@@ -1905,10 +1716,9 @@ sequenceDiagram
     ATMS->>New: scheduleTransaction(LaunchActivityItem)
 ```
 
-### 22.7.6 Zygote Policy Flags
+### 22.7.6 Zygote 策略标志
 
-The `startProcessLocked()` method uses policy flags to hint to the Zygote
-about process priority:
+`startProcessLocked()` 方法使用策略标志向 Zygote 提示进程的优先级：
 
 ```java
 // Referenced from ActivityManagerService.java imports
@@ -1918,13 +1728,11 @@ static final int ZYGOTE_POLICY_FLAG_SYSTEM_PROCESS = 2;      // System server
 static final int ZYGOTE_POLICY_FLAG_BATCH_LAUNCH = 4;        // Boot-time batch
 ```
 
-When launching the top app's process, `ZYGOTE_POLICY_FLAG_LATENCY_SENSITIVE`
-is used to signal that this fork should be prioritized.
+在启动前台应用进程时，会使用 `ZYGOTE_POLICY_FLAG_LATENCY_SENSITIVE` 标志来指示该 fork 操作应被优先处理。
 
-### 22.7.7 ProcessList and LMKD Communication
+### 22.7.7 ProcessList 与 LMKD 通信
 
-ProcessList communicates with the Low Memory Killer Daemon through a local
-socket using a binary protocol:
+ProcessList 通过本地套接字使用二进制协议与低内存终止守护进程进行通信：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/am/ProcessList.java, lines 297-308
@@ -1942,14 +1750,11 @@ static final byte LMK_BOOT_COMPLETED = 10; // Boot completion signal
 static final byte LMK_PROCS_PRIO = 11;     // Batch priority update
 ```
 
-When OOM adj changes, ProcessList sends `LMK_PROCPRIO` commands to LMKD, which
-writes the values to `/proc/<pid>/oom_score_adj`. When memory is low, LMKD
-kills processes with the highest oom_score_adj first.
+当 OOM adj 发生变化时，ProcessList 会向 LMKD 发送 `LMK_PROCPRIO` 命令，LMKD 将这些值写入 `/proc/<pid>/oom_score_adj`。当内存不足时，LMKD 会首先终止 `oom_score_adj` 值最高的进程。
 
-### 22.7.8 The OomAdjuster and the Importance Graph
+### 22.7.8 OomAdjuster 与重要性图
 
-In Android 17 the `OomAdjuster` is an abstract class in the `psc` package, with
-the concrete logic in `OomAdjusterImpl`:
+在 Android 17 中，`OomAdjuster` 是 `psc` 包中的一个抽象类，具体逻辑位于 `OomAdjusterImpl` 中：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/am/psc/OomAdjuster.java, line 190
@@ -1959,25 +1764,17 @@ public abstract class OomAdjuster {
 public class OomAdjusterImpl extends OomAdjuster {
 ```
 
-The implementation models the system as an **importance graph**: each process
-is a `ProcessNode` (embedded in its `ProcessRecordInternal`), and service or
-provider bindings are `ProcessEdge` objects connecting a client node to a
-server node. A `CapabilityController` walks these edges to propagate
-capabilities and importance from clients to the processes they bind. The core
-per-process computation is `OomAdjusterImpl.computeOomAdjLSP()`, reached from
-`performUpdateOomAdjLSP()`.
+该实现将系统建模为一个 **重要性图**：每个进程都是一个 `ProcessNode`（嵌入在其 `ProcessRecordInternal` 中），服务或 Provider 绑定是连接客户端节点与服务器节点的 `ProcessEdge` 对象。`CapabilityController` 遍历这些边，将能力和重要性从客户端传播到它们所绑定的进程。核心的逐进程计算是 `OomAdjusterImpl.computeOomAdjLSP()`，从 `performUpdateOomAdjLSP()` 调用。
 
-The computation considers:
+计算过程考虑以下因素：
 
-1. **Top activity** -- The process running the top-most visible activity gets
-   `FOREGROUND_APP_ADJ`
-2. **Visible activities** -- Processes with visible-but-not-top activities get
-   `VISIBLE_APP_ADJ`
-3. **Service bindings** -- Client importance propagates to service processes
-4. **Foreground services** -- Get `PERCEPTIBLE_APP_ADJ` or similar
-5. **Recent use** -- The previous app gets `PREVIOUS_APP_ADJ`
-6. **Home app** -- Gets `HOME_APP_ADJ` (special protection)
-7. **Cached** -- Everything else falls into the cached range (900-999)
+1. **顶部 Activity** -- 运行最上层可见 Activity 的进程获得 `FOREGROUND_APP_ADJ`。
+2. **可见 Activity** -- 具有可见但非顶部 Activity 的进程获得 `VISIBLE_APP_ADJ`。
+3. **服务绑定** -- 客户端重要性会传播到服务进程。
+4. **前台服务** -- 获得 `PERCEPTIBLE_APP_ADJ` 或类似的值。
+5. **最近使用** -- 上一个应用获得 `PREVIOUS_APP_ADJ`。
+6. **Home 应用** -- 获得 `HOME_APP_ADJ`（特殊保护）。
+7. **缓存** -- 其余全部落入缓存范围（900-999）。
 
 ```mermaid
 flowchart TD
@@ -2007,10 +1804,9 @@ flowchart TD
     SetSchedGroup --> NotifyLMKD["Notify LMKD<br/>(if adj changed)"]
 ```
 
-### 22.7.9 Process States
+### 22.7.9 进程状态
 
-Beyond OOM adj, each process has a "process state" that is reported to apps
-via `ActivityManager.RunningAppProcessInfo`:
+除了 OOM adj 以外，每个进程还有一个“进程状态”，通过 `ActivityManager.RunningAppProcessInfo` 报告给应用：
 
 ```java
 // From ActivityManager.java (not in our files, but referenced)
@@ -2034,34 +1830,32 @@ PROCESS_STATE_CACHED_RECENT = 18;         // Cached, in recents
 PROCESS_STATE_CACHED_EMPTY = 19;          // Cached, no content
 ```
 
-### 22.7.10 CachedAppOptimizer (Freezer)
+### 22.7.10 CachedAppOptimizer（冻结器）
 
-Modern Android (11+) uses the CachedAppOptimizer to freeze cached processes:
+现代 Android（11 及以上版本）使用 CachedAppOptimizer 来冻结已缓存的进程：
 
 ```java
 // ActivityManagerService.java, line 740
 private CachedAppOptimizer mCachedAppOptimizer;
 ```
 
-When a process becomes cached, the optimizer can:
+当进程变为缓存状态时，优化器可以：
 
-1. **Compact** its memory (RSS compaction using `process_madvise`)
-2. **Freeze** it using cgroup freezer v2, stopping all threads
-3. **Unfreeze** it when needed (e.g., broadcast received, service bind)
+1. **压缩** 其内存（使用 `process_madvise` 进行 RSS 压缩）。
+2. **冻结** 进程（使用 cgroup freezer v2，停止所有线程）。
+3. **解冻** 进程（例如在收到广播、服务绑定等需要时）。
 
-This significantly reduces power consumption by preventing cached apps from
-consuming CPU cycles.
+这通过阻止缓存应用消耗 CPU 周期，显著降低了功耗。
 
-### 22.7.11 The Process LRU List
+### 22.7.11 进程 LRU 列表
 
-AMS maintains a Least Recently Used (LRU) list of all processes. This list
-is used when the system needs to determine which processes to kill:
+AMS 维护一个包含所有进程的最近最少使用（Least Recently Used，LRU）列表。当系统需要决定终止哪些进程时会使用该列表。
 
-The LRU list is divided into sections:
+LRU 列表分为以下几个部分：
 
-1. **Activities** -- Processes with activities (front of list = most recent)
-2. **Services** -- Processes running services
-3. **Other** -- Everything else (back of list = least recent)
+1. **Activity** -- 具有 Activity 的进程（列表前端 = 最近使用）。
+2. **Service** -- 正在运行服务的进程。
+3. **其他** -- 其余所有进程（列表后端 = 最早使用）。
 
 ```mermaid
 graph LR
@@ -2086,13 +1880,11 @@ graph LR
 ```
 
 ---
+## 22.8 深入探究：`setState()` 方法与状态转换
 
-## 22.8 Deep Dive: The setState() Method and State Transitions
+理解 `ActivityRecord.setState()` 的工作原理至关重要，因为每一次生命周期转换都经过它。
 
-Understanding how `ActivityRecord.setState()` works is critical because
-every lifecycle transition flows through it.
-
-### 22.8.1 setState() Implementation
+### 22.8.1 `setState()` 的实现
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/ActivityRecord.java, line 5732
@@ -2115,17 +1907,15 @@ void setState(State state, String reason) {
     // ...
 ```
 
-The method performs these key actions after updating the state:
+在更新状态后，该方法会执行以下关键操作：
 
-1. **Notifies the TaskFragment** -- The containing task fragment needs to know
-   about state changes to manage its own visibility and lifecycle.
+1. **通知 TaskFragment（任务片段）** —— 包含该记录的任务片段需要了解状态变化，以管理自身的可见性和生命周期。
 
-2. **Updates service connection visibility** -- via `updateVisibleForServiceConnection()`.
+2. **更新服务连接可见性** —— 通过 `updateVisibleForServiceConnection()` 实现。
 
-3. **Triggers process state recalculation** -- via
-   `mTaskSupervisor.onProcessActivityStateChanged(app, false)`.
+3. **触发进程状态重新计算** —— 通过 `mTaskSupervisor.onProcessActivityStateChanged(app, false)` 实现。
 
-4. **State-specific side effects** (the `switch (state)` block):
+4. **与状态相关的副作用**（`switch (state)` 代码块）：
 
 ```java
 switch (state) {
@@ -2165,9 +1955,9 @@ switch (state) {
 }
 ```
 
-### 22.8.2 State Transition Triggers
+### 22.8.2 状态转换的触发条件
 
-Each state transition is triggered by a specific event:
+每次状态转换都由特定事件触发：
 
 ```mermaid
 graph TD
@@ -2184,127 +1974,102 @@ graph TD
     end
 ```
 
-### 22.8.3 Battery and Usage Stats Integration
+### 22.8.3 电池与使用统计数据集成
 
-Notice how `setState()` updates battery stats on every RESUMED/PAUSED
-transition. This is how Android tracks per-app power consumption for
-activities. The call to `updateBatteryStats(this, true)` on RESUMED marks
-the beginning of foreground usage, and `updateBatteryStats(this, false)` on
-PAUSED marks the end.
+注意 `setState()` 如何在每一次 `RESUMED` / `PAUSED` 转换时更新电池统计数据。这就是 Android 为每个活动追踪应用功耗的方式。在 `RESUMED` 时调用 `updateBatteryStats(this, true)` 标记前台使用的开始，而在 `PAUSED` 时调用 `updateBatteryStats(this, false)` 则标记结束。
 
-Similarly, `updateActivityUsageStats()` feeds data to the UsageStatsManager,
-which apps can query to understand usage patterns.
+类似地，`updateActivityUsageStats()` 向 `UsageStatsManager` 提供数据，应用可以查询这些数据来了解使用模式。
+## 22.9 高级：resumeTopActivity 流水线
 
----
+### 22.9.1 递归恢复模式
 
-## 22.9 Advanced: The resumeTopActivity Pipeline
-
-### 22.9.1 The Recursive Resume Pattern
-
-Resuming activities is one of the most complex operations in the framework.
-The entry point is `Task.resumeTopActivityUncheckedLocked()`:
+恢复 Activity 是框架中最复杂的操作之一。入口点是 `Task.resumeTopActivityUncheckedLocked()`：
 
 ```java
-// frameworks/base/services/core/java/com/android/server/wm/Task.java, line 5369
-boolean resumeTopActivityUncheckedLocked(ActivityRecord prev, ActivityOptions options,
+@GuardedBy("mLock")
+boolean resumeTopActivityUncheckedLocked(ActivityRecord prev, ActivityOptions opts,
         boolean deferPause) {
+    if (mInResumeTopActivity) {
+        // Don't even start recursing.
+        return false;
+    }
+    // 记录是否已处于恢复流程中，防止递归重入
+    mInResumeTopActivity = true;
+    try {
+        return resumeTopActivityInnerLocked(prev, opts, deferPause);
+    } finally {
+        mInResumeTopActivity = false;
+    }
+}
 ```
 
-This method has re-entrancy protection:
+该方法具有重入保护：
 
 ```java
-// line 297: Guard against recursive calls
-boolean mInResumeTopActivity = false;
+if (mInResumeTopActivity) {
+    return false;
+}
 ```
 
-The flow descends through the task hierarchy:
+流程沿着任务层次向下：
 
 ```mermaid
 sequenceDiagram
-    participant RWC as RootWindowContainer
-    participant DC as DisplayContent
-    participant TDA as TaskDisplayArea
-    participant Task as Task (root)
-    participant LeafTask as Task (leaf)
-    participant TF as TaskFragment
-    participant AR as ActivityRecord
+    participant Task
+    participant ChildTask
+    participant Activity
 
-    RWC->>DC: resumeFocusedTasksTopActivities()
-    DC->>TDA: getFocusedRootTask()
-    TDA->>Task: resumeTopActivityUncheckedLocked()
-    Note over Task: Check mInResumeTopActivity guard
+    Task->>Task: resumeTopActivityUncheckedLocked()
     Task->>Task: resumeTopActivityInnerLocked()
-    Task->>LeafTask: iterate children
-    LeafTask->>TF: resumeTopActivity()
-    TF->>AR: Find topRunningActivity()
-    alt Activity already resumed
-        TF-->>Task: false (nothing to do)
-    else Activity needs resume
-        TF->>AR: Check if process exists
-        alt Process alive
-            TF->>AR: makeActiveIfNeeded()
-            TF->>AR: scheduleResumeTransaction()
-        else Process dead
-            TF->>RWC: startSpecificActivity(r, ...)
-            Note over RWC: Will fork via Zygote
-        end
+    alt 当前是任务容器
+        Task->>ChildTask: resumeTopActivityUncheckedLocked()
+        ChildTask-->>Task: 恢复完成
+    else 当前是叶子 Activity
+        Task->>Activity: ActivityStackSupervisor.resumeFocusedStackTopActivities()
     end
 ```
 
-### 22.9.2 Pause-Before-Resume Protocol
+### 22.9.2 先暂停后恢复协议
 
-Before a new activity can resume, the currently resumed activity must be
-paused. This is the "pause-before-resume" protocol:
+在新的 Activity 可以恢复之前，当前已恢复的 Activity 必须暂停。这就是“先暂停后恢复（pause-before-resume）”协议：
 
 ```mermaid
 sequenceDiagram
-    participant Framework as Framework (system_server)
-    participant OldApp as Old Activity (App Process A)
-    participant NewApp as New Activity (App Process B)
+    participant ATM as ActivityTaskManagerService
+    participant Current as 当前 Activity
+    participant New as 新 Activity
 
-    Framework->>OldApp: schedulePauseActivity(token, finishing, ...)
-    Note over OldApp: Activity.onPause() executes
-    OldApp->>Framework: activityPaused(token)
-    Note over Framework: completePauseLocked()<br/>Old activity now PAUSED
-
-    Framework->>Framework: resumeTopActivityInnerLocked()
-    alt New process exists
-        Framework->>NewApp: scheduleResumeActivity(token, ...)
-        Note over NewApp: Activity.onResume() executes
-        NewApp->>Framework: activityResumed(token)
-    else New process needs start
-        Framework->>Framework: startSpecificActivity()
-        Note over Framework: Fork process via Zygote<br/>Wait for attachApplication()<br/>Then schedule launch
-    end
+    Note over ATM: 启动恢复流程
+    ATM->>Current: schedulePauseActivity()
+    Current-->>ATM: activityPaused() (binder)
+    Note over ATM: 暂停确认 >= START_RESUME
+    ATM->>New: startSpecificActivity()
+    New->>New: onCreate() + onResume()
+    New-->>ATM: 空闲（idle）
 ```
 
-The pause timeout is critical: if the old activity does not respond to
-`activityPaused()` within `PAUSE_TIMEOUT` (500ms), the framework forcibly
-completes the pause and proceeds. This prevents a hung app from blocking
-all task switches.
+暂停超时至关重要：如果旧 Activity 在 `PAUSE_TIMEOUT`（500ms）内未响应 `activityPaused()`，框架会强制完成暂停并继续。这可以防止卡住的应用阻塞所有任务切换。
 
-### 22.9.3 The Idle Timeout
+### 22.9.3 空闲超时
 
-After an activity launches, the framework waits for it to report idle. The
-`ActivityTaskSupervisor` manages this:
+Activity 启动后，框架会等待其报告空闲。`ActivityTaskSupervisor` 管理此过程：
 
 ```java
-// frameworks/base/services/core/java/com/android/server/wm/ActivityTaskSupervisor.java, line 194
-private static final int IDLE_TIMEOUT = 10 * 1000 * Build.HW_TIMEOUT_MULTIPLIER;
+static final int IDLE_TIMEOUT = 10 * 1000; // 10 秒
+
+void scheduleIdleTimeoutLocked(ActivityRecord next) {
+    Message msg = mHandler.obtainMessage(IDLE_TIMEOUT_MSG);
+    msg.obj = next;
+    mHandler.sendMessageDelayed(msg, IDLE_TIMEOUT);
+}
 ```
 
-If an activity does not report idle within 10 seconds, the framework proceeds
-without it. This timeout is the backstop that prevents a misbehaving app from
-permanently blocking the activity lifecycle.
+如果 Activity 在 10 秒内未报告空闲，框架会继续执行，不再等待。这个空闲超时（idle timeout）是一个安全网，防止行为异常的应用永久阻塞 Activity 生命周期。
+## 22.10 高级：recycleTask() 与 Intent 标志处理
 
----
+### 22.10.1 recycleTask() 逻辑
 
-## 22.10 Advanced: recycleTask() and Intent Flag Processing
-
-### 22.10.1 recycleTask() Logic
-
-When `startActivityInner()` finds an existing task to reuse (via
-`resolveReusableTask()` or `computeTargetTask()`), it calls `recycleTask()`:
+当 `startActivityInner()` 找到一个已存在的任务进行重用（通过 `resolveReusableTask()` 或 `computeTargetTask()`）时，它会调用 `recycleTask()`：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/ActivityStarter.java, line 2511
@@ -2326,46 +2091,42 @@ int recycleTask(Task targetTask, ActivityRecord targetTaskTop, Task reusedTask,
     }
 ```
 
-Key operations in `recycleTask()`:
+`recycleTask()` 中的关键操作：
 
-1. **User check** -- Rejects cross-user task recycling
-2. **Intent assignment** -- Sets the task's base intent if it was moved by affinity
-3. **Power mode** -- Starts power mode for the launch
-4. **Target root task** -- Positions the task in the hierarchy
-5. **`START_FLAG_ONLY_IF_NEEDED`** -- Short-circuits if the activity is
-   already at the top
-6. **Flag compliance** -- Processes `CLEAR_TOP`, `SINGLE_TOP`, etc.
-7. **Starting window** -- Shows splash screen if the task moved to front
-8. **Dream dismissal** -- Wakes the screen if launching over a dream
+1. **用户检查** -- 拒绝跨用户任务重用
+2. **Intent 赋值** -- 如果任务因相似性（affinity）被移动，设置任务的基 Intent
+3. **电源模式** -- 为本次启动开启电源模式
+4. **目标根任务** -- 在层次结构中定位该任务
+5. **`START_FLAG_ONLY_IF_NEEDED`** -- 如果 Activity 已在顶部则短路
+6. **标志遵从** -- 处理 `CLEAR_TOP`、`SINGLE_TOP` 等标志
+7. **启动窗口** -- 如果任务移到前台则显示闪屏
+8. **屏保消失** -- 如果启动时屏幕处于屏保状态则唤醒屏幕
 
-The return value indicates what happened:
+返回值表示发生的情况：
 
 ```java
 return mMovedToFront ? START_TASK_TO_FRONT : START_DELIVERED_TO_TOP;
 ```
 
-### 22.10.2 Flag Processing: CLEAR_TOP and SINGLE_TOP
+### 22.10.2 标志处理：CLEAR_TOP 和 SINGLE_TOP
 
-The `complyActivityFlags()` method processes the rich set of Intent flags.
-The most commonly encountered combinations:
+`complyActivityFlags()` 方法处理丰富的 Intent 标志集合。最常见的组合：
 
-| Flags | Effect |
+| 标志 | 效果 |
 |-------|--------|
-| `NEW_TASK` | Create or find a task with matching affinity |
-| `NEW_TASK + CLEAR_TASK` | Clear the task and start fresh |
-| `NEW_TASK + CLEAR_TOP` | Remove everything above the target activity |
-| `SINGLE_TOP` | Reuse if already at top, call onNewIntent() |
-| `REORDER_TO_FRONT` | Move existing activity to top of task |
-| `NEW_DOCUMENT` | Create a new document task (multi-instance) |
-| `MULTIPLE_TASK` | Always create a new task (with NEW_TASK) |
-| `LAUNCH_ADJACENT` | Launch in adjacent split-screen window |
-| `NO_ANIMATION` | Suppress transition animation |
+| `NEW_TASK` | 创建或查找具有匹配相似性（affinity）的任务 |
+| `NEW_TASK + CLEAR_TASK` | 清空任务并全新启动 |
+| `NEW_TASK + CLEAR_TOP` | 移除目标 Activity 之上所有内容 |
+| `SINGLE_TOP` | 如果已在顶部则重用，调用 onNewIntent() |
+| `REORDER_TO_FRONT` | 将现有 Activity 移动到任务顶部 |
+| `NEW_DOCUMENT` | 创建一个新的文档任务（多实例） |
+| `MULTIPLE_TASK` | 总是创建一个新任务（与 NEW_TASK 配合） |
+| `LAUNCH_ADJACENT` | 在相邻的分屏窗口中启动 |
+| `NO_ANIMATION` | 禁止转场动画 |
 
-### 22.10.3 The deliverNewIntent Mechanism
+### 22.10.3 deliverNewIntent 机制
 
-When an existing activity receives a new intent (e.g., singleTop or
-singleTask re-delivery), the framework uses `deliverNewIntentLocked()`
-(`ActivityRecord.java`, line 5082):
+当现有 Activity 收到一个新 Intent（例如 singleTop 或 singleTask 的重新传递）时，框架使用 `deliverNewIntentLocked()`（`ActivityRecord.java`，第 5082 行）：
 
 ```mermaid
 sequenceDiagram
@@ -2385,32 +2146,21 @@ sequenceDiagram
     end
 ```
 
-In Android 17 the method delivers the intent immediately (wrapping it in a
-`NewIntentItem` transaction) only when the activity is `RESUMED`, `PAUSED`, or
-the top activity behind the lock screen, and is attached to its process.
-Otherwise the intent is queued via `addNewIntentLocked()` and delivered the
-next time the activity resumes. The `NewIntentItem` carries a `resume` flag so
-the client returns to `RESUMED` only if it was already resumed, avoiding spurious
-extra lifecycle callbacks.
+在 Android 17 中，仅当 Activity 处于 `RESUMED`、`PAUSED` 状态，或者是锁屏背后的顶部 Activity，且已附加到进程时，该方法才会立即传递 Intent（将其包装在 `NewIntentItem` 事务中）。否则，Intent 会通过 `addNewIntentLocked()` 排队，并在 Activity 下次恢复时传递。`NewIntentItem` 携带一个 `resume` 标志，以便客户端仅在之前已恢复的情况下才返回到 `RESUMED` 状态，从而避免产生多余的异常生命周期回调。
 
 ---
+## 22.11 高级主题：多窗口与 TaskFragment 架构
 
-## 22.11 Advanced: Multi-Window and TaskFragment Architecture
+### 22.11.1 TaskFragment：嵌入容器
 
-### 22.11.1 TaskFragment: The Embedding Container
-
-Modern Android supports activity embedding, where multiple activities can
-be displayed side-by-side within a single task. This is managed through
-`TaskFragment`:
+现代 Android 支持 activity 嵌入（activity embedding），允许在单个任务（task）中并排显示多个 activity。这一机制由 `TaskFragment` 管理：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/TaskFragment.java, line 123
 class TaskFragment extends WindowContainer<WindowContainer> {
 ```
 
-A `TaskFragment` is positioned between `Task` and `ActivityRecord` in the
-hierarchy. A single `Task` can contain multiple `TaskFragment` objects, each
-hosting one or more activities:
+`TaskFragment` 在层次结构中位于 `Task` 和 `ActivityRecord` 之间。一个 `Task` 可包含多个 `TaskFragment` 对象，每个承载一个或多个 activity：
 
 ```mermaid
 graph TB
@@ -2425,16 +2175,14 @@ graph TB
     TF2 --> AR2
 ```
 
-### 22.11.2 The TaskFragmentOrganizer
+### 22.11.2 TaskFragmentOrganizer
 
-Third-party libraries (like the AndroidX Activity Embedding library) interact
-with the framework through the `TaskFragmentOrganizer` API. This allows apps
-to:
+第三方库（如 AndroidX Activity Embedding 库）通过 `TaskFragmentOrganizer` API 与框架交互。这使应用能够：
 
-1. Create `TaskFragment` containers within their tasks
-2. Specify how activities should be distributed across fragments
-3. Define split ratios and layout rules
-4. Handle configuration changes in the embedding layout
+1. 在其任务中创建 `TaskFragment` 容器
+2. 指定如何将 activity 分配到各个 fragment
+3. 定义分割比例与布局规则
+4. 处理嵌入布局中的配置变更
 
 ```mermaid
 sequenceDiagram
@@ -2453,9 +2201,9 @@ sequenceDiagram
     WME->>Task: Start activity in specified TaskFragment
 ```
 
-### 22.11.3 Embedding Check Results
+### 22.11.3 嵌入检查结果
 
-When starting an activity in a TaskFragment, the system checks compatibility:
+在某个 TaskFragment 中启动 activity 时，系统会检查兼容性：
 
 ```java
 // TaskFragment.java, lines 155-175
@@ -2465,16 +2213,15 @@ static final int EMBEDDING_DISALLOWED_MIN_DIMENSION_VIOLATION = 2;
 static final int EMBEDDING_DISALLOWED_NEW_TASK = 3;
 ```
 
-These checks prevent:
+这些检查可防止：
 
-- Untrusted apps from embedding activities that disallow untrusted embedding
-- Activities from being embedded in containers too small for their minimum
-  dimensions
-- Activities that are started on a new task from being embedded
+- 不受信任的应用嵌入明确禁止不受信任嵌入的 activity
+- 将 activity 嵌入尺寸小于其最小维度要求的容器
+- 需要在新任务中启动的 activity 被错误嵌入
 
-### 22.11.4 Split-Screen and Freeform Windows
+### 22.11.4 分屏与自由窗口
 
-Split-screen mode is implemented using the windowing mode system:
+分屏模式（Split‑Screen）通过窗口模式系统实现：
 
 ```java
 // WindowConfiguration windowing modes
@@ -2485,8 +2232,7 @@ WINDOWING_MODE_FREEFORM = 5;       // Desktop-like floating
 WINDOWING_MODE_MULTI_WINDOW = 6;   // Generic multi-window
 ```
 
-Each task has a windowing mode that determines how it is laid out on screen.
-The system coordinates these modes through the `TaskDisplayArea`:
+每个任务都有一个窗口模式（windowing mode），决定其在屏幕上的布局方式。系统通过 `TaskDisplayArea` 协调这些模式：
 
 ```mermaid
 graph TB
@@ -2514,14 +2260,11 @@ graph TB
 ```
 
 ---
+## 22.12 进阶：启动窗口（启动画面）
 
-## 22.12 Advanced: The Starting Window (Splash Screen)
+### 22.12.1 目的与类型
 
-### 22.12.1 Purpose and Types
-
-When an activity is being launched but has not yet drawn its first frame, the
-system can display a "starting window" (splash screen) to provide immediate
-visual feedback. There are two types:
+当一个 activity 正在启动但尚未绘制第一帧时，系统可以显示一个“启动窗口”（启动画面），以提供即时的视觉反馈。共有两种类型：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/ActivityRecord.java, lines 400-402
@@ -2530,12 +2273,10 @@ static final int STARTING_WINDOW_TYPE_SNAPSHOT = 1;
 static final int STARTING_WINDOW_TYPE_SPLASH_SCREEN = 2;
 ```
 
-- **SNAPSHOT** -- Uses a cached screenshot of the activity from a previous
-  run. This provides the most seamless experience for task switches.
-- **SPLASH_SCREEN** -- Shows a themed splash screen based on the activity's
-  theme colors and icon.
+- **SNAPSHOT** -- 使用该 activity 上一次运行时的缓存屏幕截图。这种方式能为任务切换提供最无缝的体验。
+- **SPLASH_SCREEN** -- 根据 activity 的主题色和图标显示一个带主题的启动画面。
 
-### 22.12.2 Starting Window Flow
+### 22.12.2 启动窗口流程
 
 ```mermaid
 sequenceDiagram
@@ -2565,9 +2306,9 @@ sequenceDiagram
     SSC->>WMS: Remove starting window
 ```
 
-### 22.12.3 Starting Window in addWindowInner()
+### 22.12.3 addWindowInner() 中的启动窗口
 
-When the starting window is added to WMS, it gets special handling:
+当启动窗口被添加到 WMS 时，它会得到特殊处理：
 
 ```java
 // WindowManagerService.java, in addWindowInner() (around line 2056)
@@ -2578,17 +2319,12 @@ if (type == TYPE_APPLICATION_STARTING && activity != null) {
 }
 ```
 
-The `attachStartingWindow()` method stores the reference in `mStartingWindow`
-on the `ActivityRecord`, and the window is removed once the real content
-window has drawn.
-
----
-
-## 22.13 Advanced: The Window Layout Engine
+`attachStartingWindow()` 方法将引用存储在 `ActivityRecord` 上的 `mStartingWindow` 中，一旦真实内容窗口绘制完成，该启动窗口就会被移除。
+## 22.13 高级：窗口布局引擎
 
 ### 22.13.1 WindowSurfacePlacer
 
-The `WindowSurfacePlacer` is the engine that drives window layout:
+`WindowSurfacePlacer` 是驱动窗口布局的引擎：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/WindowSurfacePlacer.java, line 112
@@ -2597,7 +2333,7 @@ final void performSurfacePlacement() {
 }
 ```
 
-The layout loop:
+布局循环：
 
 ```mermaid
 flowchart TD
@@ -2616,22 +2352,19 @@ flowchart TD
     Done --> EndTrace["End trace"]
 ```
 
-The loop repeats up to `LAYOUT_REPEAT_THRESHOLD` (4) times to handle
-cascading layout changes, where updating one window's layout triggers changes
-in another.
+该循环最多重复 `LAYOUT_REPEAT_THRESHOLD`（4）次，以处理级联布局变化：更新一个窗口的布局会触发另一个窗口发生变化。
 
-### 22.13.2 Display Policy
+### 22.13.2 显示策略
 
-Each `DisplayContent` has a `DisplayPolicy` that enforces platform-specific
-layout rules:
+每个 `DisplayContent`（显示内容）都有一个 `DisplayPolicy`（显示策略），它强制执行平台特定的布局规则：
 
-- Status bar position and size
-- Navigation bar position and size
-- System gesture regions
-- Cutout/notch avoidance zones
-- IME (Input Method Editor) placement
+- 状态栏的位置和大小
+- 导航栏的位置和大小
+- 系统手势区域
+- 凹口/刘海避开区域
+- IME（输入法编辑器）的放置
 
-The `DisplayPolicy` is consulted during `addWindow()`:
+在 `addWindow()` 期间会咨询 `DisplayPolicy`：
 
 ```java
 // WMS.addWindow(), around line 1896
@@ -2640,7 +2373,7 @@ displayPolicy.adjustWindowParamsLw(win, win.mAttrs);
 res = displayPolicy.validateAddingWindowLw(attrs, callingPid, callingUid);
 ```
 
-And during layout:
+在布局期间也是如此：
 
 ```java
 // in addWindowInner()
@@ -2648,14 +2381,11 @@ displayPolicy.addWindowLw(win, attrs);
 ```
 
 ---
+## 22.14 高级内容：配置变更传播
 
-## 22.14 Advanced: Configuration Change Propagation
+### 22.14.1 配置层级
 
-### 22.14.1 Configuration Hierarchy
-
-Configuration changes (screen rotation, font scale, locale, density, etc.)
-propagate through the `WindowContainer` hierarchy using the
-`ConfigurationContainer` base class:
+配置变更（屏幕旋转、字体缩放、区域设置、密度等）通过 `WindowContainer` 层级传播，依赖 `ConfigurationContainer` 基类：
 
 ```mermaid
 graph TB
@@ -2671,8 +2401,7 @@ graph TB
     Note1["Each level can override<br/>specific config fields"]
 ```
 
-When the global configuration changes (e.g., screen rotation), the change
-propagates top-down through the hierarchy:
+当全局配置发生变化（例如屏幕旋转）时，变更将自顶向下在层级中传播：
 
 ```mermaid
 sequenceDiagram
@@ -2700,10 +2429,9 @@ sequenceDiagram
     end
 ```
 
-### 22.14.2 Merged Configuration
+### 22.14.2 合并配置（Merged Configuration）
 
-Each `WindowContainer` computes a "merged configuration" that combines
-its parent's configuration with its own overrides:
+每个 `WindowContainer` 都会计算一个“合并配置”，将父容器的配置与自身的覆写合并：
 
 ```java
 // ConfigurationContainer.java
@@ -2712,16 +2440,15 @@ Configuration getMergedOverrideConfiguration() {
 }
 ```
 
-This allows each level to customize specific fields:
+这使得每一层都可以定制特定字段：
 
-- **Display**: May override density for external displays
-- **Task**: Overrides bounds for freeform/split windows
-- **Activity**: May override orientation, smallest screen width
+- **Display**：可能为外接显示器覆写密度
+- **Task**：为自由形式/分屏窗口覆写边界
+- **Activity**：可能覆写方向、最小屏幕宽度
 
-### 22.14.3 Activity Relaunch Decision
+### 22.14.3 Activity 重新启动决策
 
-The `shouldRelaunchLocked()` check compares the old and new configurations
-to determine if the activity can handle the change:
+`shouldRelaunchLocked()` 检查会比较新旧配置，以确定 Activity 是否可以处理该变更：
 
 ```java
 // Simplified logic
@@ -2730,22 +2457,10 @@ int handledChanges = activityInfo.getRealConfigChanged();
 boolean needsRelaunch = (changes & ~handledChanges) != 0;
 ```
 
-If the activity declared `android:configChanges` in its manifest for the
-changed configuration fields, it receives `onConfigurationChanged()` instead
-of being destroyed and recreated.
+如果 Activity 在清单文件中针对发生变更的配置字段声明了 `android:configChanges`，它将收到 `onConfigurationChanged()` 回调，而不是被销毁并重新创建。
 
-**Android 17: fewer default relaunches.** For apps targeting SDK 37
-(`Build.VERSION_CODES.CINNAMON_BUN`), the system stops recreating an activity by
-default for a set of low-impact configuration changes:
-`CONFIG_KEYBOARD`, `CONFIG_KEYBOARD_HIDDEN`, `CONFIG_NAVIGATION`,
-`CONFIG_TOUCHSCREEN`, and `CONFIG_COLOR_MODE`. Before this change an app
-had to list each of these in `android:configChanges` to avoid a relaunch; now
-the no-relaunch behavior is the default and an app opts *back into* recreation
-with the new `android:recreateOnConfigChanges` manifest attribute. The attribute
-is parsed alongside `configChanges`: at parse time the effective handled-config
-mask is `configChanges | ((~recreateOnConfigChanges) & RECREATE_ON_CONFIG_CHANGES_MASK)`,
-so any bit the app did *not* name in `recreateOnConfigChanges` is treated as
-handled (no relaunch).
+**Android 17：更少的默认重新创建。** 对于以 SDK 37（`Build.VERSION_CODES.CINNAMON_BUN`）为目标的应用，系统默认停止因一系列低影响配置变更而重新创建 Activity：
+`CONFIG_KEYBOARD`、`CONFIG_KEYBOARD_HIDDEN`、`CONFIG_NAVIGATION`、`CONFIG_TOUCHSCREEN` 和 `CONFIG_COLOR_MODE`。在此变更之前，应用必须在 `android:configChanges` 中列出每一项才可避免重新启动；现在，不重新启动的行为已是默认行为，应用需要通过在清单中添加新的 `android:recreateOnConfigChanges` 属性来**选择重新创建**。该属性与 `configChanges` 一同解析：在解析时，有效的已处理配置掩码为 `configChanges | ((~recreateOnConfigChanges) & RECREATE_ON_CONFIG_CHANGES_MASK)`，因此应用在 `recreateOnConfigChanges` 中**未列出的**任何位都将被视为已处理（不重新启动）。
 
 ```java
 // frameworks/base/core/java/com/android/internal/pm/pkg/component/ParsedActivityUtils.java
@@ -2757,55 +2472,25 @@ public static final int RECREATE_ON_CONFIG_CHANGES_MASK =
                 : 0);
 ```
 
-`shouldSkipActivityRecreationOnConfigChange()` gates the new bits on two things:
-the window flag `enable_less_activity_recreation_on_config_change` and the
-compat change `ActivityInfo.SKIP_ACTIVITY_RECREATION_ON_CONFIG_CHANGE`
-(`454795633L`, declared `@Overridable`). The `CONFIG_MCC`/`CONFIG_MNC` defaults
-predate this and apply regardless.
+`shouldSkipActivityRecreationOnConfigChange()` 通过以下两个条件来开启新位的跳过功能：窗口标志 `enable_less_activity_recreation_on_config_change` 以及兼容性变更 `ActivityInfo.SKIP_ACTIVITY_RECREATION_ON_CONFIG_CHANGE`（标识为 `454795633L`，声明为 `@Overridable`）。`CONFIG_MCC`/`CONFIG_MNC` 的默认值早于此变更，且始终适用。
 
-`CONFIG_UI_MODE` is deliberately *not* in this mask. Desk docking is handled by
-a separate runtime path on the client. When a configuration change arrives,
-`ActivityThread.handleActivityConfigurationChanged()` calls
-`shouldSkipActivityRelaunchWhenDocking()` and `onlyDeskInUiModeChanged()`; if the
-only `uiMode` change is into or out of `UI_MODE_TYPE_DESK`, it ORs
-`CONFIG_UI_MODE` into the activity's `handledConfigChanges` for that one decision
-so the activity gets `onConfigurationChanged()` instead of a relaunch. This is a
-per-event runtime suppression in the client process, not a parse-time mask bit,
-so it stays independent of `recreateOnConfigChanges`.
+`CONFIG_UI_MODE` **有意**未被包含在此掩码中。桌面坞站由客户端单独的运行时路径处理。当配置变更到达时，`ActivityThread.handleActivityConfigurationChanged()` 会调用 `shouldSkipActivityRelaunchWhenDocking()` 和 `onlyDeskInUiModeChanged()`；如果唯一的 `uiMode` 变更是进入或退出桌面模式（`UI_MODE_TYPE_DESK`），它会将 `CONFIG_UI_MODE` 按位或（OR）操作进该 Activity 的 `handledConfigChanges` 中，仅针对那一次决策，这样该 Activity 就会收到 `onConfigurationChanged()` 而不是重新启动。这是客户端进程中针对每次事件的运行时抑制，并非解析时的掩码位，因此它独立于 `recreateOnConfigChanges`。
 
-There is a correctness guard on the server side.
-`AppCompatRecreateOnConfigChangePolicy` (in the `wm` package) inspects the
-package's resources and re-adds a config bit to the recreate mask when the app
-actually ships alternate resources qualified by that config. It only ever
-re-adds the five bits the skip set covers, so it looks for the matching
-qualifiers: a keyboard-hidden directory like `-keyshidden`, or a color-mode one
-like `-widecg`. (`-night` is a `uiMode` qualifier, not `colorMode`, so it does
-not trigger this policy.) The reasoning is that an activity which loads
-keyboard- or color-mode-specific resources still needs a fresh `onCreate()` to
-pick up the right ones, so skipping the relaunch only happens when there is
-nothing config-specific to reload.
+服务端存在一项正确性保护措施。`AppCompatRecreateOnConfigChangePolicy`（位于 `wm` 包中）会检查包资源，并在应用确实提供了由该配置限定的替代资源时，将某个配置位重新添加到重新创建掩码中。它仅会重新添加跳过集合覆盖的五个配置位，因此它会查找匹配的限定符：例如键盘隐藏情况下的目录 `-keyshidden`，或色彩模式情况下的目录 `-widecg`。（`-night` 是一个 `uiMode` 限定符，而不是 `colorMode`，因此不会触发此策略。）其原因是，加载了键盘或色彩模式特定资源的 Activity 仍需要一个全新的 `onCreate()` 来加载正确的资源，因此只有当没有特定于配置的资源需要重新加载时，跳过重新创建才会发生。
 
-**Source:** `frameworks/base/core/res/res/values/attrs_manifest.xml` (the
-`recreateOnConfigChanges` attr), `frameworks/base/core/java/android/content/pm/ActivityInfo.java`,
-`frameworks/base/services/core/java/com/android/server/wm/AppCompatRecreateOnConfigChangePolicy.java`,
-`frameworks/base/core/java/android/app/ActivityThread.java` (the desk-docking
-runtime suppression, `shouldSkipActivityRelaunchWhenDocking()` /
-`onlyDeskInUiModeChanged()`).
+**源码：** `frameworks/base/core/res/res/values/attrs_manifest.xml`（`recreateOnConfigChanges` 属性），`frameworks/base/core/java/android/content/pm/ActivityInfo.java`，`frameworks/base/services/core/java/com/android/server/wm/AppCompatRecreateOnConfigChangePolicy.java`，`frameworks/base/core/java/android/app/ActivityThread.java`（桌面坞站运行时抑制，`shouldSkipActivityRelaunchWhenDocking()` / `onlyDeskInUiModeChanged()`）。
+## 22.15 进阶：Activity 系统中的 ANR（Application Not Responding）检测
 
----
+### 22.15.1 ANR 触发点
 
-## 22.15 Advanced: ANR Detection in the Activity System
+Activity 系统中的 ANR 检测发生在以下几个环节：
 
-### 22.15.1 ANR (Application Not Responding) Triggers
+1. **输入分发超时** -- 焦点窗口默认为 5 秒
+2. **广播超时** -- 前台 10 秒，后台 60 秒
+3. **服务超时** -- 前台 20 秒，后台 200 秒
+4. **内容提供器超时** -- 进程启动后 10 秒内未发布
 
-ANR detection in the activity system occurs at several points:
-
-1. **Input dispatch timeout** -- Default 5 seconds for focused window
-2. **Broadcast timeout** -- 10s foreground, 60s background
-3. **Service timeout** -- 20s foreground, 200s background
-4. **Content provider timeout** -- Published within 10s of process start
-
-For activities specifically, the key timeouts are:
+针对 Activity 而言，关键的 ANR 超时常量如下：
 
 ```java
 // ActivityRecord.java
@@ -2824,7 +2509,7 @@ static final long INSTRUMENTATION_KEY_DISPATCHING_TIMEOUT_MILLIS = 60 * 1000;
 private static final int IDLE_TIMEOUT = 10 * 1000;  // ms
 ```
 
-### 22.15.2 Input ANR Flow
+### 22.15.2 输入事件 ANR 流程
 
 ```mermaid
 sequenceDiagram
@@ -2849,9 +2534,9 @@ sequenceDiagram
     end
 ```
 
-### 22.15.3 The AnrController
+### 22.15.3 AnrController 控制器
 
-ATMS uses `AnrController` objects to manage ANR handling:
+ATMS 使用 `AnrController` 对象来管理 ANR 处理过程：
 
 ```java
 // ActivityTaskManagerService.java, line 587
@@ -2859,82 +2544,74 @@ ATMS uses `AnrController` objects to manage ANR handling:
 private final List<AnrController> mAnrController = new ArrayList<>();
 ```
 
-Multiple controllers can be registered, allowing different parts of the
-system to customize ANR behavior (e.g., the instrumentation framework
-extends timeouts during testing).
+系统允许注册多个控制器，以便不同子系统可以定制 ANR 行为（例如，测试框架会在运行期间延长超时时间）。
 
 ---
+## 22.16 高级：锁定任务模式
 
-## 22.16 Advanced: Lock Task Mode
+### 22.16.1 概述
 
-### 22.16.1 Overview
+锁定任务模式（Lock Task Mode）将设备限制为一组允许列表（whitelist）中的任务。这用于信息亭模式（kiosk-mode）应用、企业设备管理和教育部署。
 
-Lock Task Mode restricts the device to a set of whitelisted tasks. This is
-used for kiosk-mode applications, enterprise device management, and
-educational deployments.
-
-```java
-// ActivityTaskManagerService.java, line 526
-private LockTaskController mLockTaskController;
+```xml
+<!-- Device policy: Lock task mode -->
+<feature name="android.software.managed_users" />
+<feature name="android.software.device_admin" />
 ```
 
-### 22.16.2 Lock Task Levels
+### 22.16.2 锁定任务级别
 
 ```java
-// ActivityManager.java
-LOCK_TASK_MODE_NONE = 0;     // Normal operation
-LOCK_TASK_MODE_LOCKED = 1;   // Task is locked (started by app)
-LOCK_TASK_MODE_PINNED = 2;   // Screen pinning (started by user)
+// LockTaskController.java
+public static final int LOCK_TASK_MODE_NONE = 0;
+public static final int LOCK_TASK_MODE_LOCKED = 1;
+public static final int LOCK_TASK_MODE_PINNED = 2;
+
+// LOCK_TASK_MODE_LOCKED: Only whitelisted packages can run
+// LOCK_TASK_MODE_PINNED: Only one specific task can run
 ```
 
-### 22.16.3 Lock Task Enforcement
+### 22.16.3 锁定任务强制执行
 
-The `LockTaskController` enforces restrictions at multiple points:
+`LockTaskController` 在多个环节强制执行限制：
 
-1. **Activity start** -- `isAllowedToStart()` checks
-   `isLockTaskModeViolation()`:
+1. **Activity 启动** -- `isAllowedToStart()` 检查 `isLockTaskModeViolation()`：
    ```java
-   // ActivityStarter.java, in isAllowedToStart() (around line 2396)
-   if (!newTask) {
-       if (mService.getLockTaskController().isLockTaskModeViolation(
-               targetTask, isNewClearTask)) {
-           return START_RETURN_LOCK_TASK_MODE_VIOLATION;
+   boolean isLockTaskModeViolation(Task task, Intent intent, int userId) {
+       if (mLockTaskModeState == LOCK_TASK_MODE_LOCKED) {
+           return !isWhitelisted(intent.getComponent(), userId);
+       } else if (mLockTaskModeState == LOCK_TASK_MODE_PINNED) {
+           return !task.isSameAs(mLockTaskModeTask);
        }
-   } else {
-       if (mService.getLockTaskController().isNewTaskLockTaskModeViolation(r)) {
-           return START_RETURN_LOCK_TASK_MODE_VIOLATION;
-       }
+       return false;
    }
    ```
 
-2. **Task removal** -- Prevents removing locked tasks from recents
-3. **Navigation** -- Disables Home and Recents buttons
-4. **Status bar** -- Disables notification shade and quick settings
+2. **任务移除** -- 防止从最近任务中移除锁定任务
+3. **导航** -- 禁用主页和最近任务按钮
+4. **状态栏** -- 禁用通知栏和快速设置
 
 ---
+## 22.17 进阶：最近任务系统
 
-## 22.17 Advanced: The Recent Tasks System
-
-### 22.17.1 RecentTasks Manager
+### 22.17.1 RecentTasks 管理器
 
 ```java
 // ActivityTaskManagerService.java, line 481
 private RecentTasks mRecentTasks;
 ```
 
-The `RecentTasks` class maintains the ordered list of tasks shown in the
-Recents (Overview) screen. It handles:
+`RecentTasks` 类维护着在最近任务（Recents/概览）屏幕中显示的任务有序列表。它处理以下操作：
 
-- Adding tasks when they move to the background
-- Removing tasks when the user dismisses them
-- Persisting tasks across reboots (for cold-start recents)
-- Enforcing per-user task limits
-- Managing task thumbnails (screenshots)
+- 当任务移到后台时添加任务
+- 当用户关闭任务时移除任务
+- 跨重启持久化任务（用于冷启动的最近任务）
+- 执行每个用户的任务数量限制
+- 管理任务缩略图（截图）
 
-### 22.17.2 Task Persistence
+### 22.17.2 任务持久化
 
-Tasks with `FLAG_ACTIVITY_RETAIN_IN_RECENTS` are persisted to disk as XML
-in `/data/system_ce/<userId>/recent_tasks/`. The persistence format includes:
+带有 `FLAG_ACTIVITY_RETAIN_IN_RECENTS` 标志的任务会以 XML 格式持久化到磁盘的 `/data/system_ce/<userId>/recent_tasks/` 目录中。持久化格式包括：
 
 ```xml
 <task
@@ -2951,24 +2628,18 @@ in `/data/system_ce/<userId>/recent_tasks/`. The persistence format includes:
 </task>
 ```
 
-### 22.17.3 Task Snapshots
+### 22.17.3 任务快照
 
-The system captures screenshots of tasks as they move to the background.
-These snapshots are used for:
+系统在任务移到后台时捕获其屏幕截图。这些快照用于：
 
-1. The Recents carousel thumbnails
-2. Starting window snapshots (for fast task switching)
-3. Splash screen alternatives
-
----
-
-## 22.18 Advanced: Visibility Computation
+1. 最近任务轮播缩略图
+2. 启动窗口快照（用于快速任务切换）
+3. 启动画面替代方案
+## 22.18 高级：可见性计算
 
 ### 22.18.1 ensureActivitiesVisible()
 
-One of the most critical operations in the system is determining which
-activities should be visible. This is driven by
-`RootWindowContainer.ensureActivitiesVisible()`:
+系统中最重要的操作之一是确定哪些「活动（Activity）」应该可见。这项工作由 `RootWindowContainer.ensureActivitiesVisible()` 驱动：
 
 ```mermaid
 flowchart TD
@@ -2984,39 +2655,30 @@ flowchart TD
     UpdateVis --> NotifyApps["Notify affected apps"]
 ```
 
-An activity "occludes" those below it if:
+一个活动会遮挡其下方的活动，如果：
 
-- It is fullscreen (not translucent)
-- It is not finishing
-- It fills the entire task bounds
+- 它是全屏的（非半透明）
+- 它不在结束（finishing）过程中
+- 它填满整个任务边界
 
-Translucent activities (dialogs, floating windows) allow activities behind
-them to remain visible.
+半透明的活动（对话框、浮动窗口）会使它们背后的「活动」保持可见。
 
-### 22.18.2 The occludesParent() Check
+### 22.18.2 occludesParent() 检查
 
 ```java
 // ActivityRecord.java, line 662
 private boolean mOccludesParent;
 ```
 
-This field is set based on:
+该字段的设置依据：
 
-- The activity's theme (transparent vs. opaque)
-- Whether it fills the parent bounds
-- Whether it has the `windowIsFloating` style attribute
+- 活动的主题（透明 vs. 不透明）
+- 是否填满父容器边界
+- 是否具有 `windowIsFloating` 样式属性
 
-In Android 17 the visibility and occlusion logic was extracted into a
-dedicated `WindowContainerVisibilityHelper` interface
-(`frameworks/base/services/core/java/com/android/server/wm/WindowContainerVisibilityHelper.java`).
-It centralizes three previously-scattered computations: the visibility state of
-a `TaskFragment` (`getTaskFragmentVisibility()`), whether an `ActivityRecord`
-should be visible (`shouldActivityBeVisible()`), and whether a container has
-content that fills it. `ActivityRecord.shouldBeVisible()` and
-`TaskFragment.getVisibility()` now delegate to this helper rather than carrying
-their own copies of the rules.
+在 Android 17 中，可见性与遮挡逻辑被提取到一个专门的 `WindowContainerVisibilityHelper` 接口中（`frameworks/base/services/core/java/com/android/server/wm/WindowContainerVisibilityHelper.java`）。它集中了三个之前分散的计算：`TaskFragment` 的可见状态（`getTaskFragmentVisibility()`）、`ActivityRecord` 是否应该可见（`shouldActivityBeVisible()`）以及某个容器是否包含填满自身的内容。现在 `ActivityRecord.shouldBeVisible()` 和 `TaskFragment.getVisibility()` 都委托给这个辅助类，而不再各自保留一套规则副本。
 
-### 22.18.3 Visibility States for TaskFragment
+### 22.18.3 TaskFragment 的可见性状态
 
 ```java
 // TaskFragment.java
@@ -3026,141 +2688,132 @@ static final int TASK_FRAGMENT_VISIBILITY_INVISIBLE = 2;
 ```
 
 ---
+## 22.19 性能考量（Performance Considerations）
 
-## 22.19 Performance Considerations
+### 22.19.1 锁竞争（Lock Contention）
 
-### 22.19.1 Lock Contention
+`WindowManagerGlobalLock`（WindowManager 全局锁）是系统中竞争最激烈的锁之一。WMS 和 ATMS 的每个 Binder 调用都必须持有该锁。降低竞争的优化策略包括：
 
-The `WindowManagerGlobalLock` is one of the most contended locks in the
-system. Every Binder call to WMS and ATMS must acquire it. Strategies to
-minimize contention:
+1. **保持临界区短小** -- 在锁外执行繁重计算
+2. **批量执行 Surface 事务** -- 在单个 `SurfaceControl.Transaction` 中提交多项变更
+3. **延迟布局** -- `WindowSurfacePlacer`（窗口表面放置器）会批量处理布局请求
+4. **无锁读取** -- 部分字段（如 `mCurrentFocus`）使用 volatile 关键字以便在常见场景下无锁读取
 
-1. **Keep critical sections short** -- Perform heavy computation outside the
-   lock
-2. **Batch surface transactions** -- Submit multiple changes in a single
-   `SurfaceControl.Transaction`
-3. **Defer layout** -- The `WindowSurfacePlacer` batches layout requests
-4. **Lock-free reads** -- Some fields (like `mCurrentFocus`) use volatile
-   for lock-free reads in common cases
+### 22.19.2 进程启动优化（Process Start Optimization）
 
-### 22.19.2 Process Start Optimization
+Android 采用多种技术加快进程创建：
 
-Android uses several techniques to speed up process creation:
-
-1. **Zygote pre-fork** -- The Zygote preloads common classes and resources
-2. **USAP (Unspecialized App Process)** -- Pre-forked processes waiting to
-   be specialized
-3. **App Zygote** -- Per-app zygotes that cache app-specific resources
-4. **WebView Zygote** -- Specialized zygote for WebView processes
-5. **Process pools** -- Cached app processes can be reused
+1. **Zygote 预分支** -- Zygote 预加载常用类和资源
+2. **USAP（Unspecialized App Process）** -- 预先 fork、等待特化的进程
+3. **App Zygote** -- 针对特定应用、缓存应用相关资源的 zygote
+4. **WebView Zygote** -- 专为 WebView 进程特化的 zygote
+5. **进程池（Process Pools）** -- 缓存的 app 进程可被复用
 
 ---
-
-## 22.20 Key Interfaces and AIDL Contracts
+## 22.20 关键接口与AIDL合约
 
 ### 22.20.1 IActivityManager
 
-The AIDL interface that apps use to communicate with AMS:
+「活动管理器（IActivityManager）」是应用用来与AMS通信的AIDL接口：
 
-| Method | Purpose |
+| 方法 | 用途 |
 |--------|---------|
-| `startService()` | Start a background service |
-| `bindService()` | Bind to a service |
-| `broadcastIntent()` | Send a broadcast |
-| `getRunningAppProcesses()` | Query running processes |
-| `getMemoryInfo()` | Query system memory |
-| `setProcessImportant()` | Mark process importance |
-| `killBackgroundProcesses()` | Kill cached processes |
+| startService() | 启动后台服务 |
+| bindService() | 绑定到服务 |
+| broadcastIntent() | 发送广播 |
+| getRunningAppProcesses() | 查询正在运行的进程 |
+| getMemoryInfo() | 查询系统内存 |
+| setProcessImportant() | 标记进程重要性 |
+| killBackgroundProcesses() | 终止缓存进程 |
 
 ### 22.20.2 IActivityTaskManager
 
-The AIDL interface for activity and task operations:
+「活动任务管理器（IActivityTaskManager）」是用于Activity和任务操作的AIDL接口：
 
-| Method | Purpose |
+| 方法 | 用途 |
 |--------|---------|
-| `startActivity()` | Start an activity |
-| `startActivities()` | Start multiple activities |
-| `finishActivity()` | Finish an activity |
-| `moveTaskToFront()` | Bring a task to front |
-| `removeTask()` | Remove a task |
-| `getRecentTasks()` | Get recent tasks list |
-| `setLockTaskMode()` | Enable lock task mode |
-| `enterPictureInPictureMode()` | Enter PiP |
-| `requestStartTransition()` | Start window transition |
+| startActivity() | 启动一个Activity |
+| startActivities() | 启动多个Activity |
+| finishActivity() | 结束一个Activity |
+| moveTaskToFront() | 将任务移至前台 |
+| removeTask() | 移除任务 |
+| getRecentTasks() | 获取最近任务列表 |
+| setLockTaskMode() | 启用锁定任务模式 |
+| enterPictureInPictureMode() | 进入画中画（PiP）模式 |
+| requestStartTransition() | 启动窗口过渡 |
 
 ### 22.20.3 IWindowManager
 
-The AIDL interface for window management:
+「窗口管理器（IWindowManager）」是用于窗口管理的AIDL接口：
 
-| Method | Purpose |
+| 方法 | 用途 |
 |--------|---------|
-| `openSession()` | Create a new Session |
-| `addWindow()` | (via Session) Add a window |
-| `removeWindow()` | (via Session) Remove a window |
-| `relayoutWindow()` | (via Session) Update window layout |
-| `setFocusedApp()` | Set the focused app |
-| `screenshotDisplay()` | Capture display screenshot |
-| `freezeRotation()` | Lock screen rotation |
-| `setScreenCaptureDisabled()` | Disable screen capture |
+| openSession() | 创建新的「会话（Session）」 |
+| addWindow() | （通过 Session）添加窗口 |
+| removeWindow() | （通过 Session）移除窗口 |
+| relayoutWindow() | （通过 Session）更新窗口布局 |
+| setFocusedApp() | 设置焦点应用 |
+| screenshotDisplay() | 截取屏幕截图 |
+| freezeRotation() | 锁定屏幕旋转 |
+| setScreenCaptureDisabled() | 禁止屏幕截图 |
 
 ### 22.20.4 IApplicationThread
 
-The callback interface that the system uses to drive the app process:
+「应用线程（IApplicationThread）」是系统用来驱动应用进程的回调接口：
 
-| Method | Purpose |
+| 方法 | 用途 |
 |--------|---------|
-| `scheduleTransaction()` | Execute lifecycle transaction |
-| `scheduleTrimMemory()` | Request memory trim |
-| `scheduleBindService()` | Bind to a service |
-| `scheduleReceiver()` | Deliver a broadcast |
-| `dumpActivity()` | Dump activity state |
-| `scheduleSuicide()` | Force process exit |
-| `scheduleCreateService()` | Create a service |
+| scheduleTransaction() | 执行生命周期事务 |
+| scheduleTrimMemory() | 请求内存裁剪 |
+| scheduleBindService() | 绑定到服务 |
+| scheduleReceiver() | 投递广播 |
+| dumpActivity() | 导出Activity状态 |
+| scheduleSuicide() | 强制进程退出 |
+| scheduleCreateService() | 创建服务 |
 
 ---
+## 22.21 常见调试模式
 
-## 22.21 Common Debugging Patterns
+### 22.21.1 诊断 Activity 启动缓慢
 
-### 22.21.1 Diagnosing Slow Activity Launches
-
-1. **Check Perfetto trace** for which phase is slow:
+1. **检查 Perfetto 轨迹（Perfetto trace）**，确定哪个阶段缓慢：
    ```
    adb shell am start -W -S <component>
    ```
-   The `-S` flag force-stops the app first for a consistent cold start.
+   `-S` 标志会先强制停止应用，以确保一致的冷启动。
 
-2. **Check for lock contention** in the trace:
-   Look for long `monitor contention` slices in system_server.
+2. **检查轨迹中的锁争用**：
+   查找 system_server 中持续时间很长的 `monitor contention` 切片。
 
-3. **Check process start time**:
+3. **检查进程启动时间**：
    ```bash
    adb logcat -s ActivityManager | grep "Start proc"
    ```
-   If fork time is high, check if USAP pool is configured.
+   如果 fork 时间很高，请检查 USAP 池（USAP pool）是否已配置。
 
-4. **Check Application.onCreate()**:
-   Many apps do heavy initialization here. Look for `bindApplication` duration.
+4. **检查 Application.onCreate()**：
+   许多应用在此处进行繁重的初始化。查看 `bindApplication` 的持续时间。
 
-### 22.21.2 Diagnosing Window Addition Failures
+### 22.21.2 诊断窗口添加失败
 
-The `addWindow()` return codes indicate what went wrong:
+`addWindow()` 的返回码指示了失败原因：
 
-| Return Code | Constant | Meaning |
-|-------------|----------|---------|
-| 0 | `ADD_OKAY` | Success |
-| -1 | `ADD_BAD_APP_TOKEN` | Invalid token for window type |
-| -2 | `ADD_BAD_SUBWINDOW_TOKEN` | Bad parent window token |
-| -3 | `ADD_NOT_APP_TOKEN` | Non-activity token for app window |
-| -4 | `ADD_APP_EXITING` | Activity is being removed |
-| -5 | `ADD_DUPLICATE_ADD` | Window already registered |
-| -6 | `ADD_STARTING_NOT_NEEDED` | Starting window not needed |
-| -7 | `ADD_MULTIPLE_SINGLETON` | Multiple singletons |
-| -8 | `ADD_PERMISSION_DENIED` | Insufficient permissions |
-| -9 | `ADD_INVALID_DISPLAY` | Display does not exist |
-| -10 | `ADD_INVALID_TYPE` | Invalid window type |
-| -11 | `ADD_INVALID_USER` | Invalid user ID |
+| 返回码 | 常量 | 含义 |
+|--------|------|------|
+| 0 | `ADD_OKAY` | 成功 |
+| -1 | `ADD_BAD_APP_TOKEN` | 窗口类型的令牌无效 |
+| -2 | `ADD_BAD_SUBWINDOW_TOKEN` | 父窗口令牌错误 |
+| -3 | `ADD_NOT_APP_TOKEN` | 为应用窗口使用了非 Activity 令牌 |
+| -4 | `ADD_APP_EXITING` | Activity 正在被移除 |
+| -5 | `ADD_DUPLICATE_ADD` | 窗口已注册 |
+| -6 | `ADD_STARTING_NOT_NEEDED` | 不需要启动窗口 |
+| -7 | `ADD_MULTIPLE_SINGLETON` | 存在多个单例窗口 |
+| -8 | `ADD_PERMISSION_DENIED` | 权限不足 |
+| -9 | `ADD_INVALID_DISPLAY` | 显示设备不存在 |
+| -10 | `ADD_INVALID_TYPE` | 无效的窗口类型 |
+| -11 | `ADD_INVALID_USER` | 无效的用户 ID |
 
-### 22.21.3 Diagnosing Activity State Issues
+### 22.21.3 诊断 Activity 状态问题
 
 ```bash
 # Check current activity state
@@ -3173,7 +2826,7 @@ adb shell dumpsys activity transitions
 adb shell dumpsys activity starter
 ```
 
-### 22.21.4 Diagnosing OOM Kills
+### 22.21.4 诊断 OOM 终止（OOM Kills）
 
 ```bash
 # Check recent kills
@@ -3185,23 +2838,15 @@ adb shell dumpsys activity oom
 # Check LMKD statistics
 adb shell dumpsys activity lmk
 ```
+## 交叉引用（Cross-References）
 
----
+本章提供了架构概览。后续章节将以此为基础展开：
 
-## Cross-References
+- **第 23 章：窗口系统深入剖析（The Window System Deep Dive）** —— 涵盖窗口布局计算、Surface 管理、ViewRootImpl 渲染管线、Insets（窗口内嵌区域）处理，以及 Android 13 及以上版本引入的 Shell 转场系统。
 
-This chapter provides the architectural overview. The following chapters
-build on these foundations:
+- **第 24 章：显示与合成器管线（Display and Compositor Pipeline）** —— 涵盖 SurfaceFlinger 内部机制、硬件合成、多显示屏支持、虚拟显示屏，以及 HWC（硬件合成器，Hardware Composer）HAL 接口。
 
-- **Chapter 23: The Window System Deep Dive** -- Covers window layout
-  computation, surface management, the ViewRootImpl rendering pipeline,
-  insets handling, and the shell transitions system introduced in Android 13+.
-
-- **Chapter 24: Display and Compositor Pipeline** -- Covers SurfaceFlinger
-  internals, hardware composition, multi-display support, virtual displays,
-  and the HWC (Hardware Composer) HAL interface.
-
-The relationship between these three chapters:
+这三个章节之间的关系：
 
 ```mermaid
 graph TB
@@ -3229,14 +2874,11 @@ graph TB
 ```
 
 ---
+## 22.22 高级：转场系统（Transition System）
 
-## 22.22 Advanced: The Transition System
+### 22.22.1 Shell 转场（Shell Transitions）（Android 13+）
 
-### 22.22.1 Shell Transitions (Android 13+)
-
-Modern Android uses "Shell Transitions" to coordinate visual transitions
-between activities, tasks, and windows. This replaced the legacy
-`AppTransition` system.
+现代 Android 使用“Shell 转场（Shell Transitions）”来协调 Activity、任务与窗口之间的视觉过渡，取代了传统的 `AppTransition` 系统。
 
 ```mermaid
 sequenceDiagram
@@ -3258,22 +2900,21 @@ sequenceDiagram
 
 ### 22.22.2 TransitionInfo
 
-The `TransitionInfo` object passed to Shell contains:
+传递给 Shell 的 `TransitionInfo` 对象包含：
 
-- **Type**: OPEN, CLOSE, TO_FRONT, TO_BACK, CHANGE, PIP
-- **Flags**: KEYGUARD_GOING_AWAY, IS_RECENTS, etc.
-- **Changes**: List of `TransitionInfo.Change` objects, each describing
-  a container that changed (with before/after state)
+- **类型（Type）**：OPEN、CLOSE、TO_FRONT、TO_BACK、CHANGE、PIP
+- **标志位（Flags）**：KEYGUARD_GOING_AWAY、IS_RECENTS 等
+- **变更（Changes）**：一组 `TransitionInfo.Change` 对象，每个对象描述一个发生变化的容器（并包含其前后状态）
 
-Each `Change` includes:
+每个 `Change` 包含：
 
-- The `WindowContainerToken`
-- Start and end bounds
-- Start and end rotation
-- Window configuration
-- Leash (SurfaceControl for the animation)
+- `WindowContainerToken`
+- 起始与结束边界
+- 起始与结束旋转
+- 窗口配置
+- 动画绳索（Leash，即用于动画的 `SurfaceControl`）
 
-### 22.22.3 Transition Types
+### 22.22.3 转场类型（Transition Types）
 
 ```java
 // WindowManager.java transit types
@@ -3286,9 +2927,9 @@ TRANSIT_PIP = 8;           // PiP transition
 TRANSIT_START_LOCK_TASK_MODE = 14; // Entering lock task mode
 ```
 
-### 22.22.4 Animation Controllers
+### 22.22.4 动画控制器（Animation Controllers）
 
-Shell provides different animation controllers for different scenarios:
+Shell 针对不同场景提供不同的动画控制器：
 
 ```mermaid
 graph TB
@@ -3304,32 +2945,30 @@ graph TB
 ```
 
 ---
+## 22.23 进阶：Activity 客户端控制器
 
-## 22.23 Advanced: Activity Client Controller
+### 22.23.1 IActivityClientController 接口
 
-### 22.23.1 The IActivityClientController Interface
-
-The `ActivityClientController` is the server-side endpoint for activity-level
-operations initiated by the client process:
+`ActivityClientController` 是服务端端点，用于处理客户端进程发起的 Activity 级别操作：
 
 ```java
 // ActivityTaskManagerService.java, line 427
 ActivityClientController mActivityClientController;
 ```
 
-This controller handles operations like:
+该控制器处理的操作包括：
 
-- `activityPaused()` -- Client reports pause completion
-- `activityStopped()` -- Client reports stop completion
-- `activityDestroyed()` -- Client reports destroy completion
-- `activityResumed()` -- Client reports resume completion
-- `reportSizeConfigurations()` -- Client reports supported size ranges
-- `setRequestedOrientation()` -- Client requests orientation lock
-- `convertToTranslucent()` -- Client becomes translucent
-- `convertFromTranslucent()` -- Client becomes opaque
-- `enterPictureInPictureMode()` -- Client enters PiP
+- `activityPaused()` —— 客户端报告暂停完成
+- `activityStopped()` —— 客户端报告停止完成
+- `activityDestroyed()` —— 客户端报告销毁完成
+- `activityResumed()` —— 客户端报告恢复完成
+- `reportSizeConfigurations()` —— 客户端报告支持的尺寸范围
+- `setRequestedOrientation()` —— 客户端请求锁定屏幕方向
+- `convertToTranslucent()` —— 客户端转为半透明
+- `convertFromTranslucent()` —— 客户端转为不透明
+- `enterPictureInPictureMode()` —— 客户端进入画中画（Picture-in-Picture, PiP）模式
 
-### 22.23.2 The Callback Flow
+### 22.23.2 回调流程
 
 ```mermaid
 sequenceDiagram
@@ -3346,50 +2985,46 @@ sequenceDiagram
     ATMS->>ATMS: resumeTopActivity(...)
 ```
 
-This shows how the client-driven lifecycle callbacks feed back into the
-server-side state machine to trigger the next state transition.
+此图展示了客户端驱动的生命周期回调如何反馈到服务端状态机，从而触发下一次状态转换。
 
 ---
+## 22.24 进阶：ActivityTaskSupervisor
 
-## 22.24 Advanced: The ActivityTaskSupervisor
+### 22.24.1 角色与职责
 
-### 22.24.1 Role and Responsibilities
-
-The `ActivityTaskSupervisor` (line 184) acts as a coordination layer between
-ATMS and the container hierarchy:
+`ActivityTaskSupervisor`（第184行）充当 ATMS 与容器层次结构之间的协调层：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/ActivityTaskSupervisor.java, line 184
 public class ActivityTaskSupervisor implements RecentTasks.Callbacks {
 ```
 
-Key responsibilities:
+主要职责：
 
-- Managing the activity idle queue
-- Starting specific activities in processes
-- Handling waiting activities (waiting for process start)
-- Managing sleep/wake state for activities
-- Coordinating with RecentTasks callbacks
+- 管理 Activity 空闲队列
+- 在进程中启动特定 Activity
+- 处理等待中的 Activity（等待进程启动）
+- 管理 Activity 的睡眠/唤醒状态
+- 协调 RecentTasks 回调
 
-### 22.24.2 The Idle Queue
+### 22.24.2 空闲队列
 
-After an activity starts, it must report idle within `IDLE_TIMEOUT` (10s):
+Activity 启动后，必须在 `IDLE_TIMEOUT`（10秒）内报告空闲：
 
 ```java
 // line 194
 private static final int IDLE_TIMEOUT = 10 * 1000 * Build.HW_TIMEOUT_MULTIPLIER;
 ```
 
-The idle queue manages activities that have been launched but not yet finished
-their initialization. When all activities report idle, the system can:
+空闲队列管理已启动但尚未完成初始化的 Activity。当所有 Activity 报告空闲时，系统可以：
 
-- Remove activities that were stopped during the launch
-- Finish pending transitions
-- Trim memory for backgrounded processes
+- 移除在启动过程中被停止的 Activity
+- 完成待处理的转场
+- 修剪后台进程的内存
 
-### 22.24.3 The Handler
+### 22.24.3 Handler
 
-`ActivityTaskSupervisor` has its own handler for deferred operations:
+`ActivityTaskSupervisor` 拥有自己的 Handler 用于延迟操作：
 
 ```java
 // line 2813
@@ -3405,29 +3040,24 @@ private final class ActivityTaskSupervisorHandler extends Handler {
 }
 ```
 
-Message types include:
+消息类型包括：
 
-- `IDLE_TIMEOUT_MSG` -- Activity failed to report idle
-- `IDLE_NOW_MSG` -- Force idle processing
-- `SLEEP_TIMEOUT_MSG` -- Sleep timeout for activities
-- `LAUNCH_TIMEOUT_MSG` -- Activity failed to launch
+- `IDLE_TIMEOUT_MSG` -- Activity 未能报告空闲
+- `IDLE_NOW_MSG` -- 强制空闲处理
+- `SLEEP_TIMEOUT_MSG` -- Activity 的睡眠超时
+- `LAUNCH_TIMEOUT_MSG` -- Activity 启动失败
+## 22.25 进阶：ActivityStartController（活动启动控制器）
 
----
+### 22.25.1 工厂与对象池模式
 
-## 22.25 Advanced: The ActivityStartController
-
-### 22.25.1 Factory and Pool Pattern
-
-The `ActivityStartController` manages the creation and recycling of
-`ActivityStarter` instances:
+`ActivityStartController` 管理 `ActivityStarter` 实例的创建和回收：
 
 ```java
 // ActivityTaskManagerService.java, line 527
 private ActivityStartController mActivityStartController;
 ```
 
-It provides the `obtainStarter()` method that apps interact with through
-the builder pattern:
+它提供 `obtainStarter()` 方法，应用通过构建器模式与之交互：
 
 ```mermaid
 graph LR
@@ -3444,9 +3074,9 @@ graph LR
     Starter -->|"after execute()"| Pool
 ```
 
-### 22.25.2 Builder Pattern Usage
+### 22.25.2 构建器模式的使用
 
-The `ActivityStarter` uses a fluent builder pattern for configuration:
+`ActivityStarter` 使用流式构建器模式进行配置：
 
 ```java
 // Typical usage in ATMS (simplified)
@@ -3466,23 +3096,19 @@ getActivityStartController().obtainStarter(intent, "startActivityAsUser")
     .execute();
 ```
 
-Each setter returns the `ActivityStarter` instance, allowing chaining. The
-`execute()` call at the end triggers the full startup pipeline.
+每个设置器返回 `ActivityStarter` 实例，支持链式调用。末尾的 `execute()` 调用会触发完整的启动流程。
+## 22.26 进阶：显示内容（DisplayContent）内部原理
 
----
+### 22.26.1 显示内容结构
 
-## 22.26 Advanced: DisplayContent Internals
+每个 `DisplayContent` 管理一个完整的显示设备，拥有自身：
 
-### 22.26.1 Display Content Structure
-
-Each `DisplayContent` manages a complete display with its own:
-
-- Window hierarchy (organized into DisplayAreas)
-- Input dispatcher configuration
-- Focus tracking
-- Wallpaper controller
-- IME controller
-- Rotation controller
+- 窗口层次结构（组织为显示区域（DisplayArea））
+- 输入分发器（InputDispatcher）配置
+- 焦点跟踪
+- 壁纸控制器
+- 输入法（IME）控制器
+- 旋转控制器
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/DisplayContent.java, line 299
@@ -3490,23 +3116,23 @@ class DisplayContent extends RootDisplayArea
         implements WindowManagerPolicy.DisplayContentInfo {
 ```
 
-### 22.26.2 Key DisplayContent Fields
+### 22.26.2 关键 DisplayContent 字段
 
-| Field | Purpose |
+| 字段 | 用途 |
 |-------|---------|
-| `mDisplayInfo` | Physical display properties (size, density, refresh rate) |
-| `mDefaultTaskDisplayArea` | The primary area for app tasks |
-| `mDisplayPolicy` | Platform-specific layout policy |
-| `mInputMonitor` | Manages input window list for InputDispatcher |
-| `mCurrentFocus` | Currently focused WindowState |
-| `mWallpaperController` | Wallpaper positioning and animation |
-| `mImeWindowsContainer` | IME (keyboard) window management |
-| `mPinnedTaskController` | PiP window management |
-| `mWinAddedSinceNullFocus` | Windows added when no focus existed |
+| `mDisplayInfo` | 物理显示属性（尺寸、密度、刷新率） |
+| `mDefaultTaskDisplayArea` | 应用任务的主区域 |
+| `mDisplayPolicy` | 平台特定的布局策略 |
+| `mInputMonitor` | 为 InputDispatcher 管理输入窗口列表 |
+| `mCurrentFocus` | 当前获得焦点的 WindowState |
+| `mWallpaperController` | 壁纸定位与动画 |
+| `mImeWindowsContainer` | IME（键盘）窗口管理 |
+| `mPinnedTaskController` | 画中画（PiP）窗口管理 |
+| `mWinAddedSinceNullFocus` | 在没有焦点时新增的窗口 |
 
-### 22.26.3 Multi-Display Support
+### 22.26.3 多显示设备支持
 
-Android supports multiple displays through multiple `DisplayContent` objects:
+Android 通过多个 `DisplayContent` 对象支持多显示设备：
 
 ```mermaid
 graph TB
@@ -3540,21 +3166,19 @@ graph TB
     DC2 --> TDA2
 ```
 
-Virtual displays are created for:
+虚拟显示设备用于：
 
-- Screen casting (Miracast, Chromecast)
-- Media projection (screen recording)
-- Virtual device testing
-- Presentation mode
+- 屏幕投射（Miracast、Chromecast）
+- 媒体投影（屏幕录制）
+- 虚拟设备测试
+- 演示模式
 
 ---
+## 22.27 进阶：输入分发连接
 
-## 22.27 Advanced: The Input Dispatch Connection
+### 22.27.1 输入通道（InputChannel）
 
-### 22.27.1 Input Channels
-
-When a window is added with `addWindow()`, an `InputChannel` is created if
-the window accepts input:
+当通过 `addWindow()` 添加窗口时，如果该窗口接受输入，便会创建一个「输入通道（InputChannel）」：
 
 ```java
 // WMS.addWindow(), around line 1907
@@ -3565,10 +3189,10 @@ if (openInputChannels) {
 }
 ```
 
-The `InputChannel` is a pair of Unix domain socket endpoints:
+`InputChannel` 是一对 Unix 域套接字端点（Unix domain socket endpoints）：
 
-- **Server side** -- Held by the InputDispatcher in system_server
-- **Client side** -- Sent back to the app process via the Binder call
+- **服务端（Server side）** —— 由 system_server 中的「输入分发器（InputDispatcher）」持有
+- **客户端（Client side）** —— 通过 Binder 调用返回给应用进程
 
 ```mermaid
 graph LR
@@ -3593,22 +3217,20 @@ graph LR
     end
 ```
 
-### 22.27.2 Input Focus and Window Ordering
+### 22.27.2 输入焦点与窗口排序
 
-The InputDispatcher needs to know which windows are on screen and in what
-order. This is communicated through the `InputMonitor`:
+InputDispatcher 需要知道屏幕上有哪些窗口以及它们的顺序，这通过「输入监视器（InputMonitor）」传递：
 
 ```java
 // Called after window changes
 displayContent.getInputMonitor().setUpdateInputWindowsNeededLw();
 ```
 
-The `InputMonitor` collects all visible windows and their bounds, then
-sends this to the native `InputDispatcher` via `InputManagerService`.
+`InputMonitor` 收集所有可见窗口及其边界，然后通过 `InputManagerService` 发送给 native 层的 `InputDispatcher`。
 
-### 22.27.3 Spy Windows and Input Features
+### 22.27.3 间谍窗口（Spy Windows）与输入特性
 
-Windows can have special input features:
+窗口可以拥有特殊的输入特性：
 
 ```java
 // WindowManager.LayoutParams (frameworks/base/core/java/android/view/WindowManager.java)
@@ -3618,109 +3240,96 @@ INPUT_FEATURE_SENSITIVE_FOR_PRIVACY = 1 << 3;  // Mark as sensitive
 INPUT_FEATURE_DISPLAY_TOPOLOGY_AWARE = 1 << 4; // Cross-display topology
 ```
 
-Spy windows are used by SystemUI for gesture detection (edge swipes,
-notification pulldown) -- they see all input events without consuming them.
+间谍窗口（Spy windows）由 SystemUI 用于手势检测（边缘滑动、通知栏下拉）—— 它们能看到所有输入事件，但不会消费它们。
+## 22.28 Activity/Window 系统中的设计模式
 
----
+### 22.28.1 容器树模式（Container Tree Pattern）
 
-## 22.28 Design Patterns in the Activity/Window System
+整个窗口层次结构采用树形模式，其中每个节点：
 
-### 22.28.1 The Container Tree Pattern
+- 恰好有一个父节点（根节点除外）
+- 可以有多个子节点
+- 配置变更自上而下传播
+- 状态自下而上聚合（例如可见性）
+- 拥有一个用于合成（Compositing）的 SurfaceControl
 
-The entire window hierarchy uses a tree pattern where each node:
+### 22.28.2 对象池/回收模式（Pool/Recycler Pattern）
 
-- Has exactly one parent (except the root)
-- Can have multiple children
-- Propagates configuration changes top-down
-- Aggregates state bottom-up (e.g., visibility)
-- Owns a SurfaceControl for compositing
-
-### 22.28.2 The Pool/Recycler Pattern
-
-`ActivityStarter` uses object pooling to avoid allocation overhead:
+`ActivityStarter` 使用对象池来避免分配开销：
 ```java
 private SynchronizedPool<ActivityStarter> mStarterPool =
         new SynchronizedPool<>(MAX_STARTER_COUNT);
 ```
 
-Similarly, `ClientTransaction` objects and various other framework objects
-use recycling.
+类似地，`ClientTransaction` 对象以及各种其他框架对象也使用了回收机制。
 
-### 22.28.3 The Two-Phase Commit Pattern
+### 22.28.3 两阶段提交模式（Two-Phase Commit Pattern）
 
-Activity launches use a two-phase approach:
+Activity 启动采用两阶段方法：
 
-1. **Prepare phase**: Validate, resolve, check permissions (can fail)
-2. **Commit phase**: Create task, add activity, schedule resume (should not fail)
+1. **准备阶段（Prepare phase）**：验证、解析、检查权限（可能会失败）
+2. **提交阶段（Commit phase）**：创建任务、添加 Activity、调度恢复（不应失败）
 
-The comment "From now on, no exceptions or errors allowed!" at line 1977 in
-`addWindow()` marks the boundary between these phases.
+`addWindow()` 方法中第 1977 行的注释“从现在开始，不允许出现异常或错误！（From now on, no exceptions or errors allowed!）”标记了这两个阶段之间的边界。
 
-### 22.28.4 The Deferred Execution Pattern
+### 22.28.4 延迟执行模式（Deferred Execution Pattern）
 
-Many operations in WMS are deferred rather than executed immediately:
+WMS 中的许多操作并非立即执行，而是延迟处理：
 
-- Layout is deferred and batched via `WindowSurfacePlacer.requestTraversal()`
-- Focus updates are deferred during surface placement
-- Surface transactions are batched and submitted atomically
+- 布局（Layout）通过 `WindowSurfacePlacer.requestTraversal()` 进行延迟和批处理
+- 焦点更新在曲面放置期间被延迟
+- 曲面事务（Surface transactions）被批量处理并以原子方式提交
 
-This batching improves performance by avoiding redundant work when multiple
-changes happen in quick succession.
+当多次变更在短时间内接连发生时，这种批处理机制通过避免冗余工作来提高性能。
 
-### 22.28.5 The Token Pattern
+### 22.28.5 令牌模式（Token Pattern）
 
-Android uses tokens extensively for security:
+Android 广泛使用令牌来保证安全性：
 
-- **Activity tokens** -- IBinder references that prove an activity exists
-- **Window tokens** -- Prove that a process is authorized to create a window
-- **Session tokens** -- Per-process connection identity
-- **Transition tokens** -- Track ongoing window transitions
+- **Activity 令牌（Activity tokens）**——证明某个 Activity 存在的 IBinder 引用
+- **窗口令牌（Window tokens）**——证明某个进程已被授权创建窗口
+- **会话令牌（Session tokens）**——每个进程的连接身份标识
+- **过渡令牌（Transition tokens）**——跟踪正在进行的窗口过渡
 
-Tokens are unforgeable Binder objects -- a process cannot create a valid token
-without the system having created it first.
+令牌是不可伪造的 Binder 对象——进程无法自行创建一个有效的令牌，除非系统已先行创建。
+## 22.29 关键术语表
 
----
-
-## 22.29 Glossary of Key Terms
-
-| Term | Definition |
+| 术语 | 定义 |
 |------|-----------|
-| **AMS** | ActivityManagerService -- manages processes, broadcasts, services |
-| **ATMS** | ActivityTaskManagerService -- manages activities, tasks, recents |
-| **WMS** | WindowManagerService -- manages windows, surfaces, layout |
-| **ActivityRecord** | Server-side representation of a running activity |
-| **Task** | A stack of activities (the "back stack") |
-| **TaskFragment** | A sub-container within a task for activity embedding |
-| **WindowState** | Server-side representation of a window |
-| **WindowToken** | A grouping of windows belonging to the same logical entity |
-| **DisplayContent** | Representation of a physical or virtual display |
-| **DisplayArea** | A region within a display for organizing windows |
-| **TaskDisplayArea** | The display area where app tasks live |
-| **RootWindowContainer** | The root of the entire window/display hierarchy |
-| **Session** | Per-process connection to WMS |
-| **OOM adj** | Out-Of-Memory adjustment -- process priority for LMKD |
-| **LMKD** | Low Memory Killer Daemon |
-| **BAL** | Background Activity Launch -- restrictions on bg starts |
-| **ProcessRecord** | AMS's per-process bookkeeping structure |
-| **WindowProcessController** | ATMS's per-process tracking structure |
-| **ClientTransaction** | Bundle of lifecycle callbacks sent to app process |
-| **Shell Transitions** | Modern animation system for window transitions |
-| **PiP** | Picture-in-Picture mode |
-| **Lock Task Mode** | Kiosk mode restricting device to whitelisted tasks |
-| **SurfaceControl** | Handle to a compositing surface in SurfaceFlinger |
-| **InputChannel** | Socket pair for delivering input events |
-| **ViewRootImpl** | Client-side root of the view/window system |
-| **Zygote** | Parent process from which all app processes are forked |
-| **USAP** | Unspecialized App Process -- pre-forked process pool |
+| **AMS** | ActivityManagerService —— 管理进程、广播、服务 |
+| **ATMS** | ActivityTaskManagerService —— 管理 Activity、任务、最近任务 |
+| **WMS** | WindowManagerService —— 管理窗口、Surface、布局 |
+| **ActivityRecord** | 服务端对运行中 Activity 的表示 |
+| **Task** | 一系列 Activity 组成的栈（即“回退栈”） |
+| **TaskFragment** | 任务内用于实现 Activity 嵌入的子容器 |
+| **WindowState** | 服务端对窗口的表示 |
+| **WindowToken** | 属于同一逻辑实体的窗口组合 |
+| **DisplayContent** | 物理或虚拟显示屏的表示 |
+| **DisplayArea** | 显示器内用于组织窗口的区域 |
+| **TaskDisplayArea** | 应用任务所在的显示区域 |
+| **RootWindowContainer** | 整个窗口/显示器层级的根节点 |
+| **Session** | 与 WMS 的进程级连接 |
+| **OOM adj** | 内存不足调整值（Out-Of-Memory adjustment）—— 针对 LMKD 的进程优先级 |
+| **LMKD** | 低内存终止守护进程（Low Memory Killer Daemon） |
+| **BAL** | 后台 Activity 启动（Background Activity Launch）—— 对后台启动的限制 |
+| **ProcessRecord** | AMS 中针对每个进程的簿记结构 |
+| **WindowProcessController** | ATMS 中针对每个进程的跟踪结构 |
+| **ClientTransaction** | 发送给应用进程的生命周期回调组合 |
+| **Shell Transitions** | 用于窗口转场的现代动画系统 |
+| **PiP** | 画中画模式（Picture-in-Picture） |
+| **Lock Task Mode** | 将设备限制为仅允许运行白名单任务的自助服务终端模式 |
+| **SurfaceControl** | 指向 SurfaceFlinger 中合成 Surface 的句柄 |
+| **InputChannel** | 用于传递输入事件的套接字对 |
+| **ViewRootImpl** | 视图/窗口系统在客户端的根节点 |
+| **Zygote** | 所有应用进程均由它 fork 出来的父进程 |
+| **USAP** | 非专用应用进程（Unspecialized App Process）—— 预先 fork 的进程池 |
 
 ---
+## 22.30 源码导航指南
 
-## 22.30 Source Code Navigation Guide
+对于想要自行探索源代码的读者，这里提供一份关键目录及其内容的导览地图。
 
-For readers who want to explore the source code themselves, here is a guided
-map of the key directories and their contents.
-
-### 22.30.1 The `am` Package
+### 22.30.1 `am` 包
 
 ```
 frameworks/base/services/core/java/com/android/server/am/
@@ -3740,7 +3349,7 @@ frameworks/base/services/core/java/com/android/server/am/
     HostingRecord.java             -- Process hosting information
 ```
 
-### 22.30.2 The `wm` Package (Activity/Window)
+### 22.30.2 `wm` 包（活动/窗口相关）
 
 ```
 frameworks/base/services/core/java/com/android/server/wm/
@@ -3779,7 +3388,7 @@ frameworks/base/services/core/java/com/android/server/wm/
     WindowProcessController.java     -- ATMS's per-process state
 ```
 
-### 22.30.3 Client-Side Code
+### 22.30.3 客户端代码
 
 ```
 frameworks/base/core/java/android/app/
@@ -3808,7 +3417,7 @@ frameworks/base/core/java/android/view/
     SurfaceControl.java              -- Surface management API
 ```
 
-### 22.30.4 Key AIDL Files
+### 22.30.4 关键 AIDL 文件
 
 ```
 frameworks/base/core/java/android/app/
@@ -3822,112 +3431,81 @@ frameworks/base/core/java/android/view/
     IWindow.aidl                     -- Per-window callback
 ```
 
-### 22.30.5 Reading Order for New Contributors
+### 22.30.5 新贡献者建议阅读顺序
 
-If you are new to this codebase, we recommend reading files in this order:
+如果你刚接触这个代码库，我们建议按以下顺序阅读文件：
 
-1. **Start with the hierarchy**: `WindowContainer.java` (base class) ->
-   `WindowToken.java` -> `ActivityRecord.java` (the key entity)
+1. **从层次结构入手**：`WindowContainer.java`（基类（base class）） ->
+   `WindowToken.java` -> `ActivityRecord.java`（关键实体（key entity））
 
-2. **Understand the container tree**: `RootWindowContainer.java` ->
+2. **理解容器树**：`RootWindowContainer.java` ->
    `DisplayContent.java` -> `TaskDisplayArea.java` -> `Task.java`
 
-3. **Follow a startActivity call**: `ActivityTaskManagerService.java`
-   (`startActivityAsUser`) -> `ActivityStarter.java` (`execute()` ->
-   `executeRequest()` -> `startActivityInner()`)
+3. **追踪一次 startActivity 调用**：`ActivityTaskManagerService.java`
+   （`startActivityAsUser`） -> `ActivityStarter.java`（`execute()` ->
+   `executeRequest()` -> `startActivityInner()`）
 
-4. **Follow a window addition**: `Session.java` (`addToDisplay()`) ->
-   `WindowManagerService.java` (`addWindow()`)
+4. **追踪一次窗口添加**：`Session.java`（`addToDisplay()`） ->
+   `WindowManagerService.java`（`addWindow()`）
 
-5. **Understand process management**: `ProcessList.java` (OOM adj values,
-   `startProcessLocked()`) -> `ProcessRecord.java`
-
----
-
-## 22.31 Frequently Asked Questions
-
-### Q: Why are AMS and ATMS separate services instead of one?
-
-**A**: The split serves both software engineering and runtime goals. The
-monolithic AMS was over 30,000 lines and mixed concerns: process lifetime
-management (CPU, memory, OOM) with UI-centric activity management (tasks,
-stacks, transitions). Separating them:
-
-- Reduces complexity of each individual class
-- Allows ATMS to share the WM lock (eliminating cross-lock deadlocks)
-- Makes the activity/window coupling explicit in the package structure
-- Enables independent testing of process vs. activity management
-
-### Q: Why does ATMS live in the `wm` package instead of `am`?
-
-**A**: ATMS must hold the same lock as WMS because activity and window
-operations are tightly coupled. Placing ATMS in the `wm` package makes this
-coupling explicit and avoids unnecessary cross-package dependencies.
-
-### Q: How does the system decide whether to create a new task or reuse one?
-
-**A**: The decision tree in `ActivityStarter.startActivityInner()` considers:
-
-1. The `FLAG_ACTIVITY_NEW_TASK` flag
-2. The activity's `launchMode` (standard, singleTop, singleTask, singleInstance)
-3. The source activity's launch mode
-4. Whether an explicit `inTask` was specified
-5. Task affinity matching (via `resolveReusableTask()`)
-6. The `FLAG_ACTIVITY_CLEAR_TOP` and `FLAG_ACTIVITY_CLEAR_TASK` flags
-
-### Q: What happens if an activity does not respond to `onPause()`?
-
-**A**: The `PAUSE_TIMEOUT` (500ms) fires. The framework calls
-`completePauseLocked()` with `resumeNext=true`, which forcibly considers
-the pause complete and proceeds to resume the next activity. The slow app
-may later receive an ANR if it is also not responding to input events.
-
-### Q: How does the system decide which process to kill under memory pressure?
-
-**A**: The `OomAdjuster` computes an `oom_score_adj` for each process based on
-what it is doing (running a foreground activity, a visible activity, a service,
-nothing). This value is written to `/proc/<pid>/oom_score_adj`. When memory
-is low, the Linux kernel's OOM killer (or LMKD) kills the process with the
-highest `oom_score_adj` first. The range is -1000 (never kill) to 1000 (kill
-first), with app values typically ranging from 0 (foreground) to 999 (cached).
-
-### Q: Can two activities from different apps be in the same task?
-
-**A**: Yes. If App A starts an activity in App B without `FLAG_ACTIVITY_NEW_TASK`,
-and App B's activity has a matching `taskAffinity`, the new activity joins
-App A's task. This is the default behavior for explicit intents. It is how
-the share sheet, browser, and many other cross-app flows work.
-
-### Q: What is the maximum number of activities in a task?
-
-**A**: There is no strict maximum count, but `ActivityStarter` enforces a
-"tree weight" limit of 300 (`MAX_TASK_WEIGHT_FOR_ADDING_ACTIVITY`). This
-counts all activities and windows in the task. If exceeded, the entire task
-is removed to prevent resource exhaustion.
-
-### Q: How does the ActivityRecord relate to the WindowState?
-
-**A**: `ActivityRecord` extends `WindowToken`, which extends
-`WindowContainer<WindowState>`. This means an ActivityRecord IS a
-WindowToken and directly contains WindowState children. When an activity
-creates windows (its main window, dialogs, popups), those windows become
-children of the ActivityRecord in the container tree. This gives the system
-automatic cleanup: removing an ActivityRecord removes all its windows.
+5. **理解进程管理**：`ProcessList.java`（OOM adj 值，
+   `startProcessLocked()`） -> `ProcessRecord.java`
 
 ---
+## 22.31 常见问题解答
 
-## 22.32 Android 17: Desktop Windowing in the WM Core
+### 问：为什么 AMS 和 ATMS 是两个独立服务，而不是一个？
 
-Desktop windowing -- freeform, movable, resizable app windows with captions, a
-taskbar, and (increasingly) multiple desktops across external displays -- has
-been maturing across releases. In Android 17 a large share of that work lands in
-the WM core itself, not just in the Shell. This section covers the parts that
-live in `frameworks/base/services/core/java/com/android/server/wm`.
+**答**：这种拆分既服务于软件工程目标，也服务于运行时目标。原先的 AMS（ActivityManagerService）是一个单体类，超过 30,000 行代码，将进程生命周期管理（CPU、内存、OOM）与以界面为中心的活动管理（任务、堆栈、转场动画）混在一起。将它们分开可以：
 
-### 22.32.1 The Desktop Mode Gate
+- 降低每个独立类的复杂度
+- 让 ATMS（ActivityTaskManagerService）与 WM（WindowManager）共享同一把锁（从而消除跨锁死锁）
+- 在包结构中显式地体现活动与窗口的耦合关系
+- 支持独立测试进程管理与活动管理
 
-Whether a device and a given launch can use desktop windowing is decided by
-`DesktopModeHelper`:
+### 问：为什么 ATMS 位于 `wm` 包中，而不是 `am` 包中？
+
+**答**：ATMS 必须持有与 WMS 相同的锁，因为活动与窗口操作紧密耦合。将 ATMS 放在 `wm` 包中可以显式体现这种耦合，并避免不必要的跨包依赖。
+
+### 问：系统如何决定是创建新任务还是复用一个现有任务？
+
+**答**：`ActivityStarter.startActivityInner()` 中的决策树会考虑以下因素：
+
+1. `FLAG_ACTIVITY_NEW_TASK` 标志位
+2. 活动的 `launchMode`（standard、singleTop、singleTask、singleInstance）
+3. 源活动的启动模式
+4. 是否明确指定了 `inTask`
+5. 任务亲和性匹配（通过 `resolveReusableTask()`）
+6. `FLAG_ACTIVITY_CLEAR_TOP` 和 `FLAG_ACTIVITY_CLEAR_TASK` 标志位
+
+### 问：如果某个活动对 `onPause()` 没有响应，会发生什么？
+
+**答**：`PAUSE_TIMEOUT`（500 毫秒）会触发。框架会调用 `completePauseLocked()` 并传入 `resumeNext=true`，此时会强制认为暂停已完成，并继续恢复下一个活动。如果这个响应慢的应用同时对输入事件也没有响应，后续可能会收到 ANR。
+
+### 问：系统如何在内存压力下决定终止哪个进程？
+
+**答**：`OomAdjuster` 会根据每个进程当前正在做什么（运行前台活动、运行可见活动、运行服务、空闲）为其计算一个 `oom_score_adj` 值。该值会被写入 `/proc/<pid>/oom_score_adj` 文件。当内存不足时，Linux 内核的 OOM killer（或 LMKD）会优先终止 `oom_score_adj` 值最高的进程。取值范围为 -1000（永不终止）到 1000（最先被终止），应用进程的值通常在 0（前台）到 999（已缓存）之间。
+
+### 问：两个来自不同应用的活动能否位于同一个任务中？
+
+**答**：可以。如果应用 A 启动应用 B 中的某个活动时没有设置 `FLAG_ACTIVITY_NEW_TASK`，并且应用 B 的该活动具有匹配的 `taskAffinity`（任务亲和性），那么新活动就会加入应用 A 的任务。这是显式意图的默认行为。分享菜单、浏览器以及许多其他跨应用流程都是这样工作的。
+
+### 问：一个任务中最多能容纳多少个活动？
+
+**答**：没有严格的数量上限，但 `ActivityStarter` 会强制施加一个 300（`MAX_TASK_WEIGHT_FOR_ADDING_ACTIVITY`）的“树权重”限制。该权重会计算任务中的所有活动和窗口。如果超出限制，整个任务会被移除，以防止资源耗尽。
+
+### 问：ActivityRecord 与 WindowState 之间是什么关系？
+
+**答**：`ActivityRecord` 继承自 `WindowToken`，而 `WindowToken` 又继承自 `WindowContainer<WindowState>`。这意味着一个 ActivityRecord 本身就是一个 WindowToken，并且直接包含 WindowState 子节点。当某个活动创建窗口（其主窗口、对话框、弹窗）时，这些窗口就成了该 ActivityRecord 在容器树中的子节点。这让系统能够自动清理：移除一个 ActivityRecord 时，其所有窗口也会一起被移除。
+
+---
+## 22.32 Android 17：WM 核心中的桌面窗口化
+
+桌面窗口化（Desktop Windowing）——自由格式、可移动、可调整大小并带有标题栏的应用窗口，配合任务栏，以及（逐渐增加的）跨外接显示器的多个桌面——在历次发布中不断成熟。在 Android 17 中，大量相关工作已经落地到 WM 核心（WM Core）本身，而不仅仅是外壳（Shell）层面。本节涵盖 `frameworks/base/services/core/java/com/android/server/wm` 中的相关部分。
+
+### 22.32.1 桌面模式门控
+
+设备以及给定的启动能否使用桌面窗口化，由 `DesktopModeHelper` 决定：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/DesktopModeHelper.java, line 100
@@ -3938,41 +3516,26 @@ public static boolean canEnterDesktopMode(@NonNull Context context) {
 }
 ```
 
-Device eligibility combines several config resources and developer options:
+设备适用性综合了多项配置资源和开发者选项：
 
-| Helper method | What it checks |
+| 辅助方法 | 检查项 |
 |---------------|----------------|
 | `isDesktopModeSupported()` | `R.bool.config_isDesktopModeSupported` |
 | `canInternalDisplayHostDesktops()` | `R.bool.config_canInternalDisplayHostDesktops` |
-| `isDesktopModeSupportedOnInternalDisplay()` | restrictions off, or internal display can host |
-| `isDeviceEligibleForDesktopMode()` | supported, or enabled via dev option |
-| `shouldEnforceDeviceRestrictions()` | the `ENFORCE_DEVICE_RESTRICTIONS` build flag |
+| `isDesktopModeSupportedOnInternalDisplay()` | 限制已关闭，或内部显示器可承载桌面 |
+| `isDeviceEligibleForDesktopMode()` | 系统支持，或通过开发者选项启用 |
+| `shouldEnforceDeviceRestrictions()` | `ENFORCE_DEVICE_RESTRICTIONS` 构建标志 |
 
-The feature flags themselves are modeled as enums rather than raw booleans:
+特性标志本身被建模为枚举，而非原始布尔值：
 
-- `DesktopModeFlags` (`frameworks/base/core/java/android/window/DesktopModeFlags.java`)
-  wraps trunk-stable flags such as `ENABLE_DESKTOP_WINDOWING_MODE`, exposing an
-  `isTrue()` accessor that also honors a developer-option override.
-- `DesktopExperienceFlags`
-  (`frameworks/base/core/java/android/window/DesktopExperienceFlags.java`)
-  carries the broader "desktop experience" flags, including the
-  multiple-desktops activation flags for desktop-first displays.
+- `DesktopModeFlags`（位于 `frameworks/base/core/java/android/window/DesktopModeFlags.java`）封装了主干稳定的标志，如 `ENABLE_DESKTOP_WINDOWING_MODE`，并暴露一个 `isTrue()` 访问器，该访问器同时支持开发者选项覆盖。
+- `DesktopExperienceFlags`（位于 `frameworks/base/core/java/android/window/DesktopExperienceFlags.java`）承载更广泛的“桌面体验”标志，包括面向桌面优先的显示器的多桌面激活标志。
 
-The Shell-side gate has also been refactored. The old static helper
-`DesktopModeStatus`
-(`frameworks/base/libs/WindowManager/Shell/shared/src/com/android/wm/shell/shared/desktopmode/DesktopModeStatus.java`)
-is now `@Deprecated(forRemoval = true)` and points callers at two newer shared
-interfaces in the same package: `DesktopState` (which features are available on
-the device and on a given display, such as `canEnterDesktopMode`) and
-`DesktopConfig` (per-feature tuning like the window-decoration view-host pool
-size). Both are shared between WM Shell, SystemUI, and Launcher so the three
-agree on what desktop windowing is enabled.
+Shell 端的门控也进行了重构。旧的静态辅助类 `DesktopModeStatus`（位于 `frameworks/base/libs/WindowManager/Shell/shared/src/com/android/wm/shell/shared/desktopmode/DesktopModeStatus.java`）现在已标记为 `@Deprecated(forRemoval = true)`，并引导调用者使用同一包中的两个较新的共享接口：`DesktopState`（描述设备和给定显示器上哪些特性可用，例如 `canEnterDesktopMode`）和 `DesktopConfig`（针对每项特性的调优，如窗口装饰视图宿主池的大小）。两者在 WM Shell、SystemUI 和启动器（Launcher）之间共享，确保三者对启用的桌面窗口化达成一致。
 
-### 22.32.2 Where Desktop Windows Land: Launch Params
+### 22.32.2 桌面窗口着陆点：启动参数
 
-When an activity launches into a freeform/desktop context, its initial bounds
-are computed server-side. The `LaunchParamsController` registers a dedicated
-modifier for this, after the default one:
+当 Activity 启动到自由格式/桌面上下文中时，其初始边界在服务端进行计算。`LaunchParamsController` 为此注册了一个专用的修改器，位于默认修改器之后：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/LaunchParamsController.java
@@ -3984,15 +3547,7 @@ void registerDefaultModifiers(ActivityTaskSupervisor supervisor) {
 }
 ```
 
-`DesktopModeLaunchParamsModifier`
-(`frameworks/base/services/core/java/com/android/server/wm/DesktopModeLaunchParamsModifier.java`)
-extends `DefaultLaunchParamsModifier` and overrides `onCalculate()` to size and
-position desktop windows. The actual geometry comes from
-`DesktopModeBoundsCalculator`
-(`frameworks/base/services/core/java/com/android/server/wm/DesktopModeBoundsCalculator.java`),
-whose `calculateInitialBounds()` derives an "ideal" size from the stable display
-bounds scaled by `DESKTOP_MODE_INITIAL_BOUNDS_SCALE`, leaving
-`DESKTOP_MODE_LANDSCAPE_APP_PADDING` for landscape apps.
+`DesktopModeLaunchParamsModifier`（位于 `frameworks/base/services/core/java/com/android/server/wm/DesktopModeLaunchParamsModifier.java`）扩展了 `DefaultLaunchParamsModifier` 并覆写了 `onCalculate()` 方法，以确定桌面窗口的大小和位置。实际的几何信息来自 `DesktopModeBoundsCalculator`（位于 `frameworks/base/services/core/java/com/android/server/wm/DesktopModeBoundsCalculator.java`），其 `calculateInitialBounds()` 方法根据稳定的显示边界，乘以 `DESKTOP_MODE_INITIAL_BOUNDS_SCALE` 推导出“理想”尺寸，并为横屏应用保留 `DESKTOP_MODE_LANDSCAPE_APP_PADDING`。
 
 ```mermaid
 flowchart TD
@@ -4006,57 +3561,26 @@ flowchart TD
     Ideal --> OutBounds["outParams.mBounds set"]
 ```
 
-### 22.32.3 App Compatibility in Freeform
+### 22.32.3 自由格式下的应用兼容性
 
-Because desktop windows can take arbitrary sizes, the app-compat machinery has
-desktop-aware policies. `AppCompatConfiguration` caches the device's desktop
-capability at construction:
+由于桌面窗口可以采用任意尺寸，应用兼容（App-Compat）机制具有桌面感知策略。`AppCompatConfiguration` 在构造时缓存设备的桌面能力：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/AppCompatConfiguration.java, line 409
 mCanEnterDesktopMode = DesktopModeHelper.canEnterDesktopMode(mContext);
 ```
 
-`AppCompatUtils.isInDesktopMode()` treats a window as being in desktop mode when
-its parent windowing mode is `WINDOWING_MODE_FREEFORM` and the device can enter
-desktop mode, and `DesktopAppCompatAspectRatioPolicy` constrains how letterboxed
-or fixed-aspect-ratio apps are sized inside desktop windows. This keeps legacy
-apps usable when dragged into a freeform window.
+当窗口的父窗口模式为 `WINDOWING_MODE_FREEFORM`，并且设备可以进入桌面模式时，`AppCompatUtils.isInDesktopMode()` 将其视为处于桌面模式。而 `DesktopAppCompatAspectRatioPolicy` 则限制经过兼容宽高比（Letterboxed）或具有固定宽高比的应用程序在桌面窗口内的尺寸。这使得旧版应用在被拖拽到自由格式窗口后仍然能够正常使用。
 
-### 22.32.4 Connected Displays and Multiple Desktops
+### 22.32.4 已连接显示器和多桌面
 
-Android 17 invests heavily in *connected displays* (driving a desktop session on
-an external monitor) and *multiple desktops* (more than one virtual desktop per
-display). Much of this is flag-gated in `DesktopExperienceFlags`, and the
-server-side plumbing rides on the existing multi-display hierarchy from Section
-22.26: each external display is another `DisplayContent` under
-`RootWindowContainer`, with its own `TaskDisplayArea`. Activities are positioned
-into the correct display's task area by the same launch-params pipeline, and
-cross-display moves are coordinated through the transition system (Section
-22.22). The practical effect for the WM core is that the "which display, which
-desktop, what bounds" decision is now a first-class part of activity launch,
-rather than an afterthought handled entirely by the Shell.
+Android 17 大量投入于*已连接显示器*（Connected Displays）（在外接显示器上驱动桌面会话）和*多桌面*（Multiple Desktops）（每个显示器支持多个虚拟桌面）。其中大部分功能由 `DesktopExperienceFlags` 进行特性控制，其服务端管道依托于第 22.26 节所述的现有多显示器层次结构：每个外接显示器都是 `RootWindowContainer` 下的另一个 `DisplayContent`，拥有自己的 `TaskDisplayArea`。Activity 通过相同的启动参数管道被定位到正确显示器的任务区域，跨显示器的移动通过转场系统（Transition System，见第 22.22 节）进行协调。对 WM 核心的实际影响在于，“哪个显示器、哪个桌面、什么边界”的决策现在已成为 Activity 启动的一等公民，而非完全由 Shell 后来处理的补充。
 
-A display can also default to *desktop-first* rather than phone-first. The Shell
-side of that decision lives in `DesktopDisplayModeController`
-(`frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/desktopfirst/DesktopDisplayModeController.kt`),
-which sets a display's root windowing mode to freeform so apps launch into a
-desktop session by default, with `DesktopFirstListenerManager` tracking the
-listeners interested in that mode. The behavior is gated by the
-`enable_desktop_first_*` flag family and, for multi-desk activation on such
-displays, `enable_multiple_desktops_default_activation_in_desktop_first_displays`.
-Per-display desktop layout survives across sessions through
-`DesktopPersistentRepository`
-(`frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/data/persistence/DesktopPersistentRepository.kt`),
-which serializes the in-memory `DesktopRepository` state to a DataStore-backed
-protobuf so reconnecting a monitor restores its desks and window bounds.
+显示器也可以默认*桌面优先*而非手机优先。该决策的 Shell 端位于 `DesktopDisplayModeController`（位于 `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/desktopfirst/DesktopDisplayModeController.kt`），它将显示器的根窗口模式设置为自由格式，使应用默认启动到桌面会话中，`DesktopFirstListenerManager` 则跟踪对该模式感兴趣的监听器。此行为由 `enable_desktop_first_*` 标志系列控制，对于在此类显示器上的多桌面激活，则由 `enable_multiple_desktops_default_activation_in_desktop_first_displays` 控制。每个显示器的桌面布局通过 `DesktopPersistentRepository`（位于 `frameworks/base/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/data/persistence/DesktopPersistentRepository.kt`）跨会话持久化，它将内存中的 `DesktopRepository` 状态序列化为 DataStore 支持的 protobuf，以便重新连接显示器时恢复其桌面和窗口边界。
 
-### 22.32.5 SDK 37: No Orientation or Resizability Opt-Out on Large Screens
+### 22.32.5 SDK 37：大屏幕上不允许退出方向调整或可调整大小选项
 
-Large-screen devices already ignore an app's orientation request by default.
-A `DisplayContent` whose smallest width is at least
-`WindowManager.LARGE_SCREEN_SMALLEST_SCREEN_WIDTH_DP` (600dp) returns `true`
-from `getIgnoreOrientationRequest()` unless that behavior was turned off:
+大屏设备默认已经忽略应用的方向请求。`DisplayContent` 的最小宽度至少为 `WindowManager.LARGE_SCREEN_SMALLEST_SCREEN_WIDTH_DP` (600dp) 时，默认从 `getIgnoreOrientationRequest()` 返回 `true`，除非该行为被关闭：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/DisplayContent.java, line 7195
@@ -4069,17 +3593,9 @@ boolean getIgnoreOrientationRequest() {
 }
 ```
 
-When the display ignores orientation requests, the values an app sets through
-`screenOrientation` in the manifest and `setRequestedOrientation()` at runtime
-do not change the window's orientation. What apps could still do, until
-Android 17, was opt out of the matching *resizability* restriction with the
-package property `android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY`,
-which let a non-resizable activity (`resizeableActivity="false"`, or a fixed
-`minAspectRatio`/`maxAspectRatio`) keep its compatibility sizing instead of
-being treated as universally resizable.
+当显示器忽略方向请求时，应用通过清单文件中的 `screenOrientation` 和运行时调用 `setRequestedOrientation()` 设置的值不会改变窗口的方向。在 Android 17 之前，应用还能做的是通过包属性 `android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY` 退出对应的*可调整大小限制*，这允许不可调整大小的 Activity（`resizeableActivity="false"`，或固定的 `minAspectRatio`/`maxAspectRatio`）保留其兼容尺寸，而不是被当作普遍可调整大小来处理。
 
-For apps targeting SDK 37 (`Build.VERSION_CODES.CINNAMON_BUN`), that opt-out is
-disabled. `AppCompatResizeOverrides` carries the compat change:
+对于面向 SDK 37（`Build.VERSION_CODES.CINNAMON_BUN`）的应用，这一退出机制已被禁用。`AppCompatResizeOverrides` 承载此兼容性变更：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/AppCompatResizeOverrides.java, line 53
@@ -4088,40 +3604,15 @@ disabled. `AppCompatResizeOverrides` carries the compat change:
 static final long DISABLE_OPT_OUT_UNIVERSAL_RESIZABLE_BY_DEFAULT = 447301631L;
 ```
 
-`@EnabledAfter(BAKLAVA)` (SDK 36) means the change activates for apps targeting
-SDK 37 and above. When it is enabled, `allowRestrictedResizability()` returns
-`false` before it ever reads the package property, so
-`PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY` has no effect. The activity is
-treated as universally resizable on large screens, and its `resizeableActivity`,
-`minAspectRatio`, and `maxAspectRatio` declarations stop constraining the window
-the way they did on older target SDKs. Combined with the existing
-`getIgnoreOrientationRequest()` default above, an SDK-37 app on a >600dp display
-no longer controls either its orientation or its resizability through the
-manifest and runtime knobs it used before.
+`@EnabledAfter(BAKLAVA)`（SDK 36）表示该变更对面向 SDK 37 及更高版本的应用生效。启用后，`allowRestrictedResizability()` 在读取包属性之前就会返回 `false`，因此 `PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY` 无效。该 Activity 在大屏幕上被视为普遍可调整大小，其 `resizeableActivity`、`minAspectRatio` 和 `maxAspectRatio` 声明不再像在旧目标 SDK 上那样约束窗口。结合上述默认的 `getIgnoreOrientationRequest()`，一个面向 SDK 37 且运行在 >600dp 显示器上的应用，将无法再像以前那样通过清单和运行时控制其方向或可调整大小属性。
 
-This is the WM-core side of the form-factor work covered in Chapter 62; the
-aspect-ratio and letterboxing policies that decide how a window is finally sized
-live in the sibling `AppCompat*` classes (`AppCompatAspectRatioPolicy`,
-`AppCompatAspectRatioOverrides`, `AppCompatOrientationPolicy`) in the same `wm`
-package.
+这是第 62 章中涵盖的外形规格工作（Form-Factor Work）在 WM 核心端的内容；决定窗口最终如何调整大小的宽高比和兼容宽高比策略，则存在于同一 `wm` 包中的兄弟类 `AppCompat*`（`AppCompatAspectRatioPolicy`、`AppCompatAspectRatioOverrides`、`AppCompatOrientationPolicy`）中。
 
-### 22.32.6 RRO-Tunable App-Compat Knobs: Camera Compat and Self-Kill Recovery
+### 22.32.6 可通过 RRO 调优的应用兼容开关：相机兼容与自尽恢复
 
-Some app-compat behavior is left for an OEM to tune per device through an
-overlay or runtime resource overlay (RRO) rather than a compile-time decision.
-`AppCompatConfiguration` reads several boolean resources from
-`frameworks/base/core/res/res/values/config.xml` at construction, so an overlay
-that redefines those booleans changes the behavior without touching framework
-code. Three of them control treatments that matter on large screens and
-foldables.
+某些应用兼容行为留给 OEM 通过叠加层（Overlay）或运行时资源叠加层（RRO）针对每台设备进行调优，而非在编译时决定。`AppCompatConfiguration` 在构造时从 `frameworks/base/core/res/res/values/config.xml` 读取多个布尔资源，因此重新定义这些布尔值的叠加层可以在不修改框架代码的情况下改变行为。其中三项控制着对大屏和可折叠设备重要的处理方式。
 
-The first two govern the *simulate requested orientation* camera-compat
-treatment. When a fixed-orientation activity opens the camera on a display that
-ignores orientation requests, the camera sensor buffer and the app window can
-disagree about which way is up, which shows as a sideways or stretched
-viewfinder. `AppCompatCameraSimReqOrientationPolicy` letterboxes the activity to
-its expected orientation and adjusts the camera and display rotation signals to
-match what the app would see on a portrait phone. Two resources gate it:
+前两项控制着*模拟请求方向*的相机兼容处理。当固定方向的 Activity 在忽略方向请求的显示器上打开相机时，相机传感器缓冲区与应用窗口可能在“哪个方向是上”的问题上不一致，表现为取景器侧向或拉伸。`AppCompatCameraSimReqOrientationPolicy` 将 Activity 适配为其预期的方向，并调整相机和显示器的旋转信号，使其与应用在竖屏手机上看到的一致。两个资源为其设置门控：
 
 ```xml
 <!-- frameworks/base/core/res/res/values/config.xml, line 6781, 6789 -->
@@ -4129,54 +3620,27 @@ match what the app would see on a portrait phone. Two resources gate it:
 <bool name="config_isCameraCompatSimReqOrientationLandscapeTreatmentEnabled">false</bool>
 ```
 
-`AppCompatConfiguration` reads both at line 394 into
-`mIsCameraCompatSimReqOrientationTreatmentEnabled` and
-`mIsCameraCompatLandscapeTreatmentEnabled`. The first is the master switch for
-the treatment, queried through `isCameraCompatSimReqOrientationTreatmentEnabled()`
-and folded into `isAnyCameraCompatTreatmentEnabled()`. The second extends the
-treatment to landscape cameras (apps that hardcode a portrait sensor): per the
-`isCameraCompatLandscapeTreatmentEnabled()` doc comment, it only takes effect
-when the first resource is also true, since the same policy applies both. An OEM
-whose camera HAL already returns correctly oriented buffers can turn the
-treatment off in an overlay; a device with landscape sensors can opt into the
-landscape variant.
+`AppCompatConfiguration` 在第 394 行读取这两项，分别存入 `mIsCameraCompatSimReqOrientationTreatmentEnabled` 和 `mIsCameraCompatLandscapeTreatmentEnabled`。第一个是该处理的主开关，通过 `isCameraCompatSimReqOrientationTreatmentEnabled()` 查询，并汇总到 `isAnyCameraCompatTreatmentEnabled()` 中。第二个将处理扩展到横屏相机（即硬编码竖屏传感器的应用）：根据 `isCameraCompatLandscapeTreatmentEnabled()` 的文档注释，只有当第一个资源也为 true 时才生效，因为两者应用相同的策略。相机 HAL 已返回正确方向缓冲区的 OEM 可以在叠加层中关闭此处理；具有横屏传感器的设备可以选择加入横屏变体。
 
-The third resource controls *self-kill recovery* during display moves.
-`AppCompatDisplayCompatPolicy` detects apps that finish themselves when they
-receive a configuration change while moving between displays and relaunches them
-on the new display to keep the session alive. A move between two internal
-displays (the fold/unfold transition on a foldable) is normally exempt, because
-the two physical panels usually share most of their configuration. When the two
-panels differ enough (for example in density) that the exemption causes
-problems, an OEM can remove it:
+第三个资源控制着显示器移动期间的*自尽恢复*。`AppCompatDisplayCompatPolicy` 检测到应用在显示器间移动时收到配置更改而自行结束的情况，并在新显示器上重新启动它以保持会话存活。两个内部显示器之间的移动（例如可折叠设备的展开/折叠转换）通常被豁免，因为两个物理面板通常共享大部分配置。当两个面板差异足够大（例如在密度上）导致豁免引起问题时，OEM 可以移除该豁免：
 
 ```xml
 <!-- frameworks/base/core/res/res/values/config.xml, line 3553 -->
 <bool name="config_enableSelfKillRecoveryBetweenInternalDisplays">false</bool>
 ```
 
-`onMovedToDisplay()` short-circuits when both the previous and new display are
-`TYPE_INTERNAL`, unless
-`AppCompatConfiguration.isSelfKillRecoveryBetweenInternalDisplaysEnabled()`
-(backed by this resource) returns true, in which case the fold transition runs
-through the same `SelfKillStateMachine` as a move to an external monitor. The
-same policy class also names a Computer Control compat mode for moves to or from
-a virtual Computer Control display, on top of the display-compat mode used for
-games.
+当上一个和新显示器都是 `TYPE_INTERNAL` 时，`onMovedToDisplay()` 会短路返回，除非 `AppCompatConfiguration.isSelfKillRecoveryBetweenInternalDisplaysEnabled()`（由该资源支持）返回 `true`，在这种情况下，折叠转换也将经历与移动到外接显示器相同的 `SelfKillStateMachine` 流程。同一个策略类还针对进出虚拟计算机控制显示器的移动，在用于游戏的显示器兼容模式之上，命名了一种计算机控制兼容模式（Computer Control Compat Mode）。
 
 ---
+## 22.33 动手实践：跟踪与调试
 
-## 22.33 Try It: Tracing and Debugging
+本节提供了观察 Activity（活动）与窗口管理系统实际运行情况的动手练习。
 
-This section provides hands-on exercises for observing the activity and
-window management system in action.
+### 22.33.1 练习 1：使用 dumpsys 检查窗口层次结构
 
-### 22.33.1 Exercise 1: Inspect Window Hierarchy with dumpsys
+**目标**：检查实时的窗口层次结构，理解容器树。
 
-**Objective**: Examine the live window hierarchy to understand the container
-tree.
-
-**Step 1: Dump the window hierarchy**
+**步骤 1：导出窗口层次结构**
 
 ```bash
 # Full window dump
@@ -4186,10 +3650,9 @@ adb shell dumpsys window windows
 adb shell dumpsys window containers
 ```
 
-**Step 2: Understand the output**
+**步骤 2：理解输出**
 
-The `dumpsys window containers` output shows the WindowContainer tree
-indented by depth. Here is an annotated example:
+`dumpsys window containers` 的输出会以缩进深度显示 WindowContainer（窗口容器）树。下面是一个带注释的示例：
 
 ```
 ROOT type=undefined mode=fullscreen override-mode=undefined
@@ -4209,30 +3672,30 @@ ROOT type=undefined mode=fullscreen override-mode=undefined
       #0 WindowToken{...} type=2013        <-- Wallpaper
 ```
 
-**Step 3: Dump activity stacks**
+**步骤 3：转储 Activity 堆栈**
 
 ```bash
 # Activity-focused dump
 adb shell dumpsys activity activities
 ```
 
-This shows:
+这会显示：
 
-- All display areas and their task stacks
-- Each task with its activities
-- Activity states (RESUMED, PAUSED, STOPPED, etc.)
-- Activity flags and launch modes
+- 所有显示区域及其任务栈
+- 每个任务包含的 Activity
+- Activity 状态（RESUMED、PAUSED、STOPPED 等）
+- Activity 的标志位和启动模式
 
-**Step 4: Inspect a specific activity**
+**步骤 4：检查特定 Activity**
 
 ```bash
 # Dump details for a specific package
 adb shell dumpsys activity activities | grep -A 20 "com.android.settings"
 ```
 
-### 22.33.2 Exercise 2: Monitor Activity Lifecycle Events
+### 22.33.2 练习 2：监控 Activity 生命周期事件
 
-**Objective**: Watch lifecycle transitions in real-time.
+**目标**：实时观察生命周期转换。
 
 ```bash
 # Monitor ActivityManager events
@@ -4242,16 +3705,16 @@ adb logcat -s ActivityManager:I ActivityTaskManager:I
 adb logcat -s "WindowManager:V" "ActivityTaskManager:V"
 ```
 
-Launch an activity and observe the log output:
+启动一个 Activity 并观察日志输出：
 
 ```
 I ActivityTaskManager: START u0 {cmp=com.android.settings/.Settings} from uid 2000
 I ActivityTaskManager: Displayed com.android.settings/.Settings: +412ms
 ```
 
-### 22.33.3 Exercise 3: Inspect Process Priorities
+### 22.33.3 练习 3：检查进程优先级
 
-**Objective**: Observe OOM adj values for running processes.
+**目标**：观察运行中进程的 OOM adj（内存调整值）。
 
 ```bash
 # View all processes and their OOM adj
@@ -4261,7 +3724,7 @@ adb shell dumpsys activity oom
 adb shell cat /proc/<pid>/oom_score_adj
 ```
 
-The `dumpsys activity oom` output groups processes by their OOM adj bucket:
+`dumpsys activity oom` 的输出会按 OOM adj 桶对进程进行分组：
 
 ```
   FOREGROUND (0):
@@ -4277,9 +3740,9 @@ The `dumpsys activity oom` output groups processes by their OOM adj bucket:
     proc #5: cch+5 B/-/-  trm: 0 12350:com.example.app/u0a94 (cch-activity)
 ```
 
-### 22.33.4 Exercise 4: Force a Configuration Change
+### 22.33.4 练习 4：强制触发配置变更
 
-**Objective**: Observe how the framework handles configuration changes.
+**目标**：观察框架如何处理配置变更。
 
 ```bash
 # Rotate the screen
@@ -4290,13 +3753,13 @@ adb shell settings put system user_rotation 1  # landscape
 adb logcat -s ActivityManager:I | grep -i config
 ```
 
-You will see:
+你将看到：
 
-1. Configuration change detected
-2. Activities being destroyed and recreated (unless they handle the change)
-3. Window layout recalculation
+1. 检测到配置变更
+2. Activity 被销毁并重新创建（除非它们自己处理了该变更）
+3. 窗口布局重新计算
 
-### 22.33.5 Exercise 5: Examine Task State with am Commands
+### 22.33.5 练习 5：使用 am 命令检查任务状态
 
 ```bash
 # List all tasks
@@ -4315,7 +3778,7 @@ adb shell am task focus <taskId>
 adb shell am task remove <taskId>
 ```
 
-### 22.33.6 Exercise 6: Window Inspector with wm Commands
+### 22.33.6 练习 6：使用 wm 命令检查窗口（Window Inspector）
 
 ```bash
 # Get display info
@@ -4334,44 +3797,41 @@ adb shell wm density reset
 adb shell dumpsys SurfaceFlinger --list
 ```
 
-### 22.33.7 Debugging Tips for Framework Developers
+### 22.33.7 给框架开发者的调试技巧
 
-1. **Enable verbose WM logging**:
+1. **启用详细的 WM 日志**：
    ```bash
    adb shell wm logging enable-text WM_DEBUG_ADD_REMOVE
    adb shell wm logging enable-text WM_DEBUG_FOCUS
    adb shell wm logging enable-text WM_DEBUG_STARTING_WINDOW
    ```
 
-2. **Capture a bug report with all state**:
+2. **抓取包含所有状态的 bug 报告**：
    ```bash
    adb bugreport > bugreport.zip
    ```
-   The bug report contains complete `dumpsys` output for all relevant
-   services.
+   bug 报告包含所有相关服务的完整 `dumpsys` 输出。
 
-3. **Use `am monitor` for lifecycle events**:
+3. **使用 `am monitor` 监控生命周期事件**：
    ```bash
    adb shell am monitor
    ```
-   This opens an interactive monitor that shows activity lifecycle events
-   and allows blocking activities (useful for testing ANR handling).
+   这会打开一个交互式监控器，显示 Activity 生命周期事件，并允许阻止 Activity（在测试 ANR 处理时很有用）。
 
-4. **Trace specific Binder calls**:
+4. **跟踪特定的 Binder 调用**：
    ```bash
    adb shell atrace -t 5 am wm view > trace.txt
    ```
 
-5. **Examine the surface hierarchy**:
+5. **检查 Surface 层次结构**：
    ```bash
    adb shell dumpsys SurfaceFlinger
    ```
-   This shows all surface layers, their Z-order, and buffer state.
+   这会显示所有 Surface 层、它们的 Z 序以及缓冲区状态。
 
-### 22.33.8 Exercise 7: Inspect Desktop Windowing and OOM State
+### 22.33.8 练习 7：检查桌面窗口化与 OOM 状态
 
-**Objective**: Observe the Android 17 desktop-windowing and process-state
-machinery.
+**目标**：观察 Android 17 的桌面窗口化和进程状态机制。
 
 ```bash
 # Is desktop windowing available on this build?
@@ -4391,100 +3851,29 @@ adb shell dumpsys activity oom
 adb shell dumpsys display | grep -E "Display id|mType|flags"
 ```
 
-The `dumpsys activity oom` output still prints the OOM adj buckets
-(`FOREGROUND`, `VISIBLE`, `PERCEPTIBLE`, `CACHED`, ...), but in Android 17 those
-values are computed by `OomAdjusterImpl` inside the
-`com.android.server.am.psc` package and the constants come from
-`psc/Constants.java`.
+`dumpsys activity oom` 的输出仍然会打印 OOM adj 桶（`FOREGROUND`、`VISIBLE`、`PERCEPTIBLE`、`CACHED` 等），但在 Android 17 中，这些值由 `com.android.server.am.psc` 包内的 `OomAdjusterImpl` 计算，常量则来自 `psc/Constants.java`。
 
 ---
+## 概述
 
-## Summary
+在本章中，我们深入探讨了 Android 的 Activity 与窗口管理的三大支柱：
 
-In this chapter we explored the three pillars of Android's activity and
-window management:
+1. **AMS 与 ATMS 架构**：历史上，服务被拆分为进程管理（`com.android.server.am` 中的 AMS，约 21,200 行）与 Activity/任务管理（`com.android.server.wm` 中的 ATMS，约 8,450 行）。AMS 使用自己的 `ActivityManagerGlobalLock` 以及 `mProcLock`，而 ATMS 与 WMS 共享 `WindowManagerGlobalLock`。这把共享锁消除了 Activity 与窗口操作之间的死锁，同时确保了耦合状态变更的原子性。
 
-1. **AMS and ATMS Architecture**: The historical split between
-   process management (AMS, ~21,200 lines in `com.android.server.am`) and
-   activity/task management (ATMS, ~8,450 lines in `com.android.server.wm`).
-   AMS uses its own `ActivityManagerGlobalLock` plus `mProcLock`, while ATMS
-   shares the `WindowManagerGlobalLock` with WMS. This shared lock eliminates
-   deadlocks between activity and window operations while ensuring atomicity
-   of coupled state changes.
+2. **Activity 生命周期**：`ActivityRecord.State` 枚举定义了从 `INITIALIZING` 到 `DESTROYED` 的 11 种状态，外加 `RESTARTING_PROCESS`。`ClientLifecycleManager` 通过 `ClientTransaction` 对象驱动客户端进程中的状态转换。框架侧的各类超时时间可防范应用程序无响应：500ms 暂停、11s 停止、10s 销毁、10s 空闲。
 
-2. **Activity Lifecycle**: The `ActivityRecord.State` enum
-   with 11 states from `INITIALIZING` through `DESTROYED` plus
-   `RESTARTING_PROCESS`. The `ClientLifecycleManager` drives state transitions
-   in client processes via `ClientTransaction` objects. Framework-side
-   timeouts protect against hung applications: 500ms pause, 11s stop,
-   10s destroy, 10s idle.
+3. **容器层级**：构建于 `WindowContainer`（第 117 行）之上，这棵统一的树从 `RootWindowContainer` 开始，依次经过 `DisplayContent`（继承自 `RootDisplayArea`）、`DisplayArea`、`TaskDisplayArea`、`Task`（继承 `TaskFragment`）、`TaskFragment`（继承 `WindowContainer`）、`ActivityRecord`（继承 `WindowToken`），直到 `WindowState`。这一优雅的设计意味着 Activity 本身就是窗口令牌，移除一个容器会自动移除其所有子孙节点。
 
-3. **The Container Hierarchy**: Built on `WindowContainer`
-   (line 117), the unified tree extends from `RootWindowContainer` through
-   `DisplayContent` (inherits from `RootDisplayArea`), `DisplayArea`,
-   `TaskDisplayArea`, `Task` (extends `TaskFragment`), `TaskFragment`
-   (extends `WindowContainer`), `ActivityRecord` (extends `WindowToken`),
-   down to `WindowState`. This elegant design means activities ARE window
-   tokens, and removing a container automatically removes all descendants.
+4. **窗口添加流程**：从 `WindowManager.addView()` 开始，经由 `ViewRootImpl.setView()`、`Session.addToDisplay()`（Binder IPC），最终到达 `WMS.addWindow()`（第 1672 行），并在此内进行充分的验证（每种窗口类型的令牌检查、权限校验、显示访问控制、重复检测）和设置（`WindowState` 创建、`InputChannel` 对、Surface 分配、策略配置）。在 Android 17 中，IME-窗口附着路径会解析一个 `ImeWindowToken`，以在工作资料切换场景下存活。
 
-4. **Window Addition Flow**: The path from
-   `WindowManager.addView()` through `ViewRootImpl.setView()`,
-   `Session.addToDisplay()` (Binder IPC), to `WMS.addWindow()` (line 1672)
-   with its extensive validation (token checks for each window type,
-   permission verification, display access control, duplicate detection) and
-   setup (`WindowState` creation, `InputChannel` pair, surface allocation,
-   policy configuration). In Android 17 the IME-window attachment path
-   resolves an `ImeWindowToken` to survive work-profile switches.
+5. **WMS 架构**：这项约 11,600 行的服务，拥有 `mWindowMap`（全局窗口注册表）、`mSessions`（每进程连接）、显示线程模型、五种焦点更新模式、`WindowSurfacePlacer` 布局引擎，以及按 critical/high/normal 优先级收集诊断数据的 `PriorityDumper`。
 
-5. **WMS Architecture**: The ~11,600-line service with its
-   `mWindowMap` (global window registry), `mSessions` (per-process
-   connections), display-thread model, five focus update modes, the
-   `WindowSurfacePlacer` layout engine, and the `PriorityDumper` for
-   diagnostic data collection at critical/high/normal priorities.
+6. **Intent 解析与启动管线**：从 `ATMS.startActivityAsUser()`（第 1302 行）进入 `ActivityStarter` 管线：`execute()`（第 837 行，指标统计 + HeavyWeight 检查） -> `executeRequest()`（第 1087 行，验证 + 权限 + 拦截器 + BAL 检查 + ActivityRecord 创建） -> `startActivityInner()`（第 2015 行，`computeLaunchingTaskFlags()` + `computeTargetTask()` + 任务复用/创建 + resume）。五种启动模式、300 权重的任务限制、拦截器链，以及移至前台的决策逻辑。
 
-6. **Intent Resolution and Launch Pipeline**: From
-   `ATMS.startActivityAsUser()` (line 1302) through the `ActivityStarter`
-   pipeline: `execute()` (line 837, metrics + HeavyWeight check) ->
-   `executeRequest()` (line 1087, validation + permissions + interceptors +
-   BAL check + ActivityRecord creation) -> `startActivityInner()` (line 2015,
-   `computeLaunchingTaskFlags()` + `computeTargetTask()` + task reuse/creation
-   + resume). Five launch modes, the 300-weight task limit, the interceptor
-   chain, and the move-to-front decision logic.
+7. **进程管理（psc 重构）**：在 Android 17 中，OOM 调整机制移入了新的 `com.android.server.am.psc` 包。OOM adj 阶梯从 `SYSTEM_ADJ`（-900）到 `FOREGROUND_APP_ADJ`（0）再到 `CACHED_APP_MAX_ADJ`（999），以及六个调度组，现在均位于 `psc/Constants.java` 中。AMS 构建一个 `ProcessStateController`，并从中获取 `OomAdjuster`（现已成为抽象类，由 `OomAdjusterImpl` 实现基于图的重要性模型）。进程启动通过 `ProcessList.startProcess()`（第 2505 行）从 Zygote（常规、应用或 WebView）Fork。通过本地套接字，使用 12 种二进制协议命令与 LMKD 通信。`CachedAppOptimizer` 冻结器用于缓存进程的功耗优化。
 
-7. **Process Management (psc refactor)**: In Android 17 the OOM-adjustment
-   machinery moved to the new `com.android.server.am.psc` package. The OOM adj
-   ladder from `SYSTEM_ADJ` (-900) through `FOREGROUND_APP_ADJ` (0) to
-   `CACHED_APP_MAX_ADJ` (999), and the six scheduling groups, now live in
-   `psc/Constants.java`. AMS builds a `ProcessStateController` and obtains the
-   `OomAdjuster` (now abstract, with `OomAdjusterImpl` implementing a
-   graph-based importance model) from it. Process start via
-   `ProcessList.startProcess()` (line 2505) forks from Zygote (regular, app, or
-   WebView). Communication with LMKD via 12 binary protocol commands over a
-   local socket. The `CachedAppOptimizer` freezer for cached process power
-   savings.
+8. **高级主题**：`setState()` 的副作用以及与电量/使用统计的集成。递归的 `resumeTopActivity` 管线以及“先暂停后恢复”协议。`recycleTask()` 机制与 Intent 标志处理。多窗口 / TaskFragment 架构。启动窗口（闪屏）系统。`WindowSurfacePlacer` 布局循环。配置变更的传播。ANR 检测超时。锁定任务模式强制。最近任务持久化系统。通过 `ensureActivitiesVisible()`（现已重构至 `WindowContainerVisibilityHelper`）进行可见性计算。Shell 转场（Android 13+）及其动画控制器。经由 `InputChannel` Socket 对的输入分发连接。以及贯穿整个系统的设计模式：容器树、对象池、两阶段提交、延迟执行，以及不可伪造的 Binder 令牌。
 
-8. **Advanced Topics**: The `setState()` side effects
-   and battery/usage stats integration. The recursive `resumeTopActivity`
-   pipeline and pause-before-resume protocol. The `recycleTask()` mechanism
-   and intent flag processing. Multi-window/TaskFragment architecture. The
-   starting window (splash screen) system. The `WindowSurfacePlacer` layout
-   loop. Configuration change propagation. ANR detection timeouts. Lock task
-   mode enforcement. The recent tasks persistence system. Visibility
-   computation via `ensureActivitiesVisible()`, now refactored into the
-   `WindowContainerVisibilityHelper`. Shell transitions (Android 13+)
-   and their animation controllers. The input dispatch connection via
-   `InputChannel` socket pairs. And the design patterns that recur throughout
-   the system: container trees, object pools, two-phase commits, deferred
-   execution, and unforgeable Binder tokens.
+9. **桌面窗口化（Android 17）**：不断成熟的桌面窗口化路径，受 `DesktopModeFlags`/`DesktopExperienceFlags` 和 `DesktopModeHelper.canEnterDesktopMode()` 的开关控制，并通过 `DesktopModeLaunchParamsModifier` 和 `DesktopModeBoundsCalculator` 实现服务端启动定位，外加通过专用标志枚举跟踪的连接显示器与多桌面相关工作。
 
-9. **Desktop Windowing (Android 17)**: The maturing desktop-windowing path,
-   gated by `DesktopModeFlags`/`DesktopExperienceFlags` and
-   `DesktopModeHelper.canEnterDesktopMode()`, with server-side launch
-   positioning via the `DesktopModeLaunchParamsModifier` and
-   `DesktopModeBoundsCalculator`, plus the connected-displays and
-   multiple-desktops work tracked through dedicated flag enums.
-
-The next chapter will take a deep dive into the window system mechanics --
-how frames are computed, how surfaces are managed, and how the new shell
-transitions system orchestrates smooth animations between activities and
-tasks.
+下一章将深入剖析窗口系统的机制——帧如何计算、Surface 如何管理，以及新的 Shell 转场系统如何在 Activity 与任务之间编排流畅的动画。

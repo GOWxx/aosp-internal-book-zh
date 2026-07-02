@@ -1,31 +1,15 @@
-# Chapter 24: Display System
+# 第24章：显示系统
 
-The Android display system spans three major processes -- `system_server`,
-`surfaceflinger`, and client applications -- and bridges two languages
-(Java in the framework, C++ in the native compositor). Its responsibilities
-range from discovering physical panels, through scheduling frame refresh at
-precise VSYNC intervals, to compositing hundreds of graphical layers into a
-single output image. This chapter examines every major subsystem: the Java-side
-`DisplayManagerService` that owns display lifecycle; the `DisplayArea`
-hierarchy that organises window Z-ordering; the VSYNC pipeline from hardware
-interrupts through `Choreographer`; screen rotation and foldable display
-management; display cutout and rounded-corner handling; the SurfaceFlinger
-front-end refactor and `CompositionEngine`; buffer management through
-`BLASTBufferQueue`; virtual displays and mirroring; colour management; and
-display power control.
+Android 显示系统横跨三个主要进程——`system_server`、`surfaceflinger` 和客户端应用——并桥接两种语言（框架层的 Java 和原生合成器的 C++）。其职责涵盖从发现物理面板、在精确 VSYNC 间隔调度帧刷新，到将数百个图形层合成单幅输出图像。本章探讨每个主要子系统：拥有显示生命周期管理的 Java 端 `DisplayManagerService`；组织窗口 Z 序的 `DisplayArea` 层级结构；从硬件中断经 `Choreographer` 的 VSYNC 管线；屏幕旋转与折叠屏管理；显示缺口与圆角处理；SurfaceFlinger 前端重构与 `CompositionEngine`；通过 `BLASTBufferQueue` 的缓冲区管理；虚拟显示与投屏；色彩管理；以及显示电源控制。
 
-Readers who have worked through the graphics rendering pipeline in Chapter 13
-and the system_server architecture in Chapter 20 will find this chapter
-naturally extends those foundations into the display-specific domain.
+已在第13章学习过图形渲染管线、在第20章学习过 system_server 架构的读者会发现，本章将这些基础自然延伸至显示专属领域。
 
 ---
+## 24.1 显示系统架构
 
-## 24.1 Display System Architecture
+### 24.1.1 三层模型
 
-### 24.1.1 The Three-Layer Model
-
-Android's display subsystem is organised into three distinct layers, each
-running in a different process and address space:
+Android 显示子系统分为三个不同的层，每层运行在不同的进程和地址空间中：
 
 ```mermaid
 graph TB
@@ -69,52 +53,30 @@ graph TB
     DRM -->|"scanout"| PANEL
 ```
 
-**Layer 1 -- Framework (system_server).** `DisplayManagerService` owns the
-lifecycle of every display. It discovers physical displays through
-`DisplayAdapter` implementations, creates `LogicalDisplay` objects that map
-to physical `DisplayDevice` instances, and notifies `WindowManagerService`
-of display additions, removals, and configuration changes.
+**第1层 —— Framework（system_server）。** `DisplayManagerService` 掌握每个显示器的生命周期。它通过 `DisplayAdapter` 实现发现物理显示器，创建映射到物理 `DisplayDevice` 实例的 `LogicalDisplay` 对象，并通知 `WindowManagerService` 显示器的添加、移除和配置变化。
 
-**Layer 2 -- Native compositor (surfaceflinger).** SurfaceFlinger receives
-buffer updates through `SurfaceControl.Transaction`, schedules composition
-on VSYNC, and delegates the actual pixel blending to either the Hardware
-Composer HAL (overlay planes) or the GPU (client composition via
-RenderEngine).
+**第2层 —— 原生合成器（surfaceflinger）。** SurfaceFlinger 通过 `SurfaceControl.Transaction` 接收缓冲区更新，在 VSYNC 上调度合成，并将实际的像素混合委托给硬件合成器 HAL（覆盖平面）或 GPU（通过 RenderEngine 进行客户端合成）。
 
-**Layer 3 -- Kernel (DRM/KMS).** The Linux DRM subsystem manages display
-hardware: mode setting, CRTC/encoder/connector topology, and page-flip
-ioctls that trigger scanout of composed framebuffers.
+**第3层 —— 内核（DRM/KMS）。** Linux DRM 子系统管理显示硬件：模式设置、CRTC/编码器/连接器拓扑以及触发合成帧缓冲区扫描输出的页面翻转 ioctl。
 
 ### 24.1.2 DisplayManagerService
 
-`DisplayManagerService` (DMS) is a `SystemService` registered during
-`system_server` boot. At over 7,300 lines in Android 17, it is one of the
-largest services in the framework. Its Javadoc explains the architecture:
+`DisplayManagerService`（DMS）是在 `system_server` 启动期间注册的 `SystemService`。在 Android 17 中超过 7300 行，是框架中最大的服务之一。其 Javadoc 解释了该架构：
 
-> The DisplayManagerService manages the global lifecycle of displays,
-> decides how to configure logical displays based on the physical display
-> devices currently attached, sends notifications to the system and to
-> applications when the state changes.
+> DisplayManagerService 管理显示器的全局生命周期，根据当前连接的实际显示设备决定如何配置逻辑显示器，并在状态变化时向系统和应用发送通知。
 
-DMS uses the `DisplayThread` (a shared `HandlerThread` at
-`THREAD_PRIORITY_DISPLAY`) for its main handler. All internal state is
-protected by a single `SyncRoot` lock -- the same lock used by all display
-adapters and logical display objects:
+DMS 使用 `DisplayThread`（一个共享的 `HandlerThread`，优先级为 `THREAD_PRIORITY_DISPLAY`）作为其主 handler。所有内部状态由单个 `SyncRoot` 锁保护——该锁被所有显示适配器和逻辑显示对象使用：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/display/DisplayManagerService.java
 private final SyncRoot mSyncRoot = new SyncRoot();
 ```
 
-The lock ordering constraint is critical: DMS may hold `mSyncRoot` and call
-into SurfaceFlinger (via `SurfaceControl`), but it must never call into
-`WindowManagerService` while holding `mSyncRoot` because WMS holds its own
-`mGlobalLock` and may call back into DMS. All potentially reentrant
-out-calls are dispatched asynchronously through the handler.
+锁的顺序约束至关重要：DMS 可以持有 `mSyncRoot` 并调用 SurfaceFlinger（通过 `SurfaceControl`），但绝不能在持有 `mSyncRoot` 时调用 `WindowManagerService`，因为 WMS 持有自己的 `mGlobalLock` 并可能回调 DMS。所有可能重入的外部调用都通过 handler 异步调度。
 
-### 24.1.3 Display Adapter Architecture
+### 24.1.3 显示适配器架构
 
-DMS discovers displays through a set of `DisplayAdapter` implementations:
+DMS 通过一组 `DisplayAdapter` 实现发现显示器：
 
 ```mermaid
 classDiagram
@@ -158,30 +120,16 @@ classDiagram
     DisplayAdapter --> DisplayDeviceRepository : reports events
 ```
 
-- **LocalDisplayAdapter** handles physical displays (built-in and external)
-  reported by SurfaceFlinger's hotplug mechanism. It receives `EVENT_ADD`,
-  `EVENT_REMOVE`, and `EVENT_CHANGE` notifications and creates
-  `LocalDisplayDevice` instances backed by a SurfaceFlinger display token.
+- **LocalDisplayAdapter** 处理 SurfaceFlinger 热插拔机制报告的物理显示器（内置和外接）。它接收 `EVENT_ADD`、`EVENT_REMOVE` 和 `EVENT_CHANGE` 通知，并创建由 SurfaceFlinger 显示令牌支持的 `LocalDisplayDevice` 实例。
+- **VirtualDisplayAdapter** 代表应用创建虚拟显示器，接收包含尺寸、密度、标志以及用于生命周期管理的 `IVirtualDisplayCallback` 的 `VirtualDisplayConfig`。
+- **WifiDisplayAdapter** 通过 `WifiDisplayController` 管理 Miracast（Wi-Fi Display / WFD）连接。
+- **OverlayDisplayAdapter** 创建开发者覆盖显示器，此类显示器从 `Settings.Global.OVERLAY_DISPLAY_DEVICES` 设置（`overlay_display_devices`）解析。
 
-- **VirtualDisplayAdapter** creates virtual displays on behalf of
-  applications, receiving a `VirtualDisplayConfig` with dimensions, density,
-  flags, and an `IVirtualDisplayCallback` for lifecycle management.
+所有适配器向 `DisplayDeviceRepository` 报告，后者维护活动 `DisplayDevice` 对象的规范列表，并通知 DMS 变化。
 
-- **WifiDisplayAdapter** manages Miracast (Wi-Fi Display / WFD)
-  connections via `WifiDisplayController`.
+### 24.1.4 LogicalDisplay 与物理映射
 
-- **OverlayDisplayAdapter** creates developer overlay displays parsed from
-  the `Settings.Global.OVERLAY_DISPLAY_DEVICES` setting (`overlay_display_devices`).
-
-All adapters report to `DisplayDeviceRepository`, which maintains the
-canonical list of active `DisplayDevice` objects and notifies DMS of changes.
-
-### 24.1.4 LogicalDisplay and Physical Mapping
-
-The separation between `LogicalDisplay` and `DisplayDevice` is fundamental.
-A `LogicalDisplay` represents a display as seen by the rest of the system
-(window manager, applications), while a `DisplayDevice` represents the
-underlying physical or virtual hardware.
+`LogicalDisplay` 和 `DisplayDevice` 之间的分离是基础性的。`LogicalDisplay` 表示系统其他部分（窗口管理器、应用）所看到的显示器，而 `DisplayDevice` 表示底层的物理或虚拟硬件。
 
 ```mermaid
 classDiagram
@@ -225,22 +173,15 @@ classDiagram
     DisplayDevice --> DisplayDeviceInfo : getDisplayDeviceInfoLocked()
 ```
 
-The key design insight, stated in the `LogicalDisplay` Javadoc:
+`LogicalDisplay` Javadoc 中阐述的关键设计见解：
 
-> Logical displays and display devices are orthogonal concepts. Some mapping
-> will exist between logical displays and display devices but it can be
-> many-to-many and some might have no relation at all.
+> 逻辑显示器和显示设备是正交概念。逻辑显示器和显示设备之间可能存在某种映射，但可能是多对多的，有些可能完全没有关系。
 
-In practice, for single-display phones the mapping is 1:1. For foldables,
-the mapping becomes dynamic -- a single logical display (the default display,
-ID 0) can be swapped between the inner and outer physical display devices
-during fold/unfold transitions. This swapping is managed by
-`LogicalDisplayMapper`.
+实际上，对于单屏手机，映射是 1:1。对于可折叠设备，映射变得动态——单个逻辑显示器（默认显示器，ID 0）可以在折叠/展开转换期间在内屏和外屏物理显示设备之间切换。这种切换由 `LogicalDisplayMapper` 管理。
 
-### 24.1.5 Display Configuration Flow
+### 24.1.5 显示配置流程
 
-When a display is first connected, the configuration flows through multiple
-components:
+当显示器首次连接时，配置流经多个组件：
 
 ```mermaid
 sequenceDiagram
@@ -262,7 +203,7 @@ sequenceDiagram
     WMS->>WMS: Create DisplayContent, build DisplayArea hierarchy
 ```
 
-DMS maintains two critical data structures for event delivery:
+DMS 维护两个用于事件传递的关键数据结构：
 
 ```java
 // All callback records indexed by calling process id
@@ -272,17 +213,11 @@ private final SparseArray<SparseArray<CallbackRecord>> mCallbackRecordByPidByUid
         new SparseArray<>();
 ```
 
-Events are delivered via `MSG_DELIVER_DISPLAY_EVENT` posted to the handler,
-ensuring asynchronous delivery without holding `mSyncRoot`.
+事件通过发布到 handler 的 `MSG_DELIVER_DISPLAY_EVENT` 来传递，确保异步传递而不持有 `mSyncRoot`。
 
-### 24.1.6 Display Groups
+### 24.1.6 显示组
 
-Displays are organised into `DisplayGroup` instances that share power state
-and brightness. The primary display group contains the built-in display(s);
-virtual displays may create their own groups using
-`VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP` or be part of the device display
-group using `VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP`. The
-`DisplayGroupAllocator` assigns group IDs:
+显示器被组织成共享电源状态和亮度的 `DisplayGroup` 实例。主显示组包含内置显示器；虚拟显示器可以使用 `VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP` 创建自己的组，或使用 `VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP` 成为设备显示组的一部分。`DisplayGroupAllocator` 分配组 ID：
 
 ```java
 // LogicalDisplayMapper events related to groups
@@ -291,32 +226,21 @@ public static final int DISPLAY_GROUP_EVENT_CHANGED = 2;
 public static final int DISPLAY_GROUP_EVENT_REMOVED = 3;
 ```
 
-Display groups affect power management -- when the default display group
-goes to sleep, all displays in that group turn off together.
+显示组影响电源管理——当默认显示组进入休眠时，该组中的所有显示器一起关闭。
 
-### 24.1.7 DisplayInfo and Overrides
+### 24.1.7 DisplayInfo 与覆盖
 
-The `DisplayInfo` object visible to applications is constructed through a
-layered override mechanism:
+应用可见的 `DisplayInfo` 对象通过分层覆盖机制构建：
 
-1. **Base info** -- Derived from `DisplayDeviceInfo` of the primary
-   display device (physical size, density, supported modes).
-2. **DMS overrides** -- Display mode selection, user-disabled HDR types,
-   frame rate overrides.
-3. **WMS overrides** -- Window manager sets `DisplayInfo` fields for
-   app-visible size (accounting for overscan, cutout, rotation). These are
-   applied via `setDisplayInfoOverrideFromWindowManagerLocked()`.
+1. **基础信息**——从主显示设备的 `DisplayDeviceInfo`（物理尺寸、密度、支持的模式）派生。
+2. **DMS 覆盖**——显示模式选择、用户禁用的 HDR 类型、帧率覆盖。
+3. **WMS 覆盖**——窗口管理器为应用可见尺寸（考虑过扫描、挖孔、旋转）设置 `DisplayInfo` 字段。这些通过 `setDisplayInfoOverrideFromWindowManagerLocked()` 应用。
 
-The `WM_OVERRIDE_FIELDS` constant set in `DisplayInfoOverrides` defines
-exactly which fields WMS is permitted to override, preventing accidental
-clobbering of hardware-derived values.
+`DisplayInfoOverrides` 中设置的 `WM_OVERRIDE_FIELDS` 常量精确定义了允许 WMS 覆盖哪些字段，防止意外覆盖硬件派生值。
 
-### 24.1.8 DisplayBlanker: Power State Coordination
+### 24.1.8 DisplayBlanker：电源状态协调
 
-The `DisplayBlanker` interface provides the bridge between
-`DisplayPowerController` and SurfaceFlinger for display power state
-changes. DMS implements an anonymous `DisplayBlanker` that coordinates
-state changes across multiple displays:
+`DisplayBlanker` 接口为 `DisplayPowerController` 和 SurfaceFlinger 之间的显示电源状态变化提供了桥梁。DMS 实现了一个匿名的 `DisplayBlanker`，协调多个显示器之间的状态变化：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/display/DisplayManagerService.java
@@ -341,21 +265,11 @@ private final DisplayBlanker mDisplayBlanker = new DisplayBlanker() {
 };
 ```
 
-The ordering is critical: for OFF transitions, the display state is set
-before notifying PowerManager; for ON transitions, PowerManager is notified
-first. This prevents race conditions where the system thinks the display
-is on while it is still powering down.
+顺序至关重要：对于关闭转换，在通知 PowerManager 之前设置显示状态；对于开启转换，先通知 PowerManager。这可以防止竞争条件，即系统认为显示器已开启而它仍在关闭过程中。
 
-### 24.1.9 Display Mode Director and the Vote System
+### 24.1.9 显示模式主管与投票系统
 
-`DisplayModeDirector` (in the `display/mode/` package) is the framework-side
-policy engine that translates high-level mode requests from many sources (app
-`setFrameRate` calls, the user's peak-refresh-rate setting, performance hints,
-proximity, skin temperature) into the `DesiredDisplayModeSpecs` that DMS hands
-to SurfaceFlinger. It is built on a *vote* abstraction: every input registers a
-`Vote` at a fixed priority in `VotesStorage`, and `VoteSummary` collapses the
-votes for a display into a single resolved set of size and refresh-rate
-constraints.
+`DisplayModeDirector`（位于 `display/mode/` 包中）是框架端的策略引擎，它将来自多个来源的高级模式请求（应用的 `setFrameRate` 调用、用户的峰值刷新率设置、性能提示、接近传感器、皮肤温度）转换为 DMS 交给 SurfaceFlinger 的 `DesiredDisplayModeSpecs`。它基于*投票*抽象：每个输入在 `VotesStorage` 中以固定优先级注册一个 `Vote`，`VoteSummary` 将某个显示器的投票合并为一组解析后的尺寸和刷新率约束。
 
 ```mermaid
 graph TD
@@ -387,54 +301,34 @@ graph TD
     SPEC --> DMS_OUT["DisplayManagerService<br/>(applies to LogicalDisplay)"]
 ```
 
-Each `Vote` is keyed by a numeric priority, and `VoteSummary` resolves
-conflicts by letting higher-priority system constraints (thermal, low power)
-narrow or veto the ranges requested by lower-priority sources such as apps.
-The concrete vote classes (`SizeVote`, `RefreshRateVote`,
-`SupportedRefreshRatesVote`, `RequestedRefreshRateVote`, `WorkDurationsVote`,
-`HdrPreferenceVote`, and others) all live alongside `DisplayModeDirector` in
-`frameworks/base/services/core/java/com/android/server/display/mode/`. Note that
-the SurfaceFlinger-side selector that picks the final hardware mode from this
-spec is a separate C++ class, `RefreshRateSelector` (Section 24.3.6); the
-framework never references it directly.
+每个 `Vote` 通过数字优先级键控，`VoteSummary` 通过让更高优先级的系统约束（热、低功耗）缩小或否决较低优先级源（如应用）请求的范围来解决冲突。具体的投票类（`SizeVote`、`RefreshRateVote`、`SupportedRefreshRatesVote`、`RequestedRefreshRateVote`、`WorkDurationsVote`、`HdrPreferenceVote` 等）与 `DisplayModeDirector` 一起位于 `frameworks/base/services/core/java/com/android/server/display/mode/`。请注意，从该规范中选择最终硬件模式的 SurfaceFlinger 端选择器是一个独立的 C++ 类 `RefreshRateSelector`（第 24.3.6 节）；框架从不直接引用它。
 
-### 24.1.10 Handler Message Protocol
+### 24.1.10 Handler 消息协议
 
-DMS uses a handler-based message protocol for asynchronous operations:
+DMS 使用基于 handler 的消息协议进行异步操作：
 
-| Message | Constant | Purpose |
-|---------|----------|---------|
-| Register default adapters | `MSG_REGISTER_DEFAULT_DISPLAY_ADAPTERS` (1) | Boot-time adapter setup |
-| Register additional adapters | `MSG_REGISTER_ADDITIONAL_DISPLAY_ADAPTERS` (2) | Post-boot adapter setup |
-| Deliver display event | `MSG_DELIVER_DISPLAY_EVENT` (3) | Notify callbacks of display changes |
-| Request traversal | `MSG_REQUEST_TRAVERSAL` (4) | Trigger SurfaceFlinger display configuration |
-| Update viewport | `MSG_UPDATE_VIEWPORT` (5) | Update input viewport mappings |
-| Load brightness configs | `MSG_LOAD_BRIGHTNESS_CONFIGURATIONS` (6) | Load brightness curves |
-| Frame rate override event | `MSG_DELIVER_DISPLAY_EVENT_FRAME_RATE_OVERRIDE` (7) | Notify of FRO changes |
-| Display group event | `MSG_DELIVER_DISPLAY_GROUP_EVENT` (8) | Notify of group additions/removals |
-| Device state received | `MSG_RECEIVED_DEVICE_STATE` (9) | Process foldable state change |
-| Dispatch pending events | `MSG_DISPATCH_PENDING_PROCESS_EVENTS` (10) | Batch event delivery |
-| Deliver display snapshot | `MSG_DELIVER_DISPLAY_SNAPSHOT` (11) | Send a snapshot of all displays to a newly registered callback |
+| 消息 | 常量 | 用途 |
+|------|------|------|
+| 注册默认适配器 | `MSG_REGISTER_DEFAULT_DISPLAY_ADAPTERS` (1) | 启动时适配器设置 |
+| 注册额外适配器 | `MSG_REGISTER_ADDITIONAL_DISPLAY_ADAPTERS` (2) | 启动后适配器设置 |
+| 传递显示事件 | `MSG_DELIVER_DISPLAY_EVENT` (3) | 通知回调显示变化 |
+| 请求遍历 | `MSG_REQUEST_TRAVERSAL` (4) | 触发 SurfaceFlinger 显示配置 |
+| 更新视口 | `MSG_UPDATE_VIEWPORT` (5) | 更新输入视口映射 |
+| 加载亮度配置 | `MSG_LOAD_BRIGHTNESS_CONFIGURATIONS` (6) | 加载亮度曲线 |
+| 帧率覆盖事件 | `MSG_DELIVER_DISPLAY_EVENT_FRAME_RATE_OVERRIDE` (7) | 通知 FRO 变化 |
+| 显示组事件 | `MSG_DELIVER_DISPLAY_GROUP_EVENT` (8) | 通知组的添加/移除 |
+| 设备状态接收 | `MSG_RECEIVED_DEVICE_STATE` (9) | 处理可折叠状态变化 |
+| 调度待处理事件 | `MSG_DISPATCH_PENDING_PROCESS_EVENTS` (10) | 批量事件传递 |
+| 传递显示快照 | `MSG_DELIVER_DISPLAY_SNAPSHOT` (11) | 将所有显示器的快照发送给新注册的回调 |
 
-The `MSG_DELIVER_DISPLAY_SNAPSHOT` message (added so a freshly registered
-listener receives the complete current display set in one batch) is defined at
-`frameworks/base/services/core/java/com/android/server/display/DisplayManagerService.java:314`.
+`MSG_DELIVER_DISPLAY_SNAPSHOT` 消息（添加此消息是为了让新注册的监听器一次接收完整的当前显示器集）定义在 `frameworks/base/services/core/java/com/android/server/display/DisplayManagerService.java:314`。
 
-The `MSG_REQUEST_TRAVERSAL` message is particularly important: when
-display configuration changes, DMS must schedule a traversal in
-SurfaceFlinger to apply the new display parameters (layer stack
-assignment, display projection, display mode).
+`MSG_REQUEST_TRAVERSAL` 消息尤为重要：当显示配置变化时，DMS 必须在 SurfaceFlinger 中调度一次遍历，以应用新的显示参数（层栈分配、显示投射、显示模式）。
+## 24.2 DisplayArea 层次结构
 
----
+### 24.2.1 什么是 DisplayArea？
 
-## 24.2 DisplayArea Hierarchy
-
-### 24.2.1 What Is a DisplayArea?
-
-Below `DisplayContent` (the `WindowContainer` that represents a full logical
-display), Android organises windows into a tree of `DisplayArea` containers.
-Each `DisplayArea` groups windows that share a common feature or Z-order
-region. The class hierarchy is:
+在 `DisplayContent`（代表完整逻辑显示器的 `WindowContainer`）之下，Android 将窗口组织成 `DisplayArea` 容器的树状结构。每个 `DisplayArea` 对共享共同特性或 Z 轴顺序区域的窗口进行分组。其类层次结构为：
 
 ```mermaid
 classDiagram
@@ -480,49 +374,35 @@ classDiagram
     DisplayArea <|-- DisplayArea_Dimmable
 ```
 
-The Javadoc for `DisplayArea` explains the three flavours that enforce
-Z-order correctness:
+`DisplayArea` 的 Javadoc 解释了确保 Z 轴顺序正确性的三种变体：
 
-```
-DisplayAreas come in three flavors:
-- BELOW_TASKS: Can only contain BELOW_TASK DisplayAreas and WindowTokens
-   that go below tasks.
-- ABOVE_TASKS: Can only contain ABOVE_TASK DisplayAreas and WindowTokens
-   that go above tasks.
-- ANY: Can contain any kind of DisplayArea, and any kind of WindowToken
-   or the Task container.
-```
+__CODE_6ebdc70ic__
 
-### 24.2.2 Feature IDs
+### 24.2.2 特性 ID
 
-Each `DisplayArea` carries a `mFeatureId` that identifies its purpose. The
-standard feature IDs are defined in `DisplayAreaOrganizer`:
+每个 `DisplayArea` 携带一个标识其用途的 `mFeatureId`。标准特性 ID 在 `DisplayAreaOrganizer` 中定义：
 
-| Feature ID | Constant | Value | Purpose |
+| 特性 ID | 常量 | 值 | 用途 |
 |-----------|----------|-------|---------|
-| `FEATURE_ROOT` | `FEATURE_SYSTEM_FIRST` | 0 | Root of the hierarchy |
-| `FEATURE_DEFAULT_TASK_CONTAINER` | `FEATURE_SYSTEM_FIRST + 1` | 1 | Default container for Tasks |
-| `FEATURE_WINDOW_TOKENS` | `FEATURE_SYSTEM_FIRST + 2` | 2 | Container for non-Task window tokens |
-| `FEATURE_ONE_HANDED` | `FEATURE_SYSTEM_FIRST + 3` | 3 | One-handed mode scaling |
-| `FEATURE_TOP_LEVEL_ZOOM` | `FEATURE_SYSTEM_FIRST + 4` | 4 | Top-level zoom layer (the AOSP feature bound here is named "WindowedMagnification") |
-| `FEATURE_FULLSCREEN_MAGNIFICATION` | `FEATURE_SYSTEM_FIRST + 5` | 5 | Fullscreen magnification |
-| `FEATURE_HIDE_DISPLAY_CUTOUT` | `FEATURE_SYSTEM_FIRST + 6` | 6 | Content below cutout |
-| `FEATURE_IME_PLACEHOLDER` | `FEATURE_SYSTEM_FIRST + 7` | 7 | IME container position |
-| `FEATURE_IME` | `FEATURE_SYSTEM_FIRST + 8` | 8 | Actual IME container |
-| `FEATURE_WINDOWING_LAYER` | `FEATURE_SYSTEM_FIRST + 9` | 9 | Fallback windowing layer |
-| `FEATURE_APP_ZOOM_OUT` | `FEATURE_SYSTEM_FIRST + 10` | 10 | App zoom-out support |
+| `FEATURE_ROOT` | `FEATURE_SYSTEM_FIRST` | 0 | 层次结构的根 |
+| `FEATURE_DEFAULT_TASK_CONTAINER` | `FEATURE_SYSTEM_FIRST + 1` | 1 | Task 的默认容器 |
+| `FEATURE_WINDOW_TOKENS` | `FEATURE_SYSTEM_FIRST + 2` | 2 | 非 Task 窗口令牌的容器 |
+| `FEATURE_ONE_HANDED` | `FEATURE_SYSTEM_FIRST + 3` | 3 | 单手模式缩放 |
+| `FEATURE_TOP_LEVEL_ZOOM` | `FEATURE_SYSTEM_FIRST + 4` | 4 | 顶层缩放层（此处绑定的 AOSP 特性名为 "WindowedMagnification"） |
+| `FEATURE_FULLSCREEN_MAGNIFICATION` | `FEATURE_SYSTEM_FIRST + 5` | 5 | 全屏放大 |
+| `FEATURE_HIDE_DISPLAY_CUTOUT` | `FEATURE_SYSTEM_FIRST + 6` | 6 | 显示挖孔下方内容 |
+| `FEATURE_IME_PLACEHOLDER` | `FEATURE_SYSTEM_FIRST + 7` | 7 | IME 容器位置 |
+| `FEATURE_IME` | `FEATURE_SYSTEM_FIRST + 8` | 8 | 实际的 IME 容器 |
+| `FEATURE_WINDOWING_LAYER` | `FEATURE_SYSTEM_FIRST + 9` | 9 | 回退窗口层 |
+| `FEATURE_APP_ZOOM_OUT` | `FEATURE_SYSTEM_FIRST + 10` | 10 | 应用缩小支持 |
 
-Vendor features use `FEATURE_VENDOR_FIRST` (10001) through
-`FEATURE_VENDOR_LAST` (20001), allowing OEMs to define custom DisplayArea
-hierarchy nodes (e.g., automotive rear-display areas, dual-screen features).
+厂商特性使用 `FEATURE_VENDOR_FIRST` (10001) 到 `FEATURE_VENDOR_LAST` (20001)，允许 OEM 定义自定义的 DisplayArea 层次节点（例如，车载后部显示区域、双屏特性）。
 
 ### 24.2.3 DisplayAreaPolicyBuilder
 
-The `DisplayAreaPolicyBuilder` constructs the hierarchy tree by taking a set
-of `Feature` definitions and building the necessary intermediate
-`DisplayArea` nodes to satisfy the Z-ordering constraints.
+`DisplayAreaPolicyBuilder` 通过接受一组 `Feature` 定义并构建必要的中间 `DisplayArea` 节点来满足 Z 轴排序约束，从而构建层次结构树。
 
-A typical AOSP `DefaultDisplayAreaPolicy` builds this hierarchy:
+典型的 AOSP `DefaultDisplayAreaPolicy` 构建如下层次结构：
 
 ```mermaid
 graph TD
@@ -544,23 +424,15 @@ graph TD
     WM --> ATW
 ```
 
-The builder works by:
+该构建器的工作原理是：
 
-1. Collecting all `Feature` definitions, each targeting a range of window
-   types (e.g., "WindowedMagnification" covers everything up to
-   `TYPE_ACCESSIBILITY_MAGNIFICATION_OVERLAY`).
-2. For each Z-order slot (the 36-layer model from window type constants),
-   determining which features apply.
-3. Creating intermediate `DisplayArea` nodes wherever a feature boundary
-   crosses a Z-order boundary, splitting the tree to maintain correct
-   ordering.
+1. 收集所有 `Feature` 定义，每个定义针对一系列窗口类型（例如，"WindowedMagnification" 覆盖所有类型直到 `TYPE_ACCESSIBILITY_MAGNIFICATION_OVERLAY`）。
+2. 对于每个 Z 轴顺序槽位（窗口类型常量中的 36 层模型），确定哪些特性适用。
+3. 在特性边界跨越 Z 轴边界的位置创建中间 `DisplayArea` 节点，分割树以保持正确的顺序。
 
-### 24.2.4 DisplayAreaGroup for Multi-Root Hierarchies
+### 24.2.4 用于多根层次结构的 DisplayAreaGroup
 
-The builder supports multiple root hierarchies through
-`DisplayAreaGroup`, which is critical for automotive and foldable devices.
-The code example in `DisplayAreaPolicyBuilder` shows how to create
-separate roots for front and rear displays:
+构建器通过 `DisplayAreaGroup` 支持多个根层次结构，这对于汽车设备和可折叠设备至关重要。`DisplayAreaPolicyBuilder` 中的代码示例展示了如何为前置和后置显示屏创建独立的根：
 
 ```java
 // Example from DisplayAreaPolicyBuilder Javadoc:
@@ -577,29 +449,18 @@ return new DisplayAreaPolicyBuilder()
     .build(wmService, content);
 ```
 
-The `selectRootForWindowFunc` is a `BiFunction<Integer, Bundle,
-RootDisplayArea>` that routes each window token to the appropriate root
-based on window type and launch options.
+`selectRootForWindowFunc` 是一个 `BiFunction<Integer, Bundle, RootDisplayArea>`，根据窗口类型和启动选项将每个窗口令牌路由到适当的根。
 
-### 24.2.5 Hierarchy Validation Rules
+### 24.2.5 层次结构验证规则
 
-The `DisplayAreaPolicyBuilder.validate()` method enforces strict structural
-constraints on the hierarchy:
+`DisplayAreaPolicyBuilder.validate()` 方法对层次结构强制执行严格的结构约束：
 
-1. **Unique IDs for roots and TDAs**: Every `RootDisplayArea` and
-   `TaskDisplayArea` must have a globally unique feature ID.
-2. **Unique feature IDs per root**: `Feature` nodes below the same
-   `RootDisplayArea` must have unique IDs, but features below different
-   roots may share IDs (enabling cross-root organizing).
-3. **Exactly one IME container**: The IME container must exist in exactly
-   one hierarchy builder.
-4. **Exactly one default TDA**: One `TaskDisplayArea` must have the ID
-   `FEATURE_DEFAULT_TASK_CONTAINER`.
-5. **ID range limit**: No ID may exceed `FEATURE_VENDOR_LAST` (20001).
-6. **Valid windowing layer**: The root hierarchy must contain a windowing
-   layer (`FEATURE_TOP_LEVEL_ZOOM` or `FEATURE_WINDOWING_LAYER`)
-   at the top level. If absent, the builder automatically inserts a
-   `FEATURE_WINDOWING_LAYER`.
+1. **根和 TDA 的唯一 ID**：每个 `RootDisplayArea` 和 `TaskDisplayArea` 必须具有全局唯一的特性 ID。
+2. **每个根下特性 ID 唯一**：同一 `RootDisplayArea` 下的 `Feature` 节点必须具有唯一 ID，但不同根下的特性可以共享 ID（允许跨根组织）。
+3. **恰好一个 IME 容器**：IME 容器必须恰好存在于一个层次结构构建器中。
+4. **恰好一个默认 TDA**：一个 `TaskDisplayArea` 必须具有 ID `FEATURE_DEFAULT_TASK_CONTAINER`。
+5. **ID 范围限制**：任何 ID 不得超过 `FEATURE_VENDOR_LAST` (20001)。
+6. **有效的窗口层**：根层次结构必须在顶层包含一个窗口层（`FEATURE_TOP_LEVEL_ZOOM` 或 `FEATURE_WINDOWING_LAYER`）。如果缺少，构建器会自动插入一个 `FEATURE_WINDOWING_LAYER`。
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/DisplayAreaPolicyBuilder.java
@@ -611,10 +472,9 @@ if (!mRootHierarchyBuilder.hasValidWindowingLayer()) {
 }
 ```
 
-### 24.2.6 Feature Definition and Window Type Targeting
+### 24.2.6 特性定义与窗口类型定位
 
-Each `Feature` targets a set of window types using a builder pattern
-that supports ranges and exceptions:
+每个 `Feature` 使用一个支持范围和排除的构建器模式来定位一组窗口类型：
 
 ```java
 // Example: WindowedMagnification targets everything below
@@ -627,21 +487,18 @@ new Feature.Builder(wmService.mPolicy, "WindowedMagnification",
     .build()
 ```
 
-The `Feature.Builder` methods:
+`Feature.Builder` 方法：
 
-- `all()` -- Target all window types
-- `upTo(type)` -- Target all types up to and including the given type
-- `except(type)` -- Exclude a specific type from the range
-- `and(type)` -- Add a specific type to the set
-- `setNewDisplayAreaSupplier()` -- Custom DisplayArea factory (e.g.,
-  `Dimmable` for magnification dimming support)
-- `setExcludeRoundedCornerOverlay()` -- Whether to exclude rounded corner
-  overlay windows
+- `all()` – 定位所有窗口类型
+- `upTo(type)` – 定位所有类型直到并包括给定类型
+- `except(type)` – 从范围中排除特定类型
+- `and(type)` – 向集合中添加特定类型
+- `setNewDisplayAreaSupplier()` – 自定义 DisplayArea 工厂（例如，用于放大调暗支持的 `Dimmable`）
+- `setExcludeRoundedCornerOverlay()` – 是否排除圆角覆盖窗口
 
-### 24.2.7 The Build Algorithm
+### 24.2.7 构建算法
 
-The `HierarchyBuilder.build()` method implements the core algorithm for
-generating the DisplayArea tree:
+`HierarchyBuilder.build()` 方法实现了生成 DisplayArea 树的核心算法：
 
 ```mermaid
 flowchart TD
@@ -661,19 +518,15 @@ flowchart TD
     L --> M["Complete hierarchy"]
 ```
 
-The algorithm ensures that:
+该算法确保：
 
-- A `DisplayArea` exists for each contiguous range of Z-order slots that
-  share the same Feature set.
-- Features that span only a subset of the Z-order space get their own
-  nested `DisplayArea` nodes.
-- The `TaskDisplayArea` is inserted at exactly `APPLICATION_LAYER`
-  (the Z-order position between below-task and above-task windows).
+- 为每个共享相同 Feature 集的连续 Z 轴顺序槽位范围创建一个 `DisplayArea`。
+- 仅跨 Z 轴空间子集的特性获得它们自己的嵌套 `DisplayArea` 节点。
+- `TaskDisplayArea` 被精确插入到 `APPLICATION_LAYER`（任务下方窗口和上方窗口之间的 Z 轴位置）。
 
 ### 24.2.8 DefaultSelectRootForWindowFunction
 
-When multiple roots exist (e.g., automotive front/rear displays), the
-`DefaultSelectRootForWindowFunction` routes window tokens:
+当存在多个根时（例如，汽车前后显示屏），`DefaultSelectRootForWindowFunction` 路由窗口令牌：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/DisplayAreaPolicyBuilder.java
@@ -693,33 +546,21 @@ public RootDisplayArea apply(Integer windowType, Bundle options) {
 }
 ```
 
-The routing key is `KEY_ROOT_DISPLAY_AREA_ID` in the `ActivityOptions`
-bundle, allowing launchers and system components to direct windows to
-specific roots.
+路由关键字是 `ActivityOptions` 包中的 `KEY_ROOT_DISPLAY_AREA_ID`，允许启动器和系统组件将窗口定向到特定根。
 
-### 24.2.9 DisplayArea Organizers
+### 24.2.9 DisplayArea 组织器
 
-Shell and SystemUI can register `IDisplayAreaOrganizer` implementations to
-receive callbacks when specific feature DisplayAreas appear, change, or
-vanish. This is the mechanism that enables:
+Shell 和 SystemUI 可以注册 `IDisplayAreaOrganizer` 实现，以在特定特性的 DisplayArea 出现、改变或消失时接收回调。这是实现以下功能的机制：
 
-- **One-handed mode**: Registers for `FEATURE_ONE_HANDED`, then scales and
-  translates the DisplayArea.
-- **Windowed magnification**: Registers the "WindowedMagnification" feature,
-  which is bound to `FEATURE_TOP_LEVEL_ZOOM`.
-- **App zoom-out**: Registers for `FEATURE_APP_ZOOM_OUT`.
+- **单手模式**：注册 `FEATURE_ONE_HANDED`，然后缩放和平移该 DisplayArea。
+- **窗口化放大**：注册 "WindowedMagnification" 特性，该特性绑定到 `FEATURE_TOP_LEVEL_ZOOM`。
+- **应用缩小**：注册 `FEATURE_APP_ZOOM_OUT`。
 
-The `DisplayAreaOrganizerController` manages the registration and dispatches
-`onDisplayAreaAppeared`, `onDisplayAreaInfoChanged`, and
-`onDisplayAreaVanished` callbacks. The organizer receives a
-`SurfaceControl` leash that it can reparent or transform.
+`DisplayAreaOrganizerController` 管理注册过程并分发 `onDisplayAreaAppeared`、`onDisplayAreaInfoChanged` 和 `onDisplayAreaVanished` 回调。组织器收到一个 `SurfaceControl` 缰绳，可以重新父级化或变换。
 
-### 24.2.10 Orientation Handling in DisplayAreas
+### 24.2.10 DisplayArea 中的方向处理
 
-`DisplayArea` has a critical role in orientation management through the
-`mSetIgnoreOrientationRequest` flag. When set, the DisplayArea ignores
-fixed-orientation requests from apps below it, showing them in letterbox
-instead of rotating the entire display:
+`DisplayArea` 通过 `mSetIgnoreOrientationRequest` 标志在方向管理中扮演关键角色。设置后，该 DisplayArea 会忽略其下应用的固定方向请求，以非全屏信箱模式显示它们，而不是旋转整个显示屏：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/DisplayArea.java
@@ -733,21 +574,14 @@ boolean setIgnoreOrientationRequest(boolean ignoreOrientationRequest) {
 }
 ```
 
-This is used on large-screen devices (tablets, foldables in open posture)
-where rotating the entire display for a portrait-only app would be
-undesirable. The DisplayArea suppresses the orientation request, and the
-app is shown letterboxed within the current display orientation.
+这在大型屏幕设备（平板电脑、展开状态的可折叠设备）上使用，因为为仅竖屏应用旋转整个显示屏是不可取的。DisplayArea 会抑制该方向请求，并在当前显示屏方向中以信箱模式显示应用。
 
 ---
+## 24.3 显示刷新与 VSYNC
 
-## 24.3 Display Refresh and VSYNC
+### 24.3.1 VSYNC 流水线（Pipeline）
 
-### 24.3.1 The VSYNC Pipeline
-
-VSYNC (Vertical Synchronization) is the heartbeat of the display system.
-Every frame displayed on screen begins with a VSYNC signal from the
-display hardware. Android's VSYNC pipeline transforms raw hardware interrupts
-into precisely timed callbacks at multiple points in the rendering chain.
+VSYNC（垂直同步，Vertical Synchronization）是显示系统的心跳。屏幕上显示的每一帧都始于来自显示硬件的 VSYNC 信号。Android 的 VSYNC 流水线将原始硬件中断转换为渲染链中多个节点上精确定时的回调。
 
 ```mermaid
 graph LR
@@ -781,12 +615,9 @@ graph LR
     ET_SF -->|"wakeup"| CE2["CompositionEngine<br/>present()"]
 ```
 
-### 24.3.2 VSyncPredictor: The Timing Model
+### 24.3.2 VSyncPredictor：定时模型
 
-`VSyncPredictor` maintains a linear regression model of VSYNC timing.
-Rather than relying solely on the latest hardware timestamp, it collects a
-history of timestamps and fits a line (slope + intercept) to predict future
-VSYNC events:
+`VSyncPredictor` 维护了一个 VSYNC 定时的线性回归模型。它并非仅依赖最新的硬件时间戳，而是收集历史时间戳并拟合一条直线（斜率 + 截距）来预测未来的 VSYNC 事件：
 
 ```cpp
 // frameworks/native/services/surfaceflinger/Scheduler/VSyncPredictor.h
@@ -796,21 +627,13 @@ struct Model {
 };
 ```
 
-The predictor accepts timestamps via `addVsyncTimestamp()`, filters outliers
-(using `outlierTolerancePercent`), and requires a minimum number of samples
-(`minimumSamplesForPrediction`) before generating predictions. This
-filtering is essential because hardware VSYNC timestamps can jitter by
-tens of microseconds due to display controller timing granularity.
+预测器通过 `addVsyncTimestamp()` 接收时间戳，过滤异常值（使用 `outlierTolerancePercent`），并在生成预测前要求最少数量的样本（`minimumSamplesForPrediction`）。这种过滤至关重要，因为硬件 VSYNC 时间戳可能因显示控制器定时的粒度而抖动数十微秒。
 
-The `nextAnticipatedVSyncTimeFrom()` method returns the next predicted
-VSYNC time from a given timepoint, which is used by the dispatch system to
-schedule callbacks precisely.
+`nextAnticipatedVSyncTimeFrom()` 方法返回从给定时间点开始的下一个预测 VSYNC 时间，调度系统使用该时间精确安排回调。
 
-### 24.3.3 VSyncDispatchTimerQueue: Callback Scheduling
+### 24.3.3 VSyncDispatchTimerQueue：回调调度
 
-`VSyncDispatchTimerQueue` translates predicted VSYNC times into actual
-timer-based wakeups. Each registered callback is represented by a
-`VSyncDispatchTimerQueueEntry` with three states:
+`VSyncDispatchTimerQueue` 将预测的 VSYNC 时间转换为实际的基于定时器的唤醒。每个已注册的回调由一个 `VSyncDispatchTimerQueueEntry` 表示，具有三种状态：
 
 ```mermaid
 stateDiagram-v2
@@ -821,29 +644,22 @@ stateDiagram-v2
     Armed --> Disarmed : cancel
 ```
 
-Each entry carries `ScheduleTiming` that specifies:
+每个条目携带 `ScheduleTiming`，指定：
 
-- **workDuration** -- how long before the VSYNC the callback needs to wake
-  up (e.g., app rendering might need 16ms)
-- **readyDuration** -- additional time needed after work completes before
-  the VSYNC deadline
-- **earliestVsync** -- the earliest VSYNC this callback is interested in
+- **workDuration** —— 回调需要在 VSYNC 之前多久唤醒（例如，应用渲染可能需要 16 毫秒）
+- **readyDuration** —— 工作完成后到 VSYNC 截止时间之前所需的额外时间
+- **earliestVsync** —— 该回调感兴趣的最早 VSYNC
 
-The timer queue coalesces callbacks that are close in time (within
-`timerSlack`) into a single timer wakeup, reducing the number of context
-switches.
+定时器队列将在时间上接近（在 `timerSlack` 内）的回调合并为一次定时器唤醒，从而减少上下文切换次数。
 
-### 24.3.4 EventThread: VSYNC Distribution to Clients
+### 24.3.4 EventThread：向客户端分发 VSYNC
 
-Two `EventThread` instances run in SurfaceFlinger:
+SurfaceFlinger 中运行着两个 `EventThread` 实例：
 
-1. **sf EventThread** -- Wakes SurfaceFlinger's main loop for composition.
-2. **app EventThread** -- Distributes VSYNC events to applications via
-   `IDisplayEventConnection` / `BitTube`.
+1. **sf EventThread** —— 唤醒 SurfaceFlinger 的主循环以进行合成。
+2. **app EventThread** —— 通过 `IDisplayEventConnection` / `BitTube` 向应用程序分发 VSYNC 事件。
 
-`EventThreadConnection` wraps a `BitTube` (a socket pair) for zero-copy
-VSYNC event delivery to the client. The connection supports three request
-modes:
+`EventThreadConnection` 包装了一个 `BitTube`（一对套接字），用于向客户端零拷贝传递 VSYNC 事件。该连接支持三种请求模式：
 
 ```cpp
 // frameworks/native/services/surfaceflinger/Scheduler/EventThread.h
@@ -856,28 +672,21 @@ enum class VSyncRequest {
 };
 ```
 
-### 24.3.5 Choreographer: Java-Side VSYNC Consumption
+### 24.3.5 Choreographer：Java 端的 VSYNC 消费
 
-On the Java side, `Choreographer` receives VSYNC events from the app
-EventThread through a `DisplayEventReceiver` and dispatches them to
-registered callbacks in priority order:
+在 Java 端，`Choreographer` 通过 `DisplayEventReceiver` 从应用 EventThread 接收 VSYNC 事件，并按优先级顺序分发给已注册的回调：
 
-1. **CALLBACK_INPUT** -- Input event processing
-2. **CALLBACK_ANIMATION** -- Property animations, Transitions
-3. **CALLBACK_INSETS_ANIMATION** -- WindowInsets animations
-4. **CALLBACK_TRAVERSAL** -- View measure/layout/draw
-5. **CALLBACK_COMMIT** -- Post-draw commit
+1. **CALLBACK_INPUT** —— 输入事件处理
+2. **CALLBACK_ANIMATION** —— 属性动画、过渡动画
+3. **CALLBACK_INSETS_ANIMATION** —— WindowInsets 动画
+4. **CALLBACK_TRAVERSAL** —— View 测量/布局/绘制
+5. **CALLBACK_COMMIT** —— 绘制后提交
 
-Each Activity's `ViewRootImpl` registers a `CALLBACK_TRAVERSAL` with
-Choreographer. When `requestLayout()` or `invalidate()` is called, the
-ViewRootImpl schedules itself with Choreographer, which waits for the next
-VSYNC before executing the traversal.
+每个 Activity 的 `ViewRootImpl` 向 Choreographer 注册一个 `CALLBACK_TRAVERSAL`。当调用 `requestLayout()` 或 `invalidate()` 时，ViewRootImpl 会向 Choreographer 安排自身，Choreographer 等待下一个 VSYNC 后再执行遍历。
 
-### 24.3.6 RefreshRateSelector: Display Mode Selection
+### 24.3.6 RefreshRateSelector：显示模式选择
 
-`RefreshRateSelector` is the policy engine that selects the optimal display
-refresh rate from the modes supported by the hardware. It considers
-multiple inputs:
+`RefreshRateSelector` 是策略引擎，负责从硬件支持的模式中选择最优的显示刷新率。它考虑多种输入：
 
 ```mermaid
 graph TD
@@ -911,38 +720,33 @@ graph TD
     RRS --> MODE["Selected FrameRateMode<br/>(e.g., 120Hz display, 60Hz render)"]
 ```
 
-The `LayerVoteType` enum captures the different ways a layer can express
-its refresh rate preference:
+`LayerVoteType` 枚举捕获了一个图层表达其刷新率偏好的不同方式：
 
-| Vote Type | Description |
+| 投票类型 | 描述 |
 |-----------|-------------|
-| `NoVote` | Layer does not care about refresh rate |
-| `Min` | Requests minimum available rate (power saving) |
-| `Max` | Requests maximum available rate (smoothness) |
-| `Heuristic` | Platform-calculated rate from content analysis |
-| `ExplicitDefault` | App-requested rate with Default compatibility |
-| `ExplicitExactOrMultiple` | App-requested rate, exact or integer multiple |
-| `ExplicitExact` | App-requested rate, exact match only |
-| `ExplicitGte` | App-requested rate, greater-than-or-equal |
-| `ExplicitCategory` | App-requested frame rate category (Normal/High) |
+| `NoVote` | 图层不关心刷新率 |
+| `Min` | 请求最低可用刷新率（省电） |
+| `Max` | 请求最高可用刷新率（流畅） |
+| `Heuristic` | 平台根据内容分析计算出的刷新率 |
+| `ExplicitDefault` | 应用请求的刷新率，使用默认兼容性 |
+| `ExplicitExactOrMultiple` | 应用请求的刷新率，精确或整数倍 |
+| `ExplicitExact` | 应用请求的刷新率，仅精确匹配 |
+| `ExplicitGte` | 应用请求的刷新率，大于等于 |
+| `ExplicitCategory` | 应用请求的帧率类别（Normal/High） |
 
-The selector operates under a `Policy` that defines:
+选择器在一个 `Policy` 下运行，该策略定义了：
 
-- `defaultMode` -- the mode to use when there are no strong preferences
-- `primaryRanges` -- the physical and render FPS ranges
-- `appRequestRanges` -- the app-visible FPS ranges
-- `allowGroupSwitching` -- whether to switch between mode groups
-- `idleScreenConfigOpt` -- idle timer configuration
+- `defaultMode` —— 当没有强烈偏好时使用的模式
+- `primaryRanges` —— 物理和渲染 FPS 范围
+- `appRequestRanges` —— 应用可见的 FPS 范围
+- `allowGroupSwitching` —— 是否允许在模式组之间切换
+- `idleScreenConfigOpt` —— 空闲定时器配置
 
-The kMinSupportedFrameRate is 20 Hz -- below this, content would appear
-visibly choppy. Frame rate categories define thresholds: Normal starts at
-60 Hz, High starts at 90 Hz.
+最低支持的帧率为 20 Hz——低于此值，内容将明显卡顿。帧率类别定义了阈值：Normal 从 60 Hz 开始，High 从 90 Hz 开始。
 
-### 24.3.7 Scheduler: Orchestrating Frame Production
+### 24.3.7 Scheduler：协调帧生成
 
-The `Scheduler` class is the top-level coordinator that ties together VSYNC
-prediction, event threading, and mode selection. It inherits from both
-`IEventThreadCallback` and `MessageQueue`:
+`Scheduler` 类是顶层协调器，将 VSYNC 预测、事件线程和模式选择结合在一起。它同时继承自 `IEventThreadCallback` 和 `MessageQueue`：
 
 ```cpp
 // frameworks/native/services/surfaceflinger/Scheduler/Scheduler.h
@@ -951,24 +755,15 @@ class Scheduler : public IEventThreadCallback, android::impl::MessageQueue {
 };
 ```
 
-Key concepts:
+关键概念：
 
-- **Pacesetter display**: In multi-display configurations, one physical
-  display is designated the "pacesetter" that drives the composition
-  cadence. The scheduler uses `designatePacesetterDisplay()` to select it
-  automatically, or `forcePacesetterDisplay()` to override.
+- **节拍器显示（Pacesetter display）**：在多显示配置中，一个物理显示被指定为“节拍器”，驱动合成节奏。调度器使用 `designatePacesetterDisplay()` 自动选择，或使用 `forcePacesetterDisplay()` 覆盖。
+- **VsyncModulator**：根据工作负载动态调整 VSYNC 偏移量。当一帧即将错过截止时间时，调制器可以提前应用 VSYNC 相位，以提供更多渲染时间。
+- **LayerHistory**：使用启发式方法跟踪每层帧生成速率，为 `RefreshRateSelector` 提供 `LayerRequirement` 输入。
 
-- **VsyncModulator**: Adjusts VSYNC offsets dynamically based on workload.
-  When a frame is about to miss its deadline, the modulator can advance
-  the app VSYNC phase to give more rendering time.
+### 24.3.8 VsyncConfiguration：相位偏移
 
-- **LayerHistory**: Tracks per-layer frame production rates using heuristics
-  to provide `LayerRequirement` inputs to `RefreshRateSelector`.
-
-### 24.3.8 VsyncConfiguration: Phase Offsets
-
-`VsyncConfiguration` maps refresh rates to VSYNC offset configurations.
-Each configuration defines timing for three scenarios:
+`VsyncConfiguration` 将刷新率映射到 VSYNC 偏移配置。每个配置定义了三种场景的定时：
 
 ```cpp
 // frameworks/native/services/surfaceflinger/Scheduler/VsyncConfiguration.h
@@ -979,30 +774,22 @@ struct VsyncConfigSet {
 };
 ```
 
-Each `VsyncConfig` contains:
+每个 `VsyncConfig` 包含：
 
-- **sfOffset** / **sfWorkDuration**: When SurfaceFlinger wakes relative
-  to VSYNC
-- **appOffset** / **appWorkDuration**: When apps wake relative to VSYNC
+- **sfOffset** / **sfWorkDuration**：SurfaceFlinger 相对于 VSYNC 唤醒的时间
+- **appOffset** / **appWorkDuration**：应用相对于 VSYNC 唤醒的时间
 
-The offset strategy:
+偏移策略：
 
-- **Late (normal)**: App wakes early in the VSYNC period, renders, then
-  SF wakes later to composite and present. This maximises the time
-  available for app rendering.
-- **Early (transaction heavy)**: Both app and SF wake earlier to handle
-  the extra transaction processing work.
-- **Early GPU (GPU composition)**: SF wakes earlier because GPU composition
-  takes longer than HWC overlay composition.
+- **Late（正常）**：应用在 VSYNC 周期早期唤醒并渲染，然后 SF 稍后唤醒进行合成和呈现。这最大化了应用可用的渲染时间。
+- **Early（事务繁重）**：应用和 SF 都更早唤醒，以处理额外的事务处理工作。
+- **Early GPU（GPU 合成）**：SF 更早唤醒，因为 GPU 合成比 HWC 覆盖合成花费更长时间。
 
-The legacy `PhaseOffsets` implementation used fixed nanosecond offsets.
-The modern `WorkDuration` implementation uses duration-based scheduling
-that adapts better to different refresh rates.
+传统的 `PhaseOffsets` 实现使用固定的纳秒偏移。现代的 `WorkDuration` 实现使用基于持续时间的调度，能更好地适应不同的刷新率。
 
-### 24.3.9 VsyncModulator: Dynamic Offset Switching
+### 24.3.9 VsyncModulator：动态偏移切换
 
-`VsyncModulator` switches between Early, EarlyGpu, and Late VSYNC
-configurations based on runtime conditions:
+`VsyncModulator` 根据运行时条件在 Early、EarlyGpu 和 Late VSYNC 配置之间切换：
 
 ```cpp
 // frameworks/native/services/surfaceflinger/Scheduler/VsyncModulator.h
@@ -1013,17 +800,12 @@ class VsyncModulator : public IBinder::DeathRecipient {
 };
 ```
 
-The modulator maintains frame counters:
+调制器维护帧计数器：
 
-- **Early transaction frames**: After a transaction is scheduled, keep
-  early offsets for at least `MIN_EARLY_TRANSACTION_FRAMES` (2) frames
-  plus a time delay (`MIN_EARLY_TRANSACTION_TIME`) to avoid races with
-  transaction commit.
-- **Early GPU frames**: After GPU composition is used, keep early GPU
-  offsets for `MIN_EARLY_GPU_FRAMES` (2) frames as a low-pass filter
-  against alternating composition strategies.
+- **Early transaction frames**：在事务被调度后，至少保持 early 偏移 `MIN_EARLY_TRANSACTION_FRAMES`（2）帧加上一个时间延迟（`MIN_EARLY_TRANSACTION_TIME`），以避免与事务提交发生竞争。
+- **Early GPU frames**：在使用 GPU 合成后，作为对抗交替合成策略的低通滤波器，保持 early GPU 偏移 `MIN_EARLY_GPU_FRAMES`（2）帧。
 
-The state transitions:
+状态转换：
 
 ```mermaid
 stateDiagram-v2
@@ -1037,38 +819,30 @@ stateDiagram-v2
     Early --> Late : onRefreshRateChangeCompleted
 ```
 
-### 24.3.10 VsyncSchedule: Per-Display VSYNC
+### 24.3.10 VsyncSchedule：按显示 VSYNC
 
-`VsyncSchedule` encapsulates the complete VSYNC infrastructure for a
-single physical display:
+`VsyncSchedule` 封装了单个物理显示完整的 VSYNC 基础设施：
 
-- A `VSyncTracker` (usually `VSyncPredictor`) for timing model
-- A `VSyncDispatch` (usually `VSyncDispatchTimerQueue`) for callback
-  scheduling
-- A `VSyncController` for receiving hardware VSYNC timestamps
+- 一个 `VSyncTracker`（通常是 `VSyncPredictor`）用于定时模型
+- 一个 `VSyncDispatch`（通常是 `VSyncDispatchTimerQueue`）用于回调调度
+- 一个 `VSyncController` 用于接收硬件 VSYNC 时间戳
 
-In multi-display configurations, each physical display has its own
-`VsyncSchedule`. The pacesetter display's schedule drives the main
-composition loop, while secondary displays use their own schedules
-for VSYNC event distribution.
+在多显示配置中，每个物理显示都有自己的 `VsyncSchedule`。节拍器显示的调度驱动主合成循环，而辅助显示使用各自的调度进行 VSYNC 事件分发。
 
-### 24.3.11 Frame Timeline
+### 24.3.11 帧时间线（Frame Timeline）
 
-Android's `FrameTimeline` (in the Scheduler directory) tracks the lifecycle
-of every frame through the system, recording:
+Android 的 `FrameTimeline`（位于 Scheduler 目录中）跟踪系统中每一帧的生命周期，记录：
 
-- Expected and actual app render start times
-- Expected and actual presentation times (VSYNC)
-- GPU completion fences
-- Present fences from the display
+- 预期的和实际的应用渲染开始时间
+- 预期的和实际的呈现时间（VSYNC）
+- GPU 完成围栏（fence）
+- 来自显示的呈现围栏（present fence）
 
-This data powers the `dumpsys SurfaceFlinger --frametimeline` debugging
-output and feeds into `perfetto` traces for performance analysis.
+这些数据为 `dumpsys SurfaceFlinger --frametimeline` 调试输出提供支持，并馈入 `perfetto` 跟踪以进行性能分析。
 
-### 24.3.12 Idle Timer and Power Optimization
+### 24.3.12 空闲定时器与功耗优化
 
-The `RefreshRateSelector` supports an idle screen configuration that
-reduces refresh rate when the display content is static:
+`RefreshRateSelector` 支持空闲屏幕配置，当显示内容静态时降低刷新率：
 
 ```cpp
 // RefreshRateSelector.h
@@ -1079,32 +853,18 @@ struct Policy {
 };
 ```
 
-The `OneShotTimer` in the Scheduler fires after a configurable idle
-period, signalling the `RefreshRateSelector` to lower the refresh rate.
-Any new content update (buffer queue activity, touch event) resets the
-timer. This is a significant power optimization: a phone showing a
-static document drops from 120 Hz to 60 Hz (or lower) after a few
-seconds of inactivity.
+调度器中的 `OneShotTimer` 在可配置的空闲时间后触发，向 `RefreshRateSelector` 发送信号以降低刷新率。任何新的内容更新（缓冲区队列活动、触摸事件）都会重置定时器。这是一项重要的功耗优化：显示静态文档的手机在几秒钟无操作后，从 120 Hz 降至 60 Hz（或更低）。
 
-### 24.3.13 SmallAreaDetection
+### 24.3.13 小区域检测（SmallAreaDetection）
 
-`SmallAreaDetectionAllowMappings` enables per-UID small-area detection
-thresholds. When enabled, SurfaceFlinger can reduce the refresh rate for
-layers that update only a small percentage of the screen (e.g., a blinking
-cursor), preventing those layers from forcing the entire display to run at
-a high refresh rate. The `SmallAreaDetectionController` in
-`DisplayManagerService` manages the allow-list of UIDs.
+`SmallAreaDetectionAllowMappings` 支持按 UID 设置小区域检测阈值。启用后，SurfaceFlinger 可以降低仅更新屏幕很小百分比（例如闪烁的光标）的图层的刷新率，防止这些图层迫使整个显示以高刷新率运行。`DisplayManagerService` 中的 `SmallAreaDetectionController` 管理 UID 的白名单。
 
 ---
+## 24.4 屏幕旋转
 
-## 24.4 Screen Rotation
+### 24.4.1 DisplayRotation：策略引擎
 
-### 24.4.1 DisplayRotation: The Policy Engine
-
-`DisplayRotation` (around 2,275 lines) owns the mapping between the requested
-orientation (from the topmost Activity) and the actual physical rotation
-of the display. It resides in `WindowManagerService` and is instantiated
-per-`DisplayContent`:
+`DisplayRotation`（约 2,275 行）负责管理从顶层 Activity 请求的方向与实际物理旋转之间的映射关系。它驻留在 `WindowManagerService` 中，并为每个 `DisplayContent` 实例化：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/DisplayRotation.java
@@ -1119,7 +879,7 @@ public class DisplayRotation {
 }
 ```
 
-The rotation decision pipeline:
+旋转决策的流水线：
 
 ```mermaid
 flowchart TD
@@ -1138,9 +898,9 @@ flowchart TD
     M --> N["Apply rotation"]
 ```
 
-### 24.4.2 Rotation Lifecycle
+### 24.4.2 旋转生命周期
 
-When a rotation occurs, the system must coordinate multiple subsystems:
+当旋转发生时，系统必须协调多个子系统：
 
 ```mermaid
 sequenceDiagram
@@ -1163,15 +923,11 @@ sequenceDiagram
     Shell->>WMS: Transition complete
 ```
 
-### 24.4.3 SeamlessRotator: Zero-Flicker Rotation
+### 24.4.3 SeamlessRotator：零闪屏旋转
 
-`SeamlessRotator` enables rotation without a blackout screen by applying
-counter-transforms to individual windows. During seamless rotation, each
-window's `SurfaceControl` is transformed to undo the display rotation,
-so from the user's perspective, the content appears stationary while the
-display orientation changes underneath.
+`SeamlessRotator` 通过对每个窗口应用反向变换，实现无黑屏旋转。在无缝旋转期间，每个窗口的 `SurfaceControl` 会被变换以抵消显示旋转效果，因此从用户视角看，内容似乎保持静止，而底层显示方向在变化。
 
-The constructor computes the transform matrix:
+构造函数计算变换矩阵：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/SeamlessRotator.java
@@ -1186,8 +942,7 @@ public SeamlessRotator(@Rotation int oldRotation, @Rotation int newRotation,
 }
 ```
 
-The `unrotate()` method applies this transform to each window's
-`SurfaceControl`:
+`unrotate()` 方法将此变换应用到每个窗口的 `SurfaceControl`：
 
 ```java
 public void unrotate(Transaction transaction, WindowContainer win) {
@@ -1198,18 +953,11 @@ public void unrotate(Transaction transaction, WindowContainer win) {
 }
 ```
 
-Additionally, `mApplyFixedTransformHint` sets a buffer transform hint on
-the SurfaceControl so that graphic producers (e.g., the app's
-`Surface`) do not allocate buffers in the new orientation prematurely --
-the hint pins the expected buffer orientation to the old rotation until
-the producer catches up.
+此外，`mApplyFixedTransformHint` 会在 `SurfaceControl` 上设置一个缓冲区变换提示，使得图形生产者（例如应用的 `Surface`）不会过早地按新方向分配缓冲区——该提示将预期的缓冲区方向固定为旧旋转方向，直到生产者赶上。
 
-### 24.4.4 AsyncRotationController: Non-Activity Windows
+### 24.4.4 AsyncRotationController：非 Activity 窗口
 
-While activities can redraw in the new orientation, non-activity windows
-(status bar, navigation bar, screen decor overlays) may take additional
-frames to update. `AsyncRotationController` manages their appearance during
-the transition:
+Activity 可以在新方向上重新绘制，但非 Activity 窗口（状态栏、导航栏、屏幕装饰覆盖层）可能需要额外帧才能更新。`AsyncRotationController` 在过渡期间管理它们的外观：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/wm/AsyncRotationController.java
@@ -1220,89 +968,63 @@ class AsyncRotationController extends FadeAnimationController
 }
 ```
 
-The controller supports four transition operations:
+该控制器支持四种过渡操作：
 
-| Op | Constant | Behavior |
-|----|----------|----------|
-| `OP_LEGACY` | 0 | Legacy non-transition path |
-| `OP_APP_SWITCH` | 1 | App open/close with rotation (fade out, then fade in) |
-| `OP_CHANGE` | 2 | Normal rotation (hide via parent leash, fade in when redrawn) |
-| `OP_CHANGE_MAY_SEAMLESS` | 3 | Potentially seamless (shell decides) |
+| 操作 | 常量 | 行为 |
+|------|------|------|
+| `OP_LEGACY` | 0 | 传统非过渡路径 |
+| `OP_APP_SWITCH` | 1 | 应用打开/关闭伴随旋转（淡出，然后淡入） |
+| `OP_CHANGE` | 2 | 普通旋转（通过父级 leash 隐藏，重绘后淡入） |
+| `OP_CHANGE_MAY_SEAMLESS` | 3 | 可能无缝（由 Shell 决定） |
 
-For seamless rotation of system windows (e.g., screen decor overlays that
-must be seamless), the controller requests individual sync transactions and
-applies the `SeamlessRotator` counter-transform to each window token.
+对于系统窗口的无缝旋转（例如必须无缝的屏幕装饰覆盖层），控制器会请求单独的同步事务，并将 `SeamlessRotator` 的反向变换应用于每个窗口令牌（window token）。
 
-### 24.4.5 Foldable Rotation Coordination
+### 24.4.5 可折叠设备的旋转协调
 
-The `FoldController` (inner class of `DisplayRotation`) handles rotation
-during fold/unfold events. It introduces a `FOLDING_RECOMPUTE_CONFIG_DELAY_MS`
-(800ms) delay when folding to closed state, preventing configuration
-changes and visual jumps during the mechanical folding motion.
+`FoldController`（`DisplayRotation` 的内部类）处理折叠/展开事件过程中的旋转。当折叠到闭合状态时，它引入一个 `FOLDING_RECOMPUTE_CONFIG_DELAY_MS`（800ms）延迟，以避免在机械折叠运动中发生配置更改和视觉跳跃。
 
-`DisplayRotationCoordinator` synchronises rotation across multiple displays
-(e.g., inner and outer displays of a foldable). When the default display
-changes rotation, it notifies other displays through a callback mechanism
-so they can coordinate their own rotation responses.
+`DisplayRotationCoordinator` 同步多个显示器（例如可折叠设备的内屏和外屏）的旋转。当默认显示器旋转变化时，它通过回调机制通知其他显示器，以便它们协调自身的旋转响应。
 
-### 24.4.6 Rotation History and Debugging
+### 24.4.6 旋转历史与调试
 
-`DisplayRotation` maintains a `RotationHistory` ring buffer that records
-every rotation change with timestamp, source (sensor, user, policy), old
-rotation, and new rotation. This is invaluable for debugging rotation
-issues:
+`DisplayRotation` 维护一个 `RotationHistory` 环形缓冲区，记录每次旋转更改及其时间戳、来源（传感器、用户、策略）、旧旋转和新旋转。这对于调试旋转问题非常宝贵：
 
 ```
 dumpsys window | grep -A 20 "RotationHistory"
 ```
 
-Similarly, `RotationLockHistory` tracks when rotation lock was toggled
-and by which mechanism (user setting, device state, camera compat).
+类似地，`RotationLockHistory` 跟踪旋转锁定何时被切换以及由哪种机制切换（用户设置、设备状态、相机兼容性）。
 
 ### 24.4.7 DisplayRotationReversionController
 
-The `DisplayRotationReversionController` handles cases where the display
-rotation should be temporarily overridden:
+`DisplayRotationReversionController` 处理显示旋转应被临时覆盖的情况：
 
-| Reversion Type | Constant | Trigger |
-|---------------|----------|---------|
-| Camera compat | `REVERSION_TYPE_CAMERA_COMPAT` | Camera app needs specific orientation |
-| Half fold | `REVERSION_TYPE_HALF_FOLD` | Device in tabletop posture |
-| No sensor | `REVERSION_TYPE_NOSENSOR` | Sensor disabled/unavailable |
+| 回退类型 | 常量 | 触发条件 |
+|----------|------|----------|
+| 相机兼容 | `REVERSION_TYPE_CAMERA_COMPAT` | 相机应用需要特定方向 |
+| 半折叠 | `REVERSION_TYPE_HALF_FOLD` | 设备处于桌面姿态 |
+| 无传感器 | `REVERSION_TYPE_NOSENSOR` | 传感器禁用/不可用 |
 
-When a reversion is active, `DisplayRotation` uses the reverted rotation
-instead of the sensor-detected rotation. Reversions are stacked and
-unwound in order.
+当回退处于激活状态时，`DisplayRotation` 使用回退后的旋转方向而不是传感器检测到的旋转方向。回退操作按顺序堆叠和展开。
 
-### 24.4.8 Rotation and Transitions Integration
+### 24.4.8 旋转与过渡的集成
 
-Screen rotation is deeply integrated with Shell Transitions (Chapter 23).
-When rotation changes, the transition system:
+屏幕旋转与 Shell Transitions（第 23 章）深度集成。当旋转改变时，过渡系统：
 
-1. **Captures a screenshot** of the pre-rotation state (or uses
-   `SeamlessRotator` for seamless transitions).
-2. **Starts a CHANGE transition** that includes the DisplayContent.
-3. **Coordinates with `AsyncRotationController`** to handle non-activity
-   windows.
-4. **Plays the rotation animation** (usually a crossfade from screenshot
-   to live content).
-5. **Waits for all windows to redraw** in the new orientation before
-   completing the transition.
+1. **捕获旋转前状态的截图**（或使用 `SeamlessRotator` 实现无缝过渡）。
+2. **启动一个 CHANGE 过渡**，包含该 `DisplayContent`。
+3. **与 `AsyncRotationController` 协调**，处理非 Activity 窗口。
+4. **播放旋转动画**（通常是从截图到实时内容的交叉淡入）。
+5. **等待所有窗口在新方向重绘完成**，然后结束过渡。
 
-The legacy rotation path (pre-Shell Transitions) used a
-`ScreenRotationAnimation` that rendered a GPU-accelerated rotation
-of the pre-rotation screenshot. The new path delegates this entirely
-to Shell, which can apply more sophisticated animations.
+传统的旋转路径（Shell Transitions 之前）使用 `ScreenRotationAnimation`，它渲染一个 GPU 加速的旋转前截图旋转。新路径将此完全委托给 Shell，Shell 可以应用更复杂的动画。
 
 ---
+## 24.5 可折叠显示支持
 
-## 24.5 Foldable Display Support
+### 24.5.1 DeviceStateManagerService：状态机
 
-### 24.5.1 DeviceStateManagerService: The State Machine
-
-`DeviceStateManagerService` manages the physical configuration of
-variable-state devices like foldables. It is the central authority for
-answering "what posture is the device in right now?"
+`DeviceStateManagerService` 管理可变状态设备（如可折叠设备）的物理配置。它是回答“设备当前处于何种姿态？”的核心权威。
 
 ```java
 // frameworks/base/services/core/java/com/android/server/devicestate/
@@ -1314,36 +1036,23 @@ public final class DeviceStateManagerService extends SystemService {
 }
 ```
 
-Each device state is described by a `DeviceState` whose behaviour is encoded as
-a set of integer *property* constants. These constants are defined in the public
-API class `android.hardware.devicestate.DeviceState`
-(`frameworks/base/core/java/android/hardware/devicestate/DeviceState.java`), not
-in the service itself:
+每个设备状态由一个 `DeviceState` 描述，其行为编码为一组整数*属性*常量。这些常量定义在公共 API 类 `android.hardware.devicestate.DeviceState`（`frameworks/base/core/java/android/hardware/devicestate/DeviceState.java`）中，而非服务自身：
 
-| Property | Description |
+| 属性 | 描述 |
 |----------|-------------|
-| `PROPERTY_FOLDABLE_HARDWARE_CONFIGURATION_FOLD_IN_CLOSED` | Device is fully folded |
-| `PROPERTY_FOLDABLE_HARDWARE_CONFIGURATION_FOLD_IN_HALF_OPEN` | Tabletop/tent posture |
-| `PROPERTY_FOLDABLE_HARDWARE_CONFIGURATION_FOLD_IN_OPEN` | Fully unfolded |
-| `PROPERTY_FOLDABLE_DISPLAY_CONFIGURATION_INNER_PRIMARY` | Inner display is primary |
-| `PROPERTY_FOLDABLE_DISPLAY_CONFIGURATION_OUTER_PRIMARY` | Outer display is primary |
-| `PROPERTY_FEATURE_DUAL_DISPLAY_INTERNAL_DEFAULT` | Dual display mode |
-| `PROPERTY_FEATURE_REAR_DISPLAY` | Rear display mode |
-| `PROPERTY_POWER_CONFIGURATION_TRIGGER_SLEEP` | This state triggers sleep |
-| `PROPERTY_POWER_CONFIGURATION_TRIGGER_WAKE` | This state triggers wake |
+| `PROPERTY_FOLDABLE_HARDWARE_CONFIGURATION_FOLD_IN_CLOSED` | 设备完全折叠 |
+| `PROPERTY_FOLDABLE_HARDWARE_CONFIGURATION_FOLD_IN_HALF_OPEN` | 桌面/帐篷姿态 |
+| `PROPERTY_FOLDABLE_HARDWARE_CONFIGURATION_FOLD_IN_OPEN` | 完全展开 |
+| `PROPERTY_FOLDABLE_DISPLAY_CONFIGURATION_INNER_PRIMARY` | 内屏为主屏 |
+| `PROPERTY_FOLDABLE_DISPLAY_CONFIGURATION_OUTER_PRIMARY` | 外屏为主屏 |
+| `PROPERTY_FEATURE_DUAL_DISPLAY_INTERNAL_DEFAULT` | 双屏模式 |
+| `PROPERTY_FEATURE_REAR_DISPLAY` | 后置显示模式 |
+| `PROPERTY_POWER_CONFIGURATION_TRIGGER_SLEEP` | 该状态触发休眠 |
+| `PROPERTY_POWER_CONFIGURATION_TRIGGER_WAKE` | 该状态触发唤醒 |
 
-### 24.5.2 Device State Providers
+### 24.5.2 设备状态提供者
 
-The `DeviceStateProvider` interface supplies the physical device state.
-`FoldableDeviceStateProvider` is the standard implementation that reads
-from the hinge angle sensor and hall effect sensor to determine the fold
-posture. The provider reports state changes to `DeviceStateManagerService`,
-which then consults the `DeviceStatePolicy` to determine the appropriate
-system response. The foldable provider and policy ship in the dedicated
-`frameworks/base/services/foldables/devicestateprovider/` module
-(`FoldableDeviceStateProvider.java`, `BookStyleDeviceStatePolicy.java`), while
-the `DeviceStatePolicy` interface lives in
-`frameworks/base/services/core/java/com/android/server/devicestate/`.
+`DeviceStateProvider` 接口提供物理设备状态。`FoldableDeviceStateProvider` 是标准实现，它读取铰链角度传感器和霍尔效应传感器以确定折叠姿态。提供者将状态变化报告给 `DeviceStateManagerService`，后者再咨询 `DeviceStatePolicy` 以确定合适的系统响应。可折叠设备提供者及策略位于专用模块 `frameworks/base/services/foldables/devicestateprovider/` 中（`FoldableDeviceStateProvider.java`、`BookStyleDeviceStatePolicy.java`），而 `DeviceStatePolicy` 接口位于 `frameworks/base/services/core/java/com/android/server/devicestate/`。
 
 ```mermaid
 graph TD
@@ -1373,24 +1082,15 @@ graph TD
     DSP -->|"wake/sleep trigger"| PM
 ```
 
-### 24.5.3 LogicalDisplayMapper: Display Swapping
+### 24.5.3 LogicalDisplayMapper：显示切换
 
-`LogicalDisplayMapper` is the key component that makes foldable display
-transitions work. When the device transitions between states (e.g., from
-CLOSED to OPEN), the mapper must:
+`LogicalDisplayMapper` 是实现可折叠显示过渡的关键组件。当设备在状态之间转换（例如从 CLOSED 到 OPEN）时，该映射器需要：
 
-1. **Identify which physical displays are enabled** in the new state using
-   `DeviceStateToLayoutMap` (a mapping from device state identifiers to
-   `Layout` objects describing which displays are active and their
-   positions).
+1. **识别新状态下哪些物理显示器已启用**：通过 `DeviceStateToLayoutMap`（从设备状态标识符到 `Layout` 对象的映射，描述哪些显示器处于活动状态及其位置）。
 
-2. **Swap the underlying `DisplayDevice`** for the default `LogicalDisplay`.
-   The logical display ID (0) stays the same, but its backing physical
-   display changes from outer to inner (or vice versa).
+2. **为默认 `LogicalDisplay` 交换底层的 `DisplayDevice`**：逻辑显示 ID（0）保持不变，但其背后的物理显示从外屏变为内屏（或相反）。
 
-3. **Manage the transition** with `mIsInTransition` flags and a timeout
-   (`TIMEOUT_STATE_TRANSITION_MILLIS = 500ms`) to handle cases where the
-   transition takes too long.
+3. **管理过渡**：使用 `mIsInTransition` 标志和超时（`TIMEOUT_STATE_TRANSITION_MILLIS = 500ms`）来处理过渡耗时过长的情况。
 
 ```mermaid
 sequenceDiagram
@@ -1411,73 +1111,46 @@ sequenceDiagram
     DMS3->>DMS3: Notify WindowManager of display change
 ```
 
-The mapper emits specific events for different scenarios. The full set of
-event bits is defined in
-`frameworks/base/services/core/java/com/android/server/display/LogicalDisplayMapper.java`;
-the ones relevant to display swapping are:
+映射器会针对不同场景发出特定事件。完整的事件位定义在 `frameworks/base/services/core/java/com/android/server/display/LogicalDisplayMapper.java` 中；与显示切换相关的事件为：
 
 ```java
 public static final int LOGICAL_DISPLAY_EVENT_SWAPPED = 1 << 3;
 public static final int LOGICAL_DISPLAY_EVENT_DEVICE_STATE_TRANSITION = 1 << 5;
 ```
 
-Alongside these, Android 17 carries dedicated bits for connected (external)
-displays and for the device-state lifecycle:
-`LOGICAL_DISPLAY_EVENT_CONNECTED` (`1 << 7`),
-`LOGICAL_DISPLAY_EVENT_DISCONNECTED` (`1 << 8`),
-`LOGICAL_DISPLAY_EVENT_REFRESH_RATE_CHANGED` (`1 << 9`),
-`LOGICAL_DISPLAY_EVENT_STATE_CHANGED` (`1 << 10`), and
-`LOGICAL_DISPLAY_EVENT_COMMITTED_STATE_CHANGED` (`1 << 11`). The connect and
-disconnect events are distinct from add and remove: a display can be physically
-connected (and reported to apps that opted in) before the system decides to
-enable a `LogicalDisplay` for it.
+此外，Android 17 为已连接（外部）显示器和设备状态生命周期引入了专用位：
+`LOGICAL_DISPLAY_EVENT_CONNECTED`（`1 << 7`）、
+`LOGICAL_DISPLAY_EVENT_DISCONNECTED`（`1 << 8`）、
+`LOGICAL_DISPLAY_EVENT_REFRESH_RATE_CHANGED`（`1 << 9`）、
+`LOGICAL_DISPLAY_EVENT_STATE_CHANGED`（`1 << 10`）以及
+`LOGICAL_DISPLAY_EVENT_COMMITTED_STATE_CHANGED`（`1 << 11`）。连接和断开事件与添加和移除事件不同：显示器可以在系统决定为其启用 `LogicalDisplay` 之前就物理上连接（并报告给已选择加入的应用）。
 
 ### 24.5.4 BookStyleDeviceStatePolicy
 
-For book-style foldables (where the fold axis is vertical, like a book),
-`BookStyleDeviceStatePolicy` implements `DeviceStatePolicy` to manage:
+对于书本式可折叠设备（折叠轴垂直，类似书本），`BookStyleDeviceStatePolicy` 实现了 `DeviceStatePolicy` 以管理：
 
-- **Outer-to-inner transitions**: When unfolding, the outer display content
-  is migrated to the inner display. The policy coordinates with
-  `DisplayManagerService` and `WindowManagerService` to ensure apps see
-  a smooth transition.
+- **外屏到内屏过渡**：展开时，外屏内容迁移至内屏。该策略与 `DisplayManagerService` 和 `WindowManagerService` 协调，确保应用看到平滑过渡。
 
-- **Rear display mode**: Allows using the outer display as a viewfinder
-  while the device is open, with the inner display facing away from the
-  user. This mode is enabled by `PROPERTY_FEATURE_REAR_DISPLAY`.
+- **后置显示模式**：允许在设备打开时，将外屏用作取景器，内屏背对用户。此模式由 `PROPERTY_FEATURE_REAR_DISPLAY` 启用。
 
-- **Dual display mode**: Both inner and outer displays active simultaneously,
-  enabled by `PROPERTY_FEATURE_DUAL_DISPLAY_INTERNAL_DEFAULT`.
+- **双屏模式**：内屏和外屏同时激活，由 `PROPERTY_FEATURE_DUAL_DISPLAY_INTERNAL_DEFAULT` 启用。
 
-### 24.5.5 Concurrent Displays
+### 24.5.5 并发显示
 
-Modern foldables can run both displays simultaneously. The
-`DisplayTopologyCoordinator` manages the spatial relationship between
-displays, and the `DisplayTopologyStore` interface persists the topology
-configuration. In Android 17 its concrete implementation is
-`DisplayTopologyXmlStore`
-(`frameworks/base/services/core/java/com/android/server/display/DisplayTopologyXmlStore.java`),
-which writes a per-user `display_topology.xml` under the credential-encrypted
-system directory (Section 24.12 covers the multi-display topology API in full).
-When concurrent displays are active, the system:
+现代可折叠设备可同时运行两块屏幕。`DisplayTopologyCoordinator` 管理显示器之间的空间关系，`DisplayTopologyStore` 接口持久化拓扑配置。在 Android 17 中，其具体实现为 `DisplayTopologyXmlStore`（`frameworks/base/services/core/java/com/android/server/display/DisplayTopologyXmlStore.java`），它在凭据加密系统目录下写入每个用户的 `display_topology.xml`（第 24.12 节将完整介绍多显示器拓扑 API）。当并发显示激活时，系统会：
 
-- Assigns separate `DisplayGroup` instances if the displays serve
-  different purposes
-- Applies stricter thermal brightness throttling (the thermal data ID
-  changes in concurrent mode)
-- Routes input events to the correct display based on touch coordinates
+- 如果显示器服务于不同目的，则分配独立的 `DisplayGroup` 实例
+- 应用更严格的热亮度降低（并发模式下热数据 ID 发生变化）
+- 根据触摸坐标将输入事件路由到正确的显示器
 
 ### 24.5.6 DeviceStateToLayoutMap
 
-`DeviceStateToLayoutMap` provides the mapping from device state identifiers
-to `Layout` objects that describe which displays are active and their
-positions. The default state `STATE_DEFAULT` maps to the initial layout
-with a single default display. Each layout specifies:
+`DeviceStateToLayoutMap` 提供从设备状态标识符到 `Layout` 对象的映射，这些对象描述哪些显示器处于活动状态及其位置。默认状态 `STATE_DEFAULT` 映射到包含单个默认显示器的初始布局。每个布局指定：
 
-- Which `DisplayDevice`s are enabled
-- The position of each display (front, rear, unknown)
-- The `DisplayGroup` name for each display
-- Lead/follower relationships between displays (for brightness)
+- 哪些 `DisplayDevice` 已启用
+- 每个显示器的位置（前、后、未知）
+- 每个显示器的 `DisplayGroup` 名称
+- 显示器之间的主从关系（用于亮度控制）
 
 ```mermaid
 graph TD
@@ -1502,10 +1175,9 @@ graph TD
     end
 ```
 
-### 24.5.7 Display Swapping Events
+### 24.5.7 显示切换事件
 
-During a display swap, the `LogicalDisplayMapper` emits a carefully
-ordered sequence of events:
+在显示切换期间，`LogicalDisplayMapper` 会发出一系列精心排序的事件：
 
 ```mermaid
 sequenceDiagram
@@ -1524,30 +1196,22 @@ sequenceDiagram
     Note over DMS6: Transition complete, new display active
 ```
 
-The `TIMEOUT_STATE_TRANSITION_MILLIS` (500ms) guard ensures that a stalled
-transition does not leave the system in an indeterminate state.
+`TIMEOUT_STATE_TRANSITION_MILLIS`（500ms）守卫确保停滞的过渡不会使系统处于不确定状态。
 
 ### 24.5.8 FoldSettingProvider
 
-`FoldSettingProvider` manages user preferences for foldable behavior:
+`FoldSettingProvider` 管理用户对可折叠行为的偏好：
 
-- Whether to mirror the default display when folded
-- Whether to include the default display in the display topology
-- Resolution mode preferences per display
+- 折叠时是否镜像默认显示器
+- 是否在显示拓扑中包含默认显示器
+- 每个显示器的分辨率模式偏好
 
-These settings are read through `Settings.Secure` and influence the
-`LogicalDisplayMapper`'s layout decisions.
+这些设置通过 `Settings.Secure` 读取，并影响 `LogicalDisplayMapper` 的布局决策。
+## 24.6 显示器裁切区域（Display Cutout）与圆角（Rounded Corners）
 
----
+### 24.6.1 DisplayCutout：非矩形屏幕的建模
 
-## 24.6 Display Cutout and Rounded Corners
-
-### 24.6.1 DisplayCutout: Modelling Non-Rectangular Screens
-
-`DisplayCutout` represents the area of the display that is not functional
-for displaying content -- typically a notch, hole-punch camera, or dynamic
-island. It is immutable and carried through the system as part of
-`DisplayInfo` and `WindowInsets`.
+`DisplayCutout` 表示显示器上无法用于显示内容的区域，通常是刘海（notch）、打孔摄像头（hole-punch camera）或灵动岛（dynamic island）。它是不可变对象，作为 `DisplayInfo` 和 `WindowInsets` 的一部分在系统中传递。
 
 ```java
 // frameworks/base/core/java/android/view/DisplayCutout.java
@@ -1559,34 +1223,27 @@ public final class DisplayCutout {
 }
 ```
 
-The cutout defines:
+裁切区域定义了：
 
-- **Safe insets** -- the rectangular region that is guaranteed to be
-  free of cutouts, expressed as insets from each edge
-- **Bounding rectangles** -- the precise bounds of the cutout on each of
-  the four sides
-- **Waterfall insets** -- for curved-edge (waterfall) displays, the insets
-  where the display curves away from the flat plane
+- **安全内边距（Safe insets）**——保证无裁切区域的矩形区域，以各边的内边距表示
+- **边界矩形（Bounding rectangles）**——裁切区域在四个边上的精确边界
+- **瀑布屏内边距（Waterfall insets）**——针对曲面（瀑布屏）显示器，显示面弯曲偏离平面的内边距
 
-### 24.6.2 CutoutSpecification: Configuration DSL
+### 24.6.2 CutoutSpecification：配置 DSL
 
-The cutout shape is defined in the device overlay resource
-`R.string.config_mainBuiltInDisplayCutout` using a custom specification
-language parsed by `CutoutSpecification`:
+裁切区域形状通过设备覆盖资源 `R.string.config_mainBuiltInDisplayCutout` 定义，使用由 `CutoutSpecification` 解析的自定义规格语言：
 
 ```java
 // frameworks/base/core/java/android/view/CutoutSpecification.java
 ```
 
-The specification supports SVG-like path commands (M, L, C, Q, Z, etc.)
-that define the cutout shape relative to the display dimensions. The
-parser handles:
+规格支持类似 SVG 的路径命令（M、L、C、Q、Z 等），这些命令相对于显示器尺寸定义裁切区域的形状。解析器处理：
 
-- **`@dp` suffix**: Values in density-independent pixels
-- **`@bottom`, `@right`, `@center_vertical`**: Positioning shortcuts
-- **`@left` keyword**: Binds the path to the left side of the display
+- **`@dp` 后缀**：以密度无关像素表示的值
+- **`@bottom`、`@right`、`@center_vertical`**：定位快捷方式
+- **`@left` 关键字**：将路径绑定到显示器的左侧
 
-A typical specification for a centered punch-hole camera:
+一个典型的居中打孔摄像头规格：
 
 ```
 M 0,0
@@ -1600,29 +1257,24 @@ C 24,0 0,0 0,0
 @center_horizontal
 ```
 
-### 24.6.3 Cutout Modes
+### 24.6.3 裁切区域模式（Cutout Modes）
 
-Apps declare their cutout handling preference via
-`WindowManager.LayoutParams.layoutInDisplayCutoutMode`:
+应用通过 `WindowManager.LayoutParams.layoutInDisplayCutoutMode` 声明其裁切区域处理偏好：
 
-| Mode | Constant | Behavior |
-|------|----------|----------|
-| `LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT` | 0 | Content avoids cutout in portrait, uses full screen in landscape |
-| `LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES` | 1 | Content extends into cutout on short edges |
-| `LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER` | 2 | Content never extends into cutout area |
-| `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS` | 3 | Content always extends into cutout area |
+| 模式 | 常量 | 行为 |
+|------|------|------|
+| `LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT` | 0 | 竖屏时内容避开裁切区域，横屏时使用全屏 |
+| `LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES` | 1 | 内容扩展到短边上的裁切区域 |
+| `LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER` | 2 | 内容从不扩展到裁切区域 |
+| `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS` | 3 | 内容始终扩展到裁切区域 |
 
-The window manager evaluates these modes in `DisplayPolicy` when computing
-window frames. For `ALWAYS`, the window receives the full display area;
-for `NEVER`, the window is inset by the cutout safe insets.
+窗口管理器在计算窗口框架时，于 `DisplayPolicy` 中评估这些模式。对于 `ALWAYS`，窗口获得整个显示区域；对于 `NEVER`，窗口按裁切区域的安全内边距进行内缩。
 
 ### 24.6.4 WmDisplayCutout
 
 `WmDisplayCutout`
 (`frameworks/base/services/core/java/com/android/server/wm/utils/WmDisplayCutout.java`)
-is the window-manager-internal wrapper that adds rotation awareness to
-`DisplayCutout`. When the display rotates, the cutout bounds must be rotated
-accordingly. `WmDisplayCutout` caches rotated variants to avoid recomputation:
+是窗口管理器内部的包装类，为 `DisplayCutout` 增加了旋转感知能力。当显示器旋转时，裁切区域边界也必须相应旋转。`WmDisplayCutout` 缓存旋转后的变体以避免重复计算：
 
 ```mermaid
 graph LR
@@ -1633,29 +1285,19 @@ graph LR
     WDC --> R270["Rotation 270"]
 ```
 
-### 24.6.5 RoundedCorners and DisplayShape
+### 24.6.5 RoundedCorners 与 DisplayShape
 
-Modern displays have rounded corners that must be accounted for in layout:
+现代显示器具有圆角，需要在布局中加以考虑：
 
-- **`RoundedCorners`** describes the radius of each corner (top-left,
-  top-right, bottom-left, bottom-right). Apps access this through
-  `WindowInsets.getRoundedCorner()`.
+- **`RoundedCorners`** 描述每个圆角的半径（左上、右上、左下、右下）。应用通过 `WindowInsets.getRoundedCorner()` 访问。
+- **`DisplayShape`** 提供显示器的完整轮廓路径，同时考虑裁切区域和圆角。SystemUI 使用它绘制精确贴合显示器边缘的装饰。
+- **`PrivacyIndicatorBounds`** 定义保留给隐私指示器（摄像头、麦克风）的区域，这些指示器可能与裁切区域重叠。
 
-- **`DisplayShape`** provides the full outline path of the display,
-  accounting for both cutouts and rounded corners. This is used by
-  SystemUI to draw decorations that precisely follow the display edge.
+框架通过 `WindowDecoration` 向 `DecorCaptionView` 提供圆角半径信息，以便窗口装饰（自由模式下的标题栏）能够匹配显示器的圆角半径。
 
-- **`PrivacyIndicatorBounds`** defines the region reserved for privacy
-  indicators (camera, microphone) that may overlap with the cutout area.
+### 24.6.6 裁切区域旋转（Cutout Rotation）
 
-The framework provides `DecorCaptionView` corner radius information through
-`WindowDecoration` so that window decorations (caption bars in freeform
-mode) can match the display corner radius.
-
-### 24.6.6 Cutout Rotation
-
-When the display rotates, the cutout must rotate with it. The
-`DisplayCutout` class provides rotation through `CutoutPathParserInfo`:
+当显示器旋转时，裁切区域必须随之旋转。`DisplayCutout` 类通过 `CutoutPathParserInfo` 提供旋转功能：
 
 ```java
 // frameworks/base/core/java/android/view/DisplayCutout.java
@@ -1671,10 +1313,7 @@ private static final class CutoutPathParserInfo {
 }
 ```
 
-The path is re-parsed at each rotation, with the parser applying the
-rotation transform to the SVG path coordinates. The result is cached
-per `(spec, width, height, density, rotation)` tuple to avoid repeated
-parsing:
+路径在每次旋转时重新解析，解析器将旋转变换应用于 SVG 路径坐标。结果按 `(spec, width, height, density, rotation)` 元组缓存，以避免重复解析：
 
 ```java
 // Static cache fields in DisplayCutout
@@ -1690,47 +1329,33 @@ private static float sCachedDensity;
 private static Pair<Path, DisplayCutout> sCachedCutout = NULL_PAIR;
 ```
 
-### 24.6.7 Side Overrides
+### 24.6.7 侧边覆盖（Side Overrides）
 
-For devices with cutouts on multiple sides (e.g., a camera notch on top
-and a sensor housing on the bottom), `DisplayCutout` supports side
-overrides that remap cutout bounds to different sides:
+对于在多个侧边都有裁切区域的设备（例如顶部有摄像头刘海、底部有传感器壳体），`DisplayCutout` 支持侧边覆盖，可将裁切区域边界重新映射到不同侧边：
 
 ```java
 @GuardedBy("CACHE_LOCK")
 private static int[] sCachedSideOverrides;
 ```
 
-Side overrides allow OEMs to correct cutout positioning when the physical
-cutout location does not match the default mapping assumed by the spec
-parser.
+侧边覆盖允许 OEM 在物理裁切区域位置与规格解析器假设的默认映射不匹配时更正裁切区域定位。
 
-### 24.6.8 Emulation Overlays
+### 24.6.8 模拟覆盖（Emulation Overlays）
 
-For development and testing, the cutout can be emulated on devices without
-physical cutouts using Runtime Resource Overlays (RROs) in the category
-`com.android.internal.display_cutout_emulation`. AOSP includes several
-emulation overlays (tall cutout, wide cutout, corner cutout, double cutout)
-that can be enabled through:
+为了开发和测试，可以在没有物理裁切区域的设备上，使用类别为 `com.android.internal.display_cutout_emulation` 的运行时资源覆盖（RRO）来模拟裁切区域。AOSP 包含几个模拟覆盖（高裁切、宽裁切、角裁切、双裁切），可通过以下方式启用：
 
 ```shell
 cmd overlay enable com.android.internal.display_cutout_emulation.tall
 ```
 
 ---
+## 24.7 SurfaceFlinger 合成（Composition）
 
-## 24.7 SurfaceFlinger Composition
+### 24.7.1 架构概述
 
-### 24.7.1 Architecture Overview
+SurfaceFlinger 是 Android 的原生显示合成器。它作为一个独立服务运行（`/system/bin/surfaceflinger`），负责收集来自所有应用程序的图形层（layer），并将其合成为最终的显示输出。
 
-SurfaceFlinger is Android's native display compositor. It runs as a
-standalone service (`/system/bin/surfaceflinger`) and is responsible for
-collecting graphical layers from all applications and compositing them
-into the final display output.
-
-The composition architecture has undergone a significant "front-end
-refactor" that separated layer state management from the composition
-pipeline:
+合成架构经历了一次重要的“前端重构”，将层状态管理与合成管线分离：
 
 ```mermaid
 graph TD
@@ -1764,10 +1389,9 @@ graph TD
     OL --> RE
 ```
 
-### 24.7.2 LayerLifecycleManager
+### 24.7.2 LayerLifecycleManager（层生命周期管理器）
 
-`LayerLifecycleManager` owns the collection of `RequestedLayerState`
-objects and manages their lifecycle:
+`LayerLifecycleManager` 拥有 `RequestedLayerState` 对象的集合，并管理其生命周期：
 
 ```cpp
 // frameworks/native/services/surfaceflinger/FrontEnd/LayerLifecycleManager.h
@@ -1784,26 +1408,18 @@ public:
 };
 ```
 
-The lifecycle model is straightforward:
+生命周期模型简单明了：
 
-1. **addLayers** -- New layers are added with their initial
-   `RequestedLayerState`.
-2. **applyTransactions** -- Queued transactions update layer properties
-   (position, size, buffer, alpha, etc.).
-3. **onHandlesDestroyed** -- When a client releases its layer handle,
-   the manager marks the layer for destruction. Layers without a parent
-   and without a handle are destroyed on `commitChanges()`.
-4. **commitChanges** -- Invokes `ILifecycleListener` callbacks
-   (`onLayerAdded`, `onLayerDestroyed`) and clears change flags.
+1. **addLayers** —— 添加新层及其初始 `RequestedLayerState`。
+2. **applyTransactions** —— 排队的事务更新层属性（位置、大小、缓冲区、透明度等）。
+3. **onHandlesDestroyed** —— 当客户端释放其层句柄时，管理器将该层标记为销毁。没有父层且没有句柄的层会在 `commitChanges()` 时被销毁。
+4. **commitChanges** —— 调用 `ILifecycleListener` 回调（`onLayerAdded`、`onLayerDestroyed`）并清除变更标志。
 
-The manager tracks changes through `ftl::Flags<RequestedLayerState::Changes>`
-that accumulate between commits, enabling the snapshot builder to perform
-incremental updates.
+管理器通过 `ftl::Flags<RequestedLayerState::Changes>` 跟踪变更，这些标志在提交之间累积，使快照构建器能够执行增量更新。
 
-### 24.7.3 LayerSnapshotBuilder
+### 24.7.3 LayerSnapshotBuilder（层快照构建器）
 
-`LayerSnapshotBuilder` walks the `LayerHierarchy` tree and produces an
-ordered list of `LayerSnapshot` objects suitable for `CompositionEngine`:
+`LayerSnapshotBuilder` 遍历 `LayerHierarchy` 树，生成一个适用于 `CompositionEngine` 的 `LayerSnapshot` 对象有序列表：
 
 ```cpp
 // frameworks/native/services/surfaceflinger/FrontEnd/LayerSnapshotBuilder.h
@@ -1816,21 +1432,16 @@ public:
 };
 ```
 
-The builder implements two update paths:
+构建器实现了两种更新路径：
 
-- **Fast path** (`tryFastUpdate`): When only buffer updates have occurred
-  (no hierarchy or geometry changes), the builder can update snapshots
-  in-place without re-walking the tree.
-- **Full update** (`updateSnapshots`): Re-walks the hierarchy, updating
-  inherited properties (visibility, alpha, color transform, crop) from
-  parent to child.
+- **快速路径**（`tryFastUpdate`）：当仅发生缓冲区更新（无层级或几何变化）时，构建器可以在原地更新快照，无需重新遍历树。
+- **完整更新**（`updateSnapshots`）：重新遍历层级，从父层向子层更新继承的属性（可见性、透明度、颜色变换、裁剪区域）。
 
-Snapshots are immutable once built, providing a consistent view of layer
-state for the composition pipeline without holding locks.
+快照一旦构建完成便不可变，为合成管线提供一致的层状态视图，且无需持有锁。
 
-### 24.7.4 CompositionEngine
+### 24.7.4 CompositionEngine（合成引擎）
 
-`CompositionEngine` orchestrates the actual composition:
+`CompositionEngine` 协调实际的合成过程：
 
 ```cpp
 // frameworks/native/services/surfaceflinger/CompositionEngine/include/
@@ -1846,7 +1457,7 @@ public:
 };
 ```
 
-The composition cycle:
+合成循环：
 
 ```mermaid
 sequenceDiagram
@@ -1874,31 +1485,25 @@ sequenceDiagram
     CE4->>CE4: postComposition (resolve fences)
 ```
 
-### 24.7.5 HWComposer Validation
+### 24.7.5 HWComposer 验证
 
-The Hardware Composer (HWC) HAL determines which layers can be handled by
-dedicated overlay hardware and which must be composited by the GPU. The
-validation cycle:
+硬件合成器（Hardware Composer, HWC）HAL 确定哪些层可以由专用叠加硬件（overlay hardware）处理，哪些层必须由 GPU 合成。验证循环如下：
 
-1. **prepare/validate**: SurfaceFlinger sends all layers to HWC.
-2. **HWC returns per-layer composition type**:
-   - `DEVICE` -- HWC handles this layer directly (DMA overlay plane)
-   - `CLIENT` -- SurfaceFlinger must render this layer via GPU
-   - `SIDEBAND` -- Sideband stream (e.g., hardware video decoder)
-   - `CURSOR` -- Cursor overlay plane
-3. **acceptChanges**: SurfaceFlinger accepts HWC's decisions.
-4. **Client composition**: Layers marked `CLIENT` are drawn by
-   `RenderEngine` into the client target buffer.
-5. **presentDisplay**: HWC composites all planes and presents.
+1. **prepare/validate**：SurfaceFlinger 将所有层发送给 HWC。
+2. **HWC 返回每层的合成类型**：
+   - `DEVICE` —— HWC 直接处理该层（DMA 叠加平面）
+   - `CLIENT` —— SurfaceFlinger 必须通过 GPU 渲染该层
+   - `SIDEBAND` —— 边带流（例如硬件视频解码器）
+   - `CURSOR` —— 光标叠加平面
+3. **acceptChanges**：SurfaceFlinger 接受 HWC 的决策。
+4. **客户端合成**：标记为 `CLIENT` 的层由 `RenderEngine` 绘制到客户端目标缓冲区中。
+5. **presentDisplay**：HWC 合成所有平面并呈现。
 
-This two-pass strategy minimises GPU usage -- on capable hardware, many or
-all layers can be handled by overlay planes, saving power and reducing
-latency.
+这种两遍策略最大限度地减少了 GPU 的使用——在功能足够的硬件上，许多或全部层可由叠加平面处理，从而节省功耗并降低延迟。
 
-### 24.7.6 RequestedLayerState and Change Tracking
+### 24.7.6 RequestedLayerState（请求层状态）与变更跟踪
 
-Each layer's state is captured in a `RequestedLayerState` that mirrors
-the properties set through `SurfaceControl.Transaction`:
+每个层的状态都捕获在 `RequestedLayerState` 中，该状态镜像了通过 `SurfaceControl.Transaction` 设置的属性：
 
 ```mermaid
 classDiagram
@@ -1936,20 +1541,11 @@ classDiagram
     RequestedLayerState --> Changes
 ```
 
-The `Changes` flags are critical for the snapshot builder's incremental
-update path. When only `Buffer` has changed (no geometry, hierarchy, or
-visibility changes), the fast path can update just the buffer reference
-in existing snapshots without re-walking the hierarchy tree. The flags shown
-above are illustrative, not exhaustive: the full `enum class Changes` in
-`frameworks/native/services/surfaceflinger/FrontEnd/RequestedLayerState.h`
-also covers `Input`, `Z`, `Mirror`, `Parent`, `RelativeParent`, `Metadata`,
-`SidebandStream`, `Animation`, `BufferSize`, `GameMode`, and, new in the
-Android 17 cycle, `PostProcess` (used by the per-layer LUT and picture-profile
-work described in Section 24.13).
+`Changes` 标志对于快照构建器的增量更新路径至关重要。当只有 `Buffer` 发生变化（几何、层级或可见性未变）时，快速路径可以在现有快照中仅更新缓冲区引用，而无需重新遍历层级树。上面显示的标志是示意性的，并非详尽列表：完整的 `enum class Changes` 定义在 `frameworks/native/services/surfaceflinger/FrontEnd/RequestedLayerState.h` 中，还包括 `Input`、`Z`、`Mirror`、`Parent`、`RelativeParent`、`Metadata`、`SidebandStream`、`Animation`、`BufferSize`、`GameMode`，以及在 Android 17 周期中新增的 `PostProcess`（用于第 24.13 节描述的逐层 LUT 和图片配置文件处理）。
 
-### 24.7.7 LayerHierarchy: Parent-Child Tree
+### 24.7.7 LayerHierarchy：父子树
 
-`LayerHierarchy` builds an ordered tree from `RequestedLayerState` objects:
+`LayerHierarchy` 从 `RequestedLayerState` 对象构建一个有序树：
 
 ```mermaid
 graph TD
@@ -1963,78 +1559,64 @@ graph TD
     APP2 --> REL["Relative Layer<br/>(relativeParent=SYS)"]
 ```
 
-The hierarchy handles:
+层级处理以下内容：
 
-- **Z-ordering**: Children sorted by Z within their parent
-- **Relative layers**: Layers positioned relative to a non-parent layer
-  (used for PopupWindows, tooltips)
-- **Mirror layers**: Layers that reference another layer's subtree for
-  display mirroring
-- **Cycle detection**: while building the hierarchy, a detected relative-Z
-  loop is broken by calling `LayerLifecycleManager::fixRelativeZLoop()` (the
-  method lives on `LayerLifecycleManager` and is invoked from
-  `LayerHierarchy.cpp`)
+- **Z 排序**：子层在其父层内按 Z 值排序
+- **相对层**：相对于非父层定位的层（用于 PopupWindow、工具提示等）
+- **镜像层**：引用另一层子树以实现显示镜像的层
+- **循环检测**：在构建层级时，若检测到相对 Z 的循环，则调用 `LayerLifecycleManager::fixRelativeZLoop()` 打破循环（该方法位于 `LayerLifecycleManager` 中，从 `LayerHierarchy.cpp` 调用）。
 
-### 24.7.8 LayerSnapshot Properties
+### 24.7.8 LayerSnapshot 属性
 
-Each `LayerSnapshot` computed by the builder contains:
+构建器计算出的每个 `LayerSnapshot` 包含：
 
-- Resolved geometry (combined transform, crop, and position from all ancestors)
-- Resolved visibility (taking parent alpha, flags, and crop into account)
-- Resolved color transform (combined from all ancestors)
-- Buffer reference and acquisition fence
-- Shadow settings
-- Per-layer color space
-- Rounded corner radius (combining layer's own radius with parent's)
-- Composition type hint
+- 已解析的几何信息（来自所有祖先的组合变换、裁剪区域和位置）
+- 已解析的可见性（考虑父层透明度、标志和裁剪区域）
+- 已解析的颜色变换（来自所有祖先的组合）
+- 缓冲区引用和获取栅栏（acquire fence）
+- 阴影设置
+- 逐层色彩空间
+- 圆角半径（结合层自身的半径与父层的半径）
+- 合成类型提示
 
-The snapshots are sorted in Z-order and filtered for visibility before
-being passed to `CompositionEngine`.
+快照按 Z 轴排序，并在传递给 `CompositionEngine` 之前过滤可见性。
 
-### 24.7.9 Output and OutputLayer
+### 24.7.9 Output（输出）与 OutputLayer（输出层）
 
-For each display, `CompositionEngine` creates an `Output` that manages:
+对于每个显示器，`CompositionEngine` 创建一个 `Output`，用于管理：
 
-- The display's `RenderSurface` (framebuffer or virtual display surface)
-- The `DisplayColorProfile` (native gamut, HDR capabilities)
-- A list of `OutputLayer` objects (one per visible layer on this display)
+- 该显示的 `RenderSurface`（帧缓冲区或虚拟显示表面）
+- `DisplayColorProfile`（原生色域、HDR 能力）
+- `OutputLayer` 对象列表（该显示上每个可见层对应一个）
 
-`OutputLayer` tracks per-display composition state:
+`OutputLayer` 跟踪每显示合成状态：
 
-- The HWC composition type (`DEVICE`, `CLIENT`, `CURSOR`)
-- The display-local geometry (after display projection)
-- The buffer handle and fence for this output
-- Whether the layer needs sRGB-to-display-gamut conversion
+- HWC 合成类型（`DEVICE`、`CLIENT`、`CURSOR`）
+- 显示本地几何信息（显示投影后）
+- 该输出的缓冲区句柄和栅栏
+- 该层是否需要 sRGB 到显示色域的转换
 
-### 24.7.10 Performance: GPU vs HWC Composition
+### 24.7.10 性能：GPU 合成与 HWC 合成
 
-The choice between GPU and HWC composition has significant power and
-latency implications:
+GPU 合成与 HWC 合成之间的选择对功耗和延迟有显著影响：
 
-| Aspect | HWC (Overlay) | GPU (Client) |
-|--------|--------------|--------------|
-| Power | Low (DMA from buffer) | High (shader execution) |
-| Latency | 1 VSYNC | 1-2 VSYNC (GPU + present) |
-| Capacity | Limited planes (4-8) | Unlimited |
-| Transforms | Limited (scale, rotate, crop) | Arbitrary |
-| Blending | Limited modes | Full shader support |
-| Per-pixel alpha | Sometimes | Always |
+| 方面 | HWC（叠加） | GPU（客户端） |
+|------|-------------|---------------|
+| 功耗 | 低（DMA 从缓冲区读取） | 高（着色器执行） |
+| 延迟 | 1 个 VSYNC | 1-2 个 VSYNC（GPU + 呈现） |
+| 容量 | 有限平面数（4-8） | 无限制 |
+| 变换 | 有限（缩放、旋转、裁剪） | 任意 |
+| 混合 | 有限模式 | 完整着色器支持 |
+| 逐像素透明度 | 有时支持 | 始终支持 |
 
-The HWC validation determines the optimal split. Modern SoCs expose 4-8
-overlay planes, each capable of scan-out from a different buffer. Layers
-that exceed the hardware capacity, or that require unsupported transforms
-(e.g., complex blur), fall back to GPU composition.
+HWC 的验证决定了最佳拆分方案。现代 SoC 提供 4-8 个叠加平面，每个平面可从不同的缓冲区扫描输出。超出硬件容量或需要不支持的变换（例如复杂模糊）的层，将回退到 GPU 合成。
 
 ---
+## 24.8 缓冲区队列（BufferQueue）与 BLAST 缓冲区队列（BLASTBufferQueue）
 
-## 24.8 BufferQueue and BLASTBufferQueue
+### 24.8.1 缓冲区队列（BufferQueue）：生产者-消费者模型
 
-### 24.8.1 BufferQueue: The Producer-Consumer Model
-
-`BufferQueue` is the fundamental data structure for passing graphical
-buffers between producers (apps, camera, video decoder) and consumers
-(SurfaceFlinger, ImageReader, video encoder). It implements a slot-based
-buffer pool:
+`BufferQueue` 是用于在生产者（应用、相机、视频解码器）与消费者（SurfaceFlinger、ImageReader、视频编码器）之间传递图形缓冲区的核心数据结构。它实现了一个基于槽位的缓冲池：
 
 ```mermaid
 stateDiagram-v2
@@ -2046,22 +1628,18 @@ stateDiagram-v2
     ACQUIRED --> FREE : releaseBuffer
 ```
 
-Each BufferQueue has a fixed number of slots (typically 3 for triple
-buffering). The states:
+每个 BufferQueue 拥有固定数量的槽位（典型为 3 个，用于三重缓冲）。状态如下：
 
-| State | Owner | Description |
-|-------|-------|-------------|
-| `FREE` | BufferQueue | Available for producer to dequeue |
-| `DEQUEUED` | Producer | Producer is rendering into this buffer |
-| `QUEUED` | BufferQueue | Waiting for consumer to acquire |
-| `ACQUIRED` | Consumer | Consumer is reading/compositing this buffer |
+| 状态 | 所有者 | 描述 |
+|------|--------|------|
+| `FREE` | BufferQueue | 可供生产者出列（dequeue） |
+| `DEQUEUED` | 生产者 | 生产者正在向该缓冲区渲染 |
+| `QUEUED` | BufferQueue | 等待消费者获取（acquire） |
+| `ACQUIRED` | 消费者 | 消费者正在读取/合成该缓冲区 |
 
-### 24.8.2 Triple Buffering
+### 24.8.2 三重缓冲（Triple Buffering）
 
-Android uses triple buffering by default: while the display is scanning
-out buffer A and SurfaceFlinger is compositing buffer B, the application
-can render into buffer C. This pipeline maximises throughput at the cost
-of one additional frame of latency:
+Android 默认使用三重缓冲：当显示器扫描输出缓冲区 A 而 SurfaceFlinger 正在合成缓冲区 B 时，应用可以渲染到缓冲区 C。这条流水线以增加一帧延迟为代价，最大化吞吐量：
 
 ```mermaid
 gantt
@@ -2085,15 +1663,11 @@ gantt
     Render B            :app3, 32, 48
 ```
 
-The buffer count can be adjusted. Double buffering reduces latency but
-risks frame drops when rendering takes longer than one VSYNC period.
+缓冲区数量可以调整。双重缓冲可减少延迟，但当渲染时间超过一个垂直同步（VSYNC）周期时，存在丢帧风险。
 
-### 24.8.3 BLASTBufferQueue: Transaction-Based Delivery
+### 24.8.3 BLAST 缓冲区队列（BLASTBufferQueue）：基于事务的交付方式
 
-`BLASTBufferQueue` (Buffer Lifecycle And Sync Transfer) replaced the legacy
-`BufferLayer` approach of having SurfaceFlinger directly acquire buffers.
-Instead, the client acquires buffers from the `BufferItemConsumer` and
-delivers them to SurfaceFlinger through `SurfaceControl.Transaction`:
+`BLASTBufferQueue`（缓冲生命周期与同步传输，Buffer Lifecycle And Sync Transfer）取代了旧的 `BufferLayer` 方式——即 SurfaceFlinger 直接获取缓冲区。取而代之的是，客户端从 `BufferItemConsumer` 获取缓冲区，并通过 `SurfaceControl.Transaction` 将其交付给 SurfaceFlinger：
 
 ```mermaid
 sequenceDiagram
@@ -2118,20 +1692,15 @@ sequenceDiagram
     BBQ2->>BIC: releaseBuffer (with release fence)
 ```
 
-Key advantages of BLAST:
+BLAST 的关键优势：
 
-1. **Atomic updates**: Buffer submission is bundled with geometry changes
-   (position, crop, matrix) in a single transaction, eliminating tearing
-   between buffer content and window position.
-2. **Client-side control**: The client decides when to submit buffers,
-   enabling synchronisation with other operations (e.g., `SyncGroup`).
-3. **Fence management**: Release fences flow back through transaction
-   callbacks, and the `ReleaseBufferCallback` ensures proper fence
-   propagation.
+1. **原子更新**：缓冲区提交与几何变化（位置、裁剪、矩阵）捆绑在单个事务中，消除了缓冲区内容与窗口位置之间的撕裂。
+2. **客户端控制**：客户端决定何时提交缓冲区，从而能够与其他操作（如 `SyncGroup`）同步。
+3. **栅栏管理**：释放栅栏通过事务回调传回，`ReleaseBufferCallback` 确保正确的栅栏传播。
 
-### 24.8.4 BLASTBufferQueue Internals
+### 24.8.4 BLAST 缓冲区队列（BLASTBufferQueue）内部机制
 
-The `BLASTBufferQueue` class manages several maps:
+`BLASTBufferQueue` 类管理多个映射：
 
 ```cpp
 // frameworks/native/libs/gui/include/gui/BLASTBufferQueue.h
@@ -2148,37 +1717,27 @@ class BLASTBufferQueue : public ConsumerBase::FrameAvailableListener {
 };
 ```
 
-The actual `BLASTBufferItemConsumer` instance is held in `mBufferItemConsumer`;
-`mConsumer` is the plain `IGraphicBufferConsumer` side of the underlying
-BufferQueue.
+实际的 `BLASTBufferItemConsumer` 实例保存在 `mBufferItemConsumer` 中；`mConsumer` 是底层 BufferQueue 的纯 `IGraphicBufferConsumer` 端。
 
-The `syncNextTransaction()` method allows callers to intercept the next
-transaction before it is applied, enabling operations like
-`ViewRootImpl`'s synchronised buffer submission during `relayout`.
-`mergeWithNextTransaction()` allows merging additional transaction
-operations (e.g., position changes) with the next buffer submission.
+`syncNextTransaction()` 方法允许调用者在下一个事务生效之前拦截它，从而支持诸如 `ViewRootImpl` 在 `relayout` 期间同步提交缓冲区的操作。`mergeWithNextTransaction()` 允许将额外的事务操作（例如位置变化）与下一次缓冲区提交合并。
 
-### 24.8.5 Frame Timestamps
+### 24.8.5 帧时间戳（Frame Timestamps）
 
-`BLASTBufferItemConsumer` extends `BufferItemConsumer` with frame event
-history tracking. The `updateFrameTimestamps()` method records:
+`BLASTBufferItemConsumer` 扩展了 `BufferItemConsumer`，增加了帧事件历史跟踪功能。`updateFrameTimestamps()` 方法记录：
 
-- Refresh start time
-- GPU composition done fence
-- Present fence
-- Previous release fence
-- Compositor timing
-- Latch time
-- Dequeue ready time
+- 刷新开始时间
+- GPU 合成完成栅栏
+- 呈现栅栏
+- 前一次释放栅栏
+- 合成器时序
+- 锁存时间
+- 出列就绪时间
 
-These timestamps flow back to the application through
-`FrameEventHistoryDelta` for `EGL_ANDROID_get_frame_timestamps` and
-`Choreographer.FrameInfo`.
+这些时间戳通过 `FrameEventHistoryDelta` 传回给应用，用于 `EGL_ANDROID_get_frame_timestamps` 和 `Choreographer.FrameInfo`。
 
-### 24.8.6 Fence Synchronization
+### 24.8.6 栅栏同步（Fence Synchronization）
 
-The buffer pipeline uses fence objects (backed by Linux sync files) to
-synchronize access between CPU, GPU, and display hardware:
+缓冲区流水线使用栅栏对象（基于 Linux 同步文件）在 CPU、GPU 和显示硬件之间同步访问：
 
 ```mermaid
 sequenceDiagram
@@ -2199,53 +1758,33 @@ sequenceDiagram
     Note over App4: Wait for release fence before<br/>dequeuing same buffer
 ```
 
-Three types of fences:
+三种栅栏类型：
 
-- **Acquire fence**: Signalled when the GPU finishes rendering. SurfaceFlinger
-  must wait for this before reading the buffer.
-- **Release fence**: Signalled when SurfaceFlinger/HWC is done with the
-  buffer. The producer must wait for this before reusing the buffer.
-- **Present fence**: Signalled when the composed frame starts scanning out
-  on the display. Used for frame timing measurements.
+- **获取栅栏（Acquire fence）**：GPU 完成渲染时发出信号。SurfaceFlinger 在读取缓冲区之前必须等待它。
+- **释放栅栏（Release fence）**：SurfaceFlinger/HWC 处理完缓冲区时发出信号。生产者在重用缓冲区之前必须等待它。
+- **呈现栅栏（Present fence）**：合成后的帧开始在显示器上扫描输出时发出信号。用于帧时序测量。
 
-### 24.8.7 Gralloc Buffer Allocation
+### 24.8.7 图形分配器（Gralloc）缓冲区分配
 
-Buffer memory is allocated through the Gralloc HAL (Graphics Allocator),
-which returns `GraphicBuffer` objects backed by hardware-specific memory
-(contiguous DRAM for HWC scanout, tiled memory for GPU, etc.).
+缓冲区内存通过图形分配器硬件抽象层（Gralloc HAL）分配，返回由硬件特定内存（用于 HWC 扫描输出的连续 DRAM、用于 GPU 的平铺内存等）支持的 `GraphicBuffer` 对象。
 
-The `IGraphicBufferProducer` and `IGraphicBufferConsumer` interfaces use
-Binder to share `GraphicBuffer` handles between producer and consumer
-processes. The actual buffer memory is shared via file descriptors (dmabuf),
-so both processes map the same physical memory.
+`IGraphicBufferProducer` 和 `IGraphicBufferConsumer` 接口使用 Binder 在生产者与消费者进程之间共享 `GraphicBuffer` 句柄。实际的缓冲区内存通过文件描述符（dmabuf）共享，因此两个进程映射的是同一块物理内存。
 
-### 24.8.8 The BLAST Migration Story
+### 24.8.8 BLAST 迁移历程
 
-Before BLAST, SurfaceFlinger directly acquired buffers from the
-BufferQueue on its own timeline. This created synchronization problems:
+在 BLAST 之前，SurfaceFlinger 按照自己的时间线直接从 BufferQueue 获取缓冲区。这产生了同步问题：
 
-1. **Buffer-geometry desync**: An app could queue a buffer at size 800x600
-   while simultaneously requesting a window resize to 1024x768. The buffer
-   and the window geometry would be applied in different SurfaceFlinger
-   frames, causing visible tearing.
+1. **缓冲区与几何体不同步**：应用可能在将缓冲区排入队列（大小为 800x600）的同时请求将窗口大小调整为 1024x768。缓冲区和窗口几何体可能在不同的 SurfaceFlinger 帧中被应用，导致可见撕裂。
 
-2. **No atomic updates**: Multiple related changes (buffer + position +
-   crop + alpha) could not be applied atomically.
+2. **无法原子更新**：多个相关更改（缓冲区 + 位置 + 裁剪 + 透明度）无法原子地应用。
 
-3. **Consumer-side latency**: SurfaceFlinger had to poll each BufferQueue
-   for new buffers, adding latency.
+3. **消费者端延迟**：SurfaceFlinger 必须轮询每个 BufferQueue 以获取新缓冲区，增加了延迟。
 
-BLAST solved all three by moving buffer acquisition to the client side
-and bundling buffer submission with geometry changes in a single
-`SurfaceControl.Transaction`. The migration was gradual, controlled by
-the `BLASTBufferQueue` flag, and is now the only supported path.
+BLAST 通过将缓冲区获取移至客户端，并将缓冲区提交与几何变化捆绑在单个 `SurfaceControl.Transaction` 中，解决了上述所有问题。迁移是逐步进行的，受 `BLASTBufferQueue` 标志控制，现在是唯一受支持的路径。
 
-### 24.8.9 SyncGroup and Cross-Surface Synchronization
+### 24.8.9 同步组（SyncGroup）与跨表面同步
 
-`BLASTBufferQueue.syncNextTransaction()` supports cross-surface
-synchronization. When `ViewRootImpl` needs to synchronize a buffer
-submission with a `WindowContainerTransaction` (e.g., during
-`relayout`), it registers a sync callback:
+`BLASTBufferQueue.syncNextTransaction()` 支持跨表面同步。当 `ViewRootImpl` 需要将缓冲区提交与 `WindowContainerTransaction`（例如在 `relayout` 期间）同步时，它会注册一个同步回调：
 
 ```java
 // In ViewRootImpl
@@ -2256,19 +1795,12 @@ mBlastBufferQueue.syncNextTransaction(transaction -> {
 });
 ```
 
-This ensures that the new buffer and the new window bounds appear in
-the same SurfaceFlinger frame, eliminating flicker during resizes.
+这确保了新缓冲区和新窗口边界出现在同一个 SurfaceFlinger 帧中，从而消除了调整大小时出现的闪烁。
+## 24.9 虚拟显示与镜像（Virtual Display and Mirroring）
 
----
+### 24.9.1 创建虚拟显示（Creating Virtual Displays）
 
-## 24.9 Virtual Display and Mirroring
-
-### 24.9.1 Creating Virtual Displays
-
-Virtual displays enable rendering into an off-screen surface for screen
-recording, presentation, Miracast, and the Virtual Device Framework.
-They are created through `DisplayManager.createVirtualDisplay()`, which
-calls into `DisplayManagerService`:
+虚拟显示（Virtual Display）支持渲染到屏幕外表面，用于屏幕录制、演示、Miracast 和虚拟设备框架（Virtual Device Framework）。它们通过 `DisplayManager.createVirtualDisplay()` 创建，该方法调用 `DisplayManagerService`：
 
 ```mermaid
 sequenceDiagram
@@ -2289,29 +1821,28 @@ sequenceDiagram
     DMS4-->>App2: displayId
 ```
 
-### 24.9.2 Virtual Display Flags
+### 24.9.2 虚拟显示标志（Virtual Display Flags）
 
-`VirtualDisplayConfig` supports a rich set of flags that control behavior:
+`VirtualDisplayConfig` 支持丰富的标志集来控制行为：
 
-| Flag | Description |
+| 标志（Flag） | 描述（Description） |
 |------|-------------|
-| `VIRTUAL_DISPLAY_FLAG_PUBLIC` | Display visible to all apps |
-| `VIRTUAL_DISPLAY_FLAG_PRESENTATION` | Suitable for Presentation API |
-| `VIRTUAL_DISPLAY_FLAG_SECURE` | Content protected; requires CAPTURE_SECURE_VIDEO_OUTPUT |
-| `VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY` | Never mirrors; only shows own content |
-| `VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR` | Mirrors default display when no content |
-| `VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP` | Own DisplayGroup for power management |
-| `VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP` | Joins the device's primary DisplayGroup |
-| `VIRTUAL_DISPLAY_FLAG_OWN_FOCUS` | Manages its own focus chain |
-| `VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS` | StatusBar, NavBar on this display |
-| `VIRTUAL_DISPLAY_FLAG_TRUSTED` | System-trusted display (requires INTERNAL_SYSTEM_WINDOW) |
-| `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED` | Bypass keyguard on this display |
-| `VIRTUAL_DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED` | Do not steal focus from other displays |
+| `VIRTUAL_DISPLAY_FLAG_PUBLIC` | 所有应用可见的显示 |
+| `VIRTUAL_DISPLAY_FLAG_PRESENTATION` | 适用于演示 API（Presentation API） |
+| `VIRTUAL_DISPLAY_FLAG_SECURE` | 保护内容；需要 `CAPTURE_SECURE_VIDEO_OUTPUT` 权限 |
+| `VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY` | 永不镜像；仅显示自身内容 |
+| `VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR` | 无内容时镜像默认显示 |
+| `VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP` | 用于电源管理的独立 DisplayGroup（显示组） |
+| `VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP` | 加入设备的主 DisplayGroup |
+| `VIRTUAL_DISPLAY_FLAG_OWN_FOCUS` | 管理自身的焦点链（focus chain） |
+| `VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS` | 在此显示上显示状态栏、导航栏 |
+| `VIRTUAL_DISPLAY_FLAG_TRUSTED` | 系统信任的显示（需要 `INTERNAL_SYSTEM_WINDOW` 权限） |
+| `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED` | 绕过此显示的锁屏（keyguard） |
+| `VIRTUAL_DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED` | 不从其他显示窃取焦点 |
 
-### 24.9.3 VirtualDisplaySurface and Three-BQ Routing
+### 24.9.3 VirtualDisplaySurface 与三路 BufferQueue 路由（Three-BQ Routing）
 
-For virtual displays that mirror or compose content, the `VirtualDisplaySurface`
-manages a three-BufferQueue routing system within SurfaceFlinger:
+对于镜像或合成内容的虚拟显示，`VirtualDisplaySurface` 在 SurfaceFlinger 内管理一个三路 BufferQueue 路由系统：
 
 ```mermaid
 graph LR
@@ -2335,23 +1866,17 @@ graph LR
     SINK --> ENC
 ```
 
-The routing logic handles three cases:
+路由逻辑处理三种情况：
 
-1. **GPU composition only**: The GPU-composed output goes directly from the
-   source BQ to the sink BQ.
-2. **HWC composition only**: HWC writes directly to the sink BQ.
-3. **Mixed**: GPU composes client layers into the source BQ, then HWC
-   composites everything (including GPU output) into the sink BQ.
+1. **仅 GPU 合成（GPU composition only）**：GPU 合成后的输出直接从源 BufferQueue 到汇端 BufferQueue（sink BQ）。
+2. **仅 HWC 合成（HWC composition only）**：HWC 直接写入汇端 BufferQueue。
+3. **混合（Mixed）**：GPU 将客户端层合成到源 BufferQueue，然后 HWC 将所有内容（包括 GPU 输出）合成到汇端 BufferQueue。
 
-`SinkSurfaceHelper` manages the sink-side BufferQueue, handling buffer
-allocation, format negotiation, and fence synchronization with the
-consumer.
+`SinkSurfaceHelper` 管理汇端 BufferQueue，处理缓冲区分配、格式协商以及与消费者的栅栏同步（fence synchronization）。
 
-### 24.9.4 Display Mirroring with Mirror Layers
+### 24.9.4 使用镜像层（Mirror Layers）进行显示镜像
 
-Display mirroring in SurfaceFlinger is implemented through mirror layers.
-When a virtual display mirrors another display, SurfaceFlinger creates a
-mirror layer that references the source display's layer stack:
+SurfaceFlinger 中的显示镜像通过镜像层实现。当虚拟显示镜像另一显示时，SurfaceFlinger 创建一个引用源显示层栈的镜像层：
 
 ```mermaid
 graph TD
@@ -2381,16 +1906,11 @@ graph TD
     ML2 --> LS2
 ```
 
-`LayerLifecycleManager` manages mirror layer references when layer hierarchy
-changes occur. Its public entry point is `updateDisplayMirrors()`, which
-delegates to the private `updateDisplayMirrorLayers()` helper
-(`frameworks/native/services/surfaceflinger/FrontEnd/LayerLifecycleManager.h`).
+当层层级发生变化时，`LayerLifecycleManager` 管理镜像层引用。其公共入口点是 `updateDisplayMirrors()`，该方法委托给私有辅助方法 `updateDisplayMirrorLayers()`（位于 `frameworks/native/services/surfaceflinger/FrontEnd/LayerLifecycleManager.h`）。
 
-### 24.9.5 MediaProjection Integration
+### 24.9.5 MediaProjection 集成
 
-`MediaProjection` is the framework API for screen capture and recording.
-It creates a virtual display with the `AUTO_MIRROR` flag and routes the
-output to a `MediaCodec` encoder or `ImageReader`:
+`MediaProjection` 是用于屏幕捕获和录制的框架 API。它使用 `AUTO_MIRROR` 标志创建虚拟显示，并将输出路由到 `MediaCodec` 编码器或 `ImageReader`：
 
 ```mermaid
 sequenceDiagram
@@ -2410,24 +1930,18 @@ sequenceDiagram
     App3->>App3: Read from Surface via MediaCodec
 ```
 
-`ContentRecorder` in `WindowManagerService` manages the ongoing recording
-session, handling display changes, rotation, and the `FLAG_SECURE`
-exclusion (secure windows appear black in the recording).
+`WindowManagerService` 中的 `ContentRecorder` 管理正在进行的录制会话，处理显示变化、旋转和 `FLAG_SECURE` 排除（安全窗口在录制中显示为黑色）。
 
-### 24.9.6 Virtual Device Framework Integration
+### 24.9.6 虚拟设备框架集成
 
-The Virtual Device Framework (VDF) extends virtual displays with full
-device semantics. A `VirtualDeviceImpl` manages:
+虚拟设备框架（Virtual Device Framework，VDF）将虚拟显示扩展为完整的设备语义。`VirtualDeviceImpl` 管理：
 
-- One or more virtual displays
-- Virtual input devices (keyboard, mouse, touchscreen)
-- Virtual audio devices
-- Window policy controllers
+- 一个或多个虚拟显示
+- 虚拟输入设备（键盘、鼠标、触摸屏）
+- 虚拟音频设备
+- 窗口策略控制器（Window policy controllers）
 
-`DisplayWindowPolicyController` (stored in DMS's
-`mDisplayWindowPolicyControllers`) enforces per-display window policies:
-which apps can run, whether the keyguard is shown, whether activities
-can be launched on the virtual display.
+`DisplayWindowPolicyController`（存储在 DMS 的 `mDisplayWindowPolicyControllers` 中）强制执行每显示窗口策略：哪些应用可以运行，是否显示锁屏，是否可以在虚拟显示上启动活动（activities）。
 
 ```java
 // DisplayManagerService.java
@@ -2435,9 +1949,9 @@ final SparseArray<Pair<IVirtualDevice, DisplayWindowPolicyController>>
         mDisplayWindowPolicyControllers = new SparseArray<>();
 ```
 
-### 24.9.7 WifiDisplayAdapter and Miracast
+### 24.9.7 WifiDisplayAdapter 与 Miracast
 
-`WifiDisplayAdapter` manages Wi-Fi Display (Miracast) connections:
+`WifiDisplayAdapter` 管理 Wi-Fi Display（Miracast）连接：
 
 ```mermaid
 sequenceDiagram
@@ -2458,48 +1972,37 @@ sequenceDiagram
     Note over DMS7: Virtual display mirrors<br/>default display to WFD sink
 ```
 
-The WFD connection uses RTSP for session management and RTP for video
-stream delivery. The video is captured through the standard virtual
-display surface and encoded in H.264.
+WFD 连接使用 RTSP 进行会话管理，使用 RTP 进行视频流传输。视频通过标准虚拟显示表面捕获并以 H.264 编码。
 
-### 24.9.8 OverlayDisplayAdapter for Development
+### 24.9.8 用于开发的 OverlayDisplayAdapter
 
-`OverlayDisplayAdapter` creates overlay displays from the
-`Settings.Global.OVERLAY_DISPLAY_DEVICES` setting:
+`OverlayDisplayAdapter` 根据 `Settings.Global.OVERLAY_DISPLAY_DEVICES` 设置创建叠加显示（overlay displays）：
 
 ```shell
 settings put global overlay_display_devices "1920x1080/320"
 ```
 
-This creates a virtual display that appears as a window on the primary
-display. It is invaluable for multi-display development without physical
-hardware. The format supports multiple displays separated by semicolons:
+这会创建一个虚拟显示，以窗口形式显示在主显示器上。它在没有物理硬件的情况下对多显示开发非常有价值。格式支持多个显示，以分号分隔：
 
 ```shell
 settings put global overlay_display_devices "1920x1080/320;1280x720/240"
 ```
 
-### 24.9.9 External Display Policy
+### 24.9.9 外部显示策略（External Display Policy）
 
-`ExternalDisplayPolicy` manages the behavior when external displays
-are connected (via HDMI, USB-C, DisplayPort). It coordinates with
-`DisplayManagerService` to:
+`ExternalDisplayPolicy` 管理外部显示连接（通过 HDMI、USB-C、DisplayPort）时的行为。它与 `DisplayManagerService` 协调以：
 
-- Determine whether to mirror or extend
-- Apply user preferences for the display
-- Handle the `DEVELOPMENT_FORCE_DESKTOP_MODE_ON_EXTERNAL_DISPLAYS`
-  setting
-- Manage `ExternalDisplayStatsService` for tracking external display
-  usage telemetry
+- 决定是镜像还是扩展
+- 应用用户对显示的偏好
+- 处理 `DEVELOPMENT_FORCE_DESKTOP_MODE_ON_EXTERNAL_DISPLAYS` 设置
+- 管理 `ExternalDisplayStatsService` 以跟踪外部显示使用遥测数据
 
 ---
+## 24.10 显示色彩管理
 
-## 24.10 Display Color Management
+### 24.10.1 ColorDisplayService（色彩显示服务）
 
-### 24.10.1 ColorDisplayService
-
-`ColorDisplayService` manages all display color transforms through a
-priority-ordered pipeline of `TintController` instances:
+`ColorDisplayService` 通过一个由 `TintController` 实例组成的优先级排序管道来管理所有显示色彩变换：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/display/color/
@@ -2509,10 +2012,7 @@ public final class ColorDisplayService extends SystemService {
 }
 ```
 
-The colour-mode constants themselves are declared on the public-facing
-`android.hardware.display.ColorDisplayManager`
-(`frameworks/base/core/java/android/hardware/display/ColorDisplayManager.java`)
-and imported by the service:
+色彩模式常量本身在面向公众的 `android.hardware.display.ColorDisplayManager`（`frameworks/base/core/java/android/hardware/display/ColorDisplayManager.java`）中声明，并由服务导入：
 
 ```java
 public static final int COLOR_MODE_NATURAL = 0;
@@ -2521,9 +2021,9 @@ public static final int COLOR_MODE_SATURATED = 2;
 public static final int COLOR_MODE_AUTOMATIC = 3;
 ```
 
-### 24.10.2 TintController Hierarchy
+### 24.10.2 TintController（色调控制器）层级结构
 
-Each color transformation is implemented as a `TintController` subclass:
+每种色彩变换都实现为 `TintController` 的子类：
 
 ```mermaid
 classDiagram
@@ -2566,11 +2066,9 @@ classDiagram
     TintController <|-- AppSaturationController
 ```
 
-### 24.10.3 DisplayTransformManager: The Priority Matrix
+### 24.10.3 DisplayTransformManager（显示变换管理器）：优先级矩阵
 
-`DisplayTransformManager` maintains a priority-ordered sparse array of
-4x4 colour matrices that are multiplied together and sent to SurfaceFlinger
-as a single combined transform:
+`DisplayTransformManager` 维护一个按优先级排序的稀疏数组，包含多个 4x4 色彩矩阵，这些矩阵相乘后作为一个组合变换发送到 SurfaceFlinger：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/display/color/
@@ -2583,9 +2081,7 @@ public static final int LEVEL_COLOR_MATRIX_REDUCE_BRIGHT_COLORS = 250;
 public static final int LEVEL_COLOR_MATRIX_INVERT_COLOR = 300;
 ```
 
-The levels define the composition order. When multiple transforms are active
-(e.g., Night Display + Grayscale), the matrices are multiplied in level
-order:
+层级定义了合成顺序。当多个变换同时激活（例如，夜间显示 + 灰度）时，矩阵按层级顺序相乘：
 
 ```mermaid
 graph LR
@@ -2597,8 +2093,7 @@ graph LR
     INV --> FINAL["Combined Matrix<br/>(sent to SurfaceFlinger)"]
 ```
 
-The combined matrix is sent to SurfaceFlinger via Binder transaction
-codes:
+组合后的矩阵通过 Binder 事务代码发送到 SurfaceFlinger：
 
 ```java
 private static final int SURFACE_FLINGER_TRANSACTION_COLOR_MATRIX = 1015;
@@ -2607,57 +2102,39 @@ private static final int SURFACE_FLINGER_TRANSACTION_SATURATION = 1022;
 private static final int SURFACE_FLINGER_TRANSACTION_DISPLAY_COLOR = 1023;
 ```
 
-### 24.10.4 Night Display
+### 24.10.4 夜间显示（Night Display）
 
-Night Display (blue light filter) uses `ColorTemperatureTintController` to
-shift the display toward warmer tones. It supports three activation modes:
+夜间显示（蓝光过滤）使用 `ColorTemperatureTintController` 将显示色温向暖色偏移。它支持三种激活模式：
 
-| Mode | Constant | Behavior |
-|------|----------|----------|
-| Disabled | `AUTO_MODE_DISABLED` | Manual on/off only |
-| Custom schedule | `AUTO_MODE_CUSTOM_TIME` | User-defined start/end times |
-| Twilight | `AUTO_MODE_TWILIGHT` | Automatic based on sunrise/sunset |
+| 模式 | 常量 | 行为 |
+|------|------|------|
+| 已停用 | `AUTO_MODE_DISABLED` | 仅手动开启/关闭 |
+| 自定义计划 | `AUTO_MODE_CUSTOM_TIME` | 用户定义的开始/结束时间 |
+| 黄昏模式 | `AUTO_MODE_TWILIGHT` | 根据日出/日落自动调节 |
 
-The twilight mode integrates with `TwilightManager` to compute local
-sunrise and sunset times based on the device's location.
+黄昏模式与 `TwilightManager` 集成，基于设备位置计算本地日出和日落时间。
 
-The colour temperature is converted to a 4x4 matrix using a CCT (Correlated
-Colour Temperature) to RGB transform. The `CctEvaluator` class maps CCT
-values to matrix coefficients using a `Spline` interpolation of calibration
-data.
+色温通过 CCT（相关色温）到 RGB 的变换转换为 4x4 矩阵。`CctEvaluator` 类使用校准数据的样条（Spline）插值将 CCT 值映射到矩阵系数。
 
-### 24.10.5 Display White Balance
+### 24.10.5 显示白平衡（Display White Balance）
 
-`DisplayWhiteBalanceTintController` uses ambient light sensor data to
-maintain consistent white appearance under different lighting conditions.
-The `DisplayWhiteBalanceController` reads from the colour temperature
-sensor (or derived from the ambient light sensor) and computes a correction
-matrix that shifts the display white point to compensate for ambient
-lighting.
+`DisplayWhiteBalanceTintController` 使用环境光传感器数据在不同光照条件下保持一致的白色外观。`DisplayWhiteBalanceController` 从色温传感器（或从环境光传感器推导）读取数据，并计算一个校正矩阵，该矩阵会调整显示白点以补偿环境光照。
 
-### 24.10.6 SurfaceFlinger Color Pipeline
+### 24.10.6 SurfaceFlinger 色彩管道（Color Pipeline）
 
-On the SurfaceFlinger side, color management involves:
+在 SurfaceFlinger 端，色彩管理涉及以下方面：
 
-1. **Per-layer color space**: Each layer declares its color space
-   (sRGB, Display P3, BT.2020). SurfaceFlinger converts to the output
-   color space during composition.
+1. **逐层色彩空间**：每个图层声明其色彩空间（sRGB、Display P3、BT.2020）。SurfaceFlinger 在合成过程中将其转换为输出色彩空间。
 
-2. **Display color profiles**: `DisplayColorProfile` describes the
-   display's native color gamut and supported HDR types.
+2. **显示色彩配置文件**：`DisplayColorProfile` 描述显示器的原生色彩色域和受支持的 HDR 类型。
 
-3. **HDR handling**: HDR content (HDR10, HLG, Dolby Vision) receives
-   tone-mapping through RenderEngine when the display does not natively
-   support the HDR format.
+3. **HDR 处理**：当显示器不原生支持 HDR 格式时，HDR 内容（HDR10、HLG、杜比视界）会通过 RenderEngine 进行色调映射。
 
-4. **Color modes**: The HAL supports multiple color modes (e.g., sRGB,
-   Display P3, Native) that SurfaceFlinger can switch between based on
-   content requirements.
+4. **色彩模式**：HAL 支持多种色彩模式（例如 sRGB、Display P3、原生），SurfaceFlinger 可根据内容需求在这些模式间切换。
 
-### 24.10.7 HDR Output Control
+### 24.10.7 HDR 输出控制（HDR Output Control）
 
-DMS provides HDR output control, allowing users to disable specific HDR
-types:
+DMS 提供 HDR 输出控制，允许用户禁用特定的 HDR 类型：
 
 ```java
 // DisplayManagerService.java
@@ -2665,17 +2142,15 @@ private int[] mUserDisabledHdrTypes = {};
 private boolean mAreUserDisabledHdrTypesAllowed = true;
 ```
 
-The `HdrConversionMode` controls system-wide HDR format conversion:
+`HdrConversionMode` 控制系统范围的 HDR 格式转换：
 
-- **Passthrough**: HDR content sent to display as-is
-- **System-selected**: System chooses optimal output format
-- **Force SDR**: All content tone-mapped to SDR
+- **直通**：HDR 内容原样发送到显示器
+- **系统选择**：系统选择最佳输出格式
+- **强制 SDR**：所有内容色调映射到 SDR
 
-### 24.10.8 Per-App Color Transforms
+### 24.10.8 按应用色彩变换（Per-App Color Transforms）
 
-`AppSaturationController` applies per-app desaturation for accessibility.
-When an accessibility service requests reduced saturation for specific
-apps, the controller maintains a per-UID saturation level:
+`AppSaturationController` 为辅助功能提供按应用的去饱和处理。当辅助功能服务请求降低特定应用的饱和度时，该控制器会维护每个 UID 的饱和度等级：
 
 ```mermaid
 graph LR
@@ -2683,31 +2158,21 @@ graph LR
     ASC -->|"per-layer colorTransform"| SF7["SurfaceFlinger<br/>(per-layer matrix)"]
 ```
 
-Unlike the global transforms that apply to all content, per-app transforms
-are applied as per-layer colour matrices in SurfaceFlinger, allowing
-different apps to have different saturation levels simultaneously.
+与应用于所有内容的全局变换不同，按应用变换在 SurfaceFlinger 中作为逐层色彩矩阵应用，允许不同应用同时具有不同的饱和度等级。
 
-### 24.10.9 Daltonizer (Color Blindness Correction)
+### 24.10.9 色盲矫正（Daltonizer，色觉缺陷校正）
 
-The daltonizer applies a colour-correction matrix for users with colour
-vision deficiency. It supports three types:
+色盲矫正器为色觉缺陷用户应用色彩校正矩阵。它支持三种类型：
 
-- **Protanomaly** -- Red-weak
-- **Deuteranomaly** -- Green-weak
-- **Tritanomaly** -- Blue-weak
+- **红色弱（Protanomaly）** —— 红色弱
+- **绿色弱（Deuteranomaly）** —— 绿色弱
+- **蓝色弱（Tritanomaly）** —— 蓝色弱
 
-The correction matrix is sent to SurfaceFlinger via the
-`SURFACE_FLINGER_TRANSACTION_DALTONIZER` (1014) transaction code. It
-operates independently of the colour matrix pipeline -- the daltonizer
-is applied in SurfaceFlinger's shader as a separate transform.
+校正矩阵通过 `SURFACE_FLINGER_TRANSACTION_DALTONIZER`（1014）事务代码发送到 SurfaceFlinger。它独立于色彩矩阵管道运行——色盲矫正器在 SurfaceFlinger 的着色器中作为一个单独的变换应用。
 
-### 24.10.10 Even Dimmer
+### 24.10.10 超暗模式（Even Dimmer，更暗模式）
 
-"Even Dimmer" is an accessibility feature (formerly "Extra Dim") that
-reduces display brightness below the minimum hardware brightness by
-applying a dimming colour matrix. `ReduceBrightColorsTintController`
-generates a matrix that scales all colour channels, while
-`ColorDisplayService` caps the reduction:
+“超暗模式”是一项辅助功能（以前称为“额外暗”），它通过应用一个调暗色彩矩阵，将显示亮度降低到最低硬件亮度以下。`ReduceBrightColorsTintController` 生成一个缩放所有色彩通道的矩阵，而 `ColorDisplayService` 则限制调暗程度：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/display/color/
@@ -2715,40 +2180,27 @@ generates a matrix that scales all colour channels, while
 private static final int EVEN_DIMMER_MAX_PERCENT_ALLOWED = 100;
 ```
 
-The percentage is set through `Settings.Secure.REDUCE_BRIGHT_COLORS_LEVEL`
-and converted to a matrix with diagonal values less than 1.0. This works
-in conjunction with (not instead of) the hardware brightness control,
-allowing the display to appear dimmer than the backlight minimum. In Android
-17 the feature has graduated: the `even_dimmer` aconfig flag was removed and
-the implementation (driven by `DisplayDeviceConfig.isEvenDimmerAvailable()`
-and the even-dimmer nit-to-strength mapping in `LocalDisplayAdapter`) is no
-longer flag-gated.
+百分比通过 `Settings.Secure.REDUCE_BRIGHT_COLORS_LEVEL` 设置，并转换为对角线值小于 1.0 的矩阵。此功能与硬件亮度控制协同工作（而非代替），使显示器看起来比背光最低值更暗。在 Android 17 中，该功能已毕业：`even_dimmer` aconfig 标志已被移除，实现（由 `DisplayDeviceConfig.isEvenDimmerAvailable()` 和 `LocalDisplayAdapter` 中的超暗尼特到亮度映射驱动）不再受标志门控。
 
-### 24.10.11 Color Mode Selection
+### 24.10.11 色彩模式选择（Color Mode Selection）
 
-The user-facing "Display" settings provide colour mode selection:
+面向用户的“显示”设置提供色彩模式选择：
 
-| Mode | Constant | Description |
-|------|----------|-------------|
-| Natural | `COLOR_MODE_NATURAL` (0) | Calibrated sRGB |
-| Boosted | `COLOR_MODE_BOOSTED` (1) | Slightly enhanced saturation |
-| Saturated | `COLOR_MODE_SATURATED` (2) | Wide gamut, vivid colours |
-| Automatic | `COLOR_MODE_AUTOMATIC` (3) | Content-aware switching |
+| 模式 | 常量 | 描述 |
+|------|------|------|
+| 自然 | `COLOR_MODE_NATURAL`（0） | 校准后的 sRGB |
+| 增强 | `COLOR_MODE_BOOSTED`（1） | 略微增强的饱和度 |
+| 饱和 | `COLOR_MODE_SATURATED`（2） | 广色域、鲜艳色彩 |
+| 自动 | `COLOR_MODE_AUTOMATIC`（3） | 根据内容自动切换 |
 
-In `Automatic` mode, the system switches between sRGB and the display's
-native wide gamut based on the colour space of the visible content. This
-is communicated to SurfaceFlinger via the `SURFACE_FLINGER_TRANSACTION_DISPLAY_COLOR` (1023) transaction code.
+在“自动”模式下，系统会根据可见内容的色彩空间在 sRGB 和显示器的原生广色域之间切换。此信息通过 `SURFACE_FLINGER_TRANSACTION_DISPLAY_COLOR`（1023）事务代码传递给 SurfaceFlinger。
 
 ---
+## 24.11 显示器电源
 
-## 24.11 Display Power
+### 24.11.1 DisplayPowerController：状态机
 
-### 24.11.1 DisplayPowerController: The State Machine
-
-`DisplayPowerController` (roughly 3,280 lines in Android 17) manages the power
-state of a single display. It runs on its own handler and communicates
-asynchronously with both `PowerManagerService` (via `DisplayPowerCallbacks`)
-and the display hardware.
+`DisplayPowerController`（Android 17 中约 3,280 行）管理单个显示器的电源状态。它在自己的处理器上运行，并与 `PowerManagerService`（通过 `DisplayPowerCallbacks`）以及显示器硬件进行异步通信。
 
 ```java
 // frameworks/base/services/core/java/com/android/server/display/
@@ -2764,9 +2216,9 @@ final class DisplayPowerController implements
 }
 ```
 
-### 24.11.2 Display Power States
+### 24.11.2 显示器电源状态
 
-The display follows a strict state machine:
+显示器遵循严格的状态机：
 
 ```mermaid
 stateDiagram-v2
@@ -2787,20 +2239,18 @@ stateDiagram-v2
     }
 ```
 
-The `DisplayPowerRequest` from `PowerManagerService` specifies the
-desired policy:
+来自 `PowerManagerService` 的 `DisplayPowerRequest` 指定了所需的策略：
 
-| Policy | Description |
-|--------|-------------|
-| `POLICY_OFF` | Display completely off |
-| `POLICY_DOZE` | Low-power always-on display (AOD) |
-| `POLICY_DIM` | Display dimmed (approaching sleep) |
-| `POLICY_BRIGHT` | Normal brightness |
+| 策略 | 描述 |
+|------|------|
+| `POLICY_OFF` | 显示器完全关闭 |
+| `POLICY_DOZE` | 低功耗常亮显示（AOD） |
+| `POLICY_DIM` | 显示器变暗（接近休眠） |
+| `POLICY_BRIGHT` | 正常亮度 |
 
-### 24.11.3 Brightness Control
+### 24.11.3 亮度控制
 
-The brightness pipeline in `DisplayPowerController` involves multiple
-strategies:
+`DisplayPowerController` 中的亮度管道涉及多种策略：
 
 ```mermaid
 graph TD
@@ -2832,77 +2282,53 @@ graph TD
     DPS --> SF6
 ```
 
-**AutomaticBrightnessController** reads from the ambient light sensor and
-applies the user's brightness curve configuration (`BrightnessConfiguration`)
-to determine the target brightness. It supports multiple modes:
+**自动亮度控制器（AutomaticBrightnessController）** 读取环境光传感器，并应用用户的亮度曲线配置（`BrightnessConfiguration`）来确定目标亮度。它支持多种模式：
 
-| Mode | Constant | Description |
-|------|----------|-------------|
-| Default | `AUTO_BRIGHTNESS_MODE_DEFAULT` | Standard auto-brightness |
-| Idle | `AUTO_BRIGHTNESS_MODE_IDLE` | Lower brightness when idle |
-| Doze | `AUTO_BRIGHTNESS_MODE_DOZE` | AOD brightness curve |
-| Bedtime Wear | `AUTO_BRIGHTNESS_MODE_BEDTIME_WEAR` | Wear OS bedtime mode |
+| 模式 | 常量 | 描述 |
+|------|------|------|
+| 默认 | `AUTO_BRIGHTNESS_MODE_DEFAULT` | 标准自动亮度 |
+| 空闲 | `AUTO_BRIGHTNESS_MODE_IDLE` | 空闲时降低亮度 |
+| 微光（Doze） | `AUTO_BRIGHTNESS_MODE_DOZE` | AOD 亮度曲线 |
+| 就寝穿戴 | `AUTO_BRIGHTNESS_MODE_BEDTIME_WEAR` | Wear OS 就寝模式 |
 
-**BrightnessClamperController**
-(`frameworks/base/services/core/java/com/android/server/display/brightness/clamper/BrightnessClamperController.java`)
-enforces brightness limits through a set of `BrightnessModifier` implementations
-in the same package, each contributing a cap or floor:
+**亮度限制控制器（BrightnessClamperController）**
+（`frameworks/base/services/core/java/com/android/server/display/brightness/clamper/BrightnessClamperController.java`）
+通过同一包中的一组 `BrightnessModifier` 实现来施加亮度限制，每个修饰器贡献一个上限或下限：
 
-- Thermal throttling (`BrightnessThermalModifier`) reduces brightness when the
-  device is hot
-- Power constraints (`BrightnessPowerModifier`) and low-power mode
-  (`BrightnessLowPowerModeModifier`)
-- HDR brightness boost (`HdrBrightnessModifier`)
-- Low/high ambient-lux limits (`BrightnessLowLuxModifier`,
-  `BrightnessMaxLuxModifier`) and Wear bedtime mode
-  (`BrightnessWearBedtimeModeModifier`)
+- 热节流（`BrightnessThermalModifier`）：设备温度高时降低亮度
+- 电源约束（`BrightnessPowerModifier`）和省电模式（`BrightnessLowPowerModeModifier`）
+- HDR 亮度提升（`HdrBrightnessModifier`）
+- 低/高环境照度限制（`BrightnessLowLuxModifier`、`BrightnessMaxLuxModifier`）以及穿戴就寝模式（`BrightnessWearBedtimeModeModifier`）
 
-Android 17 adds a dedicated `MODIFIER_SUNLIGHT` brightness reason
-(`BrightnessReason.MODIFIER_SUNLIGHT = 0x40` in
-`frameworks/base/services/core/java/com/android/server/display/brightness/BrightnessReason.java`)
-so that brightness applied to fight direct sunlight is tracked distinctly from
-ordinary auto-brightness. The 17 cycle also folds the former
-`NormalBrightnessModeController` into this clamper framework (gated by the
-`refactor_normal_brightness_mode_controller` flag).
+Android 17 添加了一个专用的 `MODIFIER_SUNLIGHT` 亮度原因（`BrightnessReason.MODIFIER_SUNLIGHT = 0x40`，位于 `frameworks/base/services/core/java/com/android/server/display/brightness/BrightnessReason.java`），以便将用于对抗直射阳光的亮度与普通自动亮度区分开来。17 版本还将原来的 `NormalBrightnessModeController` 合并到这个限制框架中（由 `refactor_normal_brightness_mode_controller` 标志控制）。
 
-### 24.11.4 Always-On Display (AOD)
+### 24.11.4 常亮显示（AOD）
 
-AOD support requires coordination between `DisplayPowerController`,
-`DreamManagerService`, and SurfaceFlinger:
+AOD 支持需要 `DisplayPowerController`、`DreamManagerService` 和 SurfaceFlinger 之间的协调：
 
-1. **DreamManagerService** starts the AOD dream (a `DreamService` with
-   `ACTIVITY_TYPE_DREAM`).
-2. **DisplayPowerController** transitions to `POLICY_DOZE`, setting the
-   display to a low-power state.
-3. **SurfaceFlinger** may switch to a special display mode with reduced
-   refresh rate and limited colour depth.
-4. **DisplayPowerState** manages the screen brightness to the AOD level.
+1. **DreamManagerService** 启动 AOD 梦境（一个带有 `ACTIVITY_TYPE_DREAM` 的 `DreamService`）。
+2. **DisplayPowerController** 转换到 `POLICY_DOZE` 状态，将显示器设置为低功耗状态。
+3. **SurfaceFlinger** 可能切换到特殊的显示模式，降低刷新率和颜色深度。
+4. **DisplayPowerState** 将屏幕亮度管理到 AOD 水平。
 
-The `ColorFade` animation (the screen-off effect) is rendered using
-OpenGL ES, creating a smooth fade-to-black or fade-to-AOD transition.
+`ColorFade` 动画（屏幕关闭效果）使用 OpenGL ES 渲染，实现平滑的渐黑或渐至 AOD 的过渡。
 
-### 24.11.5 Sleep Tokens
+### 24.11.5 休眠令牌（Sleep Tokens）
 
-Sleep tokens are the mechanism by which display power state interacts with
-the Activity lifecycle. `ActivityTaskManagerService` acquires sleep tokens
-when displays go to sleep, which freezes the activity lifecycle -- no
-activity resumes or pauses while the display is off.
+休眠令牌是显示电源状态与 Activity 生命周期交互的机制。当显示器进入休眠时，`ActivityTaskManagerService` 获取休眠令牌，这会冻结 Activity 生命周期——屏幕关闭时任何 Activity 都不会恢复或暂停。
 
-When `DisplayPowerController` signals screen-off, it triggers:
+当 `DisplayPowerController` 发出屏幕关闭信号时，会触发：
 
-1. `PowerManager.goToSleep()` -- Initiates the sleep sequence
-2. `ActivityTaskManagerInternal.acquireSleepToken()` -- Freezes activity
-   lifecycle for the display
-3. Activities in the RESUMED state are paused
-4. The window manager applies the `DISPLAY_STATE_OFF` flag
+1. `PowerManager.goToSleep()` —— 启动休眠序列
+2. `ActivityTaskManagerInternal.acquireSleepToken()` —— 冻结该显示器的 Activity 生命周期
+3. 处于 RESUMED 状态的 Activity 被暂停
+4. 窗口管理器应用 `DISPLAY_STATE_OFF` 标志
 
-When the display wakes, the sleep token is released, and the foreground
-activity is resumed.
+当显示器唤醒时，休眠令牌被释放，前台 Activity 恢复。
 
-### 24.11.6 Proximity Sensor
+### 24.11.6 接近传感器
 
-`DisplayPowerProximityStateController` manages the proximity sensor that
-turns off the display during phone calls:
+`DisplayPowerProximityStateController` 管理在通话期间关闭显示器的接近传感器：
 
 ```mermaid
 stateDiagram-v2
@@ -2914,16 +2340,11 @@ stateDiagram-v2
     Near --> Unknown : timeout / call ended
 ```
 
-When proximity is NEAR and a phone call is active, the display is forced
-off. A debounce mechanism prevents flickering when the sensor reading
-oscillates.
+当接近状态为 NEAR 且有电话通话时，显示器被强制关闭。防抖动机制防止传感器读数波动时屏幕闪烁。
 
-### 24.11.7 The updatePowerState() Pipeline
+### 24.11.7 updatePowerState() 管道
 
-The core of `DisplayPowerController` is the `updatePowerState()` method,
-triggered by `MSG_UPDATE_POWER_STATE`. This is a large, single-pass method
-that evaluates the current state and computes the desired display power
-configuration:
+`DisplayPowerController` 的核心是 `updatePowerState()` 方法，由 `MSG_UPDATE_POWER_STATE` 触发。这是一个大型单次遍历方法，用于评估当前状态并计算所需的显示电源配置：
 
 ```mermaid
 flowchart TD
@@ -2942,38 +2363,29 @@ flowchart TD
     L -->|"Yes"| N["Report ready to PowerManager"]
 ```
 
-The method uses a state machine for tracking screen-on/off reporting:
+该方法使用状态机来跟踪屏幕开/关报告：
 
-| State | Constant | Meaning |
-|-------|----------|---------|
-| Unreported | `REPORTED_TO_POLICY_UNREPORTED` (-1) | Initial state |
-| Screen off | `REPORTED_TO_POLICY_SCREEN_OFF` (0) | Display confirmed off |
-| Turning on | `REPORTED_TO_POLICY_SCREEN_TURNING_ON` (1) | Display powering up |
-| Screen on | `REPORTED_TO_POLICY_SCREEN_ON` (2) | Display confirmed on |
-| Turning off | `REPORTED_TO_POLICY_SCREEN_TURNING_OFF` (3) | Display powering down |
+| 状态 | 常量 | 含义 |
+|------|------|------|
+| 未报告 | `REPORTED_TO_POLICY_UNREPORTED` (-1) | 初始状态 |
+| 屏幕关闭 | `REPORTED_TO_POLICY_SCREEN_OFF` (0) | 显示器确认关闭 |
+| 正在开启 | `REPORTED_TO_POLICY_SCREEN_TURNING_ON` (1) | 显示器正在上电 |
+| 屏幕开启 | `REPORTED_TO_POLICY_SCREEN_ON` (2) | 显示器确认开启 |
+| 正在关闭 | `REPORTED_TO_POLICY_SCREEN_TURNING_OFF` (3) | 显示器正在下电 |
 
-### 24.11.8 Brightness Ramp Animations
+### 24.11.8 亮度渐变动画
 
-`DisplayPowerController` uses `DualRampAnimator` (an extension of
-`RampAnimator`) to smoothly transition brightness. The dual ramp handles
-both the HDR brightness and SDR brightness simultaneously:
+`DisplayPowerController` 使用 `DualRampAnimator`（`RampAnimator` 的扩展）来平滑过渡亮度。双渐变同时处理 HDR 亮度和 SDR 亮度：
 
-- **Increase ramp**: Maximum time `mBrightnessRampIncreaseMaxTimeMillis`
-  (e.g., 2000ms for a gentle brightening when going outdoors)
-- **Decrease ramp**: Maximum time `mBrightnessRampDecreaseMaxTimeMillis`
-  (e.g., 5000ms for a gentle dimming when going indoors)
-- **Idle ramps**: Separate, typically longer ramp times for when the
-  device is idle
+- **上升渐变**：最大时间 `mBrightnessRampIncreaseMaxTimeMillis`（例如，室外时温和变亮，2000ms）
+- **下降渐变**：最大时间 `mBrightnessRampDecreaseMaxTimeMillis`（例如，室内时温和变暗，5000ms）
+- **空闲渐变**：单独的、通常更长的渐变时间，用于设备空闲时
 
-The ramp skipping logic (`RAMP_STATE_SKIP_INITIAL`,
-`RAMP_STATE_SKIP_AUTOBRIGHT`) allows the initial brightness set on
-screen-on to be applied instantly without animation, avoiding a visible
-brightness ramp when the screen turns on.
+渐变跳过逻辑（`RAMP_STATE_SKIP_INITIAL`、`RAMP_STATE_SKIP_AUTOBRIGHT`）允许屏幕开启时设置的初始亮度立即应用而无需动画，避免屏幕点亮时的可见亮度渐变。
 
-### 24.11.9 High Brightness Mode (HBM)
+### 24.11.9 高亮度模式（HBM）
 
-`HighBrightnessModeController` manages the display's peak brightness
-capability, which is typically limited by thermal constraints:
+`HighBrightnessModeController` 管理显示器的峰值亮度能力，该能力通常受热约束限制：
 
 ```mermaid
 stateDiagram-v2
@@ -2986,16 +2398,11 @@ stateDiagram-v2
     Throttled --> Normal : Temperature drops
 ```
 
-HBM metadata (`HighBrightnessModeMetadata`) is maintained per-display by
-`HighBrightnessModeMetadataMapper`, tracking running time in HBM to
-enforce time-in-state limits that protect the display hardware.
+HBM 元数据（`HighBrightnessModeMetadata`）由 `HighBrightnessModeMetadataMapper` 按显示器维护，跟踪在 HBM 中的运行时间以实施状态持续时间限制，保护显示硬件。
 
-### 24.11.10 Brightness Nit Ranges
+### 24.11.10 亮度尼特范围
 
-The display pipeline records a detailed nit-based brightness range for
-telemetry, with 37 buckets from 0-1 nits through 2750-3000 nits. In Android 17
-this lives in the extracted `DisplayBrightnessReporter`, not directly in
-`DisplayPowerController`:
+显示器管道记录详细的基于尼特的亮度范围用于遥测，从 0-1 尼特到 2750-3000 尼特共 37 个桶。在 Android 17 中，这部分位于抽取出的 `DisplayBrightnessReporter` 中，而不是直接在 `DisplayPowerController` 中：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/display/brightness/
@@ -3007,56 +2414,35 @@ private static final float[] BRIGHTNESS_RANGE_BOUNDARIES = {
 };
 ```
 
-Similarly, ambient light levels are bucketed into 14 lux ranges from
-0-0.1 through 30000-100000 lux for brightness event tracking. These
-statistics feed into `BrightnessTracker` for adaptive brightness model
-improvement and `FrameworkStatsLog` for platform telemetry.
+类似地，环境光照水平被分桶为 14 个勒克斯范围，从 0-0.1 到 30000-100000 勒克斯，用于亮度事件跟踪。这些统计数据输入到 `BrightnessTracker` 以改进自适应亮度模型，并输入到 `FrameworkStatsLog` 以进行平台遥测。
 
-### 24.11.11 Lead-Follower Brightness
+### 24.11.11 主从亮度（Lead-Follower Brightness）
 
-For devices with multiple displays that should share brightness (e.g.,
-a foldable where inner and outer displays should have consistent brightness),
-`DisplayPowerController` supports a lead-follower model:
+对于具有多个共享亮度的显示器的设备（例如，可折叠设备的内外屏应具有一致的亮度），`DisplayPowerController` 支持主从模型：
 
 ```java
 private int mLeadDisplayId = Layout.NO_LEAD_DISPLAY;
 ```
 
-When `mLeadDisplayId` is set, the follower display mirrors the leader's
-brightness decisions rather than running its own auto-brightness
-algorithm. The leader-follower relationship is defined in the `Layout`
-configuration from `DeviceStateToLayoutMap`.
+当设置了 `mLeadDisplayId` 时，从显示器镜像主显示器的亮度决策，而不是运行自己的自动亮度算法。主从关系在 `DeviceStateToLayoutMap` 的 `Layout` 配置中定义。
 
-### 24.11.12 Display Offload
+### 24.11.12 显示卸载（Display Offload）
 
-`DisplayOffloadSession` enables offloading display updates to a
-co-processor (e.g., for watch faces on Wear OS). When offload is active,
-the main processor can enter deep sleep while the co-processor handles
-simple display updates (time, complications). The session is managed
-through `DisplayOffloadSessionImpl` in `DisplayManagerService`.
+`DisplayOffloadSession` 支持将显示更新卸载到协处理器（例如，Wear OS 上的表盘）。当卸载激活时，主处理器可以进入深度睡眠，而协处理器处理简单的显示更新（时间、小组件）。会话通过 `DisplayManagerService` 中的 `DisplayOffloadSessionImpl` 管理。
 
-When offloading is active and the screen needs to turn on (e.g., wrist
-raise), the `MSG_OFFLOADING_SCREEN_ON_UNBLOCKED` message coordinates
-the handoff from the co-processor back to the main display pipeline,
-tracked via the `SCREEN_ON_BLOCKED_BY_DISPLAYOFFLOAD_TRACE_NAME`
-trace marker.
+当卸载处于活动状态且屏幕需要开启时（例如，抬腕唤醒），`MSG_OFFLOADING_SCREEN_ON_UNBLOCKED` 消息协调从协处理器到主显示管道的切换，通过 `SCREEN_ON_BLOCKED_BY_DISPLAYOFFLOAD_TRACE_NAME` 跟踪标记进行追踪。
 
 ---
+## 24.12 连接显示器与显示拓扑 API
 
-## 24.12 Connected Displays and the Display Topology API
+Android 的外部显示能力在 Android 17 中得到了显著增强。早期版本大多将内置面板镜像到 HDMI 或 USB-C 接收端，而 17 引入了业界一流的「显示拓扑（display topology）」——系统持久化并暴露给应用，同时增加了内容模式管理功能，使连接的显示器可以扩展工作空间，而不仅仅是镜像。
 
-Android's external-display story matured substantially in Android 17. Where
-earlier releases mostly mirrored the built-in panel to an HDMI or USB-C sink,
-17 introduces a first-class *display topology* the system persists and exposes
-to apps, plus content-mode management that lets a connected display extend the
-workspace rather than only mirror it.
+### 24.12.1 拓扑数据模型
 
-### 24.12.1 The Topology Data Model
-
-A topology describes the spatial arrangement of every active display as a tree.
+拓扑以树形结构描述每个活动显示器的空间排列。
 `DisplayTopology`
-(`frameworks/base/core/java/android/hardware/display/DisplayTopology.java`)
-stores each display as a `TreeNode` attached to its parent on one of four sides:
+（`frameworks/base/core/java/android/hardware/display/DisplayTopology.java`）
+将每个显示器存储为一个 `TreeNode`，该节点通过四个方向之一连接到其父节点：
 
 ```java
 // frameworks/base/core/java/android/hardware/display/DisplayTopology.java
@@ -3066,20 +2452,13 @@ public static final int POSITION_RIGHT = 2;
 public static final int POSITION_BOTTOM = 3;
 ```
 
-Each node carries a logical size, density, the attachment side relative to its
-parent, and a floating-point offset (in density-independent pixels) along the
-shared edge. `DisplayTopology` provides `addDisplay()`, `removeDisplay()`,
-`rearrange()`, and a `normalize()` step that clamps offsets and removes
-overlaps so adjacent displays stay edge-connected. A flattened
-`DisplayTopologyGraph`
-(`frameworks/base/core/java/android/hardware/display/DisplayTopologyGraph.java`)
-adjacency view is what the input system consumes to move the pointer across the
-seam between displays.
+每个节点携带逻辑尺寸、密度、相对于父节点的连接侧，以及沿共享边缘的浮点偏移量（以密度无关像素为单位）。`DisplayTopology` 提供了 `addDisplay()`、`removeDisplay()`、`rearrange()` 以及一个 `normalize()` 步骤，用于限制偏移量并消除重叠，从而确保相邻显示器保持边缘连接。扁平化的 `DisplayTopologyGraph`
+（`frameworks/base/core/java/android/hardware/display/DisplayTopologyGraph.java`）
+邻接视图是输入系统用来在显示器之间的接缝处移动指针的数据。
 
-### 24.12.2 The Public DisplayManager API
+### 24.12.2 公开的 DisplayManager API
 
-Apps and system UI read and adjust the arrangement through new
-`DisplayManager` methods, all guarded by the `display_topology_api` flag:
+应用和系统界面通过新的 `DisplayManager` 方法读取和调整布局，所有这些方法均由 `display_topology_api` 标志保护：
 
 ```java
 // frameworks/base/core/java/android/hardware/display/DisplayManager.java
@@ -3091,11 +2470,9 @@ public void registerTopologyListener(Executor executor,
 public void unregisterTopologyListener(Consumer<DisplayTopology> listener);
 ```
 
-The `display_topology_api` flag is declared `is_fixed_read_only` in
-`frameworks/base/services/core/java/com/android/server/display/feature/display_flags.aconfig`,
-so on a given build the API is either compiled in or compiled out.
+`display_topology_api` 标志在 `frameworks/base/services/core/java/com/android/server/display/feature/display_flags.aconfig` 中被声明为 `is_fixed_read_only`，因此在给定的构建中，该 API 要么被编译包含，要么被排除。
 
-### 24.12.3 Coordinator and Per-User Persistence
+### 24.12.3 协调器与按用户持久化
 
 ```mermaid
 graph TD
@@ -3110,58 +2487,26 @@ graph TD
 ```
 
 `DisplayTopologyCoordinator`
-(`frameworks/base/services/core/java/com/android/server/display/DisplayTopologyCoordinator.java`)
-maintains the live topology and reacts to display add, change, and remove
-events. Persistence is abstracted behind the `DisplayTopologyStore` interface,
-whose Android 17 implementation is `DisplayTopologyXmlStore`. The XML store
-writes a per-user `display_topology.xml` under the credential-encrypted system
-directory (`Environment.getDataSystemCeDirectory(userId)`), keeps an ordered
-most-recently-used list of remembered topologies, and batches writes using a
-reorder threshold (`MIN_REORDER_WHICH_TRIGGERS_PERSISTENCE = 10`) so that minor
-re-orderings do not thrash the disk. It also reads immutable vendor and product
-topology files shipped under the device's etc display-config directory.
+（`frameworks/base/services/core/java/com/android/server/display/DisplayTopologyCoordinator.java`）
+维护实时拓扑，并对显示器添加、更改和移除事件做出响应。持久化逻辑抽象在 `DisplayTopologyStore` 接口之后，其在 Android 17 中的实现是 `DisplayTopologyXmlStore`。XML 存储将每个用户的 `display_topology.xml` 写入凭据加密的系统目录（`Environment.getDataSystemCeDirectory(userId)`），维护一个按最近使用顺序排列的已记住拓扑列表，并使用重排序阈值（`MIN_REORDER_WHICH_TRIGGERS_PERSISTENCE = 10`）进行批量写入，以避免小的重排序导致磁盘频繁写入。它还会读取设备 `etc display-config` 目录下的不可变供应商和产品拓扑文件。
 
-### 24.12.4 Content Mode: Mirror versus Extend
+### 24.12.4 内容模式：镜像与扩展
 
-The other half of the connected-display work is *content-mode management*,
-gated by the `enable_display_content_mode_management` flag (namespace
-`lse_desktop_experience`). When enabled, a connected display may run in either
-mirror or extended mode, and the default for a capable external display becomes
-extended. A display advertises its ability to switch via
-`DisplayDeviceInfo.FLAG_ALLOWS_CONTENT_MODE_SWITCH`
-(`1 << 20`), and `LogicalDisplay.canHostTasksLocked()` uses that flag to decide
-whether the display can host its own task stack rather than just reflecting the
-default display. The user preference is stored in
-`Settings.Secure.MIRROR_BUILT_IN_DISPLAY` (1 = mirror, 0 = extend), and
-`DisplayGroupAllocator` chooses each display's content mode and group.
+连接显示器工作的另一半是「内容模式管理（content-mode management）」，由 `enable_display_content_mode_management` 标志（命名空间 `lse_desktop_experience`）控制。启用后，连接的显示器可以在镜像模式或扩展模式下运行，并且对于支持的外部显示器，默认模式变为扩展模式。显示器通过 `DisplayDeviceInfo.FLAG_ALLOWS_CONTENT_MODE_SWITCH`
+（`1 << 20`）声明其切换能力，而 `LogicalDisplay.canHostTasksLocked()` 使用该标志来决定显示器能否托管自己的任务栈，而不仅仅是反射默认显示器。用户偏好存储在 `Settings.Secure.MIRROR_BUILT_IN_DISPLAY` 中（1 = 镜像，0 = 扩展），`DisplayGroupAllocator` 选择每个显示器的内容模式和组。
 
-Two policy classes split the work. `SecondaryDisplayPolicy`
-(`frameworks/base/services/core/java/com/android/server/display/SecondaryDisplayPolicy.java`)
-governs how a newly connected display is treated, including downgrading a
-desktop-mode preference to "ask" when desktop mode is unavailable.
-`ExternalDisplayPolicy`
-(`frameworks/base/services/core/java/com/android/server/display/ExternalDisplayPolicy.java`)
-gates external displays on thermal headroom: it registers a
-`SkinThermalStatusObserver` and calls `disableExternalDisplays()` when the skin
-temperature reaches a critical level, then emits `EVENT_DISPLAY_CONNECTED` to
-notify the rest of the system. Usage telemetry (mirroring, extended,
-presentation) flows through `ExternalDisplayStatsService`.
+两个策略类分工协作。`SecondaryDisplayPolicy`
+（`frameworks/base/services/core/java/com/android/server/display/SecondaryDisplayPolicy.java`）
+管理新连接显示器的处理方式，包括在桌面模式不可用时将桌面模式偏好降级为“询问”。`ExternalDisplayPolicy`
+（`frameworks/base/services/core/java/com/android/server/display/ExternalDisplayPolicy.java`）
+根据散热余量控制外部显示器：它注册一个 `SkinThermalStatusObserver`，当皮肤温度达到临界水平时调用 `disableExternalDisplays()`，然后发送 `EVENT_DISPLAY_CONNECTED` 通知系统其余部分。使用遥测（镜像、扩展、演示）通过 `ExternalDisplayStatsService` 流转。
+## 24.13 自适应刷新率、HDR 与显示查找表（Display LUTs）
 
-## 24.13 Adaptive Refresh Rate, HDR, and Display LUTs
+Android 17 在三个渲染质量领域取得进展，这些改进最终都体现在 SurfaceFlinger 和硬件合成器（Hardware Composer）中：自适应刷新率（Adaptive Refresh Rate）、连接显示器上的 HDR（HDR on Connected Displays）以及逐层颜色查找表（Per-Layer Colour Lookup Tables）。
 
-Android 17 advances three rendering-quality areas that all terminate in
-SurfaceFlinger and the Hardware Composer: adaptive refresh rate, HDR on
-connected displays, and per-layer colour lookup tables.
+### 24.13.1 自适应刷新率与帧率类别
 
-### 24.13.1 Adaptive Refresh Rate and Frame-Rate Categories
-
-A variable-refresh-rate (VRR) panel can run a continuum of refresh rates rather
-than a small set of fixed modes. SurfaceFlinger detects this through
-`DisplayMode.getVrrConfig()` and caches it as `mIsVrrDisplay` in
-`RefreshRateSelector`
-(`frameworks/native/services/surfaceflinger/Scheduler/RefreshRateSelector.h`).
-Because exact-Hz requests are a poor fit for a continuum, apps increasingly
-express intent as a *frame-rate category* instead:
+可变刷新率（VRR）面板可运行连续范围的刷新率，而非仅限少数固定模式。SurfaceFlinger 通过 `DisplayMode.getVrrConfig()` 检测此能力，并在 `RefreshRateSelector`（路径：`frameworks/native/services/surfaceflinger/Scheduler/RefreshRateSelector.h`）中将其缓存为 `mIsVrrDisplay`。由于精确赫兹请求不适合连续范围，应用越来越倾向于以「帧率类别（Frame-Rate Category）」来表达意图：
 
 ```java
 // frameworks/base/core/java/android/view/Surface.java
@@ -3173,10 +2518,7 @@ public static final int FRAME_RATE_CATEGORY_HIGH_HINT = 4;
 public static final int FRAME_RATE_CATEGORY_HIGH = 5;
 ```
 
-`RefreshRateSelector` maps these categories onto Hz ranges anchored at
-`kFrameRateCategoryRateNormal = 60_Hz` and `kFrameRateCategoryRateHigh = 90_Hz`
-(with `kMinSupportedFrameRate = 20_Hz`). A category vote arrives as
-`LayerVoteType::ExplicitCategory` (Section 24.3.6).
+`RefreshRateSelector` 将这些类别映射到以 `kFrameRateCategoryRateNormal = 60_Hz` 和 `kFrameRateCategoryRateHigh = 90_Hz` 为锚点的赫兹范围（`kMinSupportedFrameRate = 20_Hz`）。类别投票以 `LayerVoteType::ExplicitCategory`（第 24.3.6 节）形式到达。
 
 ```mermaid
 graph TD
@@ -3186,25 +2528,11 @@ graph TD
     RRS13 --> RANGE["Hz range<br/>(Normal 60-120, High 90-120)"]
 ```
 
-The Android 17 churn around this is mostly refinement of an API that first
-landed in 16. `Display.hasArrSupport()`
-(`frameworks/base/core/java/android/view/Display.java`) lets callers skip
-`setFrameRateCategory` on multiple-refresh-rate (MRR) panels, while
-`LayerInfo::isVoteValidForMrr()` restricts category votes to ARR/VRR devices
-unless the `frame_rate_category_mrr` flag is set. Android 17 also adds
-`Display.getFrameRateVelocityMapping()` (returning `FrameRateVelocityPoint`
-entries) so scrolling content can map fling velocity to a target rate. The
-MRR-specific flags `frame_rate_category_mrr` and `mrr_full_frame_rate_list`
-live in
-`frameworks/native/services/surfaceflinger/surfaceflinger_flags_new.aconfig`.
+Android 17 围绕此功能的变动主要是对最初在 Android 16 中引入的 API 进行了改进。`Display.hasArrSupport()`（路径：`frameworks/base/core/java/android/view/Display.java`）允许调用者在多刷新率（MRR）面板上跳过 `setFrameRateCategory`，而 `LayerInfo::isVoteValidForMrr()` 则限制类别投票仅适用于 ARR/VRR 设备，除非设置了 `frame_rate_category_mrr` 标志。Android 17 还新增了 `Display.getFrameRateVelocityMapping()`（返回 `FrameRateVelocityPoint` 条目），以便滚动内容能将抛掷速度映射到目标帧率。MRR 专属标志 `frame_rate_category_mrr` 和 `mrr_full_frame_rate_list` 位于 `frameworks/native/services/surfaceflinger/surfaceflinger_flags_new.aconfig`。
 
-### 24.13.2 HDR on Connected Displays
+### 24.13.2 连接显示器上的 HDR
 
-HDR output is no longer limited to the built-in panel. Android 17 adds the
-`connected_display_hdr_v3` flag (namespace `core_graphics`, in
-`surfaceflinger_flags_new.aconfig`) on top of the earlier
-`connected_display_hdr_v2`, enabling HDR selection on external displays.
-System-wide HDR conversion is still expressed through `HdrConversionMode`:
+HDR 输出不再仅限于内置面板。Android 17 在早期 `connected_display_hdr_v2` 之上新增了 `connected_display_hdr_v3` 标志（命名空间 `core_graphics`，位于 `surfaceflinger_flags_new.aconfig`），以支持在外接显示器上选择 HDR。系统范围的 HDR 转换仍通过 `HdrConversionMode` 表达：
 
 ```java
 // frameworks/base/core/java/android/hardware/display/HdrConversionMode.java
@@ -3214,30 +2542,13 @@ public static final int HDR_CONVERSION_SYSTEM = 2;
 public static final int HDR_CONVERSION_FORCE = 3;
 ```
 
-For refresh-rate policy, HDR preference now participates in the framework vote
-system through `HdrPreferenceVote`
-(`frameworks/base/services/core/java/com/android/server/display/mode/HdrPreferenceVote.java`),
-whose `updateSummary()` ANDs an `allowHdr` flag so a system or battery-driven
-vote can veto HDR even when the user requested it. DMS continues to honour
-per-device disabled HDR types via `mUserDisabledHdrTypes`. SurfaceFlinger also
-gains higher-fidelity capture through the `true_hdr_screenshots` and
-`local_tonemap_screenshots` flags.
+关于刷新率策略，HDR 偏好现在通过 `HdrPreferenceVote`（路径：`frameworks/base/services/core/java/com/android/server/display/mode/HdrPreferenceVote.java`）参与到框架投票系统中。其 `updateSummary()` 方法对 `allowHdr` 标志执行 AND 操作，使得系统或电池驱动的投票即使在用户请求 HDR 时也能否决它。显示管理服务（DMS）继续通过 `mUserDisabledHdrTypes` 遵行按设备禁用的 HDR 类型。SurfaceFlinger 还通过 `true_hdr_screenshots` 和 `local_tonemap_screenshots` 标志获得了更高保真度的截图能力。
 
-### 24.13.3 Display Colour LUTs
+### 24.13.3 显示颜色查找表（Display Colour LUTs）
 
-Android 17 exposes a public API for attaching colour lookup tables (LUTs) to a
-surface, giving apps and the system fine-grained control over the display
-colour transform beyond the global matrix pipeline of Section 24.10. The native
-representation is `DisplayLuts`
-(`frameworks/native/libs/gui/include/gui/DisplayLuts.h`), which carries one or
-more `Entry` records (each with a dimension, size, and sampling key) plus a
-shared-memory file descriptor holding the LUT data; the HAL capability is
-described by `LutProperties`
-(`frameworks/native/libs/gui/aidl/android/gui/LutProperties.aidl`).
+Android 17 提供了一个公共 API，用于将颜色查找表（LUT）附加到 surface 上，从而赋予应用和系统超出第 24.10 节全局矩阵管线的精细控制能力，以调整显示色彩变换。其原生表示为 `DisplayLuts`（路径：`frameworks/native/libs/gui/include/gui/DisplayLuts.h`），包含一个或多个 `Entry` 记录（每个记录带有维度、大小和采样键），以及一个持有 LUT 数据的共享内存文件描述符；HAL 能力由 `LutProperties`（路径：`frameworks/native/libs/gui/aidl/android/gui/LutProperties.aidl`）描述。
 
-The framework surface is
-`frameworks/base/core/java/android/hardware/DisplayLuts.java` and
-`frameworks/base/core/java/android/hardware/LutProperties.java`:
+框架层的 surface 为 `frameworks/base/core/java/android/hardware/DisplayLuts.java` 和 `frameworks/base/core/java/android/hardware/LutProperties.java`：
 
 ```java
 // frameworks/base/core/java/android/hardware/LutProperties.java
@@ -3248,105 +2559,52 @@ public static final int SAMPLING_KEY_MAX_RGB = 1;
 public static final int SAMPLING_KEY_CIE_Y = 2;
 ```
 
-A LUT is attached per layer via `SurfaceControl.Transaction.setLuts()` (passing
-`null` clears it), and an app can discover device support through
-`OverlayProperties.getLutProperties()`, which returns `null` for virtual
-displays. The entire surface is guarded by the `luts_api` flag.
+LUT 通过 `SurfaceControl.Transaction.setLuts()` 逐层附加（传递 `null` 可清除），应用可通过 `OverlayProperties.getLutProperties()` 发现设备支持情况，该方法对虚拟显示器返回 `null`。整个功能由 `luts_api` 标志控制。
 
-### 24.13.4 Picture Profiles
+### 24.13.4 图像配置文件（Picture Profiles）
 
-A related, system-level facility lets a connected TV-style display apply
-hardware picture processing (gamma, colour temperature, hue, saturation) per
-layer. A `PictureProfile`
-(`frameworks/base/media/java/android/media/quality/PictureProfile.java`) is
-identified at the surface layer by an opaque `PictureProfileHandle` and applied
-through `SurfaceControl.Transaction.setPictureProfileHandle()`. Because the
-hardware can process only a limited number of layers at once, the active set is
-bounded by `SurfaceControl.getMaxPictureProfiles()` and arbitrated by content
-priority. Profiles carry per-HDR-stream-status variants (SDR, HDR10, Dolby
-Vision, HLG, HDR10+, HDR Vivid) and are managed through `MediaQualityManager`.
-The feature is gated by the `apply_picture_profiles` flag.
+一项相关的系统级功能允许连接电视类显示器逐层应用硬件图像处理（伽马、色温、色调、饱和度）。`PictureProfile`（路径：`frameworks/base/media/java/android/media/quality/PictureProfile.java`）通过不透明的 `PictureProfileHandle` 在 surface 层进行标识，并通过 `SurfaceControl.Transaction.setPictureProfileHandle()` 应用。由于硬件一次只能处理有限数量的层，活动集的数量受 `SurfaceControl.getMaxPictureProfiles()` 限制，并通过内容优先级进行仲裁。配置文件携带每个 HDR 流状态的变体（SDR、HDR10、杜比视界、HLG、HDR10+、HDR Vivid），并通过 `MediaQualityManager` 进行管理。该功能由 `apply_picture_profiles` 标志控制。
+## 24.14 Android 17 中的 RenderEngine 与多显示模式设置
 
-## 24.14 RenderEngine and Multi-Display Modeset in Android 17
+上述功能基于两个底层重构。
 
-Two lower-level reworks underpin the features above.
+### 24.14.1 Skia Graphite RenderEngine 逐步推出
 
-### 24.14.1 Skia Graphite RenderEngine Rollout
+SurfaceFlinger 的 GPU 客户端合成路径（RenderEngine，第 24.7.10 节）正在从 Skia Ganesh 迁移到基于 Vulkan 的 Skia Graphite。Android 17 在 `frameworks/native/services/surfaceflinger/surfaceflinger_flags_new.aconfig` 中携带了一组分阶段推出的标志：`force_compile_graphite_renderengine`（编译但不启用 Graphite；也可通过 `debug.renderengine.graphite` 系统属性切换），以及每个设备选择加入的推出标志 `graphite_renderengine_preview_rollout`、`graphite_renderengine_preview2_rollout` 和 `graphite_renderengine_desktop_rollout`。所有这些标志默认均未启用；最终状态由每个设备的发布配置决定。
 
-SurfaceFlinger's GPU client-composition path (RenderEngine, Section 24.7.10)
-is migrating from Skia Ganesh to Skia Graphite on Vulkan. Android 17 carries a
-staged-rollout set of flags in
-`frameworks/native/services/surfaceflinger/surfaceflinger_flags_new.aconfig`:
-`force_compile_graphite_renderengine` (compiles but does not enable Graphite;
-also toggleable via the `debug.renderengine.graphite` system property), plus the
-per-device opt-in rollout flags `graphite_renderengine_preview_rollout`,
-`graphite_renderengine_preview2_rollout`, and
-`graphite_renderengine_desktop_rollout`. None are default-on; the final state is
-chosen by each device's release configuration.
+### 24.14.2 原子化多显示模式设置（Atomic Multi-Display Modeset）
 
-### 24.14.2 Atomic Multi-Display Modeset
+已连接显示和拓扑功能依赖于 SurfaceFlinger 中重构的模式设置路径，该路径可以原子化地更改多个显示器的模式，而不是依次更改。Android 17 的工作增加了 `SurfaceControl` 原子模式设置 API、显示命令模式设置实现以及模式设置状态机（SurfaceFlinger aconfig 文件中的 `modeset_multi_display`、`display_command_modeset`、`modeset_state_machine` 和 `synced_resolution_switch` 标志）。节奏设置器（Pacesetter）选择（第 24.3.7 节）也进行了更新，以优先选择能够支持最高峰值帧率的显示器，并且从 SurfaceFlinger 中移除了传统的 HIDL 电源路径。跟随（辅助）显示器（Follower displays）获得了自己的刷新率选择和反压处理，这样慢速的外部面板就不会阻塞节奏设置器。
+## 尝试使用
 
-The connected-display and topology features rest on a reworked modeset path in
-SurfaceFlinger that can change several displays' modes atomically rather than
-one at a time. The Android 17 work adds a `SurfaceControl` atomic-modeset API,
-a display-command modeset implementation, and a modeset state machine (the
-`modeset_multi_display`, `display_command_modeset`, `modeset_state_machine`, and
-`synced_resolution_switch` flags in the SurfaceFlinger aconfig files). Pacesetter
-selection (Section 24.3.7) was also updated to prefer the display capable of the
-highest peak frame rate, and the legacy HIDL power path was removed from
-SurfaceFlinger. Follower (secondary) displays gain their own refresh-rate
-selection and back-pressure handling so that a slow external panel cannot stall
-the pacesetter.
+显示栈通过 `dumpsys` 和 `cmd` 接口暴露了其大部分内部状态，这是将本章中的类与运行设备连接起来的最快方式。以下命令均可在标准 Android 17 构建上通过 `adb shell` 使用：
 
-## Try It
-
-The display stack exposes most of its internal state through `dumpsys` and
-`cmd` interfaces, which is the fastest way to connect the classes in this
-chapter to a running device. The following commands are all available on a
-standard Android 17 build over `adb shell`:
-
-| Command | Purpose |
+| 命令 | 用途 |
 |---------|---------|
-| `dumpsys display` | DisplayManagerService state: logical displays, devices, groups, mode votes |
-| `dumpsys SurfaceFlinger` | SurfaceFlinger layer tree and composition stats |
-| `dumpsys SurfaceFlinger --frametimeline` | Per-frame timing (expected vs actual present) |
-| `dumpsys SurfaceFlinger --list` | List all layers |
-| `dumpsys window displays` | WindowManagerService display info |
-| `dumpsys window display-areas` | DisplayArea hierarchy (Section 24.2) |
-| `dumpsys color_display` | ColorDisplayService state (Section 24.10) |
-| `dumpsys device_state` | DeviceStateManagerService posture (Section 24.5) |
-| `cmd display set-brightness <0.0-1.0>` | Set display brightness |
-| `cmd display reset-brightness-configuration` | Reset auto-brightness |
-| `wm size` / `wm density` | Display logical size and density |
-| `settings put system accelerometer_rotation 0/1` | Lock/unlock rotation (Section 24.4) |
+| `dumpsys display` | DisplayManagerService 状态：逻辑显示屏（logical displays）、设备、分组、模式投票 |
+| `dumpsys SurfaceFlinger` | SurfaceFlinger 层树和合成统计 |
+| `dumpsys SurfaceFlinger --frametimeline` | 每帧时序（预期 vs 实际显示） |
+| `dumpsys SurfaceFlinger --list` | 列出所有图层 |
+| `dumpsys window displays` | WindowManagerService 显示信息 |
+| `dumpsys window display-areas` | DisplayArea 层次结构（第 24.2 节） |
+| `dumpsys color_display` | ColorDisplayService 状态（第 24.10 节） |
+| `dumpsys device_state` | DeviceStateManagerService 物理姿态（第 24.5 节） |
+| `cmd display set-brightness <0.0-1.0>` | 设置显示屏亮度 |
+| `cmd display reset-brightness-configuration` | 重置自动亮度 |
+| `wm size` / `wm density` | 显示屏逻辑尺寸和密度 |
+| `settings put system accelerometer_rotation 0/1` | 锁定/解锁旋转（第 24.4 节） |
 
-Suggested explorations:
+建议的探索：
 
-1. **Watch a fold/unfold swap.** On a foldable (or the foldable emulator), run
-   `dumpsys device_state` and `dumpsys display` before and after folding, and
-   confirm that logical display 0's backing physical device changes while its
-   display ID stays the same (Section 24.5.3). Look for the
-   `LOGICAL_DISPLAY_EVENT_SWAPPED` transition in the DMS dump.
+1. **观察折叠/展开切换。** 在折叠设备（或折叠模拟器）上，在折叠前后分别运行 `dumpsys device_state` 和 `dumpsys display`，确认逻辑显示屏 0 的底层物理设备发生变化，而其显示 ID 保持不变（第 24.5.3 节）。在 DMS 转储中查找 `LOGICAL_DISPLAY_EVENT_SWAPPED` 转换。
 
-2. **Force an overlay display.** Run
-   `adb shell settings put global overlay_display_devices "1920x1080/320"` and
-   observe a new logical display appear in `dumpsys display` via the
-   `OverlayDisplayAdapter` (Section 24.9.8). This needs no external hardware.
+2. **强制叠加显示屏。** 运行 `adb shell settings put global overlay_display_devices "1920x1080/320"`，通过 `OverlayDisplayAdapter`（第 24.9.8 节）观察 `dumpsys display` 中出现新的逻辑显示屏。此操作无需外部硬件。
 
-3. **Inspect the refresh-rate vote.** While scrolling a list, capture
-   `dumpsys display` and find the `DisplayModeDirector` vote summary
-   (Section 24.1.9); compare the resolved `DesiredDisplayModeSpecs` against the
-   modes the panel actually supports.
+3. **检查刷新率投票。** 滚动列表时，捕获 `dumpsys display` 并找到 `DisplayModeDirector` 投票摘要（第 24.1.9 节）；将解析后的 `DesiredDisplayModeSpecs` 与面板实际支持的模式进行比较。
 
-4. **Read the topology.** On a build with the connected-display flags enabled,
-   attach an external display and inspect the persisted
-   `display_topology.xml` under the per-user system directory, then change the
-   arrangement and confirm the file updates (Section 24.12.3).
+4. **读取拓扑。** 在启用了连接显示屏标志的构建上，连接外部显示屏，检查每个用户系统目录下持久化的 `display_topology.xml`，然后更改排列方式并确认文件已更新（第 24.12.3 节）。
 
-5. **Trace a frame.** Capture a `perfetto` trace and correlate the
-   `FrameTimeline` events (Section 24.3.11) with the end-to-end latency
-   breakdown below. A single frame from touch to photon traverses the entire
-   stack:
+5. **追踪一帧。** 捕获 `perfetto` 跟踪，将 `FrameTimeline` 事件（第 24.3.11 节）与下面的端到端延迟分解关联起来。从触摸到光子的单帧遍历整个栈：
 
 ```mermaid
 sequenceDiagram
@@ -3389,79 +2647,37 @@ sequenceDiagram
     HW2->>HW2: Photons reach user's eye
 ```
 
-   Typical latency breakdown at 120 Hz (8.33ms period):
+在 120 Hz（周期 8.33ms）下的典型延迟分解：
 
-| Phase | Duration | Notes |
+| 阶段 | 持续时间 | 说明 |
 |-------|----------|-------|
-| VSYNC to app wakeup | 0.5-1ms | Timer scheduling overhead |
-| Input + animation | 0.5-2ms | Depends on callback complexity |
-| Measure/layout/draw | 1-4ms | View tree complexity |
-| GPU render | 1-3ms | Shader complexity, overdraw |
-| SurfaceFlinger compose | 0.5-2ms | Depends on GPU vs HWC |
-| HWC commit | 0.2-0.5ms | DRM atomic commit |
-| **Total** | **3.7-12.5ms** | Must fit in 8.33ms for 120Hz |
+| VSYNC 到应用唤醒 | 0.5-1ms | 定时器调度开销 |
+| 输入 + 动画 | 0.5-2ms | 取决于回调复杂度 |
+| 测量/布局/绘制 | 1-4ms | 视图树复杂度 |
+| GPU 渲染 | 1-3ms | 着色器复杂度、过度绘制 |
+| SurfaceFlinger 合成 | 0.5-2ms | 取决于 GPU 还是 HWC |
+| HWC 提交 | 0.2-0.5ms | DRM 原子提交 |
+| **总计** | **3.7-12.5ms** | 必须在 8.33ms 内完成才能达到 120Hz |
 
-   When the total exceeds the VSYNC period, the frame misses its deadline and is
-   presented one period late (a "jank" frame), which `FrameTimeline` and
-   `dumpsys SurfaceFlinger --frametimeline` expose for analysis.
+当总计超过 VSYNC 周期时，该帧将错过最后期限并延迟一个周期显示（即“卡顿”帧），`FrameTimeline` 和 `dumpsys SurfaceFlinger --frametimeline` 会暴露这些信息供分析。
+## 摘要
 
-## Summary
+Android 显示系统是一个深度的垂直堆栈，始于硬件 VSYNC 中断，贯穿原生 C++ 合成、Java 框架服务以及应用层 API。定义该系统的关键架构决策如下：
 
-The Android display system is a deep vertical stack that begins with
-hardware VSYNC interrupts and extends through native C++ composition,
-Java framework services, and application-level APIs. The key architectural
-decisions that define this system are:
+1. **逻辑/物理分离**：`LogicalDisplay` 将系统可见的显示屏幕与底层硬件解耦，支持折叠屏显示切换、虚拟显示以及未来的多面板配置。
+2. **DisplayArea 树**：`DisplayAreaPolicyBuilder` 创建了一个灵活的容器层级结构，强制 Z 轴排序的同时，允许功能（放大、单手模式、挖孔隐藏）针对特定窗口类型范围。
+3. **VSYNC 驱动的流水线**：每一帧都始于 `VSyncPredictor` 预测的 VSYNC，流经 `VSyncDispatchTimerQueue` 到达 `EventThread`，通过 `Choreographer` 进入 Java 领域，最终在 `CompositionEngine::present()` 中完成。
+4. **基于事务的缓冲区投递**：`BLASTBufferQueue` 将缓冲区提交与几何变化捆绑在原子性的 `SurfaceControl.Transaction` 操作中，消除了因缓冲区-几何不同步而产生的一类缺陷。
+5. **前端/后端分离**：SurfaceFlinger 重构后的架构将图层状态管理（`LayerLifecycleManager`、`LayerSnapshotBuilder`）与合成（`CompositionEngine`、`HWComposer`）分离，实现了更好的测试、增量更新并减少了锁竞争。
+6. **优先级排序的色彩变换**：`DisplayTransformManager` 按定义的优先级顺序组合多个 4x4 色彩矩阵（夜间显示、白平衡、饱和度、无障碍），为 SurfaceFlinger 产生单一的组合变换。
+7. **状态驱动的折叠屏支持**：`DeviceStateManagerService` 为折叠屏姿态提供了清晰的状态机抽象，`LogicalDisplayMapper` 处理复杂的显示切换，使折叠/展开的过渡对应用而言显得无缝。
+8. **连接显示成熟度（Android 17）**：持久化且应用可见的 `DisplayTopology`、内容模式管理（镜像与扩展）、基于帧率类别的自适应刷新率、外部显示上的 HDR、以及每层色彩 LUT 和图像配置文件，均构建于 SurfaceFlinger 中重新设计的原子多显示模式设置路径之上。
 
-1. **Logical/Physical separation**: `LogicalDisplay` decouples the
-   system-visible display from the underlying hardware, enabling foldable
-   display swapping, virtual displays, and future multi-panel configurations.
+这些子系统在设备正常运行期间持续交互。单个帧会触及 VSYNC 预测器、Choreographer、ViewRootImpl、BLASTBufferQueue、SurfaceFlinger 前端、CompositionEngine、HWComposer 以及内核 DRM 驱动——该流水线在 60Hz 下需在 16 毫秒内完成，在 120Hz 下需在 8 毫秒内完成。
 
-2. **DisplayArea tree**: The `DisplayAreaPolicyBuilder` creates a flexible
-   container hierarchy that enforces Z-ordering while allowing features
-   (magnification, one-handed mode, cutout hiding) to target specific
-   window-type ranges.
+### 快速参考：关键源码路径
 
-3. **VSYNC-driven pipeline**: Every frame starts with a predicted VSYNC
-   from `VSyncPredictor`, flows through `VSyncDispatchTimerQueue` to
-   `EventThread`, crosses into Java-land via `Choreographer`, and
-   culminates in `CompositionEngine::present()`.
-
-4. **Transaction-based buffer delivery**: `BLASTBufferQueue` bundles buffer
-   submission with geometry changes in atomic `SurfaceControl.Transaction`
-   operations, eliminating the class of bugs that arose from
-   buffer-geometry desynchronisation.
-
-5. **Front-end/back-end split**: SurfaceFlinger's refactored architecture
-   separates layer state management (`LayerLifecycleManager`,
-   `LayerSnapshotBuilder`) from composition (`CompositionEngine`,
-   `HWComposer`), enabling better testing, incremental updates, and
-   reduced lock contention.
-
-6. **Priority-ordered colour transforms**: `DisplayTransformManager`
-   composes multiple 4x4 colour matrices (night display, white balance,
-   saturation, accessibility) in a defined priority order, producing a
-   single combined transform for SurfaceFlinger.
-
-7. **State-driven foldable support**: `DeviceStateManagerService` provides
-   a clean state-machine abstraction for foldable postures, with
-   `LogicalDisplayMapper` handling the complex display swapping that makes
-   fold/unfold transitions appear seamless to applications.
-
-8. **Connected-display maturity (Android 17)**: a persisted, app-visible
-   `DisplayTopology`, content-mode management (mirror versus extend), adaptive
-   refresh rate driven by frame-rate categories, HDR on external displays, and
-   per-layer colour LUTs and picture profiles all build on a reworked atomic
-   multi-display modeset path in SurfaceFlinger.
-
-These subsystems interact constantly during normal device operation.
-A single frame touches the VSYNC predictor, Choreographer, ViewRootImpl,
-BLASTBufferQueue, the SurfaceFlinger front-end, CompositionEngine,
-HWComposer, and the kernel DRM driver -- a pipeline that completes in
-under 16 milliseconds at 60 Hz, or under 8 milliseconds at 120 Hz.
-
-### Quick Reference: Key Source Paths
-
-| Component | Path |
+| 组件 | 路径 |
 |-----------|------|
 | DisplayManagerService | `frameworks/base/services/core/java/com/android/server/display/DisplayManagerService.java` |
 | LogicalDisplay | `frameworks/base/services/core/java/com/android/server/display/LogicalDisplay.java` |
@@ -3493,4 +2709,3 @@ under 16 milliseconds at 60 Hz, or under 8 milliseconds at 120 Hz.
 | HdrConversionMode | `frameworks/base/core/java/android/hardware/display/HdrConversionMode.java` |
 | DisplayLuts | `frameworks/native/libs/gui/include/gui/DisplayLuts.h` |
 | BrightnessClamperController | `frameworks/base/services/core/java/com/android/server/display/brightness/clamper/BrightnessClamperController.java` |
-

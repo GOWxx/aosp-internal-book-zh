@@ -1,39 +1,17 @@
-# Chapter 8: Memory Management
+# 第8章：内存管理
 
-Memory management is arguably the single most critical subsystem in a mobile operating system.
-Android devices operate under severe physical constraints -- a flagship phone may have 8--16 GB of
-RAM, yet users routinely have dozens of apps installed and expect instant switching between them.
-This chapter dissects how AOSP orchestrates memory from the hardware page tables all the way up to
-the Java `onTrimMemory()` callbacks that developers interact with. We trace the path through the
-Linux kernel's virtual memory subsystem, the userspace Low Memory Killer Daemon (lmkd), cgroup
-accounting, compressed swap (zRAM), graphics buffer allocation (ION/DMA-BUF), anonymous shared
-memory (ashmem/memfd), profiling tools, and the security-oriented memory hardening features that
-protect against exploitation.
+内存管理（Memory Management）可以说是移动操作系统中最为关键的一个子系统。Android 设备在严苛的物理限制下运行 —— 一部旗舰手机可能只有 8–16 GB 的 RAM，但用户通常会安装几十个应用，并期望能够在它们之间瞬间切换。本章将深入剖析 AOSP 如何自上而下地编排内存，从硬件页表一直延伸到开发者直接交互的 Java `onTrimMemory()` 回调。我们将沿着整条路径逐层追踪：Linux 内核的虚拟内存子系统、用户空间的低内存杀手守护进程（lmkd）、cgroup 记账、压缩交换（zRAM）、图形缓冲区分配（ION/DMA-BUF）、匿名共享内存（ashmem/memfd）、性能分析工具，以及那些以安全为导向、用于防范漏洞利用的内存加固机制。
 
-Android 17 reshapes the lower half of this stack. ZRAM management moves out of `system_server` and
-the boot-time `swapon_all` path into a dedicated native Rust daemon, the Memory Management Daemon
-(`mmd`, `system/memory/mmd/`), which also introduces per-process ZRAM writeback and prefetch. A
-companion daemon, the Process Memory Guardian (`pmgd`, `system/memory/guardian/`), adds per-process
-memory enforcement alongside lmkd's system-wide kills. Section 8.10 covers `mmd` in depth and
-cross-references Chapter 29, where `pmgd` is documented as part of the power and process-lifecycle
-story. The platform is also in the middle of a 4 KB to 16 KB page-size transition; Section 8.11
-explains how a larger page size ripples through the memory subsystem (Chapter 7 covers the bionic
-linker side of the same migration).
+Android 17 重塑了这一软件栈的下半部分。zRAM 管理从 `system_server` 和启动时的 `swapon_all` 路径中移出，由新的原生 Rust 守护进程 —— 内存管理守护进程（`mmd`，位于 `system/memory/mmd/`）接管，并且该守护进程还引入了按进程的 zRAM 回写与预取。随之配套的另一个守护进程 —— 进程内存守护者（`pmgd`，位于 `system/memory/guardian/`）在 lmkd 的全局查杀之外，新增加了按进程的内存强制执行机制。第 8.10 节将深入介绍 `mmd`，并交叉引用第 29 章，`pmgd` 作为电源与进程生命周期叙述的一部分在该章中予以说明。该平台还正处于从 4 KB 页到 16 KB 页大小的过渡期；第 8.11 节将解释更大的页大小如何对整个内存子系统产生连锁反应（第 7 章涵盖了同一迁移过程中 bionic 链接器一侧的实现）。
 
-Every section references real source files rooted at the AOSP tree. When a path such as
-`system/memory/lmkd/lmkd.cpp` appears, it is relative to the AOSP checkout root.
+每一节所引用的都是基于 AOSP 树根目录的实际源文件。当出现类似 `system/memory/lmkd/lmkd.cpp` 这样的路径时，它们均相对于 AOSP 检出树的根目录。
+## 8.1 内存架构
 
----
+### 8.1.1 虚拟内存基础
 
-## 8.1 Memory Architecture
-
-### 8.1.1 Virtual Memory Fundamentals
-
-Android runs on the Linux kernel, which provides each process with its own virtual address space.
-On a 64-bit ARM device (AArch64), the kernel typically uses a 39-bit or 48-bit virtual address
-space, giving each process up to 256 TB of addressable memory -- vastly more than any physical
-device will ever contain. The Memory Management Unit (MMU) in the CPU translates virtual addresses
-to physical frame numbers through multi-level page tables.
+Android 运行在 Linux 内核之上，后者为每个进程提供了独立的虚拟地址空间（Virtual Address Space）。
+在 64 位 ARM 设备（AArch64）上，内核通常使用 39 位或 48 位的虚拟地址空间，
+每个进程最多可拥有 256 TB 的可寻址内存 —— 远超任何物理设备实际所包含的容量。CPU 中的内存管理单元（Memory Management Unit, MMU）通过多级页表（Page Tables）将虚拟地址转换为物理帧号（Physical Frame Number）。
 
 ```
 Virtual Address (48-bit example)
@@ -49,21 +27,20 @@ Virtual Address (48-bit example)
     Physical Frame Number + Offset = Physical Address
 ```
 
-Key concepts for Android developers and platform engineers:
+对 Android 开发者和平台工程师而言，关键概念如下：
 
-| Concept | Description |
+| 概念 | 描述 |
 |---|---|
-| **Page** | The smallest unit of memory management; historically 4 KB on ARM64, with Android 17 driving a transition to 16 KB pages (see Section 8.11) |
-| **Page Table** | Hierarchical structure mapping virtual to physical addresses |
-| **TLB** | Translation Lookaside Buffer -- hardware cache of recent translations |
-| **Page Fault** | CPU exception when a virtual address has no valid mapping |
-| **Demand Paging** | Pages are not allocated until first access (minor fault) or loaded from backing store (major fault) |
-| **Copy-on-Write (CoW)** | Shared pages are duplicated only when one process writes to them -- critical for `fork()` and Zygote |
+| **页面（Page）** | 内存管理的最小单位；ARM64 上历史默认 4 KB，Android 17 正在推动向 16 KB 页面的过渡（见第 8.11 节） |
+| **页表（Page Table）** | 将虚拟地址映射到物理地址的层级结构 |
+| **TLB** | 变换后备缓冲器（Translation Lookaside Buffer）—— 用于缓存近期地址转换结果的硬件缓存 |
+| **缺页异常（Page Fault）** | 当某个虚拟地址没有有效映射时触发的 CPU 异常 |
+| **按需分页（Demand Paging）** | 页面只在首次访问时才分配（轻微缺页）或从后备存储加载（严重缺页） |
+| **写时复制（Copy-on-Write, CoW）** | 共享页面仅在某个进程写入时才被复制 —— 对 `fork()` 和 Zygote 至关重要 |
 
-### 8.1.2 Process Address Space Layout
+### 8.1.2 进程地址空间布局
 
-Every Android process inherits its initial address space from Zygote via `fork()`. The general
-layout on a 64-bit device follows this pattern:
+每个 Android 进程都通过 `fork()` 从 Zygote 继承其初始地址空间。64 位设备上的大体布局遵循以下模式：
 
 ```mermaid
 graph TD
@@ -88,35 +65,28 @@ graph TD
     style K fill:#66aaff,color:#000
 ```
 
-Within this layout, Android adds several specialized regions:
+在此布局中，Android 添加了若干特殊区域：
 
-- **Dalvik/ART Heap**: The managed heap for Java/Kotlin objects, located within mmap regions. ART
-  uses `mmap(MAP_ANONYMOUS)` to create the large object space, non-moving space, and other GC
-  spaces.
-- **JIT Code Cache**: ART's JIT compiler allocates executable memory via `mmap(PROT_READ |
-  PROT_EXEC)` for compiled methods.
-- **Ashmem / memfd Regions**: Shared memory segments used for Binder transactions, graphics
-  buffers, and inter-process data sharing.
-- **Stack Guard Pages**: Each thread's stack is bounded by unmapped guard pages to catch stack
-  overflows.
+- **Dalvik/ART 堆（Heap）**： 位于 mmap 区域内的 Java/Kotlin 对象托管堆。ART 使用 `mmap(MAP_ANONYMOUS)` 来创建大对象空间（Large Object Space）、非移动空间（Non-moving Space）以及其他 GC 空间。
+- **JIT 代码缓存（JIT Code Cache）**： ART 的 JIT 编译器通过 `mmap(PROT_READ | PROT_EXEC)` 为已编译的方法分配可执行内存。
+- **Ashmem / memfd 区域**： 用于 Binder 事务、图形缓冲区以及进程间数据共享的共享内存段。
+- **栈保护页（Stack Guard Pages）**： 每个线程的栈都由未映射的保护页界定，用于捕获栈溢出。
 
-### 8.1.3 Kernel vs. Userspace Memory
+### 8.1.3 内核空间 vs. 用户空间内存
 
-The kernel reserves the upper portion of the virtual address space for its own use. Userspace
-processes cannot access kernel memory (enforced by the MMU). This separation is fundamental to
-system stability -- a buggy app cannot corrupt kernel data structures.
+内核将虚拟地址空间的上半部分保留给自己使用。用户态进程无法访问内核内存（由 MMU 强制执行）。这种隔离是实现系统稳定性的基础 —— 一个有问题的应用无法破坏内核数据结构。
 
-The kernel's memory is divided into:
+内核内存被划分为以下几个区域：
 
-| Region | Purpose |
+| 区域 | 用途 |
 |---|---|
-| **Linear mapping** | Direct mapping of all physical RAM (identity-mapped with offset) |
-| **vmalloc area** | Virtually contiguous but physically scattered allocations |
-| **Module space** | Loadable kernel modules |
-| **fixmap** | Compile-time fixed virtual addresses for special hardware |
-| **PCI I/O space** | Memory-mapped I/O for peripheral devices |
+| **线性映射（Linear mapping）** | 直接映射所有物理 RAM（以偏移方式进行恒等映射） |
+| **vmalloc 区** | 虚拟连续但物理上分散的分配 |
+| **模块空间（Module space）** | 可加载的内核模块 |
+| **固定映射（fixmap）** | 编译时确定的、用于特殊硬件的固定虚拟地址 |
+| **PCI I/O 空间** | 外设的内存映射 I/O |
 
-Android's kernel configuration adds several important memory-related features:
+Android 的内核配置添加了若干重要的内存相关特性：
 
 ```
 # Typical Android kernel config excerpts
@@ -129,9 +99,9 @@ CONFIG_KASAN=y                   # Kernel Address Sanitizer (debug builds)
 CONFIG_ARM64_MTE=y               # Memory Tagging Extension (ARMv8.5+)
 ```
 
-### 8.1.4 Memory Zones and NUMA
+### 8.1.4 内存区域与 NUMA
 
-The Linux kernel organizes physical memory into zones:
+Linux 内核将物理内存组织为若干个区域（Zone）：
 
 ```mermaid
 graph LR
@@ -145,8 +115,7 @@ graph LR
     DMA --> DMA32 --> NORMAL --> MOVABLE
 ```
 
-The lmkd daemon parses `/proc/zoneinfo` to understand memory pressure at the zone level. The
-parsing code in `system/memory/lmkd/lmkd.cpp` defines these structures:
+`lmkd` 守护进程会解析 `/proc/zoneinfo` 来理解每级区域的内存压力。`system/memory/lmkd/lmkd.cpp` 中的解析代码定义了以下结构：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (from line 308)
@@ -177,16 +146,11 @@ struct zoneinfo {
 };
 ```
 
-The `totalreserve_pages` field is the sum of each zone's `max_protection + high watermark`,
-representing the minimum amount of memory the kernel reserves for its own operations. This is
-critical for lmkd's calculation of available memory.
+`totalreserve_pages` 字段是每个区域的 `max_protection + high watermark` 之和，代表内核为其自身运行而预留的最小内存量。这对于 `lmkd` 计算可用内存至关重要。
 
-### 8.1.5 Zygote and Copy-on-Write
+### 8.1.5 Zygote 与写时复制
 
-The Zygote process is central to Android's memory efficiency. Every app process is forked from
-Zygote, which pre-loads the entire Android framework (approximately 100+ MB of class libraries,
-resources, and native code). Thanks to copy-on-write (CoW), all these pages are physically shared
-between Zygote and every forked app process until they are modified.
+Zygote 进程是 Android 内存效率的核心。每个应用进程都是从 Zygote fork 而来，而 Zygote 预加载了全部 Android 框架（约 100 MB 以上的类库、资源和原生代码）。得益于写时复制（CoW），所有这些物理页面在 Zygote 和每个 fork 出来的应用进程之间都是共享的，直到它们被修改为止。
 
 ```mermaid
 graph TD
@@ -226,17 +190,16 @@ graph TD
     style Shared fill:#44cc44,color:#000
 ```
 
-Without Zygote and CoW, each of those three apps would need its own copy of the framework,
-tripling the memory consumption for shared code. With CoW, the physical cost is:
+如果没有 Zygote 和 CoW，那三个应用中的每一个都需要自己的一份框架副本，这会使共享代码的内存消耗增长至三倍。而使用 CoW 时，物理内存开销如下：
 
-- **Without CoW**: 3 x 150 MB = 450 MB for framework + 95 MB private = 545 MB total
-- **With CoW**: 100 MB shared + 30 MB CoW pages + 95 MB private = 225 MB total
+- **不使用 CoW**： 3 x 150 MB = 450 MB（框架）+ 95 MB（私有）= 总共 545 MB
+- **使用 CoW**： 100 MB（共享）+ 30 MB（CoW 页面）+ 95 MB（私有）= 总共 225 MB
 
-This difference is multiplied across the 20-40 processes typically running on an Android device.
+在 Android 设备上通常运行的 20 到 40 个进程中，这种差异会被成倍放大。
 
-### 8.1.6 Memory Reclaim Mechanisms
+### 8.1.6 内存回收机制
 
-The kernel employs several mechanisms to reclaim memory when pressure increases:
+当内存压力增大时，内核会采用多种机制来回收内存：
 
 ```mermaid
 flowchart TD
@@ -262,24 +225,18 @@ flowchart TD
     style Note1 fill:#ffcc00,color:#000
 ```
 
-The page reclaim algorithm uses two key metrics:
+页面回收算法使用两个关键指标：
 
-- **Inactive ratio**: Pages are demoted from active to inactive lists based on access patterns.
-  Pages that have not been accessed recently are more likely to be evicted.
-- **Scan priority**: Higher priority means more pages are scanned per reclaim cycle. Direct
-  reclaim uses higher priority than kswapd.
+- **非活跃比率（Inactive ratio）**： 根据访问模式，页面从活跃链表降级到非活跃链表。最近未被访问的页面更有可能被逐出。
+- **扫描优先级（Scan priority）**： 更高的优先级意味着每个回收周期会扫描更多的页面。直接回收（Direct Reclaim）使用比 kswapd 更高的优先级。
 
-### 8.1.7 The Page Cache
+### 8.1.7 页面缓存
 
-The Linux page cache keeps recently read file data in memory. On Android, this is especially
-important because:
+Linux 页面缓存（Page Cache）会将最近读取的文件数据保留在内存中。在 Android 上，这一点尤其重要，原因如下：
 
-1. **App launch speed** depends on having APK contents (DEX, resources, native libraries) in the
-   page cache.
-2. **The page cache is evictable** -- the kernel reclaims these pages under memory pressure, which
-   is why the file cache size factors into lmkd's killing decisions.
-3. **Active vs. Inactive lists** -- the kernel maintains LRU lists to decide which pages to evict
-   first. lmkd reads these via `/proc/meminfo`:
+1. **应用启动速度** 依赖于 APK 内容（DEX、资源文件、原生库）是否已在页面缓存中。
+2. **页面缓存是可回收的（Evictable）** —— 内核在内存压力下会回收这些页面，这也是为什么文件缓存大小会被纳入 `lmkd` 的终止决策因素。
+3. **活跃链表与非活跃链表** —— 内核维护 LRU 链表来决定应优先逐出哪些页面。`lmkd` 通过 `/proc/meminfo` 读取这些信息：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (enum meminfo_field, from line 399)
@@ -306,43 +263,34 @@ enum meminfo_field {
 ```
 
 ---
+## 8.2 低内存杀手守护进程（lmkd）
 
-## 8.2 Low Memory Killer Daemon (lmkd)
+低内存杀手守护进程是负责在内存压力下保持 Android 系统响应的核心用户空间组件。当物理内存不足时，lmkd 会在系统进入不可恢复的内存不足（OOM）状态之前，选择并终止进程以释放内存。
 
-The Low Memory Killer Daemon is the central userspace component responsible for keeping the
-Android system responsive under memory pressure. When physical memory runs low, lmkd selects and
-kills processes to free memory before the system enters an unrecoverable out-of-memory (OOM)
-state.
+**源目录**：`system/memory/lmkd/`
 
-**Source directory**: `system/memory/lmkd/`
-
-| File | Purpose |
+| 文件 | 用途 |
 |---|---|
-| `lmkd.cpp` | Main daemon implementation (~3400 lines) |
-| `lmkd.rc` | Init service definition |
-| `lmkd.h` (in `include/`) | Command protocol definitions |
-| `reaper.cpp` / `reaper.h` | Asynchronous process reaping with `process_mrelease()` |
-| `watchdog.cpp` / `watchdog.h` | Watchdog timer to detect lmkd hangs |
-| `statslog.cpp` / `statslog.h` | Statistics logging for kill events |
-| `libpsi/psi.cpp` | PSI (Pressure Stall Information) monitor interface |
+| `lmkd.cpp` | 主守护进程实现（约 3400 行） |
+| `lmkd.rc` | init 服务定义 |
+| `lmkd.h`（位于 `include/` 内） | 命令协议定义 |
+| `reaper.cpp` / `reaper.h` | 使用 `process_mrelease()` 进行异步进程回收 |
+| `watchdog.cpp` / `watchdog.h` | 用于检测 lmkd 挂起的看门狗定时器 |
+| `statslog.cpp` / `statslog.h` | 终止事件的统计日志记录 |
+| `libpsi/psi.cpp` | PSI（Pressure Stall Information，压力停滞信息）监控接口 |
 
-### 8.2.1 Historical Context: From Kernel Driver to Userspace Daemon
+### 8.2.1 历史背景：从内核驱动到用户空间守护进程
 
-Android originally used an in-kernel Low Memory Killer (LMK) driver located at
-`drivers/staging/android/lowmemorykiller.c`. This kernel driver operated by hooking into the
-kernel's shrink callback mechanism. When memory fell below configured thresholds, the driver
-would walk the process list and kill the process with the highest `oom_adj_score` exceeding the
-threshold.
+Android 最初使用一个内核内的低内存杀手（LMK）驱动，位于 `drivers/staging/android/lowmemorykiller.c`。该内核驱动通过钩入内核的 shrink 回调机制来工作。当内存降至配置的阈值以下时，驱动会遍历进程列表，并终止 `oom_adj_score` 超过阈值且最高的进程。
 
-The migration to a userspace daemon (lmkd) happened for several reasons:
+迁移到用户空间守护进程（lmkd）有几个原因：
 
-1. **Staging driver removal**: The kernel community rejected the LMK driver from the staging tree.
-2. **Flexibility**: A userspace daemon can be updated independently of the kernel.
-3. **PSI integration**: The Pressure Stall Information (PSI) framework in modern kernels provides a
-   better signal for memory pressure than the old vmpressure events.
-4. **Better kill strategies**: Userspace has access to more process metadata.
+1.  **暂存区驱动被移除**：内核社区已将 LMK 驱动从暂存树中移除。
+2.  **灵活性**：用户空间守护进程可以独立于内核进行更新。
+3.  **PSI 集成**：现代内核中的压力停滞信息（PSI）框架提供了比旧的 vmpressure 事件更好的内存压力信号。
+4.  **更好的终止策略**：用户空间可以访问更多的进程元数据。
 
-The code still checks for the legacy in-kernel interface:
+代码仍会检查旧的内核接口：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (lines 86-87, 155)
@@ -354,9 +302,9 @@ static bool use_inkernel_interface = true;
 static bool has_inkernel_module;
 ```
 
-### 8.2.2 lmkd Service Configuration
+### 8.2.2 lmkd 服务配置
 
-The daemon is started by Android's init system via its `.rc` file:
+守护进程由 Android 的 init 系统通过其 `.rc` 文件启动：
 
 ```
 # system/memory/lmkd/lmkd.rc (lines 1-8)
@@ -370,21 +318,18 @@ service lmkd /system/bin/lmkd
     task_profiles ServiceCapacityLow
 ```
 
-Key aspects of this configuration:
+此配置的关键方面：
 
-- **`class core`**: lmkd starts in the core service class, meaning it launches early in boot.
-- **`user lmkd`**: Runs as a dedicated user for security isolation.
-- **`capabilities`**: Requires `CAP_KILL` to terminate processes, `CAP_DAC_OVERRIDE` to write to
-  `/proc/[pid]/oom_score_adj`, and `CAP_SYS_RESOURCE` for resource adjustments.
-- **`critical`**: If lmkd crashes, the system will reboot (it is that essential).
-- **`socket lmkd`**: Creates a Unix domain socket for communication with ActivityManagerService.
-- **Reinit triggers**: The `.rc` file includes property triggers (lines 10-72) that reinitialize
-  lmkd when experiment flags change via `persist.device_config.lmkd_native.*` properties.
+*   **`class core`**：lmkd 在核心服务类中启动，这意味着它在引导早期启动。
+*   **`user lmkd`**：以专用用户身份运行，以确保安全隔离。
+*   **`capabilities`**：需要 `CAP_KILL` 来终止进程，`CAP_DAC_OVERRIDE` 来写入 `/proc/[pid]/oom_score_adj`，以及 `CAP_SYS_RESOURCE` 来进行资源调整。
+*   **`critical`**：如果 lmkd 崩溃，系统将重新启动（它至关重要）。
+*   **`socket lmkd`**：创建一个 Unix 域套接字，用于与 ActivityManagerService 通信。
+*   **重新初始化触发器**：`.rc` 文件中包含属性触发器（第 10-72 行），当实验标志通过 `persist.device_config.lmkd_native.*` 属性更改时，会重新初始化 lmkd。
 
-### 8.2.3 Communication Protocol
+### 8.2.3 通信协议
 
-lmkd communicates with the framework (primarily `ProcessList.java` in ActivityManagerService) over
-a Unix domain socket. The protocol is defined in `include/lmkd.h`:
+lmkd 通过 Unix 域套接字与框架（主要是 ActivityManagerService 中的 `ProcessList.java`）通信。协议在 `include/lmkd.h` 中定义：
 
 ```c
 // system/memory/lmkd/include/lmkd.h (lines 29-42)
@@ -404,7 +349,7 @@ enum lmk_cmd {
 };
 ```
 
-The message flow during normal operation:
+正常运行期间的消息流：
 
 ```mermaid
 sequenceDiagram
@@ -428,8 +373,7 @@ sequenceDiagram
     AMS->>LMKD: LMK_PROCREMOVE (process died)
 ```
 
-Each packet starts with an `int` command code in network byte order, followed by command-specific
-fields. For example, the `LMK_PROCPRIO` packet carries:
+每个数据包以一个网络字节顺序的 `int` 命令代码开头，后跟命令特定的字段。例如，`LMK_PROCPRIO` 数据包携带：
 
 ```c
 // system/memory/lmkd/include/lmkd.h (lines 106-113)
@@ -441,37 +385,33 @@ struct lmk_procprio {
 };
 ```
 
-The `LMK_PROCS_PRIO` command (line 41) is an optimization that allows batching multiple process
-priority updates in a single packet, reducing socket round-trips when many process priorities
-change simultaneously (e.g., during activity transitions).
+`LMK_PROCS_PRIO` 命令（第 41 行）是一项优化，允许在单个数据包中批量处理多个进程优先级更新，从而减少当许多进程优先级同时更改时（例如在活动转换期间）的套接字往返次数。
 
-### 8.2.4 OOM Adjustment Scores
+### 8.2.4 OOM 调整分数
 
-Every process in Android has an OOM adjustment score (`oom_adj_score`) that indicates its
-importance. Lower scores mean higher importance. lmkd writes this value to
-`/proc/[pid]/oom_score_adj` and uses it to decide which processes to kill first.
+Android 中的每个进程都有一个 OOM 调整分数（`oom_adj_score`），表示其重要性。更低的分数意味着更高的重要性。lmkd 将此值写入 `/proc/[pid]/oom_score_adj`，并用它来决定首先终止哪些进程。
 
-The score ranges are defined in `frameworks/base/services/core/java/com/android/server/am/ProcessList.java`:
+分数范围定义在 `frameworks/base/services/core/java/com/android/server/am/ProcessList.java` 中：
 
-| Constant | Value | Process Type |
+| 常量 | 值 | 进程类型 |
 |---|---|---|
-| `NATIVE_ADJ` | -1000 | Native system daemons |
+| `NATIVE_ADJ` | -1000 | 原生系统守护进程 |
 | `SYSTEM_ADJ` | -900 | system_server |
-| `PERSISTENT_PROC_ADJ` | -800 | Persistent system processes |
-| `PERSISTENT_SERVICE_ADJ` | -700 | Persistent services |
-| `FOREGROUND_APP_ADJ` | 0 | Currently visible foreground app |
-| `VISIBLE_APP_ADJ` | 100 | Visible but not focused activity |
-| `PERCEPTIBLE_APP_ADJ` | 200 | Perceptible to user (e.g., playing audio) |
-| `PERCEPTIBLE_LOW_APP_ADJ` | 250 | Low-priority perceptible |
-| `BACKUP_APP_ADJ` | 300 | Performing backup |
-| `HEAVY_WEIGHT_APP_ADJ` | 400 | Heavy-weight background process |
-| `SERVICE_ADJ` | 500 | Running a service |
-| `HOME_APP_ADJ` | 600 | Launcher app |
-| `PREVIOUS_APP_ADJ` | 700 | Previous foreground app |
-| `SERVICE_B_ADJ` | 800 | B-list service |
-| `CACHED_APP_MIN_ADJ` | 900 | Minimum cached (empty) process score |
-| `CACHED_APP_LMK_FIRST_ADJ` | 950 | First cached process to kill |
-| `CACHED_APP_MAX_ADJ` | 999 | Maximum cached process score |
+| `PERSISTENT_PROC_ADJ` | -800 | 持久系统进程 |
+| `PERSISTENT_SERVICE_ADJ` | -700 | 持久服务 |
+| `FOREGROUND_APP_ADJ` | 0 | 当前可见的前台应用 |
+| `VISIBLE_APP_ADJ` | 100 | 可见但未聚焦的活动 |
+| `PERCEPTIBLE_APP_ADJ` | 200 | 用户可感知（例如播放音频） |
+| `PERCEPTIBLE_LOW_APP_ADJ` | 250 | 低优先级可感知 |
+| `BACKUP_APP_ADJ` | 300 | 执行备份 |
+| `HEAVY_WEIGHT_APP_ADJ` | 400 | 重量级后台进程 |
+| `SERVICE_ADJ` | 500 | 运行服务 |
+| `HOME_APP_ADJ` | 600 | 启动器应用 |
+| `PREVIOUS_APP_ADJ` | 700 | 上一个前台应用 |
+| `SERVICE_B_ADJ` | 800 | B 列表服务 |
+| `CACHED_APP_MIN_ADJ` | 900 | 最小缓存（空）进程分数 |
+| `CACHED_APP_LMK_FIRST_ADJ` | 950 | 第一个要终止的缓存进程 |
+| `CACHED_APP_MAX_ADJ` | 999 | 最大缓存进程分数 |
 
 ```mermaid
 graph LR
@@ -488,8 +428,7 @@ graph LR
     style I fill:#ff4444,color:#fff
 ```
 
-lmkd maintains a doubly-linked list sorted by OOM score to quickly find the highest-score
-(least important) process:
+lmkd 维护一个按 OOM 分数排序的双向链表，以快速找到最高分数（最不重要）的进程：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (struct proc line 530; pidhash/procadjslot_list line 547+)
@@ -513,27 +452,23 @@ static struct proc *pidhash[PIDHASH_SZ];
 static struct adjslot_list procadjslot_list[ADJTOSLOT_COUNT];
 ```
 
-The `procadjslot_list` is an array of 2001 slots (from -1000 to +1000), where each slot is a
-linked list of processes with that OOM score. This allows O(1) lookup of the highest-score
-process by scanning backwards from slot 2000.
+`procadjslot_list` 是一个包含 2001 个槽位的数组（从 -1000 到 +1000），每个槽位是一个具有该 OOM 分数的进程链表。这使得可以通过从槽位 2000 向后扫描，以 O(1) 的复杂度查找最高分数进程。
 
-### 8.2.5 PSI-Based Kill Triggers
+### 8.2.5 基于 PSI 的终止触发器
 
-Modern lmkd uses the kernel's Pressure Stall Information (PSI) framework as its primary trigger
-for kill decisions. PSI measures the percentage of time that tasks are stalled waiting for memory
-resources.
+现代 lmkd 使用内核的压力停滞信息（PSI）框架作为其终止决策的主要触发器。PSI 衡量任务因等待内存资源而停滞的时间百分比。
 
-The PSI interface is accessed through `/proc/pressure/memory`, which reports:
+PSI 接口通过 `/proc/pressure/memory` 访问，该文件报告：
 
 ```
 some avg10=0.00 avg60=0.00 avg300=0.00 total=0
 full avg10=0.00 avg60=0.00 avg300=0.00 total=0
 ```
 
-- **`some`**: At least one task is stalled on memory.
-- **`full`**: All non-idle tasks are stalled on memory simultaneously.
+*   **`some`**：至少有一个任务因内存而停滞。
+*   **`full`**：所有非空闲任务同时因内存而停滞。
 
-lmkd registers PSI monitors at three pressure levels:
+lmkd 在三个压力级别注册 PSI 监视器：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (enum vmpressure_level line 166; psi_thresholds line 231)
@@ -551,7 +486,7 @@ static struct psi_threshold psi_thresholds[VMPRESS_LEVEL_COUNT] = {
 };
 ```
 
-The PSI monitor library (`system/memory/lmkd/libpsi/psi.cpp`) registers triggers with the kernel:
+PSI 监视器库（`system/memory/lmkd/libpsi/psi.cpp`）向内核注册触发器：
 
 ```c
 // system/memory/lmkd/libpsi/psi.cpp (lines 36-83)
@@ -577,12 +512,11 @@ int init_psi_monitor(enum psi_stall_type stall_type, int threshold_us,
 }
 ```
 
-The returned file descriptor is added to lmkd's epoll set. When the kernel detects that memory
-stall time exceeds the threshold within the window, it triggers an `EPOLLPRI` event on the fd.
+返回的文件描述符被添加到 lmkd 的 epoll 集合中。当内核检测到在窗口内内存停滞时间超过阈值时，会在该 fd 上触发一个 `EPOLLPRI` 事件。
 
-### 8.2.6 Kill Decision Logic
+### 8.2.6 终止决策逻辑
 
-When a PSI event fires, lmkd enters its kill decision loop. The logic considers multiple factors:
+当 PSI 事件触发时，lmkd 进入其终止决策循环。该逻辑考虑多个因素：
 
 ```mermaid
 flowchart TD
@@ -612,7 +546,7 @@ flowchart TD
     P --> Q["Log kill stats,<br/>notify AMS"]
 ```
 
-The kill reasons are enumerated in the code:
+终止原因在代码中枚举：
 
 ```c
 // system/memory/lmkd/statslog.h (lines 69-85)
@@ -632,8 +566,7 @@ enum kill_reasons {
 };
 ```
 
-The memory available calculation is nuanced. lmkd computes "easy available" memory that accounts
-for file cache evictability and swap compression:
+可用内存的计算很微妙。lmkd 计算“易用”内存，它考虑了文件缓存的可淘汰性和交换压缩：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (calc_easy_available_memory, around line 2007)
@@ -652,18 +585,16 @@ if (relaxed_available_memory && swap_compression_ratio) {
 }
 ```
 
-This calculation recognizes that:
+此计算认识到：
 
-- Free pages are immediately available.
-- File-backed pages (active and inactive) can be evicted to reclaim memory.
-- Dirty pages need to be written back first, so they are subtracted.
-- Anonymous pages can be swapped, but zRAM compression means they only free
-  `(1 - 1/compression_ratio)` of their original size.
+*   空闲页立即可用。
+*   文件支持的页（活动和非活动）可以被淘汰以回收内存。
+*   脏页需要首先写回，因此会被减去。
+*   匿名页可以被交换，但 zRAM 压缩意味着它们只释放原始大小的 `(1 - 1/compression_ratio)`。
 
-### 8.2.7 The Full Kill Decision State Machine
+### 8.2.7 完整的终止决策状态机
 
-The complete PSI event handler (`__mp_event_psi`) in `lmkd.cpp` implements a sophisticated
-state machine that evaluates multiple memory conditions before deciding whether to kill:
+`lmkd.cpp` 中的完整 PSI 事件处理程序（`__mp_event_psi`）实现了一个复杂的状态机，在决定是否终止之前评估多个内存条件：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (__mp_event_psi, from line 2773, abbreviated)
@@ -730,7 +661,7 @@ static void __mp_event_psi(enum event_source source,
 }
 ```
 
-The kill decision tree in full:
+完整的终止决策树：
 
 ```mermaid
 flowchart TD
@@ -785,9 +716,9 @@ flowchart TD
     style Skip fill:#cccc44,color:#000
 ```
 
-### 8.2.8 Watermark Calculation
+### 8.2.8 水位标记计算
 
-lmkd calculates zone watermarks to understand how close the system is to OOM:
+lmkd 计算区域水位标记以了解系统离 OOM 有多近：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (get_lowest_watermark / calc_zone_watermarks, from line 2711)
@@ -836,7 +767,7 @@ static enum zone_watermark get_lowest_watermark(
 }
 ```
 
-The watermark hierarchy visualized:
+可视化的水位标记层次结构：
 
 ```mermaid
 graph TD
@@ -861,9 +792,9 @@ graph TD
     style Zero fill:#cc2222,color:#fff
 ```
 
-### 8.2.9 Victim Selection: find_and_kill_process
+### 8.2.9 受害者选择：find_and_kill_process
 
-The victim selection algorithm iterates from the highest OOM score downward:
+受害者选择算法从最高 OOM 分数向下迭代：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (find_and_kill_process, from line 2602)
@@ -901,15 +832,12 @@ static int find_and_kill_process(int min_score_adj,
 }
 ```
 
-The dual selection strategy is important:
+双选择策略很重要：
 
-1. **For cached/background processes** (`oom_adj > PERCEPTIBLE_APP_ADJ`): Kill the most recently
-   added process at each score level (`proc_adj_tail`). This follows an LRU-like order.
-2. **For perceptible processes** (`oom_adj <= 200`): Always kill the heaviest process
-   (`proc_get_heaviest`), which reads `/proc/[pid]/statm` for each candidate. This minimizes the
-   number of visible-to-user processes that must die.
+1.  **对于缓存/后台进程** (`oom_adj > PERCEPTIBLE_APP_ADJ`)：在每个分数级别杀死最近添加的进程（`proc_adj_tail`）。这遵循类似 LRU 的顺序。
+2.  **对于可感知的进程** (`oom_adj <= 200`)：始终杀死最重的进程（`proc_get_heaviest`），它会为每个候选进程读取 `/proc/[pid]/statm`。这最小化了必须终止的、用户可见进程的数量。
 
-The `proc_get_heaviest` function:
+`proc_get_heaviest` 函数：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (proc_get_heaviest, from line 2294)
@@ -944,9 +872,9 @@ static struct proc *proc_get_heaviest(int oomadj) {
 }
 ```
 
-### 8.2.10 The Kill Execution: kill_one_process
+### 8.2.10 终止执行：kill_one_process
 
-Once a victim is selected, the kill is performed with extensive safety checks:
+一旦选择了受害者，就会执行带有广泛安全检查的终止：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (kill_one_process, from line 2466, abbreviated)
@@ -1015,14 +943,11 @@ out:
 }
 ```
 
-The `lmkd_free_memory_before_kill_hook` is a vendor hook that allows OEM-specific code to free
-memory (e.g., by compacting specific caches or dropping GPU resources) without actually killing
-a process. If the hook frees enough memory, the kill is skipped entirely.
+`lmkd_free_memory_before_kill_hook` 是一个供应商钩子，允许 OEM 特定的代码释放内存（例如，通过压缩特定缓存或释放 GPU 资源），而无需实际终止进程。如果钩子释放了足够的内存，则完全跳过终止。
 
-### 8.2.11 The Watchdog Kill Path
+### 8.2.11 看门狗终止路径
 
-When lmkd's main event loop hangs (detected by the watchdog timer), the watchdog thread
-performs its own emergency kill:
+当 lmkd 的主事件循环挂起时（由看门狗定时器检测到），看门狗线程会执行自己的紧急终止：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (watchdog_callback, from line 2354)
@@ -1052,15 +977,11 @@ static void watchdog_callback() {
 }
 ```
 
-The watchdog kill is **synchronous** (note the `true` parameter to `reaper.kill()`), meaning it
-blocks until `pidfd_send_signal(SIGKILL)` completes. This is because the watchdog thread cannot
-use the asynchronous reaper queue (the main thread that processes queue completions is hung).
-The watchdog also uses `pid_invalidate()` instead of `pid_remove()` because the latter can only
-be called from the main thread safely.
+看门狗终止是**同步的**（注意 `reaper.kill()` 的 `true` 参数），这意味着它会阻塞直到 `pidfd_send_signal(SIGKILL)` 完成。这是因为看门狗线程无法使用异步回收队列（处理队列完成的主线程已挂起）。看门狗还使用 `pid_invalidate()` 而不是 `pid_remove()`，因为后者只能安全地从主线程调用。
 
-### 8.2.12 Thrashing Detection
+### 8.2.12 抖动检测
 
-lmkd detects memory thrashing by monitoring `workingset_refault` counters from `/proc/vmstat`:
+lmkd 通过监控来自 `/proc/vmstat` 的 `workingset_refault` 计数器来检测内存抖动：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (enum vmstat_field, from line 479)
@@ -1078,23 +999,19 @@ enum vmstat_field {
 };
 ```
 
-A `workingset_refault` is a page that was recently evicted from the page cache and is now being
-faulted back in -- a strong signal that the system is thrashing. The thrashing percentage is
-calculated relative to page scans and compared against configurable thresholds:
+`workingset_refault` 是一个最近从页面缓存中淘汰、现在又被调入的页面——这是系统正在抖动的强烈信号。抖动百分比是相对于页面扫描来计算的，并与可配置的阈值进行比较：
 
-| Property | Default | Low RAM Default |
+| 属性 | 默认值 | 低 RAM 默认值 |
 |---|---|---|
 | `ro.lmk.thrashing_limit` | 100 | 30 |
 | `ro.lmk.thrashing_limit_decay` | 10 | 50 |
-| `ro.lmk.thrashing_limit_critical` | (derived) | (derived) |
+| `ro.lmk.thrashing_limit_critical` | (推导) | (推导) |
 
-### 8.2.13 The Reaper: Asynchronous Process Killing
+### 8.2.13 回收器：异步进程终止
 
-When lmkd decides to kill a process, the actual killing is performed by a pool of reaper threads.
-This design decouples the kill decision from the potentially slow process of reclaiming memory
-from the killed process.
+当 lmkd 决定终止一个进程时，实际的终止操作由一组回收器线程执行。这种设计将终止决策与从被终止的进程中回收内存可能缓慢的过程解耦。
 
-The `Reaper` class (`system/memory/lmkd/reaper.h` and `reaper.cpp`) manages a thread pool:
+`Reaper` 类（`system/memory/lmkd/reaper.h` 和 `reaper.cpp`）管理一个线程池：
 
 ```c
 // system/memory/lmkd/reaper.h (lines 23-60)
@@ -1118,13 +1035,12 @@ private:
 };
 ```
 
-The reaper thread's main loop:
+回收器线程的主循环：
 
-1. **Dequeue** a kill request.
-2. **Send SIGKILL** via `pidfd_send_signal()` -- uses the pidfd to avoid PID recycling races.
-3. **Adjust cgroups and priority** of the dying process to speed up memory reclamation.
-4. **Call `process_mrelease()`** -- a Linux syscall (number 448) that triggers synchronous memory
-   reclamation from the dying process.
+1.  出队一个终止请求。
+2.  通过 `pidfd_send_signal()` 发送 SIGKILL——使用 pidfd 来避免 PID 回收竞态条件。
+3.  调整正在死亡的进程的 cgroups 和优先级，以加速内存回收。
+4.  调用 `process_mrelease()`——这是一个 Linux 系统调用（编号 448），触发从正在死亡的进程的同步内存回收。
 
 ```c
 // system/memory/lmkd/reaper.cpp (lines 46-48, 91-137)
@@ -1158,15 +1074,11 @@ done:
 }
 ```
 
-The `process_mrelease()` syscall is significant because without it, memory from a killed process
-is freed lazily by the kernel as part of `exit_mmap()`. With `process_mrelease()`, the calling
-thread actively reclaims the dying process's memory, reducing the time between the kill decision
-and actual memory availability.
+`process_mrelease()` 系统调用很重要，因为没有它，被终止进程的内存会作为 `exit_mmap()` 的一部分被内核懒惰地释放。有了 `process_mrelease()`，调用线程会主动回收正在死亡进程的内存，从而缩短终止决策与实际内存可用之间的时间。
 
-### 8.2.14 The Watchdog
+### 8.2.14 看门狗
 
-lmkd includes a watchdog timer (`system/memory/lmkd/watchdog.cpp`) to detect when the daemon
-hangs -- which could be catastrophic since no processes would be killed during memory pressure:
+lmkd 包含一个看门狗定时器（`system/memory/lmkd/watchdog.cpp`），用于检测守护进程何时挂起——这可能造成灾难，因为在内存压力下将不会有进程被终止：
 
 ```c
 // system/memory/lmkd/watchdog.h (lines 23-39)
@@ -1187,13 +1099,11 @@ public:
 };
 ```
 
-The watchdog uses a `CLOCK_MONOTONIC` timer with `SIGALRM` delivery. If lmkd's main event loop
-does not disarm the watchdog within the 2-second timeout, the watchdog bites -- typically
-triggering an abort or logging diagnostic information.
+看门狗使用一个 `CLOCK_MONOTONIC` 定时器，并通过 `SIGALRM` 传递。如果 lmkd 的主事件循环未能在 2 秒超时内解除看门狗，看门狗就会触发——通常会导致中止或记录诊断信息。
 
-### 8.2.15 Configurable Properties
+### 8.2.15 可配置属性
 
-lmkd reads configuration from system properties, with experiment overrides available:
+lmkd 从系统属性中读取配置，还可以进行实验覆盖：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (lines 108-110)
@@ -1202,26 +1112,26 @@ lmkd reads configuration from system properties, with experiment overrides avail
         property_get_##type("ro.lmk." name, def))
 ```
 
-Key properties:
+关键属性：
 
-| Property | Default | Description |
+| 属性 | 默认值 | 说明 |
 |---|---|---|
-| `ro.lmk.debug` | false | Enable verbose kill logging |
-| `ro.lmk.kill_heaviest_task` | false | Kill by RSS rather than oom_adj |
-| `ro.lmk.kill_timeout_ms` | 0 | Minimum time between kills |
-| `ro.lmk.use_minfree_levels` | false | Use traditional minfree thresholds |
-| `ro.lmk.psi_partial_stall_ms` | 70 (200 on low-RAM) | PSI some-stall threshold |
-| `ro.lmk.psi_complete_stall_ms` | 700 | PSI full-stall threshold |
-| `ro.lmk.psi_window_size_ms` | 1000 | PSI monitoring window |
-| `ro.lmk.swap_free_low_percentage` | 10 | Low swap threshold |
-| `ro.lmk.thrashing_limit` | 100 (30 on low-RAM) | Thrashing percentage threshold |
-| `ro.lmk.swap_compression_ratio` | 1 | Expected zRAM compression ratio |
-| `ro.lmk.filecache_min_kb` | 0 | Minimum file cache to maintain |
-| `ro.lmk.direct_reclaim_threshold_ms` | 0 | Direct reclaim stall threshold |
+| `ro.lmk.debug` | false | 启用详细终止日志记录 |
+| `ro.lmk.kill_heaviest_task` | false | 按 RSS（Resident Set Size）而非 oom_adj 来终止 |
+| `ro.lmk.kill_timeout_ms` | 0 | 两次终止之间的最小时间 |
+| `ro.lmk.use_minfree_levels` | false | 使用传统的 minfree 阈值 |
+| `ro.lmk.psi_partial_stall_ms` | 70（低 RAM 设备为 200） | PSI some 停滞阈值 |
+| `ro.lmk.psi_complete_stall_ms` | 700 | PSI full 停滞阈值 |
+| `ro.lmk.psi_window_size_ms` | 1000 | PSI 监控窗口 |
+| `ro.lmk.swap_free_low_percentage` | 10 | 低交换空间阈值 |
+| `ro.lmk.thrashing_limit` | 100（低 RAM 设备为 30） | 抖动百分比阈值 |
+| `ro.lmk.swap_compression_ratio` | 1 | 预期的 zRAM 压缩比 |
+| `ro.lmk.filecache_min_kb` | 0 | 要维持的最小文件缓存 |
+| `ro.lmk.direct_reclaim_threshold_ms` | 0 | 直接回收停滞阈值 |
 
-### 8.2.16 Event Loop Architecture
+### 8.2.16 事件循环架构
 
-The lmkd main event loop uses `epoll` to multiplex between multiple event sources:
+lmkd 的主事件循环使用 `epoll` 在多个事件源之间进行多路复用：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (MAX_EPOLL_EVENTS, from line 289)
@@ -1272,22 +1182,19 @@ graph TD
     Handler --> FailH["kill_fail_handler()"]
 ```
 
-After receiving a PSI event, lmkd enters a polling mode where it periodically re-checks memory
-conditions at short intervals:
+在收到 PSI 事件后，lmkd 进入轮询模式，以较短的间隔定期重新检查内存条件：
 
-| Constant | Value | Purpose |
+| 常量 | 值 | 用途 |
 |---|---|---|
-| `PSI_POLL_PERIOD_SHORT_MS` | 10 ms | Polling interval during high pressure |
-| `PSI_POLL_PERIOD_LONG_MS` | 100 ms | Polling interval during moderate pressure |
-| `DEFAULT_PSI_WINDOW_SIZE_MS` | 1000 ms | PSI monitor window size |
+| `PSI_POLL_PERIOD_SHORT_MS` | 10 ms | 高压力期间的轮询间隔 |
+| `PSI_POLL_PERIOD_LONG_MS` | 100 ms | 中等压力期间的轮询间隔 |
+| `DEFAULT_PSI_WINDOW_SIZE_MS` | 1000 ms | PSI 监视器窗口大小 |
 
-This polling is necessary because PSI events are rate-limited (at most one per window), but
-memory conditions can change rapidly within a window.
+这种轮询是必要的，因为 PSI 事件是频率受限的（每个窗口最多一个），但内存状况可能在窗口内迅速变化。
 
-### 8.2.17 BPF Memory Event Integration
+### 8.2.17 BPF 内存事件集成
 
-Modern lmkd integrates with the kernel's BPF (Berkeley Packet Filter) subsystem to receive
-more granular memory events. The `memevent_listener` tracks direct reclaim and kswapd activity:
+现代 lmkd 与内核的 BPF（Berkeley Packet Filter）子系统集成，以接收更精细的内存事件。`memevent_listener` 跟踪直接回收和 kswapd 活动：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (line 190)
@@ -1297,7 +1204,7 @@ static struct timespec direct_reclaim_start_tm;
 static struct timespec kswapd_start_tm;
 ```
 
-The BPF programs are loaded after boot completion:
+BPF 程序在引导完成后加载：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (LMK_BOOT_COMPLETED handler)
@@ -1309,12 +1216,11 @@ case LMK_BOOT_COMPLETED:
     break;
 ```
 
-This BPF integration provides more accurate reclaim detection than parsing `/proc/vmstat`
-counters, which can miss short bursts of reclaim activity between polling intervals.
+这种 BPF 集成提供了比解析 `/proc/vmstat` 计数器更准确的回收检测，因为计数器可能会在轮询间隔之间遗漏短暂的回收活动突发。
 
-### 8.2.18 Swap Utilization Calculation
+### 8.2.18 交换空间利用率计算
 
-lmkd calculates swap utilization to detect when the swap subsystem is becoming saturated:
+lmkd 计算交换空间利用率，以检测交换子系统何时变得饱和：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (calc_swap_utilization, from line 2756)
@@ -1327,21 +1233,14 @@ static int calc_swap_utilization(union meminfo *mi) {
 }
 ```
 
-This calculation represents the percentage of swappable memory that has already been swapped.
-A high utilization (configurable via `ro.lmk.swap_util_max`) indicates that the system has
-limited remaining capacity to swap out pages, making kills more urgent.
+此计算表示可交换内存已经被交换的百分比。高利用率（可通过 `ro.lmk.swap_util_max` 配置）表明系统剩余容量有限，无法换出页面，从而使终止变得更加紧迫。
+## 8.3 控制组与内存统计
 
----
+Android 使用 Linux 控制组（cgroups）将进程组织成层级结构的分组，用于资源管理和统计。内存控制组（memcg）对于跟踪每应用内存使用情况并执行软限制尤其重要。
 
-## 8.3 Cgroups and Memory Accounting
+### 8.3.1 控制组版本
 
-Android uses Linux cgroups (control groups) to organize processes into hierarchical groups for
-resource management and accounting. Memory cgroups (`memcg`) are particularly important for
-tracking per-app memory usage and enforcing soft limits.
-
-### 8.3.1 Cgroup Versions
-
-Android supports both cgroup v1 and cgroup v2. The lmkd code detects which version is in use:
+Android 同时支持控制组 v1 和控制组 v2。lmkd 代码会检测正在使用哪个版本：
 
 ```c
 // system/memory/lmkd/statslog.h (lines 33-37)
@@ -1354,8 +1253,7 @@ enum class MemcgVersion {
 MemcgVersion memcg_version();
 ```
 
-On modern Android (Android 12+), cgroup v2 is preferred. The cgroup hierarchy is configured
-during boot by init:
+在现代 Android（Android 12+）上，控制组 v2 是首选。控制组层级结构在引导期间由 init 配置：
 
 ```
 /dev/memcg/                          # cgroup v1 memory controller mount
@@ -1368,10 +1266,9 @@ during boot by init:
 /sys/fs/cgroup/                      # Unified cgroup v2 mount
 ```
 
-### 8.3.2 Process Group Assignment
+### 8.3.2 进程分组分配
 
-When ActivityManagerService registers a process with lmkd via `LMK_PROCPRIO`, lmkd assigns the
-process to the appropriate cgroup and sets its memory soft limit:
+当活动管理器服务（ActivityManagerService）通过 `LMK_PROCPRIO` 向 lmkd 注册一个进程时，lmkd 会将该进程分配到适当的控制组，并设置其内存软限制：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (register_oom_adj_proc, from line 1149)
@@ -1414,27 +1311,24 @@ static void register_oom_adj_proc(const struct lmk_procprio& proc,
 }
 ```
 
-The soft limit multiplier translates to actual memory limits:
+软限制倍数会转换为实际的内存限制：
 
-| OOM Score Range | Soft Limit Multiplier | Effective Limit |
+| OOM 分数范围 | 软限制倍数 | 有效限制 |
 |---|---|---|
-| >= 900 (cached) | 0 | No limit |
-| >= 700 (previous) | 0 | No limit |
-| >= 600 (home) | 1 | 8 MB |
-| >= 300 (backup) | 1 | 8 MB |
-| >= 200 (perceptible) | 8 | 64 MB |
-| >= 100 (visible) | 10 | 80 MB |
-| >= 0 (foreground) | 20 | 160 MB |
-| < 0 (persistent) | 64 | 512 MB |
+| >= 900（已缓存） | 0 | 无限制 |
+| >= 700（前一个） | 0 | 无限制 |
+| >= 600（桌面） | 1 | 8 MB |
+| >= 300（备份） | 1 | 8 MB |
+| >= 200（可感知） | 8 | 64 MB |
+| >= 100（可见） | 10 | 80 MB |
+| >= 0（前台） | 20 | 160 MB |
+| < 0（持久化） | 64 | 512 MB |
 
-These are **soft limits** -- the kernel will attempt to reclaim memory from processes exceeding
-their soft limit before reclaiming from processes within their limit, but a process can use more
-memory if available.
+这些是**软限制**——内核会先尝试从超出其软限制的进程中回收内存，然后再从处于限制之内的进程中回收内存，但如果内存可用，进程仍可以使用更多内存。
 
-### 8.3.3 Task Profiles
+### 8.3.3 任务配置文件
 
-Android extends cgroup management with the task profiles framework, which provides a higher-level
-API for assigning processes to cgroups:
+Android 通过任务配置文件框架扩展了控制组管理，该框架提供了一个更高级别的 API，用于将进程分配到控制组：
 
 ```c
 // Used in reaper.cpp (lines 56-65, 98-99)
@@ -1446,26 +1340,26 @@ set_process_group_and_prio(target.uid, target.pid,
 SetTaskProfiles(tid, {"CPUSET_SP_FOREGROUND"}, true);
 ```
 
-Task profiles are defined in JSON configuration files:
+任务配置文件在 JSON 配置文件中定义：
 
 ```
 /etc/task_profiles.json          # Profile definitions
 /etc/cgroups.json                # Cgroup controller configuration
 ```
 
-Common task profiles used by the memory subsystem:
+内存子系统常用的任务配置文件：
 
-| Profile | Purpose |
+| 配置文件 | 用途 |
 |---|---|
-| `ServiceCapacityLow` | Low CPU capacity for background services |
-| `CPUSET_SP_FOREGROUND` | Foreground CPU set (all cores) |
-| `SCHED_SP_FOREGROUND` | Foreground scheduling group |
-| `HighEnergySaving` | Power-efficient execution for background tasks |
-| `MaxPerformance` | Full performance for foreground apps |
+| `ServiceCapacityLow` | 后台服务的低 CPU 容量 |
+| `CPUSET_SP_FOREGROUND` | 前台 CPU 集（所有核心） |
+| `SCHED_SP_FOREGROUND` | 前台调度组 |
+| `HighEnergySaving` | 后台任务的节能执行 |
+| `MaxPerformance` | 前台应用的满性能 |
 
-### 8.3.4 Memory Cgroup Accounting
+### 8.3.4 内存控制组统计
 
-Memory cgroups track several counters for each group:
+内存控制组会跟踪每个组的若干计数器：
 
 ```
 # Per-cgroup memory accounting files (cgroup v1)
@@ -1484,7 +1378,7 @@ memory.stat                   # Detailed statistics
 memory.events                 # OOM and other events
 ```
 
-The `memory.stat` file provides granular breakdowns:
+`memory.stat` 文件提供了细粒度的分类：
 
 ```mermaid
 graph TD
@@ -1504,10 +1398,9 @@ graph TD
     Total --> Swap
 ```
 
-### 8.3.5 App Categories and Freezer Cgroup
+### 8.3.5 应用类别与冻结器控制组
 
-Android 11 introduced the app freezer, which uses the cgroup freezer controller to suspend
-background apps instead of killing them. Frozen apps consume zero CPU but retain their memory:
+Android 11 引入了应用冻结器，它使用控制组冻结器控制器挂起后台应用，而不是杀死它们。冻结后的应用不消耗 CPU，但会保留其内存：
 
 ```
 /sys/fs/cgroup/freezer/                    # Freezer cgroup hierarchy
@@ -1515,31 +1408,21 @@ background apps instead of killing them. Frozen apps consume zero CPU but retain
 /sys/fs/cgroup/freezer/frozen/freezer.state # "FROZEN" or "THAWED"
 ```
 
-The interaction between the freezer and lmkd is important:
+冻结器与 lmkd 之间的交互非常重要：
 
-1. When an app goes to the background, ActivityManagerService may freeze it.
-2. Frozen apps still consume memory -- their oom_adj is high, making them candidates for lmkd
-   killing.
-3. Before killing a frozen app, lmkd must first thaw it (a frozen process cannot handle signals).
-4. If memory pressure is severe, lmkd may kill frozen apps before unfrozen cached apps because
-   frozen apps are definitionally not performing useful work.
+1. 当一个应用进入后台，活动管理器服务可能会冻结它。
+2. 冻结的应用仍然占用内存——它们的 oom_adj 值很高，这使它们成为 lmkd 查杀的对象。
+3. 在杀死一个冻结的应用之前，lmkd 必须先解冻它（冻结的进程无法处理信号）。
+4. 如果内存压力严重，lmkd 可能会在未冻结的已缓存应用之前先杀死冻结的应用，因为冻结的应用从定义上讲不会执行有用的工作。
 
 ---
+## 8.4 zRAM（压缩交换）
 
-## 8.4 zRAM (Compressed Swap)
+Android 使用 zRAM（压缩 RAM 磁盘）作为交换设备，而非传统的基于磁盘的交换。zRAM 在存储之前对内存中的页进行压缩，使系统能够以消耗 CPU 周期进行压缩和解压缩为代价，有效增加可用内存容量。
 
-Android uses zRAM (compressed RAM disk) as its swap device instead of traditional disk-based
-swap. zRAM compresses pages in memory before storing them, allowing the system to effectively
-increase its usable memory capacity at the cost of CPU cycles for compression and decompression.
+本节介绍 zRAM 机制本身：内核设备、其分配器（zsmalloc），以及 lmkd 如何推理压缩交换。从 Android 17 开始，zRAM 的*配置和维护*不再驻留在 init 脚本和 `system_server` 中，而是移入新的 `mmd` 守护进程。以下小节中展示的传统 init 脚本设置，可视为 `mmd` 现在驱动的一个机制；第 8.10 节记录了 `mmd` 的所有权模型、其 `mmd.zram.*` 属性以及按进程回写。
 
-This section describes the zRAM mechanism itself: the kernel device, its allocator (zsmalloc),
-and how lmkd reasons about compressed swap. Starting in Android 17, the *configuration and
-maintenance* of zRAM no longer live in init scripts and `system_server`; they move into the new
-`mmd` daemon. Where the subsections below show legacy init-script setup, treat it as the
-mechanism `mmd` now drives; Section 8.10 documents the `mmd` ownership model, its `mmd.zram.*`
-properties, and per-process writeback.
-
-### 8.4.1 zRAM Architecture
+### 8.4.1 zRAM 架构
 
 ```mermaid
 graph TD
@@ -1568,17 +1451,16 @@ graph TD
     DirectReclaim --> Inactive
 ```
 
-Key characteristics of zRAM on Android:
+Android 上 zRAM 的关键特性：
 
-- **Compression algorithm**: LZ4 (default for speed) or ZSTD (better ratio, more CPU).
-- **Typical compression ratio**: 2:1 to 3:1 for app data.
-- **zRAM size**: Usually configured to 50-75% of physical RAM.
-- **No disk swap**: Android deliberately avoids using flash storage for swap to preserve
-  flash lifespan and avoid slow I/O stalls.
+- **压缩算法**：LZ4（默认，追求速度）或 ZSTD（压缩比更优，消耗更多 CPU）。
+- **典型压缩比**：应用数据为 2:1 至 3:1。
+- **zRAM 大小**：通常配置为物理 RAM 的 50%–75%。
+- **禁用磁盘交换**：Android 有意避免将闪存用于交换，以延长闪存寿命并避免因慢速 I/O 造成的卡顿。
 
-### 8.4.2 zRAM Configuration
+### 8.4.2 zRAM 配置
 
-Historically, zRAM was configured during boot through init scripts and the `swapon_all` builtin:
+以往，zRAM 在引导过程中通过 init 脚本和 `swapon_all` 内建命令进行配置：
 
 ```shell
 # Legacy init.rc zram configuration (pre-mmd path)
@@ -1590,38 +1472,30 @@ exec_start swapon_all
 /dev/block/zram0  none  swap  defaults  zramsize=2147483648,zram_backingdev_size=512M
 ```
 
-On Android 17, when `mmd.zram.enabled` is set this work moves into the `mmd_setup` service: it
-sizes the device from `mmd.zram.size` (a byte count or a percentage of RAM, default `50%`), selects
-the compression algorithm from `mmd.zram.comp_algorithm`, and calls `swapon` with an optional swap
-priority. In that mode the zRAM setup inside `swapon_all` becomes a no-op and the legacy overlay
-`config_zramWriteback` / `ro.zram.*` properties are ignored. The kernel sysfs nodes below still
-exist and report the same statistics; only the writer changed. Section 8.10.2 walks through the
-`mmd_setup` flow.
+在 Android 17 上，当设置了 `mmd.zram.enabled` 时，这项工作将移入 `mmd_setup` 服务：它根据 `mmd.zram.size`（字节数或 RAM 的百分比，默认为 `50%`）确定设备大小，从 `mmd.zram.comp_algorithm` 中选择压缩算法，并以可选的交换优先级调用 `swapon`。在这种模式下，`swapon_all` 内部的 zRAM 设置将变为空操作，并且会忽略旧有的叠加属性 `config_zramWriteback` 和 `ro.zram.*`。以下内核 sysfs 节点仍然存在并报告相同的统计信息；只是写入者变了。第 8.10.2 节将详细介绍 `mmd_setup` 流程。
 
-The kernel exposes zRAM statistics through `/sys/block/zram0/`:
+内核通过 `/sys/block/zram0/` 暴露 zRAM 统计信息：
 
-| File | Content |
+| 文件 | 内容 |
 |---|---|
-| `disksize` | Maximum uncompressed data size |
-| `mem_used_total` | Actual memory consumed by compressed data |
-| `orig_data_size` | Original (uncompressed) data size |
-| `compr_data_size` | Compressed data size |
-| `mem_limit` | Memory limit for zRAM |
-| `comp_algorithm` | Compression algorithm in use |
-| `num_reads` / `num_writes` | I/O statistics |
+| `disksize` | 最大未压缩数据大小 |
+| `mem_used_total` | 压缩数据实际消耗的内存 |
+| `orig_data_size` | 原始（未压缩）数据大小 |
+| `compr_data_size` | 压缩数据大小 |
+| `mem_limit` | zRAM 的内存限制 |
+| `comp_algorithm` | 当前使用的压缩算法 |
+| `num_reads` / `num_writes` | I/O 统计信息 |
 
-### 8.4.3 zsmalloc: The zRAM Memory Allocator
+### 8.4.3 zsmalloc：zRAM 内存分配器
 
-zRAM uses a specialized memory allocator called zsmalloc (from `mm/zsmalloc.c` in the kernel).
-Traditional allocators like slab allocate in page-sized or larger chunks, which would waste
-memory for the many small compressed objects that zRAM handles.
+zRAM 使用一种名为 zsmalloc（来自内核 `mm/zsmalloc.c`）的专用内存分配器。像 slab 这样的传统分配器会按页面大小或更大的块进行分配，但这对于 zRAM 所处理的众多小型压缩对象来说会造成内存浪费。
 
-zsmalloc features:
+zsmalloc 的特点：
 
-- **Size classes**: Objects are grouped by size class (32 bytes to 4 KB).
-- **Compaction**: Can compact partially-filled pages to reduce fragmentation.
-- **No per-object metadata**: The allocator stores metadata separately from the data pages.
-- **Page spanning**: A single zsmalloc object can span multiple physical pages.
+- **大小类**：对象按大小类（32 字节至 4 KB）分组。
+- **压缩整理**：可以对部分填充的页面进行整理，以减少碎片。
+- **无逐对象元数据**：分配器将元数据与数据页分开存储。
+- **跨页存储**：单个 zsmalloc 对象可以跨越多个物理页。
 
 ```mermaid
 graph TD
@@ -1642,10 +1516,9 @@ graph TD
     end
 ```
 
-### 8.4.4 zRAM Tuning for Android
+### 8.4.4 针对 Android 的 zRAM 调优
 
-lmkd is acutely aware of zRAM's behavior. Several lmkd properties directly affect how swap
-is considered in kill decisions:
+lmkd 对 zRAM 的行为了如指掌。若干 lmkd 属性直接影响到在做出查杀决策时如何考虑交换空间：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (get_free_swap, around line 2027)
@@ -1663,17 +1536,11 @@ static inline int64_t get_free_swap(union meminfo *mi) {
 }
 ```
 
-This is a critical insight: free swap reported by the kernel (`SwapFree` in `/proc/meminfo`)
-can be misleading on zRAM because the swap space itself consumes physical RAM. If the system
-has 100 MB of free swap but only 50 MB of free physical RAM, it can only actually swap 50 MB
-(before compression). The `swap_compression_ratio` property (default: 1:1) adjusts this
-calculation.
+这是一个关键的洞察：内核上报的空闲交换空间（`/proc/meminfo` 中的 `SwapFree`）在 zRAM 上可能具有误导性，因为交换空间本身会消耗物理 RAM。如果系统有 100 MB 空闲交换空间，但只有 50 MB 空闲物理 RAM，那么它实际上只能交换出 50 MB（压缩前）。`swap_compression_ratio` 属性（默认 1:1）会调整这一计算。
 
-### 8.4.5 zRAM Writeback
+### 8.4.5 zRAM 回写
 
-Android 10+ supports zRAM writeback, where cold compressed pages are written to a backing
-device (typically a loop device over a file on `/data`). The underlying kernel interface is the
-zRAM sysfs node set:
+Android 10 及以上版本支持 zRAM 回写（writeback），即将冷的压缩页写入后备设备（通常是 `/data` 上文件的循环设备）。底层内核接口是 zRAM sysfs 节点集：
 
 ```
 # Kernel sysfs interface (driven by mmd on Android 17)
@@ -1684,17 +1551,9 @@ write /sys/block/zram0/idle all
 write /sys/block/zram0/writeback idle
 ```
 
-Writeback reduces zRAM's memory footprint by moving infrequently accessed pages to flash. It is
-used cautiously due to flash wear concerns. On Android 17, this whole-device "idle writeback" is
-no longer a fixed init script: `mmd` decides *when* and *how much* to write back from policy
-properties (`mmd.zram.writeback.*`), and it adapts the idle-page age dynamically based on memory
-utilization. The kernel exposes idle tracking through `CONFIG_ZRAM_TRACK_ENTRY_ACTIME` /
-`CONFIG_ZRAM_MEMORY_TRACKING`; when neither is present, `mmd` falls back to marking all pages idle
-on a timer (`system/memory/mmd/src/zram/writeback.rs`, `system/memory/mmd/src/zram/idle.rs`). A17
-also adds *per-process* writeback and prefetch on top of this whole-device path, covered in
-Section 8.10.3. Section 8.10 documents the full set of writeback and recompression policy knobs.
+回写通过将不常访问的页面移入闪存来降低 zRAM 的内存占用。出于对闪存磨损的担忧，这一操作较为谨慎。在 Android 17 上，这种全设备“空闲回写”不再是固定的 init 脚本：`mmd` 会根据策略属性（`mmd.zram.writeback.*`）决定*何时*以及*回写多少*，并且会根据内存利用率动态调整空闲页的年龄。内核通过 `CONFIG_ZRAM_TRACK_ENTRY_ACTIME` / `CONFIG_ZRAM_MEMORY_TRACKING` 暴露空闲跟踪；当两者都不存在时，`mmd` 会退化为基于定时器将所有页面标记为空闲（参见 `system/memory/mmd/src/zram/writeback.rs` 和 `system/memory/mmd/src/zram/idle.rs`）。A17 还在此全设备路径的基础上增加了*按进程*回写和预取，相关内容在第 8.10.3 节中介绍。第 8.10 节记录了完整的回写与再压缩策略调节参数。
 
-### 8.4.6 Monitoring zRAM Performance
+### 8.4.6 监控 zRAM 性能
 
 ```shell
 # Check zRAM status
@@ -1712,9 +1571,9 @@ adb shell cat /proc/meminfo | grep -i swap
 adb shell cat /sys/block/zram0/stat
 ```
 
-### 8.4.7 zRAM and lmkd Interaction Summary
+### 8.4.7 zRAM 与 lmkd 交互总结
 
-The relationship between zRAM and lmkd's kill decisions is summarized in this diagram:
+以下图表总结了 zRAM 与 lmkd 查杀决策之间的关系：
 
 ```mermaid
 flowchart TD
@@ -1761,19 +1620,18 @@ flowchart TD
     style Monitor fill:#44cc44,color:#000
 ```
 
-### 8.4.8 Tuning zRAM for Different Device Classes
+### 8.4.8 针对不同设备类型的 zRAM 调优
 
-Different device classes require different zRAM configurations:
+不同设备类型需要不同的 zRAM 配置：
 
-| Device Class | RAM | Recommended zRAM Size | Compression Algo | Notes |
+| 设备类型 | RAM | 推荐的 zRAM 大小 | 压缩算法 | 备注 |
 |---|---|---|---|---|
-| Low-RAM (Go) | 1-2 GB | 50% of RAM | LZ4 | Maximum swap, minimal CPU overhead |
-| Mid-range | 4-6 GB | 50-75% of RAM | LZ4 | Balance between swap capacity and performance |
-| Flagship | 8-12 GB | 50% of RAM | LZ4 or ZSTD | Can afford higher compression CPU cost |
-| High-end | 16+ GB | 25-50% of RAM | ZSTD | Less swap needed, optimize compression ratio |
+| 低内存（Go） | 1-2 GB | RAM 的 50% | LZ4 | 最大化交换，最小化 CPU 开销 |
+| 中端 | 4-6 GB | RAM 的 50%–75% | LZ4 | 在交换容量与性能之间取得平衡 |
+| 旗舰 | 8-12 GB | RAM 的 50% | LZ4 或 ZSTD | 可承受更高的压缩 CPU 开销 |
+| 高端 | 16 GB 以上 | RAM 的 25%–50% | ZSTD | 所需交换较少，优化压缩比 |
 
-The `ro.lmk.swap_compression_ratio` property should be set to match the observed compression
-ratio on each device:
+`ro.lmk.swap_compression_ratio` 属性应设置为与每台设备上观察到的压缩比相匹配：
 
 ```shell
 # Measure actual compression ratio
@@ -1789,17 +1647,13 @@ adb shell setprop persist.device_config.lmkd_native.swap_compression_ratio_div 1
 ```
 
 ---
+## 8.5 ION / DMA-BUF（图形缓冲区分配）
 
-## 8.5 ION / DMA-BUF (Graphics Buffer Allocation)
+图形缓冲区是 Android 设备上最大的内存消耗源之一。单个 1080p RGBA 缓冲区大约占用 8 MB。图形管线需要专门的分配机制，以提供 CPU 和各种硬件加速器（GPU、视频编码器/解码器、显示控制器、相机 ISP）均可访问的内存。
 
-Graphics buffers are among the largest memory consumers on an Android device. A single 1080p
-RGBA buffer occupies approximately 8 MB. The graphics pipeline requires specialized allocation
-mechanisms that can provide memory accessible by both the CPU and various hardware accelerators
-(GPU, video encoder/decoder, display controller, camera ISP).
+### 8.5.1 演进：从 ION 到 DMA-BUF 堆
 
-### 8.5.1 Evolution: ION to DMA-BUF Heaps
-
-Android's graphics buffer allocation has evolved through several generations:
+Android 的图形缓冲区分配经历了几代演进：
 
 ```mermaid
 timeline
@@ -1822,18 +1676,17 @@ timeline
                     : ION methods kept only as no-op shims
 ```
 
-**Source directories**:
+**源代码目录**：
 
-- `system/memory/libion/` -- Legacy ION userspace library (still present, no longer used by `BufferAllocator`)
-- `system/memory/libdmabufheap/` -- DMA-BUF heap allocator (the only path in Android 17)
-- `frameworks/native/libs/ui/` -- GraphicBuffer, Gralloc interface
+- `system/memory/libion/` -- 遗留的 ION 用户空间库（仍然存在，但 `BufferAllocator` 不再使用）
+- `system/memory/libdmabufheap/` -- DMA-BUF 堆分配器（Android 17 中唯一的路径）
+- `frameworks/native/libs/ui/` -- GraphicBuffer、Gralloc 接口
 
-Section 8.5.2 describes ION as it worked before the transition; Section 8.5.9 covers its removal in
-Android 17.
+第 8.5.2 节描述了转换前 ION 的工作方式；第 8.5.9 节说明其在 Android 17 中的移除。
 
-### 8.5.2 The ION Allocator (Legacy)
+### 8.5.2 ION 分配器（遗留）
 
-ION provides heap-based memory allocation through the `/dev/ion` device:
+ION 通过 `/dev/ion` 设备提供基于堆的内存分配：
 
 ```c
 // system/memory/libion/ion.c (lines 58-63, 95-111)
@@ -1856,7 +1709,7 @@ int ion_alloc(int fd, size_t len, size_t align,
 }
 ```
 
-ION supports two ABI versions -- the library detects which is in use:
+ION 支持两种 ABI 版本——库会检测当前使用的是哪一种：
 
 ```c
 // system/memory/libion/ion.c (lines 40-56)
@@ -1873,29 +1726,25 @@ int ion_is_legacy(int fd) {
 }
 ```
 
-ION heap types:
+ION 堆类型：
 
-| Heap Type | Description | Use Case |
+| 堆类型 | 描述 | 用例 |
 |---|---|---|
-| `ION_HEAP_SYSTEM` | Pages from the buddy allocator | General-purpose buffers |
-| `ION_HEAP_SYSTEM_CONTIG` | Physically contiguous pages | Hardware requiring contiguous DMA |
-| `ION_HEAP_CARVEOUT` | Reserved physical memory region | Secure video, trusted execution |
-| `ION_HEAP_DMA` (CMA) | Contiguous Memory Allocator | Camera, display |
+| `ION_HEAP_SYSTEM` | 来自伙伴分配器的页面 | 通用缓冲区 |
+| `ION_HEAP_SYSTEM_CONTIG` | 物理连续的页面 | 需要连续 DMA 的硬件 |
+| `ION_HEAP_CARVEOUT` | 预留的物理内存区域 | 安全视频、可信执行 |
+| `ION_HEAP_DMA` (CMA) | 连续内存分配器 | 相机、显示 |
 
-### 8.5.3 DMA-BUF Heaps (Modern)
+### 8.5.3 DMA-BUF 堆（现代）
 
-DMA-BUF heaps are the upstream Linux replacement for ION. Each heap exposes its own device node
-under `/dev/dma_heap/`, and in Android 17 this root is the only allocation path the library knows
-(see Section 8.5.9):
+DMA-BUF 堆是 Linux 上游对 ION 的替代。每个堆在 `/dev/dma_heap/` 下暴露自己的设备节点，在 Android 17 中，该根目录是库所知的唯一分配路径（见第 8.5.9 节）：
 
 ```c
 // system/memory/libdmabufheap/BufferAllocator.cpp (line 36)
 static constexpr char kDmaHeapRoot[] = "/dev/dma_heap/";
 ```
 
-`BufferAllocator::Alloc` opens the named heap and allocates from it. Earlier releases tried a
-DMA-BUF heap first and fell back to `/dev/ion`; the current code drops that fallback and simply
-fails if the heap does not exist:
+`BufferAllocator::Alloc` 打开指定名称的堆并从中分配。早期版本会先尝试 DMA-BUF 堆，失败时回退到 `/dev/ion`；当前的代码移除了该回退，如果堆不存在则直接失败：
 
 ```c
 // system/memory/libdmabufheap/BufferAllocator.cpp (Alloc)
@@ -1907,7 +1756,7 @@ int BufferAllocator::Alloc(const std::string& heap_name, size_t len, unsigned in
 }
 ```
 
-The allocation through DMA-BUF heaps uses a simple ioctl:
+通过 DMA-BUF 堆的分配使用一个简单的 ioctl：
 
 ```c
 // system/memory/libdmabufheap/BufferAllocator.cpp (lines 216-236)
@@ -1930,10 +1779,9 @@ int BufferAllocator::DmabufAlloc(const std::string& heap_name,
 }
 ```
 
-### 8.5.4 Gralloc: The Graphics Memory Allocator HAL
+### 8.5.4 Gralloc：图形内存分配器 HAL
 
-The Gralloc (Graphics Allocation) HAL sits above ION/DMA-BUF and provides the standardized
-interface for allocating graphics buffers. It has evolved through multiple versions:
+Gralloc（图形分配，Graphics Allocation）HAL 位于 ION/DMA-BUF 之上，提供分配图形缓冲区的标准化接口。它经历了多个版本的演进：
 
 ```c
 // frameworks/native/libs/ui/GraphicBufferMapper.cpp (lines 60-83)
@@ -1962,7 +1810,7 @@ GraphicBufferMapper::GraphicBufferMapper() {
 }
 ```
 
-The `GraphicBufferAllocator` selects the matching allocator implementation:
+`GraphicBufferAllocator` 选择匹配的分配器实现：
 
 ```c
 // frameworks/native/libs/ui/GraphicBufferAllocator.cpp (lines 54-76)
@@ -1987,7 +1835,7 @@ GraphicBufferAllocator::GraphicBufferAllocator()
 }
 ```
 
-### 8.5.5 GraphicBuffer Lifecycle
+### 8.5.5 GraphicBuffer 生命周期
 
 ```mermaid
 sequenceDiagram
@@ -2014,7 +1862,7 @@ sequenceDiagram
     Note over GBA: Buffer tracked in sAllocList<br/>with alloc_rec_t metadata
 ```
 
-The allocator maintains a global allocation list for debugging:
+分配器维护着一个用于调试的全局分配列表：
 
 ```c
 // frameworks/native/libs/ui/GraphicBufferAllocator.cpp (lines 89-111)
@@ -2038,12 +1886,11 @@ void GraphicBufferAllocator::dump(std::string& result, bool less) const {
 }
 ```
 
-This dump is accessible via `adb shell dumpsys SurfaceFlinger` and shows all outstanding
-graphics buffer allocations.
+该转储可通过 `adb shell dumpsys SurfaceFlinger` 获取，并显示所有未释放的图形缓冲区分配。
 
-### 8.5.6 HardwareBuffer: The NDK Interface
+### 8.5.6 HardwareBuffer：NDK 接口
 
-For NDK developers, `AHardwareBuffer` provides the public API for allocating graphics buffers:
+对于 NDK 开发者，`AHardwareBuffer` 提供了分配图形缓冲区的公共 API：
 
 ```c
 // frameworks/native/libs/ui/include/ui/GraphicBuffer.h
@@ -2053,20 +1900,20 @@ class GraphicBuffer {
 };
 ```
 
-Key usage flags that affect allocation:
+影响分配的关键使用标志：
 
-| Flag | Value | Description |
+| 标志 | 值 | 描述 |
 |---|---|---|
-| `AHARDWAREBUFFER_USAGE_CPU_READ` | Various | CPU needs read access |
-| `AHARDWAREBUFFER_USAGE_CPU_WRITE` | Various | CPU needs write access |
-| `AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE` | | GPU texture sampling |
-| `AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT` | | GPU render target |
-| `AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY` | | Hardware composer overlay |
-| `AHARDWAREBUFFER_USAGE_VIDEO_ENCODE` | | Video encoder input |
-| `AHARDWAREBUFFER_USAGE_CAMERA_WRITE` | | Camera output buffer |
-| `AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT` | | DRM-protected content |
+| `AHARDWAREBUFFER_USAGE_CPU_READ` | 多种 | CPU 需要读取访问 |
+| `AHARDWAREBUFFER_USAGE_CPU_WRITE` | 多种 | CPU 需要写入访问 |
+| `AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE` | | GPU 纹理采样 |
+| `AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT` | | GPU 渲染目标 |
+| `AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY` | | 硬件合成器覆盖层 |
+| `AHARDWAREBUFFER_USAGE_VIDEO_ENCODE` | | 视频编码器输入 |
+| `AHARDWAREBUFFER_USAGE_CAMERA_WRITE` | | 相机输出缓冲区 |
+| `AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT` | | DRM 保护内容 |
 
-The DMA-BUF allocator can route allocations to different heaps based on these flags:
+DMA-BUF 分配器可根据这些标志将分配请求路由到不同的堆：
 
 ```c
 // system/memory/libdmabufheap/BufferAllocator.cpp (lines 288-312)
@@ -2090,9 +1937,9 @@ int BufferAllocator::AllocSystem(bool cpu_access_needed, size_t len,
 }
 ```
 
-### 8.5.7 DMA-BUF Sync and Cache Coherency
+### 8.5.7 DMA-BUF 同步与缓存一致性
 
-When the CPU and hardware accelerators share memory, cache coherency must be managed explicitly:
+当 CPU 和硬件加速器共享内存时，必须显式管理缓存一致性：
 
 ```c
 // system/memory/libdmabufheap/BufferAllocator.cpp (lines 369-382)
@@ -2111,10 +1958,9 @@ int BufferAllocator::DoSync(unsigned int dmabuf_fd, bool start,
 }
 ```
 
-The sync protocol:
-
-1. **Before CPU access**: `CpuSyncStart()` -- invalidates caches so CPU sees hardware's writes.
-2. **After CPU access**: `CpuSyncEnd()` -- flushes caches so hardware sees CPU's writes.
+同步协议：
+1. **CPU 访问前**：`CpuSyncStart()` —— 使缓存失效，以便 CPU 看到硬件的写入内容。
+2. **CPU 访问后**：`CpuSyncEnd()` —— 刷新缓存，以便硬件看到 CPU 的写入内容。
 
 ```mermaid
 sequenceDiagram
@@ -2143,9 +1989,9 @@ sequenceDiagram
     Note over GPU,RAM: GPU can now read<br/>CPU's modifications
 ```
 
-### 8.5.8 GPU Memory Tracking
+### 8.5.8 GPU 内存追踪
 
-lmkd tracks GPU memory usage through a BPF map:
+lmkd 通过 BPF 映射图追踪 GPU 内存使用情况：
 
 ```c
 // system/memory/lmkd/lmkd.cpp (read_gpu_total_kb, from line 1966)
@@ -2164,30 +2010,13 @@ static int64_t read_gpu_total_kb() {
 }
 ```
 
-This BPF map is maintained by a GPU memory tracking BPF program that hooks into the GPU driver's
-allocation and deallocation paths, providing the total GPU memory usage without requiring
-vendor-specific code in lmkd.
+该 BPF 映射图由一个 GPU 内存追踪 BPF 程序维护，该程序挂钩到 GPU 驱动程序的分配和释放路径，提供 GPU 内存总量，而无需在 lmkd 中包含特定于厂商的代码。
 
-The BPF map gives lmkd a *system-wide* total, but it cannot attribute graphics memory to a
-particular process. Much of a process's GPU and graphics-buffer memory lives in driver-private
-allocations that never appear in that process's `/proc/<pid>/smaps`, so a naive PSS sum
-under-counts graphics-heavy apps. The gap is filled by `libmemtrack`
-(`system/memory/libmemtrack/`), a thin client of the memtrack HAL: a caller fills a
-`memtrack_proc` handle with `memtrack_proc_get(pid)` and reads back per-process graphics, GL, and
-"other" totals. Internally the library does not talk to the vendor HAL directly; it binds to the
-`memtrack.proxy` service (`MemtrackProxyService`, `frameworks/native/services/memtrackproxy/`),
-which fronts the per-device memtrack HAL. This is the path -- process to `libmemtrack` to the
-memtrack proxy to the HAL -- that produces the `GL mtrack` line in the `dumpsys meminfo` output
-shown in Section 8.7.1; the JNI layer (`frameworks/base/core/jni/android_os_Debug.cpp`) calls
-`memtrack_proc_get()` to add the missing graphics memory to each process's report.
+此 BPF 映射图提供给 lmkd 的是*系统级*总量，但无法将图形内存归因到特定进程。进程的许多 GPU 和图形缓冲区内存位于驱动程序私有的分配中，这些分配永远不会出现在该进程的 `/proc/<pid>/smaps` 中，因此单纯的 PSS 总和对图形密集型应用会严重低估。这一缺口由 `libmemtrack`（`system/memory/libmemtrack/`）填补，它是 memtrack HAL 的一个轻量客户端：调用者通过 `memtrack_proc_get(pid)` 填充 `memtrack_proc` 句柄，并读回每个进程的图形、GL 和“其他”总计。在内部，该库并不直接与厂商 HAL 通信，而是绑定到 `memtrack.proxy` 服务（`MemtrackProxyService`，位于 `frameworks/native/services/memtrackproxy/`），该服务作为每设备 memtrack HAL 的前端。这就是生成第 8.7.1 节所示 `dumpsys meminfo` 输出中 `GL mtrack` 行的路径——从进程到 `libmemtrack` 到 memtrack 代理再到 HAL；JNI 层（`frameworks/base/core/jni/android_os_Debug.cpp`）调用 `memtrack_proc_get()` 将缺失的图形内存添加到每个进程的报告。
 
-### 8.5.9 ION Removal in Android 17
+### 8.5.9 Android 17 中 ION 的移除
 
-Android 17 removes ION as a supported allocator. `libdmabufheap` (commit "libdmabufheap: Remove
-most ION support") drops every ION code path: `BufferAllocator` no longer opens `/dev/ion`, the
-`kIonDevice` and `kIonSystemHeapName` constants are gone from `BufferAllocator.cpp`, and allocation
-goes straight to `/dev/dma_heap/`. The ION-shaped entry points stay in the header only to keep the
-ABI stable for prebuilts; they are marked deprecated and do nothing useful:
+Android 17 移除了 ION 作为受支持的分配器。`libdmabufheap`（提交“libdmabufheap: Remove most ION support”）移除了所有的 ION 代码路径：`BufferAllocator` 不再打开 `/dev/ion`，`kIonDevice` 和 `kIonSystemHeapName` 常量已从 `BufferAllocator.cpp` 中移除，分配直接通过 `/dev/dma_heap/` 进行。为预构建组件保持 ABI 稳定，类似 ION 的入口点仅保留在头文件中；它们被标记为弃用，并无实际功能：
 
 ```cpp
 // system/memory/libdmabufheap/BufferAllocator.cpp
@@ -2204,42 +2033,22 @@ int BufferAllocator::MapNameToIonHeap(const std::string&, const std::string&, un
 }
 ```
 
-`CheckIonSupport()` returns `false`, `MapNameToIonHeap()` is a no-op, and the legacy alignment and
-`CustomCpuSyncLegacyIon` overloads forward to their DMA-BUF-only equivalents. The header
-(`system/memory/libdmabufheap/include/BufferAllocator/BufferAllocator.h`) marks the retained
-`ion_fd_` field and the `ion_heap_data`/`IonHeapConfig` structs `[[deprecated("Retained for ABI
-compatibility for GRF")]]`, so they occupy space in the object but are never populated.
+`CheckIonSupport()` 返回 `false`，`MapNameToIonHeap()` 为无操作，遗留的对齐和 `CustomCpuSyncLegacyIon` 重载转发到其仅 DMA-BUF 的等效实现。头文件（`system/memory/libdmabufheap/include/BufferAllocator/BufferAllocator.h`）将保留的 `ion_fd_` 字段和 `ion_heap_data`/`IonHeapConfig` 结构体标记为 `[[deprecated("Retained for ABI compatibility for GRF")]]`，因此它们占用对象空间，但从不被填充。
 
-For vendors this means a device must ship DMA-BUF heaps: each buffer pool that used to be an ION
-heap needs a matching `/dev/dma_heap/<name>` node, registered through the kernel's `dma-buf` heap
-framework (system, CMA, and vendor-specific heaps) rather than the old ION heap registration. The
-heap-name-to-properties mapping that `MapNameToIonHeap()` used to express now lives in
-`/vendor/etc/dma_heap.json` (the schema added alongside this change), which `BufferAllocator`'s
-Rust and C++ config readers consume. `system/memory/libion/` still exists as a standalone library,
-but `BufferAllocator` no longer links its allocation path, so a vendor blob that calls into
-`libion` directly is the only remaining way `/dev/ion` gets touched, and that depends on a kernel
-that still builds the ION driver. The Android 17 reference configs do not enable `CONFIG_ION`;
-the only `CONFIG_ION=y` lines left in the tree are the old `kernel/configs/s/` (Android 12)
-recommended configs.
+对厂商而言，这意味着设备必须附带 DMA-BUF 堆：每个过去作为 ION 堆使用的缓冲池都需要一个匹配的 `/dev/dma_heap/<name>` 节点，通过内核的 `dma-buf` 堆框架（系统堆、CMA 以及特定于厂商的堆）注册，而非旧的 ION 堆注册。`MapNameToIonHeap()` 过去所提供的堆名称到属性的映射现在保存在 `/vendor/etc/dma_heap.json`（随此变更添加的模式）中，由 `BufferAllocator` 的 Rust 和 C++ 配置读取器使用。`system/memory/libion/` 仍以独立库的形式存在，但 `BufferAllocator` 不再链接其分配路径，因此直接调用 `libion` 的厂商二进制程序是访问 `/dev/ion` 的唯一剩余方式，而这依赖于仍构建 ION 驱动程序的内核。Android 17 的参考配置未启用 `CONFIG_ION`；树中仅剩的 `CONFIG_ION=y` 行是旧的 `kernel/configs/s/`（Android 12）建议配置。
+## 8.6 匿名共享内存与 Memfd
 
----
+匿名共享内存（ashmem）和 memfd 是用于创建共享内存区域的机制，可跨进程传递，通常通过 Binder 实现。
 
-## 8.6 Ashmem and Memfd
+### 8.6.1 Ashmem（Android 共享内存）
 
-Anonymous shared memory (ashmem) and memfd are mechanisms for creating shared memory regions
-that can be passed between processes, typically via Binder.
+Ashmem 是 Android 最初的共享内存机制，以内核驱动程序形式实现，位于 `drivers/staging/android/ashmem.c`。它提供：
 
-### 8.6.1 Ashmem (Android Shared Memory)
+- **命名区域**：每个区域都有一个名称，可在 `/proc/[pid]/maps` 中查看以协助调试。
+- **钉住/解除钉住**：区域可解除钉住，允许内核在内存压力下回收其内存，并在需要时重新钉住。
+- **基于尺寸的分配**：与 POSIX 共享内存不同，ashmem 区域大小可调整。
 
-Ashmem was Android's original shared memory mechanism, implemented as a kernel driver at
-`drivers/staging/android/ashmem.c`. It provides:
-
-- **Named regions**: Each region has a name visible in `/proc/[pid]/maps` for debugging.
-- **Pinning/unpinning**: Regions can be unpinned to allow the kernel to reclaim their memory
-  under pressure, and re-pinned when needed.
-- **Size-based allocation**: Unlike POSIX shared memory, ashmem regions can be resized.
-
-The typical usage pattern:
+典型使用模式：
 
 ```c
 // Traditional ashmem usage (deprecated in favor of memfd)
@@ -2257,15 +2066,13 @@ ioctl(fd, ASHMEM_PIN, &pin);     // Re-pin before access
 // Returns ASHMEM_WAS_PURGED if data was reclaimed
 ```
 
-### 8.6.2 Memfd: The Modern Replacement
+### 8.6.2 Memfd：现代替代方案
 
-Android has been transitioning from ashmem to `memfd_create()`, a standard Linux system call
-that creates anonymous file descriptors backed by the tmpfs filesystem. Memfd offers several
-advantages:
+Android 正在从 ashmem 过渡到 `memfd_create()`，这是一个标准 Linux 系统调用，用于创建由 tmpfs 文件系统支持的匿名文件描述符。Memfd 具有以下优势：
 
-- **Upstream kernel support**: No need for Android-specific kernel patches.
-- **Sealing**: `fcntl(fd, F_ADD_SEALS, ...)` can make regions read-only or prevent resizing.
-- **Better security**: File descriptor-based sharing works naturally with seccomp and SELinux.
+- **上游内核支持**：无需 Android 特定的内核补丁。
+- **密封**：`fcntl(fd, F_ADD_SEALS, ...)` 可将区域设为只读或防止调整大小。
+- **更好的安全性**：基于文件描述符的共享天生就能与 seccomp 和 SELinux 良好配合。
 
 ```c
 // Modern shared memory creation
@@ -2279,9 +2086,9 @@ void* ptr = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE);
 ```
 
-### 8.6.3 Shared Memory in Binder
+### 8.6.3 Binder 中的共享内存
 
-Shared memory is critical for Binder IPC when transferring large data. The typical pattern:
+对于传递大数据，共享内存对 Binder IPC 至关重要。典型模式如下：
 
 ```mermaid
 sequenceDiagram
@@ -2301,7 +2108,7 @@ sequenceDiagram
 
 ### 8.6.4 SharedMemory Java API
 
-The `android.os.SharedMemory` class wraps memfd for Java code:
+`android.os.SharedMemory` 类为 Java 代码封装了 memfd：
 
 ```java
 // Create shared memory
@@ -2314,11 +2121,9 @@ shm.setProtect(OsConstants.PROT_READ); // Make read-only
 parcel.writeParcelable(shm, 0);
 ```
 
-### 8.6.5 Purgeable Memory
+### 8.6.5 可清除内存
 
-One ashmem feature that memfd does not directly replace is purgeable memory -- the ability to
-unpin memory regions so the kernel can reclaim them under pressure. This pattern is important
-for caches:
+memfd 无法直接替代的 ashmem 特性之一是「可清除内存（Purgeable Memory）」——即解除钉住内存区域，让内核在压力下回收它们。这种模式对缓存非常重要：
 
 ```mermaid
 graph TD
@@ -2334,40 +2139,37 @@ graph TD
     Purged -->|"ASHMEM_PIN<br/>(returns WAS_PURGED)"| Pinned
 ```
 
-For memfd-based replacements, Android provides `ASharedMemory_setProt()` through the NDK, and
-the framework handles purgeability through explicit cache management rather than kernel-assisted
-unpinning.
+对于基于 memfd 的替代方案，Android 通过 NDK 提供 `ASharedMemory_setProt()`，并且框架通过显式缓存管理而非内核辅助的解除钉住来处理可清除性。
 
-### 8.6.6 Memory Accounting for Shared Regions
+### 8.6.6 共享区域的内存计账
 
-Shared memory presents accounting challenges:
+共享内存带来了记账方面的挑战：
 
-- **PSS (Proportional Set Size)**: Shared pages are divided equally among all processes mapping
-  them. A 4 KB page mapped by 4 processes contributes 1 KB to each process's PSS.
-- **RSS (Resident Set Size)**: Each process counts the full page in its RSS.
-- **USS (Unique Set Size)**: Only pages exclusively mapped by one process.
+- **PSS（Proportional Set Size，按比例内存占用）**：共享页面在所有映射它的进程之间平均分摊。一个 4 KB 页面若被 4 个进程映射，则每个进程的 PSS 增加 1 KB。
+- **RSS（Resident Set Size，常驻内存占用）**：每个进程在其 RSS 中都计算完整页面。
+- **USS（Unique Set Size，独占内存占用）**：仅包含由该进程独占映射的页面。
 
-The `dumpsys meminfo` output shows these distinctions for each process.
+`dumpsys meminfo` 的输出展示了每个进程的这些差异。
 
-### 8.6.7 Comparing Ashmem and Memfd
+### 8.6.7 Ashmem 与 Memfd 的比较
 
-| Feature | Ashmem | Memfd |
+| 特性 | Ashmem | Memfd |
 |---|---|---|
-| **Kernel support** | Android-specific driver | Upstream Linux syscall |
-| **Creation** | `open("/dev/ashmem")` + ioctl | `memfd_create()` |
-| **Naming** | `ASHMEM_SET_NAME` ioctl | Name in `memfd_create()` arg |
-| **Sizing** | `ASHMEM_SET_SIZE` ioctl | `ftruncate()` |
-| **Sealing** | Not supported | `F_SEAL_*` via `fcntl()` |
-| **Purgeable** | `ASHMEM_PIN`/`ASHMEM_UNPIN` | Not directly supported |
-| **SELinux** | Custom policy rules | Standard file descriptor policy |
-| **seccomp** | Requires ioctl allowlist | Standard syscall filtering |
-| **Availability** | All Android versions | Android 10+ (API 29+) |
-| **NDK API** | `ASharedMemory_create()` | `ASharedMemory_create()` (uses memfd internally) |
-| **Binder transport** | Via `BINDER_TYPE_FD` | Via `BINDER_TYPE_FD` |
+| **内核支持** | Android 专用驱动 | 上游 Linux 系统调用 |
+| **创建** | `open("/dev/ashmem")` + ioctl | `memfd_create()` |
+| **命名** | `ASHMEM_SET_NAME` ioctl | `memfd_create()` 参数中的名称 |
+| **调整大小** | `ASHMEM_SET_SIZE` ioctl | `ftruncate()` |
+| **密封** | 不支持 | 通过 `fcntl()` 的 `F_SEAL_*` |
+| **可清除** | `ASHMEM_PIN`/`ASHMEM_UNPIN` | 不直接支持 |
+| **SELinux** | 自定义策略规则 | 标准文件描述符策略 |
+| **seccomp** | 需要 ioctl 允许列表 | 标准系统调用过滤 |
+| **可用性** | 所有 Android 版本 | Android 10+ (API 29+) |
+| **NDK API** | `ASharedMemory_create()` | `ASharedMemory_create()` (内部使用 memfd) |
+| **Binder 传输** | 通过 `BINDER_TYPE_FD` | 通过 `BINDER_TYPE_FD` |
 
-### 8.6.8 Memory Mapping Patterns
+### 8.6.8 内存映射模式
 
-The choice of mmap flags significantly affects memory behavior:
+mmap 标志的选择会显著影响内存行为：
 
 ```mermaid
 graph TD
@@ -2396,15 +2198,13 @@ graph TD
 ```
 
 ---
+## 8.7 内存分析
 
-## 8.7 Memory Profiling
-
-Android provides a comprehensive set of tools for analyzing memory usage at various levels of
-detail, from high-level per-app summaries to individual allocation backtraces.
+Android 提供了一整套工具，用于在不同细节层级上分析内存使用情况，从高层次的应用级摘要到单个分配的调用回溯。
 
 ### 8.7.1 dumpsys meminfo
 
-The primary tool for quick memory analysis:
+用于快速进行内存分析的主要工具：
 
 ```shell
 # System-wide memory summary
@@ -2414,7 +2214,7 @@ adb shell dumpsys meminfo
 adb shell dumpsys meminfo <package-name-or-pid>
 ```
 
-Sample output structure:
+示例输出结构：
 
 ```
 Applications Memory Usage (in Kilobytes):
@@ -2443,18 +2243,17 @@ Uptime: 12345678 Realtime: 12345678
         TOTAL    50069    41046     7311      357   73189
 ```
 
-Key columns:
+关键列：
 
-- **Pss Total**: Proportional Set Size -- the most accurate measure of a process's memory impact.
-- **Private Dirty**: Pages modified by this process that cannot be shared.
-- **Private Clean**: Unmodified private pages (e.g., code loaded from APK).
-- **SwapPss Dirty**: Proportional swap usage.
-- **Rss Total**: Total pages mapped (includes shared pages at full count).
+- **Pss Total**：比例集大小（Proportional Set Size）—— 衡量进程内存影响的最准确指标。
+- **Private Dirty**：由此进程修改且无法共享的页面。
+- **Private Clean**：未修改的私有页面（例如从 APK 加载的代码）。
+- **SwapPss Dirty**：比例化的交换空间用量。
+- **Rss Total**：映射的总页面数（包括以全额计数的共享页面）。
 
 ### 8.7.2 procstats
 
-The `procstats` service tracks per-process memory usage over time, useful for identifying
-long-term trends and background memory leaks:
+`procstats` 服务会跟踪每个进程随时间变化的内存使用情况，这对于识别长期趋势和后台内存泄漏非常有用：
 
 ```shell
 # Current process stats
@@ -2467,14 +2266,11 @@ adb shell dumpsys procstats --hours 3
 adb shell dumpsys procstats --csv
 ```
 
-procstats categorizes processes into states (foreground, background, cached, etc.) and tracks
-PSS in each state. The output includes min/average/max PSS for each process across its various
-states, enabling identification of processes that gradually increase memory usage.
+procstats 将进程归类为不同状态（前台、后台、已缓存等），并跟踪每个状态下的 PSS。输出结果包括每个进程在不同状态下的最小/平均/最大 PSS，从而能够识别出内存使用逐渐增长的进程。
 
-### 8.7.3 heapprofd (Perfetto Native Heap Profiling)
+### 8.7.3 heapprofd（Perfetto 原生堆分析）
 
-`heapprofd` is a daemon-less heap profiler that captures allocation backtraces with minimal
-overhead. It integrates with Perfetto for trace collection:
+`heapprofd` 是一个无守护进程的堆分析器，能够以极低的开销捕获分配回溯。它与 Perfetto 集成以进行跟踪数据收集：
 
 ```shell
 # Profile a running process
@@ -2503,22 +2299,20 @@ duration_ms: 30000
 EOF
 ```
 
-heapprofd works by:
+heapprofd 的工作原理如下：
 
-1. **Intercepting malloc/free**: Uses a shared library preloaded into the target process.
-2. **Sampling**: Not every allocation is recorded; only one in every N bytes (configurable).
-3. **Stack unwinding**: Captures the full call stack at the allocation point.
-4. **Streaming to Perfetto**: Results are written to the Perfetto tracing infrastructure.
+1. **拦截 malloc/free**：使用一个预加载到目标进程中的共享库。
+2. **采样**：并非记录每一次分配，而是仅记录每 N 个字节（可配置）中的一次。
+3. **栈回溯**：在分配点捕获完整的调用栈。
+4. **流式传输至 Perfetto**：结果被写入 Perfetto 跟踪基础设施。
 
-The output can be visualized in [Perfetto UI](https://ui.perfetto.dev/) with flamegraphs showing
-allocation hotspots.
+输出结果可以在 [Perfetto UI](https://ui.perfetto.dev/) 中进行可视化，以火焰图展示分配热点。
 
 ### 8.7.4 showmap
 
-`showmap` provides a detailed view of a process's memory mappings, built on top of
-`/proc/[pid]/smaps`:
+`showmap` 基于 `/proc/[pid]/smaps` 提供进程内存映射的详细视图：
 
-**Source**: `system/memory/libmeminfo/tools/showmap.cpp`
+**源代码**：`system/memory/libmeminfo/tools/showmap.cpp`
 
 ```shell
 # Show all mappings
@@ -2531,24 +2325,23 @@ adb shell showmap <pid>
 #    12288     4096     1024     2048     1024      512      512  [anon:libc_malloc]
 ```
 
-The related tools in `system/memory/libmeminfo/tools/`:
+`system/memory/libmeminfo/tools/` 中的相关工具：
 
-| Tool | Purpose |
+| 工具 | 用途 |
 |---|---|
-| `showmap.cpp` | Per-mapping memory breakdown |
-| `procmem.cpp` | Process memory summary |
-| `procrank.cpp` | Rank processes by memory usage |
-| `librank.cpp` | Rank shared libraries by memory consumption |
-| `wsstop.cpp` | Working set size tracking |
+| `showmap.cpp` | 逐映射内存分解 |
+| `procmem.cpp` | 进程内存摘要 |
+| `procrank.cpp` | 按内存使用量对进程排序 |
+| `librank.cpp` | 按内存消耗量对共享库排序 |
+| `wsstop.cpp` | 工作集大小跟踪 |
 
-### 8.7.5 libmemunreachable: Native Leak Detection
+### 8.7.5 libmemunreachable: 原生泄漏检测
 
-`libmemunreachable` is a runtime leak detector for native (C/C++) code. It works by performing
-a conservative garbage collection pass over a process's heap.
+`libmemunreachable` 是一个用于原生（C/C++）代码的运行时泄漏检测器。它通过对进程堆执行一次保守式垃圾回收扫描来工作。
 
-**Source**: `system/memory/libmemunreachable/`
+**源代码**：`system/memory/libmemunreachable/`
 
-The detection algorithm (`system/memory/libmemunreachable/MemUnreachable.cpp`):
+检测算法（`system/memory/libmemunreachable/MemUnreachable.cpp`）：
 
 ```c++
 // system/memory/libmemunreachable/MemUnreachable.cpp (lines 53-75)
@@ -2568,7 +2361,7 @@ public:
 };
 ```
 
-The detection process:
+检测过程：
 
 ```mermaid
 flowchart TD
@@ -2591,7 +2384,7 @@ flowchart TD
     M --> N[Receive leak report]
 ```
 
-The code recognizes different mapping types for accurate root identification:
+代码会识别不同的映射类型，以便准确识别根引用：
 
 ```c++
 // system/memory/libmemunreachable/MemUnreachable.cpp (lines 256-277)
@@ -2611,7 +2404,7 @@ else if (has_prefix(mapping_name, "[stack")) {
 }
 ```
 
-Usage from the command line:
+命令行用法：
 
 ```shell
 # Dump unreachable memory for a process
@@ -2624,9 +2417,9 @@ android::GetUnreachableMemory(info, 100);
 ALOGE("%s", info.ToString(true).c_str());
 ```
 
-### 8.7.6 Memory Profiling Decision Tree
+### 8.7.6 内存分析决策树
 
-Choosing the right tool depends on what you are investigating:
+选择正确的工具取决于你正在调查的问题：
 
 ```mermaid
 flowchart TD
@@ -2654,9 +2447,9 @@ flowchart TD
     style Unreachable fill:#4488cc,color:#fff
 ```
 
-### 8.7.7 Understanding Memory Metrics
+### 8.7.7 理解内存指标
 
-The various memory metrics can be confusing. Here is a precise definition of each:
+各种内存指标可能令人困惑。以下是每个指标的准确定义：
 
 ```mermaid
 graph TD
@@ -2679,20 +2472,19 @@ graph TD
     style PSS fill:#44cc44,color:#000
 ```
 
-**PSS is the recommended metric** for comparing memory usage between processes because it
-properly accounts for shared memory without double-counting.
+**PSS 是推荐用于比较进程间内存使用的指标**，因为它能恰当地计算共享内存，而不会重复计算。
 
-| Metric | Best For | Limitation |
+| 指标 | 最适合 | 局限性 |
 |---|---|---|
-| **VSS** | Detecting address space exhaustion | Hugely overestimates actual memory use |
-| **RSS** | Instantaneous physical memory use | Double-counts shared pages |
-| **PSS** | Fair comparison between processes | Slow to compute (requires smaps) |
-| **USS** | Understanding private memory cost | Ignores shared memory entirely |
-| **SwapPSS** | Understanding total memory impact | Only available on newer kernels |
+| **VSS** | 检测地址空间耗尽 | 严重高估实际内存使用 |
+| **RSS** | 瞬时物理内存使用 | 重复计算共享页面 |
+| **PSS** | 进程间的公平比较 | 计算速度慢（需要 smaps） |
+| **USS** | 理解私有内存成本 | 完全忽略共享内存 |
+| **SwapPSS** | 理解总体内存影响 | 仅在较新的内核上可用 |
 
-### 8.7.8 Reading dumpsys meminfo Output
+### 8.7.8 阅读 dumpsys meminfo 输出
 
-A detailed walkthrough of interpreting `dumpsys meminfo` output for a single process:
+详细解释如何解读单个进程的 `dumpsys meminfo` 输出：
 
 ```
 ** MEMINFO in pid 1234 [com.example.app] **
@@ -2702,49 +2494,48 @@ A detailed walkthrough of interpreting `dumpsys meminfo` output for a single pro
   Native Heap    12345    12300       45      234   15678
 ```
 
-- **Native Heap**: Memory allocated via `malloc()`, `new`, etc. in native code.
-  - `Private Dirty`: Modified heap pages (the "real cost" of native allocations).
-  - `Private Clean`: Rarely seen for heap; would indicate copy-on-write pages not yet modified.
-  - `SwapPss Dirty`: Heap pages that have been swapped to zRAM.
+- **Native Heap**：通过 `malloc()`、`new` 等在原生代码中分配的内存。
+  - `Private Dirty`：已修改的堆页面（原生分配的“真实成本”）。
+  - `Private Clean`：在堆中很少见，可能表示已复制但尚未修改的写时复制页面。
+  - `SwapPss Dirty`：已被交换到 zRAM 的堆页面。
 
 ```
   Dalvik Heap     8765     8700       65      123   12345
 ```
 
-- **Dalvik Heap**: ART's managed heap for Java/Kotlin objects.
-  - High `Private Dirty` indicates many live objects.
-  - `SwapPss` shows objects that ART's GC did not collect but the kernel swapped out.
+- **Dalvik Heap**：ART 用于 Java/Kotlin 对象的托管堆。
+  - 较高的 `Private Dirty` 表明存在许多活跃对象。
+  - `SwapPss` 显示了 ART 的 GC 未回收但被内核换出的对象。
 
 ```
   .so mmap     3456      100     2000        0    8000
 ```
 
-- **.so mmap**: Shared library mappings.
-  - `Private Clean` (2000): Library code pages loaded into this process's private address space.
-  - `Private Dirty` (100): Modified library data (globals, writable data sections).
-  - High `Rss` but low `Pss` indicates good sharing with other processes.
+- **.so mmap**：共享库映射。
+  - `Private Clean` (2000)：加载到该进程私有地址空间中的库代码页面。
+  - `Private Dirty` (100)：已修改的库数据（全局变量、可写数据段）。
+  - 高 RSS 但低 PSS 表明与其他进程的共享良好。
 
 ```
   .dex mmap     2345       56     2289        0    3456
 ```
 
-- **.dex mmap**: DEX file mappings (app code).
-  - Mostly `Private Clean`: code pages loaded from the APK.
-  - These pages are backed by the APK file and can be evicted without swapping.
+- **.dex mmap**：DEX 文件映射（应用代码）。
+  - 主要是 `Private Clean`：从 APK 加载的代码页面。
+  - 这些页面由 APK 文件支持，可以被回收而无需交换。
 
 ```
         TOTAL    50069    41046     7311      357   73189
 ```
 
-- **TOTAL**: Sum of all categories.
-  - **Key insight**: `Private Dirty` (41046) is the process's irreducible memory footprint.
-  - `Private Clean` (7311) can be reclaimed by evicting and re-reading from backing files.
-  - `SwapPss` (357) represents additional memory consumed in zRAM.
+- **TOTAL**：所有类别的总和。
+  - **关键洞察**：`Private Dirty` (41046) 是该进程无法减少的内存占用。
+  - `Private Clean` (7311) 可以通过回收并从后备文件重新读出来回收。
+  - `SwapPss` (357) 表示在 zRAM 中额外消耗的内存。
 
-### 8.7.9 Perfetto Memory Counters
+### 8.7.9 Perfetto 内存计数器
 
-Perfetto provides system-wide memory tracking through its `linux.process_stats` and
-`linux.sys_stats` data sources:
+Perfetto 通过其 `linux.process_stats` 和 `linux.sys_stats` 数据源提供系统范围内的内存跟踪：
 
 ```shell
 # Collect memory counters with Perfetto
@@ -2781,90 +2572,52 @@ duration_ms: 60000
 EOF
 ```
 
-### 8.7.10 /proc Filesystem Memory Files
+### 8.7.10 /proc 文件系统中的内存相关文件
 
-The `/proc` filesystem exposes per-process and system-wide memory information:
+`/proc` 文件系统暴露了每个进程和系统范围内的内存信息：
 
-| Path | Content |
+| 路径 | 内容 |
 |---|---|
-| `/proc/meminfo` | System-wide memory statistics |
-| `/proc/[pid]/status` | Process status including VmRSS, VmSwap |
-| `/proc/[pid]/statm` | Process memory in pages (total, resident, shared, text, data) |
-| `/proc/[pid]/maps` | Virtual memory mappings |
-| `/proc/[pid]/smaps` | Detailed per-mapping statistics |
-| `/proc/[pid]/smaps_rollup` | Aggregated smaps data (faster) |
-| `/proc/[pid]/oom_score_adj` | OOM adjustment score |
-| `/proc/[pid]/oom_score` | Kernel-computed OOM score |
-| `/proc/vmstat` | Virtual memory statistics |
-| `/proc/zoneinfo` | Per-zone memory information |
-| `/proc/pressure/memory` | PSI memory pressure |
-| `/proc/pressure/io` | PSI I/O pressure |
-| `/proc/pressure/cpu` | PSI CPU pressure |
+| `/proc/meminfo` | 系统范围内存统计 |
+| `/proc/[pid]/status` | 进程状态，包括 VmRSS、VmSwap |
+| `/proc/[pid]/statm` | 以页为单位的进程内存（总计、常驻、共享、文本、数据） |
+| `/proc/[pid]/maps` | 虚拟内存映射 |
+| `/proc/[pid]/smaps` | 详细的逐映射统计 |
+| `/proc/[pid]/smaps_rollup` | 聚合的 smaps 数据（更快） |
+| `/proc/[pid]/oom_score_adj` | OOM 调整分数 |
+| `/proc/[pid]/oom_score` | 内核计算的 OOM 分数 |
+| `/proc/vmstat` | 虚拟内存统计 |
+| `/proc/zoneinfo` | 每个内存区的信息 |
+| `/proc/pressure/memory` | PSI 内存压力 |
+| `/proc/pressure/io` | PSI I/O 压力 |
+| `/proc/pressure/cpu` | PSI CPU 压力 |
 
-### 8.7.11 libprocinfo: The Canonical /proc Parser
+### 8.7.11 libprocinfo：权威的 /proc 解析器
 
-Almost every tool in the preceding sections -- `showmap`, `procrank`, the `dumpsys meminfo` JNI
-path, heapprofd's unwinder -- has to read the same handful of `/proc/<pid>` files and turn their
-text into structured records. Rather than each one re-implementing a brittle line parser, Android
-centralizes that work in a small, header-heavy library, `libprocinfo`
-(`system/libprocinfo/`). It is the canonical parser behind the `/proc/<pid>/{status,task,maps}`
-files this chapter keeps referring to, and is depended on by dozens of modules across the tree --
-including `libmeminfo`, `libunwindstack`, `simpleperf`, `debuggerd`, and `init`.
+几乎前面几节提到的所有工具——`showmap`、`procrank`、`dumpsys meminfo` 的 JNI 路径、heapprofd 的回溯器——都需要读取相同的几个 `/proc/<pid>` 文件，并将其文本转换为结构化记录。Android 并没有让每个工具都重新实现一个脆弱的行解析器，而是将这项工作集中到了一个小的、以头文件为主的库 `libprocinfo`（`system/libprocinfo/`）中。它是本章不断引用的 `/proc/<pid>/{status,task,maps}` 文件的权威解析器，树中数十个模块都依赖它——包括 `libmeminfo`、`libunwindstack`、`simpleperf`、`debuggerd` 和 `init`。
 
-The library exposes two headers in the `android::procinfo` namespace:
+该库在 `android::procinfo` 命名空间下提供了两个头文件：
 
-| Header | What it parses | Key API |
+| 头文件 | 解析内容 | 关键 API |
 |---|---|---|
-| `system/libprocinfo/include/procinfo/process.h` | `/proc/<tid>/status` and the `task/` directory | `GetProcessInfo()`, `GetProcessInfoFromProcPidFd()`, `GetProcessTids()` |
-| `system/libprocinfo/include/procinfo/process_map.h` | `/proc/<pid>/maps` | `ReadProcessMaps()`, `ReadMapFile()`, `ReadMapFileAsyncSafe()`, `MappedFileSize()` |
+| `system/libprocinfo/include/procinfo/process.h` | `/proc/<tid>/status` 和 `task/` 目录 | `GetProcessInfo()`、`GetProcessInfoFromProcPidFd()`、`GetProcessTids()` |
+| `system/libprocinfo/include/procinfo/process_map.h` | `/proc/<pid>/maps` | `ReadProcessMaps()`、`ReadMapFile()`、`ReadMapFileAsyncSafe()`、`MappedFileSize()` |
 
-`GetProcessInfo()` fills a `struct ProcessInfo` (name, state, pid/tid/ppid, uid/gid, and the
-boot-relative `starttime`) from a single read of `status`; the `...FromProcPidFd` variant takes an
-already-open `/proc/<pid>` directory fd so a caller that has pinned a process (via a pidfd or an
-`openat`) avoids a TOCTOU window on the pid. `GetProcessTids()` enumerates a process's threads by
-listing its `task/` subdirectory.
+`GetProcessInfo()` 从单次读取 `status` 中填充一个 `struct ProcessInfo`（名称、状态、pid/tid/ppid、uid/gid 以及相对于启动时间的 `starttime`）；`...FromProcPidFd` 变体接受一个已经打开的 `/proc/<pid>` 目录 fd，这样持有进程的调用者（通过 pidfd 或 `openat` 固定进程）可以避免 pid 相关的 TOCTOU 窗口。`GetProcessTids()` 则通过列出进程的 `task/` 子目录来枚举其线程。
 
-The maps reader is the more interesting half. `ParseMapsFileLine()` decodes a single `maps` line
-into start/end addresses, protection flags, page offset, inode, and the backing object's name,
-and `ReadProcessMaps()` drives it over an entire file, invoking a callback per mapping. Two
-details matter for the rest of this chapter:
+映射读取器是更有趣的另一半。`ParseMapsFileLine()` 将单行 `maps` 解码为起始/结束地址、保护标志、页偏移量、inode 以及后备对象的名称，而 `ReadProcessMaps()` 则驱动它对整个文件进行操作，为每个映射调用一次回调。有两个细节对本章其余部分很重要：
 
-- **`ReadMapFileAsyncSafe()`** parses `maps` into a caller-supplied fixed buffer with no heap
-  allocation, so it is safe to call from a signal handler or another context where the heap may be
-  held or corrupt. It is built for in-process self-`maps` iteration while the allocator is locked --
-  the `malloc_disable()` / `ReadMapFileAsyncSafe()` / `malloc_enable()` pattern, where reading `maps`
-  through the *allocating* path would deadlock or skew the snapshot. In practice it has no production
-  callers; its only in-tree call sites are bionic's malloc-iterate tests
-  (`bionic/tests/malloc_iterate_test.cpp`, which brackets the call exactly that way) and libprocinfo's
-  own `process_map_test.cpp`. Crash tooling has a different shape: `debuggerd`
-  and its `crash_dump` helper (Chapter 58) are a *separate* process that `PTRACE_SEIZE`s the target
-  and reads its `maps` from the outside, and `libunwindstack`
-  (`system/unwinding/libunwindstack/Maps.cpp`) reads through the *allocating* `ReadMapFile()` /
-  `ReadMapFileContent()` path. Both still build on `libprocinfo`, just not on the async-safe variant.
-- **`MappedFileSize()`** returns how much of a mapping is actually backed by its file. As the
-  header notes, on builds with a page size larger than 4 KB the old assumption that a file mapping
-  is fully file-backed is more often false, so accounting tools must clamp to the real file size
-  to avoid charging (or faulting on) bytes past the end of the file. Section 8.11 covers the page
-  size transition that makes this matter.
+- **`ReadMapFileAsyncSafe()`** 将 `maps` 解析到调用者提供的固定缓冲区中，无需堆分配，因此可以在信号处理函数或其他可能持有或损坏堆的上下文中安全调用。它是为在分配器锁定的情况下进行进程内自 `maps` 迭代而设计的——即在 `malloc_disable()` / `ReadMapFileAsyncSafe()` / `malloc_enable()` 模式下，通过*分配*路径读取 `maps` 可能会导致死锁或快照偏差。实际上它没有生产环境调用者；其唯一的树内调用点是 bionic 的 malloc-iterate 测试（`bionic/tests/malloc_iterate_test.cpp`，恰好以这种方式包围调用）及 libprocinfo 自身的 `process_map_test.cpp`。崩溃工具的实现形式不同：`debuggerd` 及其 `crash_dump` 助手（第 58 章）是一个*独立*的进程，通过 `PTRACE_SEIZE` 附加到目标并从外部读取其 `maps`，而 `libunwindstack`（`system/unwinding/libunwindstack/Maps.cpp`）则是通过*分配*路径 `ReadMapFile()` / `ReadMapFileContent()` 读取。两者仍基于 `libprocinfo`，只是不使用异步安全变体。
+- **`MappedFileSize()`** 返回映射实际由文件支持的部分的大小。正如头文件所指出的，在页面大小大于 4 KB 的构建中，以往认为文件映射完全由文件支持的假设越来越不成立，因此计量工具必须将大小限制在实际文件大小范围内，以避免计算（或尝试获取）文件末尾之后字节的占用。第 8.11 节介绍了导致这种情况的页面大小过渡。
 
-`MapInfo` also canonicalizes the `[anon:mt:...]` names the kernel produces for MTE-globals
-mappings (Section 8.9.2), re-extracting the original page offset and basename so downstream tools
-report the real segment rather than the anonymized blob. Because `libmeminfo`'s smaps reader sits
-on top of these primitives, every PSS/RSS figure in `dumpsys meminfo` and `showmap` ultimately
-flows through `libprocinfo`.
+`MapInfo` 还规范化了内核为 MTE-globals 映射生成的 `[anon:mt:...]` 名称（第 8.9.2 节），重新提取原始的页偏移量和基名，以便下游工具报告真正的段而非匿名块。由于 `libmeminfo` 的 smaps 读取器构建在这些原语之上，因此 `dumpsys meminfo` 和 `showmap` 中的每个 PSS/RSS 数值最终都会通过 `libprocinfo` 流动。
+## 8.8 应用内存管理
 
----
+### 8.8.1 ActivityManager 内存裁剪
 
-## 8.8 App Memory Management
+Android 框架通过 `ActivityManagerService` (AMS) 积极管理应用内存。当系统检测到内存压力时，AMS 会向应用发送 `onTrimMemory()` 回调，让应用有机会在系统被迫终止进程前释放缓存资源。
 
-### 8.8.1 ActivityManager Memory Trimming
-
-The Android framework actively manages app memory through the `ActivityManagerService` (AMS).
-When the system detects memory pressure, AMS sends `onTrimMemory()` callbacks to applications,
-giving them the opportunity to release cached resources before the system resorts to killing
-processes.
-
-The trim levels are defined in `ComponentCallbacks2.java`:
+裁剪级别定义在 `ComponentCallbacks2.java` 中：
 
 ```java
 // frameworks/base/core/java/android/content/ComponentCallbacks2.java
@@ -2906,10 +2659,9 @@ graph TD
     style G fill:#aa2222,color:#fff
 ```
 
-### 8.8.2 The AppProfiler
+### 8.8.2 AppProfiler
 
-The `AppProfiler` class (`frameworks/base/services/core/java/com/android/server/am/AppProfiler.java`)
-manages memory state tracking and trim callbacks:
+`AppProfiler` 类（`frameworks/base/services/core/java/com/android/server/am/AppProfiler.java`）负责管理内存状态跟踪和裁剪回调：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/am/AppProfiler.java
@@ -2929,9 +2681,9 @@ public class AppProfiler {
 }
 ```
 
-### 8.8.3 ProcessList and OOM Adjustment
+### 8.8.3 ProcessList 与 OOM 调整
 
-The `ProcessList` class manages the mapping between process importance and OOM scores:
+`ProcessList` 类管理进程重要性到 OOM 分数的映射：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/am/ProcessList.java
@@ -2957,9 +2709,9 @@ public final class ProcessList {
 }
 ```
 
-### 8.8.4 How AMS Communicates with lmkd
+### 8.8.4 AMS 如何与 lmkd 通信
 
-The communication flow when a process priority changes:
+进程优先级变化时的通信流程：
 
 ```mermaid
 sequenceDiagram
@@ -2981,9 +2733,9 @@ sequenceDiagram
     Note over App,LMKD: Process priority now reflects<br/>its current importance
 ```
 
-### 8.8.5 Memory Limits and Thresholds
+### 8.8.5 内存限制与阈值
 
-Android imposes several memory limits on applications:
+Android 对应用施加了若干内存限制：
 
 ```mermaid
 graph TD
@@ -3004,7 +2756,7 @@ graph TD
     end
 ```
 
-The ProcessList computes minfree levels based on device RAM:
+ProcessList 根据设备 RAM 计算 minfree 级别：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/am/ProcessList.java
@@ -3015,9 +2767,9 @@ final long cachedAppMem = getMemLevel(CACHED_APP_MIN_ADJ);
 // from the device's total RAM and reported to the kernel/lmkd
 ```
 
-### 8.8.6 The Process Lifecycle and Memory
+### 8.8.6 进程生命周期与内存
 
-Understanding how process lifecycle states map to memory management:
+理解进程生命周期状态如何映射到内存管理：
 
 ```mermaid
 stateDiagram-v2
@@ -3052,9 +2804,9 @@ stateDiagram-v2
     }
 ```
 
-### 8.8.7 Best Practices for App Developers
+### 8.8.7 应用开发者最佳实践
 
-App developers should implement `onTrimMemory()` to release resources proactively:
+应用开发者应实现 `onTrimMemory()` 以主动释放资源：
 
 ```java
 public class MyApplication extends Application {
@@ -3083,21 +2835,17 @@ public class MyApplication extends Application {
 }
 ```
 
-Key guidelines:
+关键指南：
 
-1. **Always respond to `TRIM_MEMORY_UI_HIDDEN`** -- this is the first signal that your app is no
-   longer visible.
-2. **Release caches progressively** -- do not release everything at `TRIM_MEMORY_BACKGROUND`; the
-   app may return to the foreground.
-3. **Avoid holding large bitmaps** -- use `Bitmap.recycle()` or let the GC handle it.
-4. **Use `onLowMemory()`** as a fallback for pre-API-14 compatibility.
-5. **Profile regularly** -- use `adb shell dumpsys meminfo <package>` to verify that your trim
-   callbacks are effective.
+1. **始终响应 `TRIM_MEMORY_UI_HIDDEN`** —— 这是应用不再可见的第一个信号。
+2. **逐步释放缓存** —— 不要在 `TRIM_MEMORY_BACKGROUND` 时释放所有内容；应用可能还会回到前台。
+3. **避免持有大位图** —— 使用 `Bitmap.recycle()` 或让 GC 处理。
+4. **使用 `onLowMemory()`** 作为 API 14 之前的兼容性后备方案。
+5. **定期分析** —— 使用 `adb shell dumpsys meminfo <package>` 验证裁剪回调是否有效。
 
-### 8.8.8 ART Garbage Collection and Memory
+### 8.8.8 ART 垃圾回收与内存
 
-The Android Runtime (ART) manages Java/Kotlin object memory through garbage collection. Key
-memory spaces:
+Android 运行时（ART）通过垃圾回收管理 Java/Kotlin 对象内存。关键内存空间：
 
 ```mermaid
 graph TD
@@ -3119,22 +2867,19 @@ graph TD
     NonMoving --> CMS
 ```
 
-ART triggers GC based on:
+ART 在以下情况下触发 GC：
 
-- **Heap growth**: When the heap exceeds its current target size.
-- **Explicit request**: `System.gc()` or `Runtime.gc()`.
-- **Native memory pressure**: Native allocations tracked via `mallinfo()`.
-- **Background transition**: When the app goes to background, ART performs a compacting GC to
-  reduce fragmentation and memory footprint.
+- **堆增长**：当堆超过其当前目标大小时。
+- **显式请求**：`System.gc()` 或 `Runtime.gc()`。
+- **原生内存压力**：通过 `mallinfo()` 跟踪的原生分配。
+- **后台转换**：当应用转到后台时，ART 执行压缩 GC 以减少碎片和内存占用。
 
 ---
+## 8.9 内核内存特性（Kernel Memory Features）
 
-## 8.9 Kernel Memory Features
+### 8.9.1 KASAN（内核地址消毒器，Kernel Address Sanitizer）
 
-### 8.9.1 KASAN (Kernel Address Sanitizer)
-
-KASAN detects out-of-bounds accesses and use-after-free bugs in kernel code. It is enabled in
-Android debug/development builds:
+KASAN 会检测内核代码中的越界访问和“释放后使用”（use-after-free）漏洞。它在 Android 的 debug/development 构建中启用：
 
 ```
 CONFIG_KASAN=y
@@ -3145,9 +2890,7 @@ CONFIG_KASAN_SW_TAGS=y   # ARM64 tag-based, faster
 CONFIG_KASAN_HW_TAGS=y   # Hardware MTE-based, minimal overhead
 ```
 
-KASAN works by maintaining a shadow memory region that tracks the validity of each memory
-byte. For every 8 bytes of real memory, KASAN uses 1 byte of shadow memory to record which
-bytes are accessible:
+KASAN 通过维护一个“影子内存”（shadow memory）区域来记录每个内存字节的有效性。每 8 字节的真实内存，KASAN 使用 1 字节的影子内存来记录哪些字节是可访问的：
 
 ```mermaid
 graph TD
@@ -3167,13 +2910,11 @@ graph TD
     end
 ```
 
-### 8.9.2 MTE (Memory Tagging Extension)
+### 8.9.2 MTE（内存标记扩展，Memory Tagging Extension）
 
-ARM's Memory Tagging Extension (MTE), available from ARMv8.5, provides hardware-assisted
-memory safety. Android was the first major platform to adopt MTE system-wide.
+ARM 的内存标记扩展（MTE），从 ARMv8.5 开始可用，提供了硬件辅助的内存安全。Android 是首个在全系统范围采用 MTE 的主要平台。
 
-MTE assigns a 4-bit tag (0-15) to both pointers and memory allocations. The hardware
-checks that the pointer tag matches the memory tag on every access:
+MTE 会为指针和内存分配同时分配一个 4 位的标记（tag，0-15）。硬件会在每次访问时检查指针标记是否与内存标记匹配：
 
 ```mermaid
 graph LR
@@ -3194,7 +2935,7 @@ graph LR
     style MT1 fill:#ff9900,color:#000
 ```
 
-Android's MTE configuration:
+Android 的 MTE 配置：
 
 ```
 # Kernel config
@@ -3207,31 +2948,26 @@ arm64.memtag.process.<process_name>=async  # Asynchronous: delayed reporting
 arm64.memtag.process.<process_name>=off    # Disabled
 ```
 
-MTE modes:
+MTE 模式：
 
-| Mode | Overhead | Detection | Use Case |
+| 模式 | 开销 | 检测方式 | 使用场景 |
 |---|---|---|---|
-| Synchronous | ~3-5% | Immediate crash on violation | Testing, security-critical processes |
-| Asymmetric | ~1-2% | Sync for reads, async for writes | Production on some devices |
-| Asynchronous | <1% | Delayed reporting via SIGSEGV | Production monitoring |
+| 同步（Synchronous） | ~3-5% | 违规时立即崩溃 | 测试、安全关键进程 |
+| 非对称（Asymmetric） | ~1-2% | 读同步，写异步 | 部分设备的生产环境 |
+| 异步（Asynchronous） | <1% | 通过 SIGSEGV 延迟报告 | 生产环境监控 |
 
-### 8.9.3 GWP-ASan (Guarded With Probability - AddressSanitizer)
+### 8.9.3 GWP-ASan（概率守卫地址消毒器，Guarded With Probability - AddressSanitizer）
 
-GWP-ASan is a probabilistic memory error detector that instruments a small fraction of
-allocations. Unlike full ASan, it has negligible runtime overhead and is enabled by default
-on production Android builds.
+GWP-ASan 是一种概率性内存错误检测器，它会采样一小部分分配进行检测。与完整的 ASan 不同，它的运行时开销可以忽略不计，并且在 Android 生产构建中默认启用。
 
-Key features:
+主要特性：
 
-- **Guard pages**: Selected allocations are placed in their own page with guard pages before and
-  after, catching overflows immediately.
-- **Delayed free**: Freed memory is quarantined and its pages are marked inaccessible, catching
-  use-after-free.
-- **Probabilistic**: Only 1 in ~1000 allocations is guarded, keeping overhead near zero.
-- **Crash reports**: When a bug is detected, the crash report includes the allocation and
-  deallocation backtraces.
+- **守卫页（Guard pages）**：被选中的分配会被放置到自己的页面中，并在前后设置守卫页，从而立即捕获溢出。
+- **延迟释放（Delayed free）**：被释放的内存会被隔离，其页面会被标记为不可访问，从而捕获“释放后使用”。
+- **概率性（Probabilistic）**：大约每 1000 次分配中只有 1 次会被守卫，使开销接近零。
+- **崩溃报告（Crash reports）**：当检测到错误时，崩溃报告会包含分配和释放的回溯信息。
 
-The `libmemunreachable` code recognizes GWP-ASan mappings:
+`libmemunreachable` 代码能识别 GWP-ASan 的映射：
 
 ```c++
 // system/memory/libmemunreachable/MemUnreachable.cpp (line 258)
@@ -3242,7 +2978,7 @@ The `libmemunreachable` code recognizes GWP-ASan mappings:
 }
 ```
 
-Configuration via Android manifest:
+通过 Android 清单文件配置：
 
 ```xml
 <application android:gwpAsanMode="always">
@@ -3250,31 +2986,29 @@ Configuration via Android manifest:
 </application>
 ```
 
-Or via system property for system processes:
+或通过系统属性为系统进程配置：
 
 ```
 # Enable for all system processes
 persist.sys.gwp_asan.enable=true
 ```
 
-### 8.9.4 Scudo: Android's Hardened Allocator
+### 8.9.4 Scudo：Android 的加固分配器
 
-Scudo is Android's default memory allocator (replacing jemalloc since Android 11). It is
-designed to be both fast and resistant to heap exploitation:
+Scudo 是 Android 的默认内存分配器（从 Android 11 起取代 jemalloc）。它被设计为既快速又抗堆利用：
 
-Security features:
+安全特性：
 
-- **Chunk header checksums**: Each allocation has a checksum that detects corruption.
-- **Quarantine**: Recently freed chunks are quarantined to catch use-after-free.
-- **Guard pages**: Randomly inserted guard pages between allocation regions.
-- **Randomization**: Allocation addresses are randomized to defeat heap spraying.
+- **分块头部校验和（Chunk header checksums）**：每个分配都有一个校验和，用于检测损坏。
+- **隔离区（Quarantine）**：最近被释放的块会被放入隔离区，以捕获“释放后使用”。
+- **守卫页（Guard pages）**：在分配区域之间随机插入守卫页。
+- **随机化（Randomization）**：分配地址被随机化，以挫败堆喷射（heap spraying）攻击。
 
-Performance features:
+性能特性：
 
-- **Per-thread caches**: Thread-local storage for fast allocation without locking.
-- **Size-class based**: Fixed-size allocations for common sizes reduce fragmentation.
-- **Primary and secondary allocators**: Small allocations use the primary (fast); large
-  allocations use mmap directly.
+- **每线程缓存（Per-thread caches）**：使用线程局部存储实现快速分配，无需加锁。
+- **基于大小类（Size-class based）**：对常见大小使用固定大小的分配，减少碎片。
+- **主分配器和二级分配器（Primary and secondary allocators）**：小分配使用主分配器（快速）；大分配直接使用 mmap。
 
 ```mermaid
 graph TD
@@ -3303,10 +3037,9 @@ graph TD
     Quarantine --> DC
 ```
 
-### 8.9.5 MTE Integration with the Android Memory Stack
+### 8.9.5 MTE 与 Android 内存栈的集成
 
-
-MTE's integration with Android's memory subsystem is comprehensive:
+MTE 与 Android 内存子系统的集成非常全面：
 
 ```mermaid
 graph TD
@@ -3328,26 +3061,22 @@ graph TD
     BuildConfig --> Kernel_MTE
 ```
 
-Android's MTE deployment strategy:
+Android 的 MTE 部署策略：
 
-1. **Phase 1** (Android 12): MTE available on supported hardware, opt-in per-app.
-2. **Phase 2** (Android 13-14): System processes run with MTE by default on supported devices.
-3. **Phase 3** (Android 15+): Expanding to more processes, async mode for production.
+1. **第一阶段**（Android 12）：MTE 在受支持的硬件上可用，按应用选择加入。
+2. **第二阶段**（Android 13-14）：在受支持的设备上，系统进程默认运行 MTE。
+3. **第三阶段**（Android 15+）：扩展到更多进程，生产环境使用异步模式。
 
-When MTE detects an error, the fault generates a `SIGSEGV` with `si_code = SEGV_MTEAERR`
-(async) or `SEGV_MTESERR` (sync). The crash report includes:
+当 MTE 检测到错误时，故障会生成一个 `SIGSEGV`，其 `si_code` 为 `SEGV_MTEAERR`（异步）或 `SEGV_MTESERR`（同步）。崩溃报告会包含：
 
-- The faulting address with its tag.
-- The expected tag (from the memory allocation).
-- The allocation and (if available) deallocation backtraces.
-- Whether this was a buffer overflow, use-after-free, or other violation.
+- 发生故障的地址及其标记。
+- 预期的标记（来自内存分配）。
+- 分配和（如果可用）释放的回溯信息。
+- 这是缓冲区溢出、释放后使用还是其他违规。
 
-### 8.9.6 Kernel Same-page Merging (KSM)
+### 8.9.6 内核同页合并（KSM，Kernel Same-page Merging）
 
-
-KSM scans memory for pages with identical content and merges them using copy-on-write. This is
-particularly beneficial on Android where multiple instances of the same app or library may exist
-in memory:
+KSM 会扫描内存中内容相同的页面，并利用写时复制（copy-on-write）将它们合并。这在 Android 上特别有益，因为内存中可能存在同一应用或库的多个实例：
 
 ```
 # Enable KSM (if compiled into kernel)
@@ -3361,16 +3090,15 @@ cat /sys/kernel/mm/ksm/pages_shared     # Unique pages shared
 cat /sys/kernel/mm/ksm/pages_unshared   # Pages scanned but unique
 ```
 
-On Android, KSM is most effective for:
+在 Android 上，KSM 对以下场景最有效：
 
-- Zygote-forked app processes that have not yet diverged.
-- Multiple instances of the same WebView content.
-- ART's compiled code cache when multiple apps use the same libraries.
+- 尚未产生差异的 Zygote fork 出的应用进程。
+- 同一 WebView 内容的多个实例。
+- 当多个应用使用相同库时，ART 的编译代码缓存。
 
-### 8.9.7 Transparent Huge Pages (THP)
+### 8.9.7 透明大页（THP，Transparent Huge Pages）
 
-THP allows the kernel to use 2 MB pages (on ARM64) instead of 4 KB pages, reducing TLB misses
-and improving performance for large contiguous allocations:
+THP 允许内核使用 2 MB 页面（在 ARM64 上）来代替 4 KB 页面，从而减少 TLB 未命中次数，并提升大型连续分配的性能：
 
 ```
 # Android kernel typically enables THP selectively
@@ -3378,61 +3106,42 @@ CONFIG_TRANSPARENT_HUGEPAGE=y
 echo madvise > /sys/kernel/mm/transparent_hugepage/enabled
 ```
 
-On Android, THP is usually set to `madvise` mode, meaning only memory regions explicitly marked
-with `madvise(MADV_HUGEPAGE)` will use huge pages. This prevents unexpected memory bloat from
-automatic huge page promotion.
+在 Android 上，THP 通常被设置为 `madvise` 模式，意味着只有显式通过 `madvise(MADV_HUGEPAGE)` 标记的内存区域才会使用大页。这可以防止因自动大页提升而导致意外的内存膨胀。
 
 ---
+## 8.10 mmd：内存管理守护进程（Memory Management Daemon）
 
-## 8.10 mmd: The Memory Management Daemon
+Android 17 之前，ZRAM 由 `swapon_all` init 内建命令设置，并由 `system_server` 内部的特定逻辑维护，各项控制开关分散于 `config.xml` 覆盖层（`config_zramWriteback`）和 `ro.zram.*` 系统属性中。Android 17 将这一切整合进一个原生 Rust 守护进程——内存管理守护进程（`mmd`），其设计目标是集中化 ZRAM 配置，并将交换管理从 `system_server` 中分离出来（`system/memory/mmd/README.md`）。
 
-Before Android 17, ZRAM was set up by the `swapon_all` init builtin and maintained by ad-hoc
-logic inside `system_server`, with knobs scattered across the `config.xml` overlay
-(`config_zramWriteback`) and `ro.zram.*` system properties. Android 17 consolidates all of this
-into a single native Rust daemon, the Memory Management Daemon (`mmd`), whose stated goals are to
-centralize ZRAM configuration and to separate swap management from `system_server`
-(`system/memory/mmd/README.md`).
+**源码目录**：`system/memory/mmd/`（Rust）
 
-**Source directory**: `system/memory/mmd/` (Rust)
-
-| File | Purpose |
+| 文件 | 用途 |
 |---|---|
-| `README.md` | Design overview and the full `mmd.zram.*` property reference |
-| `mmd.rc` | Init definitions for the `mmd` and `mmd_setup` services |
-| `src/main.rs` | Daemon entry point; registers the `mmd` Binder service |
-| `aidl/android/os/IMmd.aidl` | The `IMmd` Binder interface |
-| `aidl/android/os/IMmdProcessWritebackCallback.aidl` | Per-process writeback completion callback |
-| `src/service.rs` | `MmdService` Binder implementation and the work queue |
-| `src/zram/setup.rs` | First-boot ZRAM device creation and `swapon` |
-| `src/zram/writeback.rs` | Idle writeback policy |
-| `src/zram/recompression.rs` | Recompression policy |
-| `src/zram/idle.rs` | Idle-page age tracking |
-| `src/zram/per_process_ioctls.rs` | Rust wrappers for zRAM per-process ioctls |
-| `src/atom.rs` | statsd atom producers for ZRAM telemetry |
-| `flags.aconfig` | The `android.mmd.flags.mmd_enabled` feature flag |
+| `README.md` | 设计概览及完整的 `mmd.zram.*` 属性参考 |
+| `mmd.rc` | `mmd` 与 `mmd_setup` 服务的 init 定义 |
+| `src/main.rs` | 守护进程入口；注册 `mmd` Binder 服务 |
+| `aidl/android/os/IMmd.aidl` | `IMmd` Binder 接口 |
+| `aidl/android/os/IMmdProcessWritebackCallback.aidl` | 按进程写回完成回调 |
+| `src/service.rs` | `MmdService` Binder 实现及工作队列 |
+| `src/zram/setup.rs` | 首次启动时 ZRAM 设备创建与 `swapon` |
+| `src/zram/writeback.rs` | 空闲页面写回策略 |
+| `src/zram/recompression.rs` | 重压缩策略 |
+| `src/zram/idle.rs` | 空闲页面年龄跟踪 |
+| `src/zram/per_process_ioctls.rs` | 针对 zRAM 按进程 ioctl 的 Rust 封装 |
+| `src/atom.rs` | 用于 ZRAM 遥测的 statsd atom 生产者 |
+| `flags.aconfig` | `android.mmd.flags.mmd_enabled` 功能标志 |
 
-### 8.10.1 Why a Dedicated Daemon
+### 8.10.1 为何需要专用守护进程
 
-The README frames the motivation as two-fold. First, the old configuration story was fragmented:
-zRAM size, compression algorithm, and writeback were spread across an init builtin, an overlay
-resource, and a family of read-only properties, which made per-device tuning awkward and adding
-new features (such as recompression) harder. Centralizing the logic in one daemon makes the
-configuration surface uniform and gives a single place to implement policy. Second, swap
-management is a separation-of-concerns problem: keeping it inside `system_server` couples a
-core, security-sensitive service to a steady stream of swap maintenance work. `mmd` pulls that
-out into a small, dedicated process.
+README 将动机归纳为两方面。首先，旧的配置方式碎片化严重：zRAM 大小、压缩算法和写回散布于 init 内建命令、覆盖层资源以及一系列只读属性中，导致各设备调校困难，且添加新特性（例如重压缩）颇为不便。将逻辑集中到单一守护进程中，可使配置界面统一，并提供唯一的策略实施点。其次，交换管理是一个关注点分离问题：将其置于 `system_server` 中，会将一个核心的安全敏感服务与持续不断的交换维护工作耦合在一起。`mmd` 则将其剥离到一个精简的专用进程中。
 
-`mmd` is gated behind an AConfig flag (`android.mmd.flags.mmd_enabled`,
-`system/memory/mmd/flags.aconfig`). Because init's `on property` triggers cannot read AConfig
-flags directly, `mmd.rc` runs `mmd --set-property` at `sys.boot_completed=1` to copy the flag
-value into the `mmd.enabled_aconfig` system property, and the rest of the boot sequence keys off
-that property.
+`mmd` 受 AConfig 标志（`android.mmd.flags.mmd_enabled`，`system/memory/mmd/flags.aconfig`）控制。由于 init 的 `on property` 触发器无法直接读取 AConfig 标志，`mmd.rc` 在 `sys.boot_completed=1` 时运行 `mmd --set-property`，将该标志值复制到 `mmd.enabled_aconfig` 系统属性中，后续启动序列便以此属性为判断依据。
 
-### 8.10.2 The mmd and mmd_setup Services
+### 8.10.2 mmd 与 mmd_setup 服务
 
-`mmd.rc` defines two init services with distinct privilege levels:
+`mmd.rc` 定义了两个具有不同权限级别的 init 服务：
 
-Init service split between mmd and mmd_setup
+mmd 与 mmd_setup 之间的 init 服务拆分
 
 ```mermaid
 graph TD
@@ -3449,26 +3158,14 @@ graph TD
     style Service fill:#44cc44,color:#000
 ```
 
-- **`mmd_setup`** runs as `root` and is a `oneshot` service. ZRAM activation needs write access to
-  `/dev/loop-control` and a range of zram sysfs nodes; rather than granting the long-lived daemon
-  those permissions, the one-time setup runs privileged and then exits. It sizes the device from
-  `mmd.zram.size` (a byte count, or a percentage of RAM, default `50%`), selects the compression
-  algorithm, runs `mkswap`, and calls `swapon`.
-- **`mmd`** runs as the unprivileged `mmd` user with only `CAP_SYS_NICE` (needed for per-process
-  writeback). It starts only after `mmd.setup_complete=true` and handles ongoing maintenance.
+- **`mmd_setup`** 以 `root` 身份运行，是一个 `oneshot` 服务。ZRAM 激活需要对 `/dev/loop-control` 及一系列 zram sysfs 节点的写入权限；与其将这些权限授予长期存活的守护进程，不如让一次性设置以高权限运行后退出。它根据 `mmd.zram.size`（字节数，或 RAM 百分比，默认 `50%`）设置设备大小，选择压缩算法，执行 `mkswap`，并调用 `swapon`。
+- **`mmd`** 以非特权用户 `mmd` 身份运行，仅保留 `CAP_SYS_NICE` 能力（按进程写回所需）。它仅在 `mmd.setup_complete=true` 之后启动，负责后续的维护工作。
 
-`mmd_setup` packs an optional swap priority into the `swapon` flags using `SWAP_FLAG_PREFER`
-(`system/memory/mmd/src/zram/setup.rs`), and Android 17 supports configuring multiple zram
-devices through `mmd.zram.num_devices` with per-device property lists. The `mmd` daemon registers
-its Binder service under the name `mmd` in `system/memory/mmd/src/main.rs`.
+`mmd_setup` 在 `swapon` 标志中通过 `SWAP_FLAG_PREFER` 封装了可选的交换优先级（`system/memory/mmd/src/zram/setup.rs`），Android 17 支持通过 `mmd.zram.num_devices` 及对应各设备的属性列表配置多个 zram 设备。`mmd` 守护进程在 `system/memory/mmd/src/main.rs` 中以名称 `mmd` 注册其 Binder 服务。
 
-### 8.10.3 ZRAM Maintenance over Binder
+### 8.10.3 通过 Binder 进行 ZRAM 维护
 
-With `mmd` owning ZRAM, periodic maintenance (idle writeback and recompression) is no longer
-driven by `system_server`'s own timers. Instead, `system_server` schedules a `JobService`
-(`frameworks/base/services/core/java/com/android/server/memory/ZramMaintenance.java`) that fires
-when enough time has elapsed, the device is idle, and the battery is not low, and then sends a
-one-way *hint* to `mmd`:
+由 `mmd` 接管 ZRAM 后，周期性维护（空闲页面写回和重压缩）不再由 `system_server` 自身的定时器驱动。取而代之的是，`system_server` 调度一个 `JobService`（`frameworks/base/services/core/java/com/android/server/memory/ZramMaintenance.java`），当经过足够时间、设备空闲且电量不低时触发，然后向 `mmd` 发送单向的*提示*：
 
 ```java
 // frameworks/base/services/core/java/com/android/server/memory/ZramMaintenance.java
@@ -3481,28 +3178,13 @@ if (checkStatus && !mmd.isZramMaintenanceSupported()) {
 mmd.doZramMaintenanceAsync();
 ```
 
-The `IMmd` interface is deliberately one-way and asynchronous: `mmd` treats everything passed
-from outside as a *hint* and applies its own policy, so the caller never blocks on it
-(`system/memory/mmd/aidl/android/os/IMmd.aidl`). When the maintenance hint arrives, `mmd` decides
-whether to write back idle pages, recompress pages with a stronger algorithm (default `zstd`), or
-do nothing, based on the `mmd.zram.writeback.*` and `mmd.zram.recompression.*` policy properties
-and the device's recent memory utilization. Idle-page age is computed dynamically between a
-minimum and maximum bound rather than using a single fixed threshold
-(`system/memory/mmd/src/zram/idle.rs`).
+`IMmd` 接口刻意设计为单向异步：`mmd` 将来自外部的所有请求均视为*提示*，并应用自己的策略，因此调用方绝不会阻塞于此接口（`system/memory/mmd/aidl/android/os/IMmd.aidl`）。当维护提示到达时，`mmd` 根据 `mmd.zram.writeback.*` 和 `mmd.zram.recompression.*` 策略属性以及设备近期内存使用情况，决定是否将空闲页面写回、采用更高效的算法（默认 `zstd`）重压缩页面，或者不执行任何操作。空闲页面年龄在最小和最大界限之间动态计算，而非使用单一固定阈值（`system/memory/mmd/src/zram/idle.rs`）。
 
-A subtle correctness point: idle-page tracking depends on a kernel feature
-(`CONFIG_ZRAM_TRACK_ENTRY_ACTIME` or `CONFIG_ZRAM_MEMORY_TRACKING`). When the kernel lacks it,
-`mmd` falls back to marking *all* zram pages idle when it starts and skipping subsequent rounds
-until the required idle duration has elapsed (`system/memory/mmd/README.md`, "Zram idle pages
-tracking").
+一个微妙的正确性考量：空闲页面跟踪依赖于内核特性（`CONFIG_ZRAM_TRACK_ENTRY_ACTIME` 或 `CONFIG_ZRAM_MEMORY_TRACKING`）。当内核缺失该特性时，`mmd` 会退而在启动时将*所有* zram 页面标记为空闲，并跳过后续轮次，直到必需的空闲时长已流逝（`system/memory/mmd/README.md`，“Zram idle pages tracking”节）。
 
-### 8.10.4 Per-Process Writeback and Prefetch
+### 8.10.4 按进程写回与预取
 
-The genuinely new low-memory capability in Android 17 is *per-process* ZRAM operations. Whole-
-device idle writeback moves whatever happens to be cold; per-process writeback lets the framework
-target one process's compressed pages, which is useful when a specific cached app is unlikely to
-be resumed soon. The `IMmd` interface gains three methods for this
-(`system/memory/mmd/aidl/android/os/IMmd.aidl`):
+Android 17 中真正新颖的低内存能力是*按进程*的 ZRAM 操作。全设备空闲页面写回会移出恰好处于冷态的页面；按进程写回则允许框架针对单个进程的压缩页面进行操作，这在特定缓存应用不太可能很快恢复时非常有用。`IMmd` 接口为此增加了三个方法（`system/memory/mmd/aidl/android/os/IMmd.aidl`）：
 
 ```aidl
 // system/memory/mmd/aidl/android/os/IMmd.aidl
@@ -3512,28 +3194,14 @@ oneway void asyncWritebackProcessZramMemory(in ParcelFileDescriptor pidfd,
 oneway void asyncPrefetchProcessZramMemory(in ParcelFileDescriptor pidfd);
 ```
 
-- **`asyncWritebackProcessZramMemory(pidfd, cb)`** pushes the target process's zRAM-resident pages
-  to the writeback backing device and reports a `WritebackStatus` plus bytes written through
-  `IMmdProcessWritebackCallback.onProcessMemoryWritebackComplete()`. The status enum distinguishes
-  `SUCCESS`, `FAILURE_DEVICE_FULL`, `FAILURE_UNSUPPORTED`, and `FAILURE_OTHER`
-  (`system/memory/mmd/aidl/android/os/IMmdProcessWritebackCallback.aidl`).
-- **`asyncPrefetchProcessZramMemory(pidfd)`** is the inverse: it pulls a process's written-back
-  pages back into the compressed pool, intended to run just before a cached app is resumed so the
-  resume does not stall on backing-device reads.
+- **`asyncWritebackProcessZramMemory(pidfd, cb)`** 将目标进程驻留在 zRAM 中的页面推送到写回后备设备，并通过 `IMmdProcessWritebackCallback.onProcessMemoryWritebackComplete()` 报告 `WritebackStatus` 以及写入字节数。状态枚举区分 `SUCCESS`、`FAILURE_DEVICE_FULL`、`FAILURE_UNSUPPORTED` 和 `FAILURE_OTHER`（`system/memory/mmd/aidl/android/os/IMmdProcessWritebackCallback.aidl`）。
+- **`asyncPrefetchProcessZramMemory(pidfd)`** 是其逆操作：它将进程已被写回的页面拉回压缩池中，旨在缓存应用即将恢复前执行，以免恢复过程因后备设备读取而停滞。
 
-Processes are identified by `pidfd` rather than raw PID, which closes the PID-reuse race the same
-way lmkd's reaper does. Under the hood these ride new zRAM kernel ioctls
-(`ZRAM_ANDROID_IOC_PROCESS_WRITEBACK_CMD` and `..._PREFETCH_CMD`, magic `0xBB`), wrapped in
-`system/memory/mmd/src/zram/per_process_ioctls.rs`.
+进程通过 `pidfd` 而非原始 PID 标识，这与 lmkd 的收割器一样，消除了 PID 重用竞态。这些操作底层利用了新的 zRAM 内核 ioctl（`ZRAM_ANDROID_IOC_PROCESS_WRITEBACK_CMD` 和 `..._PREFETCH_CMD`，魔数 `0xBB`），包装在 `system/memory/mmd/src/zram/per_process_ioctls.rs` 中。
 
-The caller is `CachedAppOptimizer`
-(`frameworks/base/services/core/java/com/android/server/am/CachedAppOptimizer.java`), the same
-ActivityManager component that owns the app freezer. It calls `supportsProcessMemoryZramOps()`
-once to learn whether the device supports the feature, then issues
-`asyncWritebackProcessZramMemory()` for processes it has frozen, mirroring the freeze decision
-into the swap subsystem.
+调用方是 `CachedAppOptimizer`（`frameworks/base/services/core/java/com/android/server/am/CachedAppOptimizer.java`），即掌握应用冻结器的同一个 ActivityManager 组件。它首先调用 `supportsProcessMemoryZramOps()` 以了解设备是否支持此特性，然后对已冻结的进程调用 `asyncWritebackProcessZramMemory()`，将冻结决策镜像到交换子系统中。
 
-mmd per-process ZRAM writeback and prefetch flow
+mmd 按进程 ZRAM 写回与预取流程
 
 ```mermaid
 sequenceDiagram
@@ -3552,53 +3220,24 @@ sequenceDiagram
     MMD->>CAO: onProcessMemoryWritebackComplete (if cancelled: SUCCESS)
 ```
 
-Internally `MmdService` runs a two-level work queue (`system/memory/mmd/src/service.rs`):
-prefetch requests go on a high-priority `prefetch_work` deque, while writeback and periodic
-maintenance go on a low-priority `other_work` deque. Crucially, enqueuing a prefetch for a process
-cancels any still-pending writeback for that same process (matched via `pidfds_likely_equals`), so
-a resume can never race a writeback that is about to evict the very pages being prefetched.
+内部实现上，`MmdService` 运行着两级工作队列（`system/memory/mmd/src/service.rs`）：预取请求进入高优先级的 `prefetch_work` 双端队列，而写回和周期性维护进入低优先级的 `other_work` 双端队列。关键之处在于，为某个进程入队预取时，会取消该进程所有尚未处理的写回（通过 `pidfds_likely_equals` 匹配），这样恢复操作永远不会与即将驱逐正在预取页面的写回操作发生竞态。
 
-### 8.10.5 mmd as a statsd Producer
+### 8.10.5 mmd 作为 statsd 生产者
 
-`mmd` reports its own ZRAM telemetry to statsd via `statslog_rust`
-(`system/memory/mmd/src/atom.rs`): `ZramSetupExecuted` from the setup service, plus
-`ZramMaintenanceExecuted`, `ZramMmStatMmd`, `ZramIoStatMmd`, and `ZramBdStatMmd` from maintenance.
-This means the same compression-ratio, writeback, and I/O statistics that `lmkd` reads from
-`/sys/block/zram0/` are also surfaced as structured metrics, so a device fleet's swap behavior can
-be analyzed off-device alongside lmkd kill atoms.
+`mmd` 通过 `statslog_rust` 向 statsd 上报其自身的 ZRAM 遥测数据（`system/memory/mmd/src/atom.rs`）：设置服务上报 `ZramSetupExecuted`，维护过程上报 `ZramMaintenanceExecuted`、`ZramMmStatMmd`、`ZramIoStatMmd` 和 `ZramBdStatMmd`。这意味着 `lmkd` 从 `/sys/block/zram0/` 读取的相同压缩比、写回及 I/O 统计信息，如今也作为结构化指标呈现，因此设备集群的交换行为可以像 lmkd 终止事件一样，在设备之外进行分析。
 
-### 8.10.6 Relationship to lmkd and pmgd
+### 8.10.6 与 lmkd 及 pmgd 的关系
 
-`mmd` does not make kill decisions. It owns the *shape* of swap: how large zRAM is, what
-compresses it, and which pages get written back or recompressed. `lmkd` (Section 8.2) remains the
-component that decides *which process dies* under global pressure, and it continues to read raw
-zRAM statistics from sysfs when computing easily-available memory (Section 8.4.4). The two are
-complementary: `mmd` widens the effective memory budget by managing compressed swap well, and
-`lmkd` enforces the budget when it is exhausted.
+`mmd` 不做出终止决策。它掌控的是交换的*形态*：zRAM 的大小、压缩算法，以及哪些页面被写回或重压缩。`lmkd`（见第 8.2 节）仍然是在全局内存压力下决定*哪个进程死亡*的组件，并在计算易得内存时继续从 sysfs 读取原始 zRAM 统计信息（见第 8.4.4 节）。二者互补：`mmd` 通过良好地管理压缩交换来扩大有效内存预算，而 `lmkd` 在预算耗尽时强制执行。
 
-A third daemon, the Process Memory Guardian (`pmgd`, `system/memory/guardian/`), sits between
-them conceptually. Where `lmkd` and `mmd` reason about *system-wide* memory, `pmgd` watches
-*individual* named processes: it uses `inotify` on a cgroup-v2 `memory.events` file to detect when
-a monitored process crosses its `memory.high` threshold, waits a configurable reclaim grace
-period, and kills the process (emitting a statsd memory atom first) if it stays over its limit or
-exceeds a hard `anon_limit_in_mb`. Its target list and limits are vendor-supplied via
-`/vendor/etc/pmgd/config.json`, and it rate-limits itself to one kill per target per reboot using
-`/data/misc/pmgd/history.json` to avoid boot loops. Because `pmgd` is primarily a
-process-lifecycle and stability mechanism rather than a swap mechanism, this book documents it in
-Chapter 29 (Section 29.14); the key file is `system/memory/guardian/README.md`.
+第三个守护进程，进程内存监护器（Process Memory Guardian，`pmgd`，`system/memory/guardian/`），在概念上介于两者之间。`lmkd` 和 `mmd` 关注的是*系统级*内存，而 `pmgd` 则监视*个别*命名进程：它通过 cgroup-v2 的 `memory.events` 文件使用 `inotify`，在受监控进程超过其 `memory.high` 阈值时进行检测，等待可配置的回收宽限期，若进程持续超过限制或超出硬性 `anon_limit_in_mb`，则终止该进程（并在此之前发出一份 statsd 内存 atom）。其目标列表和限制由厂商通过 `/vendor/etc/pmgd/config.json` 提供，且通过 `/data/misc/pmgd/history.json` 限制每次启动期间每个目标仅被终止一次，以避免启动循环。由于 `pmgd` 主要是一种进程生命周期与稳定性机制，而非交换机制，本书在第 29 章（第 29.14 节）对其进行记述；其关键文件是 `system/memory/guardian/README.md`。
+## 8.11 从 4 KB 到 16 KB 页面大小的迁移
 
-## 8.11 The 4 KB to 16 KB Page-Size Transition
+Android 在 ARM64 上历来使用 4 KB 的硬件页面大小（Page Size）。Android 17 推动平台向 16 KB 页面大小迁移，以少量内存开销换取可观的性能提升：更大的页面意味着映射同等内存所需的页表项更少，因此 TLB 能覆盖更多工作集，内核遍历的页表层级也更短。本节涵盖内存子系统上的后果；第 7 章介绍 bionic 动态链接器在更大页面大小下如何加载 ELF 段，第 18 章则介绍 ART 侧的影响。
 
-Android has historically used a 4 KB hardware page size on ARM64. Android 17 pushes the platform
-toward a 16 KB page size, which trades a little memory overhead for measurable performance gains:
-larger pages mean fewer entries needed to map the same amount of memory, so the TLB covers more
-of the working set and the kernel walks shorter page tables. This section covers the memory-
-subsystem consequences; Chapter 7 covers how the bionic dynamic linker loads ELF segments under a
-larger page size, and Chapter 18 covers the ART side.
+### 8.11.1 “页面大小”涉及的范围
 
-### 8.11.1 What "Page Size" Touches
-
-The page size is the granularity of nearly every memory operation, so changing it ripples widely:
+页面大小几乎是所有内存操作的粒度，因此它的改变会带来广泛影响：
 
 ```mermaid
 graph TD
@@ -3613,44 +3252,31 @@ graph TD
     style PageSize fill:#4488cc,color:#fff
 ```
 
-Userspace code that hardcodes `4096` instead of querying `getpagesize()` / `sysconf(_SC_PAGESIZE)`
-breaks on a 16 KB kernel: `mmap` offsets and lengths must be multiples of the *runtime* page
-size, and `mprotect` on a sub-page range silently rounds. The platform's own libraries are audited
-for this; the linker, for instance, derives its alignment from `kPageSize` rather than a literal
-(see Chapter 7).
+如果用户态代码硬编码了 `4096` 而没有查询 `getpagesize()` / `sysconf(_SC_PAGESIZE)`，那么在 16 KB 内核上就会出错：`mmap` 的偏移和长度必须是*运行时*页面大小的整数倍，而 `mprotect` 在小于页面大小的范围上会被静默向上对齐。平台自身的库已经对此进行了审计；例如，链接器从 `kPageSize` 而不是字面常量推导对齐值（参见第 7 章）。
 
-### 8.11.2 Effects on the Memory Subsystem
+### 8.11.2 对内存子系统的影响
 
-A larger page size changes several mechanisms described earlier in this chapter:
+更大的页面大小会改变本章前面介绍的多项机制：
 
-| Mechanism | Effect of 16 KB pages |
+| 机制 | 16 KB 页面的影响 |
 |---|---|
-| Demand paging | Each minor/major fault brings in 16 KB instead of 4 KB, reducing fault counts but increasing per-fault memory committed |
-| zRAM / swap | The swap unit grows; a single compressed slot now holds a 16 KB page, changing zsmalloc size-class behavior and the orig/compr accounting `lmkd` reads |
-| RSS/PSS accounting | All `/proc/[pid]/smaps`, `statm`, and `dumpsys meminfo` figures are counted in larger page multiples, so the smallest reportable footprint per mapping rises |
-| Page cache | File-backed pages are cached and evicted in 16 KB units, which can read more data per fault but waste more on small files |
-| lmkd watermarks | The kernel's zone watermarks and `totalreserve_pages` (Section 8.1.4) are expressed in pages; `lmkd`'s math is page-count based and already scales, but the byte values per page change |
+| 按需调页（Demand paging） | 每次次要/主要缺页异常会调入 16 KB 而非 4 KB，降低缺页次数，但增加了每次缺页提交的内存量 |
+| zRAM / 交换 | 交换单元变大；单个压缩槽（slot）现在容纳一个 16 KB 页面，改变了 zsmalloc 的大小类行为和 `lmkd` 读取的 orig/compr 统计 |
+| RSS/PSS 统计 | 所有 `/proc/[pid]/smaps`、`statm` 和 `dumpsys meminfo` 数据都以更大的页面倍数进行计数，因此每个映射的最小可报告内存占用量上升 |
+| 页缓存（Page cache） | 文件后备页面以 16 KB 为单位进行缓存和淘汰，每次缺页可能读取更多数据，但对于小文件会造成更多浪费 |
+| lmkd 水位线 | 内核的 zone 水位线和 `totalreserve_pages`（8.1.4 节）以页数为单位；`lmkd` 的计算基于页数，已经能自动缩放，但每页对应的字节值会改变 |
 
-Because `lmkd`, `libmeminfo`, and `mmd` all reason in *page counts* read from the kernel rather
-than assuming a fixed byte-per-page constant, they continue to work on a 16 KB kernel without
-arithmetic changes. The visible difference is in absolute byte figures: the same number of pages
-now represents four times the bytes.
+由于 `lmkd`、`libmeminfo` 和 `mmd` 都是基于从内核读取的*页数*进行逻辑判断，而不是假定固定的每页字节常量，因此它们无需算术改动就能继续在 16 KB 内核上工作。可见差异体现在绝对字节数值上：相同页数现在表示四倍的字节量。
 
-### 8.11.3 Compatibility and Rollout
+### 8.11.3 兼容性与发布推广
 
-A 16 KB kernel can only run apps and native libraries whose ELF segments are aligned to permit a
-16 KB load. To smooth the migration:
+16 KB 内核只能运行那些 ELF 段对齐后允许 16 KB 加载的应用和原生库。为平滑迁移：
 
-- **Build alignment**: native libraries are built with a maximum page-size alignment so a single
-  binary loads correctly on both 4 KB and 16 KB kernels.
-- **Linker segment extension and padding**: the bionic linker extends or pads segments to satisfy
-  the larger alignment at load time, with a per-app compatibility property to opt out for legacy
-  code (Chapter 7 covers `ProtectedDataGuard`, segment extension, and the page-size compatibility
-  property in detail).
-- **Emulator and dev devices**: Android 17 ships 16 KB system images and emulator targets so
-  developers can test before shipping hardware that boots a 16 KB kernel by default.
+- **构建对齐**：原生库以最大页面大小对齐方式构建，使得同一个二进制文件能在 4 KB 和 16 KB 内核上正确加载。
+- **链接器段扩展与填充**：bionic 链接器会在加载时扩展或填充段，以满足更大的对齐要求，并提供一个按应用设置的兼容性属性，以便对旧代码选择退出（第 7 章详细介绍了 `ProtectedDataGuard`、段扩展和页面大小兼容性属性）。
+- **模拟器与开发设备**：Android 17 提供了 16 KB 的系统镜像和模拟器目标，开发者可以在默认启动 16 KB 内核的硬件上市前进行测试。
 
-The page size is observable at runtime:
+页面大小在运行时是可以观察到的：
 
 ```shell
 # Query the running kernel's page size
@@ -3658,206 +3284,124 @@ adb shell getconf PAGE_SIZE
 # 4096 on a 4 KB kernel, 16384 on a 16 KB kernel
 ```
 
-For app developers the practical rule is simple: never assume 4096. Query the page size at
-runtime, align `mmap`/`mprotect` arguments to it, and build native code with the toolchain's
-16 KB alignment defaults so the resulting `.so` files load on either kernel.
+对应用开发者而言，实际规则很简单：永远不要假定 4096。在运行时查询页面大小，将 `mmap`/`mprotect` 的参数对齐到该值，并使用工具链默认的 16 KB 对齐方式构建原生代码，这样生成的 `.so` 文件就能在任一内核上加载。
 
-To quantify the trade-off rather than reason about it abstractly, Android 17 adds `amemdiff`
-(`system/memory/amemdiff/`), a host-side Python tool that measures the memory impact of a 4 KB
-versus 16 KB page-size configuration. It connects to two devices over ADB (one booted 4 KB, one
-16 KB), applies a fixed set of device configs to suppress variance, drives a workload such as the
-default `SteadyStateWorkload`, and probes each device repeatedly with `/proc/meminfo` and
-`showmap`. It then emits per-device CSVs along with mean and mean-diff files, so a developer can
-read directly how much extra RAM the larger page size costs for the same workload and where the
-fragmentation lands. Building it with `m amemdiff` produces a host binary
-(`out/host/linux-x86/bin/amemdiff`); its design is documented in `system/memory/amemdiff/README.md`.
-Because it is a measurement harness rather than an on-device daemon, it complements the page-count
-reasoning above with concrete numbers when validating a device's move to 16 KB pages.
+为了量化这种权衡而非停留在抽象讨论，Android 17 增加了 `amemdiff`（位于 `system/memory/amemdiff/`），一个主机侧的 Python 工具，用于测量 4 KB 与 16 KB 页面大小配置下的内存影响。它通过 ADB 连接两台设备（一台启动 4 KB 内核，另一台启动 16 KB 内核），施加一组固定的设备配置以抑制差异，驱动如默认的 `SteadyStateWorkload` 等工作负载，并反复通过 `/proc/meminfo` 和 `showmap` 对每台设备进行探测。随后它会输出每台设备的 CSV 文件以及均值和均值差文件，开发者可以直接看出在相同工作负载下，更大的页面大小带来了多少额外 RAM 开销，以及碎片化发生在何处。使用 `m amemdiff` 构建会生成一个主机二进制文件（`out/host/linux-x86/bin/amemdiff`）；其设计文档位于 `system/memory/amemdiff/README.md`。由于它是一个测量工具而非设备端守护进程，在验证设备向 16 KB 页面迁移时，它能用具体数据补充上述基于页数的分析推理。
+## 8.12 内存限制器（Memory Limiter）
 
----
+Android 17 新增了一个 `system_server` 服务 `MemoryLimiter`，通过 cgroup v2 限制单个应用进程可使用的内存（`frameworks/base/services/core/java/com/android/server/am/MemoryLimiter.java`）。它与第 8.10 节介绍的守护进程不同：`mmd` 调节交换空间（swap），`lmkd` 在全局内存压力下决定终止哪个进程，而 pmgd（第 29.14 节）监控少量供应商命名的进程。`MemoryLimiter` 则对*每一个*应用进程施加预算，并根据该进程的 ActivityManager 状态推导预算。该服务由 `ActivityManagerService` 拥有，后者通过 `MemoryLimiter.getDefaultMemoryLimiter()` 构造其实例，并在系统启动后调用 `onSystemReady()`。
 
-## 8.12 Memory Limiter
+### 8.12.1 Java 服务与原生工作线程
 
-Android 17 adds a `system_server` service, `MemoryLimiter`, that caps the memory a single app
-process may use through cgroup v2 (`frameworks/base/services/core/java/com/android/server/am/MemoryLimiter.java`).
-It is distinct from the daemons in Section 8.10: `mmd` shapes swap and `lmkd` decides which process
-dies under global pressure, while pmgd (Section 29.14) watches a small set of vendor-named
-processes. `MemoryLimiter` instead applies a budget to *every* application process and derives that
-budget from the process's ActivityManager state. The service is owned by `ActivityManagerService`,
-which constructs it with `MemoryLimiter.getDefaultMemoryLimiter()` and calls `onSystemReady()` once
-the system is up.
+`MemoryLimiter` 分为两层：`am` 包中的 Java 类追踪进程状态及配置，并通过 JNI 将进程信息下发给原生工作线程（`frameworks/base/services/core/jni/com_android_server_am_MemoryLimiter.cpp`）。原生层负责 cgroup 交互：将限制值写入 cgroup v2 文件，并使用 `inotify`（`IN_MODIFY`）监视每个进程的 `memory.events` 文件以获知限制何时触发，然后通知 Java 层。文档注明该类非线程安全；AMS 在持有 AMS 锁时调用它。由于原生侧持有 cgroup 监视描述符，实例会分配原生资源，仅在关闭时释放，生产环境中这发生在 `system_server` 退出时。
 
-### 8.12.1 Java Service and Native Worker
+它编程的两个 cgroup v2 属性是 `memory.high`（软限制，当超越时会节流进程并触发内核回收）和 `memory.swap.max`（进程交换空间的上限）。关于交换属性的名称，源码存在不一致：原生工作线程写入 `memory.swap.max`（实际限制交换空间的文件），而 Java 层的字符串和注释称其为 `memory.swap.high`。原生工作线程会在编程的 `memory.high` 上增加一个余量，并使用 10 MB 的滞回区间：一旦内存和交换空间事件均已触发，它便不再依赖该进程的 cgroup 事件，转而进行轮询；只有当进程回落至限制值以下后，才重新启用事件。
 
-`MemoryLimiter` splits across two layers. The Java class in the `am` package tracks process state
-and configuration and feeds process information down to a native worker over JNI
-(`frameworks/base/services/core/jni/com_android_server_am_MemoryLimiter.cpp`). The native layer
-owns the cgroup interaction: it writes the limits into the cgroup v2 files and uses `inotify`
-(`IN_MODIFY`) on each process's `memory.events` file to learn when a limit fires, then notifies
-the Java layer. The class is documented as not thread-safe; AMS calls into it while holding the AMS
-lock. Because the native side holds the cgroup watch descriptors, the instance allocates native
-resources that are released only when it is closed, which in production happens when
-`system_server` exits.
+### 8.12.2 按状态施加的限制
 
-The two cgroup v2 attributes it programs are `memory.high` (a soft limit that throttles the process
-and triggers kernel reclaim when crossed) and `memory.swap.max` (a cap on the process's swap). The
-source is inconsistent about the swap attribute's name: the native worker writes `memory.swap.max`
-(the file that actually caps swap), while the Java layer's strings and comments call it
-`memory.swap.high`. The native worker adds a margin to the programmed `memory.high` and uses a
-10 MB hysteresis band: once
-both the memory and swap events have fired it stops relying on cgroup events for that process and
-polls instead, re-enabling events only after the process drops back below the limit.
+`MemoryLimiter` 仅监视应用进程（`uid >= FIRST_APPLICATION_UID`，即 10000）；系统 UID 被豁免，因此核心服务绝不会被限制。它将每个进程的 `ActivityManager.ProcessState` 映射到以下四种限制类别之一：
 
-### 8.12.2 Per-State Limits
-
-`MemoryLimiter` only watches application processes (`uid >= FIRST_APPLICATION_UID`, i.e. 10000);
-system UIDs are exempt so core services are never throttled. It maps each process's
-`ActivityManager.ProcessState` to one of four limit classes:
-
-| Limit class | `memory.high` | `memory.swap.max` |
+| 限制类别 | `memory.high` | `memory.swap.max` |
 |---|---|---|
-| Unrestricted (`PERSISTENT`, `PERSISTENT_UI`) | unlimited | unlimited |
-| Visible (`TOP`, `BOUND_TOP`, `IMPORTANT_FOREGROUND`, `TOP_SLEEPING`) | config `memVisible` | config `swapVisible` |
-| Not-visible (foreground service, `SERVICE`, `RECEIVER`, `HOME`, `BACKUP`, etc.) | config `memNotVisible` | config `swapNotVisible` |
-| Cached (`CACHED_*`) | left unchanged | unlimited |
+| 无限制（`PERSISTENT`, `PERSISTENT_UI`） | 无限制 | 无限制 |
+| 可见（`TOP`, `BOUND_TOP`, `IMPORTANT_FOREGROUND`, `TOP_SLEEPING`） | 配置 `memVisible` | 配置 `swapVisible` |
+| 不可见（前台服务、`SERVICE`、`RECEIVER`、`HOME`、`BACKUP` 等） | 配置 `memNotVisible` | 配置 `swapNotVisible` |
+| 缓存（`CACHED_*`） | 保持不变 | 无限制 |
 
-When a process exceeds its `memory.high` or `memory.swap.max`, the native layer reports the breach
-and the Java layer emits a statsd atom (one per process) and a log line. There is a third,
-stronger action: if a process's combined anonymous memory plus swap exceeds the sum of its
-`memory.high` and `memory.swap.max`, `MemoryLimiter` emits a third atom, notifies the process
-through the ProfilingManager service so it can capture diagnostics, and kills the process after a
-30-second delay (`KILL_DELAY_MS`).
+当进程超出其 `memory.high` 或 `memory.swap.max` 时，原生层报告越限，Java 层则发出 statsd 原子（每个进程一个）和一行日志。此外还存在第三种、更为强力的动作：如果进程的匿名内存与交换空间之和超出其 `memory.high` 与 `memory.swap.max` 之和，`MemoryLimiter` 会发出第三个原子，通过 ProfilingManager 服务通知进程以便其捕获诊断信息，并在 30 秒延迟（`KILL_DELAY_MS`）后终止该进程。
 
-### 8.12.3 Configuration and Flags
+### 8.12.3 配置与标志
 
-The service is configured by an optional vendor XML file, `/vendor/etc/memory-limiter-config.xml`,
-validated against `frameworks/base/services/core/xsd/memory-limiter-config/memory-limiter-config.xsd`.
-If the file is absent, `MemoryLimiter` is disabled; if it is present but invalid, the service throws
-a fatal exception. The file carries a `<version>` (must be 1) and a `<configList>` of `<limitSet>`
-entries. Each `limitSet` has a `minimumRequiredMemTotal` and the four MiB values
-(`memVisible`/`memNotVisible`/`swapVisible`/`swapNotVisible`); at startup `MemoryLimiter` picks the
-entry with the largest `minimumRequiredMemTotal` that is still at or below the device's total RAM,
-so a 14 GB phone and a 10 GB phone get different budgets from one file. If no entry applies, the
-service stays disabled, which is not treated as an error.
+该服务由可选的供应商 XML 文件 `/vendor/etc/memory-limiter-config.xml` 配置，文件有效性由 `frameworks/base/services/core/xsd/memory-limiter-config/memory-limiter-config.xsd` 校验。若文件缺失，`MemoryLimiter` 将被禁用；若文件存在但无效，服务会抛出致命异常。文件包含一个 `<version>`（必须为 1）和由 `<limitSet>` 条目构成的 `<configList>`。每个 `limitSet` 具有 `minimumRequiredMemTotal` 以及四个以 MiB 为单位的数值（`memVisible`/`memNotVisible`/`swapVisible`/`swapNotVisible`）；启动时 `MemoryLimiter` 选择 `minimumRequiredMemTotal` 不大于设备总内存且值最大的条目，因此一部 14 GB 的手机和一部 10 GB 的手机从同一文件获得不同的预算。若无适用条目，服务保持禁用，这不视作错误。
 
-The feature is gated by aconfig flags in the `system_performance` namespace
-(`frameworks/base/services/core/java/com/android/server/am/flags.aconfig`, package
-`com.android.server.am`): `memory_limiter_enable` (master switch),
-`memory_limiter_default_app_limits`, and `memory_limiter_trigger` (the ProfilingManager trigger on
-an over-memory event). The design doc `frameworks/base/services/core/java/com/android/server/am/MemoryLimiter.md`
-also documents a force-on override, `com.android.server.am.memory_limiter_force_on`, for bypassing
-the vendor file (the doc itself prints the package with a `serve` typo); it is not declared in
-`flags.aconfig`.
+该功能由 `system_performance` 命名空间下的 aconfig 标志控制（`frameworks/base/services/core/java/com/android/server/am/flags.aconfig`，包 `com.android.server.am`）：`memory_limiter_enable`（总开关）、`memory_limiter_default_app_limits` 和 `memory_limiter_trigger`（在内存越界事件上 ProfilingManager 的触发）。设计文档 `frameworks/base/services/core/java/com/android/server/am/MemoryLimiter.md` 还记载了一个强制开启的覆盖项 `com.android.server.am.memory_limiter_force_on`，用于绕过供应商文件（该文档本身的包名打印存在 `serve` 拼写错误）；该覆盖项未在 `flags.aconfig` 中声明。
 
-### 8.12.4 Runtime Inspection
+### 8.12.4 运行时检查
 
-`am memory-limiter` (handled by `ActivityManagerShellCommand.runMemoryLimiter`) exposes the service
-at runtime. `am memory-limiter status` prints whether monitoring is on, the computed visible and
-not-visible memory and swap limits, the number of watched processes, and the event count.
-`am memory-limiter ignore <uid|all|none>` temporarily excludes a UID (or every process) from
-limiting, which is useful when benchmarking. `am memory-limiter manual <pid> <percent|none>`
-overrides a single process's limit with a custom percentage until it next changes state or
-restarts.
+`am memory-limiter`（由 `ActivityManagerShellCommand.runMemoryLimiter` 处理）在运行时暴露该服务。`am memory-limiter status` 打印监控是否开启、计算出的可见与不可见内存及交换空间限制、被监视的进程数以及事件计数。`am memory-limiter ignore <uid|all|none>` 临时排除某个 UID（或所有进程）使其不受限制，这在基准测试时很有用。`am memory-limiter manual <pid> <percent|none>` 用自定义百分比覆盖单个进程的限制，直至其下次改变状态或重启。
+## 8.13 关键源文件参考
 
----
-
-## 8.13 Key Source Files Reference
-
-| Component | Path |
+| 组件 | 路径 |
 |---|---|
-| lmkd main implementation | `system/memory/lmkd/lmkd.cpp` |
-| lmkd init service | `system/memory/lmkd/lmkd.rc` |
-| mmd daemon entry / Binder registration | `system/memory/mmd/src/main.rs` |
-| mmd Binder interface | `system/memory/mmd/aidl/android/os/IMmd.aidl` |
-| mmd per-process writeback callback | `system/memory/mmd/aidl/android/os/IMmdProcessWritebackCallback.aidl` |
-| mmd service / work queue | `system/memory/mmd/src/service.rs` |
-| mmd zRAM setup | `system/memory/mmd/src/zram/setup.rs` |
-| mmd per-process zRAM ioctls | `system/memory/mmd/src/zram/per_process_ioctls.rs` |
-| mmd init services | `system/memory/mmd/mmd.rc` |
-| mmd design + property reference | `system/memory/mmd/README.md` |
+| lmkd 主实现 | `system/memory/lmkd/lmkd.cpp` |
+| lmkd init 服务 | `system/memory/lmkd/lmkd.rc` |
+| mmd 守护进程入口 / Binder 注册 | `system/memory/mmd/src/main.rs` |
+| mmd Binder 接口 | `system/memory/mmd/aidl/android/os/IMmd.aidl` |
+| mmd 每进程回写回调 | `system/memory/mmd/aidl/android/os/IMmdProcessWritebackCallback.aidl` |
+| mmd 服务 / 工作队列 | `system/memory/mmd/src/service.rs` |
+| mmd zRAM 设置 | `system/memory/mmd/src/zram/setup.rs` |
+| mmd 每进程 zRAM ioctl | `system/memory/mmd/src/zram/per_process_ioctls.rs` |
+| mmd init 服务 | `system/memory/mmd/mmd.rc` |
+| mmd 设计 + 属性参考 | `system/memory/mmd/README.md` |
 | ZramMaintenance JobService | `frameworks/base/services/core/java/com/android/server/memory/ZramMaintenance.java` |
-| CachedAppOptimizer (per-process writeback caller) | `frameworks/base/services/core/java/com/android/server/am/CachedAppOptimizer.java` |
-| Process Memory Guardian (pmgd) | `system/memory/guardian/README.md` (covered in Chapter 29) |
-| Memory Limiter service (Java) | `frameworks/base/services/core/java/com/android/server/am/MemoryLimiter.java` |
-| Memory Limiter native worker (JNI) | `frameworks/base/services/core/jni/com_android_server_am_MemoryLimiter.cpp` |
-| Memory Limiter config schema | `frameworks/base/services/core/xsd/memory-limiter-config/memory-limiter-config.xsd` |
-| Memory Limiter design doc | `frameworks/base/services/core/java/com/android/server/am/MemoryLimiter.md` |
-| lmkd protocol definitions | `system/memory/lmkd/include/lmkd.h` |
-| Process reaper | `system/memory/lmkd/reaper.cpp` |
-| Watchdog | `system/memory/lmkd/watchdog.cpp` |
-| Kill statistics | `system/memory/lmkd/statslog.h` |
-| PSI monitor library | `system/memory/lmkd/libpsi/psi.cpp` |
-| PSI header | `system/memory/lmkd/libpsi/include/psi/psi.h` |
-| ION allocator (legacy, no longer used by BufferAllocator) | `system/memory/libion/ion.c` |
-| DMA-BUF heap allocator | `system/memory/libdmabufheap/BufferAllocator.cpp` |
-| DMA-BUF heap include | `system/memory/libdmabufheap/include/BufferAllocator/BufferAllocator.h` |
+| CachedAppOptimizer（每进程回写调用者） | `frameworks/base/services/core/java/com/android/server/am/CachedAppOptimizer.java` |
+| Process Memory Guardian（pmgd） | `system/memory/guardian/README.md`（在第 29 章介绍） |
+| Memory Limiter 服务（Java） | `frameworks/base/services/core/java/com/android/server/am/MemoryLimiter.java` |
+| Memory Limiter 原生工作线程（JNI） | `frameworks/base/services/core/jni/com_android_server_am_MemoryLimiter.cpp` |
+| Memory Limiter 配置模式 | `frameworks/base/services/core/xsd/memory-limiter-config/memory-limiter-config.xsd` |
+| Memory Limiter 设计文档 | `frameworks/base/services/core/java/com/android/server/am/MemoryLimiter.md` |
+| lmkd 协议定义 | `system/memory/lmkd/include/lmkd.h` |
+| 进程收割器（Process reaper） | `system/memory/lmkd/reaper.cpp` |
+| 看门狗（Watchdog） | `system/memory/lmkd/watchdog.cpp` |
+| 查杀统计信息 | `system/memory/lmkd/statslog.h` |
+| PSI 监控库 | `system/memory/lmkd/libpsi/psi.cpp` |
+| PSI 头文件 | `system/memory/lmkd/libpsi/include/psi/psi.h` |
+| ION 分配器（旧版，BufferAllocator 已不再使用） | `system/memory/libion/ion.c` |
+| DMA-BUF 堆分配器 | `system/memory/libdmabufheap/BufferAllocator.cpp` |
+| DMA-BUF 堆头文件 | `system/memory/libdmabufheap/include/BufferAllocator/BufferAllocator.h` |
 | GraphicBufferAllocator | `frameworks/native/libs/ui/GraphicBufferAllocator.cpp` |
 | GraphicBufferMapper | `frameworks/native/libs/ui/GraphicBufferMapper.cpp` |
-| GraphicBuffer header | `frameworks/native/libs/ui/include/ui/GraphicBuffer.h` |
+| GraphicBuffer 头文件 | `frameworks/native/libs/ui/include/ui/GraphicBuffer.h` |
 | libmemunreachable | `system/memory/libmemunreachable/MemUnreachable.cpp` |
-| showmap tool | `system/memory/libmeminfo/tools/showmap.cpp` |
+| showmap 工具 | `system/memory/libmeminfo/tools/showmap.cpp` |
 | procrank / librank | `system/memory/libmeminfo/tools/procrank.cpp` |
-| smapinfo library | `system/memory/libmeminfo/libsmapinfo/smapinfo.cpp` |
-| ProcessList (Java) | `frameworks/base/services/core/java/com/android/server/am/ProcessList.java` |
-| AppProfiler (Java) | `frameworks/base/services/core/java/com/android/server/am/AppProfiler.java` |
+| smapinfo 库 | `system/memory/libmeminfo/libsmapinfo/smapinfo.cpp` |
+| ProcessList（Java） | `frameworks/base/services/core/java/com/android/server/am/ProcessList.java` |
+| AppProfiler（Java） | `frameworks/base/services/core/java/com/android/server/am/AppProfiler.java` |
 | ComponentCallbacks2 | `frameworks/base/core/java/android/content/ComponentCallbacks2.java` |
 | ActivityManagerService | `frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java` |
 | libdmabufinfo | `system/memory/libmeminfo/libdmabufinfo/` |
 | libmemevents | `system/memory/libmeminfo/libmemevents/` |
-| procmem tool | `system/memory/libmeminfo/tools/procmem.cpp` |
-| wsstop tool | `system/memory/libmeminfo/tools/wsstop.cpp` |
+| procmem 工具 | `system/memory/libmeminfo/tools/procmem.cpp` |
+| wsstop 工具 | `system/memory/libmeminfo/tools/wsstop.cpp` |
+## 8.14 延伸阅读
+
+为深入探索本章涵盖的主题，可参考以下资料：
+
+### 内核文档
+- Linux 内核源码中的 `Documentation/admin-guide/mm/` —— 内核内存管理子系统的全面文档，涵盖 zRAM、KSM、THP 和 hugetlbfs 等内容。
+- `Documentation/admin-guide/cgroup-v2.txt` —— cgroup v2 内存控制器的文档。
+- `Documentation/vm/` —— 内核虚拟内存（VM）子系统的设计文档。
+
+### Android 相关资源
+- `system/memory/lmkd/README.md` 中的 Android 源代码文档 —— lmkd 设计概览。
+- `system/memory/mmd/README.md` —— 内存管理守护进程（Memory Management Daemon）的设计、完整的 `mmd.zram.*` 属性参考，以及空闲页追踪（idle-page tracking）、回写（writeback）和重压缩（recompression）策略。
+- `system/memory/guardian/README.md` —— 进程内存守护进程（Process Memory Guardian daemon）、其执行流程以及厂商配置格式。
+- Perfetto 文档（`https://perfetto.dev/docs/data-sources/memory-counters`）—— 用于内存跟踪分析的详细信息。
+- Android CDD（兼容性定义文档）中针对不同设备类别的内存要求。
+
+### 学术与业界参考
+- Mel Gorman 所著的《Understanding the Linux Virtual Memory Manager》—— 关于 Linux 内核内存管理内部机制的权威参考资料。
+- ARM 架构参考手册中关于内存标记扩展（MTE）的章节。
+- LLVM 项目文档中的《Scudo Hardened Allocator》设计文档。
+- Google Project Zero 博客中关于 MTE 部署与效果的博文。
+
+### 相关 AOSP 章节
+- 第 5 章（内核）介绍了内核启动流程及基础内核子系统。
+- 第 7 章（Bionic 与 Linker）介绍了 C 库分配器（Scudo）以及从 4 KB 到 16 KB 页面大小过渡的链接器侧实现（段扩展、对齐及兼容性属性）。
+- 第 13 章（图形渲染流水线）介绍了 GraphicBuffer 在显示流水线中的流动过程。
+- 第 18 章（ART 运行时）介绍了垃圾回收算法与托管堆内部机制。
+- 第 29 章（电源管理）在第 29.14 节介绍了进程内存守护进程（pmgd）以及内存管理与电源状态（挂起、打盹模式）之间的交互。
+- 第 58 章（调试工具）介绍了其他调试技术，包括 Perfetto 与 systrace 的集成。
 
 ---
+## 8.15 动手实践
 
-## 8.14 Further Reading
+本节提供实际操作练习，以探索 Android 的内存管理实践。
 
-For deeper exploration of the topics covered in this chapter:
+### 练习 54.1：观察 lmkd 的实际行为
 
-### Kernel Documentation
-- `Documentation/admin-guide/mm/` in the Linux kernel source -- comprehensive documentation on
-  the kernel's memory management subsystem including zRAM, KSM, THP, and hugetlbfs.
-- `Documentation/admin-guide/cgroup-v2.txt` -- cgroup v2 memory controller documentation.
-- `Documentation/vm/` -- design documents for the kernel VM subsystem.
-
-### Android-Specific Resources
-- Android source documentation in `system/memory/lmkd/README.md` -- overview of lmkd design.
-- `system/memory/mmd/README.md` -- the Memory Management Daemon design, the full `mmd.zram.*`
-  property reference, and the idle-page tracking / writeback / recompression policies.
-- `system/memory/guardian/README.md` -- the Process Memory Guardian daemon, its execution flow,
-  and vendor configuration format.
-- The Perfetto documentation at `https://perfetto.dev/docs/data-sources/memory-counters` for
-  details on memory trace analysis.
-- Android CDD (Compatibility Definition Document) memory requirements for different device
-  categories.
-
-### Academic and Industry References
-- "Understanding the Linux Virtual Memory Manager" by Mel Gorman -- the definitive reference on
-  Linux kernel memory management internals.
-- ARM Architecture Reference Manual, sections on Memory Tagging Extension (MTE).
-- "Scudo Hardened Allocator" design document in LLVM project documentation.
-- Google's Project Zero blog posts on MTE deployment and effectiveness.
-
-### Related AOSP Chapters
-- Chapter 5 (Kernel) covers the kernel boot process and basic kernel subsystems.
-- Chapter 7 (Bionic and Linker) covers the C library allocator (Scudo) and the linker side of
-  the 4 KB to 16 KB page-size transition (segment extension, alignment, compatibility property).
-- Chapter 13 (Graphics Render Pipeline) covers how GraphicBuffer flows through the display
-  pipeline.
-- Chapter 18 (ART Runtime) covers garbage collection algorithms and managed heap internals.
-- Chapter 29 (Power Management) covers the Process Memory Guardian daemon (pmgd) in Section 29.14
-  and the interaction between memory management and power states (suspend, doze mode).
-- Chapter 58 (Debugging Tools) covers additional debugging techniques including Perfetto and
-  systrace integration.
-
----
-
-## 8.15 Try It
-
-This section provides hands-on exercises to explore Android's memory management in practice.
-
-### Exercise 54.1: Observe lmkd in Action
-
-Monitor lmkd's behavior on a running device:
+在运行中的设备上监视 lmkd 的行为：
 
 ```shell
 # 1. Watch lmkd log output
@@ -3881,7 +3425,7 @@ adb shell "for p in /proc/[0-9]*/oom_score_adj; do \
 done" | sort -n
 ```
 
-### Exercise 54.2: Analyze Memory with dumpsys
+### 练习 54.2：使用 dumpsys 分析内存
 
 ```shell
 # 1. Get system-wide memory summary
@@ -3901,7 +3445,7 @@ adb shell dumpsys SurfaceFlinger --dispsync | head -50
 adb shell dumpsys meminfo --gpu
 ```
 
-### Exercise 54.3: Profile Native Memory with heapprofd
+### 练习 54.3：使用 heapprofd 分析原生内存
 
 ```shell
 # 1. Start heap profiling for a target app
@@ -3935,7 +3479,7 @@ adb pull /data/misc/perfetto-traces/heap_profile.perfetto-trace .
 # Use flamegraph view to identify allocation hotspots
 ```
 
-### Exercise 54.4: Explore zRAM
+### 练习 54.4：探索 zRAM
 
 ```shell
 # 1. Check zRAM configuration
@@ -3959,7 +3503,7 @@ adb shell vmstat 1 10
 # Watch the si (swap in) and so (swap out) columns
 ```
 
-### Exercise 54.4b: Inspect mmd (Android 17+)
+### 练习 54.4b：检查 mmd（Android 17 及以上版本）
 
 ```shell
 # 1. Is mmd managing zRAM on this device?
@@ -3982,7 +3526,7 @@ adb shell getprop | grep 'mmd.zram.writeback'
 adb shell getprop | grep 'mmd.zram.recompression'
 ```
 
-### Exercise 54.5: Detect Unreachable Memory
+### 练习 54.5：检测不可达内存
 
 ```shell
 # 1. Enable unreachable memory detection for a debug build
@@ -3997,7 +3541,7 @@ adb shell dumpsys -t 600 meminfo --unreachable $(adb shell pidof com.android.sys
 # - "referencing Z unreachable bytes" = transitive leak graph
 ```
 
-### Exercise 54.6: Experiment with Memory Cgroups
+### 练习 54.6：试验内存 Cgroup
 
 ```shell
 # 1. Check cgroup version in use
@@ -4017,7 +3561,7 @@ adb shell "uid=\$(dumpsys package com.android.settings | \
 adb shell cat /dev/memcg/apps/memory.stat
 ```
 
-### Exercise 54.7: Monitor Graphics Memory
+### 练习 54.7：监视图形内存
 
 ```shell
 # 1. Check DMA-BUF allocation summary
@@ -4034,9 +3578,9 @@ adb shell dumpsys gpu
 adb shell ls /dev/dma_heap/
 ```
 
-### Exercise 54.8: Trigger and Observe onTrimMemory
+### 练习 54.8：触发并观察 onTrimMemory
 
-Create a test application with the following code:
+创建一个包含以下代码的测试应用：
 
 ```java
 public class MemoryTestActivity extends Activity {
@@ -4068,7 +3612,7 @@ public class MemoryTestActivity extends Activity {
 }
 ```
 
-Then observe:
+然后观察：
 
 ```shell
 # Monitor trim callbacks
@@ -4081,7 +3625,7 @@ adb shell am send-trim-memory com.example.memorytest RUNNING_LOW
 # Open multiple other apps to increase pressure
 ```
 
-### Exercise 54.9: Examine MTE on Supported Hardware
+### 练习 54.9：在支持的硬件上检查 MTE
 
 ```shell
 # 1. Check if MTE is available
@@ -4097,7 +3641,7 @@ adb shell getprop persist.arm64.memtag.default
 adb shell getprop | grep memtag.process
 ```
 
-### Exercise 54.10: Trace Memory with Perfetto
+### 练习 54.10：使用 Perfetto 追踪内存
 
 ```shell
 # 1. Create a Perfetto trace config for comprehensive memory analysis
@@ -4182,7 +3726,7 @@ echo "  - LMK kill events in the timeline"
 echo "  - Correlation between memory drops and process kills"
 ```
 
-### Exercise 54.11: Analyze DMA-BUF Allocations
+### 练习 54.11：分析 DMA-BUF 分配
 
 ```shell
 # 1. Check what DMA-BUF heaps are available
@@ -4214,7 +3758,7 @@ adb shell dumpsys SurfaceFlinger | \
   sed -n '/GraphicBufferAllocator/,/^$/p'
 ```
 
-### Exercise 54.12: Investigate Process OOM Scores in Real-Time
+### 练习 54.12：实时调查进程 OOM 分数
 
 ```shell
 # 1. Create a monitoring script
@@ -4252,7 +3796,7 @@ adb shell chmod 755 /data/local/tmp/oom_monitor.sh
 adb shell /data/local/tmp/oom_monitor.sh
 ```
 
-### Exercise 54.13: Compare Memory Metrics
+### 练习 54.13：比较内存指标
 
 ```shell
 # Compare PSS, RSS, USS, and VSS for a single process
@@ -4276,9 +3820,9 @@ adb shell "pid=\$(pidof com.android.systemui); \
   dumpsys meminfo \$pid | head -30"
 ```
 
-### Exercise 54.14: Build a Memory Pressure Experiment
+### 练习 54.14：构建内存压力实验
 
-Write a shell script that creates controlled memory pressure and observes the system's response:
+编写一个 Shell 脚本，创建可控的内存压力并观察系统响应：
 
 ```shell
 #!/system/bin/sh
@@ -4321,7 +3865,7 @@ kill $PSI_PID $LOG_PID 2>/dev/null
 echo "=== Experiment Complete ==="
 ```
 
-### Exercise 54.15: Investigate lmkd Kill History
+### 练习 54.15：调查 lmkd 查杀历史
 
 ```shell
 # 1. Parse recent lmkd kills from the event log
@@ -4344,7 +3888,7 @@ adb shell "logcat -b main -d | grep 'Kill.*to free' | \
   awk '{sum+=\$1; count++} END {print \"Total freed: \" sum \"kB in \" count \" kills\"}'"
 ```
 
-### Exercise 54.16: Memory Stress Testing with memtest
+### 练习 54.16：使用 memtest 进行内存压力测试
 
 ```shell
 # Build and push a simple memory stress tool
@@ -4409,7 +3953,7 @@ echo "Use 'adb shell am start-activity' to launch multiple heavy apps"
 echo "Monitor with: adb logcat -s lowmemorykiller:* lmkd:*"
 ```
 
-### Exercise 54.17: Audit Memory Security Features
+### 练习 54.17：审计内存安全特性
 
 ```shell
 # 1. Check which security features are active
@@ -4452,11 +3996,9 @@ done 2>/dev/null | head -20"
 ```
 
 ---
+## 总结
 
-## Summary
-
-Android's memory management is a sophisticated multi-layered system that spans from hardware
-page tables to Java application callbacks. The key components covered in this chapter:
+Android 的内存管理是一个复杂的多层系统，从硬件页表（page tables）延伸到 Java 应用回调（application callbacks）。本章涵盖的关键组件：
 
 ```mermaid
 graph TD
@@ -4522,65 +4064,47 @@ graph TD
     Gralloc --> HWBuffer
 ```
 
-The critical takeaways:
+关键要点：
 
-1. **lmkd is the guardian** -- it continuously monitors memory pressure via PSI and makes kill
-   decisions to prevent system-wide OOM conditions.
+1. **lmkd 是守护者（guardian）**——它通过 PSI（Pressure Stall Information，压力停滞信息）持续监控内存压力，并做出查杀决策，以防止系统范围的 OOM（Out Of Memory，内存不足）情况。
 
-2. **OOM scores create a kill hierarchy** -- from native daemons (never killed) through
-   foreground apps (rarely killed) to cached processes (killed first).
+2. **OOM 分数创建了一个查杀层级（kill hierarchy）**——从原生守护进程（从不被查杀）到前台应用（很少被查杀），再到缓存进程（首先被查杀）。
 
-3. **zRAM extends effective RAM** -- by compressing swap pages in memory, Android devices
-   can hold more data than their physical RAM would otherwise allow. On Android 17 the `mmd`
-   daemon owns zRAM setup and maintenance (and adds per-process writeback/prefetch), while `pmgd`
-   adds per-process memory enforcement alongside lmkd's system-wide kills.
+3. **zRAM 扩展了有效 RAM**——通过在内存中压缩交换页（swap pages），Android 设备能够容纳比物理 RAM 原本允许的更多数据。在 Android 17 上，`mmd` 守护进程负责 zRAM 的搭建和维护（并增加了每个进程的回写/预取 `writeback/prefetch`），而 `pmgd` 在 lmkd 的系统级查杀基础上增加了每个进程的内存限制执行。
 
-4. **Graphics memory is special** -- the DMA-BUF/ION/Gralloc stack handles the complex
-   requirements of sharing memory between CPU, GPU, and other hardware accelerators.
+4. **图形内存是特殊的**——DMA-BUF/ION/Gralloc 栈处理着在 CPU、GPU 和其他硬件加速器之间共享内存的复杂需求。
 
-5. **Developers have agency** -- proper implementation of `onTrimMemory()` callbacks can
-   significantly improve the user experience by reducing the need for process kills.
+5. **开发者拥有主动权**——正确实现 `onTrimMemory()` 回调能够通过减少进程查杀的需求，显著提升用户体验。
 
-6. **Security is built in** -- MTE, GWP-ASan, KASAN, and Scudo provide multiple layers of
-   defense against memory corruption vulnerabilities.
+6. **内置安全机制**——MTE（Memory Tagging Extension，内存标记扩展）、GWP-ASan、KASAN（Kernel Address Sanitizer，内核地址消毒器）和 Scudo 提供了多层防御，抵御内存破坏漏洞。
 
 ---
 
-### Architectural Principles
+### 架构原则
 
-The design of Android's memory management reflects several core principles:
+Android 内存管理的设计体现了几个核心原则：
 
-**1. Proactive over reactive**: Rather than waiting for the kernel's OOM killer (which is a last
-resort and can kill critical processes), lmkd proactively monitors pressure and kills processes
-before the situation becomes critical.
+**1. 主动优于被动**：与其等待内核的 OOM 查杀器（作为最后手段，可能查杀关键进程），lmkd 主动监控压力，并在情况变得危急之前查杀进程。
 
-**2. Importance-ordered killing**: The OOM score system ensures that the user's experience is
-preserved -- foreground apps are protected while cached background processes are sacrificed first.
+**2. 按重要性顺序查杀**：OOM 分数系统确保用户的使用体验得到保障——前台应用受到保护，而缓存在后台的进程最先被牺牲。
 
-**3. Cooperative memory management**: The `onTrimMemory()` callback system gives apps the
-opportunity to release memory voluntarily, which is more efficient than killing because the process
-does not need to be restarted.
+**3. 协作式内存管理**：`onTrimMemory()` 回调系统赋予应用自愿释放内存的机会，这比查杀更高效，因为进程无需重新启动。
 
-**4. Defense in depth for security**: MTE, GWP-ASan, KASAN, and Scudo provide overlapping layers
-of protection. No single mechanism is relied upon exclusively.
+**4. 纵深防御（Defense in depth）的安全措施**：MTE、GWP-ASan、KASAN 和 Scudo 提供了多层重叠保护。不单独依赖任何一种机制。
 
-**5. Hardware-software co-design**: Features like MTE require hardware support but are deeply
-integrated into the software stack (Scudo, compiler, kernel). The DMA-BUF system similarly bridges
-hardware capabilities with software allocation policies.
+**5. 软硬件协同设计**：像 MTE 这样的特性需要硬件支持，但已深度集成到软件栈（Scudo、编译器、内核）中。同样，DMA-BUF 系统在硬件能力与软件分配策略之间架起了桥梁。
 
-**6. Transparency and observability**: Extensive profiling tools (dumpsys, heapprofd, Perfetto,
-showmap, libmemunreachable) ensure that memory behavior can be understood and debugged at every
-level.
+**6. 透明性与可观测性**：丰富的剖析工具（dumpsys、heapprofd、Perfetto、showmap、libmemunreachable）确保每个层面的内存行为都可被理解和调试。
 
-### Common Pitfalls
+### 常见陷阱
 
-| Pitfall | Symptom | Solution |
+| 陷阱 | 现象 | 解决方案 |
 |---|---|---|
-| Not implementing `onTrimMemory()` | App killed frequently in background | Implement trim callbacks to release caches |
-| Holding references to Activities | Dalvik heap grows unbounded | Use WeakReference, avoid static Activity refs |
-| Native memory leak | Native Heap grows over time | Use heapprofd to find allocation site |
-| Bitmap cache not bounded | Private Dirty very high | Use LruCache with size limit |
-| Too many background services | App has high oom_adj yet consumes memory | Use WorkManager instead of persistent services |
-| Large JNI global references | Non-moving space grows | Release global refs when no longer needed |
-| DMA-BUF leak | Graphics memory grows | Ensure GraphicBuffer release on surface destruction |
-| Thread stack accumulation | Stack memory grows with thread count | Use thread pools with bounded size |
+| 未实现 `onTrimMemory()` | 应用在后台频繁被杀 | 实现内存裁剪回调以释放缓存 |
+| 持有 Activity 的引用 | Dalvik 堆无限增长 | 使用 WeakReference，避免静态 Activity 引用 |
+| 原生内存泄漏 | Native Heap 随时间增长 | 使用 heapprofd 找到分配点 |
+| 位图缓存无界限 | Private Dirty 非常高 | 使用带大小限制的 LruCache |
+| 后台服务过多 | 应用 oom_adj 值高却消耗内存 | 使用 WorkManager 替代常驻服务 |
+| 大量 JNI 全局引用 | non-moving space 增长 | 不再需要时释放全局引用 |
+| DMA-BUF 泄漏 | 图形内存不断增长 | 确保在 surface 销毁时释放 GraphicBuffer |
+| 线程栈累积 | 栈内存随线程数量增长 | 使用有界大小的线程池 |
